@@ -1,6 +1,6 @@
-use crate::{AsWord, Error, Fault, Reg, word};
+use crate::{AsWord, Error, Reg, Trap, word};
 
-pub type Syscode = u8;
+pub type Syscode = u16;
 
 pub trait Host {
     fn syscall(&mut self, code: Syscode, ctx: HostCtx) -> Result<Flow, Error>;
@@ -16,10 +16,10 @@ impl Host for () {
 pub enum Flow {
     /// Continue VM execution to next instruction.
     Continue,
-    /// Suspend VM, reason recorded in host state. [VM::run] returns Suspended.
+    /// Suspend VM, [crate::run] returns Suspended.
     Suspend,
     /// Trap VM, VM handles the fault and may unwind.
-    Trap(Fault),
+    Trap(Trap),
 }
 
 pub struct HostCtx<'v> {

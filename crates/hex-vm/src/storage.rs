@@ -6,6 +6,7 @@
 /// `smallvec`, and anything else that is `AsRef<[T]> + AsMut<[T]>`.
 pub trait Slab<T> {
     fn len(&self) -> usize;
+    fn is_empty(&self) -> bool;
     fn slots(&self) -> &[T];
     fn slots_mut(&mut self) -> &mut [T];
 }
@@ -14,6 +15,11 @@ impl<T, S: AsRef<[T]> + AsMut<[T]> + ?Sized> Slab<T> for S {
     #[inline(always)]
     fn len(&self) -> usize {
         self.as_ref().len()
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.is_empty()
     }
 
     #[inline(always)]

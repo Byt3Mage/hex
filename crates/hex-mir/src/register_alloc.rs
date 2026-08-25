@@ -4,7 +4,7 @@
 //! simultaneously-live `Val`s share a register. Uses `live_after` from
 //! the liveness pass to know when values die.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use crate::{BlockId, Function, RegTy, Val, instruction::Term, liveness::Liveness};
 
@@ -37,10 +37,7 @@ impl RegAlloc {
     pub fn scratch(&mut self) -> Result<RegTy, RegAllocError> {
         if !self.used_scratch {
             self.used_scratch = true;
-            self.scratch = self
-                .max_reg
-                .checked_add(1)
-                .ok_or(RegAllocError::ScratchAllocFailed)?;
+            self.scratch = self.max_reg.checked_add(1).ok_or(RegAllocError::ScratchAllocFailed)?;
         }
 
         Ok(self.scratch)
@@ -71,9 +68,9 @@ impl RegAlloc {
 
             // Step 2: assign registers to this block's parameters.
             for &p in &blk.params {
-                if !map.contains_key(&p) {
+                if let Entry::Vacant(e) = map.entry(p) {
                     let r = first_free(&occupied).ok_or(RegAllocError::OutOfRegisters(blk.id))?;
-                    map.insert(p, r);
+                    e.insert(r);
                     occupied[r as usize] = true;
                     max_reg = max_reg.max(r);
                 }
@@ -98,10 +95,10 @@ impl RegAlloc {
 
                 // Free registers of values that died at this instruction.
                 for v in live_before.iter() {
-                    if !live_after.contains(v) {
-                        if let Some(&r) = map.get(&v) {
-                            occupied[r as usize] = false;
-                        }
+                    if !live_after.contains(v)
+                        && let Some(&r) = map.get(&v)
+                    {
+                        occupied[r as usize] = false;
                     }
                 }
 
@@ -147,10 +144,7 @@ pub struct Move {
 ///
 /// Output: a list of single moves to execute in order. Executing them
 /// produces the same effect as if all input moves happened simultaneously.
-pub fn resolve_parallel_moves(
-    moves: &[Move],
-    alloc: &mut RegAlloc,
-) -> Result<Vec<Move>, RegAllocError> {
+pub fn resolve_parallel_moves(moves: &[Move], alloc: &mut RegAlloc) -> Result<Vec<Move>, RegAllocError> {
     let mut output: Vec<Move> = Vec::new();
 
     // Filter trivial self-moves (from == to) up front; they do nothing.
@@ -161,11 +155,7 @@ pub fn resolve_parallel_moves(
         if m.src == m.dst {
             continue;
         }
-        debug_assert!(
-            !pending.contains_key(&m.dst),
-            "destination {} used by two moves",
-            m.dst
-        );
+        debug_assert!(!pending.contains_key(&m.dst), "destination {} used by two moves", m.dst);
         pending.insert(m.dst, m.src);
     }
 
@@ -190,10 +180,7 @@ pub fn resolve_parallel_moves(
         // from that source to read from scratch instead. This breaks
         // exactly one cycle.
         let (_, &cycle_src) = pending.iter().next().expect("non-empty");
-        output.push(Move {
-            src: cycle_src,
-            dst: alloc.scratch()?,
-        });
+        output.push(Move { src: cycle_src, dst: alloc.scratch()? });
 
         // Anyone who was reading from cycle_src now reads from scratch.
         for src in pending.values_mut() {
@@ -231,13 +218,7 @@ impl EdgeMoves {
                         on_jump.insert(block.id, moves);
                     }
                 }
-                Term::Branch {
-                    then_blk,
-                    then_args,
-                    else_blk,
-                    else_args,
-                    ..
-                } => {
+                Term::Branch { then_blk, then_args, else_blk, else_args, .. } => {
                     let then_moves = build_edge_moves(func, alloc, *then_blk, then_args)?;
                     if !then_moves.is_empty() {
                         on_branch_then.insert(block.id, then_moves);
@@ -251,11 +232,7 @@ impl EdgeMoves {
             }
         }
 
-        Ok(Self {
-            on_jump,
-            on_branch_then,
-            on_branch_else,
-        })
+        Ok(Self { on_jump, on_branch_then, on_branch_else })
     }
 }
 
@@ -275,10 +252,7 @@ fn build_edge_moves(
     let moves: Vec<Move> = args
         .iter()
         .zip(params.iter())
-        .map(|(&a, &p)| Move {
-            src: alloc.reg_of(a),
-            dst: alloc.reg_of(p),
-        })
+        .map(|(&a, &p)| Move { src: alloc.reg_of(a), dst: alloc.reg_of(p) })
         .collect();
 
     resolve_parallel_moves(&moves, alloc)

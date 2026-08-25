@@ -1,10 +1,16 @@
 #![no_std]
 
-#[cfg(feature = "alloc")]
-extern crate alloc;
+use core::slice::SliceIndex;
 
 #[cfg(feature = "alloc")]
+extern crate alloc;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+#[cfg(feature = "alloc")]
 mod disassemble;
+#[cfg(feature = "alloc")]
+pub use disassemble::disassemble;
+
 mod error;
 mod host;
 mod instruction;
@@ -13,8 +19,6 @@ mod program;
 mod storage;
 mod value;
 
-#[cfg(feature = "alloc")]
-pub use disassemble::disassemble;
 pub use error::*;
 pub use host::{Flow, Host, HostCtx, Syscode};
 pub use instruction::*;
@@ -22,9 +26,6 @@ pub use native::{NativeCtx, NativeFn, NativeOutcome};
 pub use program::*;
 pub use storage::{Slab, max_frames};
 pub use value::{AsWord, word};
-
-#[cfg(feature = "alloc")]
-use alloc::vec::Vec;
 
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
@@ -34,22 +35,22 @@ pub enum RunOutcome {
     /// A syscall suspended execution. Resumable: call run() again.
     Suspended,
     /// The program faulted. The language decides what to do next.
-    Trapped(Fault),
+    Trapped(Trap),
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Frame {
-    pub ret_pc: usize,
-    pub ret_base: usize,
-    pub caller: FunctionId,
+    pub pc: usize,
+    pub base: usize,
+    pub id: FunctionId,
 }
 
 impl Default for Frame {
     fn default() -> Self {
         Self {
-            ret_pc: usize::MAX,
-            ret_base: usize::MAX,
-            caller: FunctionId::MAX,
+            pc: usize::MAX,
+            base: usize::MAX,
+            id: FunctionId::MAX,
         }
     }
 }
@@ -60,14 +61,12 @@ impl Default for Frame {
 /// fixed-capacity slabs (`Vec`, `[T; N]`, `&mut [T]`, ...); the VM never
 /// grows them, it bounds-checks and raises [`Fault::StackOverflow`].
 /// `registers.len()` is the maximum stack size.
-#[derive(Debug, Clone)]
-pub struct VM<R, F> {
-    pub registers: R,
+#[derive(Debug, Clone, Default)]
+pub struct VM<R: Slab<word>, F: Slab<Frame>> {
+    registers: R,
     frames: F,
     frame_top: usize,
-    pc: usize,
-    base: usize,
-    curr_func: FunctionId,
+    curr_frame: Frame,
 }
 
 /// Owned, heap-backed VM. Only available with the `alloc` feature.
@@ -84,26 +83,10 @@ impl HeapVM {
         )
     }
 
-    pub fn from_entry(program: &Program, func: FunctionId, args: &[word], reg_cap: usize) -> Result<Self, Error> {
+    pub fn from_entry(module: &Module, function: FunctionId, args: &[word], reg_cap: usize) -> Result<Self, Error> {
         let mut vm = Self::new(reg_cap);
-        vm.set_entry(program, func, args)?;
+        vm.set_entry(module, function, args)?;
         Ok(vm)
-    }
-}
-impl<R, F> Default for VM<R, F>
-where
-    R: Default,
-    F: Default,
-{
-    fn default() -> Self {
-        Self {
-            registers: Default::default(),
-            frames: Default::default(),
-            frame_top: 0,
-            pc: usize::MAX,
-            base: usize::MAX,
-            curr_func: FunctionId::MAX,
-        }
     }
 }
 
@@ -113,173 +96,185 @@ impl<R: Slab<word>, F: Slab<Frame>> VM<R, F> {
             registers,
             frames,
             frame_top: 0,
-            pc: usize::MAX,
-            base: usize::MAX,
-            curr_func: FunctionId::MAX,
+            curr_frame: Frame::default(),
         }
     }
 
-    pub fn set_entry(&mut self, program: &Program, entry: FunctionId, args: &[word]) -> Result<(), Error> {
-        let func = program.function(entry);
+    pub fn set_entry(&mut self, module: &Module, function: FunctionId, args: &[word]) -> Result<(), Error> {
+        let func = module.function(function);
         let argc = args.len();
 
         if argc != func.narg as usize {
             return Err(Error::ArgcMismatch { exp: func.narg, got: argc as Reg });
         }
 
-        self.reset();
-
         let regs = self.registers.slots_mut();
+        regs.fill(0);
+        regs[..args.len()].copy_from_slice(args);
 
-        regs[..func.nreg as usize].fill(0);
-        regs[..args.len()].copy_from_slice(&args);
-
-        self.pc = func.ty.entry_pc()?;
-        self.base = 0;
-        self.curr_func = entry;
+        self.frame_top = 0;
+        self.curr_frame = Frame { pc: func.ty.entry_pc()?, base: 0, id: function };
         Ok(())
     }
 
     #[inline(always)]
     pub fn reset(&mut self) {
         self.frame_top = 0;
-        self.pc = 0;
-        self.base = 0;
-        self.curr_func = FunctionId::MAX;
+        self.curr_frame = Frame::default();
     }
 
     #[inline]
     pub fn pc(&self) -> usize {
-        self.pc
+        self.curr_frame.pc
     }
 
     #[inline]
     pub fn base(&self) -> usize {
-        self.base
+        self.curr_frame.base
     }
 
     #[inline(always)]
-    fn reg_raw(&self, reg: Reg) -> word {
-        self.registers.slots()[self.base + reg as usize]
+    pub fn current_frame(&self) -> Frame {
+        self.curr_frame
     }
 
     #[inline(always)]
-    fn reg<T: AsWord>(&self, reg: Reg) -> T {
-        T::from_word(self.registers.slots()[self.base + reg as usize])
+    pub fn registers<I: SliceIndex<[word]>>(&self, idx: I) -> &I::Output {
+        &self.registers.slots()[idx]
     }
 
     #[inline(always)]
-    fn set_reg(&mut self, reg: Reg, value: impl AsWord) {
-        self.registers.slots_mut()[self.base + reg as usize] = value.into_word();
+    pub fn registers_mut<I: SliceIndex<[word]>>(&mut self, idx: I) -> &mut I::Output {
+        &mut self.registers.slots_mut()[idx]
+    }
+
+    pub fn runner(&mut self) -> Runner<'_> {
+        Runner {
+            registers: self.registers.slots_mut(),
+            frames: self.frames.slots_mut(),
+            frame_top: &mut self.frame_top,
+            curr_frame: &mut self.curr_frame,
+        }
+    }
+}
+
+pub struct Runner<'a> {
+    registers: &'a mut [word],
+    frames: &'a mut [Frame],
+    frame_top: &'a mut usize,
+    curr_frame: &'a mut Frame,
+}
+
+impl Runner<'_> {
+    #[inline(always)]
+    fn get_reg<T: AsWord>(&self, reg: Reg) -> T {
+        T::from_word(self.registers.slots()[self.curr_frame.base + reg as usize])
     }
 
     #[inline(always)]
-    fn set_reg_raw(&mut self, reg: Reg, value: word) {
-        self.registers.slots_mut()[self.base + reg as usize] = value;
+    fn set_reg<T: AsWord>(&mut self, reg: Reg, v: T) {
+        self.registers.slots_mut()[self.curr_frame.base + reg as usize] = T::into_word(v);
     }
 
     #[inline(always)]
     fn two_reg<T: AsWord>(&self, reg_a: Reg, reg_b: Reg) -> (T, T) {
-        (self.reg(reg_a), self.reg(reg_b))
+        (self.get_reg(reg_a), self.get_reg(reg_b))
     }
 }
 
 #[inline(always)]
-pub fn run<R, F, H>(vm: &mut VM<R, F>, program: &Program, host: &mut H, memory: &mut [u8]) -> Result<RunOutcome, Error>
-where
-    R: Slab<word>,
-    F: Slab<Frame>,
-    H: Host,
-{
-    while vm.pc < program.len() {
-        let i = program.instruction(vm.pc);
-        vm.pc += 1;
+pub fn run<H: Host>(mut vm: Runner, module: &Module, host: &mut H, memory: &mut [u8]) -> Result<RunOutcome, Error> {
+    let instructions = module.instructions;
+
+    while vm.curr_frame.pc < instructions.len() {
+        let i = instructions[vm.curr_frame.pc];
+        vm.curr_frame.pc += 1;
 
         // Compare and branch: jump to the next instruction if condition is false.
         macro_rules! cmp_branch {
-            ($cond:expr) => {
-                vm.pc = if $cond { program.instruction(vm.pc) as usize } else { vm.pc + 1 };
-            };
+            ($cond:expr) => {{
+                vm.curr_frame.pc = if $cond { instructions[vm.curr_frame.pc] as usize } else { vm.curr_frame.pc + 1 };
+            }};
+        }
+
+        // Load and decode a constant from the instruction stream.
+        macro_rules! load_const {
+            ($ty: ty) => {{
+                let lo = instructions[vm.curr_frame.pc] as u64;
+                let hi = instructions[vm.curr_frame.pc + 1] as u64;
+                vm.curr_frame.pc += 2;
+                <$ty as AsWord>::from_word((hi << 32) | lo)
+            }};
         }
 
         // Raise a fault: unwind to a handler, or exit run if uncaught.
         macro_rules! trap {
-            ($f:expr) => {{
-                let f = $f;
-                match unwind(vm, program, fault_to_value(f), f) {
-                    // caught: resume at handler
-                    Ok(()) => {}
-                    // uncaught: terminal
-                    Err(fault) => return Ok(RunOutcome::Trapped(fault)),
-                }
-            }};
-
-            ($f:expr, $v:expr) => {{
-                match unwind(vm, program, $v, $f) {
-                    // caught: resume at handler
-                    Ok(()) => {}
-                    // uncaught: terminal
-                    Err(fault) => return Ok(RunOutcome::Trapped(fault)),
+            ($fault:expr) => {{ trap!(fault_to_value($fault), $fault) }};
+            ($thrown:expr, $uncaught:expr) => {{
+                let mut check_pc = vm.curr_frame.pc - 1;
+                loop {
+                    if let Some(h) = module.handler_for(vm.curr_frame.id, check_pc) {
+                        vm.set_reg(h.catch_reg, $thrown);
+                        vm.curr_frame.pc = h.entry_pc;
+                        break; // Resume dispatch at handler
+                    }
+                    // pop frames until we find a handler or the stack is empty
+                    pop_frame!(RunOutcome::Trapped($uncaught));
+                    check_pc = vm.curr_frame.pc - 1;
                 }
             }};
         }
 
         // Push a return frame, trapping on frame-stack overflow.
         macro_rules! push_frame {
-            () => {{
-                if vm.frame_top >= vm.frames.len() {
-                    trap!(Fault::StackOverflow);
+            ($frame:expr) => {{
+                if *vm.frame_top >= vm.frames.len() {
+                    trap!(Trap::StackOverflow);
                 }
-
-                vm.frames.slots_mut()[vm.frame_top] = Frame {
-                    ret_pc: vm.pc,
-                    ret_base: vm.base,
-                    caller: vm.curr_func,
-                };
-                vm.frame_top += 1;
+                vm.frames.slots_mut()[*vm.frame_top] = *vm.curr_frame;
+                *vm.frame_top += 1;
+                *vm.curr_frame = $frame;
             }};
         }
 
-        // Pop a return frame; if the stack is empty the program has completed.
+        // Pop a return frame; if the stack is empty return an outcome.
         macro_rules! pop_frame {
-            () => {{
-                if vm.frame_top == 0 {
-                    return Ok(RunOutcome::Completed);
+            ($outcome:expr) => {{
+                if *vm.frame_top == 0 {
+                    return Ok($outcome);
                 }
-                vm.frame_top -= 1;
-                &vm.frames.slots()[vm.frame_top]
+                *vm.frame_top -= 1;
+                *vm.curr_frame = vm.frames.slots()[*vm.frame_top];
             }};
         }
 
         // Call a function: push a frame and set pc/func/base accordingly.
         macro_rules! call {
             ($id:expr) => {{
-                let func_id = $id;
-                let func = program.function(func_id);
-                let base = vm.base + inst::a(i) as usize;
+                let id = $id;
+                let func = module.function(id);
+                let base = vm.curr_frame.base + inst::a(i) as usize;
+
                 match func.ty {
                     FnType::Hxvm { entry_pc } => {
                         let last = base + func.nreg as usize;
                         if last > vm.registers.len() {
-                            trap!(Fault::StackOverflow);
+                            trap!(Trap::StackOverflow);
                         }
-                        push_frame!();
-                        vm.curr_func = func_id;
-                        vm.base = base;
-                        vm.pc = entry_pc;
+                        push_frame!(Frame { pc: entry_pc, base, id });
                     }
                     FnType::Host { syscode } => {
                         let ctx = HostCtx::new(vm.registers.slots_mut(), base, func.narg, func.nret);
                         match host.syscall(syscode, ctx)? {
+                            Flow::Continue => {}
                             Flow::Suspend => return Ok(RunOutcome::Suspended),
                             Flow::Trap(f) => trap!(f),
-                            Flow::Continue => {}
                         }
                     }
-                    FnType::Native { fn_ptr } => {
+                    FnType::Native { ptr } => {
                         let max = func.narg.max(func.nret) as usize;
                         let window = &mut vm.registers.slots_mut()[base..base + max];
-                        match fn_ptr(NativeCtx { window, memory }) {
+                        match ptr(NativeCtx { window, memory }) {
                             NativeOutcome::Continue => {}
                             NativeOutcome::Trap(f) => trap!(f),
                         }
@@ -288,45 +283,35 @@ where
             }};
             ($id:expr, tail) => {{
                 let id = $id;
-                let func = program.function(id);
-                let base = vm.base;
-                let src = vm.base + inst::a(i) as usize;
+                let func = module.function(id);
+                let base = vm.curr_frame.base;
+                let src = base + inst::a(i) as usize;
                 let regs = vm.registers.slots_mut();
                 regs.copy_within(src..src + func.narg as usize, base);
 
                 match func.ty {
                     FnType::Hxvm { entry_pc } => {
-                        let last = vm.base + func.nreg as usize;
+                        let last = base + func.nreg as usize;
                         if last > regs.len() {
-                            trap!(Fault::StackOverflow);
+                            trap!(Trap::StackOverflow);
                         }
-                        vm.curr_func = id;
-                        vm.pc = entry_pc;
+                        vm.curr_frame.pc = entry_pc;
+                        vm.curr_frame.id = id;
                     }
                     FnType::Host { syscode } => {
                         let ctx = HostCtx::new(regs, base, func.narg, func.nret);
                         match host.syscall(syscode, ctx)? {
+                            Flow::Continue => pop_frame!(RunOutcome::Completed),
                             Flow::Suspend => return Ok(RunOutcome::Suspended),
                             Flow::Trap(f) => trap!(f),
-                            Flow::Continue => {
-                                let fr = pop_frame!();
-                                vm.pc = fr.ret_pc;
-                                vm.base = fr.ret_base;
-                                vm.curr_func = fr.caller;
-                            }
                         }
                     }
-                    FnType::Native { fn_ptr } => {
+                    FnType::Native { ptr } => {
                         let max = func.narg.max(func.nret) as usize;
                         let window = &mut vm.registers.slots_mut()[base..base + max];
-                        match fn_ptr(NativeCtx { window, memory }) {
+                        match ptr(NativeCtx { window, memory }) {
+                            NativeOutcome::Continue => pop_frame!(RunOutcome::Completed),
                             NativeOutcome::Trap(f) => trap!(f),
-                            NativeOutcome::Continue => {
-                                let fr = pop_frame!();
-                                vm.pc = fr.ret_pc;
-                                vm.base = fr.ret_base;
-                                vm.curr_func = fr.caller;
-                            }
                         }
                     }
                 }
@@ -335,16 +320,18 @@ where
 
         match inst::op(i) {
             // Moves
-            Opcode::COPY => vm.set_reg_raw(inst::a(i), vm.reg_raw(inst::b(i))),
-            Opcode::LOADK => vm.set_reg_raw(inst::a(i), program.constant(inst::bx(i) as ConstantId)),
+            Opcode::COPY => vm.set_reg(inst::a(i), vm.get_reg::<word>(inst::b(i))),
             Opcode::LOADI => vm.set_reg(inst::a(i), inst::bx_imm(i)),
-            Opcode::LOADF => vm.set_reg(inst::a(i), inst::bx_imm(i) as f64),
+            Opcode::LOADW => {
+                let k = load_const!(word);
+                vm.set_reg(inst::a(i), k);
+            }
 
             // Unary operations
-            Opcode::NOT => vm.set_reg(inst::a(i), !vm.reg::<u64>(inst::b(i))),
-            Opcode::BNOT => vm.set_reg(inst::a(i), !vm.reg::<bool>(inst::b(i))),
-            Opcode::INEG => vm.set_reg(inst::a(i), -vm.reg::<i64>(inst::b(i))),
-            Opcode::FNEG => vm.set_reg(inst::a(i), -vm.reg::<f64>(inst::b(i))),
+            Opcode::INOT => vm.set_reg(inst::a(i), !vm.get_reg::<u64>(inst::b(i))),
+            Opcode::BNOT => vm.set_reg(inst::a(i), !vm.get_reg::<bool>(inst::b(i))),
+            Opcode::INEG => vm.set_reg(inst::a(i), -vm.get_reg::<i64>(inst::b(i))),
+            Opcode::FNEG => vm.set_reg(inst::a(i), -vm.get_reg::<f64>(inst::b(i))),
 
             // Signed/unsigned integer arithmetic
             Opcode::ADD => {
@@ -360,53 +347,53 @@ where
                 vm.set_reg(inst::a(i), a.wrapping_mul(b));
             }
             Opcode::ADDI => {
-                let src = vm.reg::<u64>(inst::b(i));
-                vm.set_reg(inst::a(i), src.wrapping_add(inst::imm8(i) as u64));
+                let a = vm.get_reg::<u64>(inst::b(i));
+                vm.set_reg(inst::a(i), a.wrapping_add(inst::imm8(i) as u64));
             }
             Opcode::SUBI => {
-                let src = vm.reg::<u64>(inst::b(i));
-                vm.set_reg(inst::a(i), src.wrapping_sub(inst::imm8(i) as u64));
+                let a = vm.get_reg::<u64>(inst::b(i));
+                vm.set_reg(inst::a(i), a.wrapping_sub(inst::imm8(i) as u64));
             }
             Opcode::MULI => {
-                let src = vm.reg::<u64>(inst::b(i));
-                vm.set_reg(inst::a(i), src.wrapping_mul(inst::imm8(i) as u64));
-            }
-            Opcode::ADDK => {
-                let a = vm.reg::<word>(inst::b(i));
-                let k = u64::from_word(program.constant(inst::c(i) as ConstantId));
-                vm.set_reg(inst::a(i), a.wrapping_add(k));
-            }
-            Opcode::SUBK => {
-                let a = vm.reg::<word>(inst::b(i));
-                let k = u64::from_word(program.constant(inst::c(i) as ConstantId));
-                vm.set_reg(inst::a(i), a.wrapping_sub(k));
-            }
-            Opcode::MULK => {
-                let a = vm.reg::<word>(inst::b(i));
-                let k = u64::from_word(program.constant(inst::c(i) as ConstantId));
-                vm.set_reg(inst::a(i), a.wrapping_mul(k));
+                let a = vm.get_reg::<u64>(inst::b(i));
+                vm.set_reg(inst::a(i), a.wrapping_mul(inst::imm8(i) as u64));
             }
 
-            // Float arithmetic with constant-pool operand
+            Opcode::ADDK => {
+                let a = vm.get_reg::<u64>(inst::b(i));
+                let b = load_const!(u64);
+                vm.set_reg(inst::a(i), a.wrapping_add(b));
+            }
+            Opcode::SUBK => {
+                let a = vm.get_reg::<u64>(inst::b(i));
+                let b = load_const!(u64);
+                vm.set_reg(inst::a(i), a.wrapping_sub(b));
+            }
+            Opcode::MULK => {
+                let a = vm.get_reg::<u64>(inst::b(i));
+                let b = load_const!(u64);
+                vm.set_reg(inst::a(i), a.wrapping_mul(b));
+            }
+
             Opcode::FADDK => {
-                let a = vm.reg::<f64>(inst::b(i));
-                let k = f64::from_word(program.constant(inst::c(i) as ConstantId));
-                vm.set_reg(inst::a(i), a + k);
+                let a = vm.get_reg::<f64>(inst::b(i));
+                let b = load_const!(f64);
+                vm.set_reg(inst::a(i), a + b);
             }
             Opcode::FSUBK => {
-                let a = vm.reg::<f64>(inst::b(i));
-                let k = f64::from_word(program.constant(inst::c(i) as ConstantId));
-                vm.set_reg(inst::a(i), a - k);
+                let a = vm.get_reg::<f64>(inst::b(i));
+                let b = load_const!(f64);
+                vm.set_reg(inst::a(i), a - b);
             }
             Opcode::FMULK => {
-                let a = vm.reg::<f64>(inst::b(i));
-                let k = f64::from_word(program.constant(inst::c(i) as ConstantId));
-                vm.set_reg(inst::a(i), a * k);
+                let a = vm.get_reg::<f64>(inst::b(i));
+                let b = load_const!(f64);
+                vm.set_reg(inst::a(i), a * b);
             }
             Opcode::FDIVK => {
-                let a = vm.reg::<f64>(inst::b(i));
-                let k = f64::from_word(program.constant(inst::c(i) as ConstantId));
-                vm.set_reg(inst::a(i), a / k);
+                let a = vm.get_reg::<f64>(inst::b(i));
+                let b = load_const!(f64);
+                vm.set_reg(inst::a(i), a / b);
             }
 
             // Signed/unsigned integer division
@@ -414,28 +401,28 @@ where
                 let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
                 match a.checked_div(b) {
                     Some(v) => vm.set_reg(inst::a(i), v),
-                    None => trap!(Fault::DivisionByZero),
+                    None => trap!(Trap::DivisionByZero),
                 }
             }
             Opcode::SREM => {
                 let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
                 match a.checked_rem(b) {
                     Some(v) => vm.set_reg(inst::a(i), v),
-                    None => trap!(Fault::DivisionByZero),
+                    None => trap!(Trap::DivisionByZero),
                 }
             }
             Opcode::UDIV => {
                 let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
                 match a.checked_div(b) {
                     Some(v) => vm.set_reg(inst::a(i), v),
-                    None => trap!(Fault::DivisionByZero),
+                    None => trap!(Trap::DivisionByZero),
                 }
             }
             Opcode::UREM => {
                 let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
                 match a.checked_rem(b) {
                     Some(v) => vm.set_reg(inst::a(i), v),
-                    None => trap!(Fault::DivisionByZero),
+                    None => trap!(Trap::DivisionByZero),
                 }
             }
 
@@ -531,16 +518,16 @@ where
 
             // Jumps
             Opcode::JMP => {
-                vm.pc = inst::ax(i) as usize;
+                vm.curr_frame.pc = inst::ax(i) as usize;
             }
             Opcode::JMP_T => {
-                if vm.reg::<bool>(inst::a(i)) {
-                    vm.pc = inst::bx(i) as usize;
+                if vm.get_reg::<bool>(inst::a(i)) {
+                    vm.curr_frame.pc = inst::bx(i) as usize;
                 }
             }
             Opcode::JMP_F => {
-                if !vm.reg::<bool>(inst::a(i)) {
-                    vm.pc = inst::bx(i) as usize;
+                if !vm.get_reg::<bool>(inst::a(i)) {
+                    vm.curr_frame.pc = inst::bx(i) as usize;
                 }
             }
             Opcode::JEQ => {
@@ -616,9 +603,9 @@ where
                     Some(slice) => {
                         let mut b = [0u8; 8];
                         b.copy_from_slice(slice);
-                        vm.set_reg_raw(inst::a(i), word::from_le_bytes(b));
+                        vm.set_reg(inst::a(i), word::from_le_bytes(b));
                     }
-                    None => trap!(Fault::MemoryOOB),
+                    None => trap!(Trap::MemoryOOB),
                 }
             }
             Opcode::STORE => {
@@ -626,28 +613,23 @@ where
                 let start = (ptr + off) as usize;
                 match memory.get_mut(start..start + size_of::<word>()) {
                     Some(slice) => {
-                        let val = vm.reg_raw(inst::a(i));
+                        let val = vm.get_reg(inst::a(i));
                         let bytes = word::to_le_bytes(val);
                         slice.copy_from_slice(&bytes);
                     }
-                    None => trap!(Fault::MemoryOOB),
+                    None => trap!(Trap::MemoryOOB),
                 }
             }
 
             // Calls
             Opcode::CALL => call!(inst::bx(i) as FunctionId),
             Opcode::TCALL => call!(inst::bx(i) as FunctionId, tail),
-            Opcode::CALL_IND => call!(vm.reg::<FunctionId>(inst::b(i))),
-            Opcode::TCALL_IND => call!(vm.reg::<FunctionId>(inst::b(i)), tail),
+            Opcode::CALLR => call!(vm.get_reg::<FunctionId>(inst::b(i))),
+            Opcode::TCALLR => call!(vm.get_reg::<FunctionId>(inst::b(i)), tail),
 
-            Opcode::RET => {
-                let fr = pop_frame!();
-                vm.pc = fr.ret_pc;
-                vm.base = fr.ret_base;
-                vm.curr_func = fr.caller;
-            }
-
-            Opcode::THROW => trap!(Fault::Uncaught, vm.reg_raw(inst::a(i))),
+            // Terminators
+            Opcode::RET => pop_frame!(RunOutcome::Completed),
+            Opcode::THROW => trap!(vm.get_reg::<word>(inst::a(i)), Trap::UncaughtThrow),
             Opcode::HALT => return Ok(RunOutcome::Completed),
 
             op => return Err(Error::UnknownOp(op)),
@@ -656,46 +638,14 @@ where
     Err(Error::PcOOB)
 }
 
-/// Unwind from the current pc carrying `thrown`. On finding a handler, sets
-/// pc/base/cur_func to resume at the handler and returns Ok(()). If no handler
-/// exists anywhere on the stack, returns Err(outcome) to exit `run`.
-fn unwind<R, F>(vm: &mut VM<R, F>, program: &Program, thrown: word, uncaught: Fault) -> Result<(), Fault>
-where
-    R: Slab<word>,
-    F: Slab<Frame>,
-{
-    let mut check_pc = vm.pc - 1;
-
-    loop {
-        if let Some(h) = program.handler_for(vm.curr_func, check_pc) {
-            vm.set_reg_raw(h.catch_reg, thrown);
-            vm.pc = h.handler_pc;
-            return Ok(()); // Resume dispatch at handler; base unchanged (this frame)
-        }
-
-        if vm.frame_top == 0 {
-            // stack empty, no handler anywhere
-            return Err(uncaught);
-        }
-
-        // pop frames until we find a handler or the stack is empty
-        vm.frame_top -= 1;
-        let frame = vm.frames.slots()[vm.frame_top - 1];
-        vm.base = frame.ret_base;
-        vm.pc = frame.ret_pc;
-        vm.curr_func = frame.caller;
-        check_pc = frame.ret_pc - 1;
-    }
-}
-
 #[inline]
-fn fault_to_value(f: Fault) -> word {
+fn fault_to_value(f: Trap) -> word {
     match f {
-        Fault::Uncaught => 0,
-        Fault::DivisionByZero => 1,
-        Fault::MemoryOOB => 2,
-        Fault::StackOverflow => 3,
-        Fault::Abort(c) => 0x100 | c as u64,
+        Trap::UncaughtThrow => 0,
+        Trap::DivisionByZero => 1,
+        Trap::MemoryOOB => 2,
+        Trap::StackOverflow => 3,
+        Trap::Abort(c) => 0x100 | c as u64,
     }
     .into_word()
 }

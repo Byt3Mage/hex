@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 
-use hex_vm::{self as vm, FunctionId, HandlerSpan, ProgramBuf};
+use hex_vm::{self as vm, FunctionId, Handler, HandlerSpan};
 
 use crate::{
     BlockId, Function, Inst, Module, Term, Val,
-    constants::ConstantPool,
     liveness::Liveness,
     op::{BinOp, UnOp},
     register_alloc::{EdgeMoves, Move, RegAlloc, RegAllocError, resolve_parallel_moves},
@@ -15,7 +14,6 @@ use crate::{
 struct Context {
     pub bytecode: Vec<vm::Instruction>,
     pub functions: Vec<vm::Function>,
-    pub constants: ConstantPool,
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -38,18 +36,16 @@ pub enum CodegenError {
 }
 
 pub struct Compilation {
-    pub program: vm::ProgramBuf,
-    pub functions: HashMap<String, vm::FunctionId>,
+    pub bytecode: Box<[vm::Instruction]>,
+    pub functions: Box<[vm::Function]>,
+    pub handlers: Box<[Handler]>,
+    pub function_table: HashMap<String, vm::FunctionId>,
 }
 
 pub fn compile_module(module: &Module) -> Result<Compilation, CodegenError> {
-    let mut ctx = Context {
-        bytecode: vec![],
-        functions: Vec::new(),
-        constants: ConstantPool::new(),
-    };
+    let mut ctx = Context { bytecode: vec![], functions: vec![] };
 
-    let functions: HashMap<String, FunctionId> = module
+    let function_table: HashMap<String, FunctionId> = module
         .functions
         .iter()
         .map(|func| {
@@ -61,14 +57,12 @@ pub fn compile_module(module: &Module) -> Result<Compilation, CodegenError> {
         })
         .collect::<Result<_, CodegenError>>()?;
 
-    let program = ProgramBuf::new(
-        ctx.bytecode.into(),
-        ctx.constants.into(),
-        ctx.functions.into(),
-        Box::new([]),
-    );
-
-    Ok(Compilation { program, functions })
+    Ok(Compilation {
+        bytecode: ctx.bytecode.into(),
+        functions: ctx.functions.into(),
+        handlers: Box::new([]),
+        function_table,
+    })
 }
 
 fn compile_function(
@@ -130,7 +124,7 @@ fn compile_function(
         narg,
         nret,
         nreg,
-        handlers: HandlerSpan { start: u32::MAX, len: u32::MAX },
+        handlers: HandlerSpan { start: u32::MAX, end: u32::MAX },
     });
 
     Ok(ptr)
@@ -173,8 +167,9 @@ impl<'a> Codegen<'a> {
         let dst = self.alloc.reg_of(inst.def());
         match inst {
             Inst::Const { val, .. } => {
-                let idx = self.ctx.constants.insert(val);
-                self.emit(vm::loadk(dst, idx));
+                for i in vm::loadw(dst, val.into_word()) {
+                    self.emit(i);
+                }
             }
 
             Inst::Binary { op, lhs, rhs, .. } => {
@@ -277,13 +272,13 @@ impl<'a> Codegen<'a> {
                 let jmp_t_idx = self.ctx.bytecode.len();
                 self.emit(vm::jmpt(cond, 0)); // patched below
 
-                self.emit_moves(&else_moves);
+                self.emit_moves(else_moves);
                 self.emit_pending(JumpKind::Jmp, else_blk);
 
                 let then_pc = self.ctx.bytecode.len() as vm::Instruction;
                 self.ctx.bytecode[jmp_t_idx] = vm::jmpt(cond, then_pc);
 
-                self.emit_moves(&then_moves);
+                self.emit_moves(then_moves);
                 self.emit_pending(JumpKind::Jmp, then_blk);
             }
         }
@@ -366,7 +361,7 @@ fn binopcode(op: BinOp) -> vm::Opcode {
 #[inline(always)]
 fn unopcode(op: UnOp) -> vm::Opcode {
     match op {
-        UnOp::Not => vm::Opcode::NOT,
+        UnOp::Not => vm::Opcode::INOT,
         UnOp::BNot => vm::Opcode::BNOT,
         UnOp::INeg => vm::Opcode::INEG,
         UnOp::FNeg => vm::Opcode::FNEG,

@@ -8,7 +8,7 @@ use alloc::{
 use core::fmt::Write;
 
 use crate::{
-    FnType, Function, Program,
+    FnType, Function, Module,
     instruction::{Instruction, Opcode, inst},
     word,
 };
@@ -21,15 +21,13 @@ enum Shape {
     /// a, b           (COPY, NOT, INEG, ...)
     AB,
     /// a, b, c        (ADD, LOAD, comparisons, ...)
-    ABC,
+    Abc,
     /// a, b, imm8 in c (ADDI/SUBI/MULI)
-    ABI,
+    Abi,
     /// a, #const-idx in c (ADDK/.../FDIVK)
     ABKc,
     /// a, bx as signed immediate (LOADI/LOADF)
     AImmBx,
-    /// a, #const-idx in bx (LOADK)
-    AKbx,
     /// a, bx as code target (JMP_T/JMP_F)
     ACondTarget,
     /// ax as code target (JMP)
@@ -45,12 +43,12 @@ enum Shape {
 fn shape_of(op: Opcode) -> Shape {
     use Shape::*;
     match op {
-        Opcode::COPY | Opcode::NOT | Opcode::BNOT | Opcode::INEG | Opcode::FNEG => AB,
+        Opcode::COPY | Opcode::INOT | Opcode::BNOT | Opcode::INEG | Opcode::FNEG => AB,
 
-        Opcode::LOADI | Opcode::LOADF => AImmBx,
-        Opcode::LOADK => AKbx,
+        Opcode::LOADI => AImmBx,
+        Opcode::LOADW => todo!(),
 
-        Opcode::ADDI | Opcode::SUBI | Opcode::MULI => ABI,
+        Opcode::ADDI | Opcode::SUBI | Opcode::MULI => Abi,
         Opcode::ADDK | Opcode::SUBK | Opcode::MULK | Opcode::FADDK | Opcode::FSUBK | Opcode::FMULK | Opcode::FDIVK => {
             ABKc
         }
@@ -85,7 +83,7 @@ fn shape_of(op: Opcode) -> Shape {
         | Opcode::FGE
         | Opcode::LOAD
         | Opcode::STORE
-        | Opcode::STORE_ADDRESS => ABC,
+        | Opcode::STORE_ADDRESS => Abc,
 
         Opcode::JMP => AxTarget,
         Opcode::JMP_T | Opcode::JMP_F => ACondTarget,
@@ -108,7 +106,7 @@ fn shape_of(op: Opcode) -> Shape {
         | Opcode::JFGE => CmpBranch,
 
         Opcode::CALL => ACall,
-        Opcode::CALL_IND => ACallR,
+        Opcode::CALLR => ACallR,
 
         Opcode::RET | Opcode::HALT => None,
 
@@ -117,20 +115,13 @@ fn shape_of(op: Opcode) -> Shape {
 }
 
 /// Disassemble a whole program into human-readable text, with reconstructed labels.
-pub fn disassemble(program: &Program) -> String {
-    let code = program.instructions();
+pub fn disassemble(module: &Module) -> String {
+    let code = module.instructions();
     let labels = collect_labels(code); // pc -> "L{n}"
     let mut out = String::new();
 
-    // constants
-    let consts = program.constants();
-    let _ = writeln!(out, "; constants ({})", consts.len());
-    for (i, c) in consts.iter().enumerate() {
-        let _ = writeln!(out, ";   [{i}] {}", fmt_word(*c));
-    }
-
     // functions
-    let fns = program.functions();
+    let fns = module.functions();
     let _ = writeln!(out, "; functions ({})", fns.len());
     for (id, f) in fns.iter().enumerate() {
         let _ = writeln!(out, ";   #{id} {}", fmt_fn(f));
@@ -156,7 +147,7 @@ pub fn disassemble(program: &Program) -> String {
         let shape = shape_of(op);
 
         let mut line = format!("{pc:04}  {i:08x}  {:<14} ", op.to_string());
-        let consumed = render_operands(&mut line, shape, i, code, pc, program, &labels);
+        let consumed = render_operands(&mut line, shape, i, code, pc, module, &labels);
         let _ = writeln!(out, "{}", line.trim_end());
 
         pc += consumed;
@@ -208,7 +199,7 @@ fn render_operands(
     i: Instruction,
     code: &[Instruction],
     pc: usize,
-    program: &Program,
+    program: &Module,
     labels: &BTreeMap<usize, String>,
 ) -> usize {
     let a = inst::a(i);
@@ -228,25 +219,19 @@ fn render_operands(
             let _ = write!(line, "R{a}, R{b}");
             1
         }
-        Shape::ABC => {
+        Shape::Abc => {
             let _ = write!(line, "R{a}, R{b}, R{c}");
             1
         }
-        Shape::ABI => {
+        Shape::Abi => {
             let _ = write!(line, "R{a}, R{b}, ${}", inst::imm8(i));
             1
         }
         Shape::ABKc => {
-            let _ = write!(line, "R{a}, R{b}, #{} {}", c, const_comment(program, c as usize));
-            1
+            todo!()
         }
         Shape::AImmBx => {
             let _ = write!(line, "R{a}, ${}", inst::bx_imm(i));
-            1
-        }
-        Shape::AKbx => {
-            let idx = inst::bx(i) as usize;
-            let _ = write!(line, "R{a}, #{} {}", idx, const_comment(program, idx));
             1
         }
         Shape::ACondTarget => {
@@ -274,14 +259,7 @@ fn render_operands(
     }
 }
 
-fn const_comment(program: &Program, idx: usize) -> String {
-    match program.constants().get(idx) {
-        Some(v) => format!("; {}", fmt_word(*v)),
-        None => "; <oob>".into(),
-    }
-}
-
-fn fn_comment(program: &Program, id: usize) -> String {
+fn fn_comment(program: &Module, id: usize) -> String {
     match program.functions().get(id) {
         Some(f) => format!("; {}", fmt_fn(f)),
         None => "; <oob>".into(),
@@ -296,7 +274,7 @@ fn fmt_fn(f: &Function) -> String {
         FnType::Host { syscode } => {
             format!("host:{syscode} (narg={}, nret={})", f.narg, f.nret)
         }
-        FnType::Native { fn_ptr } => {
+        FnType::Native { ptr: fn_ptr } => {
             format!("native: {fn_ptr:?}")
         }
     }

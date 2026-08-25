@@ -9,11 +9,12 @@ pub trait AsWord: Copy {
 impl AsWord for u64 {
     #[inline(always)]
     fn from_word(w: word) -> Self {
-        w as u64
+        w
     }
+
     #[inline(always)]
     fn into_word(self) -> word {
-        self as word
+        self
     }
 }
 

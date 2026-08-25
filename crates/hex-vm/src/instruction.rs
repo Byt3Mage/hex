@@ -1,6 +1,8 @@
 // Fundamental types.
 // Change ONLY these two, everything else derives automatically.
 
+use crate::word;
+
 /// Register type.
 pub type Reg = u8;
 
@@ -10,15 +12,14 @@ pub type Reg = u8;
 /// - Ax:  `[opcode(8)] [ax: remaining bits]`
 pub type Instruction = u32;
 
-// Derived constants. NEVER EDIT DIRECTLY
-const REG_BITS: Instruction = (core::mem::size_of::<Reg>() * 8) as _;
-const INST_BITS: Instruction = (core::mem::size_of::<Instruction>() * 8) as _;
-const OPCODE_BITS: Instruction = (core::mem::size_of::<Opcode>() * 8) as _;
-
+const REG_BITS: Instruction = 8;
 const REG_MASK: Instruction = (1 << REG_BITS) - 1;
 
+const CODE_BITS: Instruction = 8;
+const INST_BITS: Instruction = 32;
+
 // Remaining bits after opcode and register fields are set (for ABC format)
-const FIELD_A: Instruction = OPCODE_BITS;
+const FIELD_A: Instruction = CODE_BITS;
 const FIELD_B: Instruction = FIELD_A + REG_BITS;
 const FIELD_C: Instruction = FIELD_B + REG_BITS;
 
@@ -27,14 +28,8 @@ const BX_BITS: Instruction = INST_BITS - FIELD_B;
 const BX_MASK: Instruction = (1 << BX_BITS) - 1;
 
 // Remaining bits after opcode (for Ax format)
-const AX_BITS: Instruction = INST_BITS - OPCODE_BITS;
+const AX_BITS: Instruction = INST_BITS - CODE_BITS;
 const AX_MASK: Instruction = (1 << AX_BITS) - 1;
-
-// Assert that instruction width can safely encode ABC format without overflow
-const _: () = assert!(
-    OPCODE_BITS + (REG_BITS * 3) <= INST_BITS,
-    "ABC format does not fit in instruction width"
-);
 
 #[inline(always)]
 const fn encode_reg(reg: Reg) -> Instruction {
@@ -66,8 +61,8 @@ macro_rules! define_opcodes {
 
         impl core::fmt::Display for Opcode {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                match self.0 {
-                    $(x if x == Self::$name.0 => f.write_str(stringify!($name)),)*
+                match *self {
+                    $(Self::$name => f.write_str(stringify!($name)),)*
                     other => write!(f, "UNKNOWN({other})"),
                 }
             }
@@ -81,12 +76,14 @@ macro_rules! define_opcodes {
 
     (@consts $idx:expr,) => {};
 }
+
 define_opcodes! {
-    COPY, LOADK, // Move ops
-    LOADI, LOADF, // small inline immediate loads
+    COPY,  // Move ops
+    LOADI, // inline immediate load
+    LOADW, // single constant (word) load
     ADDK, SUBK, MULK, // int arith with constant-pool operand
     FADDK, FSUBK, FMULK, FDIVK, // float arith with constant-pool operand
-    NOT, BNOT, INEG, FNEG, // Unary operations
+    INOT, BNOT, INEG, FNEG, // Unary operations
     ADD, SUB, MUL, // signed/unsigned int arithmetic
     ADDI, SUBI, MULI, // int arithmetic with small signed immediate
     SDIV, SREM, // signed int division
@@ -102,7 +99,7 @@ define_opcodes! {
     JULT, JUGT, JULE, JUGE, // unsigned int compare-branch
     JFEQ, JFNE, JFLT, JFGT, JFLE, JFGE, // float compare-branch
     LOAD, STORE, STORE_ADDRESS, // Heap memory ops
-    RET, CALL, TCALL, CALL_IND, TCALL_IND, // Return and call ops
+    RET, CALL, TCALL, CALLR, TCALLR, // Return and call ops
     THROW, // Unwind with a value in register a
     HALT // end program
 }
@@ -212,6 +209,13 @@ const fn encode_abi(op: Opcode, dst: Reg, src: Reg, imm: Imm8) -> Instruction {
     encode_abc(op, dst, src, imm.bits())
 }
 
+#[inline(always)]
+const fn encode_abk(op: Opcode, dst: Reg, src: Reg, konst: word) -> [Instruction; 3] {
+    let lo = konst as u32;
+    let hi = (konst >> 32) as u32;
+    [encode_abc(op, dst, src, R0), lo, hi]
+}
+
 // Move
 #[inline(always)]
 pub const fn copy(dst: Reg, src: Reg) -> Instruction {
@@ -219,8 +223,8 @@ pub const fn copy(dst: Reg, src: Reg) -> Instruction {
 }
 
 #[inline(always)]
-pub const fn loadk(dst: Reg, idx: Instruction) -> Instruction {
-    encode_abx(Opcode::LOADK, dst, idx)
+pub const fn loadw(dst: Reg, word: word) -> [Instruction; 3] {
+    encode_abk(Opcode::LOADW, dst, R0, word)
 }
 
 #[inline(always)]
@@ -229,16 +233,10 @@ pub const fn loadi(dst: Reg, imm: i64) -> Instruction {
     encode_abx(Opcode::LOADI, dst, (imm + BX_BIAS) as Instruction)
 }
 
-#[inline(always)]
-pub const fn loadf(dst: Reg, imm: i64) -> Instruction {
-    assert!(imm >= -BX_BIAS && imm <= BX_BIAS, "loadf immediate out of range");
-    encode_abx(Opcode::LOADF, dst, (imm + BX_BIAS) as Instruction)
-}
-
 // Unary ops
 #[inline(always)]
 pub const fn not(dst: Reg, src: Reg) -> Instruction {
-    encode_abc(Opcode::NOT, dst, src, R0)
+    encode_abc(Opcode::INOT, dst, src, R0)
 }
 
 #[inline(always)]
@@ -286,38 +284,36 @@ pub const fn muli(dst: Reg, src: Reg, imm: Imm8) -> Instruction {
 }
 
 #[inline(always)]
-pub const fn addk(dst: Reg, src: Reg, idx: Reg) -> Instruction {
-    encode_abc(Opcode::ADDK, dst, src, idx)
+pub const fn addk(dst: Reg, src: Reg, konst: word) -> [Instruction; 3] {
+    encode_abk(Opcode::ADDK, dst, src, konst)
 }
 
 #[inline(always)]
-pub const fn subk(dst: Reg, src: Reg, idx: Reg) -> Instruction {
-    encode_abc(Opcode::SUBK, dst, src, idx)
+pub const fn subk(dst: Reg, src: Reg, konst: word) -> [Instruction; 3] {
+    encode_abk(Opcode::SUBK, dst, src, konst)
 }
 
 #[inline(always)]
-pub const fn mulk(dst: Reg, src: Reg, idx: Reg) -> Instruction {
-    encode_abc(Opcode::MULK, dst, src, idx)
+pub const fn mulk(dst: Reg, src: Reg, konst: word) -> [Instruction; 3] {
+    encode_abk(Opcode::MULK, dst, src, konst)
 }
 
 #[inline(always)]
-pub const fn faddk(dst: Reg, src: Reg, idx: Reg) -> Instruction {
-    encode_abc(Opcode::FADDK, dst, src, idx)
+pub const fn faddk(dst: Reg, src: Reg, konst: word) -> [Instruction; 3] {
+    encode_abk(Opcode::FADDK, dst, src, konst)
 }
 
 #[inline(always)]
-pub const fn fsubk(dst: Reg, src: Reg, idx: Reg) -> Instruction {
-    encode_abc(Opcode::FSUBK, dst, src, idx)
+pub const fn fsubk(dst: Reg, src: Reg, konst: word) -> [Instruction; 3] {
+    encode_abk(Opcode::FSUBK, dst, src, konst)
 }
-
 #[inline(always)]
-pub const fn fmulk(dst: Reg, src: Reg, idx: Reg) -> Instruction {
-    encode_abc(Opcode::FMULK, dst, src, idx)
+pub const fn fmulk(dst: Reg, src: Reg, konst: word) -> [Instruction; 3] {
+    encode_abk(Opcode::FMULK, dst, src, konst)
 }
-
 #[inline(always)]
-pub const fn fdivk(dst: Reg, src: Reg, idx: Reg) -> Instruction {
-    encode_abc(Opcode::FDIVK, dst, src, idx)
+pub const fn fdivk(dst: Reg, src: Reg, konst: word) -> [Instruction; 3] {
+    encode_abk(Opcode::FDIVK, dst, src, konst)
 }
 
 // Signed integer division
@@ -555,7 +551,7 @@ pub const fn call(ret: Reg, func: Instruction) -> Instruction {
 
 #[inline(always)]
 pub const fn callr(ret: Reg, func: Reg) -> Instruction {
-    encode_abc(Opcode::CALL_IND, ret, func, R0)
+    encode_abc(Opcode::CALLR, ret, func, R0)
 }
 
 #[inline(always)]
@@ -565,7 +561,7 @@ pub const fn tcall(ret: Reg, func: Instruction) -> Instruction {
 
 #[inline(always)]
 pub const fn tcallr(ret: Reg, func: Reg) -> Instruction {
-    encode_abc(Opcode::TCALL_IND, ret, func, R0)
+    encode_abc(Opcode::TCALLR, ret, func, R0)
 }
 
 #[inline(always)]

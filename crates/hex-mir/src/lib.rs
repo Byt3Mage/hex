@@ -1,9 +1,9 @@
 use std::num::NonZeroU32;
 
 pub(crate) use hex_vm as vm;
+use hex_vm::AsWord;
 
 pub mod codegen;
-mod constants;
 pub mod fmt;
 pub mod instruction;
 pub mod liveness;
@@ -13,7 +13,7 @@ mod register_alloc;
 pub use instruction::*;
 pub use op::*;
 
-pub type RegTy = hex_vm::Reg;
+pub type RegTy = vm::Reg;
 
 /// SSA value. Defined exactly once, by an instruction or a block parameter.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -73,6 +73,15 @@ impl ConstVal {
             ConstVal::Uint(_) => Ty::Uint,
             ConstVal::Bool(_) => Ty::Bool,
             ConstVal::Float(_) => Ty::Float,
+        }
+    }
+
+    pub fn into_word(self) -> vm::word {
+        match self {
+            ConstVal::Sint(s) => s.into_word(),
+            ConstVal::Uint(u) => u.into_word(),
+            ConstVal::Bool(b) => b.into_word(),
+            ConstVal::Float(f) => f.into_word(),
         }
     }
 }

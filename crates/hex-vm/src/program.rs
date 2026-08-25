@@ -1,22 +1,31 @@
-#[cfg(feature = "alloc")]
-use alloc::boxed::Box;
+use core::ops::Range;
 
 use crate::{
     Error, NativeFn,
     host::Syscode,
     instruction::{Instruction, Reg},
-    value::word,
 };
 
-/// Global function ID in the linked program
+/// Function ID, local to a single module.
 pub type FunctionId = u16;
+/// Constant ID, local to a single module.
 pub type ConstantId = u16;
+/// Import slot, local to a single module's import table.
+pub type ImportId = u16;
+/// Identifies a module within the executing set (see [`ModuleResolver`]).
+pub type ModuleId = u16;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Import {
+    pub module: ModuleId,
+    pub function: FunctionId,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum FnType {
     Hxvm { entry_pc: usize },
     Host { syscode: Syscode },
-    Native { fn_ptr: NativeFn },
+    Native { ptr: NativeFn },
 }
 
 impl FnType {
@@ -29,11 +38,12 @@ impl FnType {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct HandlerEntry {
+pub struct Handler {
     pub start_pc: usize,
     pub end_pc: usize,
-    pub handler_pc: usize,
+    pub entry_pc: usize,
     pub catch_reg: Reg,
+    pub action: u8,
 }
 
 /// A function's handler table is a contiguous span of the program-wide
@@ -42,7 +52,14 @@ pub struct HandlerEntry {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HandlerSpan {
     pub start: u32,
-    pub len: u32,
+    pub end: u32,
+}
+
+impl HandlerSpan {
+    #[inline(always)]
+    fn into_range(self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -66,21 +83,15 @@ pub struct Function {
 /// [`ProgramBuf`] (the `alloc` feature). `Copy` and zero-cost; pass it by
 /// value into the interpreter so it lives in registers across the hot loop.
 #[derive(Debug, Clone, Copy)]
-pub struct Program<'p> {
-    instructions: &'p [Instruction],
-    constants: &'p [word],
-    functions: &'p [Function],
-    handlers: &'p [HandlerEntry],
+pub struct Module<'m> {
+    pub(crate) instructions: &'m [Instruction],
+    pub(crate) functions: &'m [Function],
+    pub(crate) handlers: &'m [Handler],
 }
 
-impl<'p> Program<'p> {
-    pub fn new(
-        instructions: &'p [Instruction],
-        constants: &'p [word],
-        functions: &'p [Function],
-        handlers: &'p [HandlerEntry],
-    ) -> Self {
-        Self { instructions, constants, functions, handlers }
+impl<'m> Module<'m> {
+    pub fn new(instructions: &'m [Instruction], functions: &'m [Function], handlers: &'m [Handler]) -> Self {
+        Self { instructions, functions, handlers }
     }
 
     #[inline(always)]
@@ -94,32 +105,22 @@ impl<'p> Program<'p> {
     }
 
     #[inline(always)]
-    pub fn constants(&self) -> &'p [word] {
-        self.constants
-    }
-
-    #[inline(always)]
-    pub fn functions(&self) -> &'p [Function] {
+    pub fn functions(&self) -> &'m [Function] {
         self.functions
     }
 
     #[inline(always)]
-    pub fn instructions(&self) -> &'p [Instruction] {
+    pub fn instructions(&self) -> &'m [Instruction] {
         self.instructions
     }
 
     #[inline(always)]
-    pub fn handlers(&self) -> &'p [HandlerEntry] {
+    pub fn handlers(&self) -> &'m [Handler] {
         self.handlers
     }
 
     #[inline(always)]
-    pub fn constant(&self, idx: ConstantId) -> word {
-        self.constants[idx as usize]
-    }
-
-    #[inline(always)]
-    pub fn function(&self, id: FunctionId) -> &'p Function {
+    pub fn function(&self, id: FunctionId) -> &'m Function {
         &self.functions[id as usize]
     }
 
@@ -130,44 +131,11 @@ impl<'p> Program<'p> {
 
     /// Most-deeply-nested handler covering `pc` within `func`, if any.
     #[inline]
-    pub fn handler_for(&self, func: FunctionId, pc: usize) -> Option<&'p HandlerEntry> {
-        let HandlerSpan { start, len } = self.functions[func as usize].handlers;
-        let span = &self.handlers[start as usize..start as usize + len as usize];
+    pub fn handler_for(&self, func: FunctionId, pc: usize) -> Option<&'m Handler> {
+        let span = self.function(func).handlers.into_range();
+        let span = &self.handlers[span];
         // ranges are emitted nested, so the LAST matching entry is the most
         // deeply nested. Iterate reversed to catch the inner try.
         span.iter().rev().find(|h| h.start_pc <= pc && pc < h.end_pc)
-    }
-}
-
-/// Owned backing storage for a [`Program`]. Build once, then call
-/// [`ProgramBuf::program`] for cheap borrowed views to execute.
-#[cfg(feature = "alloc")]
-#[derive(Debug, Clone)]
-pub struct ProgramBuf {
-    instructions: Box<[Instruction]>,
-    constants: Box<[word]>,
-    functions: Box<[Function]>,
-    handlers: Box<[HandlerEntry]>,
-}
-
-#[cfg(feature = "alloc")]
-impl ProgramBuf {
-    pub fn new(
-        instructions: alloc::boxed::Box<[Instruction]>,
-        constants: alloc::boxed::Box<[word]>,
-        functions: alloc::boxed::Box<[Function]>,
-        handlers: alloc::boxed::Box<[HandlerEntry]>,
-    ) -> Self {
-        Self { instructions, constants, functions, handlers }
-    }
-
-    #[inline]
-    pub fn program(&self) -> Program<'_> {
-        Program {
-            instructions: &self.instructions,
-            constants: &self.constants,
-            functions: &self.functions,
-            handlers: &self.handlers,
-        }
     }
 }

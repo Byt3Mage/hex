@@ -27,11 +27,8 @@ pub struct ValSet {
 
 impl ValSet {
     pub fn with_capacity(nbits: usize) -> Self {
-        let nwords = (nbits + 63) / 64;
-        ValSet {
-            words: vec![0u64; nwords],
-            nbits,
-        }
+        let nwords = nbits.div_ceil(64);
+        ValSet { words: vec![0u64; nwords], nbits }
     }
 
     fn word_bit(idx: usize) -> (usize, u64) {
@@ -278,11 +275,7 @@ impl Liveness {
             live_after.push(per_inst);
         }
 
-        Liveness {
-            live_in,
-            live_out,
-            live_after,
-        }
+        Liveness { live_in, live_out, live_after }
     }
 }
 
@@ -301,12 +294,7 @@ fn terminator_uses(term: &Term) -> Vec<Val> {
     // an iterator like InstUses.
     match term {
         Term::Jump { args, .. } => args.clone(),
-        Term::Branch {
-            cond,
-            then_args,
-            else_args,
-            ..
-        } => {
+        Term::Branch { cond, then_args, else_args, .. } => {
             let mut v = Vec::with_capacity(1 + then_args.len() + else_args.len());
             v.push(*cond);
             v.extend_from_slice(then_args);
@@ -346,11 +334,7 @@ fn compute_post_order(func: &Function) -> Vec<BlockId> {
             if !visited[s.idx()] {
                 visited[s.idx()] = true;
                 let succs: Vec<BlockId> = func.block(s).term.successors().collect();
-                stack.push(Frame {
-                    block: s,
-                    succs,
-                    next: 0,
-                });
+                stack.push(Frame { block: s, succs, next: 0 });
             }
         } else {
             order.push(top.block);

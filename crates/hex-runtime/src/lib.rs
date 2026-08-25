@@ -1,4 +1,4 @@
-use hex_vm::{AsWord, Flow, FunctionId, HeapVM, HostCtx, Program, RunOutcome, Syscode, word};
+use hex_vm::{AsWord, Flow, FunctionId, HeapVM, HostCtx, Module, RunOutcome, Syscode, word};
 
 use crate::task::{Scheduler, TaskId, TaskState};
 
@@ -17,14 +17,13 @@ pub mod syscode {
     use hex_vm::Syscode;
     pub const SPAWN_TASK: Syscode = 0; // (entry_fn, ...args) -> TaskId
     pub const AWAIT_TASK: Syscode = 1; // (task_id) -> the awaited task's return values
-    pub const YIELD_TASK: Syscode = 2; // () -> () ; cooperative reschedule
 }
 
-pub struct Host<'p> {
-    scheduler: Scheduler<'p>,
+pub struct Host<'m> {
+    scheduler: Scheduler<'m>,
 }
 
-impl<'p> hex_vm::Host for Host<'p> {
+impl<'m> hex_vm::Host for Host<'m> {
     fn syscall(&mut self, code: Syscode, mut ctx: HostCtx) -> Result<Flow, hex_vm::Error> {
         match code {
             syscode::SPAWN_TASK => {
@@ -44,7 +43,7 @@ impl<'p> hex_vm::Host for Host<'p> {
                     TaskState::Done => {
                         // Return and resume immediately if done
                         let nret = ctx.nrets() as usize;
-                        ctx.rets().copy_from_slice(&task.vm.registers[..nret]);
+                        ctx.rets().copy_from_slice(task.vm.registers(..nret));
                         return Ok(Flow::Continue);
                     }
                     TaskState::Pending => {
@@ -69,22 +68,22 @@ impl<'p> hex_vm::Host for Host<'p> {
     }
 }
 
-impl<'p> Host<'p> {
+impl<'m> Host<'m> {
     fn run_to_completion(&mut self, mem: &mut [u8]) -> Result<(), hex_vm::Error> {
-        let mut runner = HeapVM::new(0);
-        let program = self.scheduler.program;
+        let mut vm = HeapVM::new(0);
+        let module = self.scheduler.module;
 
         while let Some(task_id) = self.scheduler.ready.pop_front() {
             self.scheduler.current = Some(task_id);
 
             let task = &mut self.scheduler.tasks[task_id];
             task.state = TaskState::Running;
-            std::mem::swap(&mut task.vm, &mut runner);
+            std::mem::swap(&mut task.vm, &mut vm);
 
-            let outcome = hex_vm::run(&mut runner, &program, self, mem)?;
+            let outcome = hex_vm::run(vm.runner(), &module, self, mem)?;
 
             let task = &mut self.scheduler.tasks[task_id];
-            std::mem::swap(&mut task.vm, &mut runner);
+            std::mem::swap(&mut task.vm, &mut vm);
 
             match outcome {
                 RunOutcome::Completed => self.scheduler.complete(task_id),
@@ -99,16 +98,16 @@ impl<'p> Host<'p> {
     }
 }
 
-pub struct Runtime<'p> {
-    host: Host<'p>,
+pub struct Runtime<'m> {
+    host: Host<'m>,
     memory: Vec<u8>,
 }
 
-impl<'p> Runtime<'p> {
-    pub fn new(program: Program<'p>, memory_size: usize) -> Self {
+impl<'m> Runtime<'m> {
+    pub fn new(module: Module<'m>, memory_size: usize) -> Self {
         Self {
             memory: vec![0; memory_size],
-            host: Host { scheduler: Scheduler::new(program) },
+            host: Host { scheduler: Scheduler::new(module) },
         }
     }
 

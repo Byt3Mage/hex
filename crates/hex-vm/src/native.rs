@@ -1,4 +1,4 @@
-use crate::{Fault, word};
+use crate::{Trap, word};
 
 pub struct NativeCtx<'a> {
     pub window: &'a mut [word],
@@ -7,7 +7,7 @@ pub struct NativeCtx<'a> {
 
 pub enum NativeOutcome {
     Continue,
-    Trap(Fault),
+    Trap(Trap),
 }
 
 pub type NativeFn = fn(NativeCtx<'_>) -> NativeOutcome;
