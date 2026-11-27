@@ -301,7 +301,7 @@ fn terminator_uses(term: &Term) -> Vec<Val> {
             v.extend_from_slice(else_args);
             v
         }
-        Term::Return { vals } => vals.clone(),
+        Term::Return(vals) => vals.clone(),
         Term::Unreachable => vec![],
     }
 }

@@ -1,4 +1,4 @@
-use crate::{ModuleId, Opcode, Reg, Syscode};
+use crate::{FunctionId, ImportId, ModuleId, Opcode, Reg, Syscode};
 
 #[derive(thiserror::Error, Copy, Clone, Debug)]
 pub enum Trap {
@@ -13,6 +13,9 @@ pub enum Trap {
 
     #[error("stack overflow")]
     StackOverflow,
+
+    #[error("unreachable code reached")]
+    Unreachable,
 
     #[error("aborted with code {0}")]
     Abort(u8),
@@ -29,8 +32,8 @@ pub enum Error {
     #[error("program counter out of bounds")]
     PcOOB,
 
-    #[error("expected VM function but found host function")]
-    FunctionIsHost,
+    #[error("expected a bytecode function")]
+    NotBytecode,
 
     #[error("argument count mismatch: expected {exp}, got {got}")]
     ArgcMismatch { exp: Reg, got: Reg },
@@ -41,6 +44,27 @@ pub enum Error {
     #[error("return value index '{index}' out of bounds (nret: {nret})")]
     RetOutOfBounds { index: Reg, nret: Reg },
 
-    #[error("missing module: {0}")]
-    MissingModule(ModuleId),
+    #[error("register file holds {have} registers; at least {min} are required")]
+    RegisterFileTooSmall { have: usize, min: usize },
+
+    #[error("VM frame state is not valid for this register file")]
+    InvalidFrame,
+
+    #[error("module {0} is not in the module set")]
+    InvalidModule(ModuleId),
+
+    #[error("function {function} does not exist in module {module}")]
+    InvalidFunction { module: ModuleId, function: FunctionId },
+
+    #[error("import {import} of module {module} could not be resolved")]
+    UnresolvedImport { module: ModuleId, import: ImportId },
+
+    #[error("import target {function} in module {module} is itself an import")]
+    ExternTarget { module: ModuleId, function: FunctionId },
+
+    #[error("module {0} has the same name as an earlier module")]
+    DuplicateModule(ModuleId),
+
+    #[error("link table storage does not match the module set")]
+    LinkStorage,
 }

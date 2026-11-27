@@ -16,4 +16,6 @@ alloc = []
 
 [dependencies]
 thiserror = { version = "2.0.20", default-features = false }
-const-assert = {git= "https://github.com/Byt3Mage/const-assert.git"}
+
+[lints.clippy]
+upper_case_acronyms = "allow"

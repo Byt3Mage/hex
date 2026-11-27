@@ -229,7 +229,7 @@ fn print_terminator(f: &mut Formatter<'_>, term: &Term) -> fmt::Result {
             write!(f, ", {}", else_blk)?;
             print_args(f, else_args)
         }
-        Term::Return { vals } => print_return(f, vals),
+        Term::Return(vals) => print_return(f, vals),
         Term::Unreachable => f.write_str("unreachable"),
     }
 }

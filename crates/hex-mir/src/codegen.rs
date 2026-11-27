@@ -42,6 +42,29 @@ pub struct Compilation {
     pub function_table: HashMap<String, vm::FunctionId>,
 }
 
+impl Compilation {
+    /// One export per compiled function, under the function's source name.
+    pub fn exports(&self) -> Vec<vm::Export<'_>> {
+        self.function_table
+            .iter()
+            .map(|(name, &function)| vm::Export { name: name.as_str(), function })
+            .collect()
+    }
+
+    /// Unverified module parts for this compilation. Pass the result to
+    /// `hex_vm::Module::verify` to obtain an executable module.
+    pub fn raw_module<'a>(&'a self, name: &'a str, exports: &'a [vm::Export<'a>]) -> vm::RawModule<'a> {
+        vm::RawModule {
+            name,
+            instructions: &self.bytecode,
+            functions: &self.functions,
+            handlers: &self.handlers,
+            imports: &[],
+            exports,
+        }
+    }
+}
+
 pub fn compile_module(module: &Module) -> Result<Compilation, CodegenError> {
     let mut ctx = Context { bytecode: vec![], functions: vec![] };
 
@@ -124,7 +147,7 @@ fn compile_function(
         narg,
         nret,
         nreg,
-        handlers: HandlerSpan { start: u32::MAX, end: u32::MAX },
+        handlers: HandlerSpan { start: 0, end: 0 },
     });
 
     Ok(ptr)
@@ -216,8 +239,8 @@ impl<'a> Codegen<'a> {
                 let else_movs = self.edges.on_branch_else.get(&block);
                 self.emit_branch(cond, *then_blk, *else_blk, then_movs, else_movs);
             }
-            Term::Return { vals } => self.emit_return(vals)?,
-            Term::Unreachable => self.emit(vm::halt()),
+            Term::Return(vals) => self.emit_return(vals)?,
+            Term::Unreachable => self.emit(vm::unreachable()),
         }
 
         Ok(())

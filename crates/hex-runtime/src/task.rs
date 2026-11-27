@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use hex_vm::{AsWord, FunctionId, HeapVM, Module, Reg, word};
+use hex_vm::{AsWord, FunctionId, HeapVM, ModuleId, ModuleSet, Reg, word};
 use slotmap::{Key, KeyData, SlotMap};
 use smallvec::{SmallVec, smallvec};
 
@@ -34,16 +34,16 @@ pub struct Task {
 }
 
 pub struct Scheduler<'m> {
-    pub(crate) module: Module<'m>,
+    pub(crate) set: ModuleSet<'m>,
     pub(crate) tasks: SlotMap<TaskId, Task>,
     pub(crate) ready: VecDeque<TaskId>,
     pub(crate) current: Option<TaskId>,
 }
 
 impl<'m> Scheduler<'m> {
-    pub fn new(module: Module<'m>) -> Self {
+    pub fn new(set: ModuleSet<'m>) -> Self {
         Self {
-            module,
+            set,
             tasks: SlotMap::with_key(),
             ready: VecDeque::new(),
             current: None,
@@ -56,9 +56,9 @@ impl<'m> Scheduler<'m> {
         self.current = None;
     }
 
-    pub fn new_task(&mut self, func: FunctionId, args: &[word]) -> Result<TaskId, hex_vm::Error> {
+    pub fn new_task(&mut self, module: ModuleId, func: FunctionId, args: &[word]) -> Result<TaskId, hex_vm::Error> {
         Ok(self.tasks.insert(Task {
-            vm: HeapVM::from_entry(&self.module, func, args, 1024)?,
+            vm: HeapVM::from_entry(self.set, module, func, args, 1024)?,
             state: TaskState::Pending,
             joiners: smallvec![],
             resume_into: None,
@@ -66,10 +66,11 @@ impl<'m> Scheduler<'m> {
     }
 
     /// A task finished. Capture its returns, mark Done, wake all joiners.
-    pub fn complete(&mut self, tid: TaskId) {
+    pub fn complete(&mut self, tid: TaskId) -> Result<(), hex_vm::Error> {
         let task = &mut self.tasks[tid];
-        let func = task.vm.current_frame().id;
-        let nret = self.module.function(func).nret as usize;
+        let frame = task.vm.current_frame();
+        let (_, _, func) = self.set.resolve(frame.module, frame.id)?;
+        let nret = func.nret as usize;
         let result = SmallVec::<[word; 4]>::from(task.vm.registers(..nret));
         let joiners = std::mem::take(&mut task.joiners);
 
@@ -78,6 +79,7 @@ impl<'m> Scheduler<'m> {
         for j in joiners {
             self.wake(j, &result);
         }
+        Ok(())
     }
 
     /// Deliver a result into a blocked task's saved return window and ready it.
@@ -85,7 +87,7 @@ impl<'m> Scheduler<'m> {
         let task = &mut self.tasks[tid];
         if let Some((base, nret)) = task.resume_into.take() {
             let n = nret as usize;
-            task.vm.registers_mut(base..base + n).copy_from_slice(&result[..n]);
+            task.vm.registers_mut(base..(base + n)).copy_from_slice(&result[..n]);
         }
         task.state = TaskState::Ready;
         self.ready.push_back(tid);

@@ -5,37 +5,21 @@ use crate::{
 
 #[derive(Clone, Debug)]
 pub enum Inst {
-    Const {
-        dst: Val,
-        val: ConstVal,
-    },
+    Const { dst: Val, val: ConstVal },
 
-    Copy {
-        dst: Val,
-        src: Val,
-    },
+    Copy { dst: Val, src: Val },
 
-    Binary {
-        dst: Val,
-        op: BinOp,
-        lhs: Val,
-        rhs: Val,
-    },
-    Unary {
-        dst: Val,
-        op: UnOp,
-        src: Val,
-    },
+    Binary { dst: Val, op: BinOp, lhs: Val, rhs: Val },
+    Unary { dst: Val, op: UnOp, src: Val },
 }
 
 impl Inst {
     /// The SSA value this instruction defines.
     pub fn def(&self) -> Val {
         match self {
-            Inst::Const { dst, .. }
-            | Inst::Binary { dst, .. }
-            | Inst::Unary { dst, .. }
-            | Inst::Copy { dst, .. } => *dst,
+            Inst::Const { dst, .. } | Inst::Binary { dst, .. } | Inst::Unary { dst, .. } | Inst::Copy { dst, .. } => {
+                *dst
+            }
         }
     }
 
@@ -65,24 +49,15 @@ pub struct InstUses<'a> {
 
 impl<'a> InstUses<'a> {
     fn empty() -> Self {
-        InstUses {
-            slots: [None, None],
-            pos: 0,
-        }
+        InstUses { slots: [None, None], pos: 0 }
     }
 
     fn one(a: &'a Val) -> Self {
-        InstUses {
-            slots: [Some(a), None],
-            pos: 0,
-        }
+        InstUses { slots: [Some(a), None], pos: 0 }
     }
 
     fn two(a: &'a Val, b: &'a Val) -> Self {
-        InstUses {
-            slots: [Some(a), Some(b)],
-            pos: 0,
-        }
+        InstUses { slots: [Some(a), Some(b)], pos: 0 }
     }
 }
 
@@ -114,9 +89,7 @@ pub enum Term {
         else_blk: BlockId,
         else_args: Vec<Val>,
     },
-    Return {
-        vals: Vec<Val>,
-    },
+    Return(Vec<Val>),
 
     Unreachable,
 }
@@ -126,9 +99,7 @@ impl Term {
     pub fn successors(&self) -> Successors<'_> {
         match self {
             Term::Jump { tgt, .. } => Successors::one(*tgt),
-            Term::Branch {
-                then_blk, else_blk, ..
-            } => Successors::two(*then_blk, *else_blk),
+            Term::Branch { then_blk, else_blk, .. } => Successors::two(*then_blk, *else_blk),
             Term::Return { .. } | Term::Unreachable => Successors::empty(),
         }
     }
@@ -141,16 +112,8 @@ impl Term {
     pub fn successor_args(&self, succ: BlockId) -> Option<&[Val]> {
         match self {
             Term::Jump { tgt, args } if *tgt == succ => Some(args),
-            Term::Branch {
-                then_blk,
-                then_args,
-                ..
-            } if *then_blk == succ => Some(then_args),
-            Term::Branch {
-                else_blk,
-                else_args,
-                ..
-            } if *else_blk == succ => Some(else_args),
+            Term::Branch { then_blk, then_args, .. } if *then_blk == succ => Some(then_args),
+            Term::Branch { else_blk, else_args, .. } if *else_blk == succ => Some(else_args),
             _ => None,
         }
     }

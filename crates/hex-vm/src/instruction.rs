@@ -1,7 +1,7 @@
 // Fundamental types.
 // Change ONLY these two, everything else derives automatically.
 
-use crate::word;
+use crate::{FunctionId, word};
 
 /// Register type.
 pub type Reg = u8;
@@ -12,10 +12,10 @@ pub type Reg = u8;
 /// - Ax:  `[opcode(8)] [ax: remaining bits]`
 pub type Instruction = u32;
 
-const REG_BITS: Instruction = 8;
+const REG_BITS: Instruction = Reg::BITS;
 const REG_MASK: Instruction = (1 << REG_BITS) - 1;
 
-const CODE_BITS: Instruction = 8;
+const CODE_BITS: Instruction = u8::BITS;
 const INST_BITS: Instruction = 32;
 
 // Remaining bits after opcode and register fields are set (for ABC format)
@@ -84,10 +84,14 @@ define_opcodes! {
     ADDK, SUBK, MULK, // int arith with constant-pool operand
     FADDK, FSUBK, FMULK, FDIVK, // float arith with constant-pool operand
     INOT, BNOT, INEG, FNEG, // Unary operations
+    ITOF, UTOF, FTOI, FTOU, // int <-> float conversions (float -> int saturates)
+    F32TOF64, F64TOF32, // f32 bits <-> f64 conversions
+    SEXT8, SEXT16, SEXT32, // sign-extend low bits to 64
     ADD, SUB, MUL, // signed/unsigned int arithmetic
     ADDI, SUBI, MULI, // int arithmetic with small signed immediate
     SDIV, SREM, // signed int division
     UDIV, UREM, // unsigned int division
+    AND, OR, XOR, SHL, LSHR, ASHR, // bitwise / logical
     FADD, FSUB, FMUL, FDIV, FREM, // floating point arithmetic
     EQ, NE, // signed/unsigned int equality
     SLT, SGT, SLE, SGE, // signed int comparison
@@ -98,9 +102,16 @@ define_opcodes! {
     JSLT, JSGT, JSLE, JSGE, // signed int compare-branch
     JULT, JUGT, JULE, JUGE, // unsigned int compare-branch
     JFEQ, JFNE, JFLT, JFGT, JFLE, JFGE, // float compare-branch
-    LOAD, STORE, STORE_ADDRESS, // Heap memory ops
+    JTABLE, // indexed jump table
+    LOAD, STORE, // word-sized memory ops
+    LOAD8S, LOAD8U, LOAD16S, LOAD16U, LOAD32S, LOAD32U, // narrow loads (sign/zero-extend)
+    STORE8, STORE16, STORE32, // narrow stores (truncate)
+    MCOPY, MFILL, // bulk memory ops
+    MSIZE, // memory size in bytes
     RET, CALL, TCALL, CALLR, TCALLR, // Return and call ops
+    FREF, // module-qualified function reference
     THROW, // Unwind with a value in register a
+    UNREACHABLE, // trap with Trap::Unreachable
     HALT // end program
 }
 
@@ -116,7 +127,7 @@ impl Imm8 {
     /// Construct from any integer, returning None if it doesn't fit -128..=127.
     #[inline(always)]
     pub const fn from_int(value: i64) -> Option<Self> {
-        if value >= -127 && value <= 127 { Some(Self((value + IMM8_BIAS) as u8)) } else { None }
+        if (value >= -128) && (value <= 127) { Some(Self((value + IMM8_BIAS) as u8)) } else { None }
     }
 
     /// Try to fit an unsigned constant. Only 0..=127 succeed
@@ -254,6 +265,69 @@ pub const fn fneg(dst: Reg, src: Reg) -> Instruction {
     encode_abc(Opcode::FNEG, dst, src, R0)
 }
 
+// Conversions
+/// Signed int to float.
+#[inline(always)]
+pub const fn itof(dst: Reg, src: Reg) -> Instruction {
+    encode_abc(Opcode::ITOF, dst, src, R0)
+}
+
+/// Unsigned int to float.
+#[inline(always)]
+pub const fn utof(dst: Reg, src: Reg) -> Instruction {
+    encode_abc(Opcode::UTOF, dst, src, R0)
+}
+
+/// Float to signed int. Saturates at the i64 bounds; NaN becomes 0.
+#[inline(always)]
+pub const fn ftoi(dst: Reg, src: Reg) -> Instruction {
+    encode_abc(Opcode::FTOI, dst, src, R0)
+}
+
+/// Float to unsigned int. Saturates at the u64 bounds; negatives and NaN become 0.
+#[inline(always)]
+pub const fn ftou(dst: Reg, src: Reg) -> Instruction {
+    encode_abc(Opcode::FTOU, dst, src, R0)
+}
+
+/// Interpret the low 32 bits of `src` as f32 bits and widen to f64.
+#[inline(always)]
+pub const fn f32tof64(dst: Reg, src: Reg) -> Instruction {
+    encode_abc(Opcode::F32TOF64, dst, src, R0)
+}
+
+/// Round the f64 in `src` to f32; `dst` receives the f32 bits zero-extended.
+#[inline(always)]
+pub const fn f64tof32(dst: Reg, src: Reg) -> Instruction {
+    encode_abc(Opcode::F64TOF32, dst, src, R0)
+}
+
+/// Sign-extend the low 8 bits of `src`.
+#[inline(always)]
+pub const fn sext8(dst: Reg, src: Reg) -> Instruction {
+    encode_abc(Opcode::SEXT8, dst, src, R0)
+}
+
+/// Sign-extend the low 16 bits of `src`.
+#[inline(always)]
+pub const fn sext16(dst: Reg, src: Reg) -> Instruction {
+    encode_abc(Opcode::SEXT16, dst, src, R0)
+}
+
+/// Sign-extend the low 32 bits of `src`.
+#[inline(always)]
+pub const fn sext32(dst: Reg, src: Reg) -> Instruction {
+    encode_abc(Opcode::SEXT32, dst, src, R0)
+}
+
+/// Jump-table header. Must be followed by `count + 1` target words:
+/// the default target first, then the `count` case targets in index order.
+/// An index `>= count` jumps to the default target.
+#[inline(always)]
+pub const fn jtable(idx: Reg, count: Instruction) -> Instruction {
+    encode_abx(Opcode::JTABLE, idx, count)
+}
+
 // Signed/unsigned integer arithmetic
 #[inline(always)]
 pub const fn add(dst: Reg, a: Reg, b: Reg) -> Instruction {
@@ -338,6 +412,40 @@ pub const fn urem(dst: Reg, a: Reg, b: Reg) -> Instruction {
     encode_abc(Opcode::UREM, dst, a, b)
 }
 
+// Bitwise / logical operations
+#[inline(always)]
+pub const fn and(dst: Reg, a: Reg, b: Reg) -> Instruction {
+    encode_abc(Opcode::AND, dst, a, b)
+}
+
+#[inline(always)]
+pub const fn or(dst: Reg, a: Reg, b: Reg) -> Instruction {
+    encode_abc(Opcode::OR, dst, a, b)
+}
+
+#[inline(always)]
+pub const fn xor(dst: Reg, a: Reg, b: Reg) -> Instruction {
+    encode_abc(Opcode::XOR, dst, a, b)
+}
+
+/// Shift left. Shift amount is masked to 0..=63 (matches Rust's `wrapping_shl`).
+#[inline(always)]
+pub const fn shl(dst: Reg, a: Reg, b: Reg) -> Instruction {
+    encode_abc(Opcode::SHL, dst, a, b)
+}
+
+/// Logical (zero-fill) shift right. Shift amount masked to 0..=63.
+#[inline(always)]
+pub const fn lshr(dst: Reg, a: Reg, b: Reg) -> Instruction {
+    encode_abc(Opcode::LSHR, dst, a, b)
+}
+
+/// Arithmetic (sign-extending) shift right. Shift amount masked to 0..=63.
+#[inline(always)]
+pub const fn ashr(dst: Reg, a: Reg, b: Reg) -> Instruction {
+    encode_abc(Opcode::ASHR, dst, a, b)
+}
+
 // Signed integer comparisons
 #[inline(always)]
 pub const fn eq(dst: Reg, a: Reg, b: Reg) -> Instruction {
@@ -350,22 +458,22 @@ pub const fn ne(dst: Reg, a: Reg, b: Reg) -> Instruction {
 }
 
 #[inline(always)]
-pub const fn ilt(dst: Reg, a: Reg, b: Reg) -> Instruction {
+pub const fn slt(dst: Reg, a: Reg, b: Reg) -> Instruction {
     encode_abc(Opcode::SLT, dst, a, b)
 }
 
 #[inline(always)]
-pub const fn igt(dst: Reg, a: Reg, b: Reg) -> Instruction {
+pub const fn sgt(dst: Reg, a: Reg, b: Reg) -> Instruction {
     encode_abc(Opcode::SGT, dst, a, b)
 }
 
 #[inline(always)]
-pub const fn ile(dst: Reg, a: Reg, b: Reg) -> Instruction {
+pub const fn sle(dst: Reg, a: Reg, b: Reg) -> Instruction {
     encode_abc(Opcode::SLE, dst, a, b)
 }
 
 #[inline(always)]
-pub const fn ige(dst: Reg, a: Reg, b: Reg) -> Instruction {
+pub const fn sge(dst: Reg, a: Reg, b: Reg) -> Instruction {
     encode_abc(Opcode::SGE, dst, a, b)
 }
 
@@ -528,40 +636,127 @@ pub const fn jfge(a: Reg, b: Reg, target: Instruction) -> [Instruction; 2] {
     encode_cmp_branch(Opcode::JFGE, a, b, target)
 }
 
+// Memory ops. Address = R[ptr] + off, where `off` is an unsigned byte offset.
+// Loads:  a = dst,   b = ptr, c = off.
+// Stores: a = value, b = ptr, c = off.
+
+/// Load the word at `[ptr + off]`.
 #[inline(always)]
-pub const fn load(dst: Reg, ptr: Reg, off: Reg) -> Instruction {
-    encode_abc(Opcode::LOAD, dst, ptr, off)
+pub const fn load(dst: Reg, ptr: Reg, off: u8) -> Instruction {
+    encode_abc(Opcode::LOAD, dst, ptr, off as Reg)
 }
 
+/// Load the byte at `[ptr + off]`, sign-extended.
 #[inline(always)]
-pub const fn store(ptr: Reg, off: Reg, val: Reg) -> Instruction {
-    encode_abc(Opcode::STORE, ptr, off, val)
+pub const fn load8s(dst: Reg, ptr: Reg, off: u8) -> Instruction {
+    encode_abc(Opcode::LOAD8S, dst, ptr, off as Reg)
 }
 
+/// Load the byte at `[ptr + off]`, zero-extended.
 #[inline(always)]
-pub const fn store_address(ptr: Reg, off: Reg, val: Reg) -> Instruction {
-    encode_abc(Opcode::STORE_ADDRESS, ptr, off, val)
+pub const fn load8u(dst: Reg, ptr: Reg, off: u8) -> Instruction {
+    encode_abc(Opcode::LOAD8U, dst, ptr, off as Reg)
+}
+
+/// Load the 16-bit value at `[ptr + off]`, sign-extended.
+#[inline(always)]
+pub const fn load16s(dst: Reg, ptr: Reg, off: u8) -> Instruction {
+    encode_abc(Opcode::LOAD16S, dst, ptr, off as Reg)
+}
+
+/// Load the 16-bit value at `[ptr + off]`, zero-extended.
+#[inline(always)]
+pub const fn load16u(dst: Reg, ptr: Reg, off: u8) -> Instruction {
+    encode_abc(Opcode::LOAD16U, dst, ptr, off as Reg)
+}
+
+/// Load the 32-bit value at `[ptr + off]`, sign-extended.
+#[inline(always)]
+pub const fn load32s(dst: Reg, ptr: Reg, off: u8) -> Instruction {
+    encode_abc(Opcode::LOAD32S, dst, ptr, off as Reg)
+}
+
+/// Load the 32-bit value at `[ptr + off]`, zero-extended.
+#[inline(always)]
+pub const fn load32u(dst: Reg, ptr: Reg, off: u8) -> Instruction {
+    encode_abc(Opcode::LOAD32U, dst, ptr, off as Reg)
+}
+
+/// Store the word in `val` to `[ptr + off]`.
+#[inline(always)]
+pub const fn store(ptr: Reg, off: u8, val: Reg) -> Instruction {
+    encode_abc(Opcode::STORE, val, ptr, off as Reg)
+}
+
+/// Store the low byte of `val` to `[ptr + off]`.
+#[inline(always)]
+pub const fn store8(ptr: Reg, off: u8, val: Reg) -> Instruction {
+    encode_abc(Opcode::STORE8, val, ptr, off as Reg)
+}
+
+/// Store the low 16 bits of `val` to `[ptr + off]`.
+#[inline(always)]
+pub const fn store16(ptr: Reg, off: u8, val: Reg) -> Instruction {
+    encode_abc(Opcode::STORE16, val, ptr, off as Reg)
+}
+
+/// Store the low 32 bits of `val` to `[ptr + off]`.
+#[inline(always)]
+pub const fn store32(ptr: Reg, off: u8, val: Reg) -> Instruction {
+    encode_abc(Opcode::STORE32, val, ptr, off as Reg)
+}
+
+/// Copy `R[len]` bytes from `[R[src]]` to `[R[dst]]`. Overlapping ranges are
+/// handled as memmove.
+#[inline(always)]
+pub const fn mcopy(dst: Reg, src: Reg, len: Reg) -> Instruction {
+    encode_abc(Opcode::MCOPY, dst, src, len)
+}
+
+/// Fill `R[len]` bytes at `[R[dst]]` with the low byte of `R[val]`.
+#[inline(always)]
+pub const fn mfill(dst: Reg, val: Reg, len: Reg) -> Instruction {
+    encode_abc(Opcode::MFILL, dst, val, len)
+}
+
+/// Write the size of linear memory in bytes to `dst`.
+#[inline(always)]
+pub const fn msize(dst: Reg) -> Instruction {
+    encode_abc(Opcode::MSIZE, dst, R0, R0)
 }
 
 // Call and return
+/// Call function `func` of the current module. Arguments start at register `ret`;
+/// returns are written back starting at `ret`.
 #[inline(always)]
 pub const fn call(ret: Reg, func: Instruction) -> Instruction {
     encode_abx(Opcode::CALL, ret, func)
 }
 
+/// Call the function referenced by register `func`, which holds a packed
+/// reference produced by `FREF` (see [`crate::pack_fn_ref`]).
 #[inline(always)]
 pub const fn callr(ret: Reg, func: Reg) -> Instruction {
     encode_abc(Opcode::CALLR, ret, func, R0)
 }
 
+/// Tail-call function `func` of the current module with arguments starting at `ret`.
 #[inline(always)]
 pub const fn tcall(ret: Reg, func: Instruction) -> Instruction {
     encode_abx(Opcode::TCALL, ret, func)
 }
 
+/// Tail-call the function referenced by register `func` (a packed reference).
 #[inline(always)]
 pub const fn tcallr(ret: Reg, func: Reg) -> Instruction {
     encode_abc(Opcode::TCALLR, ret, func, R0)
+}
+
+/// Write a packed reference to function `func` of the current module to `dst`.
+/// An imported function yields a reference to its import target.
+#[inline(always)]
+pub const fn fref(dst: Reg, func: FunctionId) -> Instruction {
+    encode_abx(Opcode::FREF, dst, func as Instruction)
 }
 
 #[inline(always)]
@@ -572,6 +767,12 @@ pub const fn ret() -> Instruction {
 #[inline(always)]
 pub const fn throw(val: Reg) -> Instruction {
     encode_abc(Opcode::THROW, val, R0, R0)
+}
+
+/// Trap with `Trap::Unreachable`.
+#[inline(always)]
+pub const fn unreachable() -> Instruction {
+    encode_ax(Opcode::UNREACHABLE, 0)
 }
 
 #[inline(always)]
