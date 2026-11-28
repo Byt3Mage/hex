@@ -40,6 +40,8 @@ pub struct Compilation {
     pub functions: Box<[vm::Function]>,
     pub handlers: Box<[Handler]>,
     pub function_table: HashMap<String, vm::FunctionId>,
+    /// Signature tag of each function, indexed by function id.
+    pub signatures: Box<[u64]>,
 }
 
 impl Compilation {
@@ -47,7 +49,11 @@ impl Compilation {
     pub fn exports(&self) -> Vec<vm::Export<'_>> {
         self.function_table
             .iter()
-            .map(|(name, &function)| vm::Export { name: name.as_str(), function })
+            .map(|(name, &function)| vm::Export {
+                name: name.as_str(),
+                function,
+                sig: self.signatures[function as usize],
+            })
             .collect()
     }
 
@@ -67,6 +73,7 @@ impl Compilation {
 
 pub fn compile_module(module: &Module) -> Result<Compilation, CodegenError> {
     let mut ctx = Context { bytecode: vec![], functions: vec![] };
+    let mut signatures = Vec::with_capacity(module.functions.len());
 
     let function_table: HashMap<String, FunctionId> = module
         .functions
@@ -76,6 +83,7 @@ pub fn compile_module(module: &Module) -> Result<Compilation, CodegenError> {
             let mut alloc = RegAlloc::compute(func, &live)?;
             let edges = EdgeMoves::compute(func, &mut alloc)?;
             let ptr = compile_function(func, &mut alloc, &edges, &mut ctx)?;
+            signatures.push(signature(func));
             Ok((func.name.clone(), ptr))
         })
         .collect::<Result<_, CodegenError>>()?;
@@ -85,7 +93,33 @@ pub fn compile_module(module: &Module) -> Result<Compilation, CodegenError> {
         functions: ctx.functions.into(),
         handlers: Box::new([]),
         function_table,
+        signatures: signatures.into(),
     })
+}
+
+/// Signature tag for `func`: 64-bit FNV-1a over its parameter count, parameter
+/// types, return count and return types. Equal signatures give equal tags.
+pub fn signature(func: &Function) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let mut h = OFFSET;
+    let mut mix = |b: u8| h = (h ^ (b as u64)).wrapping_mul(PRIME);
+
+    let params = &func.block(func.entry).params;
+    for b in (params.len() as u32).to_le_bytes() {
+        mix(b);
+    }
+    for &p in params {
+        mix(func.val_ty(p) as u8);
+    }
+    for b in (func.ret_tys.len() as u32).to_le_bytes() {
+        mix(b);
+    }
+    for &t in &func.ret_tys {
+        mix(t as u8);
+    }
+    h
 }
 
 fn compile_function(

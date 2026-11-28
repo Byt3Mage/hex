@@ -32,11 +32,6 @@ pub use verify::{VerifyError, VerifyErrorKind, scratch_len};
 /// Budget value that will not run out in practice.
 pub const UNLIMITED_BUDGET: u64 = u64::MAX;
 
-/// Number of registers addressable by one frame (every value of [`Reg`]).
-/// A frame's base is never closer than this to the end of the register file,
-/// so any register operand of the frame is in bounds.
-pub const REG_WINDOW: usize = (Reg::MAX as usize) + 1;
-
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
 pub enum RunOutcome {
@@ -78,8 +73,7 @@ impl Default for Frame {
 /// `R` is the register file and `F` is the call-frame stack. Both are
 /// fixed-capacity slabs (`Vec`, `[T; N]`, `&mut [T]`, ...); the VM never
 /// grows them, it bounds-checks and raises [`Trap::StackOverflow`].
-/// The register file must hold at least [`REG_WINDOW`] registers, and no
-/// frame starts within the last `REG_WINDOW - 1` registers.
+/// `registers.len()` is the maximum stack size.
 ///
 /// The VM stores module ids, never module references, so it does not borrow
 /// the [`ModuleSet`] between calls to [`run`].
@@ -155,8 +149,9 @@ impl<R: Slab<word>, F: Slab<Frame>> VM<R, F> {
         let (module, function, func) = set.resolve(module, function)?;
 
         let have = self.registers.len();
-        if have < REG_WINDOW {
-            return Err(Error::RegisterFileTooSmall { have, min: REG_WINDOW });
+        let need = func.nreg as usize;
+        if have < need {
+            return Err(Error::RegisterFileTooSmall { have, need });
         }
 
         let argc = args.len();
@@ -242,26 +237,14 @@ pub struct Runner<'a> {
 }
 
 impl Runner<'_> {
-    /// Register `reg` of the current frame.
-    ///
-    /// Only called from [`run`], which keeps
-    /// `curr_frame.base <= registers.len() - REG_WINDOW` for as long as it executes.
     #[inline(always)]
     fn get_reg<T: AsWord>(&self, reg: Reg) -> T {
-        let idx = self.curr_frame.base + (reg as usize);
-        debug_assert!(idx < self.registers.len());
-        // SAFETY: `base + REG_WINDOW <= registers.len()` (see above) and
-        // `reg < REG_WINDOW`, so `idx < registers.len()`.
-        T::from_word(unsafe { *self.registers.get_unchecked(idx) })
+        T::from_word(self.registers[self.curr_frame.base + (reg as usize)])
     }
 
-    /// Write register `reg` of the current frame. Same precondition as [`Self::get_reg`].
     #[inline(always)]
     fn set_reg<T: AsWord>(&mut self, reg: Reg, v: T) {
-        let idx = self.curr_frame.base + (reg as usize);
-        debug_assert!(idx < self.registers.len());
-        // SAFETY: as in `get_reg`.
-        unsafe { *self.registers.get_unchecked_mut(idx) = T::into_word(v) };
+        self.registers[self.curr_frame.base + (reg as usize)] = T::into_word(v);
     }
 
     #[inline(always)]
@@ -281,15 +264,10 @@ fn mem_range(ptr: word, off: word, len: usize) -> Option<Range<usize>> {
 
 /// Execute from the VM's current frame until completion, suspension, budget
 /// exhaustion or an uncaught trap. `set` must be the set the VM was entered
-/// with, or one that every module id held by the VM's frames refers to
+/// with, or one in which every module id held by the VM's frames refers to
 /// the same module.
 #[inline(always)]
 pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &mut [u8]) -> Result<RunOutcome, Error> {
-    // Highest frame base for which every register operand is in bounds.
-    let Some(limit) = vm.registers.len().checked_sub(REG_WINDOW) else {
-        return Err(Error::RegisterFileTooSmall { have: vm.registers.len(), min: REG_WINDOW });
-    };
-
     // A tail call to a host function suspended last time: complete its return.
     if core::mem::take(vm.pending_return) {
         if *vm.frame_top == 0 {
@@ -297,11 +275,6 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
         }
         *vm.frame_top -= 1;
         *vm.curr_frame = vm.frames[*vm.frame_top];
-    }
-
-    // Establishes the register-access invariant for the current frame.
-    if vm.curr_frame.base > limit {
-        return Err(Error::InvalidFrame);
     }
 
     // The module owning the current frame, and its instruction stream.
@@ -429,8 +402,7 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
             }};
         }
 
-        // Push a return frame, trapping on frame-stack overflow. The new
-        // frame's base must already have been checked against `limit`.
+        // Push a return frame, trapping on frame-stack overflow.
         macro_rules! push_frame {
             ($frame:expr) => {{
                 if *vm.frame_top >= vm.frames.len() {
@@ -443,9 +415,7 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
         }
 
         // Pop a return frame; if the stack is empty return an outcome.
-        // Re-checks the restored base, since frame storage comes from a
-        // caller-provided slab. Reloads the module when the restored frame
-        // belongs to a different one.
+        // Reloads the module when the restored frame belongs to a different one.
         macro_rules! pop_frame {
             ($outcome:expr) => {{
                 if *vm.frame_top == 0 {
@@ -454,9 +424,6 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
                 let from = vm.curr_frame.module;
                 *vm.frame_top -= 1;
                 *vm.curr_frame = vm.frames[*vm.frame_top];
-                if vm.curr_frame.base > limit {
-                    return Err(Error::InvalidFrame);
-                }
                 if vm.curr_frame.module != from {
                     sync_module!();
                 }
@@ -484,16 +451,26 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
             }};
         }
 
+        // Registers a callee needs from its base: its whole frame for bytecode,
+        // the argument/return window for host and native functions.
+        macro_rules! callee_need {
+            ($func:expr) => {{
+                let f: &Function = $func;
+                match f.ty {
+                    FnType::Hxvm { .. } => f.nreg as usize,
+                    FnType::Host { .. } | FnType::Native { .. } | FnType::Extern { .. } => f.narg.max(f.nret) as usize,
+                }
+            }};
+        }
+
         // Call function `$id` of module `$mid`: charge budget, resolve imports,
         // then push a frame (bytecode) or invoke the host/native function.
-        // The callee's base is checked against `limit`, which bounds both a
-        // bytecode callee's registers and a host/native argument window.
         macro_rules! call {
             ($mid:expr, $id:expr) => {{
                 charge!();
                 let (callee_mod, callee_id, func) = resolve!($mid, $id);
                 let base = vm.curr_frame.base + (inst::a(i) as usize);
-                if base > limit {
+                if (base + callee_need!(func)) > vm.registers.len() {
                     trap!(Trap::StackOverflow);
                 }
 
@@ -519,7 +496,8 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
                         }
                     }
                     FnType::Native { ptr } => {
-                        let window = &mut vm.registers[base..(base + func.narg.max(func.nret) as usize)];
+                        let max = func.narg.max(func.nret) as usize;
+                        let window = &mut vm.registers[base..(base + max)];
                         match ptr(NativeCtx { window, memory }) {
                             NativeOutcome::Continue => {}
                             NativeOutcome::Trap(f) => trap!(f),
@@ -533,12 +511,11 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
             ($mid:expr, $id:expr, tail) => {{
                 charge!();
                 let (callee_mod, callee_id, func) = resolve!($mid, $id);
-                // The callee reuses the current frame's base, which already
-                // satisfies the register-access invariant.
                 let base = vm.curr_frame.base;
                 let src = base + (inst::a(i) as usize);
                 let narg = func.narg as usize;
-                if (src + narg) > vm.registers.len() {
+                let len = vm.registers.len();
+                if ((src + narg) > len) || ((base + callee_need!(func)) > len) {
                     trap!(Trap::StackOverflow);
                 }
                 vm.registers.copy_within(src..(src + narg), base);
@@ -567,7 +544,8 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
                         }
                     }
                     FnType::Native { ptr } => {
-                        let window = &mut vm.registers[base..(base + func.narg.max(func.nret) as usize)];
+                        let max = func.narg.max(func.nret) as usize;
+                        let window = &mut vm.registers[base..(base + max)];
                         match ptr(NativeCtx { window, memory }) {
                             NativeOutcome::Continue => pop_frame!(RunOutcome::Completed),
                             NativeOutcome::Trap(f) => trap!(f),

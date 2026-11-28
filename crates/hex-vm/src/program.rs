@@ -37,17 +37,22 @@ pub const fn unpack_fn_ref(w: word) -> (ModuleId, FunctionId) {
 }
 
 /// A function imported from another module, named by module name and export name.
+/// `sig` is an opaque signature tag chosen by the compiler; linking requires it
+/// to equal the tag of the export it resolves to.
 #[derive(Debug, Clone, Copy)]
 pub struct Import<'m> {
     pub module: &'m str,
     pub name: &'m str,
+    pub sig: u64,
 }
 
-/// A function made visible to other modules under `name`.
+/// A function made visible to other modules under `name`, with the opaque
+/// signature tag `sig` that importers must match.
 #[derive(Debug, Clone, Copy)]
 pub struct Export<'m> {
     pub name: &'m str,
     pub function: FunctionId,
+    pub sig: u64,
 }
 
 /// A resolved import: the module and function it refers to within one [`ModuleSet`].
@@ -279,6 +284,7 @@ pub fn link_count(modules: &[Module<'_>]) -> usize {
 /// `link_base.len()` must equal `modules.len()` and `links.len()` must be at
 /// least [`link_count`]. Module names must be unique. An export must name a
 /// function defined in its own module; re-exporting an import is rejected.
+/// Each import's signature tag must equal its export's.
 pub fn link_modules(modules: &[Module<'_>], links: &mut [Link], link_base: &mut [u32]) -> Result<(), Error> {
     if (modules.len() > ((ModuleId::MAX as usize) + 1)) || (link_base.len() != modules.len()) {
         return Err(Error::LinkStorage);
@@ -301,7 +307,11 @@ pub fn link_modules(modules: &[Module<'_>], links: &mut [Link], link_base: &mut 
             let target = modules.iter().position(|t| t.name == imp.module).ok_or(unresolved)?;
             let tmod = &modules[target];
             let tid = target as ModuleId;
-            let function = tmod.find_export(imp.name).ok_or(unresolved)?;
+            let export = tmod.exports.iter().find(|e| e.name == imp.name).ok_or(unresolved)?;
+            if export.sig != imp.sig {
+                return Err(Error::SignatureMismatch { module: mid, import: ii as ImportId });
+            }
+            let function = export.function;
 
             match tmod.functions.get(function as usize) {
                 Some(f) if matches!(f.ty, FnType::Extern { .. }) => {

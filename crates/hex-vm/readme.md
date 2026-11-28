@@ -43,10 +43,10 @@ loop {
 - **Values.** Every register holds a 64-bit `word`. Types are not tagged at
   runtime, so each opcode decides how it reads its operands (u64, i64, f64,
   bool).
-- **Registers.** All frames share one register file. Each frame has a window 
-  within `r0..r255` starting at its `base`. A frame's base is never closer than 256
-  registers to the end of the file, so the register file must hold at least
-  `REG_WINDOW` (256) registers.
+- **Registers.** All frames share one register file. Each frame has a window
+  `r0..nreg` starting at its `base`. A call traps with `StackOverflow` if the
+  callee's window (`nreg` for bytecode, `max(narg, nret)` for host and native
+  functions) doesn't fit.
 - **Frames.** Frames are held in a fixed-size frame slab. The VM never grows
   storage, instead it traps with `StackOverflow` when it runs out.
 - **Memory.** One linear byte array (`&mut [u8]`) passed to `run`. All modules
@@ -128,6 +128,10 @@ f64, then narrow with `F64TOF32` and store it with `STORE32`.
   function.
 - `link_modules` resolves every import to a direct `Link` to a function defined
   in another module. **An export can't name an import (no re-exports).**
+  Imports and exports each carry an opaque `sig` tag computed by the compiler
+  from the function's signature, and linking fails with `SignatureMismatch`
+  unless they're equal. The VM never interprets the tag; a language that
+  doesn't need the check can use `0`.
 - A **`ModuleSet`** is a `Copy` view over the modules and their links. Module
   ids are positions in the set. The VM stores only ids, never references, so
   it doesn't borrow the set between `run` calls.
@@ -192,16 +196,16 @@ before the instruction takes effect, and resuming re-runs it. The default,
 | Item | Limit |
 |------|-------|
 | Registers per frame | 256 |
-| Functions, imports, modules | 65 536 each |
-| `JMP_T/F` target | pc < 65 536 (use a compare-branch beyond that) |
+| Functions, imports, modules | 65536 each |
+| `JMP_T/F` target | pc < 65536 (use a compare-branch beyond that) |
 | `JMP` target | pc < 2²⁴ |
-| `LOADI` immediate | ±32 767 |
+| `LOADI` immediate | ±32767 |
 | `*I` immediate | −128…127 |
 | Memory offset immediate | 0…255 |
 
 ## Sizing an embedding
 
-- Register file length: at least `deepest frame base + 256`.
+- Register file length: at least the largest `base + nreg` over all frames.
 - Frame slab: at least the deepest call nesting.
 
 Both can be computed statically from the call graph. Tail calls cost no extra

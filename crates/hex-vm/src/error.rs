@@ -44,11 +44,8 @@ pub enum Error {
     #[error("return value index '{index}' out of bounds (nret: {nret})")]
     RetOutOfBounds { index: Reg, nret: Reg },
 
-    #[error("register file holds {have} registers; at least {min} are required")]
-    RegisterFileTooSmall { have: usize, min: usize },
-
-    #[error("VM frame state is not valid for this register file")]
-    InvalidFrame,
+    #[error("register file holds {have} registers; at least {need} are required")]
+    RegisterFileTooSmall { have: usize, need: usize },
 
     #[error("module {0} is not in the module set")]
     InvalidModule(ModuleId),
@@ -58,6 +55,9 @@ pub enum Error {
 
     #[error("import {import} of module {module} could not be resolved")]
     UnresolvedImport { module: ModuleId, import: ImportId },
+
+    #[error("import {import} of module {module} does not match the signature of its export")]
+    SignatureMismatch { module: ModuleId, import: ImportId },
 
     #[error("import target {function} in module {module} is itself an import")]
     ExternTarget { module: ModuleId, function: FunctionId },
