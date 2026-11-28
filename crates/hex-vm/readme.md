@@ -1,7 +1,7 @@
 # hex-vm
 
 A register-based bytecode VM in Rust. `no_std`, with no allocation in the
-interpreter and two `unsafe` blocks. Built for embedded targets and game
+interpreter and zero `unsafe` blocks. Built for embedded targets and game
 scripting, where you run one small VM per device or script.
 
 ```toml
