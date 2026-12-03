@@ -1,3 +1,7 @@
+//! Interned strings. A `Symbol` is a `u32` index into the `Interner`, so
+//! names compare and hash as integers and every distinct name is stored
+//! once per compilation.
+
 use std::{collections::HashMap, rc::Rc};
 
 /// Interned string handle. Equality is identity of the interned text.

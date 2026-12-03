@@ -1,0 +1,202 @@
+//! Marking: shading, the gray stack, and shape-driven tracing.
+//!
+//! An object is white until something shades it gray and pushes it on the gray stack, and
+//! black once it has been popped and its pointers shaded. When the gray stack is full, the
+//! object stays gray and an overflow flag is set. Once the stack drains, `rescan` walks the
+//! heap and pushes every gray object, so a bounded stack never loses work.
+//!
+//! Large arrays are traced in chunks of `ARRAY_CHUNK` elements. The rest is pushed back as
+//! a continuation, so a single huge array cannot overrun a step's budget.
+
+use hex_vm::{Trap, word};
+
+use super::{
+    F_GRAY, F_GRAY_CAP, F_GRAY_LEN, F_OVERFLOW, F_SHAPES, GRAY_ENTRY, Gc,
+    class::PAGE_HEADER,
+    heap::{BLACK, GRAY, LARGE, SMALL, WHITE},
+    mem::{R, addr},
+    shape::{ARRAY, LEAF, STRUCT},
+};
+
+const ARRAY_CHUNK: u64 = 256;
+
+impl Gc<'_> {
+    /// Grays the object containing `ptr`, if `ptr` points into an allocated white object.
+    #[inline]
+    pub(super) fn color(&mut self, ptr: word) -> R<()> {
+        let Ok(ptr) = usize::try_from(ptr) else { return Ok(()) };
+        let Some(obj) = self.locate(ptr)? else { return Ok(()) };
+        if self.m.r8(obj.mark)? == WHITE {
+            self.m.w8(obj.mark, GRAY)?;
+            self.push(obj.base, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Pushes a gray entry. A `resume` of 0 means the object has not been scanned yet;
+    /// otherwise it is the array element to continue from. Returns false and sets the
+    /// overflow flag when the stack is full.
+    fn push(&mut self, obj: usize, resume: u64) -> R<bool> {
+        let len = self.get(F_GRAY_LEN)?;
+        if len >= self.get(F_GRAY_CAP)? {
+            self.set(F_OVERFLOW, 1)?;
+            return Ok(false);
+        }
+        let entry = addr(self.get(F_GRAY)?)? + ((len as usize) * GRAY_ENTRY);
+        self.m.w64(entry, obj as u64)?;
+        self.m.w64(entry + 8, resume)?;
+        self.set(F_GRAY_LEN, len + 1)?;
+        Ok(true)
+    }
+
+    /// Traces gray objects until `budget` units are spent or marking completes, in which case
+    /// the sweep begins. Returns the unspent budget.
+    pub(super) fn drain(&mut self, budget: u64) -> R<u64> {
+        let mut left = budget;
+        let gray = addr(self.get(F_GRAY)?)?;
+        while left > 0 {
+            let len = self.get(F_GRAY_LEN)?;
+            if len == 0 {
+                if self.get(F_OVERFLOW)? == 0 {
+                    self.begin_sweep()?;
+                    return Ok(left);
+                }
+                self.set(F_OVERFLOW, 0)?;
+                left = left.saturating_sub(self.rescan()?);
+                continue;
+            }
+            let entry = gray + (((len - 1) as usize) * GRAY_ENTRY);
+            let obj = addr(self.m.r64(entry)?)?;
+            let resume = self.m.r64(entry + 8)?;
+            self.set(F_GRAY_LEN, len - 1)?;
+            left = left.saturating_sub(self.scan(obj, resume)?);
+        }
+        Ok(0)
+    }
+
+    /// Pushes every gray object in the heap. Runs only when the gray stack is empty, so no
+    /// object is pushed twice. If the stack fills again, the overflow flag is set and another
+    /// rescan follows.
+    fn rescan(&mut self) -> R<u64> {
+        for idx in 0..self.npages {
+            let p = self.page(idx);
+            match self.entry(idx)? & 0xFF {
+                SMALL => {
+                    let (c, bump) = self.small_layout(p)?;
+                    for slot in 0..bump {
+                        if (self.m.r8(p + PAGE_HEADER + slot)? == GRAY)
+                            && !self.push(p + c.data_off + (slot * c.size), 0)?
+                        {
+                            return Ok((idx as u64) + 1);
+                        }
+                    }
+                }
+                LARGE => {
+                    let obj = self.large_obj(p);
+                    if (self.m.r8(obj.mark)? == GRAY) && !self.push(obj.base, 0)? {
+                        return Ok((idx as u64) + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(self.npages as u64)
+    }
+
+    /// Blackens a popped object and shades its pointers.
+    fn scan(&mut self, obj: usize, resume: u64) -> R<u64> {
+        let Some(o) = self.locate(obj)? else { return Ok(1) };
+        if resume == 0 {
+            self.m.w8(o.mark, BLACK)?;
+        }
+        let shape = self.m.r16(o.shape)? as u32;
+        self.trace(o.base, shape, resume)
+    }
+
+    /// Shades every pointer of the value at `at` described by `shape`. Returns the work done.
+    fn trace(&mut self, at: usize, shape: u32, resume: u64) -> R<u64> {
+        let rec = self.shape_record(shape)?;
+        match self.m.r8(rec)? {
+            LEAF => Ok(1),
+            STRUCT => self.trace_struct(at, rec),
+            ARRAY => self.trace_array(at, rec, resume),
+            _ => Err(Trap::MemoryOOB),
+        }
+    }
+
+    fn trace_struct(&mut self, at: usize, rec: usize) -> R<u64> {
+        let nwords = self.m.r32(rec + 4)? as usize;
+        let nunions = self.m.r32(rec + 8)?;
+        let blocks = nwords.div_ceil(64);
+
+        for b in 0..blocks {
+            let mut bits = self.m.r64(rec + 16 + (8 * b))?;
+            while bits != 0 {
+                let word = (b * 64) + (bits.trailing_zeros() as usize);
+                let v = self.m.r64(at + (8 * word))?;
+                self.color(v)?;
+                bits &= bits - 1;
+            }
+        }
+
+        let mut work = (nwords as u64) + 1;
+        let mut u = rec + 16 + (8 * blocks);
+        for _ in 0..nunions {
+            let tag_off = self.m.r32(u)? as usize;
+            let payload_off = self.m.r32(u + 4)? as usize;
+            let nvariants = self.m.r32(u + 8)? as usize;
+            let tag = self.m.r32(at + tag_off)? as usize;
+            if tag < nvariants {
+                let variant = self.m.r32(u + 12 + (4 * tag))?;
+                work += self.trace(at + payload_off, variant, 0)?;
+            }
+            u += 12 + (4 * nvariants);
+        }
+        Ok(work)
+    }
+
+    /// Traces up to `ARRAY_CHUNK` elements from `resume`, then pushes a continuation for the
+    /// rest. If the continuation does not fit, the array is grayed again so a rescan restarts
+    /// it; rescanning an array is redundant but never wrong.
+    fn trace_array(&mut self, at: usize, rec: usize, resume: u64) -> R<u64> {
+        let elem = self.m.r32(rec + 4)?;
+        let stride = self.m.r32(rec + 8)? as usize;
+        if self.m.r8(self.shape_record(elem)?)? == LEAF {
+            return Ok(1);
+        }
+
+        let count = self.m.r64(at)?;
+        let end = count.min(resume.saturating_add(ARRAY_CHUNK));
+        let mut work = 1;
+        for i in resume..end {
+            let offset = (i as usize).checked_mul(stride).ok_or(Trap::MemoryOOB)?;
+            work += self.trace(at + 8 + offset, elem, 0)?;
+        }
+        if (end < count)
+            && !self.push(at, end)?
+            && let Some(obj) = self.locate(at)?
+        {
+            self.m.w8(obj.mark, GRAY)?;
+        }
+        Ok(work)
+    }
+
+    /// Address of shape `id`'s record.
+    fn shape_record(&self, id: u32) -> R<usize> {
+        let table = addr(self.get(F_SHAPES)?)?;
+        if id >= self.m.r32(table)? {
+            return Err(Trap::MemoryOOB);
+        }
+        Ok(table + (self.m.r32(table + 8 + (4 * (id as usize)))? as usize))
+    }
+
+    /// Element stride of `ARRAY` shape `shape`.
+    pub(super) fn array_stride(&self, shape: word) -> R<word> {
+        let id = u32::try_from(shape).map_err(|_| Trap::MemoryOOB)?;
+        let rec = self.shape_record(id)?;
+        if self.m.r8(rec)? != ARRAY {
+            return Err(Trap::MemoryOOB);
+        }
+        Ok(self.m.r32(rec + 8)? as word)
+    }
+}

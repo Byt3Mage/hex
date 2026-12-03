@@ -1,0 +1,133 @@
+/// Types whose values are duplicated by copying. Computed from a type's
+/// structure; it cannot be implemented.
+pub trait Copy {}
+
+/// Types whose values may go out of scope unconsumed: every type that is not
+/// linear. Computed from a type's structure; it cannot be implemented.
+pub trait Discard {}
+
+/// `==` and `!=`. The operands are passed by value, so comparing move-only
+/// values moves them. References are `Eq` when their pointee is `Copy` and
+/// `Eq`.
+pub trait Eq {
+    fn eq(a: Self, b: Self): bool;
+}
+
+/// `<`, `<=`, `>` and `>=`.
+pub trait Ord is type(Eq) {
+    fn cmp(a: Self, b: Self): Ordering;
+}
+
+/// The result of `Ord::cmp`.
+pub enum Ordering { Less, Equal, Greater }
+
+/// `a + b`
+pub trait Add {
+    fn add(a: Self, b: Self): Self;
+}
+
+/// `a - b`
+pub trait Sub {
+    fn sub(a: Self, b: Self): Self;
+}
+
+/// `a * b`
+pub trait Mul {
+    fn mul(a: Self, b: Self): Self;
+}
+
+/// `a / b`
+pub trait Div {
+    fn div(a: Self, b: Self): Self;
+}
+
+/// `a % b`
+pub trait Rem {
+    fn rem(a: Self, b: Self): Self;
+}
+
+/// `-a`
+pub trait Neg {
+    fn neg(a: Self): Self;
+}
+
+/// `a & b`
+pub trait BitAnd {
+    fn bit_and(a: Self, b: Self): Self;
+}
+
+/// `a | b`
+pub trait BitOr {
+    fn bit_or(a: Self, b: Self): Self;
+}
+
+/// `a ^ b`
+pub trait BitXor {
+    fn bit_xor(a: Self, b: Self): Self;
+}
+
+/// `~a`
+pub trait BitNot {
+    fn bit_not(a: Self): Self;
+}
+
+/// `a << b`
+pub trait Shl {
+    fn shl(a: Self, b: Self): Self;
+}
+
+/// `a >> b`
+pub trait Shr {
+    fn shr(a: Self, b: Self): Self;
+}
+
+/// What `Try::branch` decides: carry on with a value, or leave with a residual.
+pub union ControlFlow(C: type, B: type) { pub proceed: C, pub exit: B }
+
+/// `try e` and `e catch handler`.
+pub trait Try {
+    const Output: type;
+    const Residual: type;
+    fn branch(x: Self): ControlFlow(Self::Output, Self::Residual);
+}
+
+/// Builds the return value of a function from the residual that `try` left with.
+pub trait FromResidual(R: type) {
+    fn from_residual(r: R): Self;
+}
+
+/// Conversion from `T`, used by `FromResidual` impls to convert error payloads.
+pub trait From(T: type) {
+    fn from(x: T): Self;
+}
+
+/// `f(args)` on a value. `type(fn(A, B): R)` is `type(Call(struct { A, B }))`
+/// with `Output` equal to `R`.
+pub trait Call(Args: type) {
+    const Output: type;
+    fn call(f: &Self, args: Args): Self::Output;
+}
+
+/// `@destroy(x)`, the way to end a linear value.
+pub trait Destroy {
+    fn destroy(x: Self);
+}
+
+
+/// `start..end`, excluding `end`.
+pub struct Range(T: type) { pub start: T, pub end: T }
+
+/// `start..=end`, including `end`.
+pub struct RangeInclusive(T: type) { pub start: T, pub end: T }
+
+/// `start..`, with no end.
+pub struct RangeFrom(T: type) { pub start: T }
+
+/// `..end`, excluding `end`.
+pub struct RangeTo(T: type) { pub end: T }
+
+/// `..=end`, including `end`.
+pub struct RangeToInclusive(T: type) { pub end: T }
+
+/// `..`, every index.
+pub struct RangeFull {}

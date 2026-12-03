@@ -1,3 +1,9 @@
+//! Source text to tokens. The whole file is tokenized up front into a
+//! `Vec<Token>` ending in exactly one `Eof`; each token is a kind and a byte
+//! span, and the parser reads literal values back from the source text.
+//! Lexing never stops: an invalid character, literal or comment becomes an
+//! `Error` token plus a `LexError`.
+
 use thiserror::Error;
 
 use super::{
@@ -10,6 +16,8 @@ use crate::tt;
 pub enum LexErrorKind {
     #[error("unexpected character {0:?}")]
     UnexpectedChar(char),
+    #[error("expected a builtin name after `@`")]
+    ExpectedBuiltinName,
     #[error("unterminated string literal")]
     UnterminatedString,
     #[error("unterminated character literal")]
@@ -132,11 +140,12 @@ impl<'src> Lexer<'src> {
         self.errors.push(LexError { kind, span: span(start, end) });
     }
 
+    /// Exactly three slashes start a doc comment; four or more are a plain comment.
     fn at_doc_comment(&self) -> bool {
-        self.peek() == Some(b'/')
-            && self.peek_at(1) == Some(b'/')
-            && self.peek_at(2) == Some(b'/')
-            && self.peek_at(3) != Some(b'/')
+        (self.peek() == Some(b'/'))
+            && (self.peek_at(1) == Some(b'/'))
+            && (self.peek_at(2) == Some(b'/'))
+            && (self.peek_at(3) != Some(b'/'))
     }
 
     fn skip_trivia(&mut self) {
@@ -185,6 +194,7 @@ impl<'src> Lexer<'src> {
             b'0'..=b'9' => self.lex_number(),
             b'"' => self.lex_string(),
             b'\'' => self.lex_char(),
+            b'@' => self.lex_builtin(),
             b'/' if self.at_doc_comment() => self.lex_doc_comment(),
             0x80..=0xFF => self.lex_unexpected_char(),
             _ => self.lex_punct(byte),
@@ -205,16 +215,33 @@ impl<'src> Lexer<'src> {
         }
     }
 
+    /// `@` followed directly by an identifier-shaped name. Keyword-shaped
+    /// names such as `@type` are builtin names too.
+    fn lex_builtin(&mut self) -> TokenKind {
+        let start = self.pos;
+        self.pos += 1;
+        if matches!(self.peek(), Some(byte) if is_ident_start(byte)) {
+            self.pos += 1;
+            self.consume_ident_tail();
+            tt![builtin]
+        } else {
+            self.error(LexErrorKind::ExpectedBuiltinName, start, self.pos);
+            tt![error]
+        }
+    }
+
     fn consume_decimal_digits(&mut self) {
         while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) {
             self.pos += 1;
         }
     }
 
-    /// True when the previous token is a `.` ending exactly at `start`, as in `t.0`.
+    /// True when the previous token is `.` or `?.` ending exactly at `start`,
+    /// as in `t.0` or `t?.0`, so the digits are a tuple field index.
     fn follows_dot(&self, start: usize) -> bool {
-        let last = self.tokens.last();
-        last.is_some_and(|t| t.kind == tt![.] && (t.span.end as usize) == start)
+        self.tokens
+            .last()
+            .is_some_and(|t| matches!(t.kind, tt![.] | tt![?.]) && ((t.span.end as usize) == start))
     }
 
     fn lex_number(&mut self) -> TokenKind {
@@ -240,18 +267,10 @@ impl<'src> Lexer<'src> {
                 kind = tt![float_lit];
             }
             if matches!(self.peek(), Some(b'e' | b'E')) {
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'+' | b'-')) {
-                    self.pos += 1;
-                }
-                if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.consume_decimal_digits();
-                    kind = tt![float_lit];
-                } else {
-                    self.consume_ident_tail();
-                    self.error(LexErrorKind::MissingExponentDigits, start, self.pos);
+                if !self.lex_exponent(start) {
                     return tt![error];
                 }
+                kind = tt![float_lit];
             }
         }
 
@@ -261,6 +280,31 @@ impl<'src> Lexer<'src> {
             return tt![error];
         }
         kind
+    }
+
+    /// Rust-style exponent: `e` or `E`, an optional sign, then digits and
+    /// underscores containing at least one digit, as in `1e10`, `2.5E-3` or
+    /// `1e_1_0`. Returns `false` after recording a diagnostic when no digit follows.
+    fn lex_exponent(&mut self, start: usize) -> bool {
+        self.pos += 1;
+        if matches!(self.peek(), Some(b'+' | b'-')) {
+            self.pos += 1;
+        }
+        let mut has_digit = false;
+        while let Some(byte) = self.peek() {
+            match byte {
+                b'0'..=b'9' => has_digit = true,
+                b'_' => {}
+                _ => break,
+            }
+            self.pos += 1;
+        }
+        if !has_digit {
+            self.consume_ident_tail();
+            self.error(LexErrorKind::MissingExponentDigits, start, self.pos);
+            return false;
+        }
+        true
     }
 
     fn lex_radix(&mut self, start: usize, base: u32) -> TokenKind {
@@ -357,7 +401,8 @@ impl<'src> Lexer<'src> {
     }
 
     /// Validates one escape sequence starting at `\`. Returns `false` if it is
-    /// invalid; the diagnostic is already recorded unless input ended.
+    /// invalid; the diagnostic is already recorded unless input ended, in which
+    /// case the enclosing literal reports itself as unterminated.
     fn lex_escape(&mut self) -> bool {
         let start = self.pos;
         self.pos += 1;
@@ -383,6 +428,7 @@ impl<'src> Lexer<'src> {
         }
     }
 
+    /// `\xHH` with exactly two hex digits and a value of at most 0x7F.
     fn lex_hex_escape(&mut self, start: usize) -> bool {
         let mut value: u32 = 0;
         for _ in 0..2 {
@@ -404,6 +450,7 @@ impl<'src> Lexer<'src> {
         true
     }
 
+    /// `\u{H...}` with 1 to 6 hex digits naming a Unicode scalar value.
     fn lex_unicode_escape(&mut self, start: usize) -> bool {
         if !self.consume(b'{') {
             self.error(LexErrorKind::InvalidUnicodeEscape, start, self.pos);
@@ -470,8 +517,17 @@ impl<'src> Lexer<'src> {
             b'}' => tt!['}'],
             b',' => tt![,],
             b';' => tt![;],
-            b'?' => tt![?],
             b'~' => tt![~],
+            b'#' => tt![#],
+            b'?' => {
+                // `?.` is optional mapping; `?..` stays `?` then `..`.
+                if (self.peek() == Some(b'.')) && (self.peek_at(1) != Some(b'.')) {
+                    self.pos += 1;
+                    tt![?.]
+                } else {
+                    tt![?]
+                }
+            }
             b':' => {
                 if self.consume(b':') {
                     tt![::]
@@ -495,14 +551,8 @@ impl<'src> Lexer<'src> {
                     tt![=]
                 }
             }
-            b'!' => {
-                if self.consume(b'=') {
-                    tt![!=]
-                } else {
-                    self.error(LexErrorKind::UnexpectedChar('!'), start, self.pos);
-                    tt![error]
-                }
-            }
+            // `!=` is read greedily, so `opt!=x` is a comparison.
+            b'!' => self.with_eq(tt![!], tt![!=]),
             b'<' => {
                 if self.consume(b'<') {
                     self.with_eq(tt![<<], tt![<<=])
@@ -524,10 +574,19 @@ impl<'src> Lexer<'src> {
                     self.with_eq(tt![-], tt![-=])
                 }
             }
-            b'+' => self.with_eq(tt![+], tt![+=]),
+            // There is no `++=`, so `a ++= b` lexes as `++` then `=`.
+            b'+' => {
+                if self.consume(b'+') {
+                    tt![++]
+                } else {
+                    self.with_eq(tt![+], tt![+=])
+                }
+            }
             b'*' => self.with_eq(tt![*], tt![*=]),
             b'/' => self.with_eq(tt![/], tt![/=]),
             b'%' => self.with_eq(tt![%], tt![%=]),
+            // There is no `&&` or `||`, so `&&T` is two `&` and `||` is an
+            // empty closure parameter list.
             b'&' => self.with_eq(tt![&], tt![&=]),
             b'|' => self.with_eq(tt![|], tt![|=]),
             b'^' => self.with_eq(tt![^], tt![^=]),
@@ -541,6 +600,10 @@ impl<'src> Lexer<'src> {
 
 fn span(start: usize, end: usize) -> Span {
     Span::new(start as u32, end as u32)
+}
+
+fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || (byte == b'_')
 }
 
 fn is_ident_continue(byte: u8) -> bool {
@@ -581,54 +644,460 @@ mod tests {
         lex(src).errors.iter().map(|error| error.kind).collect()
     }
 
+    fn texts(src: &str) -> Vec<&str> {
+        lex(src).tokens.iter().map(|token| token.span.text(src)).collect()
+    }
+
+    /// Asserts that `src` lexes without diagnostics into `expected` followed by `Eof`.
+    fn assert_lexes(src: &str, expected: &[TokenKind]) {
+        let output = lex(src);
+        assert!(
+            output.errors.is_empty(),
+            "unexpected errors in {src:?}: {:?}",
+            output.errors
+        );
+        let mut want = expected.to_vec();
+        want.push(tt![eof]);
+        let got: Vec<TokenKind> = output.tokens.iter().map(|token| token.kind).collect();
+        assert_eq!(got, want, "source: {src:?}");
+    }
+
     #[test]
-    fn identifiers_and_keywords() {
-        assert_eq!(
-            kinds("fn foo _ _bar Self self comptime is and"),
-            vec![
+    fn empty_source_is_just_eof() {
+        assert_lexes("", &[]);
+        assert_lexes("  \n\t\r\n // only a comment", &[]);
+        let output = lex("   ");
+        assert_eq!(output.tokens[0].span, Span::new(3, 3));
+    }
+
+    #[test]
+    fn every_keyword() {
+        assert_lexes(
+            "fn let var const mut struct union enum trait impl type is comptime where \
+             if else match while for in loop break continue return as and or not \
+             true false null Self pub use mod unsafe raw static try catch",
+            &[
                 tt![fn],
-                tt![ident],
-                tt![_],
-                tt![ident],
-                tt![Self],
-                tt![self],
-                tt![comptime],
+                tt![let],
+                tt![var],
+                tt![const],
+                tt![mut],
+                tt![struct],
+                tt![union],
+                tt![enum],
+                tt![trait],
+                tt![impl],
+                tt![type],
                 tt![is],
+                tt![comptime],
+                tt![where],
+                tt![if],
+                tt![else],
+                tt![match],
+                tt![while],
+                tt![for],
+                tt![in],
+                tt![loop],
+                tt![break],
+                tt![continue],
+                tt![return],
+                tt![as],
                 tt![and],
-                tt![eof]
-            ]
+                tt![or],
+                tt![not],
+                tt![true],
+                tt![false],
+                tt![null],
+                tt![Self],
+                tt![pub],
+                tt![use],
+                tt![mod],
+                tt![unsafe],
+                tt![raw],
+                tt![static],
+                tt![try],
+                tt![catch],
+            ],
         );
     }
 
     #[test]
-    fn punctuation_uses_maximal_munch() {
-        assert_eq!(
-            kinds(":: : .. ..= . => -> == != <= >= << >>= ?"),
-            vec![
-                tt![::],
+    fn identifiers() {
+        assert_lexes(
+            "foo _ _bar __ x1 self rawness statics any int void never Vec2 trying catcher",
+            &[
+                tt![ident],
+                tt![_],
+                tt![ident],
+                tt![ident],
+                tt![ident],
+                tt![ident],
+                tt![ident],
+                tt![ident],
+                tt![ident],
+                tt![ident],
+                tt![ident],
+                tt![ident],
+                tt![ident],
+                tt![ident],
+                tt![ident],
+            ],
+        );
+    }
+
+    #[test]
+    fn every_operator_and_punctuation() {
+        assert_lexes(
+            "( ) [ ] { } , ; : :: . .. ..= -> => ? ?. ! # _ = == != < <= > >= \
+             + ++ - * / % & | ^ ~ << >> += -= *= /= %= &= |= ^= <<= >>=",
+            &[
+                tt!['('],
+                tt![')'],
+                tt!['['],
+                tt![']'],
+                tt!['{'],
+                tt!['}'],
+                tt![,],
+                tt![;],
                 tt![:],
+                tt![::],
+                tt![.],
                 tt![..],
                 tt![..=],
-                tt![.],
-                tt![=>],
                 tt![->],
+                tt![=>],
+                tt![?],
+                tt![?.],
+                tt![!],
+                tt![#],
+                tt![_],
+                tt![=],
                 tt![==],
                 tt![!=],
+                tt![<],
                 tt![<=],
+                tt![>],
                 tt![>=],
+                tt![+],
+                tt![++],
+                tt![-],
+                tt![*],
+                tt![/],
+                tt![%],
+                tt![&],
+                tt![|],
+                tt![^],
+                tt![~],
                 tt![<<],
+                tt![>>],
+                tt![+=],
+                tt![-=],
+                tt![*=],
+                tt![/=],
+                tt![%=],
+                tt![&=],
+                tt![|=],
+                tt![^=],
+                tt![<<=],
                 tt![>>=],
-                tt![?],
-                tt![eof]
-            ]
+            ],
+        );
+    }
+
+    #[test]
+    fn maximal_munch_without_spaces() {
+        assert_lexes(
+            "a::b..=c->d=>e<<=f>>=g",
+            &[
+                tt![ident],
+                tt![::],
+                tt![ident],
+                tt![..=],
+                tt![ident],
+                tt![->],
+                tt![ident],
+                tt![=>],
+                tt![ident],
+                tt![<<=],
+                tt![ident],
+                tt![>>=],
+                tt![ident],
+            ],
+        );
+    }
+
+    #[test]
+    fn concatenation() {
+        assert_lexes("a ++ b", &[tt![ident], tt![++], tt![ident]]);
+        assert_lexes("a++b", &[tt![ident], tt![++], tt![ident]]);
+        assert_lexes("a+++b", &[tt![ident], tt![++], tt![+], tt![ident]]);
+        assert_lexes("a++=b", &[tt![ident], tt![++], tt![=], tt![ident]]);
+        assert_lexes("a+=b", &[tt![ident], tt![+=], tt![ident]]);
+        assert_lexes(
+            "header ++ payload ++ [0; 2]",
+            &[
+                tt![ident],
+                tt![++],
+                tt![ident],
+                tt![++],
+                tt!['['],
+                tt![int_lit],
+                tt![;],
+                tt![int_lit],
+                tt![']'],
+            ],
+        );
+    }
+
+    #[test]
+    fn postfix_unwrap() {
+        assert_lexes("opt!", &[tt![ident], tt![!]]);
+        assert_lexes("opt!.field", &[tt![ident], tt![!], tt![.], tt![ident]]);
+        assert_lexes("opt! == x", &[tt![ident], tt![!], tt![==], tt![ident]]);
+        assert_lexes("opt!=x", &[tt![ident], tt![!=], tt![ident]]);
+        assert_lexes("f()!", &[tt![ident], tt!['('], tt![')'], tt![!]]);
+        assert_lexes(
+            "v! => consume(v)",
+            &[tt![ident], tt![!], tt![=>], tt![ident], tt!['('], tt![ident], tt![')']],
+        );
+        assert_lexes(
+            "while var item! = queue.pop()",
+            &[
+                tt![while],
+                tt![var],
+                tt![ident],
+                tt![!],
+                tt![=],
+                tt![ident],
+                tt![.],
+                tt![ident],
+                tt!['('],
+                tt![')'],
+            ],
+        );
+    }
+
+    #[test]
+    fn optional_mapping_and_prefix_question() {
+        assert_lexes("a?.b", &[tt![ident], tt![?.], tt![ident]]);
+        assert_lexes("opt?.method()", &[tt![ident], tt![?.], tt![ident], tt!['('], tt![')']]);
+        assert_lexes("?T", &[tt![?], tt![ident]]);
+        assert_lexes("?*T", &[tt![?], tt![*], tt![ident]]);
+        assert_lexes("*?T", &[tt![*], tt![?], tt![ident]]);
+        assert_lexes("?..", &[tt![?], tt![..]]);
+        assert_lexes("? .", &[tt![?], tt![.]]);
+    }
+
+    #[test]
+    fn tuple_field_indices() {
+        assert_lexes("t.0.1", &[tt![ident], tt![.], tt![int_lit], tt![.], tt![int_lit]]);
+        assert_lexes("t?.0", &[tt![ident], tt![?.], tt![int_lit]]);
+        assert_lexes("t.0.field", &[tt![ident], tt![.], tt![int_lit], tt![.], tt![ident]]);
+    }
+
+    #[test]
+    fn builtins() {
+        let src = "@alloc(Vec2 { x: 0.0 }) @take(x) @type";
+        assert_lexes(
+            src,
+            &[
+                tt![builtin],
+                tt!['('],
+                tt![ident],
+                tt!['{'],
+                tt![ident],
+                tt![:],
+                tt![float_lit],
+                tt!['}'],
+                tt![')'],
+                tt![builtin],
+                tt!['('],
+                tt![ident],
+                tt![')'],
+                tt![builtin],
+            ],
+        );
+        let output = lex(src);
+        assert_eq!(output.tokens[0].span.text(src), "@alloc");
+        assert_eq!(output.tokens[0].builtin_name(src), Some("alloc"));
+        assert_eq!(output.tokens[9].builtin_name(src), Some("take"));
+        assert_eq!(output.tokens[13].builtin_name(src), Some("type"));
+    }
+
+    #[test]
+    fn builtin_errors() {
+        assert_eq!(kinds("@ alloc"), vec![tt![error], tt![ident], tt![eof]]);
+        assert_eq!(error_kinds("@ alloc"), vec![LexErrorKind::ExpectedBuiltinName]);
+        assert_eq!(kinds("@1"), vec![tt![error], tt![int_lit], tt![eof]]);
+        assert_eq!(kinds("@"), vec![tt![error], tt![eof]]);
+        assert_eq!(lex("@ x").errors[0].span, Span::new(0, 1));
+    }
+
+    #[test]
+    fn attributes() {
+        assert_lexes(
+            "#[intrinsic(vec_push)] fn push();",
+            &[
+                tt![#],
+                tt!['['],
+                tt![ident],
+                tt!['('],
+                tt![ident],
+                tt![')'],
+                tt![']'],
+                tt![fn],
+                tt![ident],
+                tt!['('],
+                tt![')'],
+                tt![;],
+            ],
+        );
+    }
+
+    #[test]
+    fn labels() {
+        assert_lexes(
+            "outer: for row in rows { continue :outer; break :outer cell; }",
+            &[
+                tt![ident],
+                tt![:],
+                tt![for],
+                tt![ident],
+                tt![in],
+                tt![ident],
+                tt!['{'],
+                tt![continue],
+                tt![:],
+                tt![ident],
+                tt![;],
+                tt![break],
+                tt![:],
+                tt![ident],
+                tt![ident],
+                tt![;],
+                tt!['}'],
+            ],
+        );
+    }
+
+    #[test]
+    fn closures() {
+        assert_lexes(
+            "|x: f32| x * scale",
+            &[
+                tt![|],
+                tt![ident],
+                tt![:],
+                tt![ident],
+                tt![|],
+                tt![ident],
+                tt![*],
+                tt![ident],
+            ],
+        );
+        assert_lexes("|| 0", &[tt![|], tt![|], tt![int_lit]]);
+        assert_lexes(
+            "|a: int|: int { a }",
+            &[
+                tt![|],
+                tt![ident],
+                tt![:],
+                tt![ident],
+                tt![|],
+                tt![:],
+                tt![ident],
+                tt!['{'],
+                tt![ident],
+                tt!['}'],
+            ],
+        );
+    }
+
+    #[test]
+    fn references_and_pointers() {
+        assert_lexes("&&T", &[tt![&], tt![&], tt![ident]]);
+        assert_lexes("&mut [T]", &[tt![&], tt![mut], tt!['['], tt![ident], tt![']']]);
+        assert_lexes("*raw u8", &[tt![*], tt![raw], tt![ident]]);
+        assert_lexes("&any(Draw)", &[tt![&], tt![ident], tt!['('], tt![ident], tt![')']]);
+        assert_lexes("?&mut T", &[tt![?], tt![&], tt![mut], tt![ident]]);
+    }
+
+    #[test]
+    fn errors_and_unsafe() {
+        assert_lexes(
+            "let bytes = try load(path);",
+            &[
+                tt![let],
+                tt![ident],
+                tt![=],
+                tt![try],
+                tt![ident],
+                tt!['('],
+                tt![ident],
+                tt![')'],
+                tt![;],
+            ],
+        );
+        assert_lexes(
+            "load(path) catch |e| fallback(e)",
+            &[
+                tt![ident],
+                tt!['('],
+                tt![ident],
+                tt![')'],
+                tt![catch],
+                tt![|],
+                tt![ident],
+                tt![|],
+                tt![ident],
+                tt!['('],
+                tt![ident],
+                tt![')'],
+            ],
+        );
+        assert_lexes(
+            "unsafe { let p: *raw u8 = q; }",
+            &[
+                tt![unsafe],
+                tt!['{'],
+                tt![let],
+                tt![ident],
+                tt![:],
+                tt![*],
+                tt![raw],
+                tt![ident],
+                tt![=],
+                tt![ident],
+                tt![;],
+                tt!['}'],
+            ],
+        );
+    }
+
+    #[test]
+    fn inferred_literals() {
+        assert_lexes(
+            ".{ x: 1, .. } .Red",
+            &[
+                tt![.],
+                tt!['{'],
+                tt![ident],
+                tt![:],
+                tt![int_lit],
+                tt![,],
+                tt![..],
+                tt!['}'],
+                tt![.],
+                tt![ident],
+            ],
         );
     }
 
     #[test]
     fn numbers() {
-        assert_eq!(
-            kinds("42 1_000 0xFF 0b1010 0o17 3.14 1e10 2.5e-3 1..2"),
-            vec![
+        assert_lexes(
+            "42 1_000 0xFF 0b1010 0o17 1.5 2.0e10 1_000.25 1e10 2.5e-3 0x_FF",
+            &[
                 tt![int_lit],
                 tt![int_lit],
                 tt![int_lit],
@@ -637,117 +1106,172 @@ mod tests {
                 tt![float_lit],
                 tt![float_lit],
                 tt![float_lit],
+                tt![float_lit],
+                tt![float_lit],
                 tt![int_lit],
-                tt![..],
-                tt![int_lit],
-                tt![eof]
-            ]
+            ],
         );
+        assert_lexes("1..2", &[tt![int_lit], tt![..], tt![int_lit]]);
+        assert_lexes("1..=2", &[tt![int_lit], tt![..=], tt![int_lit]]);
+        assert_lexes("1.0..2.0", &[tt![float_lit], tt![..], tt![float_lit]]);
+        assert_lexes(
+            "1.max(2)",
+            &[tt![int_lit], tt![.], tt![ident], tt!['('], tt![int_lit], tt![')']],
+        );
+        assert_lexes("-1", &[tt![-], tt![int_lit]]);
     }
 
     #[test]
-    fn field_index_does_not_become_float() {
-        assert_eq!(
-            kinds("t.0.1"),
-            vec![tt![ident], tt![.], tt![int_lit], tt![.], tt![int_lit], tt![eof]]
+    fn exponents() {
+        assert_lexes(
+            "1e10 1E10 1e+10 1e-10 2.5E-3 1_000e1_0 1e_10 1e+_5 7e0",
+            &[
+                tt![float_lit],
+                tt![float_lit],
+                tt![float_lit],
+                tt![float_lit],
+                tt![float_lit],
+                tt![float_lit],
+                tt![float_lit],
+                tt![float_lit],
+                tt![float_lit],
+            ],
         );
-    }
-
-    #[test]
-    fn method_call_on_integer() {
-        assert_eq!(
-            kinds("1.max(2)"),
-            vec![
-                tt![int_lit],
+        let src = "1e10.max(x) 2e3..4e3";
+        assert_lexes(
+            src,
+            &[
+                tt![float_lit],
                 tt![.],
                 tt![ident],
                 tt!['('],
-                tt![int_lit],
+                tt![ident],
                 tt![')'],
-                tt![eof]
-            ]
+                tt![float_lit],
+                tt![..],
+                tt![float_lit],
+            ],
         );
+        assert_eq!(texts(src)[0], "1e10");
+        assert_eq!(texts(src)[6], "2e3");
+        assert_lexes("0x1e5", &[tt![int_lit]]);
+        assert_lexes("2.e10", &[tt![int_lit], tt![.], tt![ident]]);
+    }
+
+    #[test]
+    fn exponent_errors() {
+        for src in ["1e", "1e+", "1e-", "1e_", "1e+_", "2.5e", "1ex", "1e+x"] {
+            assert_eq!(error_kinds(src), vec![LexErrorKind::MissingExponentDigits], "{src}");
+            assert_eq!(kinds(src), vec![tt![error], tt![eof]], "{src}");
+        }
+        assert_eq!(error_kinds("1e5x"), vec![LexErrorKind::InvalidNumberSuffix]);
+        assert_eq!(error_kinds("1.5e3f32"), vec![LexErrorKind::InvalidNumberSuffix]);
+        assert_eq!(lex("1e+ y").errors[0].span, Span::new(0, 3));
     }
 
     #[test]
     fn number_errors() {
         assert_eq!(error_kinds("0x"), vec![LexErrorKind::MissingDigits { base: 16 }]);
         assert_eq!(error_kinds("0b102"), vec![LexErrorKind::InvalidDigit { base: 2 }]);
+        assert_eq!(error_kinds("0o8"), vec![LexErrorKind::InvalidDigit { base: 8 }]);
         assert_eq!(error_kinds("12px"), vec![LexErrorKind::InvalidNumberSuffix]);
-        assert_eq!(error_kinds("1e+"), vec![LexErrorKind::MissingExponentDigits]);
+        assert_eq!(error_kinds("1.5f32"), vec![LexErrorKind::InvalidNumberSuffix]);
         assert_eq!(kinds("12px"), vec![tt![error], tt![eof]]);
+        assert_eq!(lex("0b102").errors[0].span, Span::new(4, 5));
     }
 
     #[test]
     fn strings() {
-        assert_eq!(kinds(r#""a\n\u{1F600}\x41 é""#), vec![tt![str_lit], tt![eof]]);
-        assert!(lex(r#""a\n\u{1F600}\x41 é""#).errors.is_empty());
+        let src = r#""a\n\r\t\0\\\'\"\u{1F600}\x41\x7F é""#;
+        assert_lexes(src, &[tt![str_lit]]);
         assert_eq!(error_kinds(r#""bad\q""#), vec![LexErrorKind::InvalidEscape]);
-        assert_eq!(error_kinds(r#""\xFF""#), vec![LexErrorKind::HexEscapeOutOfRange]);
+        assert_eq!(error_kinds(r#""\x4""#), vec![LexErrorKind::InvalidEscape]);
+        assert_eq!(error_kinds(r#""\x80""#), vec![LexErrorKind::HexEscapeOutOfRange]);
         assert_eq!(error_kinds(r#""\u{110000}""#), vec![LexErrorKind::InvalidUnicodeEscape]);
+        assert_eq!(error_kinds(r#""\u{D800}""#), vec![LexErrorKind::InvalidUnicodeEscape]);
+        assert_eq!(error_kinds(r#""\u{}""#), vec![LexErrorKind::InvalidUnicodeEscape]);
+        assert_eq!(
+            error_kinds(r#""\u{1234567}""#),
+            vec![LexErrorKind::InvalidUnicodeEscape]
+        );
+        assert_eq!(error_kinds(r#""\u41""#), vec![LexErrorKind::InvalidUnicodeEscape]);
         assert_eq!(error_kinds("\"open"), vec![LexErrorKind::UnterminatedString]);
+        assert_eq!(error_kinds("\"open\\"), vec![LexErrorKind::UnterminatedString]);
         assert_eq!(kinds("\"open"), vec![tt![error], tt![eof]]);
+        assert_eq!(kinds(r#""bad\q" x"#), vec![tt![error], tt![ident], tt![eof]]);
     }
 
     #[test]
     fn chars() {
         assert_eq!(
-            kinds(r"'a' '\n' '' 'ab' 'é'"),
+            kinds(r"'a' '\n' '' 'ab' 'é' '\u{1F600}'"),
             vec![
                 tt![char_lit],
                 tt![char_lit],
                 tt![error],
                 tt![error],
+                tt![char_lit],
                 tt![char_lit],
                 tt![eof]
             ]
         );
         assert_eq!(
-            error_kinds(r"'a' '\n' '' 'ab' 'é'"),
+            error_kinds(r"'a' '\n' '' 'ab' 'é' '\u{1F600}'"),
             vec![LexErrorKind::EmptyChar, LexErrorKind::CharTooLong]
         );
         assert_eq!(error_kinds("'a\nb"), vec![LexErrorKind::UnterminatedChar]);
+        assert_eq!(error_kinds(r"'\q'"), vec![LexErrorKind::InvalidEscape]);
     }
 
     #[test]
     fn comments() {
-        assert_eq!(
-            kinds("a /* x /* y */ z */ b // c\n/// doc\n//// plain\nd"),
-            vec![tt![ident], tt![ident], tt![doc_comment], tt![ident], tt![eof]]
+        assert_lexes(
+            "a /* x /* y */ z */ b // c\n/// doc\n//// plain\nd",
+            &[tt![ident], tt![ident], tt![doc_comment], tt![ident]],
         );
         assert_eq!(
             error_kinds("a /* never closed"),
             vec![LexErrorKind::UnterminatedBlockComment]
         );
+        assert_eq!(
+            error_kinds("a /* outer /* inner */"),
+            vec![LexErrorKind::UnterminatedBlockComment]
+        );
+        let src = "/// Doc for x.\nfn x() {}";
+        assert_eq!(texts(src)[0], "/// Doc for x.");
+        assert_lexes("a / b /= c", &[tt![ident], tt![/], tt![ident], tt![/=], tt![ident]]);
     }
 
     #[test]
     fn unexpected_characters() {
         assert_eq!(
-            kinds("a @ é !"),
-            vec![tt![ident], tt![error], tt![error], tt![error], tt![eof]]
+            kinds("a $ é ` \\"),
+            vec![tt![ident], tt![error], tt![error], tt![error], tt![error], tt![eof]]
         );
         assert_eq!(
-            error_kinds("a @ é !"),
+            error_kinds("a $ é ` \\"),
             vec![
-                LexErrorKind::UnexpectedChar('@'),
+                LexErrorKind::UnexpectedChar('$'),
                 LexErrorKind::UnexpectedChar('é'),
-                LexErrorKind::UnexpectedChar('!')
+                LexErrorKind::UnexpectedChar('`'),
+                LexErrorKind::UnexpectedChar('\\'),
             ]
         );
+        assert_eq!(lex("é").errors[0].span, Span::new(0, 2));
     }
 
     #[test]
     fn spans_cover_source_text() {
-        let src = "let x = 0xFF;";
-        let output = lex(src);
-        let texts: Vec<&str> = output.tokens.iter().map(|token| token.span.text(src)).collect();
-        assert_eq!(texts, vec!["let", "x", "=", "0xFF", ";", ""]);
+        let src = "let x = 0xFF ++ @alloc(y)!;";
+        assert_eq!(
+            texts(src),
+            vec!["let", "x", "=", "0xFF", "++", "@alloc", "(", "y", ")", "!", ";", ""]
+        );
     }
 
     #[test]
     fn leading_bom_is_skipped() {
-        assert_eq!(kinds("\u{FEFF}fn"), vec![tt![fn], tt![eof]]);
+        assert_lexes("\u{FEFF}fn", &[tt![fn]]);
     }
 
     #[test]
@@ -759,5 +1283,76 @@ mod tests {
         assert_eq!(rest.kind, tt![>=]);
         assert_eq!(rest.span, Span::new(1, 3));
         assert!(lex("+").tokens[0].split_first_gt().is_none());
+    }
+
+    #[test]
+    fn syntax_doc_examples_lex_cleanly() {
+        let src = r#"
+/// Doc comment for the next item.
+pub fn clamp<T: type(Ord)>(x: T, lo: T, hi: T): T
+where T is type(Copy)
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+struct Vec2 { pub x: f32, pub y: f32 }
+struct Grid(T: type, W: int, H: int) { cells: [T; W * H] }
+
+union State {
+    running: struct { timer: float },
+    idle,
+}
+
+enum(u8) Key { Up = 1, Down, Left, Right }
+
+trait Ord is type(Eq) {
+    fn cmp(a: &Self, b: &Self): Ordering;
+    const Output: type(Copy) = int;
+    const MAX: Self;
+}
+
+impl<T, W, H> Grid(T, W, H) { ... }
+const Num = type(Add, Sub, Mul);
+use engine::math::Vec2 as V2;
+var COUNTER: int = 0;
+
+struct Token { id: int }
+impl Move for Token {}
+#[intrinsic(vec_push)] fn push(v: &mut Vec(T), x: T);
+
+fn concat<T, N: int, M: int>(a: [T; N], b: [T; M]): [T; N + M] { a ++ b }
+let header: [u8; 4] = [0x7F, 'E' as u8, 'L' as u8, 'F' as u8];
+
+fn main() {
+    let p: Vec2 = .{ x: 1.0, y: 2.0 };
+    let c: Color = .Red;
+    let s: State = .{ idle };
+    let e = @alloc(Vec2 { x: 0.0, y: 0.0 });
+    match e.state {
+        .{ running } if running.timer < 0.0 => e.state = .{ idle },
+        .{ running: r } => e.state = .{ running: .{ timer: r.timer - dt } },
+        State { idle } => {},
+    }
+    match opt {
+        v! => consume(v),
+        null => {},
+    }
+    if let v! = find(id) { v.0 } else { opt?.field or return }
+    let bytes = load(path) catch |e| fallback(e);
+    let f = |x: f32| x * scale;
+    let t = divmod(7, 2);
+    let .{ quot, rem } = t;
+    comptime if T is type(Copy) { x as u64 } else { (x & MASK) == 0 }
+    outer: loop { break :outer 1; }
+    var shapes: Vec(&mut any(Draw)) = Vec::new();
+    unsafe { let q: *raw u8 = raw_addr(); }
+    @replace(&mut e.state, .{ idle });
+}
+"#;
+        let output = lex(src);
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        assert!(output.tokens.iter().all(|token| token.kind != tt![error]));
+        assert_eq!(output.tokens.iter().filter(|token| token.kind == tt![eof]).count(), 1);
+        assert_eq!(output.tokens.last().map(|token| token.kind), Some(tt![eof]));
     }
 }

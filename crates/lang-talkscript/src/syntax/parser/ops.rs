@@ -1,0 +1,153 @@
+//! Operator tables for the parser. Each table maps a token to the AST
+//! operator it produces, so the precedence climbing in `exprs` never names a
+//! binary, comparison or compound-assignment operator itself.
+//!
+//! The binary levels run from `FIRST_BINARY_LEVEL` (loosest, `|`) to
+//! `LAST_BINARY_LEVEL` (tightest, `* / %`), matching levels 7 to 12 of the
+//! precedence table in the syntax doc. Every level is left-associative.
+//!
+//! A row marked `closes_angle` is skipped inside `<...>`, where its token may
+//! instead end the list (`>`, `>=`, `>>`, `>>=`).
+//!
+//! # How to add a binary operator
+//!
+//! 1. Add the token to `TokenKind`, the `tt!` macro and `describe` in
+//!    `syntax/token.rs`, and lex it in `Lexer::lex_punct`.
+//! 2. Add a `BinOp` variant in `syntax/ast.rs`.
+//! 3. Add a row to `BINARY` with the operator's level; a new level between
+//!    two existing ones means renumbering the rows after it and moving
+//!    `LAST_BINARY_LEVEL`.
+//! 4. If it has a compound form such as `+=`, add that token and a row to
+//!    `COMPOUND`.
+//!
+//! Which trait method an operator calls is decided by semantic analysis,
+//! not here.
+
+use crate::{
+    syntax::{ast::BinOp, token::TokenKind},
+    tt,
+};
+
+pub(super) const FIRST_BINARY_LEVEL: u8 = 7;
+pub(super) const LAST_BINARY_LEVEL: u8 = 12;
+
+/// One binary operator at one precedence level.
+pub(super) struct BinaryRow {
+    pub token: TokenKind,
+    pub level: u8,
+    pub op: BinOp,
+    pub closes_angle: bool,
+}
+
+#[rustfmt::skip]
+pub(super) const BINARY: &[BinaryRow] = &[
+    BinaryRow { token: tt![|], level: 7, op: BinOp::BitOr, closes_angle: false },
+    BinaryRow { token: tt![^], level: 8, op: BinOp::BitXor, closes_angle: false },
+    BinaryRow { token: tt![&], level: 9, op: BinOp::BitAnd, closes_angle: false },
+    BinaryRow { token: tt![<<], level: 10, op: BinOp::Shl, closes_angle: false },
+    BinaryRow { token: tt![>>], level: 10, op: BinOp::Shr, closes_angle: true },
+    BinaryRow { token: tt![+], level: 11, op: BinOp::Add, closes_angle: false },
+    BinaryRow { token: tt![-], level: 11, op: BinOp::Sub, closes_angle: false },
+    BinaryRow { token: tt![++], level: 11, op: BinOp::Concat, closes_angle: false },
+    BinaryRow { token: tt![*], level: 12, op: BinOp::Mul, closes_angle: false },
+    BinaryRow { token: tt![/], level: 12, op: BinOp::Div, closes_angle: false },
+    BinaryRow { token: tt![%], level: 12, op: BinOp::Rem, closes_angle: false },
+];
+
+/// What a comparison-level token builds: a binary comparison, or `is`.
+#[derive(Clone, Copy)]
+pub(super) enum Comparison {
+    Bin(BinOp),
+    Is,
+}
+
+/// One non-chaining comparison operator.
+pub(super) struct ComparisonRow {
+    pub token: TokenKind,
+    pub op: Comparison,
+    pub closes_angle: bool,
+}
+
+#[rustfmt::skip]
+pub(super) const COMPARISON: &[ComparisonRow] = &[
+    ComparisonRow { token: tt![==], op: Comparison::Bin(BinOp::Eq), closes_angle: false },
+    ComparisonRow { token: tt![!=], op: Comparison::Bin(BinOp::Ne), closes_angle: false },
+    ComparisonRow { token: tt![<], op: Comparison::Bin(BinOp::Lt), closes_angle: false },
+    ComparisonRow { token: tt![<=], op: Comparison::Bin(BinOp::Le), closes_angle: false },
+    ComparisonRow { token: tt![>], op: Comparison::Bin(BinOp::Gt), closes_angle: true },
+    ComparisonRow { token: tt![>=], op: Comparison::Bin(BinOp::Ge), closes_angle: true },
+    ComparisonRow { token: tt![is], op: Comparison::Is, closes_angle: false },
+];
+
+/// One compound assignment `lhs op= rhs`, which applies `op`.
+pub(super) struct CompoundRow {
+    pub token: TokenKind,
+    pub op: BinOp,
+    pub closes_angle: bool,
+}
+
+#[rustfmt::skip]
+pub(super) const COMPOUND: &[CompoundRow] = &[
+    CompoundRow { token: tt![+=], op: BinOp::Add, closes_angle: false },
+    CompoundRow { token: tt![-=], op: BinOp::Sub, closes_angle: false },
+    CompoundRow { token: tt![*=], op: BinOp::Mul, closes_angle: false },
+    CompoundRow { token: tt![/=], op: BinOp::Div, closes_angle: false },
+    CompoundRow { token: tt![%=], op: BinOp::Rem, closes_angle: false },
+    CompoundRow { token: tt![&=], op: BinOp::BitAnd, closes_angle: false },
+    CompoundRow { token: tt![|=], op: BinOp::BitOr, closes_angle: false },
+    CompoundRow { token: tt![^=], op: BinOp::BitXor, closes_angle: false },
+    CompoundRow { token: tt![<<=], op: BinOp::Shl, closes_angle: false },
+    CompoundRow { token: tt![>>=], op: BinOp::Shr, closes_angle: true },
+];
+
+/// The binary operator `token` builds at `level`, if any. `in_angles` is
+/// true inside `<...>`, where angle-closing tokens are not operators.
+pub(super) fn binary(token: TokenKind, level: u8, in_angles: bool) -> Option<BinOp> {
+    BINARY
+        .iter()
+        .find(|row| (row.token == token) && (row.level == level) && !(row.closes_angle && in_angles))
+        .map(|row| row.op)
+}
+
+/// The comparison `token` builds, if any.
+pub(super) fn comparison(token: TokenKind, in_angles: bool) -> Option<Comparison> {
+    COMPARISON
+        .iter()
+        .find(|row| (row.token == token) && !(row.closes_angle && in_angles))
+        .map(|row| row.op)
+}
+
+/// The operator a compound assignment `token` applies, if any.
+pub(super) fn compound(token: TokenKind, in_angles: bool) -> Option<BinOp> {
+    COMPOUND
+        .iter()
+        .find(|row| (row.token == token) && !(row.closes_angle && in_angles))
+        .map(|row| row.op)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every binary row sits inside the level range, and no token appears
+    /// twice at one level.
+    #[test]
+    fn binary_rows_are_consistent() {
+        for (i, row) in BINARY.iter().enumerate() {
+            assert!((FIRST_BINARY_LEVEL..=LAST_BINARY_LEVEL).contains(&row.level));
+            for other in &BINARY[(i + 1)..] {
+                assert!(!((other.token == row.token) && (other.level == row.level)));
+            }
+        }
+    }
+
+    #[test]
+    fn angle_closing_tokens_are_not_operators_inside_angles() {
+        assert_eq!(binary(tt![>>], 10, true), None);
+        assert_eq!(binary(tt![>>], 10, false), Some(BinOp::Shr));
+        assert!(comparison(tt![>], true).is_none());
+        assert!(comparison(tt![>=], false).is_some());
+        assert_eq!(compound(tt![>>=], true), None);
+        assert_eq!(compound(tt![<<=], true), Some(BinOp::Shl));
+    }
+}

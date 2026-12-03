@@ -1,1295 +1,1024 @@
-use std::collections::HashMap;
-
-use thiserror::Error;
-
-use crate::syntax::span::Span;
+use std::rc::Rc;
 
 use super::{
-    intern::Idx,
-    mir::{
-        self, AggregateKind, BinOp, BlockId, BodyBuilder, CastKind, ConstVal, Constant, Deferred, Local, LocalDecl,
-        Operand, Place, Projection, Rvalue, StatementKind, TerminatorKind,
-    },
-    thir::{self, CoerceKind, ExprId, ExprKind, PatId, PatKind, StmtId, StmtKind, UseMode, VarId},
-    ty::{TyCtxt, TyId, TyKind},
+    Const, ConstTy, ConstVar, FieldTy, FloatTy, GenericArg, IntTy, Intrinsic, Level, ParamKind, Poly, Pred,
+    SemaErrorKind, TraitRef, Ty, TyKind,
+};
+use crate::{
+    db::{Db, ParsedFile},
+    diagnostics::Diagnostic,
+    resolve::{Builtin, DefId, DefKind, DefResolution, LocalId, Res},
+    syntax::{ast::*, span::Span, symbol::Symbol},
 };
 
-/// The THIR violated a contract the typechecker guarantees.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-#[error("invalid THIR: {0}")]
-pub struct InvalidThir(pub &'static str);
-
-/// Generic MIR for one body, plus the comptime thunks it references through
-/// `Deferred::Thunk`.
-#[derive(Debug)]
-pub struct Lowered {
-    pub body: mir::Body,
-    pub thunks: Vec<mir::Body>,
+/// How a comptime parameter may be used inside types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParamClass {
+    Type,
+    Const(Ty),
+    /// A comptime value of a type that cannot appear in types.
+    Opaque,
 }
 
-pub fn lower(tcx: &TyCtxt, thir: &thir::Body) -> Result<Lowered, InvalidThir> {
-    let mut thunks = Vec::new();
-    let body = lower_fn(tcx, thir, &mut thunks)?;
-    Ok(Lowered { body, thunks })
-}
-
-/// Conservatively true for types that may own memory. Generic parameters and
-/// opaque results are included; their drops become no-ops after
-/// instantiation when the concrete type owns nothing.
-pub fn may_need_drop(tcx: &TyCtxt, ty: TyId) -> bool {
-    match tcx.kind(ty) {
-        TyKind::Bool
-        | TyKind::Int(_)
-        | TyKind::Float(_)
-        | TyKind::Char
-        | TyKind::Str
-        | TyKind::Void
-        | TyKind::Never
-        | TyKind::Type { .. }
-        | TyKind::Ref { .. }
-        | TyKind::Fn { .. }
-        | TyKind::Enum { .. }
-        | TyKind::Slice(_)
-        | TyKind::Infer(_)
-        | TyKind::Error => false,
-        TyKind::Optional(inner) => may_need_drop(tcx, *inner),
-        TyKind::Array { elem, .. } => may_need_drop(tcx, *elem),
-        TyKind::Struct(fields) | TyKind::Union(fields) => fields.iter().any(|field| may_need_drop(tcx, field.ty)),
-        TyKind::Ptr(_) | TyKind::Adt { .. } | TyKind::Param(_) | TyKind::Opaque { .. } => true,
+impl ParamClass {
+    pub(crate) fn of(kind: &ParamKind) -> ParamClass {
+        match kind {
+            ParamKind::Type(_) => ParamClass::Type,
+            ParamKind::Const(ty) => ParamClass::Const(*ty),
+        }
     }
 }
 
-fn lower_fn(tcx: &TyCtxt, thir: &thir::Body, thunks: &mut Vec<mir::Body>) -> Result<mir::Body, InvalidThir> {
-    let Some(root) = thir.root else {
-        return Err(InvalidThir("body has no root expression"));
-    };
-    let args = thir
-        .params
-        .iter()
-        .map(|var| {
-            let data = &thir[*var];
-            LocalDecl {
-                ty: data.ty,
-                mutable: data.mutable,
-                name: Some(data.name),
-                span: data.span,
+/// Evaluates the type-level expressions of one definition.
+pub(crate) struct Lowerer<'db> {
+    pub db: &'db mut Db,
+    pub def: DefId,
+    pub file: Rc<ParsedFile>,
+    pub res: Rc<DefResolution>,
+    /// The classes of `def`'s own generic parameters while `generics(def)`
+    /// is being computed, so references among them need no query.
+    pub own_classes: Option<Vec<ParamClass>>,
+    /// The function's comptime value parameters lowered so far.
+    pub value_params: Vec<(LocalId, u32, ParamClass)>,
+    /// The enum whose variants are being evaluated, with the variants so far.
+    pub enum_ctx: Option<(DefId, Vec<(Symbol, i128)>)>,
+    /// Lowering the self type of the impl `def`, where `Self` is an error.
+    pub in_impl_head: bool,
+    /// The self type of the impl `def`, once lowered, so `Self` in its trait
+    /// reference and predicates does not ask for the header being computed.
+    pub impl_self: Option<Ty>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Whether a type may be the type of a const parameter.
+pub(crate) fn const_param_ty(db: &mut Db, ty: Ty) -> Option<ConstTy> {
+    match db.ty(ty).clone() {
+        TyKind::Int(int) => Some(ConstTy::Int(Some(int))),
+        TyKind::Bool => Some(ConstTy::Bool),
+        TyKind::Char => Some(ConstTy::Char),
+        TyKind::Adt { def, args } if args.is_empty() && db.def(def).kind == DefKind::Enum => Some(ConstTy::Enum(def)),
+        _ => None,
+    }
+}
+
+impl<'db> Lowerer<'db> {
+    pub(crate) fn new(db: &'db mut Db, def: DefId) -> Self {
+        let data = db.def(def).clone();
+        let file = db.file_ast(data.file);
+        let res = db.resolve_def(def);
+        Lowerer {
+            db,
+            def,
+            file,
+            res,
+            own_classes: None,
+            value_params: Vec::new(),
+            enum_ctx: None,
+            in_impl_head: false,
+            impl_self: None,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    pub(crate) fn ast(&self) -> Rc<ParsedFile> {
+        self.file.clone()
+    }
+
+    pub(crate) fn error(&mut self, span: Span, kind: SemaErrorKind) {
+        let file = self.file.file;
+        self.diagnostics.push(Diagnostic::sema(file, span, kind));
+    }
+
+    fn text(&self, symbol: Symbol) -> String {
+        self.db.name(symbol).to_string()
+    }
+
+    fn ty(&mut self, kind: TyKind) -> Ty {
+        self.db.intern_ty(kind)
+    }
+
+    fn describe(&self, level: &Level) -> String {
+        match level {
+            Level::Type(ty) => format!("the type `{}`", self.db.display_ty(*ty)),
+            Level::Const(value, _) => format!("the constant `{}`", self.db.display_const(value)),
+            Level::Ctor(def) => format!("`{}`, which needs arguments", self.db.def_name(*def)),
+            Level::IntrinsicCtor(_) => "a container that needs an element type".to_string(),
+            Level::Trait(def) => format!("the trait `{}`", self.db.def_name(*def)),
+            Level::TraitRef(trait_ref) => format!("the trait `{}`", self.db.display_trait_ref(trait_ref)),
+            Level::Fn(def) => format!("the function `{}`", self.db.def_name(*def)),
+            Level::Error => "an error".to_string(),
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Names
+
+    fn class_of(&mut self, owner: DefId, index: u32) -> ParamClass {
+        if owner == self.def
+            && let Some(classes) = &self.own_classes
+        {
+            return classes.get(index as usize).copied().unwrap_or(ParamClass::Type);
+        }
+        let generics = self.db.generics(owner);
+        generics
+            .params
+            .get(index as usize)
+            .map_or(ParamClass::Type, |p| ParamClass::of(&p.kind))
+    }
+
+    fn param_level(&mut self, var: ConstVar, class: ParamClass, name: &str, span: Span) -> Level {
+        match class {
+            ParamClass::Type => {
+                let ty = self.ty(TyKind::Param(var));
+                Level::Type(ty)
             }
-        })
-        .collect();
-    let ret = LocalDecl {
-        ty: thir.ret_ty,
-        mutable: true,
-        name: None,
-        span: thir.span,
-    };
-    let builder = BodyBuilder::new(ret, args, thir.span);
-    let mut lowerer = Lowerer::new(tcx, thir, builder, thunks);
-    lowerer.scopes.push(Scope::default());
-    for (index, var) in thir.params.iter().enumerate() {
-        let local = Local::from_usize(index + 1);
-        lowerer.vars.insert(*var, local);
-        lowerer.register(local, thir[*var].ty);
-    }
-    let block = lowerer.into_dest(BlockId::ENTRY, Place::local(Local::RETURN), root)?;
-    let block = lowerer.exit_scopes(block, 0, thir.span);
-    lowerer.builder.terminate(block, TerminatorKind::Return, thir.span);
-    Ok(lowerer.finish())
-}
-
-#[derive(Debug, Default)]
-struct Scope {
-    /// Locals to drop and end, in declaration order.
-    locals: Vec<(Local, TyId)>,
-}
-
-#[derive(Clone, Debug)]
-struct LoopCtx {
-    expr: ExprId,
-    dest: Place,
-    ty: TyId,
-    head: BlockId,
-    exit: BlockId,
-    /// Scope depth at loop entry; exits drop everything deeper.
-    depth: usize,
-}
-
-#[derive(Clone, Debug)]
-enum TestKind {
-    /// `place == value`
-    Eq { value: ConstVal, ty: TyId },
-    Range {
-        lo: ConstVal,
-        hi: ConstVal,
-        inclusive: bool,
-        ty: TyId,
-    },
-    /// Union active field, or optional null (0) and non-null (1).
-    Discriminant(u64),
-}
-
-#[derive(Clone, Debug)]
-struct Test {
-    path: Vec<Projection>,
-    kind: TestKind,
-}
-
-/// One or-free alternative of a pattern: tests to run, then bindings to make.
-#[derive(Clone, Debug, Default)]
-struct Candidate {
-    tests: Vec<Test>,
-    bindings: Vec<(VarId, Vec<Projection>, UseMode)>,
-}
-
-struct Lowerer<'a, 't> {
-    tcx: &'a TyCtxt,
-    thir: &'a thir::Body,
-    builder: BodyBuilder,
-    block_count: usize,
-    vars: HashMap<VarId, Local>,
-    scopes: Vec<Scope>,
-    loops: Vec<LoopCtx>,
-    thunks: &'t mut Vec<mir::Body>,
-}
-
-fn constant(ty: TyId, value: ConstVal) -> Operand {
-    Operand::Const(Constant { ty, value })
-}
-
-fn extend_place(place: &Place, path: &[Projection]) -> Place {
-    let mut place = place.clone();
-    place.projection.extend_from_slice(path);
-    place
-}
-
-fn product(left: Vec<Candidate>, right: Vec<Candidate>) -> Vec<Candidate> {
-    let mut out = Vec::with_capacity(left.len() * right.len());
-    for a in &left {
-        for b in &right {
-            let mut merged = a.clone();
-            merged.tests.extend(b.tests.iter().cloned());
-            merged.bindings.extend(b.bindings.iter().cloned());
-            out.push(merged);
-        }
-    }
-    out
-}
-
-impl<'a, 't> Lowerer<'a, 't> {
-    fn new(tcx: &'a TyCtxt, thir: &'a thir::Body, builder: BodyBuilder, thunks: &'t mut Vec<mir::Body>) -> Self {
-        Self {
-            tcx,
-            thir,
-            builder,
-            block_count: 1,
-            vars: HashMap::new(),
-            scopes: Vec::new(),
-            loops: Vec::new(),
-            thunks,
-        }
-    }
-
-    fn finish(mut self) -> mir::Body {
-        for index in 0..self.block_count {
-            let block = BlockId::from_usize(index);
-            if !self.builder.is_terminated(block) {
-                self.builder
-                    .terminate(block, TerminatorKind::Unreachable, Span::default());
-            }
-        }
-        self.builder.finish()
-    }
-
-    // -- blocks, locals, and scopes ------------------------------------------
-
-    fn new_block(&mut self) -> BlockId {
-        self.block_count += 1;
-        self.builder.block()
-    }
-
-    fn goto(&mut self, from: BlockId, to: BlockId, span: Span) {
-        self.builder.terminate(from, TerminatorKind::Goto(to), span);
-    }
-
-    fn switch(&mut self, block: BlockId, discr: Operand, zero: BlockId, otherwise: BlockId, span: Span) {
-        self.builder.terminate(
-            block,
-            TerminatorKind::SwitchInt { discr, targets: vec![(0, zero)], otherwise },
-            span,
-        );
-    }
-
-    fn register(&mut self, local: Local, ty: TyId) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.locals.push((local, ty));
-        }
-    }
-
-    fn temp(&mut self, ty: TyId, span: Span) -> Local {
-        let local = self.builder.local(LocalDecl { ty, mutable: true, name: None, span });
-        self.register(local, ty);
-        local
-    }
-
-    fn var_local(&self, var: VarId) -> Result<Local, InvalidThir> {
-        match self.vars.get(&var) {
-            Some(local) => Ok(*local),
-            None => Err(InvalidThir("variable used before it is bound")),
-        }
-    }
-
-    /// Returns the local for `var`, creating it in the current scope on first use.
-    /// Or-pattern alternatives binding the same variable share one local.
-    fn bind_var(&mut self, var: VarId) -> Local {
-        if let Some(local) = self.vars.get(&var) {
-            return *local;
-        }
-        let thir = self.thir;
-        let data = &thir[var];
-        let local = self.builder.local(LocalDecl {
-            ty: data.ty,
-            mutable: data.mutable,
-            name: Some(data.name),
-            span: data.span,
-        });
-        self.register(local, data.ty);
-        self.vars.insert(var, local);
-        local
-    }
-
-    /// Drops and ends every local in scopes `depth..`, innermost first,
-    /// without popping them. Used for both normal exits and early exits.
-    fn exit_scopes(&mut self, mut block: BlockId, depth: usize, span: Span) -> BlockId {
-        let pending: Vec<(Local, TyId)> = self.scopes[depth.min(self.scopes.len())..]
-            .iter()
-            .rev()
-            .flat_map(|scope| scope.locals.iter().rev().copied())
-            .collect();
-        for (local, ty) in pending {
-            if may_need_drop(self.tcx, ty) {
-                let next = self.new_block();
-                self.builder.terminate(
-                    block,
-                    TerminatorKind::Drop { place: Place::local(local), target: next },
-                    span,
-                );
-                block = next;
-            }
-            self.builder.push(block, StatementKind::StorageDead(local), span);
-        }
-        block
-    }
-
-    fn pop_scope(&mut self, block: BlockId, span: Span) -> BlockId {
-        let depth = self.scopes.len().saturating_sub(1);
-        let block = self.exit_scopes(block, depth, span);
-        self.scopes.pop();
-        block
-    }
-
-    fn assign_void(&mut self, block: BlockId, dest: Place, ty: TyId, span: Span) -> Result<(), InvalidThir> {
-        match self.tcx.kind(ty) {
-            TyKind::Void => {
-                self.builder
-                    .assign(block, dest, Rvalue::Use(constant(ty, ConstVal::Void)), span);
-                Ok(())
-            }
-            TyKind::Never => Ok(()),
-            _ => Err(InvalidThir("value-less expression of a non-void type")),
-        }
-    }
-
-    // -- comptime thunks -----------------------------------------------------
-
-    fn lower_thunk(&mut self, expr: ExprId) -> Result<u32, InvalidThir> {
-        let thir = self.thir;
-        let data = &thir[expr];
-        let ret = LocalDecl {
-            ty: data.ty,
-            mutable: true,
-            name: None,
-            span: data.span,
-        };
-        let builder = BodyBuilder::new(ret, Vec::new(), data.span);
-        let mut child = Lowerer::new(self.tcx, thir, builder, &mut *self.thunks);
-        child.scopes.push(Scope::default());
-        let block = child.into_dest(BlockId::ENTRY, Place::local(Local::RETURN), expr)?;
-        let block = child.exit_scopes(block, 0, data.span);
-        child.builder.terminate(block, TerminatorKind::Return, data.span);
-        let body = child.finish();
-        let Ok(index) = u32::try_from(self.thunks.len()) else {
-            return Err(InvalidThir("too many comptime thunks in one body"));
-        };
-        self.thunks.push(body);
-        Ok(index)
-    }
-
-    // -- places and operands -------------------------------------------------
-
-    fn as_place(&mut self, block: BlockId, expr_id: ExprId) -> Result<(BlockId, Place), InvalidThir> {
-        let thir = self.thir;
-        let expr = &thir[expr_id];
-        match &expr.kind {
-            ExprKind::Var(var) => Ok((block, Place::local(self.var_local(*var)?))),
-            ExprKind::Deref(inner) => {
-                let (block, place) = self.as_place(block, *inner)?;
-                Ok((block, place.project(Projection::Deref)))
-            }
-            ExprKind::Field { base, index } => {
-                let (block, place) = self.as_place(block, *base)?;
-                Ok((block, place.project(Projection::Field(*index))))
-            }
-            ExprKind::Index { base, index } => {
-                let (block, place) = self.as_place(block, *base)?;
-                let (block, operand) = self.as_operand(block, *index)?;
-                let index_local = self.temp(thir[*index].ty, expr.span);
-                self.builder
-                    .assign(block, Place::local(index_local), Rvalue::Use(operand), expr.span);
-                Ok((block, place.project(Projection::Index(index_local))))
-            }
-            _ => {
-                let local = self.temp(expr.ty, expr.span);
-                let block = self.into_dest(block, Place::local(local), expr_id)?;
-                Ok((block, Place::local(local)))
+            ParamClass::Const(ty) => match const_param_ty(self.db, ty) {
+                Some(ConstTy::Int(int)) => Level::Const(Const::Int(Poly::var(var)), ConstTy::Int(int)),
+                Some(const_ty) => Level::Const(Const::Param(var), const_ty),
+                None => Level::Error,
+            },
+            ParamClass::Opaque => {
+                self.error(span, SemaErrorKind::NeedsInterpreter { what: format!("`{name}`") });
+                Level::Error
             }
         }
     }
 
-    fn as_operand(&mut self, block: BlockId, expr_id: ExprId) -> Result<(BlockId, Operand), InvalidThir> {
-        let (block, rvalue) = self.as_rvalue(block, expr_id)?;
-        match rvalue {
-            Rvalue::Use(operand) => Ok((block, operand)),
-            other => {
-                let thir = self.thir;
-                let expr = &thir[expr_id];
-                let local = self.temp(expr.ty, expr.span);
-                self.builder.assign(block, Place::local(local), other, expr.span);
-                Ok((block, Operand::Move(Place::local(local))))
-            }
-        }
-    }
-
-    fn operands(&mut self, mut block: BlockId, exprs: &[ExprId]) -> Result<(BlockId, Vec<Operand>), InvalidThir> {
-        let mut operands = Vec::with_capacity(exprs.len());
-        for expr in exprs {
-            let (next, operand) = self.as_operand(block, *expr)?;
-            block = next;
-            operands.push(operand);
-        }
-        Ok((block, operands))
-    }
-
-    /// Lowers expressions that map to a single rvalue. Anything else is
-    /// evaluated into a temporary that is then moved.
-    fn as_rvalue(&mut self, block: BlockId, expr_id: ExprId) -> Result<(BlockId, Rvalue), InvalidThir> {
-        let thir = self.thir;
-        let expr = &thir[expr_id];
-        let (ty, span) = (expr.ty, expr.span);
-        match &expr.kind {
-            ExprKind::Const(value) => Ok((block, Rvalue::Use(constant(ty, value.clone())))),
-            ExprKind::Comptime(inner) => {
-                let index = self.lower_thunk(*inner)?;
-                let value = ConstVal::Deferred(Deferred::Thunk { owner: thir.owner, index });
-                Ok((block, Rvalue::Use(constant(ty, value))))
-            }
-            ExprKind::Predicate(predicate) => {
-                let value = ConstVal::Deferred(Deferred::Predicate(predicate.clone()));
-                Ok((block, Rvalue::Use(constant(ty, value))))
-            }
-            ExprKind::Use { place, mode } => {
-                let (block, place) = self.as_place(block, *place)?;
-                let operand = match mode {
-                    UseMode::Copy => Operand::Copy(place),
-                    UseMode::Move => Operand::Move(place),
+    fn res_level(&mut self, res: Res, span: Span) -> Level {
+        match res {
+            Res::Builtin(builtin) => {
+                let kind = match builtin {
+                    Builtin::Bool => TyKind::Bool,
+                    Builtin::Char => TyKind::Char,
+                    Builtin::Void => TyKind::Void,
+                    Builtin::Never => TyKind::Never,
+                    Builtin::I8 => TyKind::Int(IntTy::I8),
+                    Builtin::I16 => TyKind::Int(IntTy::I16),
+                    Builtin::I32 => TyKind::Int(IntTy::I32),
+                    Builtin::I64 | Builtin::Int => TyKind::Int(IntTy::I64),
+                    Builtin::U8 => TyKind::Int(IntTy::U8),
+                    Builtin::U16 => TyKind::Int(IntTy::U16),
+                    Builtin::U32 => TyKind::Int(IntTy::U32),
+                    Builtin::U64 | Builtin::Uint => TyKind::Int(IntTy::U64),
+                    Builtin::F32 => TyKind::Float(FloatTy::F32),
+                    Builtin::F64 | Builtin::Float => TyKind::Float(FloatTy::F64),
+                    Builtin::Str => TyKind::Str,
+                    Builtin::Any => TyKind::Dyn(Vec::new()),
+                    Builtin::String => TyKind::Intrinsic { kind: Intrinsic::String, args: Vec::new() },
+                    Builtin::Vec => return Level::IntrinsicCtor(Intrinsic::Vec),
                 };
-                Ok((block, Rvalue::Use(operand)))
+                Level::Type(self.ty(kind))
             }
-            ExprKind::Ref { mutable, place } => {
-                let (block, place) = self.as_place(block, *place)?;
-                Ok((block, Rvalue::Ref { mutable: *mutable, place }))
+            Res::Def(def) => {
+                let data = self.db.def(def).clone();
+                let name = self.db.def_name(def);
+                match data.kind {
+                    DefKind::Struct | DefKind::Union | DefKind::Enum => {
+                        if self.db.generics(def).params.is_empty() {
+                            Level::Type(self.ty(TyKind::Adt { def, args: Vec::new() }))
+                        } else {
+                            Level::Ctor(def)
+                        }
+                    }
+                    DefKind::Trait => Level::Trait(def),
+                    DefKind::Fn => Level::Fn(def),
+                    DefKind::Const => match self.db.const_level(def) {
+                        Ok(value) => value.level.clone(),
+                        Err(_) => {
+                            self.error(span, SemaErrorKind::ConstCycle { name });
+                            Level::Error
+                        }
+                    },
+                    DefKind::Global => {
+                        self.error(span, SemaErrorKind::RuntimeValue { name });
+                        Level::Error
+                    }
+                    DefKind::Module | DefKind::Impl => {
+                        self.error(span, SemaErrorKind::NotTypeLevel { what: format!("module `{name}`") });
+                        Level::Error
+                    }
+                }
             }
-            ExprKind::Binary { op, lhs, rhs } => {
-                let (block, lhs) = self.as_operand(block, *lhs)?;
-                let (block, rhs) = self.as_operand(block, *rhs)?;
-                Ok((block, Rvalue::Binary(*op, lhs, rhs)))
+            Res::Generic { owner, index } => {
+                let class = self.class_of(owner, index);
+                self.param_level(ConstVar::Generic { owner, index }, class, "parameter", span)
             }
-            ExprKind::Unary { op, operand } => {
-                let (block, operand) = self.as_operand(block, *operand)?;
-                Ok((block, Rvalue::Unary(*op, operand)))
+            Res::Local(local) => {
+                let name = self.text(self.res.locals[local.index()].name.name);
+                match self.value_params.iter().find(|(l, _, _)| *l == local).copied() {
+                    Some((_, index, class)) => {
+                        self.param_level(ConstVar::Param { owner: self.def, index }, class, &name, span)
+                    }
+                    None => {
+                        self.error(span, SemaErrorKind::RuntimeValue { name });
+                        Level::Error
+                    }
+                }
             }
-            ExprKind::Cast { kind, operand } => {
-                let (block, operand) = self.as_operand(block, *operand)?;
-                Ok((block, Rvalue::Cast(*kind, operand, ty)))
-            }
-            ExprKind::Coerce { kind, operand } if *kind != CoerceKind::NeverToAny => {
-                let (block, operand) = self.as_operand(block, *operand)?;
-                let rvalue = match kind {
-                    CoerceKind::PtrToRef => Rvalue::Cast(CastKind::PtrToRef, operand, ty),
-                    CoerceKind::ArrayToSlice => Rvalue::Cast(CastKind::ArrayToSlice, operand, ty),
-                    _ => Rvalue::Aggregate(AggregateKind::Some { ty }, vec![operand]),
+            Res::SelfType(owner) => self.self_level(owner, span),
+        }
+    }
+
+    fn self_level(&mut self, owner: DefId, span: Span) -> Level {
+        match self.db.def(owner).kind {
+            DefKind::Struct | DefKind::Union | DefKind::Enum => {
+                let count = match (&self.own_classes, owner == self.def) {
+                    (Some(classes), true) => classes.len(),
+                    _ => self.db.generics(owner).params.len(),
                 };
-                Ok((block, rvalue))
+                let mut args = Vec::with_capacity(count);
+                for index in 0..(count as u32) {
+                    let var = ConstVar::Generic { owner, index };
+                    let class = self.class_of(owner, index);
+                    args.push(match self.param_level(var, class, "parameter", span) {
+                        Level::Type(ty) => GenericArg::Type(ty),
+                        Level::Const(value, _) => GenericArg::Const(value),
+                        _ => GenericArg::Const(Const::Error),
+                    });
+                }
+                Level::Type(self.ty(TyKind::Adt { def: owner, args }))
             }
-            ExprKind::StructLit { fields } => {
-                let (block, operands) = self.operands(block, fields)?;
-                Ok((block, Rvalue::Aggregate(AggregateKind::Struct { ty }, operands)))
+            DefKind::Trait => Level::Type(self.ty(TyKind::TraitSelf(owner))),
+            DefKind::Impl => {
+                if self.in_impl_head && owner == self.def {
+                    self.error(span, SemaErrorKind::SelfInImplHead);
+                    return Level::Error;
+                }
+                if owner == self.def
+                    && let Some(ty) = self.impl_self
+                {
+                    return Level::Type(ty);
+                }
+                Level::Type(self.db.impl_header(owner).self_ty)
             }
-            ExprKind::UnionLit { field, value } => {
-                let (block, operand) = self.as_operand(block, *value)?;
-                Ok((
-                    block,
-                    Rvalue::Aggregate(AggregateKind::Union { ty, field: *field }, vec![operand]),
-                ))
+            _ => Level::Error,
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Expressions
+
+    pub(crate) fn eval(&mut self, expr: ExprId) -> Level {
+        let file = self.ast();
+        let ast = &file.ast;
+        let span = ast[expr].span;
+        if let Some(&res) = self.res.names.get(&expr) {
+            return self.res_level(res, span);
+        }
+        match &ast[expr].kind {
+            ExprKind::Name(_) | ExprKind::SelfType | ExprKind::Error => Level::Error,
+            ExprKind::Paren(inner) => self.eval(*inner),
+            ExprKind::Lit(lit) => match *lit {
+                Lit::Int(value) => Level::Const(Const::Int(Poly::constant(i128::from(value))), ConstTy::Int(None)),
+                Lit::Bool(value) => Level::Const(Const::Bool(value), ConstTy::Bool),
+                Lit::Char(value) => Level::Const(Const::Char(value), ConstTy::Char),
+                Lit::Float(_) | Lit::Str(_) | Lit::Null => {
+                    let what = format!("`{}`", ast[expr].span.text(&self.db.sources.get(file.file).text));
+                    self.error(span, SemaErrorKind::NotTypeLevel { what });
+                    Level::Error
+                }
+            },
+            ExprKind::Path { base, name } => {
+                let (base, name) = (*base, *name);
+                match self.eval(base) {
+                    Level::Type(ty) => {
+                        if let TyKind::Adt { def, .. } = self.db.ty(ty).clone()
+                            && self.db.def(def).kind == DefKind::Enum
+                        {
+                            return self.enum_variant(def, name);
+                        }
+                        Level::Type(self.ty(TyKind::Projection { base: ty, name: name.name }))
+                    }
+                    Level::Error => Level::Error,
+                    other => {
+                        let found = self.describe(&other);
+                        self.error(span, SemaErrorKind::ExpectedType { found });
+                        Level::Error
+                    }
+                }
             }
+            ExprKind::EnumLit(name) => {
+                let name = self.text(name.name);
+                self.error(span, SemaErrorKind::UninferredEnumLit { name });
+                Level::Error
+            }
+            ExprKind::Unary { op, operand } => self.unary(*op, *operand, span),
+            ExprKind::Binary { op, lhs, rhs } => self.binary(*op, *lhs, *rhs, span),
+            ExprKind::Cast { expr: inner, ty } => self.cast(*inner, *ty, span),
             ExprKind::Array(elems) => {
-                let TyKind::Array { elem, .. } = self.tcx.kind(ty) else {
-                    return Err(InvalidThir("array literal of a non-array type"));
-                };
-                let elem = *elem;
-                let (block, operands) = self.operands(block, elems)?;
-                Ok((block, Rvalue::Aggregate(AggregateKind::Array { elem }, operands)))
+                if elems.len() == 1 {
+                    let elem = self.expect_type(elems[0]);
+                    return Level::Type(self.ty(TyKind::Slice(elem)));
+                }
+                self.error(
+                    span,
+                    SemaErrorKind::NeedsInterpreter { what: "an array value".to_string() },
+                );
+                Level::Error
             }
-            ExprKind::ArrayRepeat { value, count } => {
-                let (block, operand) = self.as_operand(block, *value)?;
-                Ok((block, Rvalue::Repeat(operand, *count)))
+            ExprKind::ArrayRepeat { elem, len } => {
+                let (elem, len) = (*elem, *len);
+                match self.eval(elem) {
+                    Level::Type(elem_ty) => {
+                        let int = self.ty(TyKind::Int(IntTy::I64));
+                        let length = self.eval_const(len, int);
+                        if let Const::Int(poly) = &length
+                            && poly.as_constant().is_some_and(|value| value < 0)
+                        {
+                            let len_span = ast[len].span;
+                            self.error(len_span, SemaErrorKind::NegativeLength);
+                        }
+                        Level::Type(self.ty(TyKind::Array(elem_ty, length)))
+                    }
+                    Level::Error => Level::Error,
+                    _ => {
+                        self.error(
+                            span,
+                            SemaErrorKind::NeedsInterpreter { what: "an array value".to_string() },
+                        );
+                        Level::Error
+                    }
+                }
+            }
+            ExprKind::FnType { params, ret } => {
+                let params: Vec<Ty> = params.iter().map(|&p| self.expect_type(p)).collect();
+                let ret = match ret {
+                    Some(ret) => self.expect_type(*ret),
+                    None => self.ty(TyKind::Void),
+                };
+                Level::Type(self.ty(TyKind::Fn { params, ret }))
+            }
+            ExprKind::StructType { fields } => {
+                let fields = self.anon_fields(fields, false);
+                Level::Type(self.ty(TyKind::Struct(fields)))
+            }
+            ExprKind::UnionType { fields } => {
+                let fields = self.anon_fields(fields, true);
+                Level::Type(self.ty(TyKind::Union(fields)))
+            }
+            ExprKind::EnumType { backing, variants } => {
+                let (backing, variants) = self.variants(None, *backing, variants);
+                let variants = variants.into_iter().map(|(name, value, _)| (name, value)).collect();
+                Level::Type(self.ty(TyKind::Enum { backing, variants }))
+            }
+            ExprKind::TypeType { bounds } => {
+                let bounds = match bounds {
+                    Some(bounds) => self.bounds(bounds),
+                    None => Vec::new(),
+                };
+                Level::Type(self.ty(TyKind::Type(bounds)))
+            }
+            ExprKind::Call { callee, inferred, args } => self.call(*callee, inferred.is_some(), args, span),
+            ExprKind::Builtin { name, .. } => {
+                let what = format!("`@{}`", self.text(name.name));
+                self.error(span, SemaErrorKind::NeedsInterpreter { what });
+                Level::Error
+            }
+            ExprKind::Is { .. } => {
+                self.error(span, SemaErrorKind::NotTypeLevel { what: "an `is` test".to_string() });
+                Level::Error
             }
             _ => {
-                let local = self.temp(ty, span);
-                let block = self.into_dest(block, Place::local(local), expr_id)?;
-                Ok((block, Rvalue::Use(Operand::Move(Place::local(local)))))
+                self.error(
+                    span,
+                    SemaErrorKind::NeedsInterpreter { what: "this expression".to_string() },
+                );
+                Level::Error
             }
         }
     }
 
-    // -- expressions into destinations ---------------------------------------
-
-    /// Evaluates `expr_id` into `dest` and returns the block where execution
-    /// continues. After divergence that block is unreachable.
-    fn into_dest(&mut self, block: BlockId, dest: Place, expr_id: ExprId) -> Result<BlockId, InvalidThir> {
-        let thir = self.thir;
-        let expr = &thir[expr_id];
-        let (ty, span) = (expr.ty, expr.span);
-        match &expr.kind {
-            ExprKind::Var(_) | ExprKind::Deref(_) | ExprKind::Field { .. } | ExprKind::Index { .. } => {
-                Err(InvalidThir("place expression in value position without `Use`"))
-            }
-            ExprKind::UnionRead { base, field } => {
-                let (block, base) = self.as_place(block, *base)?;
-                let discr = self.temp(self.tcx.common.u64, span);
-                self.builder
-                    .assign(block, Place::local(discr), Rvalue::Discriminant(base.clone()), span);
-                let some_block = self.new_block();
-                let null_block = self.new_block();
-                let join = self.new_block();
-                self.builder.terminate(
-                    block,
-                    TerminatorKind::SwitchInt {
-                        discr: Operand::Copy(Place::local(discr)),
-                        targets: vec![(i128::from(*field), some_block)],
-                        otherwise: null_block,
-                    },
-                    span,
-                );
-                self.builder.assign(
-                    some_block,
-                    dest.clone(),
-                    Rvalue::Aggregate(
-                        AggregateKind::Some { ty },
-                        vec![Operand::Copy(base.project(Projection::Field(*field)))],
-                    ),
-                    span,
-                );
-                self.goto(some_block, join, span);
-                self.builder
-                    .assign(null_block, dest, Rvalue::Use(constant(ty, ConstVal::Null)), span);
-                self.goto(null_block, join, span);
-                Ok(join)
-            }
-            ExprKind::And { lhs, rhs } => self.lower_logical(block, dest, *lhs, *rhs, true, ty, span),
-            ExprKind::Or { lhs, rhs } => self.lower_logical(block, dest, *lhs, *rhs, false, ty, span),
-            ExprKind::Coerce { kind: CoerceKind::NeverToAny, operand } => self.into_dest(block, dest, *operand),
-            ExprKind::Call { callee, args } => {
-                let (mut block, operands) = self.operands(block, args)?;
-                let callee = match callee {
-                    thir::Callee::Fn(instance) => mir::Callee::Fn(instance.clone()),
-                    thir::Callee::Intrinsic(intrinsic) => mir::Callee::Intrinsic(*intrinsic),
-                    thir::Callee::Indirect(function) => {
-                        let (next, operand) = self.as_operand(block, *function)?;
-                        block = next;
-                        mir::Callee::Indirect(operand)
-                    }
-                };
-                let next = self.new_block();
-                let target = if matches!(self.tcx.kind(ty), TyKind::Never) { None } else { Some(next) };
-                self.builder.terminate(
-                    block,
-                    TerminatorKind::Call { callee, args: operands, dest, target },
-                    span,
-                );
-                Ok(next)
-            }
-            ExprKind::OptionalMap { scrutinee, payload, body, wrap } => {
-                let scrutinee_local = self.temp(thir[*scrutinee].ty, span);
-                let block = self.into_dest(block, Place::local(scrutinee_local), *scrutinee)?;
-                let discr = self.temp(self.tcx.common.u64, span);
-                self.builder.assign(
-                    block,
-                    Place::local(discr),
-                    Rvalue::Discriminant(Place::local(scrutinee_local)),
-                    span,
-                );
-                let some_block = self.new_block();
-                let null_block = self.new_block();
-                let join = self.new_block();
-                self.switch(block, Operand::Copy(Place::local(discr)), null_block, some_block, span);
-                let payload_local = self.bind_var(*payload);
-                self.builder.assign(
-                    some_block,
-                    Place::local(payload_local),
-                    Rvalue::Use(Operand::Move(
-                        Place::local(scrutinee_local).project(Projection::OptionalPayload),
-                    )),
-                    span,
-                );
-                let end = if *wrap {
-                    let inner = self.temp(thir[*body].ty, span);
-                    let end = self.into_dest(some_block, Place::local(inner), *body)?;
-                    self.builder.assign(
-                        end,
-                        dest.clone(),
-                        Rvalue::Aggregate(AggregateKind::Some { ty }, vec![Operand::Move(Place::local(inner))]),
-                        span,
-                    );
-                    end
-                } else {
-                    self.into_dest(some_block, dest.clone(), *body)?
-                };
-                self.goto(end, join, span);
-                self.builder
-                    .assign(null_block, dest, Rvalue::Use(constant(ty, ConstVal::Null)), span);
-                self.goto(null_block, join, span);
-                Ok(join)
-            }
-            ExprKind::Block { stmts, tail } => {
-                self.scopes.push(Scope::default());
-                let mut block = block;
-                for stmt in stmts {
-                    block = self.lower_stmt(block, *stmt)?;
-                }
-                match tail {
-                    Some(tail) => block = self.into_dest(block, dest, *tail)?,
-                    None => self.assign_void(block, dest, ty, span)?,
-                }
-                Ok(self.pop_scope(block, span))
-            }
-            ExprKind::If { cond, then, else_ } | ExprKind::ComptimeIf { cond, then, else_ } => {
-                let (block, cond) = self.as_operand(block, *cond)?;
-                let then_block = self.new_block();
-                let else_block = self.new_block();
-                let join = self.new_block();
-                self.switch(block, cond, else_block, then_block, span);
-                let end = self.into_dest(then_block, dest.clone(), *then)?;
-                self.goto(end, join, span);
-                let end = match else_ {
-                    Some(else_) => self.into_dest(else_block, dest, *else_)?,
-                    None => {
-                        self.assign_void(else_block, dest, ty, span)?;
-                        else_block
-                    }
-                };
-                self.goto(end, join, span);
-                Ok(join)
-            }
-            ExprKind::Match { scrutinee, arms } => self.lower_match(block, dest, *scrutinee, arms, span),
-            ExprKind::Loop { body } => {
-                let head = self.new_block();
-                let exit = self.new_block();
-                self.goto(block, head, span);
-                self.loops.push(LoopCtx {
-                    expr: expr_id,
-                    dest,
-                    ty,
-                    head,
-                    exit,
-                    depth: self.scopes.len(),
-                });
-                let body_local = self.temp(thir[*body].ty, span);
-                let end = self.into_dest(head, Place::local(body_local), *body);
-                self.loops.pop();
-                let end = end?;
-                self.goto(end, head, span);
-                Ok(exit)
-            }
-            ExprKind::Break { target, value } => {
-                let ctx = self.find_loop(*target)?;
-                let block = match value {
-                    Some(value) => self.into_dest(block, ctx.dest.clone(), *value)?,
-                    None => {
-                        self.assign_void(block, ctx.dest.clone(), ctx.ty, span)?;
-                        block
-                    }
-                };
-                let block = self.exit_scopes(block, ctx.depth, span);
-                self.goto(block, ctx.exit, span);
-                Ok(self.new_block())
-            }
-            ExprKind::Continue { target } => {
-                let ctx = self.find_loop(*target)?;
-                let block = self.exit_scopes(block, ctx.depth, span);
-                self.goto(block, ctx.head, span);
-                Ok(self.new_block())
-            }
-            ExprKind::Return(value) => {
-                let block = match value {
-                    Some(value) => self.into_dest(block, Place::local(Local::RETURN), *value)?,
-                    None => {
-                        self.assign_void(block, Place::local(Local::RETURN), thir.ret_ty, span)?;
-                        block
-                    }
-                };
-                let block = self.exit_scopes(block, 0, span);
-                self.builder.terminate(block, TerminatorKind::Return, span);
-                Ok(self.new_block())
-            }
-            ExprKind::Assign { place, value } => {
-                let (block, operand) = self.as_operand(block, *value)?;
-                let (mut block, target) = self.as_place(block, *place)?;
-                if may_need_drop(self.tcx, thir[*place].ty) {
-                    let next = self.new_block();
-                    self.builder.terminate(
-                        block,
-                        TerminatorKind::Drop { place: target.clone(), target: next },
-                        span,
-                    );
-                    block = next;
-                }
-                self.builder.assign(block, target, Rvalue::Use(operand), span);
-                self.assign_void(block, dest, ty, span)?;
-                Ok(block)
-            }
-            ExprKind::CompoundAssign { op, place, value } => {
-                let (block, operand) = self.as_operand(block, *value)?;
-                let (block, target) = self.as_place(block, *place)?;
-                self.builder.assign(
-                    block,
-                    target.clone(),
-                    Rvalue::Binary(*op, Operand::Copy(target), operand),
-                    span,
-                );
-                self.assign_void(block, dest, ty, span)?;
-                Ok(block)
-            }
-            _ => {
-                let (block, rvalue) = self.as_rvalue(block, expr_id)?;
-                self.builder.assign(block, dest, rvalue, span);
-                Ok(block)
+    fn enum_variant(&mut self, def: DefId, name: Ident) -> Level {
+        let index = match &self.enum_ctx {
+            Some((ctx_def, so_far)) if *ctx_def == def => so_far.iter().position(|(n, _)| *n == name.name),
+            _ => self.db.adt(def).variants.iter().position(|v| v.name == name.name),
+        };
+        match index {
+            Some(variant) => Level::Const(Const::Enum { def, variant: variant as u32 }, ConstTy::Enum(def)),
+            None => {
+                let text = self.text(name.name);
+                let ty = self.db.def_name(def);
+                self.error(name.span, SemaErrorKind::NoSuchVariant { name: text, ty });
+                Level::Error
             }
         }
     }
 
-    fn find_loop(&self, target: ExprId) -> Result<LoopCtx, InvalidThir> {
-        match self.loops.iter().rev().find(|ctx| ctx.expr == target) {
-            Some(ctx) => Ok(ctx.clone()),
-            None => Err(InvalidThir("break or continue outside its target loop")),
+    fn enum_value(&mut self, def: DefId, variant: u32) -> i128 {
+        if let Some((ctx_def, so_far)) = &self.enum_ctx
+            && *ctx_def == def
+        {
+            return so_far.get(variant as usize).map_or(0, |(_, value)| *value);
         }
+        self.db.adt(def).variants.get(variant as usize).map_or(0, |v| v.value)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn lower_logical(
-        &mut self,
-        block: BlockId,
-        dest: Place,
-        lhs: ExprId,
-        rhs: ExprId,
-        is_and: bool,
-        ty: TyId,
-        span: Span,
-    ) -> Result<BlockId, InvalidThir> {
-        let (block, lhs) = self.as_operand(block, lhs)?;
-        let rhs_block = self.new_block();
-        let short_block = self.new_block();
-        let join = self.new_block();
-        if is_and {
-            self.switch(block, lhs, short_block, rhs_block, span);
-        } else {
-            self.switch(block, lhs, rhs_block, short_block, span);
-        }
-        let end = self.into_dest(rhs_block, dest.clone(), rhs)?;
-        self.goto(end, join, span);
-        self.builder.assign(
-            short_block,
-            dest,
-            Rvalue::Use(constant(ty, ConstVal::Bool(!is_and))),
-            span,
-        );
-        self.goto(short_block, join, span);
-        Ok(join)
-    }
-
-    // -- statements ----------------------------------------------------------
-
-    fn lower_stmt(&mut self, block: BlockId, stmt_id: StmtId) -> Result<BlockId, InvalidThir> {
-        let thir = self.thir;
-        let stmt = &thir[stmt_id];
-        match &stmt.kind {
-            StmtKind::Let { pat, init } => match (&thir[*pat].kind, init) {
-                (PatKind::Binding { var, .. }, Some(init)) => {
-                    let local = self.bind_var(*var);
-                    self.into_dest(block, Place::local(local), *init)
-                }
-                (PatKind::Binding { var, .. }, None) => {
-                    self.bind_var(*var);
-                    Ok(block)
-                }
-                (_, Some(init)) => {
-                    let local = self.temp(thir[*pat].ty, stmt.span);
-                    let block = self.into_dest(block, Place::local(local), *init)?;
-                    let candidates = self.flatten(*pat, Vec::new())?;
-                    let [candidate] = candidates.as_slice() else {
-                        return Err(InvalidThir("`let` pattern has alternatives"));
-                    };
-                    if !candidate.tests.is_empty() {
-                        return Err(InvalidThir("`let` pattern is refutable"));
-                    }
-                    self.bind_candidate(block, &Place::local(local), candidate, stmt.span);
-                    Ok(block)
-                }
-                (_, None) => Err(InvalidThir("destructuring `let` without an initializer")),
-            },
-            StmtKind::Expr(expr) => {
-                let local = self.temp(thir[*expr].ty, stmt.span);
-                self.into_dest(block, Place::local(local), *expr)
+    fn anon_fields(&mut self, fields: &[FieldDecl], is_union: bool) -> Vec<FieldTy> {
+        let mut out: Vec<FieldTy> = Vec::new();
+        for field in fields {
+            if let Some(name) = field.name
+                && out.iter().any(|f| f.name == Some(name.name))
+            {
+                let text = self.text(name.name);
+                self.error(name.span, SemaErrorKind::DuplicateMember { name: text });
+                continue;
             }
-        }
-    }
-
-    // -- match ---------------------------------------------------------------
-
-    /// Expands a pattern into or-free candidates with tests along projection paths.
-    fn flatten(&self, pat_id: PatId, path: Vec<Projection>) -> Result<Vec<Candidate>, InvalidThir> {
-        let thir = self.thir;
-        let pat = &thir[pat_id];
-        let single = |test: Test| Candidate { tests: vec![test], bindings: Vec::new() };
-        match &pat.kind {
-            PatKind::Wild => Ok(vec![Candidate::default()]),
-            PatKind::Binding { var, mode } => Ok(vec![Candidate {
-                tests: Vec::new(),
-                bindings: vec![(*var, path, *mode)],
-            }]),
-            PatKind::Const(ConstVal::Null) => Ok(vec![single(Test { path, kind: TestKind::Discriminant(0) })]),
-            PatKind::Const(value) => Ok(vec![single(Test {
-                path,
-                kind: TestKind::Eq { value: value.clone(), ty: pat.ty },
-            })]),
-            PatKind::Range { lo, hi, inclusive } => Ok(vec![single(Test {
-                path,
-                kind: TestKind::Range {
-                    lo: lo.clone(),
-                    hi: hi.clone(),
-                    inclusive: *inclusive,
-                    ty: pat.ty,
-                },
-            })]),
-            PatKind::Struct { fields } => {
-                let mut candidates = vec![Candidate::default()];
-                for field in fields {
-                    let mut field_path = path.clone();
-                    field_path.push(Projection::Field(field.index));
-                    let sub = self.flatten(field.pat, field_path)?;
-                    candidates = product(candidates, sub);
-                }
-                Ok(candidates)
-            }
-            PatKind::Union { field, pat } => {
-                let head = single(Test {
-                    path: path.clone(),
-                    kind: TestKind::Discriminant(u64::from(*field)),
-                });
-                let mut payload_path = path;
-                payload_path.push(Projection::Field(*field));
-                Ok(product(vec![head], self.flatten(*pat, payload_path)?))
-            }
-            PatKind::OptionalSome(inner) => {
-                let head = single(Test {
-                    path: path.clone(),
-                    kind: TestKind::Discriminant(1),
-                });
-                let mut payload_path = path;
-                payload_path.push(Projection::OptionalPayload);
-                Ok(product(vec![head], self.flatten(*inner, payload_path)?))
-            }
-            PatKind::Or(alternatives) => {
-                let mut candidates = Vec::new();
-                for alternative in alternatives {
-                    candidates.extend(self.flatten(*alternative, path.clone())?);
-                }
-                Ok(candidates)
-            }
-            PatKind::Deref(inner) => {
-                let mut inner_path = path;
-                inner_path.push(Projection::Deref);
-                self.flatten(*inner, inner_path)
-            }
-        }
-    }
-
-    /// Emits one test; returns the block reached when it passes.
-    fn emit_test(&mut self, block: BlockId, scrutinee: &Place, test: &Test, fail: BlockId, span: Span) -> BlockId {
-        let place = extend_place(scrutinee, &test.path);
-        let pass = self.new_block();
-        match &test.kind {
-            TestKind::Discriminant(value) => {
-                let discr = self.temp(self.tcx.common.u64, span);
-                self.builder
-                    .assign(block, Place::local(discr), Rvalue::Discriminant(place), span);
-                self.builder.terminate(
-                    block,
-                    TerminatorKind::SwitchInt {
-                        discr: Operand::Copy(Place::local(discr)),
-                        targets: vec![(i128::from(*value), pass)],
-                        otherwise: fail,
-                    },
-                    span,
-                );
-            }
-            TestKind::Eq { value, ty } => {
-                let result = self.temp(self.tcx.common.bool_, span);
-                self.builder.assign(
-                    block,
-                    Place::local(result),
-                    Rvalue::Binary(BinOp::Eq, Operand::Copy(place), constant(*ty, value.clone())),
-                    span,
-                );
-                self.switch(block, Operand::Copy(Place::local(result)), fail, pass, span);
-            }
-            TestKind::Range { lo, hi, inclusive, ty } => {
-                let low = self.temp(self.tcx.common.bool_, span);
-                self.builder.assign(
-                    block,
-                    Place::local(low),
-                    Rvalue::Binary(BinOp::Ge, Operand::Copy(place.clone()), constant(*ty, lo.clone())),
-                    span,
-                );
-                let middle = self.new_block();
-                self.switch(block, Operand::Copy(Place::local(low)), fail, middle, span);
-                let high = self.temp(self.tcx.common.bool_, span);
-                let op = if *inclusive { BinOp::Le } else { BinOp::Lt };
-                self.builder.assign(
-                    middle,
-                    Place::local(high),
-                    Rvalue::Binary(op, Operand::Copy(place), constant(*ty, hi.clone())),
-                    span,
-                );
-                self.switch(middle, Operand::Copy(Place::local(high)), fail, pass, span);
-            }
-        }
-        pass
-    }
-
-    fn bind_candidate(&mut self, block: BlockId, scrutinee: &Place, candidate: &Candidate, span: Span) {
-        for (var, path, mode) in &candidate.bindings {
-            let local = self.bind_var(*var);
-            let place = extend_place(scrutinee, path);
-            let operand = match mode {
-                UseMode::Copy => Operand::Copy(place),
-                UseMode::Move => Operand::Move(place),
+            let ty = match field.ty {
+                Some(ty) => self.expect_type(ty),
+                None if is_union => self.ty(TyKind::Void),
+                None => self.db.error_ty(),
             };
-            self.builder
-                .assign(block, Place::local(local), Rvalue::Use(operand), span);
+            out.push(FieldTy { name: field.name.map(|n| n.name), ty });
+        }
+        out
+    }
+
+    /// Evaluates enum variants in order. `def` names the enum being declared,
+    /// so its variants can refer to earlier ones.
+    pub(crate) fn variants(
+        &mut self,
+        def: Option<DefId>,
+        backing: Option<ExprId>,
+        variants: &[Variant],
+    ) -> (IntTy, Vec<(Symbol, i128, Span)>) {
+        let backing_int = match backing {
+            None => IntTy::I64,
+            Some(expr) => {
+                let ty = self.expect_type(expr);
+                match self.db.ty(ty) {
+                    TyKind::Int(int) => *int,
+                    TyKind::Error => IntTy::I64,
+                    _ => {
+                        let span = self.file.ast[expr].span;
+                        let ty = self.db.display_ty(ty);
+                        self.error(span, SemaErrorKind::EnumBacking { ty });
+                        IntTy::I64
+                    }
+                }
+            }
+        };
+        let backing_ty = self.ty(TyKind::Int(backing_int));
+        let mut out: Vec<(Symbol, i128, Span)> = Vec::new();
+        let mut next: Option<i128> = Some(0);
+        for variant in variants {
+            if out.iter().any(|(n, _, _)| *n == variant.name.name) {
+                let text = self.text(variant.name.name);
+                self.error(variant.name.span, SemaErrorKind::DuplicateMember { name: text });
+                continue;
+            }
+            let value = match variant.value {
+                Some(expr) => {
+                    if let Some(def) = def {
+                        self.enum_ctx = Some((def, out.iter().map(|(n, v, _)| (*n, *v)).collect()));
+                    }
+                    let value = self.eval_const(expr, backing_ty);
+                    self.enum_ctx = None;
+                    match value {
+                        Const::Int(poly) => match poly.as_constant() {
+                            Some(value) => Some(value),
+                            None => {
+                                let span = self.file.ast[expr].span;
+                                self.error(span, SemaErrorKind::SymbolicOperation { op: "an enum value" });
+                                None
+                            }
+                        },
+                        _ => None,
+                    }
+                }
+                None => match next {
+                    Some(value) if backing_int.contains(value) => Some(value),
+                    Some(value) => {
+                        let ty = backing_int.name().to_string();
+                        self.error(
+                            variant.name.span,
+                            SemaErrorKind::ConstOverflow { value: value.to_string(), ty },
+                        );
+                        None
+                    }
+                    None => None,
+                },
+            };
+            let value = value.unwrap_or(0);
+            next = value.checked_add(1);
+            out.push((variant.name.name, value, variant.span));
+        }
+        (backing_int, out)
+    }
+
+    fn call(&mut self, callee: ExprId, has_inferred: bool, args: &[ExprId], span: Span) -> Level {
+        if has_inferred {
+            self.error(
+                span,
+                SemaErrorKind::NotTypeLevel { what: "explicit inference `<...>`".to_string() },
+            );
+        }
+        if self.res.names.get(&callee) == Some(&Res::Builtin(Builtin::Any)) {
+            let bounds = self.bounds(args);
+            return Level::Type(self.ty(TyKind::Dyn(bounds)));
+        }
+        match self.eval(callee) {
+            Level::Ctor(def) => {
+                let args = self.apply(def, args, span);
+                Level::Type(self.ty(TyKind::Adt { def, args }))
+            }
+            Level::IntrinsicCtor(kind) => {
+                let name = match kind {
+                    Intrinsic::Vec => "Vec",
+                    Intrinsic::Pool => "Pool",
+                    Intrinsic::String => "String",
+                };
+                if args.len() != 1 {
+                    let kind = SemaErrorKind::WrongArgCount {
+                        name: name.to_string(),
+                        expected: 1,
+                        found: args.len(),
+                    };
+                    self.error(span, kind);
+                    return Level::Error;
+                }
+                let elem = self.expect_type(args[0]);
+                Level::Type(self.ty(TyKind::Intrinsic { kind, args: vec![elem] }))
+            }
+            Level::Trait(def) => {
+                let args = self.apply(def, args, span);
+                Level::TraitRef(TraitRef { def, args, bindings: Vec::new() })
+            }
+            Level::Fn(def) => {
+                let what = format!("a call to `{}`", self.db.def_name(def));
+                self.error(span, SemaErrorKind::NeedsInterpreter { what });
+                Level::Error
+            }
+            Level::Type(ty) => {
+                let name = self.db.display_ty(ty);
+                self.error(
+                    span,
+                    SemaErrorKind::WrongArgCount { name, expected: 0, found: args.len() },
+                );
+                Level::Error
+            }
+            Level::Error => Level::Error,
+            other => {
+                let found = self.describe(&other);
+                self.error(span, SemaErrorKind::ExpectedType { found });
+                Level::Error
+            }
         }
     }
 
-    fn lower_match(
-        &mut self,
-        block: BlockId,
-        dest: Place,
-        scrutinee: ExprId,
-        arms: &[thir::Arm],
-        span: Span,
-    ) -> Result<BlockId, InvalidThir> {
-        let (block, scrutinee) = self.as_place(block, scrutinee)?;
-        let join = self.new_block();
-        let mut next_test = block;
-        for arm in arms {
-            let body_block = self.new_block();
-            for candidate in self.flatten(arm.pat, Vec::new())? {
-                let fail = self.new_block();
-                let mut current = next_test;
-                for test in &candidate.tests {
-                    current = self.emit_test(current, &scrutinee, test, fail, arm.span);
-                }
-                self.bind_candidate(current, &scrutinee, &candidate, arm.span);
-                match arm.guard {
-                    Some(guard) => {
-                        let (end, guard) = self.as_operand(current, guard)?;
-                        self.switch(end, guard, fail, body_block, arm.span);
-                    }
-                    None => self.goto(current, body_block, arm.span),
-                }
-                next_test = fail;
-            }
-            let end = self.into_dest(body_block, dest.clone(), arm.body)?;
-            self.goto(end, join, arm.span);
+    /// Lowers the arguments of a type constructor or trait applied in source.
+    fn apply(&mut self, def: DefId, args: &[ExprId], span: Span) -> Vec<GenericArg> {
+        let generics = self.db.generics(def);
+        if generics.params.len() != args.len() {
+            let name = self.db.def_name(def);
+            let kind = SemaErrorKind::WrongArgCount {
+                name,
+                expected: generics.params.len(),
+                found: args.len(),
+            };
+            self.error(span, kind);
         }
-        self.builder.terminate(next_test, TerminatorKind::Unreachable, span);
-        Ok(join)
+        let mut out = Vec::with_capacity(generics.params.len());
+        for (index, param) in generics.params.iter().enumerate() {
+            let Some(&arg) = args.get(index) else {
+                out.push(match param.kind {
+                    ParamKind::Type(_) => GenericArg::Type(self.db.error_ty()),
+                    ParamKind::Const(_) => GenericArg::Const(Const::Error),
+                });
+                continue;
+            };
+            out.push(match &param.kind {
+                ParamKind::Type(_) => GenericArg::Type(self.expect_type(arg)),
+                ParamKind::Const(ty) => GenericArg::Const(self.eval_const(arg, *ty)),
+            });
+        }
+        out
+    }
+
+    fn unary(&mut self, op: UnOp, operand: ExprId, span: Span) -> Level {
+        let wrap: Option<fn(Ty) -> TyKind> = match op {
+            UnOp::Deref => Some(TyKind::Owned),
+            UnOp::RawPtr => Some(TyKind::Raw),
+            UnOp::Optional => Some(TyKind::Optional),
+            UnOp::Ref => Some(TyKind::Ref),
+            UnOp::RefMut => Some(TyKind::RefMut),
+            _ => None,
+        };
+        if let Some(wrap) = wrap {
+            let inner = self.expect_type(operand);
+            return Level::Type(self.ty(wrap(inner)));
+        }
+        let value = self.eval(operand);
+        match (op, value) {
+            (_, Level::Error) => Level::Error,
+            (UnOp::Comptime, level) => level,
+            (UnOp::Neg, Level::Const(Const::Int(poly), ty)) => match poly.neg() {
+                Some(neg) => self.checked_int(Const::Int(neg), ty, span),
+                None => self.overflow(span, "a constant", ty),
+            },
+            (UnOp::BitNot, Level::Const(Const::Int(poly), ty)) => match poly.as_constant() {
+                Some(value) => {
+                    let int = match ty {
+                        ConstTy::Int(Some(int)) => int,
+                        _ => IntTy::I64,
+                    };
+                    let result = if int.signed() { !value } else { int.max() - value };
+                    Level::Const(Const::Int(Poly::constant(result)), ty)
+                }
+                None => {
+                    self.error(span, SemaErrorKind::SymbolicOperation { op: "~" });
+                    Level::Error
+                }
+            },
+            (UnOp::Not, Level::Const(Const::Bool(value), _)) => Level::Const(Const::Bool(!value), ConstTy::Bool),
+            (UnOp::Not, Level::Const(Const::Param(_), ConstTy::Bool)) => {
+                self.error(span, SemaErrorKind::SymbolicOperation { op: "not" });
+                Level::Error
+            }
+            (_, other) => {
+                let found = self.describe(&other);
+                self.error(
+                    span,
+                    SemaErrorKind::NotTypeLevel { what: format!("this operation on {found}") },
+                );
+                Level::Error
+            }
+        }
+    }
+
+    fn overflow(&mut self, span: Span, value: &str, ty: ConstTy) -> Level {
+        let ty = match ty {
+            ConstTy::Int(Some(int)) => int.name(),
+            _ => "i128",
+        };
+        self.error(
+            span,
+            SemaErrorKind::ConstOverflow { value: value.to_string(), ty: ty.to_string() },
+        );
+        Level::Error
+    }
+
+    /// Checks that a concrete integer fits its type, if the type is known.
+    fn checked_int(&mut self, value: Const, ty: ConstTy, span: Span) -> Level {
+        if let (Const::Int(poly), ConstTy::Int(Some(int))) = (&value, ty)
+            && let Some(concrete) = poly.as_constant()
+            && !int.contains(concrete)
+        {
+            return self.overflow(span, &concrete.to_string(), ty);
+        }
+        Level::Const(value, ty)
+    }
+
+    fn unify_ints(&mut self, a: ConstTy, b: ConstTy, span: Span) -> Option<ConstTy> {
+        match (a, b) {
+            (ConstTy::Int(None), ConstTy::Int(other)) | (ConstTy::Int(other), ConstTy::Int(None)) => {
+                Some(ConstTy::Int(other))
+            }
+            (ConstTy::Int(Some(x)), ConstTy::Int(Some(y))) if x == y => Some(a),
+            _ => {
+                let expected = self.const_ty_name(a);
+                let found = self.const_ty_name(b);
+                self.error(
+                    span,
+                    SemaErrorKind::ConstMismatch { expected, found: format!("`{found}`") },
+                );
+                None
+            }
+        }
+    }
+
+    fn const_ty_name(&self, ty: ConstTy) -> String {
+        match ty {
+            ConstTy::Int(Some(int)) => int.name().to_string(),
+            ConstTy::Int(None) => "integer".to_string(),
+            ConstTy::Bool => "bool".to_string(),
+            ConstTy::Char => "char".to_string(),
+            ConstTy::Enum(def) => self.db.def_name(def),
+        }
+    }
+
+    fn binary(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, span: Span) -> Level {
+        let left = self.eval(lhs);
+        let right = self.eval(rhs);
+        let (left, right) = match (left, right) {
+            (Level::Error, _) | (_, Level::Error) => return Level::Error,
+            (Level::Const(a, at), Level::Const(b, bt)) => ((a, at), (b, bt)),
+            (Level::Const(..), other) | (other, _) => {
+                let found = self.describe(&other);
+                self.error(
+                    span,
+                    SemaErrorKind::NotTypeLevel { what: format!("this operation on {found}") },
+                );
+                return Level::Error;
+            }
+        };
+        match (left, right) {
+            ((Const::Int(a), at), (Const::Int(b), bt)) => {
+                // A shift amount may be of any integer type; the result has
+                // the type of the value shifted.
+                let shift = matches!(op, BinOp::Shl | BinOp::Shr);
+                let ty = if shift { Some(at) } else { self.unify_ints(at, bt, span) };
+                let Some(ty) = ty else {
+                    return Level::Error;
+                };
+                let symbolic = match op {
+                    BinOp::Add => Some(a.add(&b)),
+                    BinOp::Sub => Some(a.sub(&b)),
+                    BinOp::Mul => Some(a.mul(&b)),
+                    _ => None,
+                };
+                if let Some(result) = symbolic {
+                    return match result {
+                        Some(poly) => self.checked_int(Const::Int(poly), ty, span),
+                        None => self.overflow(span, "a constant", ty),
+                    };
+                }
+                let (Some(x), Some(y)) = (a.as_constant(), b.as_constant()) else {
+                    let op = bin_op_text(op);
+                    self.error(span, SemaErrorKind::SymbolicOperation { op });
+                    return Level::Error;
+                };
+                let compare = |result: bool| Level::Const(Const::Bool(result), ConstTy::Bool);
+                let value = match op {
+                    BinOp::Div | BinOp::Rem if y == 0 => {
+                        self.error(span, SemaErrorKind::ConstDivByZero);
+                        return Level::Error;
+                    }
+                    BinOp::Div => x.checked_div(y),
+                    BinOp::Rem => x.checked_rem(y),
+                    BinOp::BitAnd => Some(x & y),
+                    BinOp::BitOr => Some(x | y),
+                    BinOp::BitXor => Some(x ^ y),
+                    BinOp::Shl | BinOp::Shr => {
+                        let bits = match ty {
+                            ConstTy::Int(Some(int)) => int.bits(),
+                            _ => IntTy::I64.bits(),
+                        };
+                        match u32::try_from(y).ok().filter(|&s| s < bits) {
+                            Some(s) if op == BinOp::Shl => x.checked_mul(1i128 << s),
+                            Some(s) => Some(x >> s),
+                            None => {
+                                self.error(span, SemaErrorKind::ConstShift { amount: y.to_string(), bits });
+                                return Level::Error;
+                            }
+                        }
+                    }
+                    BinOp::Eq => return compare(x == y),
+                    BinOp::Ne => return compare(x != y),
+                    BinOp::Lt => return compare(x < y),
+                    BinOp::Le => return compare(x <= y),
+                    BinOp::Gt => return compare(x > y),
+                    BinOp::Ge => return compare(x >= y),
+                    _ => {
+                        let op = bin_op_text(op);
+                        self.error(
+                            span,
+                            SemaErrorKind::NotTypeLevel { what: format!("`{op}` on integers") },
+                        );
+                        return Level::Error;
+                    }
+                };
+                match value {
+                    Some(value) => self.checked_int(Const::Int(Poly::constant(value)), ty, span),
+                    None => self.overflow(span, "a constant", ty),
+                }
+            }
+            ((Const::Bool(a), _), (Const::Bool(b), _)) => {
+                let value = match op {
+                    BinOp::And => a && b,
+                    BinOp::Or => a || b,
+                    BinOp::Eq => a == b,
+                    BinOp::Ne => a != b,
+                    _ => {
+                        let op = bin_op_text(op);
+                        self.error(span, SemaErrorKind::NotTypeLevel { what: format!("`{op}` on `bool`") });
+                        return Level::Error;
+                    }
+                };
+                Level::Const(Const::Bool(value), ConstTy::Bool)
+            }
+            ((a, at), (b, bt))
+                if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && at == bt
+                    && !matches!(a, Const::Param(_))
+                    && !matches!(b, Const::Param(_)) =>
+            {
+                let equal = a == b;
+                Level::Const(Const::Bool(if op == BinOp::Eq { equal } else { !equal }), ConstTy::Bool)
+            }
+            _ => {
+                let op = bin_op_text(op);
+                self.error(span, SemaErrorKind::SymbolicOperation { op });
+                Level::Error
+            }
+        }
+    }
+
+    fn cast(&mut self, inner: ExprId, ty: ExprId, span: Span) -> Level {
+        let target = self.expect_type(ty);
+        let TyKind::Int(int) = *self.db.ty(target) else {
+            if *self.db.ty(target) == TyKind::Error {
+                return Level::Error;
+            }
+            let what = format!("a cast to `{}`", self.db.display_ty(target));
+            self.error(span, SemaErrorKind::NotTypeLevel { what });
+            return Level::Error;
+        };
+        let value = match self.eval(inner) {
+            Level::Const(Const::Int(poly), _) => Const::Int(poly),
+            Level::Const(Const::Bool(b), _) => Const::Int(Poly::constant(i128::from(b))),
+            Level::Const(Const::Char(c), _) => Const::Int(Poly::constant(i128::from(u32::from(c)))),
+            Level::Const(Const::Enum { def, variant }, _) => Const::Int(Poly::constant(self.enum_value(def, variant))),
+            Level::Error => return Level::Error,
+            other => {
+                let found = self.describe(&other);
+                self.error(span, SemaErrorKind::NotTypeLevel { what: format!("a cast of {found}") });
+                return Level::Error;
+            }
+        };
+        self.checked_int(value, ConstTy::Int(Some(int)), span)
+    }
+
+    // ---------------------------------------------------------------------
+    // Expectations
+
+    pub(crate) fn expect_type(&mut self, expr: ExprId) -> Ty {
+        match self.eval(expr) {
+            Level::Type(ty) => ty,
+            Level::Error => self.db.error_ty(),
+            Level::Ctor(def) => {
+                let span = self.file.ast[expr].span;
+                let name = self.db.def_name(def);
+                let expected = self.db.generics(def).params.len();
+                self.error(span, SemaErrorKind::MissingArgs { name, expected });
+                self.db.error_ty()
+            }
+            Level::IntrinsicCtor(_) => {
+                let span = self.file.ast[expr].span;
+                let name = span.text(&self.db.sources.get(self.file.file).text).to_string();
+                self.error(span, SemaErrorKind::MissingArgs { name, expected: 1 });
+                self.db.error_ty()
+            }
+            other => {
+                let span = self.file.ast[expr].span;
+                let found = self.describe(&other);
+                self.error(span, SemaErrorKind::ExpectedType { found });
+                self.db.error_ty()
+            }
+        }
+    }
+
+    /// Evaluates a constant of type `ty`, which must be a valid const
+    /// parameter type.
+    pub(crate) fn eval_const(&mut self, expr: ExprId, ty: Ty) -> Const {
+        let span = self.file.ast[expr].span;
+        let Some(expected) = const_param_ty(self.db, ty) else {
+            return Const::Error;
+        };
+        if let (ExprKind::EnumLit(name), ConstTy::Enum(def)) = (&self.file.ast[expr].kind, expected) {
+            let name = *name;
+            return match self.enum_variant(def, name) {
+                Level::Const(value, _) => value,
+                _ => Const::Error,
+            };
+        }
+        match self.eval(expr) {
+            Level::Const(value, found) => {
+                let compatible = match (expected, found) {
+                    (ConstTy::Int(Some(_)), ConstTy::Int(None)) => true,
+                    (a, b) => a == b,
+                };
+                if !compatible {
+                    let expected = self.db.display_ty(ty);
+                    let found = format!("a constant of type `{}`", self.const_ty_name(found));
+                    self.error(span, SemaErrorKind::ConstMismatch { expected, found });
+                    return Const::Error;
+                }
+                match self.checked_int(value, expected, span) {
+                    Level::Const(value, _) => value,
+                    _ => Const::Error,
+                }
+            }
+            Level::Error => Const::Error,
+            other => {
+                let expected = self.db.display_ty(ty);
+                let found = self.describe(&other);
+                self.error(span, SemaErrorKind::ConstMismatch { expected, found });
+                Const::Error
+            }
+        }
+    }
+
+    /// Lowers the bounds inside `type(...)` or `any(...)`. A bound that is a
+    /// function type, `fn(A, B): R`, is `Call(struct { A, B })` with `Output = R`.
+    pub(crate) fn bounds(&mut self, exprs: &[ExprId]) -> Vec<TraitRef> {
+        let mut out = Vec::new();
+        for &expr in exprs {
+            let span = self.file.ast[expr].span;
+            if let ExprKind::FnType { params, ret } = self.file.ast[expr].kind.clone() {
+                let params: Vec<FieldTy> = params
+                    .iter()
+                    .map(|&p| FieldTy { name: None, ty: self.expect_type(p) })
+                    .collect();
+                let ret = match ret {
+                    Some(ret) => self.expect_type(ret),
+                    None => self.ty(TyKind::Void),
+                };
+                let Some(call) = self.db.core_item("Call") else {
+                    continue;
+                };
+                let args_ty = self.ty(TyKind::Struct(params));
+                let output = self.db.interner.intern("Output");
+                out.push(TraitRef {
+                    def: call,
+                    args: vec![GenericArg::Type(args_ty)],
+                    bindings: vec![(output, ret)],
+                });
+                continue;
+            }
+            match self.eval(expr) {
+                Level::Trait(def) => {
+                    let expected = self.db.generics(def).params.len();
+                    if expected != 0 {
+                        let name = self.db.def_name(def);
+                        self.error(span, SemaErrorKind::MissingArgs { name, expected });
+                        continue;
+                    }
+                    out.push(TraitRef { def, args: Vec::new(), bindings: Vec::new() });
+                }
+                Level::TraitRef(trait_ref) => out.push(trait_ref),
+                Level::Type(ty) => match self.db.ty(ty).clone() {
+                    TyKind::Type(bounds) => out.extend(bounds),
+                    TyKind::Error => {}
+                    _ => {
+                        let found = format!("the type `{}`", self.db.display_ty(ty));
+                        self.error(span, SemaErrorKind::ExpectedTrait { found });
+                    }
+                },
+                Level::Error => {}
+                other => {
+                    let found = self.describe(&other);
+                    self.error(span, SemaErrorKind::ExpectedTrait { found });
+                }
+            }
+        }
+        out
+    }
+
+    /// Lowers `X is type(...)`, from a `where` clause.
+    pub(crate) fn pred(&mut self, expr: ExprId) -> Option<Pred> {
+        let span = self.file.ast[expr].span;
+        let ExprKind::Is { lhs, rhs } = self.file.ast[expr].kind else {
+            self.error(span, SemaErrorKind::ExpectedPredicate);
+            return None;
+        };
+        let ty = self.expect_type(lhs);
+        let bounds = self.constraint(rhs)?;
+        Some(Pred { ty, bounds })
+    }
+
+    /// The bounds of a constraint such as `type(Eq)` or an alias of one.
+    pub(crate) fn constraint(&mut self, expr: ExprId) -> Option<Vec<TraitRef>> {
+        let span = self.file.ast[expr].span;
+        match self.eval(expr) {
+            Level::Type(ty) => match self.db.ty(ty).clone() {
+                TyKind::Type(bounds) => Some(bounds),
+                TyKind::Error => None,
+                _ => {
+                    let found = format!("the type `{}`", self.db.display_ty(ty));
+                    self.error(span, SemaErrorKind::ExpectedTrait { found });
+                    None
+                }
+            },
+            Level::Error => None,
+            other => {
+                let found = self.describe(&other);
+                self.error(span, SemaErrorKind::ExpectedTrait { found });
+                None
+            }
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::rc::Rc;
-
-    use crate::{
-        sema::{
-            def::DefId,
-            interpreter::{BodySource, EvalError, Interpreter, InvalidMir, Limits, Value},
-            mir::{Instance, validate},
-            thir::{Arm, Expr, FieldPat, Pat, Stmt, Var},
-            ty::IntTy,
-        },
-        syntax::symbol::Interner,
-    };
-
-    use super::*;
-
-    struct Single(Rc<mir::Body>);
-
-    impl BodySource for Single {
-        fn body(&mut self, _: &Instance) -> Option<Rc<mir::Body>> {
-            Some(Rc::clone(&self.0))
-        }
-    }
-
-    struct Build {
-        body: thir::Body,
-        interner: Interner,
-    }
-
-    impl Build {
-        fn new(ret: TyId) -> Self {
-            Self {
-                body: thir::Body::new(DefId::from_usize(0), ret, Span::default()),
-                interner: Interner::new(),
-            }
-        }
-
-        fn expr(&mut self, kind: ExprKind, ty: TyId) -> ExprId {
-            self.body.alloc_expr(Expr { kind, ty, span: Span::default() })
-        }
-
-        fn var(&mut self, name: &str, ty: TyId, mutable: bool) -> VarId {
-            let name = self.interner.intern(name);
-            self.body.alloc_var(Var { name, mutable, ty, span: Span::default() })
-        }
-
-        fn param(&mut self, name: &str, ty: TyId) -> VarId {
-            let var = self.var(name, ty, false);
-            self.body.params.push(var);
-            var
-        }
-
-        fn place(&mut self, var: VarId) -> ExprId {
-            let ty = self.body[var].ty;
-            self.expr(ExprKind::Var(var), ty)
-        }
-
-        fn read(&mut self, var: VarId) -> ExprId {
-            let ty = self.body[var].ty;
-            let place = self.place(var);
-            self.expr(ExprKind::Use { place, mode: UseMode::Copy }, ty)
-        }
-
-        fn constant(&mut self, value: ConstVal, ty: TyId) -> ExprId {
-            self.expr(ExprKind::Const(value), ty)
-        }
-
-        fn pat(&mut self, kind: PatKind, ty: TyId) -> PatId {
-            self.body.alloc_pat(Pat { kind, ty, span: Span::default() })
-        }
-
-        fn binding(&mut self, var: VarId) -> PatId {
-            let ty = self.body[var].ty;
-            self.pat(PatKind::Binding { var, mode: UseMode::Copy }, ty)
-        }
-
-        fn let_stmt(&mut self, pat: PatId, init: ExprId) -> StmtId {
-            self.body.alloc_stmt(Stmt {
-                kind: StmtKind::Let { pat, init: Some(init) },
-                span: Span::default(),
-            })
-        }
-
-        fn expr_stmt(&mut self, expr: ExprId) -> StmtId {
-            self.body
-                .alloc_stmt(Stmt { kind: StmtKind::Expr(expr), span: Span::default() })
-        }
-
-        fn block(&mut self, stmts: Vec<StmtId>, tail: Option<ExprId>, ty: TyId) -> ExprId {
-            self.expr(ExprKind::Block { stmts, tail }, ty)
-        }
-
-        fn finish(mut self, root: ExprId) -> thir::Body {
-            self.body.root = Some(root);
-            self.body
-        }
-    }
-
-    fn int(value: i128) -> Value {
-        Value::Int { value, ty: IntTy::I64 }
-    }
-
-    fn run(tcx: &TyCtxt, body: mir::Body, args: Vec<Value>) -> Result<Value, EvalError> {
-        if let Err(error) = validate(&body) {
-            panic!("invalid MIR: {error}\n{body}");
-        }
-        let mut source = Single(Rc::new(body));
-        Interpreter::new(tcx, &mut source, Limits::default())
-            .eval(Instance { def: DefId::from_usize(0), args: Vec::new() }, args)
-    }
-
-    fn lower_and_run(tcx: &TyCtxt, thir: &thir::Body, args: Vec<Value>) -> Value {
-        let lowered = match lower(tcx, thir) {
-            Ok(lowered) => lowered,
-            Err(error) => panic!("{error}"),
-        };
-        match run(tcx, lowered.body, args) {
-            Ok(value) => value,
-            Err(error) => panic!("{error}"),
-        }
-    }
-
-    #[test]
-    fn let_and_arithmetic() {
-        let tcx = TyCtxt::new();
-        let ty = tcx.common.i64;
-        let mut b = Build::new(ty);
-        let x = b.param("x", ty);
-        let y = b.var("y", ty, false);
-        let x_value = b.read(x);
-        let one = b.constant(ConstVal::Int(1), ty);
-        let sum = b.expr(ExprKind::Binary { op: BinOp::Add, lhs: x_value, rhs: one }, ty);
-        let y_pat = b.binding(y);
-        let let_y = b.let_stmt(y_pat, sum);
-        let y_value = b.read(y);
-        let root = b.block(vec![let_y], Some(y_value), ty);
-        let thir = b.finish(root);
-        assert_eq!(lower_and_run(&tcx, &thir, vec![int(41)]), int(42));
-    }
-
-    #[test]
-    fn if_else_selects_branch() {
-        let tcx = TyCtxt::new();
-        let ty = tcx.common.i64;
-        let bool_ty = tcx.common.bool_;
-        let mut b = Build::new(ty);
-        let flag = b.param("flag", bool_ty);
-        let cond = b.read(flag);
-        let one = b.constant(ConstVal::Int(1), ty);
-        let two = b.constant(ConstVal::Int(2), ty);
-        let then = b.block(Vec::new(), Some(one), ty);
-        let else_ = b.block(Vec::new(), Some(two), ty);
-        let branch = b.expr(ExprKind::If { cond, then, else_: Some(else_) }, ty);
-        let root = b.block(Vec::new(), Some(branch), ty);
-        let thir = b.finish(root);
-        assert_eq!(lower_and_run(&tcx, &thir, vec![Value::Bool(true)]), int(1));
-        assert_eq!(lower_and_run(&tcx, &thir, vec![Value::Bool(false)]), int(2));
-    }
-
-    #[test]
-    fn loop_with_break_value() {
-        let tcx = TyCtxt::new();
-        let ty = tcx.common.i64;
-        let void = tcx.common.void;
-        let never = tcx.common.never;
-        let bool_ty = tcx.common.bool_;
-        let mut b = Build::new(ty);
-        let n = b.param("n", ty);
-        let i = b.var("i", ty, true);
-
-        let zero = b.constant(ConstVal::Int(0), ty);
-        let i_pat = b.binding(i);
-        let let_i = b.let_stmt(i_pat, zero);
-
-        let placeholder = b.constant(ConstVal::Void, void);
-        let loop_expr = b.expr(ExprKind::Loop { body: placeholder }, ty);
-
-        let i_value = b.read(i);
-        let n_value = b.read(n);
-        let cond = b.expr(ExprKind::Binary { op: BinOp::Eq, lhs: i_value, rhs: n_value }, bool_ty);
-        let break_value = b.read(i);
-        let break_expr = b.expr(ExprKind::Break { target: loop_expr, value: Some(break_value) }, never);
-        let then = b.block(Vec::new(), Some(break_expr), never);
-        let check = b.expr(ExprKind::If { cond, then, else_: None }, void);
-        let check_stmt = b.expr_stmt(check);
-        let i_place = b.place(i);
-        let one = b.constant(ConstVal::Int(1), ty);
-        let increment = b.expr(
-            ExprKind::CompoundAssign { op: BinOp::Add, place: i_place, value: one },
-            void,
-        );
-        let increment_stmt = b.expr_stmt(increment);
-        let loop_body = b.block(vec![check_stmt, increment_stmt], None, void);
-        b.body[loop_expr].kind = ExprKind::Loop { body: loop_body };
-
-        let root = b.block(vec![let_i], Some(loop_expr), ty);
-        let thir = b.finish(root);
-        assert_eq!(lower_and_run(&tcx, &thir, vec![int(5)]), int(5));
-        assert_eq!(lower_and_run(&tcx, &thir, vec![int(0)]), int(0));
-    }
-
-    #[test]
-    fn match_on_union_binds_payload() {
-        let mut tcx = TyCtxt::new();
-        let ty = tcx.common.i64;
-        let union_ty = tcx.adt(DefId::from_usize(50), Vec::new());
-        let mut b = Build::new(ty);
-        let u = b.var("u", union_ty, false);
-        let x = b.var("x", ty, false);
-        let y = b.var("y", ty, false);
-
-        let seven = b.constant(ConstVal::Int(7), ty);
-        let union_value = b.expr(ExprKind::UnionLit { field: 1, value: seven }, union_ty);
-        let u_pat = b.binding(u);
-        let let_u = b.let_stmt(u_pat, union_value);
-
-        let x_pat = b.binding(x);
-        let lhs_pat = b.pat(PatKind::Union { field: 0, pat: x_pat }, union_ty);
-        let y_pat = b.binding(y);
-        let rhs_pat = b.pat(PatKind::Union { field: 1, pat: y_pat }, union_ty);
-        let x_value = b.read(x);
-        let y_value = b.read(y);
-        let hundred = b.constant(ConstVal::Int(100), ty);
-        let rhs_body = b.expr(ExprKind::Binary { op: BinOp::Add, lhs: y_value, rhs: hundred }, ty);
-        let scrutinee = b.place(u);
-        let arms = vec![
-            Arm {
-                pat: lhs_pat,
-                guard: None,
-                body: x_value,
-                span: Span::default(),
-            },
-            Arm {
-                pat: rhs_pat,
-                guard: None,
-                body: rhs_body,
-                span: Span::default(),
-            },
-        ];
-        let matched = b.expr(ExprKind::Match { scrutinee, arms }, ty);
-        let root = b.block(vec![let_u], Some(matched), ty);
-        let thir = b.finish(root);
-        assert_eq!(lower_and_run(&tcx, &thir, Vec::new()), int(107));
-    }
-
-    #[test]
-    fn or_pattern_and_struct_pattern() {
-        let tcx = TyCtxt::new();
-        let ty = tcx.common.i64;
-        let mut b = Build::new(ty);
-        let n = b.param("n", ty);
-
-        let one = b.pat(PatKind::Const(ConstVal::Int(1)), ty);
-        let two = b.pat(PatKind::Const(ConstVal::Int(2)), ty);
-        let one_or_two = b.pat(PatKind::Or(vec![one, two]), ty);
-        let range = b.pat(
-            PatKind::Range {
-                lo: ConstVal::Int(10),
-                hi: ConstVal::Int(20),
-                inclusive: false,
-            },
-            ty,
-        );
-        let wild = b.pat(PatKind::Wild, ty);
-        let ten = b.constant(ConstVal::Int(10), ty);
-        let twenty = b.constant(ConstVal::Int(20), ty);
-        let thirty = b.constant(ConstVal::Int(30), ty);
-        let scrutinee = b.place(n);
-        let arm = |pat, body| Arm { pat, guard: None, body, span: Span::default() };
-        let matched = b.expr(
-            ExprKind::Match {
-                scrutinee,
-                arms: vec![arm(one_or_two, ten), arm(range, twenty), arm(wild, thirty)],
-            },
-            ty,
-        );
-        let root = b.block(Vec::new(), Some(matched), ty);
-        let thir = b.finish(root);
-        assert_eq!(lower_and_run(&tcx, &thir, vec![int(2)]), int(10));
-        assert_eq!(lower_and_run(&tcx, &thir, vec![int(15)]), int(20));
-        assert_eq!(lower_and_run(&tcx, &thir, vec![int(20)]), int(30));
-    }
-
-    #[test]
-    fn struct_pattern_destructures_in_let() {
-        let mut tcx = TyCtxt::new();
-        let ty = tcx.common.i64;
-        let pair = tcx.adt(DefId::from_usize(60), Vec::new());
-        let mut b = Build::new(ty);
-        let a = b.var("a", ty, false);
-        let c = b.var("c", ty, false);
-        let three = b.constant(ConstVal::Int(3), ty);
-        let four = b.constant(ConstVal::Int(4), ty);
-        let value = b.expr(ExprKind::StructLit { fields: vec![three, four] }, pair);
-        let a_pat = b.binding(a);
-        let c_pat = b.binding(c);
-        let pattern = b.pat(
-            PatKind::Struct {
-                fields: vec![FieldPat { index: 0, pat: a_pat }, FieldPat { index: 1, pat: c_pat }],
-            },
-            pair,
-        );
-        let destructure = b.let_stmt(pattern, value);
-        let a_value = b.read(a);
-        let c_value = b.read(c);
-        let product = b.expr(ExprKind::Binary { op: BinOp::Mul, lhs: a_value, rhs: c_value }, ty);
-        let root = b.block(vec![destructure], Some(product), ty);
-        let thir = b.finish(root);
-        assert_eq!(lower_and_run(&tcx, &thir, Vec::new()), int(12));
-    }
-
-    #[test]
-    fn and_short_circuits() {
-        let tcx = TyCtxt::new();
-        let ty = tcx.common.i64;
-        let bool_ty = tcx.common.bool_;
-        let mut b = Build::new(bool_ty);
-        let lhs = b.constant(ConstVal::Bool(false), bool_ty);
-        let one = b.constant(ConstVal::Int(1), ty);
-        let zero = b.constant(ConstVal::Int(0), ty);
-        let quotient = b.expr(ExprKind::Binary { op: BinOp::Div, lhs: one, rhs: zero }, ty);
-        let zero_again = b.constant(ConstVal::Int(0), ty);
-        let rhs = b.expr(
-            ExprKind::Binary { op: BinOp::Eq, lhs: quotient, rhs: zero_again },
-            bool_ty,
-        );
-        let both = b.expr(ExprKind::And { lhs, rhs }, bool_ty);
-        let root = b.block(Vec::new(), Some(both), bool_ty);
-        let thir = b.finish(root);
-        assert_eq!(lower_and_run(&tcx, &thir, Vec::new()), Value::Bool(false));
-    }
-
-    #[test]
-    fn comptime_expression_becomes_a_thunk() {
-        let tcx = TyCtxt::new();
-        let ty = tcx.common.i64;
-        let mut b = Build::new(ty);
-        let two = b.constant(ConstVal::Int(2), ty);
-        let three = b.constant(ConstVal::Int(3), ty);
-        let sum = b.expr(ExprKind::Binary { op: BinOp::Add, lhs: two, rhs: three }, ty);
-        let deferred = b.expr(ExprKind::Comptime(sum), ty);
-        let root = b.block(Vec::new(), Some(deferred), ty);
-        let thir = b.finish(root);
-
-        let lowered = match lower(&tcx, &thir) {
-            Ok(lowered) => lowered,
-            Err(error) => panic!("{error}"),
-        };
-        assert_eq!(lowered.thunks.len(), 1);
-        assert!(lowered.body.to_string().contains("deferred Thunk"));
-
-        let thunk = lowered.thunks.into_iter().next().expect("one thunk");
-        assert_eq!(run(&tcx, thunk, Vec::new()), Ok(int(5)));
-        let error = run(&tcx, lowered.body, Vec::new()).unwrap_err();
-        assert!(error.is::<InvalidMir, _>());
+fn bin_op_text(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Concat => "++",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
+        BinOp::Eq => "==",
+        BinOp::Ne => "!=",
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        BinOp::Gt => ">",
+        BinOp::Ge => ">=",
+        BinOp::And => "and",
+        BinOp::Or => "or",
     }
 }

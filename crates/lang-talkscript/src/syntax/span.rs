@@ -1,3 +1,6 @@
+//! Byte spans into one source file, and the line index that turns a byte
+//! offset into a line and column for diagnostics.
+
 use std::ops::Range;
 
 /// Half-open byte range `[start, end)` into a single source file.

@@ -1,41 +1,139 @@
-use hex_vm::Value;
+//! Object shapes: where the pointers are inside each kind of heap object.
+//!
+//! The compiler builds a [`ShapeTable`] and the runtime copies its encoding into linear
+//! memory, where the tracer reads it. Every allocation names its shape, so heap tracing is
+//! precise.
+//!
+//! - `LEAF`: no pointers. Tracing stops at the object.
+//! - `STRUCT`: a bitmap of pointer words, plus inline unions whose payload layout depends on
+//!   a tag. A union's variants are themselves `STRUCT` or `LEAF` shapes, applied at the
+//!   payload offset. Nested structs and fixed-size arrays are flattened into the bitmap.
+//! - `ARRAY`: a whole object laid out as `[count: u64][count elements of stride bytes]`,
+//!   each element traced with the element shape. Allocated with `gc_alloc_array`.
+//!
+//! Encoding, all little-endian:
+//!
+//! ```text
+//! table:   [n: u32][pad: u32][record offset: u32 * n][pad to 8][records]
+//! LEAF:    [0: u8][pad: 7]
+//! STRUCT:  [1: u8][pad: 3][nwords: u32][nunions: u32][pad: u32]
+//!          [bitmap: u64 * ceil(nwords / 64)]
+//!          [unions: (tag_off: u32, payload_off: u32, nvariants: u32, variant: u32 * nvariants)]
+//! ARRAY:   [2: u8][pad: 3][elem: u32][stride: u32][pad: u32]
+//! ```
+//!
+//! Bit `i` of the bitmap marks the word at byte offset `8 * i` as a pointer. A union tag is a
+//! `u32`; a tag outside the variant list traces nothing.
 
-/// Index into the GC shape table (which block offsets hold handles).
-/// Pure GC metadata; the VM never reads it. A page is locked to one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(transparent)]
-pub struct GcShapeId(pub u32);
+pub const LEAF: u8 = 0;
+pub const STRUCT: u8 = 1;
+pub const ARRAY: u8 = 2;
 
-impl GcShapeId {
-    pub const fn idx(self) -> usize {
-        self.0 as usize
+/// Index of a shape in its table. Shape 0 is always `LEAF`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShapeId(pub u16);
+
+impl ShapeId {
+    pub const LEAF: ShapeId = ShapeId(0);
+}
+
+/// A union stored inline in a struct.
+pub struct UnionShape {
+    pub tag_offset: u32,
+    pub payload_offset: u32,
+    pub variants: Vec<ShapeId>,
+}
+
+pub struct ShapeTable {
+    records: Vec<Vec<u8>>,
+    kinds: Vec<u8>,
+}
+
+impl Default for ShapeTable {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-pub const VALUE_SIZE: u32 = size_of::<Value>() as u32;
+impl ShapeTable {
+    pub fn new() -> Self {
+        let mut table = Self { records: Vec::new(), kinds: Vec::new() };
+        table.push(LEAF, vec![LEAF, 0, 0, 0, 0, 0, 0, 0]);
+        table
+    }
 
-// Union layout: [tag, variant_1 | variant_2 | variant_n]
-pub const UNION_TAG_OFFSET: u32 = 0;
-pub const UNION_PAYLOAD_OFFSET: u32 = VALUE_SIZE;
+    /// A struct of `size` bytes. `pointers` are the byte offsets of its pointer words, each
+    /// a multiple of 8. A struct with no pointers and no unions is `LEAF`.
+    ///
+    /// Panics on an invalid layout, which is a compiler bug.
+    pub fn add_struct(&mut self, size: u32, pointers: &[u32], unions: &[UnionShape]) -> ShapeId {
+        if pointers.is_empty() && unions.is_empty() {
+            return ShapeId::LEAF;
+        }
+        let nwords = size.div_ceil(8);
+        let mut bitmap = vec![0u64; nwords.div_ceil(64) as usize];
+        for &offset in pointers {
+            assert!((offset % 8) == 0, "pointer offset {offset} is not word-aligned");
+            assert!(offset < size, "pointer offset {offset} is outside a {size}-byte struct");
+            let word = (offset / 8) as usize;
+            bitmap[word / 64] |= 1 << (word % 64);
+        }
 
-// DynArray header layout: [buf, len, cap]
-pub const DYN_BUF_OFFSET: u32 = 0;
-pub const DYN_LEN_OFFSET: u32 = VALUE_SIZE;
-pub const DYN_CAP_OFFSET: u32 = VALUE_SIZE * 2;
+        let mut rec = vec![STRUCT, 0, 0, 0];
+        rec.extend_from_slice(&nwords.to_le_bytes());
+        rec.extend_from_slice(&(unions.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        for bits in bitmap {
+            rec.extend_from_slice(&bits.to_le_bytes());
+        }
+        for u in unions {
+            rec.extend_from_slice(&u.tag_offset.to_le_bytes());
+            rec.extend_from_slice(&u.payload_offset.to_le_bytes());
+            rec.extend_from_slice(&(u.variants.len() as u32).to_le_bytes());
+            for v in &u.variants {
+                assert!(
+                    self.kinds[v.0 as usize] != ARRAY,
+                    "a union variant cannot be an ARRAY shape"
+                );
+                rec.extend_from_slice(&(v.0 as u32).to_le_bytes());
+            }
+        }
+        self.push(STRUCT, rec)
+    }
 
-pub enum GcShape {
-    /// No memory handles. Tracer skips in O(1).
-    Leaf,
+    /// An array object whose elements have shape `elem` and are `stride` bytes apart.
+    pub fn add_array(&mut self, elem: ShapeId, stride: u32) -> ShapeId {
+        assert!(
+            self.kinds[elem.0 as usize] != ARRAY,
+            "an array element cannot be an ARRAY shape"
+        );
+        let mut rec = vec![ARRAY, 0, 0, 0];
+        rec.extend_from_slice(&(elem.0 as u32).to_le_bytes());
+        rec.extend_from_slice(&stride.to_le_bytes());
+        rec.extend_from_slice(&0u32.to_le_bytes());
+        self.push(ARRAY, rec)
+    }
 
-    /// Fixed handle offsets, compile-time known.
-    Static { offsets: Box<[u32]> },
+    pub fn encode(&self) -> Vec<u8> {
+        let n = self.records.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.resize((8 + (4 * n)).next_multiple_of(8), 0);
 
-    /// Tag-dependent. Each variant is itself a shape.
-    Union { variants: Box<[GcShapeId]> },
+        for (i, rec) in self.records.iter().enumerate() {
+            let at = out.len() as u32;
+            out[(8 + (4 * i))..(12 + (4 * i))].copy_from_slice(&at.to_le_bytes());
+            out.extend_from_slice(rec);
+            out.resize(out.len().next_multiple_of(8), 0);
+        }
+        out
+    }
 
-    /// Fixed element shape repeated a runtime number of times.
-    DynArray {
-        elem_shape: GcShapeId,
-        elem_stride: u32,
-    },
+    fn push(&mut self, kind: u8, rec: Vec<u8>) -> ShapeId {
+        let id = u16::try_from(self.records.len()).expect("more than 65535 shapes");
+        self.records.push(rec);
+        self.kinds.push(kind);
+        ShapeId(id)
+    }
 }

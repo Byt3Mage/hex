@@ -5,7 +5,7 @@ use super::span::Span;
 /// Usable in both expression and pattern position.
 #[macro_export]
 macro_rules! tt {
-    // Literals and names
+    // Literals, names and builtins
     (ident) => {
         $crate::syntax::token::TokenKind::Ident
     };
@@ -23,6 +23,9 @@ macro_rules! tt {
     };
     (doc_comment) => {
         $crate::syntax::token::TokenKind::DocComment
+    };
+    (builtin) => {
+        $crate::syntax::token::TokenKind::Builtin
     };
 
     // Delimiters
@@ -76,6 +79,15 @@ macro_rules! tt {
     (?) => {
         $crate::syntax::token::TokenKind::Question
     };
+    (?.) => {
+        $crate::syntax::token::TokenKind::QuestionDot
+    };
+    (!) => {
+        $crate::syntax::token::TokenKind::Bang
+    };
+    (#) => {
+        $crate::syntax::token::TokenKind::Hash
+    };
     (_) => {
         $crate::syntax::token::TokenKind::Underscore
     };
@@ -103,9 +115,12 @@ macro_rules! tt {
         $crate::syntax::token::TokenKind::GtEq
     };
 
-    // Arithmetic and bitwise
+    // Arithmetic, concatenation and bitwise
     (+) => {
         $crate::syntax::token::TokenKind::Plus
+    };
+    (++) => {
+        $crate::syntax::token::TokenKind::PlusPlus
     };
     (-) => {
         $crate::syntax::token::TokenKind::Minus
@@ -180,6 +195,9 @@ macro_rules! tt {
     (break) => {
         $crate::syntax::token::TokenKind::Break
     };
+    (catch) => {
+        $crate::syntax::token::TokenKind::Catch
+    };
     (comptime) => {
         $crate::syntax::token::TokenKind::Comptime
     };
@@ -243,14 +261,17 @@ macro_rules! tt {
     (pub) => {
         $crate::syntax::token::TokenKind::Pub
     };
+    (raw) => {
+        $crate::syntax::token::TokenKind::Raw
+    };
     (return) => {
         $crate::syntax::token::TokenKind::Return
     };
-    (self) => {
-        $crate::syntax::token::TokenKind::SelfValue
-    };
     (Self) => {
         $crate::syntax::token::TokenKind::SelfType
+    };
+    (static) => {
+        $crate::syntax::token::TokenKind::Static
     };
     (struct) => {
         $crate::syntax::token::TokenKind::Struct
@@ -261,14 +282,23 @@ macro_rules! tt {
     (true) => {
         $crate::syntax::token::TokenKind::True
     };
+    (try) => {
+        $crate::syntax::token::TokenKind::Try
+    };
     (type) => {
         $crate::syntax::token::TokenKind::Type
     };
     (union) => {
         $crate::syntax::token::TokenKind::Union
     };
+    (unsafe) => {
+        $crate::syntax::token::TokenKind::Unsafe
+    };
     (use) => {
         $crate::syntax::token::TokenKind::Use
+    };
+    (var) => {
+        $crate::syntax::token::TokenKind::Var
     };
     (where) => {
         $crate::syntax::token::TokenKind::Where
@@ -287,18 +317,22 @@ macro_rules! tt {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum TokenKind {
-    // Literals and names
+    // Literals, names and builtins
     Ident,
     Int,
     Float,
     Str,
     Char,
     DocComment,
+    /// `@name`; the span covers the `@` and the name.
+    Builtin,
 
     // Keywords
     Fn,
     Let,
+    Var,
     Const,
     Mut,
     Struct,
@@ -327,11 +361,15 @@ pub enum TokenKind {
     True,
     False,
     Null,
-    SelfValue,
     SelfType,
     Pub,
     Use,
     Mod,
+    Unsafe,
+    Raw,
+    Static,
+    Try,
+    Catch,
     Underscore,
 
     // Delimiters
@@ -353,6 +391,12 @@ pub enum TokenKind {
     Arrow,
     FatArrow,
     Question,
+    /// `?.`, optional mapping.
+    QuestionDot,
+    /// `!`, postfix unwrap and the present-value pattern `v!`.
+    Bang,
+    /// `#`, which opens an attribute `#[...]`.
+    Hash,
 
     // Comparison and assignment
     Eq,
@@ -363,8 +407,9 @@ pub enum TokenKind {
     Gt,
     GtEq,
 
-    // Arithmetic and bitwise
+    // Arithmetic, concatenation and bitwise
     Plus,
+    PlusPlus,
     Minus,
     Star,
     Slash,
@@ -398,6 +443,7 @@ impl TokenKind {
             self,
             tt![fn]
                 | tt![let]
+                | tt![var]
                 | tt![const]
                 | tt![mut]
                 | tt![struct]
@@ -426,11 +472,15 @@ impl TokenKind {
                 | tt![true]
                 | tt![false]
                 | tt![null]
-                | tt![self]
                 | tt![Self]
                 | tt![pub]
                 | tt![use]
                 | tt![mod]
+                | tt![unsafe]
+                | tt![raw]
+                | tt![static]
+                | tt![try]
+                | tt![catch]
         )
     }
 
@@ -443,8 +493,10 @@ impl TokenKind {
             tt![str_lit] => "string literal",
             tt![char_lit] => "character literal",
             tt![doc_comment] => "doc comment",
+            tt![builtin] => "builtin",
             tt![fn] => "`fn`",
             tt![let] => "`let`",
+            tt![var] => "`var`",
             tt![const] => "`const`",
             tt![mut] => "`mut`",
             tt![struct] => "`struct`",
@@ -473,11 +525,15 @@ impl TokenKind {
             tt![true] => "`true`",
             tt![false] => "`false`",
             tt![null] => "`null`",
-            tt![self] => "`self`",
             tt![Self] => "`Self`",
             tt![pub] => "`pub`",
             tt![use] => "`use`",
             tt![mod] => "`mod`",
+            tt![unsafe] => "`unsafe`",
+            tt![raw] => "`raw`",
+            tt![static] => "`static`",
+            tt![try] => "`try`",
+            tt![catch] => "`catch`",
             tt![_] => "`_`",
             tt!['('] => "`(`",
             tt![')'] => "`)`",
@@ -495,6 +551,9 @@ impl TokenKind {
             tt![->] => "`->`",
             tt![=>] => "`=>`",
             tt![?] => "`?`",
+            tt![?.] => "`?.`",
+            tt![!] => "`!`",
+            tt![#] => "`#`",
             tt![=] => "`=`",
             tt![==] => "`==`",
             tt![!=] => "`!=`",
@@ -503,6 +562,7 @@ impl TokenKind {
             tt![>] => "`>`",
             tt![>=] => "`>=`",
             tt![+] => "`+`",
+            tt![++] => "`++`",
             tt![-] => "`-`",
             tt![*] => "`*`",
             tt![/] => "`/`",
@@ -536,10 +596,12 @@ impl std::fmt::Display for TokenKind {
 }
 
 /// Returns the keyword kind for `text`, or `None` if it is not a keyword.
+/// `self`, `any` and the primitive type names are identifiers.
 pub fn keyword(text: &str) -> Option<TokenKind> {
     let kind = match text {
         "fn" => tt![fn],
         "let" => tt![let],
+        "var" => tt![var],
         "const" => tt![const],
         "mut" => tt![mut],
         "struct" => tt![struct],
@@ -568,11 +630,15 @@ pub fn keyword(text: &str) -> Option<TokenKind> {
         "true" => tt![true],
         "false" => tt![false],
         "null" => tt![null],
-        "self" => tt![self],
         "Self" => tt![Self],
         "pub" => tt![pub],
         "use" => tt![use],
         "mod" => tt![mod],
+        "unsafe" => tt![unsafe],
+        "raw" => tt![raw],
+        "static" => tt![static],
+        "try" => tt![try],
+        "catch" => tt![catch],
         _ => return None,
     };
     Some(kind)
@@ -602,11 +668,64 @@ impl Token {
         let second = Token { kind: rest, span: Span::new(mid, self.span.end) };
         Some((first, second))
     }
+
+    /// The builtin's name without the leading `@`. Returns `None` for any
+    /// other token kind.
+    pub fn builtin_name(self, src: &str) -> Option<&str> {
+        if self.kind != tt![builtin] {
+            return None;
+        }
+        Some(&src[((self.span.start as usize) + 1)..(self.span.end as usize)])
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TokenKind, keyword};
+    use super::{Token, TokenKind, keyword};
+    use crate::syntax::span::Span;
+
+    const KEYWORDS: &[(&str, TokenKind)] = &[
+        ("fn", tt![fn]),
+        ("let", tt![let]),
+        ("var", tt![var]),
+        ("const", tt![const]),
+        ("mut", tt![mut]),
+        ("struct", tt![struct]),
+        ("union", tt![union]),
+        ("enum", tt![enum]),
+        ("trait", tt![trait]),
+        ("impl", tt![impl]),
+        ("type", tt![type]),
+        ("is", tt![is]),
+        ("comptime", tt![comptime]),
+        ("where", tt![where]),
+        ("if", tt![if]),
+        ("else", tt![else]),
+        ("match", tt![match]),
+        ("while", tt![while]),
+        ("for", tt![for]),
+        ("in", tt![in]),
+        ("loop", tt![loop]),
+        ("break", tt![break]),
+        ("continue", tt![continue]),
+        ("return", tt![return]),
+        ("as", tt![as]),
+        ("and", tt![and]),
+        ("or", tt![or]),
+        ("not", tt![not]),
+        ("true", tt![true]),
+        ("false", tt![false]),
+        ("null", tt![null]),
+        ("Self", tt![Self]),
+        ("pub", tt![pub]),
+        ("use", tt![use]),
+        ("mod", tt![mod]),
+        ("unsafe", tt![unsafe]),
+        ("raw", tt![raw]),
+        ("static", tt![static]),
+        ("try", tt![try]),
+        ("catch", tt![catch]),
+    ];
 
     #[test]
     fn tt_macro_maps_syntax_to_kinds() {
@@ -615,19 +734,44 @@ mod tests {
         assert_eq!(tt![>>=], TokenKind::ShrEq);
         assert_eq!(tt!['('], TokenKind::LParen);
         assert_eq!(tt![_], TokenKind::Underscore);
-        assert_eq!(tt![self], TokenKind::SelfValue);
         assert_eq!(tt![Self], TokenKind::SelfType);
-        assert_eq!(tt![is], TokenKind::Is);
+        assert_eq!(tt![++], TokenKind::PlusPlus);
+        assert_eq!(tt![?.], TokenKind::QuestionDot);
+        assert_eq!(tt![!], TokenKind::Bang);
+        assert_eq!(tt![!=], TokenKind::BangEq);
+        assert_eq!(tt![#], TokenKind::Hash);
+        assert_eq!(tt![builtin], TokenKind::Builtin);
         assert_eq!(tt![int_lit], TokenKind::Int);
         assert_eq!(tt![eof], TokenKind::Eof);
     }
 
     #[test]
-    fn keywords_round_trip() {
-        assert_eq!(keyword("comptime"), Some(tt![comptime]));
-        assert_eq!(keyword("Self"), Some(tt![Self]));
-        assert_eq!(keyword("selfish"), None);
-        assert!(tt![where].is_keyword());
+    fn every_keyword_round_trips() {
+        for &(text, kind) in KEYWORDS {
+            assert_eq!(keyword(text), Some(kind), "{text}");
+            assert!(kind.is_keyword(), "{text}");
+            assert_eq!(kind.describe(), format!("`{text}`"));
+        }
+    }
+
+    #[test]
+    fn non_keywords() {
+        for text in [
+            "self", "rawness", "statics", "any", "int", "void", "never", "selfish", "_x",
+        ] {
+            assert_eq!(keyword(text), None, "{text}");
+        }
         assert!(!tt![ident].is_keyword());
+        assert!(!tt![_].is_keyword());
+        assert!(!tt![builtin].is_keyword());
+    }
+
+    #[test]
+    fn builtin_name_strips_the_at() {
+        let src = "x @alloc";
+        let token = Token { kind: tt![builtin], span: Span::new(2, 8) };
+        assert_eq!(token.builtin_name(src), Some("alloc"));
+        let ident = Token { kind: tt![ident], span: Span::new(0, 1) };
+        assert_eq!(ident.builtin_name(src), None);
     }
 }

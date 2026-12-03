@@ -26,8 +26,19 @@ pub enum TaskState {
     Done,
 }
 
+/// A task's shadow stack, `[lo, hi)`, growing down from `hi`. `sp` holds the stack pointer
+/// while the task is not running.
+#[derive(Clone, Copy)]
+pub struct Stack {
+    pub lo: usize,
+    pub hi: usize,
+    pub sp: usize,
+}
+
 pub struct Task {
     pub(crate) vm: HeapVM,
+    /// Assigned the first time the task runs.
+    pub(crate) stack: Option<Stack>,
     pub(crate) state: TaskState,
     pub(crate) joiners: SmallVec<[TaskId; 4]>,
     pub(crate) resume_into: Option<(usize, Reg)>,
@@ -59,6 +70,7 @@ impl<'m> Scheduler<'m> {
     pub fn new_task(&mut self, module: ModuleId, func: FunctionId, args: &[word]) -> Result<TaskId, hex_vm::Error> {
         Ok(self.tasks.insert(Task {
             vm: HeapVM::from_entry(self.set, module, func, args, 1024)?,
+            stack: None,
             state: TaskState::Pending,
             joiners: smallvec![],
             resume_into: None,

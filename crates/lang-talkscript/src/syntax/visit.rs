@@ -1,0 +1,189 @@
+//! The children of an expression, in source order, for passes that walk the
+//! whole tree without scoping rules of their own, such as collecting the
+//! items declared in blocks. A pass with per-construct rules, such as name
+//! resolution of bodies, matches on `ExprKind` itself instead.
+//!
+//! Blocks are reported whole rather than split into statements, because a
+//! block is where walkers usually do their own work (item scopes, statement
+//! order). Patterns are not reported: the expressions they hold are only
+//! literals and paths.
+//!
+//! # How to add an expression kind
+//!
+//! After adding the variant to `ExprKind`, add an arm to `for_each_child`
+//! that reports every `ExprId` and `Block` the variant holds, in source
+//! order. Walkers built on this function then cover it with no change.
+
+use super::ast::*;
+
+/// One child of an expression.
+#[derive(Clone, Copy, Debug)]
+pub enum Child<'a> {
+    Expr(ExprId),
+    Block(&'a Block),
+}
+
+/// Calls `f` with every direct child of `expr`, in source order.
+pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a>)) {
+    match &ast[expr].kind {
+        ExprKind::Lit(_)
+        | ExprKind::Name(_)
+        | ExprKind::SelfType
+        | ExprKind::EnumLit(_)
+        | ExprKind::Continue { .. }
+        | ExprKind::Error => {}
+        ExprKind::Path { base, .. }
+        | ExprKind::Field { base, .. }
+        | ExprKind::OptField { base, .. }
+        | ExprKind::Unwrap(base)
+        | ExprKind::Paren(base)
+        | ExprKind::Unary { operand: base, .. } => f(Child::Expr(*base)),
+        ExprKind::Call { callee, inferred, args } => {
+            f(Child::Expr(*callee));
+            for &arg in inferred.iter().flatten() {
+                f(Child::Expr(arg));
+            }
+            for &arg in args {
+                f(Child::Expr(arg));
+            }
+        }
+        ExprKind::Builtin { args, .. } | ExprKind::Array(args) => {
+            for &arg in args {
+                f(Child::Expr(arg));
+            }
+        }
+        ExprKind::Index { base: lhs, index: rhs }
+        | ExprKind::ArrayRepeat { elem: lhs, len: rhs }
+        | ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Is { lhs, rhs }
+        | ExprKind::Cast { expr: lhs, ty: rhs }
+        | ExprKind::Catch { lhs, handler: rhs, .. }
+        | ExprKind::Assign { lhs, rhs }
+        | ExprKind::CompoundAssign { lhs, rhs, .. } => {
+            f(Child::Expr(*lhs));
+            f(Child::Expr(*rhs));
+        }
+        ExprKind::StructLit { ty, fields } => {
+            opt(&mut f, *ty);
+            for field in fields {
+                match field {
+                    FieldInit::Named { value, .. } | FieldInit::Positional(value) => f(Child::Expr(*value)),
+                }
+            }
+        }
+        ExprKind::Range { start, end, .. } => {
+            opt(&mut f, *start);
+            opt(&mut f, *end);
+        }
+        ExprKind::Block(block) | ExprKind::Unsafe(block) | ExprKind::Loop { body: block, .. } => {
+            f(Child::Block(block));
+        }
+        ExprKind::If { cond, then, otherwise } => {
+            f(Child::Expr(cond_value(*cond)));
+            f(Child::Block(then));
+            opt(&mut f, *otherwise);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            f(Child::Expr(*scrutinee));
+            for arm in arms {
+                opt(&mut f, arm.guard);
+                f(Child::Expr(arm.body));
+            }
+        }
+        ExprKind::While { cond, body, .. } => {
+            f(Child::Expr(cond_value(*cond)));
+            f(Child::Block(body));
+        }
+        ExprKind::For { iter, body, .. } => {
+            f(Child::Expr(*iter));
+            f(Child::Block(body));
+        }
+        ExprKind::Break { value, .. } | ExprKind::Return(value) => opt(&mut f, *value),
+        ExprKind::Closure { params, ret, body } => {
+            for param in params {
+                opt(&mut f, param.ty);
+            }
+            opt(&mut f, *ret);
+            f(Child::Expr(*body));
+        }
+        ExprKind::FnType { params, ret } => {
+            for &param in params {
+                f(Child::Expr(param));
+            }
+            opt(&mut f, *ret);
+        }
+        ExprKind::StructType { fields } | ExprKind::UnionType { fields } => {
+            for field in fields {
+                opt(&mut f, field.ty);
+            }
+        }
+        ExprKind::EnumType { backing, variants } => {
+            opt(&mut f, *backing);
+            for variant in variants {
+                opt(&mut f, variant.value);
+            }
+        }
+        ExprKind::TypeType { bounds } => {
+            for &bound in bounds.iter().flatten() {
+                f(Child::Expr(bound));
+            }
+        }
+    }
+}
+
+/// Reports `expr` as a child when it is present.
+fn opt<'a>(f: &mut impl FnMut(Child<'a>), expr: Option<ExprId>) {
+    if let Some(expr) = expr {
+        f(Child::Expr(expr));
+    }
+}
+
+/// The expression a condition evaluates: the condition itself, or the value
+/// matched by `let`/`var`.
+fn cond_value(cond: Cond) -> ExprId {
+    match cond {
+        Cond::Expr(expr) | Cond::Let { value: expr, .. } => expr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::{lexer::tokenize, parser::parse, symbol::Interner};
+
+    /// The source text of each child of the body's tail expression.
+    fn children(body: &str) -> Vec<String> {
+        let src = format!("fn f() {{ {body} }}");
+        let mut interner = Interner::new();
+        let tokens = tokenize(&src).expect("small source").tokens;
+        let out = parse(&src, &tokens, &mut interner);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let ItemKind::Fn(decl) = &out.ast[out.ast.root[0]].kind else { panic!("not a function") };
+        let tail = decl
+            .body
+            .as_ref()
+            .and_then(|block| block.tail)
+            .expect("tail expression");
+        let mut found = Vec::new();
+        for_each_child(&out.ast, tail, |child| {
+            let span = match child {
+                Child::Expr(expr) => out.ast[expr].span,
+                Child::Block(block) => block.span,
+            };
+            found.push(span.text(&src).to_string());
+        });
+        found
+    }
+
+    #[test]
+    fn children_in_source_order() {
+        assert_eq!(children("f<T>(a, b)"), vec!["f", "T", "a", "b"]);
+        assert_eq!(children("if let v! = x { a } else { b }"), vec!["x", "{ a }", "{ b }"]);
+        assert_eq!(children("match x { _ if g => y }"), vec!["x", "g", "y"]);
+        assert_eq!(children("|a: int|: int { a }"), vec!["int", "int", "{ a }"]);
+        assert_eq!(children("S { a: 1, b }"), vec!["S", "1", "b"]);
+        assert_eq!(children("struct { a: int, b: T }"), vec!["int", "T"]);
+        assert_eq!(children("for x in xs { y }"), vec!["xs", "{ y }"]);
+        assert!(children("continue").is_empty());
+    }
+}
