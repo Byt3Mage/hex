@@ -31,15 +31,15 @@ impl Parser<'_> {
     /// rewound and `<` is left to be a comparison.
     pub(super) fn try_inferred_args(&mut self) -> Option<Vec<ExprId>> {
         let snap = self.snapshot();
-        self.bump();
+        self.advance();
         let mut args = Vec::new();
         while !self.at_gt() && !self.at(tt![eof]) {
             args.push(self.expr_r(Restrictions::NO_GT));
-            if !self.eat(tt![,]) {
+            if !self.advance_if(tt![,]) {
                 break;
             }
         }
-        if (self.attempts == snap.attempts) && self.eat_gt() && self.at(tt!['(']) {
+        if (self.attempts == snap.attempts) && self.advance_gt() && self.at(tt!['(']) {
             Some(args)
         } else {
             self.restore(snap);
@@ -52,7 +52,7 @@ impl Parser<'_> {
         match token.kind {
             tt![ident] => FieldName::Named(self.ident()),
             tt![int_lit] => {
-                self.bump();
+                self.advance();
                 let text = self.text(token.span);
                 let index = match text.parse::<u32>() {
                     Ok(index) => index,
@@ -99,27 +99,27 @@ impl Parser<'_> {
                     expr = self.expr(kind, self.span_from(start));
                 }
                 tt!['['] => {
-                    self.bump();
+                    self.advance();
                     let index = self.parse_expr();
                     self.expect(tt![']']);
                     expr = self.expr(ExprKind::Index { base: expr, index }, self.span_from(start));
                 }
                 tt![.] => {
-                    self.bump();
+                    self.advance();
                     let name = self.parse_field_name();
                     expr = self.expr(ExprKind::Field { base: expr, name }, self.span_from(start));
                 }
                 tt![?.] => {
-                    self.bump();
+                    self.advance();
                     let name = self.parse_field_name();
                     expr = self.expr(ExprKind::OptField { base: expr, name }, self.span_from(start));
                 }
                 tt![!] => {
-                    self.bump();
+                    self.advance();
                     expr = self.expr(ExprKind::Unwrap(expr), self.span_from(start));
                 }
                 tt![::] => {
-                    self.bump();
+                    self.advance();
                     let name = self.ident();
                     expr = self.expr(ExprKind::Path { base: expr, name }, self.span_from(start));
                 }
@@ -134,11 +134,11 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_struct_lit_fields(&mut self) -> Vec<FieldInit> {
-        self.bump();
+        self.advance();
         self.comma_list(tt!['}'], |p| {
             if p.at(tt![ident]) && (p.nth(1) == tt![:]) {
                 let name = p.ident();
-                p.bump();
+                p.advance();
                 let value = p.parse_expr();
                 FieldInit::Named { name, value }
             } else {
@@ -150,7 +150,7 @@ impl Parser<'_> {
     /// Consumes a literal token and returns its value. The cursor must be on
     /// an integer, float, string, character, `true`, `false` or `null` token.
     pub(super) fn literal_value(&mut self) -> (Lit, Span) {
-        let token = self.bump();
+        let token = self.advance();
         let text = self.text(token.span);
         let lit = match token.kind {
             tt![int_lit] => match parse_int(text) {
@@ -193,20 +193,20 @@ impl Parser<'_> {
             tt![ident] => {
                 if self.at_label() {
                     let label = self.ident();
-                    self.bump();
+                    self.advance();
                     return self.parse_loop(start, Some(label));
                 }
                 let name = self.ident();
                 self.expr(ExprKind::Name(name), name.span)
             }
             tt![Self] => {
-                self.bump();
+                self.advance();
                 self.expr(ExprKind::SelfType, self.span_from(start))
             }
             tt!['('] => {
-                self.bump();
+                self.advance();
                 if self.at(tt![')']) {
-                    self.bump();
+                    self.advance();
                     let span = self.span_from(start);
                     self.error(ParseErrorKind::UnitValue, span);
                     return self.expr(ExprKind::Error, span);
@@ -216,18 +216,18 @@ impl Parser<'_> {
                 self.expr(ExprKind::Paren(inner), self.span_from(start))
             }
             tt!['['] => {
-                self.bump();
-                if self.eat(tt![']']) {
+                self.advance();
+                if self.advance_if(tt![']']) {
                     return self.expr(ExprKind::Array(Vec::new()), self.span_from(start));
                 }
                 let first = self.parse_expr();
-                if self.eat(tt![;]) {
+                if self.advance_if(tt![;]) {
                     let len = self.parse_expr();
                     self.expect(tt![']']);
                     return self.expr(ExprKind::ArrayRepeat { elem: first, len }, self.span_from(start));
                 }
                 let mut elems = vec![first];
-                while self.eat(tt![,]) {
+                while self.advance_if(tt![,]) {
                     if self.at(tt![']']) {
                         break;
                     }
@@ -241,7 +241,7 @@ impl Parser<'_> {
                 self.expr(ExprKind::Block(block), self.span_from(start))
             }
             tt![.] => {
-                self.bump();
+                self.advance();
                 if self.at(tt!['{']) {
                     let fields = self.parse_struct_lit_fields();
                     return self.expr(ExprKind::StructLit { ty: None, fields }, self.span_from(start));
@@ -253,29 +253,29 @@ impl Parser<'_> {
             tt![match] => self.parse_match(),
             tt![while] | tt![for] | tt![loop] => self.parse_loop(start, None),
             tt![unsafe] => {
-                self.bump();
+                self.advance();
                 let block = self.parse_block();
                 self.expr(ExprKind::Unsafe(block), self.span_from(start))
             }
             tt![|] => self.parse_closure(),
             tt![return] => {
-                self.bump();
+                self.advance();
                 let value = if self.can_start_expr(r) { Some(self.expr_r(r)) } else { None };
                 self.expr(ExprKind::Return(value), self.span_from(start))
             }
             tt![break] => {
-                self.bump();
+                self.advance();
                 let label = self.parse_label();
                 let value = if self.can_start_expr(r) { Some(self.expr_r(r)) } else { None };
                 self.expr(ExprKind::Break { label, value }, self.span_from(start))
             }
             tt![continue] => {
-                self.bump();
+                self.advance();
                 let label = self.parse_label();
                 self.expr(ExprKind::Continue { label }, self.span_from(start))
             }
             tt![builtin] => {
-                let token = self.bump();
+                let token = self.advance();
                 let text = self.text(token.span);
                 let name = Ident {
                     name: self.interner.intern(&text[1..]),
@@ -285,41 +285,41 @@ impl Parser<'_> {
                 self.expr(ExprKind::Builtin { name, args }, self.span_from(start))
             }
             tt![fn] => {
-                self.bump();
+                self.advance();
                 self.expect(tt!['(']);
                 let params = self.comma_list(tt![')'], |p| p.parse_type());
                 let ret = self.parse_ret_type(r);
                 self.expr(ExprKind::FnType { params, ret }, self.span_from(start))
             }
             tt![struct] => {
-                self.bump();
+                self.advance();
                 let fields = self.parse_field_decls(false);
                 self.expr(ExprKind::StructType { fields }, self.span_from(start))
             }
             tt![union] => {
-                self.bump();
+                self.advance();
                 let fields = self.parse_field_decls(true);
                 self.expr(ExprKind::UnionType { fields }, self.span_from(start))
             }
             tt![enum] => {
-                self.bump();
+                self.advance();
                 let backing = self.parse_enum_backing();
                 let variants = self.parse_variants();
                 self.expr(ExprKind::EnumType { backing, variants }, self.span_from(start))
             }
             tt![type] => {
-                self.bump();
+                self.advance();
                 let bounds =
-                    if self.eat(tt!['(']) { Some(self.comma_list(tt![')'], |p| p.parse_expr())) } else { None };
+                    if self.advance_if(tt!['(']) { Some(self.comma_list(tt![')'], |p| p.parse_expr())) } else { None };
                 self.expr(ExprKind::TypeType { bounds }, self.span_from(start))
             }
             tt![_] => {
-                let span = self.bump().span;
+                let span = self.advance().span;
                 self.error(ParseErrorKind::UnderscoreExpr, span);
                 self.expr(ExprKind::Error, span)
             }
             tt![error] => {
-                let span = self.bump().span;
+                let span = self.advance().span;
                 self.expr(ExprKind::Error, span)
             }
             _ => {

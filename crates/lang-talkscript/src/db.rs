@@ -1,3 +1,8 @@
+//! The compilation database: inputs (packages and source files), interned
+//! names, the definition and block-scope arenas, and one memo table per
+//! query. Each query method here only routes through `query::execute` to
+//! the function in the pass that computes it.
+
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
@@ -5,15 +10,18 @@ use std::{
 
 use crate::{
     diagnostics::{Diagnostic, DiagnosticKind},
-    query::{Cycle, Memo, QueryDb, Runtime, execute},
-    resolve::{self, BlockScope, BlockScopeId, DefData, DefId, DefMap, DefResolution, PackageId, PackageItems},
+    query::{Memo, QueryDb, Runtime, execute},
+    resolve::{
+        self, BlockScope, BlockScopeId, DefData, DefId, DefKind, DefMap, DefResolution, PackageId, PackageItems,
+    },
     sema::{
-        self, AdtDef, BodyCheck, ConstLevel, DeclaredType, FnSig, Generics, ImplCheck, ImplHeader, TraitDef,
-        TraitImpls, TyInterner,
+        impls::{self, ImplTable},
+        items::{self, Adt, AdtKind, AssocTy, FnSig, Generics, ImplHeader, TraitDef},
+        ty::{TyId, Types},
     },
     source::{FileId, FileSystem, SourceMap},
     syntax::{
-        ast::{Ast, ItemKind, PatKind, Visibility},
+        ast::{Ast, Visibility},
         lexer::tokenize,
         parser::parse,
         span::Span,
@@ -40,13 +48,8 @@ pub enum QueryFrame {
     Adt(DefId),
     TraitDef(DefId),
     ImplHeader(DefId),
-    CheckImpl(DefId),
-    TraitImpls(DefId),
-    DeclaredType(DefId),
-    ConstLevel(DefId),
-    CheckBody(DefId),
-    AllImpls,
-    InherentImpls(DefId),
+    AssocTy(DefId),
+    ImplTable,
 }
 
 /// The path the embedded `core` package is registered under.
@@ -69,7 +72,8 @@ pub struct Db {
     packages: Vec<PackageInput>,
     pub(crate) defs: Vec<DefData>,
     pub(crate) block_scopes: Vec<BlockScope>,
-    pub(crate) types: TyInterner,
+    /// Every type of the compilation; see `sema::ty`.
+    pub types: Types,
     core_package: PackageId,
     runtime: Runtime<QueryFrame>,
     file_ast: Memo<FileId, Rc<ParsedFile>>,
@@ -78,16 +82,11 @@ pub struct Db {
     resolve_def: Memo<DefId, Rc<DefResolution>>,
     generics: Memo<DefId, Rc<Generics>>,
     fn_sig: Memo<DefId, Rc<FnSig>>,
-    adt: Memo<DefId, Rc<AdtDef>>,
+    adt: Memo<DefId, Rc<Adt>>,
     trait_def: Memo<DefId, Rc<TraitDef>>,
     impl_header: Memo<DefId, Rc<ImplHeader>>,
-    check_impl: Memo<DefId, Rc<ImplCheck>>,
-    trait_impls: Memo<DefId, Rc<TraitImpls>>,
-    declared_type: Memo<DefId, Rc<DeclaredType>>,
-    const_level: Memo<DefId, Rc<ConstLevel>>,
-    check_body: Memo<DefId, Rc<BodyCheck>>,
-    all_impls: Memo<(), Rc<Vec<DefId>>>,
-    inherent_impls: Memo<DefId, Rc<Vec<DefId>>>,
+    assoc_ty: Memo<DefId, Rc<AssocTy>>,
+    impl_table: Memo<(), Rc<ImplTable>>,
 }
 
 impl QueryDb for Db {
@@ -108,7 +107,7 @@ impl Db {
             packages: Vec::new(),
             defs: Vec::new(),
             block_scopes: Vec::new(),
-            types: TyInterner::default(),
+            types: Types::new(),
             core_package: PackageId::new(0),
             runtime: Runtime::default(),
             file_ast: Memo::default(),
@@ -120,13 +119,8 @@ impl Db {
             adt: Memo::default(),
             trait_def: Memo::default(),
             impl_header: Memo::default(),
-            check_impl: Memo::default(),
-            trait_impls: Memo::default(),
-            declared_type: Memo::default(),
-            const_level: Memo::default(),
-            check_body: Memo::default(),
-            all_impls: Memo::default(),
-            inherent_impls: Memo::default(),
+            assoc_ty: Memo::default(),
+            impl_table: Memo::default(),
         };
         db.sources.add_text(Path::new(CORE_ROOT), CORE_SOURCE.to_string());
         db.core_package = db.add_package("core", CORE_ROOT);
@@ -144,6 +138,18 @@ impl Db {
         let root = self.package_items(core).root;
         let binding = *self.def_map(core).modules.get(&root)?.names.get(&name)?;
         (binding.vis == Visibility::Pub && self.def(binding.def).package == core).then_some(binding.def)
+    }
+
+    /// The name of `def` when it is declared at the root of `core`, public
+    /// or not. The compiler recognises its own traits, such as `Eq` and
+    /// the private `Int`, by this name.
+    pub fn core_name(&self, def: DefId) -> Option<&str> {
+        let data = self.def(def);
+        let at_root = data.parent.is_some_and(|parent| self.def(parent).parent.is_none());
+        if data.package != self.core_package || !at_root {
+            return None;
+        }
+        data.name.map(|name| self.name(name))
     }
 
     // ---------------------------------------------------------------------
@@ -255,9 +261,10 @@ impl Db {
     }
 
     // ---------------------------------------------------------------------
-    // Signature queries. These can reach themselves through constants and
-    // `Self`, as in `const N: int = Grid(N)`; a cycle yields a fallback with
-    // no diagnostics, except for `const_level`, whose callers report it.
+    // Signature queries, computed in `sema::items`. These can reach
+    // themselves, as in `trait A(T: type(A))` or `const X: type = Self::X`.
+    // A cycle gives an empty or error result with no diagnostic; the
+    // query that closed the cycle reports whatever then fails to fit.
 
     pub fn generics(&mut self, def: DefId) -> Rc<Generics> {
         execute(
@@ -265,71 +272,27 @@ impl Db {
             def,
             QueryFrame::Generics(def),
             |db| &mut db.generics,
-            sema::generics,
+            items::generics,
         )
-        .unwrap_or_else(|_| {
-            Rc::new(Generics {
-                owner: def,
-                params: Vec::new(),
-                diagnostics: Vec::new(),
-            })
-        })
-    }
-
-    /// The generic parameters of `def` if they are already computed, for
-    /// display while they are still being computed.
-    pub fn generics_peek(&self, def: DefId) -> Option<Rc<Generics>> {
-        self.generics.peek(&def)
-    }
-
-    /// The layout of `def` if it is already computed, for display.
-    pub fn adt_peek(&self, def: DefId) -> Option<Rc<AdtDef>> {
-        self.adt.peek(&def)
-    }
-
-    /// The name bound by the `index`th parameter of the function `def`, when
-    /// the parameter is a plain name and the file is already parsed.
-    pub fn param_name_peek(&self, def: DefId, index: u32) -> Option<Symbol> {
-        let data = self.def(def);
-        let file = self.file_ast.peek(&data.file)?;
-        let ItemKind::Fn(decl) = &file.ast[data.item?].kind else {
-            return None;
-        };
-        let param = decl.params.get(index as usize)?;
-        match file.ast[param.pat].kind {
-            PatKind::Bind { name, .. } => Some(name.name),
-            _ => None,
-        }
+        .unwrap_or_default()
     }
 
     pub fn fn_sig(&mut self, def: DefId) -> Rc<FnSig> {
-        execute(self, def, QueryFrame::FnSig(def), |db| &mut db.fn_sig, sema::fn_sig).unwrap_or_else(|_| {
-            let ret = self.error_ty();
+        execute(self, def, QueryFrame::FnSig(def), |db| &mut db.fn_sig, items::fn_sig).unwrap_or_else(|_| {
             Rc::new(FnSig {
                 params: Vec::new(),
-                ret,
-                preds: Vec::new(),
-                host: false,
-                has_body: true,
+                ret: TyId::ERROR,
+                attrs: Default::default(),
                 diagnostics: Vec::new(),
             })
         })
     }
 
-    pub fn adt(&mut self, def: DefId) -> Rc<AdtDef> {
-        execute(self, def, QueryFrame::Adt(def), |db| &mut db.adt, sema::adt).unwrap_or_else(|_| {
-            let kind = match self.def(def).kind {
-                resolve::DefKind::Union => sema::AdtKind::Union,
-                resolve::DefKind::Enum => sema::AdtKind::Enum,
-                _ => sema::AdtKind::Struct,
-            };
-            Rc::new(AdtDef {
-                kind,
-                fields: Vec::new(),
-                variants: Vec::new(),
-                backing: None,
-                linear: false,
-                preds: Vec::new(),
+    pub fn adt(&mut self, def: DefId) -> Rc<Adt> {
+        execute(self, def, QueryFrame::Adt(def), |db| &mut db.adt, items::adt).unwrap_or_else(|_| {
+            Rc::new(Adt {
+                kind: AdtKind::Struct(Vec::new()),
+                attrs: Default::default(),
                 diagnostics: Vec::new(),
             })
         })
@@ -341,17 +304,9 @@ impl Db {
             def,
             QueryFrame::TraitDef(def),
             |db| &mut db.trait_def,
-            sema::trait_def,
+            items::trait_def,
         )
-        .unwrap_or_else(|_| {
-            Rc::new(TraitDef {
-                supers: Vec::new(),
-                preds: Vec::new(),
-                methods: Vec::new(),
-                consts: Vec::new(),
-                diagnostics: Vec::new(),
-            })
-        })
+        .unwrap_or_default()
     }
 
     pub fn impl_header(&mut self, def: DefId) -> Rc<ImplHeader> {
@@ -360,114 +315,74 @@ impl Db {
             def,
             QueryFrame::ImplHeader(def),
             |db| &mut db.impl_header,
-            sema::impl_header,
+            items::impl_header,
         )
         .unwrap_or_else(|_| {
-            let self_ty = self.error_ty();
             Rc::new(ImplHeader {
+                inherent: false,
                 trait_ref: None,
-                self_ty,
-                preds: Vec::new(),
+                self_ty: TyId::ERROR,
                 diagnostics: Vec::new(),
             })
         })
     }
 
-    pub fn check_impl(&mut self, def: DefId) -> Rc<ImplCheck> {
+    pub fn assoc_ty(&mut self, def: DefId) -> Rc<AssocTy> {
         execute(
             self,
             def,
-            QueryFrame::CheckImpl(def),
-            |db| &mut db.check_impl,
-            sema::check_impl,
+            QueryFrame::AssocTy(def),
+            |db| &mut db.assoc_ty,
+            items::assoc_ty,
         )
-        .unwrap_or_default()
+        .unwrap_or_else(|_| Rc::new(AssocTy { ty: None, diagnostics: Vec::new() }))
     }
 
-    pub fn trait_impls(&mut self, def: DefId) -> Rc<TraitImpls> {
-        execute(
-            self,
-            def,
-            QueryFrame::TraitImpls(def),
-            |db| &mut db.trait_impls,
-            sema::trait_impls,
-        )
-        .unwrap_or_default()
-    }
-
-    pub fn declared_type(&mut self, def: DefId) -> Rc<DeclaredType> {
-        execute(
-            self,
-            def,
-            QueryFrame::DeclaredType(def),
-            |db| &mut db.declared_type,
-            sema::declared_type,
-        )
-        .unwrap_or_else(|_| Rc::new(DeclaredType { ty: None, diagnostics: Vec::new() }))
-    }
-
-    /// The value of a `const` used inside a type. `Err` means the constant
-    /// depends on itself.
-    pub fn const_level(&mut self, def: DefId) -> Result<Rc<ConstLevel>, Cycle<QueryFrame>> {
-        execute(
-            self,
-            def,
-            QueryFrame::ConstLevel(def),
-            |db| &mut db.const_level,
-            sema::const_level,
-        )
-    }
-
-    /// The checked body of a function, constant or global. A body that
-    /// depends on itself, through a constant's inferred type, comes back
-    /// empty from the inner request.
-    pub fn check_body(&mut self, def: DefId) -> Rc<BodyCheck> {
-        self.try_check_body(def).unwrap_or_else(|_| {
-            Rc::new(BodyCheck {
-                thir: Default::default(),
-                ty: None,
-                diagnostics: Vec::new(),
-            })
-        })
-    }
-
-    pub fn try_check_body(&mut self, def: DefId) -> Result<Rc<BodyCheck>, Cycle<QueryFrame>> {
-        execute(
-            self,
-            def,
-            QueryFrame::CheckBody(def),
-            |db| &mut db.check_body,
-            sema::check_body,
-        )
-    }
-
-    /// Every impl in every package.
-    pub fn all_impls(&mut self) -> Rc<Vec<DefId>> {
+    /// Every impl in the compilation, filed by trait and type constructor.
+    pub fn impl_table(&mut self) -> Rc<ImplTable> {
         execute(
             self,
             (),
-            QueryFrame::AllImpls,
-            |db| &mut db.all_impls,
-            |db, ()| sema::all_impls(db),
+            QueryFrame::ImplTable,
+            |db| &mut db.impl_table,
+            impls::impl_table,
         )
-        .expect("listing impls only reads collections and impl headers")
+        .expect("impl headers are lowered without asking for impls")
     }
 
-    /// The inherent impls of the named type `def`.
-    pub fn inherent_impls(&mut self, def: DefId) -> Rc<Vec<DefId>> {
-        execute(
-            self,
-            def,
-            QueryFrame::InherentImpls(def),
-            |db| &mut db.inherent_impls,
-            sema::inherent_impls,
-        )
-        .unwrap_or_default()
+    /// The signature diagnostics of one definition.
+    fn signature_diagnostics(&mut self, def: DefId) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        let kind = self.def(def).kind;
+        match kind {
+            DefKind::Fn => {
+                out.extend(self.generics(def).diagnostics.iter().cloned());
+                out.extend(self.fn_sig(def).diagnostics.iter().cloned());
+            }
+            DefKind::Struct | DefKind::Union => {
+                out.extend(self.generics(def).diagnostics.iter().cloned());
+                out.extend(self.adt(def).diagnostics.iter().cloned());
+            }
+            DefKind::Enum => out.extend(self.adt(def).diagnostics.iter().cloned()),
+            DefKind::Trait => {
+                out.extend(self.generics(def).diagnostics.iter().cloned());
+                out.extend(self.trait_def(def).diagnostics.iter().cloned());
+            }
+            DefKind::Impl => {
+                out.extend(self.generics(def).diagnostics.iter().cloned());
+                out.extend(self.impl_header(def).diagnostics.iter().cloned());
+                out.extend(impls::check_impl(self, def));
+            }
+            DefKind::Const if items::is_assoc_type(self, def) => {
+                out.extend(self.assoc_ty(def).diagnostics.iter().cloned());
+            }
+            DefKind::Const | DefKind::Global | DefKind::Module => {}
+        }
+        out
     }
 
     /// Every diagnostic for a package so far: lexing, parsing, collection,
-    /// imports, name resolution and the signature of every definition, in
-    /// source order.
+    /// imports, name resolution and signatures, in source order.
     pub fn diagnostics(&mut self, package: PackageId) -> Vec<Diagnostic> {
         let items = self.package_items(package);
         let mut out = Vec::new();
@@ -478,65 +393,9 @@ impl Db {
         out.extend(self.def_map(package).diagnostics.iter().cloned());
         for &def in &items.defs {
             out.extend(self.resolve_def(def).diagnostics.iter().cloned());
-            out.extend(self.sema_diagnostics(def));
-        }
-        // Overlap is found per trait across every package; each package
-        // reports the conflicts whose later impl it declares.
-        let mut traits = Vec::new();
-        for &def in &items.defs {
-            if self.def(def).kind == resolve::DefKind::Impl
-                && let Some(trait_ref) = &self.impl_header(def).trait_ref
-                && !traits.contains(&trait_ref.def)
-            {
-                traits.push(trait_ref.def);
-            }
-        }
-        for trait_def in traits {
-            let impls = self.trait_impls(trait_def);
-            out.extend(
-                impls
-                    .diagnostics
-                    .iter()
-                    .filter(|d| d.file.is_some_and(|f| items.files.contains(&f)))
-                    .cloned(),
-            );
+            out.extend(self.signature_diagnostics(def));
         }
         out.sort_by_key(|d| (d.file, d.span.start));
-        out
-    }
-
-    /// The signature-level diagnostics of one definition.
-    fn sema_diagnostics(&mut self, def: DefId) -> Vec<Diagnostic> {
-        use resolve::DefKind;
-        let kind = self.def(def).kind;
-        let mut out = Vec::new();
-        if matches!(
-            kind,
-            DefKind::Fn | DefKind::Struct | DefKind::Union | DefKind::Trait | DefKind::Impl
-        ) {
-            out.extend(self.generics(def).diagnostics.iter().cloned());
-        }
-        if matches!(kind, DefKind::Fn | DefKind::Const | DefKind::Global) {
-            out.extend(self.check_body(def).diagnostics.iter().cloned());
-        }
-        match kind {
-            DefKind::Fn => out.extend(self.fn_sig(def).diagnostics.iter().cloned()),
-            DefKind::Struct | DefKind::Union | DefKind::Enum => out.extend(self.adt(def).diagnostics.iter().cloned()),
-            DefKind::Trait => out.extend(self.trait_def(def).diagnostics.iter().cloned()),
-            DefKind::Impl => {
-                out.extend(self.impl_header(def).diagnostics.iter().cloned());
-                out.extend(self.check_impl(def).diagnostics.iter().cloned());
-            }
-            DefKind::Const | DefKind::Global => {
-                out.extend(self.declared_type(def).diagnostics.iter().cloned());
-                if kind == DefKind::Const
-                    && let Ok(level) = self.const_level(def)
-                {
-                    out.extend(level.diagnostics.iter().cloned());
-                }
-            }
-            DefKind::Module => {}
-        }
         out
     }
 }

@@ -18,7 +18,7 @@ impl Parser<'_> {
             return first;
         }
         let mut alternatives = vec![first];
-        while self.eat(tt![|]) {
+        while self.advance_if(tt![|]) {
             alternatives.push(self.parse_pattern_single());
         }
         let span = self.span_from(start);
@@ -29,7 +29,7 @@ impl Parser<'_> {
     pub(super) fn parse_pattern_single(&mut self) -> PatId {
         let start = self.start();
         let mut pat = self.parse_pattern_atom();
-        while self.eat(tt![!]) {
+        while self.advance_if(tt![!]) {
             let span = self.span_from(start);
             pat = self.pat(PatKind::Present(pat), span);
         }
@@ -40,22 +40,22 @@ impl Parser<'_> {
         let start = self.start();
         match self.peek() {
             tt![_] => {
-                self.bump();
+                self.advance();
                 self.pat(PatKind::Wild, self.span_from(start))
             }
             tt![var] => {
-                self.bump();
+                self.advance();
                 let name = self.ident();
                 self.pat(PatKind::Bind { name, mutable: true }, self.span_from(start))
             }
             tt!['('] => {
-                self.bump();
+                self.advance();
                 let inner = self.parse_pattern();
                 self.expect(tt![')']);
                 inner
             }
             tt![.] => {
-                self.bump();
+                self.advance();
                 if self.at(tt!['{']) {
                     self.parse_struct_pattern(start, None)
                 } else {
@@ -64,7 +64,7 @@ impl Parser<'_> {
                 }
             }
             tt![Self] => {
-                self.bump();
+                self.advance();
                 let ty = self.expr(ExprKind::SelfType, self.span_from(start));
                 let ty = self.parse_path_tail(start, ty);
                 self.parse_pattern_after_path(start, ty)
@@ -109,7 +109,7 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_path_tail(&mut self, start: u32, mut base: ExprId) -> ExprId {
-        while self.eat(tt![::]) {
+        while self.advance_if(tt![::]) {
             let name = self.ident();
             base = self.expr(ExprKind::Path { base, name }, self.span_from(start));
         }
@@ -131,7 +131,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_pattern_lit(&mut self) -> ExprId {
         let start = self.start();
-        if self.eat(tt![-]) {
+        if self.advance_if(tt![-]) {
             let operand = if matches!(self.peek(), tt![int_lit] | tt![float_lit]) {
                 self.parse_literal()
             } else {
@@ -163,31 +163,31 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_pattern_range(&mut self, start: u32, lo: ExprId) -> PatId {
-        let inclusive = self.bump().kind == tt![..=];
+        let inclusive = self.advance().kind == tt![..=];
         let hi = self.parse_pattern_bound();
         self.pat(PatKind::Range { start: lo, end: hi, inclusive }, self.span_from(start))
     }
 
     pub(super) fn parse_struct_pattern(&mut self, start: u32, ty: Option<ExprId>) -> PatId {
-        self.bump();
+        self.advance();
         let mut fields = Vec::new();
         let mut rest = false;
         while !self.at(tt!['}']) && !self.at(tt![eof]) {
-            if self.eat(tt![..]) {
+            if self.advance_if(tt![..]) {
                 rest = true;
-                self.eat(tt![,]);
+                self.advance_if(tt![,]);
                 break;
             }
             let before = self.pos;
             if self.at(tt![ident]) && (self.nth(1) == tt![:]) {
                 let name = self.ident();
-                self.bump();
+                self.advance();
                 let pat = self.parse_pattern();
                 fields.push(FieldPat::Named { name, pat });
             } else {
                 fields.push(FieldPat::Positional(self.parse_pattern()));
             }
-            if !self.eat(tt![,]) || (self.pos == before) {
+            if !self.advance_if(tt![,]) || (self.pos == before) {
                 break;
             }
         }

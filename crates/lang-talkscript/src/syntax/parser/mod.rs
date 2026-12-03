@@ -222,7 +222,7 @@ impl<'a> Parser<'a> {
         Span::new(start, self.last_end.max(start))
     }
 
-    fn bump(&mut self) -> Token {
+    fn advance(&mut self) -> Token {
         let token = self.token();
         if token.kind != tt![eof] {
             self.pos += 1;
@@ -231,9 +231,9 @@ impl<'a> Parser<'a> {
         token
     }
 
-    fn eat(&mut self, kind: TokenKind) -> bool {
+    fn advance_if(&mut self, kind: TokenKind) -> bool {
         if self.at(kind) {
-            self.bump();
+            self.advance();
             true
         } else {
             false
@@ -241,7 +241,7 @@ impl<'a> Parser<'a> {
     }
 
     fn expect(&mut self, kind: TokenKind) -> bool {
-        if self.eat(kind) {
+        if self.advance_if(kind) {
             return true;
         }
         self.error_expected(kind.describe());
@@ -253,8 +253,8 @@ impl<'a> Parser<'a> {
     }
 
     /// Consumes one `>`, splitting it off `>>`, `>=` or `>>=` if needed.
-    fn eat_gt(&mut self) -> bool {
-        if self.eat(tt![>]) {
+    fn advance_gt(&mut self) -> bool {
+        if self.advance_if(tt![>]) {
             return true;
         }
         let token = self.token();
@@ -270,8 +270,7 @@ impl<'a> Parser<'a> {
     }
 
     fn text(&self, span: Span) -> &'a str {
-        let src: &'a str = self.src;
-        &src[span.range()]
+        &self.src[span.range()]
     }
 
     // ---------------------------------------------------------------------
@@ -370,7 +369,7 @@ impl<'a> Parser<'a> {
     fn ident(&mut self) -> Ident {
         let token = self.token();
         if token.kind == tt![ident] {
-            self.bump();
+            self.advance();
             let text = self.text(token.span);
             let name = self.interner.intern(text);
             Ident { name, span: token.span }
@@ -389,7 +388,7 @@ impl<'a> Parser<'a> {
         while !self.at(close) && !self.at(tt![eof]) {
             let before = self.pos;
             items.push(item(self));
-            if !self.eat(tt![,]) {
+            if !self.advance_if(tt![,]) {
                 break;
             }
             if self.pos == before {
@@ -429,13 +428,13 @@ impl<'a> Parser<'a> {
         match self.peek() {
             tt![eof] | tt!['}'] => return,
             tt![;] => {
-                self.bump();
+                self.advance();
                 return;
             }
             tt!['('] | tt!['['] | tt!['{'] => depth += 1,
             _ => {}
         }
-        self.bump();
+        self.advance();
         loop {
             match self.peek() {
                 tt![eof] => return,
@@ -447,18 +446,18 @@ impl<'a> Parser<'a> {
                     }
                     depth -= 1;
                     if depth == 0 {
-                        self.bump();
+                        self.advance();
                         return;
                     }
                 }
                 tt![;] if depth == 0 => {
-                    self.bump();
+                    self.advance();
                     return;
                 }
                 _ if (depth == 0) && self.at_item_keyword() => return,
                 _ => {}
             }
-            self.bump();
+            self.advance();
         }
     }
 
@@ -477,12 +476,12 @@ impl<'a> Parser<'a> {
                     depth -= 1;
                 }
                 tt![;] if depth == 0 => {
-                    self.bump();
+                    self.advance();
                     return;
                 }
                 _ => {}
             }
-            self.bump();
+            self.advance();
         }
     }
 }

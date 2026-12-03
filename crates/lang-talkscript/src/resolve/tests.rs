@@ -570,7 +570,11 @@ fn paths_through_types_are_left_to_sema() {
     let f = find(&mut db, app, &["f"]);
     assert_eq!(
         names(&mut db, f),
-        vec!["Color -> enum app::color", "V -> struct app::v", "Vec -> builtin Vec"]
+        vec![
+            "Color -> enum app::color",
+            "V -> struct app::v",
+            "Vec -> struct core::vec"
+        ]
     );
 }
 
@@ -648,4 +652,11 @@ fn every_item_kind_resolves() {
         db.file_ast(db.def(draw).file).ast[db.def(draw).item.unwrap()].kind,
         ItemKind::Fn(_)
     ));
+}
+
+#[test]
+fn core_package_is_clean() {
+    let mut db = db_with(&[]);
+    let core = db.core_package();
+    assert_eq!(diagnostics(&mut db, core), Vec::<String>::new());
 }

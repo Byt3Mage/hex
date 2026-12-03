@@ -8,7 +8,7 @@ use crate::{syntax::ast::*, tt};
 impl Parser<'_> {
     pub(super) fn parse_label(&mut self) -> Option<Ident> {
         if self.at(tt![:]) && (self.nth(1) == tt![ident]) {
-            self.bump();
+            self.advance();
             return Some(self.ident());
         }
         None
@@ -16,7 +16,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_cond(&mut self) -> Cond {
         if self.at(tt![let]) || self.at(tt![var]) {
-            let mutable = self.bump().kind == tt![var];
+            let mutable = self.advance().kind == tt![var];
             let pat = self.parse_pattern();
             self.expect(tt![=]);
             let value = self.expr_r(Restrictions::NO_STRUCT);
@@ -27,10 +27,10 @@ impl Parser<'_> {
 
     pub(super) fn parse_if(&mut self) -> ExprId {
         let start = self.start();
-        self.bump();
+        self.advance();
         let cond = self.parse_cond();
         let then = self.parse_block();
-        let otherwise = if self.eat(tt![else]) {
+        let otherwise = if self.advance_if(tt![else]) {
             if self.at(tt![if]) {
                 Some(self.parse_if())
             } else {
@@ -46,7 +46,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_match(&mut self) -> ExprId {
         let start = self.start();
-        self.bump();
+        self.advance();
         let scrutinee = self.expr_r(Restrictions::NO_STRUCT);
         let mut arms = Vec::new();
         if self.expect(tt!['{']) {
@@ -54,7 +54,7 @@ impl Parser<'_> {
                 let before = self.pos;
                 let arm_start = self.start();
                 let pat = self.parse_pattern();
-                let guard = if self.eat(tt![if]) { Some(self.parse_expr()) } else { None };
+                let guard = if self.advance_if(tt![if]) { Some(self.parse_expr()) } else { None };
                 self.expect(tt![=>]);
                 let body = if self.at(tt!['{']) {
                     let block_start = self.start();
@@ -64,12 +64,12 @@ impl Parser<'_> {
                     self.parse_expr()
                 };
                 arms.push(MatchArm { pat, guard, body, span: self.span_from(arm_start) });
-                if !self.eat(tt![,]) && !self.at(tt!['}']) && !self.is_block_like(body) {
+                if !self.advance_if(tt![,]) && !self.at(tt!['}']) && !self.is_block_like(body) {
                     self.error_expected("`,`");
                     self.recover_stmt();
                 }
                 if self.pos == before {
-                    self.bump();
+                    self.advance();
                 }
             }
             self.expect(tt!['}']);
@@ -80,13 +80,13 @@ impl Parser<'_> {
     pub(super) fn parse_loop(&mut self, start: u32, label: Option<Ident>) -> ExprId {
         let kind = match self.peek() {
             tt![while] => {
-                self.bump();
+                self.advance();
                 let cond = self.parse_cond();
                 let body = self.parse_block();
                 ExprKind::While { label, cond, body }
             }
             tt![for] => {
-                self.bump();
+                self.advance();
                 let pat = self.parse_pattern();
                 self.expect(tt![in]);
                 let iter = self.expr_r(Restrictions::NO_STRUCT);
@@ -94,7 +94,7 @@ impl Parser<'_> {
                 ExprKind::For { label, pat, iter, body }
             }
             _ => {
-                self.bump();
+                self.advance();
                 let body = self.parse_block();
                 ExprKind::Loop { label, body }
             }
@@ -104,11 +104,11 @@ impl Parser<'_> {
 
     pub(super) fn parse_closure(&mut self) -> ExprId {
         let start = self.start();
-        self.bump();
+        self.advance();
         let mut params = Vec::new();
         while !self.at(tt![|]) && !self.at(tt![eof]) {
             params.push(self.parse_param(true));
-            if !self.eat(tt![,]) {
+            if !self.advance_if(tt![,]) {
                 break;
             }
         }

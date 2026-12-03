@@ -159,8 +159,6 @@ builtins! {
     Float => "float",
     Str => "str",
     Any => "any",
-    Vec => "Vec",
-    String => "String",
 }
 
 /// What a name in an expression, type or pattern refers to.

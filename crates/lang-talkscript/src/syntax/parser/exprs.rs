@@ -34,12 +34,12 @@ impl Parser<'_> {
     pub(super) fn parse_assign(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
         let lhs = self.parse_range(r);
-        if self.eat(tt![=]) {
+        if self.advance_if(tt![=]) {
             let rhs = self.parse_assign(r);
             return self.expr(ExprKind::Assign { lhs, rhs }, self.span_from(start));
         }
         if let Some(op) = self.compound_op(r) {
-            self.bump();
+            self.advance();
             let rhs = self.parse_assign(r);
             return self.expr(ExprKind::CompoundAssign { op, lhs, rhs }, self.span_from(start));
         }
@@ -103,14 +103,14 @@ impl Parser<'_> {
     pub(super) fn parse_range(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
         if self.at(tt![..]) || self.at(tt![..=]) {
-            let op = self.bump();
+            let op = self.advance();
             let inclusive = op.kind == tt![..=];
             let end = self.parse_range_end(r, inclusive, op.span);
             return self.expr(ExprKind::Range { start: None, end, inclusive }, self.span_from(start));
         }
         let lhs = self.parse_or(r);
         if self.at(tt![..]) || self.at(tt![..=]) {
-            let op = self.bump();
+            let op = self.advance();
             let inclusive = op.kind == tt![..=];
             let end = self.parse_range_end(r, inclusive, op.span);
             return self.expr(
@@ -125,12 +125,12 @@ impl Parser<'_> {
         let start = self.start();
         let mut lhs = self.parse_and(r);
         loop {
-            if self.eat(tt![or]) {
+            if self.advance_if(tt![or]) {
                 let rhs = self.parse_and(r);
                 lhs = self.expr(ExprKind::Binary { op: BinOp::Or, lhs, rhs }, self.span_from(start));
-            } else if self.eat(tt![catch]) {
+            } else if self.advance_if(tt![catch]) {
                 let binding = if self.at(tt![|]) && (self.nth(1) != tt![|]) {
-                    self.bump();
+                    self.advance();
                     let pat = self.parse_pattern_single();
                     self.expect(tt![|]);
                     Some(pat)
@@ -148,7 +148,7 @@ impl Parser<'_> {
     pub(super) fn parse_and(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
         let mut lhs = self.parse_not(r);
-        while self.eat(tt![and]) {
+        while self.advance_if(tt![and]) {
             let rhs = self.parse_not(r);
             lhs = self.expr(ExprKind::Binary { op: BinOp::And, lhs, rhs }, self.span_from(start));
         }
@@ -160,7 +160,7 @@ impl Parser<'_> {
             return self.parse_cmp(r);
         }
         let start = self.start();
-        self.bump();
+        self.advance();
         let operand = self.parse_not(r);
         self.expr(ExprKind::Unary { op: UnOp::Not, operand }, self.span_from(start))
     }
@@ -184,13 +184,13 @@ impl Parser<'_> {
         let Some(op) = self.cmp_op(r) else {
             return lhs;
         };
-        self.bump();
+        self.advance();
         let rhs = self.parse_bin(r, ops::FIRST_BINARY_LEVEL);
         let mut expr = self.comparison(op, lhs, rhs, start);
         while let Some(op) = self.cmp_op(r) {
             let span = self.token().span;
             self.error(ParseErrorKind::ChainedComparison, span);
-            self.bump();
+            self.advance();
             let rhs = self.parse_bin(r, ops::FIRST_BINARY_LEVEL);
             expr = self.comparison(op, expr, rhs, start);
         }
@@ -211,7 +211,7 @@ impl Parser<'_> {
         let start = self.start();
         let mut lhs = self.parse_bin(r, level + 1);
         while let Some(op) = self.bin_op(level, r) {
-            self.bump();
+            self.advance();
             let rhs = self.parse_bin(r, level + 1);
             lhs = self.expr(ExprKind::Binary { op, lhs, rhs }, self.span_from(start));
         }
@@ -221,7 +221,7 @@ impl Parser<'_> {
     pub(super) fn parse_cast(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
         let mut expr = self.parse_prefix(r);
-        while self.eat(tt![as]) {
+        while self.advance_if(tt![as]) {
             let ty = self.parse_prefix(r);
             expr = self.expr(ExprKind::Cast { expr, ty }, self.span_from(start));
         }
@@ -238,7 +238,7 @@ impl Parser<'_> {
             tt![comptime] => UnOp::Comptime,
             tt![*] => {
                 if self.nth(1) == tt![raw] {
-                    self.bump();
+                    self.advance();
                     UnOp::RawPtr
                 } else {
                     UnOp::Deref
@@ -246,14 +246,14 @@ impl Parser<'_> {
             }
             tt![&] => match self.nth(1) {
                 tt![mut] => {
-                    self.bump();
+                    self.advance();
                     UnOp::RefMut
                 }
                 _ => UnOp::Ref,
             },
             _ => return self.parse_postfix(r),
         };
-        self.bump();
+        self.advance();
         let operand = self.parse_prefix(r);
         self.expr(ExprKind::Unary { op, operand }, self.span_from(start))
     }

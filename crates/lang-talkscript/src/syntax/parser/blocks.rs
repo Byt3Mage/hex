@@ -72,7 +72,7 @@ impl Parser<'_> {
     pub(super) fn parse_block_like(&mut self) -> ExprId {
         if self.at(tt![comptime]) {
             let start = self.start();
-            self.bump();
+            self.advance();
             let operand = self.parse_primary(Restrictions::NONE);
             let span = self.span_from(start);
             return self.expr(ExprKind::Unary { op: UnOp::Comptime, operand }, span);
@@ -91,7 +91,7 @@ impl Parser<'_> {
             if self.at(tt!['}']) || self.at(tt![eof]) {
                 break;
             }
-            if self.eat(tt![;]) {
+            if self.advance_if(tt![;]) {
                 continue;
             }
             let before = self.pos;
@@ -106,7 +106,7 @@ impl Parser<'_> {
             } else {
                 let block_like = self.at_block_like();
                 let expr = if block_like { self.parse_block_like() } else { self.parse_expr() };
-                if self.eat(tt![;]) {
+                if self.advance_if(tt![;]) {
                     let span = self.span_from(stmt_start);
                     stmts.push(self.stmt(StmtKind::Expr { expr, semi: true }, span));
                 } else if self.at(tt!['}']) {
@@ -122,7 +122,7 @@ impl Parser<'_> {
                 }
             }
             if self.pos == before {
-                self.bump();
+                self.advance();
             }
         }
         self.expect(tt!['}']);
@@ -131,10 +131,10 @@ impl Parser<'_> {
 
     pub(super) fn parse_let(&mut self) -> StmtId {
         let start = self.start();
-        let mutable = self.bump().kind == tt![var];
+        let mutable = self.advance().kind == tt![var];
         let pat = self.parse_pattern();
-        let ty = if self.eat(tt![:]) { Some(self.parse_type()) } else { None };
-        let value = if self.eat(tt![=]) { Some(self.parse_expr()) } else { None };
+        let ty = if self.advance_if(tt![:]) { Some(self.parse_type()) } else { None };
+        let value = if self.advance_if(tt![=]) { Some(self.parse_expr()) } else { None };
         if !self.expect(tt![;]) {
             self.recover_stmt();
         }

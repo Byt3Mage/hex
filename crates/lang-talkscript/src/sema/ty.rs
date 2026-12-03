@@ -1,19 +1,40 @@
-use std::collections::{BTreeMap, HashMap};
+//! The type representation. Every type is a `TyKind` stored once in `Types`
+//! and named by a `TyId`; two types are equal exactly when their ids are
+//! equal, so comparing types never walks a tree.
+//!
+//! Types from the core library, such as `Vec(T)` and `Ordering`, are
+//! ordinary `Named` types. The only built-in types are the primitives in
+//! `Prim`.
+//!
+//! # How to add a primitive type
+//!
+//! Add the variant to `Prim` and its spelling to `PRIM_NAMES`, and add the
+//! same spelling as a row in the `builtins!` table in `resolve/mod.rs` so
+//! the name resolves. `lower_ty` maps the resolved builtin to the `Prim`.
 
-use crate::{db::Db, resolve::DefId, syntax::symbol::Symbol};
+use std::collections::HashMap;
 
-/// An interned type. Two types are equal exactly when their IDs are.
+use super::poly::Poly;
+use crate::{resolve::DefId, syntax::symbol::Symbol};
+
+/// An interned type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Ty(u32);
+pub struct TyId(u32);
 
-impl Ty {
-    pub fn index(self) -> usize {
-        self.0 as usize
-    }
+impl TyId {
+    /// The type of an expression that already has a reported error. Using
+    /// it instead of a guess means one mistake produces one diagnostic.
+    pub const ERROR: TyId = TyId(0);
 }
 
+/// The primitive types. `int`, `uint` and `float` are spellings of `I64`,
+/// `U64` and `F64`, not separate types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum IntTy {
+pub enum Prim {
+    Bool,
+    Char,
+    Void,
+    Never,
     I8,
     I16,
     I32,
@@ -22,757 +43,322 @@ pub enum IntTy {
     U16,
     U32,
     U64,
-}
-
-impl IntTy {
-    pub fn bits(self) -> u32 {
-        match self {
-            IntTy::I8 | IntTy::U8 => 8,
-            IntTy::I16 | IntTy::U16 => 16,
-            IntTy::I32 | IntTy::U32 => 32,
-            IntTy::I64 | IntTy::U64 => 64,
-        }
-    }
-
-    pub fn signed(self) -> bool {
-        matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64)
-    }
-
-    pub fn min(self) -> i128 {
-        if self.signed() { -(1i128 << (self.bits() - 1)) } else { 0 }
-    }
-
-    pub fn max(self) -> i128 {
-        if self.signed() { (1i128 << (self.bits() - 1)) - 1 } else { (1i128 << self.bits()) - 1 }
-    }
-
-    pub fn contains(self, value: i128) -> bool {
-        (self.min() <= value) && (value <= self.max())
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            IntTy::I8 => "i8",
-            IntTy::I16 => "i16",
-            IntTy::I32 => "i32",
-            IntTy::I64 => "i64",
-            IntTy::U8 => "u8",
-            IntTy::U16 => "u16",
-            IntTy::U32 => "u32",
-            IntTy::U64 => "u64",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum FloatTy {
     F32,
     F64,
+    /// The unsized string slice, only ever behind a reference as `&str`.
+    Str,
 }
 
-/// A container whose representation and methods the compiler supplies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Intrinsic {
-    Vec,
-    Pool,
-    String,
-}
+/// How each primitive is written, for diagnostics.
+pub const PRIM_NAMES: &[(Prim, &str)] = &[
+    (Prim::Bool, "bool"),
+    (Prim::Char, "char"),
+    (Prim::Void, "void"),
+    (Prim::Never, "never"),
+    (Prim::I8, "i8"),
+    (Prim::I16, "i16"),
+    (Prim::I32, "i32"),
+    (Prim::I64, "i64"),
+    (Prim::U8, "u8"),
+    (Prim::U16, "u16"),
+    (Prim::U32, "u32"),
+    (Prim::U64, "u64"),
+    (Prim::F32, "f32"),
+    (Prim::F64, "f64"),
+    (Prim::Str, "str"),
+];
 
-/// A comptime parameter that types and constants can depend on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ConstVar {
-    /// The `index`th parameter in `<...>` of a function or impl, or in `(...)`
-    /// of a struct, union or trait.
-    Generic { owner: DefId, index: u32 },
-    /// The `index`th value parameter of a function, when it is comptime.
-    Param { owner: DefId, index: u32 },
-    /// A constant being inferred inside one body.
-    Infer(u32),
-}
-
-/// A type being inferred inside one body. Integer and float variables stand
-/// for an unsuffixed literal's type and can only become an integer or float
-/// type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum InferTy {
-    Var(u32),
-    Int(u32),
-    Float(u32),
-}
-
-impl InferTy {
-    pub fn index(self) -> u32 {
-        match self {
-            InferTy::Var(i) | InferTy::Int(i) | InferTy::Float(i) => i,
-        }
-    }
-}
-
-/// An integer polynomial over comptime parameters with no zero terms, so
-/// that equal polynomials have equal representations. Each monomial is a
-/// sorted list of variables, repeated for powers; the constant term's
-/// monomial is empty.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Poly {
-    terms: BTreeMap<Vec<ConstVar>, i128>,
-}
-
-impl Poly {
-    pub fn constant(value: i128) -> Poly {
-        let mut terms = BTreeMap::new();
-        if value != 0 {
-            terms.insert(Vec::new(), value);
-        }
-        Poly { terms }
-    }
-
-    pub fn var(var: ConstVar) -> Poly {
-        let mut terms = BTreeMap::new();
-        terms.insert(vec![var], 1);
-        Poly { terms }
-    }
-
-    /// The value, if the polynomial has no variables.
-    pub fn as_constant(&self) -> Option<i128> {
-        match self.terms.len() {
-            0 => Some(0),
-            1 => self.terms.get(&Vec::new()).copied(),
-            _ => None,
-        }
-    }
-
-    pub fn terms(&self) -> impl Iterator<Item = (&[ConstVar], i128)> {
-        self.terms
+impl Prim {
+    pub fn name(self) -> &'static str {
+        PRIM_NAMES
             .iter()
-            .map(|(monomial, &coefficient)| (monomial.as_slice(), coefficient))
+            .find(|(prim, _)| *prim == self)
+            .map(|(_, name)| *name)
+            .expect("every primitive has a row in PRIM_NAMES")
     }
 
-    fn insert(terms: &mut BTreeMap<Vec<ConstVar>, i128>, monomial: Vec<ConstVar>, coefficient: i128) -> Option<()> {
-        let entry = terms.entry(monomial).or_insert(0);
-        *entry = entry.checked_add(coefficient)?;
-        terms.retain(|_, c| *c != 0);
-        Some(())
+    pub fn is_int(self) -> bool {
+        matches!(
+            self,
+            Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64 | Prim::U8 | Prim::U16 | Prim::U32 | Prim::U64
+        )
     }
 
-    /// `None` when a coefficient overflows `i128`.
-    pub fn add(&self, other: &Poly) -> Option<Poly> {
-        let mut terms = self.terms.clone();
-        for (monomial, &coefficient) in &other.terms {
-            Self::insert(&mut terms, monomial.clone(), coefficient)?;
-        }
-        Some(Poly { terms })
-    }
-
-    pub fn neg(&self) -> Option<Poly> {
-        let mut terms = BTreeMap::new();
-        for (monomial, &coefficient) in &self.terms {
-            terms.insert(monomial.clone(), coefficient.checked_neg()?);
-        }
-        Some(Poly { terms })
-    }
-
-    pub fn sub(&self, other: &Poly) -> Option<Poly> {
-        self.add(&other.neg()?)
-    }
-
-    pub fn mul(&self, other: &Poly) -> Option<Poly> {
-        let mut terms = BTreeMap::new();
-        for (left, &a) in &self.terms {
-            for (right, &b) in &other.terms {
-                let mut monomial: Vec<ConstVar> = left.iter().chain(right.iter()).copied().collect();
-                monomial.sort();
-                Self::insert(&mut terms, monomial, a.checked_mul(b)?)?;
-            }
-        }
-        Some(Poly { terms })
-    }
-
-    /// Replaces variables for which `replace` returns a polynomial.
-    pub fn substitute(&self, replace: &impl Fn(ConstVar) -> Option<Poly>) -> Option<Poly> {
-        let mut out = Poly::default();
-        for (monomial, &coefficient) in &self.terms {
-            let mut product = Poly::constant(coefficient);
-            for &var in monomial {
-                let factor = replace(var).unwrap_or_else(|| Poly::var(var));
-                product = product.mul(&factor)?;
-            }
-            out = out.add(&product)?;
-        }
-        Some(out)
+    pub fn is_float(self) -> bool {
+        matches!(self, Prim::F32 | Prim::F64)
     }
 }
 
-/// A compile-time value that can appear in a type.
+/// The `index`th generic parameter of the definition `owner`: a parameter
+/// in `<...>` of a function or impl, or in `(...)` of a struct, union or
+/// trait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GenericId {
+    pub owner: DefId,
+    pub index: u32,
+}
+
+impl GenericId {
+    /// The index of `Self` inside a trait. `Self` there is a type parameter
+    /// like any other, bounded by the trait itself; giving it an index no
+    /// declared parameter can reach keeps it apart from them.
+    pub const SELF: u32 = u32::MAX;
+}
+
+/// An inference variable, alive only while one body is being checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VarId(pub u32);
+
+/// A field of an anonymous struct or union: named, or positional as in a
+/// tuple `struct { int, bool }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Field {
+    Named(Symbol),
+    Index(u32),
+}
+
+/// One argument of a named type: a type, as in `Vec(int)`, or a value, as
+/// in the `8` of `Grid(f32, 8)`. Values of `bool`, `char` and plain enums
+/// are stored as integers; the parameter's declared type says which.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Const {
-    Int(Poly),
-    Bool(bool),
-    Char(char),
-    /// The `variant`th variant of the plain enum `def`.
-    Enum {
-        def: DefId,
-        variant: u32,
-    },
-    /// A `bool`, `char` or enum parameter whose value is not known.
-    Param(ConstVar),
-    Error,
+pub enum Arg {
+    Ty(TyId),
+    Value(Poly),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum GenericArg {
-    Type(Ty),
-    Const(Const),
-}
-
-/// A trait applied to arguments, as in `Show(A)`, with fixed associated
-/// constants such as `Output = R` in `fn(A): R`.
+/// A trait applied to its arguments, as written in a bound, an impl or an
+/// `any(...)`: `Ord`, `FromResidual(?never)`, or `Call(struct { int })`.
+/// `assoc` fixes associated types, which only the function-type sugar does:
+/// `type(fn(int): bool)` is `Call(struct { int })` with `Output = bool`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TraitRef {
     pub def: DefId,
-    pub args: Vec<GenericArg>,
-    pub bindings: Vec<(Symbol, Ty)>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct FieldTy {
-    /// `None` for a positional field.
-    pub name: Option<Symbol>,
-    pub ty: Ty,
+    pub args: Box<[Arg]>,
+    pub assoc: Box<[(DefId, TyId)]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TyKind {
-    Bool,
-    Char,
-    Void,
-    Never,
-    Int(IntTy),
-    Float(FloatTy),
-    /// The unsized UTF-8 string slice behind `&str`.
-    Str,
-    /// `any(Traits...)`, unsized.
-    Dyn(Vec<TraitRef>),
-    /// A named struct, union or enum applied to its arguments.
-    Adt {
-        def: DefId,
-        args: Vec<GenericArg>,
+    Prim(Prim),
+    /// `&T` or `&mut T`.
+    Ref {
+        mutable: bool,
+        to: TyId,
     },
-    Intrinsic {
-        kind: Intrinsic,
-        args: Vec<Ty>,
-    },
-    /// `*T`
-    Owned(Ty),
-    /// `*raw T`
-    Raw(Ty),
-    /// `&T`
-    Ref(Ty),
-    /// `&mut T`
-    RefMut(Ty),
-    /// `&static T`
-    RefStatic(Ty),
-    /// `?T`
-    Optional(Ty),
-    /// `[T; N]`
-    Array(Ty, Const),
-    /// `[T]`, unsized.
-    Slice(Ty),
+    /// `*raw T`, usable only inside `unsafe`.
+    Raw(TyId),
+    /// `?T`.
+    Optional(TyId),
+    /// `[T; N]`.
+    Array(TyId, Poly),
+    /// `[T]`, only ever behind a reference.
+    Slice(TyId),
+    /// `fn(A, B): R`.
     Fn {
-        params: Vec<Ty>,
-        ret: Ty,
+        params: Box<[TyId]>,
+        ret: TyId,
     },
-    /// `struct { ... }`: all fields named, or all positional.
-    Struct(Vec<FieldTy>),
-    /// `union { ... }`; a field written without a type has type `void`.
-    Union(Vec<FieldTy>),
-    /// `enum(B) { ... }` with each variant's value.
+    /// A declared struct, union or enum applied to its arguments, such as
+    /// `Vec(int)` or `Ordering`.
+    Named {
+        def: DefId,
+        args: Box<[Arg]>,
+    },
+    /// An anonymous `struct { ... }` or `union { ... }`, including tuples.
+    Record {
+        union: bool,
+        fields: Box<[(Field, TyId)]>,
+    },
+    /// An anonymous `enum(B) { ... }`: its backing type and each variant's
+    /// value.
     Enum {
-        backing: IntTy,
-        variants: Vec<(Symbol, i128)>,
+        backing: TyId,
+        variants: Box<[(Symbol, i64)]>,
     },
-    /// `type`, or `type(Traits...)`: the type of types with these bounds.
-    Type(Vec<TraitRef>),
-    /// A type parameter.
-    Param(ConstVar),
-    /// `Self` inside the trait `def`.
-    TraitSelf(DefId),
-    /// `base::name`, an associated constant of `base` whose value is a type.
-    Projection {
-        base: Ty,
-        name: Symbol,
+    /// `any(A, B)`: a value of unknown type with these traits, only ever
+    /// behind a reference.
+    Any(Box<[TraitRef]>),
+    /// A generic parameter, inside the definition that declares it.
+    Param(GenericId),
+    /// An associated type of a generic parameter, such as `T::Output` where
+    /// `T: type(Try)`: `item` is the trait's `const Output: type`.
+    Assoc {
+        of: TyId,
+        item: DefId,
     },
-    /// The anonymous type of the `index`th closure in `owner`'s body.
-    Closure {
-        owner: DefId,
-        index: u32,
-        params: Vec<Ty>,
-        ret: Ty,
-        captures: Vec<Ty>,
-    },
-    Infer(InferTy),
-    /// Stands in for a type that failed to lower.
+    /// An inference variable.
+    Var(VarId),
+    /// `type` or `type(A, B)`: the type of types, with trait bounds.
+    Type(Box<[TraitRef]>),
+    /// A type that could not be determined; see `TyId::ERROR`.
     Error,
 }
 
-#[derive(Default)]
-pub struct TyInterner {
-    map: HashMap<TyKind, Ty>,
+/// A rewrite of the parts of a type: substitution, resolving inference
+/// variables, and searching a type all go through `TyKind::fold`, so the
+/// list of which variants hold which parts is written once.
+pub trait Fold {
+    /// The replacement for one type inside the type being rebuilt.
+    fn fold_ty(&mut self, ty: TyId) -> TyId;
+
+    /// The replacement for one value inside the type, such as an array
+    /// length. Values are kept unless the fold says otherwise.
+    fn fold_value(&mut self, value: &Poly) -> Poly {
+        value.clone()
+    }
+}
+
+impl TyKind {
+    /// This type with every directly contained type and value passed
+    /// through `fold`. The fold decides whether to recurse further.
+    pub fn fold(&self, fold: &mut impl Fold) -> TyKind {
+        match self {
+            TyKind::Prim(_) | TyKind::Param(_) | TyKind::Var(_) | TyKind::Error => self.clone(),
+            TyKind::Ref { mutable, to } => TyKind::Ref { mutable: *mutable, to: fold.fold_ty(*to) },
+            TyKind::Raw(to) => TyKind::Raw(fold.fold_ty(*to)),
+            TyKind::Optional(to) => TyKind::Optional(fold.fold_ty(*to)),
+            TyKind::Array(elem, len) => TyKind::Array(fold.fold_ty(*elem), fold.fold_value(len)),
+            TyKind::Slice(elem) => TyKind::Slice(fold.fold_ty(*elem)),
+            TyKind::Fn { params, ret } => TyKind::Fn {
+                params: params.iter().map(|&p| fold.fold_ty(p)).collect(),
+                ret: fold.fold_ty(*ret),
+            },
+            TyKind::Named { def, args } => TyKind::Named { def: *def, args: fold_args(args, fold) },
+            TyKind::Record { union, fields } => TyKind::Record {
+                union: *union,
+                fields: fields.iter().map(|&(field, ty)| (field, fold.fold_ty(ty))).collect(),
+            },
+            TyKind::Enum { backing, variants } => TyKind::Enum {
+                backing: fold.fold_ty(*backing),
+                variants: variants.clone(),
+            },
+            TyKind::Any(traits) => TyKind::Any(traits.iter().map(|t| t.fold(fold)).collect()),
+            TyKind::Assoc { of, item } => TyKind::Assoc { of: fold.fold_ty(*of), item: *item },
+            TyKind::Type(bounds) => TyKind::Type(bounds.iter().map(|t| t.fold(fold)).collect()),
+        }
+    }
+}
+
+impl TraitRef {
+    /// This trait reference with its arguments and fixed associated types
+    /// passed through `fold`.
+    pub fn fold(&self, fold: &mut impl Fold) -> TraitRef {
+        TraitRef {
+            def: self.def,
+            args: fold_args(&self.args, fold),
+            assoc: self.assoc.iter().map(|&(item, ty)| (item, fold.fold_ty(ty))).collect(),
+        }
+    }
+}
+
+fn fold_args(args: &[Arg], fold: &mut impl Fold) -> Box<[Arg]> {
+    args.iter()
+        .map(|arg| match arg {
+            Arg::Ty(ty) => Arg::Ty(fold.fold_ty(*ty)),
+            Arg::Value(value) => Arg::Value(fold.fold_value(value)),
+        })
+        .collect()
+}
+
+/// Every type of one compilation, each stored once.
+pub struct Types {
     kinds: Vec<TyKind>,
+    ids: HashMap<TyKind, TyId>,
 }
 
-impl TyInterner {
-    pub fn intern(&mut self, kind: TyKind) -> Ty {
-        if let Some(&ty) = self.map.get(&kind) {
-            return ty;
+impl Default for Types {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Types {
+    /// An interner holding only `Error`, at `TyId::ERROR`.
+    pub fn new() -> Types {
+        let mut types = Types { kinds: Vec::new(), ids: HashMap::new() };
+        let error = types.intern(TyKind::Error);
+        assert_eq!(error, TyId::ERROR);
+        types
+    }
+
+    /// The id of `kind`, adding it on first use.
+    pub fn intern(&mut self, kind: TyKind) -> TyId {
+        if let Some(&id) = self.ids.get(&kind) {
+            return id;
         }
-        let ty = Ty(self.kinds.len() as u32);
+        let id = TyId(self.kinds.len() as u32);
         self.kinds.push(kind.clone());
-        self.map.insert(kind, ty);
-        ty
+        self.ids.insert(kind, id);
+        id
     }
 
-    pub fn kind(&self, ty: Ty) -> &TyKind {
-        &self.kinds[ty.index()]
+    pub fn kind(&self, id: TyId) -> &TyKind {
+        &self.kinds[id.0 as usize]
+    }
+
+    pub fn prim(&mut self, prim: Prim) -> TyId {
+        self.intern(TyKind::Prim(prim))
+    }
+
+    /// Whether `ty` is or contains the error type. Checks that compare two
+    /// types skip any that do, because the error was already reported.
+    pub fn contains_error(&self, ty: TyId) -> bool {
+        self.contains(ty, TyId::ERROR)
+    }
+
+    /// Whether `target` appears anywhere in `ty`, including `ty` itself.
+    pub fn contains(&self, ty: TyId, target: TyId) -> bool {
+        /// Walks the type and records whether it met `target`. Folding
+        /// rebuilds each part, which this ignores; only `found` matters.
+        struct Search<'a> {
+            types: &'a Types,
+            target: TyId,
+            found: bool,
+        }
+        impl Fold for Search<'_> {
+            fn fold_ty(&mut self, ty: TyId) -> TyId {
+                if ty == self.target {
+                    self.found = true;
+                } else if !self.found {
+                    self.types.kind(ty).fold(self);
+                }
+                ty
+            }
+        }
+        let mut search = Search { types: self, target, found: false };
+        search.fold_ty(ty);
+        search.found
     }
 }
 
-// Replaces parts of a type during `Db::fold_ty`. Returning `None` keeps
-/// folding into the type's parts.
-pub trait TyFolder {
-    fn ty(&mut self, db: &mut Db, ty: Ty) -> Option<Ty>;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn konst(&mut self, db: &mut Db, value: &Const) -> Option<Const> {
-        let _ = (db, value);
-        None
-    }
-}
-
-/// What to replace while substituting into a type.
-#[derive(Clone, Debug, Default)]
-pub struct Subst {
-    pub vars: HashMap<ConstVar, GenericArg>,
-    /// Replaces `Self` of a trait.
-    pub trait_self: Option<(DefId, Ty)>,
-    /// Replaces `Self::name` of that trait, after `trait_self` is applied.
-    pub projections: HashMap<Symbol, Ty>,
-}
-
-impl Subst {
-    pub fn is_empty(&self) -> bool {
-        self.vars.is_empty() && self.trait_self.is_none() && self.projections.is_empty()
-    }
-}
-
-impl Db {
-    pub fn intern_ty(&mut self, kind: TyKind) -> Ty {
-        self.types.intern(kind)
+    #[test]
+    fn equal_kinds_share_an_id() {
+        let mut types = Types::new();
+        let int = types.prim(Prim::I64);
+        let a = types.intern(TyKind::Ref { mutable: false, to: int });
+        let b = types.intern(TyKind::Ref { mutable: false, to: int });
+        let c = types.intern(TyKind::Ref { mutable: true, to: int });
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(types.kind(a), &TyKind::Ref { mutable: false, to: int });
     }
 
-    pub fn ty(&self, ty: Ty) -> &TyKind {
-        self.types.kind(ty)
+    #[test]
+    fn error_is_the_first_type() {
+        let types = Types::new();
+        assert_eq!(types.kind(TyId::ERROR), &TyKind::Error);
     }
 
-    pub fn error_ty(&mut self) -> Ty {
-        self.intern_ty(TyKind::Error)
-    }
-
-    pub fn subst_ty(&mut self, ty: Ty, subst: &Subst) -> Ty {
-        if subst.is_empty() {
-            return ty;
+    #[test]
+    fn every_primitive_has_a_name() {
+        for &(prim, name) in PRIM_NAMES {
+            assert_eq!(prim.name(), name);
         }
-        let kind = self.ty(ty).clone();
-        let kind = match kind {
-            TyKind::Bool
-            | TyKind::Char
-            | TyKind::Void
-            | TyKind::Never
-            | TyKind::Int(_)
-            | TyKind::Float(_)
-            | TyKind::Str
-            | TyKind::Enum { .. }
-            | TyKind::Infer(_)
-            | TyKind::Error => return ty,
-            TyKind::Param(var) => {
-                return match subst.vars.get(&var) {
-                    Some(GenericArg::Type(replacement)) => *replacement,
-                    _ => ty,
-                };
-            }
-            TyKind::TraitSelf(def) => {
-                return match subst.trait_self {
-                    Some((trait_def, replacement)) if trait_def == def => replacement,
-                    _ => ty,
-                };
-            }
-            TyKind::Projection { base, name } => {
-                if let TyKind::TraitSelf(def) = self.ty(base)
-                    && subst.trait_self.is_some_and(|(trait_def, _)| trait_def == *def)
-                    && let Some(&replacement) = subst.projections.get(&name)
-                {
-                    return replacement;
-                }
-                TyKind::Projection { base: self.subst_ty(base, subst), name }
-            }
-            TyKind::Dyn(bounds) => TyKind::Dyn(bounds.iter().map(|b| self.subst_trait_ref(b, subst)).collect()),
-            TyKind::Type(bounds) => TyKind::Type(bounds.iter().map(|b| self.subst_trait_ref(b, subst)).collect()),
-            TyKind::Adt { def, args } => TyKind::Adt { def, args: self.subst_args(&args, subst) },
-            TyKind::Intrinsic { kind, args } => TyKind::Intrinsic {
-                kind,
-                args: args.iter().map(|&a| self.subst_ty(a, subst)).collect(),
-            },
-            TyKind::Owned(inner) => TyKind::Owned(self.subst_ty(inner, subst)),
-            TyKind::Raw(inner) => TyKind::Raw(self.subst_ty(inner, subst)),
-            TyKind::Ref(inner) => TyKind::Ref(self.subst_ty(inner, subst)),
-            TyKind::RefMut(inner) => TyKind::RefMut(self.subst_ty(inner, subst)),
-            TyKind::RefStatic(inner) => TyKind::RefStatic(self.subst_ty(inner, subst)),
-            TyKind::Optional(inner) => TyKind::Optional(self.subst_ty(inner, subst)),
-            TyKind::Slice(inner) => TyKind::Slice(self.subst_ty(inner, subst)),
-            TyKind::Array(elem, len) => TyKind::Array(self.subst_ty(elem, subst), self.subst_const(&len, subst)),
-            TyKind::Fn { params, ret } => TyKind::Fn {
-                params: params.iter().map(|&p| self.subst_ty(p, subst)).collect(),
-                ret: self.subst_ty(ret, subst),
-            },
-            TyKind::Struct(fields) => TyKind::Struct(self.subst_fields(&fields, subst)),
-            TyKind::Union(fields) => TyKind::Union(self.subst_fields(&fields, subst)),
-            TyKind::Closure { owner, index, params, ret, captures } => TyKind::Closure {
-                owner,
-                index,
-                params: params.iter().map(|&p| self.subst_ty(p, subst)).collect(),
-                ret: self.subst_ty(ret, subst),
-                captures: captures.iter().map(|&c| self.subst_ty(c, subst)).collect(),
-            },
-        };
-        self.intern_ty(kind)
-    }
-
-    /// Rebuilds `ty` bottom-up, letting `folder` replace any type or
-    /// constant first.
-    pub fn fold_ty(&mut self, ty: Ty, folder: &mut dyn TyFolder) -> Ty {
-        if let Some(replacement) = folder.ty(self, ty) {
-            return replacement;
-        }
-        let kind = match self.ty(ty).clone() {
-            TyKind::Bool
-            | TyKind::Char
-            | TyKind::Void
-            | TyKind::Never
-            | TyKind::Int(_)
-            | TyKind::Float(_)
-            | TyKind::Str
-            | TyKind::Enum { .. }
-            | TyKind::Param(_)
-            | TyKind::TraitSelf(_)
-            | TyKind::Infer(_)
-            | TyKind::Error => return ty,
-            TyKind::Dyn(bounds) => TyKind::Dyn(bounds.iter().map(|b| self.fold_trait_ref(b, folder)).collect()),
-            TyKind::Type(bounds) => TyKind::Type(bounds.iter().map(|b| self.fold_trait_ref(b, folder)).collect()),
-            TyKind::Adt { def, args } => TyKind::Adt { def, args: self.fold_args(&args, folder) },
-            TyKind::Intrinsic { kind, args } => TyKind::Intrinsic {
-                kind,
-                args: args.iter().map(|&a| self.fold_ty(a, folder)).collect(),
-            },
-            TyKind::Owned(inner) => TyKind::Owned(self.fold_ty(inner, folder)),
-            TyKind::Raw(inner) => TyKind::Raw(self.fold_ty(inner, folder)),
-            TyKind::Ref(inner) => TyKind::Ref(self.fold_ty(inner, folder)),
-            TyKind::RefMut(inner) => TyKind::RefMut(self.fold_ty(inner, folder)),
-            TyKind::RefStatic(inner) => TyKind::RefStatic(self.fold_ty(inner, folder)),
-            TyKind::Optional(inner) => TyKind::Optional(self.fold_ty(inner, folder)),
-            TyKind::Slice(inner) => TyKind::Slice(self.fold_ty(inner, folder)),
-            TyKind::Array(elem, len) => TyKind::Array(self.fold_ty(elem, folder), self.fold_const(&len, folder)),
-            TyKind::Fn { params, ret } => TyKind::Fn {
-                params: params.iter().map(|&p| self.fold_ty(p, folder)).collect(),
-                ret: self.fold_ty(ret, folder),
-            },
-            TyKind::Struct(fields) => TyKind::Struct(
-                fields
-                    .iter()
-                    .map(|f| FieldTy { name: f.name, ty: self.fold_ty(f.ty, folder) })
-                    .collect(),
-            ),
-            TyKind::Union(fields) => TyKind::Union(
-                fields
-                    .iter()
-                    .map(|f| FieldTy { name: f.name, ty: self.fold_ty(f.ty, folder) })
-                    .collect(),
-            ),
-            TyKind::Projection { base, name } => TyKind::Projection { base: self.fold_ty(base, folder), name },
-            TyKind::Closure { owner, index, params, ret, captures } => TyKind::Closure {
-                owner,
-                index,
-                params: params.iter().map(|&p| self.fold_ty(p, folder)).collect(),
-                ret: self.fold_ty(ret, folder),
-                captures: captures.iter().map(|&c| self.fold_ty(c, folder)).collect(),
-            },
-        };
-        self.intern_ty(kind)
-    }
-
-    pub fn fold_const(&mut self, value: &Const, folder: &mut dyn TyFolder) -> Const {
-        folder.konst(self, value).unwrap_or_else(|| value.clone())
-    }
-
-    pub fn fold_args(&mut self, args: &[GenericArg], folder: &mut dyn TyFolder) -> Vec<GenericArg> {
-        args.iter()
-            .map(|arg| match arg {
-                GenericArg::Type(ty) => GenericArg::Type(self.fold_ty(*ty, folder)),
-                GenericArg::Const(c) => GenericArg::Const(self.fold_const(c, folder)),
-            })
-            .collect()
-    }
-
-    pub fn fold_trait_ref(&mut self, trait_ref: &TraitRef, folder: &mut dyn TyFolder) -> TraitRef {
-        TraitRef {
-            def: trait_ref.def,
-            args: self.fold_args(&trait_ref.args, folder),
-            bindings: trait_ref
-                .bindings
-                .iter()
-                .map(|&(name, ty)| (name, self.fold_ty(ty, folder)))
-                .collect(),
-        }
-    }
-
-    fn subst_fields(&mut self, fields: &[FieldTy], subst: &Subst) -> Vec<FieldTy> {
-        fields
-            .iter()
-            .map(|f| FieldTy { name: f.name, ty: self.subst_ty(f.ty, subst) })
-            .collect()
-    }
-
-    pub fn subst_args(&mut self, args: &[GenericArg], subst: &Subst) -> Vec<GenericArg> {
-        args.iter()
-            .map(|arg| match arg {
-                GenericArg::Type(ty) => GenericArg::Type(self.subst_ty(*ty, subst)),
-                GenericArg::Const(c) => GenericArg::Const(self.subst_const(c, subst)),
-            })
-            .collect()
-    }
-
-    pub fn subst_trait_ref(&mut self, trait_ref: &TraitRef, subst: &Subst) -> TraitRef {
-        TraitRef {
-            def: trait_ref.def,
-            args: self.subst_args(&trait_ref.args, subst),
-            bindings: trait_ref
-                .bindings
-                .iter()
-                .map(|&(name, ty)| (name, self.subst_ty(ty, subst)))
-                .collect(),
-        }
-    }
-
-    pub fn subst_const(&mut self, value: &Const, subst: &Subst) -> Const {
-        match value {
-            Const::Int(poly) => {
-                let replace = |var: ConstVar| match subst.vars.get(&var) {
-                    Some(GenericArg::Const(Const::Int(p))) => Some(p.clone()),
-                    _ => None,
-                };
-                if poly.terms().any(|(m, _)| {
-                    m.iter()
-                        .any(|&v| matches!(subst.vars.get(&v), Some(GenericArg::Const(Const::Error))))
-                }) {
-                    return Const::Error;
-                }
-                poly.substitute(&replace).map_or(Const::Error, Const::Int)
-            }
-            Const::Param(var) => match subst.vars.get(var) {
-                Some(GenericArg::Const(replacement)) => replacement.clone(),
-                _ => value.clone(),
-            },
-            Const::Bool(_) | Const::Char(_) | Const::Enum { .. } | Const::Error => value.clone(),
-        }
-    }
-
-    /// Renders a type as it would be written in source.
-    pub fn display_ty(&self, ty: Ty) -> String {
-        let join = |items: Vec<String>| items.join(", ");
-        match self.ty(ty) {
-            TyKind::Bool => "bool".to_string(),
-            TyKind::Char => "char".to_string(),
-            TyKind::Void => "void".to_string(),
-            TyKind::Never => "never".to_string(),
-            TyKind::Int(int) => int.name().to_string(),
-            TyKind::Float(FloatTy::F32) => "f32".to_string(),
-            TyKind::Float(FloatTy::F64) => "f64".to_string(),
-            TyKind::Str => "str".to_string(),
-            TyKind::Dyn(bounds) if bounds.is_empty() => "any".to_string(),
-            TyKind::Dyn(bounds) => format!(
-                "any({})",
-                join(bounds.iter().map(|b| self.display_trait_ref(b)).collect())
-            ),
-            TyKind::Adt { def, args } => {
-                let name = self.def_name(*def);
-                if args.is_empty() {
-                    name
-                } else {
-                    format!("{name}({})", join(args.iter().map(|a| self.display_arg(a)).collect()))
-                }
-            }
-            TyKind::Intrinsic { kind, args } => {
-                let name = match kind {
-                    Intrinsic::Vec => "Vec",
-                    Intrinsic::Pool => "Pool",
-                    Intrinsic::String => "String",
-                };
-                if args.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{name}({})", join(args.iter().map(|&a| self.display_ty(a)).collect()))
-                }
-            }
-            TyKind::Owned(inner) => format!("*{}", self.display_ty(*inner)),
-            TyKind::Raw(inner) => format!("*raw {}", self.display_ty(*inner)),
-            TyKind::Ref(inner) => format!("&{}", self.display_ty(*inner)),
-            TyKind::RefMut(inner) => format!("&mut {}", self.display_ty(*inner)),
-            TyKind::RefStatic(inner) => format!("&static {}", self.display_ty(*inner)),
-            TyKind::Optional(inner) => format!("?{}", self.display_ty(*inner)),
-            TyKind::Array(elem, len) => format!("[{}; {}]", self.display_ty(*elem), self.display_const(len)),
-            TyKind::Slice(inner) => format!("[{}]", self.display_ty(*inner)),
-            TyKind::Fn { params, ret } => {
-                let params = join(params.iter().map(|&p| self.display_ty(p)).collect());
-                match self.ty(*ret) {
-                    TyKind::Void => format!("fn({params})"),
-                    _ => format!("fn({params}): {}", self.display_ty(*ret)),
-                }
-            }
-            TyKind::Struct(fields) => format!("struct {{ {} }}", self.display_fields(fields)),
-            TyKind::Union(fields) => format!("union {{ {} }}", self.display_fields(fields)),
-            TyKind::Enum { backing, variants } => {
-                let variants = join(
-                    variants
-                        .iter()
-                        .map(|(name, value)| format!("{} = {value}", self.name(*name)))
-                        .collect(),
-                );
-                format!("enum({}) {{ {variants} }}", backing.name())
-            }
-            TyKind::Type(bounds) if bounds.is_empty() => "type".to_string(),
-            TyKind::Type(bounds) => format!(
-                "type({})",
-                join(bounds.iter().map(|b| self.display_trait_ref(b)).collect())
-            ),
-            TyKind::Param(var) => self.display_var(*var),
-            TyKind::TraitSelf(_) => "Self".to_string(),
-            TyKind::Projection { base, name } => format!("{}::{}", self.display_ty(*base), self.name(*name)),
-            TyKind::Closure { params, ret, .. } => {
-                let params = join(params.iter().map(|&p| self.display_ty(p)).collect());
-                format!("closure({params}): {}", self.display_ty(*ret))
-            }
-            TyKind::Infer(InferTy::Var(_)) => "_".to_string(),
-            TyKind::Infer(InferTy::Int(_)) => "{integer}".to_string(),
-            TyKind::Infer(InferTy::Float(_)) => "{float}".to_string(),
-            TyKind::Error => "{error}".to_string(),
-        }
-    }
-
-    fn display_fields(&self, fields: &[FieldTy]) -> String {
-        fields
-            .iter()
-            .map(|field| match field.name {
-                Some(name) => format!("{}: {}", self.name(name), self.display_ty(field.ty)),
-                None => self.display_ty(field.ty),
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
-    pub fn display_trait_ref(&self, trait_ref: &TraitRef) -> String {
-        let mut out = self.def_name(trait_ref.def);
-        let mut parts: Vec<String> = trait_ref.args.iter().map(|a| self.display_arg(a)).collect();
-        parts.extend(
-            trait_ref
-                .bindings
-                .iter()
-                .map(|&(name, ty)| format!("{} = {}", self.name(name), self.display_ty(ty))),
-        );
-        if !parts.is_empty() {
-            out.push_str(&format!("({})", parts.join(", ")));
-        }
-        out
-    }
-
-    pub fn display_arg(&self, arg: &GenericArg) -> String {
-        match arg {
-            GenericArg::Type(ty) => self.display_ty(*ty),
-            GenericArg::Const(value) => self.display_const(value),
-        }
-    }
-
-    pub fn display_const(&self, value: &Const) -> String {
-        match value {
-            Const::Int(poly) => {
-                // Variable terms first, in monomial order, then the constant.
-                let mut terms: Vec<(i128, String)> = Vec::new();
-                let mut constant = None;
-                for (monomial, coefficient) in poly.terms() {
-                    if monomial.is_empty() {
-                        constant = Some(coefficient);
-                        continue;
-                    }
-                    let vars = monomial
-                        .iter()
-                        .map(|&v| self.display_var(v))
-                        .collect::<Vec<_>>()
-                        .join(" * ");
-                    let term = match coefficient.unsigned_abs() {
-                        1 => vars,
-                        c => format!("{c} * {vars}"),
-                    };
-                    terms.push((coefficient, term));
-                }
-                if let Some(c) = constant {
-                    terms.push((c, c.unsigned_abs().to_string()));
-                }
-                let mut out = String::new();
-                for (index, (coefficient, term)) in terms.iter().enumerate() {
-                    match (index, *coefficient < 0) {
-                        (0, true) => out.push('-'),
-                        (0, false) => {}
-                        (_, true) => out.push_str(" - "),
-                        (_, false) => out.push_str(" + "),
-                    }
-                    out.push_str(term);
-                }
-                if out.is_empty() { "0".to_string() } else { out }
-            }
-            Const::Bool(b) => b.to_string(),
-            Const::Char(c) => format!("{c:?}"),
-            Const::Enum { def, variant } => {
-                let name = self
-                    .adt_peek(*def)
-                    .and_then(|adt| adt.variants.get(*variant as usize).map(|v| v.name));
-                match name {
-                    Some(name) => format!("{}::{}", self.def_name(*def), self.name(name)),
-                    None => format!("{}::#{variant}", self.def_name(*def)),
-                }
-            }
-            Const::Param(var) => self.display_var(*var),
-            Const::Error => "{error}".to_string(),
-        }
-    }
-
-    fn display_var(&self, var: ConstVar) -> String {
-        match var {
-            ConstVar::Generic { owner, index } => {
-                let generics = self.generics_peek(owner);
-                match generics.and_then(|g| g.params.get(index as usize).map(|p| p.name)) {
-                    Some(name) => self.name(name).to_string(),
-                    None => format!("{}#{index}", self.def_name(owner)),
-                }
-            }
-            ConstVar::Param { owner, index } => match self.param_name_peek(owner, index) {
-                Some(name) => self.name(name).to_string(),
-                None => format!("{}#param{index}", self.def_name(owner)),
-            },
-            ConstVar::Infer(_) => "_".to_string(),
-        }
-    }
-
-    /// The definition's own name, or `impl` for an impl.
-    pub fn def_name(&self, def: DefId) -> String {
-        match self.def(def).name {
-            Some(name) => self.name(name).to_string(),
-            None => "impl".to_string(),
-        }
+        assert!(Prim::U8.is_int() && !Prim::U8.is_float());
+        assert!(Prim::F32.is_float() && !Prim::Bool.is_int());
     }
 }

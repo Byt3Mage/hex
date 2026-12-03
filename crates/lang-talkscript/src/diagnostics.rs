@@ -1,6 +1,6 @@
 //! The diagnostic type every pass reports through. Each pass has its own
 //! error enum with its messages (`LexErrorKind`, `ParseErrorKind`,
-//! `ResolveErrorKind`, `SemaErrorKind`), and `DiagnosticKind` wraps them so
+//! `ResolveErrorKind` and `SemaErrorKind`), and `DiagnosticKind` wraps them so
 //! the driver sees one list per package.
 //!
 //! # How to add a diagnostic
@@ -14,7 +14,7 @@ use thiserror::Error;
 
 use crate::{
     resolve::ResolveErrorKind,
-    sema::SemaErrorKind,
+    sema::errors::SemaErrorKind,
     source::FileId,
     syntax::{lexer::LexErrorKind, parser::ParseErrorKind, span::Span},
 };
@@ -48,6 +48,14 @@ impl Diagnostic {
             file: Some(file),
             span,
             kind: DiagnosticKind::Resolve(kind),
+        }
+    }
+
+    pub fn sema(file: FileId, span: Span, kind: SemaErrorKind) -> Self {
+        Self {
+            file: Some(file),
+            span,
+            kind: DiagnosticKind::Sema(kind),
         }
     }
 }
