@@ -67,4 +67,10 @@ pub enum Error {
 
     #[error("link table storage does not match the module set")]
     LinkStorage,
+
+    #[error("data addresses do not match the module set, overlap, or overflow")]
+    DataLayout,
+
+    #[error("static data needs {need} bytes of memory; memory holds {have}")]
+    DataOutOfMemory { need: usize, have: usize },
 }

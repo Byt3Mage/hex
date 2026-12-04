@@ -3,7 +3,7 @@ use std::hint::black_box;
 use criterion::{Criterion, criterion_group, criterion_main};
 use hex_vm::{
     FnType, Frame, Function, FunctionId, HandlerSpan, Host, Imm8, Instruction, Module, ModuleSet, RawModule,
-    RunOutcome, add, call, jslt, loadi, ret, subi, word,
+    RunOutcome, add, args, call, jslt, loadi, ret, subi, word,
 };
 
 type Regs = [word; 1024];
@@ -56,9 +56,9 @@ static FUNCTIONS: [Function; 1] = [Function {
 }];
 
 fn run_fib(vm: &mut VM, set: ModuleSet<'_>, host: &mut impl Host, mem: &mut [u8], n: i64) -> i64 {
-    vm.set_entry(set, 0, FIB, &[n as word]).expect("valid entry");
+    vm.set_entry(set, 0, FIB, args![n]).expect("valid entry");
     match hex_vm::run(vm.runner(), set, host, mem).expect("run without error") {
-        RunOutcome::Completed => *vm.registers(0) as i64,
+        RunOutcome::Completed => vm.registers[0] as i64,
         other => panic!("unexpected outcome: {other:?}"),
     }
 }
@@ -71,13 +71,15 @@ fn fib_bench(c: &mut Criterion) {
         handlers: &[],
         imports: &[],
         exports: &[],
+        data: &[],
+        relocations: &[],
     })
     .expect("fib module verifies");
-    let set = ModuleSet::single(&module).expect("single-module set");
+    let set = ModuleSet::single(&module, &0).expect("single-module set");
 
     let mut regs: Box<Regs> = Box::new([0; 1024]);
     let mut frames: Box<Frames> = Box::new([Frame::default(); 1024]);
-    let mut vm: VM = hex_vm::VM::from_parts(&mut *regs, &mut *frames);
+    let mut vm = hex_vm::VM::new(&mut *regs, &mut *frames, ());
     let mut mem: [u8; 0] = [];
 
     assert_eq!(run_fib(&mut vm, set, &mut (), &mut mem, 30), 832_040);

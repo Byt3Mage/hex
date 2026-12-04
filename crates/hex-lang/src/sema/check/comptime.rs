@@ -1,0 +1,404 @@
+//! Code that runs at compile time inside a body: `comptime e` and
+//! `comptime { ... }`, `comptime if`, `comptime for`, `T is type(...)`,
+//! and the comptime arguments of calls.
+//!
+//! An expression computed at compile time is checked on its own
+//! (`typed_comptime`), with a key that names it, the type it must have, and
+//! its environment: the items of the `comptime for` loops around it, and
+//! the types of the locals named inside `@typeof` in it. It is computed
+//! with the arguments of the body's instance (`Checker::args`).
+//!
+//! When such an expression depends on the body's generic parameters, a
+//! body checked once for every instance cannot compute it:
+//!
+//! - a value (`comptime e`, a comptime argument) is computed for each
+//!   instance, from the same check;
+//! - a `comptime if` or `comptime for` is deferred: nothing inside it is
+//!   checked, and each instance checks the body again with its arguments
+//!   (`typed_instance`), deciding the branch or unrolling the loop.
+//!
+//! Otherwise a `comptime if` checks only the branch it takes, and a
+//! `comptime for` checks its body once per item, each in a frame of its
+//! own (see `thir`).
+
+use std::rc::Rc;
+
+use super::Checker;
+use crate::{
+    comptime::{ConstError, errors::ComptimeErrorKind, statics::StaticId},
+    diagnostics::Diagnostic,
+    mir::instance::{ComptimeExpr, EnvValue, Instance as MirInstance, Item},
+    resolve::{PatRes, Res},
+    sema::{
+        errors::SemaErrorKind,
+        infer::VarKind,
+        poly::{ComptimeTerm, Poly},
+        subst::params_of,
+        thir::{Comptime, Frame, FrameId, IsTest, TypedBody},
+        ty::{Arg, Fold, Prim, TyId, TyKind},
+    },
+    syntax::{
+        ast::*,
+        visit::{Child, for_each_child},
+    },
+};
+
+impl Checker<'_> {
+    // ---------------------------------------------------------------------
+    // Expressions computed on their own
+
+    /// The key for computing `expr` on its own here, as a `ty` when given.
+    /// `None` after reporting a local named inside `@typeof` whose type is
+    /// not known yet.
+    pub(super) fn comptime_key(&mut self, expr: ExprId, ty: Option<TyId>) -> Option<ComptimeExpr> {
+        let mut names = Vec::new();
+        self.env_names(expr, false, &mut names);
+        let mut env = Vec::new();
+        for (name, local, in_typeof) in names {
+            if let Some(item) = self.item_of(local) {
+                env.push((local, EnvValue::Item(item)));
+            } else if in_typeof {
+                let ty = self.local_ty(local);
+                let ty = self.default_literal(name, ty);
+                match self.known(ty) {
+                    Some(ty) => env.push((local, EnvValue::Type(ty))),
+                    None => {
+                        self.fail(name, SemaErrorKind::TypeAnnotationsNeeded);
+                        return None;
+                    }
+                }
+            }
+        }
+        let env = self.db.envs.intern(env);
+        Some(ComptimeExpr { owner: self.owner, expr, ty, env })
+    }
+
+    /// Every name under `expr` that names a local, with that local and
+    /// whether it is inside a `@typeof` operand.
+    fn env_names(&self, expr: ExprId, in_typeof: bool, out: &mut Vec<(ExprId, crate::resolve::LocalId, bool)>) {
+        let ast = &self.parsed.ast;
+        if let ExprKind::Name(_) = ast[expr].kind
+            && let Some(Res::Local(local)) = self.res.names.get(&expr)
+        {
+            out.push((expr, *local, in_typeof));
+        }
+        let in_typeof = in_typeof || self.is_typeof(expr);
+        for_each_child(ast, expr, |child| match child {
+            Child::Expr(child) => self.env_names(child, in_typeof, out),
+            Child::Block(block) => {
+                for &stmt in &block.stmts {
+                    match ast[stmt].kind {
+                        StmtKind::Let { ty, value, .. } => {
+                            for part in ty.into_iter().chain(value) {
+                                self.env_names(part, in_typeof, out);
+                            }
+                        }
+                        StmtKind::Expr { expr, .. } => self.env_names(expr, in_typeof, out),
+                        StmtKind::Item(_) => {}
+                    }
+                }
+                if let Some(tail) = block.tail {
+                    self.env_names(tail, in_typeof, out);
+                }
+            }
+        });
+    }
+
+    /// Whether `expr` is a call of `@typeof`.
+    pub(super) fn is_typeof(&self, expr: ExprId) -> bool {
+        match &self.parsed.ast[expr].kind {
+            ExprKind::Builtin { name, .. } => self.db.name(name.name) == "typeof",
+            _ => false,
+        }
+    }
+
+    /// `ty`, the type of the name `at`, with an integer or float literal's
+    /// type not decided yet given its default, `int` or `float`, now: an
+    /// expression computed on its own needs the type at once.
+    fn default_literal(&mut self, at: ExprId, ty: TyId) -> TyId {
+        let default = match self.kind(ty) {
+            TyKind::Var(_, VarKind::Int) => self.prim(Prim::I64),
+            TyKind::Var(_, VarKind::Float) => self.prim(Prim::F64),
+            _ => return ty,
+        };
+        let span = self.span(at);
+        self.unify(span, ty, default);
+        default
+    }
+
+    /// `ty` resolved, when inference knows all of it.
+    pub(super) fn known(&mut self, ty: TyId) -> Option<TyId> {
+        let ty = self.resolved(ty);
+        let mut search = super::finish::Unknowns {
+            checker_types: &mut self.db.types,
+            infer: &self.infer,
+            found: false,
+        };
+        let ty = search.fold_ty(ty);
+        (!search.found).then_some(ty)
+    }
+
+    /// The check of `key` on its own, with its errors reported here as
+    /// well; `None` when it has errors.
+    pub(super) fn comptime_typed(&mut self, key: ComptimeExpr) -> Option<Rc<TypedBody>> {
+        let typed = self.db.typed_comptime(key);
+        for diagnostic in typed.diagnostics.iter() {
+            self.report(diagnostic.clone());
+        }
+        typed.diagnostics.is_empty().then_some(typed)
+    }
+
+    /// Whether `typed`, an expression checked on its own, depends on
+    /// generic parameters that have no values in this check.
+    pub(super) fn depends(&self, typed: &TypedBody) -> bool {
+        self.inst.is_none() && (typed.mentions_params(&self.db.types) || self.db.types.mentions_params(typed.value_ty))
+    }
+
+    /// The value of `key`, computed with this check's arguments; `None`
+    /// after reporting why it could not be computed.
+    pub(super) fn compute(&mut self, key: ComptimeExpr) -> Option<StaticId> {
+        let id = self
+            .db
+            .instances
+            .intern(MirInstance { item: Item::Comptime(key), args: self.args.clone() });
+        match self.db.const_eval(id).as_ref().clone() {
+            Ok(value) => Some(self.db.statics.intern(value)),
+            Err(ConstError::Error(diagnostic)) => {
+                self.report(diagnostic);
+                None
+            }
+            Err(ConstError::Cycle) => {
+                let span = self.span(key.expr);
+                let kind = ComptimeErrorKind::ConstCycle;
+                self.report(Diagnostic::comptime(self.file, span, kind));
+                None
+            }
+            Err(ConstError::Reported) => None,
+        }
+    }
+
+    /// Reports `diagnostic` unless it is already reported.
+    pub(super) fn report(&mut self, diagnostic: Diagnostic) {
+        if !self.out.diagnostics.contains(&diagnostic) {
+            self.out.diagnostics.push(diagnostic);
+        }
+    }
+
+    /// A comptime argument written as `written`, for a parameter of type
+    /// `ty`: its value, a term computed for each instance when it depends
+    /// on generic parameters, or `None` after an error.
+    pub(super) fn comptime_arg(&mut self, written: ExprId, ty: TyId) -> Option<Poly> {
+        let declared = (!self.db.types.mentions_params(ty)).then_some(ty);
+        let key = self.comptime_key(written, declared)?;
+        let typed = self.comptime_typed(key)?;
+        if self.depends(&typed) {
+            let params = params_of(self.db, &self.args);
+            let term = ComptimeTerm {
+                key,
+                args: self.args.clone(),
+                params: params.into(),
+            };
+            return Some(Poly::comptime(term));
+        }
+        let value = self.compute(key)?;
+        let value = self.db.statics.get(value).clone();
+        Some(crate::comptime::as_argument(self.db, value))
+    }
+
+    // ---------------------------------------------------------------------
+    // `comptime`
+
+    /// `comptime operand`. Before `if` or `for` it makes them comptime;
+    /// before anything else it computes the value at compile time. Inside
+    /// code that already runs at compile time, a value needs no marking.
+    pub(super) fn comptime(&mut self, expr: ExprId, operand: ExprId, hint: Option<TyId>) -> TyId {
+        let ast = self.ast();
+        let ty = match &ast.ast[operand].kind {
+            ExprKind::If { cond, then, otherwise } => self.comptime_if(operand, *cond, then, *otherwise, hint),
+            ExprKind::For { pat, iter, body, .. } => self.comptime_for(operand, *pat, *iter, body),
+            _ if self.comptime => self.expr(operand, hint),
+            _ => self.comptime_value(expr, operand, hint),
+        };
+        self.record(operand, ty)
+    }
+
+    /// `comptime e` in code that runs at run time: `e` computed on its own,
+    /// read like a constant.
+    fn comptime_value(&mut self, expr: ExprId, operand: ExprId, hint: Option<TyId>) -> TyId {
+        let declared = hint.and_then(|hint| self.known(hint));
+        let Some(key) = self.comptime_key(operand, declared) else { return TyId::ERROR };
+        let Some(typed) = self.comptime_typed(key) else { return TyId::ERROR };
+        // A value that depends on generic parameters is computed for each
+        // instance; anything else is computed now, so its errors show here.
+        if !self.depends(&typed) && self.compute(key).is_none() {
+            return TyId::ERROR;
+        }
+        let ty = self.sub(typed.value_ty);
+        if self.is_type(ty) {
+            let what = self.text(expr);
+            return self.fail(expr, SemaErrorKind::TypeAtRunTime { what });
+        }
+        self.t().comptime.insert(operand, Comptime::Value(key));
+        ty
+    }
+
+    /// `comptime if cond { ... } else ...`. Only the branch the condition
+    /// picks is checked; an `else if` is comptime too.
+    fn comptime_if(
+        &mut self,
+        expr: ExprId,
+        cond: Cond,
+        then: &Block,
+        otherwise: Option<ExprId>,
+        hint: Option<TyId>,
+    ) -> TyId {
+        let fallback = hint.unwrap_or_else(|| self.prim(Prim::Void));
+        let Cond::Expr(cond) = cond else {
+            self.fail(expr, SemaErrorKind::ComptimeIfLet);
+            return fallback;
+        };
+        let bool_ty = self.prim(Prim::Bool);
+        let Some(key) = self.comptime_key(cond, Some(bool_ty)) else { return fallback };
+        let Some(typed) = self.comptime_typed(key) else { return fallback };
+        if self.depends(&typed) {
+            self.t().comptime.insert(expr, Comptime::Deferred);
+            self.out.per_instance = true;
+            return match (hint, otherwise) {
+                (Some(hint), _) => hint,
+                (None, None) => self.prim(Prim::Void),
+                (None, Some(_)) => self.fail(expr, SemaErrorKind::ComptimeIfNeedsType),
+            };
+        }
+        let Some(value) = self.compute(key) else { return fallback };
+        let taken = self.db.statics.get(value).objects[0].bytes[0] != 0;
+        self.t().comptime.insert(expr, Comptime::If(taken));
+        let void = self.prim(Prim::Void);
+        match (taken, otherwise, hint) {
+            (true, None, _) => {
+                self.block(then, Some(void));
+                void
+            }
+            (true, Some(_), hint) => self.block(then, hint),
+            (false, None, _) => void,
+            (false, Some(otherwise), hint) => {
+                let ast = self.ast();
+                let ty = match &ast.ast[otherwise].kind {
+                    ExprKind::If { cond, then, otherwise: next } => {
+                        self.comptime_if(otherwise, *cond, then, *next, hint)
+                    }
+                    _ => match hint {
+                        Some(hint) => {
+                            self.check_expr(otherwise, hint);
+                            return hint;
+                        }
+                        None => self.expr(otherwise, None),
+                    },
+                };
+                self.record(otherwise, ty)
+            }
+        }
+    }
+
+    /// `comptime for pat in iter { ... }`: the body once per item, each in
+    /// a frame of its own where `pat` names the item.
+    fn comptime_for(&mut self, expr: ExprId, pat: PatId, iter: ExprId, body: &Block) -> TyId {
+        let void = self.prim(Prim::Void);
+        self.breaks.insert(expr, None);
+        let ast = self.ast();
+        let bound = match ast.ast[pat].kind {
+            PatKind::Wild => None,
+            PatKind::Bind { .. } => match self.res.pats.get(&pat) {
+                Some(PatRes::Binding(local)) if !self.res.locals[local.index()].mutable => Some(*local),
+                _ => {
+                    self.error(ast.ast[pat].span, SemaErrorKind::ComptimeForPattern);
+                    return void;
+                }
+            },
+            _ => {
+                self.error(ast.ast[pat].span, SemaErrorKind::ComptimeForPattern);
+                return void;
+            }
+        };
+        let Some(key) = self.comptime_key(iter, None) else { return void };
+        let Some(typed) = self.comptime_typed(key) else { return void };
+        if self.depends(&typed) {
+            self.t().comptime.insert(expr, Comptime::Deferred);
+            self.out.per_instance = true;
+            return void;
+        }
+        let iter_ty = self.sub(typed.value_ty);
+        if !self.unrollable(iter_ty) {
+            let ty = self.show(iter_ty);
+            self.fail(iter, SemaErrorKind::ComptimeNotIterable { ty });
+            return void;
+        }
+        let Some(value) = self.compute(key) else { return void };
+        let value = self.db.statics.get(value).clone();
+        let items = crate::comptime::items(self.db, &value).expect("checked to be unrollable");
+        let mut frames = Vec::with_capacity(items.len());
+        for item in items {
+            let item_ty = item.ty;
+            let item = self.db.statics.intern(item);
+            let frame = FrameId::new(self.out.frames.len());
+            let item = bound.map(|local| (local, item));
+            self.out
+                .frames
+                .push(Frame { parent: Some(self.frame), item, ..Frame::default() });
+            let outer = std::mem::replace(&mut self.frame, frame);
+            if let Some(local) = bound {
+                self.t().local_ty.insert(local, item_ty);
+            }
+            self.t().pat_ty.insert(pat, item_ty);
+            self.block(body, Some(void));
+            self.frame = outer;
+            frames.push(frame);
+        }
+        self.t().comptime.insert(expr, Comptime::For(frames.into()));
+        void
+    }
+
+    /// Whether a `comptime for` can visit the items of a `ty`: an array, a
+    /// reference to an array or a slice, or a range of an integer type.
+    fn unrollable(&mut self, ty: TyId) -> bool {
+        let ranges = ["Range", "RangeInclusive"].map(|name| self.core(name));
+        match self.kind(ty) {
+            TyKind::Array(..) => true,
+            TyKind::Ref { to, .. } => matches!(self.kind(to), TyKind::Array(..) | TyKind::Slice(_)),
+            TyKind::Named { def, args } if ranges.contains(&def) => {
+                matches!(&args[..], [Arg::Ty(elem)] if matches!(self.kind(*elem), TyKind::Prim(prim) if prim.is_int()))
+            }
+            _ => false,
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // `is`
+
+    /// `ty is type(...)`: whether a type implements every listed trait,
+    /// decided once the type is concrete. Only code that runs at compile
+    /// time may ask.
+    pub(super) fn is_test(&mut self, expr: ExprId, lhs: ExprId, rhs: ExprId) -> TyId {
+        let bool_ty = self.prim(Prim::Bool);
+        if !self.comptime {
+            return self.fail(expr, SemaErrorKind::IsAtRunTime);
+        }
+        let ty = self.lower_ty(lhs);
+        let constraint = self.lower_ty(rhs);
+        match self.kind(constraint) {
+            TyKind::Type(bounds) => {
+                self.t().tests.insert(expr, IsTest { ty, bounds });
+            }
+            // Reported where the constraint is declared; the test fails.
+            TyKind::Error => {
+                self.t()
+                    .tests
+                    .insert(expr, IsTest { ty: TyId::ERROR, bounds: Box::new([]) });
+            }
+            _ => {
+                let what = self.text(rhs);
+                self.fail(rhs, SemaErrorKind::NotAConstraint { what });
+            }
+        }
+        bool_ty
+    }
+}

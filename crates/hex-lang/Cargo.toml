@@ -1,0 +1,17 @@
+[package]
+name = "hex-lang"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+doctest = false
+
+[dependencies]
+thiserror = "2.0.18"
+errset = "0.2.1"
+
+[dev-dependencies]
+hex-runtime = { path = "../hex-runtime" }
+
+[lints.clippy]
+type_complexity = "allow"

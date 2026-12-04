@@ -1,0 +1,148 @@
+//! The attributes an item may carry in `#[...]`, which items accept each
+//! one, and what argument it takes. Anything not listed is an error, so a
+//! misspelled attribute never passes silently.
+//!
+//! # How to add an attribute
+//!
+//! 1. Add a row to `ATTRIBUTES`.
+//! 2. Add a field to `Attrs` and set it in `check`, so the items that use
+//!    the attribute can read it.
+
+use super::{
+    builtins::{Special, special},
+    intrinsics::{Intrinsic, intrinsic},
+};
+use crate::{
+    resolve::DefKind,
+    sema::{errors::SemaErrorKind, lower_ty::Lower},
+    syntax::ast::{AttrArg, Item},
+};
+
+/// The argument an attribute takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AttrArgs {
+    /// `#[host]`.
+    None,
+    /// `#[intrinsic(vec_push)]`: exactly one name.
+    OneName,
+}
+
+pub struct AttrRule {
+    pub name: &'static str,
+    pub on: &'static [DefKind],
+    pub args: AttrArgs,
+}
+
+pub const ATTRIBUTES: &[AttrRule] = &[
+    // A function the embedder supplies, bound to a host syscall or native
+    // function at link time.
+    AttrRule {
+        name: "host",
+        on: &[DefKind::Fn],
+        args: AttrArgs::None,
+    },
+    // A function or type whose behaviour the compiler supplies; allowed only
+    // in `core`.
+    AttrRule {
+        name: "intrinsic",
+        on: &[DefKind::Fn, DefKind::Struct],
+        args: AttrArgs::OneName,
+    },
+    // A function at the root of `core` that `@name(...)` calls, named by its
+    // own name; allowed only in `core`.
+    AttrRule {
+        name: "builtin",
+        on: &[DefKind::Fn],
+        args: AttrArgs::None,
+    },
+    // A builtin the checker types itself, named by its row in
+    // `tables::builtins`; allowed only in `core`.
+    AttrRule {
+        name: "special",
+        on: &[DefKind::Fn],
+        args: AttrArgs::OneName,
+    },
+];
+
+/// What an item's attributes say about it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attrs {
+    pub host: bool,
+    /// `#[builtin]`: callable as `@name(...)`.
+    pub builtin: bool,
+    pub intrinsic: Option<Intrinsic>,
+    /// `#[special(name)]`: a builtin the checker types itself.
+    pub special: Option<Special>,
+    /// True when `#[host]`, `#[intrinsic]` or `#[special]` is present, even malformed:
+    /// the body comes from elsewhere, so a mistake in the attribute is not
+    /// also reported as a missing body.
+    pub body_supplied: bool,
+}
+
+/// Checks `item`'s attributes against the table and returns what they say.
+/// `kind` is the item's definition kind and `what` describes it in messages.
+pub fn check(lower: &mut Lower, item: &Item, kind: DefKind, what: &'static str) -> Attrs {
+    let mut attrs = Attrs::default();
+    for attr in &item.attrs {
+        let name = lower.db.name(attr.name.name).to_string();
+        let Some(rule) = ATTRIBUTES
+            .iter()
+            .find(|rule| rule.name == name && rule.on.contains(&kind))
+        else {
+            lower.error(attr.span, SemaErrorKind::UnknownAttribute { name, what });
+            continue;
+        };
+        if matches!(rule.name, "host" | "intrinsic" | "special") {
+            attrs.body_supplied = true;
+        }
+        let arg_name = match (rule.args, attr.args.as_slice()) {
+            (AttrArgs::None, []) => None,
+            (AttrArgs::OneName, [AttrArg::Name(arg)]) => Some(lower.db.name(arg.name).to_string()),
+            (AttrArgs::None, _) => {
+                lower.error(
+                    attr.span,
+                    SemaErrorKind::AttributeArgs { name, expected: "no arguments" },
+                );
+                continue;
+            }
+            (AttrArgs::OneName, _) => {
+                lower.error(attr.span, SemaErrorKind::AttributeArgs { name, expected: "one name" });
+                continue;
+            }
+        };
+        match rule.name {
+            "host" => attrs.host = true,
+            "builtin" => {
+                if lower.db.def(lower.owner).package != lower.db.core_package() {
+                    lower.error(attr.span, SemaErrorKind::BuiltinOutsideCore);
+                } else {
+                    attrs.builtin = true;
+                }
+            }
+            "intrinsic" => {
+                let arg = arg_name.expect("`intrinsic` takes one name");
+                let package = lower.db.def(lower.owner).package;
+                if package != lower.db.core_package() {
+                    lower.error(attr.span, SemaErrorKind::IntrinsicOutsideCore);
+                } else if let Some(found) = intrinsic(&arg) {
+                    attrs.intrinsic = Some(found);
+                } else {
+                    lower.error(attr.span, SemaErrorKind::UnknownIntrinsic { name: arg });
+                }
+            }
+            "special" => {
+                let arg = arg_name.expect("`special` takes one name");
+                let package = lower.db.def(lower.owner).package;
+                if package != lower.db.core_package() {
+                    lower.error(attr.span, SemaErrorKind::BuiltinOutsideCore);
+                } else if let Some(found) = special(&arg) {
+                    attrs.special = Some(found);
+                } else {
+                    lower.error(attr.span, SemaErrorKind::UnknownSpecial { name: arg });
+                }
+            }
+            _ => unreachable!("every row of ATTRIBUTES is handled here"),
+        }
+    }
+    attrs
+}

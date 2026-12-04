@@ -1,11 +1,10 @@
 
 [workspace]
 members = [
-    "crates/hex-asm", "crates/hex-layout",
-    "crates/hex-mir", "crates/hex-reflect",
     "crates/hex-runtime",
     "crates/hex-vm",
-    "crates/lang-talkscript",
+    "crates/hex-lang",
+    "crates/hex-asm",
 ]
 resolver = "2"
 

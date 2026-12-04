@@ -1,11 +1,9 @@
 #![no_std]
 
-use core::{ops::Range, slice::SliceIndex};
+use core::ops::Range;
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
-#[cfg(feature = "alloc")]
-use alloc::vec::Vec;
 #[cfg(feature = "alloc")]
 mod disassemble;
 #[cfg(feature = "alloc")]
@@ -16,16 +14,17 @@ mod host;
 mod instruction;
 mod native;
 mod program;
-mod storage;
 mod value;
 mod verify;
+
+#[cfg(test)]
+mod data_tests;
 
 pub use error::*;
 pub use host::{Flow, Host, HostCtx, Syscode};
 pub use instruction::*;
 pub use native::{NativeCtx, NativeFn, NativeOutcome};
 pub use program::*;
-pub use storage::{Slab, max_frames};
 pub use value::{AsWord, word};
 pub use verify::{VerifyError, VerifyErrorKind, scratch_len};
 
@@ -68,6 +67,28 @@ impl Default for Frame {
     }
 }
 
+pub trait Budget {
+    fn charge(&mut self) -> bool;
+}
+
+impl Budget for () {
+    #[inline(always)]
+    fn charge(&mut self) -> bool {
+        true
+    }
+}
+
+impl Budget for u64 {
+    #[inline(always)]
+    fn charge(&mut self) -> bool {
+        if *self == 0 {
+            return false;
+        }
+        *self -= 1;
+        true
+    }
+}
+
 /// A register-based VM over caller-provided storage.
 ///
 /// `R` is the register file and `F` is the call-frame stack. Both are
@@ -80,59 +101,31 @@ impl Default for Frame {
 ///
 /// `budget` is decremented once per backward jump and once per call.
 /// When it reaches zero, `run` returns [`RunOutcome::OutOfBudget`].
-#[derive(Debug, Clone)]
-pub struct VM<R: Slab<word>, F: Slab<Frame>> {
-    registers: R,
-    frames: F,
+#[derive(Debug)]
+pub struct VM<R, F, B = ()>
+where
+    R: AsRef<[word]> + AsMut<[word]>,
+    F: AsRef<[Frame]> + AsMut<[Frame]>,
+    B: Budget,
+{
+    pub registers: R,
+    pub frames: F,
     frame_top: usize,
     curr_frame: Frame,
-    budget: u64,
+    budget: B,
     /// Set when a tail call to a host function suspended. The current frame
     /// has then logically returned; the next `run` pops it before executing.
     pending_return: bool,
 }
 
-impl<R: Slab<word> + Default, F: Slab<Frame> + Default> Default for VM<R, F> {
-    fn default() -> Self {
-        Self::from_parts(R::default(), F::default())
-    }
-}
-
-/// Owned, heap-backed VM. Only available with the `alloc` feature.
-#[cfg(feature = "alloc")]
-pub type HeapVM = VM<Vec<word>, Vec<Frame>>;
-
-#[cfg(feature = "alloc")]
-impl HeapVM {
-    /// One-line setup: pick a register budget; frames are sized automatically.
-    pub fn new(reg_cap: usize) -> Self {
-        Self::from_parts(
-            alloc::vec![0 as word; reg_cap],
-            alloc::vec![Frame::default(); max_frames(reg_cap)],
-        )
-    }
-
-    pub fn from_entry(
-        set: ModuleSet<'_>,
-        module: ModuleId,
-        function: FunctionId,
-        args: &[word],
-        reg_cap: usize,
-    ) -> Result<Self, Error> {
-        let mut vm = Self::new(reg_cap);
-        vm.set_entry(set, module, function, args)?;
-        Ok(vm)
-    }
-}
-
-impl<R: Slab<word>, F: Slab<Frame>> VM<R, F> {
-    pub fn from_parts(registers: R, frames: F) -> Self {
+impl<R: AsRef<[word]> + AsMut<[word]>, F: AsRef<[Frame]> + AsMut<[Frame]>, B: Budget> VM<R, F, B> {
+    pub fn new(registers: R, frames: F, budget: B) -> Self {
         Self {
             registers,
             frames,
             frame_top: 0,
             curr_frame: Frame::default(),
-            budget: UNLIMITED_BUDGET,
+            budget,
             pending_return: false,
         }
     }
@@ -148,7 +141,7 @@ impl<R: Slab<word>, F: Slab<Frame>> VM<R, F> {
     ) -> Result<(), Error> {
         let (module, function, func) = set.resolve(module, function)?;
 
-        let have = self.registers.len();
+        let have = self.registers.as_ref().len();
         let need = func.nreg as usize;
         if have < need {
             return Err(Error::RegisterFileTooSmall { have, need });
@@ -161,13 +154,16 @@ impl<R: Slab<word>, F: Slab<Frame>> VM<R, F> {
 
         let entry_pc = func.ty.entry_pc()?;
 
-        let regs = self.registers.slots_mut();
+        let regs = self.registers.as_mut();
         regs.fill(0);
         regs[..argc].copy_from_slice(args);
 
+        let frames = self.frames.as_mut();
+        frames.fill(Frame::default());
+
         self.frame_top = 0;
-        self.pending_return = false;
         self.curr_frame = Frame { pc: entry_pc, base: 0, id: function, module };
+        self.pending_return = false;
         Ok(())
     }
 
@@ -180,14 +176,14 @@ impl<R: Slab<word>, F: Slab<Frame>> VM<R, F> {
 
     /// Set the remaining execution budget.
     #[inline(always)]
-    pub fn set_budget(&mut self, budget: u64) {
+    pub fn set_budget(&mut self, budget: B) {
         self.budget = budget;
     }
 
     /// Remaining execution budget.
     #[inline(always)]
-    pub fn budget(&self) -> u64 {
-        self.budget
+    pub fn budget(&self) -> &B {
+        &self.budget
     }
 
     #[inline]
@@ -205,20 +201,10 @@ impl<R: Slab<word>, F: Slab<Frame>> VM<R, F> {
         self.curr_frame
     }
 
-    #[inline(always)]
-    pub fn registers<I: SliceIndex<[word]>>(&self, idx: I) -> &I::Output {
-        &self.registers.slots()[idx]
-    }
-
-    #[inline(always)]
-    pub fn registers_mut<I: SliceIndex<[word]>>(&mut self, idx: I) -> &mut I::Output {
-        &mut self.registers.slots_mut()[idx]
-    }
-
-    pub fn runner(&mut self) -> Runner<'_> {
+    pub fn runner(&mut self) -> Runner<'_, B> {
         Runner {
-            registers: self.registers.slots_mut(),
-            frames: self.frames.slots_mut(),
+            registers: self.registers.as_mut(),
+            frames: self.frames.as_mut(),
             frame_top: &mut self.frame_top,
             curr_frame: &mut self.curr_frame,
             budget: &mut self.budget,
@@ -227,16 +213,16 @@ impl<R: Slab<word>, F: Slab<Frame>> VM<R, F> {
     }
 }
 
-pub struct Runner<'a> {
-    registers: &'a mut [word],
-    frames: &'a mut [Frame],
-    frame_top: &'a mut usize,
-    curr_frame: &'a mut Frame,
-    budget: &'a mut u64,
-    pending_return: &'a mut bool,
+pub struct Runner<'a, B: Budget> {
+    pub registers: &'a mut [word],
+    pub frames: &'a mut [Frame],
+    pub frame_top: &'a mut usize,
+    pub curr_frame: &'a mut Frame,
+    pub budget: &'a mut B,
+    pub pending_return: &'a mut bool,
 }
 
-impl Runner<'_> {
+impl<'a, B: Budget> Runner<'a, B> {
     #[inline(always)]
     fn get_reg<T: AsWord>(&self, reg: Reg) -> T {
         T::from_word(self.registers[self.curr_frame.base + (reg as usize)])
@@ -267,7 +253,12 @@ fn mem_range(ptr: word, off: word, len: usize) -> Option<Range<usize>> {
 /// with, or one in which every module id held by the VM's frames refers to
 /// the same module.
 #[inline(always)]
-pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &mut [u8]) -> Result<RunOutcome, Error> {
+pub fn run<B: Budget, H: Host>(
+    mut vm: Runner<'_, B>,
+    set: ModuleSet<'_>,
+    host: &mut H,
+    memory: &mut [u8],
+) -> Result<RunOutcome, Error> {
     // A tail call to a host function suspended last time: complete its return.
     if core::mem::take(vm.pending_return) {
         if *vm.frame_top == 0 {
@@ -280,7 +271,7 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
     // The module owning the current frame, and its instruction stream.
     // Reloaded only when control crosses into a different module.
     let mut module = set.module(vm.curr_frame.module)?;
-    let mut instructions: &[Instruction] = module.instructions;
+    let mut instructions: &[Instruction] = module.instructions();
 
     while vm.curr_frame.pc < instructions.len() {
         // pc of the instruction being executed.
@@ -292,7 +283,7 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
         macro_rules! sync_module {
             () => {{
                 module = set.module(vm.curr_frame.module)?;
-                instructions = module.instructions;
+                instructions = module.instructions();
             }};
         }
 
@@ -301,11 +292,10 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
         // Must run before the instruction has any effect.
         macro_rules! charge {
             () => {{
-                if *vm.budget == 0 {
+                if !vm.budget.charge() {
                     vm.curr_frame.pc = here;
                     return Ok(RunOutcome::OutOfBudget);
                 }
-                *vm.budget -= 1;
             }};
         }
 
@@ -438,7 +428,7 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
                 let mid: ModuleId = $mid;
                 let id: FunctionId = $id;
                 if mid == vm.curr_frame.module {
-                    match module.functions.get(id as usize) {
+                    match module.functions().get(id as usize) {
                         Some(f) => match f.ty {
                             FnType::Extern { import } => set.resolve_import(mid, import)?,
                             _ => (mid, id, f),
@@ -488,7 +478,7 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
                         }
                     }
                     FnType::Host { syscode } => {
-                        let ctx = HostCtx::new(vm.registers, base, func.narg, func.nret);
+                        let ctx = HostCtx::new(vm.registers, memory, base, func.narg, func.nret);
                         match host.syscall(syscode, ctx)? {
                             Flow::Continue => {}
                             Flow::Suspend => return Ok(RunOutcome::Suspended),
@@ -531,7 +521,7 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
                         }
                     }
                     FnType::Host { syscode } => {
-                        let ctx = HostCtx::new(vm.registers, base, func.narg, func.nret);
+                        let ctx = HostCtx::new(vm.registers, memory, base, func.narg, func.nret);
                         match host.syscall(syscode, ctx)? {
                             Flow::Continue => pop_frame!(RunOutcome::Completed),
                             Flow::Suspend => {
@@ -928,6 +918,13 @@ pub fn run<H: Host>(mut vm: Runner, set: ModuleSet<'_>, host: &mut H, memory: &m
                 }
             }
             Opcode::MSIZE => vm.set_reg(inst::a(i), memory.len() as word),
+
+            Opcode::DADDR => {
+                let offset = instructions[vm.curr_frame.pc] as word;
+                vm.curr_frame.pc += 1;
+                let base = set.data_base(vm.curr_frame.module)?;
+                vm.set_reg(inst::a(i), base + offset);
+            }
 
             // Calls. Every call charges budget. CALL/TCALL name a function of the
             // current module; CALLR/TCALLR take a packed module-qualified reference.

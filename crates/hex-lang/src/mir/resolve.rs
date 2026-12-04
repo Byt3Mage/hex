@@ -1,0 +1,104 @@
+//! Choosing the body a call runs, once every type is known. The checker
+//! records a call of a trait method as the method, the `Self` type and
+//! the trait's arguments, because inside a generic function the impl
+//! cannot be chosen yet. In MIR every type is concrete, so the impl can be
+//! found: a written impl gives its method (or the trait's default body),
+//! an `#[intrinsic]` method gives its intrinsic, and an implementation the
+//! compiler supplies itself is `Builtin`, which lowering expands in place.
+
+use super::instance::{Instance, InstanceId, Item};
+use crate::{
+    db::Db,
+    resolve::{DefId, DefKind},
+    sema::{
+        items,
+        tables::intrinsics::Intrinsic,
+        traits::{self, Answer, Source},
+        ty::{Arg, GenericId, TyId},
+    },
+};
+
+/// What calling a function or trait method runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resolved {
+    /// A body: a function, an impl's method, or a trait's default method.
+    Fn(InstanceId),
+    /// An operation the compiler supplies, named by the intrinsic table,
+    /// and the instance of the function declaring it, whose body (a call of
+    /// the operation) is used when the function is taken as a value.
+    Intrinsic(Intrinsic, InstanceId),
+    /// A trait implementation the compiler supplies, such as `Add` for
+    /// `i32` or `Eq` for `?T`.
+    Builtin,
+}
+
+/// The instance of the function `def` with `args`, or its intrinsic when it
+/// is marked `#[intrinsic]`.
+pub fn function(db: &mut Db, def: DefId, args: Box<[Arg]>) -> Resolved {
+    let id = db.instances.intern(Instance { item: Item::Def(def), args });
+    match db.fn_sig(def).attrs.intrinsic {
+        Some(which) => Resolved::Intrinsic(which, id),
+        None => Resolved::Fn(id),
+    }
+}
+
+/// What the trait method `method` runs for `self_ty`, with the trait's
+/// arguments `trait_args` and the method's own arguments `own`. Every type
+/// must be concrete.
+pub fn trait_method(db: &mut Db, method: DefId, self_ty: TyId, trait_args: &[Arg], own: &[Arg]) -> Resolved {
+    let trait_def = db.def(method).parent.expect("a trait method belongs to its trait");
+    debug_assert_eq!(db.def(trait_def).kind, DefKind::Trait);
+    let found = match traits::solve(db, trait_def, trait_args, self_ty) {
+        Answer::Yes(found) => found,
+        answer => unreachable!("a concrete trait call has one implementation, found {answer:?}"),
+    };
+    match found.source {
+        Source::Builtin => Resolved::Builtin,
+        Source::Impl { def: impl_def, subst } => {
+            let name = db.def(method).name.expect("trait methods are named");
+            match items::child_named(db, impl_def, name, DefKind::Fn) {
+                Some(impl_method) => {
+                    let count = db.generics(impl_def).params.len();
+                    let impl_args = (0..count).map(|index| {
+                        subst
+                            .get(GenericId { owner: impl_def, index: index as u32 })
+                            .cloned()
+                            .expect("a matched impl has every argument")
+                    });
+                    let args = impl_args.chain(own.iter().cloned()).collect();
+                    function(db, impl_method, args)
+                }
+                // The impl leaves the method to the trait's default body.
+                None => {
+                    let self_arg = std::iter::once(Arg::Ty(self_ty));
+                    let args = found
+                        .trait_args
+                        .iter()
+                        .cloned()
+                        .chain(self_arg)
+                        .chain(own.iter().cloned())
+                        .collect();
+                    function(db, method, args)
+                }
+            }
+        }
+        Source::Bound => unreachable!("bounds only answer for generic types, and MIR has none"),
+    }
+}
+
+/// The method `name` of the core trait `trait_name`.
+pub fn core_method(db: &mut Db, trait_name: &str, name: &str) -> DefId {
+    let trait_def = db.core_item(trait_name).expect("core declares the trait");
+    let name = db.interner.intern(name);
+    items::child_named(db, trait_def, name, DefKind::Fn).expect("core declares the method")
+}
+
+/// The function in `core` marked `#[intrinsic]` with `which`; each
+/// intrinsic names exactly one.
+pub fn intrinsic_fn(db: &mut Db, which: Intrinsic) -> DefId {
+    let core = db.core_package();
+    let defs = db.package_items(core).defs.clone();
+    defs.into_iter()
+        .find(|&def| (db.def(def).kind == DefKind::Fn) && (db.fn_sig(def).attrs.intrinsic == Some(which)))
+        .expect("every intrinsic function is declared in core")
+}

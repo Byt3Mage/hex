@@ -1,0 +1,189 @@
+//! Statements, rvalues and terminators.
+//!
+//! A statement either assigns an rvalue to a place or checks a condition.
+//! Calls are rvalues, not terminators: nothing unwinds, because a trap ends
+//! the task and `try` is lowered to a `match`.
+//!
+//! Integer arithmetic in `Binary` and `Unary` wraps. The language's checked
+//! arithmetic is spelled out: `Overflows` tests whether the operation
+//! would overflow, and a `Check` traps when it does. `-x` overflows exactly
+//! when `0 - x` does, so negation is checked with `Overflows(Sub, 0, x)`.
+//! Back ends therefore never need to know which operations trap, and a
+//! check whose condition is known at compile time can simply be deleted.
+
+use super::{body::BlockId, instance::InstanceId};
+use super::{operand::Operand, place::Place, tables::traps::Trap};
+use crate::sema::{coerce::Coercion, tables::casts::Cast, tables::intrinsics::Intrinsic, ty::TyId};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stmt {
+    Assign(Place, Rvalue),
+    /// Traps with `trap` unless `cond` equals `expected`.
+    Check {
+        cond: Operand,
+        expected: bool,
+        trap: Trap,
+    },
+}
+
+/// A binary operation on primitive values. The operand types decide the
+/// machine operation: signed or unsigned, integer or float, and width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    /// Integer division rounds towards zero. Dividing by zero is detected
+    /// by the VM itself, so it needs no `Check`.
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    /// The right operand may be any integer type.
+    Shl,
+    /// Arithmetic for signed left operands, logical for unsigned ones.
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl BinOp {
+    /// Whether the result is a `bool` rather than the operands' type.
+    pub fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        )
+    }
+
+    /// Whether the right operand may have a different integer type.
+    pub fn is_shift(self) -> bool {
+        matches!(self, BinOp::Shl | BinOp::Shr)
+    }
+
+    /// Whether `Overflows` applies: the operations whose result can leave
+    /// the integer type's range (`Div` only for `MIN / -1`), and shifts,
+    /// whose amount can reach the type's width. The remainder of
+    /// `MIN % -1` is 0, so `Rem` never overflows.
+    pub fn can_overflow(self) -> bool {
+        matches!(
+            self,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Shl | BinOp::Shr
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnOp {
+    /// Integer negation wraps; float negation flips the sign.
+    Neg,
+    /// Bitwise not of an integer.
+    BitNot,
+    /// Logical not of a `bool`.
+    Not,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rvalue {
+    Use(Operand),
+    Binary(BinOp, Operand, Operand),
+    /// `true` when the integer operation would overflow.
+    Overflows(BinOp, Operand, Operand),
+    Unary(UnOp, Operand),
+    /// A row of `sema::tables::casts`, converting to the type given.
+    Cast(Cast, Operand, TyId),
+    /// One of sema's coercions, converting to the type given.
+    Coerce(Coercion, Operand, TyId),
+    /// `&place` or `&mut place`.
+    Ref {
+        mutable: bool,
+        place: Place,
+    },
+    /// `&place[start..end]` or its `&mut` form, on an array, a slice, a
+    /// `Vec` or a `str`. Lowering checks the range first.
+    SubSlice {
+        mutable: bool,
+        place: Place,
+        start: Operand,
+        end: Operand,
+    },
+    /// A struct, a tuple, an array, or a closure value from its captured
+    /// values, in field order.
+    Aggregate(TyId, Box<[Operand]>),
+    /// Variant `index` of the union type `ty`, holding `payload`.
+    Variant {
+        ty: TyId,
+        index: u32,
+        payload: Operand,
+    },
+    /// `[value; count]`.
+    Repeat(Operand, u64),
+    /// The empty value of the optional type given.
+    Null(TyId),
+    /// Whether an optional holds a value, as a `bool`.
+    IsPresent(Place),
+    /// The index of a union's active variant, as a `u32`.
+    VariantIndex(Place),
+    /// The number of elements of an array, a slice or a `Vec`, as an `int`.
+    Len(Place),
+    Call(Callee, Box<[Operand]>),
+    /// An operation of the compiler's own, named by the intrinsic table.
+    /// Its result type is the type of the place it is assigned to.
+    Intrinsic(Intrinsic, Box<[Operand]>),
+}
+
+/// What a call calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Callee {
+    /// A function or closure body known at compile time.
+    Fn(InstanceId),
+    /// A value of `fn` type.
+    Value(Operand),
+    /// Method `method` of the vtable carried by `object`, a reference to an
+    /// `any(...)`. The arguments after it are the method's other arguments.
+    Dynamic { method: u32, object: Operand },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Terminator {
+    Goto(BlockId),
+    If {
+        cond: Operand,
+        then: BlockId,
+        otherwise: BlockId,
+    },
+    /// Jumps to the block paired with the value's bits, or to `otherwise`.
+    /// The value is an integer, a `bool`, a `char` or an enum; each case
+    /// is written as in `Const::Scalar`.
+    Switch {
+        value: Operand,
+        cases: Box<[(u64, BlockId)]>,
+        otherwise: BlockId,
+    },
+    Return,
+    /// A trap that always happens once execution gets here.
+    Trap(Trap),
+    /// Execution never gets here, as after a call that returns `never`.
+    Unreachable,
+}
+
+impl Terminator {
+    /// The blocks control can go to next.
+    pub fn successors(&self) -> Vec<BlockId> {
+        match self {
+            Terminator::Goto(target) => vec![*target],
+            Terminator::If { then, otherwise, .. } => vec![*then, *otherwise],
+            Terminator::Switch { cases, otherwise, .. } => cases
+                .iter()
+                .map(|&(_, target)| target)
+                .chain(std::iter::once(*otherwise))
+                .collect(),
+            Terminator::Return | Terminator::Trap(_) | Terminator::Unreachable => Vec::new(),
+        }
+    }
+}

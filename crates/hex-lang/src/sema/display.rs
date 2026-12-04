@@ -1,0 +1,164 @@
+//! Types and trait references as text, written the way the source writes
+//! them, for error messages and tests.
+
+use super::{
+    infer::VALUE_VARS,
+    items,
+    poly::{Atom, Poly},
+    ty::{Arg, Field, TraitRef, TyId, TyKind, VarKind},
+};
+use crate::{db::Db, resolve::DefId};
+
+pub fn show(db: &mut Db, ty: TyId) -> String {
+    match db.types.kind(ty).clone() {
+        TyKind::Prim(prim) => prim.name().to_string(),
+        TyKind::Ref { mutable, to } => format!("&{}{}", if mutable { "mut " } else { "" }, show(db, to)),
+        TyKind::Raw(to) => format!("*raw {}", show(db, to)),
+        TyKind::Optional(to) => format!("?{}", show(db, to)),
+        TyKind::Array(elem, len) => format!("[{}; {}]", show(db, elem), show_poly(db, &len)),
+        TyKind::Slice(elem) => format!("[{}]", show(db, elem)),
+        TyKind::Fn { params, ret } => {
+            let params: Vec<String> = params.iter().map(|&p| show(db, p)).collect();
+            format!("fn({}): {}", params.join(", "), show(db, ret))
+        }
+        TyKind::Named { def, args } => {
+            let name = def_name(db, def);
+            with_args(db, name, &args)
+        }
+        TyKind::Record { union, fields } => {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|&(field, ty)| match field {
+                    Field::Named(name) => {
+                        let name = db.name(name).to_string();
+                        format!("{name}: {}", show(db, ty))
+                    }
+                    Field::Index(_) => show(db, ty),
+                })
+                .collect();
+            let keyword = if union { "union" } else { "struct" };
+            format!("{keyword} {{ {} }}", fields.join(", "))
+        }
+        TyKind::Enum { backing, variants } => {
+            let variants: Vec<String> = variants
+                .iter()
+                .map(|&(name, value)| format!("{} = {value}", db.name(name)))
+                .collect();
+            format!("enum({}) {{ {} }}", show(db, backing), variants.join(", "))
+        }
+        // A bare `any` has no bounds and is written without brackets.
+        TyKind::Any(traits) if traits.is_empty() => "any".to_string(),
+        TyKind::Any(traits) => format!("any({})", show_traits(db, &traits)),
+        TyKind::Param(param) => items::param_name(db, param),
+        TyKind::Assoc { of, item, .. } => format!("{}::{}", show(db, of), def_name(db, item)),
+        TyKind::Call { def, args } => {
+            let name = def_name(db, def);
+            with_args(db, name, &args)
+        }
+        TyKind::Var(_, VarKind::Any) => "_".to_string(),
+        TyKind::Var(_, VarKind::Int) => "{integer}".to_string(),
+        TyKind::Var(_, VarKind::Float) => "{float}".to_string(),
+        TyKind::Type(bounds) if bounds.is_empty() => "type".to_string(),
+        TyKind::Type(bounds) => format!("type({})", show_traits(db, &bounds)),
+        TyKind::Closure { params, ret, .. } => {
+            let params: Vec<String> = params.iter().map(|&p| show(db, p)).collect();
+            format!("closure({}): {}", params.join(", "), show(db, ret))
+        }
+        TyKind::Error => "{error}".to_string(),
+    }
+}
+
+pub fn show_trait(db: &mut Db, trait_ref: &TraitRef) -> String {
+    let name = def_name(db, trait_ref.def);
+    let mut text = with_args(db, name, &trait_ref.args);
+    for &(item, ty) in trait_ref.assoc.iter() {
+        text = format!("{text}<{} = {}>", def_name(db, item), show(db, ty));
+    }
+    text
+}
+
+fn show_traits(db: &mut Db, traits: &[TraitRef]) -> String {
+    let shown: Vec<String> = traits.iter().map(|t| show_trait(db, t)).collect();
+    shown.join(", ")
+}
+
+/// `name`, or `name(a, b)` when there are arguments.
+fn with_args(db: &mut Db, name: String, args: &[Arg]) -> String {
+    if args.is_empty() {
+        return name;
+    }
+    let args: Vec<String> = args
+        .iter()
+        .map(|arg| match arg {
+            Arg::Ty(ty) => show(db, *ty),
+            Arg::Value(value) => show_poly(db, value),
+        })
+        .collect();
+    format!("{name}({})", args.join(", "))
+}
+
+/// A value argument as it is written: a polynomial, or a value computed at
+/// compile time.
+pub fn show_value(db: &mut Db, value: &Poly) -> String {
+    show_poly(db, value)
+}
+
+/// A polynomial as a sum of products, such as `W * H + 1`.
+fn show_poly(db: &mut Db, poly: &Poly) -> String {
+    if poly.terms().is_empty() {
+        return "0".to_string();
+    }
+    let mut parts = Vec::new();
+    for (monomial, coefficient) in poly.terms() {
+        let mut factors: Vec<String> = Vec::new();
+        if monomial.is_empty() || (*coefficient != 1) {
+            factors.push(coefficient.to_string());
+        }
+        for atom in monomial.iter() {
+            let factor = match atom {
+                // A value not inferred yet is shown as `_`, like a type.
+                Atom::Param(param) if param.owner == VALUE_VARS => "_".to_string(),
+                Atom::Param(param) => items::param_name(db, *param),
+                Atom::Op(term) => {
+                    let (lhs, rhs) = (show_operand(db, &term.lhs), show_operand(db, &term.rhs));
+                    format!("({lhs} {} {rhs})", term.op.symbol())
+                }
+                Atom::Static(id) => show_static(db, *id),
+                // A comptime argument not computed yet, as it is written.
+                Atom::Comptime(term) => {
+                    let file = db.def(term.key.owner).file;
+                    let span = db.file_ast(file).ast[term.key.expr].span;
+                    db.sources.get(file).text[span.range()].to_string()
+                }
+            };
+            factors.push(factor);
+        }
+        parts.push(factors.join(" * "));
+    }
+    parts.join(" + ")
+}
+
+/// A value computed at compile time: a string as its text, anything else
+/// by its type, as `<value of T>`.
+fn show_static(db: &mut Db, id: crate::comptime::statics::StaticId) -> String {
+    let value = db.statics.get(id).clone();
+    let str_ref = matches!(db.types.kind(value.ty), TyKind::Ref { to, .. } if matches!(db.types.kind(*to), TyKind::Prim(crate::sema::ty::Prim::Str)));
+    match (str_ref, value.objects.get(1)) {
+        (true, Some(text)) => format!("{:?}", String::from_utf8_lossy(&text.bytes)),
+        (true, None) => "\"\"".to_string(),
+        (false, _) => format!("<value of {}>", show(db, value.ty)),
+    }
+}
+
+/// An operand of an opaque term, in brackets when it is a sum.
+fn show_operand(db: &mut Db, poly: &Poly) -> String {
+    match poly.terms().len() > 1 {
+        true => format!("({})", show_poly(db, poly)),
+        false => show_poly(db, poly),
+    }
+}
+
+/// The name a definition is declared with; empty for an impl.
+pub fn def_name(db: &Db, def: DefId) -> String {
+    db.def(def).name.map(|n| db.name(n).to_string()).unwrap_or_default()
+}

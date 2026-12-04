@@ -20,7 +20,7 @@
 //! All collector state lives in linear memory, reached through a control block whose address
 //! is stored at [`ADDR_CONTROL`]. Native functions see only memory, so this is what lets
 //! them allocate and do collector work. Only the root scan at the start of a cycle needs the
-//! runtime, because roots live in task register files.
+//! runtime, because roots live in VM's register files.
 //!
 //! # Low memory
 //!
@@ -28,9 +28,9 @@
 //! 0   null; never allocated
 //! 8   marking flag (u64): nonzero while a cycle is marking
 //! 16  address of the control block
-//! 24  shadow-stack pointer of the running task
-//! 32  shadow-stack limit (lowest usable address) of the running task
-//! 64  first address handed out by the runtime allocator
+//! 24  shadow-stack pointer
+//! 32  shadow-stack limit (lowest usable address)
+//! 64  first address free for static data and the collector's own layout
 //! ```
 //!
 //! # Compiler contract
@@ -38,7 +38,7 @@
 //! - Allocate with `gc_alloc(size, shape)` or `gc_alloc_array(shape, count)`. Memory comes
 //!   back zeroed. A null result means the heap is full: call the `GC_COLLECT` syscall and
 //!   retry once; null again means out of memory.
-//! - Before storing a pointer into heap memory or a global, check the marking flag at
+//! - Before storing a pointer into heap memory, check the marking flag at
 //!   address 8 and, if it is nonzero, call `gc_barrier(slot_address)`. Bulk overwrites of
 //!   pointer memory call `gc_barrier_range(address, len)` first. Stores to registers and to
 //!   the shadow stack need no barrier.
@@ -59,7 +59,8 @@ use self::{
     class::{MAX_SMALL, NUM_CLASSES, PAGE_SIZE},
     mem::{Mem, R, addr},
 };
-use crate::{ABORT_OOM, allocator::Allocator};
+
+use crate::ABORT_OOM;
 
 pub use shape::{ShapeId, ShapeTable, UnionShape};
 
@@ -141,8 +142,16 @@ pub struct Stats {
     /// Bytes held by allocated objects, including objects not yet found dead.
     pub used: u64,
     pub threshold: u64,
-    /// Bytes of heap pages, including pages used for task stacks.
+    /// Bytes of heap pages, including pages of the shadow stack.
     pub capacity: u64,
+}
+
+/// The shadow stack, `[lo, hi)`, growing down from `hi`. The stack pointer lives in memory,
+/// at [`ADDR_SP`], where compiled code reads and writes it.
+#[derive(Clone, Copy, Debug)]
+pub struct Stack {
+    pub lo: usize,
+    pub hi: usize,
 }
 
 /// The collector, operating on the linear memory that holds its state.
@@ -155,36 +164,38 @@ pub struct Gc<'a> {
 }
 
 impl<'a> Gc<'a> {
-    /// Lays out the collector in `memory`: control block, shape table, gray stack, page
-    /// table, then every remaining whole page as heap. Any previous heap is discarded.
+    /// Lays out the collector in `memory` from address `start` up: control block, shape
+    /// table, gray stack, page table, then every remaining whole page as heap. Any previous
+    /// heap is discarded. Below `start`, only the reserved words are written.
     ///
-    /// `allocator` must not have handed out anything below [`RESERVED`].
-    pub fn init(memory: &'a mut [u8], allocator: &mut Allocator, shapes: &[u8], config: &Config) -> R<Self> {
+    /// `start` must be at least [`RESERVED`].
+    pub fn init(memory: &'a mut [u8], start: usize, shapes: &[u8], config: &Config) -> R<Self> {
         let len = memory.len();
         let oom = Trap::Abort(ABORT_OOM);
         let mut m = Mem(memory);
-        if allocator.cursor() < RESERVED {
+        if start < RESERVED {
             return Err(oom);
         }
         m.fill(0, RESERVED, 0)?;
 
-        let cb = allocator.alloc(len, CB_SIZE, 8).ok_or(oom)? as usize;
-        let shape_addr = allocator.alloc(len, shapes.len().max(8), 8).ok_or(oom)? as usize;
+        let mut cursor = start;
+        let cb = carve(&mut cursor, len, CB_SIZE, 8).ok_or(oom)?;
+        let shape_addr = carve(&mut cursor, len, shapes.len().max(8), 8).ok_or(oom)?;
         let gray_bytes = config.gray_capacity.checked_mul(GRAY_ENTRY).ok_or(oom)?;
-        let gray = allocator.alloc(len, gray_bytes, 8).ok_or(oom)? as usize;
+        let gray = carve(&mut cursor, len, gray_bytes, 8).ok_or(oom)?;
 
         // Each page costs PAGE_SIZE bytes plus a 4-byte table entry. Find the largest page count
         // for which the table, the alignment padding and the pages all fit.
-        let start = allocator.cursor().next_multiple_of(4);
-        let mut npages = len.saturating_sub(start) / (PAGE_SIZE + 4);
-        while (npages > 0) && (((start + (4 * npages)).next_multiple_of(PAGE_SIZE) + (npages * PAGE_SIZE)) > len) {
+        let first = cursor.next_multiple_of(4);
+        let mut npages = len.saturating_sub(first) / (PAGE_SIZE + 4);
+        while (npages > 0) && (((first + (4 * npages)).next_multiple_of(PAGE_SIZE) + (npages * PAGE_SIZE)) > len) {
             npages -= 1;
         }
         if npages == 0 {
             return Err(oom);
         }
-        let table = allocator.alloc(len, 4 * npages, 4).ok_or(oom)? as usize;
-        let heap = allocator.alloc(len, npages * PAGE_SIZE, PAGE_SIZE).ok_or(oom)? as usize;
+        let table = carve(&mut cursor, len, 4 * npages, 4).ok_or(oom)?;
+        let heap = carve(&mut cursor, len, npages * PAGE_SIZE, PAGE_SIZE).ok_or(oom)?;
 
         m.fill(cb, CB_SIZE, 0)?;
         m.fill(table, 4 * npages, 0)?;
@@ -315,6 +326,17 @@ impl<'a> Gc<'a> {
         Ok(())
     }
 
+    pub fn mark_registers(&mut self, regs: &[word]) -> R<()> {
+        regs.iter().try_for_each(|&w| self.mark_root(w))
+    }
+
+    /// Marks the live part of the shadow stack, `[sp, hi)`, with `sp` read from
+    /// [`ADDR_SP`].
+    pub fn mark_stack(&mut self, stack: Stack) -> R<()> {
+        let sp = self.stack_pointer()?;
+        self.mark_range(sp.clamp(stack.lo, stack.hi), stack.hi)
+    }
+
     /// Runs up to `units` of collector work. Does nothing when no cycle is running.
     pub fn step(&mut self, units: u64) -> R<()> {
         let mut left = units;
@@ -359,13 +381,13 @@ impl<'a> Gc<'a> {
         })
     }
 
-    /// Makes `sp` and `limit` the shadow-stack registers of the task about to run.
+    /// Sets the shadow-stack pointer and limit that compiled code reads.
     pub fn set_stack(&mut self, sp: usize, limit: usize) -> R<()> {
         self.m.w64(ADDR_SP, sp as u64)?;
         self.m.w64(ADDR_STACK_LIMIT, limit as u64)
     }
 
-    /// The shadow-stack pointer left by the task that just ran.
+    /// The shadow-stack pointer as compiled code last left it.
     pub fn stack_pointer(&self) -> R<usize> {
         addr(self.m.r64(ADDR_SP)?)
     }
@@ -388,6 +410,15 @@ impl<'a> Gc<'a> {
         let units = (debt / 8).saturating_mul(self.get(F_STEP_MUL)?) / 100;
         self.step(units.max(1))
     }
+}
+
+/// Takes `size` bytes aligned to `align` from `*cursor` and moves the cursor past them.
+/// `None` when they would end past `len`.
+fn carve(cursor: &mut usize, len: usize, size: usize, align: usize) -> Option<usize> {
+    let at = cursor.checked_next_multiple_of(align)?;
+    let end = at.checked_add(size).filter(|&end| end <= len)?;
+    *cursor = end;
+    Some(at)
 }
 
 /// Native functions the collector provides, under the names modules import them by.

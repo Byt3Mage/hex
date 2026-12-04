@@ -108,6 +108,7 @@ define_opcodes! {
     STORE8, STORE16, STORE32, // narrow stores (truncate)
     MCOPY, MFILL, // bulk memory ops
     MSIZE, // memory size in bytes
+    DADDR, // address in the current module's static data
     RET, CALL, TCALL, CALLR, TCALLR, // Return and call ops
     FREF, // module-qualified function reference
     THROW, // Unwind with a value in register a
@@ -723,6 +724,15 @@ pub const fn mfill(dst: Reg, val: Reg, len: Reg) -> Instruction {
 #[inline(always)]
 pub const fn msize(dst: Reg) -> Instruction {
     encode_abc(Opcode::MSIZE, dst, R0, R0)
+}
+
+/// Write the address of byte `offset` of the current module's static data
+/// to `dst`. The offset is the word after the instruction; the address is
+/// the module's data base, fixed when the module set is laid out, plus the
+/// offset.
+#[inline(always)]
+pub const fn daddr(dst: Reg, offset: u32) -> [Instruction; 2] {
+    [encode_abc(Opcode::DADDR, dst, R0, R0), offset]
 }
 
 // Call and return

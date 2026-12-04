@@ -1,0 +1,389 @@
+// The core package: every language fact that can be written in Hexlang.
+// The prelude is the `pub` items at the root of this file. Items marked
+// `#[intrinsic(name)]` have no body here; the compiler supplies their
+// behaviour. `@name(...)` calls the function `name` at the root of this
+// file marked `#[builtin]`, whether its body is written here or supplied
+// by the compiler.
+
+// ---------------------------------------------------------------------------
+// Values
+
+/// Types whose values can only be moved, never copied, such as `Vec(T)`.
+/// Implemented with an empty impl: `impl Move for Token {}`.
+pub trait Move {}
+
+/// Types whose values are copied when used: every type that is not `Move`
+/// and contains nothing `Move`. Computed by the compiler; it cannot be
+/// implemented.
+pub trait Copy {}
+
+// ---------------------------------------------------------------------------
+// Comparison
+
+/// `==` and `!=`.
+pub trait Eq {
+    fn eq(a: &Self, b: &Self): bool;
+}
+
+/// `<`, `<=`, `>` and `>=`.
+pub trait Ord is type(Eq) {
+    fn cmp(a: &Self, b: &Self): Ordering;
+}
+
+/// The result of `Ord::cmp`.
+pub enum Ordering { Less, Equal, Greater }
+
+/// Comparing two references compares what they point at.
+impl<T: type(Eq)> Eq for &T {
+    fn eq(a: &Self, b: &Self): bool { Eq::eq(*a, *b) }
+}
+
+impl<T: type(Ord)> Ord for &T {
+    fn cmp(a: &Self, b: &Self): Ordering { Ord::cmp(*a, *b) }
+}
+
+impl<T: type(Eq)> Eq for &mut T {
+    fn eq(a: &Self, b: &Self): bool { Eq::eq(*a, *b) }
+}
+
+impl<T: type(Ord)> Ord for &mut T {
+    fn cmp(a: &Self, b: &Self): Ordering { Ord::cmp(*a, *b) }
+}
+
+/// Strings compare byte by byte.
+impl Eq for str {
+    #[intrinsic(str_eq)] fn eq(a: &Self, b: &Self): bool;
+}
+
+impl Ord for str {
+    #[intrinsic(str_cmp)] fn cmp(a: &Self, b: &Self): Ordering;
+}
+
+// ---------------------------------------------------------------------------
+// Operators. `a + b` is `Add::add(a, b)` with `b` of type `Rhs`, giving
+// `Output`. The primitives implement these without impls written here: a
+// primitive is its own `Rhs` and `Output`, except that a shift amount may
+// be any integer type.
+
+/// `a + b`
+pub trait Add(Rhs: type) { const Output: type; fn add(a: Self, b: Rhs): Self::Output; }
+/// `a - b`
+pub trait Sub(Rhs: type) { const Output: type; fn sub(a: Self, b: Rhs): Self::Output; }
+/// `a * b`
+pub trait Mul(Rhs: type) { const Output: type; fn mul(a: Self, b: Rhs): Self::Output; }
+/// `a / b`
+pub trait Div(Rhs: type) { const Output: type; fn div(a: Self, b: Rhs): Self::Output; }
+/// `a % b`
+pub trait Rem(Rhs: type) { const Output: type; fn rem(a: Self, b: Rhs): Self::Output; }
+/// `-a`
+pub trait Neg { const Output: type; fn neg(a: Self): Self::Output; }
+/// `a & b`
+pub trait BitAnd(Rhs: type) { const Output: type; fn bit_and(a: Self, b: Rhs): Self::Output; }
+/// `a | b`
+pub trait BitOr(Rhs: type) { const Output: type; fn bit_or(a: Self, b: Rhs): Self::Output; }
+/// `a ^ b`
+pub trait BitXor(Rhs: type) { const Output: type; fn bit_xor(a: Self, b: Rhs): Self::Output; }
+/// `~a`
+pub trait BitNot { const Output: type; fn bit_not(a: Self): Self::Output; }
+/// `a << b`
+pub trait Shl(Rhs: type) { const Output: type; fn shl(a: Self, b: Rhs): Self::Output; }
+/// `a >> b`
+pub trait Shr(Rhs: type) { const Output: type; fn shr(a: Self, b: Rhs): Self::Output; }
+
+// ---------------------------------------------------------------------------
+// Errors: `try` and `catch`
+
+/// What `Try::branch` decides: carry on with a value, or leave with a residual.
+pub union ControlFlow(C: type, B: type) { pub proceed: C, pub exit: B }
+
+/// `try e` and `e catch handler`.
+pub trait Try {
+    const Output: type;
+    const Residual: type;
+    fn branch(x: Self): ControlFlow(Self::Output, Self::Residual);
+}
+
+/// Builds the return value of a function from the residual that `try` left with.
+pub trait FromResidual(R: type) {
+    fn from_residual(r: R): Self;
+}
+
+/// Conversion from `T`, used by `FromResidual` impls to convert error payloads.
+pub trait From(T: type) {
+    fn from(x: T): Self;
+}
+
+/// `try opt` continues with the value, or returns `null` from a function
+/// that returns an optional.
+impl<T> Try for ?T {
+    const Output: type = T;
+    const Residual: type = ?never;
+    fn branch(x: Self): ControlFlow(T, ?never) {
+        match x {
+            v! => .{ proceed: v },
+            null => .{ exit: null },
+        }
+    }
+}
+
+impl<U> FromResidual(?never) for ?U {
+    fn from_residual(r: ?never): Self { null }
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+
+/// `f(args)` on a value. `type(fn(A, B): R)` is `type(Call(struct { A, B }))`
+/// with `Output` equal to `R`.
+pub trait Call(Args: type) {
+    const Output: type;
+    fn call(f: &Self, args: Args): Self::Output;
+}
+
+// ---------------------------------------------------------------------------
+// Ranges
+
+/// `start..end`, excluding `end`.
+pub struct Range(T: type) { pub start: T, pub end: T }
+
+/// `start..=end`, including `end`.
+pub struct RangeInclusive(T: type) { pub start: T, pub end: T }
+
+/// `start..`, with no end.
+pub struct RangeFrom(T: type) { pub start: T }
+
+/// `..end`, excluding `end`.
+pub struct RangeTo(T: type) { pub end: T }
+
+/// `..=end`, including `end`.
+pub struct RangeToInclusive(T: type) { pub end: T }
+
+/// `..`, every index.
+pub struct RangeFull {}
+
+// ---------------------------------------------------------------------------
+// Vec(T): a growable array, `{ buf, len, cap }` over a heap array.
+
+#[intrinsic(vec)]
+pub struct Vec(T: type) {}
+
+impl<T> Move for Vec(T) {}
+
+impl<T> Vec(T) {
+    #[intrinsic(vec_new)] pub fn new(): Self;
+    #[intrinsic(vec_with_capacity)] pub fn with_capacity(n: int): Self;
+    #[intrinsic(vec_len)] pub fn len(v: &Self): int;
+    #[intrinsic(vec_capacity)] pub fn capacity(v: &Self): int;
+    #[intrinsic(vec_is_empty)] pub fn is_empty(v: &Self): bool;
+    #[intrinsic(vec_push)] pub fn push(v: &mut Self, x: T);
+    #[intrinsic(vec_pop)] pub fn pop(v: &mut Self): ?T;
+    #[intrinsic(vec_insert)] pub fn insert(v: &mut Self, i: int, x: T);
+    #[intrinsic(vec_remove)] pub fn remove(v: &mut Self, i: int): T;
+    #[intrinsic(vec_swap_remove)] pub fn swap_remove(v: &mut Self, i: int): T;
+    #[intrinsic(vec_truncate)] pub fn truncate(v: &mut Self, n: int);
+    #[intrinsic(vec_clear)] pub fn clear(v: &mut Self);
+    /// Moves every element of `other` to the end, leaving `other` empty.
+    #[intrinsic(vec_append)] pub fn append(v: &mut Self, other: &mut Self);
+    /// Moves every element of `other` to the end, consuming `other`.
+    #[intrinsic(vec_extend)] pub fn extend(v: &mut Self, other: Self);
+    #[intrinsic(vec_reserve)] pub fn reserve(v: &mut Self, n: int);
+    #[intrinsic(vec_shrink_to_fit)] pub fn shrink_to_fit(v: &mut Self);
+}
+
+// ---------------------------------------------------------------------------
+// String: a `Vec(u8)` that always holds valid UTF-8.
+
+#[intrinsic(string)]
+pub struct String {}
+
+impl Move for String {}
+
+impl String {
+    #[intrinsic(string_new)] pub fn new(): Self;
+    #[intrinsic(string_from)] pub fn from(s: &str): Self;
+    /// `null` when the bytes are not valid UTF-8.
+    #[intrinsic(string_from_utf8)] pub fn from_utf8(b: Vec(u8)): ?Self;
+    /// The length in bytes.
+    #[intrinsic(string_len)] pub fn len(s: &Self): int;
+    #[intrinsic(string_as_str)] pub fn as_str(s: &Self): &str;
+    #[intrinsic(string_as_bytes)] pub fn as_bytes(s: &Self): &[u8];
+    #[intrinsic(string_into_bytes)] pub fn into_bytes(s: Self): Vec(u8);
+    #[intrinsic(string_push)] pub fn push(s: &mut Self, c: char);
+    #[intrinsic(string_push_str)] pub fn push_str(s: &mut Self, t: &str);
+    #[intrinsic(string_clear)] pub fn clear(s: &mut Self);
+    /// Traps with code 4 when `n` is not on a character boundary.
+    #[intrinsic(string_truncate)] pub fn truncate(s: &mut Self, n: int);
+}
+
+impl str {
+    /// The length in bytes.
+    #[intrinsic(str_len)] pub fn len(s: &Self): int;
+    #[intrinsic(str_as_bytes)] pub fn as_bytes(s: &Self): &[u8];
+    /// `null` when the bytes are not valid UTF-8.
+    #[intrinsic(str_from_utf8)] pub fn from_utf8(b: &[u8]): ?&str;
+}
+
+impl f32 {
+    /// The IEEE 754 bits of the value.
+    #[intrinsic(f32_to_bits)] pub fn to_bits(x: Self): u32;
+}
+
+impl f64 {
+    /// The IEEE 754 bits of the value.
+    #[intrinsic(f64_to_bits)] pub fn to_bits(x: Self): u64;
+}
+
+impl char {
+    /// The character with code point `c`, or `null` when `c` is not a
+    /// Unicode scalar value: above `0x10FFFF`, or a surrogate.
+    #[intrinsic(char_from_u32)] pub fn from_u32(c: u32): ?char;
+}
+
+// ---------------------------------------------------------------------------
+// Builtins, called as `@name(...)`.
+
+/// Builds `value` in a new heap object.
+#[builtin] #[intrinsic(alloc)] pub fn alloc<T>(value: T): &mut T;
+
+/// Stores `x` in `p` and returns the old value.
+#[builtin] #[intrinsic(replace)] pub fn replace<T>(p: &mut T, x: T): T;
+
+/// Exchanges the values in `a` and `b`.
+#[builtin] #[intrinsic(swap)] pub fn swap<T>(a: &mut T, b: &mut T);
+
+/// Takes the value out of `p`, leaving its empty value behind.
+#[builtin] pub fn take<T: type(Empty)>(p: &mut T): T { @replace(p, T::empty()) }
+
+/// Integer arithmetic that wraps instead of trapping on overflow.
+#[builtin] #[intrinsic(wrapping_add)] pub fn wrappingadd<T: type(Int)>(a: T, b: T): T;
+#[builtin] #[intrinsic(wrapping_sub)] pub fn wrappingsub<T: type(Int)>(a: T, b: T): T;
+#[builtin] #[intrinsic(wrapping_mul)] pub fn wrappingmul<T: type(Int)>(a: T, b: T): T;
+#[builtin] #[intrinsic(wrapping_neg)] pub fn wrappingneg<T: type(Int)>(a: T): T;
+
+/// The description of `T`, at compile time and at run time. Each call
+/// gets the fields visible where it is written.
+#[builtin] #[intrinsic(typeinfo)] pub fn typeinfo(T: type): &TypeInfo;
+
+/// Every trait object, whatever its traits.
+impl any {
+    /// The description of the value's type, from its vtable. It lists the
+    /// fields visible wherever that type is.
+    #[intrinsic(any_type_info)] pub fn type_info(x: &Self): &TypeInfo;
+}
+
+/// The name of `T` as diagnostics write it, such as `Vec(i64)` for
+/// `Vec(int)`.
+#[builtin] #[intrinsic(typename)] pub fn typename(T: type): &str;
+
+/// The size of a `T` in bytes, as it is laid out in memory.
+#[builtin] #[intrinsic(sizeof)] pub fn sizeof(T: type): int;
+
+/// The alignment of a `T` in bytes.
+#[builtin] #[intrinsic(alignof)] pub fn alignof(T: type): int;
+
+/// The field of `val` named by `name`, read exactly as `val.name` would
+/// be: through any number of references, as a place, and as an optional
+/// for a union field. It has no result type of its own to declare: the
+/// field gives it.
+#[builtin] #[special(field)] pub fn field<T>(val: T, comptime name: &str);
+
+/// The type of `val`, which is never evaluated: nothing runs and nothing
+/// moves. Usable wherever a body writes a type or a comptime value.
+#[builtin] #[special(typeof)] pub fn typeof<T>(val: T): type;
+
+/// The index of a union value's active variant, in declaration order.
+/// `val` may be the union itself or any number of references to it. A
+/// plain enum gives its backing value with `as` instead.
+#[builtin] #[special(tag)] pub fn tag<T>(val: T): int;
+
+/// The name of a union value's active variant, or of a plain enum value's
+/// variant, in static data. `val` may be the value itself or any number
+/// of references to it.
+#[builtin] #[special(tagname)] pub fn tagname<T>(val: T): &str;
+
+/// Types with an empty value, which `@take` leaves behind. Any type can
+/// implement it; a union usually gives its idle variant.
+pub trait Empty {
+    fn empty(): Self;
+}
+
+impl<T> Empty for ?T {
+    fn empty(): Self { null }
+}
+
+impl<T> Empty for Vec(T) {
+    fn empty(): Self { Vec::new() }
+}
+
+impl Empty for String {
+    fn empty(): Self { String::new() }
+}
+
+/// The integer types. Implemented by the compiler for every integer
+/// primitive.
+trait Int {} // It cannot be implemented here.
+
+// ---------------------------------------------------------------------------
+// Reflection
+//
+// What `@typeinfo` returns. The compiler fills each field by its name, from
+// the table in `reflect/tables/facts.rs`; a field added here needs a row
+// there, and a variant needs a row in `reflect/tables/variants.rs`.
+
+/// One description per kind of type. A struct, tuple or closure is a
+/// `struct_type`; `Vec(T)` and `String` have variants of their own.
+pub union TypeInfo {
+    pub primitive: Primitive,
+    pub struct_type: StructInfo,
+    pub union_type: UnionInfo,
+    pub enum_type: EnumInfo,
+    pub array_type: ArrayInfo,
+    pub slice_type: ElemInfo,
+    pub optional_type: ElemInfo,
+    pub ref_type: RefInfo,
+    pub raw_type: ElemInfo,
+    pub fn_type: FnInfo,
+    pub any_type: AnyInfo,
+    pub vec_type: ElemInfo,
+    pub string_type: void,
+    pub str_type: void,
+    pub type_type: void,
+}
+
+/// The primitive types other than `str`.
+pub enum Primitive { Bool, Char, Void, Never, I8, I16, I32, I64, U8, U16, U32, U64, F32, F64 }
+
+/// A struct, tuple or closure: its fields in declaration order.
+pub struct StructInfo { pub name: &str, pub size: int, pub align: int, pub fields: &[Field] }
+
+/// A union: each variant is a field, all at the payload's offset.
+pub struct UnionInfo {
+    pub name: &str,
+    pub size: int,
+    pub align: int,
+    pub tag_offset: int,
+    pub payload_offset: int,
+    pub fields: &[Field],
+}
+
+/// A field of a struct or a variant of a union. A tuple's fields are named
+/// by their positions.
+pub struct Field { pub name: &str, pub ty: &TypeInfo, pub offset: int }
+
+/// A plain enum: its backing type and its variants.
+pub struct EnumInfo { pub name: &str, pub backing: &TypeInfo, pub variants: &[EnumVariant] }
+
+pub struct EnumVariant { pub name: &str, pub value: i64 }
+
+/// `[T; N]`: `len` values of `elem`, `stride` bytes apart.
+pub struct ArrayInfo { pub elem: &TypeInfo, pub len: int, pub stride: int }
+
+/// The one type inside a slice, an optional, a raw pointer or a `Vec`.
+pub struct ElemInfo { pub elem: &TypeInfo }
+
+pub struct RefInfo { pub to: &TypeInfo, pub mutable: bool }
+
+pub struct FnInfo { pub params: &[&TypeInfo], pub ret: &TypeInfo }
+
+/// `any(..)`: the names of its traits.
+pub struct AnyInfo { pub traits: &[&str] }

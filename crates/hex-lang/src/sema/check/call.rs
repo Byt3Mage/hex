@@ -1,0 +1,530 @@
+//! Calls: functions used as values, their generic instantiation, calls of
+//! functions, closures and `Call` values, and `@builtins`.
+//!
+//! Using a generic function gives every generic parameter, its own and
+//! those of the impl or trait it belongs to, a fresh variable, and requires
+//! the parameters' bounds of whatever the variables become. Explicit
+//! inference, as in `parse<int>(s)`, fixes the function's own parameters.
+
+use super::Checker;
+use crate::{
+    resolve::{DefId, DefKind, Res},
+    sema::{
+        errors::SemaErrorKind,
+        items,
+        poly::Poly,
+        subst::Subst,
+        thir::{Callee, Value},
+        traits::{self, Answer},
+        ty::{Arg, Fold, GenericId, TyId, TyKind, VarKind},
+    },
+    syntax::{ast::*, span::Span},
+};
+
+/// A generic function with its parameters given fresh variables.
+pub(super) struct Instance {
+    pub subst: Subst,
+    /// The arguments of the impl or trait the function belongs to.
+    pub parent: Vec<Arg>,
+    /// The function's own arguments.
+    pub own: Vec<Arg>,
+    /// For a trait method, the variable that stands for `Self`.
+    pub self_var: Option<TyId>,
+}
+
+impl Checker<'_> {
+    /// Gives `def`'s generic parameters fresh variables and requires their
+    /// bounds at `span`.
+    pub(super) fn instantiate(&mut self, def: DefId, span: Span) -> Instance {
+        let parent = self
+            .db
+            .def(def)
+            .parent
+            .filter(|&p| matches!(self.db.def(p).kind, DefKind::Impl | DefKind::Trait));
+        let mut subst = Subst::new();
+        let mut parent_args = Vec::new();
+        let mut self_var = None;
+        if let Some(parent) = parent {
+            parent_args = self.fresh_args(parent);
+            for (index, arg) in parent_args.iter().enumerate() {
+                subst.insert(GenericId { owner: parent, index: index as u32 }, arg.clone());
+            }
+            if self.db.def(parent).kind == DefKind::Trait {
+                let var = self.fresh();
+                subst.insert(GenericId { owner: parent, index: GenericId::SELF }, Arg::Ty(var));
+                self_var = Some(var);
+            }
+        }
+        let own = self.fresh_args(def);
+        for (index, arg) in own.iter().enumerate() {
+            subst.insert(GenericId { owner: def, index: index as u32 }, arg.clone());
+        }
+        for owner in parent.into_iter().chain([def]) {
+            self.require_bounds(owner, &subst, span);
+        }
+        if let (Some(parent), Some(var)) = (parent, self_var) {
+            // A trait method needs `Self` to implement the trait.
+            let bound = crate::sema::ty::TraitRef {
+                def: parent,
+                args: parent_args.clone().into(),
+                assoc: Box::new([]),
+            };
+            self.require(bound, var, span);
+        }
+        Instance { subst, parent: parent_args, own, self_var }
+    }
+
+    /// Requires the bounds of `owner`'s type parameters, with `subst`
+    /// giving the parameters their values.
+    pub(super) fn require_bounds(&mut self, owner: DefId, subst: &Subst, span: Span) {
+        let generics = self.db.generics(owner);
+        for (index, param) in generics.params.iter().enumerate() {
+            let Some(bounds) = param.bounds(self.db) else { continue };
+            let param_ty = self.intern(TyKind::Param(GenericId { owner, index: index as u32 }));
+            let ty = subst.ty(self.db, param_ty);
+            for bound in &bounds {
+                let bound = subst.trait_ref(self.db, bound);
+                self.require(bound, ty, span);
+            }
+        }
+    }
+
+    /// The type and callee of the function `def` used at `span`. `self_ty`
+    /// is the type the function was reached through, as in `Vec(int)::new`;
+    /// `explicit` are explicit inference arguments.
+    pub(super) fn instantiate_fn(
+        &mut self,
+        def: DefId,
+        span: Span,
+        self_ty: Option<TyId>,
+        explicit: &[ExprId],
+    ) -> (TyId, Callee) {
+        let instance = self.instantiate(def, span);
+        let parent = self.db.def(def).parent.expect("functions have a parent");
+        if let Some(self_ty) = self_ty {
+            match (self.db.def(parent).kind, instance.self_var) {
+                (DefKind::Trait, Some(var)) => {
+                    self.unify(span, var, self_ty);
+                }
+                (DefKind::Impl, _) => {
+                    let impl_ty = self.db.impl_header(parent).self_ty;
+                    let impl_ty = instance.subst.ty(self.db, impl_ty);
+                    // An impl for the bare `any` covers every `any(..)`; its
+                    // `Self` stays `any`, which every trait object coerces to.
+                    let covers_any = matches!(self.kind(impl_ty), TyKind::Any(traits) if traits.is_empty())
+                        && matches!(self.kind(self_ty), TyKind::Any(_));
+                    if !covers_any {
+                        self.unify(span, impl_ty, self_ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !explicit.is_empty() {
+            self.explicit_args(def, span, &instance.own, explicit);
+        }
+        let sig = self.db.fn_sig(def);
+        let params: Vec<TyId> = sig.params.iter().map(|&p| instance.subst.ty(self.db, p)).collect();
+        let params: Box<[TyId]> = params.into_iter().map(|p| self.normalize(p, span)).collect();
+        let ret = instance.subst.ty(self.db, sig.ret);
+        let ret = self.normalize(ret, span);
+        let all_args: Box<[Arg]> = instance.parent.iter().chain(instance.own.iter()).cloned().collect();
+        let callee = match (sig.attrs.intrinsic, instance.self_var) {
+            (Some(which), _) => Callee::Intrinsic { which, args: all_args },
+            (None, Some(self_var)) => Callee::Trait {
+                method: def,
+                self_ty: self_var,
+                trait_args: instance.parent.into(),
+                args: instance.own.into(),
+            },
+            (None, None) => Callee::Fn { def, args: all_args },
+        };
+        (self.intern(TyKind::Fn { params, ret }), callee)
+    }
+
+    /// `ty` with every associated type whose base still holds inference
+    /// variables, such as `Self::Output` before `Self` is known, replaced
+    /// by a fresh variable. The variable is tied to the associated type by
+    /// an obligation, so it is fixed once the base is known, and meanwhile
+    /// unifies like any other type, as when `Add::add` is used as a value
+    /// of a known `fn` type.
+    fn normalize(&mut self, ty: TyId, span: Span) -> TyId {
+        let mut fold = Normalize { checker: self, span };
+        fold.fold_ty(ty)
+    }
+
+    /// Fixes a function's own generic arguments from `f<A, B>(...)`.
+    fn explicit_args(&mut self, def: DefId, span: Span, own: &[Arg], explicit: &[ExprId]) {
+        if own.len() != explicit.len() {
+            let name = self
+                .db
+                .name(self.db.def(def).name.expect("functions are named"))
+                .to_string();
+            let (expected, found) = (own.len(), explicit.len());
+            self.error(span, SemaErrorKind::WrongGenericCount { name, expected, found });
+            return;
+        }
+        for (arg, &written) in own.iter().zip(explicit) {
+            self.bind_explicit(arg, written);
+        }
+    }
+
+    /// Gives the value argument `var`, still a variable, the value of
+    /// `written` computed at compile time as a `ty`: an argument that is
+    /// not a number, such as a `&str` or a `&TypeInfo`, or a number that is
+    /// not written as a value a type can hold, such as a call. It is
+    /// computed on its own (`comptime_arg`), for each instance when it
+    /// depends on generic parameters.
+    fn bind_computed(&mut self, var: &Poly, written: ExprId, ty: TyId) {
+        let value = self.comptime_arg(written, ty).unwrap_or_else(|| {
+            // The argument stands for the error already reported, so it is
+            // not reported again as unknown.
+            Poly::constant(0)
+        });
+        let _ = self.infer.unify_values(var, &value);
+    }
+
+    /// Whether `expr` is written as a value a type can hold: a number,
+    /// `bool` or `char` literal, a name that is not a local, a path, or
+    /// integer arithmetic on those (see `Lower::value`). Any other comptime
+    /// argument, such as a call or the item of a `comptime for`, is
+    /// computed on its own.
+    fn is_type_value(&self, expr: ExprId) -> bool {
+        match &self.parsed.ast[expr].kind {
+            ExprKind::Paren(inner) | ExprKind::Unary { op: UnOp::Neg, operand: inner } => self.is_type_value(*inner),
+            ExprKind::Name(_) => !matches!(self.res.names.get(&expr), Some(Res::Local(_))),
+            ExprKind::Lit(Lit::Int(_) | Lit::Bool(_) | Lit::Char(_)) | ExprKind::Path { .. } => true,
+            ExprKind::Binary { op, lhs, rhs } => {
+                !matches!(
+                    op,
+                    BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::And
+                        | BinOp::Or
+                        | BinOp::Concat
+                ) && self.is_type_value(*lhs)
+                    && self.is_type_value(*rhs)
+            }
+            _ => false,
+        }
+    }
+
+    /// Gives the generic argument `arg`, still a variable, the type or
+    /// value written as `written`.
+    fn bind_explicit(&mut self, arg: &Arg, written: ExprId) {
+        match arg {
+            Arg::Ty(var) => {
+                let ty = self.lower_ty(written);
+                let span = self.span(written);
+                self.unify(span, *var, ty);
+            }
+            Arg::Value(var) => match self.lower_value(written) {
+                Some(value) => {
+                    if self.infer.unify_values(var, &value).is_err() {
+                        let what = self.text(written);
+                        self.fail(written, SemaErrorKind::NotAValue { what });
+                    }
+                }
+                // Reported; the argument stands for the error, so it is not
+                // reported again as unknown.
+                None => {
+                    let _ = self.infer.unify_values(var, &Poly::constant(0));
+                }
+            },
+        }
+    }
+
+    /// A function item used as a value, as in `f` or `Vec(int)::new`.
+    pub(super) fn item_value(&mut self, expr: ExprId, def: DefId, self_ty: Option<TyId>, explicit: &[ExprId]) -> TyId {
+        let span = self.span(expr);
+        let (ty, callee) = self.instantiate_fn(def, span, self_ty, explicit);
+        self.t().values.insert(expr, Value::Item(callee));
+        ty
+    }
+
+    // ---------------------------------------------------------------------
+    // Calls
+
+    pub(super) fn call(
+        &mut self,
+        expr: ExprId,
+        callee: ExprId,
+        explicit: Option<&[ExprId]>,
+        args: &[ExprId],
+        hint: Option<TyId>,
+    ) -> TyId {
+        let ast = self.ast();
+        let explicit = explicit.unwrap_or(&[]);
+        let callee_ty = match ast.ast[callee].kind {
+            ExprKind::Field { base, name } => return self.method_call(expr, callee, base, name, args, hint, false),
+            ExprKind::OptField { base, name } => return self.method_call(expr, callee, base, name, args, hint, true),
+            ExprKind::Name(_) => {
+                let ty = self.name_value(callee, explicit);
+                self.record(callee, ty)
+            }
+            ExprKind::Path { base, name } => {
+                let ty = self.path_value(callee, base, name, explicit);
+                self.record(callee, ty)
+            }
+            _ => self.expr(callee, None),
+        };
+        let Some(args) = self.comptime_args(expr, callee, args, 0) else { return TyId::ERROR };
+        self.call_value(expr, callee, callee_ty, &args, hint)
+    }
+
+    /// Gives the comptime parameters of the function `callee` names their
+    /// arguments, at their positions among `args`, and gives the arguments
+    /// passed at run time. Argument `i` is for parameter `i + first`, so a
+    /// method call, whose receiver is not among `args`, passes 1. A callee
+    /// that is not such a function takes every argument at run time. `None`
+    /// after reporting a wrong number of arguments.
+    pub(super) fn comptime_args(
+        &mut self,
+        expr: ExprId,
+        callee: ExprId,
+        args: &[ExprId],
+        first: usize,
+    ) -> Option<Vec<ExprId>> {
+        let Some(Value::Item(Callee::Fn { def, args: generic_args })) = self.t().values.get(&callee).cloned() else {
+            return Some(args.to_vec());
+        };
+        self.bind_comptime_args(expr, def, &generic_args, args, first)
+    }
+
+    /// `comptime_args` for a call of the function `def`, whose generic
+    /// arguments, still variables, are `generic_args`.
+    fn bind_comptime_args(
+        &mut self,
+        expr: ExprId,
+        def: DefId,
+        generic_args: &[Arg],
+        args: &[ExprId],
+        first: usize,
+    ) -> Option<Vec<ExprId>> {
+        let comptime = items::comptime_positions(self.db, def);
+        if comptime.is_empty() {
+            return Some(args.to_vec());
+        }
+        // The function's own arguments come after its impl's or trait's.
+        let own_start = generic_args.len() - self.db.generics(def).params.len();
+        let expected = (comptime.len() + self.db.fn_sig(def).params.len()) - first;
+        if args.len() != expected {
+            self.fail(expr, SemaErrorKind::WrongCallArgs { expected, found: args.len() });
+            self.check_args_loosely(args);
+            // The comptime arguments stand for the error already reported,
+            // so they are not reported again as unknown.
+            for (_, index) in comptime {
+                match &generic_args[own_start + index] {
+                    Arg::Ty(var) => {
+                        let span = self.span(expr);
+                        self.unify(span, *var, TyId::ERROR);
+                    }
+                    Arg::Value(var) => {
+                        let _ = self.infer.unify_values(var, &Poly::constant(0));
+                    }
+                }
+            }
+            return None;
+        }
+        let generics = self.db.generics(def);
+        for (position, index) in comptime {
+            let arg = &generic_args[own_start + index];
+            let written = args[position - first];
+            let ty = generics.params[index].ty;
+            match arg {
+                Arg::Value(var) if !items::is_scalar(self.db, ty) || !self.is_type_value(written) => {
+                    self.bind_computed(var, written, ty)
+                }
+                _ => self.bind_explicit(arg, written),
+            }
+        }
+        Some(items::runtime_args(self.db, def, args, first))
+    }
+
+    /// Calls the value `callee`, of type `ty`, with `args`.
+    fn call_value(&mut self, expr: ExprId, callee: ExprId, ty: TyId, args: &[ExprId], hint: Option<TyId>) -> TyId {
+        let (params, ret, how) = match self.kind(ty) {
+            TyKind::Fn { params, ret } | TyKind::Closure { params, ret, .. } => {
+                let how = match self.t().values.get(&callee) {
+                    Some(Value::Item(item)) => item.clone(),
+                    _ => Callee::Value,
+                };
+                (params.to_vec(), ret, how)
+            }
+            TyKind::Error => {
+                self.check_args_loosely(args);
+                return TyId::ERROR;
+            }
+            TyKind::Var(_, VarKind::Any) => {
+                self.check_args_loosely(args);
+                return self.fail(callee, SemaErrorKind::TypeAnnotationsNeeded);
+            }
+            _ => match self.call_trait(ty) {
+                Some(found) => found,
+                None => {
+                    self.check_args_loosely(args);
+                    let ty = self.show(ty);
+                    return self.fail(callee, SemaErrorKind::NotCallable { ty });
+                }
+            },
+        };
+        self.t().calls.insert(expr, how);
+        self.check_args(expr, &params, args, ret, hint);
+        if !self.comptime && self.is_type(ret) {
+            let what = self.text(expr);
+            return self.fail(expr, SemaErrorKind::TypeAtRunTime { what });
+        }
+        ret
+    }
+
+    /// The parameters, return type and callee of a value whose type
+    /// implements `Call`, such as a parameter bounded by `fn(int): bool`.
+    fn call_trait(&mut self, ty: TyId) -> Option<(Vec<TyId>, TyId, Callee)> {
+        let call = self.core("Call");
+        let ty = self.resolved(ty);
+        let args_var = self.fresh();
+        let Answer::Yes(found) = traits::solve(self.db, call, &[Arg::Ty(args_var)], ty) else {
+            return None;
+        };
+        let [Arg::Ty(args_ty)] = found.trait_args[..] else { return None };
+        let TyKind::Record { fields, .. } = self.kind(args_ty) else { return None };
+        let params = fields.iter().map(|&(_, t)| t).collect();
+        let output_name = self.db.interner.intern("Output");
+        let output = items::child_named(self.db, call, output_name, DefKind::Const)?;
+        let ret = traits::assoc_of(self.db, ty, &found.trait_args, output)?;
+        let call_name = self.db.interner.intern("call");
+        let method = items::child_named(self.db, call, call_name, DefKind::Fn)?;
+        let callee = Callee::Trait {
+            method,
+            self_ty: ty,
+            trait_args: found.trait_args,
+            args: Box::new([]),
+        };
+        Some((params, ret, callee))
+    }
+
+    /// Checks the arguments of a call against the parameters. The expected
+    /// result type is unified with `ret` first, when it fits, so it can
+    /// guide the arguments, as in `@alloc(.{ x: 0.0 })` for a `&mut Vec2`.
+    pub(super) fn check_args(&mut self, expr: ExprId, params: &[TyId], args: &[ExprId], ret: TyId, hint: Option<TyId>) {
+        if params.len() != args.len() {
+            let (expected, found) = (params.len(), args.len());
+            self.fail(expr, SemaErrorKind::WrongCallArgs { expected, found });
+            self.check_args_loosely(args);
+            return;
+        }
+        if let Some(hint) = hint {
+            let snapshot = self.infer.snapshot();
+            if self.infer.unify(&mut self.db.types, ret, hint).is_err() {
+                self.infer.rollback(snapshot);
+            }
+        }
+        for (&arg, &param) in args.iter().zip(params) {
+            self.check_expr(arg, param);
+        }
+    }
+
+    /// Checks arguments whose parameters are unknown, so their own errors
+    /// are still found.
+    pub(super) fn check_args_loosely(&mut self, args: &[ExprId]) {
+        for &arg in args {
+            self.expr(arg, None);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Builtins
+
+    /// `@name(args)`: a call of the function `name` at the root of `core`
+    /// marked `#[builtin]`, checked as an ordinary call of it.
+    pub(super) fn builtin(&mut self, expr: ExprId, name: Ident, args: &[ExprId], hint: Option<TyId>) -> TyId {
+        let text = self.db.name(name.name).to_string();
+        let Some(def) = self.builtin_fn(&text) else {
+            self.check_args_loosely(args);
+            return self.fail(expr, SemaErrorKind::UnknownBuiltin { name: text });
+        };
+        if let Some(which) = self.db.fn_sig(def).attrs.special {
+            return self.special(expr, def, which, args);
+        }
+        let span = self.span(expr);
+        let (ty, callee) = self.instantiate_fn(def, span, None, &[]);
+        let TyKind::Fn { params, ret } = self.kind(ty) else {
+            unreachable!("functions have function types")
+        };
+        // Like any call, a comptime parameter such as the `T: type` of
+        // `@typename(T)` takes its argument from its place among `args`.
+        let generic_args = match &callee {
+            Callee::Fn { args, .. } | Callee::Intrinsic { args, .. } => args.clone(),
+            _ => unreachable!("a builtin is a function"),
+        };
+        self.t().calls.insert(expr, callee);
+        let Some(args) = self.bind_comptime_args(expr, def, &generic_args, args, 0) else { return ret };
+        self.check_args(expr, &params, &args, ret, hint);
+        ret
+    }
+
+    /// The function `name` at the root of `core` marked `#[builtin]`.
+    fn builtin_fn(&mut self, name: &str) -> Option<DefId> {
+        let core = self.db.core_package();
+        let items = self.db.package_items(core);
+        let symbol = self.db.interner.intern(name);
+        let def = *items.modules[&items.root].items.get(&symbol)?;
+        let is_builtin = (self.db.def(def).kind == DefKind::Fn) && self.db.fn_sig(def).attrs.builtin;
+        is_builtin.then_some(def)
+    }
+}
+
+/// The fold behind `Checker::normalize`.
+struct Normalize<'c, 'db> {
+    checker: &'c mut Checker<'db>,
+    span: Span,
+}
+
+impl Fold for Normalize<'_, '_> {
+    fn fold_ty(&mut self, ty: TyId) -> TyId {
+        let kind = self.checker.db.types.kind(ty).clone();
+        let folded = kind.fold(self);
+        if let TyKind::Call { def, args } = &folded {
+            // A type function whose arguments are known by now runs.
+            let args: Vec<Arg> = args
+                .iter()
+                .map(|arg| match arg {
+                    Arg::Ty(ty) => Arg::Ty(self.checker.resolved(*ty)),
+                    Arg::Value(value) => Arg::Value(self.checker.infer.resolve_value(value)),
+                })
+                .collect();
+            return match crate::comptime::type_call(self.checker.db, *def, &args) {
+                Some(found) => found,
+                None => self
+                    .checker
+                    .db
+                    .types
+                    .intern(TyKind::Call { def: *def, args: args.into() }),
+            };
+        }
+        let TyKind::Assoc { of, args, item } = &folded else {
+            return self.checker.db.types.intern(folded);
+        };
+        if !self.checker.has_vars(*of) {
+            return self.checker.db.types.intern(folded);
+        }
+        let var = self.checker.fresh();
+        let trait_def = self
+            .checker
+            .db
+            .def(*item)
+            .parent
+            .expect("an associated type belongs to its trait");
+        let bound = crate::sema::ty::TraitRef {
+            def: trait_def,
+            args: args.clone(),
+            assoc: Box::new([(*item, var)]),
+        };
+        self.checker.require(bound, *of, self.span);
+        var
+    }
+}

@@ -4,7 +4,7 @@
 use core::ops::Range;
 
 use crate::{
-    FnType, Function, FunctionId, ImportId, Module, RawModule, Reg,
+    FnType, Function, FunctionId, ImportId, Module, RawModule, Reg, RelocTarget,
     instruction::{Instruction, Opcode, inst},
 };
 
@@ -60,6 +60,15 @@ pub enum VerifyErrorKind {
 
     #[error("export {0} names a missing or imported function")]
     Export(usize),
+
+    #[error("static data holds {0} bytes; at most u32::MAX are allowed")]
+    DataTooLarge(usize),
+
+    #[error("data offset {0} is past the end of the module's data")]
+    DataOffset(u32),
+
+    #[error("relocation {0} lies outside the data or names a missing function or data offset")]
+    Relocation(usize),
 }
 
 /// A verification failure, located by function and pc where applicable.
@@ -113,6 +122,8 @@ enum Form {
     ABK,
     /// Register a, then a two-word inline constant: LOADW.
     AK,
+    /// Register a, then one data-offset word: DADDR.
+    AData,
     /// Register a, bx immediate: LOADI.
     AImm,
     /// Register a, bx target: JMP_T, JMP_F.
@@ -203,6 +214,8 @@ fn form_of(op: Opcode) -> Option<Form> {
         | Opcode::MCOPY
         | Opcode::MFILL => Abc,
 
+        Opcode::DADDR => AData,
+
         Opcode::ADDK | Opcode::SUBK | Opcode::MULK | Opcode::FADDK | Opcode::FSUBK | Opcode::FMULK | Opcode::FDIVK => {
             ABK
         }
@@ -243,7 +256,7 @@ fn form_of(op: Opcode) -> Option<Form> {
 fn width(form: Form, i: Instruction) -> usize {
     match form {
         Form::ABK | Form::AK => 3,
-        Form::CmpBranch => 2,
+        Form::CmpBranch | Form::AData => 2,
         Form::Table => 2 + (inst::bx(i) as usize),
         _ => 1,
     }
@@ -273,7 +286,7 @@ impl<'m> Module<'m> {
     /// of the module.
     pub fn verify(raw: RawModule<'m>, scratch: &mut [u32]) -> Result<Self, VerifyError> {
         verify_parts(&raw, scratch)?;
-        Ok(Self::from_verified(raw))
+        Ok(Self { raw })
     }
 
     /// [`Module::verify`] with an internally allocated scratch buffer.
@@ -287,7 +300,6 @@ impl<'m> Module<'m> {
 
 fn verify_parts(raw: &RawModule<'_>, scratch: &mut [u32]) -> Result<(), VerifyError> {
     let code = raw.instructions;
-
     let need = scratch_len(code.len());
     let have = scratch.len();
     let Some(bits) = scratch.get_mut(..need) else {
@@ -302,6 +314,12 @@ fn verify_parts(raw: &RawModule<'_>, scratch: &mut [u32]) -> Result<(), VerifyEr
     if raw.imports.len() > ((ImportId::MAX as usize) + 1) {
         return fail(None, None, VerifyErrorKind::TooManyImports(raw.imports.len()));
     }
+
+    if u32::try_from(raw.data.len()).is_err() {
+        return fail(None, None, VerifyErrorKind::DataTooLarge(raw.data.len()));
+    }
+
+    verify_relocations(raw)?;
 
     // Function headers, and the layout of bytecode functions. A bytecode
     // function's extent is known once the next bytecode function's entry pc
@@ -364,6 +382,23 @@ fn verify_parts(raw: &RawModule<'_>, scratch: &mut [u32]) -> Result<(), VerifyEr
     Ok(())
 }
 
+/// Every relocated word lies inside the data, and every target exists. A
+/// data target may be the end of the data, as a `DADDR` offset may.
+fn verify_relocations(raw: &RawModule<'_>) -> Result<(), VerifyError> {
+    let len = raw.data.len();
+    for (k, r) in raw.relocations.iter().enumerate() {
+        let inside = (r.offset as usize).checked_add(8).is_some_and(|end| end <= len);
+        let target = match r.target {
+            RelocTarget::Data { offset } => (offset as usize) <= len,
+            RelocTarget::Function { function } => (function as usize) < raw.functions.len(),
+        };
+        if !(inside && target) {
+            return fail(None, None, VerifyErrorKind::Relocation(k));
+        }
+    }
+    Ok(())
+}
+
 /// Verify one bytecode function whose code occupies `extent`.
 fn verify_body(
     raw: &RawModule<'_>,
@@ -404,6 +439,13 @@ fn verify_body(
         match form {
             Form::None | Form::Jump => {}
             Form::A | Form::AK | Form::AImm | Form::CondJump | Form::Table => reg(a, pc)?,
+            Form::AData => {
+                reg(a, pc)?;
+                let offset = code[pc + 1];
+                if (offset as usize) > raw.data.len() {
+                    return fail(fid, Some(pc), VerifyErrorKind::DataOffset(offset));
+                }
+            }
             Form::AB | Form::ABK => {
                 reg(a, pc)?;
                 reg(b, pc)?;

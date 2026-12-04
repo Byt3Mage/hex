@@ -1,0 +1,454 @@
+//! Tests for body checking: the types inferred for locals, and the errors
+//! reported in function and constant bodies.
+
+use super::{
+    display,
+    test_support::{app, errors, item},
+    thir::FrameId,
+};
+
+/// The type of each local of `fn f` in `src`, by name, in declaration
+/// order, after checking `src` without errors.
+fn locals(src: &str) -> Vec<(String, String)> {
+    let (mut db, app) = app(src);
+    let found = errors(src);
+    assert_eq!(found, Vec::<String>::new(), "{src}");
+    let f = item(&mut db, app, "f");
+    let body = db.typed_body(f);
+    let res = db.resolve_def(f);
+    res.locals
+        .iter()
+        .enumerate()
+        .map(|(index, local)| {
+            let id = crate::resolve::LocalId::new(index);
+            let ty = body.local_ty(FrameId::ROOT, id).expect("every local has a type");
+            (db.name(local.name.name).to_string(), display::show(&mut db, ty))
+        })
+        .collect()
+}
+
+/// `locals`, as `name: type` strings, for compact expectations.
+fn typed(src: &str) -> Vec<String> {
+    locals(src)
+        .into_iter()
+        .map(|(name, ty)| format!("{name}: {ty}"))
+        .collect()
+}
+
+#[test]
+fn literals_and_inference() {
+    assert_eq!(
+        typed(
+            "fn f() {
+                let a = 1;
+                let b: u8 = 2;
+                let c = 1.5;
+                let d = b + 3;
+                let e = \"hi\";
+                let g = 'x';
+                let h: ?int = 5;
+                let i = -a;
+            }"
+        ),
+        [
+            "a: i64", "b: u8", "c: f64", "d: u8", "e: &str", "g: char", "h: ?i64", "i: i64"
+        ]
+    );
+}
+
+#[test]
+fn type_errors() {
+    assert_eq!(
+        errors("fn f() { let x: int = true; }"),
+        ["expected `i64`, found `bool`"]
+    );
+    assert_eq!(
+        errors("fn f() { let x: u8 = 300; }"),
+        ["integer literal `300` does not fit in `u8`"]
+    );
+    assert_eq!(
+        errors("fn f() { let x: u8 = -1; }"),
+        ["integer literal `-1` does not fit in `u8`"]
+    );
+    assert_eq!(
+        errors("fn f() { let x = null; }"),
+        ["cannot infer a type here; add a type annotation"]
+    );
+    assert_eq!(errors("fn f(): int { 1.5 }"), ["expected `i64`, found `{float}`"]);
+    assert_eq!(
+        errors("fn f() { let x = int; }"),
+        ["`int` is a type, which cannot be used as a value here"]
+    );
+}
+
+#[test]
+fn structs_fields_and_unions() {
+    let structs = "struct P { x: int, y: int } struct T { int, bool } union U { a: int, none }";
+    assert_eq!(
+        typed(&format!(
+            "{structs} fn f() {{
+                let p = P {{ x: 1, y: 2 }};
+                let q: P = .{{ x: 3, y: 4 }};
+                let a = p.x;
+                let t = T {{ 1, true }};
+                let b = t.1;
+                let u: U = .{{ a: 1 }};
+                let n: U = .{{ none }};
+            }}"
+        )),
+        ["p: P", "q: P", "a: i64", "t: T", "b: bool", "u: U", "n: U"]
+    );
+    assert_eq!(
+        errors(&format!("{structs} fn f() {{ let p = P {{ x: 1 }}; }}")),
+        ["missing field(s) `y`"]
+    );
+    assert_eq!(
+        errors(&format!("{structs} fn f() {{ let p = P {{ x: 1, y: 2, z: 3 }}; }}")),
+        ["no field `z` on `P`"]
+    );
+    assert_eq!(
+        errors(&format!("{structs} fn f() {{ let u: U = .{{ a: 1, none }}; }}")),
+        ["a union literal or pattern names exactly one field"]
+    );
+    assert_eq!(
+        typed(&format!(
+            "{structs} fn f(u: U, r: &U, o: ?U) {{ let a = u.a; let b = r.a; let c = o?.a; }}"
+        )),
+        ["u: U", "r: &U", "o: ?U", "a: ?i64", "b: ?i64", "c: ?i64"]
+    );
+    for body in ["u.a = 1;", "let r = &u.a;", "let r = &mut u.a;"] {
+        assert_eq!(
+            errors(&format!("{structs} fn f() {{ var u: U = .{{ a: 1 }}; {body} }}")),
+            ["a union field cannot be assigned or borrowed; assign a whole variant instead"],
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn methods_and_generics() {
+    let src = "struct P { x: int }
+        impl P { fn get(p: &Self): int { p.x } fn make(x: int): P { P { x } } }
+        fn max<T: type(Ord)>(a: T, b: T): T { if a < b { b } else { a } }
+        fn f() {
+            var v = Vec::new();
+            v.push(1);
+            let n = v.len();
+            let p = P::make(2);
+            let g = p.get();
+            let m = max(1, 2);
+            let s: &[int] = &v;
+        }";
+    assert_eq!(
+        typed(src),
+        ["v: Vec(i64)", "n: i64", "p: P", "g: i64", "m: i64", "s: &[i64]"]
+    );
+    assert_eq!(
+        errors("fn f() { let v = Vec::new(); v.push(1); }"),
+        ["cannot borrow `&mut` an immutable place; declare it with `var`"]
+    );
+    assert_eq!(
+        errors("fn max<T: type(Ord)>(a: T, b: T): T { a } fn f() { let m = max(1, true); }"),
+        ["expected `{integer}`, found `bool`"]
+    );
+    assert_eq!(
+        errors("struct P {} fn f(p: P) { p.nothing(); }"),
+        ["no method `nothing` on `P`"]
+    );
+    assert_eq!(
+        errors("struct P {} fn f() { let b = P {} == P {}; }"),
+        ["`P` does not implement `Eq`"]
+    );
+}
+
+#[test]
+fn operators_through_traits() {
+    assert_eq!(
+        typed(
+            "struct V { x: f32 }
+             impl Mul(f32) for V { const Output: type = V; fn mul(a: Self, b: f32): V { a } }
+             fn f(v: V) { let w = v * 2.0; let k = 1 << 3; let b = 1 == 2; }"
+        ),
+        ["v: V", "w: V", "k: i64", "b: bool"]
+    );
+    assert_eq!(
+        errors("struct V {} fn f(v: V) { let w = v + v; }"),
+        ["`V` does not implement `Add(V)`"]
+    );
+    assert_eq!(errors("fn f(x: u8) { let y = -x; }"), ["`u8` does not implement `Neg`"]);
+}
+
+#[test]
+fn control_flow() {
+    assert_eq!(
+        typed(
+            "fn f(c: bool): int {
+                let a = if c { 1 } else { 2 };
+                let b = loop { break 3; };
+                var i = 0;
+                while i < 10 { i += 1; }
+                for j in 0..10 {}
+                let arr = [1, 2, 3];
+                for x in &arr {}
+                if c { return a; }
+                b
+            }"
+        ),
+        [
+            "c: bool",
+            "a: i64",
+            "b: i64",
+            "i: i64",
+            "j: i64",
+            "arr: [i64; 3]",
+            "x: &i64"
+        ]
+    );
+    assert_eq!(
+        errors("fn f(c: bool) { let a = if c { 1 }; }"),
+        ["expected `void`, found `{integer}`"]
+    );
+    assert_eq!(
+        errors("fn f() { while true { break 1; } }"),
+        ["only `loop` can break with a value"]
+    );
+    assert_eq!(
+        errors("fn f() { for x in 5 {} }"),
+        ["`{integer}` cannot be iterated by `for`"]
+    );
+    assert_eq!(errors("fn f(): int { return true; }"), ["expected `i64`, found `bool`"]);
+    assert_eq!(
+        errors("fn f() { let x = 1; x = 2; }"),
+        ["cannot assign to an immutable place; declare it with `var`"]
+    );
+}
+
+#[test]
+fn matches_must_be_exhaustive() {
+    let color = "enum Color { Red, Green, Blue }";
+    assert_eq!(
+        errors(&format!(
+            "{color} fn f(c: Color): int {{ match c {{ .Red => 1, .Green => 2 }} }}"
+        )),
+        ["`match` does not cover `.Blue`"]
+    );
+    assert!(
+        errors(&format!(
+            "{color} fn f(c: Color): int {{ match c {{ .Red => 1, _ => 2 }} }}"
+        ))
+        .is_empty()
+    );
+    assert_eq!(
+        errors("fn f(o: ?int): int { match o { v! => v } }"),
+        ["`match` does not cover `null`"]
+    );
+    assert!(errors("fn f(o: ?int): int { match o { v! => v, null => 0 } }").is_empty());
+    assert_eq!(
+        errors("fn f(b: bool, o: ?bool): int { match o { true! => 1, null => 0 } }"),
+        ["`match` does not cover `false!`"]
+    );
+    assert_eq!(
+        errors("fn f(x: int): int { match x { 1 => 1, 2 => 2 } }"),
+        ["`match` does not cover `_`"]
+    );
+    assert_eq!(
+        errors("union U { a: int, b: bool } fn f(u: U): int { match u { .{ a } => a } }"),
+        ["`match` does not cover `.{ b: _ }`"]
+    );
+    assert_eq!(
+        errors("fn f(o: ?int) { let v! = o; }"),
+        ["this pattern does not match `null`; use `if let` or `match`"]
+    );
+}
+
+#[test]
+fn try_and_catch() {
+    assert_eq!(
+        typed("fn f(o: ?int): ?int { let x = try o; let y = o catch 0; x + y }"),
+        ["o: ?i64", "x: i64", "y: i64"]
+    );
+    assert_eq!(
+        errors("fn f(o: ?int): int { let x = try o; x }"),
+        ["`i64` does not implement `FromResidual(?never)`"]
+    );
+}
+
+#[test]
+fn closures_and_casts() {
+    assert_eq!(
+        typed(
+            "fn f() {
+                let add = |a: int, b: int| a + b;
+                let s = add(1, 2);
+                let double: fn(int): int = |x| x * 2;
+                let d = double(4);
+                let byte = 300 as u8;
+                let real = s as f32;
+            }"
+        ),
+        // A closure's parameters are declared before the `let` that holds it.
+        [
+            "a: i64",
+            "b: i64",
+            "add: closure(i64, i64): i64",
+            "s: i64",
+            "x: i64",
+            "double: fn(i64): i64",
+            "d: i64",
+            "byte: u8",
+            "real: f32"
+        ]
+    );
+    assert_eq!(
+        errors("fn f() { let c = true as f32; }"),
+        ["cannot cast `bool` as `f32`"]
+    );
+}
+
+#[test]
+fn constants() {
+    assert!(errors("const A: int = 1; const B = A; fn f(): int { A + B }").is_empty());
+    assert_eq!(
+        errors("const A = B; const B = A;"),
+        ["the type of `A` depends on itself"]
+    );
+}
+
+#[test]
+fn more_ways_to_reach_methods() {
+    let src = "trait Show { fn show(s: &Self): int; }
+        struct P { x: int }
+        impl Show for P { fn show(s: &Self): int { s.x } }
+        struct Pair(T: type) { a: T, b: T }
+        fn twice(p: &P): int { p.x * 2 }
+        fn first<N: int>(a: [int; N]): int { a[0] }
+        fn make<T>(): ?T { null }
+        fn through<T: type(Show)>(t: &T): int { t.show() }
+        fn f(d: &any(Show), o: ?P) {
+            let a = d.show();
+            let p = P { x: 1 };
+            let b = p.show();
+            let c = p.twice();
+            let pair = Pair { a: 1, b: 2 };
+            let n = first([1, 2, 3]);
+            let m = make<bool>();
+            let t = through(&p);
+            let h = @alloc(P { x: 2 });
+            let y = o?.x;
+            let z = o?.show();
+            let w = y or 0;
+        }";
+    assert_eq!(
+        typed(src),
+        [
+            "d: &any(Show)",
+            "o: ?P",
+            "a: i64",
+            "p: P",
+            "b: i64",
+            "c: i64",
+            "pair: Pair(i64)",
+            "n: i64",
+            "m: ?bool",
+            "t: i64",
+            "h: &mut P",
+            "y: ?i64",
+            "z: ?i64",
+            "w: i64"
+        ]
+    );
+}
+
+#[test]
+fn patterns_bind_through_references() {
+    assert_eq!(
+        typed(
+            "struct P { x: int, y: bool }
+             fn f(p: &P, q: &mut P) {
+                 let P { x, y } = p;
+                 let .{ x: a, .. } = q;
+                 let arr = [1, 2, 3];
+                 let s = &arr[0..2];
+             }"
+        ),
+        [
+            "p: &P",
+            "q: &mut P",
+            "x: &i64",
+            "y: &bool",
+            "a: &mut i64",
+            "arr: [i64; 3]",
+            "s: &[i64]"
+        ]
+    );
+    assert_eq!(
+        errors(
+            "union U { v: Vec(int), n: int }
+             fn f(u: &U) { match u { .{ v } => {}, .{ n } => {} } }"
+        ),
+        ["a `Move` payload can only be taken from a union held by value"]
+    );
+    // Through a reference, a payload pattern that binds nothing only tests
+    // which field is present, and binding a `Copy` part of a `Move` payload
+    // takes nothing away.
+    assert_eq!(
+        errors(
+            "struct S { len: int, items: Vec(int) }
+             union U { v: Vec(int), s: S, n: int }
+             fn f(u: &U): int { match u { .{ v: _ } => 0, .{ s: .{ len, items: _ } } => len, .{ n } => n } }"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        errors(
+            "struct S { len: int, items: Vec(int) }
+             union U { s: S, n: int }
+             fn f(u: &U) { match u { .{ s: .{ len: _, items } } => {}, .{ n: _ } => {} } }"
+        ),
+        ["a `Move` payload can only be taken from a union held by value"]
+    );
+    // A field read is a by-value match on its variant: through a reference
+    // a `Move` payload cannot be taken, and by value it moves the union.
+    assert_eq!(
+        errors(
+            "union U { v: Vec(int), n: int }
+             fn f(u: &U) { let v = u.v; }"
+        ),
+        ["a `Move` payload can only be taken from a union held by value"]
+    );
+    assert_eq!(
+        typed(
+            "union U { v: Vec(int), n: int }
+             fn f(u: U, r: &U) { let n = r.n; let v = u.v; }"
+        ),
+        ["u: U", "r: &U", "n: ?i64", "v: ?Vec(i64)"]
+    );
+}
+
+#[test]
+fn privacy_and_builtins() {
+    assert_eq!(
+        errors("mod m { pub struct S { a: int } } fn f(s: m::S): int { s.a }"),
+        ["`a` is private"]
+    );
+    assert_eq!(
+        errors("fn f() { let x = @nothing(1); }"),
+        ["unknown builtin `@nothing`"]
+    );
+    assert_eq!(
+        errors("fn f() { var x = 1; let y = @take(&mut x); }"),
+        ["`i64` does not implement `Empty`"]
+    );
+}
+
+#[test]
+fn slices_exist_only_behind_references() {
+    assert_eq!(
+        errors("fn f(v: [int; 3]) { let s = v[0..1]; }"),
+        ["a slice exists only behind a reference; write `&` or `&mut` in front"]
+    );
+    assert_eq!(
+        errors("fn f(v: [int; 3]) { let s = &v[0..1]; let t = &v[..]; }"),
+        Vec::<String>::new()
+    );
+}

@@ -8,7 +8,7 @@ use alloc::{
 use core::fmt::Write;
 
 use crate::{
-    FnType, Function, Module,
+    FnType, Function, Module, RelocTarget,
     instruction::{Instruction, Opcode, inst},
     word,
 };
@@ -30,6 +30,8 @@ enum Shape {
     ABK,
     /// a, inline 64-bit constant in the following two words (LOADW)
     AK,
+    /// a, data offset in the following word (DADDR)
+    AData,
     /// a, bx as signed immediate (LOADI)
     AImmBx,
     /// a = dst, b = pointer, c = unsigned byte offset (LOAD*)
@@ -55,7 +57,7 @@ enum Shape {
 fn width(shape: Shape, i: Instruction) -> usize {
     match shape {
         Shape::ABK | Shape::AK => 3,
-        Shape::CmpBranch => 2,
+        Shape::CmpBranch | Shape::AData => 2,
         Shape::JTable => 2 + (inst::bx(i) as usize),
         _ => 1,
     }
@@ -81,6 +83,8 @@ fn shape_of(op: Opcode) -> Shape {
 
         Opcode::LOADI => AImmBx,
         Opcode::LOADW => AK,
+
+        Opcode::DADDR => AData,
 
         Opcode::ADDI | Opcode::SUBI | Opcode::MULI => Abi,
         Opcode::ADDK | Opcode::SUBK | Opcode::MULK | Opcode::FADDK | Opcode::FSUBK | Opcode::FMULK | Opcode::FDIVK => {
@@ -190,6 +194,15 @@ pub fn disassemble(module: &Module) -> String {
     for (id, f) in fns.iter().enumerate() {
         let _ = writeln!(out, ";   #{id} {}", fmt_fn(module, f));
     }
+
+    let _ = writeln!(out, "; data ({} bytes)", module.data().len());
+    for r in module.relocations() {
+        let _ = match r.target {
+            RelocTarget::Data { offset } => writeln!(out, ";   data+{} = &data+{offset}", r.offset),
+            RelocTarget::Function { function } => writeln!(out, ";   data+{} = #{function}", r.offset),
+        };
+    }
+
     let _ = writeln!(out, "; code ({} words)", code.len());
 
     let entry_fid = |pc: usize| -> Option<usize> {
@@ -309,6 +322,10 @@ fn render_operands(
         }
         Shape::AK => {
             let _ = write!(line, "R{a}, {}", fmt_word(inline_const(code, pc)));
+        }
+        Shape::AData => {
+            let offset = code.get(pc + 1).copied().unwrap_or(0);
+            let _ = write!(line, "R{a}, data+{offset}");
         }
         Shape::AImmBx => {
             let _ = write!(line, "R{a}, ${}", inst::bx_imm(i));

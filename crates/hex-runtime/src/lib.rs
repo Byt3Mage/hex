@@ -1,28 +1,41 @@
-use hex_vm::{Flow, FunctionId, HeapVM, HostCtx, ModuleId, ModuleSet, RunOutcome, Syscode, Trap, unpack_fn_ref, word};
+//! A language runtime for hex-vm programs: linear memory laid out with the modules' static
+//! data and a garbage-collected heap, one shadow stack, and the run loop that drives the
+//! collector.
+//!
+//! # Memory
+//!
+//! ```text
+//! 0 .. RESERVED            the collector's fixed words (see `gc`)
+//! data base .. data end    the modules' static data, copied in by `ModuleSet::load_data`
+//! .. end                   the collector's control block, tables and heap pages; the
+//!                          shadow stack is a span of heap pages
+//! ```
+//!
+//! # Collection
+//!
+//! Allocation paces the collector. Once the heap crosses its threshold, the collector asks
+//! for a new cycle, and a cycle can only start where the runtime can see every root. The run
+//! loop therefore runs the program in budget slices and, between slices, starts any requested
+//! cycle and marks the register file and the shadow stack. The `GC_COLLECT` syscall runs a
+//! complete collection on the spot, which compiled code calls when an allocation fails.
 
-use crate::{
-    allocator::Allocator,
-    gc::{Gc, ShapeTable},
-    task::{Scheduler, Stack, TaskId, TaskState},
-};
+use hex_vm::{Flow, Frame, FunctionId, HostCtx, ModuleId, ModuleSet, RunOutcome, Syscode, Trap, VM, word};
 
-pub mod allocator;
+use crate::gc::{Gc, ShapeTable, Stack};
+
 pub mod gc;
-pub mod task;
+
 #[cfg(test)]
 mod tests;
 
-pub const ABORT_UNKNOWN: u8 = 0;
+/// Abort code for running out of memory.
 pub const ABORT_OOM: u8 = 1;
-pub const ABORT_TIMEOUT: u8 = 2;
-pub const ABORT_DEADLOCK: u8 = 3;
 
-// Syscodes this runtime's ABI defines.
+/// Syscodes this runtime's ABI defines.
 pub mod syscode {
     use hex_vm::Syscode;
-    pub const SPAWN_TASK: Syscode = 0; // (fn_ref, ...args) -> TaskId
-    pub const AWAIT_TASK: Syscode = 1; // (task_id) -> the awaited task's return values
-    pub const GC_COLLECT: Syscode = 2; // () -> (); a full collection runs before the caller resumes
+    /// `fn(): void` ; a full collection runs before the caller resumes
+    pub const GC_COLLECT: Syscode = 0;
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -32,13 +45,24 @@ pub enum Error {
     /// Memory is too small for the heap, or the collector's metadata in memory is inconsistent.
     #[error("collector: {0}")]
     Gc(#[from] Trap),
+    /// The module set places static data inside the runtime's reserved low memory.
+    #[error("static data starts at {0}, inside the runtime's reserved low memory")]
+    DataInReserved(word),
+    /// The program trapped and no handler caught it.
+    #[error("program trapped: {0}")]
+    Trapped(Trap),
 }
 
 #[derive(Clone, Debug)]
 pub struct Config {
     pub memory_size: usize,
-    /// Shadow-stack bytes per task, rounded up to whole heap pages.
+    /// Registers in the VM's register file.
+    pub registers: usize,
+    /// Shadow-stack bytes, rounded up to whole heap pages.
     pub stack_size: usize,
+    /// Budget units (calls and backward jumps) the program runs between checks for a
+    /// requested collection cycle.
+    pub slice: u64,
     pub gc: gc::Config,
 }
 
@@ -46,208 +70,130 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             memory_size: 16 << 20,
+            registers: 1024,
             stack_size: 64 << 10,
+            slice: 10_000,
             gc: gc::Config::default(),
         }
     }
 }
 
-pub struct Host<'m> {
-    scheduler: Scheduler<'m>,
-    /// Set by `GC_COLLECT`; the collection runs once `run` has returned.
-    collect: bool,
+/// The syscalls the program can make.
+pub struct Host {
+    stack: Stack,
 }
 
-impl<'m> hex_vm::Host for Host<'m> {
-    fn syscall(&mut self, code: Syscode, mut ctx: HostCtx) -> Result<Flow, hex_vm::Error> {
+impl hex_vm::Host for Host {
+    fn syscall(&mut self, code: Syscode, ctx: HostCtx) -> Result<Flow, hex_vm::Error> {
         match code {
-            syscode::SPAWN_TASK => {
-                let [f, args @ ..] = ctx.args() else { panic!("invalid spawn args") };
-                let (module, func) = unpack_fn_ref(*f);
-                let task_id = self.scheduler.new_task(module, func, args)?;
-                ctx.ret(0, task_id)?;
-                Ok(Flow::Continue)
-            }
-            syscode::AWAIT_TASK => {
-                let task_id: TaskId = ctx.arg(0)?;
-                let task = &mut self.scheduler.tasks[task_id];
-
-                match task.state {
-                    TaskState::Ready | TaskState::Running | TaskState::Waiting => {
-                        // Still running: the caller waits below.
-                    }
-                    TaskState::Done => {
-                        // Already finished: return its results and continue immediately.
-                        let nret = ctx.nrets() as usize;
-                        ctx.rets().copy_from_slice(task.vm.registers(..nret));
-                        return Ok(Flow::Continue);
-                    }
-                    TaskState::Pending => {
-                        // Not yet scheduled: mark ready and queue it.
-                        task.state = TaskState::Ready;
-                        self.scheduler.ready.push_back(task_id);
-                    }
-                }
-
-                // Register the current task as a joiner and block it.
-                if let Some(curr_id) = self.scheduler.current {
-                    task.joiners.push(curr_id);
-                    let curr_task = &mut self.scheduler.tasks[curr_id];
-                    curr_task.state = TaskState::Waiting;
-                    curr_task.resume_into = Some((ctx.arg_base(), ctx.nrets()));
-                }
-
-                Ok(Flow::Suspend)
-            }
-            syscode::GC_COLLECT => {
-                // Collection needs memory and every task's registers, which a syscall cannot
-                // reach, so the task suspends and the scheduler collects.
-                self.collect = true;
-                Ok(Flow::Suspend)
-            }
+            syscode::GC_COLLECT => Ok(match self.gc_collect(ctx.registers, ctx.memory) {
+                Ok(()) => Flow::Continue,
+                Err(t) => Flow::Trap(t),
+            }),
             _ => Err(hex_vm::Error::UnknownSys(code)),
         }
     }
 }
 
-impl<'m> Host<'m> {
-    fn run_to_completion(&mut self, mem: &mut [u8], stack_size: usize) -> Result<(), Error> {
-        let mut vm = HeapVM::new(0);
-        let set = self.scheduler.set;
-
-        while let Some(task_id) = self.scheduler.ready.pop_front() {
-            // A task gets its shadow stack the first time it runs, because spawning happens in
-            // a syscall, which cannot reach memory.
-            let stack = match self.scheduler.tasks[task_id].stack {
-                Some(stack) => stack,
-                None => match Gc::open(mem)?.alloc_stack(stack_size)? {
-                    Some((lo, hi)) => Stack { lo, hi, sp: hi },
-                    None => {
-                        eprintln!("task {task_id:#?} trapped: {}", Trap::Abort(ABORT_OOM));
-                        self.scheduler.complete(task_id)?;
-                        continue;
-                    }
-                },
-            };
-            Gc::open(mem)?.set_stack(stack.sp, stack.lo)?;
-
-            self.scheduler.current = Some(task_id);
-            let task = &mut self.scheduler.tasks[task_id];
-            task.stack = Some(stack);
-            task.state = TaskState::Running;
-            std::mem::swap(&mut task.vm, &mut vm);
-
-            let outcome = hex_vm::run(vm.runner(), set, self, mem)?;
-
-            let task = &mut self.scheduler.tasks[task_id];
-            std::mem::swap(&mut task.vm, &mut vm);
-            task.stack = Some(Stack { sp: Gc::open(mem)?.stack_pointer()?, ..stack });
-
-            match outcome {
-                RunOutcome::Completed => self.finish_task(mem, task_id)?,
-                RunOutcome::Suspended => {
-                    if std::mem::take(&mut self.collect) {
-                        self.full_collection(mem)?;
-                        self.scheduler.tasks[task_id].state = TaskState::Ready;
-                        self.scheduler.ready.push_front(task_id);
-                    }
-                }
-                RunOutcome::OutOfBudget => {
-                    // Time slice used up: requeue behind the other ready tasks.
-                    task.state = TaskState::Ready;
-                    self.scheduler.ready.push_back(task_id);
-                }
-                RunOutcome::Trapped(f) => {
-                    eprintln!("task {task_id:#?} trapped: {f}");
-                    self.finish_task(mem, task_id)?;
-                }
-            }
-
-            // Allocation crossed the collection threshold during the slice: start a cycle now,
-            // while every task is stopped and its roots can be read.
-            if Gc::open(mem)?.take_request()? {
-                self.start_cycle(mem)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn finish_task(&mut self, mem: &mut [u8], task_id: TaskId) -> Result<(), Error> {
-        if let Some(stack) = self.scheduler.tasks[task_id].stack.take() {
-            Gc::open(mem)?.free_stack(stack.lo)?;
-        }
-        Ok(self.scheduler.complete(task_id)?)
-    }
-
-    fn start_cycle(&self, mem: &mut [u8]) -> Result<(), Error> {
-        let mut gc = Gc::open(mem)?;
-        if gc.begin_cycle()? {
-            self.mark_roots(&mut gc)?;
-        }
-        Ok(())
-    }
-
+impl Host {
     /// Finishes the running cycle, then runs a complete one, so every object unreachable now
     /// is freed.
-    fn full_collection(&self, mem: &mut [u8]) -> Result<(), Error> {
+    fn gc_collect(&self, regs: &[word], mem: &mut [u8]) -> Result<(), Trap> {
         let mut gc = Gc::open(mem)?;
         gc.finish()?;
         gc.begin_cycle()?;
-        self.mark_roots(&mut gc)?;
-        gc.finish()?;
-        Ok(())
-    }
-
-    /// Marks every task's live registers and shadow stack. Registers above the current
-    /// frame's window are stale and are skipped. Finished tasks keep their result registers,
-    /// which awaiting tasks still read.
-    fn mark_roots(&self, gc: &mut Gc) -> Result<(), Error> {
-        for (_, task) in &self.scheduler.tasks {
-            let frame = task.vm.current_frame();
-            if frame.id != FunctionId::MAX {
-                let (_, _, func) = self.scheduler.set.resolve(frame.module, frame.id)?;
-                let regs = task.vm.registers(..);
-                let top = (frame.base + (func.nreg as usize)).min(regs.len());
-                for &w in &regs[..top] {
-                    gc.mark_root(w)?;
-                }
-            }
-            if let Some(stack) = task.stack {
-                gc.mark_range(stack.sp.clamp(stack.lo, stack.hi), stack.hi)?;
-            }
-        }
-        Ok(())
+        gc.mark_registers(regs)?;
+        gc.mark_stack(self.stack)?;
+        gc.finish()
     }
 }
 
 pub struct Runtime<'m> {
-    host: Host<'m>,
-    memory: Vec<u8>,
-    shapes: Vec<u8>,
-    config: Config,
+    program: ModuleSet<'m>,
+    vm: VM<Box<[word]>, Box<[Frame]>, u64>,
+    memory: Box<[u8]>,
+    stack: Stack,
+    /// Budget units each `run` gets before the loop checks for a requested cycle.
+    slice: u64,
 }
 
 impl<'m> Runtime<'m> {
-    pub fn new(set: ModuleSet<'m>, config: Config, shapes: &ShapeTable) -> Self {
-        Self {
-            memory: vec![0; config.memory_size],
-            shapes: shapes.encode(),
-            host: Host { scheduler: Scheduler::new(set), collect: false },
-            config,
+    /// Lays out memory for `program`: its static data, then the collector and its heap, then
+    /// the shadow stack, taken from the heap. The heap persists across calls to
+    /// [`Runtime::execute`].
+    pub fn new(program: ModuleSet<'m>, config: Config, shapes: &ShapeTable) -> Result<Self, Error> {
+        let mut memory = vec![0; config.memory_size].into_boxed_slice();
+
+        // `Gc::init` clears the reserved words, so static data must lie above them. Data
+        // ranges are laid out in module order, so checking the first module's base covers
+        // them all.
+        if !program.is_empty() {
+            let base = program.data_base(0)?;
+            if base < (gc::RESERVED as word) {
+                return Err(Error::DataInReserved(base));
+            }
+        }
+        program.load_data(&mut memory)?;
+
+        // Fits in memory, and so in usize: checked by `load_data`.
+        let data_end = program.data_end() as usize;
+        let mut gc = Gc::init(&mut memory, gc::RESERVED.max(data_end), &shapes.encode(), &config.gc)?;
+        let stack = gc.alloc_stack(config.stack_size)?.ok_or(Trap::Abort(ABORT_OOM))?;
+
+        Ok(Self {
+            program,
+            vm: VM::new(
+                vec![0; config.registers].into(),
+                vec![Frame::default(); config.registers].into(),
+                0,
+            ),
+            memory,
+            stack,
+            slice: config.slice,
+        })
+    }
+
+    /// Calls function `func` of module `module` with `args` and runs it to completion. Its
+    /// results are then in [`Runtime::results`].
+    pub fn execute(&mut self, module: ModuleId, func: FunctionId, args: &[word]) -> Result<(), Error> {
+        let program = self.program;
+        self.vm.set_entry(program, module, func, args)?;
+
+        // Each call starts with an empty shadow stack, whatever a trapped call left behind.
+        Gc::open(&mut self.memory)?.set_stack(self.stack.hi, self.stack.lo)?;
+
+        let mut host = Host { stack: self.stack };
+
+        loop {
+            self.vm.set_budget(self.slice);
+            match hex_vm::run(self.vm.runner(), program, &mut host, &mut self.memory)? {
+                RunOutcome::Completed => return Ok(()),
+                RunOutcome::OutOfBudget => self.start_requested_cycle()?,
+                RunOutcome::Trapped(trap) => return Err(Error::Trapped(trap)),
+                RunOutcome::Suspended => unreachable!("the runtime's host never suspends"),
+            }
         }
     }
 
-    pub fn execute(&mut self, module: ModuleId, func: FunctionId, args: &[word]) -> Result<(), Error> {
-        // Clear previous state. Every execution starts from an empty heap.
-        self.host.scheduler.reset();
-        self.host.collect = false;
-        let mut allocator = Allocator::new(gc::RESERVED);
-        Gc::init(&mut self.memory, &mut allocator, &self.shapes, &self.config.gc)?;
+    /// The first `n` registers: the results of the last completed [`Runtime::execute`].
+    pub fn results(&self, n: usize) -> &[word] {
+        &self.vm.registers[..n]
+    }
 
-        // Spawn the root task at the entry point.
-        let root_id = self.host.scheduler.new_task(module, func, args)?;
-        self.host.scheduler.tasks[root_id].state = TaskState::Ready;
-        self.host.scheduler.ready.push_back(root_id);
-        self.host.run_to_completion(&mut self.memory, self.config.stack_size)
+    /// The collector, for statistics and idle-time steps.
+    pub fn gc(&mut self) -> Result<Gc<'_>, Error> {
+        Ok(Gc::open(&mut self.memory)?)
+    }
+
+    /// Starts the cycle allocation asked for, if any, while the program is stopped and every
+    /// root can be read: the whole register file, whose dead registers only keep objects
+    /// alive a little longer, and the live part of the shadow stack.
+    fn start_requested_cycle(&mut self) -> Result<(), Error> {
+        let mut gc = Gc::open(&mut self.memory)?;
+        if gc.take_request()? && gc.begin_cycle()? {
+            gc.mark_registers(&self.vm.registers)?;
+            gc.mark_stack(self.stack)?;
+        }
+        Ok(())
     }
 }

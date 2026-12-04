@@ -1,0 +1,361 @@
+//! Literals that build a value from parts: structs and unions
+//! (`P { x: 1 }`, `.{ x }`), enum variants (`.Red`), arrays (`[a, b]`,
+//! `[0; 4]`), and ranges (`a..b`).
+
+use super::Checker;
+use crate::{
+    resolve::{DefId, DefKind, Res},
+    sema::{
+        errors::SemaErrorKind,
+        items::AdtKind,
+        poly::Poly,
+        subst::Subst,
+        thir::Value,
+        ty::{Arg, Field, GenericId, Prim, TyId, TyKind, VarKind},
+    },
+    syntax::{ast::*, symbol::Symbol},
+};
+
+/// The fields a struct or union literal or pattern fills in.
+pub(super) struct Layout {
+    pub fields: Vec<(Field, TyId)>,
+    pub union: bool,
+    /// The declared type the fields belong to, for privacy; `None` for an
+    /// anonymous struct or union.
+    pub owner: Option<DefId>,
+}
+
+impl Checker<'_> {
+    /// The type a struct literal, pattern or path names, as in `P { ... }`
+    /// or `Vec::new`. A generic type named without arguments, as in
+    /// `Pair { a: 1, b: 2 }`, gets fresh variables for them.
+    pub(super) fn named_type(&mut self, expr: ExprId) -> TyId {
+        let ast = self.ast();
+        let bare = matches!(ast.ast[expr].kind, ExprKind::Name(_) | ExprKind::Path { .. });
+        match self.res.names.get(&expr) {
+            Some(&Res::Def(def))
+                if bare && matches!(self.db.def(def).kind, DefKind::Struct | DefKind::Union | DefKind::Enum) =>
+            {
+                let args = self.fresh_args(def);
+                self.intern(TyKind::Named { def, args: args.into() })
+            }
+            _ => self.lower_ty(expr),
+        }
+    }
+
+    /// Fresh variables for every generic parameter of `def`.
+    pub(super) fn fresh_args(&mut self, def: DefId) -> Vec<Arg> {
+        let generics = self.db.generics(def);
+        generics
+            .params
+            .iter()
+            .map(|param| match param.is_type(self.db) {
+                true => Arg::Ty(self.fresh()),
+                false => Arg::Value(self.infer.fresh_value()),
+            })
+            .collect()
+    }
+
+    /// The fields of a struct or union type, with its arguments filled in.
+    /// `None` when `ty` has no fields to fill, after reporting why.
+    pub(super) fn layout(&mut self, at: crate::syntax::span::Span, ty: TyId) -> Option<Layout> {
+        match self.kind(ty) {
+            TyKind::Named { def, args } => {
+                let (fields, union) = match self.db.adt(def).kind.clone() {
+                    AdtKind::Struct(fields) => (fields, false),
+                    AdtKind::Union(fields) => (fields, true),
+                    AdtKind::Enum { .. } => {
+                        self.mismatch_text(at, ty, "a struct or union");
+                        return None;
+                    }
+                };
+                let mut subst = Subst::new();
+                for (index, arg) in args.iter().enumerate() {
+                    subst.insert(GenericId { owner: def, index: index as u32 }, arg.clone());
+                }
+                let fields = fields.iter().map(|&(f, t)| (f, subst.ty(self.db, t))).collect();
+                Some(Layout { fields, union, owner: Some(def) })
+            }
+            TyKind::Record { union, fields } => Some(Layout { fields: fields.to_vec(), union, owner: None }),
+            TyKind::Error => None,
+            TyKind::Var(_, VarKind::Any) => {
+                self.error(at, SemaErrorKind::TypeAnnotationsNeeded);
+                None
+            }
+            _ => {
+                self.mismatch_text(at, ty, "a struct or union");
+                None
+            }
+        }
+    }
+
+    /// Reports that `found` was not the kind of type a literal or pattern
+    /// needs, described in words.
+    pub(super) fn mismatch_text(&mut self, at: crate::syntax::span::Span, found: TyId, expected: &str) {
+        if self.is_error(found) {
+            return;
+        }
+        let found = self.show(found);
+        self.error(at, SemaErrorKind::Mismatch { expected: expected.to_string(), found });
+    }
+
+    // ---------------------------------------------------------------------
+    // Structs and unions
+
+    pub(super) fn struct_lit(
+        &mut self,
+        expr: ExprId,
+        ty: Option<ExprId>,
+        inits: &[FieldInit],
+        hint: Option<TyId>,
+    ) -> TyId {
+        let target = match (ty, hint) {
+            (Some(ty), _) => self.named_type(ty),
+            (None, Some(hint)) => self.shallow(hint),
+            (None, None) => {
+                self.check_loosely(inits);
+                return self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded);
+            }
+        };
+        let span = self.span(expr);
+        let Some(layout) = self.layout(span, target) else {
+            self.check_loosely(inits);
+            return TyId::ERROR;
+        };
+        let positional = layout.fields.iter().any(|(f, _)| matches!(f, Field::Index(_)));
+        let mut filled = vec![false; layout.fields.len()];
+        let mut next = 0;
+        let ast = self.ast();
+        for init in inits {
+            let (index, value) = match *init {
+                FieldInit::Named { name, value } if !positional => (self.field_index(&layout, name.name, value), value),
+                FieldInit::Positional(value) if positional => {
+                    next += 1;
+                    ((next <= layout.fields.len()).then_some(next - 1), value)
+                }
+                FieldInit::Positional(value) => match ast.ast[value].kind {
+                    // `.{ x }` is `.{ x: x }`, or a void union variant when
+                    // no `x` is in scope.
+                    ExprKind::Name(ident) => {
+                        let index = self.field_index(&layout, ident.name, value);
+                        if !self.res.names.contains_key(&value)
+                            && let Some(index) = index
+                        {
+                            let void = self.prim(Prim::Void);
+                            let field_ty = layout.fields[index].1;
+                            let span = self.span(value);
+                            self.unify(span, field_ty, void);
+                            self.record(value, void);
+                            self.fill(&mut filled, index, ident.name, value);
+                            continue;
+                        }
+                        (index, value)
+                    }
+                    _ => {
+                        self.fail(value, SemaErrorKind::MixedFields);
+                        (None, value)
+                    }
+                },
+                FieldInit::Named { value, .. } => {
+                    self.fail(value, SemaErrorKind::MixedFields);
+                    (None, value)
+                }
+            };
+            let Some(index) = index else {
+                self.expr(value, None);
+                continue;
+            };
+            let name = match layout.fields[index].0 {
+                Field::Named(name) => name,
+                Field::Index(_) => self.db.interner.intern(&index.to_string()),
+            };
+            self.fill(&mut filled, index, name, value);
+            if let Some(owner) = layout.owner
+                && !self.field_visible(owner, index)
+            {
+                let name = self.db.name(name).to_string();
+                self.fail(value, SemaErrorKind::Private { name });
+            }
+            self.check_expr(value, layout.fields[index].1);
+        }
+        self.check_filled(expr, &layout, &filled, positional, next);
+        target
+    }
+
+    /// The position of the field `name`, reporting it at `at` when there is
+    /// none.
+    pub(super) fn field_index(&mut self, layout: &Layout, name: Symbol, at: ExprId) -> Option<usize> {
+        let found = layout.fields.iter().position(|(f, _)| *f == Field::Named(name));
+        if found.is_none() {
+            let name = self.db.name(name).to_string();
+            let ty = match layout.owner {
+                Some(def) => self
+                    .db
+                    .name(self.db.def(def).name.expect("types are named"))
+                    .to_string(),
+                None => "this struct".to_string(),
+            };
+            self.fail(at, SemaErrorKind::NoField { name, ty });
+        }
+        found
+    }
+
+    /// Marks field `index` as given, reporting a field given twice.
+    fn fill(&mut self, filled: &mut [bool], index: usize, name: Symbol, at: ExprId) {
+        if filled[index] {
+            let name = self.db.name(name).to_string();
+            self.fail(at, SemaErrorKind::DuplicateField { name });
+        }
+        filled[index] = true;
+    }
+
+    /// Reports fields a struct literal leaves out, or a union literal that
+    /// does not give exactly one.
+    fn check_filled(&mut self, expr: ExprId, layout: &Layout, filled: &[bool], positional: bool, given: usize) {
+        let count = filled.iter().filter(|f| **f).count();
+        if layout.union {
+            if count != 1 {
+                self.fail(expr, SemaErrorKind::UnionNeedsOneField);
+            }
+            return;
+        }
+        if positional {
+            if given != layout.fields.len() {
+                let (expected, found) = (layout.fields.len(), given);
+                self.fail(expr, SemaErrorKind::WrongFieldCount { expected, found });
+            }
+            return;
+        }
+        let missing: Vec<String> = layout
+            .fields
+            .iter()
+            .zip(filled)
+            .filter(|(_, filled)| !**filled)
+            .filter_map(|((field, _), _)| match field {
+                Field::Named(name) => Some(format!("`{}`", self.db.name(*name))),
+                Field::Index(_) => None,
+            })
+            .collect();
+        if !missing.is_empty() {
+            let names = missing.join(", ");
+            self.fail(expr, SemaErrorKind::MissingFields { names });
+        }
+    }
+
+    /// Checks the values of a literal whose type is unknown, so their own
+    /// errors are still found.
+    fn check_loosely(&mut self, inits: &[FieldInit]) {
+        for init in inits {
+            let (FieldInit::Named { value, .. } | FieldInit::Positional(value)) = *init;
+            self.expr(value, None);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Enums
+
+    /// `.Name`: a variant of the enum the context expects.
+    pub(super) fn enum_lit(&mut self, expr: ExprId, name: Ident, hint: Option<TyId>) -> TyId {
+        let Some(hint) = hint else {
+            return self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded);
+        };
+        let ty = self.shallow(hint);
+        self.variant_value(expr, ty, name)
+    }
+
+    /// The variant `name` of the enum type `ty` as a value.
+    pub(super) fn variant_value(&mut self, expr: ExprId, ty: TyId, name: Ident) -> TyId {
+        let Some(variants) = self.enum_variants(ty) else {
+            return match self.kind(ty) {
+                TyKind::Error => TyId::ERROR,
+                TyKind::Var(_, VarKind::Any) => self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded),
+                _ => {
+                    let span = self.span(expr);
+                    self.mismatch_text(span, ty, "an enum");
+                    TyId::ERROR
+                }
+            };
+        };
+        match variants.iter().position(|v| *v == name.name) {
+            Some(index) => {
+                self.t().values.insert(expr, Value::Variant { ty, index: index as u32 });
+                ty
+            }
+            None => {
+                let name = self.db.name(name.name).to_string();
+                let ty = self.show(ty);
+                self.fail(expr, SemaErrorKind::NoVariant { name, ty })
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Arrays and ranges
+
+    /// The element type an array literal is expected to have, if known.
+    fn hinted_elem(&mut self, hint: Option<TyId>) -> Option<TyId> {
+        match hint.map(|h| self.kind(h)) {
+            Some(TyKind::Array(elem, _) | TyKind::Slice(elem)) => Some(elem),
+            _ => None,
+        }
+    }
+
+    pub(super) fn array(&mut self, elems: &[ExprId], hint: Option<TyId>) -> TyId {
+        let elem = match (self.hinted_elem(hint), elems.first()) {
+            (Some(elem), _) => elem,
+            (None, Some(&first)) => self.expr(first, None),
+            (None, None) => self.fresh(),
+        };
+        let skip = usize::from(self.hinted_elem(hint).is_none());
+        for &value in elems.iter().skip(skip) {
+            self.check_expr(value, elem);
+        }
+        self.intern(TyKind::Array(elem, Poly::constant(elems.len() as i64)))
+    }
+
+    pub(super) fn array_repeat(&mut self, value: ExprId, len: ExprId, hint: Option<TyId>) -> TyId {
+        let elem = match self.hinted_elem(hint) {
+            Some(elem) => {
+                self.check_expr(value, elem);
+                elem
+            }
+            None => self.expr(value, None),
+        };
+        // The length is part of the type, so it must be known now.
+        match self.lower_value(len) {
+            Some(len) => self.intern(TyKind::Array(elem, len)),
+            None => TyId::ERROR,
+        }
+    }
+
+    pub(super) fn range(&mut self, start: Option<ExprId>, end: Option<ExprId>, inclusive: bool) -> TyId {
+        let elem = start.map(|start| self.expr(start, None));
+        let elem = match (elem, end) {
+            (Some(elem), Some(end)) => {
+                self.check_expr(end, elem);
+                Some(elem)
+            }
+            (None, Some(end)) => Some(self.expr(end, None)),
+            (elem, None) => elem,
+        };
+        self.range_type(start.is_some(), end.is_some(), inclusive, elem)
+    }
+
+    /// The core range struct for a range with or without each bound.
+    pub(super) fn range_type(&mut self, start: bool, end: bool, inclusive: bool, elem: Option<TyId>) -> TyId {
+        let name = match (start, end, inclusive) {
+            (true, true, false) => "Range",
+            (true, true, true) => "RangeInclusive",
+            (true, false, _) => "RangeFrom",
+            (false, true, false) => "RangeTo",
+            (false, true, true) => "RangeToInclusive",
+            (false, false, _) => "RangeFull",
+        };
+        let def = self.core(name);
+        let args: Box<[Arg]> = match elem {
+            Some(elem) => Box::new([Arg::Ty(elem)]),
+            None => Box::new([]),
+        };
+        self.intern(TyKind::Named { def, args })
+    }
+}

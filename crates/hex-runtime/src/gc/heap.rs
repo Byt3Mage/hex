@@ -1,4 +1,4 @@
-//! Pages: the page table, small-object pages, large-object spans, raw spans for task stacks,
+//! Pages: the page table, small-object pages, large-object spans, raw spans for the shadow stack,
 //! pointer lookup, and sweeping.
 //!
 //! The heap is a contiguous run of `PAGE_SIZE`-aligned pages. The page table holds one u32
@@ -11,7 +11,7 @@
 use hex_vm::{Trap, word};
 
 use super::{
-    F_AVAIL, F_CURSOR, F_DEBT, F_EPOCH, F_HINT, F_PAUSE, F_PHASE, F_THRESHOLD, F_USED, Gc, IDLE, MARK, SWEEP,
+    F_AVAIL, F_CURSOR, F_DEBT, F_EPOCH, F_HINT, F_PAUSE, F_PHASE, F_THRESHOLD, F_USED, Gc, IDLE, MARK, SWEEP, Stack,
     class::{CLASSES, Class, NUM_CLASSES, PAGE_HEADER, PAGE_SIZE, class_of},
     mem::R,
 };
@@ -224,14 +224,15 @@ impl Gc<'_> {
         Ok((h + LARGE_HDR) as word)
     }
 
-    /// Takes whole pages for a task's shadow stack and returns its `[lo, hi)`. Stack pages
+    /// Takes whole pages for the shadow stack and returns its `[lo, hi)`. Stack pages
     /// are not collected; release them with [`Gc::free_stack`].
-    pub fn alloc_stack(&mut self, bytes: usize) -> R<Option<(usize, usize)>> {
+    pub fn alloc_stack(&mut self, bytes: usize) -> R<Option<Stack>> {
         let n = bytes.div_ceil(PAGE_SIZE).max(1);
         let Some(idx) = self.alloc_pages(n)? else { return Ok(None) };
         self.set_span(idx, n, RAW)?;
         let lo = self.page(idx);
-        Ok(Some((lo, lo + (n * PAGE_SIZE))))
+        let hi = lo + (n * PAGE_SIZE);
+        Ok(Some(Stack { lo, hi }))
     }
 
     /// Releases a stack returned by [`Gc::alloc_stack`].

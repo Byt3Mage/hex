@@ -22,8 +22,9 @@ pub enum Flow {
     Trap(Trap),
 }
 
-pub struct HostCtx<'v> {
-    pub(crate) regs: &'v mut [word],
+pub struct HostCtx<'a> {
+    pub registers: &'a mut [word],
+    pub memory: &'a mut [u8],
     pub(crate) base: usize,
     pub(crate) narg: Reg,
     pub(crate) nret: Reg,
@@ -31,8 +32,8 @@ pub struct HostCtx<'v> {
 
 impl<'v> HostCtx<'v> {
     #[inline(always)]
-    pub fn new(regs: &'v mut [word], base: usize, narg: Reg, nret: Reg) -> Self {
-        Self { regs, base, narg, nret }
+    pub fn new(registers: &'v mut [word], memory: &'v mut [u8], base: usize, narg: Reg, nret: Reg) -> Self {
+        Self { registers, memory, base, narg, nret }
     }
 
     #[inline(always)]
@@ -51,7 +52,7 @@ impl<'v> HostCtx<'v> {
 
     #[inline(always)]
     pub fn args(&self) -> &[word] {
-        &self.regs[self.base..self.base + self.narg as usize]
+        &self.registers[self.base..self.base + self.narg as usize]
     }
 
     #[inline(always)]
@@ -59,7 +60,7 @@ impl<'v> HostCtx<'v> {
         if i >= self.narg {
             return Err(Error::ArgOutOfBounds { index: i, narg: self.narg });
         }
-        Ok(self.regs[self.base + i as usize])
+        Ok(self.registers[self.base + i as usize])
     }
 
     #[inline(always)]
@@ -67,7 +68,7 @@ impl<'v> HostCtx<'v> {
         if i >= self.narg {
             return Err(Error::ArgOutOfBounds { index: i, narg: self.narg });
         }
-        Ok(T::from_word(self.regs[self.base + i as usize]))
+        Ok(T::from_word(self.registers[self.base + i as usize]))
     }
 
     #[inline(always)]
@@ -75,7 +76,7 @@ impl<'v> HostCtx<'v> {
         if i >= self.nret {
             return Err(Error::RetOutOfBounds { index: i, nret: self.nret });
         }
-        self.regs[self.base + i as usize] = v;
+        self.registers[self.base + i as usize] = v;
         Ok(())
     }
 
@@ -87,6 +88,6 @@ impl<'v> HostCtx<'v> {
     /// Write a result slice into the return window (truncated to nret).
     #[inline]
     pub fn rets(&mut self) -> &mut [word] {
-        &mut self.regs[self.base..self.base + self.nret as usize]
+        &mut self.registers[self.base..self.base + self.nret as usize]
     }
 }

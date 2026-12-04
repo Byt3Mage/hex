@@ -1,7 +1,6 @@
 use hex_vm::word;
 
-use super::{Config, Gc, Phase, ShapeId, ShapeTable, UnionShape, class::PAGE_SIZE};
-use crate::allocator::Allocator;
+use super::{Config, Gc, Phase, ShapeId, ShapeTable, Stack, UnionShape, class::PAGE_SIZE};
 
 /// Shapes used by the tests:
 /// - `NODE`: 16 bytes, `[next: ptr][value: u64]`
@@ -30,8 +29,7 @@ fn shapes() -> Shapes {
 
 fn setup(memory: &mut [u8], config: &Config) -> Shapes {
     let s = shapes();
-    let mut allocator = Allocator::new(super::RESERVED);
-    Gc::init(memory, &mut allocator, &s.table.encode(), config).unwrap();
+    Gc::init(memory, super::RESERVED, &s.table.encode(), config).unwrap();
     s
 }
 
@@ -224,10 +222,10 @@ fn stacks_and_large_spans_return_pages() {
     setup(&mut memory, &Config::default());
 
     let mut gc = Gc::open(&mut memory).unwrap();
-    let (lo, hi) = gc.alloc_stack(64 << 10).unwrap().unwrap();
+    let Stack { lo, hi, .. } = gc.alloc_stack(64 << 10).unwrap().unwrap();
     assert_eq!(hi - lo, 64 << 10);
     gc.free_stack(lo).unwrap();
-    let (again, _) = gc.alloc_stack(64 << 10).unwrap().unwrap();
+    let Stack { lo: again, .. } = gc.alloc_stack(64 << 10).unwrap().unwrap();
     assert_eq!(again, lo);
 
     // A pointer into a stack is not a heap object.
