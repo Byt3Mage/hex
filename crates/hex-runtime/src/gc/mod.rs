@@ -18,9 +18,9 @@
 //!   compiler-emitted shapes (see [`shape`]).
 //!
 //! All collector state lives in linear memory, reached through a control block whose address
-//! is stored at [`ADDR_CONTROL`]. Native functions see only memory, so this is what lets
-//! them allocate and do collector work. Only the root scan at the start of a cycle needs the
-//! runtime, because roots live in VM's register files.
+//! is stored at [`ADDR_CONTROL`], and so does the shadow stack's extent. A collection needs
+//! only memory and the register file, which every host and native call gets, so any of them
+//! can collect.
 //!
 //! # Low memory
 //!
@@ -30,6 +30,8 @@
 //! 16  address of the control block
 //! 24  shadow-stack pointer
 //! 32  shadow-stack limit (lowest usable address)
+//! 40  address of the host's shape table (`host::shapes::ADDR_HOST_SHAPES`)
+//! 48  shadow-stack base (one past the highest address)
 //! 64  first address free for static data and the collector's own layout
 //! ```
 //!
@@ -43,7 +45,8 @@
 //!   pointer memory call `gc_barrier_range(address, len)` first. Stores to registers and to
 //!   the shadow stack need no barrier.
 //! - The shadow stack grows down. The word at address 24 is the stack pointer, and live
-//!   data is `[sp, top)`. It is scanned conservatively at the start of each cycle.
+//!   data is `[sp, base)`, with the base at address 48. It is scanned conservatively at the
+//!   start of each cycle.
 
 mod class;
 mod heap;
@@ -53,7 +56,7 @@ pub mod shape;
 #[cfg(test)]
 mod tests;
 
-use hex_vm::{NativeCtx, NativeFn, NativeOutcome, Trap, word};
+use hex_vm::{Ctx, Flow, NativeFn, Trap, word};
 
 use self::{
     class::{MAX_SMALL, NUM_CLASSES, PAGE_SIZE},
@@ -68,6 +71,7 @@ pub const ADDR_MARKING: usize = 8;
 pub const ADDR_CONTROL: usize = 16;
 pub const ADDR_SP: usize = 24;
 pub const ADDR_STACK_LIMIT: usize = 32;
+pub const ADDR_STACK_BASE: usize = 48;
 
 /// Bytes at the bottom of memory reserved for the fixed words above.
 pub const RESERVED: usize = 64;
@@ -146,8 +150,9 @@ pub struct Stats {
     pub capacity: u64,
 }
 
-/// The shadow stack, `[lo, hi)`, growing down from `hi`. The stack pointer lives in memory,
-/// at [`ADDR_SP`], where compiled code reads and writes it.
+/// The shadow stack, `[lo, hi)`, growing down from `hi`. Both bounds and the stack pointer
+/// live in memory, at [`ADDR_STACK_LIMIT`], [`ADDR_STACK_BASE`] and [`ADDR_SP`]; compiled
+/// code reads and writes the pointer.
 #[derive(Clone, Copy, Debug)]
 pub struct Stack {
     pub lo: usize,
@@ -330,9 +335,9 @@ impl<'a> Gc<'a> {
         regs.iter().try_for_each(|&w| self.mark_root(w))
     }
 
-    /// Marks the live part of the shadow stack, `[sp, hi)`, with `sp` read from
-    /// [`ADDR_SP`].
-    pub fn mark_stack(&mut self, stack: Stack) -> R<()> {
+    /// Marks the live part of the shadow stack, `[sp, hi)`, all read from memory.
+    pub fn mark_stack(&mut self) -> R<()> {
+        let stack = self.stack()?;
         let sp = self.stack_pointer()?;
         self.mark_range(sp.clamp(stack.lo, stack.hi), stack.hi)
     }
@@ -381,10 +386,19 @@ impl<'a> Gc<'a> {
         })
     }
 
-    /// Sets the shadow-stack pointer and limit that compiled code reads.
-    pub fn set_stack(&mut self, sp: usize, limit: usize) -> R<()> {
+    /// Makes `stack` the shadow stack, with its pointer at `sp`.
+    pub fn set_stack(&mut self, stack: Stack, sp: usize) -> R<()> {
         self.m.w64(ADDR_SP, sp as u64)?;
-        self.m.w64(ADDR_STACK_LIMIT, limit as u64)
+        self.m.w64(ADDR_STACK_LIMIT, stack.lo as u64)?;
+        self.m.w64(ADDR_STACK_BASE, stack.hi as u64)
+    }
+
+    /// The shadow stack's extent.
+    pub fn stack(&self) -> R<Stack> {
+        Ok(Stack {
+            lo: addr(self.m.r64(ADDR_STACK_LIMIT)?)?,
+            hi: addr(self.m.r64(ADDR_STACK_BASE)?)?,
+        })
     }
 
     /// The shadow-stack pointer as compiled code last left it.
@@ -430,7 +444,7 @@ pub const NATIVES: [(&str, NativeFn); 4] = [
 ];
 
 /// `gc_alloc(size, shape) -> ptr`
-pub fn gc_alloc(ctx: NativeCtx) -> NativeOutcome {
+pub fn gc_alloc(ctx: Ctx) -> Flow {
     native(ctx, |gc, w| {
         let obj = gc.alloc(arg(w, 0)?, arg(w, 1)?)?;
         ret(w, obj)
@@ -438,7 +452,7 @@ pub fn gc_alloc(ctx: NativeCtx) -> NativeOutcome {
 }
 
 /// `gc_alloc_array(shape, count) -> ptr`
-pub fn gc_alloc_array(ctx: NativeCtx) -> NativeOutcome {
+pub fn gc_alloc_array(ctx: Ctx) -> Flow {
     native(ctx, |gc, w| {
         let obj = gc.alloc_array(arg(w, 0)?, arg(w, 1)?)?;
         ret(w, obj)
@@ -446,21 +460,24 @@ pub fn gc_alloc_array(ctx: NativeCtx) -> NativeOutcome {
 }
 
 /// `gc_barrier(slot)`
-pub fn gc_barrier(ctx: NativeCtx) -> NativeOutcome {
+pub fn gc_barrier(ctx: Ctx) -> Flow {
     native(ctx, |gc, w| gc.barrier(arg(w, 0)?))
 }
 
 /// `gc_barrier_range(start, len)`
-pub fn gc_barrier_range(ctx: NativeCtx) -> NativeOutcome {
+pub fn gc_barrier_range(ctx: Ctx) -> Flow {
     native(ctx, |gc, w| gc.barrier_range(arg(w, 0)?, arg(w, 1)?))
 }
 
+/// Runs `f` on the collector and the call's window: its arguments, then its result.
 #[inline(always)]
-fn native(ctx: NativeCtx, f: impl FnOnce(&mut Gc, &mut [word]) -> R<()>) -> NativeOutcome {
-    let NativeCtx { window, memory } = ctx;
-    match Gc::open(memory).and_then(|mut gc| f(&mut gc, window)) {
-        Ok(()) => NativeOutcome::Continue,
-        Err(trap) => NativeOutcome::Trap(trap),
+fn native(ctx: Ctx, f: impl FnOnce(&mut Gc, &mut [word]) -> R<()>) -> Flow {
+    let (base, len) = (ctx.arg_base(), usize::from(ctx.nargs().max(ctx.nrets())));
+    let Ctx { regs, mem, .. } = ctx;
+    let window = regs.get_mut(base..(base + len)).ok_or(Trap::Unreachable);
+    match window.and_then(|window| Gc::open(mem).and_then(|mut gc| f(&mut gc, window))) {
+        Ok(()) => Flow::Continue,
+        Err(trap) => Flow::Trap(trap),
     }
 }
 

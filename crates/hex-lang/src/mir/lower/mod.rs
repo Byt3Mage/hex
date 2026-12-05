@@ -1,32 +1,30 @@
-//! Lowering: from a checked body (the AST plus its `TypedBody` tables) to
-//! MIR, for one instance. The instance's generic arguments are applied to
-//! every type on the way, so the result is monomorphic.
+//! Lowering: from a body's typed tree (`thir`) to MIR, for one instance.
+//! The instance's generic arguments are applied to every type on the way,
+//! so the result is monomorphic.
 //!
-//! Lowering trusts the checker: it runs only on bodies without errors, so
-//! every type is known and every name, call and conversion is recorded.
+//! Lowering reads only the tree: every type, callee, field position,
+//! conversion and desugaring is already in its nodes. It trusts the
+//! checker, and runs only on bodies without errors.
 //!
-//! The core is `Lowerer::expr_into`, which writes an expression's value to
-//! a place. Expressions that name a location (a local, a field, an
+//! The core is `Lowerer::expr_into`, which writes a node's value to a
+//! place. Nodes that name a location (a local, a constant, a field, an
 //! element, a dereference) can also be lowered to a `Place` with
 //! `Lowerer::place`, so they are read, written or borrowed where they
 //! are, without a copy. Everything else is evaluated into a temporary.
 //!
 //! Files, one concern each:
 //!
-//! - `expr`: the dispatch over expressions, names, literals, blocks, `let`.
-//! - `place`: places, field reads, indexing, unwrapping.
-//! - `ops`: operators, assignment and casts.
-//! - `call`: calls, method calls, builtins and intrinsics.
-//! - `construct`: struct, union, enum, array and range values.
+//! - `expr`: the dispatch over nodes, literals, names, blocks, `let`.
+//! - `place`: places, indexing, slices, unwrapping, and `?.` chains.
+//! - `ops`: operators, comparisons, assignment and casts.
+//! - `call`: calls, intrinsics, and functions used as values.
+//! - `construct`: struct, union, array and closure values.
 //! - `control`: `if`, `match`, loops, jumps, `try` and `catch`.
 //! - `pat`: testing a value against a pattern, and binding its parts.
-//! - `closure`: closure values and closure bodies.
-//! - `comptime`: `comptime` values, `comptime if`, `comptime for`, and
-//!   `is`, as the checker decided them for the instance.
-//! - `special`: the builtins the checker types itself, such as `@field`.
+//! - `comptime`: values computed at compile time, and `is`.
+//! - `special`: `@tag` and `@tagname`.
 
 mod call;
-mod closure;
 mod comptime;
 mod construct;
 mod control;
@@ -44,111 +42,94 @@ use super::{
     glue,
     instance::{self, InstanceId, Item},
     operand::Operand,
-    place::{Base, Place},
+    place::{Base, Place, Proj},
     stmt::Terminator,
 };
 use crate::{
-    db::{Db, ParsedFile},
-    resolve::{DefId, DefResolution, LocalId},
+    db::Db,
+    resolve::DefId,
     sema::{
         subst::Subst,
-        thir::{FrameId, Tables, TypedBody},
+        thir::{BindMode, ClosureIndex, LoopId, TExprId, TLocal, TPatId, TPatKind, Thir},
         traits,
-        ty::{Arg, Prim, TyId, TyKind},
-    },
-    syntax::{
-        ast::{ExprId, ItemKind, PatId},
-        span::Span,
+        ty::{Arg, List, Prim, TyId, TyKind},
     },
 };
 
 /// The MIR body of an instance.
 pub fn mir_body(db: &mut Db, id: InstanceId) -> Body {
-    let instance = db.instances.get(id).clone();
+    let instance = db.instances.get(id);
     match instance.item {
-        Item::Def(def) => Lowerer::new(db, id, def, FrameId::ROOT).item(def),
-        Item::Closure(closure) => Lowerer::new(db, id, closure.owner, closure.frame).closure_body(closure.expr),
+        Item::Def(def) => match crate::mir::vtable::dispatch_body(db, id, def) {
+            Some(body) => body,
+            None => Lowerer::new(db, id, def).item(def),
+        },
+        Item::Closure(closure) => {
+            let index = ClosureIndex::new(closure.index as usize);
+            Lowerer::new(db, id, closure.owner).closure_body(index)
+        }
         Item::Glue(which, ty) => glue::body(db, id, which, ty),
-        Item::Comptime(key) => Lowerer::new(db, id, key.owner, FrameId::ROOT).comptime_body(key.expr),
+        Item::Comptime(key) => Lowerer::new(db, id, key.owner).comptime_body(),
     }
 }
 
-/// A loop that `break` and `continue` can leave or restart.
+/// Where `break` and `continue` of a loop go.
+#[derive(Clone, Copy)]
 struct LoopScope {
-    /// The loop expression, which `break` and `continue` name through
-    /// name resolution's `labels`.
-    expr: ExprId,
     break_to: BlockId,
     continue_to: BlockId,
-    /// Where `break value` writes, for a `loop` that has a value.
-    value: Option<Place>,
+    /// Where the loop's value goes: what `break value` writes, and `void`
+    /// for a plain `break` out of a loop whose value is `void`.
+    value: Place,
 }
 
 pub(super) struct Lowerer<'a> {
     db: &'a mut Db,
     b: Builder,
-    /// The checked body lowered (see `instance::typed`).
-    typed: Rc<TypedBody>,
-    /// The body as checked once for every instance; the same as `typed`
-    /// unless the body is checked per instance.
-    generic: Rc<TypedBody>,
-    /// The frame of `typed` being lowered: the body, or an iteration of an
-    /// unrolled `comptime for` (see `thir`).
-    frame: FrameId,
-    res: Rc<DefResolution>,
-    parsed: Rc<ParsedFile>,
+    /// The tree lowered (see `instance::typed`).
+    thir: Rc<Thir>,
     /// The instance's arguments for the generic parameters of `owner`.
     subst: Subst,
     /// The arguments of the instance, for the values it computes at
     /// compile time.
-    args: Box<[Arg]>,
-    /// The definition whose AST and tables are lowered.
+    args: List<Arg>,
+    /// The definition whose tree is lowered.
     owner: DefId,
-    /// Where each source local lives, by the frame that declares it: its
-    /// own MIR local, or, inside a closure body, a field of the closure's
-    /// captured values.
-    locals: HashMap<(FrameId, LocalId), Place>,
+    /// Where each tree local lives: its own MIR local, or, inside a closure
+    /// body, a field of the closure's environment.
+    locals: HashMap<TLocal, Place>,
     /// The type each argument and source local is declared with, before the
     /// instance's arguments are filled in. Whether a read copies or moves
     /// follows this type, so a body moves a `T` even in an instance where
     /// `T` is `int`: inside a generic body, `T` is move-only unless bounded
     /// by `Copy`, and move checking every instance enforces that.
     declared: HashMap<Local, TyId>,
-    loops: Vec<LoopScope>,
+    loops: HashMap<LoopId, LoopScope>,
+    /// The present values of the optionals the enclosing `?.` chains test,
+    /// innermost last, which `Chained` names.
+    chained: Vec<Place>,
 }
 
 impl<'a> Lowerer<'a> {
-    /// A lowerer for the instance `id`, whose AST is `owner`'s, starting
-    /// in `frame`.
-    fn new(db: &'a mut Db, id: InstanceId, owner: DefId, frame: FrameId) -> Lowerer<'a> {
-        let typed = instance::typed(db, id);
-        let generic = instance::generic_typed(db, id);
-        let instance = db.instances.get(id).clone();
+    /// A lowerer for the instance `id`, whose tree is `owner`'s.
+    fn new(db: &'a mut Db, id: InstanceId, owner: DefId) -> Lowerer<'a> {
+        let thir = instance::typed(db, id);
+        let instance = db.instances.get(id);
         let subst = instance::subst(db, &instance);
         let (params, ret) = instance::signature(db, id);
-        let res = db.resolve_def(owner);
-        let parsed = db.file_ast(db.def(owner).file);
         Lowerer {
             db,
             b: Builder::new(Body::new(id, &params, ret)),
-            typed,
-            generic,
-            frame,
-            res,
-            parsed,
+            thir,
             subst,
-            args: instance.args.clone(),
+            args: instance.args,
             owner,
             locals: HashMap::new(),
             declared: HashMap::new(),
-            loops: Vec::new(),
+            loops: HashMap::new(),
+            chained: Vec::new(),
         }
         .with_declared_args(id)
-    }
-
-    /// The tables of the frame being lowered.
-    fn t(&self) -> &Tables {
-        self.typed.tables(self.frame)
     }
 
     /// Records the declared types of the arguments.
@@ -158,12 +139,14 @@ impl<'a> Lowerer<'a> {
                 self.db.fn_sig(def).params.clone()
             }
             Item::Closure(closure) => {
-                let declared = self.t().expr_ty[&closure.expr];
-                let TyKind::Closure { params, .. } = self.db.types.kind(declared).clone() else {
-                    unreachable!("a closure expression has a closure type")
+                let declared = self.thir[ClosureIndex::new(closure.index as usize)].ty;
+                let TyKind::Closure { params, .. } = self.db.types.kind(declared) else {
+                    unreachable!("a closure has a closure type")
                 };
                 let env = self.db.types.intern(TyKind::Ref { mutable: false, to: declared });
-                std::iter::once(env).chain(params.iter().copied()).collect()
+                std::iter::once(env)
+                    .chain(self.db.types.list(params).iter().copied())
+                    .collect()
             }
             _ => Vec::new(),
         };
@@ -175,24 +158,18 @@ impl<'a> Lowerer<'a> {
 
     /// The body of a function or constant.
     fn item(mut self, def: DefId) -> Body {
-        let parsed = self.parsed.clone();
-        let item = self.db.def(def).item.expect("instances are items");
-        match &parsed.ast[item].kind {
-            ItemKind::Fn(decl) if decl.body.is_none() => self.supplied_body(def),
-            ItemKind::Fn(decl) => {
-                let block = decl.body.as_ref().expect("checked above");
-                for (index, param) in decl.runtime_params(&parsed.ast).enumerate() {
+        let thir = self.thir.clone();
+        match thir.body {
+            // A function without a body in the source.
+            None => self.supplied_body(def),
+            Some(body) => {
+                for (index, &param) in thir.list(thir.params).iter().enumerate() {
                     let arg = self.b.body.arg(index);
-                    self.bind_param(param.pat, arg);
+                    self.bind_param(param, arg);
                 }
-                self.b.span = block.span;
-                self.block_into(&Place::local(Local::RETURN), block);
+                self.b.span = thir[body].span;
+                self.expr_into(&Place::local(Local::RETURN), body);
             }
-            ItemKind::Const(decl) => {
-                let value = decl.value.expect("a constant with a value");
-                self.expr_into(&Place::local(Local::RETURN), value);
-            }
-            _ => unreachable!("only functions and constants have bodies"),
         }
         self.b.terminate(Terminator::Return);
         self.b.finish()
@@ -200,9 +177,36 @@ impl<'a> Lowerer<'a> {
 
     /// The body of an expression computed at compile time on its own: it
     /// takes nothing and returns the expression's value.
-    fn comptime_body(mut self, expr: ExprId) -> Body {
-        self.b.span = self.span_of(expr);
-        self.expr_into(&Place::local(Local::RETURN), expr);
+    fn comptime_body(mut self) -> Body {
+        let body = self.thir.body.expect("an expression checked on its own is the body");
+        self.b.span = self.thir[body].span;
+        self.expr_into(&Place::local(Local::RETURN), body);
+        self.b.terminate(Terminator::Return);
+        self.b.finish()
+    }
+
+    /// The body of closure `index`: it takes a reference to the closure's
+    /// environment, then the parameters, and reads each captured local as
+    /// a field of the environment, in capture order.
+    fn closure_body(mut self, index: ClosureIndex) -> Body {
+        let thir = self.thir.clone();
+        let closure = thir[index];
+        let env = Place::local(self.b.body.arg(0));
+        let env = self.project(env, Proj::Deref);
+        for (field, &capture) in thir.list(closure.captures).iter().enumerate() {
+            // The item of an unrolled `comptime for` is static data, read
+            // where it is named.
+            if let crate::sema::thir::TExprKind::Local(local) = thir[capture].kind {
+                let place = self.project(env, Proj::Field(field as u32));
+                self.locals.insert(local, place);
+            }
+        }
+        for (position, &param) in thir.list(closure.params).iter().enumerate() {
+            let arg = self.b.body.arg(position + 1);
+            self.bind_param(param, arg);
+        }
+        self.b.span = thir[closure.body].span;
+        self.expr_into(&Place::local(Local::RETURN), closure.body);
         self.b.terminate(Terminator::Return);
         self.b.finish()
     }
@@ -222,8 +226,9 @@ impl<'a> Lowerer<'a> {
         match self.db.fn_sig(def).attrs.intrinsic {
             Some(which) => {
                 let identity = crate::sema::items::identity_args(self.db, def);
-                let args = self.mono_args(&identity);
-                self.intrinsic_into(&ret, which, &args, operands)
+                let identity = self.db.types.intern_list(&identity);
+                let args = self.mono_args(identity);
+                self.intrinsic_into(&ret, which, args, operands)
             }
             None => self.builtin_method_into(&ret, def, operands),
         }
@@ -232,17 +237,15 @@ impl<'a> Lowerer<'a> {
     /// Binds a parameter's pattern to the argument local `arg`. A plain
     /// name becomes the argument itself; any other pattern is matched
     /// against it.
-    fn bind_param(&mut self, pat: PatId, arg: Local) {
-        match self.binding_of(pat) {
-            Some(local) => {
-                self.b.body.locals[arg.index()].mutable = self.res.locals[local.index()].mutable;
-                self.b.body.locals[arg.index()].kind = LocalKind::Arg(Some(local));
-                self.set_local(local, Place::local(arg));
+    fn bind_param(&mut self, pat: TPatId, arg: Local) {
+        match self.thir[pat].kind {
+            TPatKind::Bind { local, mode: BindMode::Value } => {
+                let decl = self.thir[local];
+                self.b.body.locals[arg.index()].mutable = decl.mutable;
+                self.b.body.locals[arg.index()].kind = LocalKind::Arg(decl.source);
+                self.locals.insert(local, Place::local(arg));
             }
-            None => {
-                let ty = self.b.body.local(arg).ty;
-                self.bind(pat, Place::local(arg), ty);
-            }
+            _ => self.bind(pat, Place::local(arg)),
         }
     }
 
@@ -254,9 +257,15 @@ impl<'a> Lowerer<'a> {
         self.subst.ty(self.db, ty)
     }
 
-    /// An expression's own type, before any coercion.
-    fn ty(&mut self, expr: ExprId) -> TyId {
-        let ty = self.t().expr_ty[&expr];
+    /// The type of a node, with the instance's arguments filled in.
+    fn ty(&mut self, node: TExprId) -> TyId {
+        let ty = self.thir[node].ty;
+        self.mono(ty)
+    }
+
+    /// The type of the value a pattern matches, filled in.
+    fn pat_ty(&mut self, pat: TPatId) -> TyId {
+        let ty = self.thir[pat].ty;
         self.mono(ty)
     }
 
@@ -265,68 +274,49 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Generic arguments recorded by the checker, filled in.
-    fn mono_args(&mut self, args: &[Arg]) -> Box<[Arg]> {
-        args.iter().map(|arg| self.subst.arg(self.db, arg)).collect()
+    fn mono_args(&mut self, args: List<Arg>) -> List<Arg> {
+        let mark = self.db.types.begin();
+        for i in 0..args.len() {
+            let arg = self.db.types.at(args, i);
+            let arg = self.subst.arg(self.db, arg);
+            self.db.types.push(arg);
+        }
+        self.db.types.finish(mark)
     }
 
     // ---------------------------------------------------------------------
     // Locals
 
-    /// The local a plain binding pattern introduces, if `pat` is one.
-    fn binding_of(&self, pat: PatId) -> Option<LocalId> {
-        match self.res.pats.get(&pat) {
-            Some(crate::resolve::PatRes::Binding(local)) => Some(*local),
-            _ => None,
+    /// The place of a tree local, created on first use. A source local
+    /// moves and copies as its declared type says (see `declared`); one the
+    /// checker introduced is a temporary.
+    fn local(&mut self, id: TLocal) -> Place {
+        if let Some(place) = self.locals.get(&id) {
+            return *place;
         }
-    }
-
-    /// The frame that declares the source local `id`, seen from the frame
-    /// being lowered.
-    fn local_frame(&self, id: LocalId) -> FrameId {
-        self.typed
-            .local_frame(self.frame, id)
-            .expect("the checker gives every local a type")
-    }
-
-    /// The place of a source local, created on first use.
-    fn local(&mut self, id: LocalId) -> Place {
-        let frame = self.local_frame(id);
-        if let Some(place) = self.locals.get(&(frame, id)) {
-            return place.clone();
-        }
-        let declared = self.typed.tables(frame).local_ty[&id];
-        let ty = self.mono(declared);
-        let mutable = self.res.locals[id.index()].mutable;
-        let local = self.b.body.add_local(ty, LocalKind::User(id), mutable);
-        // In a body checked per instance, a local outside every unrolled
-        // `comptime for` keeps the type the generic check gave it, so it
-        // moves and copies as it does in the generic body.
-        let declared = match Rc::ptr_eq(&self.typed, &self.generic) {
-            true => declared,
-            false => self
-                .generic
-                .tables(FrameId::ROOT)
-                .local_ty
-                .get(&id)
-                .copied()
-                .unwrap_or(declared),
+        let decl = self.thir[id];
+        let ty = self.mono(decl.ty);
+        let kind = match decl.source {
+            Some(source) => LocalKind::User(source),
+            None => LocalKind::Temp,
         };
-        self.declared.insert(local, declared);
+        let local = self.b.body.add_local(ty, kind, decl.mutable);
+        if decl.source.is_some() {
+            self.declared.insert(local, decl.move_ty);
+        }
         let place = Place::local(local);
-        self.locals.insert((frame, id), place.clone());
+        self.locals.insert(id, place);
         place
     }
 
-    /// Records that the source local `id`, declared in the frame being
-    /// lowered, lives at `place`.
-    fn set_local(&mut self, id: LocalId, place: Place) {
-        let frame = self.local_frame(id);
-        self.locals.insert((frame, id), place);
+    /// `place` followed by one more projection.
+    fn project(&mut self, place: Place, proj: Proj) -> Place {
+        self.b.project(place, proj)
     }
 
     /// Reads `place` of type `ty`: a copy when the type `place` is declared
     /// with is `Copy`, a move otherwise. A temporary has no declared type
-    /// and follows `ty`; it is read once, so the choice changes nothing.
+    /// and follows `ty`.
     fn read(&mut self, place: Place, ty: TyId) -> Operand {
         let declared = self.declared_ty(&place).unwrap_or(ty);
         match traits::copy(self.db, declared) {
@@ -340,13 +330,9 @@ impl<'a> Lowerer<'a> {
     fn declared_ty(&mut self, place: &Place) -> Option<TyId> {
         let Base::Local(local) = place.base else { return None };
         let mut ty = *self.declared.get(&local)?;
-        for &proj in place.proj.iter() {
+        for &proj in self.b.body.projs(*place) {
             ty = super::types::project(self.db, ty, proj)?;
         }
         Some(ty)
-    }
-
-    fn span_of(&self, expr: ExprId) -> Span {
-        self.parsed.ast[expr].span
     }
 }

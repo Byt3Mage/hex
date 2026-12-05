@@ -67,7 +67,7 @@ pub fn payload(variant: &str) -> Payload {
 
 /// The variant that describes `ty`, which is monomorphic.
 pub fn variant_of(db: &mut Db, ty: TyId) -> &'static str {
-    match db.types.kind(ty).clone() {
+    match db.types.kind(ty) {
         TyKind::Prim(Prim::Str) => "str_type",
         TyKind::Prim(_) => "primitive",
         TyKind::Ref { .. } => "ref_type",
@@ -98,7 +98,7 @@ pub fn variant_of(db: &mut Db, ty: TyId) -> &'static str {
 
 /// A primitive's variant of `Primitive`.
 fn primitive(db: &mut Db, ty: TyId) -> Fact {
-    let TyKind::Prim(prim) = db.types.kind(ty).clone() else { unreachable!("chosen for primitives") };
+    let TyKind::Prim(prim) = db.types.kind(ty) else { unreachable!("chosen for primitives") };
     let name = PRIMITIVES
         .iter()
         .find(|(p, _)| *p == prim)

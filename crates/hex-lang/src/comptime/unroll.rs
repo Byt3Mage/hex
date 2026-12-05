@@ -33,7 +33,7 @@ pub fn items(db: &mut Db, value: &Static) -> Option<Vec<Static>> {
 impl Machine<'_> {
     /// The items of the iterable of type `ty` at `at`.
     fn items(&mut self, at: Address, ty: TyId) -> Option<Vec<Static>> {
-        match self.db.types.kind(ty).clone() {
+        match self.db.types.kind(ty) {
             TyKind::Array(elem, _) => {
                 let (start, count, stride) = self.elements(at, ty, 0);
                 self.each(start, count, stride, elem)
@@ -55,7 +55,7 @@ impl Machine<'_> {
                     Some("RangeInclusive") => true,
                     _ => return None,
                 };
-                let [Arg::Ty(elem)] = args[..] else { return None };
+                let &[Arg::Ty(elem)] = self.db.types.list(args) else { return None };
                 self.range(at, ty, elem, inclusive)
             }
             _ => None,

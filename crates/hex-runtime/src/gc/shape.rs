@@ -44,6 +44,7 @@ pub struct UnionShape {
     pub variants: Vec<ShapeId>,
 }
 
+#[derive(Clone)]
 pub struct ShapeTable {
     records: Vec<Vec<u8>>,
     kinds: Vec<u8>,

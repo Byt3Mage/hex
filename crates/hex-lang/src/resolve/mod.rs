@@ -42,6 +42,9 @@ macro_rules! index_id {
                 self.0 as usize
             }
         }
+
+        $crate::idx!($id);
+        $crate::dense_key!($id);
     };
 }
 

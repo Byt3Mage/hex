@@ -1,7 +1,7 @@
 //! The diagnostic type every pass reports through. Each pass has its own
 //! error enum with its messages (`LexErrorKind`, `ParseErrorKind`,
-//! `ResolveErrorKind`, `SemaErrorKind`, `MirErrorKind` and
-//! `ComptimeErrorKind`), and `DiagnosticKind` wraps them so the driver
+//! `ResolveErrorKind`, `SemaErrorKind`, `MirErrorKind`, `ComptimeErrorKind`
+//! and `CodegenErrorKind`), and `DiagnosticKind` wraps them so the driver
 //! sees one list per package.
 //!
 //! # How to add a diagnostic
@@ -14,6 +14,7 @@
 use thiserror::Error;
 
 use crate::{
+    codegen::errors::CodegenErrorKind,
     comptime::errors::ComptimeErrorKind,
     mir::errors::MirErrorKind,
     resolve::ResolveErrorKind,
@@ -36,6 +37,8 @@ pub enum DiagnosticKind {
     Mir(MirErrorKind),
     #[error(transparent)]
     Comptime(ComptimeErrorKind),
+    #[error(transparent)]
+    Codegen(CodegenErrorKind),
     #[error("source file is larger than 4 GiB")]
     SourceTooLarge,
 }
@@ -79,6 +82,16 @@ impl Diagnostic {
             file: Some(file),
             span,
             kind: DiagnosticKind::Mir(kind),
+        }
+    }
+
+    /// A code generation problem, at the definition it concerns when there
+    /// is one.
+    pub fn codegen(at: Option<(FileId, Span)>, kind: CodegenErrorKind) -> Self {
+        Self {
+            file: at.map(|(file, _)| file),
+            span: at.map_or(Span::default(), |(_, span)| span),
+            kind: DiagnosticKind::Codegen(kind),
         }
     }
 }

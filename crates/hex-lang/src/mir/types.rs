@@ -16,7 +16,7 @@ use crate::{
         items::AdtKind,
         subst::Subst,
         tables::intrinsics::Intrinsic,
-        ty::{Arg, GenericId, Prim, TyId, TyKind},
+        ty::{Arg, List, Prim, TyId, TyKind},
     },
 };
 
@@ -24,36 +24,35 @@ use crate::{
 /// captured values), with the type's arguments filled in, and whether the
 /// type is a union. `None` for any other type.
 pub fn fields(db: &mut Db, ty: TyId) -> Option<(Vec<TyId>, bool)> {
-    match db.types.kind(ty).clone() {
+    match db.types.kind(ty) {
         TyKind::Named { def, args } => {
             let (declared, union) = match &db.adt(def).kind {
                 AdtKind::Struct(fields) => (fields.clone(), false),
                 AdtKind::Union(fields) => (fields.clone(), true),
                 AdtKind::Enum { .. } => return None,
             };
-            let mut subst = Subst::new();
-            for (index, arg) in args.iter().enumerate() {
-                subst.insert(GenericId { owner: def, index: index as u32 }, arg.clone());
-            }
+            let subst = Subst::of_params(&db.types, def, args);
             Some((declared.iter().map(|&(_, field)| subst.ty(db, field)).collect(), union))
         }
-        TyKind::Record { union, fields } => Some((fields.iter().map(|&(_, field)| field).collect(), union)),
-        TyKind::Closure { captures, .. } => Some((captures.to_vec(), false)),
+        TyKind::Record { union, fields } => {
+            Some((db.types.list(fields).iter().map(|&(_, field)| field).collect(), union))
+        }
+        TyKind::Closure { captures, .. } => Some((db.types.list(captures).to_vec(), false)),
         _ => None,
     }
 }
 
-/// Whether `def` is the core `Vec(T)`.
+/// Whether `def` is the core `vec(T)`.
 pub fn is_vec(db: &mut Db, def: DefId) -> bool {
     db.adt(def).attrs.intrinsic == Some(Intrinsic::Vec)
 }
 
-/// The element type of an array, a slice or a `Vec`.
+/// The element type of an array, a slice or a `vec`.
 pub fn element(db: &mut Db, ty: TyId) -> Option<TyId> {
-    match db.types.kind(ty).clone() {
+    match db.types.kind(ty) {
         TyKind::Array(elem, _) | TyKind::Slice(elem) => Some(elem),
-        TyKind::Named { def, args } if is_vec(db, def) => match args.first() {
-            Some(Arg::Ty(elem)) => Some(*elem),
+        TyKind::Named { def, args } if is_vec(db, def) => match db.types.list(args).first() {
+            Some(&Arg::Ty(elem)) => Some(elem),
             _ => None,
         },
         _ => None,
@@ -73,12 +72,12 @@ pub fn project(db: &mut Db, ty: TyId, proj: Proj) -> Option<TyId> {
             (_, false) => None,
         },
         Proj::Deref => match db.types.kind(ty) {
-            TyKind::Ref { to, .. } | TyKind::Raw(to) => Some(*to),
+            TyKind::Ref { to, .. } | TyKind::Raw(to) => Some(to),
             _ => None,
         },
         Proj::Index(_) => element(db, ty),
         Proj::Present => match db.types.kind(ty) {
-            TyKind::Optional(inner) => Some(*inner),
+            TyKind::Optional(inner) => Some(inner),
             _ => None,
         },
     }
@@ -90,7 +89,7 @@ pub fn base_ty(db: &mut Db, body: &Body, base: Base) -> Option<TyId> {
     match base {
         Base::Local(local) => body.locals.get(local.index()).map(|decl| decl.ty),
         Base::Const(id) => {
-            let instance = db.instances.get(id).clone();
+            let instance = db.instances.get(id);
             let Item::Def(def) = instance.item else { return None };
             let declared = db.const_type(def)?;
             let subst = instance::subst(db, &instance);
@@ -103,7 +102,7 @@ pub fn base_ty(db: &mut Db, body: &Body, base: Base) -> Option<TyId> {
 /// invalid.
 pub fn place_ty(db: &mut Db, body: &Body, place: &Place) -> Option<TyId> {
     let mut ty = base_ty(db, body, place.base)?;
-    for &proj in place.proj.iter() {
+    for &proj in body.projs(*place) {
         ty = project(db, ty, proj)?;
     }
     Some(ty)
@@ -119,9 +118,10 @@ pub fn const_ty(db: &mut Db, constant: &Const) -> TyId {
         }
         Const::Fn(id) => {
             let (params, ret) = instance::signature(db, *id);
+            let params = db.types.intern_list(&params);
             db.types.intern(TyKind::Fn { params, ret })
         }
-        Const::Type(_) => db.types.intern(TyKind::Type(Box::new([]))),
+        Const::Type(_) => db.types.intern(TyKind::Type(List::EMPTY)),
         Const::Static(id) => db.statics.get(*id).ty,
         Const::TypeInfo { .. } => {
             let info = crate::reflect::type_info_ty(db);

@@ -8,9 +8,7 @@ doctest = false
 
 [dependencies]
 thiserror = "2.0.18"
-errset = "0.2.1"
-
-[dev-dependencies]
+hex-vm = { workspace = true }
 hex-runtime = { path = "../hex-runtime" }
 
 [lints.clippy]

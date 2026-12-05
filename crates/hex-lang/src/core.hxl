@@ -8,7 +8,7 @@
 // ---------------------------------------------------------------------------
 // Values
 
-/// Types whose values can only be moved, never copied, such as `Vec(T)`.
+/// Types whose values can only be moved, never copied, such as `vec(T)`.
 /// Implemented with an empty impl: `impl Move for Token {}`.
 pub trait Move {}
 
@@ -52,11 +52,45 @@ impl<T: type(Ord)> Ord for &mut T {
 
 /// Strings compare byte by byte.
 impl Eq for str {
-    #[intrinsic(str_eq)] fn eq(a: &Self, b: &Self): bool;
+    fn eq(a: &Self, b: &Self): bool {
+        let x = a.as_bytes();
+        let y = b.as_bytes();
+        if x.len() != y.len() {
+            return false;
+        }
+        var i = 0;
+        while i < x.len() {
+            if x[i] != y[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
 }
 
 impl Ord for str {
-    #[intrinsic(str_cmp)] fn cmp(a: &Self, b: &Self): Ordering;
+    fn cmp(a: &Self, b: &Self): Ordering {
+        let x = a.as_bytes();
+        let y = b.as_bytes();
+        var i = 0;
+        while (i < x.len()) and (i < y.len()) {
+            if x[i] < y[i] {
+                return Ordering::Less;
+            }
+            if x[i] > y[i] {
+                return Ordering::Greater;
+            }
+            i += 1;
+        }
+        if x.len() < y.len() {
+            Ordering::Less
+        } else if x.len() > y.len() {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -162,65 +196,334 @@ pub struct RangeToInclusive(T: type) { pub end: T }
 pub struct RangeFull {}
 
 // ---------------------------------------------------------------------------
-// Vec(T): a growable array, `{ buf, len, cap }` over a heap array.
+// Slices
 
-#[intrinsic(vec)]
-pub struct Vec(T: type) {}
-
-impl<T> Move for Vec(T) {}
-
-impl<T> Vec(T) {
-    #[intrinsic(vec_new)] pub fn new(): Self;
-    #[intrinsic(vec_with_capacity)] pub fn with_capacity(n: int): Self;
-    #[intrinsic(vec_len)] pub fn len(v: &Self): int;
-    #[intrinsic(vec_capacity)] pub fn capacity(v: &Self): int;
-    #[intrinsic(vec_is_empty)] pub fn is_empty(v: &Self): bool;
-    #[intrinsic(vec_push)] pub fn push(v: &mut Self, x: T);
-    #[intrinsic(vec_pop)] pub fn pop(v: &mut Self): ?T;
-    #[intrinsic(vec_insert)] pub fn insert(v: &mut Self, i: int, x: T);
-    #[intrinsic(vec_remove)] pub fn remove(v: &mut Self, i: int): T;
-    #[intrinsic(vec_swap_remove)] pub fn swap_remove(v: &mut Self, i: int): T;
-    #[intrinsic(vec_truncate)] pub fn truncate(v: &mut Self, n: int);
-    #[intrinsic(vec_clear)] pub fn clear(v: &mut Self);
-    /// Moves every element of `other` to the end, leaving `other` empty.
-    #[intrinsic(vec_append)] pub fn append(v: &mut Self, other: &mut Self);
-    /// Moves every element of `other` to the end, consuming `other`.
-    #[intrinsic(vec_extend)] pub fn extend(v: &mut Self, other: Self);
-    #[intrinsic(vec_reserve)] pub fn reserve(v: &mut Self, n: int);
-    #[intrinsic(vec_shrink_to_fit)] pub fn shrink_to_fit(v: &mut Self);
+impl<T> [T] {
+    /// The number of elements.
+    #[intrinsic(slice_len)] pub fn len(s: &Self): int;
 }
 
 // ---------------------------------------------------------------------------
-// String: a `Vec(u8)` that always holds valid UTF-8.
+// vec(T): a growable array. `buf` holds `capacity` elements, of which the
+// first `len` are in use. The rest hold zero bytes, which are not a valid
+// value of every type, or the bytes of an element moved out, which stay
+// until the slot is used again, so a reference taken into the slot before
+// the move still reads a valid `T`. Only this file reads past `len`, and
+// only after writing there.
+
+#[intrinsic(vec)]
+pub struct vec(T: type) { buf: &mut [T], len: int }
+
+impl<T> Move for vec(T) {}
+
+impl<T> vec(T) {
+    pub fn new(): Self {
+        vec(T) { buf: allocn(0), len: 0 }
+    }
+
+    /// Room for exactly `n` elements. Traps with code 3 when `n` is
+    /// negative.
+    pub fn with_capacity(n: int): Self {
+        vec(T) { buf: allocn(n), len: 0 }
+    }
+
+    /// The elements of `a`, in order, with room for exactly them.
+    pub fn from<N: int>(a: [T; N]): Self {
+        let buf = allocn(N);
+        @copy(buf, &a);
+        vec(T) { buf: buf, len: N }
+    }
+
+    #[intrinsic(vec_len)] pub fn len(v: &Self): int;
+    #[intrinsic(vec_capacity)] pub fn capacity(v: &Self): int;
+    #[intrinsic(vec_is_empty)] pub fn is_empty(v: &Self): bool;
+
+    pub fn push(v: &mut Self, x: T) {
+        v.grow(v.len + 1);
+        v.buf[v.len] = x;
+        v.len += 1;
+    }
+
+    pub fn pop(v: &mut Self): ?T {
+        if v.len == 0 {
+            return null;
+        }
+        v.len -= 1;
+        // Bound first, so `read` takes `T` from its argument and not `?T`
+        // from the return type.
+        let x = read(&v.buf[v.len]);
+        x
+    }
+
+    /// Traps with code 3 unless `0 <= i <= len`.
+    pub fn insert(v: &mut Self, i: int, x: T) {
+        if (i < 0) or (i > v.len) {
+            out_of_bounds();
+        }
+        v.grow(v.len + 1);
+        @copy(&mut v.buf[(i + 1)..(v.len + 1)], &v.buf[i..v.len]);
+        v.buf[i] = x;
+        v.len += 1;
+    }
+
+    /// Traps with code 3 unless `0 <= i < len`.
+    pub fn remove(v: &mut Self, i: int): T {
+        if (i < 0) or (i >= v.len) {
+            out_of_bounds();
+        }
+        let x = read(&v.buf[i]);
+        @copy(&mut v.buf[i..(v.len - 1)], &v.buf[(i + 1)..v.len]);
+        v.len -= 1;
+        x
+    }
+
+    /// Removes element `i`, putting the last in its place. Traps with code
+    /// 3 unless `0 <= i < len`.
+    pub fn swap_remove(v: &mut Self, i: int): T {
+        if (i < 0) or (i >= v.len) {
+            out_of_bounds();
+        }
+        let x = read(&v.buf[i]);
+        v.len -= 1;
+        @copy(&mut v.buf[i..+1], &v.buf[v.len..+1]);
+        x
+    }
+
+    /// Keeps the first `n` elements; nothing happens when `n >= len`.
+    /// Traps with code 3 when `n` is negative.
+    pub fn truncate(v: &mut Self, n: int) {
+        if n < 0 {
+            out_of_bounds();
+        }
+        if n < v.len {
+            v.len = n;
+        }
+    }
+
+    pub fn clear(v: &mut Self) {
+        v.truncate(0);
+    }
+
+    /// Moves every element of `other` to the end, leaving `other` empty.
+    pub fn append(v: &mut Self, other: &mut Self) {
+        v.push_all(&other.buf[0..other.len]);
+        other.clear();
+    }
+
+    /// Moves every element of `other` to the end, consuming `other`.
+    pub fn extend(v: &mut Self, other: Self) {
+        v.push_all(&other.buf[0..other.len]);
+    }
+
+    /// Makes room for `n` more elements. Traps with code 3 when `n` is
+    /// negative.
+    pub fn reserve(v: &mut Self, n: int) {
+        if n < 0 {
+            out_of_bounds();
+        }
+        v.grow(v.len + n);
+    }
+
+    /// Makes the capacity the length.
+    pub fn shrink_to_fit(v: &mut Self) {
+        if v.capacity() != v.len {
+            v.rebuffer(v.len);
+        }
+    }
+
+    /// The elements, as a slice, consuming the vector. Copies nothing.
+    pub fn into_slice(v: Self): &mut [T] {
+        &mut v.buf[0..v.len]
+    }
+
+    /// Makes room for `needed` elements, growing to the largest of twice
+    /// the capacity, `needed` and 4.
+    fn grow(v: &mut Self, needed: int) {
+        let cap = v.capacity();
+        if needed > cap {
+            var new = cap * 2;
+            if needed > new {
+                new = needed;
+            }
+            if new < 4 {
+                new = 4;
+            }
+            v.rebuffer(new);
+        }
+    }
+
+    /// Moves the elements to a new buffer of exactly `cap` elements.
+    fn rebuffer(v: &mut Self, cap: int) {
+        let buf = allocn(cap);
+        @copy(&mut buf[0..v.len], &v.buf[0..v.len]);
+        v.buf = buf;
+    }
+
+    /// Copies `items` to the end.
+    fn push_all(v: &mut Self, items: &[T]) {
+        let len = v.len;
+        let count = items.len();
+        v.grow(len + count);
+        @copy(&mut v.buf[len..+count], items);
+        v.len = len + count;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// string: a `vec(u8)` that always holds valid UTF-8.
 
 #[intrinsic(string)]
-pub struct String {}
+pub struct string { bytes: vec(u8) }
 
-impl Move for String {}
+impl Move for string {}
 
-impl String {
-    #[intrinsic(string_new)] pub fn new(): Self;
-    #[intrinsic(string_from)] pub fn from(s: &str): Self;
+impl string {
+    pub fn new(): Self {
+        string { bytes: vec::new() }
+    }
+
+    pub fn from(s: &str): Self {
+        var bytes: vec(u8) = vec::with_capacity(s.len());
+        bytes.push_all(s.as_bytes());
+        string { bytes: bytes }
+    }
+
     /// `null` when the bytes are not valid UTF-8.
-    #[intrinsic(string_from_utf8)] pub fn from_utf8(b: Vec(u8)): ?Self;
+    pub fn from_utf8(b: vec(u8)): ?Self {
+        if not utf8_valid(&b.buf[0..b.len]) {
+            return null;
+        }
+        string { bytes: b }
+    }
+
     /// The length in bytes.
     #[intrinsic(string_len)] pub fn len(s: &Self): int;
-    #[intrinsic(string_as_str)] pub fn as_str(s: &Self): &str;
-    #[intrinsic(string_as_bytes)] pub fn as_bytes(s: &Self): &[u8];
-    #[intrinsic(string_into_bytes)] pub fn into_bytes(s: Self): Vec(u8);
-    #[intrinsic(string_push)] pub fn push(s: &mut Self, c: char);
-    #[intrinsic(string_push_str)] pub fn push_str(s: &mut Self, t: &str);
-    #[intrinsic(string_clear)] pub fn clear(s: &mut Self);
-    /// Traps with code 4 when `n` is not on a character boundary.
-    #[intrinsic(string_truncate)] pub fn truncate(s: &mut Self, n: int);
+
+    pub fn as_str(s: &Self): &str {
+        s
+    }
+
+    pub fn as_bytes(s: &Self): &[u8] {
+        &s.bytes
+    }
+
+    pub fn into_bytes(s: Self): vec(u8) {
+        s.bytes
+    }
+
+    /// Appends `c`, encoded as UTF-8.
+    pub fn push(s: &mut Self, c: char) {
+        let c = c as u32;
+        if c < 0x80 {
+            s.bytes.push(c as u8);
+        } else if c < 0x800 {
+            s.bytes.push((0xC0 | (c >> 6)) as u8);
+            s.bytes.push((0x80 | (c & 0x3F)) as u8);
+        } else if c < 0x10000 {
+            s.bytes.push((0xE0 | (c >> 12)) as u8);
+            s.bytes.push((0x80 | ((c >> 6) & 0x3F)) as u8);
+            s.bytes.push((0x80 | (c & 0x3F)) as u8);
+        } else {
+            s.bytes.push((0xF0 | (c >> 18)) as u8);
+            s.bytes.push((0x80 | ((c >> 12) & 0x3F)) as u8);
+            s.bytes.push((0x80 | ((c >> 6) & 0x3F)) as u8);
+            s.bytes.push((0x80 | (c & 0x3F)) as u8);
+        }
+    }
+
+    pub fn push_str(s: &mut Self, t: &str) {
+        s.bytes.push_all(t.as_bytes());
+    }
+
+    pub fn clear(s: &mut Self) {
+        s.bytes.clear();
+    }
+
+    /// Keeps the first `n` bytes; nothing happens when `n >= len`. Traps
+    /// with code 3 when `n` is negative, and with code 4 when `n` is not on
+    /// a character boundary.
+    pub fn truncate(s: &mut Self, n: int) {
+        if n < 0 {
+            out_of_bounds();
+        }
+        if n < s.bytes.len {
+            // A UTF-8 continuation byte is `0b10xx_xxxx`.
+            if (s.bytes.buf[n] & 0xC0) == 0x80 {
+                char_boundary();
+            }
+            s.bytes.len = n;
+        }
+    }
 }
 
 impl str {
     /// The length in bytes.
     #[intrinsic(str_len)] pub fn len(s: &Self): int;
     #[intrinsic(str_as_bytes)] pub fn as_bytes(s: &Self): &[u8];
+
     /// `null` when the bytes are not valid UTF-8.
-    #[intrinsic(str_from_utf8)] pub fn from_utf8(b: &[u8]): ?&str;
+    pub fn from_utf8(b: &[u8]): ?&str {
+        if not utf8_valid(b) {
+            return null;
+        }
+        str_unchecked(b)
+    }
+}
+
+/// Whether `b` is valid UTF-8: no overlong forms, no surrogates and nothing
+/// past U+10FFFF.
+fn utf8_valid(b: &[u8]): bool {
+    let n = b.len();
+    var i = 0;
+    while i < n {
+        let first = b[i];
+        if first < 0x80 {
+            i += 1;
+            continue;
+        }
+        // The sequence's length, and the range its second byte must lie
+        // in, which rules out the overlong forms, the surrogates and the
+        // code points past U+10FFFF.
+        var len = 0;
+        var lo: u8 = 0x80;
+        var hi: u8 = 0xBF;
+        if (first >= 0xC2) and (first <= 0xDF) {
+            len = 2;
+        } else if first == 0xE0 {
+            len = 3;
+            lo = 0xA0;
+        } else if first == 0xED {
+            len = 3;
+            hi = 0x9F;
+        } else if (first >= 0xE1) and (first <= 0xEF) {
+            len = 3;
+        } else if first == 0xF0 {
+            len = 4;
+            lo = 0x90;
+        } else if first == 0xF4 {
+            len = 4;
+            hi = 0x8F;
+        } else if (first >= 0xF1) and (first <= 0xF3) {
+            len = 4;
+        } else {
+            return false;
+        }
+        if (i + len) > n {
+            return false;
+        }
+        if (b[i + 1] < lo) or (b[i + 1] > hi) {
+            return false;
+        }
+        var k = 2;
+        while k < len {
+            if (b[i + k] & 0xC0) != 0x80 {
+                return false;
+            }
+            k += 1;
+        }
+        i += len;
+    }
+    true
 }
 
 impl f32 {
@@ -251,6 +554,11 @@ impl char {
 /// Exchanges the values in `a` and `b`.
 #[builtin] #[intrinsic(swap)] pub fn swap<T>(a: &mut T, b: &mut T);
 
+/// Copies every element of `src` into `dst`, which may overlap it. Traps
+/// with code 3 unless the two have the same length. Any `T`: a move-only
+/// element is moved, and its old place must be treated as moved out.
+#[builtin] #[intrinsic(copy)] pub fn copy<T>(dst: &mut [T], src: &[T]);
+
 /// Takes the value out of `p`, leaving its empty value behind.
 #[builtin] pub fn take<T: type(Empty)>(p: &mut T): T { @replace(p, T::empty()) }
 
@@ -269,10 +577,28 @@ impl any {
     /// The description of the value's type, from its vtable. It lists the
     /// fields visible wherever that type is.
     #[intrinsic(any_type_info)] pub fn type_info(x: &Self): &TypeInfo;
+
+    /// The value as a `&T`, or `null` when its type is not `T`. On a
+    /// `&mut any(..)`, `x.cast(T)` calls `cast_mut` instead.
+    pub fn cast(x: &Self, comptime T: type): ?&T {
+        any_ref<T>(x)
+    }
+
+    /// The value as a `&mut T`, or `null` when its type is not `T`.
+    fn cast_mut(x: &mut Self, comptime T: type): ?&mut T {
+        any_mut<T>(x)
+    }
 }
 
-/// The name of `T` as diagnostics write it, such as `Vec(i64)` for
-/// `Vec(int)`.
+/// The value behind `x` as a `&T` when its vtable is for `T`, and `null`
+/// otherwise.
+#[intrinsic(any_ref)] fn any_ref<T>(x: &any): ?&T;
+
+/// `any_ref` for a `&mut any`.
+#[intrinsic(any_mut)] fn any_mut<T>(x: &mut any): ?&mut T;
+
+/// The name of `T` as diagnostics write it, such as `vec(i64)` for
+/// `vec(int)`.
 #[builtin] #[intrinsic(typename)] pub fn typename(T: type): &str;
 
 /// The size of a `T` in bytes, as it is laid out in memory.
@@ -311,17 +637,38 @@ impl<T> Empty for ?T {
     fn empty(): Self { null }
 }
 
-impl<T> Empty for Vec(T) {
-    fn empty(): Self { Vec::new() }
+impl<T> Empty for vec(T) {
+    fn empty(): Self { vec::new() }
 }
 
-impl Empty for String {
-    fn empty(): Self { String::new() }
+impl Empty for string {
+    fn empty(): Self { string::new() }
 }
 
 /// The integer types. Implemented by the compiler for every integer
 /// primitive.
 trait Int {} // It cannot be implemented here.
+
+// ---------------------------------------------------------------------------
+// What `vec`, `string` and `str` are built on. None of these is `pub`.
+
+/// `n` values of `T` on the heap, every byte zero, or an empty slice that
+/// allocates nothing when `n` is 0. Traps with code 3 when `n` is
+/// negative, and with code 5 when memory runs out after a collection.
+#[intrinsic(allocn)] fn allocn<T>(n: int): &mut [T];
+
+/// The value at `p`, moved out without changing its bytes: `p`'s place
+/// must then be treated as moved out.
+#[intrinsic(read)] fn read<T>(p: &T): T;
+
+/// `b` as text. `b` must be valid UTF-8.
+#[intrinsic(str_unchecked)] fn str_unchecked(b: &[u8]): &str;
+
+/// Traps with code 3: an index or count out of range.
+#[intrinsic(out_of_bounds)] fn out_of_bounds(): never;
+
+/// Traps with code 4: a string cut off a character boundary.
+#[intrinsic(char_boundary)] fn char_boundary(): never;
 
 // ---------------------------------------------------------------------------
 // Reflection
@@ -331,7 +678,7 @@ trait Int {} // It cannot be implemented here.
 // there, and a variant needs a row in `reflect/tables/variants.rs`.
 
 /// One description per kind of type. A struct, tuple or closure is a
-/// `struct_type`; `Vec(T)` and `String` have variants of their own.
+/// `struct_type`; `vec(T)` and `string` have variants of their own.
 pub union TypeInfo {
     pub primitive: Primitive,
     pub struct_type: StructInfo,
@@ -378,7 +725,7 @@ pub struct EnumVariant { pub name: &str, pub value: i64 }
 /// `[T; N]`: `len` values of `elem`, `stride` bytes apart.
 pub struct ArrayInfo { pub elem: &TypeInfo, pub len: int, pub stride: int }
 
-/// The one type inside a slice, an optional, a raw pointer or a `Vec`.
+/// The one type inside a slice, an optional, a raw pointer or a `vec`.
 pub struct ElemInfo { pub elem: &TypeInfo }
 
 pub struct RefInfo { pub to: &TypeInfo, pub mutable: bool }

@@ -13,11 +13,12 @@
 //! - `T` to `?T`, one level deep.
 //! - `&mut T` to `&T`.
 //! - Behind a reference, shared or not, the pointee may change:
-//!   `[T; N]` to `[T]`, `Vec(T)` to `[T]`, `String` to `str` (shared only,
+//!   `[T; N]` to `[T]`, `vec(T)` to `[T]`, `string` to `str` (shared only,
 //!   since writing to a `str` could break its UTF-8), any type to
 //!   `any(Traits)` when it implements every trait, and `any(Traits)` to
-//!   `any`. `&mut [T; N]` to `&[T]` changes both at once and still counts
-//!   as one coercion.
+//!   `any(Others)` when each of `Others` is one of `Traits` or a
+//!   supertrait of one (an upcast). `&mut [T; N]` to `&[T]` changes both at
+//!   once and still counts as one coercion.
 //!
 //! Anything else must be the same type, so the types are unified.
 //! Numbers never convert implicitly; that is what `as` is for.
@@ -26,7 +27,7 @@ use super::{
     infer::{Infer, Mismatch},
     tables::intrinsics::Intrinsic,
     traits::{self, Answer},
-    ty::{Arg, Prim, TraitRef, TyId, TyKind, VarKind},
+    ty::{Arg, List, Prim, TraitRef, TraitRefId, TyId, TyKind, VarKind},
 };
 use crate::{db::Db, resolve::DefId};
 
@@ -50,14 +51,17 @@ pub enum Pointee {
     Same,
     /// `[T; N]` to `[T]`: the length becomes part of the reference.
     ArrayToSlice,
-    /// `Vec(T)` to `[T]`: a view of the vector's current elements.
+    /// `vec(T)` to `[T]`: a view of the vector's current elements.
     VecToSlice,
-    /// `String` to `str`: a view of the string's current bytes.
+    /// `string` to `str`: a view of the string's current bytes.
     StringToStr,
-    /// A known type to `any(Traits)`: the reference gains a vtable.
+    /// A known type to `any(Traits)`: the reference gains a vtable per
+    /// trait.
     ToAny,
-    /// `any(Traits)` to `any`: the vtable is kept, its methods forgotten.
-    ForgetTraits,
+    /// `any(Traits)` to `any(Others)`: each of the target's vtables is one
+    /// of the source's, or reached through their supertraits
+    /// (`mir::vtable`).
+    Upcast,
 }
 
 /// A trait the value's type must implement that could not be decided yet,
@@ -82,12 +86,13 @@ pub fn coerce(db: &mut Db, infer: &mut Infer, from: TyId, to: TyId) -> Result<Co
     let from = infer.shallow(&db.types, from);
     let to = infer.shallow(&db.types, to);
     let mut out = Coerced::default();
-    match (db.types.kind(from).clone(), db.types.kind(to).clone()) {
+    match (db.types.kind(from), db.types.kind(to)) {
         (TyKind::Prim(Prim::Never), _) => out.coercion = Some(Coercion::Never),
         (TyKind::Closure { params, ret, captures, .. }, TyKind::Fn { params: fn_params, ret: fn_ret })
             if captures.is_empty() && (params.len() == fn_params.len()) =>
         {
-            for (&p, &q) in params.iter().zip(fn_params.iter()) {
+            for i in 0..params.len() {
+                let (p, q) = (db.types.at(params, i), db.types.at(fn_params, i));
                 infer.unify(&mut db.types, p, q)?;
             }
             infer.unify(&mut db.types, ret, fn_ret)?;
@@ -134,7 +139,7 @@ fn optional_layers(db: &Db, infer: &Infer, mut ty: TyId) -> (usize, bool) {
         match db.types.kind(ty) {
             TyKind::Optional(inner) => {
                 layers += 1;
-                ty = *inner;
+                ty = inner;
             }
             TyKind::Var(_, VarKind::Any) | TyKind::Error => return (layers, false),
             // Everything else is known not to be an optional. That includes
@@ -157,13 +162,13 @@ fn coerce_pointee(
 ) -> Result<Pointee, Mismatch> {
     let a = infer.shallow(&db.types, a);
     let b = infer.shallow(&db.types, b);
-    let pointee = match (db.types.kind(a).clone(), db.types.kind(b).clone()) {
+    let pointee = match (db.types.kind(a), db.types.kind(b)) {
         (TyKind::Array(elem, _), TyKind::Slice(slice_elem)) => {
             infer.unify(&mut db.types, elem, slice_elem)?;
             Pointee::ArrayToSlice
         }
         (TyKind::Named { def, args }, TyKind::Slice(slice_elem)) if intrinsic(db, def) == Some(Intrinsic::Vec) => {
-            let [Arg::Ty(elem)] = *args else { return Err(Mismatch) };
+            let &[Arg::Ty(elem)] = db.types.list(args) else { return Err(Mismatch) };
             infer.unify(&mut db.types, elem, slice_elem)?;
             Pointee::VecToSlice
         }
@@ -172,9 +177,13 @@ fn coerce_pointee(
         {
             Pointee::StringToStr
         }
-        (TyKind::Any(traits), TyKind::Any(wanted)) if wanted.is_empty() && !traits.is_empty() => Pointee::ForgetTraits,
-        (from_kind, TyKind::Any(wanted)) if is_known(&from_kind) => {
-            for bound in wanted.iter() {
+        (TyKind::Any(traits), TyKind::Any(wanted)) if !same_traits(db, traits, wanted) => {
+            upcast(db, infer, traits, wanted, a)?;
+            Pointee::Upcast
+        }
+        (from_kind, TyKind::Any(wanted)) if is_known(from_kind) => {
+            for i in 0..wanted.len() {
+                let bound = db.types.trait_ref(db.types.at(wanted, i));
                 implement(db, infer, bound, a, pending)?;
             }
             Pointee::ToAny
@@ -187,9 +196,48 @@ fn coerce_pointee(
     Ok(pointee)
 }
 
+/// Whether two trait lists name the same traits in the same order, so the
+/// two `any` types are unified rather than converted.
+fn same_traits(db: &Db, a: List<TraitRefId>, b: List<TraitRefId>) -> bool {
+    (a.len() == b.len())
+        && db
+            .types
+            .trait_refs(a)
+            .zip(db.types.trait_refs(b))
+            .all(|(x, y)| x.def == y.def)
+}
+
+/// Checks that `any(traits)`, the pointee `object`, can become
+/// `any(wanted)`: each wanted trait is one of `traits` or a supertrait of
+/// one. A wanted trait whose arguments are not known yet is unified with
+/// the only trait of the same name there.
+fn upcast(
+    db: &mut Db,
+    infer: &mut Infer,
+    traits: List<TraitRefId>,
+    wanted: List<TraitRefId>,
+    object: TyId,
+) -> Result<(), Mismatch> {
+    let have = traits::elaborate(db, traits, object);
+    for i in 0..wanted.len() {
+        let want = db.types.trait_ref(db.types.at(wanted, i));
+        if have.contains(&want) {
+            continue;
+        }
+        let mut named = have.iter().filter(|h| h.def == want.def);
+        let (Some(&only), None) = (named.next(), named.next()) else { return Err(Mismatch) };
+        let (only, want) = (db.types.intern_trait_ref(only), db.types.intern_trait_ref(want));
+        let (only, want) = (db.types.intern_list(&[only]), db.types.intern_list(&[want]));
+        let found = db.types.intern(TyKind::Any(only));
+        let asked = db.types.intern(TyKind::Any(want));
+        infer.unify(&mut db.types, found, asked)?;
+    }
+    Ok(())
+}
+
 /// Whether a pointee's type is known well enough to build a vtable for it:
 /// not an unknown type, and not already an `any`.
-fn is_known(kind: &TyKind) -> bool {
+fn is_known(kind: TyKind) -> bool {
     !matches!(kind, TyKind::Var(_, VarKind::Any) | TyKind::Any(_) | TyKind::Error)
 }
 
@@ -199,26 +247,28 @@ fn is_known(kind: &TyKind) -> bool {
 fn implement(
     db: &mut Db,
     infer: &mut Infer,
-    bound: &TraitRef,
+    bound: TraitRef,
     ty: TyId,
     pending: &mut Vec<Pending>,
 ) -> Result<(), Mismatch> {
     // The solver does not see the inference tables, so it is shown the
     // types with every variable bound so far replaced.
     let ty = infer.resolve(&mut db.types, ty);
-    let args: Vec<Arg> = bound
-        .args
-        .iter()
-        .map(|arg| match arg {
-            Arg::Ty(t) => Arg::Ty(infer.resolve(&mut db.types, *t)),
-            Arg::Value(_) => arg.clone(),
-        })
-        .collect();
-    match traits::solve(db, bound.def, &args, ty) {
+    let mark = db.types.begin();
+    for i in 0..bound.args.len() {
+        let arg = match db.types.at(bound.args, i) {
+            Arg::Ty(t) => Arg::Ty(infer.resolve(&mut db.types, t)),
+            arg @ Arg::Value(_) => arg,
+        };
+        db.types.push(arg);
+    }
+    let args = db.types.finish(mark);
+    match traits::solve(db, bound.def, args, ty) {
         Answer::Yes(found) => {
-            for (want, have) in args.iter().zip(found.trait_args.iter()) {
+            for i in 0..args.len() {
+                let (want, have) = (db.types.at(args, i), db.types.at(found.trait_args, i));
                 match (want, have) {
-                    (Arg::Ty(want), Arg::Ty(have)) => infer.unify(&mut db.types, *want, *have)?,
+                    (Arg::Ty(want), Arg::Ty(have)) => infer.unify(&mut db.types, want, have)?,
                     _ if want == have => {}
                     _ => return Err(Mismatch),
                 }
@@ -227,13 +277,13 @@ fn implement(
         }
         Answer::No => Err(Mismatch),
         Answer::Unknown => {
-            pending.push(Pending { bound: bound.clone(), ty });
+            pending.push(Pending { bound, ty });
             Ok(())
         }
     }
 }
 
-/// The intrinsic a named type is marked with, such as `Vec` for `Vec(T)`.
+/// The intrinsic a named type is marked with, such as `vec` for `vec(T)`.
 fn intrinsic(db: &mut Db, def: DefId) -> Option<Intrinsic> {
     db.adt(def).attrs.intrinsic
 }

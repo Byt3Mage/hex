@@ -1,8 +1,12 @@
 //! Expressions: the dispatch over every kind of expression, and the simple
 //! kinds that need no file of their own: literals, names, blocks and `let`,
 //! field access, indexing, and unwrapping.
+//!
+//! References in front of a value are looked through explicitly: reading a
+//! field of `&&P` makes two `Deref` nodes and then the `Field`, so lowering
+//! sees every step.
 
-use super::{Checker, LiteralUse};
+use super::{Checker, Decision};
 use crate::{
     resolve::{DefKind, LocalId, Res},
     sema::{
@@ -10,18 +14,18 @@ use crate::{
         items::AdtKind,
         subst::Subst,
         tables::intrinsics::Intrinsic,
-        thir::{FieldAccess, Value},
-        ty::{Arg, Field, GenericId, Prim, TyId, TyKind, VarKind},
+        thir::{BindMode, Callee, TExprId, TExprKind, TLocal, TPatKind, TStmt},
+        ty::{Arg, Field, GenericId, List, Prim, TyId, TyKind, VarKind},
     },
-    syntax::ast::*,
+    syntax::{ast::*, span::Span},
 };
 
 impl Checker<'_> {
-    /// The type of `expr`. `hint` is the type the context expects, if any:
+    /// The node of `expr`. `hint` is the type the context expects, if any:
     /// literals such as `null` and `.{ ... }` take it, and blocks and
     /// branches convert their value to it. The caller converts the result
     /// to what it needs.
-    pub(super) fn expr(&mut self, expr: ExprId, hint: Option<TyId>) -> TyId {
+    pub(super) fn expr(&mut self, expr: ExprId, hint: Option<TyId>) -> TExprId {
         if self.comptime
             && hint.is_some_and(|hint| {
                 let hint = self.resolved(hint);
@@ -29,48 +33,55 @@ impl Checker<'_> {
             })
             && self.reads_as_type(expr)
         {
-            let ty = self.type_as_value(expr);
-            return self.record(expr, ty);
+            return self.type_as_value(expr);
         }
         let ast = self.ast();
-        let ty = match &ast.ast[expr].kind {
+        match &ast.ast[expr].kind {
             ExprKind::Lit(lit) => self.literal(expr, *lit, hint),
             ExprKind::Name(_) => self.name_value(expr, &[]),
             ExprKind::Path { base, name } => self.path_value(expr, *base, *name, &[]),
             ExprKind::Field { base, name } => self.field(expr, *base, *name),
             ExprKind::OptField { base, name } => self.opt_field(expr, *base, *name),
-            ExprKind::Call { callee, inferred, args } => self.call(expr, *callee, inferred.as_deref(), args, hint),
-            ExprKind::Builtin { name, args } => self.builtin(expr, *name, args, hint),
+            ExprKind::Call { callee, inferred, args } => self.call(
+                expr,
+                *callee,
+                inferred.map(|list| ast.ast.list(list)),
+                ast.ast.list(*args),
+                hint,
+            ),
+            ExprKind::Builtin { name, args } => self.builtin(expr, *name, ast.ast.list(*args), hint),
             ExprKind::Index { base, index } => self.index(expr, *base, *index),
             ExprKind::Unwrap(base) => self.unwrap(expr, *base),
-            ExprKind::StructLit { ty, fields } => self.struct_lit(expr, *ty, fields, hint),
+            ExprKind::StructLit { ty, fields } => self.struct_lit(expr, *ty, ast.ast.list(*fields), hint),
             ExprKind::EnumLit(name) => self.enum_lit(expr, *name, hint),
-            ExprKind::Array(elems) => self.array(elems, hint),
-            ExprKind::ArrayRepeat { elem, len } => self.array_repeat(*elem, *len, hint),
-            ExprKind::Range { start, end, inclusive } => self.range(*start, *end, *inclusive),
+            ExprKind::Array(elems) => self.array(expr, ast.ast.list(*elems), hint),
+            ExprKind::ArrayRepeat { elem, len } => self.array_repeat(expr, *elem, *len, hint),
+            ExprKind::Range { start, end, is_count, inclusive } => {
+                self.range(expr, *start, *end, *is_count, *inclusive)
+            }
             ExprKind::Unary { op, operand } => self.unary(expr, *op, *operand, hint),
             ExprKind::Binary { op, lhs, rhs } => self.binary(expr, *op, *lhs, *rhs),
             ExprKind::Cast { expr: value, ty } => self.cast(expr, *value, *ty),
-            ExprKind::Assign { lhs, rhs } => self.assign(*lhs, *rhs),
+            ExprKind::Assign { lhs, rhs } => self.assign(expr, *lhs, *rhs),
             ExprKind::CompoundAssign { op, lhs, rhs } => self.compound_assign(expr, *op, *lhs, *rhs),
-            ExprKind::Catch { lhs, binding, handler } => self.catch(*lhs, *binding, *handler),
+            ExprKind::Catch { lhs, binding, handler } => self.catch(expr, *lhs, *binding, *handler),
             ExprKind::Paren(inner) => self.expr(*inner, hint),
             ExprKind::Block(block) => self.block(block, hint),
             ExprKind::Unsafe(block) => {
                 self.unsafe_depth += 1;
-                let ty = self.block(block, hint);
+                let node = self.block(block, hint);
                 self.unsafe_depth -= 1;
-                ty
+                node
             }
-            ExprKind::If { cond, then, otherwise } => self.if_expr(*cond, then, *otherwise, hint),
-            ExprKind::Match { scrutinee, arms } => self.match_expr(expr, *scrutinee, arms, hint),
+            ExprKind::If { cond, then, otherwise } => self.if_expr(expr, *cond, then, *otherwise, hint),
+            ExprKind::Match { scrutinee, arms } => self.match_expr(expr, *scrutinee, ast.ast.list(*arms), hint),
             ExprKind::While { cond, body, .. } => self.while_loop(expr, *cond, body),
             ExprKind::For { pat, iter, body, .. } => self.for_loop(expr, *pat, *iter, body),
             ExprKind::Loop { body, .. } => self.loop_expr(expr, body, hint),
             ExprKind::Break { value, .. } => self.break_expr(expr, *value),
-            ExprKind::Continue { .. } => self.prim(Prim::Never),
+            ExprKind::Continue { .. } => self.continue_expr(expr),
             ExprKind::Return(value) => self.return_expr(expr, *value),
-            ExprKind::Closure { params, ret, body } => self.closure(expr, params, *ret, *body, hint),
+            ExprKind::Closure { params, ret, body } => self.closure(expr, ast.ast.list(*params), *ret, *body, hint),
             ExprKind::Is { lhs, rhs } => self.is_test(expr, *lhs, *rhs),
             ExprKind::SelfType
             | ExprKind::FnType { .. }
@@ -78,28 +89,30 @@ impl Checker<'_> {
             | ExprKind::UnionType { .. }
             | ExprKind::EnumType { .. }
             | ExprKind::TypeType { .. } => self.type_as_value(expr),
-            ExprKind::Error => TyId::ERROR,
-        };
-        self.record(expr, ty)
+            ExprKind::Error => {
+                let span = self.span(expr);
+                self.error_node(span)
+            }
+        }
     }
 
     /// A type written where a value is needed: a value of type `type` in
     /// code that runs at compile time, an error anywhere else.
-    pub(super) fn type_as_value(&mut self, expr: ExprId) -> TyId {
+    pub(super) fn type_as_value(&mut self, expr: ExprId) -> TExprId {
         if !self.comptime {
             let what = self.text(expr);
             return self.fail(expr, SemaErrorKind::TypeAsValue { what });
         }
         let ty = self.lower_ty(expr);
-        self.t().values.insert(expr, Value::Type(ty));
-        self.intern(TyKind::Type(Box::new([])))
+        let type_ty = self.intern(TyKind::Type(List::EMPTY));
+        self.node_at(expr, TExprKind::Type(ty), type_ty)
     }
 
     /// Whether `expr` is written as a type, though it could also read as a
     /// value: `[T; 4]` is an array type or an array, `&T` a reference type
-    /// or a borrow, `Vec(int)` a type or a call. Where a `type` is
+    /// or a borrow, `vec(int)` a type or a call. Where a `type` is
     /// expected it is read as the type.
-    fn reads_as_type(&self, expr: ExprId) -> bool {
+    pub(super) fn reads_as_type(&self, expr: ExprId) -> bool {
         let ast = &self.parsed.ast;
         let names_type = |name: ExprId| match self.res.names.get(&name) {
             Some(Res::Def(def)) => matches!(self.db.def(*def).kind, DefKind::Struct | DefKind::Union | DefKind::Enum),
@@ -119,15 +132,9 @@ impl Checker<'_> {
     // ---------------------------------------------------------------------
     // Literals
 
-    fn literal(&mut self, expr: ExprId, lit: Lit, hint: Option<TyId>) -> TyId {
-        match lit {
-            Lit::Int(value) => {
-                // Its range is checked once its type is known; a `-` in
-                // front marks it negative first.
-                self.literals
-                    .push(LiteralUse { frame: self.frame, expr, value, negative: false });
-                self.infer.fresh(&mut self.db.types, VarKind::Int)
-            }
+    fn literal(&mut self, expr: ExprId, lit: Lit, hint: Option<TyId>) -> TExprId {
+        let ty = match lit {
+            Lit::Int(_) => self.infer.fresh(&mut self.db.types, VarKind::Int),
             Lit::Float(_) => self.infer.fresh(&mut self.db.types, VarKind::Float),
             Lit::Str(_) => {
                 let str_ty = self.prim(Prim::Str);
@@ -142,14 +149,20 @@ impl Checker<'_> {
                     self.intern(TyKind::Optional(inner))
                 }
             },
+        };
+        let node = self.node_at(expr, TExprKind::Lit { lit, negative: false }, ty);
+        if let Lit::Int(value) = lit {
+            // Its range is checked once its type is known, with the sign a
+            // `-` in front gives it.
+            self.decisions.push(Decision::Literal { node, value });
         }
+        node
     }
 
-    /// Marks the integer literal `expr` as negated by a `-` in front.
-    pub(super) fn negate_literal(&mut self, expr: ExprId) {
-        if let Some(literal) = self.literals.iter_mut().find(|l| l.expr == expr) {
-            literal.negative = !literal.negative;
-        }
+    /// An integer literal of type `ty` with value `value`, made by the
+    /// checker itself.
+    pub(super) fn int_node(&mut self, value: u64, ty: TyId, span: Span) -> TExprId {
+        self.node(TExprKind::Lit { lit: Lit::Int(value), negative: false }, ty, span)
     }
 
     // ---------------------------------------------------------------------
@@ -157,10 +170,11 @@ impl Checker<'_> {
 
     /// A name used as a value. `explicit` are the arguments of explicit
     /// inference, as in `f<int>(x)`.
-    pub(super) fn name_value(&mut self, expr: ExprId, explicit: &[ExprId]) -> TyId {
+    pub(super) fn name_value(&mut self, expr: ExprId, explicit: &[ExprId]) -> TExprId {
         let Some(&res) = self.res.names.get(&expr) else {
             // An unresolved name was reported by name resolution.
-            return TyId::ERROR;
+            let span = self.span(expr);
+            return self.error_node(span);
         };
         if !explicit.is_empty() && !matches!(res, Res::Def(def) if self.db.def(def).kind == DefKind::Fn) {
             let name = self.text(expr);
@@ -177,10 +191,8 @@ impl Checker<'_> {
                 match generics.params.get(index as usize) {
                     Some(param) if !param.is_type(self.db) => {
                         let ty = param.ty;
-                        self.t()
-                            .values
-                            .insert(expr, Value::ConstParam(GenericId { owner, index }));
-                        self.sub(ty)
+                        let ty = self.sub(ty);
+                        self.node_at(expr, TExprKind::ConstParam(GenericId { owner, index }), ty)
                     }
                     _ => self.type_as_value(expr),
                 }
@@ -194,10 +206,10 @@ impl Checker<'_> {
     /// compile time on its own, the body's locals declared outside it have
     /// no value, so they may be named only inside `@typeof`, which
     /// evaluates nothing.
-    fn local_value(&mut self, expr: ExprId, local: LocalId) -> TyId {
+    fn local_value(&mut self, expr: ExprId, local: LocalId) -> TExprId {
         if let Some(item) = self.item_of(local) {
-            self.t().values.insert(expr, Value::Static(item));
-            return self.db.statics.get(item).ty;
+            let ty = self.db.statics.get(item).ty;
+            return self.node_at(expr, TExprKind::Static(item), ty);
         }
         let declared = self.parsed.ast[self.res.locals[local.index()].pat].span;
         let inside = self
@@ -207,12 +219,13 @@ impl Checker<'_> {
             let what = self.text(expr);
             return self.fail(expr, SemaErrorKind::RunTimeInComptime { what });
         }
-        self.t().values.insert(expr, Value::Local(local));
-        self.local_ty(local)
+        let id = self.declare(local);
+        let ty = self.out[id].ty;
+        self.node_at(expr, TExprKind::Local(id), ty)
     }
 
     /// An item used as a value: a function or a constant.
-    pub(super) fn def_value(&mut self, expr: ExprId, def: crate::resolve::DefId, explicit: &[ExprId]) -> TyId {
+    pub(super) fn def_value(&mut self, expr: ExprId, def: crate::resolve::DefId, explicit: &[ExprId]) -> TExprId {
         match self.db.def(def).kind {
             DefKind::Fn => self.item_value(expr, def, None, explicit),
             DefKind::Const => match self.db.const_type(def) {
@@ -220,10 +233,7 @@ impl Checker<'_> {
                     let what = self.text(expr);
                     self.fail(expr, SemaErrorKind::TypeAtRunTime { what })
                 }
-                Some(ty) => {
-                    self.t().values.insert(expr, Value::Const(def));
-                    ty
-                }
+                Some(ty) => self.node_at(expr, TExprKind::Const(def), ty),
                 None => {
                     let name = self.text(expr);
                     self.fail(expr, SemaErrorKind::CyclicConstant { name })
@@ -233,70 +243,101 @@ impl Checker<'_> {
         }
     }
 
+    /// A function used as a value, with its type.
+    pub(super) fn fn_node(&mut self, expr: ExprId, callee: Callee, ty: TyId) -> TExprId {
+        self.node_at(expr, TExprKind::Fn(callee), ty)
+    }
+
     // ---------------------------------------------------------------------
     // Blocks and `let`
 
-    /// The type of a block: its last expression's, or `void` without one,
-    /// or `never` when a statement never finishes. With a hint, the last
+    /// A block: its last expression's value, or `void` without one, or
+    /// `never` when a statement never finishes. With a hint, the last
     /// expression is converted to it and the block has the hinted type.
-    pub(super) fn block(&mut self, block: &Block, hint: Option<TyId>) -> TyId {
+    pub(super) fn block(&mut self, block: &Block, hint: Option<TyId>) -> TExprId {
         let ast = self.ast();
         let mut diverges = false;
-        for &stmt in &block.stmts {
-            match ast.ast[stmt].kind {
+        let at = self.begin::<TStmt>();
+        for &stmt in ast.ast.list(block.stmts) {
+            let stmt = match ast.ast[stmt].kind {
                 StmtKind::Let { mutable, pat, ty, value } => self.let_stmt(mutable, pat, ty, value),
                 StmtKind::Expr { expr, semi } => {
-                    let ty = if semi {
-                        self.expr(expr, None)
-                    } else {
-                        // A block-like statement without `;` gives nothing.
-                        let void = self.prim(Prim::Void);
-                        let ty = self.expr(expr, Some(void));
-                        self.coerce_to(expr, ty, void);
-                        ty
+                    let node = match semi {
+                        true => self.expr(expr, None),
+                        false => {
+                            // A block-like statement without `;` gives nothing.
+                            let void = self.prim(Prim::Void);
+                            let node = self.expr(expr, Some(void));
+                            self.coerce_to(node, void)
+                        }
                     };
+                    let ty = self.ty_of(node);
                     diverges |= self.kind(ty) == TyKind::Prim(Prim::Never);
+                    TStmt::Expr(node)
                 }
-                StmtKind::Item(_) => {}
-            }
+                StmtKind::Item(_) => continue,
+            };
+            self.push(stmt);
         }
-        match (block.tail, hint) {
-            (Some(tail), Some(expected)) => {
-                self.check_expr(tail, expected);
-                expected
+        let (tail, ty) = match (block.tail, hint) {
+            (Some(tail), Some(expected)) => (Some(self.check_expr(tail, expected)), expected),
+            (Some(tail), None) => {
+                let node = self.expr(tail, None);
+                (Some(node), self.ty_of(node))
             }
-            (Some(tail), None) => self.expr(tail, None),
-            (None, _) if diverges => self.prim(Prim::Never),
+            (None, _) if diverges => (None, self.prim(Prim::Never)),
             (None, Some(expected)) => {
                 let void = self.prim(Prim::Void);
-                let end = crate::syntax::span::Span {
+                let end = Span {
                     start: block.span.end.saturating_sub(1),
                     end: block.span.end,
                 };
                 self.unify(end, expected, void);
-                expected
+                (None, expected)
             }
-            (None, None) => self.prim(Prim::Void),
-        }
+            (None, None) => (None, self.prim(Prim::Void)),
+        };
+        let stmts = self.finish_list(at);
+        self.node(TExprKind::Block { stmts, tail }, ty, block.span)
     }
 
-    fn let_stmt(&mut self, mutable: bool, pat: PatId, ty: Option<ExprId>, value: Option<ExprId>) {
+    fn let_stmt(&mut self, mutable: bool, pat: PatId, ty: Option<ExprId>, value: Option<ExprId>) -> TStmt {
         let declared = ty.map(|ty| self.lower_ty(ty));
-        let ty = match (declared, value) {
-            (Some(declared), Some(value)) => {
-                self.check_expr(value, declared);
-                declared
+        let (value, ty) = match (declared, value) {
+            (Some(declared), Some(value)) => (Some(self.check_expr(value, declared)), declared),
+            (None, Some(value)) => {
+                let node = self.expr(value, None);
+                (Some(node), self.ty_of(node))
             }
-            (None, Some(value)) => self.expr(value, None),
-            (Some(declared), None) => declared,
-            (None, None) => self.fresh(),
+            (Some(declared), None) => (None, declared),
+            (None, None) => (None, self.fresh()),
         };
-        if mutable {
-            self.mark_mutable(pat);
-        }
-        self.pattern(pat, ty);
-        self.irrefutable
-            .push(super::IrrefutableUse { frame: self.frame, pat, ty });
+        let pat = self.binding_pattern(pat, ty, mutable);
+        self.decisions.push(Decision::Irrefutable(pat));
+        TStmt::Let { pat, value }
+    }
+
+    /// Binds `value` to a local of the checker's own, giving the statement
+    /// that does and the local. Desugared code reads such a local where the
+    /// source evaluates an expression once but uses its value twice.
+    pub(super) fn bind_temp(&mut self, value: TExprId) -> (TStmt, TLocal) {
+        let (ty, span) = (self.out[value].ty, self.out[value].span);
+        let local = self.temp(ty);
+        let pat = self.pat_node(TPatKind::Bind { local, mode: BindMode::Value }, ty, span);
+        (TStmt::Let { pat, value: Some(value) }, local)
+    }
+
+    /// A read of the local `local`, at `span`.
+    pub(super) fn local_node(&mut self, local: TLocal, span: Span) -> TExprId {
+        let ty = self.out[local].ty;
+        self.node(TExprKind::Local(local), ty, span)
+    }
+
+    /// A block of `stmts` ending in `tail`, with `tail`'s type.
+    pub(super) fn block_node(&mut self, stmts: &[TStmt], tail: TExprId) -> TExprId {
+        let (ty, span) = (self.out[tail].ty, self.out[tail].span);
+        let stmts = self.list(stmts);
+        self.node(TExprKind::Block { stmts, tail: Some(tail) }, ty, span)
     }
 
     // ---------------------------------------------------------------------
@@ -313,24 +354,58 @@ impl Checker<'_> {
         (ty, derefs)
     }
 
+    /// `node` with `count` references in front of it looked through, one
+    /// `Deref` node each.
+    pub(super) fn derefs(&mut self, mut node: TExprId, count: u32) -> TExprId {
+        for _ in 0..count {
+            let (ty, span) = (self.out[node].ty, self.out[node].span);
+            let to = match self.kind(ty) {
+                TyKind::Ref { to, .. } | TyKind::Raw(to) => to,
+                _ => TyId::ERROR,
+            };
+            node = self.node(TExprKind::Deref(node), to, span);
+        }
+        node
+    }
+
     /// `base.name`. A struct field reads as its own type. A union field
     /// reads as an optional: the payload when that field is the union's
     /// active one, and `null` otherwise.
-    fn field(&mut self, expr: ExprId, base: ExprId, name: FieldName) -> TyId {
-        let base_ty = self.expr(base, None);
+    fn field(&mut self, expr: ExprId, base: ExprId, name: FieldName) -> TExprId {
+        let base = self.expr(base, None);
+        let base_ty = self.ty_of(base);
         let (ty, derefs) = self.strip_refs(base_ty);
         match self.field_of(expr, ty, name) {
             Some((index, field_ty, union)) => {
-                self.t().fields.insert(expr, FieldAccess { index, derefs, union });
-                match union {
-                    true => {
-                        self.check_payload_read(expr, field_ty, derefs);
-                        self.intern(TyKind::Optional(field_ty))
-                    }
-                    false => field_ty,
-                }
+                let base = self.derefs(base, derefs);
+                self.field_node(expr, base, index, field_ty, union, derefs)
             }
-            None => TyId::ERROR,
+            None => {
+                let span = self.span(expr);
+                self.error_node(span)
+            }
+        }
+    }
+
+    /// Field `index` of `base`, whose references are already looked
+    /// through `derefs` of them: the field itself, or for a union, the
+    /// optional its payload reads as.
+    pub(super) fn field_node(
+        &mut self,
+        expr: ExprId,
+        base: TExprId,
+        index: u32,
+        field_ty: TyId,
+        union: bool,
+        derefs: u32,
+    ) -> TExprId {
+        match union {
+            true => {
+                self.check_payload_read(expr, field_ty, derefs);
+                let ty = self.intern(TyKind::Optional(field_ty));
+                self.node_at(expr, TExprKind::UnionField { base, index }, ty)
+            }
+            false => self.node_at(expr, TExprKind::Field { base, index }, field_ty),
         }
     }
 
@@ -338,19 +413,27 @@ impl Checker<'_> {
     /// union field is already read as an optional, so it is not wrapped a
     /// second time: `null` means either that `base` is `null` or that the
     /// field is not the active one.
-    fn opt_field(&mut self, expr: ExprId, base: ExprId, name: FieldName) -> TyId {
-        let base_ty = self.expr(base, None);
-        let Some(inner) = self.optional_inner(base, base_ty) else { return TyId::ERROR };
+    fn opt_field(&mut self, expr: ExprId, base: ExprId, name: FieldName) -> TExprId {
+        let base_node = self.expr(base, None);
+        let base_ty = self.ty_of(base_node);
+        let Some(inner) = self.optional_inner(base, base_ty) else {
+            let span = self.span(expr);
+            return self.error_node(span);
+        };
         let (ty, derefs) = self.strip_refs(inner);
         match self.field_of(expr, ty, name) {
             Some((index, field_ty, union)) => {
-                self.t().fields.insert(expr, FieldAccess { index, derefs, union });
-                if union {
-                    self.check_payload_read(expr, field_ty, derefs);
-                }
-                self.intern(TyKind::Optional(field_ty))
+                let span = self.span(base);
+                let chained = self.node(TExprKind::Chained, inner, span);
+                let reached = self.derefs(chained, derefs);
+                let then = self.field_node(expr, reached, index, field_ty, union, derefs);
+                let ty = self.intern(TyKind::Optional(field_ty));
+                self.node_at(expr, TExprKind::OptChain { base: base_node, then, flatten: union }, ty)
             }
-            None => TyId::ERROR,
+            None => {
+                let span = self.span(expr);
+                self.error_node(span)
+            }
         }
     }
 
@@ -401,14 +484,11 @@ impl Checker<'_> {
                     AdtKind::Union(fields) => (fields, true),
                     AdtKind::Enum { .. } => (Vec::new(), false),
                 };
-                let mut subst = Subst::new();
-                for (index, arg) in args.iter().enumerate() {
-                    subst.insert(GenericId { owner: def, index: index as u32 }, arg.clone());
-                }
+                let subst = Subst::of_params(&self.db.types, def, args);
                 let fields: Vec<(Field, TyId)> = fields.iter().map(|&(f, t)| (f, subst.ty(self.db, t))).collect();
                 (fields, Some(def), union)
             }
-            TyKind::Record { union, fields } => (fields.to_vec(), None, union),
+            TyKind::Record { union, fields } => (self.db.types.list(fields).to_vec(), None, union),
             TyKind::Error => return None,
             TyKind::Var(_, VarKind::Any) => {
                 self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded);
@@ -448,57 +528,131 @@ impl Checker<'_> {
         crate::sema::items::field_visible(self.db, def, index, here)
     }
 
-    fn index(&mut self, expr: ExprId, base: ExprId, index: ExprId) -> TyId {
+    /// `base[index]`, or behind `&` or `&mut`, `base[range]`: a slice. A
+    /// counted range's start is read once, and an inclusive range's end
+    /// is one past it.
+    fn index(&mut self, expr: ExprId, base: ExprId, index: ExprId) -> TExprId {
         // Read before the base is checked, which may borrow other things.
-        let borrowed = self.borrowed == Some(expr);
-        let base_ty = self.expr(base, None);
-        let (ty, _) = self.strip_refs(base_ty);
+        let borrowed = self
+            .borrowed
+            .filter(|(borrowed, _)| *borrowed == expr)
+            .map(|(_, mutable)| mutable);
+        let base_node = self.expr(base, None);
+        let base_ty = self.ty_of(base_node);
+        let (ty, derefs) = self.strip_refs(base_ty);
         let elem = match self.kind(ty) {
             TyKind::Array(elem, _) | TyKind::Slice(elem) => elem,
             TyKind::Named { def, args } if self.db.adt(def).attrs.intrinsic == Some(Intrinsic::Vec) => {
-                match &args[..] {
-                    [Arg::Ty(elem)] => *elem,
-                    _ => return TyId::ERROR,
+                match self.db.types.list(args) {
+                    &[Arg::Ty(elem)] => elem,
+                    _ => {
+                        let span = self.span(expr);
+                        return self.error_node(span);
+                    }
                 }
             }
             TyKind::Error => {
                 self.expr(index, None);
-                return TyId::ERROR;
+                let span = self.span(expr);
+                return self.error_node(span);
             }
             TyKind::Var(_, VarKind::Any) => {
                 self.expr(index, None);
                 return self.fail(base, SemaErrorKind::TypeAnnotationsNeeded);
             }
             _ => {
-                let index_ty = self.expr(index, None);
+                let index_node = self.expr(index, None);
+                let index_ty = self.ty_of(index_node);
                 let ty = self.show(ty);
                 let index = self.show(index_ty);
                 return self.fail(expr, SemaErrorKind::NotIndexable { ty, index });
             }
         };
+        let base_node = self.derefs(base_node, derefs);
         // Lengths and indices are `int`; a range of them takes a slice.
         let int = self.prim(Prim::I64);
         let ast = self.ast();
-        if let ExprKind::Range { start, end, .. } = ast.ast[index].kind {
-            for bound in [start, end].into_iter().flatten() {
-                self.check_expr(bound, int);
-            }
-            if !borrowed {
+        if let ExprKind::Range { start, end, is_count, inclusive } = ast.ast[index].kind {
+            let start = start.map(|start| self.check_expr(start, int));
+            let end = end.map(|end| self.check_expr(end, int));
+            let Some(mutable) = borrowed else {
                 return self.fail(expr, SemaErrorKind::SliceNotBorrowed);
-            }
-            let range = self.range_type(start.is_some(), end.is_some(), false, Some(int));
-            self.record(index, range);
-            return self.intern(TyKind::Slice(elem));
+            };
+            return self.slice(expr, base_node, elem, (start, end), is_count, inclusive, mutable);
         }
-        self.check_expr(index, int);
-        elem
+        let index = self.check_expr(index, int);
+        let kind = TExprKind::Index { base: base_node, index, checked: true };
+        self.node_at(expr, kind, elem)
     }
 
-    fn unwrap(&mut self, expr: ExprId, base: ExprId) -> TyId {
-        let base_ty = self.expr(base, None);
+    /// `&base[start..end]` or `&mut ...`, a reference to a slice of
+    /// `elem`s. `start..+n` ends at `start + n`, reading `start` once, and
+    /// an inclusive range one past its end.
+    #[allow(clippy::too_many_arguments)]
+    fn slice(
+        &mut self,
+        expr: ExprId,
+        base: TExprId,
+        elem: TyId,
+        (start, end): (Option<TExprId>, Option<TExprId>),
+        is_count: bool,
+        inclusive: bool,
+        mutable: bool,
+    ) -> TExprId {
+        let int = self.prim(Prim::I64);
+        let span = self.span(expr);
+        let mut stmts = Vec::new();
+        let (start, end) = match (is_count, start, end) {
+            (true, Some(start), Some(count)) => {
+                let (stmt, local) = self.bind_temp(start);
+                stmts.push(stmt);
+                let first = self.local_node(local, span);
+                let again = self.local_node(local, span);
+                let sum = self.int_add(again, count, span);
+                (Some(first), Some(sum))
+            }
+            _ => (start, end),
+        };
+        // A missing end is never inclusive, since `a..=` does not parse.
+        let end = match (inclusive, end) {
+            (true, Some(end)) => {
+                let one = self.int_node(1, int, span);
+                Some(self.int_add(end, one, span))
+            }
+            (_, end) => end,
+        };
+        let slice_ty = self.intern(TyKind::Slice(elem));
+        let ty = self.intern(TyKind::Ref { mutable, to: slice_ty });
+        let slice = self.node(TExprKind::Slice { base, start, end, mutable }, ty, span);
+        let node = match stmts.is_empty() {
+            true => slice,
+            false => self.block_node(&stmts, slice),
+        };
+        self.sliced = Some(node);
+        node
+    }
+
+    /// `a + b` on `int`, trapping on overflow.
+    pub(super) fn int_add(&mut self, a: TExprId, b: TExprId, span: Span) -> TExprId {
+        let int = self.prim(Prim::I64);
+        let kind = TExprKind::Binary {
+            op: BinOp::Add,
+            callee: Callee::Primitive,
+            lhs: a,
+            rhs: b,
+        };
+        self.node(kind, int, span)
+    }
+
+    fn unwrap(&mut self, expr: ExprId, base: ExprId) -> TExprId {
+        let node = self.expr(base, None);
+        let base_ty = self.ty_of(node);
         match self.kind(base_ty) {
-            TyKind::Optional(inner) => inner,
-            TyKind::Error => TyId::ERROR,
+            TyKind::Optional(inner) => self.node_at(expr, TExprKind::Unwrap(node), inner),
+            TyKind::Error => {
+                let span = self.span(expr);
+                self.error_node(span)
+            }
             TyKind::Var(_, VarKind::Any) => self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded),
             _ => {
                 let ty = self.show(base_ty);
@@ -519,7 +673,7 @@ impl Checker<'_> {
                 AdtKind::Enum { variants, .. } => Some(variants.iter().map(|(n, _)| *n).collect()),
                 _ => None,
             },
-            TyKind::Enum { variants, .. } => Some(variants.iter().map(|(n, _)| *n).collect()),
+            TyKind::Enum { variants, .. } => Some(self.db.types.list(variants).iter().map(|(n, _)| *n).collect()),
             _ => None,
         }
     }

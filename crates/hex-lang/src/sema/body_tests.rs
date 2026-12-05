@@ -4,7 +4,6 @@
 use super::{
     display,
     test_support::{app, errors, item},
-    thir::FrameId,
 };
 
 /// The type of each local of `fn f` in `src`, by name, in declaration
@@ -21,7 +20,8 @@ fn locals(src: &str) -> Vec<(String, String)> {
         .enumerate()
         .map(|(index, local)| {
             let id = crate::resolve::LocalId::new(index);
-            let ty = body.local_ty(FrameId::ROOT, id).expect("every local has a type");
+            let local_id = body.root_local(id).expect("every local is declared");
+            let ty = body[local_id].ty;
             (db.name(local.name.name).to_string(), display::show(&mut db, ty))
         })
         .collect()
@@ -131,7 +131,7 @@ fn methods_and_generics() {
         impl P { fn get(p: &Self): int { p.x } fn make(x: int): P { P { x } } }
         fn max<T: type(Ord)>(a: T, b: T): T { if a < b { b } else { a } }
         fn f() {
-            var v = Vec::new();
+            var v = vec::new();
             v.push(1);
             let n = v.len();
             let p = P::make(2);
@@ -141,10 +141,10 @@ fn methods_and_generics() {
         }";
     assert_eq!(
         typed(src),
-        ["v: Vec(i64)", "n: i64", "p: P", "g: i64", "m: i64", "s: &[i64]"]
+        ["v: vec(i64)", "n: i64", "p: P", "g: i64", "m: i64", "s: &[i64]"]
     );
     assert_eq!(
-        errors("fn f() { let v = Vec::new(); v.push(1); }"),
+        errors("fn f() { let v = vec::new(); v.push(1); }"),
         ["cannot borrow `&mut` an immutable place; declare it with `var`"]
     );
     assert_eq!(
@@ -176,6 +176,23 @@ fn operators_through_traits() {
         ["`V` does not implement `Add(V)`"]
     );
     assert_eq!(errors("fn f(x: u8) { let y = -x; }"), ["`u8` does not implement `Neg`"]);
+}
+
+#[test]
+fn counted_ranges() {
+    assert_eq!(
+        typed("fn f(a: u8) { let r = a..+3; let s = 1..+=2; }"),
+        ["a: u8", "r: Range(u8)", "s: RangeInclusive(i64)"]
+    );
+    assert_eq!(errors("fn f() { let r = 1..+true; }").len(), 1);
+    assert_eq!(
+        errors(
+            "struct B {} impl Move for B {}
+             impl Add(B) for B { const Output: type = B; fn add(a: Self, b: B): B { a } }
+             fn f(a: B, b: B) { let r = a..+b; }"
+        ),
+        ["the start of a counted range is used twice, so its type must be `Copy`"]
+    );
 }
 
 #[test]
@@ -383,7 +400,7 @@ fn patterns_bind_through_references() {
     );
     assert_eq!(
         errors(
-            "union U { v: Vec(int), n: int }
+            "union U { v: vec(int), n: int }
              fn f(u: &U) { match u { .{ v } => {}, .{ n } => {} } }"
         ),
         ["a `Move` payload can only be taken from a union held by value"]
@@ -393,15 +410,15 @@ fn patterns_bind_through_references() {
     // takes nothing away.
     assert_eq!(
         errors(
-            "struct S { len: int, items: Vec(int) }
-             union U { v: Vec(int), s: S, n: int }
+            "struct S { len: int, items: vec(int) }
+             union U { v: vec(int), s: S, n: int }
              fn f(u: &U): int { match u { .{ v: _ } => 0, .{ s: .{ len, items: _ } } => len, .{ n } => n } }"
         ),
         Vec::<String>::new()
     );
     assert_eq!(
         errors(
-            "struct S { len: int, items: Vec(int) }
+            "struct S { len: int, items: vec(int) }
              union U { s: S, n: int }
              fn f(u: &U) { match u { .{ s: .{ len: _, items } } => {}, .{ n: _ } => {} } }"
         ),
@@ -411,17 +428,17 @@ fn patterns_bind_through_references() {
     // a `Move` payload cannot be taken, and by value it moves the union.
     assert_eq!(
         errors(
-            "union U { v: Vec(int), n: int }
+            "union U { v: vec(int), n: int }
              fn f(u: &U) { let v = u.v; }"
         ),
         ["a `Move` payload can only be taken from a union held by value"]
     );
     assert_eq!(
         typed(
-            "union U { v: Vec(int), n: int }
+            "union U { v: vec(int), n: int }
              fn f(u: U, r: &U) { let n = r.n; let v = u.v; }"
         ),
-        ["u: U", "r: &U", "n: ?i64", "v: ?Vec(i64)"]
+        ["u: U", "r: &U", "n: ?i64", "v: ?vec(i64)"]
     );
 }
 
@@ -450,5 +467,56 @@ fn slices_exist_only_behind_references() {
     assert_eq!(
         errors("fn f(v: [int; 3]) { let s = &v[0..1]; let t = &v[..]; }"),
         Vec::<String>::new()
+    );
+}
+
+#[test]
+fn trait_objects_call_only_dynamic_methods() {
+    let src = "trait Shape {
+                   fn area(s: &Self): int;
+                   fn copied(s: &Self): Self;
+                   fn scaled<T>(s: &Self, by: T): int;
+                   fn unit(): int;
+               }
+               fn f(s: &any(Shape)): int { s.area() + s.copied().area() + s.scaled(2) + Shape::area(s) }";
+    assert_eq!(
+        errors(src),
+        [
+            "`copied` cannot be called on a trait object: it names `Self` outside its receiver",
+            "`scaled` cannot be called on a trait object: it has generic or comptime parameters",
+        ]
+    );
+}
+
+#[test]
+fn trait_objects_implement_only_whole_traits() {
+    let base = "trait Area { fn area(s: &Self): int; }
+                trait Shape { fn area(s: &Self): int; fn copied(s: &Self): Self; }
+                trait Sized2 { const N: int; fn n(s: &Self): int; }
+                trait Same is type(Eq) { fn id(s: &Self): int; }
+                fn area<T: type(Area)>(x: &T): int { x.area() }
+                fn shape<T: type(Shape)>(x: &T): int { x.area() }
+                fn sized<T: type(Sized2)>(x: &T): int { x.n() }
+                fn same<T: type(Same)>(x: &T): int { x.id() }";
+    assert_eq!(
+        errors(&format!("{base} fn f(a: &any(Area)): int {{ area(a) }}")),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        errors(&format!("{base} fn f(a: &any(Shape)): int {{ shape(a) }}")),
+        [
+            "`any(Shape)` does not implement `Shape`: `copied` cannot be called through it, because it names `Self` outside its receiver"
+        ]
+    );
+    assert_eq!(
+        errors(&format!("{base} fn f(a: &any(Sized2)): int {{ sized(a) }}")),
+        ["`any(Sized2)` does not implement `Sized2`: it does not fix the associated const `N`"]
+    );
+    // A trait required by the one asked for counts too.
+    assert_eq!(
+        errors(&format!("{base} fn f(a: &any(Same)): int {{ same(a) }}")),
+        [
+            "`any(Same)` does not implement `Same`: `eq` cannot be called through it, because it names `Self` outside its receiver"
+        ]
     );
 }

@@ -36,7 +36,7 @@ enum Shape {
     AImmBx,
     /// a = dst, b = pointer, c = unsigned byte offset (LOAD*)
     Load,
-    /// a = value, b = pointer, c = unsigned byte offset (STORE*)
+    /// a = word, b = pointer, c = unsigned byte offset (STORE*)
     Store,
     /// a, bx as code target (JMP_T/JMP_F)
     ACondTarget,
@@ -186,7 +186,7 @@ pub fn disassemble(module: &Module) -> String {
     let exports = module.exports();
     let _ = writeln!(out, "; exports ({})", exports.len());
     for exp in exports {
-        let _ = writeln!(out, ";   {} = #{}", exp.name, exp.function);
+        let _ = writeln!(out, ";   {} = #{}", exp.name, exp.func);
     }
 
     let fns = module.functions();

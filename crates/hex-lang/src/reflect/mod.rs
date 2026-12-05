@@ -45,7 +45,7 @@ use crate::{
     resolve::{DefId, DefKind},
     sema::{
         items::AdtKind,
-        ty::{Prim, TyId, TyKind},
+        ty::{List, Prim, TyId, TyKind},
     },
     syntax::symbol::Symbol,
 };
@@ -185,7 +185,7 @@ impl Reflection {
     /// `fact` as a value of the declared type `ty`. `at` names the core
     /// struct and field being filled, for the message when they disagree.
     fn shape(&mut self, db: &mut Db, fact: Fact, ty: TyId, viewer: Viewer, at: (&str, &str)) -> Value {
-        let kind = db.types.kind(ty).clone();
+        let kind = db.types.kind(ty);
         match (fact, kind) {
             (Fact::Int(value), TyKind::Prim(prim)) if is_integer(prim) => {
                 Value::Scalar { ty, bits: truncate(value, prim) }
@@ -199,7 +199,7 @@ impl Reflection {
                 Value::Info(self.info(db, of, viewer))
             }
             (Fact::List(items), TyKind::Ref { to, .. }) if matches!(db.types.kind(to), TyKind::Slice(_)) => {
-                let TyKind::Slice(elem) = db.types.kind(to).clone() else { unreachable!("matched as a slice") };
+                let TyKind::Slice(elem) = db.types.kind(to) else { unreachable!("matched as a slice") };
                 let items = items
                     .into_iter()
                     .map(|item| self.shape(db, item, elem, viewer, at))
@@ -215,7 +215,7 @@ impl Reflection {
                     .find(|(variant, _)| db.name(*variant) == name)
                     .map(|&(_, value)| value)
                     .unwrap_or_else(|| panic!("core's `{}.{}` has no variant `{name}`", at.0, at.1));
-                let TyKind::Prim(backing) = db.types.kind(backing).clone() else {
+                let TyKind::Prim(backing) = db.types.kind(backing) else {
                     unreachable!("an enum is backed by an integer")
                 };
                 Value::Scalar { ty, bits: truncate(value, backing) }
@@ -243,7 +243,7 @@ impl Reflection {
 /// The core `TypeInfo` union.
 pub fn type_info_ty(db: &mut Db) -> TyId {
     let def = core_item(db, "TypeInfo");
-    db.types.intern(TyKind::Named { def, args: Box::new([]) })
+    db.types.intern(TyKind::Named { def, args: List::EMPTY })
 }
 
 /// The item `name` at the root of `core`.
@@ -260,7 +260,7 @@ pub fn core_item(db: &mut Db, name: &str) -> DefId {
 /// The names and types of the fields of a core struct or union, which
 /// take no arguments, in declaration order.
 pub fn declared_fields(db: &mut Db, ty: TyId) -> Vec<(String, TyId)> {
-    let TyKind::Named { def, .. } = db.types.kind(ty).clone() else {
+    let TyKind::Named { def, .. } = db.types.kind(ty) else {
         unreachable!("core reflection types are declared")
     };
     let fields = match db.adt(def).kind.clone() {
@@ -274,7 +274,7 @@ pub fn declared_fields(db: &mut Db, ty: TyId) -> Vec<(String, TyId)> {
 }
 
 fn is_prim(db: &Db, ty: TyId, prim: Prim) -> bool {
-    *db.types.kind(ty) == TyKind::Prim(prim)
+    db.types.kind(ty) == TyKind::Prim(prim)
 }
 
 fn is_integer(prim: Prim) -> bool {
@@ -287,7 +287,7 @@ fn is_integer(prim: Prim) -> bool {
 /// `value` as the bits of an integer of type `prim`: two's complement cut
 /// to its width, then zero-extended to 64.
 fn truncate(value: i64, prim: Prim) -> u64 {
-    let (size, _, _) = prims::prim(prim).expect("integers have a layout");
+    let size = prims::prim(prim).expect("integers have a layout").0.layout.size;
     match size {
         8 => value as u64,
         _ => (value as u64) & ((1u64 << (size * 8)) - 1),

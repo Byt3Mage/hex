@@ -13,7 +13,8 @@
 //! - the return place;
 //! - a place behind a reference, which the caller or the heap can see;
 //! - an argument the callee keeps: for a body, a parameter whose own
-//!   address escapes in that body (`escaping_params`); for an intrinsic,
+//!   address escapes in that body (`escaping_params`); for a `#[host]`
+//!   function, which has no body, every argument; for an intrinsic,
 //!   the positions `tables::intrinsic_stores` lists; for a call through a
 //!   function value or a vtable, every argument.
 //!
@@ -65,6 +66,13 @@ pub fn placement(db: &mut Db, body: &Body) -> Vec<Home> {
 /// For each parameter of the instance's body, whether what the caller
 /// passed for it may be kept past the call. Computed by `Db::escaping_params`.
 pub fn escaping_params(db: &mut Db, id: InstanceId) -> Rc<[bool]> {
+    // The embedder writes a `#[host]` function, so it may keep anything.
+    if let instance::Item::Def(def) = db.instances.get(id).item
+        && db.def(def).kind == crate::resolve::DefKind::Fn
+        && db.fn_sig(def).attrs.host
+    {
+        return assume_escaping(db, id);
+    }
     let body = db.mir_body(id);
     let flow = Flow::run(db, &body);
     (0..body.arg_count)
@@ -72,8 +80,9 @@ pub fn escaping_params(db: &mut Db, id: InstanceId) -> Rc<[bool]> {
         .collect()
 }
 
-/// The parameters of a body that calls itself, directly or through others,
-/// before the answer is known: all of them are kept, to be safe.
+/// Every parameter kept: the answer for a body that calls itself, directly
+/// or through others, before the answer is known, and for a `#[host]`
+/// function.
 pub fn assume_escaping(db: &mut Db, id: InstanceId) -> Rc<[bool]> {
     let count = instance::signature(db, id).0.len();
     vec![true; count].into()
@@ -109,7 +118,7 @@ impl Flow {
                         let held = flow.rvalue(db, body, value, &mut changed);
                         let dest_ty = types::place_ty(db, body, dest).expect("lowered places are valid");
                         if holds_addresses(db, dest_ty) {
-                            flow.store(dest, held, &mut changed);
+                            flow.store(body, dest, held, &mut changed);
                         }
                     }
                 }
@@ -125,7 +134,7 @@ impl Flow {
     /// The addresses `value` may hold, marking escapes its calls cause.
     fn rvalue(&mut self, db: &mut Db, body: &Body, value: &Rvalue, changed: &mut bool) -> Vec<Local> {
         match value {
-            Rvalue::Ref { place, .. } | Rvalue::SubSlice { place, .. } => self.address(place, changed),
+            Rvalue::Ref { place, .. } | Rvalue::SubSlice { place, .. } => self.address(body, place, changed),
             Rvalue::Use(o) | Rvalue::Unary(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Coerce(_, o, _) => {
                 self.operand(db, body, o)
             }
@@ -169,9 +178,9 @@ impl Flow {
     /// The addresses a reference to `place` holds: the place's own local
     /// when it is held by value there, or what the reference it is reached
     /// through holds.
-    fn address(&mut self, place: &Place, changed: &mut bool) -> Vec<Local> {
+    fn address(&mut self, body: &Body, place: &Place, changed: &mut bool) -> Vec<Local> {
         let Base::Local(local) = place.base else { return Vec::new() };
-        match place.proj.contains(&Proj::Deref) {
+        match body.projs(*place).contains(&Proj::Deref) {
             true => self.holds[local.index()].clone(),
             false => {
                 if !self.borrowed[local.index()] {
@@ -197,9 +206,9 @@ impl Flow {
     }
 
     /// Stores addresses into `dest`.
-    fn store(&mut self, dest: &Place, held: Vec<Local>, changed: &mut bool) {
+    fn store(&mut self, body: &Body, dest: &Place, held: Vec<Local>, changed: &mut bool) {
         match dest.base {
-            Base::Local(local) if !dest.proj.contains(&Proj::Deref) => {
+            Base::Local(local) if !body.projs(*dest).contains(&Proj::Deref) => {
                 let slot = &mut self.holds[local.index()];
                 for address in held {
                     if !slot.contains(&address) {
@@ -232,10 +241,10 @@ impl Flow {
 
 /// Whether a value of type `ty` can hold the address of a local: it is or
 /// contains a reference or a raw pointer, directly or in a captured value.
-/// A `Vec` or `String` holds only the address of its heap buffer, and
+/// A `vec` or `string` holds only the address of its heap buffer, and
 /// anything stored there has already escaped.
 fn holds_addresses(db: &mut Db, ty: TyId) -> bool {
-    match db.types.kind(ty).clone() {
+    match db.types.kind(ty) {
         TyKind::Ref { .. } | TyKind::Raw(_) => true,
         TyKind::Optional(inner) | TyKind::Array(inner, _) | TyKind::Slice(inner) => holds_addresses(db, inner),
         TyKind::Named { def, .. }

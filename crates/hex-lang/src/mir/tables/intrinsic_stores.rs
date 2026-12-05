@@ -4,34 +4,55 @@
 //! decide whether a local whose address reaches such an argument must live
 //! on the heap.
 //!
-//! An intrinsic not listed keeps nothing: it only reads its arguments, or
-//! copies bytes out of them, or gives back a result made from them, which
-//! the analysis follows like any other value.
+//! An intrinsic that keeps nothing only reads its arguments, or copies
+//! bytes out of them, or gives back a result made from them, which the
+//! analysis follows like any other value.
 //!
-//! # How to add a row
+//! # How to add an intrinsic here
 //!
-//! When a new intrinsic stores one of its arguments somewhere that lives
-//! past the call, add a row naming the intrinsic and the positions of those
-//! arguments, counting from 0.
+//! `stores` names every intrinsic. Give a new one an arm with the
+//! positions of the arguments it stores somewhere that lives past the
+//! call, or add it to the arm that keeps nothing.
 
 use crate::sema::tables::intrinsics::Intrinsic;
 
-#[rustfmt::skip]
-const STORES: &[(Intrinsic, &[usize])] = &[
-    // intrinsic              arguments kept
-    (Intrinsic::Alloc,        &[0]),
-    (Intrinsic::Replace,      &[1]),
-    (Intrinsic::Swap,         &[0, 1]),
-    (Intrinsic::VecPush,      &[1]),
-    (Intrinsic::VecInsert,    &[2]),
-    (Intrinsic::VecAppend,    &[1]),
-    (Intrinsic::VecExtend,    &[1]),
-];
-
-/// The positions of the arguments `which` may keep past the call.
+/// The positions of the arguments `which` may keep past the call,
+/// counting from 0. The match names every intrinsic, so a new one does not
+/// compile until this stage says what it keeps.
 pub fn stores(which: Intrinsic) -> &'static [usize] {
-    STORES
-        .iter()
-        .find(|(intrinsic, _)| *intrinsic == which)
-        .map_or(&[], |&(_, kept)| kept)
+    match which {
+        Intrinsic::Alloc => &[0],
+        Intrinsic::Replace => &[1],
+        Intrinsic::Swap => &[0, 1],
+        // The elements behind `src` are copied to wherever `dst` refers.
+        Intrinsic::Copy => &[1],
+        Intrinsic::Vec
+        | Intrinsic::String
+        | Intrinsic::WrappingAdd
+        | Intrinsic::WrappingSub
+        | Intrinsic::WrappingMul
+        | Intrinsic::WrappingNeg
+        | Intrinsic::TypeInfo
+        | Intrinsic::TypeName
+        | Intrinsic::SizeOf
+        | Intrinsic::AlignOf
+        | Intrinsic::AnyTypeInfo
+        | Intrinsic::AnyRef
+        | Intrinsic::AnyMut
+        | Intrinsic::AllocN
+        | Intrinsic::Read
+        | Intrinsic::StrUnchecked
+        | Intrinsic::OutOfBounds
+        | Intrinsic::CharBoundary
+        | Intrinsic::SliceLen
+        | Intrinsic::VecLen
+        | Intrinsic::VecCapacity
+        | Intrinsic::VecIsEmpty
+        | Intrinsic::StringLen
+        | Intrinsic::StrLen
+        | Intrinsic::StrAsBytes
+        | Intrinsic::F32ToBits
+        | Intrinsic::F64ToBits
+        | Intrinsic::CharFromU32 => &[],
+    }
 }

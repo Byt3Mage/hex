@@ -40,15 +40,15 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         | ExprKind::Unary { operand: base, .. } => f(Child::Expr(*base)),
         ExprKind::Call { callee, inferred, args } => {
             f(Child::Expr(*callee));
-            for &arg in inferred.iter().flatten() {
+            for &arg in ast.list_or_empty(*inferred) {
                 f(Child::Expr(arg));
             }
-            for &arg in args {
+            for &arg in ast.list(*args) {
                 f(Child::Expr(arg));
             }
         }
         ExprKind::Builtin { args, .. } | ExprKind::Array(args) => {
-            for &arg in args {
+            for &arg in ast.list(*args) {
                 f(Child::Expr(arg));
             }
         }
@@ -65,13 +65,13 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         }
         ExprKind::StructLit { ty, fields } => {
             opt(&mut f, *ty);
-            for field in fields {
+            for field in ast.list(*fields) {
                 match field {
                     FieldInit::Named { value, .. } | FieldInit::Positional(value) => f(Child::Expr(*value)),
                 }
             }
         }
-        ExprKind::Range { start, end, .. } => {
+        ExprKind::Range { start, end, is_count: _, inclusive: _ } => {
             opt(&mut f, *start);
             opt(&mut f, *end);
         }
@@ -85,7 +85,7 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         }
         ExprKind::Match { scrutinee, arms } => {
             f(Child::Expr(*scrutinee));
-            for arm in arms {
+            for arm in ast.list(*arms) {
                 opt(&mut f, arm.guard);
                 f(Child::Expr(arm.body));
             }
@@ -100,31 +100,31 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         }
         ExprKind::Break { value, .. } | ExprKind::Return(value) => opt(&mut f, *value),
         ExprKind::Closure { params, ret, body } => {
-            for param in params {
+            for param in ast.list(*params) {
                 opt(&mut f, param.ty);
             }
             opt(&mut f, *ret);
             f(Child::Expr(*body));
         }
         ExprKind::FnType { params, ret } => {
-            for &param in params {
+            for &param in ast.list(*params) {
                 f(Child::Expr(param));
             }
             opt(&mut f, *ret);
         }
         ExprKind::StructType { fields } | ExprKind::UnionType { fields } => {
-            for field in fields {
+            for field in ast.list(*fields) {
                 opt(&mut f, field.ty);
             }
         }
         ExprKind::EnumType { backing, variants } => {
             opt(&mut f, *backing);
-            for variant in variants {
+            for variant in ast.list(*variants) {
                 opt(&mut f, variant.value);
             }
         }
         ExprKind::TypeType { bounds } => {
-            for &bound in bounds.iter().flatten() {
+            for &bound in ast.list_or_empty(*bounds) {
                 f(Child::Expr(bound));
             }
         }
@@ -158,7 +158,9 @@ mod tests {
         let tokens = tokenize(&src).expect("small source").tokens;
         let out = parse(&src, &tokens, &mut interner);
         assert!(out.errors.is_empty(), "{:?}", out.errors);
-        let ItemKind::Fn(decl) = &out.ast[out.ast.root[0]].kind else { panic!("not a function") };
+        let ItemKind::Fn(decl) = &out.ast[out.ast.list(out.ast.root)[0]].kind else {
+            panic!("not a function")
+        };
         let tail = decl
             .body
             .as_ref()

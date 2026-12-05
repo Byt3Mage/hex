@@ -5,9 +5,9 @@
 //! An address names an object and a byte offset in it, packed in one word
 //! the way a pointer is stored in memory: the object's index plus one in
 //! the high 32 bits and the offset in the low 32. Address 0 is no object,
-//! which is how `null` and an empty `Vec`'s missing buffer are written.
+//! which is how `null` and an empty `vec`'s missing buffer are written.
 
-use crate::{mir::instance::InstanceId, sema::ty::TyId};
+use crate::sema::ty::TyId;
 
 /// An object's position in `Memory::objects`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,14 +47,19 @@ impl Address {
 pub enum ObjectKind {
     /// A local of one call.
     Local,
-    /// An object from `@alloc` or a `Vec` buffer.
+    /// An object from `@alloc` or a `vec` buffer.
     Heap,
     /// A string literal, a constant's value or a `TypeInfo`: never
     /// written after it is built.
     Static,
-    /// The vtable of `ty` seen as an `any(..)`. Its bytes are empty: what
-    /// it holds lives here instead.
-    Vtable { ty: TyId, methods: Box<[InstanceId]> },
+    /// The vtable of `ty` seen as `any`, which is `any(X)` or the bare
+    /// `any` (`mir::vtable`). Its bytes are empty: what it holds lives here
+    /// instead.
+    Vtable {
+        ty: TyId,
+        any: TyId,
+        words: Box<[crate::mir::vtable::Word]>,
+    },
 }
 
 /// What the bytes of an object hold, so a constant's result can be
@@ -64,7 +69,7 @@ pub enum ObjectTy {
     /// One value of this type, at offset 0.
     Value(TyId),
     /// Values of `elem` back to back, after a count word when `header`
-    /// is set: a `Vec` buffer has one, a reflected slice does not.
+    /// is set: a `vec` buffer has one, a reflected slice does not.
     Elements { elem: TyId, header: bool },
     /// Bytes that hold no address: a string's text, a scratch object, or
     /// nothing at all.

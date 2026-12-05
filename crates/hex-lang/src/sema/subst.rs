@@ -1,5 +1,5 @@
 //! Substitution: replacing generic parameters with the arguments a use
-//! supplies. Checking `Vec(int)` against `struct Vec(T: type)`, matching an
+//! supplies. Checking `vec(int)` against `struct vec(T: type)`, matching an
 //! impl, and calling a generic function all read a declaration written in
 //! terms of its parameters and need it in terms of the arguments.
 //!
@@ -18,13 +18,14 @@ use super::{
     errors::SemaErrorKind,
     poly::{Atom, ComptimeTerm, Poly, PolyOp},
     predicates, traits,
-    ty::{Arg, Fold, GenericId, TraitRef, TyId, TyKind},
+    ty::{Arg, Fold, GenericId, List, PolyId, TraitRef, TyId, TyKind, Types, fold_args, fold_kind, fold_trait_ref},
 };
 use crate::{
     comptime::ConstError,
     db::Db,
     diagnostics::Diagnostic,
     mir::instance::{Instance, Item},
+    resolve::DefId,
 };
 
 /// The arguments given for some generic parameters. Parameters without an
@@ -51,6 +52,17 @@ impl Subst {
         Subst::default()
     }
 
+    /// The substitution giving the generic parameters of `owner`, in
+    /// order, the values `args`: what turns a declared struct's fields into
+    /// those of `owner(args)`.
+    pub fn of_params(types: &Types, owner: DefId, args: List<Arg>) -> Subst {
+        let mut subst = Subst::new();
+        for (index, &arg) in types.list(args).iter().enumerate() {
+            subst.insert(GenericId { owner, index: index as u32 }, arg);
+        }
+        subst
+    }
+
     /// Sets the argument for `param`, replacing any earlier one.
     pub fn insert(&mut self, param: GenericId, arg: Arg) {
         match self.pairs.iter_mut().find(|(p, _)| *p == param) {
@@ -59,8 +71,8 @@ impl Subst {
         }
     }
 
-    pub fn get(&self, param: GenericId) -> Option<&Arg> {
-        self.pairs.iter().find(|(p, _)| *p == param).map(|(_, arg)| arg)
+    pub fn get(&self, param: GenericId) -> Option<Arg> {
+        self.pairs.iter().find(|(p, _)| *p == param).map(|&(_, arg)| arg)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -96,12 +108,12 @@ impl Subst {
         apply.fold_ty(ty)
     }
 
-    pub fn trait_ref(&self, db: &mut Db, trait_ref: &TraitRef) -> TraitRef {
+    pub fn trait_ref(&self, db: &mut Db, trait_ref: TraitRef) -> TraitRef {
         if self.is_empty() {
-            return trait_ref.clone();
+            return trait_ref;
         }
         let mut apply = Apply { db, subst: self, bad_value: false };
-        let out = trait_ref.fold(&mut apply);
+        let out = fold_trait_ref(trait_ref, &mut apply);
         // A trait's own value arguments are not inside any type.
         if apply.bad_value {
             self.overflowed.set(true);
@@ -109,10 +121,10 @@ impl Subst {
         out
     }
 
-    pub fn arg(&self, db: &mut Db, arg: &Arg) -> Arg {
+    pub fn arg(&self, db: &mut Db, arg: Arg) -> Arg {
         let mut apply = Apply { db, subst: self, bad_value: false };
         let out = match arg {
-            Arg::Ty(ty) => Arg::Ty(apply.fold_ty(*ty)),
+            Arg::Ty(ty) => Arg::Ty(apply.fold_ty(ty)),
             Arg::Value(value) => Arg::Value(apply.fold_value(value)),
         };
         if apply.bad_value {
@@ -131,11 +143,15 @@ struct Apply<'a> {
 }
 
 impl Fold for Apply<'_> {
+    fn types(&mut self) -> &mut Types {
+        &mut self.db.types
+    }
+
     fn fold_ty(&mut self, ty: TyId) -> TyId {
-        let kind = self.db.types.kind(ty).clone();
+        let kind = self.db.types.kind(ty);
         if let TyKind::Param(param) = kind {
             return match self.subst.get(param) {
-                Some(Arg::Ty(arg)) => *arg,
+                Some(Arg::Ty(arg)) => arg,
                 // A value given for a type parameter was reported where
                 // the argument was written.
                 Some(Arg::Value(_)) => TyId::ERROR,
@@ -145,41 +161,43 @@ impl Fold for Apply<'_> {
         // `bad_value` tracks this type's own values; the outer type's flag
         // is put back afterwards.
         let outer = std::mem::replace(&mut self.bad_value, false);
-        let folded = kind.fold(self);
+        let folded = fold_kind(kind, self);
         let bad = std::mem::replace(&mut self.bad_value, outer);
         if bad {
             self.subst.overflowed.set(true);
             return TyId::ERROR;
         }
-        if let TyKind::Assoc { of, args, item } = &folded {
+        if let TyKind::Assoc { of, args, item } = folded {
             // Resolve the associated type now that its base may be known.
-            if let Some(found) = traits::assoc_of(self.db, *of, args, *item) {
+            if let Some(found) = traits::assoc_of(self.db, of, args, item) {
                 return found;
             }
         }
-        if let TyKind::Call { def, args } = &folded {
+        if let TyKind::Call { def, args } = folded {
             // Run the type function now that its arguments may be known.
-            if let Some(found) = crate::comptime::type_call(self.db, *def, args) {
+            if let Some(found) = self.db.type_call(def, args) {
                 return found;
             }
         }
-        if let TyKind::Named { def, args } = &folded
-            && let Some(failed) = predicates::check(self.db, *def, args, None)
+        if let TyKind::Named { def, args } = folded
+            && let Some(failed) = predicates::check(self.db, def, args, None)
         {
             self.db.late_diagnostic(failed);
         }
         self.db.types.intern(folded)
     }
 
-    fn fold_value(&mut self, value: &Poly) -> Poly {
-        let value_of = |param| match self.subst.get(param) {
-            Some(Arg::Value(arg)) => Some(arg.clone()),
+    fn fold_value(&mut self, value: PolyId) -> PolyId {
+        let types = &self.db.types;
+        let subst = self.subst;
+        let value_of = |param| match subst.get(param) {
+            Some(Arg::Value(arg)) => Some(types.poly(arg).clone()),
             _ => None,
         };
-        let Some(replaced) = value.subst(value_of) else {
+        let Some(replaced) = types.poly(value).subst(value_of) else {
             self.report_failure(value);
             self.bad_value = true;
-            return value.clone();
+            return value;
         };
         let mut failed = false;
         let computed = replaced.map_atoms(&mut |atom| match atom {
@@ -191,10 +209,10 @@ impl Fold for Apply<'_> {
             _ => None,
         });
         match computed {
-            Some(computed) if !failed => computed,
+            Some(computed) if !failed => self.db.types.intern_poly(computed),
             _ => {
                 self.bad_value = true;
-                value.clone()
+                value
             }
         }
     }
@@ -205,17 +223,19 @@ impl Apply<'_> {
     /// this substitution, such as `N / D` with `D := 0`, where it is
     /// written. An overflow outside any opaque term is reported by the
     /// caller, which knows where the arguments were written.
-    fn report_failure(&mut self, value: &Poly) {
-        let value_of = |param| match self.subst.get(param) {
-            Some(Arg::Value(arg)) => Some(arg.clone()),
+    fn report_failure(&mut self, value: PolyId) {
+        let types = &self.db.types;
+        let subst = self.subst;
+        let value_of = |param| match subst.get(param) {
+            Some(Arg::Value(arg)) => Some(types.poly(arg).clone()),
             _ => None,
         };
-        let Some((term, lhs, rhs)) = value.failing_op(value_of) else { return };
+        let Some((term, lhs, rhs)) = types.poly(value).failing_op(value_of) else { return };
         let Some((file, span)) = term.at else { return };
         let what = self.db.sources.get(file).text[span.range()].to_string();
         let (lhs, rhs) = (
-            crate::sema::display::show_value(self.db, &lhs),
-            crate::sema::display::show_value(self.db, &rhs),
+            crate::sema::display::show_poly(self.db, &lhs),
+            crate::sema::display::show_poly(self.db, &rhs),
         );
         let computed = format!("{lhs} {} {rhs}", term.op.symbol());
         let reason = match term.op {
@@ -232,15 +252,8 @@ impl Apply<'_> {
     /// depend on parameters, and its value once they are concrete. `None`
     /// when computing it fails; the error is kept with the database.
     fn comptime_term(&mut self, term: &ComptimeTerm) -> Option<Poly> {
-        let args: Box<[Arg]> = term
-            .args
-            .iter()
-            .map(|arg| match arg {
-                Arg::Ty(ty) => Arg::Ty(self.fold_ty(*ty)),
-                Arg::Value(value) => Arg::Value(self.fold_value(value)),
-            })
-            .collect();
-        let params = params_of(self.db, &args);
+        let args = fold_args(term.args, self);
+        let params = params_of(self.db, self.db.types.list(args));
         if !params.is_empty() {
             return Some(Poly::comptime(ComptimeTerm {
                 key: term.key,
@@ -253,7 +266,7 @@ impl Apply<'_> {
             .instances
             .intern(Instance { item: Item::Comptime(term.key), args });
         match self.db.const_eval(id).as_ref().clone() {
-            Ok(value) => Some(crate::comptime::as_argument(self.db, value)),
+            Ok(value) => Some(self.db.as_argument(value)),
             Err(ConstError::Error(diagnostic)) => {
                 self.subst.fail(self.db, diagnostic);
                 None
@@ -265,45 +278,35 @@ impl Apply<'_> {
 
 /// The generic parameters `args` mention, each once.
 pub fn params_of(db: &Db, args: &[Arg]) -> Vec<GenericId> {
-    struct Collect<'a> {
-        db: &'a Db,
-        found: Vec<GenericId>,
+    let mut found = Vec::new();
+    for &arg in args {
+        collect_params(&db.types, arg, &mut found);
     }
-    impl Fold for Collect<'_> {
-        fn fold_ty(&mut self, ty: TyId) -> TyId {
-            match self.db.types.kind(ty) {
-                TyKind::Param(param) if !self.found.contains(param) => self.found.push(*param),
-                kind => {
-                    kind.clone().fold(self);
+    found
+}
+
+/// Adds the generic parameters `arg` mentions to `found`, each once.
+fn collect_params(types: &Types, arg: Arg, found: &mut Vec<GenericId>) {
+    match arg {
+        Arg::Ty(ty) => match types.kind(ty) {
+            TyKind::Param(param) => {
+                if !found.contains(&param) {
+                    found.push(param);
                 }
             }
-            ty
-        }
-
-        fn fold_value(&mut self, value: &Poly) -> Poly {
-            let found = std::cell::RefCell::new(Vec::new());
-            value.mentions(&|param| {
-                found.borrow_mut().push(param);
+            kind => types.each_part(kind, &mut |part| collect_params(types, part, found)),
+        },
+        Arg::Value(value) => {
+            let mentioned = RefCell::new(Vec::new());
+            types.poly(value).mentions(&|param| {
+                mentioned.borrow_mut().push(param);
                 false
             });
-            for param in found.into_inner() {
-                if !self.found.contains(&param) {
-                    self.found.push(param);
+            for param in mentioned.into_inner() {
+                if !found.contains(&param) {
+                    found.push(param);
                 }
             }
-            value.clone()
         }
     }
-    let mut collect = Collect { db, found: Vec::new() };
-    for arg in args {
-        match arg {
-            Arg::Ty(ty) => {
-                collect.fold_ty(*ty);
-            }
-            Arg::Value(value) => {
-                collect.fold_value(value);
-            }
-        }
-    }
-    collect.found
 }

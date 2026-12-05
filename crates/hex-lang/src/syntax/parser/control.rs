@@ -6,7 +6,10 @@ use super::{ParseErrorKind, Parser, Restrictions};
 use crate::{syntax::ast::*, tt};
 
 impl Parser<'_> {
-    pub(super) fn parse_label(&mut self) -> Option<Ident> {
+    /// ```text
+    /// [ ':' IDENT ]
+    /// ```
+    pub(super) fn label(&mut self) -> Option<Ident> {
         if self.at(tt![:]) && (self.nth(1) == tt![ident]) {
             self.advance();
             return Some(self.ident());
@@ -14,10 +17,13 @@ impl Parser<'_> {
         None
     }
 
-    pub(super) fn parse_cond(&mut self) -> Cond {
+    /// ```text
+    /// condition = ( 'let' | 'var' ) pattern '=' expr_ns | expr_ns .
+    /// ```
+    pub(super) fn condition(&mut self) -> Cond {
         if self.at(tt![let]) || self.at(tt![var]) {
             let mutable = self.advance().kind == tt![var];
-            let pat = self.parse_pattern();
+            let pat = self.pattern();
             self.expect(tt![=]);
             let value = self.expr_r(Restrictions::NO_STRUCT);
             return Cond::Let { mutable, pat, value };
@@ -25,45 +31,52 @@ impl Parser<'_> {
         Cond::Expr(self.expr_r(Restrictions::NO_STRUCT))
     }
 
-    pub(super) fn parse_if(&mut self) -> ExprId {
+    /// ```text
+    /// if_expr = 'if' condition block [ 'else' ( if_expr | block ) ] .
+    /// ```
+    pub(super) fn if_expr(&mut self) -> ExprId {
         let start = self.start();
         self.advance();
-        let cond = self.parse_cond();
-        let then = self.parse_block();
+        let cond = self.condition();
+        let then = self.block();
         let otherwise = if self.advance_if(tt![else]) {
             if self.at(tt![if]) {
-                Some(self.parse_if())
+                Some(self.if_expr())
             } else {
                 let block_start = self.start();
-                let block = self.parse_block();
-                Some(self.expr(ExprKind::Block(block), self.span_from(block_start)))
+                let block = self.block();
+                Some(self.new_expr(ExprKind::Block(block), self.span_from(block_start)))
             }
         } else {
             None
         };
-        self.expr(ExprKind::If { cond, then, otherwise }, self.span_from(start))
+        self.new_expr(ExprKind::If { cond, then, otherwise }, self.span_from(start))
     }
 
-    pub(super) fn parse_match(&mut self) -> ExprId {
+    /// ```text
+    /// match_expr = 'match' expr_ns '{' { pattern [ 'if' expr ] '=>' ( block | expr ) [ ',' ] } '}' .
+    /// ```
+    pub(super) fn match_expr(&mut self) -> ExprId {
         let start = self.start();
         self.advance();
         let scrutinee = self.expr_r(Restrictions::NO_STRUCT);
-        let mut arms = Vec::new();
+        let at = self.ast.begin::<MatchArm>();
         if self.expect(tt!['{']) {
             while !self.at(tt!['}']) && !self.at(tt![eof]) {
                 let before = self.pos;
                 let arm_start = self.start();
-                let pat = self.parse_pattern();
-                let guard = if self.advance_if(tt![if]) { Some(self.parse_expr()) } else { None };
+                let pat = self.pattern();
+                let guard = if self.advance_if(tt![if]) { Some(self.expr()) } else { None };
                 self.expect(tt![=>]);
                 let body = if self.at(tt!['{']) {
                     let block_start = self.start();
-                    let block = self.parse_block();
-                    self.expr(ExprKind::Block(block), self.span_from(block_start))
+                    let block = self.block();
+                    self.new_expr(ExprKind::Block(block), self.span_from(block_start))
                 } else {
-                    self.parse_expr()
+                    self.expr()
                 };
-                arms.push(MatchArm { pat, guard, body, span: self.span_from(arm_start) });
+                let span = self.span_from(arm_start);
+                self.ast.push(MatchArm { pat, guard, body, span });
                 if !self.advance_if(tt![,]) && !self.at(tt!['}']) && !self.is_block_like(body) {
                     self.error_expected("`,`");
                     self.recover_stmt();
@@ -74,59 +87,68 @@ impl Parser<'_> {
             }
             self.expect(tt!['}']);
         }
-        self.expr(ExprKind::Match { scrutinee, arms }, self.span_from(start))
+        let arms = self.ast.finish(at);
+        self.new_expr(ExprKind::Match { scrutinee, arms }, self.span_from(start))
     }
 
-    pub(super) fn parse_loop(&mut self, start: u32, label: Option<Ident>) -> ExprId {
+    /// ```text
+    /// loop_expr = [ IDENT ':' ] ( 'while' condition block | 'for' pattern 'in' expr_ns block | 'loop' block ) .
+    /// ```
+    pub(super) fn loop_expr(&mut self, start: u32, label: Option<Ident>) -> ExprId {
         let kind = match self.peek() {
             tt![while] => {
                 self.advance();
-                let cond = self.parse_cond();
-                let body = self.parse_block();
+                let cond = self.condition();
+                let body = self.block();
                 ExprKind::While { label, cond, body }
             }
             tt![for] => {
                 self.advance();
-                let pat = self.parse_pattern();
+                let pat = self.pattern();
                 self.expect(tt![in]);
                 let iter = self.expr_r(Restrictions::NO_STRUCT);
-                let body = self.parse_block();
+                let body = self.block();
                 ExprKind::For { label, pat, iter, body }
             }
             _ => {
                 self.advance();
-                let body = self.parse_block();
+                let body = self.block();
                 ExprKind::Loop { label, body }
             }
         };
-        self.expr(kind, self.span_from(start))
+        self.new_expr(kind, self.span_from(start))
     }
 
-    pub(super) fn parse_closure(&mut self) -> ExprId {
+    /// ```text
+    /// closure = '|' [ closure_param { ',' closure_param } ] '|' ( ':' prefix_expr block | expr ) .
+    /// ```
+    pub(super) fn closure(&mut self) -> ExprId {
         let start = self.start();
         self.advance();
-        let mut params = Vec::new();
+        let at = self.ast.begin::<Param>();
         while !self.at(tt![|]) && !self.at(tt![eof]) {
-            params.push(self.parse_param(true));
+            let value = self.param(true);
+            self.ast.push(value);
             if !self.advance_if(tt![,]) {
                 break;
             }
         }
+        let params = self.ast.finish(at);
         self.expect(tt![|]);
-        let ret = self.parse_ret_type(Restrictions::NO_STRUCT);
+        let ret = self.ret_type(Restrictions::NO_STRUCT);
         let body = if ret.is_some() {
             if self.at(tt!['{']) {
                 let block_start = self.start();
-                let block = self.parse_block();
-                self.expr(ExprKind::Block(block), self.span_from(block_start))
+                let block = self.block();
+                self.new_expr(ExprKind::Block(block), self.span_from(block_start))
             } else {
                 let span = self.token().span;
                 self.error(ParseErrorKind::ClosureReturnNeedsBlock, span);
-                self.parse_expr()
+                self.expr()
             }
         } else {
-            self.parse_expr()
+            self.expr()
         };
-        self.expr(ExprKind::Closure { params, ret, body }, self.span_from(start))
+        self.new_expr(ExprKind::Closure { params, ret, body }, self.span_from(start))
     }
 }

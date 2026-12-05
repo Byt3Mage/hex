@@ -27,7 +27,7 @@ use std::{
     rc::Rc,
 };
 
-use super::ty::{Arg, GenericId};
+use super::ty::{Arg, GenericId, List};
 use crate::{comptime::statics::StaticId, mir::instance::ComptimeExpr, source::FileId, syntax::span::Span};
 
 /// One factor of a monomial.
@@ -96,7 +96,7 @@ impl Ord for OpTerm {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ComptimeTerm {
     pub key: ComptimeExpr,
-    pub args: Box<[Arg]>,
+    pub args: List<Arg>,
     pub params: Box<[GenericId]>,
 }
 

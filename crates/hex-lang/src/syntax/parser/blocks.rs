@@ -3,41 +3,50 @@
 //! items declared inside the block. This module also decides where a
 //! statement that starts with a block-like expression ends.
 
-use super::{ItemContext, Parser, Restrictions};
+use super::{ItemContext, Parser, Restrictions, dispatch, items::ITEMS};
 use crate::{syntax::ast::*, tt};
 
 impl Parser<'_> {
     /// True when the tokens at the cursor start an item rather than an
-    /// expression, e.g. `struct Name` versus the anonymous type `struct {`.
+    /// expression: attributes, `pub`, or a keyword in `items::ITEMS`, which
+    /// for a `named` row must be followed by its name (`struct Name`, not
+    /// the type `struct {`). An `enum` may put its backing type first, as
+    /// in `enum(u8) Name`.
     pub(super) fn at_block_item(&self) -> bool {
-        match self.peek() {
-            tt![#] | tt![pub] | tt![trait] | tt![impl] | tt![const] | tt![use] | tt![mod] => true,
-            tt![fn] | tt![struct] | tt![union] => self.nth(1) == tt![ident],
-            tt![enum] => {
-                if self.nth(1) == tt![ident] {
-                    return true;
-                }
-                if self.nth(1) != tt!['('] {
-                    return false;
-                }
-                let mut depth: u32 = 0;
-                let mut n = 1;
-                loop {
-                    match self.nth(n) {
-                        tt!['('] => depth += 1,
-                        tt![')'] => {
-                            depth -= 1;
-                            if depth == 0 {
-                                return self.nth(n + 1) == tt![ident];
-                            }
-                        }
-                        tt![eof] => return false,
-                        _ => {}
+        if self.at(tt![#]) || self.at(tt![pub]) {
+            return true;
+        }
+        match dispatch::rule(&ITEMS, self.peek()) {
+            Some(rule) if rule.named => self.name_follows(),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Whether the keyword at the cursor is followed by a name, possibly
+    /// after one parenthesized group.
+    fn name_follows(&self) -> bool {
+        if self.nth(1) == tt![ident] {
+            return true;
+        }
+        if self.nth(1) != tt!['('] {
+            return false;
+        }
+        let mut depth: u32 = 0;
+        let mut n = 1;
+        loop {
+            match self.nth(n) {
+                tt!['('] => depth += 1,
+                tt![')'] => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return self.nth(n + 1) == tt![ident];
                     }
-                    n += 1;
                 }
+                tt![eof] => return false,
+                _ => {}
             }
-            _ => false,
+            n += 1;
         }
     }
 
@@ -69,24 +78,36 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn parse_block_like(&mut self) -> ExprId {
+    /// ```text
+    /// block_like = block | 'unsafe' block | if_expr | match_expr | loop_expr
+    ///            | 'comptime' ( if_expr | loop_expr | block ) .
+    /// ```
+    pub(super) fn block_like(&mut self) -> ExprId {
         if self.at(tt![comptime]) {
             let start = self.start();
             self.advance();
-            let operand = self.parse_primary(Restrictions::NONE);
+            let operand = self.primary(Restrictions::NONE);
             let span = self.span_from(start);
-            return self.expr(ExprKind::Unary { op: UnOp::Comptime, operand }, span);
+            return self.new_expr(ExprKind::Unary { op: UnOp::Comptime, operand }, span);
         }
-        self.parse_primary(Restrictions::NONE)
+        self.primary(Restrictions::NONE)
     }
 
-    pub(super) fn parse_block(&mut self) -> Block {
+    /// ```text
+    /// block     = '{' { statement } [ expr ] '}' .
+    /// statement = ';' | item | let_stmt | block_like [ ';' ] | expr ';' .
+    /// ```
+    pub(super) fn block(&mut self) -> Block {
         let start = self.start();
-        let mut stmts = Vec::new();
         let mut tail = None;
         if !self.expect(tt!['{']) {
-            return Block { stmts, tail, span: self.span_from(start) };
+            return Block {
+                stmts: List::default(),
+                tail,
+                span: self.span_from(start),
+            };
         }
+        let at = self.ast.begin::<StmtId>();
         loop {
             if self.at(tt!['}']) || self.at(tt![eof]) {
                 break;
@@ -97,18 +118,21 @@ impl Parser<'_> {
             let before = self.pos;
             let stmt_start = self.start();
             if self.at_block_item() {
-                if let Some(item) = self.parse_item(ItemContext::Block) {
+                if let Some(item) = self.item(ItemContext::Block) {
                     let span = self.span_from(stmt_start);
-                    stmts.push(self.stmt(StmtKind::Item(item), span));
+                    let value = self.new_stmt(StmtKind::Item(item), span);
+                    self.ast.push(value);
                 }
             } else if self.at(tt![let]) || self.at(tt![var]) {
-                stmts.push(self.parse_let());
+                let value = self.let_stmt();
+                self.ast.push(value);
             } else {
                 let block_like = self.at_block_like();
-                let expr = if block_like { self.parse_block_like() } else { self.parse_expr() };
+                let expr = if block_like { self.block_like() } else { self.expr() };
                 if self.advance_if(tt![;]) {
                     let span = self.span_from(stmt_start);
-                    stmts.push(self.stmt(StmtKind::Expr { expr, semi: true }, span));
+                    let value = self.new_stmt(StmtKind::Expr { expr, semi: true }, span);
+                    self.ast.push(value);
                 } else if self.at(tt!['}']) {
                     tail = Some(expr);
                     break;
@@ -118,27 +142,32 @@ impl Parser<'_> {
                         self.recover_stmt();
                     }
                     let span = self.span_from(stmt_start);
-                    stmts.push(self.stmt(StmtKind::Expr { expr, semi: false }, span));
+                    let value = self.new_stmt(StmtKind::Expr { expr, semi: false }, span);
+                    self.ast.push(value);
                 }
             }
             if self.pos == before {
                 self.advance();
             }
         }
+        let stmts = self.ast.finish(at);
         self.expect(tt!['}']);
         Block { stmts, tail, span: self.span_from(start) }
     }
 
-    pub(super) fn parse_let(&mut self) -> StmtId {
+    /// ```text
+    /// let_stmt = ( 'let' | 'var' ) pattern [ ':' type ] [ '=' expr ] ';' .
+    /// ```
+    pub(super) fn let_stmt(&mut self) -> StmtId {
         let start = self.start();
         let mutable = self.advance().kind == tt![var];
-        let pat = self.parse_pattern();
-        let ty = if self.advance_if(tt![:]) { Some(self.parse_type()) } else { None };
-        let value = if self.advance_if(tt![=]) { Some(self.parse_expr()) } else { None };
+        let pat = self.pattern();
+        let ty = if self.advance_if(tt![:]) { Some(self.ty()) } else { None };
+        let value = if self.advance_if(tt![=]) { Some(self.expr()) } else { None };
         if !self.expect(tt![;]) {
             self.recover_stmt();
         }
         let span = self.span_from(start);
-        self.stmt(StmtKind::Let { mutable, pat, ty, value }, span)
+        self.new_stmt(StmtKind::Let { mutable, pat, ty, value }, span)
     }
 }

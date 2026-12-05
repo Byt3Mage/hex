@@ -9,35 +9,34 @@ mod disassemble;
 #[cfg(feature = "alloc")]
 pub use disassemble::disassemble;
 
+pub mod abi;
 mod error;
 mod host;
 mod instruction;
-mod native;
 mod program;
 mod value;
 mod verify;
 
 #[cfg(test)]
-mod data_tests;
+mod tests;
 
 pub use error::*;
-pub use host::{Flow, Host, HostCtx, Syscode};
+pub use host::{Ctx, Flow, Host, NativeFn, Syscode};
 pub use instruction::*;
-pub use native::{NativeCtx, NativeFn, NativeOutcome};
 pub use program::*;
 pub use value::{AsWord, word};
 pub use verify::{VerifyError, VerifyErrorKind, scratch_len};
 
-/// Budget value that will not run out in practice.
+/// Budget word that will not run out in practice.
 pub const UNLIMITED_BUDGET: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
-pub enum RunOutcome {
+pub enum RunOutcome<V> {
     /// HALT or top-level RET. Returns are in registers.
     Completed,
     /// A syscall suspended execution. Resumable: call run() again.
-    Suspended,
+    Suspended(V),
     /// The execution budget reached zero at a backward jump or call.
     /// The pc still points at that instruction. Resumable: add budget
     /// with `set_budget` and call run() again.
@@ -258,7 +257,7 @@ pub fn run<B: Budget, H: Host>(
     set: ModuleSet<'_>,
     host: &mut H,
     memory: &mut [u8],
-) -> Result<RunOutcome, Error> {
+) -> Result<RunOutcome<H::Suspend>, Error> {
     // A tail call to a host function suspended last time: complete its return.
     if core::mem::take(vm.pending_return) {
         if *vm.frame_top == 0 {
@@ -338,7 +337,7 @@ pub fn run<B: Budget, H: Host>(
         macro_rules! trap {
             ($fault:expr) => {{
                 let fault: Trap = $fault;
-                trap!(fault_to_value(fault), fault)
+                trap!(fault_to_word(fault), fault)
             }};
             ($thrown:expr, $uncaught:expr) => {{
                 // Evaluated once, in the faulting frame, before any frame is popped.
@@ -478,21 +477,19 @@ pub fn run<B: Budget, H: Host>(
                         }
                     }
                     FnType::Host { syscode } => {
-                        let ctx = HostCtx::new(vm.registers, memory, base, func.narg, func.nret);
-                        match host.syscall(syscode, ctx)? {
+                        match host.syscall(
+                            syscode,
+                            Ctx::new(vm.registers, memory, base, func.narg, func.nret),
+                        )? {
                             Flow::Continue => {}
-                            Flow::Suspend => return Ok(RunOutcome::Suspended),
+                            Flow::Suspend(v) => return Ok(RunOutcome::Suspended(v)),
                             Flow::Trap(f) => trap!(f),
                         }
                     }
-                    FnType::Native { ptr } => {
-                        let max = func.narg.max(func.nret) as usize;
-                        let window = &mut vm.registers[base..(base + max)];
-                        match ptr(NativeCtx { window, memory }) {
-                            NativeOutcome::Continue => {}
-                            NativeOutcome::Trap(f) => trap!(f),
-                        }
-                    }
+                    FnType::Native { ptr } => match ptr(Ctx::new(vm.registers, memory, base, func.narg, func.nret)) {
+                        Flow::Continue => {}
+                        Flow::Trap(f) => trap!(f),
+                    },
                     FnType::Extern { .. } => {
                         return Err(Error::ExternTarget { module: callee_mod, function: callee_id });
                     }
@@ -521,26 +518,24 @@ pub fn run<B: Budget, H: Host>(
                         }
                     }
                     FnType::Host { syscode } => {
-                        let ctx = HostCtx::new(vm.registers, memory, base, func.narg, func.nret);
-                        match host.syscall(syscode, ctx)? {
+                        match host.syscall(
+                            syscode,
+                            Ctx::new(vm.registers, memory, base, func.narg, func.nret),
+                        )? {
                             Flow::Continue => pop_frame!(RunOutcome::Completed),
-                            Flow::Suspend => {
+                            Flow::Suspend(v) => {
                                 // The tail call replaced this frame, so resuming
                                 // must return from it rather than continue in it.
                                 *vm.pending_return = true;
-                                return Ok(RunOutcome::Suspended);
+                                return Ok(RunOutcome::Suspended(v));
                             }
                             Flow::Trap(f) => trap!(f),
                         }
                     }
-                    FnType::Native { ptr } => {
-                        let max = func.narg.max(func.nret) as usize;
-                        let window = &mut vm.registers[base..(base + max)];
-                        match ptr(NativeCtx { window, memory }) {
-                            NativeOutcome::Continue => pop_frame!(RunOutcome::Completed),
-                            NativeOutcome::Trap(f) => trap!(f),
-                        }
-                    }
+                    FnType::Native { ptr } => match ptr(Ctx::new(vm.registers, memory, base, func.narg, func.nret)) {
+                        Flow::Continue => pop_frame!(RunOutcome::Completed),
+                        Flow::Trap(f) => trap!(f),
+                    },
                     FnType::Extern { .. } => {
                         return Err(Error::ExternTarget { module: callee_mod, function: callee_id });
                     }
@@ -948,7 +943,10 @@ pub fn run<B: Budget, H: Host>(
 
             // Terminators
             Opcode::RET => pop_frame!(RunOutcome::Completed),
-            Opcode::THROW => trap!(vm.get_reg::<word>(inst::a(i)), Trap::UncaughtThrow),
+            Opcode::THROW => {
+                let thrown = vm.get_reg::<word>(inst::a(i));
+                trap!(thrown, Trap::UncaughtThrow(thrown))
+            }
             Opcode::UNREACHABLE => trap!(Trap::Unreachable),
             Opcode::HALT => return Ok(RunOutcome::Completed),
 
@@ -959,14 +957,14 @@ pub fn run<B: Budget, H: Host>(
 }
 
 #[inline]
-fn fault_to_value(f: Trap) -> word {
+fn fault_to_word(f: Trap) -> word {
     match f {
-        Trap::UncaughtThrow => 0,
         Trap::DivisionByZero => 1,
         Trap::MemoryOOB => 2,
         Trap::StackOverflow => 3,
         Trap::Unreachable => 4,
         Trap::Abort(c) => 0x100 | (c as u64),
+        Trap::UncaughtThrow(thrown) => thrown,
     }
     .into_word()
 }

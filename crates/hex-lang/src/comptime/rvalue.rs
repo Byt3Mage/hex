@@ -15,6 +15,7 @@ use crate::{
         Callee, Operand, Rvalue,
         instance::{Instance, Item},
         types,
+        vtable::{self, Word},
     },
     sema::{
         coerce::{Coercion, Pointee},
@@ -52,7 +53,8 @@ impl Machine<'_> {
                 let at = self.place(frame, place)?;
                 let mut bytes = at.addr.0.to_le_bytes().to_vec();
                 if is_unsized(self.db, at.ty) {
-                    bytes.extend_from_slice(&at.meta.to_le_bytes());
+                    let words = crate::layout::meta_words(self.db, at.ty) as u64;
+                    bytes.extend_from_slice(self.memory.read(at.meta_at, 8 * words));
                 }
                 Ok(bytes)
             }
@@ -152,7 +154,7 @@ impl Machine<'_> {
             Coercion::WrapOptional => Ok(self.optional(to, Some(&value))),
             Coercion::ClosureToFn => {
                 let from = self.operand_ty(frame, a);
-                let TyKind::Closure { id, args, .. } = self.db.types.kind(from).clone() else {
+                let TyKind::Closure { id, args, .. } = self.db.types.kind(from) else {
                     unreachable!("only a closure converts to a function")
                 };
                 let instance = self.db.instances.intern(Instance { item: Item::Closure(id), args });
@@ -164,12 +166,26 @@ impl Machine<'_> {
                 let from = self.operand_ty(frame, a);
                 let from = referent(self, from);
                 match pointee {
-                    Pointee::Same | Pointee::ForgetTraits => Ok(value),
+                    Pointee::Same => Ok(value),
+                    Pointee::Upcast => {
+                        let (from_any, to_any) = (from, referent(self, to));
+                        let mut bytes = value[..8].to_vec();
+                        for route in vtable::upcast_routes(self.db, from_any, to_any) {
+                            let at = self.route(&value, &route);
+                            bytes.extend_from_slice(&at.0.to_le_bytes());
+                        }
+                        Ok(bytes)
+                    }
                     Pointee::ArrayToSlice => {
-                        let TyKind::Array(_, len) = self.db.types.kind(from).clone() else {
+                        let TyKind::Array(_, len) = self.db.types.kind(from) else {
                             unreachable!("an array converts to a slice")
                         };
-                        let len = len.as_constant().expect("array lengths are concrete") as u64;
+                        let len = self
+                            .db
+                            .types
+                            .poly(len)
+                            .as_constant()
+                            .expect("array lengths are concrete") as u64;
                         Ok(self.fat(addr, len))
                     }
                     Pointee::VecToSlice | Pointee::StringToStr => {
@@ -178,9 +194,11 @@ impl Machine<'_> {
                     }
                     Pointee::ToAny => {
                         let any = referent(self, to);
-                        let vtable = self.vtable(from, any);
                         let mut bytes = value;
-                        bytes.extend_from_slice(&vtable.0.to_le_bytes());
+                        for part in vtable::parts(self.db, any) {
+                            let at = self.vtable(from, part);
+                            bytes.extend_from_slice(&at.0.to_le_bytes());
+                        }
                         Ok(bytes)
                     }
                 }
@@ -225,14 +243,15 @@ impl Machine<'_> {
                 }
                 function.instance
             }
-            Callee::Dynamic { method, object } => {
+            Callee::Dynamic { route, slot, object } => {
                 let object = self.operand(frame, object)?;
-                let vtable = Address(word(&object[8..16]));
-                let ObjectKind::Vtable { methods, .. } = &self.memory.object(vtable.object().expect("a vtable")).kind
-                else {
-                    unreachable!("an `&any` carries a vtable")
+                let at = self.route(&object, route);
+                let ObjectKind::Vtable { words, .. } = &self.memory.object(at.object().expect("a vtable")).kind else {
+                    unreachable!("an `&any` carries vtables")
                 };
-                let method = methods[*method as usize];
+                let Word::Method(method) = words[*slot as usize] else {
+                    unreachable!("a dynamic call's slot holds a method")
+                };
                 args.push(object[..8].to_vec());
                 method
             }
@@ -269,15 +288,20 @@ impl Machine<'_> {
         }
     }
 
-    /// Where the elements of an array, a slice, a `str`, a `Vec` or a
-    /// `String` at `addr` start, how many there are, and the size of one.
+    /// Where the elements of an array, a slice, a `str`, a `vec` or a
+    /// `string` at `addr` start, how many there are, and the size of one.
     /// A slice or `str` is reached through a reference, whose length is
-    /// `meta`. A `Vec` without a buffer gives the empty object's address,
-    /// so a reference made from it is never 0.
+    /// `meta`. A `vec` is its buffer's address and length, then the number
+    /// of elements in use.
     pub(super) fn elements(&mut self, addr: Address, ty: TyId, meta: u64) -> (Address, u64, u64) {
-        match self.db.types.kind(ty).clone() {
+        match self.db.types.kind(ty) {
             TyKind::Array(elem, len) => {
-                let len = len.as_constant().expect("array lengths are concrete") as u64;
+                let len = self
+                    .db
+                    .types
+                    .poly(len)
+                    .as_constant()
+                    .expect("array lengths are concrete") as u64;
                 (addr, len, self.size(elem))
             }
             TyKind::Slice(elem) => (addr, meta, self.size(elem)),
@@ -285,12 +309,11 @@ impl Machine<'_> {
             _ => {
                 let stride = match types::element(self.db, ty) {
                     Some(elem) => self.size(elem),
-                    // `String` holds bytes.
+                    // `string` holds bytes.
                     None => 1,
                 };
-                let buf = Address(self.memory.read_word(addr, 8));
-                let len = self.memory.read_word(addr.plus(8), 8);
-                let data = if buf == Address::NULL { self.empty } else { buf.plus(8) };
+                let data = Address(self.memory.read_word(addr, 8));
+                let len = self.memory.read_word(addr.plus(16), 8);
                 (data, len, stride)
             }
         }
@@ -314,25 +337,44 @@ impl Machine<'_> {
         id
     }
 
-    /// The vtable of `ty` seen as the `any(..)` type `any`, built once.
+    /// The vtable of `ty` seen as `any`, which is `any(X)` or the bare
+    /// `any`, built once. Its supertrait words name `any(Y)`, whose vtable
+    /// is built when a route first loads it.
     pub(super) fn vtable(&mut self, ty: TyId, any: TyId) -> Address {
         if let Some(&addr) = self.vtables.get(&(ty, any)) {
             return addr;
         }
-        let table = crate::mir::mono::vtable(self.db, ty, any);
-        let object = self
-            .memory
-            .alloc(0, ObjectKind::Vtable { ty, methods: table.methods }, ObjectTy::Bytes);
+        let table = vtable::vtable(self.db, ty, any);
+        let kind = ObjectKind::Vtable { ty, any, words: table.words };
+        let object = self.memory.alloc(0, kind, ObjectTy::Bytes);
         let addr = Address::new(object, 0);
         self.vtables.insert((ty, any), addr);
         addr
+    }
+
+    /// The vtable `route` reaches from the reference to `any(..)` whose
+    /// bytes are `object`.
+    fn route(&mut self, object: &[u8], route: &vtable::Route) -> Address {
+        let part = (8 * (1 + route.part)) as usize;
+        let mut at = Address(word(&object[part..(part + 8)]));
+        for &slot in route.loads.iter() {
+            let ObjectKind::Vtable { ty, words, .. } = &self.memory.object(at.object().expect("a vtable")).kind else {
+                unreachable!("an `&any` carries vtables")
+            };
+            let (ty, Word::Super(sup)) = (*ty, &words[slot as usize]) else {
+                unreachable!("a route loads supertrait vtables")
+            };
+            let sup = *sup;
+            at = self.vtable(ty, sup);
+        }
+        at
     }
 }
 
 /// What a reference type points at.
 fn referent(machine: &Machine, ty: TyId) -> TyId {
     match machine.db.types.kind(ty) {
-        TyKind::Ref { to, .. } => *to,
+        TyKind::Ref { to, .. } => to,
         other => unreachable!("a reference is converted, not {other:?}"),
     }
 }

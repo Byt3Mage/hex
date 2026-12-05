@@ -13,9 +13,10 @@ fn homes(src: &str, name: &str) -> Vec<String> {
     let (mut db, package) = app(src);
     assert!(db.diagnostics(package).is_empty(), "{src}");
     let def = item(&mut db, package, name);
-    let id = db
-        .instances
-        .intern(Instance { item: Item::Def(def), args: Box::new([]) });
+    let id = db.instances.intern(Instance {
+        item: Item::Def(def),
+        args: crate::sema::ty::List::EMPTY,
+    });
     let body = db.mir_body(id);
     let resolution = db.resolve_def(def);
     let homes = placement(&mut db, &body);
@@ -45,7 +46,7 @@ fn borrows_that_stay_inside_use_the_shadow_stack() {
     );
     // Neither `len` nor `pass` keeps the reference it is given.
     assert_eq!(
-        homes("fn f(): int { let v: Vec(int) = Vec::new(); v.len() }", "f"),
+        homes("fn f(): int { let v: vec(int) = vec::new(); v.len() }", "f"),
         ["v: Stack"]
     );
     assert_eq!(
@@ -62,7 +63,7 @@ fn borrows_that_outlive_the_call_use_the_heap() {
         ["x: Heap"]
     );
     assert_eq!(
-        homes("fn f(v: &mut Vec(&int)) { let x = 1; v.push(&x); }", "f"),
+        homes("fn f(v: &mut vec(&int)) { let x = 1; v.push(&x); }", "f"),
         ["v: Register", "x: Heap"]
     );
     // A reference stored in a local that escapes escapes with it.

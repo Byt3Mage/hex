@@ -15,14 +15,13 @@
 
 use crate::{
     db::Db,
-    resolve::{DefResolution, PatRes},
     sema::{
         items::AdtKind,
         subst::Subst,
-        thir::{Tables, Value},
-        ty::{Field, GenericId, Prim, TyId, TyKind},
+        thir::{TExprKind, TPatId, TPatKind, Thir},
+        ty::{Field, Prim, TyId, TyKind},
     },
-    syntax::ast::*,
+    syntax::ast::Lit,
 };
 
 /// A constructor: one way a value of a type can be built.
@@ -55,11 +54,11 @@ enum Pat {
 /// An example of a value that `pats` all miss, written as a pattern, or
 /// `None` when every value of `ty` matches one of them. `ty` must be fully
 /// resolved.
-pub fn missing(db: &mut Db, ast: &Ast, res: &DefResolution, body: &Tables, pats: &[PatId], ty: TyId) -> Option<String> {
+pub fn missing(db: &mut Db, thir: &Thir, pats: &[TPatId], ty: TyId) -> Option<String> {
     if db.types.contains_error(ty) {
         return None;
     }
-    let mut cx = Cx { db, ast, res, body };
+    let mut cx = Cx { db, thir };
     let rows: Vec<Vec<Pat>> = pats.iter().map(|&pat| vec![cx.lower(pat, ty)]).collect();
     let witness = cx.useful(&rows, &[Pat::Wild], &[ty])?;
     Some(cx.show(&witness[0], ty))
@@ -67,90 +66,58 @@ pub fn missing(db: &mut Db, ast: &Ast, res: &DefResolution, body: &Tables, pats:
 
 struct Cx<'a> {
     db: &'a mut Db,
-    ast: &'a Ast,
-    res: &'a DefResolution,
-    body: &'a Tables,
+    thir: &'a Thir,
 }
 
 impl Cx<'_> {
     // ---------------------------------------------------------------------
     // Reducing patterns
 
-    fn lower(&mut self, pat: PatId, ty: TyId) -> Pat {
-        let kind = &self.ast[pat].kind;
-        match kind {
-            PatKind::Wild | PatKind::Error => return Pat::Wild,
-            PatKind::Bind { .. } => {
-                return match self.res.pats.get(&pat) {
-                    Some(PatRes::Const(_)) => Pat::Ctor(Ctor::Lit, Vec::new()),
-                    _ => Pat::Wild,
-                };
-            }
-            PatKind::Or(alternatives) => {
-                let alternatives = alternatives.clone();
-                return Pat::Or(alternatives.iter().map(|&a| self.lower(a, ty)).collect());
-            }
-            _ => {}
-        }
-        // Every other pattern looks through references.
-        if let TyKind::Ref { to, .. } = *self.db.types.kind(ty) {
-            return Pat::Ctor(Ctor::Single, vec![self.lower(pat, to)]);
-        }
-        match kind.clone() {
-            PatKind::Lit(expr) => Pat::Ctor(self.literal(expr), Vec::new()),
-            PatKind::Path(expr) => match self.body.values.get(&expr) {
-                Some(Value::Variant { index, .. }) => Pat::Ctor(Ctor::Variant(*index), Vec::new()),
+    /// `pat` as constructors, for a value of type `ty`. The types come from
+    /// `ty`, resolved, rather than from the pattern, whose type may still
+    /// hold inference variables.
+    fn lower(&mut self, pat: TPatId, ty: TyId) -> Pat {
+        match self.thir[pat].kind {
+            TPatKind::Wild | TPatKind::Bind { .. } | TPatKind::Error => Pat::Wild,
+            TPatKind::Or(alternatives) => Pat::Or(
+                self.thir
+                    .list(alternatives)
+                    .iter()
+                    .map(|&a| self.lower(a, ty))
+                    .collect(),
+            ),
+            TPatKind::Deref(inner) => match self.db.types.kind(ty) {
+                TyKind::Ref { to, .. } => Pat::Ctor(Ctor::Single, vec![self.lower(inner, to)]),
+                _ => Pat::Wild,
+            },
+            TPatKind::Value(value) => match self.thir[value].kind {
+                TExprKind::Lit { lit: Lit::Bool(value), .. } => Pat::Ctor(Ctor::Bool(value), Vec::new()),
                 _ => Pat::Ctor(Ctor::Lit, Vec::new()),
             },
-            PatKind::Range { .. } => Pat::Ctor(Ctor::Lit, Vec::new()),
-            PatKind::EnumVariant(name) => match self.variants(ty).iter().position(|v| *v == self.db.name(name.name)) {
-                Some(index) => Pat::Ctor(Ctor::Variant(index as u32), Vec::new()),
-                None => Pat::Wild,
-            },
-            PatKind::Present(inner) => match *self.db.types.kind(ty) {
+            TPatKind::Null => Pat::Ctor(Ctor::Null, Vec::new()),
+            TPatKind::Range { .. } => Pat::Ctor(Ctor::Lit, Vec::new()),
+            TPatKind::EnumVariant(index) => Pat::Ctor(Ctor::Variant(index), Vec::new()),
+            TPatKind::Present(inner) => match self.db.types.kind(ty) {
                 TyKind::Optional(inner_ty) => Pat::Ctor(Ctor::Present, vec![self.lower(inner, inner_ty)]),
                 _ => Pat::Wild,
             },
-            PatKind::Struct { fields, .. } => self.lower_struct(&fields, ty),
-            PatKind::Wild | PatKind::Error | PatKind::Bind { .. } | PatKind::Or(_) => unreachable!("handled above"),
-        }
-    }
-
-    fn lower_struct(&mut self, fields: &[FieldPat], ty: TyId) -> Pat {
-        let Some((layout, union)) = self.fields(ty) else { return Pat::Wild };
-        let positional = layout.iter().any(|(f, _)| matches!(f, Field::Index(_)));
-        let mut subs = vec![Pat::Wild; layout.len()];
-        let mut next = 0;
-        let mut given = None;
-        for field in fields {
-            let (index, sub) = match *field {
-                FieldPat::Named { name, pat } => (layout.iter().position(|(f, _)| *f == Field::Named(name.name)), pat),
-                FieldPat::Positional(pat) if positional => {
-                    next += 1;
-                    (Some(next - 1).filter(|&i| i < layout.len()), pat)
+            TPatKind::Struct { fields } => {
+                let Some((layout, false)) = self.fields(ty) else { return Pat::Wild };
+                let mut subs = vec![Pat::Wild; layout.len()];
+                for field in self.thir.list(fields) {
+                    let index = field.index as usize;
+                    subs[index] = self.lower(field.pat, layout[index].1);
                 }
-                FieldPat::Positional(pat) => match self.ast[pat].kind {
-                    PatKind::Bind { name, .. } => (layout.iter().position(|(f, _)| *f == Field::Named(name.name)), pat),
-                    _ => (None, pat),
-                },
-            };
-            if let Some(index) = index {
-                subs[index] = self.lower(sub, layout[index].1);
-                given = Some(index);
+                Pat::Ctor(Ctor::Single, subs)
             }
-        }
-        match (union, given) {
-            (true, Some(index)) => Pat::Ctor(Ctor::Field(index as u32), vec![subs.swap_remove(index)]),
-            (true, None) => Pat::Wild,
-            (false, _) => Pat::Ctor(Ctor::Single, subs),
-        }
-    }
-
-    fn literal(&self, expr: ExprId) -> Ctor {
-        match self.ast[expr].kind {
-            ExprKind::Lit(Lit::Bool(value)) => Ctor::Bool(value),
-            ExprKind::Lit(Lit::Null) => Ctor::Null,
-            _ => Ctor::Lit,
+            TPatKind::UnionVariant { index, payload } => {
+                let Some((layout, true)) = self.fields(ty) else { return Pat::Wild };
+                let sub = match payload {
+                    Some(payload) => self.lower(payload, layout[index as usize].1),
+                    None => Pat::Wild,
+                };
+                Pat::Ctor(Ctor::Field(index), vec![sub])
+            }
         }
     }
 
@@ -159,7 +126,7 @@ impl Cx<'_> {
 
     /// Every constructor of `ty`, or `None` when it has too many to list.
     fn ctors(&mut self, ty: TyId) -> Option<Vec<Ctor>> {
-        Some(match self.db.types.kind(ty).clone() {
+        Some(match self.db.types.kind(ty) {
             TyKind::Prim(Prim::Bool) => vec![Ctor::Bool(false), Ctor::Bool(true)],
             TyKind::Prim(Prim::Never) => Vec::new(),
             TyKind::Optional(_) => vec![Ctor::Null, Ctor::Present],
@@ -182,7 +149,7 @@ impl Cx<'_> {
 
     /// The types of the parts a constructor of `ty` holds.
     fn arity(&mut self, ty: TyId, ctor: &Ctor) -> Vec<TyId> {
-        match (ctor, self.db.types.kind(ty).clone()) {
+        match (ctor, self.db.types.kind(ty)) {
             (Ctor::Present, TyKind::Optional(inner)) => vec![inner],
             (Ctor::Single, TyKind::Ref { to, .. }) => vec![to],
             (Ctor::Single, _) => self
@@ -200,27 +167,24 @@ impl Cx<'_> {
     /// The fields of a struct or union type, with its arguments filled in,
     /// and whether it is a union.
     fn fields(&mut self, ty: TyId) -> Option<(Vec<(Field, TyId)>, bool)> {
-        match self.db.types.kind(ty).clone() {
+        match self.db.types.kind(ty) {
             TyKind::Named { def, args } => {
                 let (fields, union) = match self.db.adt(def).kind.clone() {
                     AdtKind::Struct(fields) => (fields, false),
                     AdtKind::Union(fields) => (fields, true),
                     AdtKind::Enum { .. } => return None,
                 };
-                let mut subst = Subst::new();
-                for (index, arg) in args.iter().enumerate() {
-                    subst.insert(GenericId { owner: def, index: index as u32 }, arg.clone());
-                }
+                let subst = Subst::of_params(&self.db.types, def, args);
                 Some((fields.iter().map(|&(f, t)| (f, subst.ty(self.db, t))).collect(), union))
             }
-            TyKind::Record { union, fields } => Some((fields.to_vec(), union)),
+            TyKind::Record { union, fields } => Some((self.db.types.list(fields).to_vec(), union)),
             _ => None,
         }
     }
 
     fn is_enum(&mut self, ty: TyId) -> bool {
         match self.db.types.kind(ty) {
-            TyKind::Named { def, .. } => matches!(self.db.adt(*def).kind, AdtKind::Enum { .. }),
+            TyKind::Named { def, .. } => matches!(self.db.adt(def).kind, AdtKind::Enum { .. }),
             TyKind::Enum { .. } => true,
             _ => false,
         }
@@ -228,12 +192,12 @@ impl Cx<'_> {
 
     /// The names of the variants of an enum type, in order.
     fn variants(&mut self, ty: TyId) -> Vec<String> {
-        let variants = match self.db.types.kind(ty).clone() {
+        let variants = match self.db.types.kind(ty) {
             TyKind::Named { def, .. } => match self.db.adt(def).kind.clone() {
                 AdtKind::Enum { variants, .. } => variants,
                 _ => Vec::new(),
             },
-            TyKind::Enum { variants, .. } => variants.to_vec(),
+            TyKind::Enum { variants, .. } => self.db.types.list(variants).to_vec(),
             _ => Vec::new(),
         };
         variants
@@ -345,7 +309,7 @@ impl Cx<'_> {
             }
             Ctor::Variant(index) => format!(".{}", self.variants(ty)[*index as usize]),
             Ctor::Lit => "_".to_string(),
-            Ctor::Single => match *self.db.types.kind(ty) {
+            Ctor::Single => match self.db.types.kind(ty) {
                 TyKind::Ref { to, .. } => self.show(&args[0], to),
                 _ => self.show_struct(args, ty),
             },
@@ -356,7 +320,7 @@ impl Cx<'_> {
                     Field::Named(name) => self.db.name(name).to_string(),
                     Field::Index(i) => i.to_string(),
                 };
-                match *self.db.types.kind(field_ty) {
+                match self.db.types.kind(field_ty) {
                     TyKind::Prim(Prim::Void) => format!(".{{ {name} }}"),
                     _ => format!(".{{ {name}: {} }}", self.show(&args[0], field_ty)),
                 }

@@ -125,7 +125,7 @@ fn classes(db: &Db, ty: TyId) -> &'static [Class] {
         TyKind::Var(_, VarKind::Int) => &[Int],
         TyKind::Var(_, VarKind::Float) => &[Float],
         TyKind::Enum { .. } => &[Enum],
-        TyKind::Named { def, .. } if db.def(*def).kind == DefKind::Enum => &[Enum],
+        TyKind::Named { def, .. } if db.def(def).kind == DefKind::Enum => &[Enum],
         TyKind::Ref { .. } => &[Ref],
         TyKind::Raw(_) => &[Raw],
         _ => &[],
@@ -135,7 +135,7 @@ fn classes(db: &Db, ty: TyId) -> &'static [Class] {
 /// What a reference or raw pointer points at.
 fn pointee(db: &Db, ty: TyId) -> Option<TyId> {
     match db.types.kind(ty) {
-        TyKind::Ref { to, .. } | TyKind::Raw(to) => Some(*to),
+        TyKind::Ref { to, .. } | TyKind::Raw(to) => Some(to),
         _ => None,
     }
 }

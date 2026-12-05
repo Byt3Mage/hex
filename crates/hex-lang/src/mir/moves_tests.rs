@@ -15,12 +15,12 @@ fn move_errors(src: &str) -> Vec<String> {
     out
 }
 
-const S: &str = "struct S { a: Vec(int), b: Vec(int) }";
+const S: &str = "struct S { a: vec(int), b: vec(int) }";
 
 #[test]
 fn moved_values_are_not_used_again() {
     assert_eq!(
-        move_errors("fn f(v: Vec(int)): Vec(int) { let a = v; v }"),
+        move_errors("fn f(v: vec(int)): vec(int) { let a = v; v }"),
         ["`v` is used after it was moved"]
     );
     assert_eq!(move_errors("fn f(x: int): int { let a = x; x }"), Vec::<String>::new());
@@ -33,7 +33,7 @@ fn moved_values_are_not_used_again() {
 #[test]
 fn parts_move_on_their_own() {
     assert_eq!(
-        move_errors(&format!("{S} fn f(s: S): Vec(int) {{ let x = s.a; let y = s.b; x }}")),
+        move_errors(&format!("{S} fn f(s: S): vec(int) {{ let x = s.a; let y = s.b; x }}")),
         Vec::<String>::new()
     );
     assert_eq!(
@@ -42,13 +42,13 @@ fn parts_move_on_their_own() {
     );
     assert_eq!(
         move_errors(&format!(
-            "{S} fn f(s: S): S {{ var t = s; let x = t.a; t.a = Vec::new(); t }}"
+            "{S} fn f(s: S): S {{ var t = s; let x = t.a; t.a = vec::new(); t }}"
         )),
         Vec::<String>::new()
     );
     assert_eq!(
         move_errors(&format!(
-            "{S} fn f(s: S): S {{ var t = s; let u = t; t.a = Vec::new(); u }}"
+            "{S} fn f(s: S): S {{ var t = s; let u = t; t.a = vec::new(); u }}"
         )),
         ["cannot assign to a part of `t` after `t` was moved"]
     );
@@ -57,17 +57,17 @@ fn parts_move_on_their_own() {
 #[test]
 fn nothing_moves_out_of_references_or_elements() {
     assert_eq!(
-        move_errors(&format!("{S} fn f(s: &S): Vec(int) {{ s.a }}")),
+        move_errors(&format!("{S} fn f(s: &S): vec(int) {{ s.a }}")),
         ["cannot move out of a value behind a reference; take it with `@take`, `@replace` or `@swap`"]
     );
     assert_eq!(
-        move_errors("fn f(v: [Vec(int); 2]): Vec(int) { v[0] }"),
-        ["cannot move an element out of an array or `Vec`; take it with `@take`, `@replace` or `@swap`"]
+        move_errors("fn f(v: [vec(int); 2]): vec(int) { v[0] }"),
+        ["cannot move an element out of an array or `vec`; take it with `@take`, `@replace` or `@swap`"]
     );
     // `for` and `++` take the arrays whole and hand out each element once.
     assert_eq!(
         move_errors(
-            "fn f(a: [Vec(int); 1], b: [Vec(int); 1]): [Vec(int); 2] { for v in a ++ [Vec::new()] { } b ++ [Vec::new()] }"
+            "fn f(a: [vec(int); 1], b: [vec(int); 1]): [vec(int); 2] { for v in a ++ [vec::new()] { } b ++ [vec::new()] }"
         ),
         Vec::<String>::new()
     );
@@ -76,15 +76,15 @@ fn nothing_moves_out_of_references_or_elements() {
 #[test]
 fn loops_branches_and_closures_carry_moves() {
     assert_eq!(
-        move_errors("fn f(v: Vec(int)) { var i = 0; while i < 2 { let w = v; i += 1; } }"),
+        move_errors("fn f(v: vec(int)) { var i = 0; while i < 2 { let w = v; i += 1; } }"),
         ["`v` is used after it was moved"]
     );
     assert_eq!(
-        move_errors("fn f(v: Vec(int), c: bool): Vec(int) { if c { let w = v; } v }"),
+        move_errors("fn f(v: vec(int), c: bool): vec(int) { if c { let w = v; } v }"),
         ["`v` is used after it was moved"]
     );
     assert_eq!(
-        move_errors("fn f(v: Vec(int)): Vec(int) { let c = || v.len(); v }"),
+        move_errors("fn f(v: vec(int)): vec(int) { let c = || v.len(); v }"),
         ["`v` is used after it was moved"]
     );
 }
@@ -92,7 +92,7 @@ fn loops_branches_and_closures_carry_moves() {
 #[test]
 fn union_reads_and_generics_move_by_declared_type() {
     assert_eq!(
-        move_errors("union U { v: Vec(int), n: int } fn f(u: U): ?Vec(int) { let a = u.v; let b = u.n; a }"),
+        move_errors("union U { v: vec(int), n: int } fn f(u: U): ?vec(int) { let a = u.v; let b = u.n; a }"),
         ["`u` is used after it was moved"]
     );
     // `T` is move-only inside `dup`, even in the instance where it is `int`.

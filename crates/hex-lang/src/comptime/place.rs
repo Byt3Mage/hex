@@ -3,12 +3,13 @@
 //!
 //! - `Field(i)` adds the field's offset; `Payload(i)` and `Present` add the
 //!   payload's offset, which is 0 for an optional with a null niche;
-//! - `Deref` reads the reference. A reference to a slice, a `str` or an
-//!   `any(..)` is two words, and the second, the length or the vtable,
-//!   travels with the address as `meta`;
-//! - `Index(l)` adds the index times the element's size, after first
-//!   following a `Vec`'s buffer address past the buffer's count word.
-//!   Lowering checks the index first.
+//! - `Deref` reads the reference. A reference to a slice or a `str` adds
+//!   the length, and one to an `any(..)` its vtables
+//!   (`layout::meta_words`); where those words are travels with the
+//!   address, and the first of them as `meta`;
+//! - `Index(l)` adds the index times the element's size. Lowering checks
+//!   the index first, and reaches a `vec`'s elements through its buffer
+//!   field.
 
 use super::{
     Machine,
@@ -27,12 +28,14 @@ use crate::{
 use super::memory::{Address, word};
 
 /// Where a place is: its address and type, and for an unsized place the
-/// second word of the reference that reached it.
+/// words after the address of the reference that reached it: where they
+/// are, and the first of them.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct At {
     pub addr: Address,
     pub ty: TyId,
     pub meta: u64,
+    pub meta_at: Address,
 }
 
 impl Machine<'_> {
@@ -47,14 +50,16 @@ impl Machine<'_> {
                 addr: frame.local(local.index()),
                 ty: frame.body.local(local).ty,
                 meta: 0,
+                meta_at: Address::NULL,
             },
             Base::Const(id) => At {
                 addr: self.const_item(id)?,
                 ty: types::base_ty(self.db, &frame.body, place.base).expect("constants have types"),
                 meta: 0,
+                meta_at: Address::NULL,
             },
         };
-        for &proj in place.proj.iter() {
+        for &proj in frame.body.projs(*place) {
             at = self.project(frame, at, proj)?;
         }
         Ok(at)
@@ -82,23 +87,18 @@ impl Machine<'_> {
                     return self.fail(ComptimeErrorKind::NotAtCompileTime { what });
                 }
                 let target = Address(self.memory.read_word(at.addr, 8));
-                let meta = match is_unsized(self.db, ty) {
-                    true => self.memory.read_word(at.addr.plus(8), 8),
-                    false => 0,
+                let (meta, meta_at) = match is_unsized(self.db, ty) {
+                    true => (self.memory.read_word(at.addr.plus(8), 8), at.addr.plus(8)),
+                    false => (0, Address::NULL),
                 };
-                return Ok(At { addr: target, ty, meta });
+                return Ok(At { addr: target, ty, meta, meta_at });
             }
             Proj::Index(local) => {
                 let index = word(self.memory.read(frame.local(local.index()), 8));
                 let stride = self.size(ty);
-                let start = match self.db.types.kind(at.ty) {
-                    TyKind::Array(..) | TyKind::Slice(_) => at.addr,
-                    // A `Vec`: its buffer is a count word, then the elements.
-                    _ => Address(self.memory.read_word(at.addr, 8)).plus(8),
-                };
-                start.plus(index * stride)
+                at.addr.plus(index * stride)
             }
         };
-        Ok(At { addr, ty, meta: 0 })
+        Ok(At { addr, ty, meta: 0, meta_at: Address::NULL })
     }
 }

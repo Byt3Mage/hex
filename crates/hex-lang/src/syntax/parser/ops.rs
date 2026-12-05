@@ -9,6 +9,10 @@
 //! A row marked `closes_angle` is skipped inside `<...>`, where its token may
 //! instead end the list (`>`, `>=`, `>>`, `>>=`).
 //!
+//! `PREFIX` lists the prefix operators the same way.
+//!
+//! `RANGE` lists the range operators.
+//!
 //! # How to add a binary operator
 //!
 //! 1. Add the token to `TokenKind`, the `tt!` macro and `describe` in
@@ -24,7 +28,10 @@
 //! not here.
 
 use crate::{
-    syntax::{ast::BinOp, token::TokenKind},
+    syntax::{
+        ast::{BinOp, UnOp},
+        token::TokenKind,
+    },
     tt,
 };
 
@@ -99,6 +106,65 @@ pub(super) const COMPOUND: &[CompoundRow] = &[
     CompoundRow { token: tt![<<=], op: BinOp::Shl, closes_angle: false },
     CompoundRow { token: tt![>>=], op: BinOp::Shr, closes_angle: true },
 ];
+
+/// One prefix operator: its token, the token after it when it takes two
+/// (as `*raw` and `&mut` do), and the operator it builds.
+pub(super) struct PrefixRow {
+    pub token: TokenKind,
+    pub then: Option<TokenKind>,
+    pub op: UnOp,
+}
+
+/// The prefix operators of `prefix_expr`. A two-token row comes before the
+/// one-token row it extends, so it is found first. `not` is not here: it
+/// binds looser, at `not_expr`.
+#[rustfmt::skip]
+pub(super) const PREFIX: &[PrefixRow] = &[
+    PrefixRow { token: tt![-],        then: None,          op: UnOp::Neg },
+    PrefixRow { token: tt![~],        then: None,          op: UnOp::BitNot },
+    PrefixRow { token: tt![?],        then: None,          op: UnOp::Optional },
+    PrefixRow { token: tt![*],        then: Some(tt![raw]), op: UnOp::RawPtr },
+    PrefixRow { token: tt![*],        then: None,          op: UnOp::Deref },
+    PrefixRow { token: tt![&],        then: Some(tt![mut]), op: UnOp::RefMut },
+    PrefixRow { token: tt![&],        then: None,          op: UnOp::Ref },
+    PrefixRow { token: tt![try],      then: None,          op: UnOp::Try },
+    PrefixRow { token: tt![comptime], then: None,          op: UnOp::Comptime },
+];
+
+pub(super) struct RangeRow {
+    pub token: TokenKind,
+    pub inclusive: bool,
+    pub count: bool,
+}
+
+#[rustfmt::skip]
+pub(super) const RANGE: &[RangeRow] = & [
+    RangeRow { token: tt![..],   inclusive: false, count: false },
+    RangeRow { token: tt![..=],  inclusive: true,  count: false },
+    RangeRow { token: tt![..+],  inclusive: false, count: true },
+    RangeRow { token: tt![..+=], inclusive: true,  count: true },
+];
+
+/// The prefix operator `token` followed by `next` starts, and how many
+/// tokens it takes.
+pub(super) fn prefix(token: TokenKind, next: TokenKind) -> Option<(UnOp, usize)> {
+    PREFIX
+        .iter()
+        .find(|row| (row.token == token) && row.then.is_none_or(|then| then == next))
+        .map(|row| (row.op, if row.then.is_some() { 2 } else { 1 }))
+}
+
+pub(super) fn range_op(token: TokenKind) -> Option<(bool, bool)> {
+    RANGE
+        .iter()
+        .find(|row| row.token == token)
+        .map(|r| (r.inclusive, r.count))
+}
+
+/// Whether `token` starts a prefix operator.
+pub(super) fn is_prefix(token: TokenKind) -> bool {
+    PREFIX.iter().any(|row| row.token == token)
+}
 
 /// The binary operator `token` builds at `level`, if any. `in_angles` is
 /// true inside `<...>`, where angle-closing tokens are not operators.

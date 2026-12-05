@@ -69,7 +69,7 @@ impl Machine<'_> {
     /// fails for its own arguments (`instance::check`) is refused with
     /// the first of its problems, since nothing else reports it.
     fn refuse_unchecked(&mut self, instance: InstanceId) -> Result<(), ComptimeError> {
-        let data = self.db.instances.get(instance).clone();
+        let data = self.db.instances.get(instance);
         let Some(owner) = data.owner() else { return Ok(()) };
         match data.item {
             // Checked on its own, apart from the body that holds it, which
@@ -87,7 +87,7 @@ impl Machine<'_> {
                     Item::Closure(_) => self
                         .db
                         .instances
-                        .intern(Instance { item: Item::Def(owner), args: data.args.clone() }),
+                        .intern(Instance { item: Item::Def(owner), args: data.args }),
                     _ => instance,
                 };
                 let active = self.db.is_active(QueryFrame::TypedBody(owner))

@@ -111,7 +111,7 @@ define_opcodes! {
     DADDR, // address in the current module's static data
     RET, CALL, TCALL, CALLR, TCALLR, // Return and call ops
     FREF, // module-qualified function reference
-    THROW, // Unwind with a value in register a
+    THROW, // Unwind with a word in register a
     UNREACHABLE, // trap with Trap::Unreachable
     HALT // end program
 }
@@ -127,15 +127,15 @@ pub struct Imm8(u8);
 impl Imm8 {
     /// Construct from any integer, returning None if it doesn't fit -128..=127.
     #[inline(always)]
-    pub const fn from_int(value: i64) -> Option<Self> {
-        if (value >= -128) && (value <= 127) { Some(Self((value + IMM8_BIAS) as u8)) } else { None }
+    pub const fn from_int(word: i64) -> Option<Self> {
+        if (word >= -128) && (word <= 127) { Some(Self((word + IMM8_BIAS) as u8)) } else { None }
     }
 
     /// Try to fit an unsigned constant. Only 0..=127 succeed
     /// (the non-negative half of the i8 range).
     #[inline(always)]
-    pub const fn from_uint(value: u64) -> Option<Self> {
-        if value <= 127 { Some(Self((value as i64 + IMM8_BIAS) as u8)) } else { None }
+    pub const fn from_uint(v: u64) -> Option<Self> {
+        if v <= 127 { Some(Self((v as i64 + IMM8_BIAS) as u8)) } else { None }
     }
 
     /// Biased bits as they sit in the `c` field.
@@ -639,7 +639,7 @@ pub const fn jfge(a: Reg, b: Reg, target: Instruction) -> [Instruction; 2] {
 
 // Memory ops. Address = R[ptr] + off, where `off` is an unsigned byte offset.
 // Loads:  a = dst,   b = ptr, c = off.
-// Stores: a = value, b = ptr, c = off.
+// Stores: a = word, b = ptr, c = off.
 
 /// Load the word at `[ptr + off]`.
 #[inline(always)]
@@ -659,25 +659,25 @@ pub const fn load8u(dst: Reg, ptr: Reg, off: u8) -> Instruction {
     encode_abc(Opcode::LOAD8U, dst, ptr, off as Reg)
 }
 
-/// Load the 16-bit value at `[ptr + off]`, sign-extended.
+/// Load the 16-bit word at `[ptr + off]`, sign-extended.
 #[inline(always)]
 pub const fn load16s(dst: Reg, ptr: Reg, off: u8) -> Instruction {
     encode_abc(Opcode::LOAD16S, dst, ptr, off as Reg)
 }
 
-/// Load the 16-bit value at `[ptr + off]`, zero-extended.
+/// Load the 16-bit word at `[ptr + off]`, zero-extended.
 #[inline(always)]
 pub const fn load16u(dst: Reg, ptr: Reg, off: u8) -> Instruction {
     encode_abc(Opcode::LOAD16U, dst, ptr, off as Reg)
 }
 
-/// Load the 32-bit value at `[ptr + off]`, sign-extended.
+/// Load the 32-bit word at `[ptr + off]`, sign-extended.
 #[inline(always)]
 pub const fn load32s(dst: Reg, ptr: Reg, off: u8) -> Instruction {
     encode_abc(Opcode::LOAD32S, dst, ptr, off as Reg)
 }
 
-/// Load the 32-bit value at `[ptr + off]`, zero-extended.
+/// Load the 32-bit word at `[ptr + off]`, zero-extended.
 #[inline(always)]
 pub const fn load32u(dst: Reg, ptr: Reg, off: u8) -> Instruction {
     encode_abc(Opcode::LOAD32U, dst, ptr, off as Reg)

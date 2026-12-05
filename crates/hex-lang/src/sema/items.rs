@@ -14,7 +14,7 @@ use super::{
     subst::Subst,
     tables::attributes::{self, Attrs},
     traits,
-    ty::{Arg, Field, GenericId, Prim, TraitRef, TyId, TyKind},
+    ty::{Arg, Field, GenericId, List, Prim, TraitRef, TraitRefId, TyId, TyKind},
 };
 use crate::{
     db::Db,
@@ -56,9 +56,9 @@ pub struct GenericParam {
 
 impl GenericParam {
     /// The trait bounds of a type parameter; `None` for a value parameter.
-    pub fn bounds(&self, db: &Db) -> Option<Vec<TraitRef>> {
+    pub fn bounds(&self, db: &Db) -> Option<List<TraitRefId>> {
         match db.types.kind(self.ty) {
-            TyKind::Type(bounds) => Some(bounds.to_vec()),
+            TyKind::Type(bounds) => Some(bounds),
             _ => None,
         }
     }
@@ -134,23 +134,38 @@ pub fn generics(db: &mut Db, def: DefId) -> Rc<Generics> {
     };
     let (params, preds): (Vec<(Ident, Option<ExprId>, Option<u32>)>, &[ExprId]) = match &parsed.ast[item].kind {
         ItemKind::Fn(decl) => {
-            let inferred = decl.generics.iter().map(|g| (g.name, g.kind, None));
+            let inferred = parsed.ast.list(decl.generics).iter().map(|g| (g.name, g.kind, None));
             let comptime = decl
                 .comptime_generics(&parsed.ast)
                 .map(|(position, param, name)| (name, param.ty, Some(position as u32)));
-            (inferred.chain(comptime).collect(), &decl.preds)
+            (inferred.chain(comptime).collect(), parsed.ast.list(decl.preds))
         }
         ItemKind::Impl(decl) => (
-            decl.generics.iter().map(|g| (g.name, g.kind, None)).collect(),
-            &decl.preds,
+            parsed
+                .ast
+                .list(decl.generics)
+                .iter()
+                .map(|g| (g.name, g.kind, None))
+                .collect(),
+            parsed.ast.list(decl.preds),
         ),
         ItemKind::Struct(decl) | ItemKind::Union(decl) => (
-            decl.params.iter().map(|p| (p.name, Some(p.ty), None)).collect(),
-            &decl.preds,
+            parsed
+                .ast
+                .list(decl.params)
+                .iter()
+                .map(|p| (p.name, Some(p.ty), None))
+                .collect(),
+            parsed.ast.list(decl.preds),
         ),
         ItemKind::Trait(decl) => (
-            decl.params.iter().map(|p| (p.name, Some(p.ty), None)).collect(),
-            &decl.preds,
+            parsed
+                .ast
+                .list(decl.params)
+                .iter()
+                .map(|p| (p.name, Some(p.ty), None))
+                .collect(),
+            parsed.ast.list(decl.preds),
         ),
         _ => return Rc::default(),
     };
@@ -202,10 +217,18 @@ pub fn adt(db: &mut Db, def: DefId) -> Rc<Adt> {
     let parsed = lower.ast();
     let item = &parsed.ast[lower.db.def(def).item.expect("types are items")];
     let (kind, def_kind, what) = match &item.kind {
-        ItemKind::Struct(decl) => (AdtKind::Struct(lower.fields(&decl.fields)), DefKind::Struct, "a struct"),
-        ItemKind::Union(decl) => (AdtKind::Union(lower.fields(&decl.fields)), DefKind::Union, "a union"),
+        ItemKind::Struct(decl) => (
+            AdtKind::Struct(lower.fields(parsed.ast.list(decl.fields))),
+            DefKind::Struct,
+            "a struct",
+        ),
+        ItemKind::Union(decl) => (
+            AdtKind::Union(lower.fields(parsed.ast.list(decl.fields))),
+            DefKind::Union,
+            "a union",
+        ),
         ItemKind::Enum(decl) => {
-            let (backing, variants) = lower.enum_parts(decl.backing, &decl.variants);
+            let (backing, variants) = lower.enum_parts(decl.backing, parsed.ast.list(decl.variants));
             (AdtKind::Enum { backing, variants }, DefKind::Enum, "an enum")
         }
         _ => unreachable!("adt is asked only for structs, unions and enums"),
@@ -221,7 +244,7 @@ pub fn trait_def(db: &mut Db, def: DefId) -> Rc<TraitDef> {
     let ItemKind::Trait(decl) = &item.kind else { unreachable!("trait_def is asked only for traits") };
     let supers = match decl.supers {
         Some(expr) => match &parsed.ast[expr].kind {
-            ExprKind::TypeType { bounds } => lower.bounds(bounds.as_deref().unwrap_or(&[])),
+            ExprKind::TypeType { bounds } => lower.bounds(parsed.ast.list_or_empty(*bounds)),
             _ => lower.trait_ref(expr).into_iter().collect(),
         },
         None => Vec::new(),
@@ -284,7 +307,7 @@ pub fn assoc_ty(db: &mut Db, def: DefId) -> Rc<AssocTy> {
 /// is computed whole and compared by what it holds.
 fn param_ty(lower: &mut Lower, kind: Option<ExprId>, comptime_fn_param: bool) -> TyId {
     let Some(kind) = kind else {
-        return lower.db.types.intern(TyKind::Type(Box::new([])));
+        return lower.db.types.intern(TyKind::Type(List::EMPTY));
     };
     let parsed = lower.ast();
     let ty = lower.ty(kind);
@@ -293,7 +316,7 @@ fn param_ty(lower: &mut Lower, kind: Option<ExprId>, comptime_fn_param: bool) ->
     }
     let allowed = match lower.db.types.kind(ty) {
         TyKind::Prim(prim) => prim.is_int() || matches!(prim, Prim::Bool | Prim::Char),
-        TyKind::Named { def, .. } => lower.db.def(*def).kind == DefKind::Enum,
+        TyKind::Named { def, .. } => lower.db.def(def).kind == DefKind::Enum,
         TyKind::Error => true,
         _ => false,
     };
@@ -313,7 +336,7 @@ pub fn param_is_type(db: &mut Db, param: GenericId) -> bool {
     let parsed = db.file_ast(data.file);
     let Some(item) = data.item else { return true };
     let kind = match &parsed.ast[item].kind {
-        ItemKind::Fn(decl) => match decl.generics.get(param.index as usize) {
+        ItemKind::Fn(decl) => match parsed.ast.list(decl.generics).get(param.index as usize) {
             Some(generic) => generic.kind,
             None => {
                 let comptime = (param.index as usize) - decl.generics.len();
@@ -322,9 +345,15 @@ pub fn param_is_type(db: &mut Db, param: GenericId) -> bool {
                     .and_then(|(_, p, _)| p.ty)
             }
         },
-        ItemKind::Impl(decl) => decl.generics.get(param.index as usize).and_then(|g| g.kind),
-        ItemKind::Struct(decl) | ItemKind::Union(decl) => decl.params.get(param.index as usize).map(|p| p.ty),
-        ItemKind::Trait(decl) => decl.params.get(param.index as usize).map(|p| p.ty),
+        ItemKind::Impl(decl) => parsed
+            .ast
+            .list(decl.generics)
+            .get(param.index as usize)
+            .and_then(|g| g.kind),
+        ItemKind::Struct(decl) | ItemKind::Union(decl) => {
+            parsed.ast.list(decl.params).get(param.index as usize).map(|p| p.ty)
+        }
+        ItemKind::Trait(decl) => parsed.ast.list(decl.params).get(param.index as usize).map(|p| p.ty),
         _ => None,
     };
     kind.is_none_or(|kind| matches!(parsed.ast[kind].kind, ExprKind::TypeType { .. }))
@@ -351,7 +380,7 @@ pub fn own_args(db: &mut Db, owner: DefId) -> Vec<Arg> {
             let param = GenericId { owner, index: index as u32 };
             match generics.params[index].is_type(db) {
                 true => Arg::Ty(db.types.intern(TyKind::Param(param))),
-                false => Arg::Value(Poly::param(param)),
+                false => Arg::Value(db.types.intern_poly(Poly::param(param))),
             }
         })
         .collect()
@@ -359,11 +388,12 @@ pub fn own_args(db: &mut Db, owner: DefId) -> Vec<Arg> {
 
 /// Whether the struct or union `def` contains a value of its own type,
 /// directly or through fields, arrays, optionals and tuples, which would
-/// give it no finite size. A reference, a `Vec` or a `String` holds an
+/// give it no finite size. A reference, a `vec` or a `string` holds an
 /// address instead of the value, so containing one of those is fine.
 pub fn contains_itself(db: &mut Db, def: DefId) -> bool {
     let args = own_args(db, def);
-    let ty = db.types.intern(TyKind::Named { def, args: args.into() });
+    let args = db.types.intern_list(&args);
+    let ty = db.types.intern(TyKind::Named { def, args });
     let mut seen = Vec::new();
     field_types(db, ty)
         .into_iter()
@@ -378,7 +408,7 @@ fn reaches(db: &mut Db, target: DefId, ty: TyId, seen: &mut Vec<TyId>) -> bool {
         return false;
     }
     seen.push(ty);
-    match db.types.kind(ty).clone() {
+    match db.types.kind(ty) {
         TyKind::Named { def, .. } if def == target => true,
         TyKind::Array(inner, _) | TyKind::Optional(inner) => reaches(db, target, inner, seen),
         TyKind::Named { .. } | TyKind::Record { .. } => field_types(db, ty)
@@ -389,25 +419,21 @@ fn reaches(db: &mut Db, target: DefId, ty: TyId, seen: &mut Vec<TyId>) -> bool {
 }
 
 /// The field types of a struct, union or tuple type held by value, with
-/// its arguments filled in; none for any other type, and none for `Vec` and
-/// `String`, which hold their contents on the heap.
+/// its arguments filled in; none for any other type.
 fn field_types(db: &mut Db, ty: TyId) -> Vec<TyId> {
-    match db.types.kind(ty).clone() {
+    match db.types.kind(ty) {
         TyKind::Named { def, args } => {
-            if db.adt(def).attrs.intrinsic.is_some() {
-                return Vec::new();
-            }
             let fields = match db.adt(def).kind.clone() {
                 AdtKind::Struct(fields) | AdtKind::Union(fields) => fields,
                 AdtKind::Enum { .. } => return Vec::new(),
             };
             let mut subst = Subst::new();
-            for (index, arg) in args.iter().enumerate() {
-                subst.insert(GenericId { owner: def, index: index as u32 }, arg.clone());
+            for (index, &arg) in db.types.list(args).iter().enumerate() {
+                subst.insert(GenericId { owner: def, index: index as u32 }, arg);
             }
             fields.iter().map(|&(_, field)| subst.ty(db, field)).collect()
         }
-        TyKind::Record { fields, .. } => fields.iter().map(|&(_, field)| field).collect(),
+        TyKind::Record { fields, .. } => db.types.list(fields).iter().map(|&(_, field)| field).collect(),
         _ => Vec::new(),
     }
 }
@@ -417,7 +443,7 @@ fn field_types(db: &mut Db, ty: TyId) -> Vec<TyId> {
 pub fn is_scalar(db: &Db, ty: TyId) -> bool {
     match db.types.kind(ty) {
         TyKind::Prim(prim) => prim.is_int() || matches!(prim, Prim::Bool | Prim::Char),
-        TyKind::Named { def, .. } => db.def(*def).kind == DefKind::Enum,
+        TyKind::Named { def, .. } => db.def(def).kind == DefKind::Enum,
         TyKind::Enum { .. } | TyKind::Error => true,
         _ => false,
     }
@@ -454,7 +480,7 @@ pub fn field_vis(db: &mut Db, def: DefId, index: usize) -> Visibility {
     let data = db.def(def).clone();
     let parsed = db.file_ast(data.file);
     match &parsed.ast[data.item.expect("types are items")].kind {
-        ItemKind::Struct(decl) | ItemKind::Union(decl) => decl.fields[index].vis,
+        ItemKind::Struct(decl) | ItemKind::Union(decl) => parsed.ast.list(decl.fields)[index].vis,
         _ => unreachable!("only structs and unions have declared fields"),
     }
 }
@@ -465,6 +491,23 @@ pub fn field_visible(db: &mut Db, def: DefId, index: usize, from: DefId) -> bool
     let vis = field_vis(db, def, index);
     let module = db.def(def).module;
     crate::resolve::visible(db, vis, module, from)
+}
+
+/// The generic parameters an instance of an item declared in `owner`
+/// gives arguments to, in instance order: those of the impl or trait
+/// `owner` is declared in, the trait's `Self`, then `owner`'s own.
+pub fn instance_params(db: &mut Db, owner: DefId) -> Vec<GenericId> {
+    let mut params = Vec::new();
+    if let Some(parent) = generic_parent(db, owner) {
+        let count = db.generics(parent).params.len();
+        params.extend((0..count).map(|index| GenericId { owner: parent, index: index as u32 }));
+        if db.def(parent).kind == DefKind::Trait {
+            params.push(GenericId { owner: parent, index: GenericId::SELF });
+        }
+    }
+    let count = db.generics(owner).params.len();
+    params.extend((0..count).map(|index| GenericId { owner, index: index as u32 }));
+    params
 }
 
 /// The impl or trait whose generic parameters `def` can use, if `def` is
@@ -494,14 +537,14 @@ pub fn identity_args(db: &mut Db, def: DefId) -> Vec<Arg> {
 
 /// The traits that bound a type parameter. A trait's `Self` is bounded by
 /// the trait itself.
-pub fn param_bounds(db: &mut Db, param: GenericId) -> Vec<TraitRef> {
+pub fn param_bounds(db: &mut Db, param: GenericId) -> List<TraitRefId> {
     if param.index == GenericId::SELF {
         let args = own_args(db, param.owner);
-        return vec![TraitRef {
-            def: param.owner,
-            args: args.into(),
-            assoc: Box::new([]),
-        }];
+        let args = db.types.intern_list(&args);
+        let bound = db
+            .types
+            .intern_trait_ref(TraitRef { def: param.owner, args, assoc: List::EMPTY });
+        return db.types.intern_list(&[bound]);
     }
     let generics = db.generics(param.owner);
     generics
@@ -538,7 +581,7 @@ pub fn child_named(db: &mut Db, parent: DefId, name: Symbol, kind: DefKind) -> O
 /// supertraits, for the type `self_ty` they bound: the trait's
 /// `const name: type`, and the arguments of the bound that declares it.
 /// The first bound that declares the name wins.
-pub fn find_assoc(db: &mut Db, bounds: &[TraitRef], self_ty: TyId, name: Symbol) -> Option<(DefId, Box<[Arg]>)> {
+pub fn find_assoc(db: &mut Db, bounds: List<TraitRefId>, self_ty: TyId, name: Symbol) -> Option<(DefId, List<Arg>)> {
     for bound in traits::elaborate(db, bounds, self_ty) {
         if let Some(item) = child_named(db, bound.def, name, DefKind::Const)
             && is_assoc_type(db, item)
@@ -596,18 +639,18 @@ pub fn head_is_simple(db: &mut Db, impl_def: DefId, self_ty: TyId, param_count: 
         _ => false,
     };
     let as_param = |db: &Db, ty: TyId| match db.types.kind(ty) {
-        TyKind::Param(p) => Some(*p),
+        TyKind::Param(p) => Some(p),
         _ => None,
     };
-    let simple = match db.types.kind(self_ty).clone() {
+    let simple = match db.types.kind(self_ty) {
         TyKind::Error => return true,
         TyKind::Prim(_) => true,
         // Only the bare `any`, which covers every `any(..)` (see `Head::Any`).
         TyKind::Any(traits) => traits.is_empty(),
         TyKind::Ref { to, .. } | TyKind::Raw(to) | TyKind::Optional(to) | TyKind::Slice(to) => claim(as_param(db, to)),
-        TyKind::Named { args, .. } => args.iter().all(|arg| match arg {
-            Arg::Ty(ty) => claim(as_param(db, *ty)),
-            Arg::Value(value) => claim(value.as_param()),
+        TyKind::Named { args, .. } => db.types.list(args).iter().all(|&arg| match arg {
+            Arg::Ty(ty) => claim(as_param(db, ty)),
+            Arg::Value(value) => claim(db.types.poly(value).as_param()),
         }),
         _ => false,
     };

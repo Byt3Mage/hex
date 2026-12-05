@@ -112,15 +112,20 @@ fn enum_variant(subject: Subject) -> (TyId, usize) {
 /// The names and types of every field of a struct, tuple, closure or
 /// union, with the type's arguments filled in.
 fn members(db: &mut Db, ty: TyId) -> Vec<(String, TyId)> {
-    let (types, _) = crate::mir::types::fields(db, ty).expect("described types with fields have fields");
-    let names: Vec<String> = match db.types.kind(ty).clone() {
+    let (types, _) = db.fields(ty).expect("described types with fields have fields");
+    let names: Vec<String> = match db.types.kind(ty) {
         TyKind::Named { def, .. } => match db.adt(def).kind.clone() {
             AdtKind::Struct(declared) | AdtKind::Union(declared) => {
                 declared.iter().map(|&(field, _)| field_name(db, field)).collect()
             }
             AdtKind::Enum { .. } => unreachable!("an enum has no fields"),
         },
-        TyKind::Record { fields, .. } => fields.iter().map(|&(field, _)| field_name(db, field)).collect(),
+        TyKind::Record { fields, .. } => db
+            .types
+            .list(fields)
+            .iter()
+            .map(|&(field, _)| field_name(db, field))
+            .collect(),
         _ => (0..types.len()).map(|index| index.to_string()).collect(),
     };
     names.into_iter().zip(types).collect()
@@ -129,7 +134,7 @@ fn members(db: &mut Db, ty: TyId) -> Vec<(String, TyId)> {
 /// Whether the viewer sees field `index` of `ty`. Only declared structs
 /// and unions have private fields.
 fn listed(db: &mut Db, ty: TyId, index: usize, viewer: Viewer) -> bool {
-    let TyKind::Named { def, .. } = db.types.kind(ty).clone() else { return true };
+    let TyKind::Named { def, .. } = db.types.kind(ty) else { return true };
     match viewer {
         Viewer::Module(module) => items::field_visible(db, def, index, module),
         Viewer::Everywhere => {
@@ -140,8 +145,8 @@ fn listed(db: &mut Db, ty: TyId, index: usize, viewer: Viewer) -> bool {
 
 /// The backing type and the variants of a plain enum.
 fn enum_parts(db: &mut Db, ty: TyId) -> (TyId, Vec<(Symbol, i64)>) {
-    match db.types.kind(ty).clone() {
-        TyKind::Enum { backing, variants } => (backing, variants.to_vec()),
+    match db.types.kind(ty) {
+        TyKind::Enum { backing, variants } => (backing, db.types.list(variants).to_vec()),
         TyKind::Named { def, .. } if db.def(def).kind == DefKind::Enum => match db.adt(def).kind.clone() {
             AdtKind::Enum { backing, variants } => (backing, variants),
             _ => unreachable!("an enum's ADT is an enum"),
@@ -242,47 +247,54 @@ fn variant_value(db: &mut Db, subject: Subject, _: Viewer) -> Fact {
 }
 
 /// The one type inside an array, a slice, an optional, a reference, a raw
-/// pointer or a `Vec`.
+/// pointer or a `vec`.
 fn inner(db: &mut Db, subject: Subject, _: Viewer) -> Fact {
     let ty = whole(subject);
-    let inner = match db.types.kind(ty).clone() {
+    let inner = match db.types.kind(ty) {
         TyKind::Optional(to) | TyKind::Raw(to) | TyKind::Ref { to, .. } => to,
-        _ => crate::mir::types::element(db, ty).expect("an array, a slice or a `Vec` has an element type"),
+        _ => db
+            .element(ty)
+            .expect("an array, a slice or a `vec` has an element type"),
     };
     Fact::Info(inner)
 }
 
 fn array_len(db: &mut Db, subject: Subject, _: Viewer) -> Fact {
-    let TyKind::Array(_, len) = db.types.kind(whole(subject)).clone() else {
+    let TyKind::Array(_, len) = db.types.kind(whole(subject)) else {
         unreachable!("an array is described here")
     };
-    Fact::Int(len.as_constant().expect("array lengths are concrete when reflected"))
+    Fact::Int(
+        db.types
+            .poly(len)
+            .as_constant()
+            .expect("array lengths are concrete when reflected"),
+    )
 }
 
 /// The distance between elements: the element's size.
 fn stride(db: &mut Db, subject: Subject, _: Viewer) -> Fact {
-    let TyKind::Array(elem, _) = db.types.kind(whole(subject)).clone() else {
+    let TyKind::Array(elem, _) = db.types.kind(whole(subject)) else {
         unreachable!("an array is described here")
     };
     Fact::Int(db.layout(elem).size as i64)
 }
 
 fn mutable(db: &mut Db, subject: Subject, _: Viewer) -> Fact {
-    let TyKind::Ref { mutable, .. } = db.types.kind(whole(subject)).clone() else {
+    let TyKind::Ref { mutable, .. } = db.types.kind(whole(subject)) else {
         unreachable!("a reference is described here")
     };
     Fact::Bool(mutable)
 }
 
 fn params(db: &mut Db, subject: Subject, _: Viewer) -> Fact {
-    let TyKind::Fn { params, .. } = db.types.kind(whole(subject)).clone() else {
+    let TyKind::Fn { params, .. } = db.types.kind(whole(subject)) else {
         unreachable!("a function type is described here")
     };
-    Fact::List(params.iter().map(|&param| Fact::Info(param)).collect())
+    Fact::List(db.types.list(params).iter().map(|&param| Fact::Info(param)).collect())
 }
 
 fn ret(db: &mut Db, subject: Subject, _: Viewer) -> Fact {
-    let TyKind::Fn { ret, .. } = db.types.kind(whole(subject)).clone() else {
+    let TyKind::Fn { ret, .. } = db.types.kind(whole(subject)) else {
         unreachable!("a function type is described here")
     };
     Fact::Info(ret)
@@ -290,12 +302,13 @@ fn ret(db: &mut Db, subject: Subject, _: Viewer) -> Fact {
 
 /// Each trait of an `any(..)`, written as in source, such as `Add(int)`.
 fn traits(db: &mut Db, subject: Subject, _: Viewer) -> Fact {
-    let TyKind::Any(traits) = db.types.kind(whole(subject)).clone() else {
+    let TyKind::Any(traits) = db.types.kind(whole(subject)) else {
         unreachable!("an `any` is described here")
     };
+    let traits: Vec<_> = db.types.trait_refs(traits).collect();
     Fact::List(
         traits
-            .iter()
+            .into_iter()
             .map(|trait_ref| Fact::Str(display::show_trait(db, trait_ref)))
             .collect(),
     )

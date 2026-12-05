@@ -70,6 +70,12 @@ macro_rules! tt {
     (..=) => {
         $crate::syntax::token::TokenKind::DotDotEq
     };
+    (..+) => {
+        $crate::syntax::token::TokenKind::DotDotPlus
+    };
+    (..+=) => {
+        $crate::syntax::token::TokenKind::DotDotPlusEq
+    };
     (->) => {
         $crate::syntax::token::TokenKind::Arrow
     };
@@ -388,6 +394,8 @@ pub enum TokenKind {
     Dot,
     DotDot,
     DotDotEq,
+    DotDotPlus,
+    DotDotPlusEq,
     Arrow,
     FatArrow,
     Question,
@@ -548,6 +556,8 @@ impl TokenKind {
             tt![.] => "`.`",
             tt![..] => "`..`",
             tt![..=] => "`..=`",
+            tt![..+] => "`..+`",
+            tt![..+=] => "`..+=`",
             tt![->] => "`->`",
             tt![=>] => "`=>`",
             tt![?] => "`?`",
@@ -731,6 +741,8 @@ mod tests {
     fn tt_macro_maps_syntax_to_kinds() {
         assert_eq!(tt![::], TokenKind::ColonColon);
         assert_eq!(tt![..=], TokenKind::DotDotEq);
+        assert_eq!(tt![..+], TokenKind::DotDotPlus);
+        assert_eq!(tt![..+=], TokenKind::DotDotPlusEq);
         assert_eq!(tt![>>=], TokenKind::ShrEq);
         assert_eq!(tt!['('], TokenKind::LParen);
         assert_eq!(tt![_], TokenKind::Underscore);

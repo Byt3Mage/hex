@@ -1,38 +1,43 @@
 //! The end of a body: what is left to decide once every expression has
 //! been seen. Waiting requirements are decided, literals take their default
 //! types and have their ranges checked, operators get their callees,
-//! patterns are checked for exhaustiveness, and every recorded type is
+//! patterns are checked for exhaustiveness, and every type in the tree is
 //! resolved, with any type still unknown reported once.
 
-use super::Checker;
+use super::{Checker, Decision};
 use crate::{
     resolve::{DefId, DefKind},
     sema::{
         errors::SemaErrorKind,
         exhaust,
         infer::Infer,
-        items,
-        poly::Poly,
-        predicates,
-        thir::{Callee, TypedBody, Value},
+        items, predicates,
+        thir::{Callee, TExprId, TExprKind, TPatId, Thir},
         traits::{self, Answer, Source},
-        ty::{Arg, Fold, Prim, TyId, TyKind, Types},
+        ty::{Arg, Fold, List, PolyId, Prim, TyId, TyKind, Types, fold_kind},
     },
-    syntax::{ast::*, span::Span},
+    syntax::{ast::Lit, span::Span},
 };
 
 impl Checker<'_> {
     /// Finishes the body: decides what is left, gives literals their
     /// default types, checks literal ranges and exhaustiveness, and resolves
-    /// every recorded type.
-    pub(super) fn finish(mut self) -> TypedBody {
+    /// every type in the tree.
+    pub(super) fn finish(mut self) -> Thir {
         self.settle(false);
         self.infer.apply_defaults(&mut self.db.types);
         self.settle(true);
-        self.check_literals();
-        self.decide_operators();
-        self.check_patterns();
-        self.resolve_tables();
+        for decision in std::mem::take(&mut self.decisions) {
+            match decision {
+                Decision::Operator { node, trait_def, method, lhs, args } => {
+                    self.decide_operator(node, trait_def, method, lhs, args)
+                }
+                Decision::Literal { node, value } => self.check_literal(node, value),
+                Decision::Irrefutable(pat) => self.check_irrefutable(pat),
+                Decision::Match { node, scrutinee, arms } => self.check_match(node, scrutinee, &arms),
+            }
+        }
+        self.resolve_tree();
         self.check_predicates();
         self.out
     }
@@ -45,149 +50,133 @@ impl Checker<'_> {
         if !self.out.diagnostics.is_empty() {
             return;
         }
-        let mut uses: Vec<(ExprId, DefId, Box<[Arg]>)> = Vec::new();
-        for frame in &self.out.frames {
-            let tables = &frame.tables;
-            for (&expr, callee) in &tables.calls {
-                if let Callee::Fn { def, args } = callee {
-                    uses.push((expr, *def, args.clone()));
-                }
+        let mut uses: Vec<(Span, DefId, List<Arg>)> = Vec::new();
+        self.out.walk(|node| {
+            if let TExprKind::Fn(Callee::Fn { def, args }) | TExprKind::Call { callee: Callee::Fn { def, args }, .. } =
+                self.out[node].kind
+            {
+                uses.push((self.out[node].span, def, args));
             }
-            // A function that is called is checked at the call.
-            let callees: Vec<ExprId> = tables
-                .calls
-                .keys()
-                .filter_map(|&call| match self.parsed.ast[call].kind {
-                    ExprKind::Call { callee, .. } => Some(callee),
-                    _ => None,
-                })
-                .collect();
-            for (&expr, value) in &tables.values {
-                if let Value::Item(Callee::Fn { def, args }) = value
-                    && !callees.contains(&expr)
-                {
-                    uses.push((expr, *def, args.clone()));
-                }
-            }
-        }
-        uses.sort_by_key(|(expr, _, _)| self.span(*expr).start);
-        for (expr, def, args) in uses {
-            let at = (self.file, self.span(expr));
-            if let Some(failed) = predicates::check(self.db, def, &args, Some(at)) {
+        });
+        uses.sort_by_key(|(span, _, _)| span.start);
+        for (span, def, args) in uses {
+            if let Some(failed) = predicates::check(self.db, def, args, Some((self.file, span))) {
                 self.report(failed);
             }
         }
     }
 
-    /// Reports integer literals that do not fit their type.
-    fn check_literals(&mut self) {
-        for literal in std::mem::take(&mut self.literals) {
-            let ty = self.out.tables(literal.frame).expr_ty[&literal.expr];
-            let TyKind::Prim(prim) = self.kind(ty) else { continue };
-            let Some((min, max)) = int_range(prim) else { continue };
-            let value = i128::from(literal.value);
-            let value = if literal.negative { -value } else { value };
-            if (value < min) || (value > max) {
-                let text = value.to_string();
-                let ty = prim.name().to_string();
-                let span = self.span(literal.expr);
-                self.error(span, SemaErrorKind::LiteralOutOfRange { value: text, ty });
-            }
+    /// Reports the integer literal `node`, of value `value`, when it does
+    /// not fit its type.
+    fn check_literal(&mut self, node: TExprId, value: u64) {
+        let node = &self.out[node];
+        let (ty, span) = (node.ty, node.span);
+        let negative = matches!(node.kind, TExprKind::Lit { lit: Lit::Int(_), negative: true });
+        let TyKind::Prim(prim) = self.kind(ty) else { return };
+        let Some((min, max)) = int_range(prim) else { return };
+        let value = i128::from(value);
+        let value = if negative { -value } else { value };
+        if (value < min) || (value > max) {
+            let text = value.to_string();
+            let ty = prim.name().to_string();
+            self.error(span, SemaErrorKind::LiteralOutOfRange { value: text, ty });
         }
     }
 
-    /// Decides what each overloadable operator calls, now that its operand
-    /// types are known.
-    fn decide_operators(&mut self) {
-        for operator in std::mem::take(&mut self.operators) {
-            let lhs = self.resolved(operator.lhs);
-            let args: Box<[Arg]> = operator.args.iter().map(|a| self.resolve_arg(a)).collect();
-            let name = self.db.interner.intern(operator.method);
-            let Some(method) = items::child_named(self.db, operator.trait_def, name, DefKind::Fn) else {
-                continue;
-            };
-            let callee = match traits::solve(self.db, operator.trait_def, &args, lhs) {
-                Answer::Yes(found) if found.source == Source::Builtin => Callee::Primitive,
-                Answer::Yes(found) => Callee::Trait {
-                    method,
-                    self_ty: lhs,
-                    trait_args: found.trait_args,
-                    args: Box::new([]),
-                },
-                // Already reported as unsatisfied or needing an annotation.
-                Answer::No | Answer::Unknown => continue,
-            };
-            self.out.frames[operator.frame.index()]
-                .tables
-                .calls
-                .insert(operator.expr, callee);
+    /// Decides what the operator `node` calls, now that its operand types
+    /// are known, and sets it on the node.
+    fn decide_operator(&mut self, node: TExprId, trait_def: DefId, method: &str, lhs: TyId, args: List<Arg>) {
+        let lhs = self.resolved(lhs);
+        let args = self.resolve_args(args);
+        let name = self.db.interner.intern(method);
+        let Some(method) = items::child_named(self.db, trait_def, name, DefKind::Fn) else { return };
+        let decided = match traits::solve(self.db, trait_def, args, lhs) {
+            Answer::Yes(found) if found.source == Source::Builtin => Callee::Primitive,
+            Answer::Yes(found) => Callee::Trait {
+                method,
+                self_ty: lhs,
+                trait_args: found.trait_args,
+                args: List::EMPTY,
+            },
+            // Already reported as unsatisfied or needing an annotation.
+            Answer::No | Answer::Unknown => return,
+        };
+        match &mut self.out[node].kind {
+            TExprKind::Unary { callee, .. }
+            | TExprKind::Binary { callee, .. }
+            | TExprKind::CompoundAssign { callee, .. } => *callee = decided,
+            _ => unreachable!("operators are decided for operator nodes"),
         }
     }
 
-    /// Checks that every `match` is exhaustive and every `let`, parameter
-    /// and `for` pattern is irrefutable.
-    fn check_patterns(&mut self) {
-        for check in std::mem::take(&mut self.irrefutable) {
-            let ty = self.resolved(check.ty);
-            let tables = self.out.tables(check.frame);
-            if let Some(missing) = exhaust::missing(self.db, &self.parsed.ast, &self.res, tables, &[check.pat], ty) {
-                let span = self.pat_span(check.pat);
-                self.error(span, SemaErrorKind::RefutablePattern { missing });
-            }
-        }
-        for check in std::mem::take(&mut self.matches) {
-            let ty = self.resolved(check.scrutinee);
-            let pats: Vec<PatId> = check
-                .arms
-                .iter()
-                .filter(|(_, guarded)| !guarded)
-                .map(|&(p, _)| p)
-                .collect();
-            let tables = self.out.tables(check.frame);
-            if let Some(missing) = exhaust::missing(self.db, &self.parsed.ast, &self.res, tables, &pats, ty) {
-                let span = self.span(check.expr);
-                self.error(span, SemaErrorKind::NonExhaustive { missing });
-            }
+    /// Reports the pattern of a `let`, a parameter, a `for` or a `catch`
+    /// binding that does not match every value.
+    fn check_irrefutable(&mut self, pat: TPatId) {
+        let ty = self.out[pat].ty;
+        let ty = self.resolved(ty);
+        if let Some(missing) = exhaust::missing(self.db, &self.out, &[pat], ty) {
+            let span = self.out[pat].span;
+            self.error(span, SemaErrorKind::RefutablePattern { missing });
         }
     }
 
-    /// Replaces every inference variable in the tables with what it stands
+    /// Reports the `match` `node` when its unguarded arms miss a value of
+    /// `scrutinee`.
+    fn check_match(&mut self, node: TExprId, scrutinee: TyId, arms: &[(TPatId, bool)]) {
+        let ty = self.resolved(scrutinee);
+        let pats: Vec<TPatId> = arms.iter().filter(|(_, guarded)| !guarded).map(|&(p, _)| p).collect();
+        if let Some(missing) = exhaust::missing(self.db, &self.out, &pats, ty) {
+            let span = self.out[node].span;
+            self.error(span, SemaErrorKind::NonExhaustive { missing });
+        }
+    }
+
+    /// Replaces every inference variable in the tree with what it stands
     /// for. A type still unknown becomes the error type, reported once, at
-    /// the first place it occurs.
-    fn resolve_tables(&mut self) {
+    /// the first place it occurs. A per-instance check moves its locals as
+    /// the body checked for every instance declares them.
+    fn resolve_tree(&mut self) {
         let mut out = std::mem::take(&mut self.out);
         let mut unknown: Option<Span> = None;
-        for frame in &mut out.frames {
-            let tables = &mut frame.tables;
-            let mut by_span: Vec<(ExprId, TyId)> = tables.expr_ty.iter().map(|(&e, &t)| (e, t)).collect();
-            by_span.sort_by_key(|(expr, _)| self.span(*expr).start);
-            for (expr, ty) in by_span {
-                let (ty, known) = self.finalize(ty);
-                if !known && unknown.is_none_or(|first| self.span(expr).start < first.start) {
-                    unknown = Some(self.span(expr));
+        for node in &mut out.exprs {
+            let (ty, known) = self.finalize(node.ty);
+            if !known && unknown.is_none_or(|first| node.span.start < first.start) {
+                unknown = Some(node.span);
+            }
+            node.ty = ty;
+            node.kind = match node.kind {
+                TExprKind::Fn(callee) => TExprKind::Fn(self.finalize_callee(callee)),
+                TExprKind::Call { callee, args } => TExprKind::Call { callee: self.finalize_callee(callee), args },
+                TExprKind::Unary { op, callee, operand } => {
+                    TExprKind::Unary { op, callee: self.finalize_callee(callee), operand }
                 }
-                tables.expr_ty.insert(expr, ty);
-            }
-            for ty in tables.pat_ty.values_mut().chain(tables.local_ty.values_mut()) {
-                *ty = self.finalize(*ty).0;
-            }
-            for (_, ty) in tables.coerced.values_mut() {
-                *ty = self.finalize(*ty).0;
-            }
-            for callee in tables.calls.values_mut() {
-                *callee = self.finalize_callee(callee.clone());
-            }
-            for value in tables.values.values_mut() {
-                *value = match value.clone() {
-                    Value::Item(callee) => Value::Item(self.finalize_callee(callee)),
-                    Value::Variant { ty, index } => Value::Variant { ty: self.finalize(ty).0, index },
-                    Value::Type(ty) => Value::Type(self.finalize(ty).0),
-                    other => other,
-                };
-            }
-            for test in tables.tests.values_mut() {
-                test.ty = self.finalize(test.ty).0;
-            }
+                TExprKind::Binary { op, callee, lhs, rhs } => {
+                    TExprKind::Binary { op, callee: self.finalize_callee(callee), lhs, rhs }
+                }
+                TExprKind::CompoundAssign { op, callee, place, value } => TExprKind::CompoundAssign {
+                    op,
+                    callee: self.finalize_callee(callee),
+                    place,
+                    value,
+                },
+                TExprKind::Type(ty) => TExprKind::Type(self.finalize(ty).0),
+                TExprKind::Is { ty, bounds } => TExprKind::Is { ty: self.finalize(ty).0, bounds },
+                kind => kind,
+            };
+        }
+        for pat in &mut out.pats {
+            pat.ty = self.finalize(pat.ty).0;
+        }
+        for closure in &mut out.closures {
+            closure.ty = self.finalize(closure.ty).0;
+        }
+        for local in &mut out.locals {
+            local.ty = self.finalize(local.ty).0;
+            local.move_ty = local
+                .source
+                .zip(self.generic.as_ref())
+                .and_then(|(source, generic)| generic.root_local(source).map(|found| generic[found].ty))
+                .unwrap_or(local.ty);
         }
         out.value_ty = self.finalize(out.value_ty).0;
         if let Some(span) = unknown {
@@ -211,25 +200,28 @@ impl Checker<'_> {
         (ty, !fold.found)
     }
 
-    fn finalize_args(&mut self, args: &[Arg]) -> Box<[Arg]> {
-        args.iter()
-            .map(|arg| match arg {
-                Arg::Ty(ty) => Arg::Ty(self.finalize(*ty).0),
-                Arg::Value(value) => Arg::Value(self.infer.resolve_value(value)),
-            })
-            .collect()
+    fn finalize_args(&mut self, args: List<Arg>) -> List<Arg> {
+        let mark = self.db.types.begin();
+        for i in 0..args.len() {
+            let arg = match self.db.types.at(args, i) {
+                Arg::Ty(ty) => Arg::Ty(self.finalize(ty).0),
+                Arg::Value(value) => Arg::Value(self.infer.resolve_value(&mut self.db.types, value)),
+            };
+            self.db.types.push(arg);
+        }
+        self.db.types.finish(mark)
     }
 
     fn finalize_callee(&mut self, callee: Callee) -> Callee {
         match callee {
-            Callee::Fn { def, args } => Callee::Fn { def, args: self.finalize_args(&args) },
+            Callee::Fn { def, args } => Callee::Fn { def, args: self.finalize_args(args) },
             Callee::Trait { method, self_ty, trait_args, args } => Callee::Trait {
                 method,
                 self_ty: self.finalize(self_ty).0,
-                trait_args: self.finalize_args(&trait_args),
-                args: self.finalize_args(&args),
+                trait_args: self.finalize_args(trait_args),
+                args: self.finalize_args(args),
             },
-            Callee::Intrinsic { which, args } => Callee::Intrinsic { which, args: self.finalize_args(&args) },
+            Callee::Intrinsic { which, args } => Callee::Intrinsic { which, args: self.finalize_args(args) },
             other => other,
         }
     }
@@ -259,18 +251,22 @@ pub(super) struct Unknowns<'a> {
 }
 
 impl Fold for Unknowns<'_> {
+    fn types(&mut self) -> &mut Types {
+        self.checker_types
+    }
+
     fn fold_ty(&mut self, ty: TyId) -> TyId {
         if let TyKind::Var(..) = self.checker_types.kind(ty) {
             self.found = true;
             return TyId::ERROR;
         }
-        let folded = self.checker_types.kind(ty).clone().fold(self);
+        let folded = fold_kind(self.checker_types.kind(ty), self);
         self.checker_types.intern(folded)
     }
 
-    fn fold_value(&mut self, value: &Poly) -> Poly {
-        let value = self.infer.resolve_value(value);
-        if self.infer.has_value_var(&value) {
+    fn fold_value(&mut self, value: PolyId) -> PolyId {
+        let value = self.infer.resolve_value(self.checker_types, value);
+        if self.infer.has_value_var(self.checker_types, value) {
             self.found = true;
         }
         value

@@ -29,14 +29,14 @@ use crate::{
             casts::Cast,
             intrinsics::Intrinsic,
         },
-        ty::{Prim, TyId, TyKind},
+        ty::{List, Prim, TyId, TyKind},
     },
 };
 
 /// The core `Ordering` type.
 pub fn ordering_ty(db: &mut Db) -> TyId {
     let def = db.core_item("Ordering").expect("core declares Ordering");
-    db.types.intern(TyKind::Named { def, args: Box::new([]) })
+    db.types.intern(TyKind::Named { def, args: List::EMPTY })
 }
 
 /// The `Ordering` variant `name` (`Less`, `Equal` or `Greater`) as a
@@ -54,12 +54,14 @@ pub fn ordering(db: &mut Db, name: &str) -> Operand {
     Operand::Const(Const::Scalar { ty, bits: value as u64 })
 }
 
-/// Whether `ty` compares with one instruction.
+/// Whether `ty` compares with one instruction. A type, held as a value
+/// at compile time, is its interned id, so two are equal exactly when they
+/// are the same type.
 pub fn is_scalar(db: &Db, ty: TyId) -> bool {
     match db.types.kind(ty) {
         TyKind::Prim(prim) => !matches!(prim, Prim::Void | Prim::Never | Prim::Str),
-        TyKind::Raw(_) | TyKind::Enum { .. } => true,
-        TyKind::Named { def, .. } => db.def(*def).kind == DefKind::Enum,
+        TyKind::Raw(_) | TyKind::Enum { .. } | TyKind::Type(_) => true,
+        TyKind::Named { def, .. } => db.def(def).kind == DefKind::Enum,
         _ => false,
     }
 }
@@ -76,7 +78,7 @@ pub fn equal(b: &mut Builder, db: &mut Db, ty: TyId, a_ref: Operand, b_ref: Oper
         true => glue_call(db, Glue::Eq, ty),
         false => {
             let method = resolve::core_method(db, "Eq", "eq");
-            match resolve::trait_method(db, method, ty, &[], &[]) {
+            match resolve::trait_method(db, method, ty, List::EMPTY, List::EMPTY) {
                 Resolved::Fn(id) => Callee::Fn(id),
                 Resolved::Intrinsic(which, _) => {
                     let value = Rvalue::Intrinsic(which, Box::new([a_ref, b_ref]));
@@ -95,7 +97,7 @@ pub fn order(b: &mut Builder, db: &mut Db, ty: TyId, a_ref: Operand, b_ref: Oper
     let ordering = ordering_ty(db);
     if is_scalar(db, ty) {
         let (mut x, mut y) = (deref(b, db, a_ref, ty), deref(b, db, b_ref, ty));
-        if let TyKind::Prim(prim @ (Prim::F32 | Prim::F64)) = *db.types.kind(ty) {
+        if let TyKind::Prim(prim @ (Prim::F32 | Prim::F64)) = db.types.kind(ty) {
             x = total_order_key(b, db, prim, x);
             y = total_order_key(b, db, prim, y);
         }
@@ -105,7 +107,7 @@ pub fn order(b: &mut Builder, db: &mut Db, ty: TyId, a_ref: Operand, b_ref: Oper
         true => glue_call(db, Glue::Cmp, ty),
         false => {
             let method = resolve::core_method(db, "Ord", "cmp");
-            match resolve::trait_method(db, method, ty, &[], &[]) {
+            match resolve::trait_method(db, method, ty, List::EMPTY, List::EMPTY) {
                 Resolved::Fn(id) => Callee::Fn(id),
                 Resolved::Intrinsic(which, _) => {
                     let value = Rvalue::Intrinsic(which, Box::new([a_ref, b_ref]));
@@ -127,17 +129,17 @@ pub fn order_scalars(b: &mut Builder, db: &mut Db, x: Operand, y: Operand) -> Op
     let less = Operand::Copy(b.temp_of(bool_ty, Rvalue::Binary(BinOp::Lt, x.clone(), y.clone())));
     let (_, not_less) = b.branch(less);
     let value = ordering(db, "Less");
-    b.assign(result.clone(), Rvalue::Use(value));
+    b.assign(result, Rvalue::Use(value));
     b.goto(join);
     b.switch_to(not_less);
     let same = Operand::Copy(b.temp_of(bool_ty, Rvalue::Binary(BinOp::Eq, x, y)));
     let (_, greater) = b.branch(same);
     let value = ordering(db, "Equal");
-    b.assign(result.clone(), Rvalue::Use(value));
+    b.assign(result, Rvalue::Use(value));
     b.goto(join);
     b.switch_to(greater);
     let value = ordering(db, "Greater");
-    b.assign(result.clone(), Rvalue::Use(value));
+    b.assign(result, Rvalue::Use(value));
     b.goto(join);
     Operand::Copy(result)
 }
@@ -151,7 +153,7 @@ fn deref(b: &mut Builder, db: &mut Db, reference: Operand, ty: TyId) -> Operand 
             b.temp_of(ref_ty, Rvalue::Use(Operand::Const(constant)))
         }
     };
-    Operand::Copy(place.project(Proj::Deref))
+    Operand::Copy(b.project(place, Proj::Deref))
 }
 
 /// A signed integer whose order is the IEEE total order of the float `x`:
@@ -177,7 +179,7 @@ fn total_order_key(b: &mut Builder, db: &mut Db, prim: Prim, x: Operand) -> Oper
 fn glue_call(db: &mut Db, glue: Glue, ty: TyId) -> Callee {
     Callee::Fn(
         db.instances
-            .intern(Instance { item: Item::Glue(glue, ty), args: Box::new([]) }),
+            .intern(Instance { item: Item::Glue(glue, ty), args: List::EMPTY }),
     )
 }
 

@@ -8,8 +8,14 @@
 //! active one, and `Present` follows a test that the optional is not
 //! `null`. A place with a `Payload` projection is never borrowed, because
 //! references into union payloads do not exist.
+//!
+//! A place's projections are a `List` in its body's projection arena
+//! (`Body::project`, `Body::projs`), so places are `Copy` and making one
+//! allocates nothing. The arena stores each distinct list once, so equal
+//! places of one body compare equal.
 
 use super::{body::Local, instance::InstanceId};
+use crate::list::List;
 
 /// Where a place starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -20,11 +26,11 @@ pub enum Base {
     Const(InstanceId),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Place {
     pub base: Base,
-    /// An empty list does not allocate, so a bare local costs nothing.
-    pub proj: Box<[Proj]>,
+    /// The projections, in the body's arena; read them with `Body::projs`.
+    pub proj: List<Proj>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,7 +39,7 @@ pub enum Proj {
     Field(u32),
     /// What a reference or raw pointer points at.
     Deref,
-    /// The element of an array, a slice or a `Vec` at the index held in a
+    /// The element of an array, a slice or a `vec` at the index held in a
     /// local of type `int`. Lowering puts the bounds check before it.
     Index(Local),
     /// The payload of union variant `i`; only after testing that variant
@@ -46,13 +52,12 @@ pub enum Proj {
 impl Place {
     /// The local itself.
     pub fn local(local: Local) -> Place {
-        Place { base: Base::Local(local), proj: Box::new([]) }
+        Place { base: Base::Local(local), proj: List::default() }
     }
 
-    /// This place followed by one more projection.
-    pub fn project(&self, proj: Proj) -> Place {
-        let projs = self.proj.iter().copied().chain(std::iter::once(proj)).collect();
-        Place { base: self.base, proj: projs }
+    /// The constant of `instance` itself.
+    pub fn constant(instance: InstanceId) -> Place {
+        Place { base: Base::Const(instance), proj: List::default() }
     }
 
     /// The local, when the place is a local with no projections.
@@ -61,10 +66,5 @@ impl Place {
             (Base::Local(local), true) => Some(local),
             _ => None,
         }
-    }
-
-    /// Whether some projection reaches into a union's payload.
-    pub fn in_payload(&self) -> bool {
-        self.proj.iter().any(|proj| matches!(proj, Proj::Payload(_)))
     }
 }

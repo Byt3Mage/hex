@@ -3,4 +3,3 @@
 
 pub mod intrinsic_ops;
 pub mod intrinsic_stores;
-pub mod traps;

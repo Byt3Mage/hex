@@ -5,13 +5,11 @@
 //!
 //! A body uses an instance when it calls it, takes it as a function value,
 //! or reads the constant it names. A `#[host]` function is left out: the
-//! embedder supplies it, so it has no body to compile. A coercion of `&T` to `&any(Traits)`
-//! uses a vtable: one for each pair of concrete type and trait list, holding
-//! one function per method, and each of those functions is used too.
-//!
-//! The vtable's methods are the listed traits' methods in order, each
-//! trait's in declaration order. `Callee::Dynamic` slots follow the same
-//! order, which `vtable_methods` is the one definition of.
+//! embedder supplies it, so it has no body to compile. A coercion of `&T`
+//! to `&any(Traits)` uses the vtables of `T` for each listed trait, and
+//! those of their supertraits that they point at (`mir::vtable`); each
+//! function in them is used too. An upcast uses no new vtable: every one
+//! it reaches was made by the coercion that made the object.
 //!
 //! Before an instance is lowered it is checked for its own arguments
 //! (`instance::check`): its `where` predicates, and, for a body that is
@@ -31,35 +29,25 @@ use super::{
     instance::{self, Instance, InstanceId, Item},
     operand::Operand,
     place::Base,
-    resolve::{self, Resolved},
     stmt::{Callee, Rvalue, Stmt},
     types,
+    vtable::{self, Vtable, Word},
 };
 use crate::{
     db::Db,
     diagnostics::Diagnostic,
+    index::IdMap,
     reflect::Viewer,
     resolve::{DefId, DefKind, PackageId},
     sema::{
         coerce::{Coercion, Pointee},
         errors::SemaErrorKind,
         items,
-        ty::{Arg, TraitRef, TyId, TyKind},
+        ty::{List, TyId, TyKind},
     },
     source::FileId,
     syntax::span::Span,
 };
-
-/// A table of method functions for one concrete type seen as `any(..)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Vtable {
-    /// The concrete type behind the reference.
-    pub ty: TyId,
-    /// The `any(..)` type the reference was converted to.
-    pub any: TyId,
-    /// One function per method, in slot order.
-    pub methods: Box<[InstanceId]>,
-}
 
 /// Everything a program needs compiled.
 #[derive(Clone, Debug, Default)]
@@ -82,7 +70,7 @@ pub struct Program {
 /// Every instance, vtable and `TypeInfo` reachable from `roots`.
 pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
     let mut program = Program::default();
-    let mut seen: HashMap<InstanceId, ()> = HashMap::new();
+    let mut seen: IdMap<InstanceId, ()> = IdMap::new();
     let mut vtables: HashMap<(TyId, TyId), usize> = HashMap::new();
     for &root in roots {
         if seen.insert(root, ()).is_none() && accept(db, root, None, &mut program) {
@@ -115,14 +103,21 @@ pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
                 if let Rvalue::Coerce(Coercion::Ref { pointee: Pointee::ToAny, .. }, operand, any_ref) = value {
                     let from = types::operand_ty(db, &body, operand).expect("lowered operands are valid");
                     let (ty, any) = (pointee(db, from), pointee(db, *any_ref));
-                    if let Entry::Vacant(slot) = vtables.entry((ty, any)) {
-                        let vtable = vtable(db, ty, any);
-                        found.extend(vtable.methods.iter().map(|&method| (method, span)));
+                    let mut pending = vtable::parts(db, any);
+                    while let Some(part) = pending.pop() {
+                        let Entry::Vacant(slot) = vtables.entry((ty, part)) else { continue };
+                        let table = vtable::vtable(db, ty, part);
+                        for word in table.words.iter() {
+                            match *word {
+                                Word::Method(method) => found.push((method, span)),
+                                Word::Super(sup) => pending.push(sup),
+                            }
+                        }
                         if !program.infos.contains(&(ty, Viewer::Everywhere)) {
                             program.infos.push((ty, Viewer::Everywhere));
                         }
                         slot.insert(program.vtables.len());
-                        program.vtables.push(vtable);
+                        program.vtables.push(table);
                     }
                 }
             }
@@ -177,52 +172,17 @@ pub fn roots(db: &mut Db, package: PackageId) -> Vec<InstanceId> {
         if is_root {
             roots.push(
                 db.instances
-                    .intern(Instance { item: Item::Def(def), args: Box::new([]) }),
+                    .intern(Instance { item: Item::Def(def), args: List::EMPTY }),
             );
         }
     }
     roots
 }
 
-/// The methods of a vtable for `any(traits)`, in slot order, each with
-/// the trait reference it belongs to.
-pub fn vtable_methods(db: &mut Db, traits: &[TraitRef]) -> Vec<(DefId, TraitRef)> {
-    let mut methods = Vec::new();
-    for trait_ref in traits {
-        for child in items::children(db, trait_ref.def) {
-            if db.def(child).kind == DefKind::Fn {
-                methods.push((child, trait_ref.clone()));
-            }
-        }
-    }
-    methods
-}
-
-/// The vtable of `ty` seen as the `any(..)` type `any`.
-pub fn vtable(db: &mut Db, ty: TyId, any: TyId) -> Vtable {
-    let TyKind::Any(traits) = db.types.kind(any).clone() else {
-        unreachable!("a vtable is made for `any`")
-    };
-    let methods = vtable_methods(db, &traits)
-        .into_iter()
-        .map(
-            |(method, trait_ref)| match resolve::trait_method(db, method, ty, &trait_ref.args, &[]) {
-                Resolved::Fn(id) | Resolved::Intrinsic(_, id) => id,
-                // The trait's declaration, whose body the compiler supplies.
-                Resolved::Builtin => {
-                    let args = trait_ref.args.iter().cloned().chain([Arg::Ty(ty)]).collect();
-                    db.instances.intern(Instance { item: Item::Def(method), args })
-                }
-            },
-        )
-        .collect();
-    Vtable { ty, any, methods }
-}
-
 /// What a reference type points at.
 fn pointee(db: &Db, ty: TyId) -> TyId {
     match db.types.kind(ty) {
-        TyKind::Ref { to, .. } => *to,
+        TyKind::Ref { to, .. } => to,
         _ => unreachable!("only references are converted to `&any`"),
     }
 }

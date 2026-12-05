@@ -1,8 +1,9 @@
-//! Places: the expressions that name a location, which can be assigned to
-//! and borrowed with `&mut`. A place is mutable when it is a `var` local,
-//! or is reached from one, or is reached through a
-//! `&mut` reference or a raw pointer. Reaching it through a `&` reference
-//! makes it immutable, whatever is behind.
+//! Places: the nodes that name a location, which can be assigned to and
+//! borrowed with `&mut`. A place is mutable when it is a `var` local, or is
+//! reached from one, or is reached through a `&mut` reference or a raw
+//! pointer. Reaching it through a `&` reference makes it immutable,
+//! whatever is behind. Every reference looked through is a `Deref` node,
+//! so the innermost `Deref` on the way to a place decides.
 //!
 //! A union field is never a place. Reading it gives a fresh optional, so
 //! assigning to it or borrowing it would act on that copy and leave the
@@ -10,12 +11,13 @@
 //! variant, and there are no references into union payloads.
 
 use super::Checker;
-use crate::{
-    sema::{errors::SemaErrorKind, tables::builtins::Special, thir::Value, ty::TyKind},
-    syntax::ast::*,
+use crate::sema::{
+    errors::SemaErrorKind,
+    thir::{TExprId, TExprKind},
+    ty::TyKind,
 };
 
-/// Whether an expression names a location, and whether it may change.
+/// Whether a node names a location, and whether it may change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Place {
     Mutable,
@@ -28,102 +30,42 @@ pub(super) enum Place {
 }
 
 impl Checker<'_> {
-    /// What kind of place `expr` is. The expression must have been checked.
-    pub(super) fn place(&mut self, expr: ExprId) -> Place {
-        let ast = self.ast();
-        match ast.ast[expr].kind {
-            ExprKind::Paren(inner) => self.place(inner),
-            ExprKind::Name(_) => match self.t().values.get(&expr).cloned() {
-                Some(Value::Local(local)) => {
-                    let declared_var = self.res.locals[local.index()].mutable;
-                    match declared_var || self.mutable_locals.contains(&local) {
-                        true => Place::Mutable,
-                        false => Place::Immutable,
-                    }
-                }
-                _ => Place::Temporary,
+    /// What kind of place `node` is.
+    pub(super) fn place(&mut self, node: TExprId) -> Place {
+        match self.out[node].kind {
+            TExprKind::Local(local) => match self.out[local].mutable {
+                true => Place::Mutable,
+                false => Place::Immutable,
             },
-            ExprKind::Field { base, .. } => match self.t().fields.get(&expr).copied() {
-                Some(access) if access.union => Place::Payload,
-                access => self.through_refs(base, access.map_or(0, |a| a.derefs)),
+            // A part of a temporary or of a payload is still a value to read.
+            TExprKind::Field { base, .. } | TExprKind::Index { base, .. } => match self.place(base) {
+                Place::Temporary | Place::Payload => Place::Immutable,
+                place => place,
             },
-            // `@field(x, name)` is the place `x.name` is.
-            ExprKind::Builtin { ref args, .. }
-                if self.t().specials.get(&expr).is_some_and(|s| s.which == Special::Field) =>
-            {
-                match self.t().fields.get(&expr).copied() {
-                    Some(access) if access.union => Place::Payload,
-                    access => self.through_refs(args[0], access.map_or(0, |a| a.derefs)),
+            TExprKind::Deref(operand) => {
+                let ty = self.out[operand].ty;
+                match self.kind(ty) {
+                    TyKind::Ref { mutable: true, .. } | TyKind::Raw(_) => Place::Mutable,
+                    TyKind::Ref { mutable: false, .. } => Place::Immutable,
+                    _ => Place::Temporary,
                 }
             }
-            ExprKind::Index { base, .. } => {
-                let base_ty = self.t().expr_ty[&base];
-                let (_, derefs) = self.strip_refs(base_ty);
-                self.through_refs(base, derefs)
-            }
-            ExprKind::Unary { op: UnOp::Deref, operand } => match self.operand_kind(operand) {
-                TyKind::Ref { mutable: true, .. } | TyKind::Raw(_) => Place::Mutable,
-                TyKind::Ref { mutable: false, .. } => Place::Immutable,
-                _ => Place::Temporary,
-            },
+            TExprKind::UnionField { .. } => Place::Payload,
             _ => Place::Temporary,
         }
     }
 
-    /// The kind of the type of `operand`, already checked.
-    fn operand_kind(&mut self, operand: ExprId) -> TyKind {
-        let ty = self.t().expr_ty[&operand];
-        self.kind(ty)
-    }
-
-    /// The kind of place reached from `base` after looking through `derefs`
-    /// references: the last reference decides, and with none, `base`
-    /// itself does.
-    fn through_refs(&mut self, base: ExprId, derefs: u32) -> Place {
-        if derefs == 0 {
-            return match self.place(base) {
-                // A field of a temporary or of a payload is still a value
-                // to read.
-                Place::Temporary | Place::Payload => Place::Immutable,
-                place => place,
-            };
-        }
-        let mut ty = self.t().expr_ty[&base];
-        let mut last = Place::Immutable;
-        for _ in 0..derefs {
-            match self.kind(ty) {
-                TyKind::Ref { mutable, to } => {
-                    last = if mutable { Place::Mutable } else { Place::Immutable };
-                    ty = to;
-                }
-                _ => break,
-            }
-        }
-        last
-    }
-
-    /// Requires `expr` to be a mutable place, as the target of an
+    /// Requires `node` to be a mutable place, as the target of an
     /// assignment or a `&mut` borrow. `what` names the action for the
     /// message, such as "assign to".
-    pub(super) fn require_mutable(&mut self, expr: ExprId, what: &'static str) {
-        match self.place(expr) {
-            Place::Mutable => {}
-            Place::Immutable => {
-                self.fail(expr, SemaErrorKind::Immutable { what });
-            }
-            Place::Temporary => {
-                self.fail(expr, SemaErrorKind::NotAPlace);
-            }
-            Place::Payload => {
-                self.fail(expr, SemaErrorKind::PayloadNotAPlace);
-            }
-        }
-    }
-
-    /// Marks every local the pattern binds as declared with `var`.
-    pub(super) fn mark_mutable(&mut self, pat: PatId) {
-        for local in self.bound_locals(pat) {
-            self.mutable_locals.insert(local);
-        }
+    pub(super) fn require_mutable(&mut self, node: TExprId, what: &'static str) {
+        let kind = match self.place(node) {
+            Place::Mutable => return,
+            Place::Immutable => SemaErrorKind::Immutable { what },
+            Place::Temporary => SemaErrorKind::NotAPlace,
+            Place::Payload => SemaErrorKind::PayloadNotAPlace,
+        };
+        let span = self.out[node].span;
+        self.error(span, kind);
     }
 }

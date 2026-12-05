@@ -26,9 +26,13 @@
 //! - `stmt`: statements, rvalues and terminators.
 //! - `types`: the type of a place, an operand or a projection.
 //! - `builder`: the cursor bodies are written through.
+//! - `simplify`: the graph of a finished body, without jumps to jumps or
+//!   blocks nothing reaches.
 //! - `lower`: building a body from a checked one (the `mir_body` query).
 //! - `resolve`: which body a call runs, once types are concrete.
 //! - `mono`: every instance and vtable a program needs, from its roots.
+//! - `vtable`: the vtables behind trait objects and the routes through
+//!   them.
 //! - `compare`: `==` and `Ord::cmp` for every type.
 //! - `glue`: bodies the compiler writes itself, such as `Eq` for `?T`.
 //! - `moves`: move checking, the one MIR pass that reports errors.
@@ -53,10 +57,12 @@ pub mod moves;
 pub mod operand;
 pub mod place;
 pub mod resolve;
+pub mod simplify;
 pub mod stmt;
 pub mod tables;
 pub mod types;
 pub mod verify;
+pub mod vtable;
 
 #[cfg(test)]
 mod escape_tests;
@@ -67,9 +73,9 @@ mod moves_tests;
 #[cfg(test)]
 mod tests;
 
+pub use crate::sema::tables::traps::Trap;
 pub use body::{Block, BlockId, Body, Local, LocalDecl, LocalKind};
 pub use instance::{Instance, InstanceId, Instances, Item};
 pub use operand::{Const, Operand};
 pub use place::{Base, Place, Proj};
 pub use stmt::{BinOp, Callee, Rvalue, Stmt, Terminator, UnOp};
-pub use tables::traps::Trap;

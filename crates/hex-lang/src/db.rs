@@ -9,7 +9,10 @@ use std::{
 };
 
 use crate::{
-    comptime::{self, ConstError, ConstResult, statics::Statics},
+    comptime::{
+        self, ConstError, ConstResult, InType, TypeValue,
+        statics::{Static, Statics},
+    },
     diagnostics::{Diagnostic, DiagnosticKind},
     layout::{self, Layout},
     mir::{
@@ -25,9 +28,11 @@ use crate::{
         check,
         impls::{self, ImplTable},
         items::{self, Adt, AdtKind, AssocTy, FnSig, Generics, ImplHeader, TraitDef},
+        poly::Poly,
         predicates,
-        thir::TypedBody,
-        ty::{TyId, Types},
+        subst::Subst,
+        thir::Thir,
+        ty::{Arg, List, TyId, Types},
     },
     source::{FileId, FileSystem, SourceMap},
     syntax::{
@@ -107,12 +112,12 @@ pub struct Db {
     impl_header: Memo<DefId, Rc<ImplHeader>>,
     assoc_ty: Memo<DefId, Rc<AssocTy>>,
     impl_table: Memo<(), Rc<ImplTable>>,
-    typed_body: Memo<DefId, Rc<TypedBody>>,
+    typed_body: Memo<DefId, Rc<Thir>>,
     const_type: Memo<DefId, Option<TyId>>,
     mir_body: Memo<InstanceId, Rc<Body>>,
     const_eval: Memo<InstanceId, Rc<ConstResult>>,
-    typed_comptime: Memo<ComptimeExpr, Rc<TypedBody>>,
-    typed_instance: Memo<InstanceId, Rc<TypedBody>>,
+    typed_comptime: Memo<ComptimeExpr, Rc<Thir>>,
+    typed_instance: Memo<InstanceId, Rc<Thir>>,
     /// The environments of expressions computed at compile time on
     /// their own (see `mir::instance::ComptimeExpr`).
     pub envs: Envs,
@@ -172,7 +177,7 @@ impl Db {
             layout: Memo::default(),
         };
         db.sources.add_text(Path::new(CORE_ROOT), CORE_SOURCE.to_string());
-        db.core_package = db.add_package("core", CORE_ROOT);
+        db.core_package = db.add_file("core", CORE_ROOT);
         db
     }
 
@@ -206,7 +211,7 @@ impl Db {
 
     /// Registers a package by name and root file. Returns the existing
     /// package if one with this name was already added.
-    pub fn add_package(&mut self, name: &str, root: impl Into<PathBuf>) -> PackageId {
+    pub fn add_file(&mut self, name: &str, root: impl Into<PathBuf>) -> PackageId {
         let name = self.interner.intern(name);
         if let Some(existing) = self.package_by_name(name) {
             return existing;
@@ -406,7 +411,7 @@ impl Db {
     // use that closed the cycle reports it.
 
     /// The typed body of a function or constant.
-    pub fn typed_body(&mut self, def: DefId) -> Rc<TypedBody> {
+    pub fn typed_body(&mut self, def: DefId) -> Rc<Thir> {
         execute(
             self,
             def,
@@ -446,7 +451,7 @@ impl Db {
     /// The typed form of an expression inside a body that is computed at
     /// compile time on its own, such as a comptime argument (see
     /// `sema::check::typed_comptime`).
-    pub fn typed_comptime(&mut self, key: ComptimeExpr) -> Rc<TypedBody> {
+    pub fn typed_comptime(&mut self, key: ComptimeExpr) -> Rc<Thir> {
         execute(
             self,
             key,
@@ -459,7 +464,7 @@ impl Db {
 
     /// The typed body of an instance whose body depends on its generic
     /// arguments (see `sema::check::typed_instance`).
-    pub fn typed_instance(&mut self, id: InstanceId) -> Rc<TypedBody> {
+    pub fn typed_instance(&mut self, id: InstanceId) -> Rc<Thir> {
         execute(
             self,
             id,
@@ -642,7 +647,7 @@ impl Db {
             }
             let id = self
                 .instances
-                .intern(Instance { item: Item::Def(def), args: Box::new([]) });
+                .intern(Instance { item: Item::Def(def), args: List::EMPTY });
             if let Err(ConstError::Error(diagnostic)) = &*self.const_eval(id)
                 && !out.contains(diagnostic)
             {
@@ -715,4 +720,58 @@ fn compute_file_ast(db: &mut Db, file: FileId) -> Rc<ParsedFile> {
         }
     };
     Rc::new(ParsedFile { file, ast, diagnostics })
+}
+
+/// Calls from an earlier stage into a later one. Type checking needs
+/// values the interpreter computes and substitutions MIR instances carry,
+/// and layout needs field types with arguments filled in; going through
+/// these methods keeps each such dependency in one place, so the stages
+/// can be split apart along them.
+impl Db {
+    /// The type the type function `def` gives for `args`; see
+    /// `comptime::type_call`.
+    pub fn type_call(&mut self, def: DefId, args: List<Arg>) -> Option<TyId> {
+        comptime::type_call(self, def, args)
+    }
+
+    /// The type the instance `id` gives; see `comptime::type_value`.
+    pub fn type_value(&mut self, id: InstanceId) -> TypeValue {
+        comptime::type_value(self, id)
+    }
+
+    /// The value of the constant `def` for use inside a type; see
+    /// `comptime::const_in_type`.
+    pub fn const_in_type(&mut self, def: DefId) -> InType {
+        comptime::const_in_type(self, def)
+    }
+
+    /// A computed value as a comptime argument holds it; see
+    /// `comptime::as_argument`.
+    pub fn as_argument(&mut self, value: Static) -> Poly {
+        comptime::as_argument(self, value)
+    }
+
+    /// The elements of a computed array or slice an `inline for` unrolls;
+    /// see `comptime::items`.
+    pub fn static_items(&mut self, value: &Static) -> Option<Vec<Static>> {
+        comptime::items(self, value)
+    }
+
+    /// The substitution of an instance's arguments for its item's
+    /// parameters; see `mir::instance::subst`.
+    pub fn instance_subst(&mut self, instance: &Instance) -> Subst {
+        mir::instance::subst(self, instance)
+    }
+
+    /// The element type of an array, a slice or a `vec`; see
+    /// `mir::types::element`.
+    pub fn element(&mut self, ty: TyId) -> Option<TyId> {
+        mir::types::element(self, ty)
+    }
+
+    /// The field types of `ty` with its arguments filled in, and whether it
+    /// is a union; see `mir::types::fields`.
+    pub fn fields(&mut self, ty: TyId) -> Option<(Vec<TyId>, bool)> {
+        mir::types::fields(self, ty)
+    }
 }

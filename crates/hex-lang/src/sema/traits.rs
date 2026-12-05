@@ -4,7 +4,9 @@
 //! A type implements a trait in one of four ways, tried in this order:
 //!
 //! 1. A bound: a generic parameter implements the traits in its bounds and
-//!    their supertraits, and `any(A, B)` implements `A` and `B`.
+//!    their supertraits, and `any(A, B)` implements `A`, `B` and their
+//!    supertraits when each can be used whole through a vtable
+//!    (`objects`).
 //! 2. The `Copy` rule: a type is `Copy` when it is not `Move` and contains
 //!    nothing `Move`; `Move` is the opposite.
 //! 3. The compiler: function types and closures implement `Call`, and the
@@ -25,10 +27,10 @@ use std::{collections::HashSet, mem};
 
 use super::{
     impls::{self, Head},
-    items,
+    items, objects,
     subst::Subst,
     tables::auto::{self, Rhs},
-    ty::{Arg, Field, GenericId, TraitRef, TyId, TyKind, VarKind},
+    ty::{Arg, Field, GenericId, List, TraitRef, TraitRefId, TyId, TyKind, Types, VarKind},
 };
 use crate::{
     db::Db,
@@ -53,7 +55,7 @@ pub enum Answer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub source: Source,
-    pub trait_args: Box<[Arg]>,
+    pub trait_args: List<Arg>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,17 +71,32 @@ pub enum Source {
 /// Whether `ty` implements the trait `trait_def` with arguments that fit
 /// `args`, one per trait parameter. Inference variables in `args` stand
 /// for arguments not known yet.
-pub fn solve(db: &mut Db, trait_def: DefId, args: &[Arg], ty: TyId) -> Answer {
+pub fn solve(db: &mut Db, trait_def: DefId, args: List<Arg>, ty: TyId) -> Answer {
     let name = db.core_name(trait_def).map(str::to_string);
-    match db.types.kind(ty).clone() {
+    match db.types.kind(ty) {
         TyKind::Var(..) | TyKind::Error => return Answer::Unknown,
         TyKind::Param(param) => {
             let bounds = items::param_bounds(db, param);
-            return from_bounds(db, &bounds, trait_def, args, ty);
+            return from_bounds(db, bounds, trait_def, args, ty);
         }
-        TyKind::Any(traits) => return from_bounds(db, &traits, trait_def, args, ty),
+        TyKind::Any(traits) => {
+            return match from_bounds(db, traits, trait_def, args, ty) {
+                Answer::Yes(found) => {
+                    let wanted = TraitRef {
+                        def: trait_def,
+                        args: found.trait_args,
+                        assoc: List::EMPTY,
+                    };
+                    match objects::gap(db, traits, wanted, ty) {
+                        None => Answer::Yes(found),
+                        Some(_) => Answer::No,
+                    }
+                }
+                answer => answer,
+            };
+        }
         TyKind::Assoc { of, args: of_args, item } => {
-            return match assoc_of(db, of, &of_args, item) {
+            return match assoc_of(db, of, of_args, item) {
                 Some(found) => solve(db, trait_def, args, found),
                 // An associated type of a parameter has no known traits.
                 None => Answer::No,
@@ -90,23 +107,18 @@ pub fn solve(db: &mut Db, trait_def: DefId, args: &[Arg], ty: TyId) -> Answer {
         _ => {}
     }
     match name.as_deref() {
-        Some("Copy") => return from_truth(copy(db, ty), builtin(Box::new([]))),
-        Some("Move") => return from_truth(copy(db, ty).map(|c| !c), builtin(Box::new([]))),
+        Some("Copy") => return from_truth(copy(db, ty), builtin(List::EMPTY)),
+        Some("Move") => return from_truth(copy(db, ty).map(|c| !c), builtin(List::EMPTY)),
         Some("Call") => {
-            if let TyKind::Fn { params, .. } | TyKind::Closure { params, .. } = db.types.kind(ty).clone() {
-                let fields = params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &p)| (Field::Index(i as u32), p))
-                    .collect();
-                let args = db.types.intern(TyKind::Record { union: false, fields });
-                return builtin(Box::new([Arg::Ty(args)]));
+            if let TyKind::Fn { params, .. } | TyKind::Closure { params, .. } = db.types.kind(ty) {
+                let args = call_args(&mut db.types, params);
+                return builtin(db.types.intern_list(&[Arg::Ty(args)]));
             }
         }
         _ => {}
     }
     if let Some(name) = &name {
-        if let TyKind::Prim(prim) = *db.types.kind(ty)
+        if let TyKind::Prim(prim) = db.types.kind(ty)
             && let Some(rhs) = auto::prim_impl(name, prim)
         {
             return from_prim_row(db, rhs, args, ty);
@@ -115,7 +127,7 @@ pub fn solve(db: &mut Db, trait_def: DefId, args: &[Arg], ty: TyId) -> Answer {
             && auto::shape_implements(name, shape)
         {
             let answers: Vec<Option<bool>> = elems.iter().map(|&e| truth(solve(db, trait_def, args, e))).collect();
-            return from_truth(all(answers), builtin(Box::new([])));
+            return from_truth(all(answers), builtin(List::EMPTY));
         }
     }
     from_impl(db, trait_def, args, ty)
@@ -125,22 +137,19 @@ pub fn solve(db: &mut Db, trait_def: DefId, args: &[Arg], ty: TyId) -> Answer {
 /// exactly these arguments and fixed associated types. `None` when it
 /// cannot be told yet. Meant for goals without inference variables; the
 /// body checker unifies the arguments `solve` finds instead.
-pub fn satisfies(db: &mut Db, goal: &TraitRef, ty: TyId) -> Option<bool> {
-    let found = match solve(db, goal.def, &goal.args, ty) {
+pub fn satisfies(db: &mut Db, goal: TraitRef, ty: TyId) -> Option<bool> {
+    let found = match solve(db, goal.def, goal.args, ty) {
         Answer::Yes(found) => found,
         Answer::No => return Some(false),
         Answer::Unknown => return None,
     };
-    let same_args = found
-        .trait_args
-        .iter()
-        .zip(goal.args.iter())
-        .all(|(a, b)| same_arg(db, a, b));
-    if !same_args {
+    let (have, want) = (db.types.list(found.trait_args), db.types.list(goal.args));
+    if !have.iter().zip(want.iter()).all(|(&a, &b)| same_arg(&db.types, a, b)) {
         return Some(false);
     }
-    for &(item, want) in goal.assoc.iter() {
-        match assoc_of(db, ty, &goal.args, item) {
+    for i in 0..goal.assoc.len() {
+        let (item, want) = db.types.at(goal.assoc, i);
+        match assoc_of(db, ty, goal.args, item) {
             Some(have) if (have == want) || (have == TyId::ERROR) || (want == TyId::ERROR) => {}
             Some(_) => return Some(false),
             None => return None,
@@ -154,14 +163,14 @@ pub fn satisfies(db: &mut Db, goal: &TraitRef, ty: TyId) -> Option<bool> {
 /// `?int`'s `Try`. `None` when it is not known: `ty` is a parameter whose
 /// bounds do not fix it, does not implement the trait, or the
 /// implementation is not chosen yet.
-pub fn assoc_of(db: &mut Db, ty: TyId, args: &[Arg], item: DefId) -> Option<TyId> {
+pub fn assoc_of(db: &mut Db, ty: TyId, args: List<Arg>, item: DefId) -> Option<TyId> {
     let trait_def = db.def(item).parent?;
-    match db.types.kind(ty).clone() {
+    match db.types.kind(ty) {
         TyKind::Param(param) => {
             let bounds = items::param_bounds(db, param);
-            return fixed_by(db, &bounds, trait_def, args, ty, item);
+            return fixed_by(db, bounds, trait_def, args, ty, item);
         }
-        TyKind::Any(traits) => return fixed_by(db, &traits, trait_def, args, ty, item),
+        TyKind::Any(traits) => return fixed_by(db, traits, trait_def, args, ty, item),
         // `Call` has one associated type, `Output`: the return type.
         TyKind::Fn { ret, .. } | TyKind::Closure { ret, .. } if db.core_name(trait_def) == Some("Call") => {
             return Some(ret);
@@ -187,23 +196,23 @@ pub fn assoc_of(db: &mut Db, ty: TyId, args: &[Arg], item: DefId) -> Option<TyId
     // The impl relies on the trait's default, written in terms of the
     // trait's `Self` and parameters.
     let default = db.assoc_ty(item).ty?;
-    let subst = trait_subst(trait_def, ty, &found.trait_args);
+    let subst = trait_subst(&db.types, trait_def, ty, found.trait_args);
     Some(subst.ty(db, default))
 }
 
 /// `bounds` and every supertrait they imply for `self_ty`: `T: type(Ord)`
 /// also gives `T: type(Eq)`. Each trait's supertraits are added once, so
 /// supertraits that name each other do not loop.
-pub fn elaborate(db: &mut Db, bounds: &[TraitRef], self_ty: TyId) -> Vec<TraitRef> {
+pub fn elaborate(db: &mut Db, bounds: List<TraitRefId>, self_ty: TyId) -> Vec<TraitRef> {
     let mut out: Vec<TraitRef> = Vec::new();
     let mut expanded: HashSet<DefId> = HashSet::new();
-    let mut pending: Vec<TraitRef> = bounds.to_vec();
+    let mut pending: Vec<TraitRef> = db.types.trait_refs(bounds).collect();
     pending.reverse();
     while let Some(bound) = pending.pop() {
         if expanded.insert(bound.def) {
             let supers = db.trait_def(bound.def).supers.clone();
-            let subst = trait_subst(bound.def, self_ty, &bound.args);
-            for sup in supers.iter().rev() {
+            let subst = trait_subst(&db.types, bound.def, self_ty, bound.args);
+            for &sup in supers.iter().rev() {
                 pending.push(subst.trait_ref(db, sup));
             }
         }
@@ -223,9 +232,10 @@ pub fn bounds_hold(db: &mut Db, owner: DefId, subst: &Subst) -> Option<bool> {
         let Some(bounds) = param.bounds(db) else { continue };
         let param_ty = db.types.intern(TyKind::Param(GenericId { owner, index: index as u32 }));
         let ty = subst.ty(db, param_ty);
-        for bound in &bounds {
+        for i in 0..bounds.len() {
+            let bound = db.types.trait_ref(db.types.at(bounds, i));
             let bound = subst.trait_ref(db, bound);
-            answers.push(satisfies(db, &bound, ty));
+            answers.push(satisfies(db, bound, ty));
         }
     }
     all(answers)
@@ -235,10 +245,17 @@ pub fn bounds_hold(db: &mut Db, owner: DefId, subst: &Subst) -> Option<bool> {
 // Sources of an implementation
 
 /// The answer from a list of bounds that `ty` is known to satisfy.
-fn from_bounds(db: &mut Db, bounds: &[TraitRef], trait_def: DefId, args: &[Arg], ty: TyId) -> Answer {
+/// Whether the `any(..)` type `ty`, of the traits `listed`, lists
+/// `trait_def` or requires it through them, whether or not every method
+/// of it is dynamic: what a call through its vtable needs.
+pub fn listed(db: &mut Db, listed: List<TraitRefId>, trait_def: DefId, args: List<Arg>, ty: TyId) -> Answer {
+    from_bounds(db, listed, trait_def, args, ty)
+}
+
+fn from_bounds(db: &mut Db, bounds: List<TraitRefId>, trait_def: DefId, args: List<Arg>, ty: TyId) -> Answer {
     let mut matching: Vec<TraitRef> = elaborate(db, bounds, ty)
         .into_iter()
-        .filter(|b| (b.def == trait_def) && all_fit(db, args, &b.args))
+        .filter(|b| (b.def == trait_def) && all_fit(&db.types, args, b.args))
         .collect();
     match matching.len() {
         0 => Answer::No,
@@ -251,18 +268,18 @@ fn from_bounds(db: &mut Db, bounds: &[TraitRef], trait_def: DefId, args: &[Arg],
 }
 
 /// The answer from a row of `tables/auto.rs` for the primitive `ty`.
-fn from_prim_row(db: &Db, rhs: Rhs, args: &[Arg], ty: TyId) -> Answer {
+fn from_prim_row(db: &mut Db, rhs: Rhs, args: List<Arg>, ty: TyId) -> Answer {
     match rhs {
-        Rhs::None => builtin(Box::new([])),
+        Rhs::None => builtin(List::EMPTY),
         Rhs::Same => {
-            let same = Arg::Ty(ty);
-            if all_fit(db, args, std::slice::from_ref(&same)) { builtin(Box::new([same])) } else { Answer::No }
+            let same = db.types.intern_list(&[Arg::Ty(ty)]);
+            if all_fit(&db.types, args, same) { builtin(same) } else { Answer::No }
         }
         Rhs::AnyInt => {
-            let [Arg::Ty(amount)] = args else { return Answer::No };
-            match db.types.kind(*amount) {
-                TyKind::Prim(prim) if prim.is_int() => builtin(args.into()),
-                TyKind::Var(_, VarKind::Int) => builtin(args.into()),
+            let &[Arg::Ty(amount)] = db.types.list(args) else { return Answer::No };
+            match db.types.kind(amount) {
+                TyKind::Prim(prim) if prim.is_int() => builtin(args),
+                TyKind::Var(_, VarKind::Int) => builtin(args),
                 TyKind::Var(_, VarKind::Any) | TyKind::Error => Answer::Unknown,
                 _ => Answer::No,
             }
@@ -273,19 +290,22 @@ fn from_prim_row(db: &Db, rhs: Rhs, args: &[Arg], ty: TyId) -> Answer {
 /// The answer from the impl table: the one impl for `ty`'s head whose
 /// arguments fit `args`, if its own bounds hold for the parameters `ty`
 /// gives it.
-fn from_impl(db: &mut Db, trait_def: DefId, args: &[Arg], ty: TyId) -> Answer {
-    let Some(head) = impls::head_of(db, ty) else { return Answer::No };
+fn from_impl(db: &mut Db, trait_def: DefId, args: List<Arg>, ty: TyId) -> Answer {
+    let Some(head) = impls::head_of(&db.types, ty) else { return Answer::No };
     let table = db.impl_table();
-    let mut fitting: Vec<(DefId, Subst, Box<[Arg]>)> = Vec::new();
+    let mut fitting: Vec<(DefId, Subst, List<Arg>)> = Vec::new();
     for &impl_def in table.trait_impls(trait_def, head) {
         let Some(subst) = impls::match_head(db, impl_def, ty) else { continue };
         let header = db.impl_header(impl_def);
-        let trait_ref = header
-            .trait_ref
-            .as_ref()
-            .expect("the table holds only trait impls here");
-        let impl_args: Box<[Arg]> = trait_ref.args.iter().map(|a| subst.arg(db, a)).collect();
-        if all_fit(db, args, &impl_args) {
+        let trait_ref = header.trait_ref.expect("the table holds only trait impls here");
+        let mark = db.types.begin();
+        for i in 0..trait_ref.args.len() {
+            let arg = db.types.at(trait_ref.args, i);
+            let arg = subst.arg(db, arg);
+            db.types.push(arg);
+        }
+        let impl_args = db.types.finish(mark);
+        if all_fit(&db.types, args, impl_args) {
             fitting.push((impl_def, subst, impl_args));
         }
     }
@@ -308,29 +328,73 @@ fn from_impl(db: &mut Db, trait_def: DefId, args: &[Arg], ty: TyId) -> Answer {
 /// `type(fn(int): bool)` fixes `Call`'s `Output` to `bool`.
 fn fixed_by(
     db: &mut Db,
-    bounds: &[TraitRef],
+    bounds: List<TraitRefId>,
     trait_def: DefId,
-    args: &[Arg],
+    args: List<Arg>,
     self_ty: TyId,
     item: DefId,
 ) -> Option<TyId> {
     elaborate(db, bounds, self_ty)
         .iter()
-        .filter(|bound| (bound.def == trait_def) && all_fit(db, args, &bound.args))
-        .flat_map(|bound| bound.assoc.iter())
+        .filter(|bound| (bound.def == trait_def) && all_fit(&db.types, args, bound.args))
+        .flat_map(|bound| db.types.list(bound.assoc).iter())
         .find(|(fixed, _)| *fixed == item)
         .map(|&(_, ty)| ty)
 }
 
+/// The traits of an `any(..)` in their one order: sorted by the trait's
+/// full path, so `any(B, A)` and `any(A, B)` are the same type in every
+/// module, each listed once. References to one trait with different
+/// arguments keep the order they are written in.
+pub fn object_traits(db: &mut Db, traits: Vec<TraitRef>) -> List<TraitRefId> {
+    let mut keyed: Vec<(String, TraitRef)> = traits
+        .into_iter()
+        .map(|t| {
+            let mut key = String::new();
+            super::display::write_path(db, t.def, &mut key).expect("writing to a string succeeds");
+            (key, t)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out: Vec<TraitRefId> = Vec::with_capacity(keyed.len());
+    for (_, t) in keyed {
+        let id = db.types.intern_trait_ref(t);
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    db.types.intern_list(&out)
+}
+
+/// The direct supertraits of `trait_ref`, in declaration order, with
+/// `Self` as `self_ty`.
+pub fn supertraits(db: &mut Db, trait_ref: TraitRef, self_ty: TyId) -> Vec<TraitRef> {
+    let supers = db.trait_def(trait_ref.def).supers.clone();
+    let subst = trait_subst(&db.types, trait_ref.def, self_ty, trait_ref.args);
+    supers.iter().map(|&sup| subst.trait_ref(db, sup)).collect()
+}
+
 /// The substitution that gives a trait's `Self` and parameters their
 /// values for one implementation.
-fn trait_subst(trait_def: DefId, self_ty: TyId, args: &[Arg]) -> Subst {
+fn trait_subst(types: &Types, trait_def: DefId, self_ty: TyId, args: List<Arg>) -> Subst {
     let mut subst = Subst::new();
     subst.insert(GenericId { owner: trait_def, index: GenericId::SELF }, Arg::Ty(self_ty));
-    for (index, arg) in args.iter().enumerate() {
-        subst.insert(GenericId { owner: trait_def, index: index as u32 }, arg.clone());
+    for (index, &arg) in types.list(args).iter().enumerate() {
+        subst.insert(GenericId { owner: trait_def, index: index as u32 }, arg);
     }
     subst
+}
+
+/// The argument tuple `struct { A, B }` of a function or closure type with
+/// parameters `params`, as `Call` takes it.
+fn call_args(types: &mut Types, params: List<TyId>) -> TyId {
+    let mark = types.begin();
+    for i in 0..params.len() {
+        let param = types.at(params, i);
+        types.push((Field::Index(i as u32), param));
+    }
+    let fields = types.finish(mark);
+    types.intern(TyKind::Record { union: false, fields })
 }
 
 // -------------------------------------------------------------------------
@@ -339,39 +403,40 @@ fn trait_subst(trait_def: DefId, self_ty: TyId, args: &[Arg]) -> Subst {
 /// Whether every argument asked about could be the matching argument an
 /// implementation gives. Only the outermost constructor is compared;
 /// unification settles the rest.
-fn all_fit(db: &Db, asked: &[Arg], given: &[Arg]) -> bool {
-    (asked.len() == given.len()) && asked.iter().zip(given.iter()).all(|(a, g)| fits(db, a, g))
+fn all_fit(types: &Types, asked: List<Arg>, given: List<Arg>) -> bool {
+    let (asked, given) = (types.list(asked), types.list(given));
+    (asked.len() == given.len()) && asked.iter().zip(given.iter()).all(|(&a, &g)| fits(types, a, g))
 }
 
 /// Whether the argument `asked` could be `given`: an unknown type fits
 /// anything, an integer literal fits integer types, a float literal fits
 /// float types, and other types fit when their constructors agree.
-fn fits(db: &Db, asked: &Arg, given: &Arg) -> bool {
+fn fits(types: &Types, asked: Arg, given: Arg) -> bool {
     let (Arg::Ty(asked), Arg::Ty(given)) = (asked, given) else {
         return asked == given;
     };
-    let given_kind = db.types.kind(*given);
+    let given_kind = types.kind(given);
     if matches!(given_kind, TyKind::Error) {
         return true;
     }
-    match db.types.kind(*asked) {
+    match types.kind(asked) {
         TyKind::Var(_, VarKind::Any) | TyKind::Error => true,
         TyKind::Var(_, VarKind::Int) => matches!(given_kind, TyKind::Prim(p) if p.is_int()),
         TyKind::Var(_, VarKind::Float) => matches!(given_kind, TyKind::Prim(p) if p.is_float()),
-        asked_kind => match (impls::head_of(db, *asked), impls::head_of(db, *given)) {
+        asked_kind => match (impls::head_of(types, asked), impls::head_of(types, given)) {
             (Some(a), Some(g)) => a == g,
             // Types with no constructor, such as arrays and function types,
             // fit when they are the same kind of type.
-            (None, None) => mem::discriminant(asked_kind) == mem::discriminant(given_kind),
+            (None, None) => mem::discriminant(&asked_kind) == mem::discriminant(&given_kind),
             _ => false,
         },
     }
 }
 
 /// Equal arguments, treating the error type as equal to anything.
-fn same_arg(db: &Db, a: &Arg, b: &Arg) -> bool {
+fn same_arg(types: &Types, a: Arg, b: Arg) -> bool {
     match (a, b) {
-        (Arg::Ty(a), Arg::Ty(b)) => (a == b) || db.types.contains_error(*a) || db.types.contains_error(*b),
+        (Arg::Ty(a), Arg::Ty(b)) => (a == b) || types.contains_error(a) || types.contains_error(b),
         _ => a == b,
     }
 }
@@ -394,7 +459,7 @@ pub fn copy(db: &mut Db, ty: TyId) -> Option<bool> {
 /// that contains itself by value has no finite size and is rejected
 /// elsewhere; meeting it again here counts as `Copy`, so the check ends.
 fn copy_in(db: &mut Db, ty: TyId, stack: &mut Vec<DefId>) -> Option<bool> {
-    match db.types.kind(ty).clone() {
+    match db.types.kind(ty) {
         TyKind::Prim(_)
         | TyKind::Ref { .. }
         | TyKind::Raw(_)
@@ -406,19 +471,29 @@ fn copy_in(db: &mut Db, ty: TyId, stack: &mut Vec<DefId>) -> Option<bool> {
         TyKind::Any(_) => Some(false),
         TyKind::Optional(elem) | TyKind::Array(elem, _) | TyKind::Slice(elem) => copy_in(db, elem, stack),
         TyKind::Record { fields, .. } => {
-            let answers: Vec<_> = fields.iter().map(|&(_, field)| copy_in(db, field, stack)).collect();
+            let answers: Vec<_> = (0..fields.len())
+                .map(|i| {
+                    let (_, field) = db.types.at(fields, i);
+                    copy_in(db, field, stack)
+                })
+                .collect();
             all(answers)
         }
         TyKind::Closure { captures, .. } => {
-            let answers: Vec<_> = captures.iter().map(|&capture| copy_in(db, capture, stack)).collect();
+            let answers: Vec<_> = (0..captures.len())
+                .map(|i| {
+                    let capture = db.types.at(captures, i);
+                    copy_in(db, capture, stack)
+                })
+                .collect();
             all(answers)
         }
         TyKind::Param(param) => {
             let bounds = items::param_bounds(db, param);
             let copy_trait = db.core_item("Copy").expect("core declares Copy");
-            Some(elaborate(db, &bounds, ty).iter().any(|b| b.def == copy_trait))
+            Some(elaborate(db, bounds, ty).iter().any(|b| b.def == copy_trait))
         }
-        TyKind::Assoc { of, args, item } => match assoc_of(db, of, &args, item) {
+        TyKind::Assoc { of, args, item } => match assoc_of(db, of, args, item) {
             Some(found) => copy_in(db, found, stack),
             // Nothing says an unresolved associated type can be copied.
             None => Some(false),
@@ -438,8 +513,8 @@ fn copy_in(db: &mut Db, ty: TyId, stack: &mut Vec<DefId>) -> Option<bool> {
                 items::AdtKind::Enum { .. } => return Some(true),
             };
             let mut subst = Subst::new();
-            for (index, arg) in args.iter().enumerate() {
-                subst.insert(GenericId { owner: def, index: index as u32 }, arg.clone());
+            for (index, &arg) in db.types.list(args).iter().enumerate() {
+                subst.insert(GenericId { owner: def, index: index as u32 }, arg);
             }
             stack.push(def);
             let mut answers = Vec::with_capacity(fields.len());
@@ -457,7 +532,7 @@ fn copy_in(db: &mut Db, ty: TyId, stack: &mut Vec<DefId>) -> Option<bool> {
 // Combining answers
 
 /// The answer for an implementation by the compiler with these arguments.
-fn builtin(trait_args: Box<[Arg]>) -> Answer {
+fn builtin(trait_args: List<Arg>) -> Answer {
     Answer::Yes(Found { source: Source::Builtin, trait_args })
 }
 

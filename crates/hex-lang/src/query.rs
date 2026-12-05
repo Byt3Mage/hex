@@ -2,7 +2,33 @@
 //! function from a `Copy` key to a cloneable value; `execute` computes it at
 //! most once per key and reports a `Cycle` when a query asks for itself
 //! while it is still running. The query tables live on the database type
-//! (`db::Db`), one `Memo` per query.
+//! (`db::Db`), one `Memo` per query. A query keyed by a dense id, such as a
+//! `DefId`, keeps its results in a vector indexed by the id; any other key
+//! is hashed.
+
+/// A query key. `dense` gives its position in a vector for keys numbered
+/// from 0 with few gaps, and `None` for keys that are hashed instead.
+pub trait Key: Copy + Eq + Hash {
+    fn dense(self) -> Option<usize> {
+        None
+    }
+}
+
+/// Implements `Key` for an id that is an index, stored densely.
+#[macro_export]
+macro_rules! dense_key {
+    ($id:ty) => {
+        impl $crate::query::Key for $id {
+            #[inline]
+            fn dense(self) -> Option<usize> {
+                Some(self.0 as usize)
+            }
+        }
+    };
+}
+
+impl Key for () {}
+impl Key for u64 {}
 
 use std::{collections::HashMap, hash::Hash};
 
@@ -19,21 +45,45 @@ enum Slot<V> {
     Done(V),
 }
 
-/// Memoized results of one query, keyed by its argument.
+/// Memoized results of one query, keyed by its argument: in `dense` at
+/// the key's index when it has one, and in `sparse` otherwise.
 pub struct Memo<K, V> {
-    slots: HashMap<K, Slot<V>>,
+    dense: Vec<Option<Slot<V>>>,
+    sparse: HashMap<K, Slot<V>>,
 }
 
 impl<K, V> Default for Memo<K, V> {
     fn default() -> Self {
-        Self { slots: HashMap::new() }
+        Self { dense: Vec::new(), sparse: HashMap::new() }
     }
 }
 
-impl<K: Eq + Hash, V: Clone> Memo<K, V> {
+impl<K: Key, V: Clone> Memo<K, V> {
+    #[inline]
+    fn slot(&self, key: K) -> Option<&Slot<V>> {
+        match key.dense() {
+            Some(index) => self.dense.get(index).and_then(Option::as_ref),
+            None => self.sparse.get(&key),
+        }
+    }
+
+    fn set(&mut self, key: K, slot: Slot<V>) {
+        match key.dense() {
+            Some(index) => {
+                if index >= self.dense.len() {
+                    self.dense.resize_with(index + 1, || None);
+                }
+                self.dense[index] = Some(slot);
+            }
+            None => {
+                self.sparse.insert(key, slot);
+            }
+        }
+    }
+
     /// The finished result for `key`, without computing it.
     pub fn peek(&self, key: &K) -> Option<V> {
-        match self.slots.get(key) {
+        match self.slot(*key) {
             Some(Slot::Done(value)) => Some(value.clone()),
             _ => None,
         }
@@ -41,7 +91,9 @@ impl<K: Eq + Hash, V: Clone> Memo<K, V> {
 
     /// The number of finished results.
     pub fn len(&self) -> usize {
-        self.slots.values().filter(|slot| matches!(slot, Slot::Done(_))).count()
+        let done = |slot: &Slot<V>| matches!(slot, Slot::Done(_));
+        self.dense.iter().flatten().filter(|slot| done(slot)).count()
+            + self.sparse.values().filter(|slot| done(slot)).count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -98,10 +150,10 @@ pub fn execute<D, K, V>(
 ) -> Result<V, Cycle<D::Frame>>
 where
     D: QueryDb,
-    K: Copy + Eq + Hash,
+    K: Key,
     V: Clone,
 {
-    let running = match memo(db).slots.get(&key) {
+    let running = match memo(db).slot(key) {
         Some(Slot::Done(value)) => return Ok(value.clone()),
         Some(Slot::Running) => true,
         None => false,
@@ -114,11 +166,11 @@ where
         frames.push(frame);
         return Err(Cycle { frames });
     }
-    memo(db).slots.insert(key, Slot::Running);
+    memo(db).set(key, Slot::Running);
     db.runtime().active.push(frame);
     let value = compute(db, key);
     db.runtime().active.pop();
-    memo(db).slots.insert(key, Slot::Done(value.clone()));
+    memo(db).set(key, Slot::Done(value.clone()));
     Ok(value)
 }
 

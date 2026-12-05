@@ -14,7 +14,7 @@ fn db_with(files: &[(&str, &str)]) -> Db {
 /// A database with one package, `app`, rooted at `app/main.hxl`.
 fn app(files: &[(&str, &str)]) -> (Db, PackageId) {
     let mut db = db_with(files);
-    let package = db.add_package("app", "app/main.hxl");
+    let package = db.add_file("app", "app/main.hxl");
     (db, package)
 }
 
@@ -76,7 +76,7 @@ fn names(db: &mut Db, def: DefId) -> Vec<String> {
     let mut entries: Vec<(u32, u32, String)> = resolution
         .names
         .iter()
-        .map(|(&expr, &res)| {
+        .map(|(expr, &res)| {
             let span = ast.ast[expr].span;
             (
                 span.start,
@@ -274,8 +274,8 @@ fn other_packages() {
              fn f() { engine::tick(); engine::internal(); engine::math::Hidden; Vec2; }",
         ),
     ]);
-    let engine = db.add_package("engine", "engine/lib.hxl");
-    let app = db.add_package("app", "app/main.hxl");
+    let engine = db.add_file("engine", "engine/lib.hxl");
+    let app = db.add_file("app", "app/main.hxl");
     assert!(diagnostics(&mut db, engine).is_empty());
     assert_eq!(
         diagnostics(&mut db, app),
@@ -534,7 +534,7 @@ fn missing_files() {
         ]
     );
     let mut db = db_with(&[]);
-    let lost = db.add_package("lost", "lost/main.hxl");
+    let lost = db.add_file("lost", "lost/main.hxl");
     assert_eq!(
         diagnostics(&mut db, lost),
         vec!["root file of package `lost` not found at `lost/main.hxl`"]
@@ -564,7 +564,7 @@ fn struct_literal_names_may_be_void_variants() {
 fn paths_through_types_are_left_to_sema() {
     let (mut db, app) = app(&[(
         "app/main.hxl",
-        "enum Color { Red }\nstruct V {}\nfn f() { Color::Red; V::new(); Vec::new(); }",
+        "enum Color { Red }\nstruct V {}\nfn f() { Color::Red; V::new(); vec::new(); }",
     )]);
     assert!(diagnostics(&mut db, app).is_empty());
     let f = find(&mut db, app, &["f"]);
@@ -573,19 +573,19 @@ fn paths_through_types_are_left_to_sema() {
         vec![
             "Color -> enum app::color",
             "V -> struct app::v",
-            "Vec -> struct core::vec"
+            "vec -> struct core::vec"
         ]
     );
 }
 
 #[test]
 fn shadowing_the_prelude() {
-    let (mut db, app) = app(&[("app/main.hxl", "struct Vec {}\nfn f(int: bool) { Vec; int; }")]);
+    let (mut db, app) = app(&[("app/main.hxl", "struct vec {}\nfn f(int: bool) { vec; int; }")]);
     assert!(diagnostics(&mut db, app).is_empty());
     let f = find(&mut db, app, &["f"]);
     assert_eq!(
         names(&mut db, f),
-        vec!["bool -> builtin bool", "Vec -> struct app::vec", "int -> local int#0"]
+        vec!["bool -> builtin bool", "vec -> struct app::vec", "int -> local int#0"]
     );
 }
 

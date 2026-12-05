@@ -8,8 +8,8 @@
 //!   optionals whose active variant decides what their payload holds. A
 //!   variant's payload is traced with that variant's own shape.
 //! - `Array`: a heap array object, `[count: u64]` then `count` elements
-//!   `stride` bytes apart, each traced with the element's shape. `Vec` and
-//!   `String` buffers are these.
+//!   `stride` bytes apart, each traced with the element's shape. `vec` and
+//!   `string` buffers are these.
 //!
 //! A struct shape does not record the object's size in bytes, which is why
 //! `@alloc` passes `gc_alloc` the size from the layout, while an array shape
@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 
-use crate::{db::Db, sema::ty::TyId};
+use crate::{db::Db, index::IdMap, sema::ty::TyId};
 
 /// An interned shape; its position in `Shapes::list`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -63,7 +63,7 @@ pub struct Shapes {
     list: Vec<Shape>,
     ids: HashMap<Shape, ShapeId>,
     /// The shape already found for each value type.
-    of_type: HashMap<TyId, ShapeId>,
+    of_type: IdMap<TyId, ShapeId>,
 }
 
 impl Default for Shapes {
@@ -71,7 +71,7 @@ impl Default for Shapes {
         let mut shapes = Shapes {
             list: Vec::new(),
             ids: HashMap::new(),
-            of_type: HashMap::new(),
+            of_type: IdMap::new(),
         };
         shapes.intern(Shape::Leaf);
         shapes
@@ -112,7 +112,7 @@ impl Shapes {
     }
 
     /// The shape of a heap array object whose elements are values of
-    /// `elem`, as `Vec` buffers are.
+    /// `elem`, as `vec` buffers are.
     pub fn array_of(&mut self, db: &mut Db, elem: TyId) -> ShapeId {
         let elem_shape = self.of(db, elem);
         let stride = db.layout(elem).size;

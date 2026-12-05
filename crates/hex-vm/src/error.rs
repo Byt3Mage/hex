@@ -1,10 +1,7 @@
-use crate::{FunctionId, ImportId, ModuleId, Opcode, Reg, Syscode};
+use crate::{FunctionId, ImportId, ModuleId, Opcode, Reg, Syscode, word};
 
 #[derive(thiserror::Error, Copy, Clone, Debug)]
 pub enum Trap {
-    #[error("uncaught throw")]
-    UncaughtThrow,
-
     #[error("division by zero")]
     DivisionByZero,
 
@@ -19,6 +16,9 @@ pub enum Trap {
 
     #[error("aborted with code {0}")]
     Abort(u8),
+
+    #[error("uncaught throw of {0}")]
+    UncaughtThrow(word),
 }
 
 #[derive(thiserror::Error, Copy, Clone, Debug)]

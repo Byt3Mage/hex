@@ -8,11 +8,17 @@
 //! then `finish` sets its terminator. A block that was never finished is
 //! a lowering bug, which `verify` reports.
 
+use super::place::{Place, Proj};
 use super::{
     instance::InstanceId,
     stmt::{Stmt, Terminator},
 };
-use crate::{resolve::LocalId, sema::ty::TyId, syntax::span::Span};
+use crate::{
+    list::List,
+    resolve::LocalId,
+    sema::{intern::Lists, ty::TyId},
+    syntax::span::Span,
+};
 
 /// A local of one body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -95,6 +101,8 @@ pub struct Body {
     /// How many locals after `_0` are arguments.
     pub arg_count: usize,
     pub blocks: Vec<Block>,
+    /// The projection lists of the body's places.
+    pub projs: Lists<Proj>,
 }
 
 impl Body {
@@ -110,7 +118,35 @@ impl Body {
             locals: std::iter::once(ret).chain(args).collect(),
             arg_count: params.len(),
             blocks: vec![Block::default()],
+            projs: Lists::default(),
         }
+    }
+
+    /// The projections of `place`, from left to right.
+    #[inline]
+    pub fn projs(&self, place: Place) -> &[Proj] {
+        let (start, len) = place.proj.parts();
+        self.projs.get(start, len)
+    }
+
+    /// `place` followed by one more projection.
+    pub fn project(&mut self, place: Place, proj: Proj) -> Place {
+        let at = self.projs.begin();
+        let (start, len) = place.proj.parts();
+        for index in start..(start + len) {
+            let prior = self.projs.get(index, 1)[0];
+            self.projs.push(prior);
+        }
+        self.projs.push(proj);
+        Place {
+            base: place.base,
+            proj: List::from_parts(self.projs.finish(at)),
+        }
+    }
+
+    /// Whether some projection of `place` reaches into a union's payload.
+    pub fn in_payload(&self, place: Place) -> bool {
+        self.projs(place).iter().any(|proj| matches!(proj, Proj::Payload(_)))
     }
 
     /// The `index`th argument, counting from 0.

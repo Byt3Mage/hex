@@ -3,7 +3,11 @@
 //! literals, and every expression that starts with its own token, such as
 //! blocks, arrays, builtins, closures and type expressions.
 
-use super::{ParseErrorKind, Parser, Restrictions};
+use super::{
+    ParseErrorKind, Parser, Restrictions,
+    dispatch::{self, Table},
+    ops,
+};
 use crate::{
     syntax::{ast::*, span::Span},
     tt,
@@ -29,16 +33,19 @@ impl Parser<'_> {
 
     /// Speculatively parses `<args>` followed by `(`. On failure the parser is
     /// rewound and `<` is left to be a comparison.
-    pub(super) fn try_inferred_args(&mut self) -> Option<Vec<ExprId>> {
+    pub(super) fn try_inferred_args(&mut self) -> Option<List<ExprId>> {
         let snap = self.snapshot();
         self.advance();
-        let mut args = Vec::new();
+        let at = self.ast.begin::<ExprId>();
         while !self.at_gt() && !self.at(tt![eof]) {
-            args.push(self.expr_r(Restrictions::NO_GT));
+            let value = self.expr_r(Restrictions::NO_GT);
+            self.ast.push(value);
             if !self.advance_if(tt![,]) {
                 break;
             }
         }
+        // Finished before the check so a failed parse rewinds the list too.
+        let args = self.ast.finish(at);
         if (self.attempts == snap.attempts) && self.advance_gt() && self.at(tt!['(']) {
             Some(args)
         } else {
@@ -47,7 +54,10 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn parse_field_name(&mut self) -> FieldName {
+    /// ```text
+    /// field_name = IDENT | INT .
+    /// ```
+    pub(super) fn field_name(&mut self) -> FieldName {
         let token = self.token();
         match token.kind {
             tt![ident] => FieldName::Named(self.ident()),
@@ -73,76 +83,114 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn parse_args(&mut self) -> Vec<ExprId> {
+    /// ```text
+    /// '(' args ')'
+    /// args = [ expr { ',' expr } ] .
+    /// ```
+    pub(super) fn args(&mut self) -> List<ExprId> {
         self.expect(tt!['(']);
-        self.comma_list(tt![')'], |p| p.parse_expr())
+        self.comma_list(tt![')'], |p| p.expr())
     }
 
-    pub(super) fn parse_postfix(&mut self, r: Restrictions) -> ExprId {
+    /// ```text
+    /// postfix_expr = primary { postfix } .
+    /// postfix      = '(' args ')' | '<' args '>' '(' args ')' | '[' expr ']'
+    ///              | '.' field_name | '?.' field_name | '!' | '::' IDENT | lit_body .
+    /// ```
+    /// Each `postfix` is a row of `POSTFIX`; the loop ends at a token with no
+    /// row, or when the row's rule does not apply to what precedes it.
+    pub(super) fn postfix_expr(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
-        let mut expr = self.parse_primary(r);
-        loop {
-            match self.peek() {
-                tt!['('] => {
-                    let args = self.parse_args();
-                    expr = self.expr(
-                        ExprKind::Call { callee: expr, inferred: None, args },
-                        self.span_from(start),
-                    );
-                }
-                tt![<] if self.can_take_inferred(expr) => {
-                    let Some(inferred) = self.try_inferred_args() else {
-                        break;
-                    };
-                    let args = self.parse_args();
-                    let kind = ExprKind::Call { callee: expr, inferred: Some(inferred), args };
-                    expr = self.expr(kind, self.span_from(start));
-                }
-                tt!['['] => {
-                    self.advance();
-                    let index = self.parse_expr();
-                    self.expect(tt![']']);
-                    expr = self.expr(ExprKind::Index { base: expr, index }, self.span_from(start));
-                }
-                tt![.] => {
-                    self.advance();
-                    let name = self.parse_field_name();
-                    expr = self.expr(ExprKind::Field { base: expr, name }, self.span_from(start));
-                }
-                tt![?.] => {
-                    self.advance();
-                    let name = self.parse_field_name();
-                    expr = self.expr(ExprKind::OptField { base: expr, name }, self.span_from(start));
-                }
-                tt![!] => {
-                    self.advance();
-                    expr = self.expr(ExprKind::Unwrap(expr), self.span_from(start));
-                }
-                tt![::] => {
-                    self.advance();
-                    let name = self.ident();
-                    expr = self.expr(ExprKind::Path { base: expr, name }, self.span_from(start));
-                }
-                tt!['{'] if !r.no_struct && self.can_be_struct_ty(expr) => {
-                    let fields = self.parse_struct_lit_fields();
-                    expr = self.expr(ExprKind::StructLit { ty: Some(expr), fields }, self.span_from(start));
-                }
-                _ => break,
+        let mut expr = self.primary(r);
+        while let Some(rule) = dispatch::rule(&POSTFIX, self.peek()) {
+            match rule(self, Postfix { base: expr, start, r }) {
+                Some(next) => expr = next,
+                None => break,
             }
         }
         expr
     }
 
-    pub(super) fn parse_struct_lit_fields(&mut self) -> Vec<FieldInit> {
+    /// `'(' args ')'`: a call.
+    fn call(&mut self, at: Postfix) -> Option<ExprId> {
+        let args = self.args();
+        let kind = ExprKind::Call { callee: at.base, inferred: None, args };
+        Some(self.new_expr(kind, self.span_from(at.start)))
+    }
+
+    /// `'<' args '>' '(' args ')'`: a call with explicit inference
+    /// arguments, after a name, a path or a field only. When the `<` does not
+    /// start such arguments it is a comparison, and the postfixes end.
+    fn inferred_call(&mut self, at: Postfix) -> Option<ExprId> {
+        if !self.can_take_inferred(at.base) {
+            return None;
+        }
+        let inferred = self.try_inferred_args()?;
+        let args = self.args();
+        let kind = ExprKind::Call { callee: at.base, inferred: Some(inferred), args };
+        Some(self.new_expr(kind, self.span_from(at.start)))
+    }
+
+    /// `'[' expr ']'`: indexing.
+    fn index(&mut self, at: Postfix) -> Option<ExprId> {
+        self.advance();
+        let index = self.expr();
+        self.expect(tt![']']);
+        Some(self.new_expr(ExprKind::Index { base: at.base, index }, self.span_from(at.start)))
+    }
+
+    /// `'.' field_name`: a field.
+    fn field(&mut self, at: Postfix) -> Option<ExprId> {
+        self.advance();
+        let name = self.field_name();
+        Some(self.new_expr(ExprKind::Field { base: at.base, name }, self.span_from(at.start)))
+    }
+
+    /// `'?.' field_name`: a field of an optional's value.
+    fn opt_field(&mut self, at: Postfix) -> Option<ExprId> {
+        self.advance();
+        let name = self.field_name();
+        Some(self.new_expr(ExprKind::OptField { base: at.base, name }, self.span_from(at.start)))
+    }
+
+    /// `'!'`: an optional's value.
+    fn unwrap(&mut self, at: Postfix) -> Option<ExprId> {
+        self.advance();
+        Some(self.new_expr(ExprKind::Unwrap(at.base), self.span_from(at.start)))
+    }
+
+    /// `'::' IDENT`: one step of a path.
+    fn path_step(&mut self, at: Postfix) -> Option<ExprId> {
+        self.advance();
+        let name = self.ident();
+        Some(self.new_expr(ExprKind::Path { base: at.base, name }, self.span_from(at.start)))
+    }
+
+    /// `lit_body`: a struct literal, after a name, a path, `Self` or a call
+    /// of a name or path, and never where struct literals are turned off.
+    fn struct_lit(&mut self, at: Postfix) -> Option<ExprId> {
+        if at.r.no_struct || !self.can_be_struct_ty(at.base) {
+            return None;
+        }
+        let fields = self.lit_body();
+        let kind = ExprKind::StructLit { ty: Some(at.base), fields };
+        Some(self.new_expr(kind, self.span_from(at.start)))
+    }
+
+    /// ```text
+    /// lit_body   = '{' [ field_init { ',' field_init } ] '}' .
+    /// field_init = IDENT ':' expr | expr .
+    /// ```
+    pub(super) fn lit_body(&mut self) -> List<FieldInit> {
         self.advance();
         self.comma_list(tt!['}'], |p| {
             if p.at(tt![ident]) && (p.nth(1) == tt![:]) {
                 let name = p.ident();
                 p.advance();
-                let value = p.parse_expr();
+                let value = p.expr();
                 FieldInit::Named { name, value }
             } else {
-                FieldInit::Positional(p.parse_expr())
+                FieldInit::Positional(p.expr())
             }
         })
     }
@@ -179,156 +227,298 @@ impl Parser<'_> {
         (lit, token.span)
     }
 
-    pub(super) fn parse_literal(&mut self) -> ExprId {
+    /// ```text
+    /// literal = INT | FLOAT | STRING | CHAR | 'true' | 'false' | 'null' .
+    /// ```
+    pub(super) fn literal(&mut self) -> ExprId {
         let (lit, span) = self.literal_value();
-        self.expr(ExprKind::Lit(lit), span)
+        self.new_expr(ExprKind::Lit(lit), span)
     }
 
-    pub(super) fn parse_primary(&mut self, r: Restrictions) -> ExprId {
-        let start = self.start();
-        match self.peek() {
-            tt![int_lit] | tt![float_lit] | tt![str_lit] | tt![char_lit] | tt![true] | tt![false] | tt![null] => {
-                self.parse_literal()
-            }
-            tt![ident] => {
-                if self.at_label() {
-                    let label = self.ident();
-                    self.advance();
-                    return self.parse_loop(start, Some(label));
-                }
-                let name = self.ident();
-                self.expr(ExprKind::Name(name), name.span)
-            }
-            tt![Self] => {
-                self.advance();
-                self.expr(ExprKind::SelfType, self.span_from(start))
-            }
-            tt!['('] => {
-                self.advance();
-                if self.at(tt![')']) {
-                    self.advance();
-                    let span = self.span_from(start);
-                    self.error(ParseErrorKind::UnitValue, span);
-                    return self.expr(ExprKind::Error, span);
-                }
-                let inner = self.parse_expr();
-                self.expect(tt![')']);
-                self.expr(ExprKind::Paren(inner), self.span_from(start))
-            }
-            tt!['['] => {
-                self.advance();
-                if self.advance_if(tt![']']) {
-                    return self.expr(ExprKind::Array(Vec::new()), self.span_from(start));
-                }
-                let first = self.parse_expr();
-                if self.advance_if(tt![;]) {
-                    let len = self.parse_expr();
-                    self.expect(tt![']']);
-                    return self.expr(ExprKind::ArrayRepeat { elem: first, len }, self.span_from(start));
-                }
-                let mut elems = vec![first];
-                while self.advance_if(tt![,]) {
-                    if self.at(tt![']']) {
-                        break;
-                    }
-                    elems.push(self.parse_expr());
-                }
-                self.expect(tt![']']);
-                self.expr(ExprKind::Array(elems), self.span_from(start))
-            }
-            tt!['{'] => {
-                let block = self.parse_block();
-                self.expr(ExprKind::Block(block), self.span_from(start))
-            }
-            tt![.] => {
-                self.advance();
-                if self.at(tt!['{']) {
-                    let fields = self.parse_struct_lit_fields();
-                    return self.expr(ExprKind::StructLit { ty: None, fields }, self.span_from(start));
-                }
-                let name = self.ident();
-                self.expr(ExprKind::EnumLit(name), self.span_from(start))
-            }
-            tt![if] => self.parse_if(),
-            tt![match] => self.parse_match(),
-            tt![while] | tt![for] | tt![loop] => self.parse_loop(start, None),
-            tt![unsafe] => {
-                self.advance();
-                let block = self.parse_block();
-                self.expr(ExprKind::Unsafe(block), self.span_from(start))
-            }
-            tt![|] => self.parse_closure(),
-            tt![return] => {
-                self.advance();
-                let value = if self.can_start_expr(r) { Some(self.expr_r(r)) } else { None };
-                self.expr(ExprKind::Return(value), self.span_from(start))
-            }
-            tt![break] => {
-                self.advance();
-                let label = self.parse_label();
-                let value = if self.can_start_expr(r) { Some(self.expr_r(r)) } else { None };
-                self.expr(ExprKind::Break { label, value }, self.span_from(start))
-            }
-            tt![continue] => {
-                self.advance();
-                let label = self.parse_label();
-                self.expr(ExprKind::Continue { label }, self.span_from(start))
-            }
-            tt![builtin] => {
-                let token = self.advance();
-                let text = self.text(token.span);
-                let name = Ident {
-                    name: self.interner.intern(&text[1..]),
-                    span: token.span,
-                };
-                let args = self.parse_args();
-                self.expr(ExprKind::Builtin { name, args }, self.span_from(start))
-            }
-            tt![fn] => {
-                self.advance();
-                self.expect(tt!['(']);
-                let params = self.comma_list(tt![')'], |p| p.parse_type());
-                let ret = self.parse_ret_type(r);
-                self.expr(ExprKind::FnType { params, ret }, self.span_from(start))
-            }
-            tt![struct] => {
-                self.advance();
-                let fields = self.parse_field_decls(false);
-                self.expr(ExprKind::StructType { fields }, self.span_from(start))
-            }
-            tt![union] => {
-                self.advance();
-                let fields = self.parse_field_decls(true);
-                self.expr(ExprKind::UnionType { fields }, self.span_from(start))
-            }
-            tt![enum] => {
-                self.advance();
-                let backing = self.parse_enum_backing();
-                let variants = self.parse_variants();
-                self.expr(ExprKind::EnumType { backing, variants }, self.span_from(start))
-            }
-            tt![type] => {
-                self.advance();
-                let bounds =
-                    if self.advance_if(tt!['(']) { Some(self.comma_list(tt![')'], |p| p.parse_expr())) } else { None };
-                self.expr(ExprKind::TypeType { bounds }, self.span_from(start))
-            }
-            tt![_] => {
-                let span = self.advance().span;
-                self.error(ParseErrorKind::UnderscoreExpr, span);
-                self.expr(ExprKind::Error, span)
-            }
-            tt![error] => {
-                let span = self.advance().span;
-                self.expr(ExprKind::Error, span)
-            }
-            _ => {
-                self.error_expected("expression");
-                self.error_expr()
-            }
+    /// ```text
+    /// primary = literal | IDENT | 'Self' | '(' expr ')' | block | 'unsafe' block
+    ///         | '[' ']' | '[' expr ';' expr ']' | '[' expr { ',' expr } ']'
+    ///         | '.' lit_body | '.' IDENT
+    ///         | if_expr | match_expr | loop_expr | closure
+    ///         | 'return' [ expr ] | 'break' [ ':' IDENT ] [ expr ] | 'continue' [ ':' IDENT ]
+    ///         | BUILTIN '(' args ')'
+    ///         | 'fn' '(' [ type { ',' type } ] ')' [ ':' prefix_expr ]
+    ///         | 'struct' field_decls | 'union' field_decls | 'enum' [ '(' type ')' ] variants
+    ///         | 'type' [ '(' args ')' ] .
+    /// ```
+    /// The first token picks the alternative from `PRIMARY`.
+    pub(super) fn primary(&mut self, r: Restrictions) -> ExprId {
+        if let Some(rule) = dispatch::rule(&PRIMARY, self.peek()) {
+            return rule(self, r);
+        }
+        if self.at(tt![_]) {
+            let span = self.advance().span;
+            self.error(ParseErrorKind::UnderscoreExpr, span);
+            return self.new_expr(ExprKind::Error, span);
+        }
+        self.error_expected("expression");
+        self.error_expr()
+    }
+
+    /// Whether the token at the cursor can start an expression: a prefix
+    /// operator, `not`, `..` aside, or a token with a row in `PRIMARY`. A
+    /// `{` cannot where struct literals are turned off, so it is left to
+    /// open a body.
+    pub(super) fn can_start_expr(&self, r: Restrictions) -> bool {
+        let token = self.peek();
+        match token {
+            tt!['{'] => !r.no_struct,
+            tt![not] => true,
+            _ => ops::is_prefix(token) || dispatch::rule(&PRIMARY, token).is_some(),
         }
     }
+
+    /// `IDENT`, or a labelled loop `IDENT ':' loop_expr`.
+    fn name(&mut self, _: Restrictions) -> ExprId {
+        if self.at_label() {
+            let start = self.start();
+            let label = self.ident();
+            self.advance();
+            return self.loop_expr(start, Some(label));
+        }
+        let name = self.ident();
+        self.new_expr(ExprKind::Name(name), name.span)
+    }
+
+    /// `'Self'`.
+    fn self_type(&mut self, _: Restrictions) -> ExprId {
+        let span = self.advance().span;
+        self.new_expr(ExprKind::SelfType, span)
+    }
+
+    /// `'(' expr ')'`. An empty `()` is not a value.
+    fn paren(&mut self, _: Restrictions) -> ExprId {
+        let start = self.start();
+        self.advance();
+        if self.at(tt![')']) {
+            self.advance();
+            let span = self.span_from(start);
+            self.error(ParseErrorKind::UnitValue, span);
+            return self.new_expr(ExprKind::Error, span);
+        }
+        let inner = self.expr();
+        self.expect(tt![')']);
+        self.new_expr(ExprKind::Paren(inner), self.span_from(start))
+    }
+
+    /// `'[' ']' | '[' expr ';' expr ']' | '[' expr { ',' expr } ']'`.
+    fn array(&mut self, _: Restrictions) -> ExprId {
+        let start = self.start();
+        self.advance();
+        if self.advance_if(tt![']']) {
+            return self.new_expr(ExprKind::Array(List::default()), self.span_from(start));
+        }
+        let first = self.expr();
+        if self.advance_if(tt![;]) {
+            let len = self.expr();
+            self.expect(tt![']']);
+            return self.new_expr(ExprKind::ArrayRepeat { elem: first, len }, self.span_from(start));
+        }
+        let at = self.ast.begin::<ExprId>();
+        self.ast.push(first);
+        while self.advance_if(tt![,]) {
+            if self.at(tt![']']) {
+                break;
+            }
+            let value = self.expr();
+            self.ast.push(value);
+        }
+        let elems = self.ast.finish(at);
+        self.expect(tt![']']);
+        self.new_expr(ExprKind::Array(elems), self.span_from(start))
+    }
+
+    /// `block` as an expression.
+    fn block_expr(&mut self, _: Restrictions) -> ExprId {
+        let start = self.start();
+        let block = self.block();
+        self.new_expr(ExprKind::Block(block), self.span_from(start))
+    }
+
+    /// `'unsafe' block`.
+    fn unsafe_block(&mut self, _: Restrictions) -> ExprId {
+        let start = self.start();
+        self.advance();
+        let block = self.block();
+        self.new_expr(ExprKind::Unsafe(block), self.span_from(start))
+    }
+
+    /// `'.' lit_body | '.' IDENT`: a struct literal whose type is expected,
+    /// or an enum variant.
+    fn dot(&mut self, _: Restrictions) -> ExprId {
+        let start = self.start();
+        self.advance();
+        if self.at(tt!['{']) {
+            let fields = self.lit_body();
+            return self.new_expr(ExprKind::StructLit { ty: None, fields }, self.span_from(start));
+        }
+        let name = self.ident();
+        self.new_expr(ExprKind::EnumLit(name), self.span_from(start))
+    }
+
+    /// `loop_expr` without a label.
+    fn unlabelled_loop(&mut self, _: Restrictions) -> ExprId {
+        let start = self.start();
+        self.loop_expr(start, None)
+    }
+
+    /// `'return' [ expr ]`, with a value whenever one can start.
+    fn return_expr(&mut self, r: Restrictions) -> ExprId {
+        let start = self.start();
+        self.advance();
+        let value = if self.can_start_expr(r) { Some(self.expr_r(r)) } else { None };
+        self.new_expr(ExprKind::Return(value), self.span_from(start))
+    }
+
+    /// `'break' [ ':' IDENT ] [ expr ]`, with a value whenever one can start.
+    fn break_expr(&mut self, r: Restrictions) -> ExprId {
+        let start = self.start();
+        self.advance();
+        let label = self.label();
+        let value = if self.can_start_expr(r) { Some(self.expr_r(r)) } else { None };
+        self.new_expr(ExprKind::Break { label, value }, self.span_from(start))
+    }
+
+    /// `'continue' [ ':' IDENT ]`.
+    fn continue_expr(&mut self, _: Restrictions) -> ExprId {
+        let start = self.start();
+        self.advance();
+        let label = self.label();
+        self.new_expr(ExprKind::Continue { label }, self.span_from(start))
+    }
+
+    /// `BUILTIN '(' args ')'`.
+    fn builtin(&mut self, _: Restrictions) -> ExprId {
+        let start = self.start();
+        let token = self.advance();
+        let text = self.text(token.span);
+        let name = Ident {
+            name: self.interner.intern(&text[1..]),
+            span: token.span,
+        };
+        let args = self.args();
+        self.new_expr(ExprKind::Builtin { name, args }, self.span_from(start))
+    }
+
+    /// `'fn' '(' [ type { ',' type } ] ')' [ ':' prefix_expr ]`.
+    fn fn_type(&mut self, r: Restrictions) -> ExprId {
+        let start = self.start();
+        self.advance();
+        self.expect(tt!['(']);
+        let params = self.comma_list(tt![')'], |p| p.ty());
+        let ret = self.ret_type(r);
+        self.new_expr(ExprKind::FnType { params, ret }, self.span_from(start))
+    }
+
+    /// `'struct' field_decls`.
+    fn struct_type(&mut self, _: Restrictions) -> ExprId {
+        let start = self.start();
+        self.advance();
+        let fields = self.field_decls(false);
+        self.new_expr(ExprKind::StructType { fields }, self.span_from(start))
+    }
+
+    /// `'union' field_decls`.
+    fn union_type(&mut self, _: Restrictions) -> ExprId {
+        let start = self.start();
+        self.advance();
+        let fields = self.field_decls(true);
+        self.new_expr(ExprKind::UnionType { fields }, self.span_from(start))
+    }
+
+    /// `'enum' [ '(' type ')' ] variants`.
+    fn enum_type(&mut self, _: Restrictions) -> ExprId {
+        let start = self.start();
+        self.advance();
+        let backing = self.enum_backing();
+        let variants = self.variants();
+        self.new_expr(ExprKind::EnumType { backing, variants }, self.span_from(start))
+    }
+
+    /// `'type' [ '(' args ')' ]`.
+    fn type_type(&mut self, _: Restrictions) -> ExprId {
+        let start = self.start();
+        self.advance();
+        let bounds = if self.advance_if(tt!['(']) { Some(self.comma_list(tt![')'], |p| p.expr())) } else { None };
+        self.new_expr(ExprKind::TypeType { bounds }, self.span_from(start))
+    }
+
+    /// A token the lexer could not read, already reported.
+    fn error_token(&mut self, _: Restrictions) -> ExprId {
+        let span = self.advance().span;
+        self.new_expr(ExprKind::Error, span)
+    }
 }
+
+/// What a postfix rule extends: the expression so far, where it started,
+/// and the restrictions in force.
+#[derive(Clone, Copy)]
+struct Postfix {
+    base: ExprId,
+    start: u32,
+    r: Restrictions,
+}
+
+/// Parses one `primary` alternative from its first token.
+type PrimaryRule = fn(&mut Parser<'_>, Restrictions) -> ExprId;
+
+/// Parses one `postfix`, or gives `None` when it does not apply.
+type PostfixRule = fn(&mut Parser<'_>, Postfix) -> Option<ExprId>;
+
+/// The `primary` alternative each token starts. To add an expression that
+/// starts with a token of its own, write its rule above and add a row.
+#[rustfmt::skip]
+const PRIMARY: Table<PrimaryRule> = dispatch::table(&[
+    (tt![int_lit],   |p, _| p.literal()),
+    (tt![float_lit], |p, _| p.literal()),
+    (tt![str_lit],   |p, _| p.literal()),
+    (tt![char_lit],  |p, _| p.literal()),
+    (tt![true],      |p, _| p.literal()),
+    (tt![false],     |p, _| p.literal()),
+    (tt![null],      |p, _| p.literal()),
+    (tt![ident],     |p, r| p.name(r)),
+    (tt![Self],      |p, r| p.self_type(r)),
+    (tt!['('],       |p, r| p.paren(r)),
+    (tt!['['],       |p, r| p.array(r)),
+    (tt!['{'],       |p, r| p.block_expr(r)),
+    (tt![unsafe],    |p, r| p.unsafe_block(r)),
+    (tt![.],         |p, r| p.dot(r)),
+    (tt![if],        |p, _| p.if_expr()),
+    (tt![match],     |p, _| p.match_expr()),
+    (tt![while],     |p, r| p.unlabelled_loop(r)),
+    (tt![for],       |p, r| p.unlabelled_loop(r)),
+    (tt![loop],      |p, r| p.unlabelled_loop(r)),
+    (tt![|],         |p, _| p.closure()),
+    (tt![return],    |p, r| p.return_expr(r)),
+    (tt![break],     |p, r| p.break_expr(r)),
+    (tt![continue],  |p, r| p.continue_expr(r)),
+    (tt![builtin],   |p, r| p.builtin(r)),
+    (tt![fn],        |p, r| p.fn_type(r)),
+    (tt![struct],    |p, r| p.struct_type(r)),
+    (tt![union],     |p, r| p.union_type(r)),
+    (tt![enum],      |p, r| p.enum_type(r)),
+    (tt![type],      |p, r| p.type_type(r)),
+    (tt![error],     |p, r| p.error_token(r)),
+]);
+
+/// The `postfix` each token starts. To add a postfix operator, write its
+/// rule above and add a row.
+#[rustfmt::skip]
+const POSTFIX: Table<PostfixRule> = dispatch::table(&[
+    (tt!['('], |p, at| p.call(at)),
+    (tt![<],   |p, at| p.inferred_call(at)),
+    (tt!['['], |p, at| p.index(at)),
+    (tt![.],   |p, at| p.field(at)),
+    (tt![?.],  |p, at| p.opt_field(at)),
+    (tt![!],   |p, at| p.unwrap(at)),
+    (tt![::],  |p, at| p.path_step(at)),
+    (tt!['{'], |p, at| p.struct_lit(at)),
+]);
 
 /// The value of an integer literal the lexer accepted, or `None` if it does
 /// not fit in `u64`.

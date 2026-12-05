@@ -141,6 +141,10 @@ pub enum SemaErrorKind {
     UnknownBuiltin { name: String },
     #[error("`{ty}` does not implement `{bound}`")]
     Unsatisfied { ty: String, bound: String },
+    #[error("`{ty}` does not implement `{bound}`: {why}")]
+    ObjectIncomplete { ty: String, bound: String, why: String },
+    #[error("`{method}` cannot be called on a trait object: {reason}")]
+    NotDynamic { method: String, reason: &'static str },
 
     // Bodies: literals of structs, unions, and arrays.
     #[error("missing field(s) {names}")]
@@ -213,4 +217,6 @@ pub enum SemaErrorKind {
     RefutablePattern { missing: String },
     #[error("a `Move` payload can only be taken from a union held by value")]
     MovePayloadThroughRef,
+    #[error("the start of a counted range is used twice, so its type must be `Copy`")]
+    CountedRangeNotCopy,
 }

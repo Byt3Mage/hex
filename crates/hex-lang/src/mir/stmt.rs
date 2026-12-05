@@ -11,8 +11,8 @@
 //! Back ends therefore never need to know which operations trap, and a
 //! check whose condition is known at compile time can simply be deleted.
 
+use super::{Trap, operand::Operand, place::Place};
 use super::{body::BlockId, instance::InstanceId};
-use super::{operand::Operand, place::Place, tables::traps::Trap};
 use crate::sema::{coerce::Coercion, tables::casts::Cast, tables::intrinsics::Intrinsic, ty::TyId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +105,7 @@ pub enum Rvalue {
         place: Place,
     },
     /// `&place[start..end]` or its `&mut` form, on an array, a slice, a
-    /// `Vec` or a `str`. Lowering checks the range first.
+    /// `vec` or a `str`. Lowering checks the range first.
     SubSlice {
         mutable: bool,
         place: Place,
@@ -129,7 +129,7 @@ pub enum Rvalue {
     IsPresent(Place),
     /// The index of a union's active variant, as a `u32`.
     VariantIndex(Place),
-    /// The number of elements of an array, a slice or a `Vec`, as an `int`.
+    /// The number of elements of an array, a slice or a `vec`, as an `int`.
     Len(Place),
     Call(Callee, Box<[Operand]>),
     /// An operation of the compiler's own, named by the intrinsic table.
@@ -144,9 +144,14 @@ pub enum Callee {
     Fn(InstanceId),
     /// A value of `fn` type.
     Value(Operand),
-    /// Method `method` of the vtable carried by `object`, a reference to an
-    /// `any(...)`. The arguments after it are the method's other arguments.
-    Dynamic { method: u32, object: Operand },
+    /// The method in slot `slot` of the vtable `route` reaches from
+    /// `object`, a reference to an `any(...)` (see `mir::vtable`). The
+    /// arguments after it are the method's other arguments.
+    Dynamic {
+        route: super::vtable::Route,
+        slot: u32,
+        object: Operand,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,6 +189,24 @@ impl Terminator {
                 .chain(std::iter::once(*otherwise))
                 .collect(),
             Terminator::Return | Terminator::Trap(_) | Terminator::Unreachable => Vec::new(),
+        }
+    }
+
+    /// Replaces every block control can go to next with `map` of it.
+    pub fn retarget(&mut self, mut map: impl FnMut(BlockId) -> BlockId) {
+        match self {
+            Terminator::Goto(target) => *target = map(*target),
+            Terminator::If { then, otherwise, .. } => {
+                *then = map(*then);
+                *otherwise = map(*otherwise);
+            }
+            Terminator::Switch { cases, otherwise, .. } => {
+                for (_, target) in cases.iter_mut() {
+                    *target = map(*target);
+                }
+                *otherwise = map(*otherwise);
+            }
+            Terminator::Return | Terminator::Trap(_) | Terminator::Unreachable => {}
         }
     }
 }

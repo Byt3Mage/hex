@@ -98,7 +98,7 @@ fn methods_take_comptime_arguments_after_the_receiver() {
     let def = crate::sema::test_support::item(&mut db, package, "probe");
     let id = db.instances.intern(crate::mir::instance::Instance {
         item: crate::mir::instance::Item::Def(def),
-        args: Box::new([]),
+        args: crate::sema::ty::List::EMPTY,
     });
     let bytes = super::Machine::new(&mut db).call(id, Vec::new()).expect("it runs");
     assert_eq!(bytes, 12i64.to_le_bytes());

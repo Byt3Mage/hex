@@ -31,10 +31,11 @@ use crate::{
     resolve::{DefId, DefKind, LocalId},
     sema::{
         display::{self, def_name},
+        intern::Interner,
         predicates,
         subst::Subst,
-        thir::{Comptime, TypedBody},
-        ty::{Arg, ClosureId, GenericId, TyId, TyKind},
+        thir::{TExprKind, Thir},
+        ty::{Arg, ClosureId, List, TyId, TyKind},
     },
     source::FileId,
     syntax::{ast::ExprId, span::Span},
@@ -67,6 +68,10 @@ pub struct ComptimeExpr {
     pub ty: Option<TyId>,
     pub env: EnvId,
 }
+
+/// Expressions computed on their own are few and scattered, so their
+/// query results are hashed.
+impl crate::query::Key for ComptimeExpr {}
 
 /// An interned environment of a `ComptimeExpr`: a list of locals with what
 /// each holds, sorted by local.
@@ -124,7 +129,7 @@ impl Envs {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Instance {
     pub item: Item,
     /// Every generic argument, in the order the module doc gives. All are
@@ -132,7 +137,7 @@ pub struct Instance {
     /// one exception is an `Item::Comptime` that depends on no generic
     /// parameter, which a generic body computes with its own parameters
     /// as arguments; nothing it computes reads them.
-    pub args: Box<[Arg]>,
+    pub args: List<Arg>,
 }
 
 impl Instance {
@@ -154,63 +159,42 @@ impl Instance {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InstanceId(u32);
 
+crate::idx!(InstanceId);
+crate::dense_key!(InstanceId);
+
 /// Every instance of the compilation, each stored once.
 #[derive(Default)]
 pub struct Instances {
-    list: Vec<Instance>,
-    ids: HashMap<Instance, InstanceId>,
+    interner: Interner<Instance>,
 }
 
 impl Instances {
     /// The id of `instance`, adding it on first use.
     pub fn intern(&mut self, instance: Instance) -> InstanceId {
-        if let Some(&id) = self.ids.get(&instance) {
-            return id;
-        }
-        let id = InstanceId(self.list.len() as u32);
-        self.list.push(instance.clone());
-        self.ids.insert(instance, id);
-        id
+        InstanceId(self.interner.intern(instance))
     }
 
-    pub fn get(&self, id: InstanceId) -> &Instance {
-        &self.list[id.0 as usize]
+    pub fn get(&self, id: InstanceId) -> Instance {
+        *self.interner.get(id.0)
     }
 }
 
-pub use crate::sema::items::generic_parent;
-
-/// The generic parameters an instance of an item declared in `owner`
-/// gives arguments to, in instance order: those of the impl or trait
-/// `owner` is declared in, the trait's `Self`, then `owner`'s own.
-pub fn params(db: &mut Db, owner: DefId) -> Vec<GenericId> {
-    let mut params = Vec::new();
-    if let Some(parent) = generic_parent(db, owner) {
-        let count = db.generics(parent).params.len();
-        params.extend((0..count).map(|index| GenericId { owner: parent, index: index as u32 }));
-        if db.def(parent).kind == DefKind::Trait {
-            params.push(GenericId { owner: parent, index: GenericId::SELF });
-        }
-    }
-    let count = db.generics(owner).params.len();
-    params.extend((0..count).map(|index| GenericId { owner, index: index as u32 }));
-    params
-}
+pub use crate::sema::items::{generic_parent, instance_params};
 
 /// The substitution that turns the instance's declaration into the
 /// instance: each generic parameter of the owner, its parent and the
 /// parent's `Self`, mapped to its argument.
 pub fn subst(db: &mut Db, instance: &Instance) -> Subst {
     let Some(owner) = instance.owner() else { return Subst::new() };
-    let params = params(db, owner);
+    let params = instance_params(db, owner);
     assert_eq!(
         params.len(),
         instance.args.len(),
         "an instance has exactly one argument per generic parameter"
     );
     let mut subst = Subst::new();
-    for (param, arg) in params.into_iter().zip(instance.args.iter()) {
-        subst.insert(param, arg.clone());
+    for (param, &arg) in params.into_iter().zip(db.types.list(instance.args).iter()) {
+        subst.insert(param, arg);
     }
     subst
 }
@@ -221,7 +205,7 @@ pub fn subst(db: &mut Db, instance: &Instance) -> Subst {
 /// reaches its captured values, then the closure's own parameters; this
 /// matches `Call::call(f: &Self, ...)`.
 pub fn signature(db: &mut Db, id: InstanceId) -> (Box<[TyId]>, TyId) {
-    let instance = db.instances.get(id).clone();
+    let instance = db.instances.get(id);
     let subst = subst(db, &instance);
     match instance.item {
         // A constant's body computes its value from nothing.
@@ -237,15 +221,18 @@ pub fn signature(db: &mut Db, id: InstanceId) -> (Box<[TyId]>, TyId) {
         Item::Closure(closure) => {
             let owner = db.instances.intern(Instance {
                 item: Item::Def(closure.owner),
-                args: instance.args.clone(),
+                args: instance.args,
             });
-            let declared = typed(db, owner).tables(closure.frame).expr_ty[&closure.expr];
+            let index = crate::sema::thir::ClosureIndex::new(closure.index as usize);
+            let declared = typed(db, owner)[index].ty;
             let ty = subst.ty(db, declared);
-            let TyKind::Closure { params, ret, .. } = db.types.kind(ty).clone() else {
+            let TyKind::Closure { params, ret, .. } = db.types.kind(ty) else {
                 unreachable!("a closure expression has a closure type")
             };
             let env = db.types.intern(TyKind::Ref { mutable: false, to: ty });
-            let params = std::iter::once(env).chain(params.iter().copied()).collect();
+            let params = std::iter::once(env)
+                .chain(db.types.list(params).iter().copied())
+                .collect();
             (params, ret)
         }
         Item::Glue(glue, ty) => glue::signature(db, glue, ty),
@@ -259,10 +246,10 @@ pub fn signature(db: &mut Db, id: InstanceId) -> (Box<[TyId]>, TyId) {
     }
 }
 
-/// The instance as text, such as `Vec(i64)::push`, `max<f64>` or
+/// The instance as text, such as `vec(i64)::push`, `max<f64>` or
 /// `main::closure#12`, for MIR text and messages.
 pub fn show(db: &mut Db, id: InstanceId) -> String {
-    let instance = db.instances.get(id).clone();
+    let instance = db.instances.get(id);
     show_instance(db, &instance)
 }
 
@@ -281,11 +268,11 @@ fn show_instance(db: &mut Db, instance: &Instance) -> String {
                 None => String::new(),
             };
             let own_count = db.generics(def).params.len();
-            let own = &instance.args[(instance.args.len() - own_count)..];
-            let own: Vec<String> = own
+            let args = db.types.list(instance.args).to_vec();
+            let own: Vec<String> = args[(args.len() - own_count)..]
                 .iter()
-                .map(|arg| match arg {
-                    Arg::Ty(ty) => display::show(db, *ty),
+                .map(|&arg| match arg {
+                    Arg::Ty(ty) => display::show(db, ty),
                     Arg::Value(value) => display::show_value(db, value),
                 })
                 .collect();
@@ -295,9 +282,9 @@ fn show_instance(db: &mut Db, instance: &Instance) -> String {
         Item::Closure(closure) => {
             let owner = Instance {
                 item: Item::Def(closure.owner),
-                args: instance.args.clone(),
+                args: instance.args,
             };
-            format!("{}::closure#{}", show_instance(db, &owner), closure.expr.index())
+            format!("{}::closure#{}", show_instance(db, &owner), closure.index)
         }
         Item::Glue(glue, ty) => format!("{}::<{}>", glue.name(), display::show(db, ty)),
         Item::Comptime(key) => {
@@ -324,9 +311,9 @@ pub struct Problems {
 /// check. Every value its body computes at compile time is computed too,
 /// so lowering only reads them.
 pub fn check(db: &mut Db, id: InstanceId, at: Option<(FileId, Span)>) -> Problems {
-    let instance = db.instances.get(id).clone();
+    let instance = db.instances.get(id);
     let at_use = match instance.item {
-        Item::Def(def) => predicates::check(db, def, &instance.args, at),
+        Item::Def(def) => predicates::check(db, def, instance.args, at),
         _ => None,
     };
     let typed = typed(db, id);
@@ -341,15 +328,18 @@ pub fn check(db: &mut Db, id: InstanceId, at: Option<(FileId, Span)>) -> Problem
     if inside.is_empty() && !matches!(instance.item, Item::Glue(..)) {
         let owner = instance.owner().expect("only glue has no owner");
         // A closure's arguments are those of the function that holds it,
-        // whose values its tables record.
-        let args = instance.args.clone();
-        for frame in &typed.frames {
-            for comptime in frame.tables.comptime.values() {
-                let Comptime::Value(key) = comptime else { continue };
+        // whose tree holds the closure's body.
+        let args = instance.args;
+        let mut keys = Vec::new();
+        typed.walk(|node| {
+            if let TExprKind::Comptime(key) = typed[node].kind {
+                keys.push(key);
+            }
+        });
+        for key in keys {
+            {
                 debug_assert_eq!(key.owner, owner);
-                let value = db
-                    .instances
-                    .intern(Instance { item: Item::Comptime(*key), args: args.clone() });
+                let value = db.instances.intern(Instance { item: Item::Comptime(key), args });
                 match db.const_eval(value).as_ref() {
                     Ok(_) => {}
                     Err(ConstError::Error(diagnostic)) => {
@@ -373,7 +363,7 @@ pub fn check(db: &mut Db, id: InstanceId, at: Option<(FileId, Span)>) -> Problem
 /// The values in the types of the instance's signature and body that
 /// cannot be computed with its arguments, such as the length `N / D` with
 /// `D := 0`, each reported where it is written.
-fn substitution_failures(db: &mut Db, instance: &Instance, typed: &TypedBody) -> Vec<Diagnostic> {
+fn substitution_failures(db: &mut Db, instance: &Instance, typed: &Thir) -> Vec<Diagnostic> {
     let subst = subst(db, instance);
     let mut types: Vec<TyId> = Vec::new();
     if let Item::Def(def) = instance.item
@@ -383,13 +373,10 @@ fn substitution_failures(db: &mut Db, instance: &Instance, typed: &TypedBody) ->
         types.extend(sig.params.iter().copied());
         types.push(sig.ret);
     }
-    for frame in &typed.frames {
-        let tables = &frame.tables;
-        types.extend(tables.expr_ty.values().copied());
-        types.extend(tables.local_ty.values().copied());
-        types.extend(tables.pat_ty.values().copied());
-        types.extend(tables.coerced.values().map(|&(_, ty)| ty));
-    }
+    types.extend(typed.exprs.iter().map(|node| node.ty));
+    types.extend(typed.locals.iter().map(|local| local.ty));
+    types.extend(typed.pats.iter().map(|pat| pat.ty));
+    types.extend(typed.closures.iter().map(|closure| closure.ty));
     for ty in types {
         subst.ty(db, ty);
     }
@@ -408,20 +395,20 @@ fn substitution_failures(db: &mut Db, instance: &Instance, typed: &TypedBody) ->
 
 /// The checked body an instance lowers from: the body checked once for
 /// every instance, or, when that body depends on its generic arguments
-/// (`TypedBody::per_instance`), the copy checked for this instance. A
+/// (`Thir::per_instance`), the copy checked for this instance. A
 /// closure lowers from the body of the function that holds it, as that
 /// function's instance with the same arguments sees it.
-pub fn typed(db: &mut Db, id: InstanceId) -> Rc<TypedBody> {
+pub fn typed(db: &mut Db, id: InstanceId) -> Rc<Thir> {
     let generic = generic_typed(db, id);
     if !generic.per_instance {
         return generic;
     }
-    let instance = db.instances.get(id).clone();
+    let instance = db.instances.get(id);
     match instance.item {
         Item::Closure(closure) => {
             let owner = db.instances.intern(Instance {
                 item: Item::Def(closure.owner),
-                args: instance.args.clone(),
+                args: instance.args,
             });
             db.typed_instance(owner)
         }
@@ -431,7 +418,7 @@ pub fn typed(db: &mut Db, id: InstanceId) -> Rc<TypedBody> {
 
 /// The body the instance's item is checked as once for every instance:
 /// a closure's is the body of the function that holds it.
-pub fn generic_typed(db: &mut Db, id: InstanceId) -> Rc<TypedBody> {
+pub fn generic_typed(db: &mut Db, id: InstanceId) -> Rc<Thir> {
     match db.instances.get(id).item {
         Item::Def(def) => db.typed_body(def),
         Item::Closure(closure) => db.typed_body(closure.owner),

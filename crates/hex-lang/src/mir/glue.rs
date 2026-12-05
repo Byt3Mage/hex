@@ -62,7 +62,7 @@ pub fn body(db: &mut Db, id: InstanceId, glue: Glue, ty: TyId) -> Body {
     let (params, ret) = signature(db, glue, ty);
     let mut b = Builder::new(Body::new(id, &params, ret));
     let (a, other) = (Place::local(Local::new(1)), Place::local(Local::new(2)));
-    let (a, other) = (a.project(Proj::Deref), other.project(Proj::Deref));
+    let (a, other) = (b.project(a, Proj::Deref), b.project(other, Proj::Deref));
     let (shape, elems) = auto::shape_of(db, ty).expect("glue is made for built-in shapes");
     let result = match shape {
         Shape::Optional => optional(&mut b, db, glue, elems[0], a, other),
@@ -105,27 +105,21 @@ fn optional(b: &mut Builder, db: &mut Db, glue: Glue, inner: TyId, a: Place, oth
     let result_ty = signature(db, glue, inner).1;
     let result = b.temp(result_ty);
     let join = b.body.add_block();
-    let a_present = Operand::Copy(b.temp_of(bool_ty, Rvalue::IsPresent(a.clone())));
-    let b_present = Operand::Copy(b.temp_of(bool_ty, Rvalue::IsPresent(other.clone())));
+    let a_present = Operand::Copy(b.temp_of(bool_ty, Rvalue::IsPresent(a)));
+    let b_present = Operand::Copy(b.temp_of(bool_ty, Rvalue::IsPresent(other)));
     let (_, a_null) = b.branch(a_present);
     // `a` holds a value.
     let (_, only_a) = b.branch(b_present.clone());
-    let value = compare(
-        b,
-        db,
-        glue,
-        inner,
-        a.project(Proj::Present),
-        other.project(Proj::Present),
-    );
-    b.assign(result.clone(), Rvalue::Use(value));
+    let (a_inner, other_inner) = (b.project(a, Proj::Present), b.project(other, Proj::Present));
+    let value = compare(b, db, glue, inner, a_inner, other_inner);
+    b.assign(result, Rvalue::Use(value));
     b.goto(join);
     b.switch_to(only_a);
     let value = match glue {
         Glue::Eq => Builder::bool(db, false),
         Glue::Cmp => ordering(db, "Greater"),
     };
-    b.assign(result.clone(), Rvalue::Use(value));
+    b.assign(result, Rvalue::Use(value));
     b.goto(join);
     // `a` is `null`.
     b.switch_to(a_null);
@@ -134,11 +128,11 @@ fn optional(b: &mut Builder, db: &mut Db, glue: Glue, inner: TyId, a: Place, oth
         Glue::Eq => Builder::bool(db, false),
         Glue::Cmp => ordering(db, "Less"),
     };
-    b.assign(result.clone(), Rvalue::Use(value));
+    b.assign(result, Rvalue::Use(value));
     b.goto(join);
     b.switch_to(both_null);
     let value = same(db, glue);
-    b.assign(result.clone(), Rvalue::Use(value));
+    b.assign(result, Rvalue::Use(value));
     b.goto(join);
     Operand::Copy(result)
 }
@@ -147,43 +141,37 @@ fn elements(b: &mut Builder, db: &mut Db, glue: Glue, elem: TyId, a: Place, othe
     let (bool_ty, int) = (db.types.prim(Prim::Bool), db.types.prim(Prim::I64));
     let result_ty = signature(db, glue, elem).1;
     let result = b.temp(result_ty);
-    let a_len = Operand::Copy(b.temp_of(int, Rvalue::Len(a.clone())));
-    let b_len = Operand::Copy(b.temp_of(int, Rvalue::Len(other.clone())));
+    let a_len = Operand::Copy(b.temp_of(int, Rvalue::Len(a)));
+    let b_len = Operand::Copy(b.temp_of(int, Rvalue::Len(other)));
     // Elements are compared up to the shorter length.
     let shorter = b.temp(int);
     let a_shorter = Operand::Copy(b.temp_of(bool_ty, Rvalue::Binary(BinOp::Lt, a_len.clone(), b_len.clone())));
     let (_, b_shorter) = b.branch(a_shorter);
     let after_min = b.body.add_block();
-    b.assign(shorter.clone(), Rvalue::Use(a_len.clone()));
+    b.assign(shorter, Rvalue::Use(a_len.clone()));
     b.goto(after_min);
     b.switch_to(b_shorter);
-    b.assign(shorter.clone(), Rvalue::Use(b_len.clone()));
+    b.assign(shorter, Rvalue::Use(b_len.clone()));
     b.goto(after_min);
 
     let index = b.temp(int);
     let zero = Builder::int(db, 0);
-    b.assign(index.clone(), Rvalue::Use(zero));
+    b.assign(index, Rvalue::Use(zero));
     let (head, join) = (b.body.add_block(), b.body.add_block());
     b.goto(head);
-    let more = Rvalue::Binary(BinOp::Lt, Operand::Copy(index.clone()), Operand::Copy(shorter));
+    let more = Rvalue::Binary(BinOp::Lt, Operand::Copy(index), Operand::Copy(shorter));
     let more = Operand::Copy(b.temp_of(bool_ty, more));
     let (_, done) = b.branch(more);
     let at = index.as_local().expect("a temporary is a bare local");
-    let value = compare(
-        b,
-        db,
-        glue,
-        elem,
-        a.project(Proj::Index(at)),
-        other.project(Proj::Index(at)),
-    );
+    let (a_elem, other_elem) = (b.project(a, Proj::Index(at)), b.project(other, Proj::Index(at)));
+    let value = compare(b, db, glue, elem, a_elem, other_elem);
     let settled = settles(b, db, glue, value.clone());
     let (_, next) = b.branch(settled);
-    b.assign(result.clone(), Rvalue::Use(value));
+    b.assign(result, Rvalue::Use(value));
     b.goto(join);
     b.switch_to(next);
     let one = Builder::int(db, 1);
-    b.assign(index.clone(), Rvalue::Binary(BinOp::Add, Operand::Copy(index), one));
+    b.assign(index, Rvalue::Binary(BinOp::Add, Operand::Copy(index), one));
     b.goto(head);
 
     // Every compared element was equal: the lengths decide.
@@ -192,7 +180,7 @@ fn elements(b: &mut Builder, db: &mut Db, glue: Glue, elem: TyId, a: Place, othe
         Glue::Eq => Operand::Copy(b.temp_of(bool_ty, Rvalue::Binary(BinOp::Eq, a_len, b_len))),
         Glue::Cmp => compare::order_scalars(b, db, a_len, b_len),
     };
-    b.assign(result.clone(), Rvalue::Use(value));
+    b.assign(result, Rvalue::Use(value));
     b.goto(join);
     Operand::Copy(result)
 }
@@ -206,15 +194,16 @@ fn fields(b: &mut Builder, db: &mut Db, glue: Glue, field_tys: &[TyId], a: Place
     let join = b.body.add_block();
     for (index, &field) in field_tys.iter().enumerate() {
         let proj = Proj::Field(index as u32);
-        let value = compare(b, db, glue, field, a.project(proj), other.project(proj));
+        let (a_field, other_field) = (b.project(a, proj), b.project(other, proj));
+        let value = compare(b, db, glue, field, a_field, other_field);
         let settled = settles(b, db, glue, value.clone());
         let (_, next) = b.branch(settled);
-        b.assign(result.clone(), Rvalue::Use(value));
+        b.assign(result, Rvalue::Use(value));
         b.goto(join);
         b.switch_to(next);
     }
     let value = same(db, glue);
-    b.assign(result.clone(), Rvalue::Use(value));
+    b.assign(result, Rvalue::Use(value));
     b.goto(join);
     Operand::Copy(result)
 }

@@ -2,15 +2,25 @@
 //! type, enum, trait and impl declarations, constants, `use` and `mod`. Each item becomes one `Item` in the AST arena. The item lists of
 //! modules, traits and impls hold their `ItemId`s in source order.
 
-use super::{ItemContext, ParseErrorKind, Parser, Restrictions};
+use super::{
+    ItemContext, ParseErrorKind, Parser, Restrictions,
+    dispatch::{self, Table},
+};
 use crate::{
     syntax::{ast::*, span::Span},
     tt,
 };
 
 impl Parser<'_> {
-    pub(super) fn parse_module_items(&mut self, inside_braces: bool) -> Vec<ItemId> {
-        let mut items = Vec::new();
+    /// ```text
+    /// file = { item } .
+    /// mod_decl = 'mod' IDENT ( ';' | '{' { item } '}' ) .
+    /// ```
+    ///
+    /// The items of a file, or of an inline module's braces when
+    /// `inside_braces`, where a `}` ends them.
+    pub(super) fn items(&mut self, inside_braces: bool) -> List<ItemId> {
+        let at = self.ast.begin::<ItemId>();
         loop {
             match self.peek() {
                 tt![eof] => break,
@@ -20,8 +30,8 @@ impl Parser<'_> {
                 }
                 _ => {
                     let before = self.pos;
-                    if let Some(item) = self.parse_item(ItemContext::Module) {
-                        items.push(item);
+                    if let Some(item) = self.item(ItemContext::Module) {
+                        self.ast.push(item);
                     }
                     if self.pos == before {
                         self.advance();
@@ -29,35 +39,46 @@ impl Parser<'_> {
                 }
             }
         }
-        items
+        self.ast.finish(at)
     }
 
+    /// ```text
+    /// attrs = '#' '[' attr { ',' attr } ']' .
+    /// ```
+    ///
     /// Any number of `#[a, b(x, 1)]` groups before an item. Doc comments
-    /// between the groups belong to the item too.
-    pub(super) fn parse_attrs(&mut self, docs: &mut Vec<Span>) -> Vec<Attr> {
-        let mut attrs = Vec::new();
+    /// between the groups belong to the item too, so they are pushed onto the
+    /// item's `Span` list, which the caller has begun.
+    pub(super) fn attrs(&mut self) -> List<Attr> {
+        let at = self.ast.begin::<Attr>();
         while self.advance_if(tt![#]) {
             self.expect(tt!['[']);
-            let group = self.comma_list(tt![']'], |p| p.parse_attr());
-            attrs.extend(group);
-            docs.extend(self.take_docs());
+            self.comma_items(tt![']'], |p| p.attr());
+            self.push_docs();
         }
-        attrs
+        self.ast.finish(at)
     }
 
+    /// ```text
+    /// attr = IDENT [ '(' [ attr_arg { ',' attr_arg } ] ')' ] .
+    /// ```
+    ///
     /// `name` or `name(args)`, where each argument is a name or a literal.
-    pub(super) fn parse_attr(&mut self) -> Attr {
+    pub(super) fn attr(&mut self) -> Attr {
         let start = self.start();
         let name = self.ident();
         let args = if self.advance_if(tt!['(']) {
-            self.comma_list(tt![')'], |p| p.parse_attr_arg())
+            self.comma_list(tt![')'], |p| p.attr_arg())
         } else {
-            Vec::new()
+            List::default()
         };
         Attr { name, args, span: self.span_from(start) }
     }
 
-    pub(super) fn parse_attr_arg(&mut self) -> AttrArg {
+    /// ```text
+    /// attr_arg = IDENT | literal .
+    /// ```
+    pub(super) fn attr_arg(&mut self) -> AttrArg {
         match self.peek() {
             tt![ident] => AttrArg::Name(self.ident()),
             tt![int_lit] | tt![float_lit] | tt![str_lit] | tt![char_lit] | tt![true] | tt![false] | tt![null] => {
@@ -72,28 +93,30 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn parse_item(&mut self, ctx: ItemContext) -> Option<ItemId> {
+    /// ```text
+    /// item      = { DOC } { attrs } [ 'pub' ] item_body .
+    /// item_body = fn_decl | const_decl | struct_decl | union_decl | enum_decl
+    ///           | trait_decl | impl_decl | use_decl | mod_decl .
+    /// member    = { DOC } { attrs } [ 'pub' ] ( fn_decl | const_decl ) .
+    /// ```
+    /// The keyword picks the declaration from `ITEMS`; in a trait or impl
+    /// (`member`) only the rows marked as members are allowed.
+    pub(super) fn item(&mut self, ctx: ItemContext) -> Option<ItemId> {
         let start = self.start();
-        let mut docs = self.take_docs();
-        let attrs = self.parse_attrs(&mut docs);
+        let docs_at = self.ast.begin::<Span>();
+        self.push_docs();
+        let attrs = self.attrs();
+        let docs = self.ast.finish(docs_at);
         let vis = if self.advance_if(tt![pub]) { Visibility::Pub } else { Visibility::Private };
         let member = matches!(ctx, ItemContext::Trait | ItemContext::Impl);
-        let kind = match self.peek() {
-            tt![fn] => ItemKind::Fn(self.parse_fn()),
-            tt![const] => ItemKind::Const(self.parse_const()),
+        let kind = match dispatch::rule(&ITEMS, self.peek()) {
+            Some(rule) if rule.member || !member => (rule.parse)(self),
             _ if member => {
                 self.error_expected("`fn` or `const`");
                 self.recover_item();
                 return None;
             }
-            tt![struct] => ItemKind::Struct(self.parse_type_decl(false)),
-            tt![union] => ItemKind::Union(self.parse_type_decl(true)),
-            tt![enum] => ItemKind::Enum(self.parse_enum_decl()),
-            tt![trait] => ItemKind::Trait(self.parse_trait()),
-            tt![impl] => ItemKind::Impl(self.parse_impl()),
-            tt![use] => ItemKind::Use(self.parse_use()),
-            tt![mod] => ItemKind::Mod(self.parse_mod()),
-            tt![let] | tt![var] if ctx == ItemContext::Module => {
+            _ if (ctx == ItemContext::Module) && (self.at(tt![let]) || self.at(tt![var])) => {
                 let span = self.token().span;
                 self.error(ParseErrorKind::LocalAtModuleLevel, span);
                 self.advance();
@@ -110,16 +133,20 @@ impl Parser<'_> {
         Some(self.ast.alloc_item(Item { docs, attrs, vis, kind, span }))
     }
 
-    pub(super) fn parse_fn(&mut self) -> FnDecl {
+    /// ```text
+    /// fn_decl = 'fn' IDENT [ generic_params ] '(' [ param { ',' param } ] ')'
+    ///           [ ':' prefix_expr ] [ where_clause ] ( block | ';' ) .
+    /// ```
+    pub(super) fn fn_decl(&mut self) -> FnDecl {
         self.advance();
         let name = self.ident();
-        let generics = if self.at(tt![<]) { self.parse_generic_params() } else { Vec::new() };
+        let generics = if self.at(tt![<]) { self.generic_params() } else { List::default() };
         self.expect(tt!['(']);
-        let params = self.comma_list(tt![')'], |p| p.parse_param(false));
-        let ret = self.parse_ret_type(Restrictions::NO_STRUCT);
-        let preds = self.parse_where();
+        let params = self.comma_list(tt![')'], |p| p.param(false));
+        let ret = self.ret_type(Restrictions::NO_STRUCT);
+        let preds = self.where_clause();
         let body = if self.at(tt!['{']) {
-            Some(self.parse_block())
+            Some(self.block())
         } else {
             self.expect(tt![;]);
             None
@@ -127,32 +154,42 @@ impl Parser<'_> {
         FnDecl { name, generics, params, ret, preds, body }
     }
 
+    /// ```text
+    /// [ ':' prefix_expr ]
+    /// ```
+    ///
     /// `: R` after a parameter list, parsed at prefix level so the type ends
     /// before any operator.
-    pub(super) fn parse_ret_type(&mut self, r: Restrictions) -> Option<ExprId> {
+    pub(super) fn ret_type(&mut self, r: Restrictions) -> Option<ExprId> {
         if self.advance_if(tt![:]) {
-            return Some(self.parse_prefix(r));
+            return Some(self.prefix_expr(r));
         }
         if self.at(tt![->]) {
             let span = self.token().span;
             self.error(ParseErrorKind::ArrowReturnType, span);
             self.advance();
-            return Some(self.parse_prefix(r));
+            return Some(self.prefix_expr(r));
         }
         None
     }
 
-    pub(super) fn parse_param(&mut self, closure: bool) -> Param {
+    /// ```text
+    /// param         = [ 'comptime' ] pattern_single ':' type .
+    /// closure_param = [ 'comptime' ] pattern_single [ ':' prefix_expr ] .
+    /// ```
+    ///
+    /// A function's parameter, or a closure's when `closure`.
+    pub(super) fn param(&mut self, closure: bool) -> Param {
         let start = self.start();
         let comptime = self.advance_if(tt![comptime]);
-        let pat = self.parse_pattern_single();
+        let pat = self.pattern_single();
         if comptime && self.pat_has_var(pat) {
             let span = self.ast[pat].span;
             self.error(ParseErrorKind::ComptimeVarParam, span);
         }
         let ty = if self.advance_if(tt![:]) {
             // A closure parameter's type ends before the closing `|`.
-            Some(if closure { self.parse_prefix(Restrictions::NONE) } else { self.parse_type() })
+            Some(if closure { self.prefix_expr(Restrictions::NONE) } else { self.ty() })
         } else {
             if !closure {
                 let span = self.ast[pat].span;
@@ -166,10 +203,10 @@ impl Parser<'_> {
     pub(super) fn pat_has_var(&self, pat: PatId) -> bool {
         match &self.ast[pat].kind {
             PatKind::Bind { mutable, .. } => *mutable,
-            PatKind::Struct { fields, .. } => fields.iter().any(|field| match field {
+            PatKind::Struct { fields, .. } => self.ast.list(*fields).iter().any(|field| match field {
                 FieldPat::Named { pat, .. } | FieldPat::Positional(pat) => self.pat_has_var(*pat),
             }),
-            PatKind::Or(alternatives) => alternatives.iter().any(|alt| self.pat_has_var(*alt)),
+            PatKind::Or(alternatives) => self.ast.list(*alternatives).iter().any(|alt| self.pat_has_var(*alt)),
             PatKind::Present(inner) => self.pat_has_var(*inner),
             PatKind::Wild
             | PatKind::Lit(_)
@@ -180,15 +217,21 @@ impl Parser<'_> {
         }
     }
 
+    /// ```text
+    /// generic_params = '<' [ generic_param { ',' generic_param } ] '>' .
+    /// generic_param  = IDENT [ ':' range_expr ] .
+    /// ```
+    ///
     /// `<T, N: int>`, ending at a `>` that may be split off a longer token.
-    pub(super) fn parse_generic_params(&mut self) -> Vec<GenericParam> {
+    pub(super) fn generic_params(&mut self) -> List<GenericParam> {
         self.advance();
-        let mut params = Vec::new();
+        let at = self.ast.begin::<GenericParam>();
         while !self.at_gt() && !self.at(tt![eof]) {
             let start = self.start();
             let name = self.ident();
-            let kind = if self.advance_if(tt![:]) { Some(self.parse_range(Restrictions::NO_GT)) } else { None };
-            params.push(GenericParam { name, kind, span: self.span_from(start) });
+            let kind = if self.advance_if(tt![:]) { Some(self.range_expr(Restrictions::NO_GT)) } else { None };
+            let span = self.span_from(start);
+            self.ast.push(GenericParam { name, kind, span });
             if !self.advance_if(tt![,]) {
                 break;
             }
@@ -196,54 +239,72 @@ impl Parser<'_> {
         if !self.advance_gt() {
             self.error_expected("`>`");
         }
-        params
+        self.ast.finish(at)
     }
 
+    /// ```text
+    /// type_params = '(' [ IDENT ':' type { ',' IDENT ':' type } ] ')' .
+    /// ```
+    ///
     /// `(T: type, W: int)` on a struct, union or trait.
-    pub(super) fn parse_type_params(&mut self) -> Vec<TypeParam> {
+    pub(super) fn type_params(&mut self) -> List<TypeParam> {
         if !self.advance_if(tt!['(']) {
-            return Vec::new();
+            return List::default();
         }
         self.comma_list(tt![')'], |p| {
             let start = p.start();
             let name = p.ident();
             p.expect(tt![:]);
-            let ty = p.parse_type();
+            let ty = p.ty();
             TypeParam { name, ty, span: p.span_from(start) }
         })
     }
 
+    /// ```text
+    /// where_clause = 'where' expr_ns { ',' expr_ns } .
+    /// ```
+    ///
     /// `where A is B, C is D` before a `{` or `;`.
-    pub(super) fn parse_where(&mut self) -> Vec<ExprId> {
-        let mut preds = Vec::new();
+    pub(super) fn where_clause(&mut self) -> List<ExprId> {
         if !self.advance_if(tt![where]) {
-            return preds;
+            return List::default();
         }
+        let at = self.ast.begin::<ExprId>();
         loop {
-            preds.push(self.expr_r(Restrictions::NO_STRUCT));
+            let pred = self.expr_r(Restrictions::NO_STRUCT);
+            self.ast.push(pred);
             if !self.advance_if(tt![,]) || self.at(tt!['{']) || self.at(tt![;]) {
                 break;
             }
         }
-        preds
+        self.ast.finish(at)
     }
 
-    pub(super) fn parse_type_decl(&mut self, is_union: bool) -> TypeDecl {
+    /// ```text
+    /// struct_decl = 'struct' IDENT [ type_params ] [ where_clause ] field_decls .
+    /// union_decl  = 'union' IDENT [ type_params ] [ where_clause ] field_decls .
+    /// ```
+    pub(super) fn struct_decl(&mut self, is_union: bool) -> TypeDecl {
         self.advance();
         let name = self.ident();
-        let params = self.parse_type_params();
-        let preds = self.parse_where();
-        let fields = self.parse_field_decls(is_union);
+        let params = self.type_params();
+        let preds = self.where_clause();
+        let fields = self.field_decls(is_union);
         TypeDecl { name, params, preds, fields }
     }
 
+    /// ```text
+    /// field_decls = '{' [ field_decl { ',' field_decl } ] '}' .
+    /// field_decl  = { DOC } [ 'pub' ] ( IDENT ':' type | IDENT | type ) .
+    /// ```
+    ///
     /// `{ fields }` of a struct or union, named or anonymous.
-    pub(super) fn parse_field_decls(&mut self, is_union: bool) -> Vec<FieldDecl> {
+    pub(super) fn field_decls(&mut self, is_union: bool) -> List<FieldDecl> {
         let body_start = self.start();
-        let mut fields = Vec::new();
         if !self.expect(tt!['{']) {
-            return fields;
+            return List::default();
         }
+        let at = self.ast.begin::<FieldDecl>();
         let mut named = false;
         let mut positional = false;
         while !self.at(tt!['}']) && !self.at(tt![eof]) {
@@ -254,7 +315,7 @@ impl Parser<'_> {
                 let name = self.ident();
                 self.advance();
                 named = true;
-                (Some(name), Some(self.parse_type()))
+                (Some(name), Some(self.ty()))
             } else if is_union && self.at(tt![ident]) && matches!(self.nth(1), tt![,] | tt!['}']) {
                 named = true;
                 (Some(self.ident()), None)
@@ -265,9 +326,10 @@ impl Parser<'_> {
                 } else {
                     positional = true;
                 }
-                (None, Some(self.parse_type()))
+                (None, Some(self.ty()))
             };
-            fields.push(FieldDecl { docs, vis, name, ty, span: self.span_from(start) });
+            let span = self.span_from(start);
+            self.ast.push(FieldDecl { docs, vis, name, ty, span });
             if !self.advance_if(tt![,]) {
                 break;
             }
@@ -277,103 +339,134 @@ impl Parser<'_> {
             let span = self.span_from(body_start);
             self.error(ParseErrorKind::MixedFields, span);
         }
-        fields
+        self.ast.finish(at)
     }
 
-    pub(super) fn parse_enum_backing(&mut self) -> Option<ExprId> {
+    /// ```text
+    /// [ '(' type ')' ]
+    /// ```
+    pub(super) fn enum_backing(&mut self) -> Option<ExprId> {
         if !self.advance_if(tt!['(']) {
             return None;
         }
-        let backing = self.parse_type();
+        let backing = self.ty();
         self.expect(tt![')']);
         Some(backing)
     }
 
-    pub(super) fn parse_enum_decl(&mut self) -> EnumDecl {
+    /// ```text
+    /// enum_decl = 'enum' [ '(' type ')' ] IDENT variants .
+    /// ```
+    pub(super) fn enum_decl(&mut self) -> EnumDecl {
         self.advance();
-        let backing = self.parse_enum_backing();
+        let backing = self.enum_backing();
         let name = self.ident();
-        let variants = self.parse_variants();
+        let variants = self.variants();
         EnumDecl { name, backing, variants }
     }
 
-    pub(super) fn parse_variants(&mut self) -> Vec<Variant> {
+    /// ```text
+    /// variants = '{' [ variant { ',' variant } ] '}' .
+    /// variant  = { DOC } IDENT [ '=' expr ] .
+    /// ```
+    pub(super) fn variants(&mut self) -> List<Variant> {
         if !self.expect(tt!['{']) {
-            return Vec::new();
+            return List::default();
         }
         self.comma_list(tt!['}'], |p| {
             let start = p.start();
             let docs = p.take_docs();
             let name = p.ident();
-            let value = if p.advance_if(tt![=]) { Some(p.parse_expr()) } else { None };
+            let value = if p.advance_if(tt![=]) { Some(p.expr()) } else { None };
             Variant { docs, name, value, span: p.span_from(start) }
         })
     }
 
-    pub(super) fn parse_member_items(&mut self, ctx: ItemContext) -> Vec<ItemId> {
-        let mut items = Vec::new();
+    /// ```text
+    /// members = '{' { member | ';' } '}' .
+    /// ```
+    pub(super) fn members(&mut self, ctx: ItemContext) -> List<ItemId> {
         if !self.expect(tt!['{']) {
-            return items;
+            return List::default();
         }
+        let at = self.ast.begin::<ItemId>();
         while !self.at(tt!['}']) && !self.at(tt![eof]) {
             if self.advance_if(tt![;]) {
                 continue;
             }
             let before = self.pos;
-            if let Some(item) = self.parse_item(ctx) {
-                items.push(item);
+            if let Some(item) = self.item(ctx) {
+                self.ast.push(item);
             }
             if self.pos == before {
                 self.advance();
             }
         }
         self.expect(tt!['}']);
-        items
+        self.ast.finish(at)
     }
 
-    pub(super) fn parse_trait(&mut self) -> TraitDecl {
+    /// ```text
+    /// trait_decl = 'trait' IDENT [ type_params ] [ 'is' prefix_expr_ns ] [ where_clause ] members .
+    /// ```
+    pub(super) fn trait_decl(&mut self) -> TraitDecl {
         self.advance();
         let name = self.ident();
-        let params = self.parse_type_params();
-        let supers = if self.advance_if(tt![is]) { Some(self.parse_prefix(Restrictions::NO_STRUCT)) } else { None };
-        let preds = self.parse_where();
-        let items = self.parse_member_items(ItemContext::Trait);
+        let params = self.type_params();
+        let supers = if self.advance_if(tt![is]) { Some(self.prefix_expr(Restrictions::NO_STRUCT)) } else { None };
+        let preds = self.where_clause();
+        let items = self.members(ItemContext::Trait);
         TraitDecl { name, params, supers, preds, items }
     }
 
-    pub(super) fn parse_impl(&mut self) -> ImplDecl {
+    /// ```text
+    /// impl_decl = 'impl' [ generic_params ] prefix_expr_ns [ 'for' prefix_expr_ns ]
+    ///             [ where_clause ] members .
+    /// ```
+    pub(super) fn impl_decl(&mut self) -> ImplDecl {
         self.advance();
-        let generics = if self.at(tt![<]) { self.parse_generic_params() } else { Vec::new() };
-        let first = self.parse_prefix(Restrictions::NO_STRUCT);
+        let generics = if self.at(tt![<]) { self.generic_params() } else { List::default() };
+        let first = self.prefix_expr(Restrictions::NO_STRUCT);
         let (trait_ref, self_ty) = if self.advance_if(tt![for]) {
-            (Some(first), self.parse_prefix(Restrictions::NO_STRUCT))
+            (Some(first), self.prefix_expr(Restrictions::NO_STRUCT))
         } else {
             (None, first)
         };
-        let preds = self.parse_where();
-        let items = self.parse_member_items(ItemContext::Impl);
+        let preds = self.where_clause();
+        let items = self.members(ItemContext::Impl);
         ImplDecl { generics, trait_ref, self_ty, preds, items }
     }
 
-    pub(super) fn parse_const(&mut self) -> ConstDecl {
+    /// ```text
+    /// const_decl = 'const' IDENT [ ':' type ] [ '=' expr ] ';' .
+    /// ```
+    pub(super) fn const_decl(&mut self) -> ConstDecl {
         self.advance();
         let name = self.ident();
-        let ty = if self.advance_if(tt![:]) { Some(self.parse_type()) } else { None };
-        let value = if self.advance_if(tt![=]) { Some(self.parse_expr()) } else { None };
+        let ty = if self.advance_if(tt![:]) { Some(self.ty()) } else { None };
+        let value = if self.advance_if(tt![=]) { Some(self.expr()) } else { None };
         self.expect(tt![;]);
         ConstDecl { name, ty, value }
     }
 
-    pub(super) fn parse_use(&mut self) -> UseTree {
+    /// ```text
+    /// use_decl = 'use' use_tree ';' .
+    /// ```
+    pub(super) fn use_decl(&mut self) -> UseTree {
         self.advance();
-        let tree = self.parse_use_tree();
+        let tree = self.use_tree();
         self.expect(tt![;]);
         tree
     }
 
-    pub(super) fn parse_use_tree(&mut self) -> UseTree {
+    /// ```text
+    /// use_tree = IDENT { '::' IDENT } ( [ 'as' IDENT ] | '::' '{' [ use_tree { ',' use_tree } ] '}' ) .
+    /// ```
+    pub(super) fn use_tree(&mut self) -> UseTree {
         let start = self.start();
-        let mut path = vec![self.ident()];
+        let at = self.ast.begin::<Ident>();
+        let first = self.ident();
+        self.ast.push(first);
         loop {
             if !self.at(tt![::]) {
                 break;
@@ -381,7 +474,9 @@ impl Parser<'_> {
             if self.nth(1) == tt!['{'] {
                 self.advance();
                 self.advance();
-                let trees = self.comma_list(tt!['}'], |p| p.parse_use_tree());
+                // The path ends here, before the group's own paths begin.
+                let path = self.ast.finish(at);
+                let trees = self.comma_list(tt!['}'], |p| p.use_tree());
                 return UseTree {
                     path,
                     kind: UseKind::Group(trees),
@@ -389,8 +484,10 @@ impl Parser<'_> {
                 };
             }
             self.advance();
-            path.push(self.ident());
+            let name = self.ident();
+            self.ast.push(name);
         }
+        let path = self.ast.finish(at);
         let alias = if self.advance_if(tt![as]) { Some(self.ident()) } else { None };
         UseTree {
             path,
@@ -399,11 +496,14 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn parse_mod(&mut self) -> ModDecl {
+    /// ```text
+    /// mod_decl = 'mod' IDENT ( ';' | '{' { item } '}' ) .
+    /// ```
+    pub(super) fn mod_decl(&mut self) -> ModDecl {
         self.advance();
         let name = self.ident();
         if self.advance_if(tt!['{']) {
-            let items = self.parse_module_items(true);
+            let items = self.items(true);
             self.expect(tt!['}']);
             ModDecl { name, items: Some(items) }
         } else {
@@ -412,3 +512,31 @@ impl Parser<'_> {
         }
     }
 }
+
+/// How a declaration keyword is parsed.
+#[derive(Clone, Copy)]
+pub(super) struct ItemRule {
+    /// Whether it may be a member of a trait or impl.
+    pub member: bool,
+    /// Whether, as a statement in a block, it declares an item only when a
+    /// name follows (`struct Name { … }`); otherwise it starts a type
+    /// expression (`struct { … }`).
+    pub named: bool,
+    /// Parses the declaration from its keyword on.
+    pub parse: fn(&mut Parser<'_>) -> ItemKind,
+}
+
+/// The declaration each keyword starts. To add a kind of item, add its
+/// `ItemKind` variant, write its rule above, and add a row.
+#[rustfmt::skip]
+pub(super) const ITEMS: Table<ItemRule> = dispatch::table(&[
+    (tt![fn],     ItemRule { member: true,  named: true,  parse: |p| ItemKind::Fn(p.fn_decl()) }),
+    (tt![const],  ItemRule { member: true,  named: false, parse: |p| ItemKind::Const(p.const_decl()) }),
+    (tt![struct], ItemRule { member: false, named: true,  parse: |p| ItemKind::Struct(p.struct_decl(false)) }),
+    (tt![union],  ItemRule { member: false, named: true,  parse: |p| ItemKind::Union(p.struct_decl(true)) }),
+    (tt![enum],   ItemRule { member: false, named: true,  parse: |p| ItemKind::Enum(p.enum_decl()) }),
+    (tt![trait],  ItemRule { member: false, named: false, parse: |p| ItemKind::Trait(p.trait_decl()) }),
+    (tt![impl],   ItemRule { member: false, named: false, parse: |p| ItemKind::Impl(p.impl_decl()) }),
+    (tt![use],    ItemRule { member: false, named: false, parse: |p| ItemKind::Use(p.use_decl()) }),
+    (tt![mod],    ItemRule { member: false, named: false, parse: |p| ItemKind::Mod(p.mod_decl()) }),
+]);

@@ -15,6 +15,7 @@ use super::{
 use crate::{
     db::Db,
     diagnostics::Diagnostic,
+    index::IdMap,
     source::FileId,
     syntax::{ast::*, span::Span, symbol::Symbol},
 };
@@ -37,9 +38,9 @@ pub struct DefResolution {
     /// bare name in a positional struct-literal field that resolves to
     /// nothing is left out without an error, because it may name a void
     /// union variant.
-    pub names: HashMap<ExprId, Res>,
+    pub names: IdMap<ExprId, Res>,
     /// Every `Bind` pattern.
-    pub pats: HashMap<PatId, PatRes>,
+    pub pats: IdMap<PatId, PatRes>,
     pub locals: Vec<Local>,
     /// Maps each `break` and `continue` to the loop it targets.
     pub labels: HashMap<ExprId, ExprId>,
@@ -147,8 +148,8 @@ impl Resolver<'_> {
         }
         let item = parent_data.item.expect("impls and traits are items");
         match &ast[item].kind {
-            ItemKind::Impl(decl) => self.push_generics(parent, decl.generics.iter().map(|g| g.name)),
-            ItemKind::Trait(decl) => self.push_generics(parent, decl.params.iter().map(|p| p.name)),
+            ItemKind::Impl(decl) => self.push_generics(parent, ast.list(decl.generics).iter().map(|g| g.name)),
+            ItemKind::Trait(decl) => self.push_generics(parent, ast.list(decl.params).iter().map(|p| p.name)),
             _ => unreachable!("the parent's kind was checked"),
         }
         self.frames.push(Frame::SelfType(parent));
@@ -295,12 +296,12 @@ impl Resolver<'_> {
                     }
                 }
                 let comptime = decl.comptime_generics(ast).map(|(_, _, name)| name);
-                self.push_generics(def, decl.generics.iter().map(|g| g.name).chain(comptime));
-                for generic in &decl.generics {
+                self.push_generics(def, ast.list(decl.generics).iter().map(|g| g.name).chain(comptime));
+                for generic in ast.list(decl.generics) {
                     self.opt(ast, generic.kind);
                 }
                 self.frames.push(Frame::Locals(Vec::new()));
-                for param in &decl.params {
+                for param in ast.list(decl.params) {
                     self.opt(ast, param.ty);
                     if !param.is_comptime(ast) {
                         let bindings = self.pattern_bindings(ast, param.pat);
@@ -308,43 +309,43 @@ impl Resolver<'_> {
                     }
                 }
                 self.opt(ast, decl.ret);
-                self.all(ast, &decl.preds);
+                self.all(ast, ast.list(decl.preds));
                 if let Some(body) = &decl.body {
                     self.block(ast, body);
                 }
             }
             ItemKind::Struct(decl) | ItemKind::Union(decl) => {
-                self.push_generics(def, decl.params.iter().map(|p| p.name));
+                self.push_generics(def, ast.list(decl.params).iter().map(|p| p.name));
                 self.frames.push(Frame::SelfType(def));
-                for param in &decl.params {
+                for param in ast.list(decl.params) {
                     self.expr(ast, param.ty);
                 }
-                self.all(ast, &decl.preds);
-                self.fields(ast, &decl.fields);
+                self.all(ast, ast.list(decl.preds));
+                self.fields(ast, ast.list(decl.fields));
             }
             ItemKind::Enum(decl) => {
                 self.frames.push(Frame::SelfType(def));
                 self.opt(ast, decl.backing);
-                self.variants(ast, &decl.variants);
+                self.variants(ast, ast.list(decl.variants));
             }
             ItemKind::Trait(decl) => {
-                self.push_generics(def, decl.params.iter().map(|p| p.name));
+                self.push_generics(def, ast.list(decl.params).iter().map(|p| p.name));
                 self.frames.push(Frame::SelfType(def));
-                for param in &decl.params {
+                for param in ast.list(decl.params) {
                     self.expr(ast, param.ty);
                 }
                 self.opt(ast, decl.supers);
-                self.all(ast, &decl.preds);
+                self.all(ast, ast.list(decl.preds));
             }
             ItemKind::Impl(decl) => {
-                self.push_generics(def, decl.generics.iter().map(|g| g.name));
-                for generic in &decl.generics {
+                self.push_generics(def, ast.list(decl.generics).iter().map(|g| g.name));
+                for generic in ast.list(decl.generics) {
                     self.opt(ast, generic.kind);
                 }
                 self.frames.push(Frame::SelfType(def));
                 self.opt(ast, decl.trait_ref);
                 self.expr(ast, decl.self_ty);
-                self.all(ast, &decl.preds);
+                self.all(ast, ast.list(decl.preds));
             }
             ItemKind::Const(decl) => {
                 self.opt(ast, decl.ty);
@@ -383,7 +384,7 @@ impl Resolver<'_> {
 
     fn block(&mut self, ast: &Ast, block: &Block) {
         let depth = self.frames.len();
-        let first_item = block.stmts.iter().find_map(|&stmt| match ast[stmt].kind {
+        let first_item = ast.list(block.stmts).iter().find_map(|&stmt| match ast[stmt].kind {
             StmtKind::Item(item) => Some(item),
             _ => None,
         });
@@ -393,7 +394,7 @@ impl Resolver<'_> {
             self.frames.push(Frame::Items(scope));
         }
         self.frames.push(Frame::Locals(Vec::new()));
-        for &stmt in &block.stmts {
+        for &stmt in ast.list(block.stmts) {
             match ast[stmt].kind {
                 StmtKind::Let { pat, ty, value, .. } => {
                     self.opt(ast, ty);
@@ -467,7 +468,7 @@ impl Resolver<'_> {
                 if let Some(ty) = ty {
                     self.expr(ast, *ty);
                 }
-                for field in fields {
+                for field in ast.list(*fields) {
                     match field {
                         FieldPat::Named { pat, .. } | FieldPat::Positional(pat) => self.pattern(ast, *pat, out, shared),
                     }
@@ -475,6 +476,7 @@ impl Resolver<'_> {
             }
             PatKind::Present(inner) => self.pattern(ast, *inner, out, shared),
             PatKind::Or(alternatives) => {
+                let alternatives = ast.list(*alternatives);
                 let mut first = Vec::new();
                 self.pattern(ast, alternatives[0], &mut first, shared);
                 let names: HashMap<Symbol, LocalId> = first.iter().copied().collect();
@@ -683,11 +685,11 @@ impl Resolver<'_> {
                 }
                 self.expr(ast, *callee);
                 if let Some(inferred) = inferred {
-                    self.all(ast, inferred);
+                    self.all(ast, ast.list(*inferred));
                 }
-                self.all(ast, args);
+                self.all(ast, ast.list(*args));
             }
-            ExprKind::Builtin { args, .. } | ExprKind::Array(args) => self.all(ast, args),
+            ExprKind::Builtin { args, .. } | ExprKind::Array(args) => self.all(ast, ast.list(*args)),
             ExprKind::Index { base: lhs, index: rhs }
             | ExprKind::ArrayRepeat { elem: lhs, len: rhs }
             | ExprKind::Binary { lhs, rhs, .. }
@@ -710,7 +712,7 @@ impl Resolver<'_> {
             }
             ExprKind::StructLit { ty, fields } => {
                 self.opt(ast, *ty);
-                for field in fields {
+                for field in ast.list(*fields) {
                     match field {
                         FieldInit::Named { value, .. } => self.expr(ast, *value),
                         FieldInit::Positional(value) => match ast[*value].kind {
@@ -722,7 +724,7 @@ impl Resolver<'_> {
                     }
                 }
             }
-            ExprKind::Range { start, end, .. } => {
+            ExprKind::Range { start, end, is_count: _, inclusive: _ } => {
                 self.opt(ast, *start);
                 self.opt(ast, *end);
             }
@@ -736,7 +738,7 @@ impl Resolver<'_> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 self.expr(ast, *scrutinee);
-                for arm in arms {
+                for arm in ast.list(*arms) {
                     let depth = self.frames.len();
                     let bindings = self.pattern_bindings(ast, arm.pat);
                     self.frames.push(Frame::Locals(bindings));
@@ -784,7 +786,7 @@ impl Resolver<'_> {
                 self.out.captures.entry(expr).or_default();
                 self.frames.push(Frame::Closure(expr));
                 self.frames.push(Frame::Locals(Vec::new()));
-                for param in params {
+                for param in ast.list(*params) {
                     self.opt(ast, param.ty);
                     let bindings = self.pattern_bindings(ast, param.pat);
                     self.add_locals(bindings);
@@ -795,17 +797,17 @@ impl Resolver<'_> {
                 self.loops = loops;
             }
             ExprKind::FnType { params, ret } => {
-                self.all(ast, params);
+                self.all(ast, ast.list(*params));
                 self.opt(ast, *ret);
             }
-            ExprKind::StructType { fields } | ExprKind::UnionType { fields } => self.fields(ast, fields),
+            ExprKind::StructType { fields } | ExprKind::UnionType { fields } => self.fields(ast, ast.list(*fields)),
             ExprKind::EnumType { backing, variants } => {
                 self.opt(ast, *backing);
-                self.variants(ast, variants);
+                self.variants(ast, ast.list(*variants));
             }
             ExprKind::TypeType { bounds } => {
                 if let Some(bounds) = bounds {
-                    self.all(ast, bounds);
+                    self.all(ast, ast.list(*bounds));
                 }
             }
         }

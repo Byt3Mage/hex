@@ -21,13 +21,13 @@ use super::{
     display,
     errors::SemaErrorKind,
     items,
-    ty::{Arg, TyId},
+    ty::{Arg, List, TyId},
 };
 use crate::{
     comptime::ConstError,
     db::Db,
     diagnostics::Diagnostic,
-    mir::instance::{self, ComptimeExpr, EnvId, Instance, Item},
+    mir::instance::{ComptimeExpr, EnvId, Instance, Item},
     resolve::DefId,
     sema::ty::Prim,
     source::FileId,
@@ -65,10 +65,10 @@ pub fn diagnostics(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
 /// computed while an argument still depends on a generic parameter, nor
 /// for a predicate with errors of its own, which are reported at the
 /// definition.
-pub fn check(db: &mut Db, def: DefId, args: &[Arg], at: Option<(FileId, Span)>) -> Option<Diagnostic> {
-    let generic = args.iter().any(|arg| match arg {
-        Arg::Ty(ty) => db.types.mentions_params(*ty),
-        Arg::Value(value) => value.mentions(&|_| true),
+pub fn check(db: &mut Db, def: DefId, args: List<Arg>, at: Option<(FileId, Span)>) -> Option<Diagnostic> {
+    let generic = db.types.list(args).iter().any(|&arg| match arg {
+        Arg::Ty(ty) => db.types.mentions_params(ty),
+        Arg::Value(value) => db.types.poly(value).mentions(&|_| true),
     });
     if generic {
         return None;
@@ -76,8 +76,8 @@ pub fn check(db: &mut Db, def: DefId, args: &[Arg], at: Option<(FileId, Span)>) 
     if let Some(parent) = items::generic_parent(db, def) {
         // A trait's `Self` follows its own parameters, and is not one of
         // the arguments its predicates are computed with.
-        let count = instance::params(db, parent).len().min(args.len());
-        let parent_args = &args[..count];
+        let count = items::instance_params(db, parent).len().min(args.len());
+        let parent_args = db.types.sub_list(args, 0..count);
         if let Some(failed) = check_own(db, parent, parent_args, at) {
             return Some(failed);
         }
@@ -86,9 +86,9 @@ pub fn check(db: &mut Db, def: DefId, args: &[Arg], at: Option<(FileId, Span)>) 
 }
 
 /// `check` for the predicates `def` declares itself.
-fn check_own(db: &mut Db, def: DefId, args: &[Arg], at: Option<(FileId, Span)>) -> Option<Diagnostic> {
+fn check_own(db: &mut Db, def: DefId, args: List<Arg>, at: Option<(FileId, Span)>) -> Option<Diagnostic> {
     let preds = db.generics(def).preds.clone();
-    if preds.is_empty() || (instance::params(db, def).len() != args.len()) {
+    if preds.is_empty() || (items::instance_params(db, def).len() != args.len()) {
         return None;
     }
     for pred in preds.iter().copied() {
@@ -96,9 +96,7 @@ fn check_own(db: &mut Db, def: DefId, args: &[Arg], at: Option<(FileId, Span)>) 
         if !db.typed_comptime(key).diagnostics.is_empty() {
             continue;
         }
-        let id = db
-            .instances
-            .intern(Instance { item: Item::Comptime(key), args: args.into() });
+        let id = db.instances.intern(Instance { item: Item::Comptime(key), args });
         match db.const_eval(id).as_ref() {
             Ok(value) if value.objects[0].bytes[0] != 0 => {}
             Ok(_) => {
@@ -123,18 +121,18 @@ fn check_own(db: &mut Db, def: DefId, args: &[Arg], at: Option<(FileId, Span)>) 
 
 /// The arguments as `T = int, N = 3`, after `for `, or nothing for a
 /// definition without parameters.
-fn values(db: &mut Db, def: DefId, args: &[Arg]) -> String {
-    let params = instance::params(db, def);
+fn values(db: &mut Db, def: DefId, args: List<Arg>) -> String {
+    let params = items::instance_params(db, def);
     if params.is_empty() {
         return String::new();
     }
     let shown: Vec<String> = params
         .into_iter()
-        .zip(args)
+        .zip(db.types.list(args).to_vec())
         .map(|(param, arg)| {
             let name = items::param_name(db, param);
             let value = match arg {
-                Arg::Ty(ty) => display::show(db, *ty),
+                Arg::Ty(ty) => display::show(db, ty),
                 Arg::Value(value) => display::show_value(db, value),
             };
             format!("{name} = {value}")

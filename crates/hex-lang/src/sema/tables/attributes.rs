@@ -83,7 +83,8 @@ pub struct Attrs {
 /// `kind` is the item's definition kind and `what` describes it in messages.
 pub fn check(lower: &mut Lower, item: &Item, kind: DefKind, what: &'static str) -> Attrs {
     let mut attrs = Attrs::default();
-    for attr in &item.attrs {
+    let parsed = lower.ast();
+    for attr in parsed.ast.list(item.attrs) {
         let name = lower.db.name(attr.name.name).to_string();
         let Some(rule) = ATTRIBUTES
             .iter()
@@ -95,7 +96,7 @@ pub fn check(lower: &mut Lower, item: &Item, kind: DefKind, what: &'static str) 
         if matches!(rule.name, "host" | "intrinsic" | "special") {
             attrs.body_supplied = true;
         }
-        let arg_name = match (rule.args, attr.args.as_slice()) {
+        let arg_name = match (rule.args, parsed.ast.list(attr.args)) {
             (AttrArgs::None, []) => None,
             (AttrArgs::OneName, [AttrArg::Name(arg)]) => Some(lower.db.name(arg.name).to_string()),
             (AttrArgs::None, _) => {

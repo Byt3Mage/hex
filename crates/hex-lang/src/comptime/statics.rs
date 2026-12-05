@@ -3,7 +3,7 @@
 //!
 //! A value may hold references, so it is a list of objects: object 0 is
 //! the value itself, and the rest are what it reaches, each copied whole
-//! (a string's bytes, a `Vec`'s buffer, an object from `@alloc`, another
+//! (a string's bytes, a `vec`'s buffer, an object from `@alloc`, another
 //! `TypeInfo`). Each word that holds an address is listed as a
 //! relocation, to be filled in where the objects end up: the address of
 //! an object (plus an offset into it), a function, or a vtable.
@@ -23,10 +23,7 @@ use crate::{
     layout::{LayoutKind, OptionalRepr},
     mir::{InstanceId, types},
     resolve::DefKind,
-    sema::{
-        tables::intrinsics::Intrinsic,
-        ty::{TyId, TyKind},
-    },
+    sema::ty::{TyId, TyKind},
 };
 
 /// A computed value and every object it reaches.
@@ -61,7 +58,7 @@ pub enum Target {
     /// A function value. `closure` marks a closure's body, which takes a
     /// reference to the closure first (see `Machine::function`).
     Function { instance: InstanceId, closure: bool },
-    /// The vtable of `ty` seen as the `any(..)` type `any`.
+    /// The vtable of `ty` seen as `any`, which is `any(X)` or the bare `any`.
     Vtable { ty: TyId, any: TyId },
 }
 
@@ -70,7 +67,7 @@ impl Static {
     /// into; `None` for a value of any other type.
     pub fn text(&self, db: &crate::db::Db) -> Option<String> {
         let TyKind::Ref { to, .. } = db.types.kind(self.ty) else { return None };
-        if *db.types.kind(*to) != TyKind::Prim(crate::sema::ty::Prim::Str) {
+        if db.types.kind(to) != TyKind::Prim(crate::sema::ty::Prim::Str) {
             return None;
         }
         let value = &self.objects[0];
@@ -150,21 +147,25 @@ impl Machine<'_> {
             word(&bytes[(at as usize)..((at + len) as usize)])
         };
         let layout = self.db.layout(ty);
-        match self.db.types.kind(ty).clone() {
+        match self.db.types.kind(ty) {
             TyKind::Ref { to, mutable } => {
                 out.mutable |= mutable;
                 let addr = Address(read(out, offset, 8));
                 self.relocate_object(out, index, offset, addr);
-                if let TyKind::Any(_) = self.db.types.kind(to) {
-                    let vtable = Address(read(out, offset + 8, 8));
-                    let object = vtable.object().expect("an `&any` carries a vtable");
-                    let ObjectKind::Vtable { ty: concrete, .. } = self.memory.object(object).kind.clone() else {
-                        unreachable!("an `&any` carries a vtable")
-                    };
-                    let target = Target::Vtable { ty: concrete, any: to };
-                    out.objects[index as usize]
-                        .relocations
-                        .push(Relocation { offset: offset + 8, target });
+                if let TyKind::Any(traits) = self.db.types.kind(to) {
+                    for part in 1..=(crate::layout::vtable_count(traits) as u64) {
+                        let at = offset + (8 * part);
+                        let vtable = Address(read(out, at, 8));
+                        let object = vtable.object().expect("an `&any` carries vtables");
+                        let ObjectKind::Vtable { ty: concrete, any, .. } = self.memory.object(object).kind.clone()
+                        else {
+                            unreachable!("an `&any` carries vtables")
+                        };
+                        let target = Target::Vtable { ty: concrete, any };
+                        out.objects[index as usize]
+                            .relocations
+                            .push(Relocation { offset: at, target });
+                    }
                 }
             }
             TyKind::Fn { .. } => {
@@ -193,16 +194,6 @@ impl Machine<'_> {
                     self.follow(out, index, offset + (at * stride), elem);
                 }
             }
-            TyKind::Named { def, .. }
-                if matches!(
-                    self.db.adt(def).attrs.intrinsic,
-                    Some(Intrinsic::Vec | Intrinsic::String)
-                ) =>
-            {
-                // The buffer, which carries its own type.
-                let buf = Address(read(out, offset, 8));
-                self.relocate_object(out, index, offset, buf);
-            }
             TyKind::Named { def, .. } if self.db.def(def).kind == DefKind::Enum => {}
             TyKind::Named { .. } | TyKind::Record { .. } | TyKind::Closure { .. } => {
                 let (fields, union) = types::fields(self.db, ty).expect("structs, unions and closures have fields");
@@ -228,7 +219,7 @@ impl Machine<'_> {
 
     /// Lists the address `addr`, written at `offset` in copied object
     /// `index`, copying the object it points into. Address 0 is not
-    /// listed: it is `null`, or a `Vec` without a buffer.
+    /// listed: it is `null`.
     fn relocate_object(&mut self, out: &mut Extraction, index: u32, offset: u64, addr: Address) {
         let Some(object) = addr.object() else { return };
         let target = self.copy_object(out, object);

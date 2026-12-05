@@ -59,10 +59,10 @@ pub fn body(db: &mut Db, body: &Body) -> String {
     for (b, block) in body.blocks.iter().enumerate() {
         writeln!(out, "\n    bb{b}: {{").unwrap();
         for stmt in &block.stmts {
-            writeln!(out, "        {};", self::stmt(db, stmt)).unwrap();
+            writeln!(out, "        {};", self::stmt(db, body, stmt)).unwrap();
         }
         let term = match &block.term {
-            Some(term) => terminator(db, term),
+            Some(term) => terminator(db, body, term),
             None => "unfinished".to_string(),
         };
         writeln!(out, "        {term};\n    }}").unwrap();
@@ -88,21 +88,25 @@ fn local_names(db: &mut Db, body: &Body) -> Vec<Option<String>> {
         .collect()
 }
 
-pub fn stmt(db: &mut Db, stmt: &Stmt) -> String {
+pub fn stmt(db: &mut Db, body: &Body, stmt: &Stmt) -> String {
     match stmt {
-        Stmt::Assign(place, value) => format!("{} = {}", self::place(db, place), rvalue(db, value)),
+        Stmt::Assign(place, value) => format!("{} = {}", self::place(db, body, place), rvalue(db, body, value)),
         Stmt::Check { cond, expected, trap } => {
-            format!("check {} == {expected} else trap {}", operand(db, cond), trap.name())
+            format!(
+                "check {} == {expected} else trap {}",
+                operand(db, body, cond),
+                trap.name()
+            )
         }
     }
 }
 
-pub fn place(db: &mut Db, place: &Place) -> String {
+pub fn place(db: &mut Db, body: &Body, place: &Place) -> String {
     let mut text = match place.base {
         Base::Local(local) => format!("_{}", local.index()),
         Base::Const(id) => format!("const {}", instance::show(db, id)),
     };
-    for proj in place.proj.iter() {
+    for proj in body.projs(*place) {
         text = match proj {
             Proj::Field(index) => format!("{text}.{index}"),
             Proj::Deref => format!("(*{text})"),
@@ -114,10 +118,10 @@ pub fn place(db: &mut Db, place: &Place) -> String {
     text
 }
 
-pub fn operand(db: &mut Db, operand: &Operand) -> String {
+pub fn operand(db: &mut Db, body: &Body, operand: &Operand) -> String {
     match operand {
-        Operand::Copy(place) => format!("copy {}", self::place(db, place)),
-        Operand::Move(place) => format!("move {}", self::place(db, place)),
+        Operand::Copy(place) => format!("copy {}", self::place(db, body, place)),
+        Operand::Move(place) => format!("move {}", self::place(db, body, place)),
         Operand::Const(constant) => format!("const {}", self::constant(db, constant)),
     }
 }
@@ -133,7 +137,7 @@ fn constant(db: &mut Db, constant: &Const) -> String {
         Const::Type(ty) => format!("type {}", crate::sema::display::show(db, *ty)),
         Const::Static(id) => {
             let value = crate::sema::poly::Poly::static_value(*id);
-            crate::sema::display::show_value(db, &value)
+            crate::sema::display::show_poly(db, &value)
         }
         Const::TypeInfo { ty, viewer } => {
             let ty = crate::sema::display::show(db, *ty);
@@ -160,55 +164,64 @@ fn scalar(db: &mut Db, ty: TyId, bits: u64) -> String {
     format!("{value}_{}", show(db, ty))
 }
 
-fn operands(db: &mut Db, operands: &[Operand]) -> String {
-    let parts: Vec<String> = operands.iter().map(|o| operand(db, o)).collect();
+fn operands(db: &mut Db, body: &Body, operands: &[Operand]) -> String {
+    let parts: Vec<String> = operands.iter().map(|o| operand(db, body, o)).collect();
     parts.join(", ")
 }
 
-pub fn rvalue(db: &mut Db, value: &Rvalue) -> String {
+pub fn rvalue(db: &mut Db, body: &Body, value: &Rvalue) -> String {
     match value {
-        Rvalue::Use(o) => operand(db, o),
-        Rvalue::Binary(op, a, b) => format!("{op:?} {}, {}", operand(db, a), operand(db, b)),
-        Rvalue::Overflows(op, a, b) => format!("overflows {op:?} {}, {}", operand(db, a), operand(db, b)),
-        Rvalue::Unary(op, o) => format!("{op:?} {}", operand(db, o)),
-        Rvalue::Cast(cast, o, to) => format!("cast {cast:?} {} as {}", operand(db, o), show(db, *to)),
-        Rvalue::Coerce(coercion, o, to) => format!("coerce {coercion:?} {} as {}", operand(db, o), show(db, *to)),
-        Rvalue::Ref { mutable, place } => format!("&{}{}", if *mutable { "mut " } else { "" }, self::place(db, place)),
+        Rvalue::Use(o) => operand(db, body, o),
+        Rvalue::Binary(op, a, b) => format!("{op:?} {}, {}", operand(db, body, a), operand(db, body, b)),
+        Rvalue::Overflows(op, a, b) => format!("overflows {op:?} {}, {}", operand(db, body, a), operand(db, body, b)),
+        Rvalue::Unary(op, o) => format!("{op:?} {}", operand(db, body, o)),
+        Rvalue::Cast(cast, o, to) => format!("cast {cast:?} {} as {}", operand(db, body, o), show(db, *to)),
+        Rvalue::Coerce(coercion, o, to) => format!("coerce {coercion:?} {} as {}", operand(db, body, o), show(db, *to)),
+        Rvalue::Ref { mutable, place } => format!(
+            "&{}{}",
+            if *mutable { "mut " } else { "" },
+            self::place(db, body, place)
+        ),
         Rvalue::SubSlice { mutable, place, start, end } => format!(
             "&{}{}[{}..{}]",
             if *mutable { "mut " } else { "" },
-            self::place(db, place),
-            operand(db, start),
-            operand(db, end)
+            self::place(db, body, place),
+            operand(db, body, start),
+            operand(db, body, end)
         ),
-        Rvalue::Aggregate(ty, fields) => format!("{} {{ {} }}", show(db, *ty), operands(db, fields)),
+        Rvalue::Aggregate(ty, fields) => format!("{} {{ {} }}", show(db, *ty), operands(db, body, fields)),
         Rvalue::Variant { ty, index, payload } => {
-            format!("{} variant {index} {{ {} }}", show(db, *ty), operand(db, payload))
+            format!("{} variant {index} {{ {} }}", show(db, *ty), operand(db, body, payload))
         }
-        Rvalue::Repeat(o, count) => format!("[{}; {count}]", operand(db, o)),
+        Rvalue::Repeat(o, count) => format!("[{}; {count}]", operand(db, body, o)),
         Rvalue::Null(ty) => format!("null {}", show(db, *ty)),
-        Rvalue::IsPresent(p) => format!("is_present {}", place(db, p)),
-        Rvalue::VariantIndex(p) => format!("variant_index {}", place(db, p)),
-        Rvalue::Len(p) => format!("len {}", place(db, p)),
+        Rvalue::IsPresent(p) => format!("is_present {}", place(db, body, p)),
+        Rvalue::VariantIndex(p) => format!("variant_index {}", place(db, body, p)),
+        Rvalue::Len(p) => format!("len {}", place(db, body, p)),
         Rvalue::Call(callee, args) => {
             let callee = match callee {
                 Callee::Fn(id) => instance::show(db, *id),
-                Callee::Value(function) => format!("({})", operand(db, function)),
-                Callee::Dynamic { method, object } => format!("dyn #{method} of {}", operand(db, object)),
+                Callee::Value(function) => format!("({})", operand(db, body, function)),
+                Callee::Dynamic { route, slot, object } => format!(
+                    "dyn #{slot} of {} via {}{:?}",
+                    operand(db, body, object),
+                    route.part,
+                    route.loads
+                ),
             };
-            format!("call {callee}({})", operands(db, args))
+            format!("call {callee}({})", operands(db, body, args))
         }
-        Rvalue::Intrinsic(which, args) => format!("intrinsic {which:?}({})", operands(db, args)),
+        Rvalue::Intrinsic(which, args) => format!("intrinsic {which:?}({})", operands(db, body, args)),
     }
 }
 
-pub fn terminator(db: &mut Db, term: &Terminator) -> String {
+pub fn terminator(db: &mut Db, body: &Body, term: &Terminator) -> String {
     match term {
         Terminator::Goto(target) => format!("goto bb{}", target.index()),
         Terminator::If { cond, then, otherwise } => {
             format!(
                 "if {} then bb{} else bb{}",
-                operand(db, cond),
+                operand(db, body, cond),
                 then.index(),
                 otherwise.index()
             )
@@ -220,7 +233,7 @@ pub fn terminator(db: &mut Db, term: &Terminator) -> String {
                 .collect();
             format!(
                 "switch {} [{}, otherwise: bb{}]",
-                operand(db, value),
+                operand(db, body, value),
                 cases.join(", "),
                 otherwise.index()
             )

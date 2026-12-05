@@ -2,38 +2,43 @@ use crate::{AsWord, Error, Reg, Trap, word};
 
 pub type Syscode = u16;
 
+/// Native function can never suspend.
+pub type NativeFn = fn(Ctx<'_>) -> Flow<!>;
+
 pub trait Host {
-    fn syscall(&mut self, code: Syscode, ctx: HostCtx) -> Result<Flow, Error>;
+    type Suspend;
+    fn syscall(&mut self, code: Syscode, ctx: Ctx) -> Result<Flow<Self::Suspend>, Error>;
 }
 
 impl Host for () {
-    fn syscall(&mut self, _: Syscode, _: HostCtx) -> Result<Flow, Error> {
+    type Suspend = !;
+    fn syscall(&mut self, _: Syscode, _: Ctx) -> Result<Flow<!>, Error> {
         unimplemented!("hex_vm: host has no implementation")
     }
 }
 
 #[derive(Debug, Copy, Clone)]
-pub enum Flow {
+pub enum Flow<V = !> {
     /// Continue VM execution to next instruction.
     Continue,
     /// Suspend VM, [crate::run] returns Suspended.
-    Suspend,
+    Suspend(V),
     /// Trap VM, VM handles the fault and may unwind.
     Trap(Trap),
 }
 
-pub struct HostCtx<'a> {
-    pub registers: &'a mut [word],
-    pub memory: &'a mut [u8],
+pub struct Ctx<'a> {
+    pub regs: &'a mut [word],
+    pub mem: &'a mut [u8],
     pub(crate) base: usize,
     pub(crate) narg: Reg,
     pub(crate) nret: Reg,
 }
 
-impl<'v> HostCtx<'v> {
+impl<'v> Ctx<'v> {
     #[inline(always)]
-    pub fn new(registers: &'v mut [word], memory: &'v mut [u8], base: usize, narg: Reg, nret: Reg) -> Self {
-        Self { registers, memory, base, narg, nret }
+    pub fn new(regs: &'v mut [word], mem: &'v mut [u8], base: usize, narg: Reg, nret: Reg) -> Self {
+        Self { regs, mem, base, narg, nret }
     }
 
     #[inline(always)]
@@ -52,7 +57,7 @@ impl<'v> HostCtx<'v> {
 
     #[inline(always)]
     pub fn args(&self) -> &[word] {
-        &self.registers[self.base..self.base + self.narg as usize]
+        &self.regs[self.base..self.base + self.narg as usize]
     }
 
     #[inline(always)]
@@ -60,7 +65,7 @@ impl<'v> HostCtx<'v> {
         if i >= self.narg {
             return Err(Error::ArgOutOfBounds { index: i, narg: self.narg });
         }
-        Ok(self.registers[self.base + i as usize])
+        Ok(self.regs[self.base + i as usize])
     }
 
     #[inline(always)]
@@ -68,7 +73,7 @@ impl<'v> HostCtx<'v> {
         if i >= self.narg {
             return Err(Error::ArgOutOfBounds { index: i, narg: self.narg });
         }
-        Ok(T::from_word(self.registers[self.base + i as usize]))
+        Ok(T::from_word(self.regs[self.base + i as usize]))
     }
 
     #[inline(always)]
@@ -76,7 +81,7 @@ impl<'v> HostCtx<'v> {
         if i >= self.nret {
             return Err(Error::RetOutOfBounds { index: i, nret: self.nret });
         }
-        self.registers[self.base + i as usize] = v;
+        self.regs[self.base + i as usize] = v;
         Ok(())
     }
 
@@ -88,6 +93,6 @@ impl<'v> HostCtx<'v> {
     /// Write a result slice into the return window (truncated to nret).
     #[inline]
     pub fn rets(&mut self) -> &mut [word] {
-        &mut self.registers[self.base..self.base + self.nret as usize]
+        &mut self.regs[self.base..self.base + self.nret as usize]
     }
 }

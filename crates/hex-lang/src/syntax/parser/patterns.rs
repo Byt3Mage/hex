@@ -11,71 +11,87 @@ use crate::{
 };
 
 impl Parser<'_> {
-    pub(super) fn parse_pattern(&mut self) -> PatId {
+    /// ```text
+    /// pattern = pattern_single { '|' pattern_single } .
+    /// ```
+    pub(super) fn pattern(&mut self) -> PatId {
         let start = self.start();
-        let first = self.parse_pattern_single();
+        let first = self.pattern_single();
         if !self.at(tt![|]) {
             return first;
         }
-        let mut alternatives = vec![first];
+        let at = self.ast.begin::<PatId>();
+        self.ast.push(first);
         while self.advance_if(tt![|]) {
-            alternatives.push(self.parse_pattern_single());
+            let value = self.pattern_single();
+            self.ast.push(value);
         }
+        let alternatives = self.ast.finish(at);
         let span = self.span_from(start);
-        self.pat(PatKind::Or(alternatives), span)
+        self.new_pat(PatKind::Or(alternatives), span)
     }
 
+    /// ```text
+    /// pattern_single = pattern_atom { '!' } .
+    /// ```
+    ///
     /// A pattern without top-level `|`, with any number of postfix `!`.
-    pub(super) fn parse_pattern_single(&mut self) -> PatId {
+    pub(super) fn pattern_single(&mut self) -> PatId {
         let start = self.start();
-        let mut pat = self.parse_pattern_atom();
+        let mut pat = self.pattern_atom();
         while self.advance_if(tt![!]) {
             let span = self.span_from(start);
-            pat = self.pat(PatKind::Present(pat), span);
+            pat = self.new_pat(PatKind::Present(pat), span);
         }
         pat
     }
 
-    pub(super) fn parse_pattern_atom(&mut self) -> PatId {
+    /// ```text
+    /// pattern_atom = '_' | 'var' IDENT | '(' pattern ')'
+    ///              | '.' IDENT | '.' pat_body
+    ///              | path [ pat_body | range_tail ]
+    ///              | lit_pat [ range_tail ] .
+    /// ```
+    pub(super) fn pattern_atom(&mut self) -> PatId {
         let start = self.start();
         match self.peek() {
             tt![_] => {
                 self.advance();
-                self.pat(PatKind::Wild, self.span_from(start))
+                self.new_pat(PatKind::Wild, self.span_from(start))
             }
             tt![var] => {
                 self.advance();
                 let name = self.ident();
-                self.pat(PatKind::Bind { name, mutable: true }, self.span_from(start))
+                self.new_pat(PatKind::Bind { name, mutable: true }, self.span_from(start))
             }
             tt!['('] => {
                 self.advance();
-                let inner = self.parse_pattern();
+                let inner = self.pattern();
                 self.expect(tt![')']);
                 inner
             }
             tt![.] => {
                 self.advance();
                 if self.at(tt!['{']) {
-                    self.parse_struct_pattern(start, None)
+                    self.pat_body(start, None)
                 } else {
                     let name = self.ident();
-                    self.pat(PatKind::EnumVariant(name), self.span_from(start))
+                    self.new_pat(PatKind::EnumVariant(name), self.span_from(start))
                 }
             }
             tt![Self] => {
                 self.advance();
-                let ty = self.expr(ExprKind::SelfType, self.span_from(start));
-                let ty = self.parse_path_tail(start, ty);
-                self.parse_pattern_after_path(start, ty)
+                let ty = self.new_expr(ExprKind::SelfType, self.span_from(start));
+                let ty = self.path_tail(start, ty);
+                self.path_pattern(start, ty)
             }
             tt![ident] => {
                 if matches!(self.nth(1), tt![::] | tt!['{'] | tt![..] | tt![..=]) {
-                    let ty = self.parse_pattern_path();
-                    self.parse_pattern_after_path(start, ty)
+                    let ty = self.path();
+                    self.path_pattern(start, ty)
                 } else {
                     let name = self.ident();
-                    self.pat(PatKind::Bind { name, mutable: false }, self.span_from(start))
+                    self.new_pat(PatKind::Bind { name, mutable: false }, self.span_from(start))
                 }
             }
             tt![int_lit]
@@ -86,67 +102,84 @@ impl Parser<'_> {
             | tt![false]
             | tt![null]
             | tt![-] => {
-                let lit = self.parse_pattern_lit();
+                let lit = self.lit_pat();
                 if self.at(tt![..]) || self.at(tt![..=]) {
-                    return self.parse_pattern_range(start, lit);
+                    return self.range_tail(start, lit);
                 }
-                self.pat(PatKind::Lit(lit), self.span_from(start))
+                self.new_pat(PatKind::Lit(lit), self.span_from(start))
             }
             _ => {
                 self.error_expected("pattern");
                 let at = self.start();
-                self.pat(PatKind::Error, Span::new(at, at))
+                self.new_pat(PatKind::Error, Span::new(at, at))
             }
         }
     }
 
+    /// ```text
+    /// path = ( IDENT | 'Self' ) { '::' IDENT } .
+    /// ```
+    ///
     /// `name (:: name)*` as a path expression.
-    pub(super) fn parse_pattern_path(&mut self) -> ExprId {
+    pub(super) fn path(&mut self) -> ExprId {
         let start = self.start();
         let name = self.ident();
-        let base = self.expr(ExprKind::Name(name), name.span);
-        self.parse_path_tail(start, base)
+        let base = self.new_expr(ExprKind::Name(name), name.span);
+        self.path_tail(start, base)
     }
 
-    pub(super) fn parse_path_tail(&mut self, start: u32, mut base: ExprId) -> ExprId {
+    /// ```text
+    /// { '::' IDENT }
+    /// ```
+    pub(super) fn path_tail(&mut self, start: u32, mut base: ExprId) -> ExprId {
         while self.advance_if(tt![::]) {
             let name = self.ident();
-            base = self.expr(ExprKind::Path { base, name }, self.span_from(start));
+            base = self.new_expr(ExprKind::Path { base, name }, self.span_from(start));
         }
         base
     }
 
-    pub(super) fn parse_pattern_after_path(&mut self, start: u32, path: ExprId) -> PatId {
+    /// ```text
+    /// path [ pat_body | range_tail ]
+    /// ```
+    pub(super) fn path_pattern(&mut self, start: u32, path: ExprId) -> PatId {
         if self.at(tt!['{']) {
-            return self.parse_struct_pattern(start, Some(path));
+            return self.pat_body(start, Some(path));
         }
         if self.at(tt![..]) || self.at(tt![..=]) {
-            return self.parse_pattern_range(start, path);
+            return self.range_tail(start, path);
         }
         if let ExprKind::Name(name) = self.ast[path].kind {
-            return self.pat(PatKind::Bind { name, mutable: false }, name.span);
+            return self.new_pat(PatKind::Bind { name, mutable: false }, name.span);
         }
-        self.pat(PatKind::Path(path), self.span_from(start))
+        self.new_pat(PatKind::Path(path), self.span_from(start))
     }
 
-    pub(super) fn parse_pattern_lit(&mut self) -> ExprId {
+    /// ```text
+    /// lit_pat = literal | '-' ( INT | FLOAT ) .
+    /// ```
+    pub(super) fn lit_pat(&mut self) -> ExprId {
         let start = self.start();
         if self.advance_if(tt![-]) {
             let operand = if matches!(self.peek(), tt![int_lit] | tt![float_lit]) {
-                self.parse_literal()
+                self.literal()
             } else {
                 self.error_expected("numeric literal");
                 self.error_expr()
             };
-            return self.expr(ExprKind::Unary { op: UnOp::Neg, operand }, self.span_from(start));
+            return self.new_expr(ExprKind::Unary { op: UnOp::Neg, operand }, self.span_from(start));
         }
-        self.parse_literal()
+        self.literal()
     }
 
+    /// ```text
+    /// path | lit_pat
+    /// ```
+    ///
     /// A range bound: a literal, a negated number or a path.
-    pub(super) fn parse_pattern_bound(&mut self) -> ExprId {
+    pub(super) fn range_bound(&mut self) -> ExprId {
         match self.peek() {
-            tt![ident] => self.parse_pattern_path(),
+            tt![ident] => self.path(),
             tt![int_lit]
             | tt![float_lit]
             | tt![str_lit]
@@ -154,7 +187,7 @@ impl Parser<'_> {
             | tt![true]
             | tt![false]
             | tt![null]
-            | tt![-] => self.parse_pattern_lit(),
+            | tt![-] => self.lit_pat(),
             _ => {
                 self.error_expected("range bound");
                 self.error_expr()
@@ -162,15 +195,22 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn parse_pattern_range(&mut self, start: u32, lo: ExprId) -> PatId {
+    /// ```text
+    /// range_tail = ( '..' | '..=' ) ( path | lit_pat ) .
+    /// ```
+    pub(super) fn range_tail(&mut self, start: u32, lo: ExprId) -> PatId {
         let inclusive = self.advance().kind == tt![..=];
-        let hi = self.parse_pattern_bound();
-        self.pat(PatKind::Range { start: lo, end: hi, inclusive }, self.span_from(start))
+        let hi = self.range_bound();
+        self.new_pat(PatKind::Range { start: lo, end: hi, inclusive }, self.span_from(start))
     }
 
-    pub(super) fn parse_struct_pattern(&mut self, start: u32, ty: Option<ExprId>) -> PatId {
+    /// ```text
+    /// pat_body  = '{' [ field_pat { ',' field_pat } ] [ [ ',' ] '..' ] '}' .
+    /// field_pat = IDENT ':' pattern | pattern .
+    /// ```
+    pub(super) fn pat_body(&mut self, start: u32, ty: Option<ExprId>) -> PatId {
         self.advance();
-        let mut fields = Vec::new();
+        let at = self.ast.begin::<FieldPat>();
         let mut rest = false;
         while !self.at(tt!['}']) && !self.at(tt![eof]) {
             if self.advance_if(tt![..]) {
@@ -182,16 +222,19 @@ impl Parser<'_> {
             if self.at(tt![ident]) && (self.nth(1) == tt![:]) {
                 let name = self.ident();
                 self.advance();
-                let pat = self.parse_pattern();
-                fields.push(FieldPat::Named { name, pat });
+                let pat = self.pattern();
+                let value = FieldPat::Named { name, pat };
+                self.ast.push(value);
             } else {
-                fields.push(FieldPat::Positional(self.parse_pattern()));
+                let value = FieldPat::Positional(self.pattern());
+                self.ast.push(value);
             }
             if !self.advance_if(tt![,]) || (self.pos == before) {
                 break;
             }
         }
+        let fields = self.ast.finish(at);
         self.expect(tt!['}']);
-        self.pat(PatKind::Struct { ty, fields, rest }, self.span_from(start))
+        self.new_pat(PatKind::Struct { ty, fields, rest }, self.span_from(start))
     }
 }

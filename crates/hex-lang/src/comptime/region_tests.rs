@@ -22,9 +22,10 @@ fn int(src: &str) -> i64 {
     let found: Vec<String> = db.diagnostics(package).iter().map(|d| d.kind.to_string()).collect();
     assert_eq!(found, Vec::<String>::new(), "{src}");
     let def = item(&mut db, package, "probe");
-    let id = db
-        .instances
-        .intern(Instance { item: Item::Def(def), args: Box::new([]) });
+    let id = db.instances.intern(Instance {
+        item: Item::Def(def),
+        args: crate::sema::ty::List::EMPTY,
+    });
     let mut machine = Machine::new(&mut db);
     let bytes = machine
         .call(id, Vec::new())
@@ -89,11 +90,11 @@ fn comptime_if_checks_only_the_branch_it_takes() {
     assert_eq!(
         errors(
             "fn pick<T>(x: &T): int { comptime if T is type(Copy) { 1 } else { x.missing } }
-             fn main() { let s = String::new(); pick(&s); }"
+             fn main() { let s = string::new(); pick(&s); }"
         ),
         [
-            "no field `missing` on `String`",
-            "`pick<String>` is used here; the errors in it are reported where they are",
+            "no field `missing` on `string`",
+            "`pick<string>` is used here; the errors in it are reported where they are",
         ]
     );
     assert_eq!(
@@ -149,7 +150,7 @@ fn comptime_for_unrolls_its_body_per_item() {
     assert_eq!(
         int(
             "fn apply<T>(x: T): int { comptime if T is type(Copy) { let f = |y: T| 1; f(x) } else { 0 } }
-             fn probe(): int { apply(3) + apply(String::new()) }"
+             fn probe(): int { apply(3) + apply(string::new()) }"
         ),
         1
     );
@@ -239,7 +240,7 @@ fn typeof_gives_the_type_without_evaluating() {
     );
     // The operand is never evaluated, so nothing moves.
     assert_eq!(
-        int("fn probe(): int { let s = String::new(); let t: @typeof(s) = String::new(); let u = s; t.len() }"),
+        int("fn probe(): int { let s = string::new(); let t: @typeof(s) = string::new(); let u = s; t.len() }"),
         0
     );
     assert_eq!(
@@ -330,6 +331,44 @@ fn comptime_arguments_can_depend_on_generic_parameters() {
 }
 
 #[test]
+fn types_compare_at_compile_time() {
+    let kind = "fn kind<T>(x: T): int { comptime if T == int { 1 } else if T != vec(T) { 2 } else { 3 } }";
+    assert_eq!(
+        int(&format!("{kind} fn probe(): int {{ (kind(5) * 10) + kind(true) }}")),
+        12
+    );
+    // Arguments are part of the type, and a bound plays no part.
+    assert_eq!(
+        int("fn same<A: type(Copy), B>(a: A, b: B): bool { comptime (A == B) }
+             fn probe(): int { var n = 0; if same(1, 2) { n += 1; } if same(1, 2 as i32) { n += 10; } n }"),
+        1
+    );
+    assert_eq!(
+        int("fn wraps<T>(x: T): bool { comptime (vec(T) == vec(int)) }
+             fn probe(): int { match wraps(1) and not wraps(true) { true => 1, false => 0 } }"),
+        1
+    );
+    let other = "fn other<T>(x: T): int where T != void { 1 }";
+    assert_eq!(int(&format!("{other} fn probe(): int {{ other(4) }}")), 1);
+    assert_eq!(
+        errors(&format!("{other} fn f(): int {{ other({{}}) }}")),
+        ["`where T != void` does not hold for T = void"]
+    );
+    // Types are values only at compile time, and have no order.
+    assert_eq!(
+        errors("fn f<T>(x: T): bool { T == int }"),
+        [
+            "`T` is a type, which cannot be used as a value here",
+            "`int` is a type, which cannot be used as a value here"
+        ]
+    );
+    assert_eq!(
+        errors("fn f<T>(x: T): bool { comptime (T == 1) }"),
+        ["expected `type`, found `{integer}`"]
+    );
+}
+
+#[test]
 fn where_predicates_are_checked_for_each_set_of_arguments() {
     let half = "fn half(comptime N: int): int where N % 2 == 0 { N / 2 }";
     assert_eq!(int(&format!("{half} fn probe(): int {{ half(8) }}")), 4);
@@ -343,9 +382,9 @@ fn where_predicates_are_checked_for_each_set_of_arguments() {
         errors(
             "fn copy<T>(x: T): T where T is type(Copy) { x }
              fn pass<T>(x: T): T { copy(x) }
-             fn main() { pass(1); pass(String::new()); }"
+             fn main() { pass(1); pass(string::new()); }"
         ),
-        ["`where T is type(Copy)` does not hold for T = String"]
+        ["`where T is type(Copy)` does not hold for T = string"]
     );
     // A struct's predicates hold for every type written with it.
     assert_eq!(
@@ -357,9 +396,9 @@ fn where_predicates_are_checked_for_each_set_of_arguments() {
         errors(
             "struct W(T: type) { x: T }
              impl<T> W(T) where T is type(Copy) { fn size(w: &Self): int { 1 } }
-             fn main() { let a = W(int) { x: 1 }; a.size(); let b = W(String) { x: String::new() }; b.size(); }"
+             fn main() { let a = W(int) { x: 1 }; a.size(); let b = W(string) { x: string::new() }; b.size(); }"
         ),
-        ["`where T is type(Copy)` does not hold for T = String"]
+        ["`where T is type(Copy)` does not hold for T = string"]
     );
     // A predicate is never a fact about the parameters: `T` stays
     // move-only in the body.

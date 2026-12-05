@@ -537,7 +537,7 @@ impl<'src> Lexer<'src> {
             }
             b'.' => {
                 if self.consume(b'.') {
-                    self.with_eq(tt![..], tt![..=])
+                    if self.consume(b'+') { self.with_eq(tt![..+], tt![..+=]) } else { self.with_eq(tt![..], tt![..=]) }
                 } else {
                     tt![.]
                 }
@@ -748,7 +748,7 @@ mod tests {
     #[test]
     fn every_operator_and_punctuation() {
         assert_lexes(
-            "( ) [ ] { } , ; : :: . .. ..= -> => ? ?. ! # _ = == != < <= > >= \
+            "( ) [ ] { } , ; : :: . .. ..= ..+ ..+= -> => ? ?. ! # _ = == != < <= > >= \
              + ++ - * / % & | ^ ~ << >> += -= *= /= %= &= |= ^= <<= >>=",
             &[
                 tt!['('],
@@ -764,6 +764,8 @@ mod tests {
                 tt![.],
                 tt![..],
                 tt![..=],
+                tt![..+],
+                tt![..+=],
                 tt![->],
                 tt![=>],
                 tt![?],
@@ -1113,6 +1115,8 @@ mod tests {
         );
         assert_lexes("1..2", &[tt![int_lit], tt![..], tt![int_lit]]);
         assert_lexes("1..=2", &[tt![int_lit], tt![..=], tt![int_lit]]);
+        assert_lexes("1..+2", &[tt![int_lit], tt![..+], tt![int_lit]]);
+        assert_lexes("1..+=2", &[tt![int_lit], tt![..+=], tt![int_lit]]);
         assert_lexes("1.0..2.0", &[tt![float_lit], tt![..], tt![float_lit]]);
         assert_lexes(
             "1.max(2)",
@@ -1318,7 +1322,7 @@ var COUNTER: int = 0;
 
 struct Token { id: int }
 impl Move for Token {}
-#[intrinsic(vec_push)] fn push(v: &mut Vec(T), x: T);
+#[intrinsic(vec_push)] fn push(v: &mut vec(T), x: T);
 
 fn concat<T, N: int, M: int>(a: [T; N], b: [T; M]): [T; N + M] { a ++ b }
 let header: [u8; 4] = [0x7F, 'E' as u8, 'L' as u8, 'F' as u8];
@@ -1344,7 +1348,7 @@ fn main() {
     let .{ quot, rem } = t;
     comptime if T is type(Copy) { x as u64 } else { (x & MASK) == 0 }
     outer: loop { break :outer 1; }
-    var shapes: Vec(&mut any(Draw)) = Vec::new();
+    var shapes: vec(&mut any(Draw)) = vec::new();
     unsafe { let q: *raw u8 = raw_addr(); }
     @replace(&mut e.state, .{ idle });
 }

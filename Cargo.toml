@@ -5,6 +5,7 @@ members = [
     "crates/hex-vm",
     "crates/hex-lang",
     "crates/hex-asm",
+    "crates/hex-derive",
 ]
 resolver = "2"
 

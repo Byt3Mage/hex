@@ -6,8 +6,27 @@
 //! This module holds the parser state, token access, diagnostics,
 //! speculation (snapshots and rewinds) and error recovery. The grammar is
 //! split by concern: `items`, `blocks`, `patterns`, `exprs` (operators),
-//! `primary` (postfix and atoms) and `control` (control flow and closures),
-//! with operator tables in `ops`.
+//! `primary` (postfix and atoms) and `control` (control flow and closures).
+//!
+//! The grammar itself is section 3 of the language definition. Each rule
+//! is parsed by the method of the same name (`fn_decl`, `range_expr`,
+//! `pattern_atom`), whose doc comment quotes the rule; `type` is `ty`.
+//! Where a construct is chosen by its first token, a table picks it:
+//! `items::ITEMS` (declaration keywords), `primary::PRIMARY` and
+//! `primary::POSTFIX` (expression atoms and postfixes), and `ops` (prefix,
+//! binary, comparison and compound-assignment operators). `dispatch`
+//! builds the keyed tables.
+//!
+//! # How to add syntax
+//!
+//! 1. Change the grammar in the language definition first.
+//! 2. Add the AST node in `syntax/ast.rs`, and any new token in
+//!    `syntax/token.rs` and the lexer.
+//! 3. Write the rule as a method named after it, quoting the rule.
+//! 4. If it starts with a token of its own, add a row to the table above
+//!    that leads to it; an operator is a row in `ops` and needs no method.
+//! 5. Report children in `syntax::visit::for_each_child`, then follow the
+//!    compile errors through name resolution and type checking.
 //!
 //! # How to add a parse diagnostic
 //!
@@ -17,6 +36,7 @@
 
 mod blocks;
 mod control;
+mod dispatch;
 mod exprs;
 mod items;
 mod ops;
@@ -47,6 +67,8 @@ pub enum ParseErrorKind {
     ChainedComparison,
     #[error("an inclusive range must have an end")]
     InclusiveRangeWithoutEnd,
+    #[error("a count range {0} must have a start")]
+    CountWithoutStart(TokenKind),
     #[error("`()` is not a value; the void value is `{{}}`")]
     UnitValue,
     #[error("`_` is only a pattern, not an expression")]
@@ -86,7 +108,7 @@ pub struct ParseOutput {
 /// errors are not repeated here, and `Error` tokens parse as error nodes.
 pub fn parse(src: &str, tokens: &[Token], interner: &mut Interner) -> ParseOutput {
     let mut parser = Parser::new(src, tokens, interner);
-    let root = parser.parse_module_items(false);
+    let root = parser.items(false);
     parser.ast.root = root;
     parser.report_unused_docs();
     ParseOutput { ast: parser.ast, errors: parser.errors }
@@ -292,17 +314,27 @@ impl<'a> Parser<'a> {
         self.error(ParseErrorKind::Expected { expected, found: token.kind }, token.span);
     }
 
-    /// Takes the doc comments directly before the current token.
-    fn take_docs(&mut self) -> Vec<Span> {
+    /// Pushes the doc comments directly before the current token onto the
+    /// `Span` list being built.
+    fn push_docs(&mut self) {
         let Some(&group) = self.doc_at.get(&self.pos) else {
-            return Vec::new();
+            return;
         };
         if self.docs[group].used {
-            return Vec::new();
+            return;
         }
         self.docs[group].used = true;
         self.doc_log.push(group);
-        self.docs[group].spans.clone()
+        for &span in &self.docs[group].spans {
+            self.ast.push(span);
+        }
+    }
+
+    /// The doc comments directly before the current token.
+    fn take_docs(&mut self) -> List<Span> {
+        let at = self.ast.begin::<Span>();
+        self.push_docs();
+        self.ast.finish(at)
     }
 
     fn report_unused_docs(&mut self) {
@@ -349,20 +381,20 @@ impl<'a> Parser<'a> {
     // ---------------------------------------------------------------------
     // Node construction
 
-    fn expr(&mut self, kind: ExprKind, span: Span) -> ExprId {
+    fn new_expr(&mut self, kind: ExprKind, span: Span) -> ExprId {
         self.ast.alloc_expr(Expr { kind, span })
     }
 
     fn error_expr(&mut self) -> ExprId {
         let at = self.start();
-        self.expr(ExprKind::Error, Span::new(at, at))
+        self.new_expr(ExprKind::Error, Span::new(at, at))
     }
 
-    fn pat(&mut self, kind: PatKind, span: Span) -> PatId {
+    fn new_pat(&mut self, kind: PatKind, span: Span) -> PatId {
         self.ast.alloc_pat(Pat { kind, span })
     }
 
-    fn stmt(&mut self, kind: StmtKind, span: Span) -> StmtId {
+    fn new_stmt(&mut self, kind: StmtKind, span: Span) -> StmtId {
         self.ast.alloc_stmt(Stmt { kind, span })
     }
 
@@ -383,11 +415,19 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `item (, item)* ,?` up to and including `close`.
-    fn comma_list<T>(&mut self, close: TokenKind, mut item: impl FnMut(&mut Self) -> T) -> Vec<T> {
-        let mut items = Vec::new();
+    fn comma_list<T: AstListed>(&mut self, close: TokenKind, item: impl FnMut(&mut Self) -> T) -> List<T> {
+        let at = self.ast.begin::<T>();
+        self.comma_items(close, item);
+        self.ast.finish(at)
+    }
+
+    /// Parses `item (, item)* ,?` up to and including `close`, pushing each
+    /// item onto the list of `T`s being built.
+    fn comma_items<T: AstListed>(&mut self, close: TokenKind, mut item: impl FnMut(&mut Self) -> T) {
         while !self.at(close) && !self.at(tt![eof]) {
             let before = self.pos;
-            items.push(item(self));
+            let value = item(self);
+            self.ast.push(value);
             if !self.advance_if(tt![,]) {
                 break;
             }
@@ -396,29 +436,16 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(close);
-        items
     }
 
     // ---------------------------------------------------------------------
     // Recovery
 
+    /// Whether the cursor is at a token that starts an item, or a local a
+    /// module-level item list reports.
     fn at_item_keyword(&self) -> bool {
-        matches!(
-            self.peek(),
-            tt![fn]
-                | tt![struct]
-                | tt![union]
-                | tt![enum]
-                | tt![trait]
-                | tt![impl]
-                | tt![const]
-                | tt![use]
-                | tt![mod]
-                | tt![pub]
-                | tt![#]
-                | tt![var]
-                | tt![let]
-        )
+        let token = self.peek();
+        dispatch::rule(&items::ITEMS, token).is_some() || matches!(token, tt![pub] | tt![#] | tt![var] | tt![let])
     }
 
     /// Skips the offending token, then to the next likely item start, past a

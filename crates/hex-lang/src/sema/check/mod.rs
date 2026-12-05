@@ -1,15 +1,22 @@
 //! Body checking: gives every expression, pattern and local in a function,
 //! constant body a type, decides what every name, call and
-//! operator refers to, and reports type errors. The result is a
-//! `TypedBody` (see `thir.rs`).
+//! operator refers to, and reports type errors. The result is the typed
+//! tree of the body (see `thir.rs`), which MIR lowering reads instead of
+//! the AST.
 //!
 //! Checking is bidirectional: `expr` is given the type the context
-//! expects, when there is one, as a hint, and returns the expression's own
-//! type; `check_expr` then converts that type to the expected one, by a
-//! coercion or by unification. Unknown types are inference variables;
-//! trait requirements that cannot be decided yet wait in `pending` and are
-//! decided at the end, after integer and float literals take their default
-//! types.
+//! expects, when there is one, as a hint, and gives the expression's node,
+//! which carries its own type; `check_expr` then converts that node to the
+//! expected type, by a coercion node or by unification. Unknown types are
+//! inference variables; trait requirements that cannot be decided yet wait
+//! in `pending` and are decided at the end, after integer and float
+//! literals take their default types, when `finish` resolves every type
+//! in the tree.
+//!
+//! Syntax that means the same as simpler nodes is desugared here, where it
+//! is checked: loops become `Loop`, a method call passes its receiver as
+//! an argument, and `comptime if` and `comptime for` become the code they
+//! select or unroll. Each is documented where it is checked.
 //!
 //! The work is split by kind of syntax:
 //!
@@ -55,8 +62,11 @@ use super::{
     lower_ty::Lower,
     poly::Poly,
     subst::Subst,
-    thir::{FrameId, Tables, TypedBody},
-    ty::{Arg, Prim, TraitRef, TyId, TyKind},
+    thir::{
+        ClosureDecl, ClosureIndex, LoopId, TExpr, TExprId, TExprKind, TLocal, TLocalDecl, TPat, TPatId, TPatKind, Thir,
+        ThirListed,
+    },
+    ty::{Arg, List, Prim, TraitRef, TyId, TyKind},
 };
 use crate::{
     comptime::statics::StaticId,
@@ -72,7 +82,7 @@ use crate::{
 /// generic body is checked once, against its parameters' bounds; a
 /// `comptime if` or `comptime for` in it that depends on them is left for
 /// each instance (`typed_instance`).
-pub fn typed_body(db: &mut Db, def: DefId) -> Rc<TypedBody> {
+pub fn typed_body(db: &mut Db, def: DefId) -> Rc<Thir> {
     let data = db.def(def).clone();
     let Some(item) = data.item else { return Rc::default() };
     if (data.kind == DefKind::Const) && items::is_assoc_type(db, def) {
@@ -91,21 +101,21 @@ pub fn typed_body(db: &mut Db, def: DefId) -> Rc<TypedBody> {
 /// whose operand is never evaluated, and the items of the `comptime for`
 /// loops around it are given by `key.env`. Its types may depend on the
 /// owner's generic parameters; it is then computed for each instance.
-pub fn typed_comptime(db: &mut Db, key: ComptimeExpr) -> Rc<TypedBody> {
+pub fn typed_comptime(db: &mut Db, key: ComptimeExpr) -> Rc<Thir> {
     let checker = Checker::new(db, key.owner, None);
     Rc::new(checker.comptime_expr(key))
 }
 
 /// Checks the body of an instance whose body depends on its generic
-/// arguments (`TypedBody::per_instance`): the generic parameters are
+/// arguments (`Thir::per_instance`): the generic parameters are
 /// replaced by the instance's arguments everywhere, so every `comptime if`
 /// and `comptime for` can be decided, and only the parts that run are
 /// checked. A closure has no body of its own here: it is checked with
 /// the function that holds it.
-pub fn typed_instance(db: &mut Db, id: InstanceId) -> Rc<TypedBody> {
-    let instance = db.instances.get(id).clone();
-    let subst = crate::mir::instance::subst(db, &instance);
-    let inst = InstanceArgs { subst, args: instance.args.clone() };
+pub fn typed_instance(db: &mut Db, id: InstanceId) -> Rc<Thir> {
+    let instance = db.instances.get(id);
+    let subst = db.instance_subst(&instance);
+    let inst = InstanceArgs { subst, args: instance.args };
     match instance.item {
         Item::Def(def) => {
             let Some(item) = db.def(def).item else { return Rc::default() };
@@ -146,6 +156,10 @@ struct Obligation {
     bound: TraitRef,
     ty: TyId,
     span: Span,
+    /// For the `Self` requirement of a call of a trait method, that
+    /// method: on an `any(..)`, the call goes through the vtable, so the
+    /// trait need only be listed and the method dynamic (`objects`).
+    method: Option<DefId>,
 }
 
 /// The instance a per-instance check is for: the substitution that turns
@@ -153,48 +167,57 @@ struct Obligation {
 /// arguments in instance order (see `mir::instance`).
 struct InstanceArgs {
     subst: Subst,
-    args: Box<[Arg]>,
+    args: List<Arg>,
 }
 
-/// An operator whose callee is decided once its operand types are known:
-/// one instruction for primitives, the trait method otherwise.
+/// Something decided at the end of the body, once inference knows every
+/// type (see `finish`).
 #[derive(Clone, Debug)]
-struct OperatorUse {
-    frame: FrameId,
-    expr: ExprId,
-    trait_def: DefId,
-    method: &'static str,
-    lhs: TyId,
-    args: Box<[Arg]>,
-}
-
-/// An integer literal whose range is checked once its type is known.
-#[derive(Clone, Copy, Debug)]
-struct LiteralUse {
-    frame: FrameId,
-    expr: ExprId,
-    value: u64,
-    negative: bool,
-}
-
-/// A pattern that must match every value of its type: a `let`, a
-/// parameter, or a `for` binding.
-#[derive(Clone, Copy, Debug)]
-struct IrrefutableUse {
-    frame: FrameId,
-    pat: PatId,
-    ty: TyId,
-}
-
-/// A `match`, checked for exhaustiveness at the end.
-#[derive(Clone, Debug)]
-struct MatchUse {
-    frame: FrameId,
-    expr: ExprId,
-    scrutinee: TyId,
-    /// Each arm's pattern, and whether it has a guard. Guarded arms do not
+enum Decision {
+    /// What the operator `node`, a `Unary`, `Binary` or `CompoundAssign`
+    /// node, calls: one instruction for primitives, the method `method` of
+    /// `trait_def` otherwise.
+    Operator {
+        node: TExprId,
+        trait_def: DefId,
+        method: &'static str,
+        lhs: TyId,
+        args: List<Arg>,
+    },
+    /// Whether the integer literal `node`, of value `value`, fits its type.
+    Literal { node: TExprId, value: u64 },
+    /// Whether the pattern of a `let`, a parameter, a `for` or a `catch`
+    /// binding matches every value.
+    Irrefutable(TPatId),
+    /// Whether the `match` `node` covers every value of `scrutinee`. Each
+    /// arm is its pattern, and whether it has a guard; guarded arms do not
     /// count towards covering a value.
-    arms: Vec<(PatId, bool)>,
+    Match {
+        node: TExprId,
+        scrutinee: TyId,
+        arms: Vec<(TPatId, bool)>,
+    },
+}
+
+/// Where `break` and `continue` naming a source loop go: for a loop, its
+/// own `Loop` node; inside one unrolled copy of a `comptime for`, the copy
+/// is left to go on with the next, and `break` leaves them all.
+#[derive(Clone, Copy, Debug)]
+struct LoopTarget {
+    /// The loop `break` leaves.
+    exit: LoopId,
+    /// The jump `continue` makes.
+    next: Jump,
+    /// For a `loop`, the type of its `break` values; `None` for loops that
+    /// break with nothing.
+    value: Option<TyId>,
+}
+
+/// A jump to a loop.
+#[derive(Clone, Copy, Debug)]
+enum Jump {
+    Continue(LoopId),
+    Break(LoopId),
 }
 
 /// The state of checking one body.
@@ -206,38 +229,45 @@ pub struct Checker<'db> {
     parsed: Rc<ParsedFile>,
     res: Rc<DefResolution>,
     infer: Infer,
-    out: TypedBody,
-    /// The frame being checked: the body, or an iteration of an unrolled
-    /// `comptime for` (see `thir`).
-    frame: FrameId,
+    out: Thir,
+    /// The THIR local each source local in scope is, for names to read.
+    /// An unrolled `comptime for` gives each copy of its body locals of its
+    /// own, so the map is saved and restored around each.
+    scope: HashMap<LocalId, TLocal>,
+    /// How many unrolled `comptime for` copies are being checked.
+    unrolled: u32,
     /// For a per-instance check, the instance; `None` when the body is
     /// checked once for every instance.
     inst: Option<InstanceArgs>,
+    /// For a per-instance check, the body as checked once for every
+    /// instance, whose locals' types decide how they move.
+    generic: Option<Rc<Thir>>,
     /// The arguments a value computed at compile time is computed with:
     /// the instance's for a per-instance check, and otherwise the owner's
     /// own parameters, which only values that depend on none of them are
     /// computed with.
-    args: Box<[Arg]>,
+    args: List<Arg>,
     pending: Vec<Obligation>,
-    operators: Vec<OperatorUse>,
-    literals: Vec<LiteralUse>,
-    irrefutable: Vec<IrrefutableUse>,
-    matches: Vec<MatchUse>,
-    /// Locals declared with `var`, which may be assigned and borrowed
-    /// `&mut`.
-    mutable_locals: HashSet<LocalId>,
+    /// What is decided at the end of the body, in the order it was met.
+    decisions: Vec<Decision>,
+    /// Whether the bindings of the pattern being checked are declared with
+    /// `var`.
+    binding_var: bool,
     /// The return type of the function or closure being checked.
     ret: TyId,
-    /// For each enclosing loop, what `break` gives: the value type of a
-    /// `loop`, or `None` for `while` and `for`, which break with nothing.
-    breaks: HashMap<ExprId, Option<TyId>>,
+    /// Where `break` and `continue` naming each enclosing source loop go.
+    loops: HashMap<ExprId, LoopTarget>,
     /// The `loop`s that some `break` leaves, and so produce a value.
-    broken: HashSet<ExprId>,
+    broken: HashSet<LoopId>,
+    next_loop: u32,
     unsafe_depth: u32,
-    /// The expression being borrowed by `&` or `&mut`, if any. Indexing
-    /// with a range gives a slice, which exists only behind a reference,
-    /// so it is allowed only as this expression.
-    borrowed: Option<ExprId>,
+    /// The expression being borrowed by `&` or `&mut`, if any, and whether
+    /// mutably. Indexing with a range gives a slice, which exists only
+    /// behind a reference, so it is allowed only as this expression.
+    borrowed: Option<(ExprId, bool)>,
+    /// The slice node made for the borrowed expression, which is already
+    /// the reference the borrow gives.
+    sliced: Option<TExprId>,
     /// Whether the body runs only at compile time, so it may hold `type`
     /// values: a function that returns `type`, a constant of type `type`,
     /// or an expression computed on its own (`typed_comptime`).
@@ -250,9 +280,11 @@ pub struct Checker<'db> {
     /// expression. Inside one nothing is evaluated, so the body's locals
     /// may be named even in code computed at compile time.
     unevaluated: u32,
-    /// For an expression checked on its own, the items of the `comptime
-    /// for` loops around it, by the local each loop binds.
-    env_items: HashMap<LocalId, StaticId>,
+    /// The items of the `comptime for` loops around the expression being
+    /// checked, by the local each loop binds: those of the copy being
+    /// checked, or, for an expression checked on its own, those of its
+    /// environment.
+    items: HashMap<LocalId, StaticId>,
     /// For an expression checked on its own, where it is written: locals
     /// declared inside it have values at compile time, unlike the rest of
     /// the body's.
@@ -267,8 +299,15 @@ impl<'db> Checker<'db> {
         let parsed = db.file_ast(file);
         let res = db.resolve_def(owner);
         let args = match &inst {
-            Some(inst) => inst.args.clone(),
-            None => items::identity_args(db, owner).into(),
+            Some(inst) => inst.args,
+            None => {
+                let args = items::identity_args(db, owner);
+                db.types.intern_list(&args)
+            }
+        };
+        let generic = match inst.is_some() && (db.def(owner).kind == DefKind::Fn) {
+            true => Some(db.typed_body(owner)),
+            false => None,
         };
         Checker {
             db,
@@ -277,25 +316,26 @@ impl<'db> Checker<'db> {
             parsed,
             res,
             infer: Infer::new(),
-            out: TypedBody::empty(),
-            frame: FrameId::ROOT,
+            out: Thir::empty(),
+            scope: HashMap::new(),
+            unrolled: 0,
             inst,
+            generic,
             args,
             pending: Vec::new(),
-            operators: Vec::new(),
-            literals: Vec::new(),
-            irrefutable: Vec::new(),
-            matches: Vec::new(),
-            mutable_locals: HashSet::new(),
+            decisions: Vec::new(),
+            binding_var: false,
             ret: TyId::ERROR,
-            breaks: HashMap::new(),
+            loops: HashMap::new(),
             broken: HashSet::new(),
+            next_loop: 0,
             unsafe_depth: 0,
             borrowed: None,
+            sliced: None,
             comptime: false,
             standalone: false,
             unevaluated: 0,
-            env_items: HashMap::new(),
+            items: HashMap::new(),
             region: None,
             typeofs: HashMap::new(),
         }
@@ -306,7 +346,7 @@ impl<'db> Checker<'db> {
 
     /// Checks the body of the item `item`, the owner's declaration; `None`
     /// for an item without a body to check.
-    fn item(mut self, item: ItemId) -> Option<TypedBody> {
+    fn item(mut self, item: ItemId) -> Option<Thir> {
         let parsed = self.parsed.clone();
         match &parsed.ast[item].kind {
             ItemKind::Fn(decl) => self.function(decl),
@@ -317,31 +357,36 @@ impl<'db> Checker<'db> {
     }
 
     /// Checks `key.expr` on its own (see `typed_comptime`).
-    fn comptime_expr(mut self, key: ComptimeExpr) -> TypedBody {
+    fn comptime_expr(mut self, key: ComptimeExpr) -> Thir {
         self.comptime = true;
         self.standalone = true;
         self.region = Some(self.span(key.expr));
         for (local, binding) in self.db.envs.get(key.env).to_vec() {
             match binding {
                 EnvValue::Item(id) => {
-                    let ty = self.db.statics.get(id).ty;
-                    self.env_items.insert(local, id);
-                    self.t().local_ty.insert(local, ty);
+                    self.items.insert(local, id);
                 }
                 EnvValue::Type(ty) => {
                     let ty = self.sub(ty);
-                    self.t().local_ty.insert(local, ty);
+                    let declared = self.declare(local);
+                    self.out[declared].ty = ty;
+                    self.out[declared].move_ty = ty;
                 }
             }
         }
-        self.out.value_ty = match key.ty {
+        let body = match key.ty {
             Some(ty) => {
                 let ty = self.sub(ty);
-                self.check_expr(key.expr, ty);
-                ty
+                self.out.value_ty = ty;
+                self.check_expr(key.expr, ty)
             }
-            None => self.expr(key.expr, None),
+            None => {
+                let body = self.expr(key.expr, None);
+                self.out.value_ty = self.ty_of(body);
+                body
+            }
         };
+        self.out.body = Some(body);
         self.finish()
     }
 
@@ -352,14 +397,17 @@ impl<'db> Checker<'db> {
         self.comptime = self.is_type(ret);
         self.out.value_ty = ret;
         let parsed = self.parsed.clone();
+        let at = self.begin::<TPatId>();
         for (param, &ty) in decl.runtime_params(&parsed.ast).zip(sig.params.iter()) {
             let ty = self.sub(ty);
-            self.pattern(param.pat, ty);
-            let frame = self.frame;
-            self.irrefutable.push(IrrefutableUse { frame, pat: param.pat, ty });
+            let pat = self.pattern(param.pat, ty);
+            self.decisions.push(Decision::Irrefutable(pat));
+            self.push(pat);
         }
+        self.out.params = self.finish_list(at);
         if let Some(body) = &decl.body {
-            self.block(body, Some(ret));
+            let body = self.block(body, Some(ret));
+            self.out.body = Some(body);
         }
     }
 
@@ -370,41 +418,150 @@ impl<'db> Checker<'db> {
             self.out.value_ty = declared.unwrap_or(TyId::ERROR);
             return;
         };
-        self.out.value_ty = match declared {
+        let body = match declared {
             Some(ty) => {
-                self.check_expr(value, ty);
-                ty
+                self.out.value_ty = ty;
+                self.check_expr(value, ty)
             }
-            None => self.expr(value, None),
+            None => {
+                let body = self.expr(value, None);
+                self.out.value_ty = self.ty_of(body);
+                body
+            }
         };
+        self.out.body = Some(body);
     }
 
     // ---------------------------------------------------------------------
-    // Frames, locals and instances
+    // Building the tree
 
-    /// The tables of the frame being checked.
-    fn t(&mut self) -> &mut Tables {
-        &mut self.out.frames[self.frame.index()].tables
+    /// A new expression node.
+    fn node(&mut self, kind: TExprKind, ty: TyId, span: Span) -> TExprId {
+        let id = TExprId::new(self.out.exprs.len());
+        self.out.exprs.push(TExpr { kind, ty, span });
+        id
     }
 
-    /// The type of `local`, as the frame being checked sees it. A local is
-    /// first met at the pattern that declares it, which gives it a fresh
-    /// type in the frame being checked.
-    fn local_ty(&mut self, local: LocalId) -> TyId {
-        if let Some(ty) = self.out.local_ty(self.frame, local) {
-            return ty;
+    /// A new expression node written as `expr`.
+    fn node_at(&mut self, expr: ExprId, kind: TExprKind, ty: TyId) -> TExprId {
+        let span = self.span(expr);
+        self.node(kind, ty, span)
+    }
+
+    /// The node for code with an error, already reported, at `span`.
+    fn error_node(&mut self, span: Span) -> TExprId {
+        self.node(TExprKind::Error, TyId::ERROR, span)
+    }
+
+    /// Reports `kind` at `expr` and gives an error node there.
+    fn fail(&mut self, expr: ExprId, kind: SemaErrorKind) -> TExprId {
+        let span = self.span(expr);
+        self.error(span, kind);
+        self.error_node(span)
+    }
+
+    /// A new pattern node.
+    fn pat_node(&mut self, kind: TPatKind, ty: TyId, span: Span) -> TPatId {
+        let id = TPatId::new(self.out.pats.len());
+        self.out.pats.push(TPat { kind, ty, span });
+        id
+    }
+
+    /// The type of a node.
+    fn ty_of(&self, node: TExprId) -> TyId {
+        self.out[node].ty
+    }
+
+    /// The `void` value at `span`.
+    fn void_node(&mut self, span: Span) -> TExprId {
+        let void = self.prim(Prim::Void);
+        self.node(TExprKind::Void, void, span)
+    }
+
+    /// A list of `values`.
+    fn list<T: ThirListed>(&mut self, values: &[T]) -> List<T> {
+        T::arena_mut(&mut self.out.lists).alloc(values)
+    }
+
+    /// Where a new list of `T`s starts; `push` adds to it and
+    /// `finish_list` ends it.
+    fn begin<T: ThirListed>(&self) -> usize {
+        T::arena(&self.out.lists).begin()
+    }
+
+    fn push<T: ThirListed>(&mut self, value: T) {
+        T::arena_mut(&mut self.out.lists).push(value);
+    }
+
+    fn finish_list<T: ThirListed>(&mut self, at: usize) -> List<T> {
+        T::arena_mut(&mut self.out.lists).finish(at)
+    }
+
+    /// A new loop id.
+    fn new_loop(&mut self) -> LoopId {
+        self.next_loop += 1;
+        LoopId(self.next_loop - 1)
+    }
+
+    /// A new closure, filled in once its body is checked.
+    fn new_closure(&mut self, decl: ClosureDecl) -> ClosureIndex {
+        let index = ClosureIndex::new(self.out.closures.len());
+        self.out.closures.push(decl);
+        index
+    }
+
+    // ---------------------------------------------------------------------
+    // Locals and instances
+
+    /// The THIR local for the source local `local`: the one in scope, or a
+    /// new one with a fresh type when it is first met, at the pattern that
+    /// declares it.
+    fn declare(&mut self, local: LocalId) -> TLocal {
+        if let Some(&found) = self.scope.get(&local) {
+            return found;
         }
         let ty = self.infer.fresh(&mut self.db.types, VarKind::Any);
-        self.t().local_ty.insert(local, ty);
-        ty
+        let decl = &self.res.locals[local.index()];
+        let (mutable, name) = (decl.mutable, decl.name.name);
+        let id = TLocal::new(self.out.locals.len());
+        self.out.locals.push(TLocalDecl {
+            ty,
+            move_ty: ty,
+            mutable,
+            source: Some(local),
+            name: Some(name),
+            unrolled: self.unrolled > 0,
+        });
+        self.scope.insert(local, id);
+        id
+    }
+
+    /// A local of the checker's own, holding a value of type `ty` that is
+    /// read where the desugared code needs it. It is immutable unless the
+    /// code that declares it says otherwise.
+    fn temp(&mut self, ty: TyId) -> TLocal {
+        let id = TLocal::new(self.out.locals.len());
+        self.out.locals.push(TLocalDecl {
+            ty,
+            move_ty: ty,
+            mutable: false,
+            source: None,
+            name: None,
+            unrolled: self.unrolled > 0,
+        });
+        id
+    }
+
+    /// The type of the source local `local`.
+    fn local_ty(&mut self, local: LocalId) -> TyId {
+        let id = self.declare(local);
+        self.out[id].ty
     }
 
     /// The item `local` holds when it is bound by an unrolled `comptime
     /// for` around the expression being checked.
     fn item_of(&self, local: LocalId) -> Option<StaticId> {
-        self.out
-            .item(self.frame, local)
-            .or_else(|| self.env_items.get(&local).copied())
+        self.items.get(&local).copied()
     }
 
     /// `ty`, written in terms of the owner's generic parameters, with the
@@ -421,10 +578,13 @@ impl<'db> Checker<'db> {
     /// per-instance check.
     fn sub_value(&mut self, value: Poly) -> Poly {
         match &self.inst {
-            Some(inst) => match inst.subst.arg(self.db, &Arg::Value(value)) {
-                Arg::Value(value) => value,
-                Arg::Ty(_) => unreachable!("a value substitutes to a value"),
-            },
+            Some(inst) => {
+                let value = self.db.types.intern_poly(value);
+                match inst.subst.arg(self.db, Arg::Value(value)) {
+                    Arg::Value(value) => self.db.types.poly(value).clone(),
+                    Arg::Ty(_) => unreachable!("a value substitutes to a value"),
+                }
+            }
             None => value,
         }
     }
@@ -453,13 +613,6 @@ impl<'db> Checker<'db> {
         self.out.diagnostics.push(Diagnostic::sema(self.file, span, kind));
     }
 
-    /// Reports `kind` at `expr` and gives the error type.
-    fn fail(&mut self, expr: ExprId, kind: SemaErrorKind) -> TyId {
-        let span = self.span(expr);
-        self.error(span, kind);
-        TyId::ERROR
-    }
-
     fn text(&self, expr: ExprId) -> String {
         let span = self.span(expr);
         self.db.sources.get(self.file).text[span.range()].to_string()
@@ -485,7 +638,7 @@ impl<'db> Checker<'db> {
     /// The kind of `ty`, with its outermost variable looked through.
     fn kind(&self, ty: TyId) -> TyKind {
         let ty = self.shallow(ty);
-        self.db.types.kind(ty).clone()
+        self.db.types.kind(ty)
     }
 
     fn resolved(&mut self, ty: TyId) -> TyId {
@@ -536,41 +689,40 @@ impl<'db> Checker<'db> {
             .expect("core declares every item the checker names")
     }
 
-    /// Records the type of `expr` and gives it back.
-    fn record(&mut self, expr: ExprId, ty: TyId) -> TyId {
-        self.t().expr_ty.insert(expr, ty);
-        ty
-    }
-
     // ---------------------------------------------------------------------
     // Expected types
 
     /// Checks `expr` against the type its context expects, converting its
     /// value by a coercion where one applies.
-    fn check_expr(&mut self, expr: ExprId, expected: TyId) {
-        let found = self.expr(expr, Some(expected));
-        self.coerce_to(expr, found, expected);
+    fn check_expr(&mut self, expr: ExprId, expected: TyId) -> TExprId {
+        let node = self.expr(expr, Some(expected));
+        self.coerce_to(node, expected)
     }
 
-    /// Converts the value of `expr`, of type `found`, to `expected`,
-    /// recording the coercion. Reports a mismatch if neither a coercion
-    /// nor unification makes them fit.
-    fn coerce_to(&mut self, expr: ExprId, found: TyId, expected: TyId) -> bool {
+    /// Converts the value of `node` to `expected`, giving the node that
+    /// does: a `Coerce` around it when a coercion applies, and `node`
+    /// itself when the types are unified. Reports a mismatch if neither
+    /// makes them fit.
+    fn coerce_to(&mut self, node: TExprId, expected: TyId) -> TExprId {
+        let (found, span) = (self.out[node].ty, self.out[node].span);
         match coerce::coerce(self.db, &mut self.infer, found, expected) {
             Ok(coerced) => {
-                if let Some(coercion) = coerced.coercion {
-                    self.t().coerced.insert(expr, (coercion, expected));
-                }
-                let span = self.span(expr);
                 for pending in coerced.pending {
-                    self.pending
-                        .push(Obligation { bound: pending.bound, ty: pending.ty, span });
+                    self.pending.push(Obligation {
+                        bound: pending.bound,
+                        ty: pending.ty,
+                        span,
+                        method: None,
+                    });
                 }
-                true
+                match coerced.coercion {
+                    Some(coercion) => self.node(TExprKind::Coerce { value: node, coercion }, expected, span),
+                    None => node,
+                }
             }
             Err(Mismatch) => {
-                self.mismatch(self.span(expr), expected, found);
-                false
+                self.mismatch(span, expected, found);
+                node
             }
         }
     }

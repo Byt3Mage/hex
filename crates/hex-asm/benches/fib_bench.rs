@@ -55,7 +55,7 @@ static FUNCTIONS: [Function; 1] = [Function {
     handlers: HandlerSpan { start: 0, end: 0 },
 }];
 
-fn run_fib(vm: &mut VM, set: ModuleSet<'_>, host: &mut impl Host, mem: &mut [u8], n: i64) -> i64 {
+fn run_fib(vm: &mut VM, set: ModuleSet<'_>, host: &mut impl Host<Suspend = !>, mem: &mut [u8], n: i64) -> i64 {
     vm.set_entry(set, 0, FIB, args![n]).expect("valid entry");
     match hex_vm::run(vm.runner(), set, host, mem).expect("run without error") {
         RunOutcome::Completed => vm.registers[0] as i64,

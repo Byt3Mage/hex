@@ -1,21 +1,18 @@
-//! The function that runs each intrinsic at compile time. An intrinsic
-//! without a row cannot run at compile time: calling it is an error that
-//! names it.
+//! The function that runs each intrinsic at compile time.
 //!
 //! Intrinsics that lower to MIR operations or constants
 //! (`mir::tables::intrinsic_ops`) never reach the interpreter, and the
 //! type intrinsics `vec` and `string` are never called; none of them has a
-//! row.
+//! function.
 //!
-//! # How to add a row
+//! # How to add an intrinsic here
 //!
 //! Write a function `fn(&mut Machine, Call) -> Result<Vec<u8>, ComptimeError>`
-//! that gives the bytes of the result, in `comptime::intrinsics` or, for
-//! `Vec`, `String` and `str`, in `comptime::vec`, and add a row naming the
-//! intrinsic and the function.
+//! that gives the bytes of the result in `comptime::intrinsics`, and give
+//! the intrinsic an arm in `run` naming it.
 
 use crate::{
-    comptime::{Machine, errors::ComptimeError, intrinsics as misc, vec},
+    comptime::{Machine, errors::ComptimeError, intrinsics as misc},
     sema::{tables::intrinsics::Intrinsic, ty::TyId},
 };
 
@@ -29,50 +26,62 @@ pub struct Call {
 
 pub type Run = fn(&mut Machine, Call) -> Result<Vec<u8>, ComptimeError>;
 
-#[rustfmt::skip]
-const RUNS: &[(Intrinsic, Run)] = &[
-    (Intrinsic::Alloc,           misc::alloc),
-    (Intrinsic::Replace,         misc::replace),
-    (Intrinsic::Swap,            misc::swap),
-    (Intrinsic::AnyTypeInfo,     misc::any_type_info),
-    (Intrinsic::F32ToBits,       misc::to_bits),
-    (Intrinsic::F64ToBits,       misc::to_bits),
-    (Intrinsic::CharFromU32,     misc::char_from_u32),
-    (Intrinsic::VecNew,          vec::vec_new),
-    (Intrinsic::VecWithCapacity, vec::vec_with_capacity),
-    (Intrinsic::VecLen,          vec::vec_len),
-    (Intrinsic::VecCapacity,     vec::vec_capacity),
-    (Intrinsic::VecIsEmpty,      vec::vec_is_empty),
-    (Intrinsic::VecPush,         vec::vec_push),
-    (Intrinsic::VecPop,          vec::vec_pop),
-    (Intrinsic::VecInsert,       vec::vec_insert),
-    (Intrinsic::VecRemove,       vec::vec_remove),
-    (Intrinsic::VecSwapRemove,   vec::vec_swap_remove),
-    (Intrinsic::VecTruncate,     vec::vec_truncate),
-    (Intrinsic::VecClear,        vec::vec_clear),
-    (Intrinsic::VecAppend,       vec::vec_append),
-    (Intrinsic::VecExtend,       vec::vec_extend),
-    (Intrinsic::VecReserve,      vec::vec_reserve),
-    (Intrinsic::VecShrinkToFit,  vec::vec_shrink_to_fit),
-    (Intrinsic::StringNew,       vec::vec_new),
-    (Intrinsic::StringFrom,      vec::string_from),
-    (Intrinsic::StringFromUtf8,  vec::string_from_utf8),
-    (Intrinsic::StringLen,       vec::vec_len),
-    (Intrinsic::StringAsStr,     vec::string_view),
-    (Intrinsic::StringAsBytes,   vec::string_view),
-    (Intrinsic::StringIntoBytes, vec::string_into_bytes),
-    (Intrinsic::StringPush,      vec::string_push),
-    (Intrinsic::StringPushStr,   vec::string_push_str),
-    (Intrinsic::StringClear,     vec::vec_clear),
-    (Intrinsic::StringTruncate,  vec::string_truncate),
-    (Intrinsic::StrLen,          vec::str_len),
-    (Intrinsic::StrAsBytes,      vec::str_as_bytes),
-    (Intrinsic::StrFromUtf8,     vec::str_from_utf8),
-    (Intrinsic::StrEq,           vec::str_eq),
-    (Intrinsic::StrCmp,          vec::str_cmp),
-];
-
-/// The function that runs `which`, if it can run at compile time.
+/// The function that runs `which`, or `None` for an intrinsic MIR lowers
+/// to an operation or a constant (and for the types `vec` and `string`,
+/// which are never called). The match names every intrinsic, so a new one
+/// does not compile until this stage says how to run it.
 pub fn run(which: Intrinsic) -> Option<Run> {
-    RUNS.iter().find(|(i, _)| *i == which).map(|(_, run)| *run)
+    let run: Run = match which {
+        Intrinsic::Alloc => misc::alloc,
+        Intrinsic::Replace => misc::replace,
+        Intrinsic::Swap => misc::swap,
+        Intrinsic::Copy => misc::copy,
+        Intrinsic::AnyTypeInfo => misc::any_type_info,
+        Intrinsic::AnyRef => misc::any_cast,
+        Intrinsic::AnyMut => misc::any_cast,
+        Intrinsic::AllocN => misc::allocn,
+        Intrinsic::Read => misc::read,
+        Intrinsic::StrUnchecked => misc::same,
+        Intrinsic::VecLen => misc::vec_len,
+        Intrinsic::VecCapacity => misc::vec_capacity,
+        Intrinsic::VecIsEmpty => misc::vec_is_empty,
+        Intrinsic::StringLen => misc::vec_len,
+        Intrinsic::StrAsBytes => misc::same,
+        Intrinsic::F32ToBits => misc::same,
+        Intrinsic::F64ToBits => misc::same,
+        Intrinsic::CharFromU32 => misc::char_from_u32,
+        Intrinsic::Vec
+        | Intrinsic::String
+        | Intrinsic::WrappingAdd
+        | Intrinsic::WrappingSub
+        | Intrinsic::WrappingMul
+        | Intrinsic::WrappingNeg
+        | Intrinsic::TypeInfo
+        | Intrinsic::TypeName
+        | Intrinsic::SizeOf
+        | Intrinsic::AlignOf
+        | Intrinsic::OutOfBounds
+        | Intrinsic::CharBoundary
+        | Intrinsic::SliceLen
+        | Intrinsic::StrLen => return None,
+    };
+    Some(run)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        mir::tables::intrinsic_ops::{IntrinsicOp, op},
+        sema::tables::intrinsics::INTRINSICS,
+    };
+
+    /// Every intrinsic MIR keeps as an operation runs at compile time.
+    #[test]
+    fn exactly_runtime_intrinsics_run() {
+        for &(name, which) in INTRINSICS {
+            let kept = (op(which) == IntrinsicOp::Runtime) && !matches!(which, Intrinsic::Vec | Intrinsic::String);
+            assert_eq!(run(which).is_some(), kept, "`{name}`");
+        }
+    }
 }

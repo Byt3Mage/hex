@@ -1,0 +1,284 @@
+//! The data section: every value code reads from static data, placed once
+//! per module and reached with `DADDR`.
+//!
+//! - a string literal is its bytes;
+//! - a value computed at compile time (`Const::Static`, a `const` item, a
+//!   comptime argument) is the objects of its `comptime::statics::Static`,
+//!   one after another, with their relocations;
+//! - a vtable is `[type id][size][&TypeInfo]`, then its slots
+//!   (`mir::vtable`): a function reference per method and the address of
+//!   the same type's vtable per supertrait reached by address. Vtables of
+//!   traits that require each other point at each other, so each is
+//!   placed before it is written;
+//! - a `TypeInfo` description is written with the layouts of the core
+//!   reflection types, as the comptime interpreter lays it out in memory.
+//!   Descriptions point at each other, so each is placed before it is
+//!   written;
+//! - `empty` is eight zero bytes whose address an empty slice or `str`
+//!   uses, since a reference is never 0.
+//!
+//! Each word holding an address is a relocation, filled in when the
+//! module's data is loaded: the address of another part of the data, or a
+//! function reference.
+
+use hex_vm::{RelocTarget, Relocation};
+
+use super::Gen;
+use crate::{
+    comptime::statics::StaticId,
+    comptime::statics::{Static, Target},
+    layout::LayoutKind,
+    mir::{
+        InstanceId,
+        vtable::{self, Word},
+    },
+    reflect::{InfoId, Value, Viewer, declared_fields},
+    sema::ty::TyId,
+    syntax::symbol::Symbol,
+};
+
+/// Offset of a vtable's first slot.
+pub const VTABLE_SLOTS: u64 = 8 * (vtable::HEADER_WORDS as u64);
+
+/// What a piece of static data holds, so it is placed once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StaticKey {
+    Str(Symbol),
+    Static(StaticId),
+    Const(InstanceId),
+    Vtable(TyId, TyId),
+    Info(InfoId),
+    Empty,
+}
+
+impl Gen<'_> {
+    /// Reserves `size` zeroed bytes aligned to `align` and gives their offset.
+    pub fn reserve(&mut self, size: u64, align: u64) -> u32 {
+        let data = &mut self.module.data;
+        let at = data.len().next_multiple_of(align.max(1) as usize);
+        let end = at + (size as usize);
+        assert!(end <= (u32::MAX as usize), "a module's data fits 4 GiB");
+        data.resize(end, 0);
+        at as u32
+    }
+
+    fn write(&mut self, at: u32, bytes: &[u8]) {
+        let start = at as usize;
+        self.module.data[start..(start + bytes.len())].copy_from_slice(bytes);
+    }
+
+    fn write_word(&mut self, at: u32, value: u64) {
+        self.write(at, &value.to_le_bytes());
+    }
+
+    /// Makes the word at `at` hold the address of data offset `target`.
+    fn point(&mut self, at: u32, target: u32) {
+        self.module.relocations.push(Relocation {
+            offset: at,
+            target: RelocTarget::Data { offset: target },
+        });
+    }
+
+    /// The offset of eight zero bytes, the address of anything empty.
+    pub fn empty(&mut self) -> u32 {
+        if let Some(&at) = self.placed.get(&StaticKey::Empty) {
+            return at;
+        }
+        let at = self.reserve(8, 8);
+        self.placed.insert(StaticKey::Empty, at);
+        at
+    }
+
+    /// The offset of a string literal's bytes, and their count.
+    pub fn string(&mut self, text: Symbol) -> (u32, u64) {
+        let bytes = self.db.name(text).as_bytes().to_vec();
+        if bytes.is_empty() {
+            return (self.empty(), 0);
+        }
+        if let Some(&at) = self.placed.get(&StaticKey::Str(text)) {
+            return (at, bytes.len() as u64);
+        }
+        let at = self.reserve(bytes.len() as u64, 1);
+        self.write(at, &bytes);
+        self.placed.insert(StaticKey::Str(text), at);
+        (at, bytes.len() as u64)
+    }
+
+    /// The offset of the value of an interned static.
+    pub fn static_value(&mut self, id: StaticId) -> u32 {
+        if let Some(&at) = self.placed.get(&StaticKey::Static(id)) {
+            return at;
+        }
+        let value = self.db.statics.get(id).clone();
+        let at = self.place_static(&value);
+        self.placed.insert(StaticKey::Static(id), at);
+        at
+    }
+
+    /// The offset of the value of a `const` item or comptime expression
+    /// instance, or `None` when computing it failed; the failure joins the
+    /// module's diagnostics.
+    pub fn const_value(&mut self, id: InstanceId) -> Option<u32> {
+        if let Some(&at) = self.placed.get(&StaticKey::Const(id)) {
+            return Some(at);
+        }
+        match self.db.const_eval(id).as_ref().clone() {
+            Ok(value) => {
+                let at = self.place_static(&value);
+                self.placed.insert(StaticKey::Const(id), at);
+                Some(at)
+            }
+            Err(crate::comptime::ConstError::Error(diagnostic)) => {
+                if !self.diagnostics.contains(&diagnostic) {
+                    self.diagnostics.push(diagnostic);
+                }
+                None
+            }
+            // Reported where it happened, or by the evaluation that closed
+            // the loop.
+            Err(crate::comptime::ConstError::Reported | crate::comptime::ConstError::Cycle) => None,
+        }
+    }
+
+    /// Places every object of `value` and gives the offset of its value,
+    /// object 0.
+    fn place_static(&mut self, value: &Static) -> u32 {
+        let offsets: Vec<u32> = value
+            .objects
+            .iter()
+            .map(|object| self.reserve(object.bytes.len().max(1) as u64, 8))
+            .collect();
+        for (object, &at) in value.objects.iter().zip(&offsets) {
+            self.write(at, &object.bytes);
+            for relocation in &object.relocations {
+                let word = at + (relocation.offset as u32);
+                match &relocation.target {
+                    Target::Object { index, offset } => {
+                        let target = offsets[*index as usize] + (*offset as u32);
+                        self.point(word, target);
+                    }
+                    Target::Function { instance, closure } => {
+                        let function = match closure {
+                            true => self.thunk(*instance),
+                            false => self.function(*instance),
+                        };
+                        self.module.relocations.push(Relocation {
+                            offset: word,
+                            target: RelocTarget::Function { function },
+                        });
+                    }
+                    Target::Vtable { ty, any } => {
+                        let target = self.vtable(*ty, *any);
+                        self.point(word, target);
+                    }
+                }
+            }
+        }
+        offsets[0]
+    }
+
+    /// The offset of the vtable of `ty` seen as `any`, which is `any(X)`
+    /// for one trait or the bare `any`.
+    pub fn vtable(&mut self, ty: TyId, any: TyId) -> u32 {
+        if let Some(&at) = self.placed.get(&StaticKey::Vtable(ty, any)) {
+            return at;
+        }
+        let table = vtable::vtable(self.db, ty, any);
+        let at = self.reserve(VTABLE_SLOTS + (8 * table.words.len() as u64), 8);
+        self.placed.insert(StaticKey::Vtable(ty, any), at);
+        let id = super::hash::type_id(self.db, ty);
+        self.write_word(at, id);
+        let size = self.db.layout(ty).size;
+        self.write_word(at + 8, size);
+        let info = self.type_info(ty, Viewer::Everywhere);
+        self.point(at + (vtable::INFO_OFFSET as u32), info);
+        for (slot, word) in table.words.iter().enumerate() {
+            let offset = at + (VTABLE_SLOTS as u32) + (8 * slot as u32);
+            match *word {
+                Word::Method(method) => {
+                    let function = self.function(method);
+                    self.module
+                        .relocations
+                        .push(Relocation { offset, target: RelocTarget::Function { function } });
+                }
+                Word::Super(sup) => {
+                    let target = self.vtable(ty, sup);
+                    self.point(offset, target);
+                }
+            }
+        }
+        at
+    }
+
+    /// The offset of the description of `ty` that `viewer` sees.
+    pub fn type_info(&mut self, ty: TyId, viewer: Viewer) -> u32 {
+        let id = self.reflection.info(self.db, ty, viewer);
+        self.info_object(id)
+    }
+
+    fn info_object(&mut self, id: InfoId) -> u32 {
+        if let Some(&at) = self.placed.get(&StaticKey::Info(id)) {
+            return at;
+        }
+        let info_ty = crate::reflect::type_info_ty(self.db);
+        let layout = self.db.layout(info_ty);
+        let at = self.reserve(layout.size, layout.align);
+        self.placed.insert(StaticKey::Info(id), at);
+        let value = self.reflection.list()[id.0 as usize].value.clone();
+        self.write_value(&value, info_ty, at);
+        at
+    }
+
+    /// Writes a reflection value of type `ty` at `at`.
+    fn write_value(&mut self, value: &Value, ty: TyId, at: u32) {
+        match value {
+            Value::Scalar { bits, .. } => {
+                let size = self.db.layout(ty).size as usize;
+                let bytes = bits.to_le_bytes();
+                self.write(at, &bytes[..size]);
+            }
+            Value::Str(text) => {
+                let (bytes, len) = self.string(*text);
+                self.point(at, bytes);
+                self.write_word(at + 8, len);
+            }
+            Value::Info(id) => {
+                let target = self.info_object(*id);
+                self.point(at, target);
+            }
+            Value::Slice { elem, items } => {
+                if items.is_empty() {
+                    let empty = self.empty();
+                    self.point(at, empty);
+                    return;
+                }
+                let layout = self.db.layout(*elem);
+                let start = self.reserve(layout.size * (items.len() as u64), layout.align);
+                for (index, item) in items.iter().enumerate() {
+                    self.write_value(item, *elem, start + ((index as u64 * layout.size) as u32));
+                }
+                self.point(at, start);
+                self.write_word(at + 8, items.len() as u64);
+            }
+            Value::Struct { ty, fields } => {
+                let layout = self.db.layout(*ty);
+                let declared = declared_fields(self.db, *ty);
+                let offsets = match &layout.kind {
+                    LayoutKind::Fields(offsets) => offsets.to_vec(),
+                    _ => vec![0; fields.len()],
+                };
+                for ((field, (_, field_ty)), offset) in fields.iter().zip(declared).zip(offsets) {
+                    self.write_value(field, field_ty, at + (offset as u32));
+                }
+            }
+            Value::Union { ty, tag, payload } => {
+                let layout = self.db.layout(*ty);
+                let LayoutKind::Union(union) = layout.kind.clone() else { unreachable!("`TypeInfo` is a union") };
+                self.write(at + (union.tag as u32), &tag.to_le_bytes());
+                let payload_ty = declared_fields(self.db, *ty)[*tag as usize].1;
+                self.write_value(payload, payload_ty, at + (union.payload as u32));
+            }
+            Value::Void => {}
+        }
+    }
+}

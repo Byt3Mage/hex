@@ -2,13 +2,13 @@
 //! verifier. Bodies are built by hand here; lowering has its own tests.
 
 use super::{
+    Trap,
     body::{BlockId, Body, LocalKind},
     fmt,
     instance::{self, Instance, InstanceId, Item},
     operand::{Const, Operand},
     place::{Place, Proj},
     stmt::{BinOp, Callee, Rvalue, Stmt, Terminator},
-    tables::traps::Trap,
     verify::verify,
 };
 use crate::{
@@ -16,8 +16,7 @@ use crate::{
     resolve::DefId,
     sema::{
         test_support::{app, item},
-        thir::FrameId,
-        ty::{Arg, ClosureId, Prim, TyId, TyKind},
+        ty::{Arg, ClosureId, List, Prim, TyId, TyKind},
     },
     syntax::span::Span,
 };
@@ -39,7 +38,7 @@ fn checked(src: &str) -> (Db, crate::resolve::PackageId) {
 fn plain(db: &mut Db, package: crate::resolve::PackageId, name: &str) -> InstanceId {
     let def = item(db, package, name);
     db.instances
-        .intern(Instance { item: Item::Def(def), args: Box::new([]) })
+        .intern(Instance { item: Item::Def(def), args: List::EMPTY })
 }
 
 /// An empty body for `id`, with its signature's locals.
@@ -74,6 +73,21 @@ fn prim(db: &mut Db, prim: Prim) -> TyId {
 }
 
 #[test]
+fn equal_places_share_one_projection_list() {
+    let (mut db, app) = checked("struct P { x: int, y: int } struct Q { a: int, p: P } fn f(q: Q): int { 0 }");
+    let id = plain(&mut db, app, "f");
+    let mut body = body_for(&mut db, id);
+    let a = Place::local(body.arg(0));
+    let inner = body.project(a, Proj::Field(1));
+    let first = body.project(inner, Proj::Field(0));
+    let again = body.project(a, Proj::Field(1));
+    let second = body.project(again, Proj::Field(0));
+    assert_eq!(first, second);
+    assert_eq!(body.projs(first), &[Proj::Field(1), Proj::Field(0)]);
+    assert!(!body.in_payload(first));
+}
+
+#[test]
 fn checked_addition_prints_and_verifies() {
     let (mut db, app) = checked("fn add(a: int, b: int): int { a + b }");
     let id = plain(&mut db, app, "add");
@@ -86,7 +100,7 @@ fn checked_addition_prints_and_verifies() {
         &mut body,
         entry,
         Place::local(flag),
-        Rvalue::Overflows(BinOp::Add, copy(a.clone()), copy(b.clone())),
+        Rvalue::Overflows(BinOp::Add, copy(a), copy(b)),
     );
     let check = Stmt::Check {
         cond: copy(Place::local(flag)),
@@ -140,7 +154,7 @@ fn switches_payloads_and_calls_print_and_verify() {
     let (on_a, on_b) = (body.add_block(), body.add_block());
 
     let entry = BlockId::ENTRY;
-    assign(&mut body, entry, Place::local(variant), Rvalue::VariantIndex(u.clone()));
+    assign(&mut body, entry, Place::local(variant), Rvalue::VariantIndex(u));
     let switch = Terminator::Switch {
         value: copy(Place::local(variant)),
         cases: Box::new([(0, on_a)]),
@@ -149,12 +163,8 @@ fn switches_payloads_and_calls_print_and_verify() {
     body.finish(entry, switch, Span::default());
 
     assign(&mut body, on_a, Place::local(len), Rvalue::Len(xs));
-    assign(
-        &mut body,
-        on_a,
-        Place::local(payload),
-        Rvalue::Use(copy(u.project(Proj::Payload(0)))),
-    );
+    let inside = body.project(u, Proj::Payload(0));
+    assign(&mut body, on_a, Place::local(payload), Rvalue::Use(copy(inside)));
     let call = Rvalue::Call(Callee::Fn(g), Box::new([copy(Place::local(payload))]));
     assign(&mut body, on_a, Place::local(super::Local::RETURN), call);
     body.finish(on_a, Terminator::Return, Span::default());
@@ -219,34 +229,25 @@ fn verify_reports_each_broken_invariant() {
     let entry = BlockId::ENTRY;
 
     let yes = Operand::Const(Const::Scalar { ty: bool_ty, bits: 1 });
-    assign(&mut body, entry, ret.clone(), Rvalue::Use(yes));
-    let borrow = Rvalue::Ref { mutable: false, place: u.project(Proj::Payload(0)) };
+    assign(&mut body, entry, ret, Rvalue::Use(yes));
+    let borrow = Rvalue::Ref {
+        mutable: false,
+        place: body.project(u, Proj::Payload(0)),
+    };
     assign(&mut body, entry, Place::local(reference), borrow);
-    assign(
-        &mut body,
-        entry,
-        ret.clone(),
-        Rvalue::Use(copy(p.project(Proj::Field(5)))),
-    );
+    let missing = body.project(p, Proj::Field(5));
+    assign(&mut body, entry, ret, Rvalue::Use(copy(missing)));
     let check = Stmt::Check {
-        cond: copy(p.project(Proj::Field(0))),
+        cond: copy(body.project(p, Proj::Field(0))),
         expected: false,
         trap: Trap::Overflow,
     };
     body.push(entry, check, Span::default());
-    assign(
-        &mut body,
-        entry,
-        ret.clone(),
-        Rvalue::Use(copy(u.project(Proj::Field(0)))),
-    );
+    let field = body.project(u, Proj::Field(0));
+    assign(&mut body, entry, ret, Rvalue::Use(copy(field)));
     let one = int(&mut db, 1);
-    assign(
-        &mut body,
-        entry,
-        ret,
-        Rvalue::Binary(BinOp::Add, copy(p.project(Proj::Field(1))), one),
-    );
+    let second = body.project(p, Proj::Field(1));
+    assign(&mut body, entry, ret, Rvalue::Binary(BinOp::Add, copy(second), one));
     body.finish(entry, Terminator::Goto(BlockId::new(7)), Span::default());
     body.add_block();
 
@@ -276,10 +277,8 @@ fn instances_name_and_sign_generic_methods_and_closures() {
     let [int_ty, bool_ty] = [Prim::I64, Prim::Bool].map(|t| prim(&mut db, t));
 
     let get = def_named(&db, "get");
-    let args = Box::new([Arg::Ty(int_ty), Arg::Ty(bool_ty)]);
-    let id = db
-        .instances
-        .intern(Instance { item: Item::Def(get), args: args.clone() });
+    let args = db.types.intern_list(&[Arg::Ty(int_ty), Arg::Ty(bool_ty)]);
+    let id = db.instances.intern(Instance { item: Item::Def(get), args });
     assert_eq!(db.instances.intern(Instance { item: Item::Def(get), args }), id);
     assert_eq!(instance::show(&mut db, id), "W(i64)::get<bool>");
     let (params, ret) = instance::signature(&mut db, id);
@@ -288,18 +287,12 @@ fn instances_name_and_sign_generic_methods_and_closures() {
 
     let f = def_named(&db, "f");
     let typed = db.typed_body(f);
-    let expr = typed
-        .tables(FrameId::ROOT)
-        .expr_ty
-        .iter()
-        .find(|&(_, &ty)| matches!(db.types.kind(ty), TyKind::Closure { .. }))
-        .map(|(&expr, _)| expr)
-        .expect("the body holds a closure");
+    assert_eq!(typed.closures.len(), 1, "the body holds one closure");
     let closure = db.instances.intern(Instance {
-        item: Item::Closure(ClosureId { owner: f, expr, frame: FrameId::ROOT }),
-        args: Box::new([]),
+        item: Item::Closure(ClosureId { owner: f, index: 0 }),
+        args: List::EMPTY,
     });
-    assert_eq!(instance::show(&mut db, closure), format!("f::closure#{}", expr.index()));
+    assert_eq!(instance::show(&mut db, closure), "f::closure#0");
     let (params, ret) = instance::signature(&mut db, closure);
     let shown: Vec<String> = params.iter().map(|&t| crate::sema::display::show(&mut db, t)).collect();
     assert_eq!(

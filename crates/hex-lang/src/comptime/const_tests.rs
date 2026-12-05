@@ -23,9 +23,10 @@ fn computed(src: &str, name: &str) -> (Db, super::statics::Static) {
     let (mut db, package) = app(src);
     assert_eq!(errors_of(&mut db, package), Vec::<String>::new(), "{src}");
     let def = item(&mut db, package, name);
-    let id = db
-        .instances
-        .intern(Instance { item: Item::Def(def), args: Box::new([]) });
+    let id = db.instances.intern(Instance {
+        item: Item::Def(def),
+        args: crate::sema::ty::List::EMPTY,
+    });
     let value = db.const_eval(id).as_ref().clone().expect("the constant has a value");
     (db, value)
 }
@@ -50,10 +51,11 @@ fn constants_become_static_data_with_relocations() {
         Target::Object { index: 1, offset: 0 }
     );
 
-    // A `Vec` reaches its buffer, and the buffer the strings in it.
+    // A slice of a `vec`'s buffer reaches the buffer, and the buffer the
+    // strings in it.
     let (_, value) = computed(
-        "fn build(): Vec(&str) { var v: Vec(&str) = Vec::new(); v.push(\"a\"); v.push(\"b\"); v }
-         const V: Vec(&str) = build();",
+        "fn build(): &[&str] { var v: vec(&str) = vec::new(); v.push(\"a\"); v.push(\"b\"); v.into_slice() }
+         const V: &[&str] = build();",
         "V",
     );
     assert_eq!(value.objects.len(), 4);
@@ -115,6 +117,11 @@ fn failures_are_reported_with_the_constant() {
         errors("const P: &mut int = @alloc(1);"),
         ["a constant's value cannot hold a `&mut`: constants are never written"]
     );
+    // A `vec` holds its buffer as a `&mut [T]`.
+    assert_eq!(
+        errors("const V: vec(int) = vec::new();"),
+        ["a constant's value cannot hold a `&mut`: constants are never written"]
+    );
     // An error in the code the constant runs is reported once, where it is.
     assert_eq!(errors("fn f(): int { true } const X: int = f();").len(), 1);
 }
@@ -151,9 +158,10 @@ fn opaque_terms_match_by_structure_and_compute_when_known() {
     assert_eq!(errors(src), Vec::<String>::new());
     let (mut db, package) = app(src);
     let def = item(&mut db, package, "probe");
-    let id = db
-        .instances
-        .intern(Instance { item: Item::Def(def), args: Box::new([]) });
+    let id = db.instances.intern(Instance {
+        item: Item::Def(def),
+        args: crate::sema::ty::List::EMPTY,
+    });
     let bytes = super::Machine::new(&mut db).call(id, Vec::new()).expect("it runs");
     assert_eq!(bytes, 7i64.to_le_bytes());
     let (mut db, _, tys) = probe("fn probe<N: int>(a: [u8; N / 2], b: [u8; (N + 1) % 4]) {}");

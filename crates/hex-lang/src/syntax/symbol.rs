@@ -60,13 +60,13 @@ mod tests {
     #[test]
     fn interning_is_idempotent() {
         let mut interner = Interner::new();
-        let a = interner.intern("Vec");
-        let b = interner.intern("Vec");
+        let a = interner.intern("vec");
+        let b = interner.intern("vec");
         let c = interner.intern("List");
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_eq!(interner.resolve(c), "List");
-        assert_eq!(interner.get("Vec"), Some(a));
+        assert_eq!(interner.get("vec"), Some(a));
         assert_eq!(interner.get("Map"), None);
         assert_eq!(interner.len(), 2);
     }

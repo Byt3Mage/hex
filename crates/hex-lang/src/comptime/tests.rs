@@ -8,8 +8,8 @@ use super::{
 };
 use crate::{
     mir::{
+        Trap,
         instance::{Instance, Item},
-        tables::traps::Trap,
     },
     sema::test_support::{app, item},
 };
@@ -20,9 +20,10 @@ fn run_limited(src: &str, steps: u64) -> Result<Vec<u8>, ComptimeError> {
     let errors: Vec<String> = db.diagnostics(package).iter().map(|d| d.kind.to_string()).collect();
     assert_eq!(errors, Vec::<String>::new(), "{src}");
     let def = item(&mut db, package, "probe");
-    let id = db
-        .instances
-        .intern(Instance { item: Item::Def(def), args: Box::new([]) });
+    let id = db.instances.intern(Instance {
+        item: Item::Def(def),
+        args: crate::sema::ty::List::EMPTY,
+    });
     let mut machine = Machine::new(&mut db);
     machine.step_limit = steps;
     machine.depth_limit = 64;
@@ -66,6 +67,64 @@ fn arithmetic_calls_and_loops() {
     assert_eq!(
         int("fn shr(x: i16): i16 { x >> 2 } fn probe(): int { shr(-9) as int }"),
         -3
+    );
+}
+
+#[test]
+fn for_loops_visit_what_they_were_given() {
+    // `continue` goes on with the next element, `break` leaves.
+    assert_eq!(
+        int("fn probe(): int { var n = 0; for i in 0..10 { if i == 3 { continue; } if i == 6 { break; } n += i; } n }"),
+        12
+    );
+    // An inclusive range ends at its end without stepping past it, even at
+    // the type's largest value, and is empty when it starts past its end.
+    assert_eq!(
+        int("fn probe(): int { let a: u8 = 250; let b: u8 = 255; var n = 0; for x in a..=b { n += 1; } n }"),
+        6
+    );
+    assert_eq!(int("fn probe(): int { var n = 0; for i in 5..=4 { n += 1; } n }"), 0);
+    // A `char` range visits characters only, skipping the surrogates.
+    assert_eq!(
+        int("fn probe(): int { var n = 0; for c in 'a'..='e' { n += 1; } n }"),
+        5
+    );
+    assert_eq!(
+        int("fn probe(): int { var n = 0; for c in '\\u{D7FE}'..'\\u{E002}' { n += 1; } n }"),
+        4
+    );
+    // An unbounded range traps when the step overflows.
+    assert_eq!(
+        error("fn probe(): int { let a: u8 = 254; var n = 0; for x in a.. { n += 1; } n }"),
+        ComptimeErrorKind::Trap(Trap::Overflow)
+    );
+    // Elements behind a reference are taken once: a `vec` that grows in
+    // the loop is not revisited, and `&mut` elements change in place.
+    assert_eq!(
+        int("fn probe(): int {
+                 var v: vec(int) = vec::new();
+                 v.push(1);
+                 v.push(2);
+                 for x in &v { v.push(*x); }
+                 var a = [1, 2, 3];
+                 for x in &mut a { *x *= 10; }
+                 (v.len() * 1000) + a[0] + a[1] + a[2]
+             }"),
+        4060
+    );
+    // An array by value gives its elements away, one by one.
+    assert_eq!(
+        int("struct B { v: int } impl Move for B {}
+             fn take(b: B): int { b.v }
+             fn probe(): int { var n = 0; for b in [B { v: 1 }, B { v: 2 }] { n += take(b); } n }"),
+        3
+    );
+    // Counted and inclusive slices end where their ranges say.
+    assert_eq!(
+        int(
+            "fn probe(): int { let a = [1, 2, 3, 4, 5]; let s = &a[1..+3]; let t = &a[1..=3]; (s.len() * 10) + t.len() }"
+        ),
+        33
     );
 }
 
@@ -133,7 +192,7 @@ fn structs_unions_and_optionals() {
 fn vecs_grow_by_the_rule() {
     assert_eq!(
         int("fn probe(): int {
-                 var v: Vec(int) = Vec::new();
+                 var v: vec(int) = vec::new();
                  for i in 0..5 { v.push(i); }
                  v.insert(0, 10);
                  let r = v.remove(2);
@@ -143,25 +202,51 @@ fn vecs_grow_by_the_rule() {
         48_000 + 100 + 40 + 10
     );
     assert_eq!(
-        int("fn probe(): int { var v: Vec(u8) = Vec::with_capacity(3); v.push(1); v.reserve(10); v.capacity() }"),
+        int("fn probe(): int { var v: vec(u8) = vec::with_capacity(3); v.push(1); v.reserve(10); v.capacity() }"),
         11
     );
     assert_eq!(
         int(
-            "fn probe(): int { var v: Vec(int) = Vec::new(); v.push(1); v.shrink_to_fit(); var w: Vec(int) = Vec::new(); w.push(2); w.push(3); v.append(&mut w); v.len() * 10 + w.len() }"
+            "fn probe(): int { var v: vec(int) = vec::new(); v.push(1); v.shrink_to_fit(); var w: vec(int) = vec::new(); w.push(2); w.push(3); v.append(&mut w); v.len() * 10 + w.len() }"
         ),
         30
     );
     assert_eq!(
-        int("struct E {} fn probe(): int { var v: Vec(E) = Vec::new(); v.push(E {}); v.push(E {}); v.pop(); v.len() }"),
+        int("struct E {} fn probe(): int { var v: vec(E) = vec::new(); v.push(E {}); v.push(E {}); v.pop(); v.len() }"),
         1
     );
     assert_eq!(
-        error("fn probe(): int { var v: Vec(int) = Vec::new(); v.push(1); v.remove(1) }"),
+        error("fn probe(): int { var v: vec(int) = vec::new(); v.push(1); v.remove(1) }"),
         ComptimeErrorKind::Trap(Trap::OutOfBounds)
     );
     assert_eq!(
-        error("fn probe(): int { var v: Vec(int) = Vec::with_capacity(0 - 1); v.len() }"),
+        error("fn probe(): int { var v: vec(int) = vec::with_capacity(0 - 1); v.len() }"),
+        ComptimeErrorKind::Trap(Trap::OutOfBounds)
+    );
+}
+
+#[test]
+fn vecs_come_from_arrays_and_become_slices() {
+    assert_eq!(
+        int("fn probe(): int {
+                 var v = vec::from([1, 2, 3]);
+                 v.push(4);
+                 let s = v.into_slice();
+                 (s.len() * 100) + (s[0] * 10) + s[3]
+             }"),
+        414
+    );
+    // `@copy` moves overlapping elements as if through a copy.
+    assert_eq!(
+        int("fn probe(): int {
+                 var a = [1, 2, 3, 4];
+                 @copy(&mut a[1..4], &a[0..3]);
+                 (a[0] * 1000) + (a[1] * 100) + (a[2] * 10) + a[3]
+             }"),
+        1123
+    );
+    assert_eq!(
+        error("fn probe(): int { var a = [1, 2]; @copy(&mut a[0..1], &a[0..2]); 0 }"),
         ComptimeErrorKind::Trap(Trap::OutOfBounds)
     );
 }
@@ -169,16 +254,16 @@ fn vecs_grow_by_the_rule() {
 #[test]
 fn strings_and_strs() {
     assert_eq!(
-        int("fn probe(): int { var s = String::from(\"ab\"); s.push('é'); s.push_str(\"cd\"); s.len() }"),
+        int("fn probe(): int { var s = string::from(\"ab\"); s.push('é'); s.push_str(\"cd\"); s.len() }"),
         6
     );
     assert_eq!(
-        int("fn probe(): int { let s = String::from(\"hi\"); if s.as_str() == \"hi\" { 1 } else { 0 } }"),
+        int("fn probe(): int { let s = string::from(\"hi\"); if s.as_str() == \"hi\" { 1 } else { 0 } }"),
         1
     );
     assert_eq!(int("fn probe(): int { if \"abc\" < \"abd\" { 1 } else { 0 } }"), 1);
     assert_eq!(
-        error("fn probe(): int { var s = String::from(\"é\"); s.truncate(1); 0 }"),
+        error("fn probe(): int { var s = string::from(\"é\"); s.truncate(1); 0 }"),
         ComptimeErrorKind::Trap(Trap::CharBoundary)
     );
     assert_eq!(
@@ -206,7 +291,7 @@ fn closures_function_values_and_dynamic_calls() {
              struct A { v: int }
              impl Show for A { fn show(s: &Self): int { s.v * 2 } }
              impl Show for int { fn show(s: &Self): int { *s } }
-             fn total(xs: &[&any(Show)]): int { var t = 0; for x in xs { t += (*x).show(); } t }
+             fn total(xs: &[&any(Show)]): int { var t = 0; for x in xs { t += x.show(); } t }
              fn probe(): int { let a = A { v: 5 }; let n = 3; let xs: [&any(Show); 2] = [&a, &n]; total(&xs) }"),
         13
     );
@@ -230,7 +315,20 @@ fn constants_and_reflection() {
              fn probe(): int { let x: i16 = 1; let a: &any(Show) = &x; match a.type_info().primitive { null => 0, _ => 1 } }"),
         1
     );
-    assert_eq!(int("fn probe(): int { @typename(Vec(int)).len() }"), 8);
+    assert_eq!(int("fn probe(): int { @typename(vec(int)).len() }"), 8);
+    assert_eq!(
+        int("trait Show { fn show(s: &Self): int; }
+             impl Show for i16 { fn show(s: &Self): int { 0 } }
+             impl Show for u8 { fn show(s: &Self): int { 0 } }
+             fn probe(): int {
+                 var x: i16 = 7;
+                 let a: &mut any(Show) = &mut x;
+                 let n = match a.cast(u8) { null => 1, _ => 0 };
+                 *a.cast(i16)! += 1;
+                 (n * 100) + (x as int)
+             }"),
+        108
+    );
 }
 
 #[test]
@@ -306,9 +404,10 @@ fn equal_comptime_values_give_one_instance() {
     let (mut db, package) = app(src);
     assert!(db.diagnostics(package).is_empty());
     let def = item(&mut db, package, "probe");
-    let id = db
-        .instances
-        .intern(Instance { item: Item::Def(def), args: Box::new([]) });
+    let id = db.instances.intern(Instance {
+        item: Item::Def(def),
+        args: crate::sema::ty::List::EMPTY,
+    });
     let program = crate::mir::mono::collect(&mut db, &[id]);
     let tag = item(&mut db, package, "tag");
     let tags: Vec<_> = program
@@ -377,5 +476,104 @@ fn sizeof_and_alignof_give_the_layout() {
         int("fn size<T>(): int { @sizeof(T) } fn probe(): int { size<u32>() }"),
         4
     );
-    assert_eq!(int("fn probe(): int { @typename(Vec(int)).len() }"), 8);
+    assert_eq!(int("fn probe(): int { @typename(vec(int)).len() }"), 8);
+}
+
+#[test]
+fn trait_objects_with_several_traits_and_upcasts() {
+    let probe = |body: &str| {
+        let src = format!(
+            "{} fn probe(): int {{ let s = S {{ v: 10 }}; let t = S {{ v: 11 }}; {body} }}",
+            "trait A { fn a(s: &Self): int; }
+               trait B is type(A) { fn b(s: &Self): int; }
+               trait C { fn c(s: &Self): int; }
+               trait D is type(C, B) { fn d(s: &Self): int; }
+               trait E { fn e(s: &Self): int; }
+               struct S { v: int }
+               impl A for S { fn a(s: &Self): int { s.v + 1 } }
+               impl B for S { fn b(s: &Self): int { s.v + 2 } }
+               impl C for S { fn c(s: &Self): int { s.v + 3 } }
+               impl D for S { fn d(s: &Self): int { s.v + 4 } }
+               impl E for S { fn e(s: &Self): int { s.v + 5 } }
+               fn multi(o: &any(E, B)): int { (o.a() * 10000) + (o.b() * 100) + o.e() }
+               fn deep(o: &any(D)): int { (o.a() * 1000000) + (o.b() * 10000) + (o.c() * 100) + o.d() }
+               fn up(o: &any(D)): int {
+                   let b: &any(B) = o;
+                   let a: &any(A) = o;
+                   let c: &any(C) = o;
+                   (b.b() * 10000) + (a.a() * 100) + c.c()
+               }
+               fn subset(o: &any(B, C, E)): int {
+                   let ce: &any(E, C) = o;
+                   let a: &any(A) = o;
+                   (ce.c() * 10000) + (ce.e() * 100) + a.a()
+               }
+               fn bare(o: &any(B, E)): int { let x: &any = o; match x.type_info().struct_type { null => 0, _ => 1 } }
+               fn many(s: &S, t: &S): int {
+                   let xs: [&any(B, E); 2] = [s, t];
+                   var total = 0;
+                   for x in &xs { total = (total * 100) + x.e(); }
+                   total
+               }"
+        );
+        int(&src)
+    };
+    assert_eq!(probe("multi(&s)"), 111215);
+    assert_eq!(probe("deep(&s)"), 11121314);
+    assert_eq!(probe("up(&s)"), 121113);
+    assert_eq!(probe("subset(&s)"), 131511);
+    assert_eq!(probe("bare(&s)"), 1);
+    assert_eq!(probe("many(&s, &t)"), 1516);
+    // The traits of an `any` have one order, however they are written.
+    assert_eq!(probe("let x: &any(B, E) = &s; let y: &any(E, B) = x; y.e()"), 15);
+}
+
+#[test]
+fn trait_objects_of_traits_that_require_each_other() {
+    // Neither trait inlines the other: each vtable reaches the other's by
+    // address, so the two layouts agree wherever they are used.
+    assert_eq!(
+        int("trait P is type(Q) { fn p(s: &Self): int; }
+             trait Q is type(P) { fn q(s: &Self): int; }
+             struct S {}
+             impl P for S { fn p(s: &Self): int { 1 } }
+             impl Q for S { fn q(s: &Self): int { 2 } }
+             fn probe(): int { let s = S {}; let o: &any(P) = &s; let w: &any(Q) = o; (o.q() * 10) + w.p() }"),
+        21
+    );
+}
+
+#[test]
+fn trait_objects_skip_methods_a_vtable_cannot_call_and_reach_generic_code() {
+    let probe = |body: &str| {
+        let src = format!(
+            "{} fn probe(): int {{ let s = Sq {{ k: 3 }}; {body} }}",
+            "trait Shape {
+                   fn copied(s: &Self): Self;
+                   fn area(s: &Self): int;
+                   fn scaled<T>(s: &Self, by: T): int;
+                   fn side(s: &Self): int;
+               }
+               trait Area { fn area(s: &Self): int; }
+               struct Sq { k: int }
+               impl Shape for Sq {
+                   fn copied(s: &Self): Self { Sq { k: s.k } }
+                   fn area(s: &Self): int { s.k * s.k }
+                   fn scaled<T>(s: &Self, by: T): int { s.k }
+                   fn side(s: &Self): int { s.k }
+               }
+               impl Area for Sq { fn area(s: &Self): int { s.k * 10 } }
+               fn generic<T: type(Area)>(x: &T): int { x.area() }
+               fn apply<F: type(fn(int): int)>(f: &F, v: int): int { (*f)(v) }
+               fn skips(s: &any(Shape)): int { (s.area() * 100) + s.side() }
+               fn through(a: &any(Area)): int { generic(a) + Area::area(a) }
+               fn value(a: &any(Area)): int { let f: fn(&any(Area)): int = Area::area; f(a) }
+               fn call(f: &any(fn(int): int), v: int): int { apply(f, v) }"
+        );
+        int(&src)
+    };
+    assert_eq!(probe("skips(&s)"), 903);
+    assert_eq!(probe("through(&s)"), 60);
+    assert_eq!(probe("value(&s)"), 30);
+    assert_eq!(probe("let add = |v: int| v + 4; call(&add, 1)"), 5);
 }

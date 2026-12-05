@@ -92,7 +92,7 @@ fn unions_put_a_u32_tag_before_the_payload() {
 
 #[test]
 fn optionals_use_the_null_address_or_a_tag() {
-    let (mut db, found) = layouts("fn probe(a: ?&int, b: ?&[u8], c: ?i32, d: ?u8, e: ?Vec(int)) {}");
+    let (mut db, found) = layouts("fn probe(a: ?&int, b: ?&[u8], c: ?i32, d: ?u8, e: ?vec(int)) {}");
     assert_eq!(sizes(&found), [(8, 8), (16, 8), (8, 4), (8, 4), (32, 8)]);
     assert_eq!(found[0].kind, LayoutKind::Optional(OptionalRepr::Null));
     assert_eq!(&*found[0].pointers, [0]);
@@ -103,7 +103,7 @@ fn optionals_use_the_null_address_or_a_tag() {
         variants: Box::new([void, i32_ty]),
     };
     assert_eq!(found[2].kind, LayoutKind::Optional(OptionalRepr::Tagged(at)));
-    // A `Vec` may have no buffer, so its optional needs a tag.
+    // A `vec` may have no buffer, so its optional needs a tag.
     assert!(matches!(
         found[4].kind,
         LayoutKind::Optional(OptionalRepr::Tagged(UnionAt { payload: 8, .. }))
@@ -115,10 +115,11 @@ fn vecs_strings_and_enums() {
     let (_, found) = layouts(
         "enum(u8) Small { A, B }
          enum Wide { A, B }
-         fn probe(v: Vec(int), s: String, a: Small, b: Wide) {}",
+         fn probe(v: vec(int), s: string, a: Small, b: Wide) {}",
     );
     assert_eq!(sizes(&found[..2]), [(24, 8), (24, 8)]);
-    assert_eq!(found[0].kind, LayoutKind::Fields(Box::new([0, 8, 16])));
+    // `{ buf: &mut [T], len: int }`.
+    assert_eq!(found[0].kind, LayoutKind::Fields(Box::new([0, 16])));
     assert_eq!(&*found[0].pointers, [0]);
     // An enum is its backing type: `u8` when written, `int` otherwise.
     assert_eq!((found[2].size, found[3].size), (1, 8));

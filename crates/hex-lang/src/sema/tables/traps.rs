@@ -1,8 +1,9 @@
 //! The language traps: the runtime checks the compiler emits, each with
 //! the reserved code it raises with `THROW`, so the host can tell which
 //! check failed. Traps the VM detects by itself (an out-of-bounds memory
-//! access, division by zero and stack overflow) stay VM traps and are not
-//! listed here.
+//! access, division by zero and running out of call frames) stay VM traps
+//! and are not listed here; `StackOverflow` is the shadow stack, which
+//! compiled code checks itself.
 //!
 //! # How to add a trap
 //!
@@ -16,12 +17,14 @@ pub enum Trap {
     Overflow,
     /// `opt!` on `null`.
     NullUnwrap,
-    /// An index or range outside an array, slice or `Vec`.
+    /// An index or range outside an array, slice or `vec`.
     OutOfBounds,
     /// A `str` sliced or truncated off a character boundary.
     CharBoundary,
     /// An allocation failed again after a full collection.
     OutOfMemory,
+    /// A function's frame does not fit what is left of the shadow stack.
+    StackOverflow,
 }
 
 #[rustfmt::skip]
@@ -32,12 +35,18 @@ const TRAPS: &[(Trap, u8, &str)] = &[
     (Trap::OutOfBounds,   3,    "out_of_bounds"),
     (Trap::CharBoundary,  4,    "char_boundary"),
     (Trap::OutOfMemory,   5,    "out_of_memory"),
+    (Trap::StackOverflow, 6,    "stack_overflow"),
 ];
 
 impl Trap {
     /// The code the trap raises.
     pub fn code(self) -> u8 {
         row(self).1
+    }
+
+    /// The trap that raises `code`, if any.
+    pub fn from_code(code: u64) -> Option<Trap> {
+        TRAPS.iter().find(|row| u64::from(row.1) == code).map(|row| row.0)
     }
 
     /// The trap's name in MIR text.

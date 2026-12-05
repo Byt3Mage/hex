@@ -6,6 +6,7 @@ use hex_vm::{
 use crate::{
     Config, Runtime,
     gc::{self, ShapeTable},
+    host::HostModule,
     syscode,
 };
 
@@ -156,8 +157,8 @@ fn collections_reclaim_memory_under_churn() {
     let set = ModuleSet::single(&module, &(gc::RESERVED as word)).unwrap();
 
     let config = Config { memory_size: 1 << 20, ..Config::default() };
-    let mut runtime = Runtime::new(set, config, &shapes).unwrap();
-    runtime.execute(0, 0, &[]).unwrap();
+    let mut runtime = Runtime::new(set, config, &shapes, &HostModule::new()).unwrap();
+    runtime.execute(&mut (), 0, 0, &[]).unwrap();
 
     // The last chain holds the nodes created with remaining = 64..=1.
     assert_eq!(runtime.results(1), &[(1..=64).sum::<u64>()]);
@@ -186,9 +187,10 @@ fn shadow_stack_keeps_objects_alive() {
     let set = ModuleSet::single(&module, &(gc::RESERVED as word)).unwrap();
 
     let config = Config { memory_size: 1 << 20, ..Config::default() };
-    let mut runtime = Runtime::new(set, config, &shapes).unwrap();
-    runtime.execute(0, 0, &[]).unwrap();
+    let mut runtime = Runtime::new(set, config, &shapes, &HostModule::new()).unwrap();
+    runtime.execute(&mut (), 0, 0, &[]).unwrap();
 
     assert_eq!(runtime.results(1), &[42]);
-    assert_eq!(runtime.gc().unwrap().stack_pointer().unwrap(), runtime.stack.hi);
+    let gc = runtime.gc().unwrap();
+    assert_eq!(gc.stack_pointer().unwrap(), gc.stack().unwrap().hi);
 }

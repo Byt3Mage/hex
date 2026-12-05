@@ -6,7 +6,7 @@ use super::{
     display, items,
     test_support::{core, errors, probe},
     traits::{self, Answer, Source},
-    ty::{Arg, Prim, TraitRef, TyId, TyKind, VarId, VarKind},
+    ty::{Arg, List, Prim, TraitRef, TyId, TyKind, VarId, VarKind},
 };
 use crate::{
     db::Db,
@@ -44,7 +44,8 @@ fn implements(db: &mut Db, name: &str, types: &[TyId]) -> Vec<Option<bool>> {
         .iter()
         .map(|&ty| {
             let args: Vec<Arg> = if takes_arg { vec![Arg::Ty(ty)] } else { Vec::new() };
-            truth(traits::solve(db, trait_def, &args, ty))
+            let args = db.types.intern_list(&args);
+            truth(traits::solve(db, trait_def, args, ty))
         })
         .collect()
 }
@@ -69,7 +70,10 @@ fn primitive_operators_take_their_own_type() {
     let (add, shl) = (core(&mut db, "Add"), core(&mut db, "Shl"));
     let int_lit = var(&mut db, VarKind::Int);
     let float_lit = var(&mut db, VarKind::Float);
-    let ask = |db: &mut Db, t, arg, ty| truth(traits::solve(db, t, &[Arg::Ty(arg)], ty));
+    let ask = |db: &mut Db, t, arg, ty| {
+        let args = db.types.intern_list(&[Arg::Ty(arg)]);
+        truth(traits::solve(db, t, args, ty))
+    };
     // `i64 + 1` fits, `i64 + u8` and `i64 + 1.0` do not.
     assert_eq!(ask(&mut db, add, int_lit, tys[0]), YES);
     assert_eq!(ask(&mut db, add, tys[1], tys[0]), NO);
@@ -80,7 +84,8 @@ fn primitive_operators_take_their_own_type() {
     assert_eq!(ask(&mut db, shl, tys[2], tys[0]), NO);
     // A primitive's `Output` is itself.
     let output = assoc(&mut db, add, "Output");
-    let out = traits::assoc_of(&mut db, tys[2], &[Arg::Ty(tys[2])], output).unwrap();
+    let args = db.types.intern_list(&[Arg::Ty(tys[2])]);
+    let out = traits::assoc_of(&mut db, tys[2], args, output).unwrap();
     assert_eq!(out, tys[2]);
 }
 
@@ -100,14 +105,16 @@ fn impls_are_chosen_by_their_arguments() {
     let int_lit = var(&mut db, VarKind::Int);
     let unknown = var(&mut db, VarKind::Any);
     // `v * 2.0` can only be `Mul(f32)`; `v * 2` fits neither impl.
-    let Answer::Yes(found) = traits::solve(&mut db, mul, &[Arg::Ty(float_lit)], v) else { panic!() };
-    assert_eq!(&*found.trait_args, &[Arg::Ty(f)]);
-    assert_eq!(truth(traits::solve(&mut db, mul, &[Arg::Ty(int_lit)], v)), NO);
+    let [float_lit, int_lit, unknown, f_arg, v_arg] =
+        [float_lit, int_lit, unknown, f, v].map(|ty| db.types.intern_list(&[Arg::Ty(ty)]));
+    let Answer::Yes(found) = traits::solve(&mut db, mul, float_lit, v) else { panic!() };
+    assert_eq!(db.types.list(found.trait_args), &[Arg::Ty(f)]);
+    assert_eq!(truth(traits::solve(&mut db, mul, int_lit, v)), NO);
     // With nothing known about the argument, both fit, so it waits.
-    assert_eq!(truth(traits::solve(&mut db, mul, &[Arg::Ty(unknown)], v)), None);
+    assert_eq!(truth(traits::solve(&mut db, mul, unknown, v)), None);
     // Each impl gives its own `Output`.
-    let by_scalar = traits::assoc_of(&mut db, v, &[Arg::Ty(f)], output).unwrap();
-    let by_vector = traits::assoc_of(&mut db, v, &[Arg::Ty(v)], output).unwrap();
+    let by_scalar = traits::assoc_of(&mut db, v, f_arg, output).unwrap();
+    let by_vector = traits::assoc_of(&mut db, v, v_arg, output).unwrap();
     assert_eq!((by_scalar, by_vector), (v, f));
 }
 
@@ -134,36 +141,39 @@ fn impls_apply_when_their_bounds_hold() {
     let (mut db, _, tys) = probe("struct P { x: int } fn probe(a: &int, b: &P, c: &mut str, d: &&f64) {}");
     assert_eq!(implements(&mut db, "Eq", &tys), [YES, NO, YES, YES]);
     let eq = core(&mut db, "Eq");
-    let Answer::Yes(found) = traits::solve(&mut db, eq, &[], tys[0]) else { panic!("&int is Eq") };
+    let Answer::Yes(found) = traits::solve(&mut db, eq, List::EMPTY, tys[0]) else {
+        panic!("&int is Eq")
+    };
     assert!(matches!(found.source, Source::Impl { .. }));
 }
 
 #[test]
 fn bounds_and_supertraits() {
     let (mut db, _, tys) = probe("fn probe<T: type(Ord), U>(a: T, b: U, c: &any(Ord)) {}");
-    // `&any(Ord)` is `Eq` and `Ord` through core's impls for `&T`.
-    assert_eq!(implements(&mut db, "Eq", &tys), [YES, NO, YES]);
-    assert_eq!(implements(&mut db, "Ord", &tys), [YES, NO, YES]);
-    // `any(Ord)` itself is the type behind the reference.
+    // `Eq::eq` and `Ord::cmp` take a second `&Self`, which a vtable cannot
+    // call, so neither `any(Ord)` nor, through core's impls for `&T`,
+    // `&any(Ord)` implements them.
+    assert_eq!(implements(&mut db, "Eq", &tys), [YES, NO, NO]);
+    assert_eq!(implements(&mut db, "Ord", &tys), [YES, NO, NO]);
     let any = match db.types.kind(tys[2]) {
-        TyKind::Ref { to, .. } => *to,
+        TyKind::Ref { to, .. } => to,
         _ => unreachable!(),
     };
-    assert_eq!(implements(&mut db, "Eq", &[any]), [YES]);
+    assert_eq!(implements(&mut db, "Eq", &[any]), [NO]);
 }
 
 #[test]
 fn the_copy_rule() {
     let (mut db, _, tys) = probe(
         "struct P { x: int, y: int }
-         struct Bag { items: Vec(int) }
+         struct Bag { items: vec(int) }
          struct Token { id: int }
          impl Move for Token {}
          struct Holder(T: type) { value: T }
-         union Slot { items: Vec(int), n: int }
+         union Slot { items: vec(int), n: int }
          union Small { a: int, b: bool }
          fn probe<T, C: type(Copy)>(a: P, b: Bag, c: Token, d: ?Token, e: &Token, f: Holder(int),
-                                    g: Holder(String), h: T, i: C, j: [P; 4], k: fn(Token): Token,
+                                    g: Holder(string), h: T, i: C, j: [P; 4], k: fn(Token): Token,
                                     l: Slot, m: Small) {}",
     );
     // A struct or union is `Copy` exactly when every field is, unless it
@@ -184,20 +194,23 @@ fn function_types_implement_call() {
     let (mut db, _, tys) = probe("fn probe(f: fn(int, bool): char) {}");
     let call = core(&mut db, "Call");
     let unknown = var(&mut db, VarKind::Any);
-    let Answer::Yes(found) = traits::solve(&mut db, call, &[Arg::Ty(unknown)], tys[0]) else {
+    let asked = db.types.intern_list(&[Arg::Ty(unknown)]);
+    let Answer::Yes(found) = traits::solve(&mut db, call, asked, tys[0]) else {
         panic!("fn types are Call")
     };
-    let args: Vec<String> = found
-        .trait_args
-        .iter()
+    let args: Vec<String> = db
+        .types
+        .list(found.trait_args)
+        .to_vec()
+        .into_iter()
         .map(|a| match a {
-            Arg::Ty(ty) => display::show(&mut db, *ty),
+            Arg::Ty(ty) => display::show(&mut db, ty),
             Arg::Value(_) => unreachable!(),
         })
         .collect();
     assert_eq!(args, ["struct { i64, bool }"]);
     let output = assoc(&mut db, call, "Output");
-    let ret = traits::assoc_of(&mut db, tys[0], &found.trait_args, output).unwrap();
+    let ret = traits::assoc_of(&mut db, tys[0], found.trait_args, output).unwrap();
     assert_eq!(display::show(&mut db, ret), "char");
 }
 
@@ -210,7 +223,7 @@ fn associated_types_resolve_through_impls() {
     let shown: Vec<String> = tys
         .iter()
         .map(|&ty| {
-            let found = traits::assoc_of(&mut db, ty, &[], output).unwrap();
+            let found = traits::assoc_of(&mut db, ty, List::EMPTY, output).unwrap();
             display::show(&mut db, found)
         })
         .collect();
@@ -227,19 +240,22 @@ fn bounds_with_arguments_are_satisfied_exactly() {
     };
     let goal = TraitRef {
         def: from_residual,
-        args: Box::new([Arg::Ty(never_opt)]),
-        assoc: Box::new([]),
+        args: db.types.intern_list(&[Arg::Ty(never_opt)]),
+        assoc: List::EMPTY,
     };
-    assert_eq!(traits::satisfies(&mut db, &goal, tys[0]), YES);
-    assert_eq!(traits::satisfies(&mut db, &goal, tys[1]), NO);
-    let wrong = TraitRef { args: Box::new([Arg::Ty(tys[1])]), ..goal };
-    assert_eq!(traits::satisfies(&mut db, &wrong, tys[0]), NO);
+    assert_eq!(traits::satisfies(&mut db, goal, tys[0]), YES);
+    assert_eq!(traits::satisfies(&mut db, goal, tys[1]), NO);
+    let wrong = TraitRef {
+        args: db.types.intern_list(&[Arg::Ty(tys[1])]),
+        ..goal
+    };
+    assert_eq!(traits::satisfies(&mut db, wrong, tys[0]), NO);
 }
 
 #[test]
 fn impl_placement_errors() {
     assert_eq!(
-        errors("impl Eq for String {}"),
+        errors("impl Eq for string {}"),
         ["an impl must be in the package that declares its trait or its type"]
     );
     assert_eq!(
@@ -269,12 +285,12 @@ fn impl_placement_errors() {
     );
     // Impls differing in a trait argument's constructor are separate.
     assert_eq!(
-        errors("trait Into(T: type) {} struct P {} impl Into(int) for P {} impl Into(String) for P {}"),
+        errors("trait Into(T: type) {} struct P {} impl Into(int) for P {} impl Into(string) for P {}"),
         Vec::<String>::new()
     );
     assert_eq!(
-        errors("trait Into(T: type) {} struct P {} impl Into(Vec(int)) for P {} impl Into(Vec(bool)) for P {}"),
-        ["`P` already implements `Into(Vec(bool))`"]
+        errors("trait Into(T: type) {} struct P {} impl Into(vec(int)) for P {} impl Into(vec(bool)) for P {}"),
+        ["`P` already implements `Into(vec(bool))`"]
     );
     // An impl parameter as an argument matches every constructor.
     assert_eq!(

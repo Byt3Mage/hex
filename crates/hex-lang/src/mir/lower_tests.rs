@@ -25,8 +25,10 @@ fn checked(src: &str) -> (Db, PackageId) {
 }
 
 fn instance(db: &mut Db, def: DefId) -> InstanceId {
-    db.instances
-        .intern(Instance { item: Item::Def(def), args: Box::new([]) })
+    db.instances.intern(Instance {
+        item: Item::Def(def),
+        args: crate::sema::ty::List::EMPTY,
+    })
 }
 
 /// Lowers the non-generic function `name`, verifies it and every body it
@@ -104,7 +106,7 @@ fn generic<T: type(Copy)>(t: T): T { t }
 fn calls(): int { let g = generic(5); let f: fn(int): int = |v| v * 2; f(g) + LIMIT }
 fn opt_try(o: ?int): ?int { let v = try o; v + 1 }
 fn catches(o: ?int): int { o catch 7 }
-fn vecs(): int { var v: Vec(int) = Vec::new(); v.push(3); let s = &v[0..1]; v[0] + v.len() }
+fn vecs(): int { var v: vec(int) = vec::new(); v.push(3); let s = &v[0..1]; v[0] + v.len() }
 fn wrapping(a: int): int { @wrappingadd(a, 1) }
 fn casts(a: int): f64 { (a as u8) as f64 }
 fn shifts(a: u32, b: u8): u32 { a << b }
@@ -251,33 +253,36 @@ fn ranges_count_up() {
         ),
         "fn f(_1: i64): i64 {
     let _0: i64;
-    let _2: i64; // acc
+    let var _2: i64; // acc
     let _3: void;
     let _4: Range(i64);
     let _5: i64;
-    let _6: i64;
-    let _7: bool;
-    let _8: i64;
-    let _9: i64; // i
-    let _10: void;
+    let var _6: i64;
+    let _7: i64;
+    let _8: void;
+    let _9: bool;
+    let _10: i64; // i
     let _11: void;
     let _12: bool;
+    let _13: void;
 
     bb0: {
         _2 = const 0_i64;
         _5 = copy _1;
         _4 = Range(i64) { const 0_i64, copy _5 };
         _6 = copy _4.0;
+        _7 = copy _4.1;
         goto bb1;
     }
 
     bb1: {
-        _7 = Lt copy _6, copy _4.1;
-        if copy _7 then bb4 else bb3;
+        _9 = Lt copy _6, copy _7;
+        if copy _9 then bb4 else bb3;
     }
 
     bb2: {
         _6 = Add copy _6, const 1_i64;
+        _13 = const void;
         goto bb1;
     }
 
@@ -288,13 +293,12 @@ fn ranges_count_up() {
     }
 
     bb4: {
-        _8 = copy _6;
-        _9 = copy _8;
-        _12 = overflows Add copy _2, copy _9;
+        _10 = copy _6;
+        _12 = overflows Add copy _2, copy _10;
         check copy _12 == false else trap overflow;
-        _2 = Add copy _2, copy _9;
+        _2 = Add copy _2, copy _10;
         _11 = const void;
-        _10 = const void;
+        _8 = const void;
         goto bb2;
     }
 }
@@ -348,13 +352,13 @@ fn calls_of_every_form_lower_and_verify() {
 #[test]
 fn supplied_functions_are_values_and_take_uses_empty() {
     let (mut db, package) = checked(
-        "struct Bag { items: Vec(int) }
-         impl Empty for Bag { fn empty(): Self { Bag { items: Vec::new() } } }
+        "struct Bag { items: vec(int) }
+         impl Empty for Bag { fn empty(): Self { Bag { items: vec::new() } } }
          fn values(): int {
-             let len: fn(&Vec(int)): int = Vec::len;
+             let len: fn(&vec(int)): int = vec::len;
              let eq: fn(&int, &int): bool = Eq::eq;
              let add: fn(int, int): int = Add::add;
-             let v: Vec(int) = Vec::new();
+             let v: vec(int) = vec::new();
              if eq(&1, &2) { add(1, 2) } else { len(&v) }
          }
          fn takes(b: &mut Bag): Bag { var o: ?int = 5; let t = @take(&mut o); @take(b) }",
@@ -368,7 +372,7 @@ fn supplied_functions_are_values_and_take_uses_empty() {
     let id = instance(&mut db, def);
     let callees = super::types::callees(&db.mir_body(id));
     let shown: Vec<String> = callees.into_iter().map(|c| super::instance::show(&mut db, c)).collect();
-    assert_eq!(shown, ["Vec(i64)::len", "Eq::eq", "Add::add"]);
+    assert_eq!(shown, ["vec(i64)::len", "Eq::eq", "Add::add", "vec(i64)::new"]);
 }
 
 #[test]
@@ -396,13 +400,39 @@ fn programs_collect_their_instances_and_vtables() {
     let ty = crate::sema::display::show(&mut db, vtable.ty);
     assert_eq!((ty.as_str(), any.as_str()), ("A", "any(Show)"));
     let methods: Vec<String> = vtable
-        .methods
+        .words
         .iter()
-        .map(|&m| super::instance::show(&mut db, m))
+        .map(|word| match *word {
+            super::vtable::Word::Method(m) => super::instance::show(&mut db, m),
+            super::vtable::Word::Super(_) => unreachable!("`Show` has no supertrait"),
+        })
         .collect();
     assert_eq!(methods, ["A::show"]);
     for id in program.instances {
         let body = db.mir_body(id);
         assert_eq!(verify(&mut db, &body), Vec::<String>::new());
     }
+}
+
+/// Simplifying keeps a loop that never ends as a block jumping to itself.
+#[test]
+fn an_endless_loop_jumps_to_itself() {
+    assert_eq!(
+        lowered("fn f(): never { loop {} }", "f"),
+        "fn f(): never {
+    let _0: never;
+    let _1: never;
+    let _2: void;
+
+    bb0: {
+        goto bb1;
+    }
+
+    bb1: {
+        _2 = const void;
+        goto bb1;
+    }
+}
+"
+    );
 }

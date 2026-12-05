@@ -17,6 +17,9 @@ impl FileId {
     }
 }
 
+crate::idx!(FileId);
+crate::dense_key!(FileId);
+
 /// Where source text comes from, so the compiler can run against the real
 /// file system or an in-memory one.
 pub trait FileSystem {

@@ -19,7 +19,7 @@
 //! - `unroll` splits a computed value into the items a `comptime for`
 //!   visits (`items`);
 //! - `intrinsics` runs the compiler's own operations, through the table
-//!   in `tables::intrinsics`, with `vec` for `Vec`, `String` and `str`.
+//!   in `tables::intrinsics`, with `vec` for `vec`, `string` and `str`.
 //!
 //! `const_eval` computes one `const` item, or any instance computed on its
 //! own, for the query of that name; `const_in_type` reads one as an
@@ -41,7 +41,6 @@ mod rvalue;
 pub mod statics;
 pub mod tables;
 mod unroll;
-mod vec;
 
 #[cfg(test)]
 mod const_tests;
@@ -69,7 +68,7 @@ use crate::{
     sema::{
         items,
         poly::Poly,
-        ty::{Arg, TyId},
+        ty::{Arg, List, TyId},
     },
     source::FileId,
     syntax::{span::Span, symbol::Symbol},
@@ -179,7 +178,7 @@ impl<'db> Machine<'db> {
 /// to its comptime arguments, or an expression computed on its own, such
 /// as a comptime argument.
 pub fn const_eval(db: &mut Db, id: InstanceId) -> ConstResult {
-    let instance = db.instances.get(id).clone();
+    let instance = db.instances.get(id);
     // Its type, and where an error that has no place of its own is shown.
     let (ty, name_file, name_span) = match instance.item {
         Item::Def(def) => {
@@ -250,17 +249,15 @@ pub fn type_value(db: &mut Db, id: InstanceId) -> TypeValue {
 /// substitution makes a `TyKind::Call` concrete. A failure gives the error
 /// type, and its diagnostic is kept with the database
 /// (`Db::late_diagnostics`), since no item is being checked to hold it.
-pub fn type_call(db: &mut Db, def: DefId, args: &[Arg]) -> Option<TyId> {
-    let generic = args.iter().any(|arg| match arg {
-        Arg::Ty(ty) => db.types.mentions_params(*ty),
-        Arg::Value(value) => value.mentions(&|_| true),
+pub fn type_call(db: &mut Db, def: DefId, args: List<Arg>) -> Option<TyId> {
+    let generic = db.types.list(args).iter().any(|&arg| match arg {
+        Arg::Ty(ty) => db.types.mentions_params(ty),
+        Arg::Value(value) => db.types.poly(value).mentions(&|_| true),
     });
     if generic {
         return None;
     }
-    let id = db
-        .instances
-        .intern(instance::Instance { item: Item::Def(def), args: args.into() });
+    let id = db.instances.intern(instance::Instance { item: Item::Def(def), args });
     Some(match type_value(db, id) {
         TypeValue::Type(ty) => ty,
         TypeValue::Failed(Some(diagnostic)) => {
@@ -321,7 +318,7 @@ pub fn const_in_type(db: &mut Db, def: DefId) -> InType {
     };
     let id = db
         .instances
-        .intern(instance::Instance { item: Item::Def(def), args: Box::new([]) });
+        .intern(instance::Instance { item: Item::Def(def), args: List::EMPTY });
     match &*db.const_eval(id) {
         Ok(value) => {
             let bits = word(&value.objects[0].bytes);

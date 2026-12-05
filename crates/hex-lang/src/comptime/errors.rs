@@ -8,7 +8,7 @@
 
 use thiserror::Error;
 
-use crate::{mir::tables::traps::Trap, syntax::span::Span};
+use crate::{sema::tables::traps::Trap, syntax::span::Span};
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ComptimeErrorKind {

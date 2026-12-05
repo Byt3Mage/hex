@@ -1,119 +1,169 @@
 //! Patterns, in `let`, parameters, `match`, `if let`, `while let`, `for`,
 //! and `catch`.
 //!
-//! A pattern is checked against the type of the value it matches. Matching
-//! a struct, variant or optional through a reference looks through the
-//! reference, and the bindings inside then bind by reference: `&` or
-//! `&mut` as the reference was. A union's payload is never bound by
-//! reference: through a reference, each binding inside the payload's
-//! pattern copies its part, and a binding whose type is `Move` is an
-//! error. A payload pattern that binds nothing only tests the payload.
+//! A pattern is checked against the type of the value it matches, and
+//! gives its pattern node. Matching a struct, variant or optional through a
+//! reference looks through the reference with a `Deref` node, and the
+//! bindings inside then bind by reference: `&` or `&mut` as the reference
+//! was. A union's payload is never bound by reference: through a
+//! reference, each binding inside the payload's pattern copies its part,
+//! and a binding whose type is `Move` is an error. A payload pattern that
+//! binds nothing only tests the payload.
 
 use super::Checker;
 use crate::{
-    resolve::{LocalId, PatRes},
+    resolve::PatRes,
     sema::{
         errors::SemaErrorKind,
-        thir::BindMode,
+        thir::{BindMode, FieldPat as TFieldPat, TExprKind, TLocal, TPatId, TPatKind},
         traits,
         ty::{Field, TyId, TyKind, VarKind},
     },
-    syntax::ast::*,
+    syntax::{ast::*, span::Span},
 };
 
 impl Checker<'_> {
     /// Checks `pat` against `expected`, the type of the value it matches.
-    pub(super) fn pattern(&mut self, pat: PatId, expected: TyId) {
-        self.pattern_in(pat, expected, BindMode::Value);
+    pub(super) fn pattern(&mut self, pat: PatId, expected: TyId) -> TPatId {
+        self.pattern_in(pat, expected, BindMode::Value)
     }
 
-    fn pattern_in(&mut self, pat: PatId, expected: TyId, mode: BindMode) {
+    /// Checks `pat`, whose bindings are declared with `var` when `mutable`.
+    pub(super) fn binding_pattern(&mut self, pat: PatId, expected: TyId, mutable: bool) -> TPatId {
+        let outer = std::mem::replace(&mut self.binding_var, mutable);
+        let node = self.pattern(pat, expected);
+        self.binding_var = outer;
+        node
+    }
+
+    fn pattern_in(&mut self, pat: PatId, expected: TyId, mode: BindMode) -> TPatId {
         let ast = self.ast();
         let kind = &ast.ast[pat].kind;
+        let span = self.pat_span(pat);
         // Patterns that look inside a value look through references first.
         let looks_inside = matches!(
             kind,
             PatKind::Struct { .. } | PatKind::EnumVariant(_) | PatKind::Present(_) | PatKind::Path(_)
         );
         if looks_inside && let TyKind::Ref { mutable, to } = self.kind(expected) {
-            self.t().pat_ty.insert(pat, expected);
             let mode = match (mode, mutable) {
                 (BindMode::Value | BindMode::RefMut, true) => BindMode::RefMut,
                 _ => BindMode::Ref,
             };
-            return self.pattern_in(pat, to, mode);
+            let inner = self.pattern_in(pat, to, mode);
+            return self.pat_node(TPatKind::Deref(inner), expected, span);
         }
-        self.t().pat_ty.insert(pat, expected);
-        let span = self.pat_span(pat);
-        match kind {
-            PatKind::Wild | PatKind::Error => {}
-            PatKind::Bind { .. } => match self.res.pats.get(&pat).copied() {
-                Some(PatRes::Binding(local)) => {
-                    let ty = match mode {
-                        BindMode::Value => expected,
-                        BindMode::Ref => self.intern(TyKind::Ref { mutable: false, to: expected }),
-                        BindMode::RefMut => self.intern(TyKind::Ref { mutable: true, to: expected }),
-                    };
-                    let local_ty = self.local_ty(local);
-                    self.unify(span, local_ty, ty);
-                    self.t().binds.insert(pat, mode);
+        let kind = match kind {
+            PatKind::Wild => TPatKind::Wild,
+            PatKind::Error => TPatKind::Error,
+            PatKind::Bind { .. } => self.bind_pattern(pat, expected, mode),
+            PatKind::Lit(value) => match ast.ast[*value].kind {
+                ExprKind::Lit(Lit::Null) => {
+                    // `null` is checked for its type, and tests for absence.
+                    self.check_expr(*value, expected);
+                    TPatKind::Null
                 }
-                Some(PatRes::Const(def)) => match self.db.const_type(def) {
-                    Some(ty) => {
-                        self.unify(span, expected, ty);
-                    }
-                    None => {
-                        let name = self
-                            .db
-                            .name(self.db.def(def).name.expect("constants are named"))
-                            .to_string();
-                        self.error(span, SemaErrorKind::CyclicConstant { name });
-                    }
-                },
-                None => {}
+                _ => TPatKind::Value(self.check_expr(*value, expected)),
             },
-            PatKind::Lit(value) => self.check_expr(*value, expected),
             PatKind::Path(path) => {
-                let ty = self.expr(*path, Some(expected));
-                self.unify(span, expected, ty);
+                let node = self.expr(*path, Some(expected));
+                let found = self.ty_of(node);
+                self.unify(span, expected, found);
+                match self.out[node].kind {
+                    TExprKind::EnumVariant(index) => TPatKind::EnumVariant(index),
+                    _ => TPatKind::Value(node),
+                }
             }
-            PatKind::Range { start, end, .. } => {
-                self.check_expr(*start, expected);
-                self.check_expr(*end, expected);
+            PatKind::Range { start, end, inclusive } => {
+                let lo = self.check_expr(*start, expected);
+                let hi = self.check_expr(*end, expected);
+                TPatKind::Range { lo, hi, inclusive: *inclusive }
             }
-            PatKind::Struct { ty, fields, rest } => self.struct_pattern(pat, *ty, fields, *rest, expected, mode),
+            PatKind::Struct { ty, fields, rest } => {
+                self.struct_pattern(pat, *ty, ast.ast.list(*fields), *rest, expected, mode)
+            }
             PatKind::EnumVariant(name) => self.variant_pattern(pat, *name, expected),
             PatKind::Or(alternatives) => {
-                for &alternative in alternatives {
-                    self.pattern_in(alternative, expected, mode);
-                }
+                let alternatives: Vec<TPatId> = ast
+                    .ast
+                    .list(*alternatives)
+                    .iter()
+                    .map(|&alternative| self.pattern_in(alternative, expected, mode))
+                    .collect();
+                TPatKind::Or(self.list(&alternatives))
             }
-            PatKind::Present(inner) => match self.kind(expected) {
-                TyKind::Optional(inner_ty) => self.pattern_in(*inner, inner_ty, mode),
-                TyKind::Error => self.pattern_in(*inner, TyId::ERROR, mode),
-                _ => {
-                    let inner_ty = self.fresh();
-                    let optional = self.intern(TyKind::Optional(inner_ty));
-                    self.unify(span, expected, optional);
-                    self.pattern_in(*inner, inner_ty, mode);
+            PatKind::Present(inner) => {
+                let inner_ty = match self.kind(expected) {
+                    TyKind::Optional(inner_ty) => inner_ty,
+                    TyKind::Error => TyId::ERROR,
+                    _ => {
+                        let inner_ty = self.fresh();
+                        let optional = self.intern(TyKind::Optional(inner_ty));
+                        self.unify(span, expected, optional);
+                        inner_ty
+                    }
+                };
+                TPatKind::Present(self.pattern_in(*inner, inner_ty, mode))
+            }
+        };
+        self.pat_node(kind, expected, span)
+    }
+
+    /// A name in a pattern: a binding, or a constant the value must equal.
+    fn bind_pattern(&mut self, pat: PatId, expected: TyId, mode: BindMode) -> TPatKind {
+        let span = self.pat_span(pat);
+        match self.res.pats.get(&pat).copied() {
+            Some(PatRes::Binding(local)) => {
+                let ty = match mode {
+                    BindMode::Value => expected,
+                    BindMode::Ref => self.intern(TyKind::Ref { mutable: false, to: expected }),
+                    BindMode::RefMut => self.intern(TyKind::Ref { mutable: true, to: expected }),
+                };
+                let local = self.declare(local);
+                if self.binding_var {
+                    self.out[local].mutable = true;
+                }
+                let local_ty = self.out[local].ty;
+                self.unify(span, local_ty, ty);
+                TPatKind::Bind { local, mode }
+            }
+            Some(PatRes::Const(def)) => match self.db.const_type(def) {
+                Some(ty) => {
+                    self.unify(span, expected, ty);
+                    TPatKind::Value(self.node(TExprKind::Const(def), ty, span))
+                }
+                None => {
+                    let name = self
+                        .db
+                        .name(self.db.def(def).name.expect("constants are named"))
+                        .to_string();
+                    self.error(span, SemaErrorKind::CyclicConstant { name });
+                    TPatKind::Error
                 }
             },
+            None => TPatKind::Error,
         }
     }
 
-    fn variant_pattern(&mut self, pat: PatId, name: Ident, expected: TyId) {
+    fn variant_pattern(&mut self, pat: PatId, name: Ident, expected: TyId) -> TPatKind {
         let span = self.pat_span(pat);
         match self.enum_variants(expected) {
-            Some(variants) if variants.contains(&name.name) => {}
-            Some(_) => {
-                let (name, ty) = (self.db.name(name.name).to_string(), self.show(expected));
-                self.error(span, SemaErrorKind::NoVariant { name, ty });
-            }
-            None => match self.kind(expected) {
-                TyKind::Error => {}
-                TyKind::Var(_, VarKind::Any) => self.error(span, SemaErrorKind::TypeAnnotationsNeeded),
-                _ => self.mismatch_text(span, expected, "an enum"),
+            Some(variants) => match variants.iter().position(|v| *v == name.name) {
+                Some(index) => TPatKind::EnumVariant(index as u32),
+                None => {
+                    let (name, ty) = (self.db.name(name.name).to_string(), self.show(expected));
+                    self.error(span, SemaErrorKind::NoVariant { name, ty });
+                    TPatKind::Error
+                }
             },
+            None => {
+                match self.kind(expected) {
+                    TyKind::Error => {}
+                    TyKind::Var(_, VarKind::Any) => self.error(span, SemaErrorKind::TypeAnnotationsNeeded),
+                    _ => self.mismatch_text(span, expected, "an enum"),
+                }
+                TPatKind::Error
+            }
         }
     }
 
@@ -125,7 +175,7 @@ impl Checker<'_> {
         rest: bool,
         expected: TyId,
         mode: BindMode,
-    ) {
+    ) -> TPatKind {
         let span = self.pat_span(pat);
         let target = match ty {
             Some(ty) => {
@@ -140,11 +190,12 @@ impl Checker<'_> {
                 let (FieldPat::Named { pat, .. } | FieldPat::Positional(pat)) = *field;
                 self.pattern_in(pat, TyId::ERROR, mode);
             }
-            return;
+            return TPatKind::Error;
         };
         let positional = layout.fields.iter().any(|(f, _)| matches!(f, Field::Index(_)));
         let ast = self.ast();
         let mut seen = vec![false; layout.fields.len()];
+        let mut checked: Vec<TFieldPat> = Vec::new();
         let mut next = 0;
         for field in fields {
             let (index, sub) = match *field {
@@ -168,23 +219,29 @@ impl Checker<'_> {
             };
             seen[index] = true;
             let field_ty = layout.fields[index].1;
-            match layout.union {
+            let node = match layout.union {
                 // A union's payload is copied or moved, never borrowed.
                 true => {
-                    self.pattern_in(sub, field_ty, BindMode::Value);
+                    let node = self.pattern_in(sub, field_ty, BindMode::Value);
                     if mode != BindMode::Value {
-                        self.check_payload_bindings(sub);
+                        self.check_payload_bindings(node);
                     }
+                    node
                 }
                 false => self.pattern_in(sub, field_ty, mode),
-            }
+            };
+            checked.push(TFieldPat { index: index as u32, pat: node });
         }
         let count = seen.iter().filter(|s| **s).count();
         if layout.union {
             if count != 1 {
                 self.error(span, SemaErrorKind::UnionNeedsOneField);
+                return TPatKind::Error;
             }
-        } else if !rest && (count < layout.fields.len()) {
+            let field = checked[0];
+            return TPatKind::UnionVariant { index: field.index, payload: Some(field.pat) };
+        }
+        if !rest && (count < layout.fields.len()) {
             let missing: Vec<String> = layout
                 .fields
                 .iter()
@@ -198,6 +255,7 @@ impl Checker<'_> {
             let names = missing.join(", ");
             self.error(span, SemaErrorKind::MissingFields { names });
         }
+        TPatKind::Struct { fields: self.list(&checked) }
     }
 
     /// The position of the field `name` for a pattern, reporting it at
@@ -230,55 +288,46 @@ impl Checker<'_> {
     /// be taken at all. A pattern that binds nothing, such as `_` or a
     /// literal, only tests the payload, and a binding of a `Copy` part,
     /// such as an `int` field of a struct payload, takes nothing away.
-    fn check_payload_bindings(&mut self, sub: PatId) {
-        for (pat, local) in self.bindings(sub) {
-            let local_ty = self.local_ty(local);
+    fn check_payload_bindings(&mut self, sub: TPatId) {
+        let mut bindings = Vec::new();
+        self.bindings(sub, &mut bindings);
+        for (span, local) in bindings {
+            let local_ty = self.out[local].ty;
             let ty = self.resolved(local_ty);
             if traits::copy(self.db, ty) == Some(false) {
-                self.error(self.pat_span(pat), SemaErrorKind::MovePayloadThroughRef);
+                self.error(span, SemaErrorKind::MovePayloadThroughRef);
             }
         }
     }
 
-    /// The locals a pattern binds.
-    pub(super) fn bound_locals(&self, pat: PatId) -> Vec<LocalId> {
-        self.bindings(pat).into_iter().map(|(_, local)| local).collect()
-    }
-
-    /// The binding patterns inside `pat`, each with the local it binds.
-    /// A local bound in each alternative of an or-pattern appears once
-    /// per alternative.
-    fn bindings(&self, pat: PatId) -> Vec<(PatId, LocalId)> {
-        let mut out = Vec::new();
-        self.collect_bindings(pat, &mut out);
-        out
-    }
-
-    fn collect_bindings(&self, pat: PatId, out: &mut Vec<(PatId, LocalId)>) {
-        match &self.parsed.ast[pat].kind {
-            PatKind::Bind { .. } => {
-                if let Some(PatRes::Binding(local)) = self.res.pats.get(&pat) {
-                    out.push((pat, *local));
+    /// The bindings inside `pat`, each with where it is written. A local
+    /// bound in each alternative of an or-pattern appears once per
+    /// alternative.
+    fn bindings(&self, pat: TPatId, out: &mut Vec<(Span, TLocal)>) {
+        match self.out[pat].kind {
+            TPatKind::Bind { local, .. } => out.push((self.out[pat].span, local)),
+            TPatKind::Deref(inner) | TPatKind::Present(inner) => self.bindings(inner, out),
+            TPatKind::UnionVariant { payload, .. } => {
+                if let Some(payload) = payload {
+                    self.bindings(payload, out);
                 }
             }
-            PatKind::Struct { fields, .. } => {
-                for field in fields {
-                    let (FieldPat::Named { pat, .. } | FieldPat::Positional(pat)) = *field;
-                    self.collect_bindings(pat, out);
+            TPatKind::Struct { fields } => {
+                for field in self.out.list(fields) {
+                    self.bindings(field.pat, out);
                 }
             }
-            PatKind::Or(alternatives) => {
-                for &alternative in alternatives {
-                    self.collect_bindings(alternative, out);
+            TPatKind::Or(alternatives) => {
+                for &alternative in self.out.list(alternatives) {
+                    self.bindings(alternative, out);
                 }
             }
-            PatKind::Present(inner) => self.collect_bindings(*inner, out),
-            PatKind::Wild
-            | PatKind::Lit(_)
-            | PatKind::Path(_)
-            | PatKind::Range { .. }
-            | PatKind::EnumVariant(_)
-            | PatKind::Error => {}
+            TPatKind::Wild
+            | TPatKind::Value(_)
+            | TPatKind::Null
+            | TPatKind::Range { .. }
+            | TPatKind::EnumVariant(_)
+            | TPatKind::Error => {}
         }
     }
 }

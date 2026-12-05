@@ -191,12 +191,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
-name = "errset"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86adfa4417c5294c418fa1b259e24ef0264122a14bd6d0ca62612cac8b99a47c"
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -246,11 +240,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "hex-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "hex-lang"
 version = "0.1.0"
 dependencies = [
- "errset",
  "hex-runtime",
+ "hex-vm",
  "thiserror",
 ]
 
@@ -258,6 +261,7 @@ dependencies = [
 name = "hex-runtime"
 version = "0.1.0"
 dependencies = [
+ "hex-derive",
  "hex-vm",
  "thiserror",
 ]

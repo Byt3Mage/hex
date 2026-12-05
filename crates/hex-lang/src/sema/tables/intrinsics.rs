@@ -9,7 +9,12 @@
 //!    signature, and no body.
 //! 2. Add a variant to `Intrinsic` and a row `("my_name", Intrinsic::MyName)`
 //!    to `INTRINSICS`.
-//! 3. Give the variant its meaning where it is lowered.
+//! 3. Build. Each later stage matches on every intrinsic with no catch-all,
+//!    so the compiler lists the places that need an arm:
+//!    `mir::tables::intrinsic_ops` (an operation or a constant, or kept),
+//!    `mir::tables::intrinsic_stores` (arguments kept past the call), and,
+//!    for a kept one, `comptime::tables::intrinsics` and
+//!    `codegen::tables::intrinsics`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Intrinsic {
@@ -21,6 +26,7 @@ pub enum Intrinsic {
     Alloc,
     Replace,
     Swap,
+    Copy,
     WrappingAdd,
     WrappingSub,
     WrappingMul,
@@ -30,44 +36,24 @@ pub enum Intrinsic {
     SizeOf,
     AlignOf,
     AnyTypeInfo,
+    AnyRef,
+    AnyMut,
 
-    // `Vec(T)` methods.
-    VecNew,
-    VecWithCapacity,
+    // What `vec`, `string` and `str` are built on, private to `core`.
+    AllocN,
+    Read,
+    StrUnchecked,
+    OutOfBounds,
+    CharBoundary,
+
+    // Lengths and views, each a load or less.
+    SliceLen,
     VecLen,
     VecCapacity,
     VecIsEmpty,
-    VecPush,
-    VecPop,
-    VecInsert,
-    VecRemove,
-    VecSwapRemove,
-    VecTruncate,
-    VecClear,
-    VecAppend,
-    VecExtend,
-    VecReserve,
-    VecShrinkToFit,
-
-    // `String` methods.
-    StringNew,
-    StringFrom,
-    StringFromUtf8,
     StringLen,
-    StringAsStr,
-    StringAsBytes,
-    StringIntoBytes,
-    StringPush,
-    StringPushStr,
-    StringClear,
-    StringTruncate,
-
-    // `str` methods and comparisons.
     StrLen,
     StrAsBytes,
-    StrFromUtf8,
-    StrEq,
-    StrCmp,
 
     // Primitive conversions.
     F32ToBits,
@@ -81,6 +67,7 @@ pub const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("alloc", Intrinsic::Alloc),
     ("replace", Intrinsic::Replace),
     ("swap", Intrinsic::Swap),
+    ("copy", Intrinsic::Copy),
     ("wrapping_add", Intrinsic::WrappingAdd),
     ("wrapping_sub", Intrinsic::WrappingSub),
     ("wrapping_mul", Intrinsic::WrappingMul),
@@ -90,38 +77,20 @@ pub const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("sizeof", Intrinsic::SizeOf),
     ("alignof", Intrinsic::AlignOf),
     ("any_type_info", Intrinsic::AnyTypeInfo),
-    ("vec_new", Intrinsic::VecNew),
-    ("vec_with_capacity", Intrinsic::VecWithCapacity),
+    ("any_ref", Intrinsic::AnyRef),
+    ("any_mut", Intrinsic::AnyMut),
+    ("allocn", Intrinsic::AllocN),
+    ("read", Intrinsic::Read),
+    ("str_unchecked", Intrinsic::StrUnchecked),
+    ("out_of_bounds", Intrinsic::OutOfBounds),
+    ("char_boundary", Intrinsic::CharBoundary),
+    ("slice_len", Intrinsic::SliceLen),
     ("vec_len", Intrinsic::VecLen),
     ("vec_capacity", Intrinsic::VecCapacity),
     ("vec_is_empty", Intrinsic::VecIsEmpty),
-    ("vec_push", Intrinsic::VecPush),
-    ("vec_pop", Intrinsic::VecPop),
-    ("vec_insert", Intrinsic::VecInsert),
-    ("vec_remove", Intrinsic::VecRemove),
-    ("vec_swap_remove", Intrinsic::VecSwapRemove),
-    ("vec_truncate", Intrinsic::VecTruncate),
-    ("vec_clear", Intrinsic::VecClear),
-    ("vec_append", Intrinsic::VecAppend),
-    ("vec_extend", Intrinsic::VecExtend),
-    ("vec_reserve", Intrinsic::VecReserve),
-    ("vec_shrink_to_fit", Intrinsic::VecShrinkToFit),
-    ("string_new", Intrinsic::StringNew),
-    ("string_from", Intrinsic::StringFrom),
-    ("string_from_utf8", Intrinsic::StringFromUtf8),
     ("string_len", Intrinsic::StringLen),
-    ("string_as_str", Intrinsic::StringAsStr),
-    ("string_as_bytes", Intrinsic::StringAsBytes),
-    ("string_into_bytes", Intrinsic::StringIntoBytes),
-    ("string_push", Intrinsic::StringPush),
-    ("string_push_str", Intrinsic::StringPushStr),
-    ("string_clear", Intrinsic::StringClear),
-    ("string_truncate", Intrinsic::StringTruncate),
     ("str_len", Intrinsic::StrLen),
     ("str_as_bytes", Intrinsic::StrAsBytes),
-    ("str_from_utf8", Intrinsic::StrFromUtf8),
-    ("str_eq", Intrinsic::StrEq),
-    ("str_cmp", Intrinsic::StrCmp),
     ("f32_to_bits", Intrinsic::F32ToBits),
     ("f64_to_bits", Intrinsic::F64ToBits),
     ("char_from_u32", Intrinsic::CharFromU32),
@@ -153,7 +122,7 @@ mod tests {
                 assert_ne!(value, other_value);
             }
         }
-        assert_eq!(intrinsic("vec_push"), Some(Intrinsic::VecPush));
+        assert_eq!(intrinsic("vec_len"), Some(Intrinsic::VecLen));
         assert_eq!(intrinsic("nope"), None);
     }
 }

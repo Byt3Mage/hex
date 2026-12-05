@@ -76,7 +76,7 @@ impl State {
 /// The move errors in `body`, as diagnostics in the file of the source it
 /// was lowered from.
 pub fn check(db: &mut Db, body: &Body) -> Vec<Diagnostic> {
-    let instance = db.instances.get(body.instance).clone();
+    let instance = db.instances.get(body.instance);
     let owner = match instance.item {
         Item::Def(def) => def,
         Item::Closure(closure) => closure.owner,
@@ -216,26 +216,27 @@ impl Walk<'_> {
         }
     }
 
-    /// The part of `place` held by value: its local and the steps before
+    /// The part of a place held by value: its local and the steps before
     /// the first dereference or index, if it starts at a local.
-    fn held(place: &Place) -> Option<(Local, &[Proj])> {
-        let Base::Local(local) = place.base else { return None };
-        let end = place
-            .proj
+    fn held(base: Base, projs: &[Proj]) -> Option<(Local, &[Proj])> {
+        let Base::Local(local) = base else { return None };
+        let end = projs
             .iter()
             .position(|p| matches!(p, Proj::Deref | Proj::Index(_)))
-            .unwrap_or(place.proj.len());
-        Some((local, &place.proj[..end]))
+            .unwrap_or(projs.len());
+        Some((local, &projs[..end]))
     }
 
     /// Reading `place` needs every part it reaches to hold a value.
     fn read(&mut self, place: &Place, span: Span) {
-        for proj in place.proj.iter() {
-            if let Proj::Index(index) = proj {
-                self.read(&Place::local(*index), span);
-            }
-        }
-        let Some((local, path)) = Self::held(place) else { return };
+        let body = self.body;
+        self.read_path(place.base, body.projs(*place), span);
+    }
+
+    /// Reading the place at `base` followed by `projs`.
+    fn read_path(&mut self, base: Base, projs: &[Proj], span: Span) {
+        self.read_indices(projs, span);
+        let Some((local, path)) = Self::held(base, projs) else { return };
         let overlap = self
             .state
             .gone
@@ -251,18 +252,28 @@ impl Walk<'_> {
         }
     }
 
+    /// Reading the locals that index steps of `projs`.
+    fn read_indices(&mut self, projs: &[Proj], span: Span) {
+        for proj in projs {
+            if let Proj::Index(index) = proj {
+                self.read(&Place::local(*index), span);
+            }
+        }
+    }
+
     /// Moving out of `place` leaves its path without a value.
     fn take(&mut self, place: &Place, span: Span) {
         let local = match place.base {
             Base::Local(local) => local,
             Base::Const(_) => return self.report(span, MirErrorKind::MoveOutOfConst),
         };
-        match place.proj.iter().find(|p| matches!(p, Proj::Deref | Proj::Index(_))) {
+        let projs = self.body.projs(*place);
+        match projs.iter().find(|p| matches!(p, Proj::Deref | Proj::Index(_))) {
             Some(Proj::Deref) => self.report(span, MirErrorKind::MoveOutOfReference),
             Some(_) if self.body.local(local).kind == LocalKind::Temp => {}
             Some(_) => self.report(span, MirErrorKind::MoveOutOfElement),
             None => {
-                let path: Box<[Proj]> = place.proj.clone();
+                let path: Box<[Proj]> = projs.into();
                 if !self
                     .state
                     .gone
@@ -279,15 +290,12 @@ impl Walk<'_> {
     /// value. Writing through a reference or into an element only needs the
     /// reference or the container.
     fn assign(&mut self, place: &Place, span: Span) {
-        let Some((local, path)) = Self::held(place) else { return };
-        if path.len() < place.proj.len() {
-            let container = Place { base: place.base, proj: path.into() };
-            self.read(&container, span);
-            for proj in place.proj.iter() {
-                if let Proj::Index(index) = proj {
-                    self.read(&Place::local(*index), span);
-                }
-            }
+        let body = self.body;
+        let projs = body.projs(*place);
+        let Some((local, path)) = Self::held(place.base, projs) else { return };
+        if path.len() < projs.len() {
+            self.read_path(place.base, path, span);
+            self.read_indices(projs, span);
             return;
         }
         let whole_gone = self

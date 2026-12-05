@@ -24,10 +24,29 @@ fn shared(pointee: Pointee) -> Option<Coercion> {
 }
 
 #[test]
+fn trait_objects_upcast_to_listed_traits_and_supertraits() {
+    let (mut db, _, t) = probe(
+        "trait A {} trait B is type(A) {} trait C {}
+         fn probe(ab: &any(B, C), ba: &any(C, B), b: &any(B), a: &any(A), c: &any(C), bare: &any) {}",
+    );
+    let [ab, ba, b, a, c, bare] = t[..] else { unreachable!() };
+    // The traits of an `any` have one order: these are one type.
+    assert_eq!(ab, ba);
+    assert_eq!(coerced(&mut db, ab, b), Ok(shared(Pointee::Upcast)));
+    assert_eq!(coerced(&mut db, ab, a), Ok(shared(Pointee::Upcast)));
+    assert_eq!(coerced(&mut db, b, a), Ok(shared(Pointee::Upcast)));
+    assert_eq!(coerced(&mut db, ab, bare), Ok(shared(Pointee::Upcast)));
+    // Neither a trait the object does not have, nor a subtrait.
+    assert_eq!(coerced(&mut db, b, c), Err(Mismatch));
+    assert_eq!(coerced(&mut db, a, b), Err(Mismatch));
+    assert_eq!(coerced(&mut db, bare, a), Err(Mismatch));
+}
+
+#[test]
 fn references_coerce_to_slices_str_and_any() {
     let (mut db, _, t) = probe(
         "fn probe(arr: &[int; 3], arr_mut: &mut [int; 3], slice: &[int], slice_mut: &mut [int],
-                  vec: &Vec(int), vec_mut: &mut Vec(int), string: &String, string_mut: &mut String,
+                  v: &vec(int), v_mut: &mut vec(int), text: &string, text_mut: &mut string,
                   s: &str, eq: &any(Eq), bare: &any, n: &int, n_mut: &mut int, bytes: &[u8]) {}",
     );
     let [
@@ -35,10 +54,10 @@ fn references_coerce_to_slices_str_and_any() {
         arr_mut,
         slice,
         slice_mut,
-        vec,
-        vec_mut,
-        string,
-        string_mut,
+        v,
+        v_mut,
+        text,
+        text_mut,
         s,
         eq,
         bare,
@@ -58,27 +77,27 @@ fn references_coerce_to_slices_str_and_any() {
         coerced(&mut db, arr_mut, slice_mut),
         Ok(Some(Coercion::Ref { to_shared: false, pointee: Pointee::ArrayToSlice }))
     );
-    assert_eq!(coerced(&mut db, vec, slice), Ok(shared(Pointee::VecToSlice)));
+    assert_eq!(coerced(&mut db, v, slice), Ok(shared(Pointee::VecToSlice)));
     assert_eq!(
-        coerced(&mut db, vec_mut, slice_mut),
+        coerced(&mut db, v_mut, slice_mut),
         Ok(Some(Coercion::Ref { to_shared: false, pointee: Pointee::VecToSlice }))
     );
-    assert_eq!(coerced(&mut db, string, s), Ok(shared(Pointee::StringToStr)));
+    assert_eq!(coerced(&mut db, text, s), Ok(shared(Pointee::StringToStr)));
     assert_eq!(
-        coerced(&mut db, string_mut, s),
+        coerced(&mut db, text_mut, s),
         Ok(Some(Coercion::Ref { to_shared: true, pointee: Pointee::StringToStr }))
     );
     assert_eq!(coerced(&mut db, n, eq), Ok(shared(Pointee::ToAny)));
-    assert_eq!(coerced(&mut db, eq, bare), Ok(shared(Pointee::ForgetTraits)));
+    assert_eq!(coerced(&mut db, eq, bare), Ok(shared(Pointee::Upcast)));
     assert_eq!(
         coerced(&mut db, n_mut, n),
         Ok(Some(Coercion::Ref { to_shared: true, pointee: Pointee::Same }))
     );
     // A shared reference never becomes unique, element types must agree,
-    // and `Vec(int)` does not implement `Eq`.
+    // and `vec(int)` does not implement `Eq`.
     assert_eq!(coerced(&mut db, n, n_mut), Err(Mismatch));
     assert_eq!(coerced(&mut db, arr, bytes), Err(Mismatch));
-    assert_eq!(coerced(&mut db, vec, eq), Err(Mismatch));
+    assert_eq!(coerced(&mut db, v, eq), Err(Mismatch));
 }
 
 #[test]

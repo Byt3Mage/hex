@@ -31,7 +31,6 @@ use crate::{
     resolve::DefKind,
     sema::{
         display::show,
-        poly::Poly,
         tables::casts,
         ty::{Prim, TyId, TyKind},
     },
@@ -153,7 +152,7 @@ impl Verifier<'_> {
             self.error(format!("the base {:?} has no type", place.base));
             return None;
         };
-        for &proj in place.proj.iter() {
+        for &proj in self.body.projs(*place) {
             if let Proj::Index(index) = proj {
                 let int = self.db.types.prim(Prim::I64);
                 match self.body.locals.get(index.index()) {
@@ -260,7 +259,8 @@ impl Verifier<'_> {
             }
             Rvalue::Repeat(operand, count) => {
                 let elem = self.operand(operand)?;
-                Some(self.db.types.intern(TyKind::Array(elem, Poly::constant(*count as i64))))
+                let count = self.db.types.constant(*count as i64);
+                Some(self.db.types.intern(TyKind::Array(elem, count)))
             }
             Rvalue::Null(ty) => {
                 if !matches!(self.db.types.kind(*ty), TyKind::Optional(_)) {
@@ -304,7 +304,7 @@ impl Verifier<'_> {
     }
 
     fn no_payload(&mut self, place: &Place) {
-        if place.in_payload() {
+        if self.body.in_payload(*place) {
             self.error("borrows into a union's payload".to_string());
         }
     }
@@ -347,8 +347,10 @@ impl Verifier<'_> {
     }
 
     fn aggregate(&mut self, ty: TyId, operands: &[Operand]) -> Option<TyId> {
-        let expected: Vec<TyId> = match self.db.types.kind(ty).clone() {
-            TyKind::Array(elem, len) if len.as_constant() == Some(operands.len() as i64) => vec![elem; operands.len()],
+        let expected: Vec<TyId> = match self.db.types.kind(ty) {
+            TyKind::Array(elem, len) if self.db.types.poly(len).as_constant() == Some(operands.len() as i64) => {
+                vec![elem; operands.len()]
+            }
             _ => match types::fields(self.db, ty) {
                 Some((fields, false)) if fields.len() == operands.len() => fields,
                 _ => {
@@ -369,15 +371,15 @@ impl Verifier<'_> {
             Callee::Fn(id) => instance::signature(self.db, *id),
             Callee::Value(function) => {
                 let function_ty = self.operand(function)?;
-                match self.db.types.kind(function_ty).clone() {
-                    TyKind::Fn { params, ret } => (params, ret),
+                match self.db.types.kind(function_ty) {
+                    TyKind::Fn { params, ret } => (self.db.types.list(params).into(), ret),
                     _ => return self.wrong("calls a value of type", function_ty),
                 }
             }
             Callee::Dynamic { object, .. } => {
                 let object_ty = self.operand(object)?;
                 let is_any = match self.db.types.kind(object_ty) {
-                    TyKind::Ref { to, .. } => matches!(self.db.types.kind(*to), TyKind::Any(_)),
+                    TyKind::Ref { to, .. } => matches!(self.db.types.kind(to), TyKind::Any(_)),
                     _ => false,
                 };
                 if !is_any {
@@ -403,7 +405,7 @@ impl Verifier<'_> {
     }
 
     fn is_prim(&self, ty: TyId, prim: Prim) -> bool {
-        self.db.types.kind(ty) == &TyKind::Prim(prim)
+        self.db.types.kind(ty) == TyKind::Prim(prim)
     }
 
     fn is_int(&self, ty: TyId) -> bool {
@@ -417,7 +419,7 @@ impl Verifier<'_> {
     fn is_enum(&self, ty: TyId) -> bool {
         match self.db.types.kind(ty) {
             TyKind::Enum { .. } => true,
-            TyKind::Named { def, .. } => self.db.def(*def).kind == DefKind::Enum,
+            TyKind::Named { def, .. } => self.db.def(def).kind == DefKind::Enum,
             _ => false,
         }
     }
@@ -427,7 +429,7 @@ impl Verifier<'_> {
     fn is_comparable(&self, ty: TyId) -> bool {
         match self.db.types.kind(ty) {
             TyKind::Prim(prim) => !matches!(prim, Prim::Void | Prim::Never | Prim::Str),
-            TyKind::Raw(_) => true,
+            TyKind::Raw(_) | TyKind::Type(_) => true,
             _ => self.is_enum(ty),
         }
     }

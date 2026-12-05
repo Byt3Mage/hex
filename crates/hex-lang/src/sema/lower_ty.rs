@@ -19,10 +19,10 @@ use super::{
     items,
     poly::{Poly, PolyOp},
     predicates,
-    ty::{Arg, Field, GenericId, Prim, TraitRef, TyId, TyKind},
+    ty::{Arg, Field, GenericId, List, Prim, TraitRef, TyId, TyKind},
 };
 use crate::{
-    comptime::{self, InType, TypeValue},
+    comptime::{InType, TypeValue},
     db::{Db, ParsedFile},
     diagnostics::Diagnostic,
     mir::instance::{Instance, InstanceId, Item},
@@ -101,7 +101,7 @@ impl<'db> Lower<'db> {
             ExprKind::Paren(inner) => self.ty(*inner),
             ExprKind::Name(_) | ExprKind::SelfType => self.named(expr, &[]),
             ExprKind::Path { base, name } => self.path(expr, *base, *name),
-            ExprKind::Call { callee, inferred: None, args } => self.named(*callee, args),
+            ExprKind::Call { callee, inferred: None, args } => self.named(*callee, parsed.ast.list(*args)),
             ExprKind::Unary { op, operand } => {
                 let make: fn(TyId) -> TyKind = match op {
                     UnOp::Ref => |to| TyKind::Ref { mutable: false, to },
@@ -114,31 +114,36 @@ impl<'db> Lower<'db> {
                 self.intern(make(inner))
             }
             ExprKind::Array(elems) if elems.len() == 1 => {
-                let elem = self.ty(elems[0]);
+                let elem = self.ty(parsed.ast.list(*elems)[0]);
                 self.intern(TyKind::Slice(elem))
             }
             ExprKind::ArrayRepeat { elem, len } => {
                 let elem = self.ty(*elem);
                 let len = self.value(*len).unwrap_or_else(|| Poly::constant(0));
+                let len = self.db.types.intern_poly(len);
                 self.intern(TyKind::Array(elem, len))
             }
             ExprKind::FnType { params, ret } => {
-                let params = params.iter().map(|&p| self.ty(p)).collect();
+                let params: Vec<TyId> = parsed.ast.list(*params).iter().map(|&p| self.ty(p)).collect();
+                let params = self.db.types.intern_list(&params);
                 let ret = match ret {
                     Some(ret) => self.ty(*ret),
                     None => self.db.types.prim(Prim::Void),
                 };
                 self.intern(TyKind::Fn { params, ret })
             }
-            ExprKind::StructType { fields } => self.record(fields, false),
-            ExprKind::UnionType { fields } => self.record(fields, true),
+            ExprKind::StructType { fields } => self.record(parsed.ast.list(*fields), false),
+            ExprKind::UnionType { fields } => self.record(parsed.ast.list(*fields), true),
             ExprKind::EnumType { backing, variants } => {
-                let (backing, variants) = self.enum_parts(*backing, variants);
-                self.intern(TyKind::Enum { backing, variants: variants.into() })
+                let (backing, variants) = self.enum_parts(*backing, parsed.ast.list(*variants));
+                let variants = self.db.types.intern_list(&variants);
+                self.intern(TyKind::Enum { backing, variants })
             }
             ExprKind::TypeType { bounds } => {
-                let bounds = self.bounds(bounds.as_deref().unwrap_or(&[]));
-                self.intern(TyKind::Type(bounds.into()))
+                let bounds = self.bounds(parsed.ast.list_or_empty(*bounds));
+                let bounds: Vec<_> = bounds.into_iter().map(|b| self.db.types.intern_trait_ref(b)).collect();
+                let bounds = self.db.types.intern_list(&bounds);
+                self.intern(TyKind::Type(bounds))
             }
             ExprKind::Builtin { name, .. } if self.db.name(name.name) == "typeof" => match self.typeofs.get(&expr) {
                 Some(&ty) => ty,
@@ -155,7 +160,7 @@ impl<'db> Lower<'db> {
     }
 
     /// A name used as a type, possibly applied to arguments: `int`, `T`,
-    /// `Self`, `Vec(int)`, `any(Draw)`.
+    /// `Self`, `vec(int)`, `any(Draw)`.
     fn named(&mut self, name: ExprId, args: &[ExprId]) -> TyId {
         let Some(&res) = self.res.names.get(&name) else {
             // Unresolved names were already reported by name resolution.
@@ -163,17 +168,18 @@ impl<'db> Lower<'db> {
         };
         if let Res::Builtin(Builtin::Any) = res {
             let traits = self.bounds(args);
-            return self.intern(TyKind::Any(traits.into()));
+            let traits = super::traits::object_traits(self.db, traits);
+            return self.intern(TyKind::Any(traits));
         }
         if let Res::Def(def) = res
             && matches!(self.db.def(def).kind, DefKind::Struct | DefKind::Union | DefKind::Enum)
         {
             let args = self.args(name, def, args);
             let at = (self.file, self.parsed.ast[name].span);
-            if let Some(failed) = predicates::check(self.db, def, &args, Some(at)) {
+            if let Some(failed) = predicates::check(self.db, def, args, Some(at)) {
                 self.diagnostics.push(failed);
             }
-            return self.intern(TyKind::Named { def, args: args.into() });
+            return self.intern(TyKind::Named { def, args });
         }
         if let Res::Def(def) = res
             && self.db.def(def).kind == DefKind::Fn
@@ -227,22 +233,24 @@ impl<'db> Lower<'db> {
             let arg = match param.is_type(self.db) {
                 true => Arg::Ty(self.ty(arg)),
                 false => match self.value(arg) {
-                    Some(value) => Arg::Value(value),
+                    Some(value) => Arg::Value(self.db.types.intern_poly(value)),
                     None => return TyId::ERROR,
                 },
             };
             lowered.push(arg);
         }
-        let generic = lowered.iter().any(|arg| match arg {
-            Arg::Ty(ty) => self.db.types.mentions_params(*ty),
-            Arg::Value(value) => value.mentions(&|_| true),
+        let generic = lowered.iter().any(|&arg| match arg {
+            Arg::Ty(ty) => self.db.types.mentions_params(ty),
+            Arg::Value(value) => self.db.types.poly(value).mentions(&|_| true),
         });
         // Arguments that depend on generic parameters have no values yet:
         // the call is kept, and runs once a substitution gives them.
         if generic {
-            return self.intern(TyKind::Call { def, args: lowered.into() });
+            let args = self.db.types.intern_list(&lowered);
+            return self.intern(TyKind::Call { def, args });
         }
-        let instance = Instance { item: Item::Def(def), args: lowered.into() };
+        let args = self.db.types.intern_list(&lowered);
+        let instance = Instance { item: Item::Def(def), args };
         let id = self.db.instances.intern(instance);
         self.computed_type(name, id)
     }
@@ -263,13 +271,13 @@ impl<'db> Lower<'db> {
         let id = self
             .db
             .instances
-            .intern(Instance { item: Item::Def(def), args: Box::new([]) });
+            .intern(Instance { item: Item::Def(def), args: List::EMPTY });
         self.computed_type(name, id)
     }
 
     /// The type the instance `id` computes, for the type written at `at`.
     fn computed_type(&mut self, at: ExprId, id: InstanceId) -> TyId {
-        match comptime::type_value(self.db, id) {
+        match self.db.type_value(id) {
             TypeValue::Type(ty) => ty,
             TypeValue::Failed(Some(diagnostic)) => {
                 if !self.diagnostics.contains(&diagnostic) {
@@ -289,25 +297,26 @@ impl<'db> Lower<'db> {
 
     /// The arguments of the named type or trait `def`, checked against its
     /// generic parameters.
-    fn args(&mut self, at: ExprId, def: DefId, args: &[ExprId]) -> Vec<Arg> {
+    fn args(&mut self, at: ExprId, def: DefId, args: &[ExprId]) -> List<Arg> {
         let generics = self.db.generics(def);
         if generics.params.len() != args.len() {
             let name = self.text(at);
             let (expected, found) = (generics.params.len(), args.len());
             self.fail(at, SemaErrorKind::WrongArgCount { name, expected, found });
-            return Vec::new();
+            return List::EMPTY;
         }
-        let mut out = Vec::with_capacity(args.len());
+        let mark = self.db.types.begin();
         for (param, &arg) in generics.params.iter().zip(args) {
-            match param.is_type(self.db) {
-                true => out.push(Arg::Ty(self.ty(arg))),
+            let arg = match param.is_type(self.db) {
+                true => Arg::Ty(self.ty(arg)),
                 false => {
                     let value = self.value(arg).unwrap_or_else(|| Poly::constant(0));
-                    out.push(Arg::Value(value));
+                    Arg::Value(self.db.types.intern_poly(value))
                 }
-            }
+            };
+            self.db.types.push(arg);
         }
-        out
+        self.db.types.finish(mark)
     }
 
     /// `Self` inside the struct, union, enum, trait or impl `owner`.
@@ -320,7 +329,8 @@ impl<'db> Lower<'db> {
             DefKind::Impl => self.db.impl_header(owner).self_ty,
             _ => {
                 let args = items::own_args(self.db, owner);
-                self.intern(TyKind::Named { def: owner, args: args.into() })
+                let args = self.db.types.intern_list(&args);
+                self.intern(TyKind::Named { def: owner, args })
             }
         }
     }
@@ -342,9 +352,9 @@ impl<'db> Lower<'db> {
         if of == TyId::ERROR {
             return of;
         }
-        if let TyKind::Param(param) = *self.db.types.kind(of) {
+        if let TyKind::Param(param) = self.db.types.kind(of) {
             let bounds = items::param_bounds(self.db, param);
-            if let Some((item, args)) = items::find_assoc(self.db, &bounds, of, name.name) {
+            if let Some((item, args)) = items::find_assoc(self.db, bounds, of, name.name) {
                 return self.intern(TyKind::Assoc { of, args, item });
             }
         }
@@ -357,7 +367,8 @@ impl<'db> Lower<'db> {
     /// no type has type `void`.
     fn record(&mut self, decls: &[FieldDecl], union: bool) -> TyId {
         let fields = self.fields(decls);
-        self.intern(TyKind::Record { union, fields: fields.into() })
+        let fields = self.db.types.intern_list(&fields);
+        self.intern(TyKind::Record { union, fields })
     }
 
     /// The fields of a struct or union, named or positional, with duplicate
@@ -442,7 +453,7 @@ impl<'db> Lower<'db> {
     /// The value of the constant `def`, named by `expr` inside a type.
     /// It is computed at compile time; see `comptime::const_in_type`.
     fn constant(&mut self, expr: ExprId, def: DefId) -> Option<Poly> {
-        match comptime::const_in_type(self.db, def) {
+        match self.db.const_in_type(def) {
             InType::Value(value) => Some(Poly::constant(value)),
             // Reported with the constant.
             InType::Failed => None,
@@ -551,8 +562,8 @@ impl<'db> Lower<'db> {
         let parsed = self.ast();
         let (name, args): (ExprId, &[ExprId]) = match &parsed.ast[expr].kind {
             ExprKind::Paren(inner) => return self.trait_ref(*inner),
-            ExprKind::FnType { params, ret } => return self.call_sugar(params, *ret),
-            ExprKind::Call { callee, inferred: None, args } => (*callee, args),
+            ExprKind::FnType { params, ret } => return self.call_sugar(parsed.ast.list(*params), *ret),
+            ExprKind::Call { callee, inferred: None, args } => (*callee, parsed.ast.list(*args)),
             ExprKind::Name(_) | ExprKind::Path { .. } => (expr, &[]),
             ExprKind::Error => return None,
             _ => {
@@ -564,7 +575,7 @@ impl<'db> Lower<'db> {
         match self.res.names.get(&name) {
             Some(&Res::Def(def)) if self.db.def(def).kind == DefKind::Trait => {
                 let args = self.args(name, def, args);
-                Some(TraitRef { def, args: args.into(), assoc: Box::new([]) })
+                Some(TraitRef { def, args, assoc: List::EMPTY })
             }
             None => None,
             Some(_) => {
@@ -584,15 +595,16 @@ impl<'db> Lower<'db> {
             .enumerate()
             .map(|(i, &p)| (Field::Index(i as u32), self.ty(p)))
             .collect();
-        let args = self.intern(TyKind::Record { union: false, fields: fields.into() });
+        let fields = self.db.types.intern_list(&fields);
+        let args = self.intern(TyKind::Record { union: false, fields });
         let ret = match ret {
             Some(ret) => self.ty(ret),
             None => self.db.types.prim(Prim::Void),
         };
         Some(TraitRef {
             def: call,
-            args: Box::new([Arg::Ty(args)]),
-            assoc: Box::new([(output, ret)]),
+            args: self.db.types.intern_list(&[Arg::Ty(args)]),
+            assoc: self.db.types.intern_list(&[(output, ret)]),
         })
     }
 }

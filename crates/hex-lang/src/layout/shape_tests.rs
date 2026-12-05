@@ -73,7 +73,7 @@ fn structs_mark_their_pointer_words() {
 fn unions_and_optionals_name_each_variants_shape() {
     let (mut db, _, tys) = probe(
         "union U { r: &int, n: int }
-         fn probe(u: U, o: ?Vec(int), p: ?&int) {}",
+         fn probe(u: U, o: ?vec(int), p: ?&int) {}",
     );
     let mut shapes = Shapes::default();
     let ids: Vec<ShapeId> = tys.iter().map(|&ty| shapes.of(&mut db, ty)).collect();
@@ -96,7 +96,7 @@ fn unions_and_optionals_name_each_variants_shape() {
     assert_eq!((unions[0].tag, unions[0].payload), (0, 8));
     assert_eq!(*shape_of(unions[0].variants[0]), reference);
     assert_eq!(unions[0].variants[1], ShapeId::LEAF);
-    // `?Vec(int)` is a tagged union of `null` and the vector.
+    // `?vec(int)` is a tagged union of `null` and the vector.
     let Shape::Struct { unions, .. } = shape_of(ids[1]) else {
         panic!("a tagged optional is a struct shape")
     };

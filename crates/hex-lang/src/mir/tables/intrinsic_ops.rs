@@ -3,14 +3,18 @@
 //! interpreter and the back ends never see it. Every other intrinsic stays an `Rvalue::Intrinsic`, which
 //! the interpreter and each back end implement.
 //!
-//! # How to add a row
+//! # How to add an intrinsic here
 //!
-//! When a new intrinsic is just a MIR operation on its arguments in order,
-//! or a constant computed from its type argument, add a row naming the
-//! intrinsic and the operation. Nothing else changes.
+//! `op` names every intrinsic. When a new one is just a MIR operation on
+//! its arguments in order, or a constant computed from its type argument,
+//! give it an arm with that operation; otherwise add it to the
+//! `Runtime` arm.
 
 use crate::{
-    mir::stmt::{BinOp, UnOp},
+    mir::{
+        Trap,
+        stmt::{BinOp, UnOp},
+    },
     sema::tables::intrinsics::Intrinsic,
 };
 
@@ -29,25 +33,49 @@ pub enum IntrinsicOp {
     SizeOf,
     /// The alignment in bytes of the type argument, a constant `int`.
     AlignOf,
+    /// The length of the slice or `str` the one argument refers to.
+    Len,
+    /// The trap, which always happens.
+    Trap(Trap),
     /// An operation of its own, kept as `Rvalue::Intrinsic`.
     Runtime,
 }
 
-#[rustfmt::skip]
-const OPS: &[(Intrinsic, IntrinsicOp)] = &[
-    (Intrinsic::WrappingAdd, IntrinsicOp::Binary(BinOp::Add)),
-    (Intrinsic::WrappingSub, IntrinsicOp::Binary(BinOp::Sub)),
-    (Intrinsic::WrappingMul, IntrinsicOp::Binary(BinOp::Mul)),
-    (Intrinsic::WrappingNeg, IntrinsicOp::Unary(UnOp::Neg)),
-    (Intrinsic::TypeInfo,    IntrinsicOp::TypeInfo),
-    (Intrinsic::TypeName,    IntrinsicOp::TypeName),
-    (Intrinsic::SizeOf,      IntrinsicOp::SizeOf),
-    (Intrinsic::AlignOf,     IntrinsicOp::AlignOf),
-];
-
-/// What a call of `which` lowers to.
+/// What a call of `which` lowers to. The match names every intrinsic, so
+/// a new one does not compile until this stage says what it is.
 pub fn op(which: Intrinsic) -> IntrinsicOp {
-    OPS.iter()
-        .find(|(intrinsic, _)| *intrinsic == which)
-        .map_or(IntrinsicOp::Runtime, |&(_, op)| op)
+    match which {
+        Intrinsic::WrappingAdd => IntrinsicOp::Binary(BinOp::Add),
+        Intrinsic::WrappingSub => IntrinsicOp::Binary(BinOp::Sub),
+        Intrinsic::WrappingMul => IntrinsicOp::Binary(BinOp::Mul),
+        Intrinsic::WrappingNeg => IntrinsicOp::Unary(UnOp::Neg),
+        Intrinsic::TypeInfo => IntrinsicOp::TypeInfo,
+        Intrinsic::TypeName => IntrinsicOp::TypeName,
+        Intrinsic::SizeOf => IntrinsicOp::SizeOf,
+        Intrinsic::AlignOf => IntrinsicOp::AlignOf,
+        Intrinsic::SliceLen | Intrinsic::StrLen => IntrinsicOp::Len,
+        Intrinsic::OutOfBounds => IntrinsicOp::Trap(Trap::OutOfBounds),
+        Intrinsic::CharBoundary => IntrinsicOp::Trap(Trap::CharBoundary),
+        // The types are never called; the rest are operations of their own.
+        Intrinsic::Vec
+        | Intrinsic::String
+        | Intrinsic::Alloc
+        | Intrinsic::Replace
+        | Intrinsic::Swap
+        | Intrinsic::Copy
+        | Intrinsic::AnyTypeInfo
+        | Intrinsic::AnyRef
+        | Intrinsic::AnyMut
+        | Intrinsic::AllocN
+        | Intrinsic::Read
+        | Intrinsic::StrUnchecked
+        | Intrinsic::VecLen
+        | Intrinsic::VecCapacity
+        | Intrinsic::VecIsEmpty
+        | Intrinsic::StringLen
+        | Intrinsic::StrAsBytes
+        | Intrinsic::F32ToBits
+        | Intrinsic::F64ToBits
+        | Intrinsic::CharFromU32 => IntrinsicOp::Runtime,
+    }
 }

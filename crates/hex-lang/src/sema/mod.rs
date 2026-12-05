@@ -5,6 +5,7 @@
 //! Modules, in the order data flows through them:
 //!
 //! - `ty`: the type representation (`TyKind`, interned as `TyId`).
+//! - `intern`: storage that keeps each distinct value or list once.
 //! - `poly`: integer polynomials for array lengths and const arguments.
 //! - `lower_ty`: types written in the source, turned into `TyId`s.
 //! - `items`: the signature queries (generics, functions, types, traits,
@@ -14,10 +15,13 @@
 //! - `impls`: the impl table, and the checks on each impl.
 //! - `traits`: whether a type implements a trait, the `Copy` rule, and
 //!   what associated types stand for.
+//! - `objects`: which trait methods a trait object can call, and when an
+//!   `any(..)` implements a trait itself.
 //! - `infer`: inference variables and unification, for checking bodies.
 //! - `coerce`: the implicit conversions at places with an expected type.
-//! - `check`: body checking, which fills in a `thir::TypedBody`.
-//! - `thir`: the typed body: tables keyed by the body's AST nodes.
+//! - `check`: body checking, which builds a body's typed tree, `thir::Thir`.
+//! - `thir`: the typed tree of a body, which MIR lowering reads.
+//! - `thir_fmt`: typed trees as text, for tests and debugging.
 //! - `exhaust`: whether patterns cover every value of a type.
 //! - `tables`: the language facts kept as rows (intrinsics, special
 //!   builtins, attributes, the traits the compiler implements itself,
@@ -32,13 +36,16 @@ pub mod errors;
 pub mod exhaust;
 pub mod impls;
 pub mod infer;
+pub mod intern;
 pub mod items;
 pub mod lower_ty;
+pub mod objects;
 pub mod poly;
 pub mod predicates;
 pub mod subst;
 pub mod tables;
 pub mod thir;
+pub mod thir_fmt;
 pub mod traits;
 pub mod ty;
 
@@ -50,5 +57,7 @@ mod conversions_tests;
 mod items_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+mod thir_tests;
 #[cfg(test)]
 mod traits_tests;

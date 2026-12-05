@@ -373,7 +373,7 @@ fn verify_parts(raw: &RawModule<'_>, scratch: &mut [u32]) -> Result<(), VerifyEr
     }
 
     for (ei, e) in raw.exports.iter().enumerate() {
-        match raw.functions.get(e.function as usize) {
+        match raw.functions.get(e.func as usize) {
             Some(f) if !matches!(f.ty, FnType::Extern { .. }) => {}
             _ => return fail(None, None, VerifyErrorKind::Export(ei)),
         }

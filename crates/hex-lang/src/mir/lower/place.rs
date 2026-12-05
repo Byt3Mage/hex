@@ -1,77 +1,117 @@
-//! Places: locals, constants, fields, elements and dereferences,
-//! and the reads that are not places: union fields, `?.` and `!`.
+//! Places: locals, constants, fields, elements and dereferences, and the
+//! reads that are not places: union fields, slices, `?.` chains, `or` on
+//! optionals, and `!`.
 //!
-//! Field access and indexing look through any references in front of the
-//! base, as the checker recorded. Indexing checks the index against the
-//! length first and traps with `out_of_bounds`; the index is compared as
-//! unsigned, so a negative index fails the same check.
+//! Every reference looked through is a `Deref` node of its own, so a place
+//! is built one projection per node. Indexing checks the index against the
+//! length first and traps with `out_of_bounds`, unless the checker knows
+//! the index fits; the index is compared as unsigned, so a negative index
+//! fails the same check. A `vec` is indexed through its buffer, checked
+//! against its length: `v[i]` is `(*v.buf)[i]` once `i < v.len`.
 
 use super::Lowerer;
 use crate::{
     mir::{
+        Trap,
+        builder::Builder,
         instance::{self, Instance, InstanceId, Item},
         operand::Operand,
         place::{Place, Proj},
         stmt::{BinOp, Rvalue},
-        tables::traps::Trap,
     },
     resolve::{DefId, DefKind},
     sema::{
         coerce::Coercion,
         tables::casts::Cast,
-        ty::{Prim, TyId, TyKind},
+        thir::{TExprId, TExprKind},
+        ty::{List, Prim, TyKind},
     },
-    syntax::ast::*,
 };
 
+/// The fields of the core `vec(T)`: its buffer, whose length is the
+/// capacity, and the number of elements in use.
+const VEC_BUF: u32 = 0;
+const VEC_LEN: u32 = 1;
+
 impl Lowerer<'_> {
-    /// The place `expr` names, or a temporary holding its value when it
-    /// names none. The value is the expression's own, before coercion.
-    pub(super) fn place(&mut self, expr: ExprId) -> Place {
-        let parsed = self.parsed.clone();
-        if !self.is_place(expr) {
-            let ty = self.ty(expr);
-            let temp = self.b.temp(ty);
-            self.value_into(&temp, expr);
-            return temp;
-        }
-        match &parsed.ast[expr].kind {
-            ExprKind::Name(_) | ExprKind::Path { .. } => self.name_place(expr),
-            ExprKind::Paren(inner) => self.place(*inner),
-            ExprKind::Field { base, .. } => {
-                let access = self.t().fields[&expr];
-                let base = self.place(*base);
-                derefs(base, access.derefs).project(Proj::Field(access.index))
+    /// Whether `node` names a location that can be read, written or
+    /// borrowed where it is.
+    pub(super) fn is_place(&self, node: TExprId) -> bool {
+        matches!(
+            self.thir[node].kind,
+            TExprKind::Local(_)
+                | TExprKind::Const(_)
+                | TExprKind::Field { .. }
+                | TExprKind::Deref(_)
+                | TExprKind::Index { .. }
+                | TExprKind::Present(_)
+                | TExprKind::Chained
+        )
+    }
+
+    /// The place `node` names, or a temporary holding its value when it
+    /// names none.
+    pub(super) fn place(&mut self, node: TExprId) -> Place {
+        match self.thir[node].kind {
+            TExprKind::Local(local) => self.local(local),
+            TExprKind::Const(def) => {
+                let id = self.const_instance(def);
+                Place::constant(id)
             }
-            ExprKind::Index { base, index } => self.element(*base, *index),
-            ExprKind::Unary { op: UnOp::Deref, operand } => self.place(*operand).project(Proj::Deref),
-            ExprKind::Builtin { args, .. } => self.field_builtin_place(expr, args[0]),
-            _ => unreachable!("`is_place` names every place expression"),
+            TExprKind::Field { base, index } => {
+                let base = self.place(base);
+                self.project(base, Proj::Field(index))
+            }
+            TExprKind::Deref(pointer) => {
+                let pointer = self.place(pointer);
+                self.project(pointer, Proj::Deref)
+            }
+            TExprKind::Index { base, index, checked } => self.element(base, index, checked),
+            TExprKind::Present(optional) => {
+                let optional = self.place(optional);
+                self.project(optional, Proj::Present)
+            }
+            TExprKind::Chained => *self.chained.last().expect("`Chained` is inside a `?.` chain"),
+            _ => {
+                let ty = self.ty(node);
+                let temp = self.b.temp(ty);
+                self.expr_into(&temp, node);
+                temp
+            }
         }
     }
 
-    /// `base[index]` for an integer index, after the bounds check.
-    fn element(&mut self, base: ExprId, index: ExprId) -> Place {
-        let base_ty = self.ty(base);
-        let (_, refs) = self.strip_refs(base_ty);
-        let base = derefs(self.place(base), refs);
+    /// `base[index]`, after the bounds check when `checked`.
+    fn element(&mut self, base: TExprId, index: TExprId, checked: bool) -> Place {
+        let base = self.place(base);
         let index = self.operand(index);
-        self.check_index(&base, index.clone(), false);
+        let (items, len) = self.items(base);
+        if checked {
+            self.check_below(index.clone(), len, false);
+        }
         let at = self.b.index_local(self.db, index);
-        base.project(Proj::Index(at))
+        self.project(items, Proj::Index(at))
     }
 
-    /// Traps unless `index` is below the length of `base`, or at most the
-    /// length when `inclusive`, comparing as unsigned.
-    pub(super) fn check_index(&mut self, base: &Place, index: Operand, inclusive: bool) {
+    /// The elements of the array, slice or `vec` at `base`, and how many
+    /// are in use: a `vec`'s buffer and its length.
+    pub(super) fn items(&mut self, base: Place) -> (Place, Operand) {
+        let ty = self.place_ty(&base);
+        if let TyKind::Named { def, .. } = self.db.types.kind(ty)
+            && crate::mir::types::is_vec(self.db, def)
+        {
+            let len = Operand::Copy(self.project(base, Proj::Field(VEC_LEN)));
+            let buf = self.project(base, Proj::Field(VEC_BUF));
+            return (self.project(buf, Proj::Deref), len);
+        }
         let int = self.prim(Prim::I64);
-        let len = Operand::Copy(self.b.temp_of(int, Rvalue::Len(base.clone())));
-        self.check_below(index, len, inclusive);
+        let len = Operand::Copy(self.b.temp_of(int, Rvalue::Len(base)));
+        (base, len)
     }
 
     /// Traps unless `value < limit`, or `value <= limit` when `inclusive`,
     /// both `int`s compared as unsigned.
-    pub(super) fn check_below(&mut self, value: Operand, limit: Operand, inclusive: bool) {
+    fn check_below(&mut self, value: Operand, limit: Operand, inclusive: bool) {
         let (uint, bool_ty) = (self.prim(Prim::U64), self.prim(Prim::Bool));
         let value = Operand::Copy(self.b.temp_of(uint, Rvalue::Cast(Cast::IntToInt, value, uint)));
         let limit = Operand::Copy(self.b.temp_of(uint, Rvalue::Cast(Cast::IntToInt, limit, uint)));
@@ -80,85 +120,115 @@ impl Lowerer<'_> {
         self.b.check(fits, true, Trap::OutOfBounds);
     }
 
-    /// `ty` with every reference in front looked through, and how many.
-    pub(super) fn strip_refs(&mut self, ty: TyId) -> (TyId, u32) {
-        let mut ty = ty;
-        let mut count = 0;
-        while let TyKind::Ref { to, .. } = *self.db.types.kind(ty) {
-            ty = to;
-            count += 1;
-        }
-        (ty, count)
+    /// `&base[start..end]` or `&mut ...`: the elements from `start` up to
+    /// before `end`, the start and the length when missing. Traps unless
+    /// `start <= end <= len`.
+    pub(super) fn slice_into(
+        &mut self,
+        dest: &Place,
+        base: TExprId,
+        start: Option<TExprId>,
+        end: Option<TExprId>,
+        mutable: bool,
+    ) {
+        let base = self.place(base);
+        let (base, len) = self.items(base);
+        let start = match start {
+            Some(start) => self.operand(start),
+            None => Builder::int(self.db, 0),
+        };
+        let end = match end {
+            Some(end) => self.operand(end),
+            None => len.clone(),
+        };
+        self.check_below(start.clone(), end.clone(), true);
+        self.check_below(end.clone(), len, true);
+        self.b
+            .assign(*dest, Rvalue::SubSlice { mutable, place: base, start, end });
     }
 
-    /// A union field read `u.a`: the payload as an optional when `a` is the
-    /// active variant, `null` otherwise.
-    pub(super) fn union_field_into(&mut self, dest: &Place, expr: ExprId, base: ExprId) {
-        let access = self.t().fields[&expr];
-        let union = derefs(self.matched_place(base), access.derefs);
-        self.payload_into(dest, union, access.index);
+    /// Whether the union at `union` holds variant `index`, as a `bool`.
+    pub(super) fn is_variant(&mut self, union: Place, index: u32) -> Operand {
+        let (u32_ty, bool_ty) = (self.prim(Prim::U32), self.prim(Prim::Bool));
+        let active = Operand::Copy(self.b.temp_of(u32_ty, Rvalue::VariantIndex(union)));
+        let wanted = Builder::scalar(self.db, Prim::U32, u64::from(index));
+        Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Binary(BinOp::Eq, active, wanted)))
     }
 
     /// Writes the payload of variant `index` of the union at `union` to
     /// `dest` as an optional, or `null` when another variant is active.
     pub(super) fn payload_into(&mut self, dest: &Place, union: Place, index: u32) {
-        let (u32_ty, bool_ty) = (self.prim(Prim::U32), self.prim(Prim::Bool));
         let optional = self.place_ty(dest);
-        let TyKind::Optional(payload_ty) = *self.db.types.kind(optional) else {
+        let TyKind::Optional(payload_ty) = self.db.types.kind(optional) else {
             unreachable!("a union field reads as an optional")
         };
-        let active = Operand::Copy(self.b.temp_of(u32_ty, Rvalue::VariantIndex(union.clone())));
-        let wanted = crate::mir::builder::Builder::scalar(self.db, Prim::U32, u64::from(index));
-        let is_it = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Binary(BinOp::Eq, active, wanted)));
+        let is_it = self.is_variant(union, index);
         let join = self.b.body.add_block();
         let (_, other) = self.b.branch(is_it);
-        let payload = self.read(union.project(Proj::Payload(index)), payload_ty);
+        let payload = self.project(union, Proj::Payload(index));
+        let payload = self.read(payload, payload_ty);
         self.b
-            .assign(dest.clone(), Rvalue::Coerce(Coercion::WrapOptional, payload, optional));
+            .assign(*dest, Rvalue::Coerce(Coercion::WrapOptional, payload, optional));
         self.b.goto(join);
         self.b.switch_to(other);
-        self.b.assign(dest.clone(), Rvalue::Null(optional));
+        self.b.assign(*dest, Rvalue::Null(optional));
         self.b.goto(join);
     }
 
-    /// `base?.name`: the field of the optional's value, as an optional, or
-    /// `null`. A union field is already an optional and is not wrapped
-    /// again.
-    pub(super) fn opt_field_into(&mut self, dest: &Place, expr: ExprId, base: ExprId) {
-        let access = self.t().fields[&expr];
+    /// `base?.rest`: `then`, with `Chained` naming the value inside the
+    /// optional `base` where it is, made optional unless it already is
+    /// (`flatten`); or `null` when `base` is.
+    pub(super) fn opt_chain_into(&mut self, dest: &Place, base: TExprId, then: TExprId, flatten: bool) {
         let bool_ty = self.prim(Prim::Bool);
         let optional = self.matched_place(base);
         let result_ty = self.place_ty(dest);
-        let present = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::IsPresent(optional.clone())));
+        let present = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::IsPresent(optional)));
         let join = self.b.body.add_block();
         let (_, absent) = self.b.branch(present);
-        let inner = derefs(optional.project(Proj::Present), access.derefs);
-        match access.union {
-            true => self.payload_into(dest, inner, access.index),
+        let inner = self.project(optional, Proj::Present);
+        self.chained.push(inner);
+        match flatten {
+            true => self.expr_into(dest, then),
             false => {
-                let field = inner.project(Proj::Field(access.index));
-                let field_ty = self.place_ty(&field);
-                let value = self.read(field, field_ty);
+                let value = self.operand(then);
                 self.b
-                    .assign(dest.clone(), Rvalue::Coerce(Coercion::WrapOptional, value, result_ty));
+                    .assign(*dest, Rvalue::Coerce(Coercion::WrapOptional, value, result_ty));
             }
         }
+        self.chained.pop();
         self.b.goto(join);
         self.b.switch_to(absent);
-        self.b.assign(dest.clone(), Rvalue::Null(result_ty));
+        self.b.assign(*dest, Rvalue::Null(result_ty));
+        self.b.goto(join);
+    }
+
+    /// `opt or value`: the optional's value, or `value` when it is `null`.
+    pub(super) fn or_else_into(&mut self, dest: &Place, lhs: TExprId, rhs: TExprId) {
+        let bool_ty = self.prim(Prim::Bool);
+        let optional = self.matched_place(lhs);
+        let present = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::IsPresent(optional)));
+        let join = self.b.body.add_block();
+        let (_, absent) = self.b.branch(present);
+        let inner = self.project(optional, Proj::Present);
+        let ty = self.place_ty(&inner);
+        let value = self.read(inner, ty);
+        self.b.assign(*dest, Rvalue::Use(value));
+        self.b.goto(join);
+        self.b.switch_to(absent);
+        self.expr_into(dest, rhs);
         self.b.goto(join);
     }
 
     /// `base!`: the optional's value, or a `null_unwrap` trap.
-    pub(super) fn unwrap_into(&mut self, dest: &Place, base: ExprId) {
+    pub(super) fn unwrap_into(&mut self, dest: &Place, base: TExprId) {
         let bool_ty = self.prim(Prim::Bool);
         let optional = self.matched_place(base);
-        let present = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::IsPresent(optional.clone())));
+        let present = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::IsPresent(optional)));
         self.b.check(present, true, Trap::NullUnwrap);
-        let inner = optional.project(Proj::Present);
+        let inner = self.project(optional, Proj::Present);
         let ty = self.place_ty(&inner);
         let value = self.read(inner, ty);
-        self.b.assign(dest.clone(), Rvalue::Use(value));
+        self.b.assign(*dest, Rvalue::Use(value));
     }
 
     /// The instance of the constant `def` used by name from this body. A
@@ -168,7 +238,7 @@ impl Lowerer<'_> {
     pub(super) fn const_instance(&mut self, def: DefId) -> InstanceId {
         let parent = instance::generic_parent(self.db, def);
         let args = match parent {
-            None => Box::new([]) as Box<[_]>,
+            None => List::EMPTY,
             Some(parent) => {
                 assert_eq!(
                     Some(parent),
@@ -179,15 +249,10 @@ impl Lowerer<'_> {
                 if self.db.def(parent).kind == DefKind::Trait {
                     count += 1;
                 }
-                let current = self.db.instances.get(self.b.body.instance).args.clone();
-                current[..count].into()
+                let current = self.db.instances.get(self.b.body.instance).args;
+                self.db.types.sub_list(current, 0..count)
             }
         };
         self.db.instances.intern(Instance { item: Item::Def(def), args })
     }
-}
-
-/// `place` with `count` dereferences added.
-pub(super) fn derefs(place: Place, count: u32) -> Place {
-    (0..count).fold(place, |place, _| place.project(Proj::Deref))
 }

@@ -75,7 +75,7 @@ pub struct Import<'m> {
 #[derive(Debug, Clone, Copy)]
 pub struct Export<'m> {
     pub name: &'m str,
-    pub function: FunctionId,
+    pub func: FunctionId,
     pub sig: u64,
 }
 
@@ -144,7 +144,7 @@ pub struct Function {
     pub ty: FnType,
     /// Number of arguments the function expects
     pub narg: Reg,
-    /// Number of values the function returns
+    /// Number of words the function returns
     pub nret: Reg,
     /// Number of registers the function uses
     pub nreg: Reg,
@@ -273,7 +273,7 @@ impl<'m> Module<'m> {
 
     /// Function exported under `name`, if any.
     pub fn find_export(&self, name: &str) -> Option<FunctionId> {
-        self.raw.exports.iter().find(|e| e.name == name).map(|e| e.function)
+        self.raw.exports.iter().find(|e| e.name == name).map(|e| e.func)
     }
 
     /// Function `id`. Panics if `id` is not below `functions().len()`.
@@ -339,7 +339,7 @@ pub fn link_modules(modules: &[Module<'_>], links: &mut [Link], link_base: &mut 
             if export.sig != imp.sig {
                 return Err(Error::SignatureMismatch { module: mid, import: ii as ImportId });
             }
-            let function = export.function;
+            let function = export.func;
 
             match tmod.functions().get(function as usize) {
                 Some(f) if matches!(f.ty, FnType::Extern { .. }) => {
@@ -378,7 +378,7 @@ pub fn layout_data(modules: &[Module<'_>], start: word, data_base: &mut [word]) 
 }
 
 /// A borrowed, read-only view of a linked set of modules: the unit the
-/// interpreter executes. `Copy`; pass it by value into [`crate::run`].
+/// interpreter executes. `Copy`; pass it by word into [`crate::run`].
 ///
 /// [`ModuleId`]s are positions in `modules`. Module `i`'s resolved imports
 /// start at `links[link_base[i]]`, and its static data is at memory address
@@ -530,7 +530,7 @@ impl<'s> ModuleSet<'s> {
             let start = base as usize;
             memory[start..(start + m.data().len())].copy_from_slice(m.data());
             for r in m.relocations() {
-                let value: word = match r.target {
+                let word: word = match r.target {
                     RelocTarget::Data { offset } => base + (offset as word),
                     RelocTarget::Function { function } => {
                         let (module, function, _) = self.resolve(mi as ModuleId, function)?;
@@ -539,7 +539,7 @@ impl<'s> ModuleSet<'s> {
                 };
                 // Inside the module's data: checked by verification.
                 let at = start + (r.offset as usize);
-                memory[at..(at + 8)].copy_from_slice(&value.to_le_bytes());
+                memory[at..(at + 8)].copy_from_slice(&word.to_le_bytes());
             }
         }
         Ok(())

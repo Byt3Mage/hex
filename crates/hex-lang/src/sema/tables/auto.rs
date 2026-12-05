@@ -126,11 +126,11 @@ pub fn shape_implements(name: &str, shape: Shape) -> bool {
 /// The shape of `ty` and its element types, or `None` if it is not one of
 /// the shapes above.
 pub fn shape_of(db: &Db, ty: TyId) -> Option<(Shape, Vec<TyId>)> {
-    Some(match db.types.kind(ty).clone() {
+    Some(match db.types.kind(ty) {
         TyKind::Optional(elem) => (Optional, vec![elem]),
         TyKind::Array(elem, _) => (Array, vec![elem]),
         TyKind::Slice(elem) => (Slice, vec![elem]),
-        TyKind::Record { union: false, fields } => (Tuple, fields.iter().map(|&(_, ty)| ty).collect()),
+        TyKind::Record { union: false, fields } => (Tuple, db.types.list(fields).iter().map(|&(_, ty)| ty).collect()),
         TyKind::Enum { .. } => (Enum, Vec::new()),
         TyKind::Named { def, .. } if db.def(def).kind == DefKind::Enum => (Enum, Vec::new()),
         TyKind::Raw(_) => (Raw, Vec::new()),

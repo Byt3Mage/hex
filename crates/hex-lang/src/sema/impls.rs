@@ -1,7 +1,7 @@
 //! The impl table and the checks on each impl.
 //!
 //! The table files each impl under its trait and its head, the constructor
-//! of the impl's type: `Vec` in `impl<T> Show for Vec(T)`, `?` in
+//! of the impl's type: `vec` in `impl<T> Show for vec(T)`, `?` in
 //! `impl<T> Try for ?T`. Finding the impls for a type is one lookup, and
 //! matching one binds each impl parameter to the matching part of the type.
 //!
@@ -21,10 +21,9 @@ use super::{
     display,
     errors::SemaErrorKind,
     items,
-    poly::Poly,
     subst::Subst,
     tables::auto,
-    ty::{Arg, GenericId, Prim, TyId, TyKind},
+    ty::{Arg, GenericId, PolyId, Prim, TyId, TyKind, Types},
 };
 use crate::{
     db::Db,
@@ -53,15 +52,15 @@ pub enum Head {
 
 /// The head of `ty`, or `None` for types no impl can be written for, such
 /// as arrays, function types and anonymous structs.
-pub fn head_of(db: &Db, ty: TyId) -> Option<Head> {
-    Some(match db.types.kind(ty) {
-        TyKind::Prim(prim) => Head::Prim(*prim),
-        TyKind::Ref { mutable, .. } => Head::Ref { mutable: *mutable },
+pub fn head_of(types: &Types, ty: TyId) -> Option<Head> {
+    Some(match types.kind(ty) {
+        TyKind::Prim(prim) => Head::Prim(prim),
+        TyKind::Ref { mutable, .. } => Head::Ref { mutable },
         TyKind::Raw(_) => Head::Raw,
         TyKind::Optional(_) => Head::Optional,
         TyKind::Slice(_) => Head::Slice,
         TyKind::Any(_) => Head::Any,
-        TyKind::Named { def, .. } => Head::Named(*def),
+        TyKind::Named { def, .. } => Head::Named(def),
         _ => return None,
     })
 }
@@ -101,8 +100,8 @@ pub fn impl_table(db: &mut Db, (): ()) -> Rc<ImplTable> {
                 continue;
             }
             let header = db.impl_header(def);
-            let head = head_of(db, header.self_ty).expect("a well-formed impl has a head");
-            match &header.trait_ref {
+            let head = head_of(&db.types, header.self_ty).expect("a well-formed impl has a head");
+            match header.trait_ref {
                 Some(trait_ref) => table.trait_impls.entry((trait_ref.def, head)).or_default().push(def),
                 None => table.inherent.entry(head).or_default().push(def),
             }
@@ -129,7 +128,7 @@ pub fn match_head(db: &mut Db, impl_def: DefId, ty: TyId) -> Option<Subst> {
     let pattern = db.impl_header(impl_def).self_ty;
     // Each pair is a part of the impl's type, which must be one of its
     // parameters, and the matching part of `ty`.
-    let pairs: Vec<(Arg, Arg)> = match (db.types.kind(pattern).clone(), db.types.kind(ty).clone()) {
+    let pairs: Vec<(Arg, Arg)> = match (db.types.kind(pattern), db.types.kind(ty)) {
         (TyKind::Prim(a), TyKind::Prim(b)) if a == b => Vec::new(),
         (TyKind::Ref { mutable: m1, to: p }, TyKind::Ref { mutable: m2, to: t }) if m1 == m2 => {
             vec![(Arg::Ty(p), Arg::Ty(t))]
@@ -139,18 +138,19 @@ pub fn match_head(db: &mut Db, impl_def: DefId, ty: TyId) -> Option<Subst> {
         | (TyKind::Slice(p), TyKind::Slice(t)) => vec![(Arg::Ty(p), Arg::Ty(t))],
         (TyKind::Any(pattern_traits), TyKind::Any(_)) if pattern_traits.is_empty() => Vec::new(),
         (TyKind::Named { def: d1, args: pattern_args }, TyKind::Named { def: d2, args }) if d1 == d2 => {
-            pattern_args.iter().cloned().zip(args.iter().cloned()).collect()
+            let (pattern_args, args) = (db.types.list(pattern_args), db.types.list(args));
+            pattern_args.iter().copied().zip(args.iter().copied()).collect()
         }
         _ => return None,
     };
     let mut subst = Subst::new();
     for (pattern, arg) in pairs {
-        let param = match (&pattern, &arg) {
-            (Arg::Ty(p), Arg::Ty(_)) => match db.types.kind(*p) {
-                TyKind::Param(param) => *param,
+        let param = match (pattern, arg) {
+            (Arg::Ty(p), Arg::Ty(_)) => match db.types.kind(p) {
+                TyKind::Param(param) => param,
                 _ => return None,
             },
-            (Arg::Value(p), Arg::Value(_)) => p.as_param()?,
+            (Arg::Value(p), Arg::Value(_)) => db.types.poly(p).as_param()?,
             _ => return None,
         };
         subst.insert(param, arg);
@@ -208,12 +208,12 @@ impl<'db> Check<'db> {
     /// stops at its first error, since later ones would repeat it.
     fn placement(&mut self) {
         let header = self.db.impl_header(self.impl_def);
-        let head = head_of(self.db, header.self_ty).expect("a well-formed impl has a head");
-        if !self.in_right_package(head, header.trait_ref.as_ref().map(|t| t.def)) {
+        let head = head_of(&self.db.types, header.self_ty).expect("a well-formed impl has a head");
+        if !self.in_right_package(head, header.trait_ref.map(|t| t.def)) {
             self.error(self.self_span, SemaErrorKind::OrphanImpl);
             return;
         }
-        let Some(trait_ref) = &header.trait_ref else { return };
+        let Some(trait_ref) = header.trait_ref else { return };
         let trait_name = self.db.core_name(trait_ref.def).map(str::to_string);
         if trait_name.as_deref() == Some("Copy") {
             self.error(self.trait_span, SemaErrorKind::CopyImpl);
@@ -262,18 +262,15 @@ impl<'db> Check<'db> {
     /// default must be in the impl.
     fn members(&mut self, trait_def: DefId) {
         let header = self.db.impl_header(self.impl_def);
-        let trait_ref = header
-            .trait_ref
-            .clone()
-            .expect("only trait impls have their members checked");
+        let trait_ref = header.trait_ref.expect("only trait impls have their members checked");
         // The trait's `Self` and parameters, as this impl gives them.
         let mut subst = Subst::new();
         subst.insert(
             GenericId { owner: trait_def, index: GenericId::SELF },
             Arg::Ty(header.self_ty),
         );
-        for (index, arg) in trait_ref.args.iter().enumerate() {
-            subst.insert(GenericId { owner: trait_def, index: index as u32 }, arg.clone());
+        for (index, &arg) in self.db.types.list(trait_ref.args).iter().enumerate() {
+            subst.insert(GenericId { owner: trait_def, index: index as u32 }, arg);
         }
         let trait_members = items::children(self.db, trait_def);
         let impl_members = items::children(self.db, self.impl_def);
@@ -289,7 +286,7 @@ impl<'db> Check<'db> {
                 Some(_) => {}
                 None => {
                     let name = self.db.name(name).to_string();
-                    let trait_name = display::show_trait(self.db, &trait_ref);
+                    let trait_name = display::show_trait(self.db, trait_ref);
                     self.error(data.name_span, SemaErrorKind::NotATraitMember { name, trait_name });
                 }
             }
@@ -318,7 +315,7 @@ enum ArgKey {
     /// A type with no constructor, such as an array, compared whole.
     Other(TyId),
     /// A value, such as the `8` in `Grid(8)`.
-    Value(Poly),
+    Value(PolyId),
 }
 
 impl ArgKey {
@@ -334,21 +331,22 @@ impl ArgKey {
 /// The keys of a trait impl's arguments, in order.
 fn arg_keys(db: &mut Db, impl_def: DefId) -> Vec<ArgKey> {
     let header = db.impl_header(impl_def);
-    let Some(trait_ref) = &header.trait_ref else { return Vec::new() };
-    trait_ref
-        .args
+    let Some(trait_ref) = header.trait_ref else { return Vec::new() };
+    let types = &db.types;
+    types
+        .list(trait_ref.args)
         .iter()
-        .map(|arg| match arg {
-            Arg::Ty(ty) => match db.types.kind(*ty) {
+        .map(|&arg| match arg {
+            Arg::Ty(ty) => match types.kind(ty) {
                 TyKind::Param(_) | TyKind::Error => ArgKey::Any,
-                _ => match head_of(db, *ty) {
+                _ => match head_of(types, ty) {
                     Some(head) => ArgKey::Head(head),
-                    None => ArgKey::Other(*ty),
+                    None => ArgKey::Other(ty),
                 },
             },
-            Arg::Value(value) => match value.as_param() {
+            Arg::Value(value) => match types.poly(value).as_param() {
                 Some(_) => ArgKey::Any,
-                None => ArgKey::Value(value.clone()),
+                None => ArgKey::Value(value),
             },
         })
         .collect()
@@ -407,13 +405,12 @@ fn compare_method(db: &mut Db, trait_method: DefId, impl_method: DefId, subst: &
     }
     let trait_sig = db.fn_sig(trait_method);
     let impl_sig = db.fn_sig(impl_method);
-    let params: Box<[TyId]> = trait_sig.params.iter().map(|&p| subst.ty(db, p)).collect();
+    let params: Vec<TyId> = trait_sig.params.iter().map(|&p| subst.ty(db, p)).collect();
+    let params = db.types.intern_list(&params);
     let ret = subst.ty(db, trait_sig.ret);
     let expected = db.types.intern(TyKind::Fn { params, ret });
-    let found = db.types.intern(TyKind::Fn {
-        params: impl_sig.params.clone().into(),
-        ret: impl_sig.ret,
-    });
+    let impl_params = db.types.intern_list(&impl_sig.params);
+    let found = db.types.intern(TyKind::Fn { params: impl_params, ret: impl_sig.ret });
     // Either signature may hold an error that was already reported.
     if (expected == found) || db.types.contains_error(expected) || db.types.contains_error(found) {
         return None;

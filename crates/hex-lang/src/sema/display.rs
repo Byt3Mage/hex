@@ -5,30 +5,39 @@ use super::{
     infer::VALUE_VARS,
     items,
     poly::{Atom, Poly},
-    ty::{Arg, Field, TraitRef, TyId, TyKind, VarKind},
+    ty::{Arg, Field, List, PolyId, TraitRef, TraitRefId, TyId, TyKind, VarKind},
 };
 use crate::{db::Db, resolve::DefId};
 
 pub fn show(db: &mut Db, ty: TyId) -> String {
-    match db.types.kind(ty).clone() {
+    match db.types.kind(ty) {
         TyKind::Prim(prim) => prim.name().to_string(),
         TyKind::Ref { mutable, to } => format!("&{}{}", if mutable { "mut " } else { "" }, show(db, to)),
         TyKind::Raw(to) => format!("*raw {}", show(db, to)),
         TyKind::Optional(to) => format!("?{}", show(db, to)),
-        TyKind::Array(elem, len) => format!("[{}; {}]", show(db, elem), show_poly(db, &len)),
+        TyKind::Array(elem, len) => format!("[{}; {}]", show(db, elem), show_value(db, len)),
         TyKind::Slice(elem) => format!("[{}]", show(db, elem)),
         TyKind::Fn { params, ret } => {
-            let params: Vec<String> = params.iter().map(|&p| show(db, p)).collect();
+            let params: Vec<String> = db
+                .types
+                .list(params)
+                .to_vec()
+                .into_iter()
+                .map(|p| show(db, p))
+                .collect();
             format!("fn({}): {}", params.join(", "), show(db, ret))
         }
         TyKind::Named { def, args } => {
             let name = def_name(db, def);
-            with_args(db, name, &args)
+            with_args(db, name, args)
         }
         TyKind::Record { union, fields } => {
-            let fields: Vec<String> = fields
-                .iter()
-                .map(|&(field, ty)| match field {
+            let fields: Vec<String> = db
+                .types
+                .list(fields)
+                .to_vec()
+                .into_iter()
+                .map(|(field, ty)| match field {
                     Field::Named(name) => {
                         let name = db.name(name).to_string();
                         format!("{name}: {}", show(db, ty))
@@ -40,7 +49,9 @@ pub fn show(db: &mut Db, ty: TyId) -> String {
             format!("{keyword} {{ {} }}", fields.join(", "))
         }
         TyKind::Enum { backing, variants } => {
-            let variants: Vec<String> = variants
+            let variants: Vec<String> = db
+                .types
+                .list(variants)
                 .iter()
                 .map(|&(name, value)| format!("{} = {value}", db.name(name)))
                 .collect();
@@ -48,50 +59,60 @@ pub fn show(db: &mut Db, ty: TyId) -> String {
         }
         // A bare `any` has no bounds and is written without brackets.
         TyKind::Any(traits) if traits.is_empty() => "any".to_string(),
-        TyKind::Any(traits) => format!("any({})", show_traits(db, &traits)),
+        TyKind::Any(traits) => format!("any({})", show_traits(db, traits)),
         TyKind::Param(param) => items::param_name(db, param),
         TyKind::Assoc { of, item, .. } => format!("{}::{}", show(db, of), def_name(db, item)),
         TyKind::Call { def, args } => {
             let name = def_name(db, def);
-            with_args(db, name, &args)
+            with_args(db, name, args)
         }
         TyKind::Var(_, VarKind::Any) => "_".to_string(),
         TyKind::Var(_, VarKind::Int) => "{integer}".to_string(),
         TyKind::Var(_, VarKind::Float) => "{float}".to_string(),
         TyKind::Type(bounds) if bounds.is_empty() => "type".to_string(),
-        TyKind::Type(bounds) => format!("type({})", show_traits(db, &bounds)),
+        TyKind::Type(bounds) => format!("type({})", show_traits(db, bounds)),
         TyKind::Closure { params, ret, .. } => {
-            let params: Vec<String> = params.iter().map(|&p| show(db, p)).collect();
+            let params: Vec<String> = db
+                .types
+                .list(params)
+                .to_vec()
+                .into_iter()
+                .map(|p| show(db, p))
+                .collect();
             format!("closure({}): {}", params.join(", "), show(db, ret))
         }
         TyKind::Error => "{error}".to_string(),
     }
 }
 
-pub fn show_trait(db: &mut Db, trait_ref: &TraitRef) -> String {
+pub fn show_trait(db: &mut Db, trait_ref: TraitRef) -> String {
     let name = def_name(db, trait_ref.def);
-    let mut text = with_args(db, name, &trait_ref.args);
-    for &(item, ty) in trait_ref.assoc.iter() {
+    let mut text = with_args(db, name, trait_ref.args);
+    for (item, ty) in db.types.list(trait_ref.assoc).to_vec() {
         text = format!("{text}<{} = {}>", def_name(db, item), show(db, ty));
     }
     text
 }
 
-fn show_traits(db: &mut Db, traits: &[TraitRef]) -> String {
-    let shown: Vec<String> = traits.iter().map(|t| show_trait(db, t)).collect();
+fn show_traits(db: &mut Db, traits: List<TraitRefId>) -> String {
+    let traits: Vec<TraitRef> = db.types.trait_refs(traits).collect();
+    let shown: Vec<String> = traits.into_iter().map(|t| show_trait(db, t)).collect();
     shown.join(", ")
 }
 
 /// `name`, or `name(a, b)` when there are arguments.
-fn with_args(db: &mut Db, name: String, args: &[Arg]) -> String {
+fn with_args(db: &mut Db, name: String, args: List<Arg>) -> String {
     if args.is_empty() {
         return name;
     }
-    let args: Vec<String> = args
-        .iter()
+    let args: Vec<String> = db
+        .types
+        .list(args)
+        .to_vec()
+        .into_iter()
         .map(|arg| match arg {
-            Arg::Ty(ty) => show(db, *ty),
-            Arg::Value(value) => show_poly(db, value),
+            Arg::Ty(ty) => show(db, ty),
+            Arg::Value(value) => show_value(db, value),
         })
         .collect();
     format!("{name}({})", args.join(", "))
@@ -99,12 +120,13 @@ fn with_args(db: &mut Db, name: String, args: &[Arg]) -> String {
 
 /// A value argument as it is written: a polynomial, or a value computed at
 /// compile time.
-pub fn show_value(db: &mut Db, value: &Poly) -> String {
-    show_poly(db, value)
+pub fn show_value(db: &mut Db, value: PolyId) -> String {
+    let poly = db.types.poly(value).clone();
+    show_poly(db, &poly)
 }
 
 /// A polynomial as a sum of products, such as `W * H + 1`.
-fn show_poly(db: &mut Db, poly: &Poly) -> String {
+pub fn show_poly(db: &mut Db, poly: &Poly) -> String {
     if poly.terms().is_empty() {
         return "0".to_string();
     }
@@ -142,7 +164,7 @@ fn show_poly(db: &mut Db, poly: &Poly) -> String {
 /// by its type, as `<value of T>`.
 fn show_static(db: &mut Db, id: crate::comptime::statics::StaticId) -> String {
     let value = db.statics.get(id).clone();
-    let str_ref = matches!(db.types.kind(value.ty), TyKind::Ref { to, .. } if matches!(db.types.kind(*to), TyKind::Prim(crate::sema::ty::Prim::Str)));
+    let str_ref = matches!(db.types.kind(value.ty), TyKind::Ref { to, .. } if matches!(db.types.kind(to), TyKind::Prim(crate::sema::ty::Prim::Str)));
     match (str_ref, value.objects.get(1)) {
         (true, Some(text)) => format!("{:?}", String::from_utf8_lossy(&text.bytes)),
         (true, None) => "\"\"".to_string(),
@@ -156,6 +178,21 @@ fn show_operand(db: &mut Db, poly: &Poly) -> String {
         true => format!("({})", show_poly(db, poly)),
         false => show_poly(db, poly),
     }
+}
+
+/// Writes the full path of `def`, from its package down, such as
+/// `game::physics::Body`; an item of `core` drops the package. This is the
+/// path in ABI names and the order of the traits of an `any(..)`.
+pub fn write_path(db: &Db, def: DefId, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    let data = db.def(def);
+    if let Some(parent) = data.parent {
+        let package_root = db.def(parent).parent.is_none();
+        if !(package_root && (data.package == db.core_package())) {
+            write_path(db, parent, out)?;
+            out.write_str("::")?;
+        }
+    }
+    out.write_str(data.name.map_or("", |name| db.name(name)))
 }
 
 /// The name a definition is declared with; empty for an impl.

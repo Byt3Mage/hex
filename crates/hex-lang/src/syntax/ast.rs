@@ -11,18 +11,22 @@
 use std::ops::{Index, IndexMut};
 
 use super::{span::Span, symbol::Symbol};
+pub use crate::list::List;
+use crate::list::{ArenaMark, ListArena};
 
 /// Flat storage for one parsed source file. Nodes refer to each other by ID;
 /// node counts are bounded by the token count, which the lexer bounds by the
-/// `u32` source size limit.
+/// `u32` source size limit. A node's children are `List`s in `lists`, so
+/// every node is `Copy` and owns no heap memory.
 #[derive(Debug, Default)]
 pub struct Ast {
     pub exprs: Vec<Expr>,
     pub pats: Vec<Pat>,
     pub stmts: Vec<Stmt>,
     pub items: Vec<Item>,
+    pub lists: AstLists,
     /// Top-level items of the file, in source order.
-    pub root: Vec<ItemId>,
+    pub root: List<ItemId>,
 }
 
 /// Arena lengths at one point in time, used to discard nodes built by a
@@ -33,6 +37,7 @@ pub struct AstMark {
     pats: usize,
     stmts: usize,
     items: usize,
+    lists: ListsMark,
 }
 
 impl Ast {
@@ -42,16 +47,120 @@ impl Ast {
             pats: self.pats.len(),
             stmts: self.stmts.len(),
             items: self.items.len(),
+            lists: self.lists.mark(),
         }
     }
 
-    /// Drops every node allocated after `mark`.
+    /// Drops every node and list built after `mark`.
     pub fn rewind(&mut self, mark: AstMark) {
         self.exprs.truncate(mark.exprs);
         self.pats.truncate(mark.pats);
         self.stmts.truncate(mark.stmts);
         self.items.truncate(mark.items);
+        self.lists.truncate(mark.lists);
     }
+
+    /// The elements of `list`.
+    #[inline]
+    pub fn list<T: AstListed>(&self, list: List<T>) -> &[T] {
+        T::arena(&self.lists).get(list)
+    }
+
+    /// The elements of `list`, or none when there is no list.
+    #[inline]
+    pub fn list_or_empty<T: AstListed>(&self, list: Option<List<T>>) -> &[T] {
+        list.map_or(&[], |list| self.list(list))
+    }
+
+    /// Where a new list of `T`s starts; see `ListArena::begin`.
+    #[inline]
+    pub fn begin<T: AstListed>(&self) -> usize {
+        T::arena(&self.lists).begin()
+    }
+
+    /// Adds `value` to the list being built.
+    #[inline]
+    pub fn push<T: AstListed>(&mut self, value: T) {
+        T::arena_mut(&mut self.lists).push(value);
+    }
+
+    /// The list of the values pushed since `at`.
+    #[inline]
+    pub fn finish<T: AstListed>(&mut self, at: usize) -> List<T> {
+        T::arena_mut(&mut self.lists).finish(at)
+    }
+
+    /// A list holding `values`.
+    pub fn alloc_list<T: AstListed>(&mut self, values: &[T]) -> List<T> {
+        T::arena_mut(&mut self.lists).alloc(values)
+    }
+}
+
+/// A type the AST keeps lists of, with the arena in `AstLists` that holds them.
+pub trait AstListed: Copy {
+    fn arena(lists: &AstLists) -> &ListArena<Self>;
+    fn arena_mut(lists: &mut AstLists) -> &mut ListArena<Self>;
+}
+
+/// Declares `AstLists`, one `ListArena` per listed type, with its mark.
+macro_rules! ast_lists {
+    ($($ty:ty => $field:ident),* $(,)?) => {
+        /// The arenas holding every child list of an `Ast`, one per type.
+        #[derive(Debug, Default)]
+        pub struct AstLists {
+            $($field: ListArena<$ty>,)*
+        }
+
+        /// Where each of `AstLists`' arenas was at one moment.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct ListsMark {
+            $($field: ArenaMark,)*
+        }
+
+        impl AstLists {
+            fn mark(&self) -> ListsMark {
+                ListsMark { $($field: self.$field.mark(),)* }
+            }
+
+            fn truncate(&mut self, mark: ListsMark) {
+                $(self.$field.truncate(mark.$field);)*
+            }
+        }
+
+        $(
+            impl AstListed for $ty {
+                #[inline]
+                fn arena(lists: &AstLists) -> &ListArena<Self> {
+                    &lists.$field
+                }
+
+                #[inline]
+                fn arena_mut(lists: &mut AstLists) -> &mut ListArena<Self> {
+                    &mut lists.$field
+                }
+            }
+        )*
+    };
+}
+
+ast_lists! {
+    ExprId => exprs,
+    PatId => pats,
+    StmtId => stmts,
+    ItemId => items,
+    Span => spans,
+    Ident => idents,
+    FieldInit => field_inits,
+    FieldPat => field_pats,
+    MatchArm => arms,
+    Param => params,
+    FieldDecl => field_decls,
+    Variant => variants,
+    GenericParam => generics,
+    TypeParam => type_params,
+    Attr => attrs,
+    AttrArg => attr_args,
+    UseTree => use_trees,
 }
 
 macro_rules! arena_id {
@@ -64,6 +173,8 @@ macro_rules! arena_id {
                 self.0 as usize
             }
         }
+
+        $crate::idx!($id);
 
         impl Index<$id> for Ast {
             type Output = $node;
@@ -199,9 +310,9 @@ pub enum FieldInit {
     Positional(ExprId),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Block {
-    pub stmts: Vec<StmtId>,
+    pub stmts: List<StmtId>,
     /// The final expression without a `;`, which is the block's value.
     pub tail: Option<ExprId>,
     pub span: Span,
@@ -239,30 +350,30 @@ pub struct Param {
 
 /// A field of a struct or union declaration or anonymous type. A positional
 /// field has a type and no name; a void union field has a name and no type.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FieldDecl {
-    pub docs: Vec<Span>,
+    pub docs: List<Span>,
     pub vis: Visibility,
     pub name: Option<Ident>,
     pub ty: Option<ExprId>,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Variant {
-    pub docs: Vec<Span>,
+    pub docs: List<Span>,
     pub name: Ident,
     pub value: Option<ExprId>,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExprKind {
     Lit(Lit),
     Name(Ident),
@@ -285,13 +396,13 @@ pub enum ExprKind {
     /// `callee(args)`, or `callee<inferred>(args)` with explicit inference.
     Call {
         callee: ExprId,
-        inferred: Option<Vec<ExprId>>,
-        args: Vec<ExprId>,
+        inferred: Option<List<ExprId>>,
+        args: List<ExprId>,
     },
     /// `@name(args)`; `name` excludes the `@`.
     Builtin {
         name: Ident,
-        args: Vec<ExprId>,
+        args: List<ExprId>,
     },
     Index {
         base: ExprId,
@@ -302,12 +413,12 @@ pub enum ExprKind {
     /// `T { ... }`, or `.{ ... }` when `ty` is `None`.
     StructLit {
         ty: Option<ExprId>,
-        fields: Vec<FieldInit>,
+        fields: List<FieldInit>,
     },
     /// `.Name`
     EnumLit(Ident),
     /// `[a, b, c]`, which is also the slice type `[T]` with one element.
-    Array(Vec<ExprId>),
+    Array(List<ExprId>),
     /// `[elem; len]`, which is also the array type `[T; N]`.
     ArrayRepeat {
         elem: ExprId,
@@ -351,6 +462,8 @@ pub enum ExprKind {
     Range {
         start: Option<ExprId>,
         end: Option<ExprId>,
+        /// `end` is a count added to `start`.
+        is_count: bool,
         inclusive: bool,
     },
     Paren(ExprId),
@@ -363,7 +476,7 @@ pub enum ExprKind {
     },
     Match {
         scrutinee: ExprId,
-        arms: Vec<MatchArm>,
+        arms: List<MatchArm>,
     },
     While {
         label: Option<Ident>,
@@ -389,31 +502,31 @@ pub enum ExprKind {
     },
     Return(Option<ExprId>),
     Closure {
-        params: Vec<Param>,
+        params: List<Param>,
         ret: Option<ExprId>,
         body: ExprId,
     },
     /// `fn(A, B): R`
     FnType {
-        params: Vec<ExprId>,
+        params: List<ExprId>,
         ret: Option<ExprId>,
     },
     /// `struct { ... }`
     StructType {
-        fields: Vec<FieldDecl>,
+        fields: List<FieldDecl>,
     },
     /// `union { ... }`
     UnionType {
-        fields: Vec<FieldDecl>,
+        fields: List<FieldDecl>,
     },
     /// `enum(B) { ... }`
     EnumType {
         backing: Option<ExprId>,
-        variants: Vec<Variant>,
+        variants: List<Variant>,
     },
     /// `type`, or `type(A, B)` with bounds.
     TypeType {
-        bounds: Option<Vec<ExprId>>,
+        bounds: Option<List<ExprId>>,
     },
     /// Stands in for an expression that failed to parse.
     Error,
@@ -430,13 +543,13 @@ pub enum FieldPat {
     Positional(PatId),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Pat {
     pub kind: PatKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PatKind {
     Wild,
     /// `x` or `var x`. Name resolution decides whether an immutable bare name is
@@ -458,19 +571,19 @@ pub enum PatKind {
     /// `T { ... }` or `.{ ... }`; `rest` is a trailing `..`.
     Struct {
         ty: Option<ExprId>,
-        fields: Vec<FieldPat>,
+        fields: List<FieldPat>,
         rest: bool,
     },
     /// `.Name`
     EnumVariant(Ident),
-    Or(Vec<PatId>),
+    Or(List<PatId>),
     /// `pat!`, a present optional value.
     Present(PatId),
     /// Stands in for a pattern that failed to parse.
     Error,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Stmt {
     pub kind: StmtKind,
     pub span: Span,
@@ -496,10 +609,10 @@ pub enum StmtKind {
 /// One attribute inside `#[...]`, such as `host` or `intrinsic(vec_push)`.
 /// Its arguments are names and literals, never expressions, so name
 /// resolution does not look them up.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Attr {
     pub name: Ident,
-    pub args: Vec<AttrArg>,
+    pub args: List<AttrArg>,
     pub span: Span,
 }
 
@@ -538,8 +651,8 @@ impl Param {
 
 impl FnDecl {
     /// The comptime parameters with their positions among the parameters.
-    pub fn comptime_params<'a>(&'a self, ast: &'a Ast) -> impl Iterator<Item = (usize, &'a Param)> + 'a {
-        self.params
+    pub fn comptime_params<'a>(&self, ast: &'a Ast) -> impl Iterator<Item = (usize, &'a Param)> + 'a {
+        ast.list(self.params)
             .iter()
             .enumerate()
             .filter(|(_, param)| param.is_comptime(ast))
@@ -549,7 +662,7 @@ impl FnDecl {
     /// function, numbered after those in `<...>`: those whose pattern is a
     /// plain name, which they must be. Each comes with its position among
     /// the parameters and its name.
-    pub fn comptime_generics<'a>(&'a self, ast: &'a Ast) -> impl Iterator<Item = (usize, &'a Param, Ident)> + 'a {
+    pub fn comptime_generics<'a>(&self, ast: &'a Ast) -> impl Iterator<Item = (usize, &'a Param, Ident)> + 'a {
         self.comptime_params(ast)
             .filter_map(|(position, param)| match ast[param.pat].kind {
                 PatKind::Bind { name, mutable: false } => Some((position, param, name)),
@@ -558,55 +671,55 @@ impl FnDecl {
     }
 
     /// The parameters passed at run time.
-    pub fn runtime_params<'a>(&'a self, ast: &'a Ast) -> impl Iterator<Item = &'a Param> + 'a {
-        self.params.iter().filter(|param| !param.is_comptime(ast))
+    pub fn runtime_params<'a>(&self, ast: &'a Ast) -> impl Iterator<Item = &'a Param> + 'a {
+        ast.list(self.params).iter().filter(|param| !param.is_comptime(ast))
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FnDecl {
     pub name: Ident,
-    pub generics: Vec<GenericParam>,
-    pub params: Vec<Param>,
+    pub generics: List<GenericParam>,
+    pub params: List<Param>,
     pub ret: Option<ExprId>,
-    pub preds: Vec<ExprId>,
+    pub preds: List<ExprId>,
     /// `None` for a signature ending in `;`.
     pub body: Option<Block>,
 }
 
 /// A named struct or union.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TypeDecl {
     pub name: Ident,
-    pub params: Vec<TypeParam>,
-    pub preds: Vec<ExprId>,
-    pub fields: Vec<FieldDecl>,
+    pub params: List<TypeParam>,
+    pub preds: List<ExprId>,
+    pub fields: List<FieldDecl>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EnumDecl {
     pub name: Ident,
     pub backing: Option<ExprId>,
-    pub variants: Vec<Variant>,
+    pub variants: List<Variant>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TraitDecl {
     pub name: Ident,
-    pub params: Vec<TypeParam>,
+    pub params: List<TypeParam>,
     /// The constraint after `is`.
     pub supers: Option<ExprId>,
-    pub preds: Vec<ExprId>,
-    pub items: Vec<ItemId>,
+    pub preds: List<ExprId>,
+    pub items: List<ItemId>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImplDecl {
-    pub generics: Vec<GenericParam>,
+    pub generics: List<GenericParam>,
     pub trait_ref: Option<ExprId>,
     pub self_ty: ExprId,
-    pub preds: Vec<ExprId>,
-    pub items: Vec<ItemId>,
+    pub preds: List<ExprId>,
+    pub items: List<ItemId>,
 }
 
 /// `const NAME: T = value;`; the value is absent for a trait's associated const.
@@ -617,29 +730,29 @@ pub struct ConstDecl {
     pub value: Option<ExprId>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UseTree {
-    pub path: Vec<Ident>,
+    pub path: List<Ident>,
     pub kind: UseKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UseKind {
     /// `a::b` or `a::b as c`.
     Single { alias: Option<Ident> },
     /// `a::{b, c as d}`.
-    Group(Vec<UseTree>),
+    Group(List<UseTree>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ModDecl {
     pub name: Ident,
     /// `None` for `mod name;`, which is loaded from a file.
-    pub items: Option<Vec<ItemId>>,
+    pub items: Option<List<ItemId>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ItemKind {
     Fn(FnDecl),
     Struct(TypeDecl),
@@ -652,10 +765,10 @@ pub enum ItemKind {
     Mod(ModDecl),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Item {
-    pub docs: Vec<Span>,
-    pub attrs: Vec<Attr>,
+    pub docs: List<Span>,
+    pub attrs: List<Attr>,
     pub vis: Visibility,
     pub kind: ItemKind,
     pub span: Span,

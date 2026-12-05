@@ -1,10 +1,9 @@
-//! The builtins the checker types itself (see `sema::tables::builtins`).
-//! `@field(x, name)` lowers exactly as `x.name` does, from the field the
-//! checker found. `@tag(x)` reads a union's active variant index, and
-//! `@tagname(x)` switches on that index, or on a plain enum's value, to
-//! pick the variant's name. `@typeof` is a type, never a value here.
+//! `@tag(x)` reads a union's active variant index, and `@tagname(x)`
+//! switches on that index, or on a plain enum's value, to pick the
+//! variant's name. The checker lowers `@field` to a field node, and
+//! `@typeof` is a type, never a value.
 
-use super::{Lowerer, place::derefs};
+use super::Lowerer;
 use crate::{
     mir::{
         body::BlockId,
@@ -15,65 +14,33 @@ use crate::{
     resolve::DefKind,
     sema::{
         items::AdtKind,
-        tables::{builtins::Special, casts::Cast},
-        thir::SpecialUse,
+        tables::casts::Cast,
+        thir::TExprId,
         ty::{Field, Prim, TyId, TyKind},
     },
-    syntax::ast::*,
 };
 
 impl Lowerer<'_> {
-    /// `@name(args)` for the special builtin the checker recorded.
-    pub(super) fn special_into(&mut self, dest: &Place, expr: ExprId, special: SpecialUse, args: &[ExprId]) {
-        match special.which {
-            Special::Field => {
-                let access = self.t().fields[&expr];
-                match access.union {
-                    true => {
-                        let union = derefs(self.matched_place(args[0]), access.derefs);
-                        self.payload_into(dest, union, access.index);
-                    }
-                    false => {
-                        let ty = self.ty(expr);
-                        let place = self.place(expr);
-                        let value = self.read(place, ty);
-                        self.b.assign(dest.clone(), Rvalue::Use(value));
-                    }
-                }
-            }
-            Special::Tag => self.tag_into(dest, args[0], special.derefs),
-            Special::TagName => self.tag_name_into(dest, args[0], special.derefs),
-            Special::TypeOf => unreachable!("the checker allows `@typeof` only as a type"),
-        }
-    }
-
-    /// The place `@field(x, name)` names: the field of `x`, through the
-    /// references the checker counted.
-    pub(super) fn field_builtin_place(&mut self, expr: ExprId, base: ExprId) -> Place {
-        let access = self.t().fields[&expr];
-        let base = self.place(base);
-        derefs(base, access.derefs).project(crate::mir::place::Proj::Field(access.index))
-    }
-
-    /// The tagged value `@tag` and `@tagname` read, and its type.
-    fn tagged(&mut self, value: ExprId, count: u32) -> (Place, TyId) {
-        let place = derefs(self.matched_place(value), count);
+    /// The tagged value `@tag` and `@tagname` read, references already
+    /// looked through, and its type.
+    fn tagged(&mut self, value: TExprId) -> (Place, TyId) {
+        let place = self.matched_place(value);
         let ty = self.place_ty(&place);
         (place, ty)
     }
 
     /// `@tag(x)`: a union's active variant index, as an `int`.
-    fn tag_into(&mut self, dest: &Place, value: ExprId, count: u32) {
-        let (place, _) = self.tagged(value, count);
+    pub(super) fn tag_into(&mut self, dest: &Place, value: TExprId) {
+        let (place, _) = self.tagged(value);
         let (int, u32_ty) = (self.prim(Prim::I64), self.prim(Prim::U32));
         let index = Operand::Copy(self.b.temp_of(u32_ty, Rvalue::VariantIndex(place)));
-        self.b.assign(dest.clone(), Rvalue::Cast(Cast::IntToInt, index, int));
+        self.b.assign(*dest, Rvalue::Cast(Cast::IntToInt, index, int));
     }
 
     /// `@tagname(x)`: the name of the active variant, picked by a switch on
     /// the variant index or the enum's value.
-    fn tag_name_into(&mut self, dest: &Place, value: ExprId, count: u32) {
-        let (place, ty) = self.tagged(value, count);
+    pub(super) fn tag_name_into(&mut self, dest: &Place, value: TExprId) {
+        let (place, ty) = self.tagged(value);
         let (operand, cases): (Operand, Vec<(u64, String)>) = match self.variant_names(ty) {
             Tagged::Union(names) => {
                 let u32_ty = self.prim(Prim::U32);
@@ -108,8 +75,7 @@ impl Lowerer<'_> {
         for ((_, name), block) in cases.into_iter().zip(blocks) {
             self.b.switch_to(block);
             let text = self.db.interner.intern(&name);
-            self.b
-                .assign(dest.clone(), Rvalue::Use(Operand::Const(Const::Str(text))));
+            self.b.assign(*dest, Rvalue::Use(Operand::Const(Const::Str(text))));
             self.b.goto(join);
         }
         // A tagged value is always one of its variants.
@@ -124,7 +90,7 @@ impl Lowerer<'_> {
             Field::Named(name) => db.name(*name).to_string(),
             Field::Index(index) => index.to_string(),
         };
-        match self.db.types.kind(ty).clone() {
+        match self.db.types.kind(ty) {
             TyKind::Named { def, .. } if self.db.def(def).kind == DefKind::Enum => {
                 match self.db.adt(def).kind.clone() {
                     AdtKind::Enum { variants, .. } => {
@@ -137,12 +103,22 @@ impl Lowerer<'_> {
                 AdtKind::Union(fields) => Tagged::Union(fields.iter().map(|(f, _)| field_name(self.db, f)).collect()),
                 _ => unreachable!("the checker allows only unions and enums"),
             },
-            TyKind::Record { fields, .. } => {
-                Tagged::Union(fields.iter().map(|(f, _)| field_name(self.db, f)).collect())
-            }
-            TyKind::Enum { variants, .. } => {
-                Tagged::Enum(variants.iter().map(|(n, _)| self.db.name(*n).to_string()).collect())
-            }
+            TyKind::Record { fields, .. } => Tagged::Union(
+                self.db
+                    .types
+                    .list(fields)
+                    .iter()
+                    .map(|(f, _)| field_name(self.db, f))
+                    .collect(),
+            ),
+            TyKind::Enum { variants, .. } => Tagged::Enum(
+                self.db
+                    .types
+                    .list(variants)
+                    .iter()
+                    .map(|(n, _)| self.db.name(*n).to_string())
+                    .collect(),
+            ),
             _ => unreachable!("the checker allows only unions and enums"),
         }
     }

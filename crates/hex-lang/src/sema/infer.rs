@@ -1,7 +1,7 @@
 //! Type inference for one body: inference variables and unification.
 //!
 //! When the checker meets a type it does not know yet, such as the type of
-//! `let x = Vec::new();`, it makes a variable for it. `unify` records that
+//! `let x = vec::new();`, it makes a variable for it. `unify` records that
 //! two types must be equal, binding variables as it goes, and `resolve`
 //! gives a type with every bound variable replaced. Inference is plain
 //! Hindley–Milner without let-generalisation: a variable stands for one
@@ -21,7 +21,7 @@
 pub use super::ty::VarKind;
 use super::{
     poly::Poly,
-    ty::{Arg, Fold, GenericId, Prim, TraitRef, TyId, TyKind, Types, VarId},
+    ty::{Arg, Fold, GenericId, List, PolyId, Prim, TraitRefId, TyId, TyKind, Types, VarId, fold_kind},
 };
 use crate::resolve::DefId;
 
@@ -50,7 +50,7 @@ struct Var {
 #[derive(Clone, Debug, Default)]
 pub struct Infer {
     vars: Vec<Var>,
-    values: Vec<Option<Poly>>,
+    values: Vec<Option<PolyId>>,
 }
 
 /// The state of every variable at one moment, to go back to when a trial
@@ -70,10 +70,10 @@ impl Infer {
     }
 
     /// A new unbound value variable.
-    pub fn fresh_value(&mut self) -> Poly {
+    pub fn fresh_value(&mut self, types: &mut Types) -> PolyId {
         let index = self.values.len() as u32;
         self.values.push(None);
-        Poly::param(GenericId { owner: VALUE_VARS, index })
+        types.intern_poly(Poly::param(GenericId { owner: VALUE_VARS, index }))
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -99,7 +99,7 @@ impl Infer {
     /// The kind of `ty` when it is an unbound variable.
     pub fn unbound_kind(&self, types: &Types, ty: TyId) -> Option<VarKind> {
         match types.kind(self.shallow(types, ty)) {
-            TyKind::Var(_, kind) => Some(*kind),
+            TyKind::Var(_, kind) => Some(kind),
             _ => None,
         }
     }
@@ -111,11 +111,19 @@ impl Infer {
     }
 
     /// `value` with every bound value variable replaced.
-    pub fn resolve_value(&self, value: &Poly) -> Poly {
+    pub fn resolve_value(&self, types: &mut Types, value: PolyId) -> PolyId {
+        if !types.poly(value).mentions(&|param| param.owner == VALUE_VARS) {
+            return value;
+        }
+        let resolved = self.resolve_poly(types, types.poly(value));
+        types.intern_poly(resolved)
+    }
+
+    /// `value` with every bound value variable replaced, following values
+    /// bound to other variables.
+    fn resolve_poly(&self, types: &Types, value: &Poly) -> Poly {
         let replaced = value.subst(|param| match param.owner == VALUE_VARS {
-            true => self.values[param.index as usize]
-                .as_ref()
-                .map(|v| self.resolve_value(v)),
+            true => self.values[param.index as usize].map(|bound| self.resolve_poly(types, types.poly(bound))),
             false => None,
         });
         // A bound value is a constant or a polynomial the body already had,
@@ -133,7 +141,7 @@ impl Infer {
         if a == b {
             return Ok(());
         }
-        match (types.kind(a).clone(), types.kind(b).clone()) {
+        match (types.kind(a), types.kind(b)) {
             // A variable meeting the error type becomes it, so the error
             // spreads instead of leaving the variable unknown.
             (TyKind::Var(x, _), TyKind::Error) => self.set(x, b),
@@ -149,32 +157,131 @@ impl Infer {
             },
             (TyKind::Var(x, kind), _) => self.bind(types, x, kind, b),
             (_, TyKind::Var(y, kind)) => self.bind(types, y, kind, a),
-            (ka, kb) => {
-                let parts = parts(&ka, &kb).ok_or(Mismatch)?;
-                for (va, vb) in parts.values {
-                    self.unify_values(&va, &vb)?;
-                }
-                for (ta, tb) in parts.types {
-                    self.unify(types, ta, tb)?;
+            (ka, kb) => self.unify_parts(types, ka, kb),
+        }
+    }
+
+    /// Makes the parts of `a` and `b`, two types that are not variables,
+    /// equal; fails when they differ in anything else: constructors,
+    /// mutability, field names, or definitions. Primitives, parameters and
+    /// anonymous enums are equal only when they are the same interned
+    /// type, which `unify` checked first.
+    fn unify_parts(&mut self, types: &mut Types, a: TyKind, b: TyKind) -> Result<(), Mismatch> {
+        match (a, b) {
+            (TyKind::Ref { mutable: m1, to: x }, TyKind::Ref { mutable: m2, to: y }) if m1 == m2 => {
+                self.unify(types, x, y)
+            }
+            (TyKind::Raw(x), TyKind::Raw(y))
+            | (TyKind::Optional(x), TyKind::Optional(y))
+            | (TyKind::Slice(x), TyKind::Slice(y)) => self.unify(types, x, y),
+            (TyKind::Array(x, n), TyKind::Array(y, m)) => {
+                self.unify_values(types, n, m)?;
+                self.unify(types, x, y)
+            }
+            (TyKind::Fn { params: p1, ret: r1 }, TyKind::Fn { params: p2, ret: r2 }) => {
+                self.unify_tys(types, p1, p2)?;
+                self.unify(types, r1, r2)
+            }
+            (TyKind::Named { def: d1, args: a1 }, TyKind::Named { def: d2, args: a2 })
+            | (TyKind::Call { def: d1, args: a1 }, TyKind::Call { def: d2, args: a2 })
+                if d1 == d2 =>
+            {
+                self.unify_args(types, a1, a2)
+            }
+            (TyKind::Record { union: u1, fields: f1 }, TyKind::Record { union: u2, fields: f2 })
+                if (u1 == u2) && (f1.len() == f2.len()) =>
+            {
+                for i in 0..f1.len() {
+                    let ((n1, t1), (n2, t2)) = (types.at(f1, i), types.at(f2, i));
+                    if n1 != n2 {
+                        return Err(Mismatch);
+                    }
+                    self.unify(types, t1, t2)?;
                 }
                 Ok(())
             }
+            (TyKind::Any(t1), TyKind::Any(t2)) | (TyKind::Type(t1), TyKind::Type(t2)) => {
+                self.unify_traits(types, t1, t2)
+            }
+            (
+                TyKind::Closure { id: i, args: a1, params: p1, ret: r1, captures: c1 },
+                TyKind::Closure { id: j, args: a2, params: p2, ret: r2, captures: c2 },
+            ) if i == j => {
+                self.unify_args(types, a1, a2)?;
+                self.unify_tys(types, p1, p2)?;
+                self.unify_tys(types, c1, c2)?;
+                self.unify(types, r1, r2)
+            }
+            (TyKind::Assoc { of: x, args: a1, item: i }, TyKind::Assoc { of: y, args: a2, item: j }) if i == j => {
+                self.unify_args(types, a1, a2)?;
+                self.unify(types, x, y)
+            }
+            _ => Err(Mismatch),
         }
+    }
+
+    /// Makes two lists of types equal, pairwise.
+    fn unify_tys(&mut self, types: &mut Types, a: List<TyId>, b: List<TyId>) -> Result<(), Mismatch> {
+        if a.len() != b.len() {
+            return Err(Mismatch);
+        }
+        for i in 0..a.len() {
+            let (x, y) = (types.at(a, i), types.at(b, i));
+            self.unify(types, x, y)?;
+        }
+        Ok(())
+    }
+
+    /// Makes two argument lists equal, pairwise.
+    fn unify_args(&mut self, types: &mut Types, a: List<Arg>, b: List<Arg>) -> Result<(), Mismatch> {
+        if a.len() != b.len() {
+            return Err(Mismatch);
+        }
+        for i in 0..a.len() {
+            match (types.at(a, i), types.at(b, i)) {
+                (Arg::Ty(x), Arg::Ty(y)) => self.unify(types, x, y)?,
+                (Arg::Value(x), Arg::Value(y)) => self.unify_values(types, x, y)?,
+                _ => return Err(Mismatch),
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes two lists of trait references equal, in order.
+    fn unify_traits(&mut self, types: &mut Types, a: List<TraitRefId>, b: List<TraitRefId>) -> Result<(), Mismatch> {
+        if a.len() != b.len() {
+            return Err(Mismatch);
+        }
+        for i in 0..a.len() {
+            let (x, y) = (types.trait_ref(types.at(a, i)), types.trait_ref(types.at(b, i)));
+            if (x.def != y.def) || (x.assoc.len() != y.assoc.len()) {
+                return Err(Mismatch);
+            }
+            self.unify_args(types, x.args, y.args)?;
+            for k in 0..x.assoc.len() {
+                let ((i, s), (j, t)) = (types.at(x.assoc, k), types.at(y.assoc, k));
+                if i != j {
+                    return Err(Mismatch);
+                }
+                self.unify(types, s, t)?;
+            }
+        }
+        Ok(())
     }
 
     /// Makes two values equal: equal already, or one is an unbound value
     /// variable, which is bound to the other.
-    pub fn unify_values(&mut self, a: &Poly, b: &Poly) -> Result<(), Mismatch> {
-        let a = self.resolve_value(a);
-        let b = self.resolve_value(b);
+    pub fn unify_values(&mut self, types: &mut Types, a: PolyId, b: PolyId) -> Result<(), Mismatch> {
+        let a = self.resolve_value(types, a);
+        let b = self.resolve_value(types, b);
         if a == b {
             return Ok(());
         }
-        for (var, other) in [(&a, &b), (&b, &a)] {
-            if let Some(param) = var.as_param()
+        for (var, other) in [(a, b), (b, a)] {
+            if let Some(param) = types.poly(var).as_param()
                 && param.owner == VALUE_VARS
             {
-                self.values[param.index as usize] = Some(other.clone());
+                self.values[param.index as usize] = Some(other);
                 return Ok(());
             }
         }
@@ -182,8 +289,8 @@ impl Infer {
     }
 
     /// Whether `value` still holds an unbound value variable.
-    pub fn has_value_var(&self, value: &Poly) -> bool {
-        let resolved = self.resolve_value(value);
+    pub fn has_value_var(&self, types: &Types, value: PolyId) -> bool {
+        let resolved = self.resolve_poly(types, types.poly(value));
         resolved.mentions(&|param| param.owner == VALUE_VARS)
     }
 
@@ -233,105 +340,6 @@ impl Infer {
     }
 }
 
-/// What must be equal for two types of the same shape to be equal.
-#[derive(Default)]
-struct Parts {
-    types: Vec<(TyId, TyId)>,
-    values: Vec<(Poly, Poly)>,
-}
-
-/// The parts of `a` and `b` that must be equal for them to be equal, or
-/// `None` when they differ in something else: different constructors,
-/// mutability, field names, or definitions.
-fn parts(a: &TyKind, b: &TyKind) -> Option<Parts> {
-    let mut out = Parts::default();
-    match (a, b) {
-        (TyKind::Ref { mutable: m1, to: x }, TyKind::Ref { mutable: m2, to: y }) if m1 == m2 => {
-            out.types.push((*x, *y))
-        }
-        (TyKind::Raw(x), TyKind::Raw(y))
-        | (TyKind::Optional(x), TyKind::Optional(y))
-        | (TyKind::Slice(x), TyKind::Slice(y)) => out.types.push((*x, *y)),
-        (TyKind::Array(x, n), TyKind::Array(y, m)) => {
-            out.types.push((*x, *y));
-            out.values.push((n.clone(), m.clone()));
-        }
-        (TyKind::Fn { params: p1, ret: r1 }, TyKind::Fn { params: p2, ret: r2 }) if p1.len() == p2.len() => {
-            out.types.extend(p1.iter().copied().zip(p2.iter().copied()));
-            out.types.push((*r1, *r2));
-        }
-        (TyKind::Named { def: d1, args: a1 }, TyKind::Named { def: d2, args: a2 }) if d1 == d2 => {
-            args(a1, a2, &mut out)?;
-        }
-        (TyKind::Record { union: u1, fields: f1 }, TyKind::Record { union: u2, fields: f2 })
-            if (u1 == u2) && (f1.len() == f2.len()) =>
-        {
-            for (&(n1, t1), &(n2, t2)) in f1.iter().zip(f2.iter()) {
-                if n1 != n2 {
-                    return None;
-                }
-                out.types.push((t1, t2));
-            }
-        }
-        (TyKind::Any(t1), TyKind::Any(t2)) | (TyKind::Type(t1), TyKind::Type(t2)) => trait_refs(t1, t2, &mut out)?,
-        (
-            TyKind::Closure { id: i, args: a1, params: p1, ret: r1, captures: c1 },
-            TyKind::Closure { id: j, args: a2, params: p2, ret: r2, captures: c2 },
-        ) if (i == j) && (p1.len() == p2.len()) && (c1.len() == c2.len()) => {
-            args(a1, a2, &mut out)?;
-            out.types.extend(p1.iter().copied().zip(p2.iter().copied()));
-            out.types.extend(c1.iter().copied().zip(c2.iter().copied()));
-            out.types.push((*r1, *r2));
-        }
-        (TyKind::Call { def: d1, args: a1 }, TyKind::Call { def: d2, args: a2 }) if d1 == d2 => {
-            args(a1, a2, &mut out)?;
-        }
-        (TyKind::Assoc { of: x, args: a1, item: i }, TyKind::Assoc { of: y, args: a2, item: j }) if i == j => {
-            args(a1, a2, &mut out)?;
-            out.types.push((*x, *y));
-        }
-        // Primitives, parameters and anonymous enums are equal only when
-        // they are the same interned type, which `unify` checked first.
-        _ => return None,
-    }
-    Some(out)
-}
-
-/// The parts of two argument lists.
-fn args(a: &[Arg], b: &[Arg], out: &mut Parts) -> Option<()> {
-    if a.len() != b.len() {
-        return None;
-    }
-    for pair in a.iter().zip(b.iter()) {
-        match pair {
-            (Arg::Ty(x), Arg::Ty(y)) => out.types.push((*x, *y)),
-            (Arg::Value(x), Arg::Value(y)) => out.values.push((x.clone(), y.clone())),
-            _ => return None,
-        }
-    }
-    Some(())
-}
-
-/// The parts of two lists of trait references, in order.
-fn trait_refs(a: &[TraitRef], b: &[TraitRef], out: &mut Parts) -> Option<()> {
-    if a.len() != b.len() {
-        return None;
-    }
-    for (x, y) in a.iter().zip(b.iter()) {
-        if (x.def != y.def) || (x.assoc.len() != y.assoc.len()) {
-            return None;
-        }
-        args(&x.args, &y.args, out)?;
-        for (&(i, s), &(j, t)) in x.assoc.iter().zip(y.assoc.iter()) {
-            if i != j {
-                return None;
-            }
-            out.types.push((s, t));
-        }
-    }
-    Some(())
-}
-
 /// The fold behind `Infer::resolve`.
 struct Resolve<'a> {
     infer: &'a Infer,
@@ -339,14 +347,18 @@ struct Resolve<'a> {
 }
 
 impl Fold for Resolve<'_> {
+    fn types(&mut self) -> &mut Types {
+        self.types
+    }
+
     fn fold_ty(&mut self, ty: TyId) -> TyId {
         let ty = self.infer.shallow(self.types, ty);
-        let folded = self.types.kind(ty).clone().fold(self);
+        let folded = fold_kind(self.types.kind(ty), self);
         self.types.intern(folded)
     }
 
-    fn fold_value(&mut self, value: &Poly) -> Poly {
-        self.infer.resolve_value(value)
+    fn fold_value(&mut self, value: PolyId) -> PolyId {
+        self.infer.resolve_value(self.types, value)
     }
 }
 
@@ -408,8 +420,9 @@ mod tests {
         let unique = types.intern(TyKind::Ref { mutable: true, to: int });
         assert_eq!(infer.unify(&mut types, shared, unique), Err(Mismatch));
         let x = infer.fresh(&mut types, VarKind::Any);
-        let f1 = types.intern(TyKind::Fn { params: Box::new([x]), ret: x });
-        let f2 = types.intern(TyKind::Fn { params: Box::new([int]), ret: shared });
+        let (xs, ints) = (types.intern_list(&[x]), types.intern_list(&[int]));
+        let f1 = types.intern(TyKind::Fn { params: xs, ret: x });
+        let f2 = types.intern(TyKind::Fn { params: ints, ret: shared });
         assert_eq!(infer.unify(&mut types, f1, f2), Err(Mismatch));
         // The error type is equal to everything.
         assert_eq!(infer.unify(&mut types, TyId::ERROR, shared), Ok(()));
@@ -420,12 +433,13 @@ mod tests {
         let mut types = Types::new();
         let mut infer = Infer::new();
         let int = types.prim(Prim::I64);
-        let n = infer.fresh_value();
-        let generic = types.intern(TyKind::Array(int, n.clone()));
-        let three = types.intern(TyKind::Array(int, Poly::constant(3)));
-        let four = types.intern(TyKind::Array(int, Poly::constant(4)));
+        let n = infer.fresh_value(&mut types);
+        let (c3, c4) = (types.constant(3), types.constant(4));
+        let generic = types.intern(TyKind::Array(int, n));
+        let three = types.intern(TyKind::Array(int, c3));
+        let four = types.intern(TyKind::Array(int, c4));
         assert_eq!(infer.unify(&mut types, generic, three), Ok(()));
-        assert_eq!(infer.resolve_value(&n), Poly::constant(3));
+        assert_eq!(infer.resolve_value(&mut types, n), c3);
         assert_eq!(infer.resolve(&mut types, generic), three);
         assert_eq!(infer.unify(&mut types, generic, four), Err(Mismatch));
     }

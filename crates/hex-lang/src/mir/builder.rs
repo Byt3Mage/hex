@@ -9,11 +9,11 @@
 //! there and is never run.
 
 use super::{
+    Trap,
     body::{BlockId, Body, Local, LocalKind},
     operand::{Const, Operand},
-    place::Place,
+    place::{Place, Proj},
     stmt::{Rvalue, Stmt, Terminator},
-    tables::traps::Trap,
 };
 use crate::{
     db::Db,
@@ -39,10 +39,15 @@ impl Builder {
         Place::local(self.body.add_local(ty, LocalKind::Temp, false))
     }
 
+    /// `place` followed by one more projection.
+    pub fn project(&mut self, place: Place, proj: Proj) -> Place {
+        self.body.project(place, proj)
+    }
+
     /// A new temporary holding `value`.
     pub fn temp_of(&mut self, ty: TyId, value: Rvalue) -> Place {
         let place = self.temp(ty);
-        self.assign(place.clone(), value);
+        self.assign(place, value);
         place
     }
 
@@ -107,30 +112,18 @@ impl Builder {
         place.as_local().expect("a temporary is a bare local")
     }
 
-    /// Finishes every block still open with `Unreachable` and returns the
-    /// body. Open blocks are the fresh ones `terminate` left behind, which
-    /// nothing jumps to; empty ones at the end are dropped.
+    /// Finishes every block still open with `Unreachable`, simplifies the
+    /// graph (`simplify`), and returns the body. Open blocks are the fresh
+    /// ones `terminate` left behind, which nothing jumps to, so
+    /// simplifying removes them.
     pub fn finish(mut self) -> Body {
-        while self.body.blocks.len() > 1 {
-            let last = BlockId::new(self.body.blocks.len() - 1);
-            let block = &self.body.blocks[last.index()];
-            let targeted = self
-                .body
-                .blocks
-                .iter()
-                .filter_map(|b| b.term.as_ref())
-                .any(|t| t.successors().contains(&last));
-            if block.term.is_some() || !block.stmts.is_empty() || targeted {
-                break;
-            }
-            self.body.blocks.pop();
-        }
         for index in 0..self.body.blocks.len() {
             if self.body.blocks[index].term.is_none() {
                 let block = BlockId::new(index);
                 self.body.finish(block, Terminator::Unreachable, self.span);
             }
         }
+        super::simplify::run(&mut self.body);
         self.body
     }
 }

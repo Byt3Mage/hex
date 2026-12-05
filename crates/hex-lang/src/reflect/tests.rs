@@ -10,7 +10,7 @@ use crate::{
         display,
         items::AdtKind,
         test_support::{app, item, probe},
-        ty::{TyId, TyKind},
+        ty::{List, TyId, TyKind},
     },
 };
 
@@ -24,7 +24,7 @@ fn root(db: &mut Db, package: PackageId) -> Viewer {
 /// after `&`.
 fn show(db: &mut Db, reflection: &Reflection, value: &Value) -> String {
     match value {
-        Value::Scalar { ty, bits } => match db.types.kind(*ty).clone() {
+        Value::Scalar { ty, bits } => match db.types.kind(*ty) {
             TyKind::Named { def, .. } if db.def(def).kind == DefKind::Enum => {
                 let AdtKind::Enum { variants, .. } = db.adt(def).kind.clone() else { unreachable!("an enum") };
                 let (name, _) = variants
@@ -90,7 +90,7 @@ fn every_variant_and_field_of_core_has_a_row() {
     let mut pending: Vec<TyId> = variants.iter().map(|&(_, ty)| ty).collect();
     let mut structs: Vec<(String, TyId)> = Vec::new();
     while let Some(ty) = pending.pop() {
-        match db.types.kind(ty).clone() {
+        match db.types.kind(ty) {
             TyKind::Ref { to, .. } | TyKind::Slice(to) => pending.push(to),
             TyKind::Named { def, .. } if db.def(def).kind == DefKind::Struct => {
                 let name = db.name(db.def(def).name.expect("structs are named")).to_string();
@@ -161,7 +161,7 @@ fn every_other_kind_of_type() {
             "trait Show { fn show(s: &Self): int; }
              fn probe(
                  a: i32, b: &mut [u8], c: ?&str, d: *raw bool, e: fn(int, char): f64,
-                 f: &any(Show), g: Vec(int), h: String, i: never,
+                 f: &any(Show), g: vec(int), h: string, i: never,
              ) {}"
         ),
         [
@@ -186,12 +186,12 @@ fn unsized_types_and_type_are_described_without_a_size() {
     let mut reflection = Reflection::default();
     let mut found = Vec::new();
     for ty in tys {
-        let TyKind::Ref { to, .. } = db.types.kind(ty).clone() else { unreachable!("references") };
+        let TyKind::Ref { to, .. } = db.types.kind(ty) else { unreachable!("references") };
         let id = reflection.info(&mut db, to, viewer);
         let value = reflection.list()[id.0 as usize].value.clone();
         found.push(show(&mut db, &reflection, &value));
     }
-    let type_ty = db.types.intern(TyKind::Type(Box::new([])));
+    let type_ty = db.types.intern(TyKind::Type(List::EMPTY));
     let id = reflection.info(&mut db, type_ty, viewer);
     let value = reflection.list()[id.0 as usize].value.clone();
     found.push(show(&mut db, &reflection, &value));
@@ -274,7 +274,7 @@ fn lowered(src: &str, name: &str) -> (String, Vec<String>) {
     let def = item(&mut db, package, name);
     let id = db.instances.intern(crate::mir::instance::Instance {
         item: crate::mir::instance::Item::Def(def),
-        args: Box::new([]),
+        args: List::EMPTY,
     });
     let program = crate::mir::mono::collect(&mut db, &[id]);
     let infos = program
@@ -297,15 +297,15 @@ fn typeinfo_and_typename_lower_to_constants() {
     let (text, infos) = lowered(
         "fn name<T>(): &str { @typename(T) }
          fn probe(): &TypeInfo {
-             let n = name<Vec(int)>();
+             let n = name<vec(int)>();
              @typeinfo([u8; 4])
          }",
         "probe",
     );
     assert!(text.contains("const typeinfo [u8; 4]"), "{text}");
     assert_eq!(infos, ["[u8; 4] Module"]);
-    let (text, _) = lowered("fn probe(): &str { @typename(Vec(int)) }", "probe");
-    assert!(text.contains("const \"Vec(i64)\""), "{text}");
+    let (text, _) = lowered("fn probe(): &str { @typename(vec(int)) }", "probe");
+    assert!(text.contains("const \"vec(i64)\""), "{text}");
 }
 
 #[test]

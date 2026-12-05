@@ -7,3 +7,4 @@ pub mod builtins;
 pub mod casts;
 pub mod intrinsics;
 pub mod operators;
+pub mod traps;

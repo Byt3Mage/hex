@@ -22,12 +22,12 @@ fn core_is_clean() {
 #[test]
 fn function_signatures() {
     let (mut db, app) =
-        app("fn f(a: int, b: &mut [f32], c: ?&str, d: [u8; 4], e: fn(int): bool, g: *raw void): ?Vec(int) { null }");
+        app("fn f(a: int, b: &mut [f32], c: ?&str, d: [u8; 4], e: fn(int): bool, g: *raw void): ?vec(int) { null }");
     assert!(db.diagnostics(app).is_empty(), "{:?}", db.diagnostics(app));
     let f = item(&mut db, app, "f");
     assert_eq!(
         sig(&mut db, f),
-        "fn(i64, &mut [f32], ?&str, [u8; 4], fn(i64): bool, *raw void): ?Vec(i64)"
+        "fn(i64, &mut [f32], ?&str, [u8; 4], fn(i64): bool, *raw void): ?vec(i64)"
     );
 }
 
@@ -81,7 +81,8 @@ fn bounds_and_function_type_sugar() {
     let apply = item(&mut db, app, "apply");
     let generics = db.generics(apply);
     let bounds = generics.params[0].bounds(&db).expect("F is a type parameter");
-    let shown = display::show_trait(&mut db, &bounds[0]);
+    let first = db.types.trait_ref(db.types.at(bounds, 0));
+    let shown = display::show_trait(&mut db, first);
     assert_eq!(shown, "Call(struct { i64 })<Output = i64>");
     let bounds = generics.params[1].bounds(&db).expect("T is a type parameter");
     assert_eq!(bounds.len(), 2);
@@ -93,8 +94,8 @@ fn type_errors_in_signatures() {
         ("fn g() {} fn f(x: g) {}", "`g` is not a type"),
         ("fn f<T: type(int)>() {}", "`int` is not a trait"),
         (
-            "fn f(x: Vec(int, int)) {}",
-            "`Vec` takes 1 argument(s) but 2 were given",
+            "fn f(x: vec(int, int)) {}",
+            "`vec` takes 1 argument(s) but 2 were given",
         ),
         ("struct G(N: int) {} fn f(x: G(int)) {}", "`int` is not a value"),
         (
@@ -169,6 +170,6 @@ fn types_that_contain_themselves_have_no_size() {
             "`B` contains itself by value, so it has no size; put the inner one behind a reference"
         ]
     );
-    let fine = "struct Node(T: type) { value: T, next: ?&Node(T), children: Vec(Node(T)) }";
+    let fine = "struct Node(T: type) { value: T, next: ?&Node(T), children: vec(Node(T)) }";
     assert_eq!(errors(fine), Vec::<String>::new());
 }

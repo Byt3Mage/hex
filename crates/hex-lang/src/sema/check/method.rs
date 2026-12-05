@@ -1,5 +1,5 @@
 //! Methods and associated items: `x.f(args)`, `x?.f(args)`, and paths
-//! such as `Color::Red`, `Vec::new` and `Show::show`.
+//! such as `Color::Red`, `vec::new` and `Show::show`.
 //!
 //! A method call looks in three places, in order, and the first that has a
 //! match wins; two matches in the same place are an error:
@@ -11,8 +11,10 @@
 //!    the receiver.
 //!
 //! References in front of the receiver are looked through to find its
-//! type. The receiver is then passed as the first parameter wants it: as
-//! it is, as `&x` or `&mut x`, or as `*x`.
+//! type. The receiver is then passed as the first argument of an ordinary
+//! call, as the first parameter wants it: as it is, as `&x` or `&mut x`,
+//! or as `*x`. `x?.f(args)` calls `f` on the value inside the optional,
+//! where it is, and gives `null` when there is none.
 
 use super::Checker;
 use crate::{
@@ -20,9 +22,9 @@ use crate::{
     sema::{
         errors::SemaErrorKind,
         impls, items,
-        thir::{Callee, Receiver, Value},
+        thir::{Callee, TExprId, TExprKind},
         traits::{self, Answer},
-        ty::{GenericId, TraitRef, TyId, TyKind, VarKind},
+        ty::{GenericId, List, TyId, TyKind, VarKind},
     },
     syntax::{ast::*, symbol::Symbol},
 };
@@ -33,7 +35,7 @@ impl Checker<'_> {
 
     /// `base::name` used as a value: an item reached through modules, a
     /// trait's method, an enum variant, or a function of a type.
-    pub(super) fn path_value(&mut self, expr: ExprId, base: ExprId, name: Ident, explicit: &[ExprId]) -> TyId {
+    pub(super) fn path_value(&mut self, expr: ExprId, base: ExprId, name: Ident, explicit: &[ExprId]) -> TExprId {
         if self.res.names.contains_key(&expr) {
             // Name resolution followed the path through modules.
             return self.name_value(expr, explicit);
@@ -50,16 +52,16 @@ impl Checker<'_> {
             };
         }
         let ty = self.named_type(base);
-        self.record(base, ty);
         if ty == TyId::ERROR {
-            return TyId::ERROR;
+            let span = self.span(expr);
+            return self.error_node(span);
         }
         self.assoc_value(expr, base, ty, name, explicit)
     }
 
     /// The item `name` of the type `ty`: a variant, or a function from an
     /// inherent impl or an implemented trait.
-    fn assoc_value(&mut self, expr: ExprId, base: ExprId, ty: TyId, name: Ident, explicit: &[ExprId]) -> TyId {
+    fn assoc_value(&mut self, expr: ExprId, base: ExprId, ty: TyId, name: Ident, explicit: &[ExprId]) -> TExprId {
         if let Some(variants) = self.enum_variants(ty)
             && variants.contains(&name.name)
         {
@@ -97,17 +99,19 @@ impl Checker<'_> {
         args: &[ExprId],
         hint: Option<TyId>,
         optional: bool,
-    ) -> TyId {
-        let base_ty = self.expr(base, None);
-        let receiver = match optional {
+    ) -> TExprId {
+        let span = self.span(expr);
+        let base_node = self.expr(base, None);
+        let base_ty = self.ty_of(base_node);
+        let receiver_ty = match optional {
             true => self.optional_inner(base, base_ty),
             false => Some(base_ty),
         };
-        let Some(receiver) = receiver else {
+        let Some(receiver_ty) = receiver_ty else {
             self.check_args_loosely(args);
-            return TyId::ERROR;
+            return self.error_node(span);
         };
-        let (lookup, _) = self.strip_refs(receiver);
+        let (lookup, _) = self.strip_refs(receiver_ty);
         let FieldName::Named(name) = name else {
             self.check_args_loosely(args);
             let (name, ty) = (self.text(field), self.show(lookup));
@@ -116,7 +120,7 @@ impl Checker<'_> {
         match self.kind(lookup) {
             TyKind::Error => {
                 self.check_args_loosely(args);
-                return TyId::ERROR;
+                return self.error_node(span);
             }
             TyKind::Var(_, VarKind::Any) => {
                 self.check_args_loosely(args);
@@ -126,10 +130,11 @@ impl Checker<'_> {
         }
         let Some((def, self_ty)) = self.find_method(field, lookup, name.name) else {
             self.check_args_loosely(args);
-            return TyId::ERROR;
+            return self.error_node(span);
         };
-        let span = self.span(field);
-        let (fn_ty, mut callee) = self.instantiate_fn(def, span, self_ty, &[]);
+        let def = self.mutable_cast(def, receiver_ty, lookup);
+        let field_span = self.span(field);
+        let (fn_ty, mut callee) = self.instantiate_fn(def, field_span, self_ty, &[]);
         // A trait method on a trait object goes through the vtable; a method
         // of an impl for `any` is an ordinary call.
         let in_trait = self
@@ -140,26 +145,50 @@ impl Checker<'_> {
         if matches!(self.kind(lookup), TyKind::Any(_)) && in_trait {
             callee = Callee::Dynamic { method: def };
         }
-        self.record(field, fn_ty);
-        self.t().values.insert(field, Value::Item(callee.clone()));
         let TyKind::Fn { params, ret } = self.kind(fn_ty) else {
             unreachable!("functions have function types")
         };
+        let params = self.db.types.list(params).to_vec();
         let Some((&first, rest)) = params.split_first() else {
             let (expected, found) = (0, args.len() + 1);
             self.check_args_loosely(args);
             return self.fail(expr, SemaErrorKind::WrongCallArgs { expected, found });
         };
-        let how = self.pass_receiver(base, receiver, first);
-        self.t().receivers.insert(expr, how);
-        self.t().calls.insert(expr, callee);
+        // Inside `x?.f()`, the receiver is the value in the optional, where
+        // it is.
+        let receiver = match optional {
+            true => {
+                let base_span = self.span(base);
+                self.node(TExprKind::Chained, receiver_ty, base_span)
+            }
+            false => base_node,
+        };
+        let receiver = self.pass_receiver(receiver, base_node, first);
         // The method's comptime parameters take their arguments here; the
         // arguments start after the receiver.
-        let Some(args) = self.comptime_args(expr, field, args, 1) else { return TyId::ERROR };
-        self.check_args(expr, rest, &args, ret, if optional { None } else { hint });
+        let args = match callee {
+            Callee::Fn { def, args: generic_args } => self.bind_comptime_args(expr, def, generic_args, args, 1),
+            _ => Some(args.to_vec()),
+        };
+        let Some(args) = args else { return self.error_node(span) };
+        let Some(rest) = self.check_args(expr, rest, &args, ret, if optional { None } else { hint }) else {
+            return self.error_node(span);
+        };
+        let mut all = Vec::with_capacity(rest.len() + 1);
+        all.push(receiver);
+        all.extend_from_slice(self.out.list(rest));
+        let args = self.list(&all);
+        let call = self.node(TExprKind::Call { callee, args }, ret, span);
         match optional {
-            true => self.intern(TyKind::Optional(ret)),
-            false => ret,
+            true => {
+                let ty = self.intern(TyKind::Optional(ret));
+                self.node(
+                    TExprKind::OptChain { base: base_node, then: call, flatten: false },
+                    ty,
+                    span,
+                )
+            }
+            false => call,
         }
     }
 
@@ -190,39 +219,64 @@ impl Checker<'_> {
         None
     }
 
-    /// Passes the receiver, of type `receiver`, as the first parameter of
-    /// type `first`: as it is, by reference, or by dereferencing.
-    fn pass_receiver(&mut self, base: ExprId, receiver: TyId, first: TyId) -> Receiver {
+    /// `cast_mut` in place of `any`'s `cast` when the receiver reaches the
+    /// trait object through a `&mut`, so the result is a `?&mut T`; `def`
+    /// otherwise.
+    fn mutable_cast(&mut self, def: DefId, receiver: TyId, lookup: TyId) -> DefId {
+        let data = self.db.def(def);
+        let Some(parent) = data.parent else { return def };
+        let is_cast = data.name.is_some_and(|name| self.db.name(name) == "cast");
+        if !matches!(self.kind(lookup), TyKind::Any(_)) || !is_cast || (self.db.def(parent).kind != DefKind::Impl) {
+            return def;
+        }
+        // The innermost reference is the one to the trait object itself.
+        let mut ty = self.shallow(receiver);
+        let mut mutable = false;
+        while let TyKind::Ref { mutable: m, to } = self.kind(ty) {
+            mutable = m;
+            ty = self.shallow(to);
+        }
+        let Some(name) = self.db.interner.get("cast_mut").filter(|_| mutable) else { return def };
+        items::child_named(self.db, parent, name, DefKind::Fn).unwrap_or(def)
+    }
+
+    /// Passes the receiver node as the first argument, of type `first`:
+    /// borrowed when the parameter takes one reference more than the
+    /// receiver has, and otherwise dereferenced until both have as many
+    /// references. `written` is the receiver as written, whose place
+    /// decides whether it can be borrowed mutably.
+    fn pass_receiver(&mut self, receiver: TExprId, written: TExprId, first: TyId) -> TExprId {
+        let receiver_ty = self.ty_of(receiver);
         let wants_ref = match self.kind(first) {
             TyKind::Ref { mutable, .. } => Some(mutable),
             _ => None,
         };
-        let has_ref = matches!(self.kind(receiver), TyKind::Ref { .. });
-        let (how, passed) = match (wants_ref, has_ref) {
-            (Some(mutable), false) => {
+        let (_, has) = self.strip_refs(receiver_ty);
+        let (_, wants) = self.strip_refs(first);
+        let passed = match wants_ref {
+            Some(mutable) if (has + 1) == wants => {
                 // A shared borrow only reads, so it may borrow a union
                 // payload's copy. A mutable one would change that copy and
                 // not the union.
-                match self.place(base) {
+                let error = match self.place(written) {
                     super::place::Place::Immutable if mutable => {
-                        self.fail(base, SemaErrorKind::Immutable { what: "borrow `&mut`" });
+                        Some(SemaErrorKind::Immutable { what: "borrow `&mut`" })
                     }
-                    super::place::Place::Payload if mutable => {
-                        self.fail(base, SemaErrorKind::PayloadNotAPlace);
-                    }
-                    _ => {}
+                    super::place::Place::Payload if mutable => Some(SemaErrorKind::PayloadNotAPlace),
+                    _ => None,
+                };
+                if let Some(error) = error {
+                    let span = self.out[written].span;
+                    self.error(span, error);
                 }
-                let how = if mutable { Receiver::RefMut } else { Receiver::Ref };
-                (how, self.intern(TyKind::Ref { mutable, to: receiver }))
+                let ty = self.intern(TyKind::Ref { mutable, to: receiver_ty });
+                let span = self.out[receiver].span;
+                self.node(TExprKind::Borrow { place: receiver, mutable }, ty, span)
             }
-            (None, true) => {
-                let TyKind::Ref { to, .. } = self.kind(receiver) else { unreachable!("checked above") };
-                (Receiver::Deref, to)
-            }
-            _ => (Receiver::AsIs, receiver),
+            _ if has > wants => self.derefs(receiver, has - wants),
+            _ => receiver,
         };
-        self.coerce_to(base, passed, first);
-        how
+        self.coerce_to(passed, first)
     }
 
     // ---------------------------------------------------------------------
@@ -232,7 +286,7 @@ impl Checker<'_> {
     /// constructor.
     fn inherent_fns(&mut self, ty: TyId, name: Symbol) -> Vec<DefId> {
         let ty = self.resolved(ty);
-        let Some(head) = impls::head_of(self.db, ty) else { return Vec::new() };
+        let Some(head) = impls::head_of(&self.db.types, ty) else { return Vec::new() };
         let table = self.db.impl_table();
         let mut found = Vec::new();
         for &impl_def in table.inherent(head) {
@@ -253,7 +307,15 @@ impl Checker<'_> {
         for trait_def in self.traits_in_scope(ty) {
             let Some(method) = items::child_named(self.db, trait_def, name, DefKind::Fn) else { continue };
             let args = self.fresh_args(trait_def);
-            if traits::solve(self.db, trait_def, &args, ty) != Answer::No {
+            let args = self.db.types.intern_list(&args);
+            // A trait object has the methods of every trait it lists or
+            // requires; whether each can be called through the vtable is
+            // checked at the call.
+            let answer = match self.kind(ty) {
+                TyKind::Any(listed) => traits::listed(self.db, listed, trait_def, args, ty),
+                _ => traits::solve(self.db, trait_def, args, ty),
+            };
+            if answer != Answer::No {
                 found.push(method);
             }
         }
@@ -293,12 +355,12 @@ impl Checker<'_> {
                     .map(|b| b.def),
             );
         }
-        let bounds: Vec<TraitRef> = match self.kind(ty) {
+        let bounds = match self.kind(ty) {
             TyKind::Param(param) => items::param_bounds(self.db, param),
-            TyKind::Any(traits) => traits.to_vec(),
-            _ => Vec::new(),
+            TyKind::Any(traits) => traits,
+            _ => List::EMPTY,
         };
-        candidates.extend(traits::elaborate(self.db, &bounds, ty).iter().map(|b| b.def));
+        candidates.extend(traits::elaborate(self.db, bounds, ty).iter().map(|b| b.def));
         let mut out: Vec<DefId> = Vec::new();
         for def in candidates {
             if (self.db.def(def).kind == DefKind::Trait) && !out.contains(&def) {
@@ -316,15 +378,18 @@ impl Checker<'_> {
         let Some(&first) = sig.params.first() else { return false };
         let mut param = first;
         while let TyKind::Ref { to, .. } = self.db.types.kind(param) {
-            param = *to;
+            param = to;
         }
         if let TyKind::Param(GenericId { owner, .. }) = self.db.types.kind(param)
-            && *owner == def
+            && owner == def
         {
             return true;
         }
         let ty = self.resolved(ty);
-        match (impls::head_of(self.db, param), impls::head_of(self.db, ty)) {
+        match (
+            impls::head_of(&self.db.types, param),
+            impls::head_of(&self.db.types, ty),
+        ) {
             (Some(a), Some(b)) => a == b,
             (None, None) => self.could_unify(param, ty),
             _ => false,

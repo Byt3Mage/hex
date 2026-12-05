@@ -113,8 +113,8 @@ pub(crate) fn package_items(db: &mut Db, package: PackageId) -> Rc<PackageItems>
         block_of_item: HashMap::new(),
         diagnostics,
     };
-    let items = ast.ast.root.clone();
-    collector.collect_module(root, &ast, &items, dir, None);
+    let items = ast.ast.root;
+    collector.collect_module(root, &ast, items, dir, None);
     Rc::new(PackageItems {
         package,
         root,
@@ -162,7 +162,7 @@ impl Collector<'_> {
         &mut self,
         def: DefId,
         ast: &Rc<ParsedFile>,
-        items: &[ItemId],
+        items: List<ItemId>,
         dir: PathBuf,
         parent: Option<DefId>,
     ) {
@@ -176,14 +176,14 @@ impl Collector<'_> {
             imports: Vec::new(),
         };
         let scope = ItemScope::Module(def);
-        for &item_id in items {
+        for &item_id in ast.ast.list(items) {
             let item = &ast.ast[item_id];
             match &item.kind {
                 ItemKind::Mod(decl) => {
                     let name_text = self.text(decl.name.name);
                     let child_dir = dir.join(&name_text);
                     let (child_ast, child_items) = match &decl.items {
-                        Some(inline) => (ast.clone(), inline.clone()),
+                        Some(inline) => (ast.clone(), *inline),
                         None => {
                             let path = dir.join(format!("{name_text}.hxl"));
                             match self.db.load_file(&path) {
@@ -192,7 +192,7 @@ impl Collector<'_> {
                                         self.files.push(child_file);
                                     }
                                     let child_ast = self.db.file_ast(child_file);
-                                    let child_items = child_ast.ast.root.clone();
+                                    let child_items = child_ast.ast.root;
                                     (child_ast, child_items)
                                 }
                                 None => {
@@ -202,7 +202,7 @@ impl Collector<'_> {
                                         decl.name.span,
                                         ResolveErrorKind::ModuleFileNotFound { name: name_text, path },
                                     );
-                                    (ast.clone(), Vec::new())
+                                    (ast.clone(), List::default())
                                 }
                             }
                         }
@@ -222,11 +222,11 @@ impl Collector<'_> {
                     });
                     self.defs.push(child);
                     self.declare(&mut data.items, file, decl.name, child);
-                    self.collect_module(child, &child_ast, &child_items, child_dir, Some(def));
+                    self.collect_module(child, &child_ast, child_items, child_dir, Some(def));
                 }
                 ItemKind::Use(tree) => {
                     let mut prefix = Vec::new();
-                    flatten_use(tree, &mut prefix, &mut |path, alias| {
+                    flatten_use(&ast.ast, tree, &mut prefix, &mut |path, alias| {
                         data.imports
                             .push(Import { module: def, path, alias, vis: item.vis, file });
                     });
@@ -282,47 +282,47 @@ impl Collector<'_> {
         let ctx = Ctx { file, owner: def, module, scope };
         match &item.kind {
             ItemKind::Fn(decl) => {
-                for generic in &decl.generics {
+                for generic in ast.list(decl.generics) {
                     self.walk_opt(ast, ctx, generic.kind);
                 }
-                for param in &decl.params {
+                for param in ast.list(decl.params) {
                     self.walk_opt(ast, ctx, param.ty);
                 }
                 self.walk_opt(ast, ctx, decl.ret);
-                self.walk_all(ast, ctx, &decl.preds);
+                self.walk_all(ast, ctx, ast.list(decl.preds));
                 if let Some(body) = &decl.body {
                     self.walk_block(ast, ctx, body);
                 }
             }
             ItemKind::Struct(decl) | ItemKind::Union(decl) => {
-                for param in &decl.params {
+                for param in ast.list(decl.params) {
                     self.walk_expr(ast, ctx, param.ty);
                 }
-                self.walk_all(ast, ctx, &decl.preds);
-                self.walk_fields(ast, ctx, &decl.fields);
+                self.walk_all(ast, ctx, ast.list(decl.preds));
+                self.walk_fields(ast, ctx, ast.list(decl.fields));
             }
             ItemKind::Enum(decl) => {
                 self.walk_opt(ast, ctx, decl.backing);
-                self.walk_variants(ast, ctx, &decl.variants);
+                self.walk_variants(ast, ctx, ast.list(decl.variants));
             }
             ItemKind::Trait(decl) => {
-                for param in &decl.params {
+                for param in ast.list(decl.params) {
                     self.walk_expr(ast, ctx, param.ty);
                 }
                 self.walk_opt(ast, ctx, decl.supers);
-                self.walk_all(ast, ctx, &decl.preds);
-                for &member in &decl.items {
+                self.walk_all(ast, ctx, ast.list(decl.preds));
+                for &member in ast.list(decl.items) {
                     self.collect_item(ast, file, member, def, module, scope);
                 }
             }
             ItemKind::Impl(decl) => {
-                for generic in &decl.generics {
+                for generic in ast.list(decl.generics) {
                     self.walk_opt(ast, ctx, generic.kind);
                 }
                 self.walk_opt(ast, ctx, decl.trait_ref);
                 self.walk_expr(ast, ctx, decl.self_ty);
-                self.walk_all(ast, ctx, &decl.preds);
-                for &member in &decl.items {
+                self.walk_all(ast, ctx, ast.list(decl.preds));
+                for &member in ast.list(decl.items) {
                     self.collect_item(ast, file, member, def, module, scope);
                 }
             }
@@ -360,8 +360,8 @@ impl Collector<'_> {
     }
 
     fn walk_block(&mut self, ast: &Ast, ctx: Ctx, block: &Block) {
-        let items: Vec<ItemId> = block
-            .stmts
+        let items: Vec<ItemId> = ast
+            .list(block.stmts)
             .iter()
             .filter_map(|&stmt| match ast[stmt].kind {
                 StmtKind::Item(item) => Some(item),
@@ -397,7 +397,7 @@ impl Collector<'_> {
             self.db.block_scopes[scope.index()].items = names;
             Ctx { scope: ItemScope::Block(scope), ..ctx }
         };
-        for &stmt in &block.stmts {
+        for &stmt in ast.list(block.stmts) {
             match ast[stmt].kind {
                 StmtKind::Let { ty, value, .. } => {
                     self.walk_opt(ast, inner, ty);
@@ -440,14 +440,14 @@ fn item_name(item: &Item) -> Option<Ident> {
 }
 
 /// Calls `emit` with the path and alias of every leaf of a `use` tree.
-fn flatten_use(tree: &UseTree, prefix: &mut Vec<Ident>, emit: &mut impl FnMut(Vec<Ident>, Option<Ident>)) {
+fn flatten_use(ast: &Ast, tree: &UseTree, prefix: &mut Vec<Ident>, emit: &mut impl FnMut(Vec<Ident>, Option<Ident>)) {
     let depth = prefix.len();
-    prefix.extend(tree.path.iter().copied());
+    prefix.extend(ast.list(tree.path).iter().copied());
     match &tree.kind {
         UseKind::Single { alias } => emit(prefix.clone(), *alias),
         UseKind::Group(trees) => {
-            for tree in trees {
-                flatten_use(tree, prefix, emit);
+            for tree in ast.list(*trees) {
+                flatten_use(ast, tree, prefix, emit);
             }
         }
     }

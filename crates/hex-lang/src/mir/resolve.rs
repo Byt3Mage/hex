@@ -5,6 +5,9 @@
 //! found: a written impl gives its method (or the trait's default body),
 //! an `#[intrinsic]` method gives its intrinsic, and an implementation the
 //! compiler supplies itself is `Builtin`, which lowering expands in place.
+//! A trait method called with an `any(..)` as `Self`, as a generic
+//! function instantiated for a trait object does, runs a body that calls
+//! it through the object's vtable (`mir::vtable::dispatch_body`).
 
 use super::instance::{Instance, InstanceId, Item};
 use crate::{
@@ -14,7 +17,7 @@ use crate::{
         items,
         tables::intrinsics::Intrinsic,
         traits::{self, Answer, Source},
-        ty::{Arg, GenericId, TyId},
+        ty::{Arg, GenericId, List, TyId, TyKind},
     },
 };
 
@@ -34,7 +37,7 @@ pub enum Resolved {
 
 /// The instance of the function `def` with `args`, or its intrinsic when it
 /// is marked `#[intrinsic]`.
-pub fn function(db: &mut Db, def: DefId, args: Box<[Arg]>) -> Resolved {
+pub fn function(db: &mut Db, def: DefId, args: List<Arg>) -> Resolved {
     let id = db.instances.intern(Instance { item: Item::Def(def), args });
     match db.fn_sig(def).attrs.intrinsic {
         Some(which) => Resolved::Intrinsic(which, id),
@@ -45,9 +48,13 @@ pub fn function(db: &mut Db, def: DefId, args: Box<[Arg]>) -> Resolved {
 /// What the trait method `method` runs for `self_ty`, with the trait's
 /// arguments `trait_args` and the method's own arguments `own`. Every type
 /// must be concrete.
-pub fn trait_method(db: &mut Db, method: DefId, self_ty: TyId, trait_args: &[Arg], own: &[Arg]) -> Resolved {
+pub fn trait_method(db: &mut Db, method: DefId, self_ty: TyId, trait_args: List<Arg>, own: List<Arg>) -> Resolved {
     let trait_def = db.def(method).parent.expect("a trait method belongs to its trait");
     debug_assert_eq!(db.def(trait_def).kind, DefKind::Trait);
+    if matches!(db.types.kind(self_ty), TyKind::Any(_)) {
+        let args = db.types.join(trait_args, Some(Arg::Ty(self_ty)), own);
+        return Resolved::Fn(db.instances.intern(Instance { item: Item::Def(method), args }));
+    }
     let found = match traits::solve(db, trait_def, trait_args, self_ty) {
         Answer::Yes(found) => found,
         answer => unreachable!("a concrete trait call has one implementation, found {answer:?}"),
@@ -59,25 +66,17 @@ pub fn trait_method(db: &mut Db, method: DefId, self_ty: TyId, trait_args: &[Arg
             match items::child_named(db, impl_def, name, DefKind::Fn) {
                 Some(impl_method) => {
                     let count = db.generics(impl_def).params.len();
-                    let impl_args = (0..count).map(|index| {
+                    let impl_args = db.types.collect((0..count).map(|index| {
                         subst
                             .get(GenericId { owner: impl_def, index: index as u32 })
-                            .cloned()
                             .expect("a matched impl has every argument")
-                    });
-                    let args = impl_args.chain(own.iter().cloned()).collect();
+                    }));
+                    let args = db.types.join(impl_args, None, own);
                     function(db, impl_method, args)
                 }
                 // The impl leaves the method to the trait's default body.
                 None => {
-                    let self_arg = std::iter::once(Arg::Ty(self_ty));
-                    let args = found
-                        .trait_args
-                        .iter()
-                        .cloned()
-                        .chain(self_arg)
-                        .chain(own.iter().cloned())
-                        .collect();
+                    let args = db.types.join(found.trait_args, Some(Arg::Ty(self_ty)), own);
                     function(db, method, args)
                 }
             }

@@ -1,6 +1,6 @@
 //! Literals that build a value from parts: structs and unions
 //! (`P { x: 1 }`, `.{ x }`), enum variants (`.Red`), arrays (`[a, b]`,
-//! `[0; 4]`), and ranges (`a..b`).
+//! `[0; 4]`), and ranges (`a..b`), which are structs of `core`.
 
 use super::Checker;
 use crate::{
@@ -8,12 +8,12 @@ use crate::{
     sema::{
         errors::SemaErrorKind,
         items::AdtKind,
-        poly::Poly,
         subst::Subst,
-        thir::Value,
-        ty::{Arg, Field, GenericId, Prim, TyId, TyKind, VarKind},
+        tables::operators,
+        thir::{FieldInit as TFieldInit, TExprId, TExprKind},
+        ty::{Arg, Field, List, Prim, TyId, TyKind, VarKind},
     },
-    syntax::{ast::*, symbol::Symbol},
+    syntax::{ast::*, span::Span, symbol::Symbol},
 };
 
 /// The fields a struct or union literal or pattern fills in.
@@ -27,7 +27,7 @@ pub(super) struct Layout {
 
 impl Checker<'_> {
     /// The type a struct literal, pattern or path names, as in `P { ... }`
-    /// or `Vec::new`. A generic type named without arguments, as in
+    /// or `vec::new`. A generic type named without arguments, as in
     /// `Pair { a: 1, b: 2 }`, gets fresh variables for them.
     pub(super) fn named_type(&mut self, expr: ExprId) -> TyId {
         let ast = self.ast();
@@ -37,7 +37,8 @@ impl Checker<'_> {
                 if bare && matches!(self.db.def(def).kind, DefKind::Struct | DefKind::Union | DefKind::Enum) =>
             {
                 let args = self.fresh_args(def);
-                self.intern(TyKind::Named { def, args: args.into() })
+                let args = self.db.types.intern_list(&args);
+                self.intern(TyKind::Named { def, args })
             }
             _ => self.lower_ty(expr),
         }
@@ -46,14 +47,14 @@ impl Checker<'_> {
     /// Fresh variables for every generic parameter of `def`.
     pub(super) fn fresh_args(&mut self, def: DefId) -> Vec<Arg> {
         let generics = self.db.generics(def);
-        generics
-            .params
-            .iter()
-            .map(|param| match param.is_type(self.db) {
+        let mut args = Vec::with_capacity(generics.params.len());
+        for param in &generics.params {
+            args.push(match param.is_type(self.db) {
                 true => Arg::Ty(self.fresh()),
-                false => Arg::Value(self.infer.fresh_value()),
-            })
-            .collect()
+                false => Arg::Value(self.infer.fresh_value(&mut self.db.types)),
+            });
+        }
+        args
     }
 
     /// The fields of a struct or union type, with its arguments filled in.
@@ -69,14 +70,15 @@ impl Checker<'_> {
                         return None;
                     }
                 };
-                let mut subst = Subst::new();
-                for (index, arg) in args.iter().enumerate() {
-                    subst.insert(GenericId { owner: def, index: index as u32 }, arg.clone());
-                }
+                let subst = Subst::of_params(&self.db.types, def, args);
                 let fields = fields.iter().map(|&(f, t)| (f, subst.ty(self.db, t))).collect();
                 Some(Layout { fields, union, owner: Some(def) })
             }
-            TyKind::Record { union, fields } => Some(Layout { fields: fields.to_vec(), union, owner: None }),
+            TyKind::Record { union, fields } => Some(Layout {
+                fields: self.db.types.list(fields).to_vec(),
+                union,
+                owner: None,
+            }),
             TyKind::Error => None,
             TyKind::Var(_, VarKind::Any) => {
                 self.error(at, SemaErrorKind::TypeAnnotationsNeeded);
@@ -108,7 +110,7 @@ impl Checker<'_> {
         ty: Option<ExprId>,
         inits: &[FieldInit],
         hint: Option<TyId>,
-    ) -> TyId {
+    ) -> TExprId {
         let target = match (ty, hint) {
             (Some(ty), _) => self.named_type(ty),
             (None, Some(hint)) => self.shallow(hint),
@@ -120,10 +122,12 @@ impl Checker<'_> {
         let span = self.span(expr);
         let Some(layout) = self.layout(span, target) else {
             self.check_loosely(inits);
-            return TyId::ERROR;
+            return self.error_node(span);
         };
         let positional = layout.fields.iter().any(|(f, _)| matches!(f, Field::Index(_)));
         let mut filled = vec![false; layout.fields.len()];
+        let mut values: Vec<TFieldInit> = Vec::with_capacity(inits.len());
+        let mut void_variant = None;
         let mut next = 0;
         let ast = self.ast();
         for init in inits {
@@ -145,8 +149,8 @@ impl Checker<'_> {
                             let field_ty = layout.fields[index].1;
                             let span = self.span(value);
                             self.unify(span, field_ty, void);
-                            self.record(value, void);
                             self.fill(&mut filled, index, ident.name, value);
+                            void_variant = Some(index as u32);
                             continue;
                         }
                         (index, value)
@@ -176,10 +180,21 @@ impl Checker<'_> {
                 let name = self.db.name(name).to_string();
                 self.fail(value, SemaErrorKind::Private { name });
             }
-            self.check_expr(value, layout.fields[index].1);
+            let value = self.check_expr(value, layout.fields[index].1);
+            values.push(TFieldInit { index: index as u32, value });
         }
-        self.check_filled(expr, &layout, &filled, positional, next);
-        target
+        if !self.check_filled(expr, &layout, &filled, positional, next) {
+            return self.error_node(span);
+        }
+        let kind = match (layout.union, void_variant) {
+            (true, Some(index)) => TExprKind::UnionVariant { index, payload: None },
+            (true, None) => TExprKind::UnionVariant {
+                index: values[0].index,
+                payload: Some(values[0].value),
+            },
+            (false, _) => TExprKind::Struct { fields: self.list(&values) },
+        };
+        self.node(kind, target, span)
     }
 
     /// The position of the field `name`, reporting it at `at` when there is
@@ -210,21 +225,24 @@ impl Checker<'_> {
     }
 
     /// Reports fields a struct literal leaves out, or a union literal that
-    /// does not give exactly one.
-    fn check_filled(&mut self, expr: ExprId, layout: &Layout, filled: &[bool], positional: bool, given: usize) {
+    /// does not give exactly one. Whether the literal can be built: a
+    /// struct with fields missing still has its type, but a union without
+    /// exactly one variant has nothing to build.
+    fn check_filled(&mut self, expr: ExprId, layout: &Layout, filled: &[bool], positional: bool, given: usize) -> bool {
         let count = filled.iter().filter(|f| **f).count();
         if layout.union {
             if count != 1 {
                 self.fail(expr, SemaErrorKind::UnionNeedsOneField);
+                return false;
             }
-            return;
+            return true;
         }
         if positional {
             if given != layout.fields.len() {
                 let (expected, found) = (layout.fields.len(), given);
                 self.fail(expr, SemaErrorKind::WrongFieldCount { expected, found });
             }
-            return;
+            return true;
         }
         let missing: Vec<String> = layout
             .fields
@@ -240,6 +258,7 @@ impl Checker<'_> {
             let names = missing.join(", ");
             self.fail(expr, SemaErrorKind::MissingFields { names });
         }
+        true
     }
 
     /// Checks the values of a literal whose type is unknown, so their own
@@ -255,7 +274,7 @@ impl Checker<'_> {
     // Enums
 
     /// `.Name`: a variant of the enum the context expects.
-    pub(super) fn enum_lit(&mut self, expr: ExprId, name: Ident, hint: Option<TyId>) -> TyId {
+    pub(super) fn enum_lit(&mut self, expr: ExprId, name: Ident, hint: Option<TyId>) -> TExprId {
         let Some(hint) = hint else {
             return self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded);
         };
@@ -264,23 +283,23 @@ impl Checker<'_> {
     }
 
     /// The variant `name` of the enum type `ty` as a value.
-    pub(super) fn variant_value(&mut self, expr: ExprId, ty: TyId, name: Ident) -> TyId {
+    pub(super) fn variant_value(&mut self, expr: ExprId, ty: TyId, name: Ident) -> TExprId {
         let Some(variants) = self.enum_variants(ty) else {
             return match self.kind(ty) {
-                TyKind::Error => TyId::ERROR,
+                TyKind::Error => {
+                    let span = self.span(expr);
+                    self.error_node(span)
+                }
                 TyKind::Var(_, VarKind::Any) => self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded),
                 _ => {
                     let span = self.span(expr);
                     self.mismatch_text(span, ty, "an enum");
-                    TyId::ERROR
+                    self.error_node(span)
                 }
             };
         };
         match variants.iter().position(|v| *v == name.name) {
-            Some(index) => {
-                self.t().values.insert(expr, Value::Variant { ty, index: index as u32 });
-                ty
-            }
+            Some(index) => self.node_at(expr, TExprKind::EnumVariant(index as u32), ty),
             None => {
                 let name = self.db.name(name.name).to_string();
                 let ty = self.show(ty);
@@ -300,45 +319,118 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn array(&mut self, elems: &[ExprId], hint: Option<TyId>) -> TyId {
+    pub(super) fn array(&mut self, expr: ExprId, elems: &[ExprId], hint: Option<TyId>) -> TExprId {
+        let mut values = Vec::with_capacity(elems.len());
         let elem = match (self.hinted_elem(hint), elems.first()) {
             (Some(elem), _) => elem,
-            (None, Some(&first)) => self.expr(first, None),
+            (None, Some(&first)) => {
+                let first = self.expr(first, None);
+                values.push(first);
+                self.ty_of(first)
+            }
             (None, None) => self.fresh(),
         };
-        let skip = usize::from(self.hinted_elem(hint).is_none());
-        for &value in elems.iter().skip(skip) {
-            self.check_expr(value, elem);
+        for &value in &elems[values.len()..] {
+            values.push(self.check_expr(value, elem));
         }
-        self.intern(TyKind::Array(elem, Poly::constant(elems.len() as i64)))
+        let len = self.db.types.constant(elems.len() as i64);
+        let ty = self.intern(TyKind::Array(elem, len));
+        let values = self.list(&values);
+        self.node_at(expr, TExprKind::Array(values), ty)
     }
 
-    pub(super) fn array_repeat(&mut self, value: ExprId, len: ExprId, hint: Option<TyId>) -> TyId {
-        let elem = match self.hinted_elem(hint) {
-            Some(elem) => {
-                self.check_expr(value, elem);
-                elem
-            }
+    pub(super) fn array_repeat(&mut self, expr: ExprId, value: ExprId, len: ExprId, hint: Option<TyId>) -> TExprId {
+        let value = match self.hinted_elem(hint) {
+            Some(elem) => self.check_expr(value, elem),
             None => self.expr(value, None),
         };
+        let elem = self.ty_of(value);
         // The length is part of the type, so it must be known now.
         match self.lower_value(len) {
-            Some(len) => self.intern(TyKind::Array(elem, len)),
-            None => TyId::ERROR,
+            Some(len) => {
+                let len = self.db.types.intern_poly(len);
+                let ty = self.intern(TyKind::Array(elem, len));
+                self.node_at(expr, TExprKind::Repeat(value), ty)
+            }
+            None => {
+                let span = self.span(expr);
+                self.error_node(span)
+            }
         }
     }
 
-    pub(super) fn range(&mut self, start: Option<ExprId>, end: Option<ExprId>, inclusive: bool) -> TyId {
-        let elem = start.map(|start| self.expr(start, None));
-        let elem = match (elem, end) {
-            (Some(elem), Some(end)) => {
-                self.check_expr(end, elem);
-                Some(elem)
+    /// A range expression `expr`, with either bound missing, or counted
+    /// (`is_count`), when `end` is a count added to `start`.
+    pub(super) fn range(
+        &mut self,
+        expr: ExprId,
+        start: Option<ExprId>,
+        end: Option<ExprId>,
+        is_count: bool,
+        inclusive: bool,
+    ) -> TExprId {
+        if let (true, Some(start), Some(count)) = (is_count, start, end) {
+            return self.counted_range(expr, start, count, inclusive);
+        }
+        let start = start.map(|start| self.expr(start, None));
+        let end = match (start, end) {
+            (Some(start), Some(end)) => {
+                let elem = self.ty_of(start);
+                Some(self.check_expr(end, elem))
             }
-            (None, Some(end)) => Some(self.expr(end, None)),
-            (elem, None) => elem,
+            (None, end) => end.map(|end| self.expr(end, None)),
+            (Some(_), None) => None,
         };
-        self.range_type(start.is_some(), end.is_some(), inclusive, elem)
+        let elem = start.or(end).map(|bound| self.ty_of(bound));
+        let ty = self.range_type(start.is_some(), end.is_some(), inclusive, elem);
+        let span = self.span(expr);
+        self.range_node(ty, start, end, span)
+    }
+
+    /// `start..+count` or `start..+=count`: the range from `start` to
+    /// `start + count`, with `start` read once:
+    /// `{ let s = start; Range { start: s, end: s + count } }`. The
+    /// addition is typed as `start + count` would be. The end has
+    /// `start`'s type, and `start`, used twice, must be `Copy`.
+    fn counted_range(&mut self, expr: ExprId, start: ExprId, count: ExprId, inclusive: bool) -> TExprId {
+        let span = self.span(expr);
+        let first = self.expr(start, None);
+        let elem = self.ty_of(first);
+        let (declare, local) = self.bind_temp(first);
+        let add = operators::binary(BinOp::Add).expect("`+` has a row");
+        let trait_def = self.core(add.trait_name);
+        let lhs = self.local_node(local, span);
+        let end = self.overloaded_binary(expr, BinOp::Add, trait_def, add.method, lhs, count);
+        let end_ty = self.ty_of(end);
+        self.unify(span, elem, end_ty);
+        let resolved = self.resolved(elem);
+        if crate::sema::traits::copy(self.db, resolved) == Some(false) {
+            self.fail(start, SemaErrorKind::CountedRangeNotCopy);
+        }
+        let ty = self.range_type(true, true, inclusive, Some(elem));
+        let begin = self.local_node(local, span);
+        let range = self.range_node(ty, Some(begin), Some(end), span);
+        self.block_node(&[declare], range)
+    }
+
+    /// A value of the core range struct `ty`, from its bounds.
+    fn range_node(&mut self, ty: TyId, start: Option<TExprId>, end: Option<TExprId>, span: Span) -> TExprId {
+        let TyKind::Named { def, .. } = self.kind(ty) else { unreachable!("ranges are core structs") };
+        let AdtKind::Struct(fields) = self.db.adt(def).kind.clone() else {
+            unreachable!("ranges are core structs")
+        };
+        let mut values = Vec::with_capacity(2);
+        for (name, bound) in [("start", start), ("end", end)] {
+            let Some(value) = bound else { continue };
+            let name = self.db.interner.intern(name);
+            let index = fields
+                .iter()
+                .position(|(field, _)| *field == Field::Named(name))
+                .expect("a range struct has a field for each of its bounds");
+            values.push(TFieldInit { index: index as u32, value });
+        }
+        let fields = self.list(&values);
+        self.node(TExprKind::Struct { fields }, ty, span)
     }
 
     /// The core range struct for a range with or without each bound.
@@ -352,9 +444,9 @@ impl Checker<'_> {
             (false, false, _) => "RangeFull",
         };
         let def = self.core(name);
-        let args: Box<[Arg]> = match elem {
-            Some(elem) => Box::new([Arg::Ty(elem)]),
-            None => Box::new([]),
+        let args = match elem {
+            Some(elem) => self.db.types.intern_list(&[Arg::Ty(elem)]),
+            None => List::EMPTY,
         };
         self.intern(TyKind::Named { def, args })
     }
