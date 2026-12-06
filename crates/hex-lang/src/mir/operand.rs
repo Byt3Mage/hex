@@ -47,4 +47,15 @@ impl Operand {
             Operand::Const(_) => None,
         }
     }
+
+    /// The same read as a copy. A primitive operation reads its operands
+    /// once to check for overflow and again to compute, and only the
+    /// second read may move them, even in generic code where their declared
+    /// type is not `Copy`.
+    pub fn copied(&self) -> Operand {
+        match self {
+            Operand::Move(place) => Operand::Copy(*place),
+            other => other.clone(),
+        }
+    }
 }

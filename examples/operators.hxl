@@ -1,0 +1,67 @@
+// Operators on user types through the operator traits, generic code that
+// uses those operators, and a trait with a function that takes no value
+// (`T::zero()`), called through a generic parameter.
+// Prints 2030211: the vector sum (20, 30), then 2, 1 and 1 from the rest.
+
+struct V2 { x: int, y: int }
+
+impl Add(V2) for V2 {
+    const Output: type = V2;
+    fn add(a: Self, b: V2): V2 { V2 { x: a.x + b.x, y: a.y + b.y } }
+}
+
+impl Mul(int) for V2 {
+    const Output: type = V2;
+    fn mul(a: Self, k: int): V2 { V2 { x: a.x * k, y: a.y * k } }
+}
+
+impl Neg for V2 {
+    const Output: type = V2;
+    fn neg(a: Self): V2 { V2 { x: -a.x, y: -a.y } }
+}
+
+impl Eq for V2 {
+    fn eq(a: &Self, b: &Self): bool { (a.x == b.x) and (a.y == b.y) }
+}
+
+/// Values that can be summed from a starting point.
+trait Sum is type(Copy) {
+    fn zero(): Self;
+    fn plus(a: Self, b: Self): Self;
+}
+
+impl Sum for int {
+    fn zero(): int { 0 }
+    fn plus(a: int, b: int): int { a + b }
+}
+
+impl Sum for V2 {
+    fn zero(): V2 { V2 { x: 0, y: 0 } }
+    fn plus(a: V2, b: V2): V2 { a + b }
+}
+
+fn total<T: type(Sum)>(xs: &[T]): T {
+    var acc = T::zero();
+    for x in xs {
+        acc = T::plus(acc, *x);
+    }
+    acc
+}
+
+/// `x + x`, for any type that adds to itself; its result type is the
+/// trait's `Output`.
+fn double<T: type(Copy, Add(T))>(x: T): T::Output {
+    x + x
+}
+
+pub fn main(): int {
+    let vs = [V2 { x: 1, y: 2 }, V2 { x: 3, y: 4 }, V2 { x: 6, y: 9 }];
+    // (10, 15) doubled through the generic function.
+    let sum = double(total(&vs));
+    // -(1, 2) * 3 + (5, 7) is (2, 1).
+    let mixed = (-vs[0] * 3) + V2 { x: 5, y: 7 };
+    let ints: int = total(&[4, 5, 6]);
+    // 1 when the vector sum compares equal and the integers add to 15.
+    let checks = if (sum == (V2 { x: 20, y: 30 })) and (ints == 15) { 1 } else { 0 };
+    (sum.x * 100000) + (sum.y * 1000) + (mixed.x * 100) + (mixed.y * 10) + checks
+}

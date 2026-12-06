@@ -226,6 +226,28 @@ fn vecs_grow_by_the_rule() {
 }
 
 #[test]
+fn vecs_filled_with_copies() {
+    assert_eq!(
+        int("fn probe(): int { let v = vec::filled(7, 4); var t = 0; for x in &v { t += *x; } (v.len() * 100) + t }"),
+        728
+    );
+    assert_eq!(int("fn probe(): int { vec::filled(0, true).len() }"), 0);
+    assert_eq!(
+        error("fn probe(): int { vec::filled(0 - 1, 1).len() }"),
+        ComptimeErrorKind::Trap(Trap::OutOfBounds)
+    );
+    // More than the evaluation may allocate, even past what `u64` counts in
+    // bytes, runs out of memory. Found by the fuzzer.
+    for n in ["1000000000", "9223372036854775807"] {
+        assert_eq!(
+            error(&format!("fn probe(): int {{ vec::filled({n}, 1).len() }}")),
+            ComptimeErrorKind::Trap(Trap::OutOfMemory),
+            "{n}"
+        );
+    }
+}
+
+#[test]
 fn vecs_come_from_arrays_and_become_slices() {
     assert_eq!(
         int("fn probe(): int {

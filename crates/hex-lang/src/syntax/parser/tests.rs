@@ -1,5 +1,5 @@
 use super::*;
-use crate::syntax::lexer::tokenize;
+use crate::syntax::lexer::{LexErrorKind, tokenize};
 
 /// Renders AST nodes as S-expressions so tests can state tree shape compactly.
 struct Printer<'a> {
@@ -951,7 +951,7 @@ fn traits_and_impls() {
 fn module_level_items() {
     let parsed = parse_ok(
         "const GRAVITY: f32 = 9.81;\nconst Num = type(Add, Sub, Mul);\nconst COUNTER: int = 0;\nconst NAME = \"x\";\n\
-         use engine::math::Vec2 as V2;\nuse a::{b, c as d, e::{f}};\nmod physics;\nmod util { fn helper() {} }\n\
+         use engine::math::Vec2 as V2;\nuse a::{b, c as d, e::{f}};\nmod physics {}\nmod util { fn helper() {} }\n\
         #[intrinsic(vec_push, 2, \"s\")]\nfn push(v: &mut vec(T), x: T);\n#[host]\nfn draw(x: f32);\n#[a, b] #[c]\npub fn many() {}",
     );
     let p = parsed.printer();
@@ -977,9 +977,9 @@ fn module_level_items() {
     assert_eq!(trees.len(), 3);
     assert!(matches!(&parsed.out.ast.list(*trees)[2].kind, UseKind::Group(inner) if inner.len() == 1));
     let ItemKind::Mod(physics) = &parsed.item(6).kind else { panic!() };
-    assert!(physics.items.is_none());
+    assert!(physics.items.is_empty());
     let ItemKind::Mod(util) = &parsed.item(7).kind else { panic!() };
-    assert_eq!(util.items.map(List::len), Some(1));
+    assert_eq!(util.items.len(), 1);
     let push = parsed.item(8);
     assert_eq!(parsed.name(parsed.out.ast.list(push.attrs)[0].name), "intrinsic");
     let args = parsed.out.ast.list(parsed.out.ast.list(push.attrs)[0].args);
@@ -1117,7 +1117,7 @@ const GRAVITY: f32 = 9.81;
 const Num = type(Add, Sub, Mul);
 
 use engine::math::Vec2 as V2;
-mod physics;
+mod physics {}
 mod util { fn helper() {} }
 
 union Load { ok: vec(u8), not_found, denied: int }
@@ -1220,4 +1220,104 @@ fn every_prefix_of_a_program_terminates() {
         let mut interner = Interner::new();
         let _ = parse(prefix, &lexed.tokens, &mut interner);
     }
+}
+
+#[test]
+fn visibility_and_path_roots() {
+    let parsed = parse_ok(
+        "pub fn a() {}\npub(super) fn b() {}\npub(package) struct C { pub(super) x: int, pub(package) y: int, z: int }\nfn d() {}",
+    );
+    let vis: Vec<Visibility> = (0..4).map(|i| parsed.item(i).vis).collect();
+    assert_eq!(
+        vis,
+        [
+            Visibility::Pub,
+            Visibility::PubSuper,
+            Visibility::PubPackage,
+            Visibility::Private
+        ]
+    );
+    let ItemKind::Struct(c) = &parsed.item(2).kind else { panic!() };
+    let fields: Vec<Visibility> = parsed.out.ast.list(c.fields).iter().map(|f| f.vis).collect();
+    assert_eq!(
+        fields,
+        [Visibility::PubSuper, Visibility::PubPackage, Visibility::Private]
+    );
+    // `package` and `super` start paths, as names spelled as the keyword.
+    assert_eq!(expr("package::physics::step"), "(:: (:: package physics) step)");
+    assert_eq!(expr("super::super::Vec2"), "(:: (:: super super) Vec2)");
+    let parsed = parse_ok("use package::physics::{step, Body as B};\nuse super::super::x;");
+    let ItemKind::Use(first) = &parsed.item(0).kind else { panic!() };
+    let head: Vec<&str> = parsed
+        .out
+        .ast
+        .list(first.path)
+        .iter()
+        .map(|i| parsed.name(*i))
+        .collect();
+    assert_eq!(head, ["package", "physics"]);
+    let ItemKind::Use(second) = &parsed.item(1).kind else { panic!() };
+    let path: Vec<&str> = parsed
+        .out
+        .ast
+        .list(second.path)
+        .iter()
+        .map(|i| parsed.name(*i))
+        .collect();
+    assert_eq!(path, ["super", "super", "x"]);
+    // A `(` after `pub` that is not a visibility starts what follows.
+    let parsed = parse_ok("struct T { pub (int) }");
+    let ItemKind::Struct(t) = &parsed.item(0).kind else { panic!() };
+    assert_eq!(parsed.out.ast.list(t.fields)[0].vis, Visibility::Pub);
+    // Modules come from files, so `mod name;` is gone.
+    assert_eq!(errors("mod physics;"), [ParseErrorKind::ModWithoutBody]);
+}
+
+#[test]
+fn format_strings() {
+    let body_errors = |src: &str| errors(&format!("fn f() {{ {src} }}"));
+    // Valid format strings expand without errors.
+    for src in [
+        r#"@print("plain");"#,
+        r#"@println("{x} and {y:>5} {z:?} {{}}");"#,
+        r#"let s = @format("{a::b} {f(1, 2):08.3} {'}'} {.{ a: 1 }.a:<4}");"#,
+        r#"@print("{x:*^+#012.3x}");"#,
+    ] {
+        assert_eq!(body_errors(src), [], "{src}");
+    }
+    assert_eq!(
+        body_errors(r#"@print("a } b");"#),
+        [ParseErrorKind::UnmatchedFormatBrace]
+    );
+    assert_eq!(
+        body_errors(r#"@print("a { b");"#),
+        [ParseErrorKind::UnclosedFormatPiece]
+    );
+    assert_eq!(body_errors(r#"@print("{}");"#), [ParseErrorKind::EmptyFormatPiece]);
+    assert_eq!(
+        body_errors(r#"@print("{f(\"a\")}");"#),
+        [ParseErrorKind::QuoteInFormatPiece]
+    );
+    for spec in ["{x:q}", "{x:5.}", "{x:>>>}", "{x:5x?}"] {
+        assert_eq!(
+            body_errors(&format!(r#"@print("{spec}");"#)),
+            [ParseErrorKind::InvalidFormatSpec],
+            "{spec}"
+        );
+    }
+    assert_eq!(
+        body_errors(r#"@print("{x y}");"#),
+        [ParseErrorKind::Expected { expected: "`:` or `}`", found: tt![ident] }]
+    );
+    assert_eq!(
+        body_errors(r#"@print(x);"#),
+        [ParseErrorKind::Expected {
+            expected: "a format string literal",
+            found: tt![ident]
+        }]
+    );
+    assert_eq!(
+        body_errors(r#"@print("{x $ y}");"#),
+        [ParseErrorKind::InFormatPiece(LexErrorKind::UnexpectedChar('$'))]
+    );
 }

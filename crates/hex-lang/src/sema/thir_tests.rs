@@ -98,3 +98,16 @@ fn comptime_for_is_one_loop_per_item() {
 "
     );
 }
+
+#[test]
+fn associated_constants_are_chosen_later_or_now() {
+    // A trait's constant on a parameter waits for the impl; an inherent
+    // impl's constant is that impl's.
+    assert_eq!(
+        tree(
+            "trait K { const N: int; } struct G(T: type) {} impl<T> G(T) { const M: int = 2; }
+             fn f<T: type(K)>(): int { T::N + G(int)::M }"
+        ),
+        "(params) {(+ T::N (impl M))}\n"
+    );
+}

@@ -14,4 +14,6 @@ pub enum CodegenErrorKind {
     TooManyRegisters { function: String },
     #[error("`{function}` takes or returns more than 255 words; pass large values by reference")]
     TooManyWords { function: String },
+    #[error("`{function}` holds more than 4 GiB of values on the stack; keep large values on the heap, as in a `vec`")]
+    FrameTooLarge { function: String },
 }

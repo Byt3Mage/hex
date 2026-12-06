@@ -12,8 +12,8 @@
 //!
 //! `check_impl` reports what is wrong with one impl: it is in the wrong
 //! package, it conflicts with another impl or with a trait the compiler
-//! implements itself, it implements `Copy`, or its members do not match
-//! its trait.
+//! implements itself, it implements `Copy`, its members do not match its
+//! trait, or its type does not implement a trait its trait requires.
 
 use std::{collections::HashMap, rc::Rc};
 
@@ -23,7 +23,8 @@ use super::{
     items,
     subst::Subst,
     tables::auto,
-    ty::{Arg, GenericId, PolyId, Prim, TyId, TyKind, Types},
+    traits::{self, Answer},
+    ty::{Arg, GenericId, PolyId, Prim, TraitRef, TyId, TyKind, Types},
 };
 use crate::{
     db::Db,
@@ -72,6 +73,8 @@ pub struct ImplTable {
     /// the order they were added. When two conflict, `check_impl` reports
     /// the later one.
     trait_impls: HashMap<(DefId, Head), Vec<DefId>>,
+    /// The impls of every trait for each head, in source order.
+    trait_impls_of: HashMap<Head, Vec<DefId>>,
     /// Inherent impls, `impl T { ... }`. A type may have several.
     inherent: HashMap<Head, Vec<DefId>>,
 }
@@ -80,6 +83,11 @@ impl ImplTable {
     /// The impls of `trait_def` for types with this head.
     pub fn trait_impls(&self, trait_def: DefId, head: Head) -> &[DefId] {
         self.trait_impls.get(&(trait_def, head)).map_or(&[], |impls| impls)
+    }
+
+    /// The impls of any trait for types with this head, in source order.
+    pub fn trait_impls_of(&self, head: Head) -> &[DefId] {
+        self.trait_impls_of.get(&head).map_or(&[], |impls| impls)
     }
 
     /// The inherent impls for types with this head, in source order.
@@ -102,7 +110,10 @@ pub fn impl_table(db: &mut Db, (): ()) -> Rc<ImplTable> {
             let header = db.impl_header(def);
             let head = head_of(&db.types, header.self_ty).expect("a well-formed impl has a head");
             match header.trait_ref {
-                Some(trait_ref) => table.trait_impls.entry((trait_ref.def, head)).or_default().push(def),
+                Some(trait_ref) => {
+                    table.trait_impls.entry((trait_ref.def, head)).or_default().push(def);
+                    table.trait_impls_of.entry(head).or_default().push(def);
+                }
                 None => table.inherent.entry(head).or_default().push(def),
             }
         }
@@ -227,6 +238,26 @@ impl<'db> Check<'db> {
             return;
         }
         self.members(trait_ref.def);
+        self.supertraits(trait_ref, header.self_ty);
+    }
+
+    /// Checks that the type implements every trait the implemented trait
+    /// requires: `impl Shape for Square` needs `Square` to implement
+    /// `Named` when `Shape` is `type(Named)`.
+    fn supertraits(&mut self, trait_ref: TraitRef, self_ty: TyId) {
+        for sup in traits::supertraits(self.db, trait_ref, self_ty) {
+            if traits::solve(self.db, sup.def, sup.args, self_ty) == Answer::No {
+                let ty = display::show(self.db, self_ty);
+                let (bound, trait_name) = (
+                    display::show_trait(self.db, sup),
+                    display::show_trait(self.db, trait_ref),
+                );
+                self.error(
+                    self.self_span,
+                    SemaErrorKind::MissingSuperImpl { ty, bound, trait_name },
+                );
+            }
+        }
     }
 
     /// Whether an earlier impl of the trait for the same head matches every

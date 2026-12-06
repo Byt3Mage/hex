@@ -3,8 +3,10 @@
 //! and closure boundaries) and records what every name, path base and
 //! binding pattern refers to, which loop each `break` and `continue`
 //! targets, and which locals each closure captures. Lookups fall back to
-//! the module scope from `DefMap`, then the `core` prelude, then the
-//! compiler's built-in names.
+//! the module scope from `DefMap`, then the package's dependencies by
+//! name, then the `core` prelude, then the compiler's built-in names. A
+//! path may also start with `package`, the package's root module, or
+//! `super`, the parent module (see `PathRoot`).
 
 use std::{collections::HashMap, rc::Rc};
 
@@ -68,12 +70,16 @@ pub(crate) fn resolve_def(db: &mut Db, def: DefId) -> Rc<DefResolution> {
     let core = db.core_package();
     let prelude_root = db.package_items(core).root;
     let prelude = (data.package != core).then(|| db.def_map(core));
+    let deps = super::imports::dependencies(db, data.package);
+    let roots = PathRoots::new(db);
     let mut resolver = Resolver {
         db,
         def,
         data,
         items,
         map,
+        deps,
+        roots,
         prelude,
         prelude_root,
         frames: Vec::new(),
@@ -102,6 +108,9 @@ struct Resolver<'db> {
     data: DefData,
     items: Rc<PackageItems>,
     map: Rc<DefMap>,
+    /// The package's dependencies by name, each as its root module.
+    deps: Vec<(Symbol, DefId)>,
+    roots: PathRoots,
     /// The root scope of `core`, when resolving outside `core`.
     prelude: Option<Rc<DefMap>>,
     prelude_root: DefId,
@@ -203,8 +212,8 @@ impl Resolver<'_> {
     }
 
     /// Looks `name` up in the block scopes around the definition, its
-    /// module and the prelude: the `pub` items at the root of `core`, then
-    /// the names built into the compiler.
+    /// module, the package's dependencies and the prelude: the `pub` items
+    /// at the root of `core`, then the names built into the compiler.
     fn lookup_outer(&self, name: Symbol) -> Option<Res> {
         let mut scope = self.data.scope;
         loop {
@@ -223,6 +232,9 @@ impl Resolver<'_> {
                     break;
                 }
             }
+        }
+        if let Some(&(_, root)) = self.deps.iter().find(|(dep, _)| *dep == name) {
+            return Some(Res::Def(root));
         }
         if let Some(prelude) = &self.prelude
             && let Some(binding) = prelude.modules[&self.prelude_root].names.get(&name)
@@ -531,29 +543,19 @@ impl Resolver<'_> {
         match &ast[expr].kind {
             ExprKind::Name(ident) => {
                 let ident = *ident;
-                if let Some(res) = self.lookup(ident.name) {
-                    self.out.names.insert(expr, res);
-                    return Some(res);
-                }
-                let root = self.items.root;
-                let fallback = match self.map.modules[&root].names.get(&ident.name) {
-                    Some(binding) => Some(binding.def),
-                    None => self.db.package_by_name(ident.name).map(|package| {
-                        if package == self.data.package { root } else { self.db.package_items(package).root }
-                    }),
+                let res = match self.roots.of(ident.name) {
+                    Some(PathRoot::Package) => Res::Def(self.items.root),
+                    Some(PathRoot::Super) => match self.db.def(self.data.module).parent {
+                        Some(parent) => Res::Def(parent),
+                        None => {
+                            self.error(ident.span, ResolveErrorKind::SuperAtRoot);
+                            return None;
+                        }
+                    },
+                    None => self.name(expr, ident, false)?,
                 };
-                match fallback {
-                    Some(def) => {
-                        let res = Res::Def(def);
-                        self.out.names.insert(expr, res);
-                        Some(res)
-                    }
-                    None => {
-                        let text = self.text(ident.name);
-                        self.error(ident.span, ResolveErrorKind::UnresolvedName { name: text });
-                        None
-                    }
-                }
+                self.out.names.insert(expr, res);
+                Some(res)
             }
             ExprKind::Path { base, name } => {
                 let (base, name) = (*base, *name);
@@ -563,7 +565,22 @@ impl Resolver<'_> {
                 if self.db.def(module).kind != DefKind::Module {
                     return None;
                 }
-                let def = self.module_member(module, name)?;
+                let def = match self.roots.of(name.name) {
+                    // `super::super` climbs again; `super` anywhere else, and
+                    // `package` anywhere but the head, is an error.
+                    Some(PathRoot::Super) if self.roots.is_super_chain(ast, base) => match self.db.def(module).parent {
+                        Some(parent) => parent,
+                        None => {
+                            self.error(name.span, ResolveErrorKind::SuperAtRoot);
+                            return None;
+                        }
+                    },
+                    Some(root) => {
+                        self.error(name.span, ResolveErrorKind::PathRootInside { name: root.text() });
+                        return None;
+                    }
+                    None => self.module_member(module, name)?,
+                };
                 let res = Res::Def(def);
                 self.out.names.insert(expr, res);
                 Some(res)
@@ -578,18 +595,16 @@ impl Resolver<'_> {
     fn module_member(&mut self, module: DefId, name: Ident) -> Option<DefId> {
         let module_data = self.db.def(module).clone();
         let module_name = module_data.name.map(|n| self.text(n)).unwrap_or_default();
-        let found = if module_data.package == self.data.package {
-            self.map.modules[&module]
-                .names
-                .get(&name.name)
-                .map(|binding| (binding.def, binding.vis))
-        } else {
-            let other = self.db.package_items(module_data.package);
-            other.modules[&module]
-                .items
-                .get(&name.name)
-                .map(|&def| (def, self.db.def(def).vis))
+        // Another package's module is seen as its import resolution left it,
+        // `pub use` re-exports included.
+        let map = match module_data.package == self.data.package {
+            true => self.map.clone(),
+            false => self.db.def_map(module_data.package),
         };
+        let found = map.modules[&module]
+            .names
+            .get(&name.name)
+            .map(|binding| (binding.def, binding.vis));
         match found {
             Some((def, vis)) if visible(self.db, vis, module, self.data.module) => Some(def),
             Some(_) => {
@@ -659,9 +674,12 @@ impl Resolver<'_> {
         let span = ast[expr].span;
         match &ast[expr].kind {
             ExprKind::Lit(_) | ExprKind::EnumLit(_) | ExprKind::Error => {}
-            ExprKind::Name(ident) => {
-                self.name(expr, *ident, false);
-            }
+            ExprKind::Name(ident) => match self.roots.of(ident.name) {
+                Some(root) => self.error(span, ResolveErrorKind::PathRootAlone { name: root.text() }),
+                None => {
+                    self.name(expr, *ident, false);
+                }
+            },
             ExprKind::SelfType => match self.self_owner() {
                 Some(owner) => {
                     self.out.names.insert(expr, Res::SelfType(owner));
@@ -810,6 +828,58 @@ impl Resolver<'_> {
                     self.all(ast, ast.list(*bounds));
                 }
             }
+        }
+    }
+}
+
+/// A keyword that starts a path: `package`, the package's root module, or
+/// `super`, the parent module. The parser gives each as an `Ident` spelled
+/// as the keyword.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PathRoot {
+    Package,
+    Super,
+}
+
+impl PathRoot {
+    pub(super) fn text(self) -> &'static str {
+        match self {
+            PathRoot::Package => "package",
+            PathRoot::Super => "super",
+        }
+    }
+}
+
+/// The symbols of the path-root keywords, to tell them apart from names.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PathRoots {
+    package: Symbol,
+    sup: Symbol,
+}
+
+impl PathRoots {
+    pub(super) fn new(db: &mut Db) -> PathRoots {
+        PathRoots {
+            package: db.interner.intern("package"),
+            sup: db.interner.intern("super"),
+        }
+    }
+
+    /// The path-root keyword `name` is, if any.
+    pub(super) fn of(self, name: Symbol) -> Option<PathRoot> {
+        match name {
+            _ if name == self.package => Some(PathRoot::Package),
+            _ if name == self.sup => Some(PathRoot::Super),
+            _ => None,
+        }
+    }
+
+    /// Whether the path `expr` is `super` or `super::super...`.
+    fn is_super_chain(self, ast: &Ast, expr: ExprId) -> bool {
+        match ast[expr].kind {
+            ExprKind::Name(ident) => ident.name == self.sup,
+            ExprKind::Path { base, name } => (name.name == self.sup) && self.is_super_chain(ast, base),
+            _ => false,
         }
     }
 }

@@ -1,0 +1,35 @@
+// Printing with format strings: any expression in braces, with specs for
+// width, alignment, signs, radix and debug output.
+// Prints 3: the number of rows in the table.
+
+struct Item { name: string, count: int, price: f64 }
+
+union Status { ok, failed: int }
+
+pub fn main(): int {
+    let items = vec(Item)::from([
+        Item { name: string::from("bolts"), count: 120, price: 0.15 },
+        Item { name: string::from("nuts"), count: 80, price: 0.1 },
+        Item { name: string::from("washers"), count: 2000, price: 0.02 },
+    ]);
+    @println("item      | count|    cost");
+    var total = 0.0;
+    for item in &items {
+        let cost = (item.count as f64) * item.price;
+        total += cost;
+        @println("{item.name:<10}|{item.count:>6}|{cost:>8.2}");
+    }
+    let rule = "";
+    @println("{rule:-<26}");
+    @println("{total:>26.2}");
+
+    let flags: u8 = 0b10100110;
+    @println("flags {flags:#010b}, hex {flags:#x}, octal {flags:o}");
+
+    let status: Status = .{ failed: 3 };
+    @println("first item: {items[0]:?}");
+    @println("status: {status:?}, mask: {(-1 as i8):x}, {{braces}}");
+    let summary = @format("{items.len()} rows, {total:.1} in all");
+    @println("{summary}");
+    items.len()
+}

@@ -80,6 +80,10 @@ pub const STEP_LIMIT: u64 = 10_000_000;
 /// The most calls one evaluation nests.
 pub const DEPTH_LIMIT: usize = 512;
 
+/// The most bytes one evaluation allocates; asking for more traps with
+/// `out_of_memory`, as running out of memory at run time does.
+pub const MEMORY_LIMIT: u64 = 256 << 20;
+
 /// A function value: the body it calls, and whether that body is a
 /// closure's, which takes a reference to the closure first. Only closures
 /// without captures become function values, so any address will do for
@@ -131,6 +135,8 @@ pub struct Machine<'db> {
     pub depth_limit: usize,
     /// The file and span of the statement running, for errors.
     at: (Option<FileId>, Span),
+    /// What the program wrote to the output, as `@print` does.
+    pub output: Vec<u8>,
 }
 
 impl<'db> Machine<'db> {
@@ -153,6 +159,7 @@ impl<'db> Machine<'db> {
             step_limit: STEP_LIMIT,
             depth_limit: DEPTH_LIMIT,
             at: (None, Span::default()),
+            output: Vec::new(),
         }
     }
 

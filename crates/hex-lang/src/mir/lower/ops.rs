@@ -159,7 +159,8 @@ impl Lowerer<'_> {
     }
 
     /// A primitive operation on operands of type `ty`, with the overflow
-    /// check integer arithmetic needs.
+    /// check integer arithmetic needs. The check copies the operands, so
+    /// an operand that is moved, in generic code, is moved once.
     pub(super) fn primitive_into(&mut self, dest: &Place, op: Op, ty: TyId, operands: Vec<Operand>) {
         let is_int = matches!(self.db.types.kind(ty), TyKind::Prim(prim) if prim.is_int());
         let bool_ty = self.prim(Prim::Bool);
@@ -167,7 +168,7 @@ impl Lowerer<'_> {
             (Op::Unary(op), [a]) => {
                 if is_int && op == stmt::UnOp::Neg {
                     let zero = Operand::Const(Const::Scalar { ty, bits: 0 });
-                    let overflows = Rvalue::Overflows(stmt::BinOp::Sub, zero, a.clone());
+                    let overflows = Rvalue::Overflows(stmt::BinOp::Sub, zero, a.copied());
                     let overflows = Operand::Copy(self.b.temp_of(bool_ty, overflows));
                     self.b.check(overflows, false, Trap::Overflow);
                 }
@@ -175,7 +176,7 @@ impl Lowerer<'_> {
             }
             (Op::Binary(op), [a, b]) => {
                 if is_int && op.can_overflow() {
-                    let overflows = Rvalue::Overflows(op, a.clone(), b.clone());
+                    let overflows = Rvalue::Overflows(op, a.copied(), b.copied());
                     let overflows = Operand::Copy(self.b.temp_of(bool_ty, overflows));
                     self.b.check(overflows, false, Trap::Overflow);
                 }

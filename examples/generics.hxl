@@ -1,0 +1,80 @@
+// Generic structs, functions and methods, used at several types at once.
+// Prints 4233253: 4 ints left, then 22, 132, 50 and 3 from the four parts
+// of `main`.
+
+/// A stack of any element type, built on `vec`.
+struct Stack(T: type) { items: vec(T) }
+
+impl<T> Stack(T) {
+    fn new(): Self { Stack(T) { items: vec::new() } }
+    fn push(s: &mut Self, x: T) { s.items.push(x); }
+    fn pop(s: &mut Self): ?T { s.items.pop() }
+    fn len(s: &Self): int { s.items.len() }
+}
+
+/// Two values of possibly different types.
+struct Pair(A: type, B: type) { first: A, second: B }
+
+impl<A, B> Pair(A, B) {
+    fn swap(p: Self): Pair(B, A) { Pair(B, A) { first: p.second, second: p.first } }
+}
+
+/// The largest element, for any ordered type.
+fn largest<T: type(Ord, Copy)>(xs: &[T]): T {
+    var best = xs[0];
+    for x in xs {
+        if *x > best {
+            best = *x;
+        }
+    }
+    best
+}
+
+/// Applies `f` to every element in place.
+fn map_in_place<T: type(Copy), F: type(fn(T): T)>(xs: &mut [T], f: F) {
+    for i in 0..xs.len() {
+        xs[i] = f(xs[i]);
+    }
+}
+
+/// Counts the elements `keep` accepts.
+fn count_where<T>(xs: &[T], keep: fn(&T): bool): int {
+    var n = 0;
+    for x in xs {
+        if keep(x) {
+            n += 1;
+        }
+    }
+    n
+}
+
+
+pub fn main(): int {
+    // One generic struct at three element types, one of them generic too.
+    var ints: Stack(int) = Stack::new();
+    var flags: Stack(bool) = Stack::new();
+    var pairs: Stack(Pair(int, bool)) = Stack::new();
+    for i in 0..5 {
+        ints.push(i * i);
+        flags.push((i % 2) == 0);
+        pairs.push(Pair(int, bool) { first: i, second: i > 2 });
+    }
+    let top = ints.pop() or 0;
+    let flag = flags.pop() or false;
+    let swapped = (pairs.pop() or Pair(int, bool) { first: 0, second: false }).swap();
+    let a = top + (if flag { 1 } else { 0 }) + swapped.second + (if swapped.first { 1 } else { 0 });
+
+    // A bounded function at three types.
+    let b = largest(&[3, 9, 4]) + (largest(&['a', 'z', 'q']) as int) + (if largest(&[2.5, 7.5]) > 7.0 { 1 } else { 0 });
+
+    // A generic function taking a capturing closure.
+    var xs = [1, 2, 3, 4];
+    let k = 10;
+    map_in_place(&mut xs, |x: int| x * k);
+    let c = xs[0] + xs[3];
+
+    // A function pointer at a generic element type.
+    let d = count_where(&[1, 5, 8, 12], |x: &int| *x > 4);
+
+    (ints.len() * 1000000) + (a * 10000) + (b * 100) + c + d
+}

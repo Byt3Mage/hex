@@ -22,6 +22,10 @@ pub enum RuntimeFn {
     BarrierRange,
     /// `gc_collect()`: a full collection.
     Collect,
+    /// `write(ptr, len)`: the bytes, to the runtime's output.
+    Write,
+    /// `float_text(bits, flags, precision, ptr, len) -> len`: a float as text.
+    FloatText,
 }
 
 #[rustfmt::skip]
@@ -31,6 +35,8 @@ const ROWS: &[(RuntimeFn, &str, u32, u32)] = &[
     (RuntimeFn::AllocArray,   "gc_alloc_array",    2,    1),
     (RuntimeFn::BarrierRange, "gc_barrier_range",  2,    0),
     (RuntimeFn::Collect,      "gc_collect",        0,    0),
+    (RuntimeFn::Write,        "write",             2,    0),
+    (RuntimeFn::FloatText,    "float_text",        5,    1),
 ];
 
 /// The export name and word counts of `which`.

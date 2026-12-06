@@ -1,0 +1,63 @@
+// Generics and trait objects together: a generic wrapper implements a
+// trait for every type that does, wrappers nest, and instances of the
+// wrapper at different types sit side by side behind `&any(Weight)`,
+// each with a vtable of its own.
+// Prints 4622: 4 for the heaviest item's place, then 617 and 5.
+
+trait Weight { fn weight(s: &Self): int; }
+
+struct Stone { kg: int }
+struct Feather {}
+
+impl Weight for Stone { fn weight(s: &Self): int { s.kg } }
+impl Weight for Feather { fn weight(s: &Self): int { 0 } }
+
+/// A box around anything, adding its own weight.
+struct Crate(T: type) { inner: T, own: int }
+
+impl<T: type(Weight)> Weight for Crate(T) {
+    fn weight(s: &Self): int { s.own + s.inner.weight() }
+}
+
+/// Two things carried together.
+struct Both(A: type, B: type) { a: A, b: B }
+
+impl<A: type(Weight), B: type(Weight)> Weight for Both(A, B) {
+    fn weight(s: &Self): int { s.a.weight() + s.b.weight() }
+}
+
+/// The heaviest of a mixed list, by dynamic calls.
+fn heaviest(items: &[&any(Weight)]): int {
+    var best = 0;
+    for i in 1..items.len() {
+        if items[i].weight() > items[best].weight() {
+            best = i;
+        }
+    }
+    best
+}
+
+/// The same total, once through a generic function per concrete type.
+fn weigh<T: type(Weight)>(x: &T): int { x.weight() }
+
+pub fn main(): int {
+    let stone = Stone { kg: 7 };
+    let feather = Feather {};
+    let crated = Crate(Stone) { inner: Stone { kg: 50 }, own: 5 };
+    let nested = Crate(Crate(Feather)) { inner: Crate(Feather) { inner: Feather {}, own: 2 }, own: 3 };
+    let pair = Both(Stone, Crate(Stone)) {
+        a: Stone { kg: 100 },
+        b: Crate(Stone) { inner: Stone { kg: 400 }, own: 50 },
+    };
+    // Five types, five vtables: 7, 0, 55, 5 and 550.
+    let items: [&any(Weight); 5] = [&stone, &feather, &crated, &nested, &pair];
+    let place = heaviest(&items);
+    var dynamic = 0;
+    for item in &items {
+        dynamic += item.weight();
+    }
+    let direct = weigh(&stone) + weigh(&feather) + weigh(&crated) + weigh(&nested) + weigh(&pair);
+    // Both ways must agree on 617; the 5 left over marks that they did.
+    let agree = if dynamic == direct { 5 } else { 0 };
+    (place * 1000) + dynamic + agree
+}

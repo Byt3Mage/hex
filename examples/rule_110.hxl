@@ -1,0 +1,42 @@
+// Rule 110, an elementary cellular automaton: each cell's next state
+// depends on itself and its two neighbours. The rule number is the lookup
+// table, so changing `RULE` gives any of the 256 such automata.
+// Prints 40: the generations shown.
+
+const RULE: int = 110;
+const WIDTH: int = 64;
+const GENERATIONS: int = 40;
+
+/// The next generation. A cell and its neighbours, as the bits
+/// left-centre-right, make a number `p` from 0 to 7; bit `p` of `RULE` is the
+/// cell's next state. Cells past the edges are dead.
+fn step(row: &[bool; WIDTH]): [bool; WIDTH] {
+    var next = [false; WIDTH];
+    for x in 0..WIDTH {
+        let left = (x > 0) and row[x - 1];
+        let right = (x < (WIDTH - 1)) and row[x + 1];
+        let p = ((left as int) << 2) | ((row[x] as int) << 1) | (right as int);
+        next[x] = ((RULE >> p) & 1) == 1;
+    }
+    next
+}
+
+/// One line: `#` for a live cell and `.` for a dead one.
+fn show(row: &[bool; WIDTH]) {
+    var line = string::with_capacity(WIDTH);
+    for cell in row {
+        line.push(if *cell { '#' } else { '.' });
+    }
+    @println("{line}");
+}
+
+pub fn main(): int {
+    // One live cell at the right edge; the pattern grows to the left.
+    var row = [false; WIDTH];
+    row[WIDTH - 1] = true;
+    for _ in 0..GENERATIONS {
+        show(&row);
+        row = step(&row);
+    }
+    GENERATIONS
+}

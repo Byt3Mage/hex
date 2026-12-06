@@ -1,0 +1,13 @@
+// Closures. One that captures nothing can be passed as a `fn`; one that
+// captures a value from its surroundings is called where it is.
+// Prints 33.
+fn apply_twice(f: fn(int): int, x: int): int {
+    f(f(x))
+}
+
+pub fn main(): int {
+    let step = 7;
+    let add_step = |v: int| v + step;
+    let tripled = apply_twice(|v| v * 3, 2);
+    add_step(add_step(1)) + tripled
+}

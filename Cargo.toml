@@ -4,12 +4,11 @@ members = [
     "crates/hex-runtime",
     "crates/hex-vm",
     "crates/hex-lang",
-    "crates/hex-asm",
     "crates/hex-derive",
+    "crates/hex-cli",
+    "crates/hex-fuzz",
 ]
 resolver = "2"
 
 [workspace.dependencies]
 hex-vm = { path = "crates/hex-vm" }
-
-# [lints.clippy]

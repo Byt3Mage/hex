@@ -1,0 +1,12 @@
+// The 50th Fibonacci number, computed with a loop.
+// Prints 12586269025.
+pub fn main(): int {
+    var a = 0;
+    var b = 1;
+    for _ in 0..50 {
+        let next = a + b;
+        a = b;
+        b = next;
+    }
+    a
+}

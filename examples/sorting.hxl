@@ -1,0 +1,24 @@
+// Insertion sort over a vector, checked by summing each value times its
+// place.
+// Prints 145.
+fn sort(v: &mut vec(int)) {
+    for i in 1..v.len() {
+        var j = i;
+        while (j > 0) and (v[j - 1] > v[j]) {
+            let held = v[j];
+            v[j] = v[j - 1];
+            v[j - 1] = held;
+            j -= 1;
+        }
+    }
+}
+
+pub fn main(): int {
+    var v = vec::from([5, 3, 9, 1, 7, 2, 8]);
+    sort(&mut v);
+    var checksum = 0;
+    for i in 0..v.len() {
+        checksum += i * v[i];
+    }
+    checksum
+}

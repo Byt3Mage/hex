@@ -1,6 +1,7 @@
 //! Places: locals, constants, fields, elements and dereferences, and the
 //! reads that are not places: union fields, slices, `?.` chains, `or` on
-//! optionals, and `!`.
+//! optionals, and `!`. An associated constant reached through a type is
+//! chosen per instance, as a trait method is.
 //!
 //! Every reference looked through is a `Deref` node of its own, so a place
 //! is built one projection per node. Indexing checks the index against the
@@ -17,13 +18,14 @@ use crate::{
         instance::{self, Instance, InstanceId, Item},
         operand::Operand,
         place::{Place, Proj},
+        resolve,
         stmt::{BinOp, Rvalue},
     },
     resolve::{DefId, DefKind},
     sema::{
         coerce::Coercion,
         tables::casts::Cast,
-        thir::{TExprId, TExprKind},
+        thir::{ConstRef, TExprId, TExprKind},
         ty::{List, Prim, TyKind},
     },
 };
@@ -41,6 +43,7 @@ impl Lowerer<'_> {
             self.thir[node].kind,
             TExprKind::Local(_)
                 | TExprKind::Const(_)
+                | TExprKind::AssocConst(_)
                 | TExprKind::Field { .. }
                 | TExprKind::Deref(_)
                 | TExprKind::Index { .. }
@@ -56,6 +59,10 @@ impl Lowerer<'_> {
             TExprKind::Local(local) => self.local(local),
             TExprKind::Const(def) => {
                 let id = self.const_instance(def);
+                Place::constant(id)
+            }
+            TExprKind::AssocConst(constant) => {
+                let id = self.assoc_const_instance(constant);
                 Place::constant(id)
             }
             TExprKind::Field { base, index } => {
@@ -254,5 +261,21 @@ impl Lowerer<'_> {
             }
         };
         self.db.instances.intern(Instance { item: Item::Def(def), args })
+    }
+
+    /// The instance of an associated constant reached through a type, with
+    /// this body's arguments filled in.
+    fn assoc_const_instance(&mut self, constant: ConstRef) -> InstanceId {
+        match constant {
+            ConstRef::Impl { def, args } => {
+                let args = self.mono_args(args);
+                self.db.instances.intern(Instance { item: Item::Def(def), args })
+            }
+            ConstRef::Trait { item, self_ty, trait_args } => {
+                let self_ty = self.mono(self_ty);
+                let trait_args = self.mono_args(trait_args);
+                resolve::trait_const(self.db, item, self_ty, trait_args)
+            }
+        }
     }
 }

@@ -86,6 +86,8 @@ pub struct Object {
 #[derive(Default)]
 pub struct Memory {
     objects: Vec<Object>,
+    /// The bytes of every object made so far.
+    allocated: u64,
 }
 
 impl Memory {
@@ -93,7 +95,15 @@ impl Memory {
     pub fn alloc(&mut self, size: u64, kind: ObjectKind, ty: ObjectTy) -> ObjectId {
         let id = ObjectId(u32::try_from(self.objects.len()).expect("fewer than 2^32 objects"));
         self.objects.push(Object { bytes: vec![0; size as usize], kind, ty });
+        self.allocated += size;
         id
+    }
+
+    /// Whether `size` more bytes stay within `MEMORY_LIMIT`. Objects whose
+    /// size a program chooses, the buffers of `allocn`, are made only when
+    /// they do; the others are as large as a type.
+    pub fn has_room(&self, size: u64) -> bool {
+        self.allocated.saturating_add(size) <= super::MEMORY_LIMIT
     }
 
     pub fn object(&self, id: ObjectId) -> &Object {

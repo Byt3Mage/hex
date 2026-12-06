@@ -49,7 +49,7 @@ macro_rules! index_id {
 }
 
 index_id!(
-    /// A package registered with `Db::add_package`.
+    /// A package registered with `Db::add_file`.
     PackageId
 );
 index_id!(
@@ -99,10 +99,12 @@ pub struct DefData {
     /// The file holding the definition's AST; for a module, the file holding
     /// its items.
     pub file: FileId,
-    /// The file holding the declaration, which differs from `file` only for a
-    /// module loaded with `mod name;`.
+    /// The file holding the declaration: the file a definition or inline
+    /// module is written in. A file module counts as declared by its own
+    /// file, and a directory module by its parent's.
     pub decl_file: FileId,
-    /// The declaring item in `decl_file`; `None` for a package root.
+    /// The declaring item in `decl_file`; `None` for a package root and for
+    /// file and directory modules, which the directory tree declares.
     pub item: Option<ItemId>,
     /// The enclosing module, impl, trait or function; `None` for a package root.
     pub parent: Option<DefId>,
@@ -206,8 +208,20 @@ pub enum ResolveErrorKind {
     UnresolvedImport { name: String },
     #[error("`{name}` is defined more than once in this scope")]
     Duplicate { name: String },
-    #[error("file for module `{name}` not found at `{path}`")]
-    ModuleFileNotFound { name: String, path: String },
+    #[error(
+        "`{name}` cannot name a module: a module file or directory is named with an identifier that is not a keyword"
+    )]
+    BadModuleName { name: String },
+    #[error("`{name}` only starts a path")]
+    PathRootInside { name: &'static str },
+    #[error("`{name}` must be followed by `::` and a name")]
+    PathRootAlone { name: &'static str },
+    #[error("the root module has no parent for `super` to name")]
+    SuperAtRoot,
+    #[error("`pub(super)` in the root module: it has no parent")]
+    PubSuperAtRoot,
+    #[error("`{name}` is the name of a dependency, so nothing else in this package may have it")]
+    DependencyName { name: String },
     #[error("root file of package `{package}` not found at `{path}`")]
     PackageRootNotFound { package: String, path: String },
     #[error("`{what}` is only allowed at module level")]

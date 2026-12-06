@@ -1,0 +1,96 @@
+// Dynamic dispatch: values of different types behind `&any(...)`,
+// supertraits, upcasts, several traits at once, and casting back to the
+// concrete type.
+// Prints 31060384032: 31 for the areas, then 6038, 40, 3 and 2 from the
+// rest of `main`.
+
+trait Named { fn id(s: &Self): int; }
+
+/// Every shape is named, so `&any(Shape)` can call `id` too.
+trait Shape is type(Named) {
+    fn area(s: &Self): int;
+    fn perimeter(s: &Self): int;
+}
+
+trait Scale { fn scale(s: &mut Self, by: int); }
+
+struct Square { side: int }
+struct Rect { w: int, h: int }
+struct Circle { r: int }
+
+impl Named for Square { fn id(s: &Self): int { 1 } }
+impl Named for Rect { fn id(s: &Self): int { 2 } }
+impl Named for Circle { fn id(s: &Self): int { 3 } }
+
+impl Shape for Square {
+    fn area(s: &Self): int { s.side * s.side }
+    fn perimeter(s: &Self): int { 4 * s.side }
+}
+impl Shape for Rect {
+    fn area(s: &Self): int { s.w * s.h }
+    fn perimeter(s: &Self): int { 2 * (s.w + s.h) }
+}
+impl Shape for Circle {
+    // Whole numbers only: pi is taken as 3.
+    fn area(s: &Self): int { 3 * s.r * s.r }
+    fn perimeter(s: &Self): int { 6 * s.r }
+}
+
+impl Scale for Square { fn scale(s: &mut Self, by: int) { s.side *= by; } }
+impl Scale for Rect { fn scale(s: &mut Self, by: int) { s.w *= by; s.h *= by; } }
+
+/// Sums over shapes of mixed types, each call going through its vtable.
+fn total_area(shapes: &[&any(Shape)]): int {
+    var total = 0;
+    for s in shapes {
+        total += s.area();
+    }
+    total
+}
+
+/// A generic function, instantiated once for `any(Shape)`.
+fn describe<T: type(Shape)>(s: &T): int {
+    (s.id() * 1000) + s.perimeter()
+}
+
+/// Two traits behind one reference.
+fn grow(s: &mut any(Shape, Scale)): int {
+    s.scale(2);
+    s.area()
+}
+
+/// An upcast from a trait to its supertrait.
+fn name_of(s: &any(Shape)): int {
+    let n: &any(Named) = s;
+    n.id()
+}
+
+/// Back to the concrete type, when it is one.
+fn rect_width(s: &any(Shape)): int {
+    match s.cast(Rect) {
+        r! => r.w,
+        null => 0,
+    }
+}
+
+pub fn main(): int {
+    let sq = Square { side: 3 };
+    let re = Rect { w: 2, h: 5 };
+    let ci = Circle { r: 2 };
+    let shapes: [&any(Shape); 3] = [&sq, &re, &ci];
+
+    // 9 + 10 + 12
+    let areas = total_area(&shapes);
+    // 1012 + 2014 + 3012, each through the same instantiation.
+    var described = 0;
+    for s in &shapes {
+        described += describe(*s);
+    }
+    // The rectangle scaled by 2 is 4 by 10.
+    var big = Rect { w: 2, h: 5 };
+    let grown = grow(&mut big);
+    let names = name_of(&ci);
+    let widths = rect_width(&re) + rect_width(&sq);
+
+    (areas * 1000000000) + (described * 10000) + (grown * 100) + (names * 10) + widths
+}

@@ -1,0 +1,26 @@
+// Optional values: `null`, `or` defaults, `try` and matching on `!`.
+// Prints 106.
+fn find(items: &[int], wanted: int): ?int {
+    for i in 0..items.len() {
+        if items[i] == wanted {
+            return i;
+        }
+    }
+    null
+}
+
+fn sum_of_places(items: &[int]): ?int {
+    let a = try find(items, 30);
+    let b = try find(items, 50);
+    a + b
+}
+
+pub fn main(): int {
+    let items = [10, 20, 30, 40, 50];
+    let missing = find(&items, 99) or 100;
+    let found = match sum_of_places(&items) {
+        n! => n,
+        null => 0,
+    };
+    missing + found
+}

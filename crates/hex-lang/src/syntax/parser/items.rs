@@ -94,10 +94,10 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// item      = { DOC } { attrs } [ 'pub' ] item_body .
+    /// item      = { DOC } { attrs } [ vis ] item_body .
     /// item_body = fn_decl | const_decl | struct_decl | union_decl | enum_decl
     ///           | trait_decl | impl_decl | use_decl | mod_decl .
-    /// member    = { DOC } { attrs } [ 'pub' ] ( fn_decl | const_decl ) .
+    /// member    = { DOC } { attrs } [ vis ] ( fn_decl | const_decl ) .
     /// ```
     /// The keyword picks the declaration from `ITEMS`; in a trait or impl
     /// (`member`) only the rows marked as members are allowed.
@@ -107,7 +107,7 @@ impl Parser<'_> {
         self.push_docs();
         let attrs = self.attrs();
         let docs = self.ast.finish(docs_at);
-        let vis = if self.advance_if(tt![pub]) { Visibility::Pub } else { Visibility::Private };
+        let vis = self.visibility();
         let member = matches!(ctx, ItemContext::Trait | ItemContext::Impl);
         let kind = match dispatch::rule(&ITEMS, self.peek()) {
             Some(rule) if rule.member || !member => (rule.parse)(self),
@@ -295,7 +295,7 @@ impl Parser<'_> {
 
     /// ```text
     /// field_decls = '{' [ field_decl { ',' field_decl } ] '}' .
-    /// field_decl  = { DOC } [ 'pub' ] ( IDENT ':' type | IDENT | type ) .
+    /// field_decl  = { DOC } [ vis ] ( IDENT ':' type | IDENT | type ) .
     /// ```
     ///
     /// `{ fields }` of a struct or union, named or anonymous.
@@ -310,7 +310,7 @@ impl Parser<'_> {
         while !self.at(tt!['}']) && !self.at(tt![eof]) {
             let start = self.start();
             let docs = self.take_docs();
-            let vis = if self.advance_if(tt![pub]) { Visibility::Pub } else { Visibility::Private };
+            let vis = self.visibility();
             let (name, ty) = if self.at(tt![ident]) && (self.nth(1) == tt![:]) {
                 let name = self.ident();
                 self.advance();
@@ -450,7 +450,7 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// use_decl = 'use' use_tree ';' .
+    /// use_decl = 'use' path_head use_tail ';' .
     /// ```
     pub(super) fn use_decl(&mut self) -> UseTree {
         self.advance();
@@ -460,12 +460,18 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// use_tree = IDENT { '::' IDENT } ( [ 'as' IDENT ] | '::' '{' [ use_tree { ',' use_tree } ] '}' ) .
+    /// path_head = IDENT | 'package' | 'super' { '::' 'super' } .
+    /// use_tail  = { '::' IDENT } ( [ 'as' IDENT ] | '::' '{' [ use_group { ',' use_group } ] '}' ) .
+    /// use_group = IDENT use_tail .
     /// ```
+    ///
+    /// Each path in a group continues the one before it. `package` and
+    /// `super` are accepted as any segment, and name resolution reports
+    /// them anywhere but at the head.
     pub(super) fn use_tree(&mut self) -> UseTree {
         let start = self.start();
         let at = self.ast.begin::<Ident>();
-        let first = self.ident();
+        let first = self.path_ident();
         self.ast.push(first);
         loop {
             if !self.at(tt![::]) {
@@ -484,7 +490,7 @@ impl Parser<'_> {
                 };
             }
             self.advance();
-            let name = self.ident();
+            let name = self.path_ident();
             self.ast.push(name);
         }
         let path = self.ast.finish(at);
@@ -497,19 +503,23 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// mod_decl = 'mod' IDENT ( ';' | '{' { item } '}' ) .
+    /// mod_decl = 'mod' IDENT '{' { item } '}' .
     /// ```
+    ///
+    /// The old `mod name;` is reported with a note on how modules are
+    /// found now, and declares an empty module.
     pub(super) fn mod_decl(&mut self) -> ModDecl {
         self.advance();
         let name = self.ident();
-        if self.advance_if(tt!['{']) {
-            let items = self.items(true);
-            self.expect(tt!['}']);
-            ModDecl { name, items: Some(items) }
-        } else {
-            self.expect(tt![;]);
-            ModDecl { name, items: None }
+        if self.at(tt![;]) {
+            let span = self.advance().span;
+            self.error(ParseErrorKind::ModWithoutBody, span);
+            return ModDecl { name, items: List::default() };
         }
+        self.expect(tt!['{']);
+        let items = self.items(true);
+        self.expect(tt!['}']);
+        ModDecl { name, items }
     }
 }
 

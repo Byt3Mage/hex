@@ -1,8 +1,14 @@
-//! Definition collection for one package: walks every file from the package
-//! root through its `mod` tree, allocates a `DefId` for each module and
-//! item (including items declared inside blocks, which get a block scope),
+//! Definition collection for one package: walks the module tree from the
+//! package's root file, allocates a `DefId` for each module and item
+//! (including items declared inside blocks, which get a block scope),
 //! records duplicate names, and gathers the `use` imports for `imports` to
 //! resolve. Its result is the package's `PackageItems`.
+//!
+//! The module tree is the directory tree. The module of a file `name.hxl`
+//! has the files and directories in `name/` beside it as its submodules: a
+//! file `child.hxl` is the module `child`, and a directory `child/` without
+//! a `child.hxl` is a module with no items of its own, holding only its
+//! submodules. An inline `mod name { … }` has no files.
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -46,8 +52,9 @@ pub struct ModuleData {
     pub def: DefId,
     /// The file holding the module's items.
     pub file: FileId,
-    /// The directory where `mod name;` inside this module looks for `name.hxl`.
-    pub dir: PathBuf,
+    /// The directory holding the module's submodule files: `name/` beside
+    /// `name.hxl`. `None` for an inline module, which has none.
+    pub dir: Option<PathBuf>,
     pub parent: Option<DefId>,
     /// Items declared directly in the module, by name. Impls have no name and
     /// are not listed; they are in `PackageItems::defs`.
@@ -102,7 +109,7 @@ pub(crate) fn package_items(db: &mut Db, package: PackageId) -> Rc<PackageItems>
         vis: Visibility::Pub,
         scope: ItemScope::Module(placeholder),
     });
-    let dir = input.root.parent().map(Path::to_path_buf).unwrap_or_default();
+    let dir = input.root.with_extension("");
     let ast = db.file_ast(root_file);
     let mut collector = Collector {
         db,
@@ -114,7 +121,7 @@ pub(crate) fn package_items(db: &mut Db, package: PackageId) -> Rc<PackageItems>
         diagnostics,
     };
     let items = ast.ast.root;
-    collector.collect_module(root, &ast, items, dir, None);
+    collector.collect_module(root, &ast, items, Some(dir), None);
     Rc::new(PackageItems {
         package,
         root,
@@ -163,7 +170,7 @@ impl Collector<'_> {
         def: DefId,
         ast: &Rc<ParsedFile>,
         items: List<ItemId>,
-        dir: PathBuf,
+        dir: Option<PathBuf>,
         parent: Option<DefId>,
     ) {
         let file = ast.file;
@@ -180,49 +187,10 @@ impl Collector<'_> {
             let item = &ast.ast[item_id];
             match &item.kind {
                 ItemKind::Mod(decl) => {
-                    let name_text = self.text(decl.name.name);
-                    let child_dir = dir.join(&name_text);
-                    let (child_ast, child_items) = match &decl.items {
-                        Some(inline) => (ast.clone(), *inline),
-                        None => {
-                            let path = dir.join(format!("{name_text}.hxl"));
-                            match self.db.load_file(&path) {
-                                Some(child_file) => {
-                                    if !self.files.contains(&child_file) {
-                                        self.files.push(child_file);
-                                    }
-                                    let child_ast = self.db.file_ast(child_file);
-                                    let child_items = child_ast.ast.root;
-                                    (child_ast, child_items)
-                                }
-                                None => {
-                                    let path = path.display().to_string();
-                                    self.error(
-                                        file,
-                                        decl.name.span,
-                                        ResolveErrorKind::ModuleFileNotFound { name: name_text, path },
-                                    );
-                                    (ast.clone(), List::default())
-                                }
-                            }
-                        }
-                    };
-                    let child = self.db.alloc_def(DefData {
-                        kind: DefKind::Module,
-                        name: Some(decl.name.name),
-                        name_span: decl.name.span,
-                        file: child_ast.file,
-                        decl_file: file,
-                        item: Some(item_id),
-                        parent: Some(def),
-                        module: DefId::new(self.db.defs.len()),
-                        package: self.package,
-                        vis: item.vis,
-                        scope,
-                    });
-                    self.defs.push(child);
+                    let child =
+                        self.alloc_module(decl.name.name, decl.name.span, file, file, Some(item_id), def, item.vis);
                     self.declare(&mut data.items, file, decl.name, child);
-                    self.collect_module(child, &child_ast, child_items, child_dir, Some(def));
+                    self.collect_module(child, ast, decl.items, None, Some(def));
                 }
                 ItemKind::Use(tree) => {
                     let mut prefix = Vec::new();
@@ -239,7 +207,134 @@ impl Collector<'_> {
                 }
             }
         }
+        if let Some(dir) = dir {
+            self.collect_files(def, file, &dir, &mut data);
+        }
         self.modules.insert(def, data);
+    }
+
+    /// Collects the submodules of the module `def`, declared in `file`,
+    /// from its directory `dir`, into `data`. A file module or a directory
+    /// module is `pub(package)`: it has no declaration to carry a
+    /// visibility.
+    fn collect_files(&mut self, def: DefId, file: FileId, dir: &Path, data: &mut ModuleData) {
+        let entries = self.db.fs_entries(dir);
+        for entry in &entries {
+            let (stem, path) = match entry.is_dir {
+                // A directory beside a file of its name holds that file's
+                // submodules, and is collected with it.
+                true if entries
+                    .iter()
+                    .any(|e| !e.is_dir && (e.name == format!("{}.hxl", entry.name))) =>
+                {
+                    continue;
+                }
+                true => (entry.name.as_str(), None),
+                false => match entry.name.strip_suffix(".hxl") {
+                    Some(stem) => (stem, Some(dir.join(&entry.name))),
+                    None => continue,
+                },
+            };
+            let child_dir = dir.join(stem);
+            let Some(child_file) = path.and_then(|path| self.db.load_file(&path)) else {
+                if entry.is_dir {
+                    self.directory_module(def, file, stem, child_dir, data);
+                }
+                continue;
+            };
+            if !module_name(stem) {
+                let name = stem.to_string();
+                self.error(child_file, Span::default(), ResolveErrorKind::BadModuleName { name });
+                continue;
+            }
+            if !self.files.contains(&child_file) {
+                self.files.push(child_file);
+            }
+            let name = Ident {
+                name: self.db.interner.intern(stem),
+                span: Span::default(),
+            };
+            let child = self.alloc_module(
+                name.name,
+                name.span,
+                child_file,
+                child_file,
+                None,
+                def,
+                Visibility::PubPackage,
+            );
+            self.declare(&mut data.items, child_file, name, child);
+            let child_ast = self.db.file_ast(child_file);
+            let child_items = child_ast.ast.root;
+            self.collect_module(child, &child_ast, child_items, Some(child_dir), Some(def));
+        }
+    }
+
+    /// A module for the directory `dir` named `stem`, which has no file of
+    /// its own: it holds only the submodules in `dir`. Its definition
+    /// points at `file`, the parent module's file.
+    fn directory_module(&mut self, parent: DefId, file: FileId, stem: &str, dir: PathBuf, data: &mut ModuleData) {
+        if !module_name(stem) {
+            let name = stem.to_string();
+            self.error(file, Span::default(), ResolveErrorKind::BadModuleName { name });
+            return;
+        }
+        let name = Ident {
+            name: self.db.interner.intern(stem),
+            span: Span::default(),
+        };
+        let child = self.alloc_module(name.name, name.span, file, file, None, parent, Visibility::PubPackage);
+        self.declare(&mut data.items, file, name, child);
+        let mut child_data = ModuleData {
+            def: child,
+            file,
+            dir: Some(dir.clone()),
+            parent: Some(parent),
+            items: HashMap::new(),
+            imports: Vec::new(),
+        };
+        self.collect_files(child, file, &dir, &mut child_data);
+        self.modules.insert(child, child_data);
+    }
+
+    /// The root module of the package that `module` is in.
+    fn root_of(&self, module: DefId) -> DefId {
+        let mut current = module;
+        while let Some(parent) = self.db.def(current).parent {
+            current = parent;
+        }
+        current
+    }
+
+    /// Allocates a module definition named `name`, declared at `name_span`
+    /// in `decl_file` (by `item`, for an inline module), whose items are in
+    /// `file`, inside the module `parent`.
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_module(
+        &mut self,
+        name: Symbol,
+        name_span: Span,
+        file: FileId,
+        decl_file: FileId,
+        item: Option<ItemId>,
+        parent: DefId,
+        vis: Visibility,
+    ) -> DefId {
+        let child = self.db.alloc_def(DefData {
+            kind: DefKind::Module,
+            name: Some(name),
+            name_span,
+            file,
+            decl_file,
+            item,
+            parent: Some(parent),
+            module: DefId::new(self.db.defs.len()),
+            package: self.package,
+            vis,
+            scope: ItemScope::Module(parent),
+        });
+        self.defs.push(child);
+        child
     }
 
     /// Allocates a definition for a non-module item and collects the items
@@ -265,6 +360,20 @@ impl Collector<'_> {
             ItemKind::Use(_) | ItemKind::Mod(_) => unreachable!("modules and imports are collected by collect_module"),
         };
         let name = item_name(item);
+        // The root module has no parent for `pub(super)` to name.
+        if (module == self.root_of(module)) && (owner == module) {
+            let fields = match &item.kind {
+                ItemKind::Struct(decl) | ItemKind::Union(decl) => ast.list(decl.fields).to_vec(),
+                _ => Vec::new(),
+            };
+            let spans = std::iter::once((item.vis, name.map_or(item.span, |n| n.span)))
+                .chain(fields.iter().map(|field| (field.vis, field.span)));
+            for (vis, span) in spans {
+                if vis == Visibility::PubSuper {
+                    self.error(file, span, ResolveErrorKind::PubSuperAtRoot);
+                }
+            }
+        }
         let def = self.db.alloc_def(DefData {
             kind,
             name: name.map(|n| n.name),
@@ -452,4 +561,15 @@ fn flatten_use(ast: &Ast, tree: &UseTree, prefix: &mut Vec<Ident>, emit: &mut im
         }
     }
     prefix.truncate(depth);
+}
+
+/// Whether `text`, a file or directory name without `.hxl`, can name a
+/// module: an identifier that is not a keyword.
+fn module_name(text: &str) -> bool {
+    let mut chars = text.chars();
+    let first = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || (c == '_'));
+    first
+        && chars.all(|c| c.is_ascii_alphanumeric() || (c == '_'))
+        && (text != "_")
+        && crate::syntax::token::keyword(text).is_none()
 }

@@ -3,13 +3,22 @@
 //! progress; an import is deferred while a name on its path may still be
 //! bound by another unresolved import. The result is a `DefMap`: the full
 //! scope of every module, with visibility checked.
+//!
+//! A `use` path starts with `package`, `super` (`super::super` climbing
+//! further), or a name looked up from the importing module: its items and
+//! imports, then the package's dependencies, then the prelude. A path into
+//! another package reads that package's `DefMap`, so its `pub use`
+//! re-exports are seen; dependencies form no cycle, so it is complete.
 
 use std::{
     collections::{HashMap, hash_map::Entry},
     rc::Rc,
 };
 
-use super::{DefId, DefKind, Import, PackageId, PackageItems, ResolveErrorKind};
+use super::{
+    DefId, DefKind, Import, PackageId, PackageItems, ResolveErrorKind,
+    body::{PathRoot, PathRoots},
+};
 use crate::{
     db::Db,
     diagnostics::Diagnostic,
@@ -75,7 +84,19 @@ pub(crate) fn def_map(db: &mut Db, package: PackageId) -> Rc<DefMap> {
     }
     pending.sort_by_key(|import| (import.file, import.path[0].span.start));
 
-    let mut resolver = ImportResolver { db, items, modules, diagnostics: Vec::new() };
+    let deps = dependencies(db, package);
+    let roots = PathRoots::new(db);
+    let core = db.core_package();
+    let prelude = (package != core).then(|| (db.def_map(core), db.package_items(core).root));
+    let mut resolver = ImportResolver {
+        db,
+        items,
+        modules,
+        deps,
+        roots,
+        prelude,
+        diagnostics: Vec::new(),
+    };
     loop {
         let mut progress = false;
         let mut index = 0;
@@ -97,6 +118,7 @@ pub(crate) fn def_map(db: &mut Db, package: PackageId) -> Rc<DefMap> {
         let step = resolver.resolve(&pending, import, true);
         resolver.finish(import, step);
     }
+    resolver.check_dependency_names();
     Rc::new(DefMap {
         package,
         modules: resolver.modules,
@@ -108,7 +130,21 @@ struct ImportResolver<'db> {
     db: &'db mut Db,
     items: Rc<PackageItems>,
     modules: HashMap<DefId, ModuleScope>,
+    /// The package's dependencies by name, each as its root module.
+    deps: Vec<(Symbol, DefId)>,
+    roots: PathRoots,
+    /// The import scopes of `core` and its root, for a package other than
+    /// `core`.
+    prelude: Option<(Rc<DefMap>, DefId)>,
     diagnostics: Vec<Diagnostic>,
+}
+
+/// The packages `package` can name, by name, each as its root module.
+pub(crate) fn dependencies(db: &mut Db, package: PackageId) -> Vec<(Symbol, DefId)> {
+    db.visible_packages(package)
+        .into_iter()
+        .map(|dep| (db.package(dep).name, db.package_items(dep).root))
+        .collect()
 }
 
 impl ImportResolver<'_> {
@@ -130,6 +166,14 @@ impl ImportResolver<'_> {
                             span: bound.span,
                         });
                     }
+                    // Naming what the module already has under that name
+                    // only widens the name's visibility, as `pub use
+                    // package::physics;` does for a file module at the root.
+                    Entry::Occupied(mut slot) if slot.get().def == def => {
+                        if wider(import.vis, slot.get().vis) {
+                            slot.get_mut().vis = import.vis;
+                        }
+                    }
                     Entry::Occupied(_) => {
                         let name = self.db.name(bound.name).to_string();
                         let kind = ResolveErrorKind::Duplicate { name };
@@ -150,32 +194,97 @@ impl ImportResolver<'_> {
             .any(|import| (import.module == module) && (import.bound().name == name))
     }
 
+    /// Reports every name declared or imported in a module of this package
+    /// that is also the name of a dependency.
+    fn check_dependency_names(&mut self) {
+        let mut found: Vec<(FileId, Span, String)> = Vec::new();
+        for scope in self.modules.values() {
+            for (&name, binding) in &scope.names {
+                if self.deps.iter().any(|(dep, _)| *dep == name) {
+                    found.push((binding.file, binding.span, self.text(name)));
+                }
+            }
+        }
+        found.sort_by_key(|(file, span, _)| (*file, span.start));
+        for (file, span, name) in found {
+            self.diagnostics.push(Diagnostic::resolve(
+                file,
+                span,
+                ResolveErrorKind::DependencyName { name },
+            ));
+        }
+    }
+
     /// Resolves one import against the names known so far. With `last` set, a
     /// name that is still missing is an error rather than a reason to wait.
     fn resolve(&mut self, pending: &[Import], import: &Import, last: bool) -> Step {
         let first = import.path[0];
-        let root = self.items.root;
-        let mut current = match self.modules[&root].names.get(&first.name) {
-            Some(binding) => binding.def,
-            None if !last && Self::may_bind(pending, root, first.name) => return Step::Deferred,
-            None => match self.db.package_by_name(first.name) {
-                Some(other) if other == self.items.package => root,
-                Some(other) => self.db.package_items(other).root,
-                None => {
-                    let name = self.text(first.name);
-                    return Step::Failed(first.span, ResolveErrorKind::UnresolvedImport { name });
+        // `package` and `super` start the path, `super` as often as it
+        // climbs; any other first segment is looked up from the module.
+        let (mut current, mut rest) = match self.roots.of(first.name) {
+            Some(PathRoot::Package) => (self.items.root, &import.path[1..]),
+            Some(PathRoot::Super) => {
+                let mut module = import.module;
+                let mut climbs = 0;
+                for segment in &import.path {
+                    if self.roots.of(segment.name) != Some(PathRoot::Super) {
+                        break;
+                    }
+                    match self.db.def(module).parent {
+                        Some(parent) => module = parent,
+                        None => return Step::Failed(segment.span, ResolveErrorKind::SuperAtRoot),
+                    }
+                    climbs += 1;
                 }
+                (module, &import.path[climbs..])
+            }
+            None => match self.lookup(pending, import.module, first, last) {
+                Ok(def) => (def, &import.path[1..]),
+                Err(step) => return step,
             },
         };
-        let mut previous = first;
-        for &segment in &import.path[1..] {
+        let mut previous = match import.path.len() - rest.len() {
+            0 => first,
+            used => import.path[used - 1],
+        };
+        while let Some((&segment, tail)) = rest.split_first() {
+            if let Some(root) = self.roots.of(segment.name) {
+                let kind = ResolveErrorKind::PathRootInside { name: root.text() };
+                return Step::Failed(segment.span, kind);
+            }
             match self.member(pending, current, previous, segment, import.module, last) {
                 Ok(def) => current = def,
                 Err(step) => return step,
             }
             previous = segment;
+            rest = tail;
         }
         Step::Done(current)
+    }
+
+    /// The first segment `name` of a path in `module`: a name in the
+    /// module's scope, then a dependency, then a name of the prelude.
+    fn lookup(&mut self, pending: &[Import], module: DefId, name: Ident, last: bool) -> Result<DefId, Step> {
+        if let Some(binding) = self.modules[&module].names.get(&name.name) {
+            return Ok(binding.def);
+        }
+        if !last && Self::may_bind(pending, module, name.name) {
+            return Err(Step::Deferred);
+        }
+        if let Some(&(_, root)) = self.deps.iter().find(|(dep, _)| *dep == name.name) {
+            return Ok(root);
+        }
+        if let Some((prelude, root)) = &self.prelude
+            && let Some(binding) = prelude.modules[root].names.get(&name.name)
+            && binding.vis == Visibility::Pub
+        {
+            return Ok(binding.def);
+        }
+        let text = self.text(name.name);
+        Err(Step::Failed(
+            name.span,
+            ResolveErrorKind::UnresolvedImport { name: text },
+        ))
     }
 
     /// Looks up `segment` inside the module `current`, which `previous` named.
@@ -202,46 +311,64 @@ impl ImportResolver<'_> {
                 },
             )
         };
-        if info.package == self.items.package {
-            match self.modules[&current].names.get(&segment.name).copied() {
-                Some(binding) if visible(self.db, binding.vis, current, from) => Ok(binding.def),
-                Some(_) => Err(Step::Failed(
-                    segment.span,
-                    ResolveErrorKind::Private { name: self.text(segment.name) },
-                )),
-                None if !last && Self::may_bind(pending, current, segment.name) => Err(Step::Deferred),
-                None => Err(not_found(self)),
+        // Another package's scopes are complete; this package's may still
+        // be waiting for an import.
+        let binding = match info.package == self.items.package {
+            true => self.modules[&current].names.get(&segment.name).copied(),
+            false => self.db.def_map(info.package).modules[&current]
+                .names
+                .get(&segment.name)
+                .copied(),
+        };
+        match binding {
+            Some(binding) if visible(self.db, binding.vis, current, from) => Ok(binding.def),
+            Some(_) => Err(Step::Failed(
+                segment.span,
+                ResolveErrorKind::Private { name: self.text(segment.name) },
+            )),
+            None if (info.package == self.items.package) && !last && Self::may_bind(pending, current, segment.name) => {
+                Err(Step::Deferred)
             }
-        } else {
-            let other = self.db.package_items(info.package);
-            match other.modules[&current].items.get(&segment.name).copied() {
-                Some(def) if self.db.def(def).vis == Visibility::Pub => Ok(def),
-                Some(_) => Err(Step::Failed(
-                    segment.span,
-                    ResolveErrorKind::Private { name: self.text(segment.name) },
-                )),
-                None => Err(not_found(self)),
-            }
+            None => Err(not_found(self)),
         }
     }
 }
 
 /// Whether a name with visibility `vis` in module `owner` can be used from
-/// module `from`. A private name is visible in its module and every module
-/// nested in it.
+/// module `from` (section 4.3 of the language definition). Private names
+/// are visible in their module and every module nested in it, `pub(super)`
+/// ones in the parent's, and `pub(package)` ones in the whole package. A
+/// `pub` name is visible wherever its module is, which the path to it
+/// checks, segment by segment.
 pub(crate) fn visible(db: &Db, vis: Visibility, owner: DefId, from: DefId) -> bool {
-    if vis == Visibility::Pub {
-        return true;
+    let same_package = db.def(owner).package == db.def(from).package;
+    match vis {
+        Visibility::Pub => true,
+        Visibility::PubPackage => same_package,
+        Visibility::PubSuper => same_package && within(db, db.def(owner).parent.unwrap_or(owner), from),
+        Visibility::Private => same_package && within(db, owner, from),
     }
-    if db.def(owner).package != db.def(from).package {
-        return false;
-    }
-    let mut module = Some(from);
-    while let Some(current) = module {
-        if current == owner {
+}
+
+/// Whether `a` makes a name visible in more places than `b`.
+fn wider(a: Visibility, b: Visibility) -> bool {
+    let rank = |vis: Visibility| match vis {
+        Visibility::Private => 0,
+        Visibility::PubSuper => 1,
+        Visibility::PubPackage => 2,
+        Visibility::Pub => 3,
+    };
+    rank(a) > rank(b)
+}
+
+/// Whether the module `from` is `module` or nested inside it.
+fn within(db: &Db, module: DefId, from: DefId) -> bool {
+    let mut current = Some(from);
+    while let Some(here) = current {
+        if here == module {
             return true;
         }
-        module = db.def(current).parent;
+        current = db.def(here).parent;
     }
     false
 }

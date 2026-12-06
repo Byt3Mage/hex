@@ -25,6 +25,7 @@
 //! - `place`: what can be assigned to or borrowed `&mut`.
 //! - `call`: calls, generic instantiation, and `@builtins`.
 //! - `method`: method calls and `Type::item` paths.
+//! - `assoc`: associated constants read through a type, `T::N`.
 //! - `ops`: operators, assignment, and casts.
 //! - `control`: `if`, `match`, loops, jumps, `try`, and `catch`.
 //! - `closure`: closure expressions.
@@ -35,6 +36,7 @@
 //! - `require`: trait requirements, decided now or later.
 //! - `finish`: the end of a body, where what is left is decided.
 
+mod assoc;
 mod call;
 mod closure;
 mod comptime;
@@ -416,6 +418,13 @@ impl<'db> Checker<'db> {
         self.comptime = declared.is_some_and(|ty| self.is_type(ty));
         let Some(value) = value else {
             self.out.value_ty = declared.unwrap_or(TyId::ERROR);
+            // Only a trait may leave a constant's value to its impls.
+            let in_trait = items::generic_parent(self.db, self.owner)
+                .is_some_and(|parent| self.db.def(parent).kind == DefKind::Trait);
+            if !in_trait {
+                let span = self.db.def(self.owner).name_span;
+                self.error(span, SemaErrorKind::ConstWithoutValue);
+            }
             return;
         };
         let body = match declared {
@@ -641,6 +650,18 @@ impl<'db> Checker<'db> {
         self.db.types.kind(ty)
     }
 
+    /// The kind of `ty` where code needs to know it, such as the operand of
+    /// an operator or the value a field is read from. A type still unknown
+    /// may be an associated type, such as `T::Output` of a call, waiting on
+    /// a requirement that what is known by now decides, so the waiting
+    /// requirements are settled first.
+    fn known_kind(&mut self, ty: TyId) -> TyKind {
+        if matches!(self.kind(ty), TyKind::Var(_, VarKind::Any)) {
+            self.settle(false);
+        }
+        self.kind(ty)
+    }
+
     fn resolved(&mut self, ty: TyId) -> TyId {
         self.infer.resolve(&mut self.db.types, ty)
     }
@@ -670,6 +691,20 @@ impl<'db> Checker<'db> {
         self.typeofs = std::mem::take(&mut lower.typeofs);
         self.out.diagnostics.extend(lower.diagnostics);
         self.sub(ty)
+    }
+
+    /// A trait written in the body, as in a qualified path's
+    /// `(S as Trait(args))`, with the instance's arguments filled in for a
+    /// per-instance check. `None` after reporting why it is not a trait.
+    fn lower_trait(&mut self, expr: ExprId) -> Option<TraitRef> {
+        let mut lower = Lower::new(self.db, self.owner);
+        let bound = lower.trait_ref(expr);
+        self.out.diagnostics.extend(lower.diagnostics);
+        let bound = bound?;
+        Some(match &self.inst {
+            Some(inst) => inst.subst.trait_ref(self.db, bound),
+            None => bound,
+        })
     }
 
     /// A value written in a type position in the body, such as the `4` in

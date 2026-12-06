@@ -120,12 +120,16 @@ fn impls_are_chosen_by_their_arguments() {
 
 #[test]
 fn compound_types_compare_by_their_elements() {
-    let (mut db, _, tys) = probe(
+    // The slice is a parameter's pointee, since it has no size of its own.
+    let (mut db, _, mut tys) = probe(
         "struct P { x: int }
          enum E { A, B }
-         fn probe(a: ?int, b: [f32; 3], c: [char], d: struct { int, bool }, e: union { a: int },
+         fn probe(a: ?int, b: [f32; 3], c: &[char], d: struct { int, bool }, e: union { a: int },
                   f: *raw P, g: ?P, h: E, i: fn(): void) {}",
     );
+    if let TyKind::Ref { to, .. } = db.types.kind(tys[2]) {
+        tys[2] = to;
+    }
     assert_eq!(
         implements(&mut db, "Eq", &tys),
         [YES, YES, YES, YES, NO, YES, NO, YES, NO]

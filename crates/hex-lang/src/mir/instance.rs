@@ -326,6 +326,9 @@ pub fn check(db: &mut Db, id: InstanceId, at: Option<(FileId, Span)>) -> Problem
         inside = substitution_failures(db, &instance, &typed);
     }
     if inside.is_empty() && !matches!(instance.item, Item::Glue(..)) {
+        inside = super::sized::failures(db, &instance, &typed);
+    }
+    if inside.is_empty() && !matches!(instance.item, Item::Glue(..)) {
         let owner = instance.owner().expect("only glue has no owner");
         // A closure's arguments are those of the function that holds it,
         // whose tree holds the closure's body.

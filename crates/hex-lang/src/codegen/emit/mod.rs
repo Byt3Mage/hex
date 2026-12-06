@@ -9,9 +9,9 @@
 //! local has an empty one.
 //!
 //! - entry: claim the shadow-stack frame (`sp -= size`, trapping with
-//!   `StackOverflow` below the limit), copy arguments that live on the
-//!   stack or the heap out of their registers, and allocate every heap
-//!   local;
+//!   `StackOverflow` below the limit or when the subtraction wraps around),
+//!   copy arguments that live on the stack or the heap out of their
+//!   registers, and allocate every heap local;
 //! - exit: give the frame back and return. A `Return` first moves the
 //!   result into registers 0 on, then jumps here;
 //! - traps: one `THROW` per trap code the body raises.
@@ -98,7 +98,14 @@ pub fn function(g: &mut Gen, id: FunctionId, instance: InstanceId) {
         g.define(id, start, 0);
         return;
     }
-    let frame = Frame::plan(g.db, &mut g.reprs, &body, abi);
+    let Some(frame) = Frame::plan(g.db, &mut g.reprs, &body, abi) else {
+        g.frame_too_large(instance);
+        // The module is discarded, so the body is a placeholder.
+        let start = g.module.instructions.len();
+        g.module.instructions.push(hex_vm::unreachable());
+        g.define(id, start, 0);
+        return;
+    };
     let start = g.module.instructions.len();
     let mut asm = Asm::new(start);
     let blocks = (0..body.blocks.len()).map(|_| asm.label()).collect();
@@ -186,9 +193,12 @@ impl FnGen<'_, '_> {
         let entry_from = self.asm.at();
         if let Some(overflow) = overflow {
             let (zero, sp) = (self.frame.zero, self.frame.sp);
-            let limit = self.reg();
-            self.asm.op(load(sp, zero, ADDR_SP));
-            self.sub_const(sp, sp, u64::from(frame_size));
+            let (old, limit) = (self.reg(), self.reg());
+            self.asm.op(load(old, zero, ADDR_SP));
+            self.sub_const(sp, old, u64::from(frame_size));
+            // A frame larger than the whole stack wraps the subtraction
+            // around to a high address, above the old one.
+            self.asm.branch(Opcode::JULT, old, sp, overflow);
             self.asm.op(load(limit, zero, ADDR_STACK_LIMIT));
             self.asm.branch(Opcode::JULT, sp, limit, overflow);
             self.asm.op(store(zero, ADDR_SP, sp));

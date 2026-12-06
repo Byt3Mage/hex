@@ -47,8 +47,19 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct PackageInput {
     pub name: Symbol,
-    /// The package's root file, such as `game/main.hxl`.
+    /// The package's root file, such as `game.hxl`. Its submodules are in
+    /// the directory beside it named after it, `game/`.
     pub root: PathBuf,
+    /// The packages it depends on, besides `core`, which every package
+    /// does.
+    pub deps: Vec<PackageId>,
+}
+
+/// Why a dependency could not be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DependencyError {
+    #[error("the dependency would make a cycle")]
+    Cycle,
 }
 
 /// One activation of a query, as reported in a cycle.
@@ -217,8 +228,48 @@ impl Db {
             return existing;
         }
         let id = PackageId::new(self.packages.len());
-        self.packages.push(PackageInput { name, root: root.into() });
+        self.packages
+            .push(PackageInput { name, root: root.into(), deps: Vec::new() });
         id
+    }
+
+    /// Makes `package` depend on `dependency`, which it can then name.
+    /// Refused when `dependency` already depends on `package`, directly or
+    /// not, or is `package` itself.
+    pub fn add_dependency(&mut self, package: PackageId, dependency: PackageId) -> Result<(), DependencyError> {
+        if self.depends_on(dependency, package) {
+            return Err(DependencyError::Cycle);
+        }
+        let deps = &mut self.packages[package.index()].deps;
+        if !deps.contains(&dependency) {
+            deps.push(dependency);
+        }
+        Ok(())
+    }
+
+    /// Whether `package` is `target` or depends on it, directly or not.
+    fn depends_on(&self, package: PackageId, target: PackageId) -> bool {
+        let mut stack = vec![package];
+        let mut seen = Vec::new();
+        while let Some(current) = stack.pop() {
+            if current == target {
+                return true;
+            }
+            if !seen.contains(&current) {
+                seen.push(current);
+                stack.extend(self.packages[current.index()].deps.iter().copied());
+            }
+        }
+        false
+    }
+
+    /// The packages `package` can name: its dependencies, and `core`.
+    pub fn visible_packages(&self, package: PackageId) -> Vec<PackageId> {
+        let mut names = self.packages[package.index()].deps.clone();
+        if package != self.core_package {
+            names.push(self.core_package);
+        }
+        names
     }
 
     pub fn package(&self, id: PackageId) -> &PackageInput {
@@ -236,6 +287,11 @@ impl Db {
     /// Reads a source file once; later calls return the same file.
     pub fn load_file(&mut self, path: &Path) -> Option<FileId> {
         self.sources.load(self.fs.as_ref(), path)
+    }
+
+    /// The files and directories in the directory `dir`, sorted by name.
+    pub fn fs_entries(&self, dir: &Path) -> Vec<crate::source::DirEntry> {
+        self.fs.entries(dir)
     }
 
     // ---------------------------------------------------------------------

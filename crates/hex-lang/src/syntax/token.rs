@@ -267,6 +267,12 @@ macro_rules! tt {
     (pub) => {
         $crate::syntax::token::TokenKind::Pub
     };
+    (package) => {
+        $crate::syntax::token::TokenKind::Package
+    };
+    (super) => {
+        $crate::syntax::token::TokenKind::Super
+    };
     (raw) => {
         $crate::syntax::token::TokenKind::Raw
     };
@@ -371,6 +377,8 @@ pub enum TokenKind {
     Pub,
     Use,
     Mod,
+    Package,
+    Super,
     Unsafe,
     Raw,
     Static,
@@ -484,6 +492,8 @@ impl TokenKind {
                 | tt![pub]
                 | tt![use]
                 | tt![mod]
+                | tt![package]
+                | tt![super]
                 | tt![unsafe]
                 | tt![raw]
                 | tt![static]
@@ -537,6 +547,8 @@ impl TokenKind {
             tt![pub] => "`pub`",
             tt![use] => "`use`",
             tt![mod] => "`mod`",
+            tt![package] => "`package`",
+            tt![super] => "`super`",
             tt![unsafe] => "`unsafe`",
             tt![raw] => "`raw`",
             tt![static] => "`static`",
@@ -644,6 +656,8 @@ pub fn keyword(text: &str) -> Option<TokenKind> {
         "pub" => tt![pub],
         "use" => tt![use],
         "mod" => tt![mod],
+        "package" => tt![package],
+        "super" => tt![super],
         "unsafe" => tt![unsafe],
         "raw" => tt![raw],
         "static" => tt![static],
@@ -730,6 +744,8 @@ mod tests {
         ("pub", tt![pub]),
         ("use", tt![use]),
         ("mod", tt![mod]),
+        ("package", tt![package]),
+        ("super", tt![super]),
         ("unsafe", tt![unsafe]),
         ("raw", tt![raw]),
         ("static", tt![static]),

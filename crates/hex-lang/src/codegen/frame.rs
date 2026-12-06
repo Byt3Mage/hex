@@ -70,7 +70,9 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn plan(db: &mut Db, reprs: &mut Reprs, body: &Body, abi: Abi) -> Frame {
+    /// The frame of `body`, or `None` when its stack locals take more than
+    /// the 4 GiB a frame's offsets reach.
+    pub fn plan(db: &mut Db, reprs: &mut Reprs, body: &Body, abi: Abi) -> Option<Frame> {
         let homes = escape::placement(db, body);
         let indexed = indexed_in_place(db, body);
         let param_regs = abi.param_regs();
@@ -188,20 +190,20 @@ impl Frame {
             if let Slot::Stack { offset } = slot {
                 let layout = db.layout(body.locals[index].ty);
                 let at = align_to(u64::from(locals_size), layout.align.max(8));
-                *offset = u32::try_from(at).expect("a frame fits 4 GiB");
-                locals_size = u32::try_from(at + layout.size).expect("a frame fits 4 GiB");
+                *offset = u32::try_from(at).ok()?;
+                locals_size = u32::try_from(at.checked_add(layout.size)?).ok()?;
             }
         }
-        let locals_size = align_to(u64::from(locals_size), 8) as u32;
+        let locals_size = u32::try_from(align_to(u64::from(locals_size), 8)).ok()?;
 
-        Frame {
+        Some(Frame {
             slots,
             abi,
             zero: top,
             sp: top + 1,
             first_scratch: top + 2,
             locals_size,
-        }
+        })
     }
 
     pub fn slot(&self, local: Local) -> &Slot {

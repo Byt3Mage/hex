@@ -53,6 +53,8 @@ pub fn stores(which: Intrinsic) -> &'static [usize] {
         | Intrinsic::StrAsBytes
         | Intrinsic::F32ToBits
         | Intrinsic::F64ToBits
-        | Intrinsic::CharFromU32 => &[],
+        | Intrinsic::CharFromU32
+        | Intrinsic::Write
+        | Intrinsic::FloatText => &[],
     }
 }

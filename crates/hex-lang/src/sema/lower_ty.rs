@@ -15,16 +15,18 @@
 use std::{collections::HashMap, rc::Rc};
 
 use super::{
+    display,
     errors::SemaErrorKind,
     items,
     poly::{Poly, PolyOp},
-    predicates,
+    predicates, sized,
     ty::{Arg, Field, GenericId, List, Prim, TraitRef, TyId, TyKind},
 };
 use crate::{
     comptime::{InType, TypeValue},
     db::{Db, ParsedFile},
     diagnostics::Diagnostic,
+    layout,
     mir::instance::{Instance, InstanceId, Item},
     resolve::{Builtin, DefId, DefKind, DefResolution, Res},
     source::FileId,
@@ -76,24 +78,36 @@ impl<'db> Lower<'db> {
     }
 
     /// Reports `kind` at `expr` and returns the error type.
-    fn fail(&mut self, expr: ExprId, kind: SemaErrorKind) -> TyId {
+    pub(super) fn fail(&mut self, expr: ExprId, kind: SemaErrorKind) -> TyId {
         let span = self.parsed.ast[expr].span;
         self.error(span, kind);
         TyId::ERROR
     }
 
     /// The source text of `expr`, for messages.
-    fn text(&self, expr: ExprId) -> String {
+    pub(super) fn text(&self, expr: ExprId) -> String {
         let span = self.parsed.ast[expr].span;
         self.db.sources.get(self.file).text[span.range()].to_string()
     }
 
-    fn intern(&mut self, kind: TyKind) -> TyId {
+    pub(super) fn intern(&mut self, kind: TyKind) -> TyId {
         self.db.types.intern(kind)
     }
 
     // ---------------------------------------------------------------------
     // Types
+
+    /// A type in a place that holds its value, such as a parameter, a
+    /// field or an array's element: it must have a size (`sema::sized`).
+    /// An unsized type there is reported and becomes the error type.
+    pub fn value_ty(&mut self, expr: ExprId) -> TyId {
+        let ty = self.ty(expr);
+        if layout::is_unsized(self.db, ty) {
+            let ty = display::show(self.db, ty);
+            return self.fail(expr, SemaErrorKind::Unsized { ty });
+        }
+        ty
+    }
 
     pub fn ty(&mut self, expr: ExprId) -> TyId {
         let parsed = self.ast();
@@ -101,7 +115,13 @@ impl<'db> Lower<'db> {
             ExprKind::Paren(inner) => self.ty(*inner),
             ExprKind::Name(_) | ExprKind::SelfType => self.named(expr, &[]),
             ExprKind::Path { base, name } => self.path(expr, *base, *name),
-            ExprKind::Call { callee, inferred: None, args } => self.named(*callee, parsed.ast.list(*args)),
+            // Only a name can be applied to type arguments, as `vec(int)`;
+            // anything else in front of the parentheses names no type.
+            ExprKind::Call { callee, inferred: None, args }
+                if matches!(parsed.ast[*callee].kind, ExprKind::Name(_) | ExprKind::Path { .. }) =>
+            {
+                self.named(*callee, parsed.ast.list(*args))
+            }
             ExprKind::Unary { op, operand } => {
                 let make: fn(TyId) -> TyKind = match op {
                     UnOp::Ref => |to| TyKind::Ref { mutable: false, to },
@@ -110,24 +130,43 @@ impl<'db> Lower<'db> {
                     UnOp::Optional => TyKind::Optional,
                     _ => return self.not_a_type(expr),
                 };
-                let inner = self.ty(*operand);
+                // A reference may point at an unsized type; an optional
+                // holds its value.
+                let inner = match op {
+                    UnOp::Optional => self.value_ty(*operand),
+                    _ => self.ty(*operand),
+                };
+                if inner == TyId::ERROR {
+                    return inner;
+                }
                 self.intern(make(inner))
             }
             ExprKind::Array(elems) if elems.len() == 1 => {
-                let elem = self.ty(parsed.ast.list(*elems)[0]);
+                let elem = self.value_ty(parsed.ast.list(*elems)[0]);
+                if elem == TyId::ERROR {
+                    return elem;
+                }
                 self.intern(TyKind::Slice(elem))
             }
-            ExprKind::ArrayRepeat { elem, len } => {
-                let elem = self.ty(*elem);
-                let len = self.value(*len).unwrap_or_else(|| Poly::constant(0));
+            ExprKind::ArrayRepeat { elem, len: written } => {
+                let elem = self.value_ty(*elem);
+                if elem == TyId::ERROR {
+                    return elem;
+                }
+                let len = self.value(*written).unwrap_or_else(|| Poly::constant(0));
+                if let Some(value) = len.as_constant()
+                    && value < 0
+                {
+                    return self.fail(*written, SemaErrorKind::NegativeLength { value });
+                }
                 let len = self.db.types.intern_poly(len);
                 self.intern(TyKind::Array(elem, len))
             }
             ExprKind::FnType { params, ret } => {
-                let params: Vec<TyId> = parsed.ast.list(*params).iter().map(|&p| self.ty(p)).collect();
+                let params: Vec<TyId> = parsed.ast.list(*params).iter().map(|&p| self.value_ty(p)).collect();
                 let params = self.db.types.intern_list(&params);
                 let ret = match ret {
-                    Some(ret) => self.ty(*ret),
+                    Some(ret) => self.value_ty(*ret),
                     None => self.db.types.prim(Prim::Void),
                 };
                 self.intern(TyKind::Fn { params, ret })
@@ -163,7 +202,16 @@ impl<'db> Lower<'db> {
     /// `Self`, `vec(int)`, `any(Draw)`.
     fn named(&mut self, name: ExprId, args: &[ExprId]) -> TyId {
         let Some(&res) = self.res.names.get(&name) else {
-            // Unresolved names were already reported by name resolution.
+            // A path through a type, such as `string::new`, is left to the
+            // type checker, so name resolution reported nothing; applied to
+            // arguments in a type, it names no type. Other unresolved names
+            // were already reported by name resolution.
+            let parsed = self.ast();
+            if let ExprKind::Path { base, .. } = parsed.ast[name].kind
+                && self.res.names.contains_key(&base)
+            {
+                return self.not_a_type(name);
+            }
             return TyId::ERROR;
         };
         if let Res::Builtin(Builtin::Any) = res {
@@ -174,12 +222,15 @@ impl<'db> Lower<'db> {
         if let Res::Def(def) = res
             && matches!(self.db.def(def).kind, DefKind::Struct | DefKind::Union | DefKind::Enum)
         {
-            let args = self.args(name, def, args);
+            // A wrong number of arguments was reported; the type is an error,
+            // so nothing that uses it is reported again.
+            let Some(args) = self.args(name, def, args) else { return TyId::ERROR };
             let at = (self.file, self.parsed.ast[name].span);
             if let Some(failed) = predicates::check(self.db, def, args, Some(at)) {
                 self.diagnostics.push(failed);
             }
-            return self.intern(TyKind::Named { def, args });
+            let ty = self.intern(TyKind::Named { def, args });
+            return self.sized_args(name, ty, args);
         }
         if let Res::Def(def) = res
             && self.db.def(def).kind == DefKind::Fn
@@ -209,6 +260,26 @@ impl<'db> Lower<'db> {
             Res::SelfType(owner) => self.self_ty(name, owner),
             Res::Def(def) if self.db.def(def).kind == DefKind::Const => self.type_const(name, def),
             Res::Def(_) | Res::Local(_) => self.not_a_type(name),
+        }
+    }
+
+    /// `ty`, a named type applied to `args`, unless an unsized argument
+    /// makes it hold an unsized value, as `vec(str)` does; that is
+    /// reported, and the type is an error.
+    fn sized_args(&mut self, at: ExprId, ty: TyId, args: List<Arg>) -> TyId {
+        let unsized_arg = (0..args.len()).any(|i| match self.db.types.at(args, i) {
+            Arg::Ty(arg) => layout::is_unsized(self.db, arg) || sized::unsized_part(self.db, arg).is_some(),
+            Arg::Value(_) => false,
+        });
+        if !unsized_arg {
+            return ty;
+        }
+        match sized::unsized_part(self.db, ty) {
+            Some(part) => {
+                let (ty, part) = (display::show(self.db, ty), display::show(self.db, part));
+                self.fail(at, SemaErrorKind::HoldsUnsized { ty, part })
+            }
+            None => ty,
         }
     }
 
@@ -296,14 +367,14 @@ impl<'db> Lower<'db> {
     }
 
     /// The arguments of the named type or trait `def`, checked against its
-    /// generic parameters.
-    fn args(&mut self, at: ExprId, def: DefId, args: &[ExprId]) -> List<Arg> {
+    /// generic parameters. `None` after reporting a wrong number of them.
+    fn args(&mut self, at: ExprId, def: DefId, args: &[ExprId]) -> Option<List<Arg>> {
         let generics = self.db.generics(def);
         if generics.params.len() != args.len() {
             let name = self.text(at);
             let (expected, found) = (generics.params.len(), args.len());
             self.fail(at, SemaErrorKind::WrongArgCount { name, expected, found });
-            return List::EMPTY;
+            return None;
         }
         let mark = self.db.types.begin();
         for (param, &arg) in generics.params.iter().zip(args) {
@@ -316,7 +387,7 @@ impl<'db> Lower<'db> {
             };
             self.db.types.push(arg);
         }
-        self.db.types.finish(mark)
+        Some(self.db.types.finish(mark))
     }
 
     /// `Self` inside the struct, union, enum, trait or impl `owner`.
@@ -348,19 +419,7 @@ impl<'db> Lower<'db> {
         {
             return items::assoc_value(self.db, item);
         }
-        let of = self.ty(base);
-        if of == TyId::ERROR {
-            return of;
-        }
-        if let TyKind::Param(param) = self.db.types.kind(of) {
-            let bounds = items::param_bounds(self.db, param);
-            if let Some((item, args)) = items::find_assoc(self.db, bounds, of, name.name) {
-                return self.intern(TyKind::Assoc { of, args, item });
-            }
-        }
-        let on = self.text(base);
-        let name = self.db.name(name.name).to_string();
-        self.fail(expr, SemaErrorKind::UnknownAssoc { name, on })
+        self.assoc_path(expr, base, name)
     }
 
     /// An anonymous `struct { ... }` or `union { ... }`. A union field with
@@ -388,7 +447,7 @@ impl<'db> Lower<'db> {
                 self.error(decl.span, SemaErrorKind::DuplicateField { name });
             }
             let ty = match decl.ty {
-                Some(ty) => self.ty(ty),
+                Some(ty) => self.value_ty(ty),
                 None => self.db.types.prim(Prim::Void),
             };
             fields.push((field, ty));
@@ -574,7 +633,7 @@ impl<'db> Lower<'db> {
         };
         match self.res.names.get(&name) {
             Some(&Res::Def(def)) if self.db.def(def).kind == DefKind::Trait => {
-                let args = self.args(name, def, args);
+                let args = self.args(name, def, args)?;
                 Some(TraitRef { def, args, assoc: List::EMPTY })
             }
             None => None,

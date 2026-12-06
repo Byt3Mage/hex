@@ -11,10 +11,10 @@ fn db_with(files: &[(&str, &str)]) -> Db {
     Db::new(Box::new(fs))
 }
 
-/// A database with one package, `app`, rooted at `app/main.hxl`.
+/// A database with one package, `app`, rooted at `app.hxl`.
 fn app(files: &[(&str, &str)]) -> (Db, PackageId) {
     let mut db = db_with(files);
-    let package = db.add_file("app", "app/main.hxl");
+    let package = db.add_file("app", "app.hxl");
     (db, package)
 }
 
@@ -115,7 +115,7 @@ fn diagnostics(db: &mut Db, package: PackageId) -> Vec<String> {
 
 #[test]
 fn locals_shadowing_and_prelude() {
-    let (mut db, app) = app(&[("app/main.hxl", "fn f(x: int): int { let y = x + 1; let x = y; x }")]);
+    let (mut db, app) = app(&[("app.hxl", "fn f(x: int): int { let y = x + 1; let x = y; x }")]);
     assert!(diagnostics(&mut db, app).is_empty());
     let f = find(&mut db, app, &["f"]);
     assert_eq!(
@@ -133,7 +133,7 @@ fn locals_shadowing_and_prelude() {
 #[test]
 fn items_are_visible_in_any_order() {
     let (mut db, app) = app(&[(
-        "app/main.hxl",
+        "app.hxl",
         "fn a() { b(); S { x: 1 }; } fn b() { a(); } struct S { x: int }",
     )]);
     assert!(diagnostics(&mut db, app).is_empty());
@@ -145,16 +145,20 @@ fn items_are_visible_in_any_order() {
 fn modules_files_and_imports() {
     let (mut db, app) = app(&[
         (
-            "app/main.hxl",
-            "mod physics;\n\
-             mod util { pub fn helper(): int { 1 } fn hidden() {} pub mod deep; }\n\
+            "app.hxl",
+            "mod util { pub fn helper(): int { 1 } fn hidden() {} }\n\
              use physics::step;\n\
-             use util::{helper as h, deep::{probe}};\n\
+             use util::helper as h;\n\
+             use package::tools::deep::probe;\n\
              fn main() { step(); h(); physics::step(); util::helper(); probe(); }",
         ),
-        ("app/physics.hxl", "pub fn step() { collide::check(); }\nmod collide;"),
-        ("app/physics/collide.hxl", "pub fn check() { util::helper(); }"),
-        ("app/util/deep.hxl", "pub fn probe() { util::hidden(); }"),
+        ("app/physics.hxl", "pub fn step() { collide::check(); }"),
+        (
+            "app/physics/collide.hxl",
+            "pub fn check() { super::super::util::helper(); package::util::helper(); }",
+        ),
+        ("app/tools/deep.hxl", "pub fn probe() { super::super::util::helper(); }"),
+        ("app/notes.txt", "not a module"),
     ]);
     assert!(diagnostics(&mut db, app).is_empty(), "{:?}", diagnostics(&mut db, app));
     let main = find(&mut db, app, &["main"]);
@@ -167,48 +171,63 @@ fn modules_files_and_imports() {
             "physics -> module app::physics",
             "util::helper -> fn app::util::helper",
             "util -> module app::util",
-            "probe -> fn app::util::deep::probe",
+            "probe -> fn app::tools::deep::probe",
         ]
     );
-    let step = find(&mut db, app, &["physics", "step"]);
+    let check = find(&mut db, app, &["physics", "collide", "check"]);
     assert_eq!(
-        names(&mut db, step),
+        names(&mut db, check),
         vec![
-            "collide::check -> fn app::physics::collide::check",
-            "collide -> module app::physics::collide"
+            "super::super::util::helper -> fn app::util::helper",
+            "super::super::util -> module app::util",
+            "super::super -> module app",
+            "super -> module app::physics",
+            "package::util::helper -> fn app::util::helper",
+            "package::util -> module app::util",
+            "package -> module app",
         ]
     );
-    let probe = find(&mut db, app, &["util", "deep", "probe"]);
-    assert_eq!(
-        names(&mut db, probe),
-        vec!["util::hidden -> fn app::util::hidden", "util -> module app::util"]
-    );
+    // `tools` has no file of its own: it is a directory holding `deep`.
+    let tools = find(&mut db, app, &["tools"]);
+    assert_eq!(db.def(tools).kind, DefKind::Module);
     let items = db.package_items(app);
     assert_eq!(items.files.len(), 4);
 }
 
 #[test]
 fn bare_names_do_not_fall_back_to_the_root() {
-    let (mut db, app) = app(&[("app/main.hxl", "fn helper() {} mod inner { fn f() { helper(); } }")]);
+    let (mut db, app) = app(&[("app.hxl", "fn helper() {} mod inner { fn f() { helper(); } }")]);
     assert_eq!(
         diagnostics(&mut db, app),
-        vec!["app/main.hxl: cannot find `helper` in this scope `helper`"]
+        vec!["app.hxl: cannot find `helper` in this scope `helper`"]
     );
 }
 
 #[test]
 fn private_items() {
-    let (mut db, app) = app(&[(
-        "app/main.hxl",
-        "mod util { fn hidden() {} pub fn shown() {} mod child { fn f() { util::hidden(); } } }\n\
-         use util::hidden;\n\
-         fn main() { util::hidden(); util::shown(); }",
-    )]);
+    let (mut db, app) = app(&[
+        (
+            "app.hxl",
+            "mod util { fn hidden() {} pub fn shown() {} mod child { fn f() { super::hidden(); } } }\n\
+             use util::hidden;\n\
+             fn main() { util::hidden(); util::shown(); }",
+        ),
+        // A file module is `pub(package)`, its own items private to it.
+        (
+            "app/a.hxl",
+            "fn secret() {}\npub(super) fn near() {}\npub(package) fn wide() {}\nmod b { fn g() { super::secret(); } }",
+        ),
+        (
+            "app/c.hxl",
+            "fn h() { package::a::wide(); package::a::near(); package::a::secret(); }",
+        ),
+    ]);
     assert_eq!(
         diagnostics(&mut db, app),
         vec![
-            "app/main.hxl: `hidden` is private `hidden`",
-            "app/main.hxl: `hidden` is private `hidden`"
+            "app.hxl: `hidden` is private `hidden`",
+            "app.hxl: `hidden` is private `hidden`",
+            "app/c.hxl: `secret` is private `secret`",
         ]
     );
 }
@@ -216,8 +235,8 @@ fn private_items() {
 #[test]
 fn imports_wait_for_other_imports() {
     let (mut db, app) = app(&[(
-        "app/main.hxl",
-        "use a::x;\nmod a { pub use b::y as x; }\nmod b { pub fn y() {} }\nfn main() { x(); a::x(); }",
+        "app.hxl",
+        "use a::x;\nmod a { pub use super::b::y as x; }\nmod b { pub fn y() {} }\nfn main() { x(); a::x(); }",
     )]);
     assert!(diagnostics(&mut db, app).is_empty(), "{:?}", diagnostics(&mut db, app));
     let main = find(&mut db, app, &["main"]);
@@ -228,19 +247,39 @@ fn imports_wait_for_other_imports() {
 }
 
 #[test]
+fn path_roots() {
+    let (mut db, app) = app(&[(
+        "app.hxl",
+        "use super::x;\nuse package::m::package;\nmod m { pub(super) fn f() {} }\n\
+         pub(super) fn g() {}\nfn h() { package; super::m::f(); m::super::f(); }",
+    )]);
+    assert_eq!(
+        diagnostics(&mut db, app),
+        vec![
+            "app.hxl: the root module has no parent for `super` to name `super`",
+            "app.hxl: `package` only starts a path `package`",
+            "app.hxl: `pub(super)` in the root module: it has no parent `g`",
+            "app.hxl: `package` must be followed by `::` and a name `package`",
+            "app.hxl: the root module has no parent for `super` to name `super`",
+            "app.hxl: `super` only starts a path `super`",
+        ]
+    );
+}
+
+#[test]
 fn import_errors() {
     let (mut db, app) = app(&[(
-        "app/main.hxl",
+        "app.hxl",
         "use x as y;\nuse y as x;\nuse nowhere::thing;\nuse f::g;\nuse m::missing;\nmod m {}\nfn f() {}",
     )]);
     assert_eq!(
         diagnostics(&mut db, app),
         vec![
-            "app/main.hxl: unresolved import `x` `x`",
-            "app/main.hxl: unresolved import `y` `y`",
-            "app/main.hxl: unresolved import `nowhere` `nowhere`",
-            "app/main.hxl: `f` is not a module `f`",
-            "app/main.hxl: cannot find `missing` in module `m` `missing`",
+            "app.hxl: unresolved import `x` `x`",
+            "app.hxl: unresolved import `y` `y`",
+            "app.hxl: unresolved import `nowhere` `nowhere`",
+            "app.hxl: `f` is not a module `f`",
+            "app.hxl: cannot find `missing` in module `m` `missing`",
         ]
     );
 }
@@ -248,15 +287,15 @@ fn import_errors() {
 #[test]
 fn duplicates() {
     let (mut db, app) = app(&[(
-        "app/main.hxl",
+        "app.hxl",
         "fn a() {}\nstruct a {}\nmod m { pub fn b() {} }\nuse m::b;\nfn b() {}\nfn f() { fn g() {} fn g() {} }",
     )]);
     assert_eq!(
         diagnostics(&mut db, app),
         vec![
-            "app/main.hxl: `a` is defined more than once in this scope `a`",
-            "app/main.hxl: `b` is defined more than once in this scope `b`",
-            "app/main.hxl: `g` is defined more than once in this scope `g`",
+            "app.hxl: `a` is defined more than once in this scope `a`",
+            "app.hxl: `b` is defined more than once in this scope `b`",
+            "app.hxl: `g` is defined more than once in this scope `g`",
         ]
     );
 }
@@ -265,26 +304,44 @@ fn duplicates() {
 fn other_packages() {
     let mut db = db_with(&[
         (
-            "engine/lib.hxl",
-            "pub mod math { pub struct Vec2 { x: f32 } struct Hidden {} }\npub fn tick() {}\nfn internal() {}\nuse math::Vec2 as V;",
+            "engine.hxl",
+            "pub mod math { pub struct Vec2 { x: f32 } struct Hidden {} }\npub fn tick() {}\nfn internal() {}\n\
+             use math::Vec2 as V;\npub use package::physics;\npub use package::audio::play;",
         ),
+        ("engine/physics.hxl", "pub fn step() {}"),
+        ("engine/audio.hxl", "pub fn play() {}"),
+        ("engine/net.hxl", "pub fn send() {}"),
         (
-            "app/main.hxl",
-            "use engine::math::Vec2;\nuse engine::V;\nuse engine::math::Nope;\n\
-             fn f() { engine::tick(); engine::internal(); engine::math::Hidden; Vec2; }",
+            "app.hxl",
+            "use engine::math::Vec2;\nuse engine::V;\nuse engine::math::Nope;\nuse engine::net::send;\n\
+             fn f() { engine::tick(); engine::internal(); engine::math::Hidden; Vec2; engine::physics::step(); engine::play(); }",
         ),
+        ("lonely.hxl", "fn f() { engine::tick(); }"),
     ]);
-    let engine = db.add_file("engine", "engine/lib.hxl");
-    let app = db.add_file("app", "app/main.hxl");
-    assert!(diagnostics(&mut db, engine).is_empty());
+    let engine = db.add_file("engine", "engine.hxl");
+    let app = db.add_file("app", "app.hxl");
+    let lonely = db.add_file("lonely", "lonely.hxl");
+    db.add_dependency(app, engine).expect("no cycle");
+    assert_eq!(db.add_dependency(engine, app), Err(crate::db::DependencyError::Cycle));
+    assert!(
+        diagnostics(&mut db, engine).is_empty(),
+        "{:?}",
+        diagnostics(&mut db, engine)
+    );
     assert_eq!(
         diagnostics(&mut db, app),
         vec![
-            "app/main.hxl: cannot find `V` in module `engine` `V`",
-            "app/main.hxl: cannot find `Nope` in module `math` `Nope`",
-            "app/main.hxl: `internal` is private `internal`",
-            "app/main.hxl: `Hidden` is private `Hidden`",
+            "app.hxl: `V` is private `V`",
+            "app.hxl: cannot find `Nope` in module `math` `Nope`",
+            "app.hxl: `net` is private `net`",
+            "app.hxl: `internal` is private `internal`",
+            "app.hxl: `Hidden` is private `Hidden`",
         ]
+    );
+    // A package names only its dependencies.
+    assert_eq!(
+        diagnostics(&mut db, lonely),
+        vec!["lonely.hxl: cannot find `engine` in this scope `engine`"]
     );
     let f = find(&mut db, app, &["f"]);
     assert_eq!(
@@ -296,6 +353,32 @@ fn other_packages() {
             "engine::math -> module engine::math",
             "engine -> module engine",
             "Vec2 -> struct engine::math::vec2",
+            "engine::physics::step -> fn engine::physics::step",
+            "engine::physics -> module engine::physics",
+            "engine -> module engine",
+            "engine::play -> fn engine::audio::play",
+            "engine -> module engine",
+        ]
+    );
+}
+
+#[test]
+fn dependency_names_are_taken() {
+    let mut db = db_with(&[
+        ("math.hxl", "pub fn sqrt() {}"),
+        (
+            "app.hxl",
+            "fn math() {}\nmod m { use package::math as x; struct core {} }",
+        ),
+    ]);
+    let math = db.add_file("math", "math.hxl");
+    let app = db.add_file("app", "app.hxl");
+    db.add_dependency(app, math).expect("no cycle");
+    assert_eq!(
+        diagnostics(&mut db, app),
+        vec![
+            "app.hxl: `math` is the name of a dependency, so nothing else in this package may have it `math`",
+            "app.hxl: `core` is the name of a dependency, so nothing else in this package may have it `core`",
         ]
     );
 }
@@ -303,7 +386,7 @@ fn other_packages() {
 #[test]
 fn generics_and_self() {
     let (mut db, app) = app(&[(
-        "app/main.hxl",
+        "app.hxl",
         "trait Show(X: type) { fn show(a: &Self): X; }\n\
          struct Grid(T: type, N: int) { cells: [T; N], next: ?*Self }\n\
          impl<T> Show(T) for Grid(T, 3) { fn show(g: &Self): T { g.cells[0] } }\n\
@@ -359,10 +442,7 @@ fn generics_and_self() {
 
 #[test]
 fn dependent_parameters() {
-    let (mut db, app) = app(&[(
-        "app/main.hxl",
-        "fn zeros(comptime N: int, xs: [f32; N]): [f32; N] { xs }",
-    )]);
+    let (mut db, app) = app(&[("app.hxl", "fn zeros(comptime N: int, xs: [f32; N]): [f32; N] { xs }")]);
     assert!(diagnostics(&mut db, app).is_empty());
     let zeros = find(&mut db, app, &["zeros"]);
     assert_eq!(
@@ -381,7 +461,7 @@ fn dependent_parameters() {
 #[test]
 fn patterns() {
     let (mut db, app) = app(&[(
-        "app/main.hxl",
+        "app.hxl",
         "const LIMIT: int = 3;\n\
          fn f(v: int) {\n\
              match v { LIMIT => 0, x => x, var y => y };\n\
@@ -393,9 +473,9 @@ fn patterns() {
     assert_eq!(
         diagnostics(&mut db, app),
         vec![
-            "app/main.hxl: `a` is bound more than once in the same pattern `a`",
-            "app/main.hxl: `z` is not bound in every alternative of this pattern `z`",
-            "app/main.hxl: cannot find `n` in this scope `n`",
+            "app.hxl: `a` is bound more than once in the same pattern `a`",
+            "app.hxl: `z` is not bound in every alternative of this pattern `z`",
+            "app.hxl: cannot find `n` in this scope `n`",
         ]
     );
     let f = find(&mut db, app, &["f"]);
@@ -420,7 +500,7 @@ fn patterns() {
 #[test]
 fn closures_capture_outer_locals() {
     let (mut db, app) = app(&[(
-        "app/main.hxl",
+        "app.hxl",
         "fn f() { let a = 1; let b = 2; let g = |x| a + x + { let c = 3; c } + a; let h = || || b; }",
     )]);
     assert!(diagnostics(&mut db, app).is_empty());
@@ -456,15 +536,15 @@ fn closures_capture_outer_locals() {
 #[test]
 fn labels() {
     let (mut db, app) = app(&[(
-        "app/main.hxl",
+        "app.hxl",
         "fn f() { outer: loop { loop { break :outer; continue; } } break; continue :nope; let c = || { break; }; }",
     )]);
     assert_eq!(
         diagnostics(&mut db, app),
         vec![
-            "app/main.hxl: `break` outside of a loop `break`",
-            "app/main.hxl: use of undeclared label `nope` `nope`",
-            "app/main.hxl: `break` outside of a loop `break`",
+            "app.hxl: `break` outside of a loop `break`",
+            "app.hxl: use of undeclared label `nope` `nope`",
+            "app.hxl: `break` outside of a loop `break`",
         ]
     );
     let f = find(&mut db, app, &["f"]);
@@ -492,12 +572,12 @@ fn labels() {
 #[test]
 fn block_items() {
     let (mut db, app) = app(&[(
-        "app/main.hxl",
+        "app.hxl",
         "fn f() { g(); fn g() { h(); f(); } fn h() {} let x = 1; fn k() { x; } { fn inner() { h(); } inner(); } }",
     )]);
     assert_eq!(
         diagnostics(&mut db, app),
-        vec!["app/main.hxl: cannot find `x` in this scope `x`"]
+        vec!["app.hxl: cannot find `x` in this scope `x`"]
     );
     let f = find(&mut db, app, &["f"]);
     assert_eq!(
@@ -512,39 +592,52 @@ fn block_items() {
 
 #[test]
 fn module_level_only_and_self_outside() {
-    let (mut db, app) = app(&[("app/main.hxl", "fn f() { use a::b; mod m {} Self; }")]);
+    let (mut db, app) = app(&[("app.hxl", "fn f() { use a::b; mod m {} Self; }")]);
     assert_eq!(
         diagnostics(&mut db, app),
         vec![
-            "app/main.hxl: `use` is only allowed at module level `use a::b;`",
-            "app/main.hxl: `mod` is only allowed at module level `mod m {}`",
-            "app/main.hxl: `Self` is only available inside a type, trait or impl `Self`",
+            "app.hxl: `use` is only allowed at module level `use a::b;`",
+            "app.hxl: `mod` is only allowed at module level `mod m {}`",
+            "app.hxl: `Self` is only available inside a type, trait or impl `Self`",
         ]
     );
 }
 
 #[test]
-fn missing_files() {
-    let (mut db, app) = app(&[("app/main.hxl", "mod gone;\nfn f() { gone::x(); }")]);
+fn module_files_and_names() {
+    // Files beside the root file are other packages, not modules.
+    let (mut db, files) = app(&[
+        ("app.hxl", "fn f() { gone::x(); }"),
+        ("gone.hxl", "pub fn x() {}"),
+        ("app/bad-name.hxl", ""),
+        ("app/fn.hxl", ""),
+    ]);
     assert_eq!(
-        diagnostics(&mut db, app),
+        diagnostics(&mut db, files),
         vec![
-            "app/main.hxl: file for module `gone` not found at `app/gone.hxl` `gone`",
-            "app/main.hxl: cannot find `x` in module `gone` `x`",
+            "app.hxl: cannot find `gone` in this scope `gone`",
+            "app/bad-name.hxl: `bad-name` cannot name a module: a module file or directory is named with an identifier that is not a keyword ``",
+            "app/fn.hxl: `fn` cannot name a module: a module file or directory is named with an identifier that is not a keyword ``",
         ]
     );
     let mut db = db_with(&[]);
-    let lost = db.add_file("lost", "lost/main.hxl");
+    let lost = db.add_file("lost", "lost.hxl");
     assert_eq!(
         diagnostics(&mut db, lost),
-        vec!["root file of package `lost` not found at `lost/main.hxl`"]
+        vec!["root file of package `lost` not found at `lost.hxl`"]
+    );
+    // A file module and an inline module of one name are a duplicate.
+    let (mut db, app) = app(&[("app.hxl", "mod twin {}"), ("app/twin.hxl", "")]);
+    assert_eq!(
+        diagnostics(&mut db, app),
+        vec!["app/twin.hxl: `twin` is defined more than once in this scope ``"]
     );
 }
 
 #[test]
 fn struct_literal_names_may_be_void_variants() {
     let (mut db, app) = app(&[(
-        "app/main.hxl",
+        "app.hxl",
         "union State { running: int, idle }\nfn f(running: int): State { let a: State = .{ idle }; .{ running } }",
     )]);
     assert!(diagnostics(&mut db, app).is_empty());
@@ -563,7 +656,7 @@ fn struct_literal_names_may_be_void_variants() {
 #[test]
 fn paths_through_types_are_left_to_sema() {
     let (mut db, app) = app(&[(
-        "app/main.hxl",
+        "app.hxl",
         "enum Color { Red }\nstruct V {}\nfn f() { Color::Red; V::new(); vec::new(); }",
     )]);
     assert!(diagnostics(&mut db, app).is_empty());
@@ -580,7 +673,7 @@ fn paths_through_types_are_left_to_sema() {
 
 #[test]
 fn shadowing_the_prelude() {
-    let (mut db, app) = app(&[("app/main.hxl", "struct vec {}\nfn f(int: bool) { vec; int; }")]);
+    let (mut db, app) = app(&[("app.hxl", "struct vec {}\nfn f(int: bool) { vec; int; }")]);
     assert!(diagnostics(&mut db, app).is_empty());
     let f = find(&mut db, app, &["f"]);
     assert_eq!(
@@ -591,16 +684,16 @@ fn shadowing_the_prelude() {
 
 #[test]
 fn parse_errors_are_reported_per_file() {
-    let (mut db, app) = app(&[("app/main.hxl", "mod b;\nfn f( {}"), ("app/b.hxl", "const X = ;")]);
+    let (mut db, app) = app(&[("app.hxl", "fn f( {}"), ("app/b.hxl", "const X = ;")]);
     let diagnostics = diagnostics(&mut db, app);
     assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
-    assert!(diagnostics[0].starts_with("app/main.hxl: expected"));
+    assert!(diagnostics[0].starts_with("app.hxl: expected"));
     assert!(diagnostics[1].starts_with("app/b.hxl: expected expression"));
 }
 
 #[test]
 fn queries_are_memoized() {
-    let (mut db, app) = app(&[("app/main.hxl", "fn f() {}")]);
+    let (mut db, app) = app(&[("app.hxl", "fn f() {}")]);
     let first = db.package_items(app);
     let second = db.package_items(app);
     assert!(Rc::ptr_eq(&first, &second));
@@ -615,7 +708,7 @@ fn queries_are_memoized() {
 #[test]
 fn every_item_kind_resolves() {
     let (mut db, app) = app(&[(
-        "app/main.hxl",
+        "app.hxl",
         "#[host] fn draw(x: f32);\n\
          const COUNTER: int = 3;\n\
          enum(u8) Key { Up = 1, Down = Key::Up as u8 + 1 }\n\

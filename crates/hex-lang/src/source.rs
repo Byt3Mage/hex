@@ -25,6 +25,17 @@ crate::dense_key!(FileId);
 pub trait FileSystem {
     /// The contents of `path`, or `None` if it cannot be read as UTF-8 text.
     fn read(&self, path: &Path) -> Option<String>;
+
+    /// The files and directories directly in the directory `dir`, sorted by
+    /// name; none when `dir` is not a directory.
+    fn entries(&self, dir: &Path) -> Vec<DirEntry>;
+}
+
+/// A file or directory directly inside a directory.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DirEntry {
+    pub name: String,
+    pub is_dir: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -33,6 +44,20 @@ pub struct OsFileSystem;
 impl FileSystem for OsFileSystem {
     fn read(&self, path: &Path) -> Option<String> {
         std::fs::read_to_string(path).ok()
+    }
+
+    fn entries(&self, dir: &Path) -> Vec<DirEntry> {
+        let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut entries: Vec<DirEntry> = read
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let is_dir = entry.file_type().ok()?.is_dir();
+                Some(DirEntry { name, is_dir })
+            })
+            .collect();
+        entries.sort();
+        entries
     }
 }
 
@@ -54,6 +79,24 @@ impl MemoryFileSystem {
 impl FileSystem for MemoryFileSystem {
     fn read(&self, path: &Path) -> Option<String> {
         self.files.get(path).cloned()
+    }
+
+    /// The entries of `dir` that the stored files' paths imply: a file
+    /// stored directly in it, or a directory holding a stored file.
+    fn entries(&self, dir: &Path) -> Vec<DirEntry> {
+        let mut entries: Vec<DirEntry> = self
+            .files
+            .keys()
+            .filter_map(|path| {
+                let rest = path.strip_prefix(dir).ok()?;
+                let mut parts = rest.components();
+                let name = parts.next()?.as_os_str().to_str()?.to_string();
+                Some(DirEntry { name, is_dir: parts.next().is_some() })
+            })
+            .collect();
+        entries.sort();
+        entries.dedup();
+        entries
     }
 }
 

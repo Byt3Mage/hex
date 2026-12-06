@@ -359,7 +359,7 @@ impl Checker<'_> {
     fn call_value(&mut self, expr: ExprId, callee: TExprId, args: &[ExprId], hint: Option<TyId>) -> TExprId {
         let ty = self.ty_of(callee);
         let span = self.span(expr);
-        let node = match self.kind(ty) {
+        let node = match self.known_kind(ty) {
             TyKind::Fn { params, ret } | TyKind::Closure { params, ret, .. } => {
                 let params = self.db.types.list(params).to_vec();
                 let Some(args) = self.check_args(expr, &params, args, ret, hint) else {

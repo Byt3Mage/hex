@@ -238,7 +238,14 @@ impl Lit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Visibility {
+    /// Visible in the declaring module and the modules nested in it.
     Private,
+    /// `pub(super)`: visible in the parent module and the modules nested
+    /// in it.
+    PubSuper,
+    /// `pub(package)`: visible in the whole package.
+    PubPackage,
+    /// `pub`: visible wherever the parent module is.
     Pub,
 }
 
@@ -748,8 +755,7 @@ pub enum UseKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ModDecl {
     pub name: Ident,
-    /// `None` for `mod name;`, which is loaded from a file.
-    pub items: Option<List<ItemId>>,
+    pub items: List<ItemId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

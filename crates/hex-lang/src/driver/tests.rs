@@ -5,7 +5,7 @@ use hex_vm::word;
 
 use super::{
     Error, compile, render,
-    test_support::{database, package, run},
+    test_support::{database, package, package_with, run},
 };
 
 const UTIL: &str = "pub struct V { pub x: int, pub y: int }
@@ -20,7 +20,7 @@ const APP: &str = "pub fn main(k: int): int {
 
 #[test]
 fn packages_call_each_other() {
-    let program = package(&[("util", UTIL), ("app", APP)]);
+    let program = package_with(&[("util", UTIL), ("app", APP)], &[("app", "util")]);
     // `square` and `dot` are imported from `util`; the generic `first` is
     // compiled into `app` itself.
     let app = program
@@ -42,7 +42,7 @@ fn packages_call_each_other() {
 
 #[test]
 fn package_order_does_not_matter() {
-    let program = package(&[("app", APP), ("util", UTIL)]);
+    let program = package_with(&[("app", APP), ("util", UTIL)], &[("app", "util")]);
     let results = run(&program, "app", "main", &[3 as word], 1).expect("`main` runs");
     assert_eq!(results[0], 9 + (9 + 4) + 3);
 }
@@ -54,7 +54,23 @@ fn diagnostics_are_rendered_with_their_place() {
     let messages: Vec<String> = diagnostics.iter().map(|d| render(&db, d)).collect();
     assert_eq!(
         messages,
-        vec!["app/main.hxl:2:5: cannot find `nope` in this scope".to_string()]
+        vec!["app.hxl:2:5: cannot find `nope` in this scope".to_string()]
+    );
+}
+
+#[test]
+fn a_frame_past_4_gib_is_an_error() {
+    // 2^16 by 2^16 words is 32 GiB. Found by the fuzzer.
+    let src = "struct M(N: int) { cells: [[int; N]; N] }
+               pub fn main(): int { let m = M(65536) { cells: [[0; 65536]; 65536] }; m.cells[0][0] }";
+    let mut db = database(&[("app", src)]);
+    let Err(diagnostics) = compile(&mut db) else { panic!("the frame does not fit") };
+    let messages: Vec<String> = diagnostics.iter().map(|d| render(&db, d)).collect();
+    assert_eq!(
+        messages,
+        [
+            "app.hxl:2:23: `main` holds more than 4 GiB of values on the stack; keep large values on the heap, as in a `vec`"
+        ]
     );
 }
 
@@ -63,4 +79,39 @@ fn a_missing_host_function_fails_to_link() {
     let program = package(&[("app", "#[host] fn log(x: int);\npub fn main(): int { log(1); 0 }")]);
     let tables = program.program();
     assert!(matches!(tables.link(&[]), Err(Error::Link(_))));
+}
+
+#[test]
+fn exports_are_named_by_the_shortest_path() {
+    let mut fs = crate::source::MemoryFileSystem::new();
+    fs.insert(
+        "util.hxl",
+        "pub use package::physics;\npub use package::physics::step as go;\npub fn top(): int { 1 }",
+    );
+    fs.insert(
+        "util/physics.hxl",
+        "pub fn step(x: int): int { x + 1 }\npub fn far(): int { 10 }\nfn hidden() {}",
+    );
+    fs.insert(
+        "app.hxl",
+        "pub fn main(): int { util::physics::step(1) + util::go(2) + util::top() + util::physics::far() }",
+    );
+    let mut db = crate::db::Db::new(Box::new(fs));
+    let util = db.add_file("util", "util.hxl");
+    let app = db.add_file("app", "app.hxl");
+    db.add_dependency(app, util).expect("no cycle");
+    let program =
+        compile(&mut db).unwrap_or_else(|d| panic!("{:?}", d.iter().map(|d| render(&db, d)).collect::<Vec<_>>()));
+    let util_module = program
+        .modules
+        .iter()
+        .find(|m| m.name == "util")
+        .expect("`util` is compiled");
+    let mut exported: Vec<&str> = util_module.exports.iter().map(|e| e.name.as_str()).collect();
+    exported.sort();
+    // `step` is reached as `go` and as `physics::step`, and named by the
+    // shorter; `hidden` is not reachable.
+    assert_eq!(exported, ["go", "physics::far", "top"]);
+    let results = run(&program, "app", "main", &[], 1).expect("`main` runs");
+    assert_eq!(results[0], 2 + 3 + 1 + 10);
 }

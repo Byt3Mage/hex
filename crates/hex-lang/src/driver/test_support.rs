@@ -8,9 +8,23 @@ use super::{Package, compile, entry, render};
 use crate::{db::Db, source::MemoryFileSystem};
 
 /// The program of the packages `packages`, each a name and the text of
-/// its root file `<name>/main.hxl`. Compiling must succeed.
+/// its root file `<name>.hxl`. Compiling must succeed.
 pub fn package(files: &[(&str, &str)]) -> Package {
+    package_with(files, &[])
+}
+
+/// `package`, with each `(package, dependency)` of `deps` declared.
+pub fn package_with(files: &[(&str, &str)], deps: &[(&str, &str)]) -> Package {
     let mut db = database(files);
+    for (name, dep) in deps {
+        let lookup = |db: &mut Db, name: &str| {
+            let symbol = db.interner.intern(name);
+            db.package_by_name(symbol).expect("dependencies are among the files")
+        };
+        let (package, dependency) = (lookup(&mut db, name), lookup(&mut db, dep));
+        db.add_dependency(package, dependency)
+            .expect("test dependencies form no cycle");
+    }
     match compile(&mut db) {
         Ok(program) => program,
         Err(diagnostics) => {
@@ -24,11 +38,11 @@ pub fn package(files: &[(&str, &str)]) -> Package {
 pub fn database(files: &[(&str, &str)]) -> Db {
     let mut fs = MemoryFileSystem::new();
     for (name, src) in files {
-        fs.insert(format!("{name}/main.hxl"), *src);
+        fs.insert(format!("{name}.hxl"), *src);
     }
     let mut db = Db::new(Box::new(fs));
     for (name, _) in files {
-        db.add_file(name, format!("{name}/main.hxl"));
+        db.add_file(name, format!("{name}.hxl"));
     }
     db
 }

@@ -12,9 +12,9 @@ use crate::{
 /// A database with one package, `app`, whose root file is `src`.
 pub fn app(src: &str) -> (Db, PackageId) {
     let mut fs = MemoryFileSystem::new();
-    fs.insert("app/main.hxl", src);
+    fs.insert("app.hxl", src);
     let mut db = Db::new(Box::new(fs));
-    let app = db.add_file("app", "app/main.hxl");
+    let app = db.add_file("app", "app.hxl");
     (db, app)
 }
 

@@ -1,0 +1,6 @@
+// Uses the package `numbers` from `lib/`, listed in `stats.toml`.
+// Prints 150.
+pub fn main(): int {
+    let data = [4, 8, 15, 16, 23, 42];
+    numbers::sum(&data) + numbers::largest(&data)
+}

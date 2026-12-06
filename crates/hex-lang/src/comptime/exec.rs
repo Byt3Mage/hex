@@ -38,6 +38,10 @@ impl Frame {
     }
 }
 
+/// The stack left below which a call grows the stack, and by how much.
+const STACK_RED_ZONE: usize = 256 << 10;
+const STACK_GROWTH: usize = 4 << 20;
+
 impl Machine<'_> {
     /// Runs `instance` with `args` and gives the bytes of its result.
     pub(super) fn run(&mut self, instance: InstanceId, args: Vec<Vec<u8>>) -> Result<Vec<u8>, ComptimeError> {
@@ -47,7 +51,10 @@ impl Machine<'_> {
             return self.fail(ComptimeErrorKind::DepthLimit { limit: self.depth_limit });
         }
         self.depth += 1;
-        let result = self.run_body(instance, args);
+        // Each call the program nests is a Rust call here, so the stack is
+        // grown as it runs low: `depth_limit` calls fit whatever stack the
+        // compiler was started on, a test thread's 2 MiB included.
+        let result = stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || self.run_body(instance, args));
         self.depth -= 1;
         result
     }
@@ -64,8 +71,9 @@ impl Machine<'_> {
 
     /// A body is run only once it is checked and its checks passed. One
     /// still being checked or lowered further up is the evaluation's own
-    /// caller: the value depends on itself. One with errors cannot be
-    /// lowered; its errors are reported where they are. An instance that
+    /// caller: the value depends on itself. One with errors, from name
+    /// resolution or from checking, cannot be lowered; its errors are
+    /// reported where they are. An instance that
     /// fails for its own arguments (`instance::check`) is refused with
     /// the first of its problems, since nothing else reports it.
     fn refuse_unchecked(&mut self, instance: InstanceId) -> Result<(), ComptimeError> {
@@ -96,13 +104,15 @@ impl Machine<'_> {
                 if active {
                     return self.fail(ComptimeErrorKind::ConstCycle);
                 }
-                let broken = match self.db.def(owner).kind {
-                    DefKind::Fn => {
-                        !self.db.fn_sig(owner).diagnostics.is_empty()
-                            || !self.db.typed_body(owner).diagnostics.is_empty()
-                    }
-                    _ => !self.db.typed_body(owner).diagnostics.is_empty(),
-                };
+                let unresolved = !self.db.resolve_def(owner).diagnostics.is_empty();
+                let broken = unresolved
+                    || match self.db.def(owner).kind {
+                        DefKind::Fn => {
+                            !self.db.fn_sig(owner).diagnostics.is_empty()
+                                || !self.db.typed_body(owner).diagnostics.is_empty()
+                        }
+                        _ => !self.db.typed_body(owner).diagnostics.is_empty(),
+                    };
                 if broken {
                     return self.fail(ComptimeErrorKind::Broken);
                 }

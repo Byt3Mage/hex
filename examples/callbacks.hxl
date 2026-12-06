@@ -1,0 +1,48 @@
+// Closures behind trait objects: `&any(fn(int): int)` holds any function
+// or closure of that shape, captured values included, and is called
+// through its vtable. Generic functions take closures by type and call
+// them directly.
+// Prints 2591325: 259 from the pipeline, then 13 and 25.
+
+/// Runs `x` through every stage in order.
+fn pipeline(stages: &[&any(fn(int): int)], x: int): int {
+    var v = x;
+    for stage in stages {
+        // `stage` is a `&&any(...)`, and only the object itself is callable.
+        v = (**stage)(v);
+    }
+    v
+}
+
+/// `f` after `g`, for any two callables of the right shape.
+fn compose<F: type(fn(int): int), G: type(fn(int): int)>(f: F, g: G, x: int): int {
+    f(g(x))
+}
+
+fn square(x: int): int { x * x }
+
+/// Calls `f` `n` times, building up a total.
+fn repeat<F: type(fn(int, int): int)>(n: int, f: F): int {
+    var acc = 0;
+    for i in 0..n {
+        acc = f(acc, i);
+    }
+    acc
+}
+
+pub fn main(): int {
+    let offset = 3;
+    let scale = 4;
+    let add = |v: int| v + offset;
+    let times = |v: int| v * scale;
+    let fp: fn(int): int = square;
+    // Two closures with captures and a plain function, side by side.
+    let stages: [&any(fn(int): int); 4] = [&add, &times, &fp, &add];
+    // ((1 + 3) * 4) = 16, squared = 256, + 3 = 259.
+    let piped = pipeline(&stages, 1);
+    // square(3) + 4 = 13.
+    let composed = compose(|v: int| v + 4, square, 3);
+    // 0 + 1 + 2 + 3 + 4, plus `offset` at each of the five steps.
+    let repeated = repeat(5, |acc: int, i: int| acc + i + offset);
+    (piped * 10000) + (composed * 100) + repeated
+}

@@ -1,0 +1,4 @@
+// Rectangles, measured by their width and height.
+pub fn area(w: int, h: int): int {
+    w * h
+}

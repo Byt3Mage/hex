@@ -60,7 +60,7 @@ impl Checker<'_> {
     /// The fields of a struct or union type, with its arguments filled in.
     /// `None` when `ty` has no fields to fill, after reporting why.
     pub(super) fn layout(&mut self, at: crate::syntax::span::Span, ty: TyId) -> Option<Layout> {
-        match self.kind(ty) {
+        match self.known_kind(ty) {
             TyKind::Named { def, args } => {
                 let (fields, union) = match self.db.adt(def).kind.clone() {
                     AdtKind::Struct(fields) => (fields, false),
@@ -111,9 +111,13 @@ impl Checker<'_> {
         inits: &[FieldInit],
         hint: Option<TyId>,
     ) -> TExprId {
-        let target = match (ty, hint) {
+        // With no type given or expected, a literal of positional values
+        // is a tuple of their types.
+        let expected = hint.filter(|&hint| !matches!(self.known_kind(hint), TyKind::Var(_, VarKind::Any)));
+        let target = match (ty, expected) {
             (Some(ty), _) => self.named_type(ty),
             (None, Some(hint)) => self.shallow(hint),
+            (None, None) if Self::is_tuple(inits) => return self.tuple_lit(expr, inits),
             (None, None) => {
                 self.check_loosely(inits);
                 return self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded);
@@ -195,6 +199,35 @@ impl Checker<'_> {
             (false, _) => TExprKind::Struct { fields: self.list(&values) },
         };
         self.node(kind, target, span)
+    }
+
+    /// Whether a literal with no type to fill can be a tuple: it gives at
+    /// least one value, and every value by position.
+    fn is_tuple(inits: &[FieldInit]) -> bool {
+        !inits.is_empty() && inits.iter().all(|init| matches!(init, FieldInit::Positional(_)))
+    }
+
+    /// `.{ a, b }` with no type to fill: a tuple whose fields have the
+    /// types of `a` and `b`.
+    fn tuple_lit(&mut self, expr: ExprId, inits: &[FieldInit]) -> TExprId {
+        let mut values = Vec::with_capacity(inits.len());
+        let mut fields = Vec::with_capacity(inits.len());
+        for (index, init) in inits.iter().enumerate() {
+            let FieldInit::Positional(value) = *init else { unreachable!("checked by `is_tuple`") };
+            // Name resolution leaves a bare name here unreported, as it
+            // could have been a void union variant.
+            if matches!(self.ast().ast[value].kind, ExprKind::Name(_)) && !self.res.names.contains_key(&value) {
+                let name = self.text(value);
+                self.fail(value, SemaErrorKind::UnknownName { name });
+            }
+            let value = self.expr(value, None);
+            fields.push((Field::Index(index as u32), self.ty_of(value)));
+            values.push(TFieldInit { index: index as u32, value });
+        }
+        let fields = self.db.types.intern_list(&fields);
+        let ty = self.intern(TyKind::Record { union: false, fields });
+        let values = self.list(&values);
+        self.node_at(expr, TExprKind::Struct { fields: values }, ty)
     }
 
     /// The position of the field `name`, reporting it at `at` when there is
@@ -285,7 +318,7 @@ impl Checker<'_> {
     /// The variant `name` of the enum type `ty` as a value.
     pub(super) fn variant_value(&mut self, expr: ExprId, ty: TyId, name: Ident) -> TExprId {
         let Some(variants) = self.enum_variants(ty) else {
-            return match self.kind(ty) {
+            return match self.known_kind(ty) {
                 TyKind::Error => {
                     let span = self.span(expr);
                     self.error_node(span)

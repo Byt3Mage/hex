@@ -18,9 +18,15 @@
 //! ```
 //!
 //! - `shapes`: the compiler's shapes as the runtime's shape table.
+//! - `evaluate`: a function run at compile time instead, to compare.
+//! - `main`: a program's `main` run on the VM with no host functions.
 
+pub mod evaluate;
+pub mod main;
 pub mod shapes;
 
+#[cfg(test)]
+mod format_tests;
 #[cfg(test)]
 mod host_tests;
 #[cfg(test)]

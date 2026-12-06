@@ -118,6 +118,7 @@ impl Lowerer<'_> {
             // ---- Places
             TExprKind::Local(_)
             | TExprKind::Const(_)
+            | TExprKind::AssocConst(_)
             | TExprKind::Field { .. }
             | TExprKind::Deref(_)
             | TExprKind::Index { .. }

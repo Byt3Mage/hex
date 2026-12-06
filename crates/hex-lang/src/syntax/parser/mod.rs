@@ -38,6 +38,7 @@ mod blocks;
 mod control;
 mod dispatch;
 mod exprs;
+mod format;
 mod items;
 mod ops;
 mod patterns;
@@ -89,6 +90,24 @@ pub enum ParseErrorKind {
     ComptimeVarParam,
     #[error("function parameters need a type")]
     MissingParamType,
+    #[error(
+        "`mod name;` is not needed: a module's file is found by its path, as `name.hxl` in the directory named after this module's file"
+    )]
+    ModWithoutBody,
+    #[error("unmatched `}}` in a format string; write `}}}}` for a brace")]
+    UnmatchedFormatBrace,
+    #[error("this `{{` in a format string is never closed; write `{{{{` for a brace")]
+    UnclosedFormatPiece,
+    #[error("a `{{}}` in a format string cannot hold `\"` or `\\`; compute the value in a variable first")]
+    QuoteInFormatPiece,
+    #[error("a `{{}}` in a format string needs an expression")]
+    EmptyFormatPiece,
+    #[error(
+        "invalid format spec; a spec is `[[fill]align][+][#][0][width][.precision][kind]`, where the kind is one of `?`, `x`, `X`, `b`, `o` and `e`"
+    )]
+    InvalidFormatSpec,
+    #[error("{0}")]
+    InFormatPiece(crate::syntax::lexer::LexErrorKind),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -412,6 +431,38 @@ impl<'a> Parser<'a> {
                 span: Span::new(token.span.start, token.span.start),
             }
         }
+    }
+
+    /// A path segment: an identifier, or `package` or `super`, which only
+    /// paths hold. Those keywords become an `Ident` spelled as the keyword,
+    /// which no identifier can be, so name resolution knows them by name.
+    fn path_ident(&mut self) -> Ident {
+        let token = self.token();
+        if matches!(token.kind, tt![package] | tt![super]) {
+            self.advance();
+            let text = self.text(token.span);
+            let name = self.interner.intern(text);
+            return Ident { name, span: token.span };
+        }
+        self.ident()
+    }
+
+    /// `vis = 'pub' [ '(' ( 'super' | 'package' ) ')' ]`, or private when
+    /// there is no `pub`.
+    fn visibility(&mut self) -> Visibility {
+        if !self.advance_if(tt![pub]) {
+            return Visibility::Private;
+        }
+        if !(self.at(tt!['(']) && matches!(self.nth(1), tt![super] | tt![package])) {
+            return Visibility::Pub;
+        }
+        self.advance();
+        let vis = match self.advance().kind {
+            tt![super] => Visibility::PubSuper,
+            _ => Visibility::PubPackage,
+        };
+        self.expect(tt![')']);
+        vis
     }
 
     /// Parses `item (, item)* ,?` up to and including `close`.

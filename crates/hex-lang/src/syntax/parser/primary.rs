@@ -6,7 +6,7 @@
 use super::{
     ParseErrorKind, Parser, Restrictions,
     dispatch::{self, Table},
-    ops,
+    format, ops,
 };
 use crate::{
     syntax::{ast::*, span::Span},
@@ -162,7 +162,7 @@ impl Parser<'_> {
     /// `'::' IDENT`: one step of a path.
     fn path_step(&mut self, at: Postfix) -> Option<ExprId> {
         self.advance();
-        let name = self.ident();
+        let name = self.path_ident();
         Some(self.new_expr(ExprKind::Path { base: at.base, name }, self.span_from(at.start)))
     }
 
@@ -285,6 +285,12 @@ impl Parser<'_> {
         self.new_expr(ExprKind::Name(name), name.span)
     }
 
+    /// `'package'` or `'super'`, which start a path.
+    fn path_root(&mut self, _: Restrictions) -> ExprId {
+        let name = self.path_ident();
+        self.new_expr(ExprKind::Name(name), name.span)
+    }
+
     /// `'Self'`.
     fn self_type(&mut self, _: Restrictions) -> ExprId {
         let span = self.advance().span;
@@ -397,6 +403,9 @@ impl Parser<'_> {
         let start = self.start();
         let token = self.advance();
         let text = self.text(token.span);
+        if let Some(form) = format::form(&text[1..]) {
+            return self.format_call(start, form);
+        }
         let name = Ident {
             name: self.interner.intern(&text[1..]),
             span: token.span,
@@ -483,6 +492,8 @@ const PRIMARY: Table<PrimaryRule> = dispatch::table(&[
     (tt![null],      |p, _| p.literal()),
     (tt![ident],     |p, r| p.name(r)),
     (tt![Self],      |p, r| p.self_type(r)),
+    (tt![package],   |p, r| p.path_root(r)),
+    (tt![super],     |p, r| p.path_root(r)),
     (tt!['('],       |p, r| p.paren(r)),
     (tt!['['],       |p, r| p.array(r)),
     (tt!['{'],       |p, r| p.block_expr(r)),
@@ -534,7 +545,7 @@ fn parse_int(text: &str) -> Option<u64> {
 }
 
 /// Resolves the escapes of a string or char literal body the lexer accepted.
-fn unescape(body: &str) -> String {
+pub(super) fn unescape(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars();
     while let Some(c) = chars.next() {

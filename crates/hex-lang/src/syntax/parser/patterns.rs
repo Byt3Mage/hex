@@ -85,6 +85,10 @@ impl Parser<'_> {
                 let ty = self.path_tail(start, ty);
                 self.path_pattern(start, ty)
             }
+            tt![package] | tt![super] => {
+                let ty = self.path();
+                self.path_pattern(start, ty)
+            }
             tt![ident] => {
                 if matches!(self.nth(1), tt![::] | tt!['{'] | tt![..] | tt![..=]) {
                     let ty = self.path();
@@ -117,13 +121,13 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// path = ( IDENT | 'Self' ) { '::' IDENT } .
+    /// path = ( IDENT | 'package' | 'super' | 'Self' ) { '::' IDENT } .
     /// ```
     ///
     /// `name (:: name)*` as a path expression.
     pub(super) fn path(&mut self) -> ExprId {
         let start = self.start();
-        let name = self.ident();
+        let name = self.path_ident();
         let base = self.new_expr(ExprKind::Name(name), name.span);
         self.path_tail(start, base)
     }
@@ -133,7 +137,7 @@ impl Parser<'_> {
     /// ```
     pub(super) fn path_tail(&mut self, start: u32, mut base: ExprId) -> ExprId {
         while self.advance_if(tt![::]) {
-            let name = self.ident();
+            let name = self.path_ident();
             base = self.new_expr(ExprKind::Path { base, name }, self.span_from(start));
         }
         base

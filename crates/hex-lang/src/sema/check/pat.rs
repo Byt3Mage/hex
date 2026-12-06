@@ -3,9 +3,9 @@
 //!
 //! A pattern is checked against the type of the value it matches, and
 //! gives its pattern node. Matching a struct, variant or optional through a
-//! reference looks through the reference with a `Deref` node, and the
-//! bindings inside then bind by reference: `&` or `&mut` as the reference
-//! was. A union's payload is never bound by reference: through a
+//! reference, `null` included, looks through the reference with a `Deref`
+//! node, and the bindings inside then bind by reference: `&` or `&mut` as
+//! the reference was. A union's payload is never bound by reference: through a
 //! reference, each binding inside the payload's pattern copies its part,
 //! and a binding whose type is `Move` is an error. A payload pattern that
 //! binds nothing only tests the payload.
@@ -40,11 +40,14 @@ impl Checker<'_> {
         let ast = self.ast();
         let kind = &ast.ast[pat].kind;
         let span = self.pat_span(pat);
-        // Patterns that look inside a value look through references first.
-        let looks_inside = matches!(
-            kind,
-            PatKind::Struct { .. } | PatKind::EnumVariant(_) | PatKind::Present(_) | PatKind::Path(_)
-        );
+        // Patterns that look inside a value look through references first;
+        // `null` does too, so it pairs with `v!` on a reference to an
+        // optional.
+        let looks_inside = match kind {
+            PatKind::Struct { .. } | PatKind::EnumVariant(_) | PatKind::Present(_) | PatKind::Path(_) => true,
+            PatKind::Lit(value) => matches!(ast.ast[*value].kind, ExprKind::Lit(Lit::Null)),
+            _ => false,
+        };
         if looks_inside && let TyKind::Ref { mutable, to } = self.kind(expected) {
             let mode = match (mode, mutable) {
                 (BindMode::Value | BindMode::RefMut, true) => BindMode::RefMut,

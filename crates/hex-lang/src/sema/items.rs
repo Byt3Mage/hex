@@ -191,10 +191,10 @@ pub fn fn_sig(db: &mut Db, def: DefId) -> Rc<FnSig> {
     let mut params = Vec::with_capacity(decl.params.len());
     for param in decl.runtime_params(&parsed.ast) {
         // The parser reports a parameter without a type.
-        params.push(param.ty.map_or(TyId::ERROR, |ty| lower.ty(ty)));
+        params.push(param.ty.map_or(TyId::ERROR, |ty| lower.value_ty(ty)));
     }
     let ret = match decl.ret {
-        Some(ret) => lower.ty(ret),
+        Some(ret) => lower.value_ty(ret),
         None => lower.db.types.prim(Prim::Void),
     };
     let attrs = attributes::check(&mut lower, item, DefKind::Fn, "a function");
@@ -488,6 +488,11 @@ pub fn field_vis(db: &mut Db, def: DefId, index: usize) -> Visibility {
 /// Whether field `index` of the struct or union `def` can be named from
 /// module `from`.
 pub fn field_visible(db: &mut Db, def: DefId, index: usize, from: DefId) -> bool {
+    // `core` sees every field, so what it writes with reflection, such as
+    // debug output, shows a value whole.
+    if db.def(from).package == db.core_package() {
+        return true;
+    }
     let vis = field_vis(db, def, index);
     let module = db.def(def).module;
     crate::resolve::visible(db, vis, module, from)

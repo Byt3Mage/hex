@@ -20,6 +20,7 @@ use super::Checker;
 use crate::{
     resolve::{DefId, DefKind, ItemScope, Res},
     sema::{
+        assoc_ty,
         errors::SemaErrorKind,
         impls, items,
         thir::{Callee, TExprId, TExprKind},
@@ -40,6 +41,10 @@ impl Checker<'_> {
             // Name resolution followed the path through modules.
             return self.name_value(expr, explicit);
         }
+        let ast = self.ast();
+        if let Some((of, trait_expr)) = assoc_ty::qualified_head(&ast.ast, base) {
+            return self.qualified_value(expr, of, trait_expr, name, explicit);
+        }
         if let Some(&Res::Def(def)) = self.res.names.get(&base)
             && self.db.def(def).kind == DefKind::Trait
         {
@@ -51,6 +56,11 @@ impl Checker<'_> {
                 }
             };
         }
+        if self.broken_module_path(base) {
+            // Name resolution has reported where the path broke off.
+            let span = self.span(expr);
+            return self.error_node(span);
+        }
         let ty = self.named_type(base);
         if ty == TyId::ERROR {
             let span = self.span(expr);
@@ -59,24 +69,43 @@ impl Checker<'_> {
         self.assoc_value(expr, base, ty, name, explicit)
     }
 
-    /// The item `name` of the type `ty`: a variant, or a function from an
-    /// inherent impl or an implemented trait.
+    /// Whether `base`, the part of a path before its last name, goes through
+    /// modules that name resolution could not follow to the end. A module
+    /// that lacks the next name, and a name that is not found at all, have
+    /// both been reported, so the path is not looked at again as a type.
+    fn broken_module_path(&self, base: ExprId) -> bool {
+        match self.res.names.get(&base) {
+            Some(&Res::Def(def)) => self.db.def(def).kind == DefKind::Module,
+            Some(_) => false,
+            None => match self.ast().ast[base].kind {
+                ExprKind::Name(_) => true,
+                ExprKind::Path { base, .. } => self.broken_module_path(base),
+                _ => false,
+            },
+        }
+    }
+
+    /// The item `name` of the type `ty`: a variant, or a function or a
+    /// constant from an inherent impl or an implemented trait.
     fn assoc_value(&mut self, expr: ExprId, base: ExprId, ty: TyId, name: Ident, explicit: &[ExprId]) -> TExprId {
         if let Some(variants) = self.enum_variants(ty)
             && variants.contains(&name.name)
         {
             return self.variant_value(expr, ty, name);
         }
-        let found = match self.inherent_fns(ty, name.name).as_slice() {
-            [] => self.trait_fns(ty, name.name),
+        let found = match self.inherent_items(ty, name.name, DefKind::Fn).as_slice() {
+            [] => self.trait_items(ty, name.name, DefKind::Fn),
             inherent => inherent.to_vec(),
         };
         match found.as_slice() {
             [def] => self.item_value(expr, *def, Some(ty), explicit),
-            [] => {
-                let (name, on) = (self.db.name(name.name).to_string(), self.text(base));
-                self.fail(expr, SemaErrorKind::NoAssocItem { name, on })
-            }
+            [] => match self.assoc_const(expr, ty, name) {
+                Some(node) => node,
+                None => {
+                    let (name, on) = (self.db.name(name.name).to_string(), self.text(base));
+                    self.fail(expr, SemaErrorKind::NoAssocItem { name, on })
+                }
+            },
             _ => {
                 let (name, ty) = (self.db.name(name.name).to_string(), self.show(ty));
                 self.fail(expr, SemaErrorKind::AmbiguousMethod { name, ty })
@@ -117,7 +146,7 @@ impl Checker<'_> {
             let (name, ty) = (self.text(field), self.show(lookup));
             return self.fail(field, SemaErrorKind::NoMethod { name, ty });
         };
-        match self.kind(lookup) {
+        match self.known_kind(lookup) {
             TyKind::Error => {
                 self.check_args_loosely(args);
                 return self.error_node(span);
@@ -196,8 +225,8 @@ impl Checker<'_> {
     /// through, is `ty`, and the type to instantiate it for; `None` after
     /// reporting that there is none, or more than one.
     fn find_method(&mut self, field: ExprId, ty: TyId, name: Symbol) -> Option<(DefId, Option<TyId>)> {
-        let mut tiers = vec![self.inherent_fns(ty, name)];
-        tiers.push(self.trait_fns(ty, name));
+        let mut tiers = vec![self.inherent_items(ty, name, DefKind::Fn)];
+        tiers.push(self.trait_items(ty, name, DefKind::Fn));
         for found in tiers {
             match found.as_slice() {
                 [] => continue,
@@ -280,17 +309,17 @@ impl Checker<'_> {
     }
 
     // ---------------------------------------------------------------------
-    // Where functions are found
+    // Where functions and constants are found
 
-    /// The functions named `name` in the inherent impls of `ty`'s
-    /// constructor.
-    fn inherent_fns(&mut self, ty: TyId, name: Symbol) -> Vec<DefId> {
+    /// The items of kind `kind`, functions or constants, named `name` in
+    /// the inherent impls of `ty`'s constructor.
+    pub(super) fn inherent_items(&mut self, ty: TyId, name: Symbol, kind: DefKind) -> Vec<DefId> {
         let ty = self.resolved(ty);
         let Some(head) = impls::head_of(&self.db.types, ty) else { return Vec::new() };
         let table = self.db.impl_table();
         let mut found = Vec::new();
         for &impl_def in table.inherent(head) {
-            if let Some(def) = items::child_named(self.db, impl_def, name, DefKind::Fn)
+            if let Some(def) = items::child_named(self.db, impl_def, name, kind)
                 && self.item_visible(def)
             {
                 found.push(def);
@@ -299,24 +328,24 @@ impl Checker<'_> {
         found
     }
 
-    /// The methods named `name` of traits in scope that `ty` implements or
-    /// may yet implement.
-    fn trait_fns(&mut self, ty: TyId, name: Symbol) -> Vec<DefId> {
+    /// The items of kind `kind`, methods or constants, named `name` of
+    /// traits in scope that `ty` implements or may yet implement.
+    pub(super) fn trait_items(&mut self, ty: TyId, name: Symbol, kind: DefKind) -> Vec<DefId> {
         let ty = self.resolved(ty);
         let mut found = Vec::new();
         for trait_def in self.traits_in_scope(ty) {
-            let Some(method) = items::child_named(self.db, trait_def, name, DefKind::Fn) else { continue };
+            let Some(item) = items::child_named(self.db, trait_def, name, kind) else { continue };
             let args = self.fresh_args(trait_def);
             let args = self.db.types.intern_list(&args);
-            // A trait object has the methods of every trait it lists or
-            // requires; whether each can be called through the vtable is
-            // checked at the call.
+            // A trait object has the items of every trait it lists or
+            // requires; whether a method can be called through the vtable
+            // is checked at the call.
             let answer = match self.kind(ty) {
                 TyKind::Any(listed) => traits::listed(self.db, listed, trait_def, args, ty),
                 _ => traits::solve(self.db, trait_def, args, ty),
             };
             if answer != Answer::No {
-                found.push(method);
+                found.push(item);
             }
         }
         found

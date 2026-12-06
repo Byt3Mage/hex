@@ -1,0 +1,15 @@
+fn take<T>(opt: &mut ?T): ?&mut T {
+    match opt {
+        v! => v,
+        null => null,
+    }
+}
+
+
+pub fn main(): int {
+    var opt: ?int = 4;
+    match take(&mut opt) {
+        v! => *v,
+        null => 0,
+    }
+}

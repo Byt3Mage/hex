@@ -4,10 +4,10 @@
 //! function by function from the package's exports, each function asking
 //! for the ones it calls. What a package uses from elsewhere is compiled
 //! into its own module, except for three kinds of function, which become
-//! imports: `#[host]` functions, from the module `host`; the root-level
-//! `pub` functions of another user package that are not generic, from
-//! that package's module; and the runtime's allocation, write barriers and
-//! collection, from the module `runtime`.
+//! imports: `#[host]` functions, from the module `host`; another user
+//! package's exports (`exports`), from that package's module; and the
+//! runtime's allocation, write barriers and collection, from the module
+//! `runtime`.
 //!
 //! Modules:
 //!
@@ -24,12 +24,14 @@
 //!   with a retry after collection, and the `vec` and `string` operations.
 //! - `tables`: operators, intrinsics and the runtime's functions, as rows.
 //! - `errors`: the limits a function can exceed.
+//! - `exports`: the functions a package exports, and their names.
 
 pub mod abi;
 pub mod asm;
 pub mod data;
 pub mod emit;
 pub mod errors;
+pub mod exports;
 pub mod frame;
 pub mod hash;
 pub mod helpers;
@@ -68,7 +70,7 @@ use crate::{
     reflect::Reflection,
     resolve::{DefId, DefKind, PackageId},
     source::FileId,
-    syntax::{ast::Visibility, span::Span},
+    syntax::span::Span,
 };
 
 /// A function of the module being built, by what it runs.
@@ -92,36 +94,21 @@ pub fn compile(db: &mut Db, package: PackageId, shapes: &mut Shapes) -> Result<M
     }
     let name = db.name(db.package(package).name).to_string();
     let mut g = Gen::new(db, shapes, package, name);
-    for root in roots {
-        let Item::Def(def) = g.db.instances.get(root).item else { continue };
-        if exported(g.db, def) {
-            let function = g.function(root);
-            let (params, ret) = instance::signature(g.db, root);
-            let sig = hash::signature_tag(g.db, &params, ret);
-            let name = g.db.name(g.db.def(def).name.expect("functions are named")).to_string();
-            g.module.exports.push(ExportBuf { name, function, sig });
-        }
+    for (def, name) in exports::exports(g.db, package) {
+        let root = g.db.instances.intern(Instance {
+            item: Item::Def(def),
+            args: crate::sema::ty::List::EMPTY,
+        });
+        let function = g.function(root);
+        let (params, ret) = instance::signature(g.db, root);
+        let sig = hash::signature_tag(g.db, &params, ret);
+        g.module.exports.push(ExportBuf { name, function, sig });
     }
     g.drain();
     match g.diagnostics.is_empty() {
         true => Ok(g.module),
         false => Err(g.diagnostics),
     }
-}
-
-/// Whether `def` is a root-level `pub` function with a body and no generic
-/// parameters: what a package exports.
-pub fn exported(db: &mut Db, def: DefId) -> bool {
-    let data = db.def(def).clone();
-    if (data.kind != DefKind::Fn) || (data.vis != Visibility::Pub) {
-        return false;
-    }
-    let root = db.package_items(data.package).root;
-    if data.parent != Some(root) {
-        return false;
-    }
-    let sig = db.fn_sig(def);
-    !sig.attrs.body_supplied && crate::sema::items::identity_args(db, def).is_empty()
 }
 
 /// The module being built, and everything shared by its functions.
@@ -134,6 +121,8 @@ pub struct Gen<'a> {
     package: PackageId,
     functions: HashMap<Callable, FunctionId>,
     imports: HashMap<(String, String), FunctionId>,
+    /// The export names of each other package whose exports were asked for.
+    exports: HashMap<PackageId, HashMap<DefId, String>>,
     /// Functions given an id and still to be written.
     queue: VecDeque<(FunctionId, Callable)>,
     /// Static data already placed, by what it holds.
@@ -152,6 +141,7 @@ impl<'a> Gen<'a> {
             package,
             functions: HashMap::new(),
             imports: HashMap::new(),
+            exports: HashMap::new(),
             queue: VecDeque::new(),
             placed: HashMap::new(),
             diagnostics: Vec::new(),
@@ -324,13 +314,32 @@ impl<'a> Gen<'a> {
         }
         let package = self.db.def(def).package;
         let foreign = (package != self.package) && (package != self.db.core_package());
-        if foreign && instance.args.is_empty() && exported(self.db, def) {
-            let module = self.db.name(self.db.package(package).name).to_string();
-            let (params, ret) = (self.db.fn_sig(def).params.clone(), self.db.fn_sig(def).ret);
-            let sig = hash::signature_tag(self.db, &params, ret);
-            return Some(ImportBuf { module, name, sig });
+        if !foreign || !instance.args.is_empty() {
+            return None;
         }
-        None
+        let name = self.export_name(package, def)?;
+        let module = self.db.name(self.db.package(package).name).to_string();
+        let (params, ret) = (self.db.fn_sig(def).params.clone(), self.db.fn_sig(def).ret);
+        let sig = hash::signature_tag(self.db, &params, ret);
+        Some(ImportBuf { module, name, sig })
+    }
+
+    /// The name `package` exports `def` under, if it exports it.
+    fn export_name(&mut self, package: PackageId, def: DefId) -> Option<String> {
+        if !self.exports.contains_key(&package) {
+            let names = exports::exports(self.db, package).into_iter().collect();
+            self.exports.insert(package, names);
+        }
+        self.exports[&package].get(&def).cloned()
+    }
+
+    /// Reports that `instance`'s locals take more stack than a frame holds.
+    pub fn frame_too_large(&mut self, instance: InstanceId) {
+        let data = self.db.instances.get(instance);
+        let at = self.place_of(&data);
+        let function = instance::show(self.db, instance);
+        self.diagnostics
+            .push(Diagnostic::codegen(at, CodegenErrorKind::FrameTooLarge { function }));
     }
 
     /// Reports that the function being written needs more registers than

@@ -12,7 +12,7 @@ use crate::{
         exhaust,
         infer::Infer,
         items, predicates,
-        thir::{Callee, TExprId, TExprKind, TPatId, Thir},
+        thir::{Callee, ConstRef, TExprId, TExprKind, TPatId, Thir},
         traits::{self, Answer, Source},
         ty::{Arg, Fold, List, PolyId, Prim, TyId, TyKind, Types, fold_kind},
     },
@@ -133,7 +133,9 @@ impl Checker<'_> {
 
     /// Replaces every inference variable in the tree with what it stands
     /// for. A type still unknown becomes the error type, reported once, at
-    /// the first place it occurs. A per-instance check moves its locals as
+    /// the first place it occurs, unless the body has errors already: an
+    /// error leaves the types around it unknown, and saying so again only
+    /// repeats it. A per-instance check moves its locals as
     /// the body checked for every instance declares them.
     fn resolve_tree(&mut self) {
         let mut out = std::mem::take(&mut self.out);
@@ -159,6 +161,7 @@ impl Checker<'_> {
                     place,
                     value,
                 },
+                TExprKind::AssocConst(constant) => TExprKind::AssocConst(self.finalize_const(constant)),
                 TExprKind::Type(ty) => TExprKind::Type(self.finalize(ty).0),
                 TExprKind::Is { ty, bounds } => TExprKind::Is { ty: self.finalize(ty).0, bounds },
                 kind => kind,
@@ -179,7 +182,10 @@ impl Checker<'_> {
                 .unwrap_or(local.ty);
         }
         out.value_ty = self.finalize(out.value_ty).0;
-        if let Some(span) = unknown {
+        let has_errors = !out.diagnostics.is_empty() || !self.out.diagnostics.is_empty();
+        if let Some(span) = unknown
+            && !has_errors
+        {
             self.error(span, SemaErrorKind::TypeAnnotationsNeeded);
         }
         out.diagnostics.append(&mut self.out.diagnostics);
@@ -223,6 +229,17 @@ impl Checker<'_> {
             },
             Callee::Intrinsic { which, args } => Callee::Intrinsic { which, args: self.finalize_args(args) },
             other => other,
+        }
+    }
+
+    fn finalize_const(&mut self, constant: ConstRef) -> ConstRef {
+        match constant {
+            ConstRef::Impl { def, args } => ConstRef::Impl { def, args: self.finalize_args(args) },
+            ConstRef::Trait { item, self_ty, trait_args } => ConstRef::Trait {
+                item,
+                self_ty: self.finalize(self_ty).0,
+                trait_args: self.finalize_args(trait_args),
+            },
         }
     }
 }

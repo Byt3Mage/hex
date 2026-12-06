@@ -1,0 +1,18 @@
+// A small library package: it has no `main` and is used by `stats`.
+pub fn sum(xs: &[int]): int {
+    var total = 0;
+    for x in xs {
+        total += *x;
+    }
+    total
+}
+
+pub fn largest(xs: &[int]): int {
+    var best = xs[0];
+    for x in xs {
+        if *x > best {
+            best = *x;
+        }
+    }
+    best
+}

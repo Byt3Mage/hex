@@ -2,23 +2,82 @@
 //! driver, linked with the runtime's module, and run on
 //! `hex_runtime::Runtime`. Each test calls an exported function and checks
 //! the word it returns, or the trap it raises.
+//!
+//! Every call is also run by the compile-time interpreter, which must give
+//! the same word or the same trap. The interpreter runs MIR and the VM the
+//! bytecode compiled from it, so each test checks code generation, the
+//! VM and the interpreter against each other as well as its own answer.
 
 use hex_runtime::Error;
 use hex_vm::{Trap, word};
 
 use crate::{
-    driver::test_support::{listing, package, run},
-    mir::Trap as MirTrap,
+    comptime::{
+        Machine,
+        errors::ComptimeErrorKind,
+        memory::{bytes_of, word as word_of},
+    },
+    driver::test_support::{database, listing, package, run},
+    mir::{
+        Trap as MirTrap,
+        instance::{Instance, Item},
+    },
+    sema::{test_support::item, ty::List},
 };
 
+/// The steps a call may take at compile time: enough for every test here.
+const STEPS: u64 = 200_000_000;
+
 /// The single result word of the export `name` of `src`, compiled as the
-/// package `app`.
+/// package `app`, which the call at compile time must give too.
 fn call(src: &str, name: &str, args: &[i64]) -> i64 {
     let program = package(&[("app", src)]);
-    let args: Vec<word> = args.iter().map(|&a| a as word).collect();
-    match run(&program, "app", name, &args, 1) {
+    let words: Vec<word> = args.iter().map(|&a| a as word).collect();
+    let result = match run(&program, "app", name, &words, 1) {
         Ok(results) => results[0] as i64,
         Err(error) => panic!("{error}\n{}", listing(&program)),
+    };
+    match at_compile_time(src, name, args) {
+        Ok((value, size)) => assert_eq!(
+            truncate(result as u64, size),
+            value,
+            "`{name}` gives {result} on the VM and {value} at compile time"
+        ),
+        Err(kind) => panic!("`{name}` gives {result} on the VM and stops at compile time: {kind}"),
+    }
+    result
+}
+
+/// The result of `name` in `src` run at compile time, with its size in
+/// bytes, or the error it stops with. Each argument is passed in the size
+/// of its parameter.
+fn at_compile_time(src: &str, name: &str, args: &[i64]) -> Result<(u64, u64), ComptimeErrorKind> {
+    let mut db = database(&[("app", src)]);
+    let app = db.interner.intern("app");
+    let package = db.package_by_name(app).expect("the package is added");
+    let def = item(&mut db, package, name);
+    let sig = db.fn_sig(def);
+    let mut bytes = Vec::with_capacity(args.len());
+    for (&arg, &param) in args.iter().zip(sig.params.iter()) {
+        let size = db.layout(param).size;
+        bytes.push(bytes_of(arg as u64, size));
+    }
+    let size = db.layout(sig.ret).size;
+    let id = db
+        .instances
+        .intern(Instance { item: Item::Def(def), args: List::EMPTY });
+    let mut machine = Machine::new(&mut db);
+    machine.step_limit = STEPS;
+    let result = machine.call(id, bytes).map_err(|error| error.kind)?;
+    Ok((word_of(&result), size))
+}
+
+/// The low `size` bytes of `value`, as the interpreter holds a value of
+/// that size.
+fn truncate(value: u64, size: u64) -> u64 {
+    match size {
+        8.. => value,
+        _ => value & ((1 << (size * 8)) - 1),
     }
 }
 
@@ -32,12 +91,24 @@ fn vm_trap(src: &str, name: &str, args: &[i64]) -> Trap {
     }
 }
 
-/// The language trap the export `name` of `src` raises.
+/// The language trap the export `name` of `src` raises, which it raises at
+/// compile time too.
 fn trap(src: &str, name: &str, args: &[i64]) -> MirTrap {
-    match vm_trap(src, name, args) {
+    let trap = match vm_trap(src, name, args) {
         Trap::UncaughtThrow(code) => MirTrap::from_code(code).unwrap_or_else(|| panic!("unknown trap code {code}")),
         other => panic!("expected a language trap, got {other:?}"),
+    };
+    match at_compile_time(src, name, args) {
+        // The VM's shadow stack and the interpreter's limit on nested calls
+        // are not the same size, so running out of either is a match.
+        Err(ComptimeErrorKind::DepthLimit { .. }) if trap == MirTrap::StackOverflow => {}
+        Err(ComptimeErrorKind::Trap(at_compile_time)) => assert_eq!(
+            trap, at_compile_time,
+            "`{name}` traps with {trap:?} on the VM and {at_compile_time:?} at compile time"
+        ),
+        other => panic!("`{name}` traps with {trap:?} on the VM and gives {other:?} at compile time"),
     }
+    trap
 }
 
 #[test]
@@ -351,6 +422,133 @@ fn vec_operations() {
 }
 
 #[test]
+fn tuples_without_a_type() {
+    let src = r#"fn same(a: &?int, b: &?int): bool {
+                     match .{ a, b } {
+                         .{ null, null } => true,
+                         .{ a!, b! } => *a == *b,
+                         _ => false,
+                     }
+                 }
+                 fn id<T>(x: T): T { x }
+                 pub fn optionals(): int {
+                     let x: ?int = 3; let y: ?int = null; let z: ?int = 3;
+                     var r = 0;
+                     if same(&x, &y) { r += 1; }
+                     if same(&x, &z) { r += 10; }
+                     if same(&y, &y) { r += 100; }
+                     r
+                 }
+                 pub fn nested(): int {
+                     let n = .{ .{ 1, 2 }, 3 };
+                     let g = id(.{ 5, false });
+                     var r = n.0.1 + n.1 + g.0;
+                     if .{ 1, 2 } == .{ 1, 2 } { r += 1000; }
+                     r
+                 }"#;
+    assert_eq!(call(src, "optionals", &[]), 110);
+    assert_eq!(call(src, "nested", &[]), 1010);
+}
+
+#[test]
+fn associated_constants() {
+    let src = r#"trait Shape {
+                     const SIDES: int;
+                     const NAME: &str = "shape";
+                     const ANGLES: [int; 2] = [90, 90];
+                     fn sides_twice(): int { Self::SIDES * 2 }
+                 }
+                 struct Tri {}
+                 struct Quad {}
+                 impl Shape for Tri { const SIDES: int = 3; const NAME: &str = "triangle"; const ANGLES: [int; 2] = [60, 60]; }
+                 impl Shape for Quad { const SIDES: int = 4; }
+                 struct Cell(T: type) { value: T }
+                 impl<T> Cell(T) { const BYTES: int = @sizeof(T); }
+                 fn sides<T: type(Shape)>(): int { T::SIDES }
+                 fn named<T: type(Shape)>(): int { T::NAME.len() }
+                 fn angle<T: type(Shape)>(): int { T::ANGLES[1] }
+                 fn same<T: type(Add(T))>(): int where T::Output == T { comptime @sizeof(T::Output) }
+                 pub fn traits(): int { (sides<Tri>() * 10) + sides<Quad>() + Tri::SIDES }
+                 pub fn defaults(): int { (named<Tri>() * 100) + named<Quad>() + angle<Tri>() + angle<Quad>() }
+                 pub fn through_self(): int { (Tri::sides_twice() * 10) + Quad::sides_twice() }
+                 pub fn inherent(): int { (Cell(i32)::BYTES * 10) + Cell(u8)::BYTES }
+                 pub fn types(): int { same<i32>() + same<i64>() }"#;
+    // `Tri` gives every constant; `Quad` leaves `NAME` and `ANGLES` to the
+    // trait's defaults.
+    assert_eq!(call(src, "traits", &[]), 37);
+    assert_eq!(call(src, "defaults", &[]), 800 + 5 + 60 + 90);
+    assert_eq!(call(src, "through_self", &[]), 68);
+    assert_eq!(call(src, "inherent", &[]), 41);
+    assert_eq!(call(src, "types", &[]), 12);
+}
+
+#[test]
+fn qualified_paths_name_the_trait() {
+    let src = "struct V { x: int }
+               impl Mul(int) for V { const Output: type = V; fn mul(a: Self, k: int): V { V { x: a.x * k } } }
+               impl Mul(V) for V { const Output: type = int; fn mul(a: Self, b: V): int { a.x * b.x } }
+               trait K { const N: int; fn zero(): int { 0 } }
+               trait J { const N: int; fn zero(): int { 1 } }
+               impl K for V { const N: int = 1; }
+               impl J for V { const N: int = 2; }
+               fn dot<T: type(Mul(int), Mul(T))>(a: T, b: T): (T as Mul(T))::Output where (T as Mul(T))::Output == int { a * b }
+               pub fn types(): int {
+                   let a: (V as Mul(V))::Output = V { x: 3 } * V { x: 4 };
+                   let b: (V as Mul(int))::Output = V { x: 2 } * 5;
+                   (a * 100) + b.x
+               }
+               pub fn values(): int { ((V as K)::N * 100) + ((V as J)::N * 10) + (V as J)::zero() }
+               pub fn generic(): int { dot(V { x: 6 }, V { x: 7 }) }";
+    // Two impls of `Mul` for one type, picked by their argument.
+    assert_eq!(call(src, "types", &[]), 1210);
+    // A constant and a function that two traits share, picked by trait.
+    assert_eq!(call(src, "values", &[]), 121);
+    assert_eq!(call(src, "generic", &[]), 42);
+}
+
+#[test]
+fn arrays_with_no_elements() {
+    // No index fits, so indexing traps; a loop over it never indexes it.
+    // Found by the fuzzer.
+    let src = "pub fn index(i: int): int { let a: [int; 0] = []; a[i] }
+               pub fn nested(n: int): int { let m: [[int; 0]; 0] = []; var t = 0; for i in 0..n { t += m[i][i]; } t }";
+    assert_eq!(trap(src, "index", &[0]), MirTrap::OutOfBounds);
+    assert_eq!(call(src, "nested", &[0]), 0);
+    assert_eq!(trap(src, "nested", &[1]), MirTrap::OutOfBounds);
+}
+
+#[test]
+fn optionals_matched_through_references() {
+    // `v!` and `null` both look through the reference, and `v` binds the
+    // value in place.
+    let src = "fn take<T>(opt: &mut ?T): ?&mut T { match opt { v! => v, null => null } }
+               pub fn bump(start: int): int {
+                   var opt: ?int = start;
+                   match take(&mut opt) { v! => { *v += 1; }, null => {} }
+                   opt or 0
+               }
+               pub fn absent(): int { let o: ?int = null; match &o { v! => *v, null => 7 } }";
+    assert_eq!(call(src, "bump", &[4]), 5);
+    assert_eq!(call(src, "absent", &[]), 7);
+}
+
+#[test]
+fn vecs_filled_with_copies() {
+    let src = "struct P { a: int, b: int }
+               pub fn ints(n: int): int { let v = vec::filled(n, 3); var t = 0; for x in &v { t += *x; } (v.len() * 1000) + t }
+               pub fn pairs(n: int): int { let v = vec::filled(n, P { a: 1, b: 2 }); (v[n - 1].a * 10) + v[n - 1].b + v.capacity() }
+               pub fn refs(n: int): int { let v = vec::filled(n, @alloc(5)); *v[n - 1] }";
+    // Lengths that are none, one, a power of two and one past it, which
+    // makes the last copy shorter than the ones before it.
+    for (n, result) in [(0, 0), (1, 1003), (8, 8024), (9, 9027)] {
+        assert_eq!(call(src, "ints", &[n]), result, "{n} ints");
+    }
+    assert_eq!(call(src, "pairs", &[5]), 17);
+    assert_eq!(call(src, "refs", &[33]), 5);
+    assert_eq!(trap(src, "ints", &[-1]), MirTrap::OutOfBounds);
+}
+
+#[test]
 fn vecs_from_arrays_and_copies() {
     let src = "pub fn from(): int { var v = vec::from([1, 2, 3]); v.push(4); let s = v.into_slice(); (s.len() * 100) + (s[0] * 10) + s[3] }
                pub fn shift(): int { var a = [1, 2, 3, 4]; @copy(&mut a[1..4], &a[0..3]); (a[0] * 1000) + (a[1] * 100) + (a[2] * 10) + a[3] }
@@ -400,6 +598,10 @@ fn large_values_and_escaping_locals() {
     // before the VM's call frames do.
     assert_eq!(call(src, "wide", &[100]), 5050);
     assert_eq!(trap(src, "wide", &[1000]), MirTrap::StackOverflow);
+    // One frame larger than the whole stack overflows it at once, rather
+    // than wrapping the stack pointer around. Found by the fuzzer.
+    let huge = "pub fn huge(): int { var a = [0; 65536]; a[3] = 2; a[3] }";
+    assert!(matches!(vm_trap(huge, "huge", &[]), Trap::UncaughtThrow(6)));
 }
 
 #[test]

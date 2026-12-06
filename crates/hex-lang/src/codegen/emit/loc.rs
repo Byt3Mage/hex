@@ -223,7 +223,11 @@ impl FnGen<'_, '_> {
                 self.add_regs(scaled, scaled, base);
                 Loc::mem(elem, scaled, offset, area)
             }
-            _ => unreachable!("an array indexed at run time lives in memory"),
+            // An array with no elements has no bytes, and no index fits it:
+            // the bounds check in front traps, so the element is never
+            // reached, and any location stands for it.
+            At::Zero => Loc::mem(elem, scaled, 0, Area::Any),
+            At::Regs(_) => unreachable!("an array indexed at run time lives in memory"),
         }
     }
 

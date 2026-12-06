@@ -59,6 +59,10 @@ pub enum Intrinsic {
     F32ToBits,
     F64ToBits,
     CharFromU32,
+
+    // Output, private to `core`.
+    Write,
+    FloatText,
 }
 
 pub const INTRINSICS: &[(&str, Intrinsic)] = &[
@@ -94,6 +98,8 @@ pub const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("f32_to_bits", Intrinsic::F32ToBits),
     ("f64_to_bits", Intrinsic::F64ToBits),
     ("char_from_u32", Intrinsic::CharFromU32),
+    ("write", Intrinsic::Write),
+    ("float_text", Intrinsic::FloatText),
 ];
 
 /// The name `which` has in `#[intrinsic(name)]` attributes.

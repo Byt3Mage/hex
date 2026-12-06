@@ -42,6 +42,8 @@ pub fn emit(which: Intrinsic) -> Option<Emit> {
         Intrinsic::F32ToBits => e::same,
         Intrinsic::F64ToBits => e::same,
         Intrinsic::CharFromU32 => e::char_from_u32,
+        Intrinsic::Write => e::write,
+        Intrinsic::FloatText => e::float_text,
         Intrinsic::Vec
         | Intrinsic::String
         | Intrinsic::WrappingAdd

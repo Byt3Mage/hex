@@ -44,6 +44,10 @@ pub enum SemaErrorKind {
     WhereFailed { predicate: String, values: String },
     #[error("`{instance}` is used here; the errors in it are reported where they are")]
     InstantiatedHere { instance: String },
+    #[error(
+        "`{name}` uses itself with a larger type each time, so its instances never end; its types nest past {limit} levels here"
+    )]
+    EndlessInstances { name: String, limit: usize },
 
     // Attributes and bodies.
     #[error("unknown attribute `{name}` on {what}")]
@@ -101,6 +105,10 @@ pub enum SemaErrorKind {
     Mismatch { expected: String, found: String },
     #[error("cannot infer a type here; add a type annotation")]
     TypeAnnotationsNeeded,
+    /// A bare name in `.{ ... }`, left to the literal's type because it
+    /// may be a union variant, that turned out to be a tuple element.
+    #[error("cannot find `{name}` in this scope")]
+    UnknownName { name: String },
     #[error("`{what}` is a type, which cannot be used as a value here")]
     TypeAsValue { what: String },
     #[error(
@@ -109,8 +117,18 @@ pub enum SemaErrorKind {
     TypeAtRunTime { what: String },
     #[error("`{what}` is known only at run time, but this is computed at compile time")]
     RunTimeInComptime { what: String },
+    #[error("`{ty}` has no size, so it cannot be held by value; put it behind a reference, as `&{ty}`")]
+    Unsized { ty: String },
+    #[error("`{ty}` holds `{part}` by value, which has no size; put it behind a reference")]
+    HoldsUnsized { ty: String, part: String },
+    #[error("`{ty}` has no size; `@sizeof` and `@alignof` take a type that can be held by value")]
+    NoSize { ty: String },
+    #[error("an array cannot have {value} elements; its length must not be negative")]
+    NegativeLength { value: i64 },
     #[error("integer literal `{value}` does not fit in `{ty}`")]
     LiteralOutOfRange { value: String, ty: String },
+    #[error("this constant has no value; only a trait's constant may leave it to the impls")]
+    ConstWithoutValue,
     #[error("the type of `{name}` depends on itself")]
     CyclicConstant { name: String },
 
@@ -127,6 +145,10 @@ pub enum SemaErrorKind {
     NoMethod { name: String, ty: String },
     #[error("`{name}` on `{ty}` could be more than one method; call it through its trait or type")]
     AmbiguousMethod { name: String, ty: String },
+    #[error("`{name}` on `{ty}` could be the constant of more than one trait; name one as `({ty} as Trait)::{name}`")]
+    AmbiguousConst { name: String, ty: String },
+    #[error("`{on}::{name}` could be the associated type of more than one impl; name one as `({on} as Trait)::{name}`")]
+    AmbiguousAssoc { name: String, on: String },
     #[error("`{ty}` cannot be called")]
     NotCallable { ty: String },
     #[error("this call takes {expected} argument(s) but {found} were given")]
@@ -141,6 +163,12 @@ pub enum SemaErrorKind {
     UnknownBuiltin { name: String },
     #[error("`{ty}` does not implement `{bound}`")]
     Unsatisfied { ty: String, bound: String },
+    #[error("`{ty}` does not implement `{bound}`, which `{trait_name}` requires")]
+    MissingSuperImpl {
+        ty: String,
+        bound: String,
+        trait_name: String,
+    },
     #[error("`{ty}` does not implement `{bound}`: {why}")]
     ObjectIncomplete { ty: String, bound: String, why: String },
     #[error("`{method}` cannot be called on a trait object: {reason}")]

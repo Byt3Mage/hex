@@ -25,6 +25,7 @@
 //! - `types`: Rust types that are Hexlang types.
 //! - `host`: host and native functions.
 //! - `call`: calling Hexlang functions from Rust.
+//! - `text`: text the runtime makes for programs, such as a float's.
 //!
 //! # Collection
 //!
@@ -48,6 +49,7 @@ pub mod gc;
 pub mod host;
 pub mod module;
 pub mod tags;
+pub mod text;
 pub mod types;
 
 pub use call::HexFn;
@@ -69,7 +71,12 @@ pub mod syscode {
     use hex_vm::Syscode;
     /// `fn(): void` ; a full collection runs before the caller resumes
     pub const GC_COLLECT: Syscode = 0;
+    /// `fn(ptr, len): void` ; the bytes go to the runtime's output
+    pub const WRITE: Syscode = 1;
 }
+
+/// Where the program's output goes: given the bytes of each `write`.
+pub type Output = Box<dyn FnMut(&[u8])>;
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -131,6 +138,7 @@ impl Default for Config {
 struct Host<'h, S> {
     handlers: &'h [Handler<S>],
     state: &'h mut S,
+    output: &'h mut Output,
 }
 
 impl<S> hex_vm::Host for Host<'_, S> {
@@ -140,6 +148,7 @@ impl<S> hex_vm::Host for Host<'_, S> {
     fn syscall(&mut self, code: Syscode, ctx: Ctx) -> Result<Flow, hex_vm::Error> {
         let result = match code {
             syscode::GC_COLLECT => gc_collect(ctx.regs, ctx.mem),
+            syscode::WRITE => write(self.output, &ctx),
             _ if code >= HOST_BASE => {
                 let Some(handler) = self.handlers.get(usize::from(code - HOST_BASE)) else {
                     return Err(hex_vm::Error::UnknownSys(code));
@@ -153,6 +162,16 @@ impl<S> hex_vm::Host for Host<'_, S> {
             Err(trap) => Flow::Trap(trap),
         })
     }
+}
+
+/// Gives the bytes a `write(ptr, len)` names to the output.
+fn write(output: &mut Output, ctx: &Ctx) -> Result<(), Trap> {
+    let &[ptr, len] = ctx.args() else { return Err(Trap::Unreachable) };
+    let bytes = text::range(ptr, len)
+        .and_then(|range| ctx.mem.get(range))
+        .ok_or(Trap::MemoryOOB)?;
+    output(bytes);
+    Ok(())
 }
 
 /// Finishes the running cycle, then runs a complete one, so every object unreachable now is
@@ -174,6 +193,8 @@ pub struct Runtime<'m, S = ()> {
     slice: u64,
     /// The host functions, by syscode from `HOST_BASE`.
     handlers: Vec<Handler<S>>,
+    /// Where `write` sends the program's output.
+    output: Output,
 }
 
 impl<'m, S> Runtime<'m, S> {
@@ -227,7 +248,14 @@ impl<'m, S> Runtime<'m, S> {
             memory,
             slice: config.slice,
             handlers: host.handlers.clone(),
+            // Output is discarded until the embedder directs it.
+            output: Box::new(|_| {}),
         })
+    }
+
+    /// Directs the program's output, such as `@print`'s text, to `output`.
+    pub fn set_output(&mut self, output: Output) {
+        self.output = output;
     }
 
     /// Calls function `func` of module `module` with `args`, lending it `state`, and runs it
@@ -244,7 +272,11 @@ impl<'m, S> Runtime<'m, S> {
     fn run(&mut self, state: &mut S, module: ModuleId, func: FunctionId, args: &[word]) -> Result<(), Error> {
         let program = self.program;
         self.vm.set_entry(program, module, func, args)?;
-        let mut host = Host { handlers: &self.handlers, state };
+        let mut host = Host {
+            handlers: &self.handlers,
+            state,
+            output: &mut self.output,
+        };
 
         loop {
             self.vm.set_budget(self.slice);

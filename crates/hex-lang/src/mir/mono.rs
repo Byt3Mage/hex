@@ -11,6 +11,11 @@
 //! function in them is used too. An upcast uses no new vtable: every one
 //! it reaches was made by the coercion that made the object.
 //!
+//! Generic code that uses itself with a larger type, as `f<T>` calling
+//! `f<&T>` does, has no last instance: an instance whose argument types
+//! nest more than `ARG_DEPTH_LIMIT` deep is reported at the use that makes
+//! it, and not collected.
+//!
 //! Before an instance is lowered it is checked for its own arguments
 //! (`instance::check`): its `where` predicates, and, for a body that is
 //! checked per instance, that check and the values it computes at compile
@@ -43,7 +48,7 @@ use crate::{
         coerce::{Coercion, Pointee},
         errors::SemaErrorKind,
         items,
-        ty::{List, TyId, TyKind},
+        ty::{Arg, Fold, List, TyId, TyKind, Types, fold_kind},
     },
     source::FileId,
     syntax::span::Span,
@@ -132,9 +137,33 @@ pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
     program
 }
 
+/// How deeply the types of one instance's arguments may nest. Deeper ones
+/// come from generic code that uses itself with a larger type, as `f<T>`
+/// calling `f<&T>` does, whose instances never end.
+const ARG_DEPTH_LIMIT: usize = 64;
+
 /// Whether the instance `id`, made by the use at `at`, can be lowered. Its
 /// problems, if any, go to the program's diagnostics.
 fn accept(db: &mut Db, id: InstanceId, at: Option<(FileId, Span)>, program: &mut Program) -> bool {
+    if let Some((file, span)) = at
+        && arg_depth(db, id) > ARG_DEPTH_LIMIT
+    {
+        let name = db
+            .instances
+            .get(id)
+            .owner()
+            .map(|def| crate::sema::display::def_name(db, def))
+            .unwrap_or_default();
+        let diagnostic = Diagnostic::sema(
+            file,
+            span,
+            SemaErrorKind::EndlessInstances { name, limit: ARG_DEPTH_LIMIT },
+        );
+        if !program.diagnostics.contains(&diagnostic) {
+            program.diagnostics.push(diagnostic);
+        }
+        return false;
+    }
     let problems = instance::check(db, id, at);
     let mut add = |diagnostic: Diagnostic| {
         if !program.diagnostics.contains(&diagnostic) {
@@ -177,6 +206,42 @@ pub fn roots(db: &mut Db, package: PackageId) -> Vec<InstanceId> {
         }
     }
     roots
+}
+
+/// How deeply the types among the instance's arguments nest: 1 for `int`,
+/// 2 for `&int`.
+fn arg_depth(db: &mut Db, id: InstanceId) -> usize {
+    let args = db.instances.get(id).args;
+    let mut depth = Depth { types: &mut db.types, current: 0, deepest: 0 };
+    for i in 0..args.len() {
+        if let Arg::Ty(ty) = depth.types.at(args, i) {
+            depth.fold_ty(ty);
+        }
+    }
+    depth.deepest
+}
+
+/// The fold that measures how deeply a type nests. It never goes deeper
+/// than an accepted instance's types plus the one level a use adds.
+struct Depth<'t> {
+    types: &'t mut Types,
+    current: usize,
+    deepest: usize,
+}
+
+impl Fold for Depth<'_> {
+    fn types(&mut self) -> &mut Types {
+        self.types
+    }
+
+    fn fold_ty(&mut self, ty: TyId) -> TyId {
+        self.current += 1;
+        self.deepest = self.deepest.max(self.current);
+        let kind = self.types.kind(ty);
+        fold_kind(kind, self);
+        self.current -= 1;
+        ty
+    }
 }
 
 /// What a reference type points at.

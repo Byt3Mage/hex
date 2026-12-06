@@ -1,0 +1,20 @@
+// How many primes are below 100 000, found with the sieve of Eratosthenes.
+// Prints 9592.
+pub fn main(): int {
+    let limit = 100000;
+    var composite = vec::filled(limit, false);
+    var count = 0;
+    for n in 2..limit {
+        if composite[n] {
+            continue;
+        }
+        count += 1;
+        var multiple = n * n;
+        while multiple < limit {
+            composite[multiple] = true;
+            multiple += n;
+        }
+    }
+    count
+}
+

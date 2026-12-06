@@ -1,0 +1,39 @@
+// Associated constants read through generic parameters: each unit gives
+// its own scale and symbol, and a default fills in what a unit leaves out.
+// Prints 2500024: 2500 grams in total, 2 kilograms, and 4 letters across
+// the three symbols (`g`, `kg` and the default `?`).
+
+trait Unit {
+    /// How many grams one of this unit is.
+    const GRAMS: int;
+    const SYMBOL: &str = "?";
+}
+
+struct Gram {}
+struct Kilo {}
+struct Pound {}
+
+impl Unit for Gram { const GRAMS: int = 1; const SYMBOL: &str = "g"; }
+impl Unit for Kilo { const GRAMS: int = 1000; const SYMBOL: &str = "kg"; }
+// No symbol of its own: the trait's default.
+impl Unit for Pound { const GRAMS: int = 454; }
+
+/// An amount of some unit, which knows its unit only by type.
+struct Amount(U: type) { count: int }
+
+impl<U: type(Unit)> Amount(U) {
+    fn grams(a: &Self): int { a.count * U::GRAMS }
+}
+
+/// `grams` worth of `To`, rounded down.
+fn convert<To: type(Unit)>(grams: int): int { grams / To::GRAMS }
+
+/// The letters in a unit's symbol.
+fn symbol_len<U: type(Unit)>(): int { U::SYMBOL.len() }
+
+pub fn main(): int {
+    let total = Amount(Kilo) { count: 2 }.grams() + Amount(Gram) { count: 500 }.grams();
+    let kilos = convert<Kilo>(total);
+    let letters = symbol_len<Gram>() + symbol_len<Kilo>() + symbol_len<Pound>();
+    (total * 1000) + (kilos * 10) + letters
+}

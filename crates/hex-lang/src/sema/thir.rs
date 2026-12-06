@@ -125,8 +125,8 @@ impl Thir {
 
 impl Thir {
     /// Whether anything in the tree depends on a generic parameter: a
-    /// type, a callee's generic arguments, a value parameter, or a type
-    /// tested with `is`. An expression checked on its own that does is
+    /// type, a callee's or an associated constant's generic arguments, a
+    /// value parameter, or a type tested with `is`. An expression checked on its own that does is
     /// computed per instance.
     pub fn mentions_params(&self, types: &Types) -> bool {
         let arg = |arg: &Arg| match *arg {
@@ -150,6 +150,10 @@ impl Thir {
                     | TExprKind::Binary { callee: c, .. }
                     | TExprKind::CompoundAssign { callee: c, .. } => callee(c),
                     TExprKind::Type(ty) => types.mentions_params(*ty),
+                    TExprKind::AssocConst(ConstRef::Impl { args, .. }) => list(*args),
+                    TExprKind::AssocConst(ConstRef::Trait { self_ty, trait_args, .. }) => {
+                        types.mentions_params(*self_ty) || list(*trait_args)
+                    }
                     TExprKind::ConstParam(_) => true,
                     TExprKind::Is { ty, bounds } => {
                         types.mentions_params(*ty) || types.trait_refs(*bounds).any(|bound| list(bound.args))
@@ -181,6 +185,7 @@ impl Thir {
             | K::Local(_)
             | K::Fn(_)
             | K::Const(_)
+            | K::AssocConst(_)
             | K::ConstParam(_)
             | K::EnumVariant(_)
             | K::Type(_)
@@ -485,6 +490,9 @@ pub enum TExprKind {
     Fn(Callee),
     /// A constant item, read as immutable static data.
     Const(DefId),
+    /// An associated constant reached through a type, read as immutable
+    /// static data once the constant is chosen.
+    AssocConst(ConstRef),
     /// A value generic parameter such as `N` in `fn f<N: int>()`.
     ConstParam(GenericId),
     /// Variant `index` of the node's enum type, as its backing value.
@@ -828,4 +836,18 @@ pub enum Callee {
     Primitive,
     /// A method of an `any(...)` value, called through its vtable.
     Dynamic { method: DefId },
+}
+
+/// An associated constant read through a type, such as `T::N` or `S::N`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstRef {
+    /// A constant of an inherent impl, with the impl's generic arguments.
+    Impl { def: DefId, args: List<super::ty::Arg> },
+    /// A constant of a trait: the impl that gives its value, or the
+    /// trait's default, is chosen once `self_ty` is concrete.
+    Trait {
+        item: DefId,
+        self_ty: TyId,
+        trait_args: List<super::ty::Arg>,
+    },
 }

@@ -12,7 +12,7 @@ use super::{
     loc::{Area, At, Loc},
 };
 use crate::{
-    codegen::{helpers::Helper, tables::intrinsics},
+    codegen::{RuntimeFn, helpers::Helper, tables::intrinsics},
     mir::{Operand, Trap, types},
     sema::{
         tables::intrinsics::Intrinsic,
@@ -184,6 +184,38 @@ pub fn char_from_u32(f: &mut FnGen, args: &[Operand], dst: &Loc) {
     f.asm.op(or(value, below, past));
     f.asm.op(copy(value + 1, c));
     f.move_to(&Loc::regs(dst.ty, value), dst);
+}
+
+/// `write(b)`: the bytes, to the runtime's output.
+pub fn write(f: &mut FnGen, args: &[Operand], _: &Loc) {
+    let bytes = f.value_regs(&args[0]);
+    let function = f.g.runtime(RuntimeFn::Write);
+    let window = f.regs(2);
+    f.asm.op(copy(window, bytes));
+    f.asm.op(copy(window + 1, bytes + 1));
+    f.asm.op(call(window, u32::from(function)));
+    f.reach(window, 2);
+}
+
+/// `float_text(bits, flags, precision, out)`: the float's text written into
+/// `out` by the runtime, and its whole length.
+pub fn float_text(f: &mut FnGen, args: &[Operand], dst: &Loc) {
+    let (bits, flags, precision) = (
+        f.operand_reg(&args[0]),
+        f.operand_reg(&args[1]),
+        f.operand_reg(&args[2]),
+    );
+    let out = f.value_regs(&args[3]);
+    let function = f.g.runtime(RuntimeFn::FloatText);
+    let window = f.regs(5);
+    f.asm.op(copy(window, bits));
+    f.asm.op(copy(window + 1, flags));
+    f.asm.op(copy(window + 2, precision));
+    f.asm.op(copy(window + 3, out));
+    f.asm.op(copy(window + 4, out + 1));
+    f.asm.op(call(window, u32::from(function)));
+    f.reach(window, 5);
+    f.move_to(&Loc::regs(dst.ty, window), dst);
 }
 
 /// `@copy(dst, src)`: the bytes of every element, as one move that may

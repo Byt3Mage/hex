@@ -1,0 +1,40 @@
+enum(int) Trap { MemoryOOB, DivByZero }
+
+union Flow(T: type) {
+    proceed,
+    suspend: T,
+    trap: Trap,
+}
+
+
+struct Context { memory: &mut [int] }
+
+impl Context {
+    fn read(self: Context, loc: int): int {
+        self.memory[loc]
+    }
+
+    fn write(self: Context, loc: int, v: int) {
+        self.memory[loc] = v;
+    }
+}
+
+// A native function that sums two numbers.
+fn sum(var ctx: Context): Flow(never) {
+    let a: int = ctx.read(0);
+    let b: int = ctx.read(1);
+    ctx.write(0, a + b);
+    .{ proceed }
+}
+
+pub fn main(): int {
+    let a = [4, 5];
+    let b = [0; 8];
+    let buff: &mut [int; 10] = @alloc(a ++ b);
+
+    match sum(.{ memory: buff }) {
+        .{ proceed } => buff[0],
+        .{ suspend } => 42,
+        .{ trap } => trap as int
+    }
+}

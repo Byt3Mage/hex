@@ -1,0 +1,15 @@
+// Building a string, then counting its bytes and the `e` bytes in it
+// (`é` is two bytes, neither of them `e`).
+// Prints 1101: 11 bytes, one `e`.
+pub fn main(): int {
+    var s = string::from("hex");
+    s.push_str(" runs ");
+    s.push('é');
+    var letters = 0;
+    for b in s.as_bytes() {
+        if *b == 101 {
+            letters += 1;
+        }
+    }
+    (s.as_bytes().len() * 100) + letters
+}

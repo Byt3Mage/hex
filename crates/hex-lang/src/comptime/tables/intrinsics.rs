@@ -50,6 +50,8 @@ pub fn run(which: Intrinsic) -> Option<Run> {
         Intrinsic::F32ToBits => misc::same,
         Intrinsic::F64ToBits => misc::same,
         Intrinsic::CharFromU32 => misc::char_from_u32,
+        Intrinsic::Write => misc::write,
+        Intrinsic::FloatText => misc::float_text,
         Intrinsic::Vec
         | Intrinsic::String
         | Intrinsic::WrappingAdd

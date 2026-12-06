@@ -1,0 +1,14 @@
+// Paths from the package root with `package::` and from a parent with
+// `super::`, and a module written inline with `mod`.
+// Prints 20.
+mod counter {
+    pub fn start(): int { 10 }
+    pub fn next(n: int): int { n + super::step() }
+}
+
+fn step(): int { 5 }
+
+pub fn main(): int {
+    let n = counter::start();
+    package::counter::next(counter::next(n))
+}

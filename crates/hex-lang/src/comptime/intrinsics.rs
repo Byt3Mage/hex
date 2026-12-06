@@ -122,6 +122,26 @@ pub(super) fn char_from_u32(machine: &mut Machine, call: Call) -> Out {
     }
 }
 
+/// `write(b)`: the bytes, to the output.
+pub(super) fn write(machine: &mut Machine, call: Call) -> Out {
+    let (bytes, len) = (addr(&call, 0), word(&call.args[0][8..16]));
+    let text = machine.memory.read(bytes, len).to_vec();
+    machine.output.extend_from_slice(&text);
+    Ok(Vec::new())
+}
+
+/// `float_text(bits, flags, precision, out)`: the float's text, as much as
+/// fits in `out`, and its whole length, by the runtime's own function so
+/// both ways of running a program print alike.
+pub(super) fn float_text(machine: &mut Machine, call: Call) -> Out {
+    let (bits, flags, precision) = (word(&call.args[0]), word(&call.args[1]), word(&call.args[2]) as i64);
+    let (out, len) = (addr(&call, 3), word(&call.args[3][8..16]));
+    let mut text = vec![0; len as usize];
+    let needed = hex_runtime::text::float(bits, flags, precision, &mut text);
+    machine.memory.write(out, &text);
+    Ok((needed as u64).to_le_bytes().to_vec())
+}
+
 /// The element type of the slice a reference of type `ty` refers to.
 fn slice_elem(machine: &Machine, ty: TyId) -> TyId {
     let TyKind::Ref { to, .. } = machine.db.types.kind(ty) else {
@@ -159,8 +179,13 @@ pub(super) fn allocn(machine: &mut Machine, call: Call) -> Out {
     let n = n as u64;
     let elem = slice_elem(machine, call.ret);
     let stride = machine.size(elem);
+    // The count word, then the elements, within the memory left.
+    let size = n.checked_mul(stride).and_then(|bytes| bytes.checked_add(8));
+    let Some(size) = size.filter(|&size| machine.memory.has_room(size)) else {
+        return machine.fail(ComptimeErrorKind::Trap(Trap::OutOfMemory));
+    };
     let ty = ObjectTy::Elements { elem, header: true };
-    let object = machine.memory.alloc(8 + (n * stride), ObjectKind::Heap, ty);
+    let object = machine.memory.alloc(size, ObjectKind::Heap, ty);
     let buf = Address::new(object, 0);
     machine.memory.write_word(buf, 8, n);
     Ok(machine.fat(buf.plus(8), n))

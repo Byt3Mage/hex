@@ -79,6 +79,12 @@ fn type_errors() {
         errors("fn f() { let x = int; }"),
         ["`int` is a type, which cannot be used as a value here"]
     );
+    // A call through a type names no type, though name resolution leaves
+    // such paths to the type checker.
+    assert_eq!(
+        errors("fn f() { let s: string::new(); }"),
+        ["`string::new` is not a type"]
+    );
 }
 
 #[test]
@@ -126,6 +132,32 @@ fn structs_fields_and_unions() {
 }
 
 #[test]
+fn tuples_without_a_type() {
+    // With no type given or expected, positional values make a tuple.
+    assert_eq!(
+        typed("fn f(o: ?int) { let t = .{ 1, true }; let n = .{ t, o }; let a = n.0.1; }"),
+        [
+            "o: ?i64",
+            "t: struct { i64, bool }",
+            "n: struct { struct { i64, bool }, ?i64 }",
+            "a: bool"
+        ]
+    );
+    assert_eq!(
+        errors("fn f() { let t = .{ nope, 1 }; }"),
+        ["cannot find `nope` in this scope"]
+    );
+    // Named or no values still need a type to fill.
+    for body in ["let s = .{ a: 1 };", "let s = .{};"] {
+        assert_eq!(
+            errors(&format!("fn f() {{ {body} }}")),
+            ["cannot infer a type here; add a type annotation"],
+            "{body}"
+        );
+    }
+}
+
+#[test]
 fn methods_and_generics() {
     let src = "struct P { x: int }
         impl P { fn get(p: &Self): int { p.x } fn make(x: int): P { P { x } } }
@@ -147,10 +179,149 @@ fn methods_and_generics() {
         errors("fn f() { let v = vec::new(); v.push(1); }"),
         ["cannot borrow `&mut` an immutable place; declare it with `var`"]
     );
+    // The result of a generic call is an associated type, `T::Output`,
+    // known once the call's arguments are checked, before the operator on
+    // it is.
+    assert_eq!(
+        errors(
+            "fn add<T: type(Add(T))>(a: T, b: T): T::Output { a + b }
+             fn f(): int { let x: int = 2; let y = add(x, 3); (add(x, 3) + 1) - (-y) }"
+        ),
+        [] as [&str; 0]
+    );
+    // Associated constants: one name in two traits, and an associated type,
+    // which is a value only at compile time.
+    assert_eq!(
+        errors(
+            "trait K { const N: int; } trait J { const N: int; } struct S {}
+             impl K for S { const N: int = 1; } impl J for S { const N: int = 2; }
+             fn f(): int { S::N }"
+        ),
+        ["`N` on `S` could be the constant of more than one trait; name one as `(S as Trait)::N`"]
+    );
+    assert_eq!(
+        errors("fn f<T: type(Add(T))>(x: T) { let t = T::Output; }"),
+        ["`T::Output` is a type, which cannot be used as a value here"]
+    );
+    // Without the trait named, one type's impls of `Mul(int)` and `Mul(V)`
+    // leave `V::Output` open; a trait named must be implemented.
+    let mul = "struct V {}
+               impl Mul(int) for V { const Output: type = V; fn mul(a: Self, k: int): V { a } }
+               impl Mul(V) for V { const Output: type = int; fn mul(a: Self, b: V): int { 0 } }";
+    assert_eq!(
+        errors(&format!("{mul} fn f(x: V::Output) {{}}")),
+        ["`V::Output` could be the associated type of more than one impl; name one as `(V as Trait)::Output`"]
+    );
+    assert_eq!(
+        errors(&format!("{mul} fn f(x: (V as Mul(V))::Output): int {{ x }}")),
+        [] as [&str; 0]
+    );
+    assert_eq!(
+        errors(&format!("{mul} fn f(x: (V as Add(V))::Output) {{}}")),
+        ["`V` does not implement `Add(V)`"]
+    );
+    assert_eq!(
+        errors(&format!(
+            "{mul} trait K {{ const N: int; }} fn f(): int {{ (V as K)::N }}"
+        )),
+        ["`V` does not implement `K`"]
+    );
+    // A type given the wrong number of arguments is reported once, and is
+    // the error type after that, so its uses report nothing more.
+    assert_eq!(
+        errors("fn f(): ControlFlow(never) { .{ proceed } }"),
+        ["`ControlFlow` takes 2 argument(s) but 1 were given"]
+    );
+    assert_eq!(
+        errors("fn f() { let x: [int; 0 - 1] = []; }"),
+        ["an array cannot have -1 elements; its length must not be negative"]
+    );
+    // Types with no size are held only behind references: where a type is
+    // written, where a local's type is inferred, and in each instance.
+    let no_size =
+        |ty: &str| format!("`{ty}` has no size, so it cannot be held by value; put it behind a reference, as `&{ty}`");
+    for (src, expected) in [
+        ("fn f(x: [int]) {}", no_size("[i64]")),
+        ("struct S { s: str } fn f() {}", no_size("str")),
+        ("fn f() { let a: [str; 2]; }", no_size("str")),
+        ("fn f() { let o: ?any; }", no_size("any")),
+        ("fn f(s: &str) { let x = *s; }", no_size("str")),
+        (
+            "fn f() { let v: vec(str) = vec::new(); }",
+            "`vec(str)` holds `str` by value, which has no size; put it behind a reference".to_string(),
+        ),
+        (
+            "fn f(): int { @sizeof(any) }",
+            "`any` has no size; `@sizeof` and `@alignof` take a type that can be held by value".to_string(),
+        ),
+    ] {
+        assert_eq!(errors(src), [expected], "{src}");
+    }
+    assert_eq!(
+        errors("fn g<T>(): int { @sizeof(T) } fn f(): int { g<str>() }"),
+        [
+            "`str` has no size; `@sizeof` and `@alignof` take a type that can be held by value",
+            "`g<str>` is used here; the errors in it are reported where they are"
+        ]
+    );
+    // Behind a reference, a generic parameter may stand for one.
+    assert_eq!(
+        errors("fn id<T>(x: &T): &T { x } fn f(): int { id(\"hi\").len() }"),
+        [] as [&str; 0]
+    );
+    // Something other than a name applied to arguments is no type. Found
+    // by the fuzzer.
+    assert_eq!(
+        errors("struct M {} fn f(): int { let o = .M(1)::id(); 0 }"),
+        ["`.M(1)` is not a type"]
+    );
+    // A unary operator's operand is not given an optional where one is
+    // expected. Found by the fuzzer's generated programs.
+    assert_eq!(
+        errors("fn f(): ?int { let a: ?int = -(if true { 3 } else { 4 }); a }"),
+        [] as [&str; 0]
+    );
+    // A trait's supertraits must be implemented too. Found by the fuzzer.
+    assert_eq!(
+        errors(
+            "trait A { fn a(s: &Self): int; } trait B is type(A) { fn b(s: &Self): int; } struct S {} impl B for S { fn b(s: &Self): int { 1 } }"
+        ),
+        ["`S` does not implement `A`, which `B` requires"]
+    );
+    // Only a trait's constant may go without a value. Found by the fuzzer.
+    assert_eq!(
+        errors("fn f(): int { const N: int; 1 }"),
+        ["this constant has no value; only a trait's constant may leave it to the impls"]
+    );
+    // Generic code that uses itself with a larger type has no last instance.
+    assert_eq!(
+        errors("fn f<T>(x: T): int { f(&x) } fn g(): int { f(1) }"),
+        [
+            "`f` uses itself with a larger type each time, so its instances never end; its types nest past 64 levels here"
+        ]
+    );
+    assert_eq!(
+        errors("struct P {} fn f(): int { P::NONE }"),
+        ["no associated item `NONE` on `P`"]
+    );
+    assert_eq!(
+        errors("fn f() { let v = vec::filled(3, string::new()); }"),
+        ["`string` does not implement `Copy`"]
+    );
     assert_eq!(
         errors("fn max<T: type(Ord)>(a: T, b: T): T { a } fn f() { let m = max(1, true); }"),
         ["expected `{integer}`, found `bool`"]
     );
+    // A path that breaks off inside modules is reported by name resolution
+    // alone, not again as a type.
+    for src in [
+        "mod m {} fn f() { m::nope(); }",
+        "mod m {} fn f() { m::nope::g(); }",
+        "fn f() { package::nope::g(); }",
+        "fn f() { nope::g(); }",
+    ] {
+        assert_eq!(errors(src), [] as [&str; 0], "{src}");
+    }
     assert_eq!(
         errors("struct P {} fn f(p: P) { p.nothing(); }"),
         ["no method `nothing` on `P`"]

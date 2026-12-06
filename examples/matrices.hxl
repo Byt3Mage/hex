@@ -1,0 +1,61 @@
+// Value generics: square matrices whose size is part of their type, so
+// multiplying matrices of different sizes is a type error. The same code
+// runs at sizes 2 and 3.
+// Prints 50290993: 50, 29 and 99 from products and traces, then the 3 of
+// a 3 by 3 identity.
+
+struct Matrix(N: int) { cells: [[int; N]; N] }
+
+impl<N: int> Matrix(N) {
+    fn identity(): Self {
+        var m = Matrix(N) { cells: [[0; N]; N] };
+        for i in 0..N {
+            m.cells[i][i] = 1;
+        }
+        m
+    }
+
+    fn mul(a: &Self, b: &Self): Self {
+        var out = Matrix(N) { cells: [[0; N]; N] };
+        for i in 0..N {
+            for j in 0..N {
+                var sum = 0;
+                for k in 0..N {
+                    sum += a.cells[i][k] * b.cells[k][j];
+                }
+                out.cells[i][j] = sum;
+            }
+        }
+        out
+    }
+
+    fn trace(m: &Self): int {
+        var t = 0;
+        for i in 0..N {
+            t += m.cells[i][i];
+        }
+        t
+    }
+}
+
+/// `m` raised to the power `p`, by repeated multiplication.
+fn power<N: int>(m: &Matrix(N), p: int): Matrix(N) {
+    var out = Matrix(N)::identity();
+    for _ in 0..p {
+        out = out.mul(m);
+    }
+    out
+}
+
+pub fn main(): int {
+    let a = Matrix(2) { cells: [[1, 2], [3, 4]] };
+    let b = Matrix(2) { cells: [[5, 6], [7, 8]] };
+    // [[19, 22], [43, 50]]
+    let ab = a.mul(&b);
+    // [[7, 10], [15, 22]], whose trace is 29.
+    let a2 = power(&a, 2);
+    let c = Matrix(3) { cells: [[2, 0, 0], [0, 3, 0], [1, 0, 4]] };
+    // The diagonal cubes to 8, 27 and 64.
+    let c3 = power(&c, 3);
+    (ab.cells[1][1] * 1000000) + (a2.trace() * 10000) + (c3.trace() * 10) + Matrix(3)::identity().trace()
+}

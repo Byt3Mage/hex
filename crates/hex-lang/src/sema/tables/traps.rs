@@ -7,9 +7,9 @@
 //!
 //! # How to add a trap
 //!
-//! Add a variant to `Trap` and a row to `TRAPS` with its code and the name
-//! MIR text uses for it. Codes are part of the contract with hosts: never
-//! reuse or renumber one.
+//! Add a variant to `Trap` and a row to `TRAPS` with its code, the name
+//! MIR text uses for it, and the message a host can show for it. Codes are
+//! part of the contract with hosts: never reuse or renumber one.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Trap {
@@ -28,14 +28,14 @@ pub enum Trap {
 }
 
 #[rustfmt::skip]
-const TRAPS: &[(Trap, u8, &str)] = &[
-    // trap               code  name in MIR text
-    (Trap::Overflow,      1,    "overflow"),
-    (Trap::NullUnwrap,    2,    "null_unwrap"),
-    (Trap::OutOfBounds,   3,    "out_of_bounds"),
-    (Trap::CharBoundary,  4,    "char_boundary"),
-    (Trap::OutOfMemory,   5,    "out_of_memory"),
-    (Trap::StackOverflow, 6,    "stack_overflow"),
+const TRAPS: &[(Trap, u8, &str, &str)] = &[
+    // trap               code  name in MIR text   message
+    (Trap::Overflow,      1,    "overflow",        "integer arithmetic overflowed"),
+    (Trap::NullUnwrap,    2,    "null_unwrap",     "`!` unwrapped `null`"),
+    (Trap::OutOfBounds,   3,    "out_of_bounds",   "an index or range was out of bounds"),
+    (Trap::CharBoundary,  4,    "char_boundary",   "a `str` was cut inside a character"),
+    (Trap::OutOfMemory,   5,    "out_of_memory",   "memory ran out"),
+    (Trap::StackOverflow, 6,    "stack_overflow",  "the stack overflowed"),
 ];
 
 impl Trap {
@@ -53,9 +53,14 @@ impl Trap {
     pub fn name(self) -> &'static str {
         row(self).2
     }
+
+    /// What went wrong, for a host to show.
+    pub fn message(self) -> &'static str {
+        row(self).3
+    }
 }
 
-fn row(trap: Trap) -> &'static (Trap, u8, &'static str) {
+fn row(trap: Trap) -> &'static (Trap, u8, &'static str, &'static str) {
     TRAPS
         .iter()
         .find(|row| row.0 == trap)
@@ -68,8 +73,8 @@ mod tests {
 
     #[test]
     fn codes_and_names_are_unique() {
-        for (i, (trap, code, name)) in TRAPS.iter().enumerate() {
-            for (other, other_code, other_name) in &TRAPS[(i + 1)..] {
+        for (i, (trap, code, name, _)) in TRAPS.iter().enumerate() {
+            for (other, other_code, other_name, _) in &TRAPS[(i + 1)..] {
                 assert_ne!(trap, other);
                 assert_ne!(code, other_code);
                 assert_ne!(name, other_name);

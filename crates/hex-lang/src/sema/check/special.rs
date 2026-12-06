@@ -59,12 +59,18 @@ impl Checker<'_> {
             .clone()
             .text(self.db)
             .expect("a `&str` value holds text");
-        let ident = Ident {
-            name: self.db.interner.intern(&text),
-            span: self.span(name),
+        // A tuple's fields are named by their positions, as reflection names
+        // them.
+        let span_of_name = self.span(name);
+        let field = match text.parse::<u32>() {
+            Ok(index) => FieldName::Index { index, span: span_of_name },
+            Err(_) => FieldName::Named(Ident {
+                name: self.db.interner.intern(&text),
+                span: span_of_name,
+            }),
         };
         let (ty, derefs) = self.strip_refs(base_ty);
-        let Some((index, field_ty, union)) = self.field_of(expr, ty, FieldName::Named(ident)) else {
+        let Some((index, field_ty, union)) = self.field_of(expr, ty, field) else {
             return self.error_node(span);
         };
         let base = self.derefs(base, derefs);

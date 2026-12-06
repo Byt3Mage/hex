@@ -442,9 +442,10 @@ impl Checker<'_> {
     /// `Move`. Nothing can be moved out through a reference, so a `Move`
     /// payload reached through one is an error, as it is when a pattern
     /// binds one. Whether a by-value move is allowed where it happens is
-    /// checked later, with every other move.
+    /// checked later, with every other move. Inside `@typeof`, nothing is
+    /// read, so nothing moves.
     pub(super) fn check_payload_read(&mut self, expr: ExprId, payload: TyId, derefs: u32) {
-        if derefs == 0 {
+        if (derefs == 0) || (self.unevaluated > 0) {
             return;
         }
         let resolved = self.resolved(payload);
@@ -456,7 +457,7 @@ impl Checker<'_> {
     /// The `T` of an optional `?T` that `expr` has, reporting anything
     /// else.
     pub(super) fn optional_inner(&mut self, expr: ExprId, ty: TyId) -> Option<TyId> {
-        match self.kind(ty) {
+        match self.known_kind(ty) {
             TyKind::Optional(inner) => Some(inner),
             TyKind::Error => None,
             TyKind::Var(_, VarKind::Any) => {
@@ -477,7 +478,7 @@ impl Checker<'_> {
     /// references in front, and whether `ty` is a union. Reports a missing
     /// or private field.
     pub(super) fn field_of(&mut self, expr: ExprId, ty: TyId, name: FieldName) -> Option<(u32, TyId, bool)> {
-        let (fields, owner, union) = match self.kind(ty) {
+        let (fields, owner, union) = match self.known_kind(ty) {
             TyKind::Named { def, args } => {
                 let (fields, union) = match self.db.adt(def).kind.clone() {
                     AdtKind::Struct(fields) => (fields, false),
@@ -540,7 +541,7 @@ impl Checker<'_> {
         let base_node = self.expr(base, None);
         let base_ty = self.ty_of(base_node);
         let (ty, derefs) = self.strip_refs(base_ty);
-        let elem = match self.kind(ty) {
+        let elem = match self.known_kind(ty) {
             TyKind::Array(elem, _) | TyKind::Slice(elem) => elem,
             TyKind::Named { def, args } if self.db.adt(def).attrs.intrinsic == Some(Intrinsic::Vec) => {
                 match self.db.types.list(args) {
@@ -647,7 +648,7 @@ impl Checker<'_> {
     fn unwrap(&mut self, expr: ExprId, base: ExprId) -> TExprId {
         let node = self.expr(base, None);
         let base_ty = self.ty_of(node);
-        match self.kind(base_ty) {
+        match self.known_kind(base_ty) {
             TyKind::Optional(inner) => self.node_at(expr, TExprKind::Unwrap(node), inner),
             TyKind::Error => {
                 let span = self.span(expr);

@@ -8,10 +8,13 @@
 //! - `intern`: storage that keeps each distinct value or list once.
 //! - `poly`: integer polynomials for array lengths and const arguments.
 //! - `lower_ty`: types written in the source, turned into `TyId`s.
+//! - `assoc_ty`: associated types written in types, `T::Output` and
+//!   `(S as Trait)::Output`.
 //! - `items`: the signature queries (generics, functions, types, traits,
 //!   impl headers).
 //! - `subst`: replacing generic parameters with arguments.
 //! - `predicates`: `where` predicates, computed for each set of arguments.
+//! - `sized`: which types can be held by value.
 //! - `impls`: the impl table, and the checks on each impl.
 //! - `traits`: whether a type implements a trait, the `Copy` rule, and
 //!   what associated types stand for.
@@ -29,6 +32,7 @@
 //! - `errors`: every type error and its message.
 //! - `display`: types as text, for messages and tests.
 
+pub mod assoc_ty;
 pub mod check;
 pub mod coerce;
 pub mod display;
@@ -42,6 +46,7 @@ pub mod lower_ty;
 pub mod objects;
 pub mod poly;
 pub mod predicates;
+pub mod sized;
 pub mod subst;
 pub mod tables;
 pub mod thir;

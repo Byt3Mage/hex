@@ -46,6 +46,7 @@ const SIGNED_AND_FLOATS: &[Prim] = &[I8, I16, I32, I64, F32, F64];
 /// Primitives that compare: `false < true`, characters by code point.
 const COMPARABLE: &[Prim] = &[Bool, Char, I8, I16, I32, I64, U8, U16, U32, U64, F32, F64];
 const BOOL_AND_INTS: &[Prim] = &[Bool, I8, I16, I32, I64, U8, U16, U32, U64];
+const FLOATS: &[Prim] = &[F32, F64];
 
 /// The argument a primitive gives a trait that takes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +79,7 @@ const PRIMS: &[(&str, Rhs, &[Prim])] = &[
     ("Shl",    Rhs::AnyInt, INTS),
     ("Shr",    Rhs::AnyInt, INTS),
     ("Int",    Rhs::None,   INTS),
+    ("Float",  Rhs::None,   FLOATS),
 ];
 
 /// A built-in compound type, grouped by how it implements a trait.

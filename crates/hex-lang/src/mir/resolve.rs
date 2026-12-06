@@ -85,6 +85,43 @@ pub fn trait_method(db: &mut Db, method: DefId, self_ty: TyId, trait_args: List<
     }
 }
 
+/// The instance of the associated constant `item` of a trait for
+/// `self_ty`, with the trait's arguments `trait_args`: the chosen impl's
+/// constant of that name with the impl's arguments, or the trait's default
+/// with the trait's arguments and `Self`. Every type must be concrete.
+pub fn trait_const(db: &mut Db, item: DefId, self_ty: TyId, trait_args: List<Arg>) -> InstanceId {
+    let trait_def = db.def(item).parent.expect("a trait constant belongs to its trait");
+    let found = match traits::solve(db, trait_def, trait_args, self_ty) {
+        Answer::Yes(found) => found,
+        answer => unreachable!("a concrete trait constant has one implementation, found {answer:?}"),
+    };
+    let (impl_def, subst) = match found.source {
+        Source::Impl { def, subst } => (def, subst),
+        // The compiler's own implementations, and the `any(..)` that
+        // implements a trait only when the trait has no constant left to
+        // fix, declare no constants.
+        other => unreachable!("only a written impl gives a constant, not {other:?}"),
+    };
+    let name = db.def(item).name.expect("trait constants are named");
+    let (def, args) = match items::child_named(db, impl_def, name, DefKind::Const) {
+        Some(given) => {
+            let count = db.generics(impl_def).params.len();
+            let impl_args = db.types.collect((0..count).map(|index| {
+                subst
+                    .get(GenericId { owner: impl_def, index: index as u32 })
+                    .expect("a matched impl has every argument")
+            }));
+            (given, impl_args)
+        }
+        // The impl leaves the constant to the trait's default.
+        None => (
+            item,
+            db.types.join(found.trait_args, Some(Arg::Ty(self_ty)), List::EMPTY),
+        ),
+    };
+    db.instances.intern(Instance { item: Item::Def(def), args })
+}
+
 /// The method `name` of the core trait `trait_name`.
 pub fn core_method(db: &mut Db, trait_name: &str, name: &str) -> DefId {
     let trait_def = db.core_item(trait_name).expect("core declares the trait");

@@ -100,4 +100,14 @@ fn union_reads_and_generics_move_by_declared_type() {
         move_errors("fn dup<T>(x: T): T { let a = x; x } fn main(): int { dup(1) }"),
         ["`x` is used after it was moved"]
     );
+    // An operator on such a `T` moves each operand once, though an integer
+    // instance also reads them to check for overflow.
+    assert_eq!(
+        move_errors(
+            "fn add<T: type(Add(T))>(a: T, b: T): T::Output { a + b }
+             fn neg<T: type(Neg)>(a: T): T::Output { -a }
+             fn main(): int { let x: int = 2; add(x, 3) + neg(x) }"
+        ),
+        Vec::<String>::new()
+    );
 }

@@ -8,6 +8,7 @@ doctest = false
 
 [dependencies]
 thiserror = "2.0.18"
+stacker = "0.1"
 hex-vm = { workspace = true }
 hex-runtime = { path = "../hex-runtime" }
 

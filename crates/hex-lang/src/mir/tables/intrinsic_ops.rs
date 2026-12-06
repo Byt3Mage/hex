@@ -76,6 +76,8 @@ pub fn op(which: Intrinsic) -> IntrinsicOp {
         | Intrinsic::StrAsBytes
         | Intrinsic::F32ToBits
         | Intrinsic::F64ToBits
-        | Intrinsic::CharFromU32 => IntrinsicOp::Runtime,
+        | Intrinsic::CharFromU32
+        | Intrinsic::Write
+        | Intrinsic::FloatText => IntrinsicOp::Runtime,
     }
 }

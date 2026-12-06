@@ -1,0 +1,108 @@
+// Conway's Game of Life on a small grid whose edges wrap around, redrawn
+// in place in the terminal. Run it with `hex life.hxl`.
+
+#[host] fn sleep(ms: int);
+
+/// The grid's size, and how many generations to show.
+const WIDTH: int = 40;
+const HEIGHT: int = 20;
+const GENERATIONS: int = 100;
+
+/// Every cell, row after row: `true` is alive.
+struct Grid { cells: [bool; WIDTH * HEIGHT] }
+
+impl Empty for Grid {
+    /// A grid with no live cells.
+    fn empty(): Grid {
+        Grid { cells: [false; WIDTH * HEIGHT] }
+    }
+}
+
+impl Grid {
+    /// Whether the cell at column `x`, row `y` is alive. Coordinates past
+    /// an edge wrap around to the other side.
+    fn alive(g: &Self, x: int, y: int): bool {
+        let col = (x + WIDTH) % WIDTH;
+        let row = (y + HEIGHT) % HEIGHT;
+        g.cells[(row * WIDTH) + col]
+    }
+
+    fn set(g: &mut Self, x: int, y: int) {
+        g.cells[(y * WIDTH) + x] = true;
+    }
+
+    /// How many of the eight cells around (`x`, `y`) are alive.
+    fn neighbours(g: &Self, x: int, y: int): int {
+        var count = 0;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if ((dx != 0) or (dy != 0)) and g.alive(x + dx, y + dy) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// The next generation: a live cell with two or three live neighbours
+    /// lives on, and a dead cell with exactly three comes alive.
+    fn step(g: &Self): Grid {
+        var next = Grid::empty();
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let n = g.neighbours(x, y);
+                if (n == 3) or ((n == 2) and g.alive(x, y)) {
+                    next.set(x, y);
+                }
+            }
+        }
+        next
+    }
+
+    /// The number of live cells.
+    fn population(g: &Self): int {
+        var count = 0;
+        for cell in &g.cells {
+            if *cell {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Draws the grid over the last one: `\u{1b}[H` moves the cursor to the
+    /// top left corner.
+    fn show(g: &Self, generation: int) {
+        @print("\u{1b}[H");
+        for y in 0..HEIGHT {
+            var row = string::with_capacity(WIDTH);
+            for x in 0..WIDTH {
+                row.push(if g.alive(x, y) { '#' } else { '.' });
+            }
+            @println("{row}");
+        }
+        @println("generation {generation:>3}, {g.population():>3} alive");
+    }
+}
+
+pub fn main(): int {
+    var grid = Grid::empty();
+    // A glider, which travels diagonally across the grid.
+    grid.set(1, 0);
+    grid.set(2, 1);
+    grid.set(0, 2);
+    grid.set(1, 2);
+    grid.set(2, 2);
+    // A blinker, which flips between a row and a column.
+    grid.set(30, 10);
+    grid.set(31, 10);
+    grid.set(32, 10);
+    // Clear the screen once, then redraw in place.
+    @print("\u{1b}[2J");
+    for generation in 0..GENERATIONS {
+        grid.show(generation);
+        sleep(100);
+        grid = grid.step();
+    }
+    grid.population()
+}

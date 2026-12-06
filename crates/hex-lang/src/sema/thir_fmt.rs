@@ -21,7 +21,7 @@ use std::fmt::Write;
 use super::{
     display,
     items::AdtKind,
-    thir::{BindMode, Callee, TExprId, TExprKind, TLocal, TPatId, TPatKind, TStmt, Thir},
+    thir::{BindMode, Callee, ConstRef, TExprId, TExprKind, TLocal, TPatId, TPatKind, TStmt, Thir},
     ty::{Field, TyId, TyKind},
 };
 use crate::{
@@ -157,6 +157,22 @@ impl Printer<'_> {
         }
     }
 
+    /// An associated constant: `(impl N)` for an inherent impl's, and
+    /// `T::N` for a trait's, whose impl is chosen later.
+    fn assoc_const(&mut self, constant: &ConstRef) {
+        match *constant {
+            ConstRef::Impl { def, .. } => {
+                let name = display::def_name(self.db, def);
+                let _ = write!(self.out, "(impl {name})");
+            }
+            ConstRef::Trait { item, self_ty, .. } => {
+                self.ty(self_ty);
+                let name = display::def_name(self.db, item);
+                let _ = write!(self.out, "::{name}");
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Expressions
 
@@ -193,6 +209,7 @@ impl Printer<'_> {
                 let name = display::def_name(self.db, def);
                 self.out.push_str(&name);
             }
+            TExprKind::AssocConst(constant) => self.assoc_const(&constant),
             TExprKind::ConstParam(param) => {
                 let _ = write!(self.out, "(param {})", param.index);
             }

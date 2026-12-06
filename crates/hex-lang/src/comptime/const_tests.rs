@@ -168,3 +168,14 @@ fn opaque_terms_match_by_structure_and_compute_when_known() {
     let shown: Vec<String> = tys.iter().map(|&ty| display::show(&mut db, ty)).collect();
     assert_eq!(shown, ["[u8; (N / 2)]", "[u8; ((1 + N) % 4)]"]);
 }
+
+/// A constant whose body names something that does not exist is not
+/// computed where it is used, as a type here: its error is reported once,
+/// where it is written.
+#[test]
+fn a_constant_with_an_unresolved_name_is_not_computed() {
+    assert_eq!(
+        errors("const C: type = Missing; fn f(c: C): int { 1 } fn g(): int { f(3) }"),
+        ["cannot find `Missing` in this scope"]
+    );
+}

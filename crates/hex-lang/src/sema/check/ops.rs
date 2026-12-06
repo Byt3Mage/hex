@@ -32,6 +32,13 @@ impl Checker<'_> {
     pub(super) fn unary(&mut self, expr: ExprId, op: UnOp, operand: ExprId, hint: Option<TyId>) -> TExprId {
         match op {
             UnOp::Neg | UnOp::BitNot => {
+                // An operator never gives an optional: where one is
+                // expected, the result is wrapped after, so the operand is
+                // checked for the type inside.
+                let hint = hint.map(|hint| match self.kind(hint) {
+                    TyKind::Optional(inner) => inner,
+                    _ => hint,
+                });
                 let node = self.expr(operand, hint);
                 // A negative literal is a value, not an operation: it fits
                 // its type or it does not, which the literal's range check
@@ -107,7 +114,7 @@ impl Checker<'_> {
     fn deref(&mut self, expr: ExprId, operand: ExprId) -> TExprId {
         let node = self.expr(operand, None);
         let ty = self.ty_of(node);
-        let to = match self.kind(ty) {
+        let to = match self.known_kind(ty) {
             TyKind::Ref { to, .. } => to,
             TyKind::Raw(to) => {
                 if self.unsafe_depth == 0 {
@@ -263,7 +270,7 @@ impl Checker<'_> {
     fn or_expr(&mut self, expr: ExprId, lhs: ExprId, rhs: ExprId) -> TExprId {
         let left = self.expr(lhs, None);
         let left_ty = self.ty_of(left);
-        match self.kind(left_ty) {
+        match self.known_kind(left_ty) {
             TyKind::Optional(inner) => {
                 let rhs = self.check_expr(rhs, inner);
                 self.node_at(expr, TExprKind::OrElse { lhs: left, rhs }, inner)
@@ -409,7 +416,7 @@ impl Checker<'_> {
     /// Reports an operand whose type is unknown or an error; such an
     /// operand cannot choose an operator.
     fn unknown_operand(&mut self, at: ExprId, ty: TyId) -> bool {
-        match self.kind(ty) {
+        match self.known_kind(ty) {
             TyKind::Error => true,
             TyKind::Var(_, VarKind::Any) => {
                 self.fail(at, SemaErrorKind::TypeAnnotationsNeeded);

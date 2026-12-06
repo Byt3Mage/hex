@@ -369,6 +369,31 @@ impl<T> vec(T) {
     }
 }
 
+// Constructors that copy a value, so only for `Copy` element types.
+impl<T: type(Copy)> vec(T) {
+    /// `n` copies of `x`, with room for exactly them. Traps with code 3
+    /// when `n` is negative.
+    pub fn filled(n: int, x: T): Self {
+        let buf = allocn(n);
+        if n > 0 {
+            buf[0] = x;
+        }
+        // The first `done` slots hold `x`. Each copy repeats them into the
+        // slots after them, doubling `done` until the last copy, which
+        // takes only what is left.
+        var done = 1;
+        while done < n {
+            var count = n - done;
+            if count > done {
+                count = done;
+            }
+            @copy(&mut buf[done..+count], &buf[0..count]);
+            done += count;
+        }
+        vec(T) { buf: buf, len: n }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // string: a `vec(u8)` that always holds valid UTF-8.
 
@@ -380,6 +405,12 @@ impl Move for string {}
 impl string {
     pub fn new(): Self {
         string { bytes: vec::new() }
+    }
+
+    /// An empty string with room for `n` bytes. Traps with code 3 when `n`
+    /// is negative.
+    pub fn with_capacity(n: int): Self {
+        string { bytes: vec::with_capacity(n) }
     }
 
     pub fn from(s: &str): Self {
@@ -543,6 +574,582 @@ impl char {
 }
 
 // ---------------------------------------------------------------------------
+// Formatting
+//
+// `@print`, `@println` and `@format` are expanded by the parser into calls
+// on a `Formatter` made by `@formatter`: `write_str` for each run of text,
+// and `value`, `radix`, `exponent` or `debug` for each `{expr:spec}`.
+
+/// How `{x}` shows a value. The numbers apply the whole spec themselves;
+/// for every other type, `Formatter::value` pads what `fmt` writes, so an
+/// implementation never handles `fill`, `align` or `width`.
+pub trait Format {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec);
+}
+
+/// What follows the `:` of `{x:spec}`.
+pub struct FormatSpec {
+    /// The character that pads to `width`.
+    pub fill: char,
+    pub align: Align,
+    /// The fewest characters the value takes.
+    pub width: int,
+    /// Digits after the decimal point of a float.
+    pub precision: ?int,
+    /// `+`: numbers show a sign when not negative too.
+    pub plus: bool,
+    /// `#`: `0x`, `0b` and `0o` before the radix forms.
+    pub alternate: bool,
+    /// `0`: numbers pad with zeros after the sign and prefix.
+    pub zero: bool,
+    pub kind: FormatKind,
+}
+
+/// Where padding puts a value. `Default` is right for numbers and left for
+/// everything else.
+pub enum Align { Default, Left, Center, Right }
+
+/// The form a spec asks for: no letter, `?`, `x`, `X`, `b`, `o` or `e`.
+pub enum FormatKind { Display, Debug, LowerHex, UpperHex, Binary, Octal, Exponent }
+
+/// The spec of `{x}`: no padding, the value's own form.
+fn plain(): FormatSpec {
+    FormatSpec {
+        fill: ' ',
+        align: Align::Default,
+        width: 0,
+        precision: null,
+        plus: false,
+        alternate: false,
+        zero: false,
+        kind: FormatKind::Display,
+    }
+}
+
+/// Where formatted text goes: the runtime's output, or a string that
+/// `finish` gives back.
+pub struct Formatter {
+    /// The text built, when not writing to the output.
+    text: string,
+    /// Whether text goes to the output.
+    output: bool,
+    /// While measuring, text is counted in `count` and not written.
+    measuring: bool,
+    count: int,
+}
+
+/// A `Formatter` that writes to the output, or that builds a string when
+/// `output` is false.
+#[builtin] pub fn formatter(output: bool): Formatter {
+    Formatter { text: string::new(), output: output, measuring: false, count: 0 }
+}
+
+impl Formatter {
+    /// Adds `s`.
+    pub fn write_str(f: &mut Self, s: &str) {
+        if f.measuring {
+            f.count += char_count(s.as_bytes());
+        } else if f.output {
+            write(s.as_bytes());
+        } else {
+            f.text.push_str(s);
+        }
+    }
+
+    /// Adds `c`.
+    pub fn write_char(f: &mut Self, c: char) {
+        var bytes: [u8; 4] = [0; 4];
+        let n = utf8(c, &mut bytes);
+        f.write_str(str_unchecked(&bytes[0..n]));
+    }
+
+    /// The text built.
+    pub fn finish(f: Self): string {
+        f.text
+    }
+
+    /// `x` with `spec` applied, by its `Format`.
+    pub fn value<T: type(Format)>(f: &mut Self, x: &T, spec: FormatSpec) {
+        comptime if (T is type(Int)) or (T is type(Float)) {
+            Format::fmt(x, f, &spec);
+        } else {
+            if spec.width <= 0 {
+                Format::fmt(x, f, &spec);
+            } else {
+                let marker = f.start_measure();
+                Format::fmt(x, f, &spec);
+                let len = f.end_measure(marker);
+                let after = f.pad_before(&spec, len, false);
+                Format::fmt(x, f, &spec);
+                f.repeat(spec.fill, after);
+            }
+        }
+    }
+
+    /// An integer in the radix `spec.kind` names.
+    pub fn radix<T: type(Int, Format)>(f: &mut Self, x: &T, spec: FormatSpec) {
+        Format::fmt(x, f, &spec);
+    }
+
+    /// A float in exponent form.
+    pub fn exponent<T: type(Float, Format)>(f: &mut Self, x: &T, spec: FormatSpec) {
+        Format::fmt(x, f, &spec);
+    }
+
+    /// The debug output of `x`, padded to `spec.width`.
+    pub fn debug<T>(f: &mut Self, x: &T, spec: FormatSpec) {
+        if spec.width <= 0 {
+            debug_value(f, x, 0);
+        } else {
+            let marker = f.start_measure();
+            debug_value(f, x, 0);
+            let len = f.end_measure(marker);
+            let after = f.pad_before(&spec, len, false);
+            debug_value(f, x, 0);
+            f.repeat(spec.fill, after);
+        }
+    }
+
+    /// A number made of `sign`, `prefix` and `digits`, all ASCII, padded as
+    /// `spec` says.
+    fn number(f: &mut Self, sign: &str, prefix: &str, digits: &str, spec: &FormatSpec) {
+        let len = sign.len() + prefix.len() + digits.len();
+        if spec.zero {
+            f.write_str(sign);
+            f.write_str(prefix);
+            f.repeat('0', spec.width - len);
+            f.write_str(digits);
+        } else {
+            let after = f.pad_before(spec, len, true);
+            f.write_str(sign);
+            f.write_str(prefix);
+            f.write_str(digits);
+            f.repeat(spec.fill, after);
+        }
+    }
+
+    /// Writes the padding before a value `len` characters long and gives
+    /// how much goes after it.
+    fn pad_before(f: &mut Self, spec: &FormatSpec, len: int, numeric: bool): int {
+        let room = spec.width - len;
+        if room <= 0 {
+            return 0;
+        }
+        let align = match spec.align {
+            Align::Default => if numeric { Align::Right } else { Align::Left },
+            Align::Left => Align::Left,
+            Align::Center => Align::Center,
+            Align::Right => Align::Right,
+        };
+        let before = match align {
+            Align::Left => 0,
+            Align::Right => room,
+            _ => room / 2,
+        };
+        f.repeat(spec.fill, before);
+        room - before
+    }
+
+    /// Adds `n` copies of `c`; nothing when `n` is not positive.
+    fn repeat(f: &mut Self, c: char, n: int) {
+        var left = n;
+        while left > 0 {
+            f.write_char(c);
+            left -= 1;
+        }
+    }
+
+    /// Starts counting what is written instead of writing it, and gives what
+    /// `end_measure` needs to go back to how things were. Inside an outer
+    /// measurement, the text measured here is not counted there: only the
+    /// pass that follows is.
+    fn start_measure(f: &mut Self): struct { bool, int } {
+        let marker = .{ f.measuring, f.count };
+        f.measuring = true;
+        f.count = 0;
+        marker
+    }
+
+    /// The characters counted since `start_measure`, which gave `marker`.
+    fn end_measure(f: &mut Self, marker: struct { bool, int }): int {
+        let len = f.count;
+        f.measuring = marker.0;
+        f.count = marker.1;
+        len
+    }
+}
+
+/// The number of characters in valid UTF-8 `b`: every byte that does not
+/// continue a character.
+fn char_count(b: &[u8]): int {
+    var n = 0;
+    for byte in b {
+        if (*byte & 0xC0) != 0x80 {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Encodes `c` as UTF-8 into `out` and gives its length in bytes.
+fn utf8(c: char, out: &mut [u8; 4]): int {
+    let c = c as u32;
+    if c < 0x80 {
+        out[0] = c as u8;
+        1
+    } else if c < 0x800 {
+        out[0] = (0xC0 | (c >> 6)) as u8;
+        out[1] = (0x80 | (c & 0x3F)) as u8;
+        2
+    } else if c < 0x10000 {
+        out[0] = (0xE0 | (c >> 12)) as u8;
+        out[1] = (0x80 | ((c >> 6) & 0x3F)) as u8;
+        out[2] = (0x80 | (c & 0x3F)) as u8;
+        3
+    } else {
+        out[0] = (0xF0 | (c >> 18)) as u8;
+        out[1] = (0x80 | ((c >> 12) & 0x3F)) as u8;
+        out[2] = (0x80 | ((c >> 6) & 0x3F)) as u8;
+        out[3] = (0x80 | (c & 0x3F)) as u8;
+        4
+    }
+}
+
+// The built-in implementations.
+
+impl Format for i8 { fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) { signed(out, spec, *x as i64, 8) } }
+impl Format for i16 { fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) { signed(out, spec, *x as i64, 16) } }
+impl Format for i32 { fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) { signed(out, spec, *x as i64, 32) } }
+impl Format for i64 { fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) { signed(out, spec, *x, 64) } }
+impl Format for u8 { fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) { integer(out, spec, false, *x as u64) } }
+impl Format for u16 { fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) { integer(out, spec, false, *x as u64) } }
+impl Format for u32 { fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) { integer(out, spec, false, *x as u64) } }
+impl Format for u64 { fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) { integer(out, spec, false, *x) } }
+
+impl Format for f32 {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) {
+        float(out, spec, x.to_bits() as u64, 1);
+    }
+}
+
+impl Format for f64 {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) {
+        float(out, spec, x.to_bits(), 0);
+    }
+}
+
+impl Format for bool {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) {
+        out.write_str(if *x { "true" } else { "false" });
+    }
+}
+
+impl Format for char {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) {
+        out.write_char(*x);
+    }
+}
+
+impl Format for str {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) {
+        out.write_str(x);
+    }
+}
+
+impl Format for string {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) {
+        out.write_str(x);
+    }
+}
+
+/// A reference shows what it refers to.
+impl<T: type(Format)> Format for &T {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) {
+        Format::fmt(*x, out, spec);
+    }
+}
+
+impl<T: type(Format)> Format for &mut T {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec) {
+        Format::fmt(*x, out, spec);
+    }
+}
+
+/// A signed integer of `bits` bits. In a radix form it shows its two's
+/// complement at its own width, so -1 as an `i8` is `ff`.
+fn signed(out: &mut Formatter, spec: &FormatSpec, x: i64, bits: u64) {
+    let decimal = match spec.kind {
+        FormatKind::LowerHex | FormatKind::UpperHex | FormatKind::Binary | FormatKind::Octal => false,
+        _ => true,
+    };
+    if decimal {
+        // `@wrappingneg` leaves the most negative value as it is, whose bits
+        // as a `u64` are its magnitude.
+        let magnitude = if x < 0 { @wrappingneg(x) as u64 } else { x as u64 };
+        integer(out, spec, x < 0, magnitude);
+    } else if bits == 64 {
+        integer(out, spec, false, x as u64);
+    } else {
+        integer(out, spec, false, (x as u64) & ((1 << bits) - 1));
+    }
+}
+
+/// An integer of magnitude `value`, negative when `negative`, in the form
+/// `spec.kind` names.
+fn integer(out: &mut Formatter, spec: &FormatSpec, negative: bool, value: u64) {
+    let base: u64 = match spec.kind {
+        FormatKind::LowerHex | FormatKind::UpperHex => 16,
+        FormatKind::Binary => 2,
+        FormatKind::Octal => 8,
+        _ => 10,
+    };
+    let prefix = match spec.kind {
+        FormatKind::LowerHex | FormatKind::UpperHex => "0x",
+        FormatKind::Binary => "0b",
+        FormatKind::Octal => "0o",
+        _ => "",
+    };
+    // Letters for the digits past 9: `a` is 97 and `A` is 65.
+    let letters: u8 = match spec.kind {
+        FormatKind::UpperHex => 55,
+        _ => 87,
+    };
+    // A `u64` has at most 64 binary digits; they are written from the end.
+    var digits: [u8; 64] = [0; 64];
+    var at = 64;
+    var rest = value;
+    loop {
+        at -= 1;
+        let digit = (rest % base) as u8;
+        digits[at] = if digit < 10 { 48 + digit } else { letters + digit };
+        rest = rest / base;
+        if rest == 0 {
+            break;
+        }
+    }
+    let sign = if negative { "-" } else if spec.plus { "+" } else { "" };
+    let prefix = if spec.alternate { prefix } else { "" };
+    out.number(sign, prefix, str_unchecked(&digits[at..64]), spec);
+}
+
+/// A float whose bits are `bits`, an `f32`'s when `flags` is 1, in the
+/// form `spec` asks for. The runtime makes the text.
+fn float(out: &mut Formatter, spec: &FormatSpec, bits: u64, flags: u64) {
+    let flags = match spec.kind {
+        FormatKind::Exponent => flags | 2,
+        _ => flags,
+    };
+    let precision = spec.precision or -1;
+    var small: [u8; 64] = [0; 64];
+    let len = float_text(bits, flags, precision, &mut small);
+    if len <= 64 {
+        float_parts(out, spec, &small[0..len]);
+    } else {
+        // A large value or precision: again, with room for all of it.
+        let large: &mut [u8] = allocn(len);
+        float_text(bits, flags, precision, large);
+        float_parts(out, spec, large);
+    }
+}
+
+/// A float's text, split into its sign and the rest so the spec can pad
+/// between them.
+fn float_parts(out: &mut Formatter, spec: &FormatSpec, text: &[u8]) {
+    if (text.len() > 0) and (text[0] == 45) {
+        out.number("-", "", str_unchecked(&text[1..text.len()]), spec);
+    } else {
+        let sign = if spec.plus { "+" } else { "" };
+        out.number(sign, "", str_unchecked(text), spec);
+    }
+}
+
+// Debug output, written with reflection, so every type has it.
+
+/// How many references deep debug output follows before writing `...`, so
+/// a cycle ends.
+const DEBUG_DEPTH: int = 16;
+
+/// The debug output of `x`, which is `depth` references deep.
+fn debug_value<T>(out: &mut Formatter, x: &T, depth: int) {
+    comptime if (T is type(Int)) or (T is type(Float)) or (T == bool) {
+        Format::fmt(x, out, &plain());
+    } else if T == char {
+        out.write_char('\'');
+        escape(out, *x as u32, 39);
+        out.write_char('\'');
+    } else if (T == str) or (T == string) {
+        quoted(out, x);
+    } else if T == void {
+        out.write_str("{}");
+    } else if is_kind(@typeinfo(T), "struct_type") {
+        debug_struct(out, x, depth);
+    } else if is_kind(@typeinfo(T), "union_type") {
+        debug_union(out, x, depth);
+    } else if is_kind(@typeinfo(T), "enum_type") {
+        out.write_str(@typeinfo(T).enum_type!.name);
+        out.write_char('.');
+        out.write_str(@tagname(x));
+    } else if is_kind(@typeinfo(T), "array_type") or is_kind(@typeinfo(T), "slice_type") or is_kind(@typeinfo(T), "vec_type") {
+        out.write_char('[');
+        var first = true;
+        for item in x {
+            if not first {
+                out.write_str(", ");
+            }
+            first = false;
+            debug_value(out, item, depth);
+        }
+        out.write_char(']');
+    } else if is_kind(@typeinfo(T), "optional_type") {
+        match x {
+            value! => debug_value(out, value, depth),
+            null => out.write_str("null"),
+        }
+    } else if is_kind(@typeinfo(T), "ref_type") {
+        if depth >= DEBUG_DEPTH {
+            out.write_str("...");
+        } else {
+            debug_value(out, *x, depth + 1);
+        }
+    } else if is_kind(@typeinfo(T), "fn_type") {
+        out.write_str("<fn>");
+    } else if is_kind(@typeinfo(T), "raw_type") {
+        out.write_str("<raw>");
+    } else {
+        out.write_str("<any>");
+    }
+}
+
+/// A struct as `Name { a: 1 }`, an anonymous one as `.{ a: 1 }`, a tuple as
+/// `.{ 1, true }` and a closure as `<closure>`.
+fn debug_struct<T>(out: &mut Formatter, x: &T, depth: int) {
+    comptime if starts_with(@typeinfo(T).struct_type!.name, "closure(") {
+        out.write_str("<closure>");
+    } else {
+        let named = not starts_with(@typeinfo(T).struct_type!.name, "struct {");
+        if named {
+            out.write_str(@typeinfo(T).struct_type!.name);
+            out.write_str(" {");
+        } else {
+            out.write_str(".{");
+        }
+        var first = true;
+        comptime for field in @typeinfo(T).struct_type!.fields {
+            out.write_str(if first { " " } else { ", " });
+            first = false;
+            // A tuple's fields are named by their positions, and shown
+            // without them.
+            comptime if not is_digit(field.name.as_bytes()[0]) {
+                out.write_str(field.name);
+                out.write_str(": ");
+            }
+            debug_value(out, &@field(x, field.name), depth);
+        }
+        out.write_str(if first { "}" } else { " }" });
+    }
+}
+
+/// A union as `Name.variant(payload)`, or `Name.variant` for a `void`
+/// variant. A payload that is not `Copy` cannot be read out of the union
+/// here, and shows as `(...)`.
+fn debug_union<T>(out: &mut Formatter, x: &T, depth: int) {
+    // Checked for each union it is used with, which `@tagname` needs.
+    comptime if is_kind(@typeinfo(T), "union_type") {
+        out.write_str(@typeinfo(T).union_type!.name);
+        out.write_char('.');
+        out.write_str(@tagname(x));
+        comptime for field in @typeinfo(T).union_type!.fields {
+            if @tagname(x) == field.name {
+                comptime if is_kind(field.ty, "primitive") and (field.ty.primitive! == Primitive::Void) {
+                } else if @typeof(@field(x, field.name)!) is type(Copy) {
+                    let payload = @field(x, field.name)!;
+                    out.write_char('(');
+                    debug_value(out, &payload, depth);
+                    out.write_char(')');
+                } else {
+                    out.write_str("(...)");
+                }
+            }
+        }
+    }
+}
+
+/// Whether `info` describes a type of the kind `name`, a variant of
+/// `TypeInfo`.
+fn is_kind(info: &TypeInfo, name: &str): bool {
+    @tagname(info) == name
+}
+
+/// Whether `s` begins with `prefix`.
+fn starts_with(s: &str, prefix: &str): bool {
+    let a = s.as_bytes();
+    let b = prefix.as_bytes();
+    if a.len() < b.len() {
+        return false;
+    }
+    var i = 0;
+    while i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `b` is an ASCII digit.
+fn is_digit(b: u8): bool {
+    (b >= 48) and (b <= 57)
+}
+
+/// `s` in double quotes, with its quotes, backslashes and control
+/// characters escaped. Only ASCII bytes are escaped, so the runs between
+/// them stay whole characters.
+fn quoted(out: &mut Formatter, s: &str) {
+    let bytes = s.as_bytes();
+    out.write_char('"');
+    var start = 0;
+    var i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b < 32) or (b == 127) or (b == 34) or (b == 92) {
+            out.write_str(str_unchecked(&bytes[start..i]));
+            escape(out, b as u32, 34);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.write_str(str_unchecked(&bytes[start..bytes.len()]));
+    out.write_char('"');
+}
+
+/// The character `c` as it appears inside quotes of the character `quote`,
+/// 34 for `"` and 39 for `'`: escaped when it is a control character, a
+/// backslash or that quote, and itself otherwise.
+fn escape(out: &mut Formatter, c: u32, quote: u32) {
+    if c == 10 {
+        out.write_str("\\n");
+    } else if c == 13 {
+        out.write_str("\\r");
+    } else if c == 9 {
+        out.write_str("\\t");
+    } else if c == 92 {
+        out.write_str("\\\\");
+    } else if c == quote {
+        out.write_char('\\');
+        out.write_char(char::from_u32(c)!);
+    } else if (c < 32) or (c == 127) {
+        out.write_str("\\u{");
+        var spec = plain();
+        spec.kind = FormatKind::LowerHex;
+        out.radix(&c, spec);
+        out.write_char('}');
+    } else {
+        out.write_char(char::from_u32(c)!);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Builtins, called as `@name(...)`.
 
 /// Builds `value` in a new heap object.
@@ -649,6 +1256,9 @@ impl Empty for string {
 /// primitive.
 trait Int {} // It cannot be implemented here.
 
+/// The float types. Implemented by the compiler for `f32` and `f64`.
+trait Float {} // It cannot be implemented here.
+
 // ---------------------------------------------------------------------------
 // What `vec`, `string` and `str` are built on. None of these is `pub`.
 
@@ -669,6 +1279,15 @@ trait Int {} // It cannot be implemented here.
 
 /// Traps with code 4: a string cut off a character boundary.
 #[intrinsic(char_boundary)] fn char_boundary(): never;
+
+/// Sends `b` to the runtime's output.
+#[intrinsic(write)] fn write(b: &[u8]);
+
+/// The text of the float whose bits are `bits`, as much as fits in `out`,
+/// and its whole length in bytes. `flags` holds 1 for an `f32`'s bits and
+/// 2 for the exponent form; `precision` is the digits after the point, or
+/// negative for the shortest form that reads back as the same value.
+#[intrinsic(float_text)] fn float_text(bits: u64, flags: u64, precision: int, out: &mut [u8]): int;
 
 // ---------------------------------------------------------------------------
 // Reflection

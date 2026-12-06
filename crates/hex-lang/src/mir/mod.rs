@@ -31,6 +31,8 @@
 //! - `lower`: building a body from a checked one (the `mir_body` query).
 //! - `resolve`: which body a call runs, once types are concrete.
 //! - `mono`: every instance and vtable a program needs, from its roots.
+//! - `sized`: values with no size that an instance's arguments make its
+//!   body hold.
 //! - `vtable`: the vtables behind trait objects and the routes through
 //!   them.
 //! - `compare`: `==` and `Ord::cmp` for every type.
@@ -58,6 +60,7 @@ pub mod operand;
 pub mod place;
 pub mod resolve;
 pub mod simplify;
+pub mod sized;
 pub mod stmt;
 pub mod tables;
 pub mod types;
