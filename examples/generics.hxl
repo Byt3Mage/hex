@@ -2,11 +2,11 @@
 // Prints 4233253: 4 ints left, then 22, 132, 50 and 3 from the four parts
 // of `main`.
 
-/// A stack of any element type, built on `vec`.
-struct Stack(T: type) { items: vec(T) }
+/// A stack of any element type, built on `List`.
+struct Stack(T: type) { items: List(T) }
 
 impl<T> Stack(T) {
-    fn new(): Self { Stack(T) { items: vec::new() } }
+    fn new(): Self { Stack(T) { items: List::new() } }
     fn push(s: &mut Self, x: T) { s.items.push(x); }
     fn pop(s: &mut Self): ?T { s.items.pop() }
     fn len(s: &Self): int { s.items.len() }

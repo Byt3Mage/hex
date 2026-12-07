@@ -1,0 +1,136 @@
+// Operators. `a + b` is `Add::add(a, b)` with `b` of type `Rhs`, giving
+// `Output`. The primitives implement these without impls written here: a
+// primitive is its own `Rhs` and `Output`, except that a shift amount may
+// be any integer type.
+
+/// `a + b`
+pub trait Add(Rhs: type) { const Output: type; fn add(a: Self, b: Rhs): Self::Output; }
+/// `a - b`
+pub trait Sub(Rhs: type) { const Output: type; fn sub(a: Self, b: Rhs): Self::Output; }
+/// `a * b`
+pub trait Mul(Rhs: type) { const Output: type; fn mul(a: Self, b: Rhs): Self::Output; }
+/// `a / b`
+pub trait Div(Rhs: type) { const Output: type; fn div(a: Self, b: Rhs): Self::Output; }
+/// `a % b`
+pub trait Rem(Rhs: type) { const Output: type; fn rem(a: Self, b: Rhs): Self::Output; }
+/// `-a`
+pub trait Neg { const Output: type; fn neg(a: Self): Self::Output; }
+/// `a & b`
+pub trait BitAnd(Rhs: type) { const Output: type; fn bit_and(a: Self, b: Rhs): Self::Output; }
+/// `a | b`
+pub trait BitOr(Rhs: type) { const Output: type; fn bit_or(a: Self, b: Rhs): Self::Output; }
+/// `a ^ b`
+pub trait BitXor(Rhs: type) { const Output: type; fn bit_xor(a: Self, b: Rhs): Self::Output; }
+/// `~a`
+pub trait BitNot { const Output: type; fn bit_not(a: Self): Self::Output; }
+/// `a << b`
+pub trait Shl(Rhs: type) { const Output: type; fn shl(a: Self, b: Rhs): Self::Output; }
+/// `a >> b`
+pub trait Shr(Rhs: type) { const Output: type; fn shr(a: Self, b: Rhs): Self::Output; }
+
+// ---------------------------------------------------------------------------
+// Indexing. Arrays and slices are indexed by the compiler; every other
+// type through these traits, or through `Deref` when it has no `Index`.
+// `a[i]` is always a place.
+
+/// `a[i]`: the place `*Index::index(&a, i)`. Read, it is copied; a value
+/// that is `Move` is taken out with `@take` or `@replace`, as behind any
+/// reference.
+pub trait Index(I: type) {
+    const Output: type;
+    fn index(x: &Self, i: I): &Self::Output;
+}
+
+/// `a[i]` where the place is assigned to, borrowed `&mut`, or passed as a
+/// `&mut` receiver: `*IndexMut::index_mut(&mut a, i)`.
+pub trait IndexMut(I: type) is type(Index(I)) {
+    fn index_mut(x: &mut Self, i: I): &mut Self::Output;
+}
+
+// ---------------------------------------------------------------------------
+// Dereferencing: a type that stands for another, as `List(T)` stands for
+// `[T]`. A `&Self` coerces to `&Self::Target` where that is expected, and
+// indexing, slicing, `for` and method calls look through it.
+
+/// `&x` as a `&Self::Target`.
+pub trait Deref {
+    const Target: type;
+    fn deref(x: &Self): &Self::Target;
+}
+
+/// `&mut x` as a `&mut Self::Target`, used where the target is written or
+/// borrowed `&mut`.
+pub trait DerefMut is type(Deref) {
+    fn deref_mut(x: &mut Self): &mut Self::Target;
+}
+
+// ---------------------------------------------------------------------------
+// Errors: `try` and `catch`
+
+/// What `Try::branch` decides: carry on with a value, or leave with a residual.
+pub union ControlFlow(C: type, B: type) { pub proceed: C, pub exit: B }
+
+/// `try e` and `e catch handler`.
+pub trait Try {
+    const Output: type;
+    const Residual: type;
+    fn branch(x: Self): ControlFlow(Self::Output, Self::Residual);
+}
+
+/// Builds the return value of a function from the residual that `try` left with.
+pub trait FromResidual(R: type) {
+    fn from_residual(r: R): Self;
+}
+
+/// Conversion from `T`, used by `FromResidual` impls to convert error payloads.
+pub trait From(T: type) {
+    fn from(x: T): Self;
+}
+
+/// `try opt` continues with the value, or returns `null` from a function
+/// that returns an optional.
+impl<T> Try for ?T {
+    const Output: type = T;
+    const Residual: type = ?never;
+    fn branch(x: Self): ControlFlow(T, ?never) {
+        match x {
+            v! => .{ proceed: v },
+            null => .{ exit: null },
+        }
+    }
+}
+
+impl<U> FromResidual(?never) for ?U {
+    fn from_residual(r: ?never): Self { null }
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+
+/// `f(args)` on a value. `type(fn(A, B): R)` is `type(Call(struct { A, B }))`
+/// with `Output` equal to `R`.
+pub trait Call(Args: type) {
+    const Output: type;
+    fn call(f: &Self, args: Args): Self::Output;
+}
+
+// ---------------------------------------------------------------------------
+// Ranges
+
+/// `start..end`, excluding `end`.
+pub struct Range(T: type) { pub start: T, pub end: T }
+
+/// `start..=end`, including `end`.
+pub struct RangeInclusive(T: type) { pub start: T, pub end: T }
+
+/// `start..`, with no end.
+pub struct RangeFrom(T: type) { pub start: T }
+
+/// `..end`, excluding `end`.
+pub struct RangeTo(T: type) { pub end: T }
+
+/// `..=end`, including `end`.
+pub struct RangeToInclusive(T: type) { pub end: T }
+
+/// `..`, every index.
+pub struct RangeFull {}

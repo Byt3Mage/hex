@@ -436,6 +436,9 @@ impl Collector<'_> {
                 }
             }
             ItemKind::Const(decl) => {
+                for param in ast.list(decl.params) {
+                    self.walk_expr(ast, ctx, param.ty);
+                }
                 self.walk_opt(ast, ctx, decl.ty);
                 self.walk_opt(ast, ctx, decl.value);
             }
@@ -512,7 +515,7 @@ impl Collector<'_> {
                     self.walk_opt(ast, inner, ty);
                     self.walk_opt(ast, inner, value);
                 }
-                StmtKind::Expr { expr, .. } => self.walk_expr(ast, inner, expr),
+                StmtKind::Expr { expr, .. } | StmtKind::Defer(expr) => self.walk_expr(ast, inner, expr),
                 StmtKind::Item(_) => {}
             }
         }

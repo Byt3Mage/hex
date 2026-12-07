@@ -6,8 +6,9 @@ use super::Checker;
 use crate::{
     resolve::{DefId, DefKind, Res},
     sema::{
+        alias::Alias,
         errors::SemaErrorKind,
-        items::AdtKind,
+        items::{self, AdtKind},
         subst::Subst,
         tables::operators,
         thir::{FieldInit as TFieldInit, TExprId, TExprKind},
@@ -27,7 +28,7 @@ pub(super) struct Layout {
 
 impl Checker<'_> {
     /// The type a struct literal, pattern or path names, as in `P { ... }`
-    /// or `vec::new`. A generic type named without arguments, as in
+    /// or `List::new`. A generic type named without arguments, as in
     /// `Pair { a: 1, b: 2 }`, gets fresh variables for them.
     pub(super) fn named_type(&mut self, expr: ExprId) -> TyId {
         let ast = self.ast();
@@ -39,6 +40,26 @@ impl Checker<'_> {
                 let args = self.fresh_args(def);
                 let args = self.db.types.intern_list(&args);
                 self.intern(TyKind::Named { def, args })
+            }
+            // A transparent constant without arguments, as in `Map::new()`,
+            // takes variables for its parameters, as a generic type does.
+            Some(&Res::Def(def))
+                if bare && (self.db.def(def).kind == DefKind::Const) && !self.db.generics(def).params.is_empty() =>
+            {
+                match self.db.alias(def) {
+                    Some(Alias::Transparent(value)) => {
+                        let args = self.fresh_args(def);
+                        let args = self.db.types.intern_list(&args);
+                        Subst::of_params(&self.db.types, def, args).ty(self.db, value)
+                    }
+                    _ => {
+                        let name = self.text(expr);
+                        let expected = self.db.generics(def).params.len();
+                        let span = self.span(expr);
+                        self.error(span, SemaErrorKind::ParamConstWithoutArgs { name, expected });
+                        TyId::ERROR
+                    }
+                }
             }
             _ => self.lower_ty(expr),
         }
@@ -112,18 +133,29 @@ impl Checker<'_> {
         hint: Option<TyId>,
     ) -> TExprId {
         // With no type given or expected, a literal of positional values
-        // is a tuple of their types.
+        // is a tuple of their types, and any other waits for the code after
+        // it to decide its type (see `later`).
+        // An optional is filled by its value, as in `let p: ?Point = .{ ... }`,
+        // which the coercion to the optional then wraps.
+        let hint = hint.map(|hint| match self.known_kind(hint) {
+            TyKind::Optional(inner) => inner,
+            _ => hint,
+        });
         let expected = hint.filter(|&hint| !matches!(self.known_kind(hint), TyKind::Var(_, VarKind::Any)));
         let target = match (ty, expected) {
             (Some(ty), _) => self.named_type(ty),
             (None, Some(hint)) => self.shallow(hint),
             (None, None) if Self::is_tuple(inits) => return self.tuple_lit(expr, inits),
-            (None, None) => {
-                self.check_loosely(inits);
-                return self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded);
-            }
+            (None, None) => return self.defer_literal(expr),
         };
         let span = self.span(expr);
+        // Only a library's Rust code makes a resource (spec 12.3).
+        let resolved = self.resolved(target);
+        if items::is_resource(self.db, resolved) {
+            self.check_loosely(inits);
+            let name = self.show(resolved);
+            return self.fail(expr, SemaErrorKind::ResourceLiteral { name });
+        }
         let Some(layout) = self.layout(span, target) else {
             self.check_loosely(inits);
             return self.error_node(span);
@@ -296,7 +328,7 @@ impl Checker<'_> {
 
     /// Checks the values of a literal whose type is unknown, so their own
     /// errors are still found.
-    fn check_loosely(&mut self, inits: &[FieldInit]) {
+    pub(super) fn check_loosely(&mut self, inits: &[FieldInit]) {
         for init in inits {
             let (FieldInit::Named { value, .. } | FieldInit::Positional(value)) = *init;
             self.expr(value, None);

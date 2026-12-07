@@ -22,16 +22,17 @@
 //! - `manifest`: reading a package's manifest.
 //! - `load`: finding every package of the program and registering it.
 //! - `run`: compiling, linking and running `main`.
-//! - `host`: the host functions programs can declare, such as `sleep`.
+//! - `time`: the library `time`, which every program can use, such as
+//!   `time::sleep`.
 //! - `crash`: panics in `hex` reported as internal compiler errors.
 
 mod crash;
-mod host;
 mod load;
 mod manifest;
 mod run;
 #[cfg(test)]
 mod tests;
+mod time;
 
 use std::{
     io::Write,
@@ -43,6 +44,7 @@ use hex_runtime::Output;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
     let (run, path): (fn(&Path, Output) -> _, &String) = match args.as_slice() {
         [path] => (run::program, path),
         [flag, path] if flag == "--comptime" => (run::at_compile_time, path),

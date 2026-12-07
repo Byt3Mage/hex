@@ -1,7 +1,7 @@
 //! Type inference for one body: inference variables and unification.
 //!
 //! When the checker meets a type it does not know yet, such as the type of
-//! `let x = vec::new();`, it makes a variable for it. `unify` records that
+//! `let x = List::new();`, it makes a variable for it. `unify` records that
 //! two types must be equal, binding variables as it goes, and `resolve`
 //! gives a type with every bound variable replaced. Inference is plain
 //! Hindley–Milner without let-generalisation: a variable stands for one

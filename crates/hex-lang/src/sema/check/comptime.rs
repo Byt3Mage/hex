@@ -94,7 +94,7 @@ impl Checker<'_> {
                                 self.env_names(part, in_typeof, out);
                             }
                         }
-                        StmtKind::Expr { expr, .. } => self.env_names(expr, in_typeof, out),
+                        StmtKind::Expr { expr, .. } | StmtKind::Defer(expr) => self.env_names(expr, in_typeof, out),
                         StmtKind::Item(_) => {}
                     }
                 }

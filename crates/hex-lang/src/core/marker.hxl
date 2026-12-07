@@ -1,0 +1,28 @@
+// What values can do: `Copy`, `Move`, and `Empty`.
+
+/// Types whose values can only be moved, never copied, such as `List(T)`.
+/// Implemented with an empty impl: `impl Move for Token {}`.
+pub trait Move {}
+
+/// Types whose values are copied when used: every type that is not `Move`
+/// and contains nothing `Move`. Computed by the compiler; it cannot be
+/// implemented.
+pub trait Copy {}
+
+/// Types with an empty value, which `@take` leaves behind. Any type can
+/// implement it; a union usually gives its idle variant.
+pub trait Empty {
+    fn empty(): Self;
+}
+
+impl<T> Empty for ?T {
+    fn empty(): Self { null }
+}
+
+impl<T> Empty for List(T) {
+    fn empty(): Self { List::new() }
+}
+
+impl Empty for String {
+    fn empty(): Self { String::new() }
+}

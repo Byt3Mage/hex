@@ -5,8 +5,8 @@
 //! (`@tagname` also names a plain enum's variant) through any number of
 //! references.
 //!
-//! Each is declared in `core.hxl` with `#[builtin] #[special(name)]`, so
-//! every builtin is listed in one place. The checker handles each row in
+//! Each is declared in `core/builtins.hxl` with
+//! `#[builtin] #[special(name)]`, so every builtin is listed in one place. The checker handles each row in
 //! `sema::check::special`, and MIR lowering in `mir::lower::special`; the
 //! arguments are never checked against the declaration. The declaration
 //! still writes what a signature can say, for readers and tools: each
@@ -17,7 +17,8 @@
 
 //! # How to add a special builtin
 //!
-//! 1. Declare it in `core.hxl` as `#[builtin] #[special(my_name)] pub fn
+//! 1. Declare it in `core/builtins.hxl`, and bind it in `core.hxl`, as
+//!    `#[builtin] #[special(my_name)] pub fn
 //!    my_name<T>(val: T): R;` with a doc comment saying what it does,
 //!    writing the parameters and the result type as far as a signature can
 //!    say them.
@@ -57,7 +58,7 @@ mod tests {
     use super::*;
     use crate::sema::test_support::{app, core};
 
-    /// Every row is declared in `core.hxl` as a builtin of the same name
+    /// Every row is bound in `core` as a builtin of the same name
     /// marked with that row, and no row is listed twice.
     #[test]
     fn every_row_is_declared_in_core() {

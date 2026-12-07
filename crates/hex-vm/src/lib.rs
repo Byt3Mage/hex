@@ -21,7 +21,7 @@ mod verify;
 mod tests;
 
 pub use error::*;
-pub use host::{Ctx, Flow, Host, NativeFn, Syscode};
+pub use host::{Ctx, Flow, Host, NativeFn, SyscallInfo, Syscalls, Syscode};
 pub use instruction::*;
 pub use program::*;
 pub use value::{AsWord, word};
@@ -112,9 +112,6 @@ where
     frame_top: usize,
     curr_frame: Frame,
     budget: B,
-    /// Set when a tail call to a host function suspended. The current frame
-    /// has then logically returned; the next `run` pops it before executing.
-    pending_return: bool,
 }
 
 impl<R: AsRef<[word]> + AsMut<[word]>, F: AsRef<[Frame]> + AsMut<[Frame]>, B: Budget> VM<R, F, B> {
@@ -125,7 +122,6 @@ impl<R: AsRef<[word]> + AsMut<[word]>, F: AsRef<[Frame]> + AsMut<[Frame]>, B: Bu
             frame_top: 0,
             curr_frame: Frame::default(),
             budget,
-            pending_return: false,
         }
     }
 
@@ -162,14 +158,12 @@ impl<R: AsRef<[word]> + AsMut<[word]>, F: AsRef<[Frame]> + AsMut<[Frame]>, B: Bu
 
         self.frame_top = 0;
         self.curr_frame = Frame { pc: entry_pc, base: 0, id: function, module };
-        self.pending_return = false;
         Ok(())
     }
 
     #[inline(always)]
     pub fn reset(&mut self) {
         self.frame_top = 0;
-        self.pending_return = false;
         self.curr_frame = Frame::default();
     }
 
@@ -207,7 +201,6 @@ impl<R: AsRef<[word]> + AsMut<[word]>, F: AsRef<[Frame]> + AsMut<[Frame]>, B: Bu
             frame_top: &mut self.frame_top,
             curr_frame: &mut self.curr_frame,
             budget: &mut self.budget,
-            pending_return: &mut self.pending_return,
         }
     }
 }
@@ -218,7 +211,6 @@ pub struct Runner<'a, B: Budget> {
     pub frame_top: &'a mut usize,
     pub curr_frame: &'a mut Frame,
     pub budget: &'a mut B,
-    pub pending_return: &'a mut bool,
 }
 
 impl<'a, B: Budget> Runner<'a, B> {
@@ -258,19 +250,11 @@ pub fn run<B: Budget, H: Host>(
     host: &mut H,
     memory: &mut [u8],
 ) -> Result<RunOutcome<H::Suspend>, Error> {
-    // A tail call to a host function suspended last time: complete its return.
-    if core::mem::take(vm.pending_return) {
-        if *vm.frame_top == 0 {
-            return Ok(RunOutcome::Completed);
-        }
-        *vm.frame_top -= 1;
-        *vm.curr_frame = vm.frames[*vm.frame_top];
-    }
-
-    // The module owning the current frame, and its instruction stream.
-    // Reloaded only when control crosses into a different module.
+    // The module owning the current frame, its instruction stream and its
+    // syscodes. Reloaded only when control crosses into a different module.
     let mut module = set.module(vm.curr_frame.module)?;
     let mut instructions: &[Instruction] = module.instructions();
+    let mut syscodes: &[Syscode] = set.syscodes(vm.curr_frame.module)?;
 
     while vm.curr_frame.pc < instructions.len() {
         // pc of the instruction being executed.
@@ -278,11 +262,13 @@ pub fn run<B: Budget, H: Host>(
         let i = instructions[here];
         vm.curr_frame.pc += 1;
 
-        // Reload `module` and `instructions` from the current frame's module.
+        // Reload `module`, `instructions` and `syscodes` from the current
+        // frame's module.
         macro_rules! sync_module {
             () => {{
                 module = set.module(vm.curr_frame.module)?;
                 instructions = module.instructions();
+                syscodes = set.syscodes(vm.curr_frame.module)?;
             }};
         }
 
@@ -447,7 +433,7 @@ pub fn run<B: Budget, H: Host>(
                 let f: &Function = $func;
                 match f.ty {
                     FnType::Hxvm { .. } => f.nreg as usize,
-                    FnType::Host { .. } | FnType::Native { .. } | FnType::Extern { .. } => f.narg.max(f.nret) as usize,
+                    FnType::Native { .. } | FnType::Extern { .. } => f.narg.max(f.nret) as usize,
                 }
             }};
         }
@@ -474,16 +460,6 @@ pub fn run<B: Budget, H: Host>(
                         });
                         if callee_mod != from {
                             sync_module!();
-                        }
-                    }
-                    FnType::Host { syscode } => {
-                        match host.syscall(
-                            syscode,
-                            Ctx::new(vm.registers, memory, base, func.narg, func.nret),
-                        )? {
-                            Flow::Continue => {}
-                            Flow::Suspend(v) => return Ok(RunOutcome::Suspended(v)),
-                            Flow::Trap(f) => trap!(f),
                         }
                     }
                     FnType::Native { ptr } => match ptr(Ctx::new(vm.registers, memory, base, func.narg, func.nret)) {
@@ -515,21 +491,6 @@ pub fn run<B: Budget, H: Host>(
                         vm.curr_frame.module = callee_mod;
                         if callee_mod != from {
                             sync_module!();
-                        }
-                    }
-                    FnType::Host { syscode } => {
-                        match host.syscall(
-                            syscode,
-                            Ctx::new(vm.registers, memory, base, func.narg, func.nret),
-                        )? {
-                            Flow::Continue => pop_frame!(RunOutcome::Completed),
-                            Flow::Suspend(v) => {
-                                // The tail call replaced this frame, so resuming
-                                // must return from it rather than continue in it.
-                                *vm.pending_return = true;
-                                return Ok(RunOutcome::Suspended(v));
-                            }
-                            Flow::Trap(f) => trap!(f),
                         }
                     }
                     FnType::Native { ptr } => match ptr(Ctx::new(vm.registers, memory, base, func.narg, func.nret)) {
@@ -932,6 +893,25 @@ pub fn run<B: Budget, H: Host>(
             Opcode::TCALLR => {
                 let (mid, fid) = unpack_fn_ref(vm.get_reg::<word>(inst::b(i)));
                 call!(mid, fid, tail)
+            }
+
+            // Syscall: the host answers it in the window at register a, with b
+            // arguments and c returns. A suspended syscall resumes at the next
+            // instruction, with the host having written its returns.
+            Opcode::SYSCALL => {
+                charge!();
+                let index = instructions[vm.curr_frame.pc] as usize;
+                vm.curr_frame.pc += 1;
+                let (narg, nret) = (inst::b(i), inst::c(i));
+                let base = vm.curr_frame.base + (inst::a(i) as usize);
+                if (base + (narg.max(nret) as usize)) > vm.registers.len() {
+                    trap!(Trap::StackOverflow);
+                }
+                match host.syscall(syscodes[index], Ctx::new(vm.registers, memory, base, narg, nret))? {
+                    Flow::Continue => {}
+                    Flow::Suspend(v) => return Ok(RunOutcome::Suspended(v)),
+                    Flow::Trap(f) => trap!(f),
+                }
             }
 
             // Function reference: resolved through imports so the reference

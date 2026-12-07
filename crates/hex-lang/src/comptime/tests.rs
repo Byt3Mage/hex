@@ -7,16 +7,22 @@ use super::{
     memory::word,
 };
 use crate::{
+    db::Db,
     mir::{
         Trap,
         instance::{Instance, Item},
     },
-    sema::test_support::{app, item},
+    resolve::PackageId,
+    sema::test_support::{app, item, library},
 };
 
 /// Runs `probe` in `src`, which must compile, under the given step limit.
 fn run_limited(src: &str, steps: u64) -> Result<Vec<u8>, ComptimeError> {
-    let (mut db, package) = app(src);
+    run_in(app(src), src, steps)
+}
+
+/// Runs `probe` in `package`, whose root file is `src`.
+fn run_in((mut db, package): (Db, PackageId), src: &str, steps: u64) -> Result<Vec<u8>, ComptimeError> {
     let errors: Vec<String> = db.diagnostics(package).iter().map(|d| d.kind.to_string()).collect();
     assert_eq!(errors, Vec::<String>::new(), "{src}");
     let def = item(&mut db, package, "probe");
@@ -98,11 +104,11 @@ fn for_loops_visit_what_they_were_given() {
         error("fn probe(): int { let a: u8 = 254; var n = 0; for x in a.. { n += 1; } n }"),
         ComptimeErrorKind::Trap(Trap::Overflow)
     );
-    // Elements behind a reference are taken once: a `vec` that grows in
+    // Elements behind a reference are taken once: a `List` that grows in
     // the loop is not revisited, and `&mut` elements change in place.
     assert_eq!(
         int("fn probe(): int {
-                 var v: vec(int) = vec::new();
+                 var v: List(int) = List::new();
                  v.push(1);
                  v.push(2);
                  for x in &v { v.push(*x); }
@@ -192,7 +198,7 @@ fn structs_unions_and_optionals() {
 fn vecs_grow_by_the_rule() {
     assert_eq!(
         int("fn probe(): int {
-                 var v: vec(int) = vec::new();
+                 var v: List(int) = List::new();
                  for i in 0..5 { v.push(i); }
                  v.insert(0, 10);
                  let r = v.remove(2);
@@ -202,25 +208,27 @@ fn vecs_grow_by_the_rule() {
         48_000 + 100 + 40 + 10
     );
     assert_eq!(
-        int("fn probe(): int { var v: vec(u8) = vec::with_capacity(3); v.push(1); v.reserve(10); v.capacity() }"),
+        int("fn probe(): int { var v: List(u8) = List::with_capacity(3); v.push(1); v.reserve(10); v.capacity() }"),
         11
     );
     assert_eq!(
         int(
-            "fn probe(): int { var v: vec(int) = vec::new(); v.push(1); v.shrink_to_fit(); var w: vec(int) = vec::new(); w.push(2); w.push(3); v.append(&mut w); v.len() * 10 + w.len() }"
+            "fn probe(): int { var v: List(int) = List::new(); v.push(1); v.shrink_to_fit(); var w: List(int) = List::new(); w.push(2); w.push(3); v.append(&mut w); v.len() * 10 + w.len() }"
         ),
         30
     );
     assert_eq!(
-        int("struct E {} fn probe(): int { var v: vec(E) = vec::new(); v.push(E {}); v.push(E {}); v.pop(); v.len() }"),
+        int(
+            "struct E {} fn probe(): int { var v: List(E) = List::new(); v.push(E {}); v.push(E {}); v.pop(); v.len() }"
+        ),
         1
     );
     assert_eq!(
-        error("fn probe(): int { var v: vec(int) = vec::new(); v.push(1); v.remove(1) }"),
+        error("fn probe(): int { var v: List(int) = List::new(); v.push(1); v.remove(1) }"),
         ComptimeErrorKind::Trap(Trap::OutOfBounds)
     );
     assert_eq!(
-        error("fn probe(): int { var v: vec(int) = vec::with_capacity(0 - 1); v.len() }"),
+        error("fn probe(): int { var v: List(int) = List::with_capacity(0 - 1); v.len() }"),
         ComptimeErrorKind::Trap(Trap::OutOfBounds)
     );
 }
@@ -228,19 +236,19 @@ fn vecs_grow_by_the_rule() {
 #[test]
 fn vecs_filled_with_copies() {
     assert_eq!(
-        int("fn probe(): int { let v = vec::filled(7, 4); var t = 0; for x in &v { t += *x; } (v.len() * 100) + t }"),
+        int("fn probe(): int { let v = List::filled(7, 4); var t = 0; for x in &v { t += *x; } (v.len() * 100) + t }"),
         728
     );
-    assert_eq!(int("fn probe(): int { vec::filled(0, true).len() }"), 0);
+    assert_eq!(int("fn probe(): int { List::filled(0, true).len() }"), 0);
     assert_eq!(
-        error("fn probe(): int { vec::filled(0 - 1, 1).len() }"),
+        error("fn probe(): int { List::filled(0 - 1, 1).len() }"),
         ComptimeErrorKind::Trap(Trap::OutOfBounds)
     );
     // More than the evaluation may allocate, even past what `u64` counts in
     // bytes, runs out of memory. Found by the fuzzer.
     for n in ["1000000000", "9223372036854775807"] {
         assert_eq!(
-            error(&format!("fn probe(): int {{ vec::filled({n}, 1).len() }}")),
+            error(&format!("fn probe(): int {{ List::filled({n}, 1).len() }}")),
             ComptimeErrorKind::Trap(Trap::OutOfMemory),
             "{n}"
         );
@@ -251,7 +259,7 @@ fn vecs_filled_with_copies() {
 fn vecs_come_from_arrays_and_become_slices() {
     assert_eq!(
         int("fn probe(): int {
-                 var v = vec::from([1, 2, 3]);
+                 var v = List::from([1, 2, 3]);
                  v.push(4);
                  let s = v.into_slice();
                  (s.len() * 100) + (s[0] * 10) + s[3]
@@ -276,16 +284,16 @@ fn vecs_come_from_arrays_and_become_slices() {
 #[test]
 fn strings_and_strs() {
     assert_eq!(
-        int("fn probe(): int { var s = string::from(\"ab\"); s.push('é'); s.push_str(\"cd\"); s.len() }"),
+        int("fn probe(): int { var s = String::from(\"ab\"); s.push('é'); s.push_str(\"cd\"); s.len() }"),
         6
     );
     assert_eq!(
-        int("fn probe(): int { let s = string::from(\"hi\"); if s.as_str() == \"hi\" { 1 } else { 0 } }"),
+        int("fn probe(): int { let s = String::from(\"hi\"); if s.as_str() == \"hi\" { 1 } else { 0 } }"),
         1
     );
     assert_eq!(int("fn probe(): int { if \"abc\" < \"abd\" { 1 } else { 0 } }"), 1);
     assert_eq!(
-        error("fn probe(): int { var s = string::from(\"é\"); s.truncate(1); 0 }"),
+        error("fn probe(): int { var s = String::from(\"é\"); s.truncate(1); 0 }"),
         ComptimeErrorKind::Trap(Trap::CharBoundary)
     );
     assert_eq!(
@@ -337,7 +345,7 @@ fn constants_and_reflection() {
              fn probe(): int { let x: i16 = 1; let a: &any(Show) = &x; match a.type_info().primitive { null => 0, _ => 1 } }"),
         1
     );
-    assert_eq!(int("fn probe(): int { @typename(vec(int)).len() }"), 8);
+    assert_eq!(int("fn probe(): int { @typename(List(int)).len() }"), 9);
     assert_eq!(
         int("trait Show { fn show(s: &Self): int; }
              impl Show for i16 { fn show(s: &Self): int { 0 } }
@@ -466,9 +474,10 @@ fn comptime_arguments_must_not_need_run_time_values() {
 #[test]
 fn what_cannot_run_is_refused() {
     let refused = |what: &str| ComptimeErrorKind::NotAtCompileTime { what: what.to_string() };
+    let src = "#[syscall] fn now(): int; fn probe(): int { now() }";
     assert_eq!(
-        error("#[host] fn now(): int; fn probe(): int { now() }"),
-        refused("the host function `now`")
+        run_in(library(src), src, 100_000).map_err(|e| e.kind),
+        Err(refused("the syscall `lib::now`"))
     );
     assert_eq!(
         error("fn probe(): int { let x: int = 1; unsafe { let p = &x as *raw int; *p } }"),
@@ -498,7 +507,7 @@ fn sizeof_and_alignof_give_the_layout() {
         int("fn size<T>(): int { @sizeof(T) } fn probe(): int { size<u32>() }"),
         4
     );
-    assert_eq!(int("fn probe(): int { @typename(vec(int)).len() }"), 8);
+    assert_eq!(int("fn probe(): int { @typename(List(int)).len() }"), 9);
 }
 
 #[test]

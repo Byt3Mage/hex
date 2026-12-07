@@ -22,13 +22,9 @@ use crate::sema::tables::intrinsics::Intrinsic;
 pub fn stores(which: Intrinsic) -> &'static [usize] {
     match which {
         Intrinsic::Alloc => &[0],
-        Intrinsic::Replace => &[1],
-        Intrinsic::Swap => &[0, 1],
         // The elements behind `src` are copied to wherever `dst` refers.
         Intrinsic::Copy => &[1],
-        Intrinsic::Vec
-        | Intrinsic::String
-        | Intrinsic::WrappingAdd
+        Intrinsic::WrappingAdd
         | Intrinsic::WrappingSub
         | Intrinsic::WrappingMul
         | Intrinsic::WrappingNeg
@@ -41,20 +37,13 @@ pub fn stores(which: Intrinsic) -> &'static [usize] {
         | Intrinsic::AnyMut
         | Intrinsic::AllocN
         | Intrinsic::Read
-        | Intrinsic::StrUnchecked
+        | Intrinsic::Bitcast
+        | Intrinsic::Overflow
         | Intrinsic::OutOfBounds
         | Intrinsic::CharBoundary
+        | Intrinsic::MissingKey
         | Intrinsic::SliceLen
-        | Intrinsic::VecLen
-        | Intrinsic::VecCapacity
-        | Intrinsic::VecIsEmpty
-        | Intrinsic::StringLen
-        | Intrinsic::StrLen
-        | Intrinsic::StrAsBytes
-        | Intrinsic::F32ToBits
-        | Intrinsic::F64ToBits
-        | Intrinsic::CharFromU32
-        | Intrinsic::Write
-        | Intrinsic::FloatText => &[],
+        | Intrinsic::GetUnchecked
+        | Intrinsic::GetUncheckedMut => &[],
     }
 }

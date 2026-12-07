@@ -246,7 +246,7 @@ pub fn signature(db: &mut Db, id: InstanceId) -> (Box<[TyId]>, TyId) {
     }
 }
 
-/// The instance as text, such as `vec(i64)::push`, `max<f64>` or
+/// The instance as text, such as `List(i64)::push`, `max<f64>` or
 /// `main::closure#12`, for MIR text and messages.
 pub fn show(db: &mut Db, id: InstanceId) -> String {
     let instance = db.instances.get(id);
@@ -327,6 +327,9 @@ pub fn check(db: &mut Db, id: InstanceId, at: Option<(FileId, Span)>) -> Problem
     }
     if inside.is_empty() && !matches!(instance.item, Item::Glue(..)) {
         inside = super::sized::failures(db, &instance, &typed);
+    }
+    if inside.is_empty() && !matches!(instance.item, Item::Glue(..)) {
+        inside = super::bitcast::failures(db, &instance, &typed);
     }
     if inside.is_empty() && !matches!(instance.item, Item::Glue(..)) {
         let owner = instance.owner().expect("only glue has no owner");

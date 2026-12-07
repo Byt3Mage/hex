@@ -12,6 +12,7 @@ use crate::{
         exhaust,
         infer::Infer,
         items, predicates,
+        subst::Subst,
         thir::{Callee, ConstRef, TExprId, TExprKind, TPatId, Thir},
         traits::{self, Answer, Source},
         ty::{Arg, Fold, List, PolyId, Prim, TyId, TyKind, Types, fold_kind},
@@ -20,10 +21,12 @@ use crate::{
 };
 
 impl Checker<'_> {
-    /// Finishes the body: decides what is left, gives literals their
+    /// Finishes the body: checks the deferred closures and literals, decides
+    /// what is left, gives literals their
     /// default types, checks literal ranges and exhaustiveness, and resolves
     /// every type in the tree.
     pub(super) fn finish(mut self) -> Thir {
+        self.check_later();
         self.settle(false);
         self.infer.apply_defaults(&mut self.db.types);
         self.settle(true);
@@ -203,7 +206,8 @@ impl Checker<'_> {
             found: false,
         };
         let ty = fold.fold_ty(ty);
-        (ty, !fold.found)
+        let found = fold.found;
+        (Subst::normalize(self.db, ty), !found)
     }
 
     fn finalize_args(&mut self, args: List<Arg>) -> List<Arg> {
@@ -234,7 +238,7 @@ impl Checker<'_> {
 
     fn finalize_const(&mut self, constant: ConstRef) -> ConstRef {
         match constant {
-            ConstRef::Impl { def, args } => ConstRef::Impl { def, args: self.finalize_args(args) },
+            ConstRef::Item { def, args } => ConstRef::Item { def, args: self.finalize_args(args) },
             ConstRef::Trait { item, self_ty, trait_args } => ConstRef::Trait {
                 item,
                 self_ty: self.finalize(self_ty).0,

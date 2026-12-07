@@ -1,7 +1,7 @@
 //! Helpers shared by the tests that run compiled programs: compiling
 //! packages written in strings, and running an export on the runtime.
 
-use hex_runtime::{Config, Error, Runtime, host::HostModule};
+use hex_runtime::{Config, Error, Runtime, library::Libraries};
 use hex_vm::word;
 
 use super::{Package, compile, entry, render};
@@ -51,10 +51,11 @@ pub fn database(files: &[(&str, &str)]) -> Db {
 /// first `nret` result words or the runtime's error. Memory is small, so
 /// programs that allocate run the collector many times.
 pub fn run(package: &Package, module: &str, function: &str, args: &[word], nret: usize) -> Result<Vec<word>, Error> {
+    let libraries = Libraries::<()>::default();
     let program = package.program();
-    let modules = program.link(&[]).unwrap_or_else(|err| panic!("{err}"));
+    let modules = program.link(&libraries).unwrap_or_else(|err| panic!("{err}"));
     let config = Config { memory_size: 1 << 20, ..Config::default() };
-    let mut runtime = Runtime::new(modules.view(), config, &package.shapes, &HostModule::<()>::new())?;
+    let mut runtime = Runtime::new(modules.view(), config, &package.shapes, &libraries)?;
     let (module, function) = entry(modules.view(), module, function).expect("the function is exported");
     runtime.execute(&mut (), module, function, args)?;
     Ok(runtime.results(nret).to_vec())
@@ -62,8 +63,9 @@ pub fn run(package: &Package, module: &str, function: &str, args: &[word], nret:
 
 /// The code of every module of `program`, as text for failure messages.
 pub fn listing(package: &Package) -> String {
+    let libraries = Libraries::<()>::default();
     let tables = package.program();
-    let set = tables.link(&[]).expect("linked before running");
+    let set = tables.link(&libraries).expect("linked before running");
     let view = set.view();
     let mut out = String::new();
     for module in 0..view.len() {

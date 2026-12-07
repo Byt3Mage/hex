@@ -1,6 +1,6 @@
-//! `Memory`: VM memory during one host or native call, with typed reading,
-//! writing and allocating, and `Context`, which a host function gets: the
-//! lent state and the memory.
+//! `Memory`: VM memory during one syscall or native call, with typed
+//! reading, writing and allocating, and the use of resources, and `Context`,
+//! which a syscall's handler gets: the lent state and the memory.
 //!
 //! Every access is checked: an address out of bounds traps with
 //! `MemoryOOB`, and a value read into Rust is checked for its type (see
@@ -20,12 +20,15 @@ use hex_vm::{Trap, word};
 
 use hex_vm::abi::{Ty, tag};
 
-use super::shapes;
+use super::{
+    resource::{self, Owned, Resource, ResourceRef},
+    shapes,
+};
 use crate::{
-    ABORT_INVALID, ABORT_OOM,
-    gc::Gc,
+    ABORT_INVALID, ABORT_NO_SHAPE, ABORT_OOM,
+    gc::{self, Gc, RES_PAYLOAD},
     types::{
-        EMPTY_BUFFER, HexString, HexType, HexValues, HexVec, Ref, RefMut, Slice, SliceMut, Str, Visit, span, span_mut,
+        EMPTY_BUFFER, HexList, HexString, HexType, HexValues, Ref, RefMut, Slice, SliceMut, Str, Visit, span, span_mut,
         traced,
     },
 };
@@ -37,7 +40,7 @@ pub struct Memory<'c> {
     registers: &'c [word],
 }
 
-/// What a host function gets: the embedder's state, lent for the call, and
+/// What a syscall's handler gets: the embedder's state, lent for the call, and
 /// VM memory, which `Context` derefs to.
 pub struct Context<'c, S> {
     pub state: &'c mut S,
@@ -135,22 +138,65 @@ impl<'c> Memory<'c> {
     /// A new heap object holding `value`.
     pub fn alloc<T: HexType>(&mut self, value: T, keep: impl HexValues) -> Result<RefMut<T>, Trap> {
         let shape = shapes::find(self.memory, const { tag(T::TY) })?;
+        if (shape & shapes::RESOURCE) != 0 {
+            return Err(Trap::Abort(ABORT_NO_SHAPE));
+        }
         let obj = self.allocate(&value, &keep, |gc| gc.alloc(T::FORM.layout.size, shape))?;
         value.write(span_mut(self.memory, obj, T::FORM.layout.size)?);
         Ok(RefMut::from_addr(obj).expect("allocations are never at address 0"))
     }
 
-    /// A new `string` holding `text`.
+    /// A new open resource whose payload is `payload` and whose cost, what it holds outside
+    /// the heap, is `cost` (spec 12.3). Its library must have registered `P` with
+    /// `PackageBuilder::resource`.
+    pub fn alloc_resource<P: Resource>(
+        &mut self,
+        payload: P,
+        cost: u64,
+        keep: impl HexValues,
+    ) -> Result<ResourceRef<P>, Trap> {
+        let shape = shapes::find(self.memory, const { resource::key::<P>() })?;
+        if (shape & shapes::RESOURCE) == 0 {
+            return Err(Trap::Abort(ABORT_NO_SHAPE));
+        }
+        let shape = shape & !shapes::RESOURCE;
+        let size = P::FORM.layout.size;
+        let cell = self.allocate(&(), &keep, |gc| gc.alloc_resource(size, shape, cost))?;
+        payload.write(span_mut(self.memory, cell + (RES_PAYLOAD as u64), size)?);
+        Ok(ResourceRef::from_addr(cell).expect("allocations are never at address 0"))
+    }
+
+    /// A copy of the payload of the resource `r` refers to while it is open, or `None` once
+    /// it is closed. The copy is for operating on the resource, never for releasing it.
+    pub fn resource<P: Resource>(&self, r: ResourceRef<P>) -> Result<Option<P>, Trap> {
+        if !gc::resource_open(self.memory, r.addr())? {
+            return Ok(None);
+        }
+        let payload = span(self.memory, r.addr() + (RES_PAYLOAD as u64), P::FORM.layout.size)?;
+        P::read(payload).map(Some)
+    }
+
+    /// Closes the resource `r` refers to: the first time, through any reference, its payload,
+    /// to release; `None` after that. Its finalizer then never runs.
+    pub fn take_resource<P: Resource>(&mut self, r: ResourceRef<P>) -> Result<Option<Owned<P>>, Trap> {
+        if !Gc::open(self.memory)?.close_resource(r.addr())? {
+            return Ok(None);
+        }
+        let payload = span(self.memory, r.addr() + (RES_PAYLOAD as u64), P::FORM.layout.size)?;
+        P::read(payload).map(|payload| Some(Owned::new(payload)))
+    }
+
+    /// A new `String` holding `text`.
     pub fn new_string(&mut self, text: &str, keep: impl HexValues) -> Result<HexString, Trap> {
-        let v: HexVec<u8> = self.new_vec(text.as_bytes(), keep)?;
+        let v: HexList<u8> = self.new_list(text.as_bytes(), keep)?;
         Ok(HexString { buf: v.buf, cap: v.cap, len: v.len })
     }
 
-    /// A new `vec(T)` holding `items`.
-    pub fn new_vec<T: HexType>(&mut self, items: &[T], keep: impl HexValues) -> Result<HexVec<T>, Trap> {
+    /// A new `List(T)` holding `items`.
+    pub fn new_list<T: HexType>(&mut self, items: &[T], keep: impl HexValues) -> Result<HexList<T>, Trap> {
         let count = items.len() as u64;
         if count == 0 {
-            return Ok(HexVec::from_words(EMPTY_BUFFER, 0, 0));
+            return Ok(HexList::from_words(EMPTY_BUFFER, 0, 0));
         }
         let shape = shapes::find(self.memory, const { tag(&Ty::Unsized(T::TY)) })?;
         let buf = self.allocate(&Items(items), &keep, |gc| gc.alloc_array(shape, count))?;
@@ -163,7 +209,7 @@ impl<'c> Memory<'c> {
             }
         }
         // The elements follow the array's count word.
-        Ok(HexVec::from_words(buf + 8, count, count))
+        Ok(HexList::from_words(buf + 8, count, count))
     }
 
     /// Runs `alloc`; on a full heap, collects once, keeping `value` and
@@ -213,7 +259,7 @@ impl<'c> Memory<'c> {
     }
 }
 
-/// The items of a new `vec`, kept alive while its buffer is allocated.
+/// The items of a new `List`, kept alive while its buffer is allocated.
 struct Items<'a, T>(&'a [T]);
 
 impl<T: HexType> HexValues for Items<'_, T> {
@@ -224,7 +270,7 @@ impl<T: HexType> HexValues for Items<'_, T> {
     }
 }
 
-/// A run of `T`s in VM memory: a slice, or a `vec`'s elements.
+/// A run of `T`s in VM memory: a slice, or a `List`'s elements.
 pub trait Elements<T> {
     /// The address of the first element, and how many there are.
     fn span(self) -> (u64, u64);
@@ -243,7 +289,7 @@ impl<T> Elements<T> for SliceMut<T> {
 }
 
 /// The elements in use, at the start of the buffer.
-impl<T> Elements<T> for HexVec<T> {
+impl<T> Elements<T> for HexList<T> {
     fn span(self) -> (u64, u64) {
         (self.buf, self.len)
     }

@@ -1,5 +1,5 @@
 //! Glue: bodies the compiler writes itself. `?T`, arrays, slices and
-//! tuples implement `Eq` and `Ord` with no impl in `core.hxl` (see
+//! tuples implement `Eq` and `Ord` with no impl in `core` (see
 //! `sema/tables/auto.rs`), so the code that compares them is generated
 //! here, once per type, as an ordinary instance any call can name.
 //!

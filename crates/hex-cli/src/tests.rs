@@ -118,7 +118,8 @@ fn promised(text: &str) -> Option<i64> {
 }
 
 /// Every example runs, on the VM and at compile time, with the same result
-/// and the same output.
+/// and the same output, except that an example calling a library's
+/// syscall, which does not run at compile time, runs on the VM only.
 /// The VM and the compile-time interpreter share only the front of the
 /// compiler, so each checks the other's half. An example that says what it
 /// prints, in a `// Prints N` line, must print that too.
@@ -138,7 +139,16 @@ fn examples_run_alike_both_ways() {
         let (vm_output, vm_text) = captured();
         let (comptime_output, comptime_text) = captured();
         let on_vm = run(program(&path, vm_output), "on the VM");
-        let at_compile_time = run(at_compile_time(&path, comptime_output), "at compile time");
+        let at_compile_time = match at_compile_time(&path, comptime_output) {
+            Err(Failure::Comptime(message)) if message.contains("is not available at compile time") => {
+                if let Some(expected) = promised(&std::fs::read_to_string(&path).expect("examples are text")) {
+                    assert_eq!(on_vm, Some(expected), "{}", path.display());
+                }
+                checked += 1;
+                continue;
+            }
+            result => run(result, "at compile time"),
+        };
         assert_eq!(
             on_vm,
             at_compile_time,
@@ -161,31 +171,32 @@ fn examples_run_alike_both_ways() {
 }
 
 #[test]
-fn programs_call_hex_host_functions() {
+fn programs_use_hex_libraries() {
     let dir = project(
-        "host",
+        "libraries",
         &[
             (
                 "sleeps.hxl",
-                "#[host] fn sleep(ms: int);\npub fn main(): int { sleep(1); sleep(-5); 7 }",
+                "use time::sleep;\npub fn main(): int { sleep(1); time::sleep(-5); 7 }",
             ),
             (
-                "missing.hxl",
-                "#[host] fn teleport(x: int);\npub fn main() { teleport(1); }",
+                "declares.hxl",
+                "#[syscall] fn teleport(x: int);\npub fn main() { teleport(1); }",
             ),
-            (
-                "mistyped.hxl",
-                "#[host] fn sleep(ms: bool);\npub fn main() { sleep(true); }",
-            ),
+            ("time.hxl", "pub fn main() {}"),
         ],
     );
     assert_eq!(program(&dir.join("sleeps.hxl"), nowhere()).ok(), Some(Some(7)));
+    // Only a library's package declares its syscalls.
+    assert!(failure(&dir.join("declares.hxl")).contains("declared only in `core` and in libraries' packages"));
+    // A program's package cannot take a library's name.
     assert!(matches!(
-        program(&dir.join("missing.hxl"), nowhere()),
-        Err(Failure::NoHostFunction { name }) if name == "teleport"
+        program(&dir.join("time.hxl"), nowhere()),
+        Err(Failure::SameName { name, .. }) if name == "time"
     ));
+    // Syscalls do not run at compile time.
     assert!(matches!(
-        program(&dir.join("mistyped.hxl"), nowhere()),
-        Err(Failure::HostSignature { name }) if name == "sleep"
+        at_compile_time(&dir.join("sleeps.hxl"), nowhere()),
+        Err(Failure::Comptime(message)) if message.contains("the syscall `time::sleep` is not available at compile time")
     ));
 }

@@ -157,13 +157,21 @@ impl Printer<'_> {
         }
     }
 
-    /// An associated constant: `(impl N)` for an inherent impl's, and
-    /// `T::N` for a trait's, whose impl is chosen later.
+    /// A constant with generic arguments: `(impl N)` for an inherent
+    /// impl's, `N(..)` for a constant with parameters, and `T::N` for a
+    /// trait's, whose impl is chosen later.
     fn assoc_const(&mut self, constant: &ConstRef) {
         match *constant {
-            ConstRef::Impl { def, .. } => {
+            ConstRef::Item { def, .. } => {
                 let name = display::def_name(self.db, def);
-                let _ = write!(self.out, "(impl {name})");
+                match crate::sema::items::generic_parent(self.db, def) {
+                    Some(_) => {
+                        let _ = write!(self.out, "(impl {name})");
+                    }
+                    None => {
+                        let _ = write!(self.out, "{name}(..)");
+                    }
+                }
             }
             ConstRef::Trait { item, self_ty, .. } => {
                 self.ty(self_ty);
@@ -230,9 +238,7 @@ impl Printer<'_> {
                 self.out.push(')');
             }
             TExprKind::Deref(pointer) => self.form("*", &[pointer]),
-            TExprKind::Index { base, index, checked } => {
-                self.form(if checked { "index" } else { "index-unchecked" }, &[base, index])
-            }
+            TExprKind::Index { base, index } => self.form("index", &[base, index]),
             TExprKind::Present(optional) => self.form("present", &[optional]),
             TExprKind::Unwrap(optional) => self.form("!", &[optional]),
             TExprKind::UnionField { base, index } => {
@@ -242,8 +248,13 @@ impl Printer<'_> {
                 self.field(thir[base].ty, index);
                 self.out.push(')');
             }
-            TExprKind::OptChain { base, then, flatten } => {
-                self.form(if flatten { "?.flat" } else { "?." }, &[base, then])
+            TExprKind::OptChain { base, then, flatten, take } => {
+                let form = match (flatten, take) {
+                    (true, _) => "?.flat",
+                    (false, true) => "?.take",
+                    (false, false) => "?.",
+                };
+                self.form(form, &[base, then])
             }
             TExprKind::Chained => self.out.push_str("chained"),
             TExprKind::OrElse { lhs, rhs } => self.form("or-else", &[lhs, rhs]),
@@ -266,7 +277,6 @@ impl Printer<'_> {
                 self.optional(end);
                 self.out.push(')');
             }
-            TExprKind::Len(base) => self.form("len", &[base]),
             TExprKind::Call { callee, args } => {
                 self.out.push_str("(call ");
                 self.callee(&callee);
@@ -377,6 +387,11 @@ impl Printer<'_> {
                             self.out.push(')');
                         }
                         TStmt::Expr(value) => self.expr(value),
+                        TStmt::Defer(value) => {
+                            self.out.push_str("(defer ");
+                            self.expr(value);
+                            self.out.push(')');
+                        }
                     }
                 }
                 if let Some(tail) = tail {

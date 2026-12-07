@@ -1,18 +1,16 @@
 //! Intrinsics, one function each, named by `tables::intrinsics`. Each is
-//! a few instructions; `vec`, `string` and `str` are written in `core`
-//! over `allocn`, `@copy` and `read`. A `vec` is `{ buf, cap, len }`: its
-//! buffer's address and length, then the number of elements in use. An
-//! empty buffer is `EMPTY_BUFFER`, which is never 0, so a reference to it
-//! is never `null`.
+//! a few instructions; `List`, `String` and `str` are written in `core`
+//! over `allocn`, `@copy`, `read` and `bitcast`. An empty buffer is
+//! `EMPTY_BUFFER`, which is never 0, so a reference to it is never `null`.
 
-use hex_vm::{Opcode, call, copy, eq, mcopy, mulk, or, sub, ule, ult};
+use hex_vm::{Opcode, call, copy, mcopy, mulk};
 
 use super::{
     FnGen,
     loc::{Area, At, Loc},
 };
 use crate::{
-    codegen::{RuntimeFn, helpers::Helper, tables::intrinsics},
+    codegen::{helpers::Helper, tables::intrinsics},
     mir::{Operand, Trap, types},
     sema::{
         tables::intrinsics::Intrinsic,
@@ -23,11 +21,6 @@ use crate::{
 /// The address of a buffer of no elements: never 0, and never in the
 /// heap, so it keeps nothing alive.
 pub const EMPTY_BUFFER: u64 = 8;
-
-/// Where a `vec`'s words are: the buffer's address, its length (the
-/// capacity), and the number of elements in use.
-const VEC_CAP: u64 = 8;
-const VEC_LEN: u64 = 16;
 
 impl FnGen<'_, '_> {
     pub fn intrinsic(&mut self, which: Intrinsic, args: &[Operand], dst: &Loc) {
@@ -106,27 +99,6 @@ pub fn alloc(f: &mut FnGen, args: &[Operand], dst: &Loc) {
     f.operand_to(&args[0], &Loc::mem(ty, ptr, 0, Area::Fresh));
 }
 
-pub fn replace(f: &mut FnGen, args: &[Operand], dst: &Loc) {
-    let ty = f.arg_ty(&args[1]);
-    let p = f.operand_reg(&args[0]);
-    let old = Loc::mem(ty, p, 0, Area::Any);
-    f.move_to(&old, dst);
-    f.operand_to(&args[1], &old);
-}
-
-pub fn swap(f: &mut FnGen, args: &[Operand], _: &Loc) {
-    let arg = f.arg_ty(&args[0]);
-    let TyKind::Ref { to: ty, .. } = f.g.db.types.kind(arg) else {
-        unreachable!("swapped by reference")
-    };
-    let (a, b) = (f.operand_reg(&args[0]), f.operand_reg(&args[1]));
-    let (at_a, at_b) = (Loc::mem(ty, a, 0, Area::Any), Loc::mem(ty, b, 0, Area::Any));
-    let tmp = f.value_loc(ty);
-    f.move_to(&at_a, &tmp);
-    f.move_to(&at_b, &at_a);
-    f.move_to(&tmp, &at_b);
-}
-
 pub fn any_type_info(f: &mut FnGen, args: &[Operand], dst: &Loc) {
     // The bare `any` carries one vtable, and every vtable starts with the
     // header.
@@ -159,63 +131,12 @@ pub fn any_cast(f: &mut FnGen, args: &[Operand], dst: &Loc) {
     f.asm.bind(done);
 }
 
-/// A conversion that keeps the bits: the operand as the result.
+/// `bitcast(x)`: the operand's bytes as the result. The two types have
+/// one layout, so the operand is written straight into the result's
+/// storage as its own type.
 pub fn same(f: &mut FnGen, args: &[Operand], dst: &Loc) {
     let ty = f.arg_ty(&args[0]);
-    let loc = f.value_loc(ty);
-    f.operand_to(&args[0], &loc);
-    if let (At::Regs(from), At::Regs(to)) = (loc.at, dst.at) {
-        let width = f.repr(dst.ty).width();
-        f.copy_regs(to, from, width);
-    }
-}
-
-pub fn char_from_u32(f: &mut FnGen, args: &[Operand], dst: &Loc) {
-    // A scalar value is below the surrogates, or past them up to U+10FFFF.
-    let c = f.operand_reg(&args[0]);
-    let (below, past) = (f.reg(), f.reg());
-    let surrogates = f.konst_reg(0xD800);
-    f.asm.op(ult(below, c, surrogates));
-    let after = f.konst_reg(0xE000);
-    f.asm.op(sub(past, c, after));
-    let span = f.konst_reg(0x10FFFF - 0xE000);
-    f.asm.op(ule(past, past, span));
-    let value = f.regs(2);
-    f.asm.op(or(value, below, past));
-    f.asm.op(copy(value + 1, c));
-    f.move_to(&Loc::regs(dst.ty, value), dst);
-}
-
-/// `write(b)`: the bytes, to the runtime's output.
-pub fn write(f: &mut FnGen, args: &[Operand], _: &Loc) {
-    let bytes = f.value_regs(&args[0]);
-    let function = f.g.runtime(RuntimeFn::Write);
-    let window = f.regs(2);
-    f.asm.op(copy(window, bytes));
-    f.asm.op(copy(window + 1, bytes + 1));
-    f.asm.op(call(window, u32::from(function)));
-    f.reach(window, 2);
-}
-
-/// `float_text(bits, flags, precision, out)`: the float's text written into
-/// `out` by the runtime, and its whole length.
-pub fn float_text(f: &mut FnGen, args: &[Operand], dst: &Loc) {
-    let (bits, flags, precision) = (
-        f.operand_reg(&args[0]),
-        f.operand_reg(&args[1]),
-        f.operand_reg(&args[2]),
-    );
-    let out = f.value_regs(&args[3]);
-    let function = f.g.runtime(RuntimeFn::FloatText);
-    let window = f.regs(5);
-    f.asm.op(copy(window, bits));
-    f.asm.op(copy(window + 1, flags));
-    f.asm.op(copy(window + 2, precision));
-    f.asm.op(copy(window + 3, out));
-    f.asm.op(copy(window + 4, out + 1));
-    f.asm.op(call(window, u32::from(function)));
-    f.reach(window, 5);
-    f.move_to(&Loc::regs(dst.ty, window), dst);
+    f.operand_to(&args[0], &Loc { ty, ..*dst });
 }
 
 /// `@copy(dst, src)`: the bytes of every element, as one move that may
@@ -238,7 +159,7 @@ pub fn copy_elements(f: &mut FnGen, args: &[Operand], _: &Loc) {
 }
 
 // -------------------------------------------------------------------------
-// What `vec`, `string` and `str` are built on
+// What `List`, `String` and `str` are built on
 
 /// `allocn(n)`: a zeroed heap array of `n` elements, or `EMPTY_BUFFER` for
 /// none.
@@ -264,25 +185,4 @@ pub fn allocn(f: &mut FnGen, args: &[Operand], dst: &Loc) {
 pub fn read(f: &mut FnGen, args: &[Operand], dst: &Loc) {
     let p = f.operand_reg(&args[0]);
     f.move_to(&Loc::mem(dst.ty, p, 0, Area::Any), dst);
-}
-
-pub fn vec_len(f: &mut FnGen, args: &[Operand], dst: &Loc) {
-    let v = f.operand_reg(&args[0]);
-    let reg = f.dst_reg(dst);
-    f.load_word(reg, v, VEC_LEN);
-}
-
-pub fn vec_capacity(f: &mut FnGen, args: &[Operand], dst: &Loc) {
-    let v = f.operand_reg(&args[0]);
-    let reg = f.dst_reg(dst);
-    f.load_word(reg, v, VEC_CAP);
-}
-
-pub fn vec_is_empty(f: &mut FnGen, args: &[Operand], dst: &Loc) {
-    let v = f.operand_reg(&args[0]);
-    let len = f.reg();
-    f.load_word(len, v, VEC_LEN);
-    let reg = f.dst_reg(dst);
-    let zero = f.frame.zero;
-    f.asm.op(eq(reg, len, zero));
 }

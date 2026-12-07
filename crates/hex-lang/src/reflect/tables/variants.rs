@@ -3,7 +3,7 @@
 //!
 //! # How to add a variant
 //!
-//! 1. Add it to `TypeInfo` in `core.hxl`, with its payload type.
+//! 1. Add it to `TypeInfo` in `core/reflect.hxl`, with its payload type.
 //! 2. Add a row to `VARIANTS` naming it and its payload: `record` for a
 //!    core struct filled from `facts`, `nothing` for `void`, or a function
 //!    of its own.
@@ -15,7 +15,6 @@ use crate::{
     resolve::DefKind,
     sema::{
         items::AdtKind,
-        tables::intrinsics::Intrinsic,
         ty::{Prim, TyId, TyKind},
     },
 };
@@ -36,8 +35,6 @@ const VARIANTS: &[(&str, Payload)] = &[
     ("raw_type",      record),
     ("fn_type",       record),
     ("any_type",      record),
-    ("vec_type",      record),
-    ("string_type",   nothing),
     ("str_type",      nothing),
     ("type_type",     nothing),
 ];
@@ -81,14 +78,10 @@ pub fn variant_of(db: &mut Db, ty: TyId) -> &'static str {
         TyKind::Record { union: true, .. } => "union_type",
         TyKind::Record { union: false, .. } | TyKind::Closure { .. } => "struct_type",
         TyKind::Enum { .. } => "enum_type",
-        TyKind::Named { def, .. } => match (db.adt(def).attrs.intrinsic, db.def(def).kind) {
-            (Some(Intrinsic::Vec), _) => "vec_type",
-            (Some(Intrinsic::String), _) => "string_type",
-            (_, DefKind::Enum) => "enum_type",
-            _ => match db.adt(def).kind {
-                AdtKind::Union(_) => "union_type",
-                _ => "struct_type",
-            },
+        TyKind::Named { def, .. } => match (db.def(def).kind, &db.adt(def).kind) {
+            (DefKind::Enum, _) => "enum_type",
+            (_, AdtKind::Union(_)) => "union_type",
+            _ => "struct_type",
         },
         TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Var(..) | TyKind::Error => {
             unreachable!("reflection describes monomorphic types")

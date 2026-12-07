@@ -18,7 +18,7 @@
 //! ```
 //!
 //! `fmt#` is a name no program can write, so a piece's expression never
-//! sees it. `@format` ends with `fmt#.finish()`, its `string`.
+//! sees it. `@format` ends with `fmt#.finish()`, its `String`.
 //!
 //! The literal is read from its source text, not its value: a piece is the
 //! text between `{` and its matching `}`, which may not hold `"` or `\`, so
@@ -38,7 +38,7 @@ pub(super) enum Form {
     Print,
     /// `@println`: writes to the output, then a newline.
     Println,
-    /// `@format`: gives a `string`.
+    /// `@format`: gives a `String`.
     Format,
 }
 

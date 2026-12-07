@@ -5,7 +5,7 @@
 //! An address names an object and a byte offset in it, packed in one word
 //! the way a pointer is stored in memory: the object's index plus one in
 //! the high 32 bits and the offset in the low 32. Address 0 is no object,
-//! which is how `null` and an empty `vec`'s missing buffer are written.
+//! which is how `null` and an empty `List`'s missing buffer are written.
 
 use crate::sema::ty::TyId;
 
@@ -47,7 +47,7 @@ impl Address {
 pub enum ObjectKind {
     /// A local of one call.
     Local,
-    /// An object from `@alloc` or a `vec` buffer.
+    /// An object from `@alloc` or a `List` buffer.
     Heap,
     /// A string literal, a constant's value or a `TypeInfo`: never
     /// written after it is built.
@@ -69,7 +69,7 @@ pub enum ObjectTy {
     /// One value of this type, at offset 0.
     Value(TyId),
     /// Values of `elem` back to back, after a count word when `header`
-    /// is set: a `vec` buffer has one, a reflected slice does not.
+    /// is set: a `List` buffer has one, a reflected slice does not.
     Elements { elem: TyId, header: bool },
     /// Bytes that hold no address: a string's text, a scratch object, or
     /// nothing at all.
@@ -86,17 +86,41 @@ pub struct Object {
 #[derive(Default)]
 pub struct Memory {
     objects: Vec<Object>,
-    /// The bytes of every object made so far.
+    /// The bytes of every object made so far, apart from those made over.
     allocated: u64,
+    /// Locals nothing can reach any more, last released first, whose
+    /// objects the next locals take over with their bytes' storage.
+    released: Vec<ObjectId>,
 }
 
 impl Memory {
-    /// A new object of `size` zero bytes.
+    /// A new object of `size` zero bytes. A local takes over a released
+    /// local's object when there is one.
     pub fn alloc(&mut self, size: u64, kind: ObjectKind, ty: ObjectTy) -> ObjectId {
+        if kind == ObjectKind::Local
+            && let Some(id) = self.released.pop()
+        {
+            let object = &mut self.objects[id.0 as usize];
+            object.bytes.clear();
+            object.bytes.resize(size as usize, 0);
+            object.ty = ty;
+            return id;
+        }
         let id = ObjectId(u32::try_from(self.objects.len()).expect("fewer than 2^32 objects"));
         self.objects.push(Object { bytes: vec![0; size as usize], kind, ty });
         self.allocated += size;
         id
+    }
+
+    /// Gives back the local `id`, whose address nothing holds, for a later
+    /// local to take over.
+    pub fn release(&mut self, id: ObjectId) {
+        debug_assert_eq!(
+            self.objects[id.0 as usize].kind,
+            ObjectKind::Local,
+            "only locals are released"
+        );
+        self.released.push(id);
     }
 
     /// Whether `size` more bytes stay within `MEMORY_LIMIT`. Objects whose

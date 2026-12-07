@@ -2,7 +2,7 @@
 // (`é` is two bytes, neither of them `e`).
 // Prints 1101: 11 bytes, one `e`.
 pub fn main(): int {
-    var s = string::from("hex");
+    var s = String::from("hex");
     s.push_str(" runs ");
     s.push('é');
     var letters = 0;

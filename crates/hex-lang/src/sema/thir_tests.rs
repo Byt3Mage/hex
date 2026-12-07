@@ -24,35 +24,29 @@ var i: i64
 }
 
 #[test]
-fn for_over_a_range_counts_with_a_local_of_its_own() {
+fn for_over_a_range_calls_next_on_its_iterator() {
     assert_eq!(
         tree("fn f(n: int): int { var s = 0; for i in 0..n { s += i; } s }"),
         "n: i64
 var s: i64
+var $2: RangeIter(i64)
 i: i64
-$3: Range(i64)
-var $4: i64
-$5: i64
-(params n) {(let s 0) {(let $3 Range(i64) {start: 0, end: n}) (let $4 (. $3 start)) (let $5 (. $3 end)) \
-(loop 'L0 (if (< $4 $5) {(let i $4) {(+= s i)}} (break 'L0)) next (= $4 (call @wrapping_add $4 1)))} s}
+(params n) {(let s 0) {(let $2 (call Range(i64)::into_iter Range(i64) {start: 0, end: n})) \
+(loop 'L0 (if (let (! i) (call RangeIter(i64)::next (&mut $2))) {(+= s i)} (break 'L0)))} s}
 "
     );
 }
 
 #[test]
-fn for_over_a_reference_indexes_a_slice_taken_once() {
+fn for_over_a_reference_iterates_what_iter_gives() {
     assert_eq!(
         tree("fn f(a: &[int; 3]): int { var s = 0; for x in a { s += *x; } s }"),
         "a: &[i64; 3]
 var s: i64
+var $2: SliceIter(i64)
 x: &i64
-$3: &[i64; 3]
-$4: &[i64]
-$5: i64
-var $6: i64
-(params a) {(let s 0) {(let $3 a) (let $4 (coerce Ref { to_shared: false, pointee: ArrayToSlice } $3)) \
-(let $5 (len (* $4))) (let $6 0) (loop 'L0 (if (< $6 $5) {(let x (& (index-unchecked (* $4) $6))) {(+= s (* x))}} \
-(break 'L0)) next (= $6 (call @wrapping_add $6 1)))} s}
+(params a) {(let s 0) {(let $2 (call [i64; 3]::iter a)) \
+(loop 'L0 (if (let (! x) (call SliceIter(i64)::next (&mut $2))) {(+= s (* x))} (break 'L0)))} s}
 "
     );
 }

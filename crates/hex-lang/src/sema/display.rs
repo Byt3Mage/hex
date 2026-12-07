@@ -7,7 +7,10 @@ use super::{
     poly::{Atom, Poly},
     ty::{Arg, Field, List, PolyId, TraitRef, TraitRefId, TyId, TyKind, VarKind},
 };
-use crate::{db::Db, resolve::DefId};
+use crate::{
+    db::Db,
+    resolve::{DefId, DefKind},
+};
 
 pub fn show(db: &mut Db, ty: TyId) -> String {
     match db.types.kind(ty) {
@@ -181,13 +184,14 @@ fn show_operand(db: &mut Db, poly: &Poly) -> String {
 }
 
 /// Writes the full path of `def`, from its package down, such as
-/// `game::physics::Body`; an item of `core` drops the package. This is the
-/// path in ABI names and the order of the traits of an `any(..)`.
+/// `game::physics::Body`. An item of `core` is written by its name alone,
+/// the name its root binds it under, whichever module declares it. This
+/// is the path in ABI names and the order of the traits of an `any(..)`.
 pub fn write_path(db: &Db, def: DefId, out: &mut impl core::fmt::Write) -> core::fmt::Result {
     let data = db.def(def);
     if let Some(parent) = data.parent {
-        let package_root = db.def(parent).parent.is_none();
-        if !(package_root && (data.package == db.core_package())) {
+        let in_core_module = (data.package == db.core_package()) && (db.def(parent).kind == DefKind::Module);
+        if !in_core_module {
             write_path(db, parent, out)?;
             out.write_str("::")?;
         }

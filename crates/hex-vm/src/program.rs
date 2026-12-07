@@ -5,7 +5,7 @@ use alloc::{vec, vec::Vec};
 
 use crate::{
     Error, NativeFn,
-    host::Syscode,
+    host::{Syscalls, Syscode},
     instruction::{Instruction, Reg},
     word,
 };
@@ -18,6 +18,8 @@ pub type ConstantId = u16;
 pub type ImportId = u16;
 /// Identifies a module within a [`ModuleSet`].
 pub type ModuleId = u16;
+/// Syscall slot, local to a single module's syscall table.
+pub type SyscallId = u32;
 
 /// Bit position of the module id within a packed function reference.
 const FN_REF_SHIFT: u32 = FunctionId::BITS;
@@ -79,6 +81,19 @@ pub struct Export<'m> {
     pub sig: u64,
 }
 
+/// A syscall a module makes, named by the host's name for it. `sig` is an
+/// opaque signature tag chosen by the compiler, and `narg` and `nret` the
+/// registers the call passes and gets back; linking requires all three to
+/// equal the host's. `SYSCALL` names it by its index in the module's
+/// syscall table, and carries the same counts.
+#[derive(Debug, Clone, Copy)]
+pub struct Syscall<'m> {
+    pub name: &'m str,
+    pub sig: u64,
+    pub narg: Reg,
+    pub nret: Reg,
+}
+
 /// A resolved import: the module and function it refers to within one [`ModuleSet`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Link {
@@ -90,9 +105,6 @@ pub struct Link {
 pub enum FnType {
     Hxvm {
         entry_pc: usize,
-    },
-    Host {
-        syscode: Syscode,
     },
     Native {
         ptr: NativeFn,
@@ -159,6 +171,9 @@ pub struct Function {
 /// the module set is loaded, at an address fixed by the set's layout, with
 /// the words listed in `relocations` filled in there. Code reaches it with
 /// `DADDR`.
+///
+/// `syscalls` is the module's syscall table, which `SYSCALL` indexes and
+/// linking resolves to the host's syscodes.
 #[derive(Debug, Clone, Copy)]
 pub struct RawModule<'m> {
     pub name: &'m str,
@@ -167,6 +182,7 @@ pub struct RawModule<'m> {
     pub handlers: &'m [Handler],
     pub imports: &'m [Import<'m>],
     pub exports: &'m [Export<'m>],
+    pub syscalls: &'m [Syscall<'m>],
     pub data: &'m [u8],
     pub relocations: &'m [Relocation],
 }
@@ -184,8 +200,8 @@ pub struct RawModule<'m> {
 /// - **Layout.** Bytecode functions appear in function-id order with strictly
 ///   increasing `entry_pc`, the first at pc 0. A bytecode function's code runs
 ///   from its `entry_pc` to the next bytecode function's `entry_pc`, or to the
-///   end of `instructions`, so bytecode functions partition the code. Host,
-///   native and extern functions own no code. `narg <= nreg` and `nret <= nreg`.
+///   end of `instructions`, so bytecode functions partition the code. Native
+///   and extern functions own no code. `narg <= nreg` and `nret <= nreg`.
 /// - **Decoding.** Every instruction has a known opcode, and its trailing words
 ///   (inline constants, compare-branch targets, jump-table entries) lie inside
 ///   its function.
@@ -196,10 +212,12 @@ pub struct RawModule<'m> {
 ///   return pc of every call is the first word of an instruction.
 /// - **Registers.** Every register operand is below the function's `nreg`.
 ///   For `CALL` and `TCALL`, `a + callee.narg <= nreg` when the callee is not
-///   extern; for extern callees and `CALLR`/`TCALLR`, `a <= nreg`.
+///   extern; for extern callees and `CALLR`/`TCALLR`, `a <= nreg`. For
+///   `SYSCALL`, `a + max(narg, nret) <= nreg`.
 /// - **References.** `CALL`, `TCALL` and `FREF` function ids are below
 ///   `functions.len()`. Every `Extern { import }` is below `imports.len()`.
-///   Every export names an existing non-extern function.
+///   Every `SYSCALL` index is below `syscalls.len()`, which fits in a
+///   [`SyscallId`]. Every export names an existing non-extern function.
 /// - **Handlers.** Every function's handler span lies inside `handlers`. Each
 ///   handler of a bytecode function has its pc range inside the function, its
 ///   `entry_pc` at an instruction start of the function and `catch_reg` below
@@ -259,6 +277,11 @@ impl<'m> Module<'m> {
     #[inline(always)]
     pub fn exports(&self) -> &'m [Export<'m>] {
         self.raw.exports
+    }
+
+    #[inline(always)]
+    pub fn syscalls(&self) -> &'m [Syscall<'m>] {
+        self.raw.syscalls
     }
 
     #[inline(always)]
@@ -357,6 +380,48 @@ pub fn link_modules(modules: &[Module<'_>], links: &mut [Link], link_base: &mut 
     Ok(())
 }
 
+/// Total number of syscalls across `modules`: the required length of the
+/// `syscodes` buffer passed to [`link_syscalls`].
+pub fn syscall_count(modules: &[Module<'_>]) -> usize {
+    modules.iter().map(|m| m.raw.syscalls.len()).sum()
+}
+
+/// Resolve every syscall of every module to the syscode `host` answers it
+/// by. Module ids are positions in `modules`.
+///
+/// On success, module `i`'s syscodes occupy
+/// `syscodes[syscode_base[i] .. syscode_base[i] + modules[i].syscalls.len()]`,
+/// in table order. `syscode_base.len()` must equal `modules.len()` and
+/// `syscodes.len()` must be at least [`syscall_count`]. Each syscall's
+/// signature tag and register counts must equal the host's.
+pub fn link_syscalls(
+    modules: &[Module<'_>],
+    host: &impl Syscalls,
+    syscodes: &mut [Syscode],
+    syscode_base: &mut [u32],
+) -> Result<(), Error> {
+    if syscode_base.len() != modules.len() {
+        return Err(Error::LinkStorage);
+    }
+    let mut next = 0usize;
+    for (mi, m) in modules.iter().enumerate() {
+        let module = mi as ModuleId;
+        syscode_base[mi] = u32::try_from(next).map_err(|_| Error::LinkStorage)?;
+        for (si, call) in m.syscalls().iter().enumerate() {
+            let syscall = si as SyscallId;
+            let found = host
+                .find(call.name)
+                .ok_or(Error::UnresolvedSyscall { module, syscall })?;
+            if (found.sig != call.sig) || (found.narg != call.narg) || (found.nret != call.nret) {
+                return Err(Error::SyscallMismatch { module, syscall });
+            }
+            *syscodes.get_mut(next).ok_or(Error::LinkStorage)? = found.code;
+            next += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Place the static data of `modules` one after another from `start`, each
 /// module's at the next multiple of [`DATA_ALIGN`]. The embedder picks
 /// `start` to suit its own use of low memory; it should be above 0 so that
@@ -381,7 +446,8 @@ pub fn layout_data(modules: &[Module<'_>], start: word, data_base: &mut [word]) 
 /// interpreter executes. `Copy`; pass it by word into [`crate::run`].
 ///
 /// [`ModuleId`]s are positions in `modules`. Module `i`'s resolved imports
-/// start at `links[link_base[i]]`, and its static data is at memory address
+/// start at `links[link_base[i]]`, its syscodes at
+/// `syscodes[syscode_base[i]]`, and its static data is at memory address
 /// `data_base[i]` once [`ModuleSet::load_data`] has copied it there.
 ///
 /// # Invariants
@@ -389,7 +455,10 @@ pub fn layout_data(modules: &[Module<'_>], start: word, data_base: &mut [word]) 
 /// Established by [`ModuleSet::new`]: `link_base.len() == modules.len()`,
 /// every module's link range lies inside `links`, and every link names an
 /// existing non-extern function of a module in the set.
-/// `data_base.len() == modules.len()`, and the modules' data ranges
+/// `syscode_base.len() == modules.len()`, and every module's syscode range
+/// lies inside `syscodes`, resolved against the host whose fingerprint is
+/// `host` ([`Syscalls::fingerprint`]). `data_base.len() == modules.len()`, and the
+/// modules' data ranges
 /// `data_base[i] .. data_base[i] + data.len()` lie in module order without
 /// overlapping or overflowing a word.
 #[derive(Debug, Clone, Copy)]
@@ -397,17 +466,23 @@ pub struct ModuleSet<'s> {
     modules: &'s [Module<'s>],
     links: &'s [Link],
     link_base: &'s [u32],
+    syscodes: &'s [Syscode],
+    syscode_base: &'s [u32],
+    host: u64,
     data_base: &'s [word],
 }
 
 impl<'s> ModuleSet<'s> {
-    /// Build a view over modules linked by [`link_modules`] and laid out by
-    /// [`layout_data`], validating the link tables and the data layout in
-    /// full.
+    /// Build a view over modules linked by [`link_modules`] and
+    /// [`link_syscalls`] and laid out by [`layout_data`], validating the
+    /// link tables, the syscode tables and the data layout in full.
     pub fn new(
         modules: &'s [Module<'s>],
         links: &'s [Link],
         link_base: &'s [u32],
+        syscodes: &'s [Syscode],
+        syscode_base: &'s [u32],
+        host: u64,
         data_base: &'s [word],
     ) -> Result<Self, Error> {
         if (modules.len() > ((ModuleId::MAX as usize) + 1)) || (link_base.len() != modules.len()) {
@@ -442,20 +517,46 @@ impl<'s> ModuleSet<'s> {
             }
         }
 
-        Ok(Self { modules, links, link_base, data_base })
+        if syscode_base.len() != modules.len() {
+            return Err(Error::LinkStorage);
+        }
+
+        for (m, &base) in modules.iter().zip(syscode_base) {
+            let base = base as usize;
+            let end = base.checked_add(m.syscalls().len()).ok_or(Error::LinkStorage)?;
+            if end > syscodes.len() {
+                return Err(Error::LinkStorage);
+            }
+        }
+
+        Ok(Self {
+            modules,
+            links,
+            link_base,
+            syscodes,
+            syscode_base,
+            host,
+            data_base,
+        })
     }
 
-    /// A set containing only `module`, which must have no imports. Its id is
-    /// 0, and its static data is at address `data_base`.
+    /// A set containing only `module`, which must have no imports and no
+    /// syscalls. Its id is 0, and its static data is at address `data_base`.
     pub fn single(module: &'s Module<'s>, data_base: &'s word) -> Result<Self, Error> {
         const ONE_BASE: &[u32] = &[0];
         if !module.imports().is_empty() {
             return Err(Error::UnresolvedImport { module: 0, import: 0 });
         }
+        if !module.syscalls().is_empty() {
+            return Err(Error::UnresolvedSyscall { module: 0, syscall: 0 });
+        }
         Self::new(
             core::slice::from_ref(module),
             &[],
             ONE_BASE,
+            &[],
+            ONE_BASE,
+            0,
             core::slice::from_ref(data_base),
         )
     }
@@ -496,6 +597,23 @@ impl<'s> ModuleSet<'s> {
             return Err(Error::UnresolvedImport { module, import });
         }
         Ok(self.links[(self.link_base[module as usize] as usize) + (import as usize)])
+    }
+
+    /// The syscodes of module `id`'s syscall table, in table order.
+    #[inline]
+    pub fn syscodes(&self, id: ModuleId) -> Result<&'s [Syscode], Error> {
+        let m = self.module(id)?;
+        let base = self.syscode_base[id as usize] as usize;
+        // In range: checked by `new`.
+        Ok(&self.syscodes[base..(base + m.syscalls().len())])
+    }
+
+    /// The fingerprint of the host the set's syscalls were resolved
+    /// against ([`Syscalls::fingerprint`]): its syscodes are only right for
+    /// a host with the same one.
+    #[inline(always)]
+    pub fn host(&self) -> u64 {
+        self.host
     }
 
     /// The memory address of module `id`'s static data.
@@ -585,21 +703,35 @@ pub struct ModuleSetBuf<'m> {
     modules: Vec<Module<'m>>,
     links: Vec<Link>,
     link_base: Vec<u32>,
+    syscodes: Vec<Syscode>,
+    syscode_base: Vec<u32>,
+    host: u64,
     data_base: Vec<word>,
 }
 
 #[cfg(feature = "alloc")]
 impl<'m> ModuleSetBuf<'m> {
-    /// Link `modules` into a set, with their static data laid out from
-    /// address `data_start` by [`layout_data`]. Module ids are positions in
-    /// `modules`.
-    pub fn link(modules: Vec<Module<'m>>, data_start: word) -> Result<Self, Error> {
+    /// Link `modules` into a set, their syscalls against `host`, with their
+    /// static data laid out from address `data_start` by [`layout_data`].
+    /// Module ids are positions in `modules`.
+    pub fn link(modules: Vec<Module<'m>>, host: &impl Syscalls, data_start: word) -> Result<Self, Error> {
         let mut links = vec![Link::default(); link_count(&modules)];
         let mut link_base = vec![0u32; modules.len()];
         link_modules(&modules, &mut links, &mut link_base)?;
+        let mut syscodes = vec![0 as Syscode; syscall_count(&modules)];
+        let mut syscode_base = vec![0u32; modules.len()];
+        link_syscalls(&modules, host, &mut syscodes, &mut syscode_base)?;
         let mut data_base = vec![0 as word; modules.len()];
         layout_data(&modules, data_start, &mut data_base)?;
-        Ok(Self { modules, links, link_base, data_base })
+        Ok(Self {
+            modules,
+            links,
+            link_base,
+            syscodes,
+            syscode_base,
+            host: host.fingerprint(),
+            data_base,
+        })
     }
 
     /// Borrowed view for execution.
@@ -609,6 +741,9 @@ impl<'m> ModuleSetBuf<'m> {
             modules: &self.modules,
             links: &self.links,
             link_base: &self.link_base,
+            syscodes: &self.syscodes,
+            syscode_base: &self.syscode_base,
+            host: self.host,
             data_base: &self.data_base,
         }
     }

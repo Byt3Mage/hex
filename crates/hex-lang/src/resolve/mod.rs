@@ -123,7 +123,7 @@ pub struct DefData {
 macro_rules! builtins {
     ($($variant:ident => $name:literal,)*) => {
         /// A name built into the compiler. The rest of the prelude is the `pub`
-        /// items at the root of `core`.
+        /// names bound at the root of `core`.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Builtin {
             $($variant,)*

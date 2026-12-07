@@ -5,16 +5,33 @@ pub type Syscode = u16;
 /// Native function can never suspend.
 pub type NativeFn = fn(Ctx<'_>) -> Flow<!>;
 
+/// What `SYSCALL` calls: the host answers syscall `code` with the
+/// arguments and returns in `ctx`'s window.
 pub trait Host {
     type Suspend;
     fn syscall(&mut self, code: Syscode, ctx: Ctx) -> Result<Flow<Self::Suspend>, Error>;
 }
 
-impl Host for () {
-    type Suspend = !;
-    fn syscall(&mut self, _: Syscode, _: Ctx) -> Result<Flow<!>, Error> {
-        unimplemented!("hex_vm: host has no implementation")
-    }
+/// A syscall as the host answers it: the syscode `SYSCALL` hands the host,
+/// its signature tag, and the registers it takes and gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyscallInfo {
+    pub code: Syscode,
+    pub sig: u64,
+    pub narg: Reg,
+    pub nret: Reg,
+}
+
+/// The syscalls a host answers, by name: what [`crate::link_syscalls`]
+/// resolves each module's syscall table against.
+pub trait Syscalls {
+    /// The syscall `name`, if the host answers it.
+    fn find(&self, name: &str) -> Option<SyscallInfo>;
+
+    /// A number that changes whenever any syscall's name, code, tag or
+    /// counts would, so a host can tell whether a set was linked against
+    /// syscodes it gives the same meaning ([`crate::ModuleSet::host`]).
+    fn fingerprint(&self) -> u64;
 }
 
 #[derive(Debug, Copy, Clone)]

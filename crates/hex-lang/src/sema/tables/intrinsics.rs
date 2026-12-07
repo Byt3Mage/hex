@@ -1,12 +1,13 @@
-//! The intrinsics: functions and types whose behaviour the compiler
-//! supplies. Each is declared in `core.hxl` with `#[intrinsic(name)]`, so it
+//! The intrinsics: functions whose behaviour the compiler
+//! supplies. Each is declared in `core` with `#[intrinsic(name)]`, so it
 //! is type-checked like any other declaration; this table maps the name in
 //! the attribute to the `Intrinsic` value that later passes act on.
 //!
 //! # How to add an intrinsic
 //!
-//! 1. Declare it in `core.hxl` with `#[intrinsic(my_name)]` and its full
-//!    signature, and no body.
+//! 1. Declare it in its module of `core` (`core/*.hxl`) with
+//!    `#[intrinsic(my_name)]` and its full signature, and no body, and bind
+//!    it in `core.hxl`.
 //! 2. Add a variant to `Intrinsic` and a row `("my_name", Intrinsic::MyName)`
 //!    to `INTRINSICS`.
 //! 3. Build. Each later stage matches on every intrinsic with no catch-all,
@@ -18,14 +19,8 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Intrinsic {
-    // Types.
-    Vec,
-    String,
-
     // Builtins called as `@name(...)`.
     Alloc,
-    Replace,
-    Swap,
     Copy,
     WrappingAdd,
     WrappingSub,
@@ -39,38 +34,27 @@ pub enum Intrinsic {
     AnyRef,
     AnyMut,
 
-    // What `vec`, `string` and `str` are built on, private to `core`.
+    // What `List`, `String`, `str` and the iterators are built on,
+    // private to `core`.
     AllocN,
     Read,
-    StrUnchecked,
+    Bitcast,
+    Overflow,
     OutOfBounds,
     CharBoundary,
+    MissingKey,
 
-    // Lengths and views, each a load or less.
+    // The length of a slice, which MIR reads directly.
     SliceLen,
-    VecLen,
-    VecCapacity,
-    VecIsEmpty,
-    StringLen,
-    StrLen,
-    StrAsBytes,
 
-    // Primitive conversions.
-    F32ToBits,
-    F64ToBits,
-    CharFromU32,
-
-    // Output, private to `core`.
-    Write,
-    FloatText,
+    // An element of a slice without the bounds check, which MIR borrows
+    // directly. Private to `core`.
+    GetUnchecked,
+    GetUncheckedMut,
 }
 
 pub const INTRINSICS: &[(&str, Intrinsic)] = &[
-    ("vec", Intrinsic::Vec),
-    ("string", Intrinsic::String),
     ("alloc", Intrinsic::Alloc),
-    ("replace", Intrinsic::Replace),
-    ("swap", Intrinsic::Swap),
     ("copy", Intrinsic::Copy),
     ("wrapping_add", Intrinsic::WrappingAdd),
     ("wrapping_sub", Intrinsic::WrappingSub),
@@ -85,21 +69,14 @@ pub const INTRINSICS: &[(&str, Intrinsic)] = &[
     ("any_mut", Intrinsic::AnyMut),
     ("allocn", Intrinsic::AllocN),
     ("read", Intrinsic::Read),
-    ("str_unchecked", Intrinsic::StrUnchecked),
+    ("bitcast", Intrinsic::Bitcast),
+    ("overflow", Intrinsic::Overflow),
     ("out_of_bounds", Intrinsic::OutOfBounds),
     ("char_boundary", Intrinsic::CharBoundary),
+    ("missing_key", Intrinsic::MissingKey),
     ("slice_len", Intrinsic::SliceLen),
-    ("vec_len", Intrinsic::VecLen),
-    ("vec_capacity", Intrinsic::VecCapacity),
-    ("vec_is_empty", Intrinsic::VecIsEmpty),
-    ("string_len", Intrinsic::StringLen),
-    ("str_len", Intrinsic::StrLen),
-    ("str_as_bytes", Intrinsic::StrAsBytes),
-    ("f32_to_bits", Intrinsic::F32ToBits),
-    ("f64_to_bits", Intrinsic::F64ToBits),
-    ("char_from_u32", Intrinsic::CharFromU32),
-    ("write", Intrinsic::Write),
-    ("float_text", Intrinsic::FloatText),
+    ("get_unchecked", Intrinsic::GetUnchecked),
+    ("get_unchecked_mut", Intrinsic::GetUncheckedMut),
 ];
 
 /// The name `which` has in `#[intrinsic(name)]` attributes.
@@ -128,7 +105,7 @@ mod tests {
                 assert_ne!(value, other_value);
             }
         }
-        assert_eq!(intrinsic("vec_len"), Some(Intrinsic::VecLen));
+        assert_eq!(intrinsic("bitcast"), Some(Intrinsic::Bitcast));
         assert_eq!(intrinsic("nope"), None);
     }
 }

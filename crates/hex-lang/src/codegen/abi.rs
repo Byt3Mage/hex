@@ -11,10 +11,9 @@
 //!   nothing in registers;
 //! - a zero-sized argument or result takes no register.
 //!
-//! `#[host]` functions and the runtime's functions follow the same rules.
-//! A `#[host]` function is imported with its typed signature tag, as a
-//! package's exports are; the runtime's functions take only words, and are
-//! imported with their word counts (`hex_runtime::tags::word_tag`).
+//! `#[native]` and `#[syscall]` functions, the runtime's included, follow
+//! the same rules: a `SYSCALL` passes its window as a call does. Each is
+//! linked with its typed signature tag, as a package's exports are.
 
 use super::repr::{Repr, Reprs};
 use crate::{db::Db, sema::ty::TyId};

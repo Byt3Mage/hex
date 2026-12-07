@@ -50,6 +50,9 @@ enum Shape {
     ACallR,
     /// cmp-branch: regs in b,c; the FOLLOWING word is the jump target (JEQ.. JFGE)
     CmpBranch,
+    /// a = window base, b = argument count, c = return count; the following
+    /// word is the syscall-table index (SYSCALL)
+    Syscall,
 }
 
 /// Number of instruction words occupied by instruction `i` of the given shape.
@@ -57,7 +60,7 @@ enum Shape {
 fn width(shape: Shape, i: Instruction) -> usize {
     match shape {
         Shape::ABK | Shape::AK => 3,
-        Shape::CmpBranch | Shape::AData => 2,
+        Shape::CmpBranch | Shape::AData | Shape::Syscall => 2,
         Shape::JTable => 2 + (inst::bx(i) as usize),
         _ => 1,
     }
@@ -161,6 +164,7 @@ fn shape_of(op: Opcode) -> Shape {
 
         Opcode::CALL | Opcode::TCALL | Opcode::FREF => ACall,
         Opcode::CALLR | Opcode::TCALLR => ACallR,
+        Opcode::SYSCALL => Syscall,
 
         Opcode::THROW | Opcode::MSIZE => A,
         Opcode::RET | Opcode::HALT | Opcode::UNREACHABLE => None,
@@ -181,6 +185,12 @@ pub fn disassemble(module: &Module) -> String {
     let _ = writeln!(out, "; imports ({})", imports.len());
     for (id, imp) in imports.iter().enumerate() {
         let _ = writeln!(out, ";   @{id} {}::{}", imp.module, imp.name);
+    }
+
+    let syscalls = module.syscalls();
+    let _ = writeln!(out, "; syscalls ({})", syscalls.len());
+    for (id, call) in syscalls.iter().enumerate() {
+        let _ = writeln!(out, ";   !{id} {}", call.name);
     }
 
     let exports = module.exports();
@@ -366,6 +376,11 @@ fn render_operands(
             let target = code.get(pc + 1).copied().unwrap_or(0) as usize;
             let _ = write!(line, "R{b}, R{c}, @{}", label_for(target));
         }
+        Shape::Syscall => {
+            let index = code.get(pc + 1).copied().unwrap_or(0) as usize;
+            let name = program.syscalls().get(index).map_or("<oob>", |call| call.name);
+            let _ = write!(line, "R{a}, narg={b}, nret={c}, !{index} ; {name}");
+        }
     }
 }
 
@@ -380,9 +395,6 @@ fn fmt_fn(module: &Module, f: &Function) -> String {
     match f.ty {
         FnType::Hxvm { entry_pc } => {
             format!("vm@{entry_pc} (narg={}, nret={}, nreg={})", f.narg, f.nret, f.nreg)
-        }
-        FnType::Host { syscode } => {
-            format!("host:{syscode} (narg={}, nret={})", f.narg, f.nret)
         }
         FnType::Native { ptr: fn_ptr } => {
             format!("native: {fn_ptr:?}")

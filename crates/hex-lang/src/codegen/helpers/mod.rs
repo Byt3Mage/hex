@@ -1,7 +1,8 @@
 //! Functions the compiler writes itself, once per module and kind: the
 //! allocation entry points, which collect and retry before trapping; the
-//! conversion of a wide integer to `f32`; and the thunk that lets a
-//! closure without captures be called as a function value.
+//! conversion of a wide integer to `f32`; the thunk that lets a closure
+//! without captures be called as a function value; and the function that
+//! lets a `#[syscall]` function be one.
 //!
 //! Each is plain bytecode over the registers it is given, written with the
 //! same assembler as compiled functions.
@@ -12,7 +13,7 @@
 pub mod alloc;
 pub mod convert;
 
-use hex_vm::{FunctionId, copy, loadi, tcall};
+use hex_vm::{FunctionId, copy, loadi, ret, syscall as make_syscall, tcall};
 
 use super::{Gen, abi::Pass, asm::Asm};
 use crate::mir::InstanceId;
@@ -73,4 +74,20 @@ pub fn thunk(g: &mut Gen, id: FunctionId, closure: InstanceId) {
     let nreg = u32::from(window) + abi.narg.max(abi.nret);
     g.module.instructions.extend(asm.finish());
     g.define(id, start, nreg.min(255) as u8);
+}
+
+/// Writes the function standing for the `#[syscall]` function `instance`
+/// as a function value: its arguments arrive in r0 onward, where the
+/// syscall reads them, and its results are written back from r0, where
+/// the function returns them.
+pub fn syscall(g: &mut Gen, id: FunctionId, instance: InstanceId) {
+    let index = g.syscall_of(instance).expect("a syscall function");
+    let abi = g.abi(instance);
+    let (narg, nret) = (abi.narg.min(255) as u8, abi.nret.min(255) as u8);
+    let start = g.module.instructions.len();
+    let mut asm = Asm::new(start);
+    asm.ops(&make_syscall(0, narg, nret, index));
+    asm.op(ret());
+    g.module.instructions.extend(asm.finish());
+    g.define(id, start, narg.max(nret));
 }

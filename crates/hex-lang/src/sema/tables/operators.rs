@@ -16,9 +16,10 @@
 //! # How to add an operator
 //!
 //! Give the operator its `BinOp` or `UnOp` in the parser, declare its trait
-//! in `core.hxl`, and add a row here naming the trait, its method, and its
-//! form. If primitives should support it, add a row for the trait to
-//! `tables/auto.rs`, and teach MIR lowering the instruction it becomes.
+//! in `core/ops.hxl` and bind it in `core.hxl`, and add a row here naming
+//! the trait, its method, and its form. If primitives should support it,
+//! add a row for the trait to `tables/auto.rs`, and teach MIR lowering the
+//! instruction it becomes.
 
 use crate::syntax::ast::{BinOp, UnOp};
 
@@ -34,7 +35,7 @@ pub enum Form {
 /// The trait method behind one operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Operator {
-    /// The trait's name at the root of `core.hxl`.
+    /// The trait's name at the root of `core`.
     pub trait_name: &'static str,
     pub method: &'static str,
     pub form: Form,

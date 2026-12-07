@@ -21,7 +21,7 @@
 //!   reference, a slice or `str` reference, or an `&any`, since a reference
 //!   is never 0. Any other `?T` is a union of `null` (tag 0) and the value
 //!   (tag 1);
-//! - `vec(T)` and `string` are the structs `core` declares: a `&mut [T]`
+//! - `List(T)` and `String` are the structs `core` declares: a `&mut [T]`
 //!   buffer, whose length is the capacity, then the number of elements in
 //!   use;
 //! - a `type` value exists only at compile time, as the type's number in
@@ -78,7 +78,7 @@ pub struct Layout {
 pub enum LayoutKind {
     /// One value of a primitive, enum, pointer or function type.
     Scalar(Scalar),
-    /// A struct, tuple or closure, or a fat reference or a `vec`: the offset
+    /// A struct, tuple or closure, or a fat reference or a `List`: the offset
     /// of each field or word, in order.
     Fields(Box<[u64]>),
     Array {

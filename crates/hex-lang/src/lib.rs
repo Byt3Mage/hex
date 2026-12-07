@@ -36,12 +36,15 @@
 //! | a core trait the compiler implements itself | `sema::tables::auto` |
 //! | an attribute | `sema::tables::attributes` |
 //! | an intrinsic | `sema::tables::intrinsics` |
+//! | a rule for which calls the VM back end inlines | `mir::inline` |
+//! | an rvalue's places for passes that rewrite them | `mir::visit` |
 //! | a builtin the checker types itself (`@field`, `@typeof`) | `sema::tables::builtins` |
+//! | a form of type that a constant with parameters may stand for transparently | `sema::alias` |
 //! | a field or variant of `TypeInfo` | `reflect` |
 //! | a trap | `sema::tables::traps` |
 //! | compiler-written trait methods (`==`, `cmp`) for a built-in shape | `mir::glue` |
 //! | a kind of layout shape | `layout::shape` |
-//! | a runtime function a module imports | `codegen::tables::runtime` |
+//! | a native or syscall of the runtime's own | `core/runtime.hxl` and `hex_runtime::builtins` |
 //! | a diagnostic kind | `diagnostics` |
 
 pub mod codegen;

@@ -69,7 +69,7 @@ impl Checker<'_> {
         let impl_ty = subst.ty(self.db, impl_ty);
         self.unify(span, impl_ty, ty);
         self.require_bounds(parent, &subst, span);
-        Some(self.const_node(expr, ConstRef::Impl { def, args }, &subst))
+        Some(self.const_node(expr, ConstRef::Item { def, args }, &subst))
     }
 
     /// `(of as Trait(args))::name` used as a value, where `of` and the trait
@@ -124,11 +124,40 @@ impl Checker<'_> {
         )
     }
 
+    /// `C(args)` as the value of `expr`, where `callee` names `def`, a
+    /// constant with parameters (spec 7.6). The arguments are written as a
+    /// type's are, and must satisfy the parameters' bounds. A constant
+    /// whose value is a type is a value only at compile time.
+    pub(super) fn const_application(&mut self, expr: ExprId, callee: ExprId, def: DefId, args: &[ExprId]) -> TExprId {
+        let expected = self.db.generics(def).params.len();
+        if args.len() != expected {
+            let name = self.text(callee);
+            let found = args.len();
+            return self.fail(expr, SemaErrorKind::WrongArgCount { name, expected, found });
+        }
+        let fresh = self.fresh_args(def);
+        for (&arg, &written) in fresh.iter().zip(args) {
+            self.bind_explicit(arg, written);
+        }
+        let args = self.db.types.intern_list(&fresh);
+        let subst = Subst::of_params(&self.db.types, def, args);
+        let span = self.span(expr);
+        self.require_bounds(def, &subst, span);
+        if let Some(ty) = self.db.const_type(def)
+            && !self.comptime
+            && self.is_type(ty)
+        {
+            let what = self.text(expr);
+            return self.fail(expr, SemaErrorKind::TypeAtRunTime { what });
+        }
+        self.const_node(expr, ConstRef::Item { def, args }, &subst)
+    }
+
     /// The node reading `constant`, whose type is the constant's own with
     /// `subst` applied.
     fn const_node(&mut self, expr: ExprId, constant: ConstRef, subst: &Subst) -> TExprId {
         let def = match constant {
-            ConstRef::Impl { def, .. } => def,
+            ConstRef::Item { def, .. } => def,
             ConstRef::Trait { item, .. } => item,
         };
         let Some(ty) = self.db.const_type(def) else {

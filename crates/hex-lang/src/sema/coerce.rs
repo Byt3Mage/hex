@@ -13,23 +13,29 @@
 //! - `T` to `?T`, one level deep.
 //! - `&mut T` to `&T`.
 //! - Behind a reference, shared or not, the pointee may change:
-//!   `[T; N]` to `[T]`, `vec(T)` to `[T]`, `string` to `str` (shared only,
-//!   since writing to a `str` could break its UTF-8), any type to
-//!   `any(Traits)` when it implements every trait, and `any(Traits)` to
-//!   `any(Others)` when each of `Others` is one of `Traits` or a
-//!   supertrait of one (an upcast). `&mut [T; N]` to `&[T]` changes both at
-//!   once and still counts as one coercion.
+//!   `[T; N]` to `[T]`, any type to `any(Traits)` when it implements every
+//!   trait, and `any(Traits)` to `any(Others)` when each of `Others` is one
+//!   of `Traits` or a supertrait of one (an upcast). `&mut [T; N]` to
+//!   `&[T]` changes both at once and still counts as one coercion.
+//! - `&T` to `&T::Target` when `T` implements `Deref`, and `&mut T` to
+//!   `&mut T::Target` when it implements `DerefMut`, as `&List(T)` becomes
+//!   `&[T]`: a call of `deref` or `deref_mut`, which the checker writes
+//!   (`Checker::deref_call`). Tried only when the pointees do not unify.
+//!
+//! - A type value to a constraint `type(Bounds)`, which the body checker
+//!   applies itself (`Checker::type_to_constraint`): a type written
+//!   directly must satisfy the bounds, and a computed one is checked once
+//!   computed.
 //!
 //! Anything else must be the same type, so the types are unified.
 //! Numbers never convert implicitly; that is what `as` is for.
 
 use super::{
     infer::{Infer, Mismatch},
-    tables::intrinsics::Intrinsic,
     traits::{self, Answer},
     ty::{Arg, List, Prim, TraitRef, TraitRefId, TyId, TyKind, VarKind},
 };
-use crate::{db::Db, resolve::DefId};
+use crate::db::Db;
 
 /// A coercion that changes the value's type, for MIR lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,10 +57,9 @@ pub enum Pointee {
     Same,
     /// `[T; N]` to `[T]`: the length becomes part of the reference.
     ArrayToSlice,
-    /// `vec(T)` to `[T]`: a view of the vector's current elements.
-    VecToSlice,
-    /// `string` to `str`: a view of the string's current bytes.
-    StringToStr,
+    /// `T` to `T::Target`, through `Deref::deref` or `DerefMut::deref_mut`:
+    /// never left in a `Coerce` node, since the checker writes the call.
+    Deref,
     /// A known type to `any(Traits)`: the reference gains a vtable per
     /// trait.
     ToAny,
@@ -167,16 +172,6 @@ fn coerce_pointee(
             infer.unify(&mut db.types, elem, slice_elem)?;
             Pointee::ArrayToSlice
         }
-        (TyKind::Named { def, args }, TyKind::Slice(slice_elem)) if intrinsic(db, def) == Some(Intrinsic::Vec) => {
-            let &[Arg::Ty(elem)] = db.types.list(args) else { return Err(Mismatch) };
-            infer.unify(&mut db.types, elem, slice_elem)?;
-            Pointee::VecToSlice
-        }
-        (TyKind::Named { def, .. }, TyKind::Prim(Prim::Str))
-            if !to_mut && (intrinsic(db, def) == Some(Intrinsic::String)) =>
-        {
-            Pointee::StringToStr
-        }
         (TyKind::Any(traits), TyKind::Any(wanted)) if !same_traits(db, traits, wanted) => {
             upcast(db, infer, traits, wanted, a)?;
             Pointee::Upcast
@@ -189,11 +184,40 @@ fn coerce_pointee(
             Pointee::ToAny
         }
         _ => {
-            infer.unify(&mut db.types, a, b)?;
-            Pointee::Same
+            let snapshot = infer.snapshot();
+            if infer.unify(&mut db.types, a, b).is_ok() {
+                return Ok(Pointee::Same);
+            }
+            infer.rollback(snapshot);
+            let target = deref_target(db, infer, a, to_mut).ok_or(Mismatch)?;
+            let snapshot = infer.snapshot();
+            if infer.unify(&mut db.types, target, b).is_err() {
+                infer.rollback(snapshot);
+                return Err(Mismatch);
+            }
+            Pointee::Deref
         }
     };
     Ok(pointee)
+}
+
+/// `ty::Target`, when `ty` implements `Deref`, and `DerefMut` too when
+/// `mutable`; `None` when it does not, or that is not known yet.
+pub fn deref_target(db: &mut Db, infer: &mut Infer, ty: TyId, mutable: bool) -> Option<TyId> {
+    let ty = infer.resolve(&mut db.types, ty);
+    let deref = db.core_item("Deref").expect("core declares Deref");
+    if !matches!(traits::solve(db, deref, List::EMPTY, ty), Answer::Yes(_)) {
+        return None;
+    }
+    if mutable {
+        let deref_mut = db.core_item("DerefMut").expect("core declares DerefMut");
+        if !matches!(traits::solve(db, deref_mut, List::EMPTY, ty), Answer::Yes(_)) {
+            return None;
+        }
+    }
+    let name = db.interner.intern("Target");
+    let target = super::items::child_named(db, deref, name, crate::resolve::DefKind::Const)?;
+    traits::assoc_of(db, ty, List::EMPTY, target)
 }
 
 /// Whether two trait lists name the same traits in the same order, so the
@@ -281,9 +305,4 @@ fn implement(
             Ok(())
         }
     }
-}
-
-/// The intrinsic a named type is marked with, such as `vec` for `vec(T)`.
-fn intrinsic(db: &mut Db, def: DefId) -> Option<Intrinsic> {
-    db.adt(def).attrs.intrinsic
 }

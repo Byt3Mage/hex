@@ -1,4 +1,4 @@
-use crate::{FunctionId, ImportId, ModuleId, Opcode, Reg, Syscode, word};
+use crate::{FunctionId, ImportId, ModuleId, Opcode, Reg, SyscallId, Syscode, word};
 
 #[derive(thiserror::Error, Copy, Clone, Debug)]
 pub enum Trap {
@@ -58,6 +58,12 @@ pub enum Error {
 
     #[error("import {import} of module {module} does not match the signature of its export")]
     SignatureMismatch { module: ModuleId, import: ImportId },
+
+    #[error("syscall {syscall} of module {module} is not one the host answers")]
+    UnresolvedSyscall { module: ModuleId, syscall: SyscallId },
+
+    #[error("syscall {syscall} of module {module} does not match the signature the host gives it")]
+    SyscallMismatch { module: ModuleId, syscall: SyscallId },
 
     #[error("import target {function} in module {module} is itself an import")]
     ExternTarget { module: ModuleId, function: FunctionId },

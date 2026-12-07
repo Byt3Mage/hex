@@ -15,12 +15,15 @@
 use std::{collections::HashMap, rc::Rc};
 
 use super::{
+    alias::Alias,
     display,
     errors::SemaErrorKind,
     items,
     poly::{Poly, PolyOp},
     predicates, sized,
-    ty::{Arg, Field, GenericId, List, Prim, TraitRef, TyId, TyKind},
+    subst::Subst,
+    traits,
+    ty::{Arg, Field, GenericId, List, Prim, TraitRef, TraitRefId, TyId, TyKind},
 };
 use crate::{
     comptime::{InType, TypeValue},
@@ -48,6 +51,11 @@ pub struct Lower<'db> {
     /// by the body checker, which alone can type `e`. Outside a body it is
     /// empty, and `@typeof` is an error.
     pub typeofs: HashMap<ExprId, TyId>,
+    /// While `items::generics` lowers the owner's generic parameters, the
+    /// bounds of those lowered so far, so a bound can name an earlier
+    /// parameter's associated type, as `F` names `I::Item` in
+    /// `impl<I: type(Iterator), F: type(Call(struct { I::Item }))>`.
+    pub earlier: Option<Vec<List<TraitRefId>>>,
 }
 
 impl<'db> Lower<'db> {
@@ -64,6 +72,7 @@ impl<'db> Lower<'db> {
             diagnostics: Vec::new(),
             in_impl_header: false,
             typeofs: HashMap::new(),
+            earlier: None,
         }
     }
 
@@ -99,10 +108,11 @@ impl<'db> Lower<'db> {
 
     /// A type in a place that holds its value, such as a parameter, a
     /// field or an array's element: it must have a size (`sema::sized`).
-    /// An unsized type there is reported and becomes the error type.
+    /// An unsized type there, a library's resource type among them, is
+    /// reported and becomes the error type.
     pub fn value_ty(&mut self, expr: ExprId) -> TyId {
         let ty = self.ty(expr);
-        if layout::is_unsized(self.db, ty) {
+        if layout::is_unsized(self.db, ty) || items::is_resource(self.db, ty) {
             let ty = display::show(self.db, ty);
             return self.fail(expr, SemaErrorKind::Unsized { ty });
         }
@@ -115,7 +125,7 @@ impl<'db> Lower<'db> {
             ExprKind::Paren(inner) => self.ty(*inner),
             ExprKind::Name(_) | ExprKind::SelfType => self.named(expr, &[]),
             ExprKind::Path { base, name } => self.path(expr, *base, *name),
-            // Only a name can be applied to type arguments, as `vec(int)`;
+            // Only a name can be applied to type arguments, as `List(int)`;
             // anything else in front of the parentheses names no type.
             ExprKind::Call { callee, inferred: None, args }
                 if matches!(parsed.ast[*callee].kind, ExprKind::Name(_) | ExprKind::Path { .. }) =>
@@ -199,10 +209,10 @@ impl<'db> Lower<'db> {
     }
 
     /// A name used as a type, possibly applied to arguments: `int`, `T`,
-    /// `Self`, `vec(int)`, `any(Draw)`.
+    /// `Self`, `List(int)`, `any(Draw)`.
     fn named(&mut self, name: ExprId, args: &[ExprId]) -> TyId {
         let Some(&res) = self.res.names.get(&name) else {
-            // A path through a type, such as `string::new`, is left to the
+            // A path through a type, such as `String::new`, is left to the
             // type checker, so name resolution reported nothing; applied to
             // arguments in a type, it names no type. Other unresolved names
             // were already reported by name resolution.
@@ -237,6 +247,12 @@ impl<'db> Lower<'db> {
         {
             return self.type_call(name, def, args);
         }
+        if let Res::Def(def) = res
+            && self.db.def(def).kind == DefKind::Const
+            && !self.db.generics(def).params.is_empty()
+        {
+            return self.const_call(name, def, args);
+        }
         if !args.is_empty() {
             let name_text = self.text(name);
             return self.fail(
@@ -264,7 +280,7 @@ impl<'db> Lower<'db> {
     }
 
     /// `ty`, a named type applied to `args`, unless an unsized argument
-    /// makes it hold an unsized value, as `vec(str)` does; that is
+    /// makes it hold an unsized value, as `List(str)` does; that is
     /// reported, and the type is an error.
     fn sized_args(&mut self, at: ExprId, ty: TyId, args: List<Arg>) -> TyId {
         let unsized_arg = (0..args.len()).any(|i| match self.db.types.at(args, i) {
@@ -324,6 +340,68 @@ impl<'db> Lower<'db> {
         let instance = Instance { item: Item::Def(def), args };
         let id = self.db.instances.intern(instance);
         self.computed_type(name, id)
+    }
+
+    /// `C(args)`, a constant with parameters used as a type (spec 7.6). A
+    /// transparent one is its value with `args` put in, in generic code
+    /// too. A computed one runs at compile time once no argument depends on
+    /// a generic parameter, and until then is a `TyKind::Call`, known by
+    /// its declared bound.
+    fn const_call(&mut self, name: ExprId, def: DefId, args: &[ExprId]) -> TyId {
+        let is_type = self
+            .db
+            .const_type(def)
+            .is_some_and(|ty| matches!(self.db.types.kind(ty), TyKind::Type(_)));
+        if !is_type {
+            return self.not_a_type(name);
+        }
+        // A wrong number of arguments was reported.
+        let Some(args) = self.args(name, def, args) else { return TyId::ERROR };
+        let erroneous = self.db.types.list(args).contains(&Arg::Ty(TyId::ERROR));
+        if erroneous {
+            return TyId::ERROR;
+        }
+        let generic = self.db.types.list(args).iter().any(|&arg| match arg {
+            Arg::Ty(ty) => self.db.types.mentions_params(ty),
+            Arg::Value(value) => self.db.types.poly(value).mentions(&|_| true),
+        });
+        if !generic {
+            self.const_bounds(name, def, args);
+        }
+        match self.db.alias(def) {
+            Some(Alias::Transparent(value)) => Subst::of_params(&self.db.types, def, args).ty(self.db, value),
+            Some(Alias::Computed) if generic => self.intern(TyKind::Call { def, args }),
+            Some(Alias::Computed) => {
+                let id = self.db.instances.intern(Instance { item: Item::Def(def), args });
+                self.computed_type(name, id)
+            }
+            // Asked while working out whether `def` is transparent, as when
+            // its own type uses it.
+            None => {
+                let name_text = self.text(name);
+                self.fail(name, SemaErrorKind::CyclicConstant { name: name_text })
+            }
+        }
+    }
+
+    /// Reports each bound on the parameters of the constant `def` that its
+    /// concrete arguments `args` do not satisfy.
+    fn const_bounds(&mut self, at: ExprId, def: DefId, args: List<Arg>) {
+        let subst = Subst::of_params(&self.db.types, def, args);
+        let generics = self.db.generics(def);
+        for (index, param) in generics.params.iter().enumerate() {
+            let Some(bounds) = param.bounds(self.db) else { continue };
+            let param_ty = self.intern(TyKind::Param(GenericId { owner: def, index: index as u32 }));
+            let ty = subst.ty(self.db, param_ty);
+            for i in 0..bounds.len() {
+                let bound = self.db.types.trait_ref(self.db.types.at(bounds, i));
+                let bound = subst.trait_ref(self.db, bound);
+                if traits::satisfies(self.db, bound, ty) == Some(false) {
+                    let (ty, bound) = (display::show(self.db, ty), display::show_trait(self.db, bound));
+                    self.fail(at, SemaErrorKind::Unsatisfied { ty, bound });
+                }
+            }
+        }
     }
 
     /// A constant of type `type` used as a type.

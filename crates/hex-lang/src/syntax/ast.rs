@@ -611,9 +611,13 @@ pub enum StmtKind {
         semi: bool,
     },
     Item(ItemId),
+    /// `defer e;` or `defer { ... }`: the expression, run when the block is
+    /// left.
+    Defer(ExprId),
 }
 
-/// One attribute inside `#[...]`, such as `host` or `intrinsic(vec_push)`.
+/// One attribute inside `#[...]`, such as `builtin`, `intrinsic(vec_push)`
+/// or `native("io.read")`.
 /// Its arguments are names and literals, never expressions, so name
 /// resolution does not look them up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -729,10 +733,14 @@ pub struct ImplDecl {
     pub items: List<ItemId>,
 }
 
-/// `const NAME: T = value;`; the value is absent for a trait's associated const.
+/// `const NAME: T = value;`, or `const NAME(params): T = value;` with
+/// parameters like a type constructor's. The value is absent for a trait's
+/// associated const.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ConstDecl {
     pub name: Ident,
+    /// Empty for a constant without parameters.
+    pub params: List<TypeParam>,
     pub ty: Option<ExprId>,
     pub value: Option<ExprId>,
 }

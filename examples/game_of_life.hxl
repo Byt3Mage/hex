@@ -1,7 +1,7 @@
 // Conway's Game of Life on a small grid whose edges wrap around, redrawn
 // in place in the terminal. Run it with `hex life.hxl`.
 
-#[host] fn sleep(ms: int);
+use time::sleep;
 
 /// The grid's size, and how many generations to show.
 const WIDTH: int = 40;
@@ -75,7 +75,7 @@ impl Grid {
     fn show(g: &Self, generation: int) {
         @print("\u{1b}[H");
         for y in 0..HEIGHT {
-            var row = string::with_capacity(WIDTH);
+            var row = String::with_capacity(WIDTH);
             for x in 0..WIDTH {
                 row.push(if g.alive(x, y) { '#' } else { '.' });
             }
@@ -101,7 +101,7 @@ pub fn main(): int {
     @print("\u{1b}[2J");
     for generation in 0..GENERATIONS {
         grid.show(generation);
-        sleep(100);
+      //  sleep(100);
         grid = grid.step();
     }
     grid.population()

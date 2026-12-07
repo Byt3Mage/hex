@@ -218,40 +218,31 @@ impl FnGen<'_, '_> {
                 let reg = self.dst_reg(dst);
                 self.asm.op(fref(reg, function));
             }
-            Coercion::Ref { pointee, .. } => {
-                match pointee {
-                    Pointee::Same => self.operand_to(a, &Loc { ty: from_ty, ..dst.clone() }),
-                    Pointee::ToAny => self.make_any(a, from_ty, to, dst),
-                    Pointee::Upcast => self.upcast(a, from_ty, to, dst),
-                    Pointee::ArrayToSlice => {
-                        let reg = self.dst_reg(dst);
-                        let address = self.operand_reg(a);
-                        self.asm.op(copy(reg, address));
-                        let TyKind::Ref { to: array, .. } = self.g.db.types.kind(from_ty) else {
-                            unreachable!("a reference to an array")
-                        };
-                        let TyKind::Array(_, len) = self.g.db.types.kind(array) else {
-                            unreachable!("a reference to an array")
-                        };
-                        let len = self
-                            .g
-                            .db
-                            .types
-                            .poly(len)
-                            .as_constant()
-                            .expect("array lengths are concrete") as u64;
-                        self.asm.konst(reg + 1, len);
-                    }
-                    Pointee::VecToSlice | Pointee::StringToStr => {
-                        // The buffer's address, then the number of elements
-                        // in use (see `emit::intrinsic`).
-                        let reg = self.dst_reg(dst);
-                        let vec = self.operand_reg(a);
-                        self.load_word(reg, vec, 0);
-                        self.load_word(reg + 1, vec, 16);
-                    }
+            Coercion::Ref { pointee, .. } => match pointee {
+                Pointee::Same => self.operand_to(a, &Loc { ty: from_ty, ..dst.clone() }),
+                Pointee::ToAny => self.make_any(a, from_ty, to, dst),
+                Pointee::Upcast => self.upcast(a, from_ty, to, dst),
+                Pointee::ArrayToSlice => {
+                    let reg = self.dst_reg(dst);
+                    let address = self.operand_reg(a);
+                    self.asm.op(copy(reg, address));
+                    let TyKind::Ref { to: array, .. } = self.g.db.types.kind(from_ty) else {
+                        unreachable!("a reference to an array")
+                    };
+                    let TyKind::Array(_, len) = self.g.db.types.kind(array) else {
+                        unreachable!("a reference to an array")
+                    };
+                    let len = self
+                        .g
+                        .db
+                        .types
+                        .poly(len)
+                        .as_constant()
+                        .expect("array lengths are concrete") as u64;
+                    self.asm.konst(reg + 1, len);
                 }
-            }
+                Pointee::Deref => unreachable!("the checker writes a deref as a call"),
+            },
         }
     }
 

@@ -102,6 +102,9 @@ impl Checker<'_> {
 
     /// Reports borrowing `place` in a way it cannot be borrowed.
     fn check_borrow(&mut self, place: TExprId, mutable: bool) {
+        if mutable {
+            self.make_mutable(place);
+        }
         let kind = match self.place(place) {
             super::place::Place::Payload => SemaErrorKind::PayloadNotAPlace,
             super::place::Place::Immutable if mutable => SemaErrorKind::Immutable { what: "borrow `&mut`" },
@@ -176,7 +179,7 @@ impl Checker<'_> {
                 let operator = operators::binary(op).expect("every other binary operator has a row");
                 let trait_def = self.core(operator.trait_name);
                 let equality = matches!(op, BinOp::Eq | BinOp::Ne);
-                // `vec(T) == U` at compile time reads the left side as a type.
+                // `List(T) == U` at compile time reads the left side as a type.
                 let hint = (equality && self.comptime && self.reads_as_type(lhs))
                     .then(|| self.intern(TyKind::Type(List::EMPTY)));
                 let left = self.expr(lhs, hint);

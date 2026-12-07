@@ -1,0 +1,201 @@
+// Debug output, written with reflection, so every type has it.
+
+/// How many references deep debug output follows before writing `...`, so
+/// a cycle ends.
+pub(package) const DEBUG_DEPTH: int = 16;
+
+/// The debug output of `x`: its `Debug` impl's, or else one written from
+/// its reflection.
+pub(package) fn debug_value<T>(out: &mut Formatter, x: &T) {
+    comptime if T is type(Debug) {
+        Debug::debug(x, out);
+    } else if (T is type(Int)) or (T is type(Float)) or (T == bool) {
+        Format::fmt(x, out, &plain());
+    } else if T == char {
+        out.write_char('\'');
+        escape(out, *x as u32, 39);
+        out.write_char('\'');
+    } else if T == str {
+        quoted(out, x);
+    } else if T == void {
+        out.write_str("{}");
+    } else if is_kind(@typeinfo(T), "struct_type") {
+        debug_struct(out, x);
+    } else if is_kind(@typeinfo(T), "union_type") {
+        debug_union(out, x);
+    } else if is_kind(@typeinfo(T), "enum_type") {
+        out.write_str(@typeinfo(T).enum_type!.name);
+        out.write_str("::");
+        out.write_str(@tagname(x));
+    } else if is_kind(@typeinfo(T), "array_type") or is_kind(@typeinfo(T), "slice_type") {
+        out.write_char('[');
+        var first = true;
+        for item in x {
+            if not first {
+                out.write_str(", ");
+            }
+            first = false;
+            debug_value(out, item);
+        }
+        out.write_char(']');
+    } else if is_kind(@typeinfo(T), "optional_type") {
+        // An optional's value is never borrowed (section 10.6): it is taken
+        // from a copy held by value, which is only read.
+        let copy = read(x);
+        match copy {
+            value! => debug_value(out, &value),
+            null => out.write_str("null"),
+        }
+    } else if is_kind(@typeinfo(T), "ref_type") {
+        if out.depth >= DEBUG_DEPTH {
+            out.write_str("...");
+        } else {
+            out.depth += 1;
+            debug_value(out, *x);
+            out.depth -= 1;
+        }
+    } else if is_kind(@typeinfo(T), "fn_type") {
+        out.write_str("<fn>");
+    } else if is_kind(@typeinfo(T), "raw_type") {
+        out.write_str("<raw>");
+    } else {
+        out.write_str("<any>");
+    }
+}
+
+/// A struct as `Name { a: 1 }`, an anonymous one as `.{ a: 1 }`, a tuple as
+/// `.{ 1, true }` and a closure as `<closure>`.
+pub(package) fn debug_struct<T>(out: &mut Formatter, x: &T) {
+    comptime if starts_with(@typeinfo(T).struct_type!.name, "closure(") {
+        out.write_str("<closure>");
+    } else {
+        let named = not starts_with(@typeinfo(T).struct_type!.name, "struct {");
+        if named {
+            out.write_str(@typeinfo(T).struct_type!.name);
+            out.write_str(" {");
+        } else {
+            out.write_str(".{");
+        }
+        var first = true;
+        comptime for field in @typeinfo(T).struct_type!.fields {
+            out.write_str(if first { " " } else { ", " });
+            first = false;
+            // A tuple's fields are named by their positions, and shown
+            // without them.
+            comptime if not is_digit(field.name.as_bytes()[0]) {
+                out.write_str(field.name);
+                out.write_str(": ");
+            }
+            debug_value(out, &@field(x, field.name));
+        }
+        out.write_str(if first { "}" } else { " }" });
+    }
+}
+
+/// A union as a struct with its one active field: `Name { variant: 1 }`,
+/// an anonymous one as `.{ variant: 1 }`, and a `void` variant as
+/// `Name { variant }`.
+pub(package) fn debug_union<T>(out: &mut Formatter, x: &T) {
+    // Checked for each union it is used with, which `@tagname` needs.
+    comptime if is_kind(@typeinfo(T), "union_type") {
+        let name = @typeinfo(T).union_type!.name;
+        if starts_with(name, "union {") {
+            out.write_str(".{ ");
+        } else {
+            out.write_str(name);
+            out.write_str(" { ");
+        }
+        out.write_str(@tagname(x));
+        comptime for field in @typeinfo(T).union_type!.fields {
+            if @tagname(x) == field.name {
+                comptime if is_kind(field.ty, "primitive") and (field.ty.primitive! == Primitive::Void) {
+                } else {
+                    // A payload is never borrowed (section 10.6), so it is
+                    // taken from a copy of the union, held by value. The
+                    // copy is only read, and nothing runs when it goes, so
+                    // a `Move` payload is shown too.
+                    let copy = read(x);
+                    let payload = @field(copy, field.name)!;
+                    out.write_str(": ");
+                    debug_value(out, &payload);
+                }
+            }
+        }
+        out.write_str(" }");
+    }
+}
+
+/// Whether `info` describes a type of the kind `name`, a variant of
+/// `TypeInfo`.
+pub(package) fn is_kind(info: &TypeInfo, name: &str): bool {
+    @tagname(info) == name
+}
+
+/// Whether `s` begins with `prefix`.
+pub(package) fn starts_with(s: &str, prefix: &str): bool {
+    let a = s.as_bytes();
+    let b = prefix.as_bytes();
+    if a.len() < b.len() {
+        return false;
+    }
+    var i = 0;
+    while i < b.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `b` is an ASCII digit.
+pub(package) fn is_digit(b: u8): bool {
+    (b >= 48) and (b <= 57)
+}
+
+/// `s` in double quotes, with its quotes, backslashes and control
+/// characters escaped. Only ASCII bytes are escaped, so the runs between
+/// them stay whole characters.
+pub(package) fn quoted(out: &mut Formatter, s: &str) {
+    let bytes = s.as_bytes();
+    out.write_char('"');
+    var start = 0;
+    var i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b < 32) or (b == 127) or (b == 34) or (b == 92) {
+            out.write_str(str_unchecked(&bytes[start..i]));
+            escape(out, b as u32, 34);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.write_str(str_unchecked(&bytes[start..bytes.len()]));
+    out.write_char('"');
+}
+
+/// The character `c` as it appears inside quotes of the character `quote`,
+/// 34 for `"` and 39 for `'`: escaped when it is a control character, a
+/// backslash or that quote, and itself otherwise.
+pub(package) fn escape(out: &mut Formatter, c: u32, quote: u32) {
+    if c == 10 {
+        out.write_str("\\n");
+    } else if c == 13 {
+        out.write_str("\\r");
+    } else if c == 9 {
+        out.write_str("\\t");
+    } else if c == 92 {
+        out.write_str("\\\\");
+    } else if c == quote {
+        out.write_char('\\');
+        out.write_char(char::from_u32(c)!);
+    } else if (c < 32) or (c == 127) {
+        out.write_str("\\u{");
+        var spec = plain();
+        spec.kind = FormatKind::LowerHex;
+        out.radix(&c, spec);
+        out.write_char('}');
+    } else {
+        out.write_char(char::from_u32(c)!);
+    }
+}

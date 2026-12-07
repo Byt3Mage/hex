@@ -33,8 +33,11 @@ pub enum IntrinsicOp {
     SizeOf,
     /// The alignment in bytes of the type argument, a constant `int`.
     AlignOf,
-    /// The length of the slice or `str` the one argument refers to.
+    /// The length of the slice the one argument refers to.
     Len,
+    /// A reference, `&mut` when `mutable`, to the element at the second
+    /// argument of the slice the first refers to, with no bounds check.
+    Element { mutable: bool },
     /// The trap, which always happens.
     Trap(Trap),
     /// An operation of its own, kept as `Rvalue::Intrinsic`.
@@ -53,31 +56,21 @@ pub fn op(which: Intrinsic) -> IntrinsicOp {
         Intrinsic::TypeName => IntrinsicOp::TypeName,
         Intrinsic::SizeOf => IntrinsicOp::SizeOf,
         Intrinsic::AlignOf => IntrinsicOp::AlignOf,
-        Intrinsic::SliceLen | Intrinsic::StrLen => IntrinsicOp::Len,
+        Intrinsic::SliceLen => IntrinsicOp::Len,
+        Intrinsic::GetUnchecked => IntrinsicOp::Element { mutable: false },
+        Intrinsic::GetUncheckedMut => IntrinsicOp::Element { mutable: true },
+        Intrinsic::Overflow => IntrinsicOp::Trap(Trap::Overflow),
         Intrinsic::OutOfBounds => IntrinsicOp::Trap(Trap::OutOfBounds),
         Intrinsic::CharBoundary => IntrinsicOp::Trap(Trap::CharBoundary),
-        // The types are never called; the rest are operations of their own.
-        Intrinsic::Vec
-        | Intrinsic::String
-        | Intrinsic::Alloc
-        | Intrinsic::Replace
-        | Intrinsic::Swap
+        Intrinsic::MissingKey => IntrinsicOp::Trap(Trap::MissingKey),
+        // Operations of their own.
+        Intrinsic::Alloc
         | Intrinsic::Copy
         | Intrinsic::AnyTypeInfo
         | Intrinsic::AnyRef
         | Intrinsic::AnyMut
         | Intrinsic::AllocN
         | Intrinsic::Read
-        | Intrinsic::StrUnchecked
-        | Intrinsic::VecLen
-        | Intrinsic::VecCapacity
-        | Intrinsic::VecIsEmpty
-        | Intrinsic::StringLen
-        | Intrinsic::StrAsBytes
-        | Intrinsic::F32ToBits
-        | Intrinsic::F64ToBits
-        | Intrinsic::CharFromU32
-        | Intrinsic::Write
-        | Intrinsic::FloatText => IntrinsicOp::Runtime,
+        | Intrinsic::Bitcast => IntrinsicOp::Runtime,
     }
 }

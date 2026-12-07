@@ -88,7 +88,7 @@ pub struct FnGen<'g, 'a> {
 
 /// Writes instance `instance`'s body as function `id`.
 pub fn function(g: &mut Gen, id: FunctionId, instance: InstanceId) {
-    let body = g.db.mir_body(instance);
+    let body = g.db.inlined_body(instance);
     let abi = g.abi(instance);
     if !abi.fits() {
         // Reported when the function was given its id; the module is

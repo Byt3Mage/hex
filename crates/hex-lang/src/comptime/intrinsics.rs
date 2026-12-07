@@ -1,11 +1,8 @@
 //! Running intrinsics: the table in `tables::intrinsics` names the
 //! function for each, and an intrinsic without a row cannot run at
-//! compile time. `vec`, `string` and `str` are written in `core` over
+//! compile time. `List`, `String` and `str` are written in `core` over
 //! `allocn`, `@copy` and `read`, so the interpreter runs them as it runs
-//! any other code.
-//!
-//! A `vec` is `{ buf, cap, len }`: its buffer's address and length, then
-//! the number of elements in use. A buffer is a heap object of a count
+//! any other code. A buffer from `allocn` is a heap object of a count
 //! word, then the elements; an empty one is the machine's empty object.
 
 use super::{
@@ -54,30 +51,6 @@ pub(super) fn alloc(machine: &mut Machine, call: Call) -> Out {
     Ok(at.0.to_le_bytes().to_vec())
 }
 
-/// `@replace(p, x)`: stores `x` and gives back the old value.
-pub(super) fn replace(machine: &mut Machine, call: Call) -> Out {
-    let (p, value) = (addr(&call, 0), &call.args[1]);
-    let old = machine.memory.read(p, value.len() as u64).to_vec();
-    machine.memory.write(p, value);
-    Ok(old)
-}
-
-/// `@swap(a, b)`: exchanges the two values.
-pub(super) fn swap(machine: &mut Machine, call: Call) -> Out {
-    let (a, b) = (addr(&call, 0), addr(&call, 1));
-    let TyKind::Ref { to, .. } = machine.db.types.kind(call.tys[0]) else {
-        unreachable!("by reference")
-    };
-    let size = machine.size(to);
-    let (x, y) = (
-        machine.memory.read(a, size).to_vec(),
-        machine.memory.read(b, size).to_vec(),
-    );
-    machine.memory.write(a, &y);
-    machine.memory.write(b, &x);
-    Ok(Vec::new())
-}
-
 /// `x.type_info()` on an `&any`: the description its vtable points at.
 pub(super) fn any_type_info(machine: &mut Machine, call: Call) -> Out {
     let vtable = Address(word(&call.args[0][8..16]));
@@ -108,18 +81,9 @@ pub(super) fn any_cast(machine: &mut Machine, call: Call) -> Out {
     Ok(data.to_le_bytes().to_vec())
 }
 
-/// A conversion that keeps the bits: the argument itself.
+/// `bitcast(x)`: the same bytes, as the other type.
 pub(super) fn same(_: &mut Machine, call: Call) -> Out {
     Ok(call.args[0].clone())
-}
-
-/// `char::from_u32(c)`: present when `c` is a Unicode scalar value.
-pub(super) fn char_from_u32(machine: &mut Machine, call: Call) -> Out {
-    let value = word(&call.args[0]) as u32;
-    match char::from_u32(value) {
-        Some(_) => Ok(machine.optional(call.ret, Some(&call.args[0]))),
-        None => Ok(machine.optional(call.ret, None)),
-    }
 }
 
 /// `write(b)`: the bytes, to the output.
@@ -195,22 +159,4 @@ pub(super) fn allocn(machine: &mut Machine, call: Call) -> Out {
 pub(super) fn read(machine: &mut Machine, call: Call) -> Out {
     let size = machine.size(call.ret);
     Ok(machine.memory.read(addr(&call, 0), size).to_vec())
-}
-
-/// Where a `vec`'s capacity and length are.
-const VEC_CAP: u64 = 8;
-const VEC_LEN: u64 = 16;
-
-pub(super) fn vec_len(machine: &mut Machine, call: Call) -> Out {
-    Ok(machine.memory.read(addr(&call, 0).plus(VEC_LEN), 8).to_vec())
-}
-
-pub(super) fn vec_capacity(machine: &mut Machine, call: Call) -> Out {
-    Ok(machine.memory.read(addr(&call, 0).plus(VEC_CAP), 8).to_vec())
-}
-
-pub(super) fn vec_is_empty(machine: &mut Machine, call: Call) -> Out {
-    Ok(vec![u8::from(
-        machine.memory.read_word(addr(&call, 0).plus(VEC_LEN), 8) == 0,
-    )])
 }

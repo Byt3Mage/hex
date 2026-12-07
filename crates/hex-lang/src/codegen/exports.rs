@@ -63,5 +63,5 @@ pub fn exports(db: &mut Db, package: PackageId) -> Vec<(DefId, String)> {
 /// generic parameters, its own or its parent's.
 fn callable(db: &mut Db, def: DefId) -> bool {
     let sig = db.fn_sig(def);
-    !sig.attrs.body_supplied && !sig.attrs.host && items::identity_args(db, def).is_empty()
+    !sig.attrs.body_supplied && items::identity_args(db, def).is_empty()
 }

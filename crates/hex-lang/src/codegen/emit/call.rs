@@ -4,12 +4,14 @@
 //! copied to temporary shadow stack, and the window holds their addresses.
 //!
 //! - a call of a known function is `CALL`;
+//! - a call of a `#[syscall]` function is `SYSCALL` on the same window,
+//!   naming the module's syscall table entry;
 //! - a call of a function value is `CALLR` on the packed reference;
 //! - a call through a vtable follows the method's route (`mir::vtable`)
 //!   to the vtable holding it, loads its reference and calls it with
 //!   `CALLR`, passing the object's data address first.
 
-use hex_vm::{call, callr, copy};
+use hex_vm::{call, callr, copy, syscall};
 
 use super::{
     FnGen,
@@ -27,6 +29,8 @@ use crate::{
 /// What a call calls.
 enum Target {
     Function(hex_vm::FunctionId),
+    /// An entry of the module's syscall table.
+    Syscall(hex_vm::SyscallId),
     /// A register holding a packed function reference.
     Reference(u8),
 }
@@ -42,7 +46,11 @@ impl FnGen<'_, '_> {
         let (target, abi, receiver) = match callee {
             Callee::Fn(instance) => {
                 let abi = self.g.abi(*instance);
-                (Target::Function(self.g.function(*instance)), abi, None)
+                let target = match self.g.syscall_of(*instance) {
+                    Some(index) => Target::Syscall(index),
+                    None => Target::Function(self.g.function(*instance)),
+                };
+                (target, abi, None)
             }
             Callee::Value(function) => {
                 let reg = self.operand_reg(function);
@@ -156,6 +164,10 @@ impl FnGen<'_, '_> {
         }
         match target {
             Target::Function(function) => self.asm.op(call(window, u32::from(function))),
+            Target::Syscall(index) => {
+                let (narg, nret) = (abi.narg.min(255) as u8, abi.nret.min(255) as u8);
+                self.asm.ops(&syscall(window, narg, nret, index));
+            }
             Target::Reference(reg) => self.asm.op(callr(window, reg)),
         }
         self.reach(window, size);

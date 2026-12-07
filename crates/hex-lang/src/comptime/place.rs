@@ -8,8 +8,7 @@
 //!   (`layout::meta_words`); where those words are travels with the
 //!   address, and the first of them as `meta`;
 //! - `Index(l)` adds the index times the element's size. Lowering checks
-//!   the index first, and reaches a `vec`'s elements through its buffer
-//!   field.
+//!   the index first.
 
 use super::{
     Machine,

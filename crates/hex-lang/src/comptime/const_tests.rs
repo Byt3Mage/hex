@@ -51,10 +51,10 @@ fn constants_become_static_data_with_relocations() {
         Target::Object { index: 1, offset: 0 }
     );
 
-    // A slice of a `vec`'s buffer reaches the buffer, and the buffer the
+    // A slice of a `List`'s buffer reaches the buffer, and the buffer the
     // strings in it.
     let (_, value) = computed(
-        "fn build(): &[&str] { var v: vec(&str) = vec::new(); v.push(\"a\"); v.push(\"b\"); v.into_slice() }
+        "fn build(): &[&str] { var v: List(&str) = List::new(); v.push(\"a\"); v.push(\"b\"); v.into_slice() }
          const V: &[&str] = build();",
         "V",
     );
@@ -109,17 +109,18 @@ fn failures_are_reported_with_the_constant() {
         errors("const A: int = B + 1; const B: int = A;"),
         ["this constant's value depends on itself"]
     );
+    let (mut db, lib) = crate::sema::test_support::library("#[native] fn now(): int; const T: int = now();");
     assert_eq!(
-        errors("#[host] fn now(): int; const T: int = now();"),
-        ["the host function `now` is not available at compile time"]
+        errors_of(&mut db, lib),
+        ["the native `lib::now` is not available at compile time"]
     );
     assert_eq!(
         errors("const P: &mut int = @alloc(1);"),
         ["a constant's value cannot hold a `&mut`: constants are never written"]
     );
-    // A `vec` holds its buffer as a `&mut [T]`.
+    // A `List` holds its buffer as a `&mut [T]`.
     assert_eq!(
-        errors("const V: vec(int) = vec::new();"),
+        errors("const V: List(int) = List::new();"),
         ["a constant's value cannot hold a `&mut`: constants are never written"]
     );
     // An error in the code the constant runs is reported once, where it is.
@@ -177,5 +178,16 @@ fn a_constant_with_an_unresolved_name_is_not_computed() {
     assert_eq!(
         errors("const C: type = Missing; fn f(c: C): int { 1 } fn g(): int { f(3) }"),
         ["cannot find `Missing` in this scope"]
+    );
+}
+
+/// A constant whose value failed to parse is not computed where it is
+/// used, as an array length here: its error is reported once, by the
+/// parser. Found by the fuzzer.
+#[test]
+fn a_constant_that_failed_to_parse_is_not_computed() {
+    assert_eq!(
+        errors("const W: int = ;; fn f(): int { let a = [false; W]; 0 }"),
+        ["expected expression, found `;`"]
     );
 }

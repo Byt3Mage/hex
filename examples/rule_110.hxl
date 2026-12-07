@@ -23,7 +23,7 @@ fn step(row: &[bool; WIDTH]): [bool; WIDTH] {
 
 /// One line: `#` for a live cell and `.` for a dead one.
 fn show(row: &[bool; WIDTH]) {
-    var line = string::with_capacity(WIDTH);
+    var line = String::with_capacity(WIDTH);
     for cell in row {
         line.push(if *cell { '#' } else { '.' });
     }

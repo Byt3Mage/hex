@@ -2,7 +2,7 @@
 // Prints 9592.
 pub fn main(): int {
     let limit = 100000;
-    var composite = vec::filled(limit, false);
+    var composite = List::filled(limit, false);
     var count = 0;
     for n in 2..limit {
         if composite[n] {

@@ -5,7 +5,7 @@ use hex_vm::word;
 
 use super::{
     Error, compile, render,
-    test_support::{database, package, package_with, run},
+    test_support::{database, package_with, run},
 };
 
 const UTIL: &str = "pub struct V { pub x: int, pub y: int }
@@ -69,16 +69,30 @@ fn a_frame_past_4_gib_is_an_error() {
     assert_eq!(
         messages,
         [
-            "app.hxl:2:23: `main` holds more than 4 GiB of values on the stack; keep large values on the heap, as in a `vec`"
+            "app.hxl:2:23: `main` holds more than 4 GiB of values on the stack; keep large values on the heap, as in a `List`"
         ]
     );
 }
 
 #[test]
-fn a_missing_host_function_fails_to_link() {
-    let program = package(&[("app", "#[host] fn log(x: int);\npub fn main(): int { log(1); 0 }")]);
-    let tables = program.program();
-    assert!(matches!(tables.link(&[]), Err(Error::Link(_))));
+fn a_missing_library_function_fails_to_link_by_its_path() {
+    const IO: &[(&str, &str)] = &[("io.hxl", "#[syscall] pub fn log(x: int);\n#[native] pub fn now(): int;")];
+    let libraries = hex_runtime::library::Libraries::<()>::default();
+    for (src, kind, path) in [
+        ("pub fn main(): int { io::log(1); 0 }", "syscall", "io::log"),
+        ("pub fn main(): int { io::now() }", "native", "io::now"),
+    ] {
+        let mut db = database(&[("app", src)]);
+        db.add_library("io", IO).expect("`io` is free");
+        let program = compile(&mut db).unwrap_or_else(|d| panic!("{:?}", d));
+        let tables = program.program();
+        match tables.link(&libraries) {
+            Err(Error::NotProvided { kind: found, path: missing }) => {
+                assert_eq!((found, missing.as_str()), (kind, path))
+            }
+            other => panic!("{src}: {:?}", other.err()),
+        }
+    }
 }
 
 #[test]

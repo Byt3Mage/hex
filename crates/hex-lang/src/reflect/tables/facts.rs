@@ -4,7 +4,7 @@
 //!
 //! # How to add or change a field
 //!
-//! 1. Declare the field in its struct in `core.hxl`.
+//! 1. Declare the field in its struct in `core/reflect.hxl`.
 //! 2. Add a row `("Struct", "field", reader)` here. The reader returns a
 //!    `Fact` that fits the field's declared type: `Int` for an integer,
 //!    `Bool`, `Str` for `&str`, `Info` for `&TypeInfo`, `Variant` for a
@@ -246,15 +246,13 @@ fn variant_value(db: &mut Db, subject: Subject, _: Viewer) -> Fact {
     Fact::Int(enum_parts(db, owner).1[index].1)
 }
 
-/// The one type inside an array, a slice, an optional, a reference, a raw
-/// pointer or a `vec`.
+/// The one type inside an array, a slice, an optional, a reference or a raw
+/// pointer.
 fn inner(db: &mut Db, subject: Subject, _: Viewer) -> Fact {
     let ty = whole(subject);
     let inner = match db.types.kind(ty) {
         TyKind::Optional(to) | TyKind::Raw(to) | TyKind::Ref { to, .. } => to,
-        _ => db
-            .element(ty)
-            .expect("an array, a slice or a `vec` has an element type"),
+        _ => db.element(ty).expect("an array or a slice has an element type"),
     };
     Fact::Info(inner)
 }

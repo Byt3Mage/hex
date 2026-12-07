@@ -4,8 +4,9 @@
 use alloc::vec;
 
 use crate::{
-    DATA_ALIGN, Error, FnType, Frame, Function, HandlerSpan, Module, ModuleSet, ModuleSetBuf, RawModule, RelocTarget,
-    Relocation, RunOutcome, VM, VerifyErrorKind, daddr, load, load8u, pack_fn_ref, ret, run, word,
+    DATA_ALIGN, Error, FnType, Frame, Function, HandlerSpan, Host, Module, ModuleSet, ModuleSetBuf, RawModule,
+    RelocTarget, Relocation, RunOutcome, Syscalls, VM, VerifyErrorKind, daddr, load, load8u, pack_fn_ref, ret, run,
+    word,
 };
 
 /// One bytecode function: r0 = address of data+8, r1 = the word stored
@@ -52,8 +53,31 @@ fn raw<'m>(name: &'m str, code: &'m [u32], data: &'m [u8], relocations: &'m [Rel
         handlers: &[],
         imports: &[],
         exports: &[],
+        syscalls: &[],
         data,
         relocations,
+    }
+}
+
+struct NoHost;
+
+impl Host for NoHost {
+    type Suspend = !;
+
+    fn syscall(&mut self, _: crate::Syscode, _: crate::Ctx) -> Result<crate::Flow<Self::Suspend>, Error> {
+        unreachable!("NoHost has no syscall")
+    }
+}
+
+struct NoSyscalls;
+
+impl Syscalls for NoSyscalls {
+    fn find(&self, _: &str) -> Option<crate::SyscallInfo> {
+        None
+    }
+
+    fn fingerprint(&self) -> u64 {
+        0
     }
 }
 
@@ -72,7 +96,7 @@ fn daddr_reads_relocated_data() {
     let mut vm = VM::new(&mut regs, &mut frames, ());
     vm.set_entry(set, 0, 0, &[]).unwrap();
 
-    let outcome = run(vm.runner(), set, &mut (), &mut memory).unwrap();
+    let outcome = run(vm.runner(), set, &mut NoHost, &mut memory).unwrap();
 
     assert!(matches!(outcome, RunOutcome::Completed));
     assert_eq!(&vm.registers[..4], &[72, 65, b'i' as word, pack_fn_ref(0, 0)]);
@@ -83,7 +107,7 @@ fn modules_get_aligned_disjoint_data() {
     let code = code();
     let a = Module::verify_alloc(raw("a", &code, &DATA[..9], &[])).unwrap();
     let b = Module::verify_alloc(raw("b", &code, &DATA, &RELOCATIONS)).unwrap();
-    let buf = ModuleSetBuf::link(vec![a, b], 8).unwrap();
+    let buf = ModuleSetBuf::link(vec![a, b], &NoSyscalls, 8).unwrap();
     let set = buf.view();
 
     assert_eq!(set.data_base(0).unwrap(), DATA_ALIGN);
@@ -98,7 +122,7 @@ fn modules_get_aligned_disjoint_data() {
     let mut vm = VM::new(&mut regs, &mut frames, ());
     vm.set_entry(set, 1, 0, &[]).unwrap();
 
-    run(vm.runner(), set, &mut (), &mut memory).unwrap();
+    run(vm.runner(), set, &mut NoHost, &mut memory).unwrap();
     let base = 2 * DATA_ALIGN;
     assert_eq!(
         &vm.registers[..4],
@@ -126,7 +150,7 @@ fn overlapping_layout_is_rejected() {
     let modules = [m, n];
     let bases: [word; 2] = [16, 32];
     assert!(matches!(
-        ModuleSet::new(&modules, &[], &[0, 0], &bases),
+        ModuleSet::new(&modules, &[], &[0, 0], &[], &[0, 0], 0, &bases),
         Err(Error::DataLayout)
     ));
 }

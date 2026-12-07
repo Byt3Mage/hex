@@ -21,7 +21,7 @@ use hex_lang::{
     sema::tables::traps::Trap as LanguageTrap,
     source::MemoryFileSystem,
 };
-use hex_runtime::{Error as RunError, vm::Trap as VmTrap};
+use hex_runtime::{Error as RunError, library::Libraries, vm::Trap as VmTrap};
 
 /// The argument that makes `hex-fuzz` run one case.
 pub const FLAG: &str = "--case";
@@ -69,6 +69,13 @@ pub fn run(valid: bool) -> ExitCode {
         }
         Err(_) => return ExitCode::SUCCESS,
     };
+    // The fuzzer installs no library, so a program that calls a native or
+    // syscall other than the runtime's does not link, cannot run on the VM,
+    // and has nothing to be compared with.
+    let libraries = Libraries::<()>::default();
+    if compiled.program().link(&libraries).is_err() {
+        return ExitCode::SUCCESS;
+    }
     let (at_compile_time, comptime_text) = match evaluate::at_compile_time(&mut db, package, "main", STEPS) {
         Ok(finished) => (Ending::Value(finished.value), finished.output),
         Err(Stopped {
@@ -95,7 +102,7 @@ pub fn run(valid: bool) -> ExitCode {
     let vm_text = Rc::new(RefCell::new(Vec::new()));
     let sink = vm_text.clone();
     let output = Box::new(move |bytes: &[u8]| sink.borrow_mut().extend_from_slice(bytes));
-    let on_vm = match run_main(&compiled, "fuzz", output) {
+    let on_vm = match run_main(&compiled, "fuzz", &libraries, &mut (), output) {
         Ok(value) => Ok(Ending::Value(value)),
         // The interpreter runs any `main`; the VM only one that is exported.
         Err(MainError::NoMain(_)) => return ExitCode::SUCCESS,

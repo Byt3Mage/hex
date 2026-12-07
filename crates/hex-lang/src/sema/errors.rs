@@ -64,10 +64,14 @@ pub enum SemaErrorKind {
     ContainsItself { name: String },
     #[error("builtins can only be declared in `core`")]
     BuiltinOutsideCore,
-    #[error("a function without a body must be in a trait, or declared `#[host]` or `#[intrinsic]`")]
+    #[error("a function without a body must be in a trait, or declared `#[native]`, `#[syscall]` or `#[intrinsic]`")]
     MissingBody,
-    #[error("a `#[host]` or `#[intrinsic]` function cannot have a body")]
+    #[error("a `#[native]`, `#[syscall]` or `#[intrinsic]` function cannot have a body")]
     UnexpectedBody,
+    #[error("a `#[native]` or `#[syscall]` function must be a free function without generic or comptime parameters")]
+    ForeignNotFree,
+    #[error("`#[native]` and `#[syscall]` functions are declared only in `core` and in libraries' packages")]
+    ForeignOutsideLibrary,
 
     // Declarations.
     #[error("`{name}` is declared more than once")]
@@ -123,6 +127,8 @@ pub enum SemaErrorKind {
     HoldsUnsized { ty: String, part: String },
     #[error("`{ty}` has no size; `@sizeof` and `@alignof` take a type that can be held by value")]
     NoSize { ty: String },
+    #[error("`bitcast` cannot turn `{from}` into `{to}`: they do not have the same scalars at the same offsets")]
+    BitcastLayouts { from: String, to: String },
     #[error("an array cannot have {value} elements; its length must not be negative")]
     NegativeLength { value: i64 },
     #[error("integer literal `{value}` does not fit in `{ty}`")]
@@ -131,6 +137,12 @@ pub enum SemaErrorKind {
     ConstWithoutValue,
     #[error("the type of `{name}` depends on itself")]
     CyclicConstant { name: String },
+    #[error("a constant with parameters needs a type, written `: T` before `=`")]
+    ParamConstWithoutType,
+    #[error("only a constant outside any impl or trait can take parameters")]
+    ParamConstInMember,
+    #[error("`{name}` takes {expected} argument(s); write them as `{name}(...)`")]
+    ParamConstWithoutArgs { name: String, expected: usize },
 
     // Bodies: names, fields, and calls.
     #[error("`{name}` is private")]
@@ -207,6 +219,16 @@ pub enum SemaErrorKind {
     // Bodies: control flow and patterns.
     #[error("only `loop` can break with a value")]
     BreakWithValue,
+    #[error("`{what}` cannot leave a `defer`")]
+    LeavesDefer { what: &'static str },
+    #[error("`#[resource]` types are declared only in libraries' packages")]
+    ResourceOutsideLibrary,
+    #[error("the resource `{name}` cannot take parameters")]
+    ResourceGeneric { name: String },
+    #[error("the resource `{name}` cannot have fields: its state is its library's")]
+    ResourceFields { name: String },
+    #[error("`{name}` is a resource, which only its library makes")]
+    ResourceLiteral { name: String },
     #[error("`{ty}` cannot be iterated by `for`")]
     NotIterable { ty: String },
 
@@ -243,7 +265,9 @@ pub enum SemaErrorKind {
     NonExhaustive { missing: String },
     #[error("this pattern does not match `{missing}`; use `if let` or `match`")]
     RefutablePattern { missing: String },
-    #[error("a `Move` payload can only be taken from a union held by value")]
+    #[error(
+        "a `Move` payload can only be taken from a union or optional held by value; use `@take` or `@replace` behind a reference"
+    )]
     MovePayloadThroughRef,
     #[error("the start of a counted range is used twice, so its type must be `Copy`")]
     CountedRangeNotCopy,

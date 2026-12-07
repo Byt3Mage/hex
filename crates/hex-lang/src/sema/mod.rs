@@ -8,6 +8,8 @@
 //! - `intern`: storage that keeps each distinct value or list once.
 //! - `poly`: integer polynomials for array lengths and const arguments.
 //! - `lower_ty`: types written in the source, turned into `TyId`s.
+//! - `alias`: constants with parameters that stand for a type, substituted
+//!   where they are used.
 //! - `assoc_ty`: associated types written in types, `T::Output` and
 //!   `(S as Trait)::Output`.
 //! - `items`: the signature queries (generics, functions, types, traits,
@@ -32,6 +34,7 @@
 //! - `errors`: every type error and its message.
 //! - `display`: types as text, for messages and tests.
 
+pub mod alias;
 pub mod assoc_ty;
 pub mod check;
 pub mod coerce;

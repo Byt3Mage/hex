@@ -84,6 +84,10 @@ impl Checker<'_> {
                             continue;
                         }
                     };
+                    // An associated type the impl gives in terms of another,
+                    // as `struct { int, I::Item }`, of a type still being
+                    // inferred, becomes a variable that type's impl fixes.
+                    let have = self.normalize(have, obligation.span);
                     fits &= self.infer.unify(&mut self.db.types, want, have).is_ok();
                 }
                 if !fits {
@@ -101,7 +105,23 @@ impl Checker<'_> {
                 }
                 true
             }
-            Answer::Unknown => false,
+            Answer::Unknown => {
+                // The one impl that fits may already fix the associated
+                // types, so what depends on them can be checked meanwhile.
+                for i in 0..obligation.bound.assoc.len() {
+                    let (item, want) = self.db.types.at(obligation.bound.assoc, i);
+                    // Fixed once is enough: normalizing again would add a
+                    // requirement each time this one is tried.
+                    if !self.unknown(want) {
+                        continue;
+                    }
+                    if let Some(have) = traits::assoc_of_sole_impl(self.db, ty, args, item) {
+                        let have = self.normalize(have, obligation.span);
+                        let _ = self.infer.unify(&mut self.db.types, want, have);
+                    }
+                }
+                false
+            }
         }
     }
 

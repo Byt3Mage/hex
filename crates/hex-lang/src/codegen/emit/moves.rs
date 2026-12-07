@@ -20,10 +20,7 @@ use super::{
     ADDR_MARKING, FnGen,
     loc::{Area, At, Loc},
 };
-use crate::{
-    codegen::{repr::Repr, tables::runtime::RuntimeFn},
-    layout::Scalar,
-};
+use crate::{codegen::repr::Repr, layout::Scalar};
 
 impl FnGen<'_, '_> {
     /// Moves the value at `from` to `to`; both have the same type.
@@ -181,7 +178,8 @@ impl FnGen<'_, '_> {
         self.asm.op(load(marking, zero, ADDR_MARKING));
         let skip = self.asm.label();
         self.asm.branch(Opcode::JEQ, marking, zero, skip);
-        let barrier = self.g.runtime(RuntimeFn::BarrierRange);
+        let barrier = self.g.core_fn("gc_barrier_range");
+        let barrier = self.g.function(barrier);
         let window = self.regs(2);
         if offset == 0 {
             self.asm.op(copy(window, base));
@@ -202,7 +200,8 @@ impl FnGen<'_, '_> {
         self.asm.op(load(marking, zero, ADDR_MARKING));
         let skip = self.asm.label();
         self.asm.branch(Opcode::JEQ, marking, zero, skip);
-        let barrier = self.g.runtime(RuntimeFn::BarrierRange);
+        let barrier = self.g.core_fn("gc_barrier_range");
+        let barrier = self.g.function(barrier);
         let window = self.regs(2);
         self.asm.op(copy(window, start));
         self.asm.op(copy(window + 1, len));

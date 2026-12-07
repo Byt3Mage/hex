@@ -39,7 +39,7 @@ pub enum Proj {
     Field(u32),
     /// What a reference or raw pointer points at.
     Deref,
-    /// The element of an array, a slice or a `vec` at the index held in a
+    /// The element of an array or a slice at the index held in a
     /// local of type `int`. Lowering puts the bounds check before it.
     Index(Local),
     /// The payload of union variant `i`; only after testing that variant

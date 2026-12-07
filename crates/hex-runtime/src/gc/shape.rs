@@ -10,6 +10,9 @@
 //!   payload offset. Nested structs and fixed-size arrays are flattened into the bitmap.
 //! - `ARRAY`: a whole object laid out as `[count: u64][count elements of stride bytes]`,
 //!   each element traced with the element shape. Allocated with `gc_alloc_array`.
+//! - `FINAL`: a library's resource cell (spec 12.3): no pointers, and finalizer `finalizer`
+//!   of the libraries runs once the cell is found dead while open (see the collector's
+//!   documentation). Only [`Gc::alloc_resource`] allocates with it.
 //!
 //! Encoding, all little-endian:
 //!
@@ -20,6 +23,7 @@
 //!          [bitmap: u64 * ceil(nwords / 64)]
 //!          [unions: (tag_off: u32, payload_off: u32, nvariants: u32, variant: u32 * nvariants)]
 //! ARRAY:   [2: u8][pad: 3][elem: u32][stride: u32][pad: u32]
+//! FINAL:   [3: u8][pad: 3][finalizer: u32]
 //! ```
 //!
 //! Bit `i` of the bitmap marks the word at byte offset `8 * i` as a pointer. A union tag is a
@@ -28,6 +32,7 @@
 pub const LEAF: u8 = 0;
 pub const STRUCT: u8 = 1;
 pub const ARRAY: u8 = 2;
+pub const FINAL: u8 = 3;
 
 /// Index of a shape in its table. Shape 0 is always `LEAF`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,8 +98,8 @@ impl ShapeTable {
             rec.extend_from_slice(&(u.variants.len() as u32).to_le_bytes());
             for v in &u.variants {
                 assert!(
-                    self.kinds[v.0 as usize] != ARRAY,
-                    "a union variant cannot be an ARRAY shape"
+                    matches!(self.kinds[v.0 as usize], LEAF | STRUCT),
+                    "a union variant is a LEAF or STRUCT shape"
                 );
                 rec.extend_from_slice(&(v.0 as u32).to_le_bytes());
             }
@@ -105,14 +110,22 @@ impl ShapeTable {
     /// An array object whose elements have shape `elem` and are `stride` bytes apart.
     pub fn add_array(&mut self, elem: ShapeId, stride: u32) -> ShapeId {
         assert!(
-            self.kinds[elem.0 as usize] != ARRAY,
-            "an array element cannot be an ARRAY shape"
+            matches!(self.kinds[elem.0 as usize], LEAF | STRUCT),
+            "an array element is a LEAF or STRUCT shape"
         );
         let mut rec = vec![ARRAY, 0, 0, 0];
         rec.extend_from_slice(&(elem.0 as u32).to_le_bytes());
         rec.extend_from_slice(&stride.to_le_bytes());
         rec.extend_from_slice(&0u32.to_le_bytes());
         self.push(ARRAY, rec)
+    }
+
+    /// A resource cell, finalized by finalizer `finalizer` of the libraries once it is found
+    /// dead while open. It holds no pointers.
+    pub fn add_final(&mut self, finalizer: u32) -> ShapeId {
+        let mut rec = vec![FINAL, 0, 0, 0];
+        rec.extend_from_slice(&finalizer.to_le_bytes());
+        self.push(FINAL, rec)
     }
 
     pub fn encode(&self) -> Vec<u8> {

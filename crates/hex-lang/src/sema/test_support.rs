@@ -25,10 +25,9 @@ pub fn item(db: &mut Db, package: PackageId, name: &str) -> DefId {
     items.modules[&items.root].items[&symbol]
 }
 
-/// An item at the root of `core` by name, public or private.
+/// An item bound at the root of `core` by name, public or private.
 pub fn core(db: &mut Db, name: &str) -> DefId {
-    let core = db.core_package();
-    item(db, core, name)
+    db.core_root(name).unwrap_or_else(|| panic!("core binds `{name}`"))
 }
 
 /// The parameter types of `fn probe` in `src`, with the database. Tests
@@ -44,7 +43,28 @@ pub fn probe(src: &str) -> (Db, PackageId, Vec<TyId>) {
 /// The type errors of `src`, as messages.
 pub fn errors(src: &str) -> Vec<String> {
     let (mut db, app) = app(src);
-    db.diagnostics(app)
+    sema_errors(&mut db, app)
+}
+
+/// A database with one library's package, `lib`, whose root file is `src`.
+pub fn library(src: &str) -> (Db, PackageId) {
+    let files: &'static [(&'static str, &'static str)] =
+        Box::leak(Box::new([("lib.hxl", &*Box::leak(src.to_string().into_boxed_str()))]));
+    let mut db = Db::new(Box::new(MemoryFileSystem::new()));
+    let lib = db.add_library("lib", files).expect("`lib` is free");
+    (db, lib)
+}
+
+/// The type errors of `src` as the root file of a library's package,
+/// `lib`, as messages.
+pub fn library_errors(src: &str) -> Vec<String> {
+    let (mut db, lib) = library(src);
+    sema_errors(&mut db, lib)
+}
+
+/// The type errors of `package`, as messages.
+fn sema_errors(db: &mut Db, package: PackageId) -> Vec<String> {
+    db.diagnostics(package)
         .into_iter()
         .filter_map(|d| match d.kind {
             DiagnosticKind::Sema(kind) => Some(kind.to_string()),

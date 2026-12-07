@@ -1,9 +1,9 @@
-//! Which types can be held by value. `str`, `[T]` and `any` have no size
-//! of their own: they exist only behind references and raw pointers
-//! (section 5.2). A type holds one by value when it is one, or when one is
+//! Which types can be held by value. `str`, `[T]`, `any` and libraries'
+//! resource types have no size of their own: they exist only behind
+//! references and raw pointers (sections 5.2 and 12.3). A type holds one by value when it is one, or when one is
 //! a field, an element or the value of an optional inside it, at any
 //! depth: `[str; 2]`, `?any`, a struct with a field of type `str`, and
-//! `vec(str)`, whose buffer is a `[str]`.
+//! `List(str)`, whose buffer is a `[str]`.
 //!
 //! What a reference points at may be unsized itself, `&str`, but its parts
 //! are held by value all the same: the elements of `&[str]` would be.
@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 
 use super::{
-    items::AdtKind,
+    items::{self, AdtKind},
     subst::Subst,
     ty::{Prim, TyId, TyKind},
 };
@@ -48,6 +48,9 @@ impl Walk<'_> {
                 fields.into_iter().find_map(|field| self.value(field))
             }
             TyKind::Named { def, args } => {
+                if items::is_resource(self.db, ty) {
+                    return Some(ty);
+                }
                 if !self.named.insert(ty) {
                     return None;
                 }
@@ -71,6 +74,7 @@ impl Walk<'_> {
         match self.db.types.kind(ty) {
             TyKind::Slice(elem) => self.value(elem),
             TyKind::Prim(Prim::Str) | TyKind::Any(_) => None,
+            _ if items::is_resource(self.db, ty) => None,
             _ => self.value(ty),
         }
     }

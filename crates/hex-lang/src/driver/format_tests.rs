@@ -6,6 +6,8 @@
 
 use std::{cell::RefCell, rc::Rc};
 
+use hex_runtime::library::Libraries;
+
 use super::{
     evaluate,
     main::run_main,
@@ -18,13 +20,15 @@ const STEPS: u64 = 50_000_000;
 
 /// What `pub fn main()` of `src` prints on the VM, which it must print at
 /// compile time too.
-fn printed(src: &str) -> String {
+pub(super) fn printed(src: &str) -> String {
     let program = package(&[("app", src)]);
     let buffer = Rc::new(RefCell::new(Vec::new()));
     let sink = buffer.clone();
     run_main(
         &program,
         "app",
+        &Libraries::<()>::default(),
+        &mut (),
         Box::new(move |bytes| sink.borrow_mut().extend_from_slice(bytes)),
     )
     .unwrap_or_else(|error| panic!("on the VM: {error}"));
@@ -61,7 +65,7 @@ fn text_and_pieces() {
                fn twice(x: int): int { x * 2 }
                pub fn main() { @print("{twice(3)} {(7 as u8) + 1} { {let y = 4; y} } {P { a: 5 }.a} {C::Red:?}"); }"#
         ),
-        "6 8 4 5 C.Red"
+        "6 8 4 5 C::Red"
     );
     // A character literal holding a brace.
     assert_eq!(shown(r#"@print("{'}'}{'{'}");"#), "}{");
@@ -78,7 +82,7 @@ fn text_and_pieces() {
 #[test]
 fn format_gives_a_string() {
     assert_eq!(
-        shown(r#"let s = @format("{1}-{2}"); let t: string = @format("[{s}]"); @print("{t} {t.len()}");"#),
+        shown(r#"let s = @format("{1}-{2}"); let t: String = @format("[{s}]"); @print("{t} {t.len()}");"#),
         "[1-2] 5"
     );
 }
@@ -163,9 +167,9 @@ fn values_with_format_of_their_own() {
     // The spec reaches `fmt`, so `x` is padded inside too, and the whole is
     // padded again outside.
     assert_eq!(printed(src), "P(4)|P(       4)|P(4      )|P(4)");
-    // `bool`, `char`, `str` and `string` show their text.
+    // `bool`, `char`, `str` and `String` show their text.
     assert_eq!(
-        shown(r#"let s = string::from("text"); let r = &s; @print("{true} {'é'} {s} {r} {s.as_str()}");"#),
+        shown(r#"let s = String::from("text"); let r = &s; @print("{true} {'é'} {s} {r} {s.as_str()}");"#),
         "true é text text text"
     );
 }
@@ -175,24 +179,26 @@ fn debug_output() {
     let src = r#"struct P { x: int, pub y: bool }
         struct Empty {}
         struct Box(T: type) { v: T }
-        union U { a: int, list: vec(int), none }
+        union U { a: int, list: List(int), none }
         enum E { Red, Green }
         pub fn main() {
             let p = P { x: 1, y: true };
             let u: U = .{ a: 4 };
             let n: U = .{ none };
-            let l: U = .{ list: vec(int)::from([1]) };
+            let l: U = .{ list: List(int)::from([1]) };
             let o: ?int = 3;
             let none: ?int = null;
-            let v = vec(int)::from([1, 2]);
+            let v = List(int)::from([1, 2]);
             let s = "a\t\"b\"\u{1}é";
             let anon: struct { a: int, b: int } = .{ a: 1, b: 2 };
+            let ax: union { x: int, y } = .{ x: 2 };
+            let ay: union { x: int, y } = .{ y };
             let f = |x: int| x;
             let quote = '\'';
             let rp = &p;
             let rrp = &rp;
             @println("{p:?} {Empty {}:?} {Box { v: 'c' }:?}");
-            @println("{u:?} {n:?} {l:?} {E::Green:?}");
+            @println("{u:?} {n:?} {l:?} {E::Green:?} {ax:?} {ay:?}");
             @println("{o:?} {none:?} {v:?} {[1, 2]:?} {.{ 1, true }:?} {anon:?}");
             @println("{s:?} {quote:?} {rrp:?} {f:?}");
             @print("[{o:>4?}]");
@@ -201,7 +207,7 @@ fn debug_output() {
         printed(src),
         concat!(
             "P { x: 1, y: true } Empty {} Box(char) { v: 'c' }\n",
-            "U.a(4) U.none U.list(...) E.Green\n",
+            "U { a: 4 } U { none } U { list: [1] } E::Green .{ x: 2 } .{ y }\n",
             "3 null [1, 2] [1, 2] .{ 1, true } .{ a: 1, b: 2 }\n",
             "\"a\\t\\\"b\\\"\\u{1}é\" '\\'' P { x: 1, y: true } <closure>\n",
             "[   3]",
@@ -241,4 +247,22 @@ fn errors_point_inside_the_format_string() {
         errors(r#"fn f() { let fmt = 1; @print("{fmt}"); }"#),
         Vec::<String>::new()
     );
+}
+
+#[test]
+fn types_with_debug_impls_show_themselves() {
+    let src = r#"
+        struct Secret { code: int }
+        impl Debug for Secret {
+            fn debug(s: &Self, out: &mut Formatter) { out.write_str("<hidden>"); }
+        }
+        pub fn main() {
+            var m: Map(&str, List(int)) = Map::new();
+            m.insert("a", List::from([1, 2]));
+            let empty: Map(int, int) = Map::new();
+            let s = Secret { code: 1 };
+            let pair = .{ s, 3 };
+            @print("{m:?} {empty:?} {pair:?} {s:*>10?}");
+        }"#;
+    assert_eq!(printed(src), r#"{"a": [1, 2]} {} .{ <hidden>, 3 } **<hidden>"#);
 }

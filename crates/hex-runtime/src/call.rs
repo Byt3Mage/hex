@@ -10,6 +10,10 @@
 //! [`Runtime::call`] passes the arguments by the calling convention: values
 //! that fit in registers in registers, and wider ones as the address of a
 //! copy on the shadow stack, where the space for a wide result goes too.
+//!
+//! A call a syscall suspends stops with [`Error::Suspended`]. Once
+//! [`Runtime::resume`] has run it to the end, [`Runtime::result`] gives its
+//! result.
 
 use core::marker::PhantomData;
 
@@ -122,6 +126,7 @@ impl<S> Runtime<'_, S> {
 
     /// Calls `f` with `args`, lending it `state`, and gives its result.
     pub fn call<A: HexValues, R: HexType>(&mut self, state: &mut S, f: HexFn<A, R>, args: A) -> Result<R, Error> {
+        self.call_result = None;
         let stack = Gc::open(&mut self.memory)?.stack()?;
         let mut pass = Pass {
             words: [0; 255],
@@ -139,8 +144,15 @@ impl<S> Runtime<'_, S> {
         pass.result.map_err(Error::Trapped)?;
         let (words, len, sp) = (pass.words, pass.len, pass.sp);
         Gc::open(&mut self.memory)?.set_stack(stack, sp as usize)?;
+        self.call_result = result_at;
         self.run(state, f.module, f.function, &words[..len])?;
-        let result = match (result_at, R::FORM.words) {
+        self.result(f)
+    }
+
+    /// The result of the last [`Runtime::call`], of `f`, once it has finished, after
+    /// [`Runtime::resume`] when a syscall suspended it.
+    pub fn result<A: HexValues, R: HexType>(&self, _: HexFn<A, R>) -> Result<R, Error> {
+        let result = match (self.call_result, R::FORM.words) {
             (Some(addr), _) => span(&self.memory, addr, R::FORM.layout.size).and_then(R::read),
             (None, Some(count)) => R::load(&self.vm.registers[..usize::from(count)]),
             (None, None) => unreachable!("a result not in registers has an address"),

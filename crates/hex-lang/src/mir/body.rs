@@ -8,7 +8,7 @@
 //! then `finish` sets its terminator. A block that was never finished is
 //! a lowering bug, which `verify` reports.
 
-use super::place::{Place, Proj};
+use super::place::{Base, Place, Proj};
 use super::{
     instance::InstanceId,
     stmt::{Stmt, Terminator},
@@ -140,6 +140,18 @@ impl Body {
         self.projs.push(proj);
         Place {
             base: place.base,
+            proj: List::from_parts(self.projs.finish(at)),
+        }
+    }
+
+    /// The place starting at `base` and following `projs`.
+    pub fn place(&mut self, base: Base, projs: impl IntoIterator<Item = Proj>) -> Place {
+        let at = self.projs.begin();
+        for proj in projs {
+            self.projs.push(proj);
+        }
+        Place {
+            base,
             proj: List::from_parts(self.projs.finish(at)),
         }
     }

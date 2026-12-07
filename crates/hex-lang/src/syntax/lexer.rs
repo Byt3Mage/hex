@@ -1322,7 +1322,7 @@ var COUNTER: int = 0;
 
 struct Token { id: int }
 impl Move for Token {}
-#[intrinsic(vec_push)] fn push(v: &mut vec(T), x: T);
+#[intrinsic(vec_push)] fn push(v: &mut List(T), x: T);
 
 fn concat<T, N: int, M: int>(a: [T; N], b: [T; M]): [T; N + M] { a ++ b }
 let header: [u8; 4] = [0x7F, 'E' as u8, 'L' as u8, 'F' as u8];
@@ -1348,7 +1348,7 @@ fn main() {
     let .{ quot, rem } = t;
     comptime if T is type(Copy) { x as u64 } else { (x & MASK) == 0 }
     outer: loop { break :outer 1; }
-    var shapes: vec(&mut any(Draw)) = vec::new();
+    var shapes: List(&mut any(Draw)) = List::new();
     unsafe { let q: *raw u8 = raw_addr(); }
     @replace(&mut e.state, .{ idle });
 }

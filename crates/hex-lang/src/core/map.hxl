@@ -1,0 +1,363 @@
+// Maps: open addressing with linear probing, over three buffers of one
+// length: `hashes`, `keys` and `values`. Slot `i` is in use when
+// `hashes[i]` is not 0; a stored hash always has its top bit set. Only
+// this file reads `keys[i]` and `values[i]`, and only for a slot in use, so
+// the zero bytes of an unused slot are never read as a key or value. The
+// length is a power of two, or 0 before the first insert, and at most three
+// quarters of the slots are in use, so every probe meets an empty slot. A
+// stored hash means growing never hashes again, and a probe compares
+// hashes before keys. Removing shifts the entries after the hole back
+// towards their home slots, so no slot is ever marked deleted.
+//
+// As in `List`, a key or value moved out of a slot leaves its bytes behind,
+// so a reference taken into the slot before still reads a valid value; it
+// may read another entry's once the slot is reused.
+
+/// A map from keys to values, hashing its keys with the hashers that `S`
+/// builds. `Map(K, V)` uses `DefaultHasher`.
+pub struct HashMap(K: type, V: type, S: type) {
+    hashes: &mut [u64],
+    keys: &mut [K],
+    values: &mut [V],
+    len: int,
+    builder: S,
+}
+
+/// A map with the default hasher.
+pub const Map(K: type, V: type): type = HashMap(K, V, DefaultHasher);
+
+/// The bit every stored hash has set, so a stored hash is never 0, the
+/// mark of an empty slot.
+pub(package) const USED: u64 = 1 << 63;
+
+impl<K, V, S> Move for HashMap(K, V, S) {}
+
+/// `it.collect()` into a map: each key and value inserted in order, so a
+/// later value of a key replaces an earlier one.
+impl<K: type(Eq, Hash), V, S: type(BuildHasher)> Collect(struct { K, V }) for HashMap(K, V, S) {
+    fn add(m: &mut Self, entry: struct { K, V }) {
+        let .{ k, v } = entry;
+        let _ = m.insert(k, v);
+    }
+}
+
+impl<K, V, S: type(BuildHasher)> Empty for HashMap(K, V, S) {
+    fn empty(): Self {
+        HashMap(K, V, S) { hashes: allocn(0), keys: allocn(0), values: allocn(0), len: 0, builder: S::new() }
+    }
+}
+
+impl<K: type(Eq, Hash), V, S: type(BuildHasher)> HashMap(K, V, S) {
+    /// An empty map, which allocates nothing.
+    pub fn new(): Self {
+        HashMap(K, V, S)::with_hasher(S::new())
+    }
+
+    /// An empty map whose hashers `builder` makes.
+    pub fn with_hasher(builder: S): Self {
+        HashMap(K, V, S) { hashes: allocn(0), keys: allocn(0), values: allocn(0), len: 0, builder: builder }
+    }
+
+    /// An empty map with room for `n` entries before it grows. Traps with
+    /// code 3 when `n` is negative.
+    pub fn with_capacity(n: int): Self {
+        if n < 0 {
+            out_of_bounds();
+        }
+        var m = HashMap(K, V, S)::new();
+        if n > 0 {
+            m.resize(slots_for(n));
+        }
+        m
+    }
+
+    /// The number of entries.
+    pub fn len(m: &Self): int { m.len }
+
+    pub fn is_empty(m: &Self): bool { m.len == 0 }
+
+    /// Puts `value` under `key`. Gives the value it replaces, or `null`
+    /// for a new key, which the map then keeps; a key already there stays.
+    pub fn insert(m: &mut Self, key: K, value: V): ?V {
+        let hash = m.hash_of(&key);
+        match m.find(&key, hash) {
+            i! => {
+                let old = @replace(&mut m.values[i], value);
+                return old;
+            }
+            null => {}
+        }
+        if ((m.len + 1) * 4) > (m.hashes.len() * 3) {
+            let count = if m.hashes.len() == 0 { 8 } else { m.hashes.len() * 2 };
+            m.resize(count);
+        }
+        m.put(hash, key, value);
+        m.len += 1;
+        null
+    }
+
+    /// The value under `key`, or `null` when there is none.
+    pub fn get(m: &Self, key: &K): ?&V {
+        let hash = m.hash_of(key);
+        match m.find(key, hash) {
+            i! => &m.values[i],
+            null => null,
+        }
+    }
+
+    /// The value under `key` to change in place, or `null`.
+    pub fn get_mut(m: &mut Self, key: &K): ?&mut V {
+        let hash = m.hash_of(key);
+        match m.find(key, hash) {
+            i! => &mut m.values[i],
+            null => null,
+        }
+    }
+
+    /// Whether `key` has a value.
+    pub fn contains(m: &Self, key: &K): bool {
+        let hash = m.hash_of(key);
+        match m.find(key, hash) {
+            _! => true,
+            null => false,
+        }
+    }
+
+    /// Takes `key` and its value out, giving the value, or `null` when
+    /// there was none.
+    pub fn remove(m: &mut Self, key: &K): ?V {
+        let hash = m.hash_of(key);
+        var hole = match m.find(key, hash) {
+            i! => i,
+            null => return null,
+        };
+        let value = read(&m.values[hole]);
+        m.hashes[hole] = 0;
+        m.len -= 1;
+        // Every entry after the hole, up to an empty slot, moves back into
+        // it unless the hole lies before the entry's home slot.
+        let mask = m.hashes.len() - 1;
+        var i = (hole + 1) & mask;
+        while m.hashes[i] != 0 {
+            let home = (m.hashes[i] & (mask as u64)) as int;
+            if ((i - home) & mask) >= ((i - hole) & mask) {
+                m.hashes[hole] = m.hashes[i];
+                m.keys[hole] = read(&m.keys[i]);
+                m.values[hole] = read(&m.values[i]);
+                m.hashes[i] = 0;
+                hole = i;
+            }
+            i = (i + 1) & mask;
+        }
+        value
+    }
+
+    /// Removes every entry, keeping the room.
+    pub fn clear(m: &mut Self) {
+        var i = 0;
+        while i < m.hashes.len() {
+            m.hashes[i] = 0;
+            i += 1;
+        }
+        m.len = 0;
+    }
+
+    /// The stored hash of `key`, from a fresh hasher, with `USED` set.
+    fn hash_of(m: &Self, key: &K): u64 {
+        var h = m.builder.build();
+        Hash::hash(key, &mut h);
+        h.finish() | USED
+    }
+
+    /// The slot holding `key`, whose stored hash is `hash`, or `null`.
+    fn find(m: &Self, key: &K, hash: u64): ?int {
+        let count = m.hashes.len();
+        if count == 0 {
+            return null;
+        }
+        let mask = count - 1;
+        var i = (hash & (mask as u64)) as int;
+        while m.hashes[i] != 0 {
+            if (m.hashes[i] == hash) and (m.keys[i] == *key) {
+                return i;
+            }
+            i = (i + 1) & mask;
+        }
+        null
+    }
+
+    /// Puts an entry in the first empty slot from its home on; there is
+    /// always one.
+    fn put(m: &mut Self, hash: u64, key: K, value: V) {
+        let mask = m.hashes.len() - 1;
+        var i = (hash & (mask as u64)) as int;
+        while m.hashes[i] != 0 {
+            i = (i + 1) & mask;
+        }
+        m.hashes[i] = hash;
+        m.keys[i] = key;
+        m.values[i] = value;
+    }
+
+    /// Moves every entry into new buffers of `count` slots, a power of two
+    /// with room for them.
+    fn resize(m: &mut Self, count: int) {
+        let hashes = m.hashes;
+        let keys = m.keys;
+        let values = m.values;
+        m.hashes = allocn(count);
+        m.keys = allocn(count);
+        m.values = allocn(count);
+        var i = 0;
+        while i < hashes.len() {
+            if hashes[i] != 0 {
+                m.put(hashes[i], read(&keys[i]), read(&values[i]));
+            }
+            i += 1;
+        }
+    }
+}
+
+/// `m[&key]`: the value under `key`. Traps with code 7 when there is none.
+impl<K: type(Eq, Hash), V, S: type(BuildHasher)> Index(&K) for HashMap(K, V, S) {
+    const Output: type = V;
+    fn index(m: &Self, key: &K): &V {
+        match m.get(key) {
+            value! => value,
+            null => missing_key(),
+        }
+    }
+}
+
+impl<K: type(Eq, Hash), V, S: type(BuildHasher)> IndexMut(&K) for HashMap(K, V, S) {
+    fn index_mut(m: &mut Self, key: &K): &mut V {
+        match m.get_mut(key) {
+            value! => value,
+            null => missing_key(),
+        }
+    }
+}
+
+/// `for .{ k, x } in &m`: each key and its value, in no particular order.
+impl<K, V, S> Iterable for HashMap(K, V, S) {
+    const Iter: type(Iterator) = MapIter(K, V);
+
+    fn iter(m: &Self): MapIter(K, V) {
+        MapIter(K, V) { hashes: m.hashes, keys: m.keys, values: m.values, at: 0 }
+    }
+}
+
+impl<K, V, S> HashMap(K, V, S) {
+    /// The keys, in no particular order: `MapIter`'s, without the values.
+    pub fn keys(m: &Self): MapKeys(K, V) {
+        MapKeys(K, V) { it: m.iter() }
+    }
+
+    /// The values, in no particular order: `MapIter`'s, without the keys.
+    pub fn values(m: &Self): MapValues(K, V) {
+        MapValues(K, V) { it: m.iter() }
+    }
+}
+
+/// `for .{ k, x } in &mut m`: each key and its value to change, in no
+/// particular order.
+impl<K, V, S> IterableMut for HashMap(K, V, S) {
+    const IterMut: type(Iterator) = MapIterMut(K, V);
+
+    fn iter_mut(m: &mut Self): MapIterMut(K, V) {
+        MapIterMut(K, V) { hashes: m.hashes, keys: m.keys, values: m.values, at: 0 }
+    }
+}
+
+/// The entries of a map, in slot order, from `at` on. The buffers are the
+/// map's when the iterator was made: after the map grows, the iterator
+/// goes on through the old ones, whose entries are still valid.
+pub struct MapIter(K: type, V: type) { hashes: &[u64], keys: &[K], values: &[V], at: int }
+
+/// The entries of a map, each value borrowed `&mut`, as `MapIter` walks
+/// them.
+pub struct MapIterMut(K: type, V: type) { hashes: &[u64], keys: &[K], values: &mut [V], at: int }
+
+impl<K, V> Iterator for MapIter(K, V) {
+    const Item: type = struct { &K, &V };
+
+    fn next(it: &mut Self): ?struct { &K, &V } {
+        while it.at < it.hashes.len() {
+            let i = it.at;
+            it.at = i + 1;
+            if it.hashes[i] != 0 {
+                let entry: struct { &K, &V } = .{ &it.keys[i], &it.values[i] };
+                return entry;
+            }
+        }
+        null
+    }
+}
+
+/// The keys of a map, as `MapIter` walks them.
+pub struct MapKeys(K: type, V: type) { it: MapIter(K, V) }
+
+impl<K, V> Iterator for MapKeys(K, V) {
+    const Item: type = &K;
+
+    fn next(k: &mut Self): ?&K {
+        let .{ key, _ } = try k.it.next();
+        key
+    }
+}
+
+/// The values of a map, as `MapIter` walks them.
+pub struct MapValues(K: type, V: type) { it: MapIter(K, V) }
+
+impl<K, V> Iterator for MapValues(K, V) {
+    const Item: type = &V;
+
+    fn next(v: &mut Self): ?&V {
+        let .{ _, value } = try v.it.next();
+        value
+    }
+}
+
+impl<K, V> Iterator for MapIterMut(K, V) {
+    const Item: type = struct { &K, &mut V };
+
+    fn next(it: &mut Self): ?struct { &K, &mut V } {
+        while it.at < it.hashes.len() {
+            let i = it.at;
+            it.at = i + 1;
+            if it.hashes[i] != 0 {
+                let entry: struct { &K, &mut V } = .{ &it.keys[i], &mut it.values[i] };
+                return entry;
+            }
+        }
+        null
+    }
+}
+
+/// A map shows as `{key: value, ...}`, in no particular order.
+impl<K, V, S> Debug for HashMap(K, V, S) {
+    fn debug(m: &Self, out: &mut Formatter) {
+        out.write_char('{');
+        var first = true;
+        for .{ key, value } in m {
+            if not first {
+                out.write_str(", ");
+            }
+            first = false;
+            out.debug_part(key);
+            out.write_str(": ");
+            out.debug_part(value);
+        }
+        out.write_char('}');
+    }
+}
+
+/// The number of slots that holds `n` entries at most three quarters full:
+/// a power of two, at least 8.
+pub(package) fn slots_for(n: int): int {
+    var count = 8;
+    while (count * 3) < (n * 4) {
+        count = count * 2;
+    }
+    count
+}

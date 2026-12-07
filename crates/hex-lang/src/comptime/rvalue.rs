@@ -188,10 +188,7 @@ impl Machine<'_> {
                             .expect("array lengths are concrete") as u64;
                         Ok(self.fat(addr, len))
                     }
-                    Pointee::VecToSlice | Pointee::StringToStr => {
-                        let (data, len, _) = self.elements(addr, from, 0);
-                        Ok(self.fat(data, len))
-                    }
+                    Pointee::Deref => unreachable!("the checker writes a deref as a call"),
                     Pointee::ToAny => {
                         let any = referent(self, to);
                         let mut bytes = value;
@@ -288,11 +285,9 @@ impl Machine<'_> {
         }
     }
 
-    /// Where the elements of an array, a slice, a `str`, a `vec` or a
-    /// `string` at `addr` start, how many there are, and the size of one.
-    /// A slice or `str` is reached through a reference, whose length is
-    /// `meta`. A `vec` is its buffer's address and length, then the number
-    /// of elements in use.
+    /// Where the elements of an array, a slice or a `str` at `addr` start,
+    /// how many there are, and the size of one. A slice or `str` is reached
+    /// through a reference, whose length is `meta`.
     pub(super) fn elements(&mut self, addr: Address, ty: TyId, meta: u64) -> (Address, u64, u64) {
         match self.db.types.kind(ty) {
             TyKind::Array(elem, len) => {
@@ -306,16 +301,7 @@ impl Machine<'_> {
             }
             TyKind::Slice(elem) => (addr, meta, self.size(elem)),
             TyKind::Prim(Prim::Str) => (addr, meta, 1),
-            _ => {
-                let stride = match types::element(self.db, ty) {
-                    Some(elem) => self.size(elem),
-                    // `string` holds bytes.
-                    None => 1,
-                };
-                let data = Address(self.memory.read_word(addr, 8));
-                let len = self.memory.read_word(addr.plus(16), 8);
-                (data, len, stride)
-            }
+            _ => unreachable!("only arrays, slices and `str` have elements"),
         }
     }
 

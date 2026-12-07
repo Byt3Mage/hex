@@ -4,8 +4,9 @@
 //! compiled once per set of arguments they are used with, and only those.
 //!
 //! A body uses an instance when it calls it, takes it as a function value,
-//! or reads the constant it names. A `#[host]` function is left out: the
-//! embedder supplies it, so it has no body to compile. A coercion of `&T`
+//! or reads the constant it names. A `#[native]` or `#[syscall]` function
+//! is left out: a library or the runtime supplies it, so it has no body to
+//! compile. A coercion of `&T`
 //! to `&any(Traits)` uses the vtables of `T` for each listed trait, and
 //! those of their supertraits that they point at (`mir::vtable`); each
 //! function in them is used too. An upcast uses no new vtable: every one
@@ -48,6 +49,7 @@ use crate::{
         coerce::{Coercion, Pointee},
         errors::SemaErrorKind,
         items,
+        tables::attributes::ForeignKind,
         ty::{Arg, Fold, List, TyId, TyKind, Types, fold_kind},
     },
     source::FileId,
@@ -129,7 +131,7 @@ pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
         }
         for (used, span) in found {
             let at = file.map(|file| (file, span));
-            if !is_host(db, used) && seen.insert(used, ()).is_none() && accept(db, used, at, &mut program) {
+            if !is_foreign(db, used) && seen.insert(used, ()).is_none() && accept(db, used, at, &mut program) {
                 program.instances.push(used);
             }
         }
@@ -280,13 +282,20 @@ fn operand_bases(value: &Rvalue) -> Vec<Base> {
     bases
 }
 
-/// Whether `id` is a `#[host]` function, which the embedder supplies: it
-/// has no body to compile, and a call of it becomes a VM import.
-fn is_host(db: &mut Db, id: InstanceId) -> bool {
+/// How `id` runs, and its definition, when it is a `#[native]` or
+/// `#[syscall]` function, which a library or the runtime supplies: it has no
+/// body to compile, and a call of it becomes a VM import or a `SYSCALL`
+/// linked by its definition's path (`items::path`).
+pub fn foreign(db: &mut Db, id: InstanceId) -> Option<(ForeignKind, DefId)> {
     match db.instances.get(id).item {
-        Item::Def(def) => (db.def(def).kind == DefKind::Fn) && db.fn_sig(def).attrs.host,
-        _ => false,
+        Item::Def(def) if db.def(def).kind == DefKind::Fn => db.fn_sig(def).attrs.foreign.map(|kind| (kind, def)),
+        _ => None,
     }
+}
+
+/// Whether `id` is a `#[native]` or `#[syscall]` function.
+pub fn is_foreign(db: &mut Db, id: InstanceId) -> bool {
+    foreign(db, id).is_some()
 }
 
 fn has_body(db: &mut Db, def: DefId) -> bool {

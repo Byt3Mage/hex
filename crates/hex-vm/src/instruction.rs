@@ -1,7 +1,7 @@
 // Fundamental types.
 // Change ONLY these two, everything else derives automatically.
 
-use crate::{FunctionId, word};
+use crate::{FunctionId, SyscallId, word};
 
 /// Register type.
 pub type Reg = u8;
@@ -110,6 +110,7 @@ define_opcodes! {
     MSIZE, // memory size in bytes
     DADDR, // address in the current module's static data
     RET, CALL, TCALL, CALLR, TCALLR, // Return and call ops
+    SYSCALL, // call the host through the current module's syscall table
     FREF, // module-qualified function reference
     THROW, // Unwind with a word in register a
     UNREACHABLE, // trap with Trap::Unreachable
@@ -760,6 +761,14 @@ pub const fn tcall(ret: Reg, func: Instruction) -> Instruction {
 #[inline(always)]
 pub const fn tcallr(ret: Reg, func: Reg) -> Instruction {
     encode_abc(Opcode::TCALLR, ret, func, R0)
+}
+
+/// Call syscall `syscall` of the current module's syscall table. Its `narg`
+/// arguments start at register `base`, and its `nret` returns are written
+/// back from `base`. The table index is the word after the instruction.
+#[inline(always)]
+pub const fn syscall(base: Reg, narg: Reg, nret: Reg, syscall: SyscallId) -> [Instruction; 2] {
+    [encode_abc(Opcode::SYSCALL, base, narg, nret), syscall]
 }
 
 /// Write a packed reference to function `func` of the current module to `dst`.

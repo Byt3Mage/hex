@@ -11,9 +11,11 @@
 use hex_vm::{Trap, word};
 
 use super::{
-    F_AVAIL, F_CURSOR, F_DEBT, F_EPOCH, F_HINT, F_PAUSE, F_PHASE, F_THRESHOLD, F_USED, Gc, IDLE, MARK, SWEEP, Stack,
+    ADDR_RELEASED, CLOSED, F_AVAIL, F_CURSOR, F_DEBT, F_EPOCH, F_EXT_LIMIT, F_EXT_MIN, F_EXTERNAL, F_HINT, F_PAUSE,
+    F_PHASE, F_THRESHOLD, F_USED, Gc, IDLE, MARK, OPEN, RELEASING, RES_COST, RES_LINK, RES_STATE, SWEEP, Stack,
     class::{CLASSES, Class, NUM_CLASSES, PAGE_HEADER, PAGE_SIZE, class_of},
     mem::R,
+    shape::FINAL,
 };
 
 // Page kinds.
@@ -27,6 +29,7 @@ pub(super) const TAIL: u32 = 4;
 const P_NEXT: usize = 0; // u32: next page in the class's available list, as index + 1; 0 ends it
 const P_CLASS: usize = 4; // u8
 const P_EPOCH: usize = 5; // u8: sweep epoch in which the page was last swept or created
+const P_FINAL: usize = 6; // u8: nonzero once a resource cell has been allocated in the page
 const P_FREE: usize = 8; // u16: first slot of the free list, or NO_SLOT
 const P_BUMP: usize = 10; // u16: slots at or above this index have never been handed out
 const P_NFREE: usize = 12; // u16: free slots, including those never handed out
@@ -36,6 +39,7 @@ const NO_SLOT: u16 = u16::MAX;
 const L_EPOCH: usize = 0; // u8: as P_EPOCH
 const L_MARK: usize = 1; // u8
 const L_SHAPE: usize = 2; // u16
+const L_FINAL: usize = 4; // u8: nonzero when the object is a resource cell
 const L_SIZE: usize = 8; // u64: object size in bytes
 const LARGE_HDR: usize = 16;
 
@@ -194,6 +198,7 @@ impl Gc<'_> {
         let epoch = self.epoch()?;
         self.m.w8(p + P_CLASS, class as u8)?;
         self.m.w8(p + P_EPOCH, epoch)?;
+        self.m.w8(p + P_FINAL, 0)?;
         self.m.w16(p + P_FREE, NO_SLOT)?;
         self.m.w16(p + P_BUMP, 0)?;
         self.m.w16(p + P_NFREE, CLASSES[class].cap as u16)?;
@@ -218,6 +223,7 @@ impl Gc<'_> {
         self.m.w8(h + L_EPOCH, epoch)?;
         self.m.w8(h + L_MARK, color)?;
         self.m.w16(h + L_SHAPE, shape)?;
+        self.m.w8(h + L_FINAL, 0)?;
         self.m.w64(h + L_SIZE, size as u64)?;
         self.m.fill(h + LARGE_HDR, size, 0)?;
         self.add_used((n * PAGE_SIZE) as u64)?;
@@ -331,6 +337,81 @@ impl Gc<'_> {
         }
     }
 
+    /// Marks the page or span holding the resource cell at `obj` as holding one.
+    pub(super) fn mark_final(&mut self, obj: usize) -> R<()> {
+        let (page, large) = self.page_of(obj)?;
+        self.m.w8(page + if large { L_FINAL } else { P_FINAL }, 1)
+    }
+
+    /// The first page of the page or span holding the object at `obj`, and whether it is a
+    /// large span.
+    fn page_of(&self, obj: usize) -> R<(usize, bool)> {
+        let idx = obj.checked_sub(self.heap).ok_or(Trap::MemoryOOB)? / PAGE_SIZE;
+        if idx >= self.npages {
+            return bad();
+        }
+        let entry = self.entry(idx)?;
+        match entry & 0xFF {
+            SMALL => Ok((self.page(idx), false)),
+            LARGE => Ok((self.page(idx), true)),
+            TAIL => {
+                let head = idx.checked_sub((entry >> 8) as usize).ok_or(Trap::MemoryOOB)?;
+                Ok((self.page(head), true))
+            }
+            _ => bad(),
+        }
+    }
+
+    /// The finalizer of the `FINAL`-shaped object at `obj`.
+    pub(super) fn finalizer_of(&self, obj: usize) -> R<u32> {
+        let o = self.locate(obj)?.ok_or(Trap::MemoryOOB)?;
+        let rec = self.shape_record(self.m.r16(o.shape)? as u32)?;
+        if self.m.r8(rec)? != FINAL {
+            return bad();
+        }
+        self.m.r32(rec + 4)
+    }
+
+    /// What the sweep does with the dead resource cell at `obj`: whether it keeps it. An open
+    /// cell is released, pushed on the release list for its finalizer, and its cost stops
+    /// counting; a released one waits there; a closed one is freed.
+    fn release_dead(&mut self, obj: usize) -> R<bool> {
+        match self.m.r64(obj + RES_STATE)? {
+            CLOSED => Ok(false),
+            OPEN => {
+                let cost = self.m.r64(obj + RES_COST)?;
+                self.sub_external(cost)?;
+                let head = self.m.r64(ADDR_RELEASED)?;
+                self.m.w64(obj + RES_LINK, head)?;
+                self.m.w64(obj + RES_STATE, RELEASING)?;
+                self.m.w64(ADDR_RELEASED, obj as u64)?;
+                Ok(true)
+            }
+            RELEASING => Ok(true),
+            _ => bad(),
+        }
+    }
+
+    /// Releases each dead resource cell of small page `p` that is open, and blackens every
+    /// dead one the sweep keeps, so the sweep whitens it instead of freeing it. Returns the
+    /// work done.
+    fn release_small(&mut self, p: usize) -> R<u64> {
+        let (c, bump) = self.small_layout(p)?;
+        for slot in 0..bump {
+            let mark = p + PAGE_HEADER + slot;
+            if self.m.r8(mark)? != WHITE {
+                continue;
+            }
+            let shape = self.m.r16(p + c.shapes_off + (2 * slot))? as u32;
+            if (self.m.r8(self.shape_record(shape)?)? == FINAL)
+                && self.release_dead(p + c.data_off + (slot * c.size))?
+            {
+                self.m.w8(mark, BLACK)?;
+            }
+        }
+        Ok(bump as u64)
+    }
+
     /// Starts the sweep phase. Available lists are rebuilt as pages are swept, so allocation
     /// only ever reuses swept pages.
     pub(super) fn begin_sweep(&mut self) -> R<()> {
@@ -374,6 +455,11 @@ impl Gc<'_> {
     /// or to its class's available list if it has room.
     fn sweep_small(&mut self, idx: usize, epoch: u8) -> R<u64> {
         let p = self.page(idx);
+        // Dead resource cells the sweep keeps leave the white slots first.
+        let released = match self.m.r8(p + P_FINAL)? {
+            0 => 0,
+            _ => self.release_small(p)?,
+        };
         let (class, c) = self.class(p)?;
         let page = self.m.slice_mut(p, PAGE_SIZE)?;
         let (meta, data) = page.split_at_mut(c.data_off);
@@ -407,29 +493,38 @@ impl Gc<'_> {
         } else if nfree > 0 {
             self.push_avail(class, idx)?;
         }
-        Ok((bump as u64) + 1)
+        Ok((bump as u64) + 1 + released)
     }
 
     fn sweep_large(&mut self, idx: usize, n: usize, epoch: u8) -> R<u64> {
         let h = self.page(idx);
-        if self.m.r8(h + L_MARK)? == WHITE {
-            self.release(idx, n)?;
-            self.sub_used((n * PAGE_SIZE) as u64)?;
-        } else {
-            self.m.w8(h + L_MARK, WHITE)?;
-            self.m.w8(h + L_EPOCH, epoch)?;
+        match self.m.r8(h + L_MARK)? {
+            // A dead resource cell that is open or released stays.
+            WHITE if (self.m.r8(h + L_FINAL)? != 0) && self.release_dead(h + LARGE_HDR)? => {}
+            WHITE => {
+                self.release(idx, n)?;
+                self.sub_used((n * PAGE_SIZE) as u64)?;
+                return Ok(1);
+            }
+            GRAY | BLACK => self.m.w8(h + L_MARK, WHITE)?,
+            _ => {}
         }
+        self.m.w8(h + L_EPOCH, epoch)?;
         Ok(1)
     }
 
     /// Ends the cycle and sets the next threshold to `pause` percent of the surviving bytes,
-    /// capped at 7/8 of capacity so the next cycle can finish before the heap runs out.
+    /// capped at 7/8 of capacity so the next cycle can finish before the heap runs out, and
+    /// the next external threshold to `pause` percent of the open cost, at least its minimum.
     fn finish_sweep(&mut self) -> R<()> {
         self.set(F_PHASE, IDLE)?;
         self.set(F_DEBT, 0)?;
         let used = self.get(F_USED)?;
         let capacity = (self.npages * PAGE_SIZE) as u64;
-        let target = (used / 100).saturating_mul(self.get(F_PAUSE)?);
-        self.set(F_THRESHOLD, target.max(MIN_THRESHOLD).min(capacity - (capacity / 8)))
+        let pause = self.get(F_PAUSE)?;
+        let target = (used / 100).saturating_mul(pause);
+        self.set(F_THRESHOLD, target.max(MIN_THRESHOLD).min(capacity - (capacity / 8)))?;
+        let external = (self.get(F_EXTERNAL)? / 100).saturating_mul(pause);
+        self.set(F_EXT_LIMIT, external.max(self.get(F_EXT_MIN)?))
     }
 }

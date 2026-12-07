@@ -104,8 +104,8 @@ pub enum Rvalue {
         mutable: bool,
         place: Place,
     },
-    /// `&place[start..end]` or its `&mut` form, on an array, a slice, a
-    /// `vec` or a `str`. Lowering checks the range first.
+    /// `&place[start..end]` or its `&mut` form, on an array, a slice or a
+    /// `str`. Lowering checks the range first.
     SubSlice {
         mutable: bool,
         place: Place,
@@ -129,7 +129,7 @@ pub enum Rvalue {
     IsPresent(Place),
     /// The index of a union's active variant, as a `u32`.
     VariantIndex(Place),
-    /// The number of elements of an array, a slice or a `vec`, as an `int`.
+    /// The number of elements of an array or a slice, as an `int`.
     Len(Place),
     Call(Callee, Box<[Operand]>),
     /// An operation of the compiler's own, named by the intrinsic table.

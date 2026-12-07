@@ -3,7 +3,7 @@
 //! An incremental, non-moving, tri-color mark-and-sweep collector with a
 //! snapshot-at-the-beginning (deletion) write barrier, designed for bounded pauses.
 //!
-//! - **Non-moving.** Objects never move, so interior pointers are plain addresses and host
+//! - **Non-moving.** Objects never move, so interior pointers are plain addresses and library
 //!   code may hold raw heap addresses.
 //! - **Incremental.** Marking and sweeping run in small steps paid for by allocation, so a
 //!   pause is bounded by the step size, not by the heap size. Embedders can also run steps
@@ -19,7 +19,7 @@
 //!
 //! All collector state lives in linear memory, reached through a control block whose address
 //! is stored at [`ADDR_CONTROL`], and so does the shadow stack's extent. A collection needs
-//! only memory and the register file, which every host and native call gets, so any of them
+//! only memory and the register file, which every syscall and native call gets, so any of them
 //! can collect.
 //!
 //! # Low memory
@@ -30,10 +30,36 @@
 //! 16  address of the control block
 //! 24  shadow-stack pointer
 //! 32  shadow-stack limit (lowest usable address)
-//! 40  address of the host's shape table (`host::shapes::ADDR_HOST_SHAPES`)
+//! 40  address of the libraries' shape table (`library::shapes::ADDR_LIBRARY_SHAPES`)
 //! 48  shadow-stack base (one past the highest address)
+//! 56  the release list: the first dead resource waiting for its finalizer, or 0
 //! 64  first address free for static data and the collector's own layout
 //! ```
+//!
+//! # Resources
+//!
+//! A library's resource (spec 12.3) is an object of a `FINAL` shape, its cell, allocated with
+//! [`Gc::alloc_resource`], which marks its page or span as holding resources:
+//!
+//! ```text
+//! 0   state (u64): OPEN, CLOSED, or RELEASING while it waits on the release list
+//! 8   cost (u64): what the resource holds outside the heap, counted while it is open
+//! 16  link (u64): the next cell on the release list, or 0
+//! 24  payload: the library's plain data
+//! ```
+//!
+//! [`Gc::close_resource`] closes an open cell, and the sweep frees a closed one like any
+//! garbage. When the sweep finds an open cell dead, it does not free it: it makes it
+//! `RELEASING` and pushes it on the release list, whose head is at address 56, and every
+//! later sweep keeps it while it is `RELEASING`. The runtime pops cells with
+//! [`Gc::take_released`], which closes each one, where it can run the library's finalizer
+//! with the embedder's state; the next sweep of the cell's page then frees it. The cell's
+//! shape is a leaf, so nothing the payload or the link holds is traced, and a finalizer never
+//! sees another object.
+//!
+//! The cost of open resources is kept apart from the heap's bytes. Reaching its own
+//! threshold asks for a cycle, so forgotten resources that are small on the heap but hold
+//! much outside it are found dead before their cost adds up.
 //!
 //! # Compiler contract
 //!
@@ -56,7 +82,7 @@ pub mod shape;
 #[cfg(test)]
 mod tests;
 
-use hex_vm::{Ctx, Flow, NativeFn, Trap, word};
+use hex_vm::{Ctx, Flow, Trap, word};
 
 use self::{
     class::{MAX_SMALL, NUM_CLASSES, PAGE_SIZE},
@@ -72,6 +98,7 @@ pub const ADDR_CONTROL: usize = 16;
 pub const ADDR_SP: usize = 24;
 pub const ADDR_STACK_LIMIT: usize = 32;
 pub const ADDR_STACK_BASE: usize = 48;
+pub const ADDR_RELEASED: usize = 56;
 
 /// Bytes at the bottom of memory reserved for the fixed words above.
 pub const RESERVED: usize = 64;
@@ -96,7 +123,10 @@ const F_REQUEST: usize = 120; // nonzero when a cycle should start; see Gc::take
 const F_PAUSE: usize = 128;
 const F_STEP_MUL: usize = 136;
 const F_STEP_SIZE: usize = 144;
-const F_AVAIL: usize = 152; // per size class: first page with free slots, as index + 1
+const F_EXTERNAL: usize = 152; // the total cost of open resources
+const F_EXT_LIMIT: usize = 160; // `external` level at which the next cycle is requested
+const F_EXT_MIN: usize = 168; // the least the external threshold can be
+const F_AVAIL: usize = 176; // per size class: first page with free slots, as index + 1
 const CB_SIZE: usize = F_AVAIL + (8 * NUM_CLASSES);
 
 const IDLE: u64 = 0;
@@ -105,6 +135,18 @@ const SWEEP: u64 = 2;
 
 /// Gray stack entry size: object address and resume index, both u64.
 const GRAY_ENTRY: usize = 16;
+
+// A resource cell's words, before its payload. See the module's documentation.
+const RES_STATE: usize = 0;
+const RES_COST: usize = 8;
+const RES_LINK: usize = 16;
+/// Where a resource cell's payload starts.
+pub const RES_PAYLOAD: usize = 24;
+
+// A resource cell's states. A cell is zeroed, so CLOSED, until `alloc_resource` opens it.
+const CLOSED: u64 = 0;
+const OPEN: u64 = 1;
+const RELEASING: u64 = 2;
 
 /// Collector tuning.
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +162,9 @@ pub struct Config {
     pub step_mul: u64,
     /// Bytes of allocation between collector steps during a cycle.
     pub step_size: u64,
+    /// The total cost of open resources at which a cycle is requested, at least. After each
+    /// cycle, the threshold is the larger of this and `pause` percent of the open cost then.
+    pub external_threshold: u64,
 }
 
 impl Default for Config {
@@ -129,6 +174,7 @@ impl Default for Config {
             pause: 200,
             step_mul: 200,
             step_size: 8 * 1024,
+            external_threshold: 1 << 20,
         }
     }
 }
@@ -148,6 +194,8 @@ pub struct Stats {
     pub threshold: u64,
     /// Bytes of heap pages, including pages of the shadow stack.
     pub capacity: u64,
+    /// The total cost of open resources.
+    pub external: u64,
 }
 
 /// The shadow stack, `[lo, hi)`, growing down from `hi`. Both bounds and the stack pointer
@@ -214,6 +262,8 @@ impl<'a> Gc<'a> {
         gc.set(F_SHAPES, shape_addr as u64)?;
         gc.set(F_GRAY, gray as u64)?;
         gc.set(F_GRAY_CAP, config.gray_capacity as u64)?;
+        gc.set(F_EXT_LIMIT, config.external_threshold)?;
+        gc.set(F_EXT_MIN, config.external_threshold)?;
         gc.set(F_THRESHOLD, capacity / 4)?;
         gc.set(F_PAUSE, config.pause)?;
         gc.set(F_STEP_MUL, config.step_mul)?;
@@ -254,6 +304,57 @@ impl<'a> Gc<'a> {
         };
         self.charge(size as u64)?;
         if size <= MAX_SMALL { self.alloc_small(size, shape) } else { self.alloc_large(size, shape) }
+    }
+
+    /// Allocates the open cell of a resource with a payload of `size` bytes, the `FINAL` shape
+    /// `shape`, and cost `cost`, and marks its page or span as holding resources, which its
+    /// sweeps then look for. Returns null when the heap is full.
+    pub fn alloc_resource(&mut self, size: word, shape: word, cost: u64) -> R<word> {
+        let Some(total) = size.checked_add(RES_PAYLOAD as word) else { return Ok(0) };
+        let cell = self.alloc(total, shape)?;
+        if cell == 0 {
+            return Ok(0);
+        }
+        let at = addr(cell)?;
+        self.mark_final(at)?;
+        self.m.w64(at + RES_STATE, OPEN)?;
+        self.m.w64(at + RES_COST, cost)?;
+        self.add_external(cost)?;
+        Ok(cell)
+    }
+
+    /// Closes the resource whose cell is at `cell`: whether it was open. Its cost stops
+    /// counting.
+    pub fn close_resource(&mut self, cell: word) -> R<bool> {
+        let at = addr(cell)?;
+        match self.m.r64(at + RES_STATE)? {
+            OPEN => {
+                self.m.w64(at + RES_STATE, CLOSED)?;
+                let cost = self.m.r64(at + RES_COST)?;
+                self.sub_external(cost)?;
+                Ok(true)
+            }
+            CLOSED => Ok(false),
+            _ => Err(Trap::MemoryOOB),
+        }
+    }
+
+    /// The next dead resource on the release list, as its cell's address and its finalizer's
+    /// index, closed, so the next sweep of its page frees it once its payload has been read.
+    pub fn take_released(&mut self) -> R<Option<(word, u32)>> {
+        let cell = self.m.r64(ADDR_RELEASED)?;
+        if cell == 0 {
+            return Ok(None);
+        }
+        let at = addr(cell)?;
+        if self.m.r64(at + RES_STATE)? != RELEASING {
+            return Err(Trap::MemoryOOB);
+        }
+        let next = self.m.r64(at + RES_LINK)?;
+        self.m.w64(ADDR_RELEASED, next)?;
+        self.m.w64(at + RES_LINK, 0)?;
+        self.m.w64(at + RES_STATE, CLOSED)?;
+        Ok(Some((cell, self.finalizer_of(at)?)))
     }
 
     /// Allocates an `ARRAY`-shaped object of `count` elements and stores `count` in its first
@@ -383,6 +484,7 @@ impl<'a> Gc<'a> {
             used: self.get(F_USED)?,
             threshold: self.get(F_THRESHOLD)?,
             capacity: (self.npages * PAGE_SIZE) as u64,
+            external: self.get(F_EXTERNAL)?,
         })
     }
 
@@ -424,6 +526,23 @@ impl<'a> Gc<'a> {
         let units = (debt / 8).saturating_mul(self.get(F_STEP_MUL)?) / 100;
         self.step(units.max(1))
     }
+
+    /// Adds an opened resource's `cost` to the open cost. When idle, reaching the external
+    /// threshold raises a request for a new cycle.
+    fn add_external(&mut self, cost: u64) -> R<()> {
+        let external = self.get(F_EXTERNAL)?.saturating_add(cost);
+        self.set(F_EXTERNAL, external)?;
+        if (self.get(F_PHASE)? == IDLE) && (external >= self.get(F_EXT_LIMIT)?) {
+            self.set(F_REQUEST, 1)?;
+        }
+        Ok(())
+    }
+
+    /// Takes a closed or released resource's `cost` off the open cost.
+    pub(super) fn sub_external(&mut self, cost: u64) -> R<()> {
+        let external = self.get(F_EXTERNAL)?.saturating_sub(cost);
+        self.set(F_EXTERNAL, external)
+    }
 }
 
 /// Takes `size` bytes aligned to `align` from `*cursor` and moves the cursor past them.
@@ -435,13 +554,23 @@ fn carve(cursor: &mut usize, len: usize, size: usize, align: usize) -> Option<us
     Some(at)
 }
 
-/// Native functions the collector provides, under the names modules import them by.
-pub const NATIVES: [(&str, NativeFn); 4] = [
-    ("gc_alloc", gc_alloc),
-    ("gc_alloc_array", gc_alloc_array),
-    ("gc_barrier", gc_barrier),
-    ("gc_barrier_range", gc_barrier_range),
-];
+/// Whether dead resources wait in `memory` for their finalizers: one word read, without
+/// opening the collector.
+#[inline(always)]
+pub fn release_pending(memory: &[u8]) -> R<bool> {
+    Ok(mem::read64(memory, ADDR_RELEASED)? != 0)
+}
+
+/// Whether the resource whose cell is at `cell` in `memory` is open: one word read, without
+/// opening the collector.
+#[inline(always)]
+pub fn resource_open(memory: &[u8], cell: word) -> R<bool> {
+    match mem::read64(memory, addr(cell)? + RES_STATE)? {
+        OPEN => Ok(true),
+        CLOSED => Ok(false),
+        _ => Err(Trap::MemoryOOB),
+    }
+}
 
 /// `gc_alloc(size, shape) -> ptr`
 pub fn gc_alloc(ctx: Ctx) -> Flow {

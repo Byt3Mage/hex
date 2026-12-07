@@ -13,8 +13,8 @@
 //! - the return place;
 //! - a place behind a reference, which the caller or the heap can see;
 //! - an argument the callee keeps: for a body, a parameter whose own
-//!   address escapes in that body (`escaping_params`); for a `#[host]`
-//!   function, which has no body, every argument; for an intrinsic,
+//!   address escapes in that body (`escaping_params`); for a `#[native]`
+//!   or `#[syscall]` function, which has no body, every argument; for an intrinsic,
 //!   the positions `tables::intrinsic_stores` lists; for a call through a
 //!   function value or a vtable, every argument.
 //!
@@ -36,10 +36,7 @@ use super::{
 };
 use crate::{
     db::Db,
-    sema::{
-        tables::intrinsics::Intrinsic,
-        ty::{TyId, TyKind},
-    },
+    sema::ty::{TyId, TyKind},
 };
 
 /// Where a local lives.
@@ -66,11 +63,9 @@ pub fn placement(db: &mut Db, body: &Body) -> Vec<Home> {
 /// For each parameter of the instance's body, whether what the caller
 /// passed for it may be kept past the call. Computed by `Db::escaping_params`.
 pub fn escaping_params(db: &mut Db, id: InstanceId) -> Rc<[bool]> {
-    // The embedder writes a `#[host]` function, so it may keep anything.
-    if let instance::Item::Def(def) = db.instances.get(id).item
-        && db.def(def).kind == crate::resolve::DefKind::Fn
-        && db.fn_sig(def).attrs.host
-    {
+    // A library or the runtime writes a `#[native]` or `#[syscall]`
+    // function, so it may keep anything.
+    if super::mono::is_foreign(db, id) {
         return assume_escaping(db, id);
     }
     let body = db.mir_body(id);
@@ -81,8 +76,8 @@ pub fn escaping_params(db: &mut Db, id: InstanceId) -> Rc<[bool]> {
 }
 
 /// Every parameter kept: the answer for a body that calls itself, directly
-/// or through others, before the answer is known, and for a `#[host]`
-/// function.
+/// or through others, before the answer is known, and for a `#[native]`
+/// or `#[syscall]` function.
 pub fn assume_escaping(db: &mut Db, id: InstanceId) -> Rc<[bool]> {
     let count = instance::signature(db, id).0.len();
     vec![true; count].into()
@@ -241,17 +236,10 @@ impl Flow {
 
 /// Whether a value of type `ty` can hold the address of a local: it is or
 /// contains a reference or a raw pointer, directly or in a captured value.
-/// A `vec` or `string` holds only the address of its heap buffer, and
-/// anything stored there has already escaped.
 fn holds_addresses(db: &mut Db, ty: TyId) -> bool {
     match db.types.kind(ty) {
         TyKind::Ref { .. } | TyKind::Raw(_) => true,
         TyKind::Optional(inner) | TyKind::Array(inner, _) | TyKind::Slice(inner) => holds_addresses(db, inner),
-        TyKind::Named { def, .. }
-            if matches!(db.adt(def).attrs.intrinsic, Some(Intrinsic::Vec | Intrinsic::String)) =>
-        {
-            false
-        }
         TyKind::Named { .. } | TyKind::Record { .. } | TyKind::Closure { .. } => match types::fields(db, ty) {
             Some((fields, _)) => fields.into_iter().any(|field| holds_addresses(db, field)),
             None => false,

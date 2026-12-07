@@ -1,6 +1,6 @@
 //! The built-in `HexType` implementations: the primitives, arrays,
-//! optionals, and the handle types that stand for references, `vec(T)` and
-//! `string`.
+//! optionals, and the handle types that stand for references, `List(T)` and
+//! `String`.
 //!
 //! A handle holds the words the Hexlang value is made of. Handles to sized
 //! values and slices are never null, so `Option<Ref<T>>`, `Option<Str>` and
@@ -17,7 +17,7 @@ use hex_vm::{
 };
 
 use super::{HexType, invalid, word_at};
-use crate::host::HostTypes;
+use crate::library::LibraryTypes;
 
 macro_rules! ints {
     ($($ty:ty => $int:ident),* $(,)?) => {
@@ -197,7 +197,7 @@ impl<T: HexType, const N: usize> HexType for [T; N] {
         }
     }
 
-    fn reach(types: &mut HostTypes) {
+    fn reach(types: &mut LibraryTypes) {
         if types.object::<Self>() {
             T::reach(types);
         }
@@ -258,7 +258,7 @@ impl<T: HexType> HexType for Option<T> {
         }
     }
 
-    fn reach(types: &mut HostTypes) {
+    fn reach(types: &mut LibraryTypes) {
         if types.object::<Self>() {
             T::reach(types);
         }
@@ -317,18 +317,18 @@ pub struct SliceMut<T> {
     of: PhantomData<fn() -> T>,
 }
 
-/// `vec(T)`: `{ buf, cap, len }`, the buffer `&mut [T]` (its first
+/// `List(T)`: `{ buf, cap, len }`, the buffer `&mut [T]` (its first
 /// element's address and its length, the capacity), then the number of
 /// elements in use. An empty buffer is at `EMPTY_BUFFER`, never 0.
 #[derive(Debug, PartialEq, Eq)]
-pub struct HexVec<T> {
+pub struct HexList<T> {
     pub(crate) buf: u64,
     pub(crate) cap: u64,
     pub(crate) len: u64,
     of: PhantomData<fn() -> T>,
 }
 
-/// `string`: a `vec(u8)` holding UTF-8.
+/// `String`: a `List(u8)` holding UTF-8.
 #[derive(Debug, PartialEq, Eq)]
 pub struct HexString {
     pub(crate) buf: u64,
@@ -339,7 +339,7 @@ pub struct HexString {
 /// The address of a buffer of no elements: not 0, and not in the heap.
 pub(crate) const EMPTY_BUFFER: u64 = 8;
 
-copy_handle!(Ref<T>, RefMut<T>, Str, Slice<T>, SliceMut<T>, HexVec<T>, HexString);
+copy_handle!(Ref<T>, RefMut<T>, Str, Slice<T>, SliceMut<T>, HexList<T>, HexString);
 
 impl<T> Ref<T> {
     /// The handle for address `addr`, or `None` for 0.
@@ -431,9 +431,9 @@ impl<T> SliceMut<T> {
     }
 }
 
-impl<T> HexVec<T> {
+impl<T> HexList<T> {
     pub(crate) fn from_words(buf: u64, cap: u64, len: u64) -> Self {
-        HexVec { buf, cap, len, of: PhantomData }
+        HexList { buf, cap, len, of: PhantomData }
     }
 
     pub fn len(self) -> u64 {
@@ -492,7 +492,7 @@ macro_rules! reference {
                 each(self.addr.get());
             }
 
-            fn reach(types: &mut HostTypes) {
+            fn reach(types: &mut LibraryTypes) {
                 if types.object::<Self>() {
                     T::reach(types);
                 }
@@ -534,7 +534,7 @@ macro_rules! slice {
                 each(self.addr.get());
             }
 
-            fn reach(types: &mut HostTypes) {
+            fn reach(types: &mut LibraryTypes) {
                 if types.object::<Self>() {
                     types.buffer::<$elem>();
                     <$elem>::reach(types);
@@ -594,7 +594,7 @@ macro_rules! growable {
                 each(self.buf);
             }
 
-            fn reach(types: &mut HostTypes) {
+            fn reach(types: &mut LibraryTypes) {
                 if types.object::<Self>() {
                     types.buffer::<$elem>();
                     <$elem>::reach(types);
@@ -604,11 +604,11 @@ macro_rules! growable {
     };
 }
 
-// `vec(T)` is described by its structure, `{ buf: &mut [T], len: int }`,
-// since a generic Rust type cannot build the name `vec(T)` at compile time;
-// `string` by its name.
+// `List(T)` is described by its structure, `{ buf: &mut [T], len: int }`,
+// since a generic Rust type cannot build the name `List(T)` at compile time;
+// `String` by its name.
 growable!(
-    HexVec<T>,
+    HexList<T>,
     T,
     &Ty::Struct(&[
         Ty::Struct(&[Ty::Addr(&Ty::Unsized(T::POINTEE)), Ty::Int(Int::U64)]),
@@ -619,7 +619,7 @@ growable!(
     HexString,
     u8,
     &Ty::Named(
-        "string",
+        "String",
         &Ty::Struct(&[
             Ty::Struct(&[Ty::Addr(&Ty::Unsized(&Ty::Int(Int::U8))), Ty::Int(Int::U64)]),
             Ty::Int(Int::I64)

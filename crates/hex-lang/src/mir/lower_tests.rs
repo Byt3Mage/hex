@@ -106,7 +106,7 @@ fn generic<T: type(Copy)>(t: T): T { t }
 fn calls(): int { let g = generic(5); let f: fn(int): int = |v| v * 2; f(g) + LIMIT }
 fn opt_try(o: ?int): ?int { let v = try o; v + 1 }
 fn catches(o: ?int): int { o catch 7 }
-fn vecs(): int { var v: vec(int) = vec::new(); v.push(3); let s = &v[0..1]; v[0] + v.len() }
+fn vecs(): int { var v: List(int) = List::new(); v.push(3); let s = &v[0..1]; v[0] + v.len() }
 fn wrapping(a: int): int { @wrappingadd(a, 1) }
 fn casts(a: int): f64 { (a as u8) as f64 }
 fn shifts(a: u32, b: u8): u32 { a << b }
@@ -246,6 +246,8 @@ fn union_match_tests_then_binds() {
 
 #[test]
 fn ranges_count_up() {
+    // `for` calls the iterator's `next` until it gives `null`; inlining
+    // (`inline_tests`) turns the calls into the count.
     assert_eq!(
         lowered(
             "fn f(n: int): int { var acc = 0; for i in 0..n { acc += i; } acc }",
@@ -255,51 +257,46 @@ fn ranges_count_up() {
     let _0: i64;
     let var _2: i64; // acc
     let _3: void;
-    let _4: Range(i64);
-    let _5: i64;
-    let var _6: i64;
-    let _7: i64;
-    let _8: void;
-    let _9: bool;
-    let _10: i64; // i
-    let _11: void;
-    let _12: bool;
-    let _13: void;
+    let var _4: RangeIter(i64);
+    let _5: Range(i64);
+    let _6: i64;
+    let _7: void;
+    let _8: ?i64;
+    let _9: &mut RangeIter(i64);
+    let _10: bool;
+    let _11: i64; // i
+    let _12: void;
+    let _13: bool;
 
     bb0: {
         _2 = const 0_i64;
-        _5 = copy _1;
-        _4 = Range(i64) { const 0_i64, copy _5 };
-        _6 = copy _4.0;
-        _7 = copy _4.1;
+        _6 = copy _1;
+        _5 = Range(i64) { const 0_i64, copy _6 };
+        _4 = call Range(i64)::into_iter(copy _5);
         goto bb1;
     }
 
     bb1: {
-        _9 = Lt copy _6, copy _7;
-        if copy _9 then bb4 else bb3;
+        _9 = &mut _4;
+        _8 = call RangeIter(i64)::next(copy _9);
+        _10 = is_present _8;
+        if copy _10 then bb3 else bb2;
     }
 
     bb2: {
-        _6 = Add copy _6, const 1_i64;
-        _13 = const void;
-        goto bb1;
-    }
-
-    bb3: {
         _3 = const void;
         _0 = copy _2;
         return;
     }
 
-    bb4: {
-        _10 = copy _6;
-        _12 = overflows Add copy _2, copy _10;
-        check copy _12 == false else trap overflow;
-        _2 = Add copy _2, copy _10;
-        _11 = const void;
-        _8 = const void;
-        goto bb2;
+    bb3: {
+        _11 = copy _8.present;
+        _13 = overflows Add copy _2, copy _11;
+        check copy _13 == false else trap overflow;
+        _2 = Add copy _2, copy _11;
+        _12 = const void;
+        _7 = const void;
+        goto bb1;
     }
 }
 "
@@ -352,13 +349,13 @@ fn calls_of_every_form_lower_and_verify() {
 #[test]
 fn supplied_functions_are_values_and_take_uses_empty() {
     let (mut db, package) = checked(
-        "struct Bag { items: vec(int) }
-         impl Empty for Bag { fn empty(): Self { Bag { items: vec::new() } } }
+        "struct Bag { items: List(int) }
+         impl Empty for Bag { fn empty(): Self { Bag { items: List::new() } } }
          fn values(): int {
-             let len: fn(&vec(int)): int = vec::len;
+             let len: fn(&List(int)): int = List::len;
              let eq: fn(&int, &int): bool = Eq::eq;
              let add: fn(int, int): int = Add::add;
-             let v: vec(int) = vec::new();
+             let v: List(int) = List::new();
              if eq(&1, &2) { add(1, 2) } else { len(&v) }
          }
          fn takes(b: &mut Bag): Bag { var o: ?int = 5; let t = @take(&mut o); @take(b) }",
@@ -372,7 +369,7 @@ fn supplied_functions_are_values_and_take_uses_empty() {
     let id = instance(&mut db, def);
     let callees = super::types::callees(&db.mir_body(id));
     let shown: Vec<String> = callees.into_iter().map(|c| super::instance::show(&mut db, c)).collect();
-    assert_eq!(shown, ["vec(i64)::len", "Eq::eq", "Add::add", "vec(i64)::new"]);
+    assert_eq!(shown, ["List(i64)::len", "Eq::eq", "Add::add", "List(i64)::new"]);
 }
 
 #[test]

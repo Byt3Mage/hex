@@ -90,11 +90,11 @@ fn comptime_if_checks_only_the_branch_it_takes() {
     assert_eq!(
         errors(
             "fn pick<T>(x: &T): int { comptime if T is type(Copy) { 1 } else { x.missing } }
-             fn main() { let s = string::new(); pick(&s); }"
+             fn main() { let s = String::new(); pick(&s); }"
         ),
         [
-            "no field `missing` on `string`",
-            "`pick<string>` is used here; the errors in it are reported where they are",
+            "no field `missing` on `String`",
+            "`pick<String>` is used here; the errors in it are reported where they are",
         ]
     );
     assert_eq!(
@@ -126,6 +126,12 @@ fn comptime_for_unrolls_its_body_per_item() {
              fn probe(): int { var n = 0; comptime for x in XS { n += x; } comptime for _ in &XS { n += 100; } n }"),
         318
     );
+    // A closure waiting for its parameter's type is checked with the
+    // item of the copy it is written in.
+    assert_eq!(
+        int("fn probe(): int { var n = 1; comptime for i in 0..3 { let add = |x| x + (i * 10); n = add(n); } n }"),
+        31
+    );
     // Each iteration is checked with its own item, so `v` has a
     // different type in each.
     assert_eq!(
@@ -150,7 +156,7 @@ fn comptime_for_unrolls_its_body_per_item() {
     assert_eq!(
         int(
             "fn apply<T>(x: T): int { comptime if T is type(Copy) { let f = |y: T| 1; f(x) } else { 0 } }
-             fn probe(): int { apply(3) + apply(string::new()) }"
+             fn probe(): int { apply(3) + apply(String::new()) }"
         ),
         1
     );
@@ -240,7 +246,7 @@ fn typeof_gives_the_type_without_evaluating() {
     );
     // The operand is never evaluated, so nothing moves.
     assert_eq!(
-        int("fn probe(): int { let s = string::new(); let t: @typeof(s) = string::new(); let u = s; t.len() }"),
+        int("fn probe(): int { let s = String::new(); let t: @typeof(s) = String::new(); let u = s; t.len() }"),
         0
     );
     assert_eq!(
@@ -332,7 +338,7 @@ fn comptime_arguments_can_depend_on_generic_parameters() {
 
 #[test]
 fn types_compare_at_compile_time() {
-    let kind = "fn kind<T>(x: T): int { comptime if T == int { 1 } else if T != vec(T) { 2 } else { 3 } }";
+    let kind = "fn kind<T>(x: T): int { comptime if T == int { 1 } else if T != List(T) { 2 } else { 3 } }";
     assert_eq!(
         int(&format!("{kind} fn probe(): int {{ (kind(5) * 10) + kind(true) }}")),
         12
@@ -344,7 +350,7 @@ fn types_compare_at_compile_time() {
         1
     );
     assert_eq!(
-        int("fn wraps<T>(x: T): bool { comptime (vec(T) == vec(int)) }
+        int("fn wraps<T>(x: T): bool { comptime (List(T) == List(int)) }
              fn probe(): int { match wraps(1) and not wraps(true) { true => 1, false => 0 } }"),
         1
     );
@@ -382,9 +388,9 @@ fn where_predicates_are_checked_for_each_set_of_arguments() {
         errors(
             "fn copy<T>(x: T): T where T is type(Copy) { x }
              fn pass<T>(x: T): T { copy(x) }
-             fn main() { pass(1); pass(string::new()); }"
+             fn main() { pass(1); pass(String::new()); }"
         ),
-        ["`where T is type(Copy)` does not hold for T = string"]
+        ["`where T is type(Copy)` does not hold for T = String"]
     );
     // A struct's predicates hold for every type written with it.
     assert_eq!(
@@ -396,9 +402,9 @@ fn where_predicates_are_checked_for_each_set_of_arguments() {
         errors(
             "struct W(T: type) { x: T }
              impl<T> W(T) where T is type(Copy) { fn size(w: &Self): int { 1 } }
-             fn main() { let a = W(int) { x: 1 }; a.size(); let b = W(string) { x: string::new() }; b.size(); }"
+             fn main() { let a = W(int) { x: 1 }; a.size(); let b = W(String) { x: String::new() }; b.size(); }"
         ),
-        ["`where T is type(Copy)` does not hold for T = string"]
+        ["`where T is type(Copy)` does not hold for T = String"]
     );
     // A predicate is never a fact about the parameters: `T` stays
     // move-only in the body.

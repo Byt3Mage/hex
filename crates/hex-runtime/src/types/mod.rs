@@ -15,7 +15,7 @@
 //! References are handles, not Rust references: [`Ref`], [`RefMut`],
 //! [`Str`], [`Slice`] and [`SliceMut`] hold the address (and length) of a
 //! value in VM memory, and reading or writing through one goes through
-//! [`crate::host::Memory`], which checks bounds and applies the write
+//! [`crate::library::Memory`], which checks bounds and applies the write
 //! barrier. A handle is valid only during the call that received it.
 //!
 //! `#[derive(HexType)]` implements the trait for structs and enums; `impls`
@@ -33,8 +33,8 @@ use hex_vm::{
 };
 
 pub(crate) use self::impls::EMPTY_BUFFER;
-pub use self::impls::{HexString, HexVec, Ref, RefMut, Slice, SliceMut, Str};
-use crate::{ABORT_INVALID, host::shapes::HostTypes};
+pub use self::impls::{HexList, HexString, Ref, RefMut, Slice, SliceMut, Str};
+use crate::{ABORT_INVALID, library::shapes::LibraryTypes};
 
 /// A Rust type whose values are values of the ABI type `TY`.
 ///
@@ -60,9 +60,9 @@ pub trait HexType: Copy + 'static {
     fn write(&self, bytes: &mut [u8]);
     /// Every heap address the value holds, for keeping objects alive.
     fn addrs(&self, _each: &mut impl FnMut(word)) {}
-    /// Adds this type, and every type a host function may allocate through
+    /// Adds this type, and every type a syscall handler or native may allocate through
     /// it, to `types`.
-    fn reach(types: &mut HostTypes) {
+    fn reach(types: &mut LibraryTypes) {
         types.object::<Self>();
     }
 }

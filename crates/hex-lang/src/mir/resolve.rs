@@ -15,7 +15,7 @@ use crate::{
     resolve::{DefId, DefKind},
     sema::{
         items,
-        tables::intrinsics::Intrinsic,
+        tables::{auto, intrinsics::Intrinsic},
         traits::{self, Answer, Source},
         ty::{Arg, GenericId, List, TyId, TyKind},
     },
@@ -60,7 +60,14 @@ pub fn trait_method(db: &mut Db, method: DefId, self_ty: TyId, trait_args: List<
         answer => unreachable!("a concrete trait call has one implementation, found {answer:?}"),
     };
     match found.source {
-        Source::Builtin => Resolved::Builtin,
+        Source::Builtin => match builtin_body(db, trait_def) {
+            // `Self` first, then the method's own arguments.
+            Some(body) => {
+                let args = db.types.join(List::EMPTY, Some(Arg::Ty(self_ty)), own);
+                function(db, body, args)
+            }
+            None => Resolved::Builtin,
+        },
         Source::Impl { def: impl_def, subst } => {
             let name = db.def(method).name.expect("trait methods are named");
             match items::child_named(db, impl_def, name, DefKind::Fn) {
@@ -137,4 +144,16 @@ pub fn intrinsic_fn(db: &mut Db, which: Intrinsic) -> DefId {
     defs.into_iter()
         .find(|&def| (db.def(def).kind == DefKind::Fn) && (db.fn_sig(def).attrs.intrinsic == Some(which)))
         .expect("every intrinsic function is declared in core")
+}
+
+/// The function in `core` that implements `trait_def` for the types the
+/// compiler implements it for, when it is written in Hexlang
+/// (`sema::tables::auto::body`).
+fn builtin_body(db: &mut Db, trait_def: DefId) -> Option<DefId> {
+    let name = db.core_name(trait_def)?.to_string();
+    let body = auto::body(&name)?;
+    Some(
+        db.core_root(body)
+            .expect("core declares every function the auto table names"),
+    )
 }

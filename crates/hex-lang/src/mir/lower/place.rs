@@ -7,8 +7,8 @@
 //! is built one projection per node. Indexing checks the index against the
 //! length first and traps with `out_of_bounds`, unless the checker knows
 //! the index fits; the index is compared as unsigned, so a negative index
-//! fails the same check. A `vec` is indexed through its buffer, checked
-//! against its length: `v[i]` is `(*v.buf)[i]` once `i < v.len`.
+//! fails the same check. A `List` is indexed through the slice its
+//! `Deref` gives, which the checker writes as a call.
 
 use super::Lowerer;
 use crate::{
@@ -24,16 +24,11 @@ use crate::{
     resolve::{DefId, DefKind},
     sema::{
         coerce::Coercion,
-        tables::casts::Cast,
+        tables::{casts::Cast, intrinsics::Intrinsic},
         thir::{ConstRef, TExprId, TExprKind},
         ty::{List, Prim, TyKind},
     },
 };
-
-/// The fields of the core `vec(T)`: its buffer, whose length is the
-/// capacity, and the number of elements in use.
-const VEC_BUF: u32 = 0;
-const VEC_LEN: u32 = 1;
 
 impl Lowerer<'_> {
     /// Whether `node` names a location that can be read, written or
@@ -73,7 +68,7 @@ impl Lowerer<'_> {
                 let pointer = self.place(pointer);
                 self.project(pointer, Proj::Deref)
             }
-            TExprKind::Index { base, index, checked } => self.element(base, index, checked),
+            TExprKind::Index { base, index } => self.element(base, index),
             TExprKind::Present(optional) => {
                 let optional = self.place(optional);
                 self.project(optional, Proj::Present)
@@ -88,29 +83,19 @@ impl Lowerer<'_> {
         }
     }
 
-    /// `base[index]`, after the bounds check when `checked`.
-    fn element(&mut self, base: TExprId, index: TExprId, checked: bool) -> Place {
+    /// `base[index]`, after the bounds check.
+    fn element(&mut self, base: TExprId, index: TExprId) -> Place {
         let base = self.place(base);
         let index = self.operand(index);
         let (items, len) = self.items(base);
-        if checked {
-            self.check_below(index.clone(), len, false);
-        }
+        self.check_below(index.clone(), len, false);
         let at = self.b.index_local(self.db, index);
         self.project(items, Proj::Index(at))
     }
 
-    /// The elements of the array, slice or `vec` at `base`, and how many
-    /// are in use: a `vec`'s buffer and its length.
+    /// The elements of the array or slice at `base`, and how many there
+    /// are.
     pub(super) fn items(&mut self, base: Place) -> (Place, Operand) {
-        let ty = self.place_ty(&base);
-        if let TyKind::Named { def, .. } = self.db.types.kind(ty)
-            && crate::mir::types::is_vec(self.db, def)
-        {
-            let len = Operand::Copy(self.project(base, Proj::Field(VEC_LEN)));
-            let buf = self.project(base, Proj::Field(VEC_BUF));
-            return (self.project(buf, Proj::Deref), len);
-        }
         let int = self.prim(Prim::I64);
         let len = Operand::Copy(self.b.temp_of(int, Rvalue::Len(base)));
         (base, len)
@@ -148,7 +133,11 @@ impl Lowerer<'_> {
             Some(end) => self.operand(end),
             None => len.clone(),
         };
-        self.check_below(start.clone(), end.clone(), true);
+        // `0 <= end` always holds, compared as unsigned, so a start of 0
+        // needs no check; `&v[0..n]` is the common case.
+        if !is_zero(&start) {
+            self.check_below(start.clone(), end.clone(), true);
+        }
         self.check_below(end.clone(), len, true);
         self.b
             .assign(*dest, Rvalue::SubSlice { mutable, place: base, start, end });
@@ -184,8 +173,11 @@ impl Lowerer<'_> {
 
     /// `base?.rest`: `then`, with `Chained` naming the value inside the
     /// optional `base` where it is, made optional unless it already is
-    /// (`flatten`); or `null` when `base` is.
-    pub(super) fn opt_chain_into(&mut self, dest: &Place, base: TExprId, then: TExprId, flatten: bool) {
+    /// (`flatten`); or `null` when `base` is. With `take`, the value is
+    /// taken out of `base` into a local first, leaving `null`, as `@take`
+    /// does; `Chained` names the local, and the value goes back into `base`
+    /// once `then` is done.
+    pub(super) fn opt_chain_into(&mut self, dest: &Place, base: TExprId, then: TExprId, flatten: bool, take: bool) {
         let bool_ty = self.prim(Prim::Bool);
         let optional = self.matched_place(base);
         let result_ty = self.place_ty(dest);
@@ -193,7 +185,19 @@ impl Lowerer<'_> {
         let join = self.b.body.add_block();
         let (_, absent) = self.b.branch(present);
         let inner = self.project(optional, Proj::Present);
-        self.chained.push(inner);
+        let optional_ty = self.place_ty(&optional);
+        let taken = take.then(|| {
+            let inner_ty = self.place_ty(&inner);
+            let reference_ty = self.db.types.intern(TyKind::Ref { mutable: false, to: inner_ty });
+            let reference = self
+                .b
+                .temp_of(reference_ty, Rvalue::Ref { mutable: false, place: inner });
+            let read = Rvalue::Intrinsic(Intrinsic::Read, Box::new([Operand::Copy(reference)]));
+            let local = self.b.temp_of(inner_ty, read);
+            self.b.assign(optional, Rvalue::Null(optional_ty));
+            local
+        });
+        self.chained.push(taken.unwrap_or(inner));
         match flatten {
             true => self.expr_into(dest, then),
             false => {
@@ -201,6 +205,12 @@ impl Lowerer<'_> {
                 self.b
                     .assign(*dest, Rvalue::Coerce(Coercion::WrapOptional, value, result_ty));
             }
+        }
+        if let Some(local) = taken {
+            let local_ty = self.place_ty(&local);
+            let value = self.read(local, local_ty);
+            self.b
+                .assign(optional, Rvalue::Coerce(Coercion::WrapOptional, value, optional_ty));
         }
         self.chained.pop();
         self.b.goto(join);
@@ -267,7 +277,7 @@ impl Lowerer<'_> {
     /// this body's arguments filled in.
     fn assoc_const_instance(&mut self, constant: ConstRef) -> InstanceId {
         match constant {
-            ConstRef::Impl { def, args } => {
+            ConstRef::Item { def, args } => {
                 let args = self.mono_args(args);
                 self.db.instances.intern(Instance { item: Item::Def(def), args })
             }
@@ -278,4 +288,12 @@ impl Lowerer<'_> {
             }
         }
     }
+}
+
+/// Whether `operand` is the constant 0.
+fn is_zero(operand: &Operand) -> bool {
+    matches!(
+        operand,
+        Operand::Const(crate::mir::operand::Const::Scalar { bits: 0, .. })
+    )
 }

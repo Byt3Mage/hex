@@ -170,14 +170,14 @@ fn bounds_and_supertraits() {
 fn the_copy_rule() {
     let (mut db, _, tys) = probe(
         "struct P { x: int, y: int }
-         struct Bag { items: vec(int) }
+         struct Bag { items: List(int) }
          struct Token { id: int }
          impl Move for Token {}
          struct Holder(T: type) { value: T }
-         union Slot { items: vec(int), n: int }
+         union Slot { items: List(int), n: int }
          union Small { a: int, b: bool }
          fn probe<T, C: type(Copy)>(a: P, b: Bag, c: Token, d: ?Token, e: &Token, f: Holder(int),
-                                    g: Holder(string), h: T, i: C, j: [P; 4], k: fn(Token): Token,
+                                    g: Holder(String), h: T, i: C, j: [P; 4], k: fn(Token): Token,
                                     l: Slot, m: Small) {}",
     );
     // A struct or union is `Copy` exactly when every field is, unless it
@@ -259,7 +259,7 @@ fn bounds_with_arguments_are_satisfied_exactly() {
 #[test]
 fn impl_placement_errors() {
     assert_eq!(
-        errors("impl Eq for string {}"),
+        errors("impl Eq for String {}"),
         ["an impl must be in the package that declares its trait or its type"]
     );
     assert_eq!(
@@ -289,12 +289,12 @@ fn impl_placement_errors() {
     );
     // Impls differing in a trait argument's constructor are separate.
     assert_eq!(
-        errors("trait Into(T: type) {} struct P {} impl Into(int) for P {} impl Into(string) for P {}"),
+        errors("trait Into(T: type) {} struct P {} impl Into(int) for P {} impl Into(String) for P {}"),
         Vec::<String>::new()
     );
     assert_eq!(
-        errors("trait Into(T: type) {} struct P {} impl Into(vec(int)) for P {} impl Into(vec(bool)) for P {}"),
-        ["`P` already implements `Into(vec(bool))`"]
+        errors("trait Into(T: type) {} struct P {} impl Into(List(int)) for P {} impl Into(List(bool)) for P {}"),
+        ["`P` already implements `Into(List(bool))`"]
     );
     // An impl parameter as an argument matches every constructor.
     assert_eq!(

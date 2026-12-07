@@ -46,7 +46,7 @@ fn borrows_that_stay_inside_use_the_shadow_stack() {
     );
     // Neither `len` nor `pass` keeps the reference it is given.
     assert_eq!(
-        homes("fn f(): int { let v: vec(int) = vec::new(); v.len() }", "f"),
+        homes("fn f(): int { let v: List(int) = List::new(); v.len() }", "f"),
         ["v: Stack"]
     );
     assert_eq!(
@@ -63,7 +63,7 @@ fn borrows_that_outlive_the_call_use_the_heap() {
         ["x: Heap"]
     );
     assert_eq!(
-        homes("fn f(v: &mut vec(&int)) { let x = 1; v.push(&x); }", "f"),
+        homes("fn f(v: &mut List(&int)) { let x = 1; v.push(&x); }", "f"),
         ["v: Register", "x: Heap"]
     );
     // A reference stored in a local that escapes escapes with it.

@@ -15,7 +15,7 @@ use super::{
     class::PAGE_HEADER,
     heap::{BLACK, GRAY, LARGE, SMALL, WHITE},
     mem::{R, addr},
-    shape::{ARRAY, LEAF, STRUCT},
+    shape::{ARRAY, FINAL, LEAF, STRUCT},
 };
 
 const ARRAY_CHUNK: u64 = 256;
@@ -117,7 +117,7 @@ impl Gc<'_> {
     fn trace(&mut self, at: usize, shape: u32, resume: u64) -> R<u64> {
         let rec = self.shape_record(shape)?;
         match self.m.r8(rec)? {
-            LEAF => Ok(1),
+            LEAF | FINAL => Ok(1),
             STRUCT => self.trace_struct(at, rec),
             ARRAY => self.trace_array(at, rec, resume),
             _ => Err(Trap::MemoryOOB),
@@ -182,7 +182,7 @@ impl Gc<'_> {
     }
 
     /// Address of shape `id`'s record.
-    fn shape_record(&self, id: u32) -> R<usize> {
+    pub(super) fn shape_record(&self, id: u32) -> R<usize> {
         let table = addr(self.get(F_SHAPES)?)?;
         if id >= self.m.r32(table)? {
             return Err(Trap::MemoryOOB);

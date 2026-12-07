@@ -2,8 +2,8 @@
 //! have impls written for them: the primitives, and built-in compound
 //! types such as `?T` and `[T; N]`.
 //!
-//! Traits are named by their name at the root of `core.hxl`. Every row
-//! here is a fact `core.hxl` does not state, so an impl written for the
+//! Traits are named by their name at the root of `core`. Every row
+//! here is a fact `core` does not state, so an impl written for the
 //! same trait and type is rejected as a conflict.
 //!
 //! Two traits are not in these tables because they are rules rather than
@@ -28,8 +28,9 @@
 //! groups below or a list of your own. To make a built-in compound type
 //! implement one, add the `Shape` to the trait's row in `SHAPES`; a new
 //! kind of shape also needs a case in `shape_of`. The trait must exist in
-//! `core.hxl`, and lowering must know how to emit its operations for the
-//! new types.
+//! `core`, and lowering must know how to emit its operations for the
+//! new types, or a row in `BODIES` must name the `core` function that
+//! implements it.
 
 use crate::{
     db::Db,
@@ -60,11 +61,12 @@ pub enum Rhs {
 }
 
 /// Which primitives implement each trait, and with what argument. `str`
-/// implements `Eq` and `Ord` through impls in `core.hxl`, so it is not
+/// implements `Eq` and `Ord` through impls in `core`, so it is not
 /// listed.
 #[rustfmt::skip]
 const PRIMS: &[(&str, Rhs, &[Prim])] = &[
     ("Eq",     Rhs::None,   COMPARABLE),
+    ("Hash",   Rhs::None,   COMPARABLE),
     ("Ord",    Rhs::None,   COMPARABLE),
     ("Add",    Rhs::Same,   NUMBERS),
     ("Sub",    Rhs::Same,   NUMBERS),
@@ -107,6 +109,16 @@ use Shape::*;
 const SHAPES: &[(&str, &[Shape])] = &[
     ("Eq",  &[Optional, Array, Slice, Tuple, Enum, Raw]),
     ("Ord", &[Optional, Array, Slice, Tuple, Enum]),
+    ("Hash", &[Optional, Array, Slice, Tuple, Enum]),
+];
+
+/// The traits whose implementations here run a function written in
+/// `core` rather than code the compiler emits: the function bound at the
+/// root of `core` under the name in the row, called with `Self` and then the method's own
+/// generic arguments.
+#[rustfmt::skip]
+const BODIES: &[(&str, &str)] = &[
+    ("Hash", "hash_builtin"),
 ];
 
 /// How `prim` implements the core trait `name`, or `None` if it does not.
@@ -123,6 +135,15 @@ pub fn shape_implements(name: &str, shape: Shape) -> bool {
     SHAPES
         .iter()
         .any(|(trait_name, shapes)| (*trait_name == name) && shapes.contains(&shape))
+}
+
+/// The function in `core` that implements the core trait `name` for
+/// the types in these tables, if it is written in Hexlang.
+pub fn body(name: &str) -> Option<&'static str> {
+    BODIES
+        .iter()
+        .find(|(trait_name, _)| *trait_name == name)
+        .map(|&(_, body)| body)
 }
 
 /// The shape of `ty` and its element types, or `None` if it is not one of

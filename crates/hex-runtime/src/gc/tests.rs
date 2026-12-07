@@ -244,3 +244,95 @@ fn exhaustion_returns_null() {
     assert_eq!(gc.alloc(capacity, s.node.0 as word).unwrap(), 0);
     assert_eq!(gc.alloc(capacity + 1, s.node.0 as word).unwrap(), 0);
 }
+
+/// Every resource on the release list: cell and finalizer, taken from it.
+fn take_all(memory: &mut [u8]) -> Vec<(word, u32)> {
+    let mut gc = Gc::open(memory).unwrap();
+    let mut out = Vec::new();
+    while let Some(found) = gc.take_released().unwrap() {
+        out.push(found);
+    }
+    out.sort_unstable();
+    out
+}
+
+fn alloc_resource(memory: &mut [u8], size: u64, shape: ShapeId, cost: u64) -> word {
+    let cell = Gc::open(memory)
+        .unwrap()
+        .alloc_resource(size, shape.0 as word, cost)
+        .unwrap();
+    assert_ne!(cell, 0);
+    cell
+}
+
+fn external(memory: &mut [u8]) -> u64 {
+    Gc::open(memory).unwrap().stats().unwrap().external
+}
+
+#[test]
+fn dead_open_resources_are_released_once_then_freed() {
+    let mut memory = vec![0u8; 64 * PAGE_SIZE];
+    let mut table = ShapeTable::new();
+    let small = table.add_final(7);
+    let large = table.add_final(9);
+    Gc::init(&mut memory, super::RESERVED, &table.encode(), &Config::default()).unwrap();
+    let a = alloc_resource(&mut memory, 16, small, 10);
+    let b = alloc_resource(&mut memory, 16, small, 20);
+    let closed = alloc_resource(&mut memory, 16, small, 40);
+    let big = alloc_resource(&mut memory, (2 * PAGE_SIZE) as u64, large, 80);
+    assert_eq!(external(&mut memory), 150);
+    assert!(super::resource_open(&memory, a).unwrap());
+
+    // Closing takes the cost off, once.
+    assert!(Gc::open(&mut memory).unwrap().close_resource(closed).unwrap());
+    assert!(!Gc::open(&mut memory).unwrap().close_resource(closed).unwrap());
+    assert!(!super::resource_open(&memory, closed).unwrap());
+    assert_eq!(external(&mut memory), 110);
+
+    // A live resource is kept; dead open ones are released, and stay
+    // allocated on the list; the dead closed one is freed.
+    let before = used(&mut memory);
+    collect(&mut memory, &[big]);
+    assert_eq!(external(&mut memory), 80);
+    assert!(super::release_pending(&memory).unwrap());
+    assert!(used(&mut memory) < before);
+    // A cycle before the list is taken keeps what waits on it.
+    collect(&mut memory, &[big]);
+    assert_eq!(take_all(&mut memory), [(a, 7), (b, 7)]);
+    assert!(!super::release_pending(&memory).unwrap());
+    assert!(!super::resource_open(&memory, a).unwrap());
+
+    // The next cycle frees the taken ones, and releases the large one,
+    // now dead; once taken, it is freed too, and never released again.
+    collect(&mut memory, &[]);
+    assert_eq!(take_all(&mut memory), [(big, 9)]);
+    assert_eq!(external(&mut memory), 0);
+    collect(&mut memory, &[]);
+    assert!(take_all(&mut memory).is_empty());
+    assert_eq!(used(&mut memory), 0);
+}
+
+#[test]
+fn open_cost_requests_cycles() {
+    let mut memory = vec![0u8; 64 * PAGE_SIZE];
+    let mut table = ShapeTable::new();
+    let shape = table.add_final(0);
+    let config = Config { external_threshold: 1000, ..Config::default() };
+    Gc::init(&mut memory, super::RESERVED, &table.encode(), &config).unwrap();
+
+    // Small cells that hold much outside the heap ask for a cycle.
+    alloc_resource(&mut memory, 8, shape, 600);
+    assert!(!Gc::open(&mut memory).unwrap().take_request().unwrap());
+    let kept = alloc_resource(&mut memory, 8, shape, 600);
+    assert!(Gc::open(&mut memory).unwrap().take_request().unwrap());
+
+    // After a cycle, the threshold follows the open cost: `pause` percent
+    // of the 600 still open, 1200, above the least it can be.
+    collect(&mut memory, &[kept]);
+    take_all(&mut memory);
+    assert_eq!(external(&mut memory), 600);
+    alloc_resource(&mut memory, 8, shape, 300);
+    assert!(!Gc::open(&mut memory).unwrap().take_request().unwrap());
+    alloc_resource(&mut memory, 8, shape, 300);
+    assert!(Gc::open(&mut memory).unwrap().take_request().unwrap());
+}

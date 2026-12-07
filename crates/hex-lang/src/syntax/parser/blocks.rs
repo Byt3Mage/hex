@@ -95,7 +95,7 @@ impl Parser<'_> {
 
     /// ```text
     /// block     = '{' { statement } [ expr ] '}' .
-    /// statement = ';' | item | let_stmt | block_like [ ';' ] | expr ';' .
+    /// statement = ';' | item | let_stmt | defer_stmt | block_like [ ';' ] | expr ';' .
     /// ```
     pub(super) fn block(&mut self) -> Block {
         let start = self.start();
@@ -126,6 +126,9 @@ impl Parser<'_> {
             } else if self.at(tt![let]) || self.at(tt![var]) {
                 let value = self.let_stmt();
                 self.ast.push(value);
+            } else if self.at(tt![defer]) {
+                let value = self.defer_stmt();
+                self.ast.push(value);
             } else {
                 let block_like = self.at_block_like();
                 let expr = if block_like { self.block_like() } else { self.expr() };
@@ -153,6 +156,28 @@ impl Parser<'_> {
         let stmts = self.ast.finish(at);
         self.expect(tt!['}']);
         Block { stmts, tail, span: self.span_from(start) }
+    }
+
+    /// ```text
+    /// defer_stmt = 'defer' ( block | expr ';' ) .
+    /// ```
+    /// A block may be followed by `;` as well.
+    fn defer_stmt(&mut self) -> StmtId {
+        let start = self.start();
+        self.advance();
+        let expr = if self.at(tt!['{']) {
+            let expr = self.primary(Restrictions::NONE);
+            self.advance_if(tt![;]);
+            expr
+        } else {
+            let expr = self.expr();
+            if !self.expect(tt![;]) {
+                self.recover_stmt();
+            }
+            expr
+        };
+        let span = self.span_from(start);
+        self.new_stmt(StmtKind::Defer(expr), span)
     }
 
     /// ```text

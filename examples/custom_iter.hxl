@@ -1,15 +1,13 @@
-fn take<T>(opt: &mut ?T): ?&mut T {
+// Matching an optional through a reference copies its value out: an
+// optional's value is never borrowed in place.
+fn peek<T: type(Copy)>(opt: &?T): ?T {
     match opt {
         v! => v,
         null => null,
     }
 }
 
-
 pub fn main(): int {
-    var opt: ?int = 4;
-    match take(&mut opt) {
-        v! => *v,
-        null => 0,
-    }
+    let opt: ?int = 4;
+    peek(&opt) or 0
 }

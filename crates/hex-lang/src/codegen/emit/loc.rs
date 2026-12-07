@@ -142,7 +142,7 @@ impl FnGen<'_, '_> {
     }
 
     /// Field `index` of a struct, tuple or closure, or word `index` of a fat
-    /// reference or `vec`.
+    /// reference.
     pub fn field(&mut self, loc: &Loc, index: usize, ty: TyId) -> Loc {
         let repr = self.repr(loc.ty);
         let layout = self.g.db.layout(loc.ty);

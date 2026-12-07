@@ -1,4 +1,4 @@
-//! Tests of reflection: the tables against `core.hxl`, a description of
+//! Tests of reflection: the tables against `core/reflect.hxl`, a description of
 //! every kind of type, which fields each viewer sees, and `@typeinfo` and
 //! `@typename` in lowered code.
 
@@ -161,7 +161,7 @@ fn every_other_kind_of_type() {
             "trait Show { fn show(s: &Self): int; }
              fn probe(
                  a: i32, b: &mut [u8], c: ?&str, d: *raw bool, e: fn(int, char): f64,
-                 f: &any(Show), g: vec(int), h: string, i: never,
+                 f: &any(Show), g: List(int), h: String, i: never,
              ) {}"
         ),
         [
@@ -171,8 +171,8 @@ fn every_other_kind_of_type() {
             "raw_type: { elem: &bool }",
             "fn_type: { params: [&i64, &char], ret: &f64 }",
             "ref_type: { to: &any(Show), mutable: false }",
-            "vec_type: { elem: &i64 }",
-            "string_type: void",
+            "struct_type: { name: \"List(i64)\", size: 24, align: 8, fields: [] }",
+            "struct_type: { name: \"String\", size: 24, align: 8, fields: [] }",
             "primitive: Never",
         ]
     );
@@ -297,15 +297,15 @@ fn typeinfo_and_typename_lower_to_constants() {
     let (text, infos) = lowered(
         "fn name<T>(): &str { @typename(T) }
          fn probe(): &TypeInfo {
-             let n = name<vec(int)>();
+             let n = name<List(int)>();
              @typeinfo([u8; 4])
          }",
         "probe",
     );
     assert!(text.contains("const typeinfo [u8; 4]"), "{text}");
     assert_eq!(infos, ["[u8; 4] Module"]);
-    let (text, _) = lowered("fn probe(): &str { @typename(vec(int)) }", "probe");
-    assert!(text.contains("const \"vec(i64)\""), "{text}");
+    let (text, _) = lowered("fn probe(): &str { @typename(List(int)) }", "probe");
+    assert!(text.contains("const \"List(i64)\""), "{text}");
 }
 
 #[test]

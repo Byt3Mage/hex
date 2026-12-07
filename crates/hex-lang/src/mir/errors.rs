@@ -16,7 +16,7 @@ pub enum MirErrorKind {
     UseBeforeAssign { name: String },
     #[error("cannot move out of a value behind a reference; take it with `@take`, `@replace` or `@swap`")]
     MoveOutOfReference,
-    #[error("cannot move an element out of an array or `vec`; take it with `@take`, `@replace` or `@swap`")]
+    #[error("cannot move an element out of an array or `List`; take it with `@take`, `@replace` or `@swap`")]
     MoveOutOfElement,
     #[error("cannot move out of a constant")]
     MoveOutOfConst,

@@ -17,7 +17,7 @@ pub enum Trap {
     Overflow,
     /// `opt!` on `null`.
     NullUnwrap,
-    /// An index or range outside an array, slice or `vec`.
+    /// An index or range outside an array, slice or `List`.
     OutOfBounds,
     /// A `str` sliced or truncated off a character boundary.
     CharBoundary,
@@ -25,6 +25,8 @@ pub enum Trap {
     OutOfMemory,
     /// A function's frame does not fit what is left of the shadow stack.
     StackOverflow,
+    /// A map indexed with a key it does not hold.
+    MissingKey,
 }
 
 #[rustfmt::skip]
@@ -36,6 +38,7 @@ const TRAPS: &[(Trap, u8, &str, &str)] = &[
     (Trap::CharBoundary,  4,    "char_boundary",   "a `str` was cut inside a character"),
     (Trap::OutOfMemory,   5,    "out_of_memory",   "memory ran out"),
     (Trap::StackOverflow, 6,    "stack_overflow",  "the stack overflowed"),
+    (Trap::MissingKey,    7,    "missing_key",     "a map was indexed with a key it does not hold"),
 ];
 
 impl Trap {

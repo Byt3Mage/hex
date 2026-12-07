@@ -81,6 +81,9 @@ struct LoopScope {
     /// Where the loop's value goes: what `break value` writes, and `void`
     /// for a plain `break` out of a loop whose value is `void`.
     value: Place,
+    /// How many `defer`s were pending where the loop starts: `break` and
+    /// `continue` run the ones after them.
+    defers: usize,
 }
 
 pub(super) struct Lowerer<'a> {
@@ -105,6 +108,10 @@ pub(super) struct Lowerer<'a> {
     /// by `Copy`, and move checking every instance enforces that.
     declared: HashMap<Local, TyId>,
     loops: HashMap<LoopId, LoopScope>,
+    /// The `defer`s reached in the blocks being lowered, outermost first.
+    /// Each exit lowers again the ones it leaves, last first, so a deferred
+    /// expression is lowered once for every way out of its block.
+    defers: Vec<TExprId>,
     /// The present values of the optionals the enclosing `?.` chains test,
     /// innermost last, which `Chained` names.
     chained: Vec<Place>,
@@ -127,6 +134,7 @@ impl<'a> Lowerer<'a> {
             locals: HashMap::new(),
             declared: HashMap::new(),
             loops: HashMap::new(),
+            defers: Vec::new(),
             chained: Vec::new(),
         }
         .with_declared_args(id)

@@ -8,8 +8,8 @@
 //!   optionals whose active variant decides what their payload holds. A
 //!   variant's payload is traced with that variant's own shape.
 //! - `Array`: a heap array object, `[count: u64]` then `count` elements
-//!   `stride` bytes apart, each traced with the element's shape. `vec` and
-//!   `string` buffers are these.
+//!   `stride` bytes apart, each traced with the element's shape. `List` and
+//!   `String` buffers are these.
 //!
 //! A struct shape does not record the object's size in bytes, which is why
 //! `@alloc` passes `gc_alloc` the size from the layout, while an array shape
@@ -112,7 +112,7 @@ impl Shapes {
     }
 
     /// The shape of a heap array object whose elements are values of
-    /// `elem`, as `vec` buffers are.
+    /// `elem`, as `List` buffers are.
     pub fn array_of(&mut self, db: &mut Db, elem: TyId) -> ShapeId {
         let elem_shape = self.of(db, elem);
         let stride = db.layout(elem).size;

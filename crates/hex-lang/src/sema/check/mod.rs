@@ -22,13 +22,15 @@
 //!
 //! - `expr`: dispatch, literals, names, blocks, `let`, fields, indexing.
 //! - `construct`: struct, union, enum, array and range literals.
-//! - `place`: what can be assigned to or borrowed `&mut`.
+//! - `place`: what can be assigned to or borrowed `&mut`, and `a[i]` on
+//!   types that implement `Index`.
 //! - `call`: calls, generic instantiation, and `@builtins`.
 //! - `method`: method calls and `Type::item` paths.
 //! - `assoc`: associated constants read through a type, `T::N`.
 //! - `ops`: operators, assignment, and casts.
 //! - `control`: `if`, `match`, loops, jumps, `try`, and `catch`.
 //! - `closure`: closure expressions.
+//! - `later`: closures and literals checked after the rest of the body.
 //! - `comptime`: `comptime` expressions, `comptime if`, `comptime for`,
 //!   `is`, and comptime arguments.
 //! - `special`: the builtins the checker types itself, such as `@field`.
@@ -44,6 +46,7 @@ mod construct;
 mod control;
 mod expr;
 mod finish;
+mod later;
 mod method;
 mod ops;
 mod pat;
@@ -57,7 +60,8 @@ use std::{
 };
 
 use super::{
-    coerce, display,
+    coerce::{self, Coercion, Pointee},
+    display,
     errors::SemaErrorKind,
     infer::{Infer, Mismatch, VarKind},
     items,
@@ -68,7 +72,7 @@ use super::{
         ClosureDecl, ClosureIndex, LoopId, TExpr, TExprId, TExprKind, TLocal, TLocalDecl, TPat, TPatId, TPatKind, Thir,
         ThirListed,
     },
-    ty::{Arg, List, Prim, TraitRef, TyId, TyKind},
+    ty::{Arg, List, Prim, TraitRef, TraitRefId, TyId, TyKind},
 };
 use crate::{
     comptime::statics::StaticId,
@@ -293,6 +297,17 @@ pub struct Checker<'db> {
     region: Option<Span>,
     /// The type each `@typeof(e)` gives, for the type being lowered.
     typeofs: HashMap<ExprId, TyId>,
+    /// Each `a[i]` that calls `Index::index`, and each place through
+    /// `Deref::deref`, by its `Deref` node, so a use that needs the place
+    /// mutable can make it call `index_mut` or `deref_mut`
+    /// (`place::make_mutable`).
+    trait_sites: HashMap<TExprId, place::TraitSite>,
+    /// The closures and literals waiting to be checked after the rest of
+    /// the body (see `later`).
+    later: Vec<later::Later>,
+    /// Whether the code being checked is in a `defer`, which nothing may
+    /// leave; a closure inside one is a body of its own.
+    in_defer: bool,
 }
 
 impl<'db> Checker<'db> {
@@ -340,6 +355,9 @@ impl<'db> Checker<'db> {
             items: HashMap::new(),
             region: None,
             typeofs: HashMap::new(),
+            trait_sites: HashMap::new(),
+            later: Vec::new(),
+            in_defer: false,
         }
     }
 
@@ -352,7 +370,12 @@ impl<'db> Checker<'db> {
         let parsed = self.parsed.clone();
         match &parsed.ast[item].kind {
             ItemKind::Fn(decl) => self.function(decl),
-            ItemKind::Const(decl) => self.constant(decl.ty, decl.value),
+            ItemKind::Const(decl) => {
+                if !decl.params.is_empty() {
+                    self.const_params(decl);
+                }
+                self.constant(decl.ty, decl.value)
+            }
             _ => return None,
         }
         Some(self.finish())
@@ -410,6 +433,19 @@ impl<'db> Checker<'db> {
         if let Some(body) = &decl.body {
             let body = self.block(body, Some(ret));
             self.out.body = Some(body);
+        }
+    }
+
+    /// The rules for a constant with parameters: it states its type, which
+    /// is all generic code sees of a computed one, and only a constant
+    /// outside any impl or trait takes parameters.
+    fn const_params(&mut self, decl: &ConstDecl) {
+        let span = self.db.def(self.owner).name_span;
+        if decl.ty.is_none() {
+            self.error(span, SemaErrorKind::ParamConstWithoutType);
+        }
+        if items::generic_parent(self.db, self.owner).is_some() {
+            self.error(span, SemaErrorKind::ParamConstInMember);
         }
     }
 
@@ -512,7 +548,8 @@ impl<'db> Checker<'db> {
         LoopId(self.next_loop - 1)
     }
 
-    /// A new closure, filled in once its body is checked.
+    /// A new closure, whose parameters and body are filled in once they
+    /// are checked.
     fn new_closure(&mut self, decl: ClosureDecl) -> ClosureIndex {
         let index = ClosureIndex::new(self.out.closures.len());
         self.out.closures.push(decl);
@@ -740,6 +777,11 @@ impl<'db> Checker<'db> {
     /// makes them fit.
     fn coerce_to(&mut self, node: TExprId, expected: TyId) -> TExprId {
         let (found, span) = (self.out[node].ty, self.out[node].span);
+        if let (TyKind::Type(bounds), TyKind::Type(_)) = (self.kind(expected), self.kind(found))
+            && !bounds.is_empty()
+        {
+            return self.type_to_constraint(node, bounds);
+        }
         match coerce::coerce(self.db, &mut self.infer, found, expected) {
             Ok(coerced) => {
                 for pending in coerced.pending {
@@ -751,6 +793,13 @@ impl<'db> Checker<'db> {
                     });
                 }
                 match coerced.coercion {
+                    // `&T` to `&T::Target`: the target is `expected`'s pointee.
+                    Some(Coercion::Ref { pointee: Pointee::Deref, .. }) => {
+                        let TyKind::Ref { mutable, to } = self.kind(expected) else {
+                            unreachable!("a deref coerces to a reference")
+                        };
+                        self.deref_call(node, mutable, to)
+                    }
                     Some(coercion) => self.node(TExprKind::Coerce { value: node, coercion }, expected, span),
                     None => node,
                 }
@@ -760,6 +809,22 @@ impl<'db> Checker<'db> {
                 node
             }
         }
+    }
+
+    /// A type value where `type(bounds)` is expected, as the value of a
+    /// type function or of a constant of a constraint type. A type written
+    /// directly must satisfy the bounds here, at its definition, in terms
+    /// of the parameters' bounds; any other type value is checked once it
+    /// is computed (`comptime::type_value`).
+    fn type_to_constraint(&mut self, node: TExprId, bounds: List<TraitRefId>) -> TExprId {
+        if let TExprKind::Type(ty) = self.out[node].kind {
+            let span = self.out[node].span;
+            for i in 0..bounds.len() {
+                let bound = self.db.types.trait_ref(self.db.types.at(bounds, i));
+                self.require(bound, ty, span);
+            }
+        }
+        node
     }
 
     /// Makes two types equal, reporting a mismatch at `span` if they cannot

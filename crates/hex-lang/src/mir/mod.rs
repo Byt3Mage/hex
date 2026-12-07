@@ -31,6 +31,7 @@
 //! - `lower`: building a body from a checked one (the `mir_body` query).
 //! - `resolve`: which body a call runs, once types are concrete.
 //! - `mono`: every instance and vtable a program needs, from its roots.
+//! - `bitcast`: the check that each `bitcast` keeps the layout.
 //! - `sized`: values with no size that an instance's arguments make its
 //!   body hold.
 //! - `vtable`: the vtables behind trait objects and the routes through
@@ -38,6 +39,9 @@
 //! - `compare`: `==` and `Ord::cmp` for every type.
 //! - `glue`: bodies the compiler writes itself, such as `Eq` for `?T`.
 //! - `moves`: move checking, the one MIR pass that reports errors.
+//! - `inline`: the body the VM back end compiles, with calls of small
+//!   functions inlined and references to locals forwarded.
+//! - `visit`: every place a statement or terminator names, to rewrite.
 //! - `escape`: where each local lives: registers, shadow stack or heap.
 //! - `errors`: the errors MIR passes report.
 //! - `verify`: the invariants every body keeps, checked in tests.
@@ -45,6 +49,7 @@
 //! - `tables`: language facts kept as rows (trap codes, intrinsics that
 //!   are MIR operations, intrinsics that keep their arguments).
 
+pub mod bitcast;
 pub mod body;
 pub mod builder;
 pub mod compare;
@@ -52,6 +57,7 @@ pub mod errors;
 pub mod escape;
 pub mod fmt;
 pub mod glue;
+pub mod inline;
 pub mod instance;
 pub mod lower;
 pub mod mono;
@@ -65,10 +71,13 @@ pub mod stmt;
 pub mod tables;
 pub mod types;
 pub mod verify;
+pub mod visit;
 pub mod vtable;
 
 #[cfg(test)]
 mod escape_tests;
+#[cfg(test)]
+mod inline_tests;
 #[cfg(test)]
 mod lower_tests;
 #[cfg(test)]

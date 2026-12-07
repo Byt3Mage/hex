@@ -1,7 +1,7 @@
 //! The impl table and the checks on each impl.
 //!
 //! The table files each impl under its trait and its head, the constructor
-//! of the impl's type: `vec` in `impl<T> Show for vec(T)`, `?` in
+//! of the impl's type: `List` in `impl<T> Show for List(T)`, `?` in
 //! `impl<T> Try for ?T`. Finding the impls for a type is one lookup, and
 //! matching one binds each impl parameter to the matching part of the type.
 //!
@@ -43,6 +43,7 @@ pub enum Head {
     },
     Raw,
     Optional,
+    Array,
     Slice,
     /// `any`: an impl for the bare `any` covers every `any(..)` type, so
     /// its methods can be called on any trait object.
@@ -52,13 +53,14 @@ pub enum Head {
 }
 
 /// The head of `ty`, or `None` for types no impl can be written for, such
-/// as arrays, function types and anonymous structs.
+/// as function types and anonymous structs.
 pub fn head_of(types: &Types, ty: TyId) -> Option<Head> {
     Some(match types.kind(ty) {
         TyKind::Prim(prim) => Head::Prim(prim),
         TyKind::Ref { mutable, .. } => Head::Ref { mutable },
         TyKind::Raw(_) => Head::Raw,
         TyKind::Optional(_) => Head::Optional,
+        TyKind::Array(..) => Head::Array,
         TyKind::Slice(_) => Head::Slice,
         TyKind::Any(_) => Head::Any,
         TyKind::Named { def, .. } => Head::Named(def),
@@ -147,6 +149,9 @@ pub fn match_head(db: &mut Db, impl_def: DefId, ty: TyId) -> Option<Subst> {
         (TyKind::Raw(p), TyKind::Raw(t))
         | (TyKind::Optional(p), TyKind::Optional(t))
         | (TyKind::Slice(p), TyKind::Slice(t)) => vec![(Arg::Ty(p), Arg::Ty(t))],
+        (TyKind::Array(p, p_len), TyKind::Array(t, t_len)) => {
+            vec![(Arg::Ty(p), Arg::Ty(t)), (Arg::Value(p_len), Arg::Value(t_len))]
+        }
         (TyKind::Any(pattern_traits), TyKind::Any(_)) if pattern_traits.is_empty() => Vec::new(),
         (TyKind::Named { def: d1, args: pattern_args }, TyKind::Named { def: d2, args }) if d1 == d2 => {
             let (pattern_args, args) = (db.types.list(pattern_args), db.types.list(args));
@@ -389,6 +394,7 @@ fn implemented_by_compiler(db: &Db, name: &str, head: Head) -> bool {
     let shape = match head {
         Head::Prim(prim) => return auto::prim_impl(name, prim).is_some(),
         Head::Optional => auto::Shape::Optional,
+        Head::Array => auto::Shape::Array,
         Head::Slice => auto::Shape::Slice,
         Head::Raw => auto::Shape::Raw,
         Head::Named(def) if db.def(def).kind == DefKind::Enum => auto::Shape::Enum,

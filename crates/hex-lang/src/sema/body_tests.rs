@@ -82,8 +82,8 @@ fn type_errors() {
     // A call through a type names no type, though name resolution leaves
     // such paths to the type checker.
     assert_eq!(
-        errors("fn f() { let s: string::new(); }"),
-        ["`string::new` is not a type"]
+        errors("fn f() { let s: String::new(); }"),
+        ["`String::new` is not a type"]
     );
 }
 
@@ -163,7 +163,7 @@ fn methods_and_generics() {
         impl P { fn get(p: &Self): int { p.x } fn make(x: int): P { P { x } } }
         fn max<T: type(Ord)>(a: T, b: T): T { if a < b { b } else { a } }
         fn f() {
-            var v = vec::new();
+            var v = List::new();
             v.push(1);
             let n = v.len();
             let p = P::make(2);
@@ -173,10 +173,10 @@ fn methods_and_generics() {
         }";
     assert_eq!(
         typed(src),
-        ["v: vec(i64)", "n: i64", "p: P", "g: i64", "m: i64", "s: &[i64]"]
+        ["v: List(i64)", "n: i64", "p: P", "g: i64", "m: i64", "s: &[i64]"]
     );
     assert_eq!(
-        errors("fn f() { let v = vec::new(); v.push(1); }"),
+        errors("fn f() { let v = List::new(); v.push(1); }"),
         ["cannot borrow `&mut` an immutable place; declare it with `var`"]
     );
     // The result of a generic call is an associated type, `T::Output`,
@@ -247,8 +247,8 @@ fn methods_and_generics() {
         ("fn f() { let o: ?any; }", no_size("any")),
         ("fn f(s: &str) { let x = *s; }", no_size("str")),
         (
-            "fn f() { let v: vec(str) = vec::new(); }",
-            "`vec(str)` holds `str` by value, which has no size; put it behind a reference".to_string(),
+            "fn f() { let v: List(str) = List::new(); }",
+            "`List(str)` holds `str` by value, which has no size; put it behind a reference".to_string(),
         ),
         (
             "fn f(): int { @sizeof(any) }",
@@ -305,8 +305,8 @@ fn methods_and_generics() {
         ["no associated item `NONE` on `P`"]
     );
     assert_eq!(
-        errors("fn f() { let v = vec::filled(3, string::new()); }"),
-        ["`string` does not implement `Copy`"]
+        errors("fn f() { let v = List::filled(3, String::new()); }"),
+        ["`String` does not implement `Copy`"]
     );
     assert_eq!(
         errors("fn max<T: type(Ord)>(a: T, b: T): T { a } fn f() { let m = max(1, true); }"),
@@ -494,6 +494,140 @@ fn closures_and_casts() {
 }
 
 #[test]
+fn deferred_checking() {
+    // A call after the closure decides its parameter's type.
+    assert_eq!(
+        typed("fn f() { let double = |x| x * 2; let n: int = double(21); }"),
+        ["x: i64", "double: closure(i64): i64", "n: i64"]
+    );
+    // A use after the literal decides its struct.
+    assert_eq!(
+        typed(
+            "struct Point { x: int, y: int }
+             fn draw(p: Point) {}
+             fn f() { var p = .{ x: 1, y: 2 }; draw(p); let o = .{}; let e: Empty = o; }
+             struct Empty {}"
+        ),
+        ["p: Point", "o: Empty", "e: Empty"]
+    );
+    // Checking one decides the types another waits on: `b`'s call decides
+    // `y`, and `b`'s body then decides `x`.
+    assert_eq!(
+        typed("fn f() { let a = |x| x + 1; let b = |y| a(y); let n: int = b(2); }"),
+        [
+            "x: i64",
+            "a: closure(i64): i64",
+            "y: i64",
+            "b: closure(i64): i64",
+            "n: i64"
+        ]
+    );
+    // A function type expected later than the closure is written.
+    assert_eq!(
+        typed("fn apply(g: fn(int): int): int { g(1) } fn f() { let g = |x| x + 1; let n = apply(g); }"),
+        ["x: i64", "g: closure(i64): i64", "n: i64"]
+    );
+    // A use that needs the type before anything decides it.
+    assert_eq!(
+        errors("fn f() { let double = |x| x * 2; let n = double(21) * 3; }"),
+        ["cannot infer a type here; add a type annotation"]
+    );
+    // The field access cannot wait, and nothing after it decides the
+    // literal's type either.
+    assert_eq!(
+        errors("struct Point { x: int } fn f() { let p = .{ x: 1 }; let n = p.x; }"),
+        [
+            "cannot infer a type here; add a type annotation",
+            "cannot infer a type here; add a type annotation"
+        ]
+    );
+    // Nothing decides the types: the closure is checked as it stands, and
+    // the literal needs a type.
+    assert_eq!(
+        errors("fn f() { let g = |x| x * 2; }"),
+        ["cannot infer a type here; add a type annotation"]
+    );
+}
+
+#[test]
+fn closures_for_generic_parameters() {
+    // A bound may name an earlier parameter's associated type, and a
+    // `Call` bound that leaves `Output` open is called as `F::Output`.
+    assert!(
+        errors(
+            "fn apply<I: type(Iterator), F: type(Call(struct { I::Item }))>(it: I, f: F): ?F::Output {
+                var it = it;
+                let x = try it.next();
+                f(x)
+            }"
+        )
+        .is_empty()
+    );
+    // A closure passed for a generic parameter takes its types from the
+    // parameter's bound, with the receiver's item type known.
+    assert_eq!(
+        typed(
+            "fn f() {
+                let m = (0..4).into_iter().map(|x| x * 2);
+                let n: int = m.count();
+            }"
+        ),
+        ["x: i64", "m: Mapped(RangeIter(i64), closure(i64): i64)", "n: i64"]
+    );
+    // Where an optional is expected, a literal fills its value.
+    assert_eq!(
+        typed("struct P { x: int } fn f() { let p: ?P = .{ x: 1 }; let q: ?struct { int, bool } = .{ 1, true }; }"),
+        ["p: ?P", "q: ?struct { i64, bool }"]
+    );
+}
+
+#[test]
+fn defer_cannot_be_left() {
+    for (body, what) in [
+        ("defer { return; }", "return"),
+        ("loop { defer break; }", "break"),
+        ("for i in 0..3 { defer { continue; } }", "continue"),
+    ] {
+        assert_eq!(
+            errors(&format!("fn f() {{ {body} }}")),
+            [format!("`{what}` cannot leave a `defer`")],
+            "{body}"
+        );
+    }
+    assert_eq!(
+        errors("fn f(o: ?int): ?int { defer { let _ = try o; } o }"),
+        ["`try` cannot leave a `defer`"]
+    );
+    // Jumps that stay inside the `defer`, and a closure's own `return`.
+    assert!(
+        errors(
+            "fn f() {
+                defer {
+                    for i in 0..3 { if i == 1 { break; } }
+                    let g = || { return 3; };
+                    let _ = g();
+                }
+            }"
+        )
+        .is_empty()
+    );
+    // A block given to `defer` must give `void`; an expression's value is
+    // dropped.
+    assert_eq!(errors("fn f() { defer { 1 } }"), ["expected `void`, found `{integer}`"]);
+    assert!(errors("fn g(): int { 1 } fn f() { defer g(); }").is_empty());
+}
+
+#[test]
+fn copy_needs_copy_elements() {
+    assert_eq!(
+        errors(
+            "fn f() { var a = [List::new(), List::new()]; let b: [List(int); 2] = [List::new(), List::new()]; @copy(&mut a, &b); }"
+        ),
+        ["`List(i64)` does not implement `Copy`"]
+    );
+}
+
+#[test]
 fn constants() {
     assert!(errors("const A: int = 1; const B = A; fn f(): int { A + B }").is_empty());
     assert_eq!(
@@ -571,45 +705,69 @@ fn patterns_bind_through_references() {
     );
     assert_eq!(
         errors(
-            "union U { v: vec(int), n: int }
+            "union U { v: List(int), n: int }
              fn f(u: &U) { match u { .{ v } => {}, .{ n } => {} } }"
         ),
-        ["a `Move` payload can only be taken from a union held by value"]
+        [
+            "a `Move` payload can only be taken from a union or optional held by value; use `@take` or `@replace` behind a reference"
+        ]
     );
     // Through a reference, a payload pattern that binds nothing only tests
     // which field is present, and binding a `Copy` part of a `Move` payload
     // takes nothing away.
     assert_eq!(
         errors(
-            "struct S { len: int, items: vec(int) }
-             union U { v: vec(int), s: S, n: int }
+            "struct S { len: int, items: List(int) }
+             union U { v: List(int), s: S, n: int }
              fn f(u: &U): int { match u { .{ v: _ } => 0, .{ s: .{ len, items: _ } } => len, .{ n } => n } }"
         ),
         Vec::<String>::new()
     );
     assert_eq!(
         errors(
-            "struct S { len: int, items: vec(int) }
+            "struct S { len: int, items: List(int) }
              union U { s: S, n: int }
              fn f(u: &U) { match u { .{ s: .{ len: _, items } } => {}, .{ n: _ } => {} } }"
         ),
-        ["a `Move` payload can only be taken from a union held by value"]
+        [
+            "a `Move` payload can only be taken from a union or optional held by value; use `@take` or `@replace` behind a reference"
+        ]
+    );
+    // An optional is a union of `null` and its value: through a reference
+    // its value is copied, never bound in place, and a `Move` value cannot
+    // be taken. `?.` calls a method that borrows the value on a copy, and
+    // one that borrows it `&mut` on the value taken out and put back, which
+    // needs the optional to be a mutable place.
+    assert_eq!(
+        errors(
+            "fn f(o: &?List(int)): int { match o { v! => v.len(), null => 0 } }
+             fn g(o: &?List(int)): int { (*o)?.len() or 0 }
+             fn h(o: &mut ?List(int)) { (*o)?.push(1); }
+             fn i(o: &?List(int)) { (*o)?.push(1); }
+             fn k(o: &?int): int { match o { v! => v, null => 0 } }"
+        ),
+        [
+            "a `Move` payload can only be taken from a union or optional held by value; use `@take` or `@replace` behind a reference",
+            "cannot borrow `&mut` an immutable place; declare it with `var`",
+        ]
     );
     // A field read is a by-value match on its variant: through a reference
     // a `Move` payload cannot be taken, and by value it moves the union.
     assert_eq!(
         errors(
-            "union U { v: vec(int), n: int }
+            "union U { v: List(int), n: int }
              fn f(u: &U) { let v = u.v; }"
         ),
-        ["a `Move` payload can only be taken from a union held by value"]
+        [
+            "a `Move` payload can only be taken from a union or optional held by value; use `@take` or `@replace` behind a reference"
+        ]
     );
     assert_eq!(
         typed(
-            "union U { v: vec(int), n: int }
+            "union U { v: List(int), n: int }
              fn f(u: U, r: &U) { let n = r.n; let v = u.v; }"
         ),
-        ["u: U", "r: &U", "n: ?i64", "v: ?vec(i64)"]
+        ["u: U", "r: &U", "n: ?i64", "v: ?List(i64)"]
     );
 }
 
@@ -689,5 +847,58 @@ fn trait_objects_implement_only_whole_traits() {
         [
             "`any(Same)` does not implement `Same`: `eq` cannot be called through it, because it names `Self` outside its receiver"
         ]
+    );
+}
+
+#[test]
+fn for_finds_its_iterator_by_the_rules() {
+    // A reference iterates through `Iterable`, or `IterableMut` behind
+    // `&mut`; an iterator is used itself; anything else needs
+    // `IntoIterator`.
+    assert_eq!(
+        errors("fn f() { for x in 5 {} }"),
+        ["`{integer}` cannot be iterated by `for`"]
+    );
+    assert_eq!(
+        errors("struct S {} fn f(s: &S) { for x in s {} }"),
+        ["`&S` cannot be iterated by `for`"]
+    );
+    // A `&mut` to an iterator advances it in place; a `&` to one does not
+    // iterate.
+    assert_eq!(
+        errors("fn f(it: &RangeIter(int)) { for x in it {} }"),
+        ["`&RangeIter(i64)` cannot be iterated by `for`"]
+    );
+    assert!(errors("fn f(it: &mut RangeIter(int)) { for x in it {} }").is_empty());
+    // Only ranges of integers and `char` count, so a float range does not.
+    assert_eq!(
+        errors("fn f() { for x in 0.5..2.0 {} }"),
+        [
+            "`Range(f64)` does not implement `IntoIterator`",
+            "`RangeIter(f64)` does not implement `Iterator`"
+        ]
+    );
+    // The pattern takes the iterator's `Item`.
+    assert_eq!(
+        errors("fn f(m: &Map(int, bool)) { for .{ k, x } in m { let b: bool = *k; } }"),
+        ["expected `bool`, found `i64`"]
+    );
+}
+
+#[test]
+fn deref_goes_only_where_the_traits_allow() {
+    // `String` has `Deref` but no `DerefMut`, so its `str` is never `&mut`.
+    assert_eq!(
+        errors("fn f() { var s = String::from(\"ab\"); let m: &mut str = &mut s; }"),
+        ["expected `&mut str`, found `&mut String`"]
+    );
+    assert_eq!(
+        errors("fn f() { var s = String::from(\"ab\"); for c in &mut s {} }"),
+        ["`&mut String` cannot be iterated by `for`"]
+    );
+    // A `List`'s target is a slice, never a `str`.
+    assert_eq!(
+        errors("fn f() { let v = List::from([1]); let x: &str = &v; }"),
+        ["expected `&str`, found `&List({integer})`"]
     );
 }

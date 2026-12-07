@@ -1,6 +1,7 @@
 //! Tests of `type` values: type functions and constants of type `type`
-//! used in types, type functions over generic parameters, and the rule
-//! that types exist only at compile time.
+//! used in types, type functions over generic parameters, constants with
+//! parameters, transparent and computed, and the rule that types exist only
+//! at compile time.
 
 use crate::sema::{
     display,
@@ -102,4 +103,129 @@ fn methods_take_comptime_arguments_after_the_receiver() {
     });
     let bytes = super::Machine::new(&mut db).call(id, Vec::new()).expect("it runs");
     assert_eq!(bytes, 12i64.to_le_bytes());
+}
+
+#[test]
+fn transparent_constants_are_their_value() {
+    let lib = "struct Table(K: type, V: type, S: type) { k: K, v: V, s: S }
+               struct Fx {}
+               const Map(K: type, V: type): type = Table(K, V, Fx);
+               const Pair(T: type): type = struct { a: T, b: T };
+               const Grid(T: type, N: int): type = [[T; N]; N];";
+    assert_eq!(
+        shown(&format!(
+            "{lib} fn probe(a: Map(int, bool), b: Pair(u8), c: Grid(f32, 2)) {{}}"
+        )),
+        ["Table(i64, bool, Fx)", "struct { a: u8, b: u8 }", "[[f32; 2]; 2]"]
+    );
+    // In a generic signature the value is put in as written, so inference
+    // sees through it, and the fields of a `Pair(T)` are known.
+    assert_eq!(
+        errors(&format!(
+            "{lib} fn key<K, V>(m: &Map(K, V)): &K {{ &m.k }}
+                   fn sum<T: type(Add(T))>(p: Pair(T)): T::Output {{ p.a + p.b }}
+                   fn f(): int {{
+                       let m: Map(int, bool) = .{{ k: 3, v: true, s: .{{}} }};
+                       let p: Pair(int) = .{{ a: 1, b: 2 }};
+                       *key(&m) + sum(p)
+                   }}"
+        )),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn computed_constants_run_once_their_arguments_are_known() {
+    let lib = "const Pick(wide: bool): type(Copy) = if wide { u64 } else { u8 };
+               fn Id(T: type): type { T }
+               const Same(T: type): type(Copy) = Id(T);";
+    assert_eq!(
+        shown(&format!(
+            "{lib} fn probe(a: Pick(true), b: Pick(false), c: Same(i16)) {{}}"
+        )),
+        ["u64", "u8", "i16"]
+    );
+    // In generic code a computed type is known by its declared bound, so a
+    // `Copy` one can be used twice.
+    assert_eq!(
+        errors(&format!(
+            "{lib} fn twice<W: bool>(x: Pick(W)): Pick(W) {{ let a = x; let b = x; b }}"
+        )),
+        Vec::<String>::new()
+    );
+    // A computed type is checked against the bound once computed.
+    assert_eq!(
+        errors(&format!("{lib} fn f(v: Same(List(int))) {{}}")),
+        ["`List(i64)` does not implement `Copy`"]
+    );
+}
+
+#[test]
+fn constants_with_parameters_are_checked_at_their_definition() {
+    assert_eq!(
+        errors(
+            "trait Low { const LOW: Self; }
+             const NoType(T: type) = 3;
+             trait Tr { const X(T: type): int = 1; }
+             const Loop(T: type): type = Loop(T);
+             const Wide(w: bool): type(Low) = if w { u64 } else { u8 };
+             const Plain(T: type): type(Copy) = T;
+             const Grows(T: type): type(Copy) = List(T);
+             fn f(x: Loop(int)) {}"
+        ),
+        [
+            "a constant with parameters needs a type, written `: T` before `=`",
+            "only a constant outside any impl or trait can take parameters",
+            "this constant's value depends on itself",
+            "`u64` does not implement `Low`",
+            "`u8` does not implement `Low`",
+            "`T` does not implement `Copy`",
+            "`List(T)` does not implement `Copy`",
+        ]
+    );
+}
+
+#[test]
+fn constants_with_parameters_are_used_with_every_argument() {
+    let lib = "trait Low { const LOW: Self; }
+               impl Low for i8 { const LOW: i8 = -128; }
+               const Twice(N: int): int = N * 2;
+               const Least(T: type(Low)): T = T::LOW;";
+    assert_eq!(
+        errors(&format!("{lib} fn f(): int {{ Twice(21) + (Least(i8) as int) }}")),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        errors(&format!(
+            "{lib} fn f(): int {{ let a = Twice; let b = Twice(1, 2); let c = Least(bool); 0 }}"
+        )),
+        [
+            "`Twice` takes 1 argument(s); write them as `Twice(...)`",
+            "`Twice` takes 1 argument(s) but 2 were given",
+            "`bool` does not implement `Low`",
+        ]
+    );
+}
+
+#[test]
+fn indexing_through_traits_is_checked() {
+    let lib = "struct R { v: [int; 2] }
+               impl Index(int) for R { const Output: type = int; fn index(r: &Self, i: int): &int { &r.v[i] } }";
+    assert_eq!(
+        errors(&format!(
+            "{lib} fn f() {{
+                 let m: Map(int, int) = Map::new();
+                 m[&1] = 2;
+                 var r = R {{ v: [1, 2] }};
+                 r[0] = 5;
+                 let x: int = 3;
+                 let y = x[0];
+             }}"
+        )),
+        [
+            "cannot borrow `&mut` an immutable place; declare it with `var`",
+            "`R` does not implement `IndexMut(i64)`",
+            "`i64` cannot be indexed by `{integer}`",
+        ]
+    );
 }

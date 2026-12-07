@@ -167,12 +167,29 @@ pub fn generics(db: &mut Db, def: DefId) -> Rc<Generics> {
                 .collect(),
             parsed.ast.list(decl.preds),
         ),
+        // A parameterized constant: its parameters are written like a type
+        // constructor's, and it has no `where`.
+        ItemKind::Const(decl) => (
+            parsed
+                .ast
+                .list(decl.params)
+                .iter()
+                .map(|p| (p.name, Some(p.ty), None))
+                .collect(),
+            &[],
+        ),
         _ => return Rc::default(),
     };
     let mut out: Vec<GenericParam> = Vec::with_capacity(params.len());
+    lower.earlier = Some(Vec::with_capacity(params.len()));
     for (name, kind, position) in params {
         let ty = param_ty(&mut lower, kind, position.is_some());
-        out.push(GenericParam { name: name.name, ty, position });
+        let param = GenericParam { name: name.name, ty, position };
+        let bounds = param.bounds(lower.db).unwrap_or_default();
+        if let Some(earlier) = &mut lower.earlier {
+            earlier.push(bounds);
+        }
+        out.push(param);
     }
     Rc::new(Generics {
         params: out,
@@ -209,6 +226,26 @@ pub fn fn_sig(db: &mut Db, def: DefId) -> Rc<FnSig> {
         (false, false) if !in_trait => lower.error(span, SemaErrorKind::MissingBody),
         _ => {}
     }
+    // A `#[native]` or `#[syscall]` function is linked by its path, so the
+    // library that supplies it declares it in its own package, or `core`
+    // the runtime's, as a free function with one signature: no generic or
+    // comptime parameters.
+    if attrs.foreign.is_some() {
+        let package = lower.db.def(def).package;
+        if (package != lower.db.core_package()) && !lower.db.is_library(package) {
+            lower.error(span, SemaErrorKind::ForeignOutsideLibrary);
+        }
+        let free = lower
+            .db
+            .def(def)
+            .parent
+            .is_some_and(|p| lower.db.def(p).kind == DefKind::Module);
+        let generic = !parsed.ast.list(decl.generics).is_empty()
+            || (decl.runtime_params(&parsed.ast).count() != parsed.ast.list(decl.params).len());
+        if !free || generic {
+            lower.error(span, SemaErrorKind::ForeignNotFree);
+        }
+    }
     Rc::new(FnSig { params, ret, attrs, diagnostics: lower.diagnostics })
 }
 
@@ -235,6 +272,42 @@ pub fn adt(db: &mut Db, def: DefId) -> Rc<Adt> {
     };
     let attrs = attributes::check(&mut lower, item, def_kind, what);
     Rc::new(Adt { kind, attrs, diagnostics: lower.diagnostics })
+}
+
+/// The rules on the declaration of the resource `def` (spec 12.3): it takes
+/// no parameters and has no fields, since its state is its library's
+/// payload, which only the library's Rust code sees.
+pub fn resource_diagnostics(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
+    let data = db.def(def).clone();
+    let name = db.name(data.name.expect("types are named")).to_string();
+    let error = |kind| Diagnostic::sema(data.decl_file, data.name_span, kind);
+    if !db.generics(def).params.is_empty() {
+        return vec![error(SemaErrorKind::ResourceGeneric { name })];
+    }
+    let has_fields = match &db.adt(def).kind {
+        AdtKind::Struct(fields) | AdtKind::Union(fields) => !fields.is_empty(),
+        AdtKind::Enum { .. } => false,
+    };
+    if has_fields {
+        return vec![error(SemaErrorKind::ResourceFields { name })];
+    }
+    Vec::new()
+}
+
+/// Whether `ty` is a resource type: a struct written `#[resource]`. Read from
+/// the AST, so it can be asked while the struct's own fields are lowered;
+/// a `#[resource]` outside a library's package is reported by `adt`.
+pub fn is_resource(db: &mut Db, ty: TyId) -> bool {
+    let TyKind::Named { def, .. } = db.types.kind(ty) else { return false };
+    let data = db.def(def);
+    let (DefKind::Struct, Some(item), file) = (data.kind, data.item, data.file) else { return false };
+    let parsed = db.file_ast(file);
+    let resource = db.interner.intern("resource");
+    parsed
+        .ast
+        .list(parsed.ast[item].attrs)
+        .iter()
+        .any(|attr| attr.name.name == resource)
 }
 
 pub fn trait_def(db: &mut Db, def: DefId) -> Rc<TraitDef> {
@@ -354,6 +427,7 @@ pub fn param_is_type(db: &mut Db, param: GenericId) -> bool {
             parsed.ast.list(decl.params).get(param.index as usize).map(|p| p.ty)
         }
         ItemKind::Trait(decl) => parsed.ast.list(decl.params).get(param.index as usize).map(|p| p.ty),
+        ItemKind::Const(decl) => parsed.ast.list(decl.params).get(param.index as usize).map(|p| p.ty),
         _ => None,
     };
     kind.is_none_or(|kind| matches!(parsed.ast[kind].kind, ExprKind::TypeType { .. }))
@@ -388,7 +462,7 @@ pub fn own_args(db: &mut Db, owner: DefId) -> Vec<Arg> {
 
 /// Whether the struct or union `def` contains a value of its own type,
 /// directly or through fields, arrays, optionals and tuples, which would
-/// give it no finite size. A reference, a `vec` or a `string` holds an
+/// give it no finite size. A reference, a `List` or a `String` holds an
 /// address instead of the value, so containing one of those is fine.
 pub fn contains_itself(db: &mut Db, def: DefId) -> bool {
     let args = own_args(db, def);
@@ -540,6 +614,45 @@ pub fn identity_args(db: &mut Db, def: DefId) -> Vec<Arg> {
     args
 }
 
+/// The traits that bound the type a type function or computed constant
+/// `def` gives for `args`, before it is run: the bounds of its declared
+/// type, `type(...)`, with `args` put in.
+pub fn call_bounds(db: &mut Db, def: DefId, args: List<Arg>) -> List<TraitRefId> {
+    let declared = match db.def(def).kind {
+        DefKind::Fn => Some(db.fn_sig(def).ret),
+        _ => db.const_type(def),
+    };
+    let Some(declared) = declared else { return List::EMPTY };
+    let TyKind::Type(bounds) = db.types.kind(declared) else { return List::EMPTY };
+    let subst = Subst::of_params(&db.types, def, args);
+    let mut out = Vec::with_capacity(bounds.len());
+    for i in 0..bounds.len() {
+        let bound = db.types.trait_ref(db.types.at(bounds, i));
+        let bound = subst.trait_ref(db, bound);
+        out.push(db.types.intern_trait_ref(bound));
+    }
+    db.types.intern_list(&out)
+}
+
+/// The traits that bound the associated type `item` of a trait, read
+/// through `of` with the trait's arguments `args` while no impl is known:
+/// the bounds of its declared type, `const Hasher: type(Hasher)`, with
+/// `Self` and the trait's parameters put in.
+pub fn assoc_bounds(db: &mut Db, item: DefId, of: TyId, args: List<Arg>) -> List<TraitRefId> {
+    let Some(declared) = db.const_type(item) else { return List::EMPTY };
+    let TyKind::Type(bounds) = db.types.kind(declared) else { return List::EMPTY };
+    let Some(trait_def) = db.def(item).parent else { return List::EMPTY };
+    let mut subst = Subst::of_params(&db.types, trait_def, args);
+    subst.insert(GenericId { owner: trait_def, index: GenericId::SELF }, Arg::Ty(of));
+    let mut out = Vec::with_capacity(bounds.len());
+    for i in 0..bounds.len() {
+        let bound = db.types.trait_ref(db.types.at(bounds, i));
+        let bound = subst.trait_ref(db, bound);
+        out.push(db.types.intern_trait_ref(bound));
+    }
+    db.types.intern_list(&out)
+}
+
 /// The traits that bound a type parameter. A trait's `Self` is bounded by
 /// the trait itself.
 pub fn param_bounds(db: &mut Db, param: GenericId) -> List<TraitRefId> {
@@ -653,6 +766,7 @@ pub fn head_is_simple(db: &mut Db, impl_def: DefId, self_ty: TyId, param_count: 
         // Only the bare `any`, which covers every `any(..)` (see `Head::Any`).
         TyKind::Any(traits) => traits.is_empty(),
         TyKind::Ref { to, .. } | TyKind::Raw(to) | TyKind::Optional(to) | TyKind::Slice(to) => claim(as_param(db, to)),
+        TyKind::Array(elem, len) => claim(as_param(db, elem)) && claim(db.types.poly(len).as_param()),
         TyKind::Named { args, .. } => db.types.list(args).iter().all(|&arg| match arg {
             Arg::Ty(ty) => claim(as_param(db, ty)),
             Arg::Value(value) => claim(db.types.poly(value).as_param()),
@@ -660,4 +774,19 @@ pub fn head_is_simple(db: &mut Db, impl_def: DefId, self_ty: TyId, param_count: 
         _ => false,
     };
     simple && (seen.len() == param_count)
+}
+
+/// The path of `def` from its package's root, such as `time::sleep`: the
+/// names of its enclosing modules, the root's being the package's, then its
+/// own. A `#[native]` or `#[syscall]` function is linked by it.
+pub fn path(db: &Db, def: DefId) -> String {
+    let mut names = Vec::new();
+    let mut at = Some(def);
+    while let Some(current) = at {
+        let data = db.def(current);
+        names.push(db.name(data.name.expect("modules and functions are named")));
+        at = data.parent;
+    }
+    names.reverse();
+    names.join("::")
 }

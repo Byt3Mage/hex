@@ -11,12 +11,10 @@ use super::{
 };
 use crate::{
     db::Db,
-    resolve::DefId,
     sema::{
         items::AdtKind,
         subst::Subst,
-        tables::intrinsics::Intrinsic,
-        ty::{Arg, List, Prim, TyId, TyKind},
+        ty::{List, Prim, TyId, TyKind},
     },
 };
 
@@ -42,19 +40,39 @@ pub fn fields(db: &mut Db, ty: TyId) -> Option<(Vec<TyId>, bool)> {
     }
 }
 
-/// Whether `def` is the core `vec(T)`.
-pub fn is_vec(db: &mut Db, def: DefId) -> bool {
-    db.adt(def).attrs.intrinsic == Some(Intrinsic::Vec)
+/// The type of field `index` of a struct, a tuple or a closure, or of
+/// variant `index` of a union when `union`, with the type's arguments filled
+/// in. `None` when there is no such field, or the type is a union and
+/// `union` is not, or the reverse.
+pub fn field(db: &mut Db, ty: TyId, index: usize, union: bool) -> Option<TyId> {
+    match db.types.kind(ty) {
+        TyKind::Named { def, args } => {
+            let (declared, is_union) = match &db.adt(def).kind {
+                AdtKind::Struct(fields) => (fields.get(index)?.1, false),
+                AdtKind::Union(fields) => (fields.get(index)?.1, true),
+                AdtKind::Enum { .. } => return None,
+            };
+            if is_union != union {
+                return None;
+            }
+            Some(Subst::of_params(&db.types, def, args).ty(db, declared))
+        }
+        TyKind::Record { union: is_union, fields } => match is_union == union {
+            true => db.types.list(fields).get(index).map(|&(_, field)| field),
+            false => None,
+        },
+        TyKind::Closure { captures, .. } => match union {
+            true => None,
+            false => db.types.list(captures).get(index).copied(),
+        },
+        _ => None,
+    }
 }
 
-/// The element type of an array, a slice or a `vec`.
+/// The element type of an array or a slice.
 pub fn element(db: &mut Db, ty: TyId) -> Option<TyId> {
     match db.types.kind(ty) {
         TyKind::Array(elem, _) | TyKind::Slice(elem) => Some(elem),
-        TyKind::Named { def, args } if is_vec(db, def) => match db.types.list(args).first() {
-            Some(&Arg::Ty(elem)) => Some(elem),
-            _ => None,
-        },
         _ => None,
     }
 }
@@ -63,14 +81,8 @@ pub fn element(db: &mut Db, ty: TyId) -> Option<TyId> {
 /// projection does not apply to that type.
 pub fn project(db: &mut Db, ty: TyId, proj: Proj) -> Option<TyId> {
     match proj {
-        Proj::Field(index) => match fields(db, ty)? {
-            (fields, false) => fields.get(index as usize).copied(),
-            (_, true) => None,
-        },
-        Proj::Payload(index) => match fields(db, ty)? {
-            (fields, true) => fields.get(index as usize).copied(),
-            (_, false) => None,
-        },
+        Proj::Field(index) => field(db, ty, index as usize, false),
+        Proj::Payload(index) => field(db, ty, index as usize, true),
         Proj::Deref => match db.types.kind(ty) {
             TyKind::Ref { to, .. } | TyKind::Raw(to) => Some(to),
             _ => None,

@@ -16,7 +16,7 @@ use crate::{
         subst::Subst,
         thir::{Callee, FieldInit, TExprId, TExprKind},
         traits::{self, Answer},
-        ty::{Arg, Fold, GenericId, List, PolyId, TyId, TyKind, Types, VarKind, fold_kind},
+        ty::{Arg, Fold, GenericId, List, PolyId, TraitRef, TyId, TyKind, Types, VarKind, fold_kind},
     },
     syntax::{ast::*, span::Span},
 };
@@ -82,13 +82,39 @@ impl Checker<'_> {
             for i in 0..bounds.len() {
                 let bound = self.db.types.trait_ref(self.db.types.at(bounds, i));
                 let bound = subst.trait_ref(self.db, bound);
+                let bound = self.normalize_trait_ref(bound, span);
                 self.require(bound, ty, span);
             }
         }
     }
 
+    /// `bound` with its arguments and associated types normalized, so a
+    /// bound naming another parameter's associated type, as
+    /// `F: type(Call(struct { I::Item }))` does, compares with the type
+    /// that associated type is.
+    fn normalize_trait_ref(&mut self, bound: TraitRef, span: Span) -> TraitRef {
+        let mark = self.db.types.begin();
+        let args = self.db.types.list(bound.args).to_vec();
+        for arg in args {
+            let arg = match arg {
+                Arg::Ty(ty) => Arg::Ty(self.normalize(ty, span)),
+                value => value,
+            };
+            self.db.types.push(arg);
+        }
+        let args = self.db.types.finish(mark);
+        let mark = self.db.types.begin();
+        let assoc = self.db.types.list(bound.assoc).to_vec();
+        for (item, ty) in assoc {
+            let ty = self.normalize(ty, span);
+            self.db.types.push((item, ty));
+        }
+        let assoc = self.db.types.finish(mark);
+        TraitRef { def: bound.def, args, assoc }
+    }
+
     /// The type and callee of the function `def` used at `span`. `self_ty`
-    /// is the type the function was reached through, as in `vec(int)::new`;
+    /// is the type the function was reached through, as in `List(int)::new`;
     /// `explicit` are explicit inference arguments.
     pub(super) fn instantiate_fn(
         &mut self,
@@ -150,7 +176,7 @@ impl Checker<'_> {
     /// an obligation, so it is fixed once the base is known, and meanwhile
     /// unifies like any other type, as when `Add::add` is used as a value
     /// of a known `fn` type.
-    fn normalize(&mut self, ty: TyId, span: Span) -> TyId {
+    pub(super) fn normalize(&mut self, ty: TyId, span: Span) -> TyId {
         let mut fold = Normalize { checker: self, span };
         fold.fold_ty(ty)
     }
@@ -218,7 +244,7 @@ impl Checker<'_> {
 
     /// Gives the generic argument `arg`, still a variable, the type or
     /// value written as `written`.
-    fn bind_explicit(&mut self, arg: Arg, written: ExprId) {
+    pub(super) fn bind_explicit(&mut self, arg: Arg, written: ExprId) {
         match arg {
             Arg::Ty(var) => {
                 let ty = self.lower_ty(written);
@@ -243,7 +269,7 @@ impl Checker<'_> {
         }
     }
 
-    /// A function item used as a value, as in `f` or `vec(int)::new`.
+    /// A function item used as a value, as in `f` or `List(int)::new`.
     pub(super) fn item_value(
         &mut self,
         expr: ExprId,
@@ -269,6 +295,17 @@ impl Checker<'_> {
     ) -> TExprId {
         let ast = self.ast();
         let explicit = explicit.unwrap_or(&[]);
+        if let Some(&Res::Def(def)) = self.res.names.get(&callee)
+            && self.db.def(def).kind == DefKind::Const
+            && !self.db.generics(def).params.is_empty()
+        {
+            if !explicit.is_empty() {
+                let name = self.text(callee);
+                let found = explicit.len();
+                return self.fail(expr, SemaErrorKind::WrongGenericCount { name, expected: 0, found });
+            }
+            return self.const_application(expr, callee, def, args);
+        }
         let callee = match ast.ast[callee].kind {
             ExprKind::Field { base, name } => return self.method_call(expr, callee, base, name, args, hint, false),
             ExprKind::OptField { base, name } => return self.method_call(expr, callee, base, name, args, hint, true),
@@ -433,7 +470,12 @@ impl Checker<'_> {
         let params = self.db.types.list(fields).iter().map(|&(_, t)| t).collect();
         let output_name = self.db.interner.intern("Output");
         let output = items::child_named(self.db, call, output_name, DefKind::Const)?;
-        let ret = traits::assoc_of(self.db, ty, found.trait_args, output)?;
+        // A bound that leaves `Output` open, as `F: type(Call(struct { T }))`
+        // does, gives it as `F::Output`.
+        let ret = match traits::assoc_of(self.db, ty, found.trait_args, output) {
+            Some(ret) => ret,
+            None => self.intern(TyKind::Assoc { of: ty, args: found.trait_args, item: output }),
+        };
         let call_name = self.db.interner.intern("call");
         let method = items::child_named(self.db, call, call_name, DefKind::Fn)?;
         let callee = Callee::Trait {
@@ -488,7 +530,7 @@ impl Checker<'_> {
     // ---------------------------------------------------------------------
     // Builtins
 
-    /// `@name(args)`: a call of the function `name` at the root of `core`
+    /// `@name(args)`: a call of the function `name` bound at the root of `core`
     /// marked `#[builtin]`, checked as an ordinary call of it.
     pub(super) fn builtin(&mut self, expr: ExprId, name: Ident, args: &[ExprId], hint: Option<TyId>) -> TExprId {
         let text = self.db.name(name.name).to_string();
@@ -520,12 +562,10 @@ impl Checker<'_> {
         self.node(TExprKind::Call { callee, args }, ret, span)
     }
 
-    /// The function `name` at the root of `core` marked `#[builtin]`.
+    /// The function `name` bound at the root of `core` and marked
+    /// `#[builtin]`.
     fn builtin_fn(&mut self, name: &str) -> Option<DefId> {
-        let core = self.db.core_package();
-        let items = self.db.package_items(core);
-        let symbol = self.db.interner.intern(name);
-        let def = *items.modules[&items.root].items.get(&symbol)?;
+        let def = self.db.core_root(name)?;
         let is_builtin = (self.db.def(def).kind == DefKind::Fn) && self.db.fn_sig(def).attrs.builtin;
         is_builtin.then_some(def)
     }
@@ -566,7 +606,13 @@ impl Fold for Normalize<'_, '_> {
             return self.checker.db.types.intern(folded);
         };
         if !self.checker.has_vars(of) {
-            return self.checker.db.types.intern(folded);
+            // Known now, unless `of` is generic and its bounds leave the
+            // type abstract, as `T::Output` is.
+            let of = self.checker.resolved(of);
+            return match crate::sema::traits::assoc_of(self.checker.db, of, args, item) {
+                Some(found) => found,
+                None => self.checker.db.types.intern(TyKind::Assoc { of, args, item }),
+            };
         }
         let var = self.checker.fresh();
         let trait_def = self

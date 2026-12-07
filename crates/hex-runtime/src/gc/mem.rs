@@ -9,6 +9,15 @@ pub type R<T> = Result<T, Trap>;
 
 pub struct Mem<'a>(pub &'a mut [u8]);
 
+/// The little-endian word at `addr` in `memory`, read without borrowing it mutably.
+#[inline(always)]
+pub fn read64(memory: &[u8], addr: usize) -> R<u64> {
+    match memory.get(addr..).and_then(|s| s.first_chunk::<8>()) {
+        Some(bytes) => Ok(u64::from_le_bytes(*bytes)),
+        None => Err(Trap::MemoryOOB),
+    }
+}
+
 impl Mem<'_> {
     #[inline(always)]
     fn read<const N: usize>(&self, addr: usize) -> R<[u8; N]> {

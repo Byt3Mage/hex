@@ -3,7 +3,7 @@
 //!
 //! A value may hold references, so it is a list of objects: object 0 is
 //! the value itself, and the rest are what it reaches, each copied whole
-//! (a string's bytes, a `vec`'s buffer, an object from `@alloc`, another
+//! (a string's bytes, a `List`'s buffer, an object from `@alloc`, another
 //! `TypeInfo`). Each word that holds an address is listed as a
 //! relocation, to be filled in where the objects end up: the address of
 //! an object (plus an offset into it), a function, or a vtable.

@@ -46,7 +46,7 @@ fn trait_objects_upcast_to_listed_traits_and_supertraits() {
 fn references_coerce_to_slices_str_and_any() {
     let (mut db, _, t) = probe(
         "fn probe(arr: &[int; 3], arr_mut: &mut [int; 3], slice: &[int], slice_mut: &mut [int],
-                  v: &vec(int), v_mut: &mut vec(int), text: &string, text_mut: &mut string,
+                  v: &List(int), v_mut: &mut List(int), text: &String, text_mut: &mut String,
                   s: &str, eq: &any(Eq), bare: &any, n: &int, n_mut: &mut int, bytes: &[u8]) {}",
     );
     let [
@@ -77,15 +77,15 @@ fn references_coerce_to_slices_str_and_any() {
         coerced(&mut db, arr_mut, slice_mut),
         Ok(Some(Coercion::Ref { to_shared: false, pointee: Pointee::ArrayToSlice }))
     );
-    assert_eq!(coerced(&mut db, v, slice), Ok(shared(Pointee::VecToSlice)));
+    assert_eq!(coerced(&mut db, v, slice), Ok(shared(Pointee::Deref)));
     assert_eq!(
         coerced(&mut db, v_mut, slice_mut),
-        Ok(Some(Coercion::Ref { to_shared: false, pointee: Pointee::VecToSlice }))
+        Ok(Some(Coercion::Ref { to_shared: false, pointee: Pointee::Deref }))
     );
-    assert_eq!(coerced(&mut db, text, s), Ok(shared(Pointee::StringToStr)));
+    assert_eq!(coerced(&mut db, text, s), Ok(shared(Pointee::Deref)));
     assert_eq!(
         coerced(&mut db, text_mut, s),
-        Ok(Some(Coercion::Ref { to_shared: true, pointee: Pointee::StringToStr }))
+        Ok(Some(Coercion::Ref { to_shared: true, pointee: Pointee::Deref }))
     );
     assert_eq!(coerced(&mut db, n, eq), Ok(shared(Pointee::ToAny)));
     assert_eq!(coerced(&mut db, eq, bare), Ok(shared(Pointee::Upcast)));
@@ -94,7 +94,7 @@ fn references_coerce_to_slices_str_and_any() {
         Ok(Some(Coercion::Ref { to_shared: true, pointee: Pointee::Same }))
     );
     // A shared reference never becomes unique, element types must agree,
-    // and `vec(int)` does not implement `Eq`.
+    // and `List(int)` does not implement `Eq`.
     assert_eq!(coerced(&mut db, n, n_mut), Err(Mismatch));
     assert_eq!(coerced(&mut db, arr, bytes), Err(Mismatch));
     assert_eq!(coerced(&mut db, v, eq), Err(Mismatch));

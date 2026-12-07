@@ -6,16 +6,15 @@
 //! field of `&&P` makes two `Deref` nodes and then the `Field`, so lowering
 //! sees every step.
 
-use super::{Checker, Decision};
+use super::{Checker, Decision, place::MAX_DEREFS};
 use crate::{
     resolve::{DefKind, LocalId, Res},
     sema::{
         errors::SemaErrorKind,
         items::AdtKind,
         subst::Subst,
-        tables::intrinsics::Intrinsic,
         thir::{BindMode, Callee, TExprId, TExprKind, TLocal, TPatKind, TStmt},
-        ty::{Arg, Field, GenericId, List, Prim, TyId, TyKind, VarKind},
+        ty::{Field, GenericId, List, Prim, TyId, TyKind, VarKind},
     },
     syntax::{ast::*, span::Span},
 };
@@ -81,7 +80,7 @@ impl Checker<'_> {
             ExprKind::Break { value, .. } => self.break_expr(expr, *value),
             ExprKind::Continue { .. } => self.continue_expr(expr),
             ExprKind::Return(value) => self.return_expr(expr, *value),
-            ExprKind::Closure { params, ret, body } => self.closure(expr, ast.ast.list(*params), *ret, *body, hint),
+            ExprKind::Closure { params, ret, .. } => self.closure(expr, ast.ast.list(*params), *ret, hint),
             ExprKind::Is { lhs, rhs } => self.is_test(expr, *lhs, *rhs),
             ExprKind::SelfType
             | ExprKind::FnType { .. }
@@ -110,7 +109,7 @@ impl Checker<'_> {
 
     /// Whether `expr` is written as a type, though it could also read as a
     /// value: `[T; 4]` is an array type or an array, `&T` a reference type
-    /// or a borrow, `vec(int)` a type or a call. Where a `type` is
+    /// or a borrow, `List(int)` a type or a call. Where a `type` is
     /// expected it is read as the type.
     pub(super) fn reads_as_type(&self, expr: ExprId) -> bool {
         let ast = &self.parsed.ast;
@@ -226,8 +225,16 @@ impl Checker<'_> {
 
     /// An item used as a value: a function or a constant.
     pub(super) fn def_value(&mut self, expr: ExprId, def: crate::resolve::DefId, explicit: &[ExprId]) -> TExprId {
-        match self.db.def(def).kind {
+        let kind = self.db.def(def).kind;
+        match kind {
             DefKind::Fn => self.item_value(expr, def, None, explicit),
+            // A constant with parameters is used only applied to arguments,
+            // which `call` sees first.
+            DefKind::Const if !self.db.generics(def).params.is_empty() => {
+                let name = self.text(expr);
+                let expected = self.db.generics(def).params.len();
+                self.fail(expr, SemaErrorKind::ParamConstWithoutArgs { name, expected })
+            }
             DefKind::Const => match self.db.const_type(def) {
                 Some(ty) if !self.comptime && self.is_type(ty) => {
                     let what = self.text(expr);
@@ -250,6 +257,25 @@ impl Checker<'_> {
 
     // ---------------------------------------------------------------------
     // Blocks and `let`
+
+    /// `defer e`: `e` is checked where it is written, as a statement whose
+    /// value is dropped (a block must give `void`), with no loop of the
+    /// function around it, so that nothing in it can jump out.
+    fn defer_stmt(&mut self, expr: ExprId) -> TStmt {
+        let ast = self.ast();
+        let outer_loops = std::mem::take(&mut self.loops);
+        let outer = std::mem::replace(&mut self.in_defer, true);
+        let node = match ast.ast[expr].kind {
+            ExprKind::Block(_) => {
+                let void = self.prim(Prim::Void);
+                self.check_expr(expr, void)
+            }
+            _ => self.expr(expr, None),
+        };
+        self.in_defer = outer;
+        self.loops = outer_loops;
+        TStmt::Defer(node)
+    }
 
     /// A block: its last expression's value, or `void` without one, or
     /// `never` when a statement never finishes. With a hint, the last
@@ -275,6 +301,7 @@ impl Checker<'_> {
                     diverges |= self.kind(ty) == TyKind::Prim(Prim::Never);
                     TStmt::Expr(node)
                 }
+                StmtKind::Defer(expr) => self.defer_stmt(expr),
                 StmtKind::Item(_) => continue,
             };
             self.push(stmt);
@@ -428,7 +455,11 @@ impl Checker<'_> {
                 let reached = self.derefs(chained, derefs);
                 let then = self.field_node(expr, reached, index, field_ty, union, derefs);
                 let ty = self.intern(TyKind::Optional(field_ty));
-                self.node_at(expr, TExprKind::OptChain { base: base_node, then, flatten: union }, ty)
+                self.node_at(
+                    expr,
+                    TExprKind::OptChain { base: base_node, then, flatten: union, take: false },
+                    ty,
+                )
             }
             None => {
                 let span = self.span(expr);
@@ -538,20 +569,32 @@ impl Checker<'_> {
             .borrowed
             .filter(|(borrowed, _)| *borrowed == expr)
             .map(|(_, mutable)| mutable);
-        let base_node = self.expr(base, None);
-        let base_ty = self.ty_of(base_node);
-        let (ty, derefs) = self.strip_refs(base_ty);
-        let elem = match self.known_kind(ty) {
-            TyKind::Array(elem, _) | TyKind::Slice(elem) => elem,
-            TyKind::Named { def, args } if self.db.adt(def).attrs.intrinsic == Some(Intrinsic::Vec) => {
-                match self.db.types.list(args) {
-                    &[Arg::Ty(elem)] => elem,
-                    _ => {
-                        let span = self.span(expr);
-                        return self.error_node(span);
-                    }
-                }
+        let mut base_node = self.expr(base, None);
+        // A type with no `Index` of its own is indexed through its `Deref`
+        // target, as a `List(T)` is through `[T]`, as many times as needed.
+        let mut derefs_left = MAX_DEREFS;
+        let (ty, elem) = loop {
+            let base_ty = self.ty_of(base_node);
+            let (ty, derefs) = self.strip_refs(base_ty);
+            if let TyKind::Array(elem, _) | TyKind::Slice(elem) = self.known_kind(ty) {
+                base_node = self.derefs(base_node, derefs);
+                break (ty, elem);
             }
+            let open = matches!(self.kind(ty), TyKind::Var(..) | TyKind::Error);
+            if !open
+                && (derefs_left > 0)
+                && !self.has_index(ty)
+                && let Some(target) = self.deref_target(ty, false)
+            {
+                derefs_left -= 1;
+                let place = self.derefs(base_node, derefs);
+                base_node = self.deref_place(place, ty, target);
+                continue;
+            }
+            break (ty, TyId::ERROR);
+        };
+        let elem = match self.known_kind(ty) {
+            TyKind::Array(..) | TyKind::Slice(_) => elem,
             TyKind::Error => {
                 self.expr(index, None);
                 let span = self.span(expr);
@@ -562,14 +605,11 @@ impl Checker<'_> {
                 return self.fail(base, SemaErrorKind::TypeAnnotationsNeeded);
             }
             _ => {
-                let index_node = self.expr(index, None);
-                let index_ty = self.ty_of(index_node);
-                let ty = self.show(ty);
-                let index = self.show(index_ty);
-                return self.fail(expr, SemaErrorKind::NotIndexable { ty, index });
+                let (_, derefs) = self.strip_refs(self.ty_of(base_node));
+                let base_node = self.derefs(base_node, derefs);
+                return self.index_trait(expr, base_node, ty, index);
             }
         };
-        let base_node = self.derefs(base_node, derefs);
         // Lengths and indices are `int`; a range of them takes a slice.
         let int = self.prim(Prim::I64);
         let ast = self.ast();
@@ -582,7 +622,7 @@ impl Checker<'_> {
             return self.slice(expr, base_node, elem, (start, end), is_count, inclusive, mutable);
         }
         let index = self.check_expr(index, int);
-        let kind = TExprKind::Index { base: base_node, index, checked: true };
+        let kind = TExprKind::Index { base: base_node, index };
         self.node_at(expr, kind, elem)
     }
 

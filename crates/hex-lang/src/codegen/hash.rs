@@ -3,14 +3,14 @@
 //!
 //! - a function's signature tag, which an export and its importers share,
 //!   describes each parameter and the result as the ABI sees it. Structs,
-//!   unions and enums, `string` and `str` are described by their name;
-//!   every other type, `vec(T)` included, by its structure;
+//!   unions and enums, `String` and `str` are described by their name;
+//!   every other type, `List(T)` included, by its structure;
 //! - a vtable's type id is the hash of the type's name, so two different
 //!   Hexlang types never share one.
 //!
 //! A type's name is its text with every named type written by its full
 //! path, such as `game::Box(i32, &game::P)`. Items of `core` are written
-//! without the package, as `vec(i32)`, `string` and `str` are. Both hashes
+//! without the package, as `List(i32)`, `String` and `str` are. Both hashes
 //! are written straight into the tag; no text is built.
 
 use core::fmt::{Result, Write};
@@ -48,8 +48,8 @@ fn describe(db: &Db, ty: TyId, tag: &mut Tag) {
     match db.types.kind(ty) {
         // `{ buf: &mut [T], len: int }`, by its structure, as a generic
         // Rust type can describe it.
-        TyKind::Named { def, args } if db.core_name(def) == Some("vec") => {
-            let &[Arg::Ty(elem)] = db.types.list(args) else { unreachable!("`vec` takes one type") };
+        TyKind::Named { def, args } if db.core_name(def) == Some("List") => {
+            let &[Arg::Ty(elem)] = db.types.list(args) else { unreachable!("`List` takes one type") };
             describe(db, elem, tag.struct_of(2).struct_of(2).addr_of().unsized_of());
             tag.int(Int::U64).int(Int::I64);
         }

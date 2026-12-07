@@ -135,7 +135,7 @@ impl Lowerer<'_> {
                 let union = self.matched_place(base);
                 self.payload_into(dest, union, index);
             }
-            TExprKind::OptChain { base, then, flatten } => self.opt_chain_into(dest, base, then, flatten),
+            TExprKind::OptChain { base, then, flatten, take } => self.opt_chain_into(dest, base, then, flatten, take),
             TExprKind::OrElse { lhs, rhs } => self.or_else_into(dest, lhs, rhs),
             TExprKind::IsVariant { value, index } => {
                 let union = self.matched_place(value);
@@ -151,11 +151,6 @@ impl Lowerer<'_> {
                 self.b.assign(*dest, Rvalue::Ref { mutable, place });
             }
             TExprKind::Slice { base, start, end, mutable } => self.slice_into(dest, base, start, end, mutable),
-            TExprKind::Len(base) => {
-                let base = self.place(base);
-                let (_, len) = self.items(base);
-                self.assign_operand(dest, len);
-            }
 
             // ---- Operations
             TExprKind::Call { callee, args } => self.call_into(dest, &callee, thir.list(args)),
@@ -285,8 +280,10 @@ impl Lowerer<'_> {
     // ---------------------------------------------------------------------
     // Blocks and `let`
 
-    /// Runs a block's statements, then writes its value to `dest`.
+    /// Runs a block's statements, then writes its value to `dest`, then
+    /// runs the block's `defer`s, last first.
     pub(super) fn block_into(&mut self, dest: &Place, stmts: &[TStmt], tail: Option<TExprId>) {
+        let defers = self.defers.len();
         for stmt in stmts {
             match *stmt {
                 TStmt::Let { pat, value } => self.let_stmt(pat, value),
@@ -294,6 +291,7 @@ impl Lowerer<'_> {
                     self.b.span = self.thir[node].span;
                     self.effect(node);
                 }
+                TStmt::Defer(node) => self.defers.push(node),
             }
         }
         match tail {
@@ -308,6 +306,8 @@ impl Lowerer<'_> {
                 }
             }
         }
+        self.run_defers(defers);
+        self.defers.truncate(defers);
     }
 
     /// `let pat = value;`, or `let pat;`, which leaves the bindings to be

@@ -1,5 +1,5 @@
 //! Methods and associated items: `x.f(args)`, `x?.f(args)`, and paths
-//! such as `Color::Red`, `vec::new` and `Show::show`.
+//! such as `Color::Red`, `List::new` and `Show::show`.
 //!
 //! A method call looks in three places, in order, and the first that has a
 //! match wins; two matches in the same place are an error:
@@ -16,16 +16,17 @@
 //! or as `*x`. `x?.f(args)` calls `f` on the value inside the optional,
 //! where it is, and gives `null` when there is none.
 
-use super::Checker;
+use super::{Checker, place::MAX_DEREFS};
 use crate::{
     resolve::{DefId, DefKind, ItemScope, Res},
     sema::{
         assoc_ty,
         errors::SemaErrorKind,
         impls, items,
+        tables::intrinsics::Intrinsic,
         thir::{Callee, TExprId, TExprKind},
         traits::{self, Answer},
-        ty::{GenericId, List, TyId, TyKind, VarKind},
+        ty::{Arg, GenericId, List, TyId, TyKind, VarKind},
     },
     syntax::{ast::*, symbol::Symbol},
 };
@@ -130,17 +131,17 @@ impl Checker<'_> {
         optional: bool,
     ) -> TExprId {
         let span = self.span(expr);
-        let base_node = self.expr(base, None);
+        let mut base_node = self.expr(base, None);
         let base_ty = self.ty_of(base_node);
         let receiver_ty = match optional {
             true => self.optional_inner(base, base_ty),
             false => Some(base_ty),
         };
-        let Some(receiver_ty) = receiver_ty else {
+        let Some(mut receiver_ty) = receiver_ty else {
             self.check_args_loosely(args);
             return self.error_node(span);
         };
-        let (lookup, _) = self.strip_refs(receiver_ty);
+        let (mut lookup, _) = self.strip_refs(receiver_ty);
         let FieldName::Named(name) = name else {
             self.check_args_loosely(args);
             let (name, ty) = (self.text(field), self.show(lookup));
@@ -156,6 +157,19 @@ impl Checker<'_> {
                 return self.fail(base, SemaErrorKind::TypeAnnotationsNeeded);
             }
             _ => {}
+        }
+        // A type with no such method of its own is looked through its
+        // `Deref` target, as a `List(T)` finds the methods of `[T]`, and
+        // the receiver becomes the target's place.
+        for _ in 0..MAX_DEREFS {
+            if optional || self.has_method(field, lookup, name.name) {
+                break;
+            }
+            let Some(target) = self.deref_target(lookup, false) else { break };
+            let (_, derefs) = self.strip_refs(self.ty_of(base_node));
+            let place = self.derefs(base_node, derefs);
+            base_node = self.deref_place(place, lookup, target);
+            (receiver_ty, lookup) = (target, target);
         }
         let Some((def, self_ty)) = self.find_method(field, lookup, name.name) else {
             self.check_args_loosely(args);
@@ -183,14 +197,15 @@ impl Checker<'_> {
             self.check_args_loosely(args);
             return self.fail(expr, SemaErrorKind::WrongCallArgs { expected, found });
         };
-        // Inside `x?.f()`, the receiver is the value in the optional, where
-        // it is.
-        let receiver = match optional {
+        // Inside `x?.f()`, the receiver is the value in the optional, which
+        // is never borrowed in place (`chained_receiver`).
+        let (receiver, take) = match optional {
             true => {
                 let base_span = self.span(base);
-                self.node(TExprKind::Chained, receiver_ty, base_span)
+                let chained = self.node(TExprKind::Chained, receiver_ty, base_span);
+                self.chained_receiver(chained, first)
             }
-            false => base_node,
+            false => (base_node, false),
         };
         let receiver = self.pass_receiver(receiver, base_node, first);
         // The method's comptime parameters take their arguments here; the
@@ -212,12 +227,25 @@ impl Checker<'_> {
             true => {
                 let ty = self.intern(TyKind::Optional(ret));
                 self.node(
-                    TExprKind::OptChain { base: base_node, then: call, flatten: false },
+                    TExprKind::OptChain { base: base_node, then: call, flatten: false, take },
                     ty,
                     span,
                 )
             }
             false => call,
+        }
+    }
+
+    /// Whether `find_method` finds anything named `name` for `ty`, without
+    /// reporting.
+    fn has_method(&mut self, field: ExprId, ty: TyId, name: Symbol) -> bool {
+        if !self.inherent_items(ty, name, DefKind::Fn).is_empty() || !self.trait_items(ty, name, DefKind::Fn).is_empty()
+        {
+            return true;
+        }
+        match self.res.method_fns.get(&field) {
+            Some(&def) => self.first_param_accepts(def, ty),
+            None => false,
         }
     }
 
@@ -269,6 +297,42 @@ impl Checker<'_> {
         items::child_named(self.db, parent, name, DefKind::Fn).unwrap_or(def)
     }
 
+    /// The receiver of `x?.f()`, the value `chained` inside the optional,
+    /// for a method whose first parameter is `first`, and whether the
+    /// chain takes the value out while the method runs. An optional's
+    /// value is a union payload and is never borrowed (spec 10.6):
+    ///
+    /// - A method that borrows its receiver `&` gets a copy, read without
+    ///   moving the value; nothing runs when the copy goes, so this is never
+    ///   seen.
+    /// - A method that borrows it `&mut` gets the value taken out into a
+    ///   local, as `@take` would, which the chain puts back afterwards
+    ///   (`TExprKind::OptChain`). The optional must be a mutable place.
+    /// - A method that takes its receiver by value, or a value that is
+    ///   already a reference, gets it as it is.
+    fn chained_receiver(&mut self, chained: TExprId, first: TyId) -> (TExprId, bool) {
+        let receiver_ty = self.ty_of(chained);
+        let (_, has) = self.strip_refs(receiver_ty);
+        let (_, wants) = self.strip_refs(first);
+        let borrowed = match self.kind(first) {
+            TyKind::Ref { mutable, .. } if (has + 1) == wants => mutable,
+            _ => return (chained, false),
+        };
+        if borrowed {
+            return (chained, true);
+        }
+        let span = self.out[chained].span;
+        let reference = self.intern(TyKind::Ref { mutable: false, to: receiver_ty });
+        let borrow = self.node(TExprKind::Borrow { place: chained, mutable: false }, reference, span);
+        let args = self.db.types.intern_list(&[Arg::Ty(receiver_ty)]);
+        let callee = Callee::Intrinsic { which: Intrinsic::Read, args };
+        let operands = self.list(&[borrow]);
+        (
+            self.node(TExprKind::Call { callee, args: operands }, receiver_ty, span),
+            false,
+        )
+    }
+
     /// Passes the receiver node as the first argument, of type `first`:
     /// borrowed when the parameter takes one reference more than the
     /// receiver has, and otherwise dereferenced until both have as many
@@ -284,6 +348,9 @@ impl Checker<'_> {
         let (_, wants) = self.strip_refs(first);
         let passed = match wants_ref {
             Some(mutable) if (has + 1) == wants => {
+                if mutable {
+                    self.make_mutable(written);
+                }
                 // A shared borrow only reads, so it may borrow a union
                 // payload's copy. A mutable one would change that copy and
                 // not the union.
@@ -372,18 +439,18 @@ impl Checker<'_> {
                 }
             }
         }
+        // The prelude: the root of `core`, all of it inside `core`.
         let core = self.db.core_package();
-        if data.package != core {
-            let root = self.db.package_items(core).root;
-            let map = self.db.def_map(core);
-            candidates.extend(
-                map.modules[&root]
-                    .names
-                    .values()
-                    .filter(|b| b.vis == Visibility::Pub)
-                    .map(|b| b.def),
-            );
-        }
+        let root = self.db.package_items(core).root;
+        let map = self.db.def_map(core);
+        let inside = data.package == core;
+        candidates.extend(
+            map.modules[&root]
+                .names
+                .values()
+                .filter(|b| inside || (b.vis == Visibility::Pub))
+                .map(|b| b.def),
+        );
         let bounds = match self.kind(ty) {
             TyKind::Param(param) => items::param_bounds(self.db, param),
             TyKind::Any(traits) => traits,

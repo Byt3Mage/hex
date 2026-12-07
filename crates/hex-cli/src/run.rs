@@ -11,9 +11,13 @@ use hex_lang::{
     sema::tables::traps::Trap as LanguageTrap,
     source::OsFileSystem,
 };
-use hex_runtime::{Config, Output, Runtime, vm};
+use hex_runtime::{
+    Config, Output, Runtime,
+    library::{Builder, Libraries},
+    vm,
+};
 
-use crate::{host, load, manifest};
+use crate::{load, manifest, time::Time};
 
 /// Why `hex` stopped.
 #[derive(Debug, thiserror::Error)]
@@ -43,28 +47,28 @@ pub enum Failure {
     /// `main` could not run at compile time, or stopped there.
     #[error("at compile time: {0}")]
     Comptime(String),
-    /// A `#[host]` function `hex` does not provide (`host`).
-    #[error("`{name}` is declared `#[host]`, but `hex` has no host function of that name")]
-    NoHostFunction { name: String },
-    /// A `#[host]` function declared with other types than `hex`'s.
-    #[error("`{name}` is declared `#[host]` with different parameter or result types than `hex`'s host function")]
-    HostSignature { name: String },
+}
+
+/// The libraries `hex` installs for every program: `time`.
+fn libraries() -> Libraries<()> {
+    Builder::new()
+        .with::<Time>()
+        .build()
+        .expect("`hex`'s libraries have names of their own")
 }
 
 /// Compiles the package named by `path`, its root file or its manifest,
-/// with its dependencies, links it with `hex`'s host functions (`host`),
+/// with its dependencies, links it with `hex`'s libraries (`libraries`),
 /// and runs its `main`, giving the result when `main` returns an `int`.
 /// What it prints goes to `output` as it runs.
 pub fn program(path: &Path, output: Output) -> Result<Option<i64>, Failure> {
-    let Compiled { db: _, package: _, name, compiled } = compile(path)?;
-    let host = host::module();
-    check_host_imports(&compiled, &host)?;
-    let host_module = host.module().expect("`hex`'s host module verifies");
+    let libraries = libraries();
+    let Compiled { db: _, package: _, name, compiled } = compile(path, &libraries)?;
     let program = compiled.program();
-    let modules = program.link(&[host_module])?;
-    let mut runtime = Runtime::new(modules.view(), Config::default(), &compiled.shapes, &host)?;
+    let modules = program.link(&libraries)?;
+    let mut runtime = Runtime::new(modules.view(), Config::default(), &compiled.shapes, &libraries)?;
     runtime.set_output(output);
-    // `main` returns an `int` or nothing.
+    // `entry` returns an `int` or nothing.
     if let Ok(main) = runtime.function::<(), i64>(&name, "main") {
         return Ok(Some(runtime.call(&mut (), main, ())?));
     }
@@ -77,23 +81,6 @@ pub fn program(path: &Path, output: Output) -> Result<Option<i64>, Failure> {
     }
 }
 
-/// Checks that every `#[host]` function the program declares is one of
-/// `host`'s, with the same signature, so a missing one is reported by name
-/// rather than by the linker's import number.
-fn check_host_imports(compiled: &driver::Package, host: &hex_runtime::host::HostModule<()>) -> Result<(), Failure> {
-    let exports = host.raw().exports;
-    let imports = compiled.modules.iter().flat_map(|module| &module.imports);
-    for import in imports.filter(|import| import.module == hex_runtime::host::NAME) {
-        let name = import.name.clone();
-        match exports.iter().find(|export| export.name == import.name) {
-            None => return Err(Failure::NoHostFunction { name }),
-            Some(export) if export.sig != import.sig => return Err(Failure::HostSignature { name }),
-            Some(_) => {}
-        }
-    }
-    Ok(())
-}
-
 /// The steps the compile-time interpreter may take running `main`, enough
 /// for the examples and far more than any constant needs.
 const COMPTIME_STEPS: u64 = 1_000_000_000;
@@ -102,7 +89,7 @@ const COMPTIME_STEPS: u64 = 1_000_000_000;
 /// in place of the VM. The two must agree; tests compare them. What it
 /// prints goes to `output` once it stops.
 pub fn at_compile_time(path: &Path, mut output: Output) -> Result<Option<i64>, Failure> {
-    let Compiled { mut db, package, .. } = compile(path)?;
+    let Compiled { mut db, package, .. } = compile(path, &libraries())?;
     match evaluate::at_compile_time(&mut db, package, "main", COMPTIME_STEPS) {
         Ok(finished) => {
             output(&finished.output);
@@ -142,8 +129,9 @@ struct Compiled {
 }
 
 /// Loads and compiles the package named by `path`, its root file or its
-/// manifest, with its dependencies.
-fn compile(path: &Path) -> Result<Compiled, Failure> {
+/// manifest, with its dependencies and the packages of `libraries`, which
+/// every package can name.
+fn compile(path: &Path, libraries: &Libraries<()>) -> Result<Compiled, Failure> {
     let root = match path.extension().and_then(|e| e.to_str()) {
         Some("toml") => path.with_extension("hxl"),
         _ => path.to_path_buf(),
@@ -156,6 +144,12 @@ fn compile(path: &Path) -> Result<Compiled, Failure> {
         });
     }
     let mut db = Db::new(Box::new(OsFileSystem));
+    // Added first, so a program's package of the same name is a second
+    // package of that name (`load`).
+    for library in libraries.packages() {
+        db.add_library(library.name, library.files)
+            .expect("`hex`'s libraries have names of their own");
+    }
     let package = load::package(&mut db, &root)?;
     let name = db.name(db.package(package).name).to_string();
     let compiled = driver::compile(&mut db)

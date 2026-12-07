@@ -1,8 +1,12 @@
 use super::{
     display,
-    test_support::{app, errors, item},
+    test_support::{app, errors, item, library, library_errors},
 };
-use crate::{db::Db, resolve::DefId, source::MemoryFileSystem};
+use crate::{
+    db::Db,
+    resolve::{DefId, DefKind},
+    source::MemoryFileSystem,
+};
 
 /// A function's signature as `fn(A, B): R`.
 fn sig(db: &mut Db, def: DefId) -> String {
@@ -19,15 +23,36 @@ fn core_is_clean() {
     assert_eq!(found, Vec::<String>::new());
 }
 
+/// The root of `core` binds every item its modules declare, under the
+/// item's own name, so the compiler finds each by name and no two share one
+/// (spec 11.5).
+#[test]
+fn core_binds_every_item_at_its_root() {
+    let mut db = Db::new(Box::new(MemoryFileSystem::new()));
+    let core = db.core_package();
+    let items = db.package_items(core);
+    assert!(items.modules.len() > 1, "core is split into modules");
+    for &def in &items.defs {
+        let data = db.def(def).clone();
+        let in_module = data.parent.is_some_and(|parent| db.def(parent).kind == DefKind::Module);
+        let Some(name) = data.name else { continue };
+        if !in_module || (data.kind == DefKind::Module) {
+            continue;
+        }
+        let name = db.name(name).to_string();
+        assert_eq!(db.core_root(&name), Some(def), "core's root binds `{name}`");
+    }
+}
+
 #[test]
 fn function_signatures() {
     let (mut db, app) =
-        app("fn f(a: int, b: &mut [f32], c: ?&str, d: [u8; 4], e: fn(int): bool, g: *raw void): ?vec(int) { null }");
+        app("fn f(a: int, b: &mut [f32], c: ?&str, d: [u8; 4], e: fn(int): bool, g: *raw void): ?List(int) { null }");
     assert!(db.diagnostics(app).is_empty(), "{:?}", db.diagnostics(app));
     let f = item(&mut db, app, "f");
     assert_eq!(
         sig(&mut db, f),
-        "fn(i64, &mut [f32], ?&str, [u8; 4], fn(i64): bool, *raw void): ?vec(i64)"
+        "fn(i64, &mut [f32], ?&str, [u8; 4], fn(i64): bool, *raw void): ?List(i64)"
     );
 }
 
@@ -94,8 +119,8 @@ fn type_errors_in_signatures() {
         ("fn g() {} fn f(x: g) {}", "`g` is not a type"),
         ("fn f<T: type(int)>() {}", "`int` is not a trait"),
         (
-            "fn f(x: vec(int, int)) {}",
-            "`vec` takes 1 argument(s) but 2 were given",
+            "fn f(x: List(int, int)) {}",
+            "`List` takes 1 argument(s) but 2 were given",
         ),
         ("struct G(N: int) {} fn f(x: G(int)) {}", "`int` is not a value"),
         (
@@ -122,18 +147,17 @@ fn type_errors_in_signatures() {
 fn declaration_errors() {
     let cases: &[(&str, &str)] = &[
         ("#[linear] struct F {}", "unknown attribute `linear` on a struct"),
-        ("#[host(x)] fn f();", "`#[host]` takes no arguments"),
         (
-            "#[intrinsic(vec)] struct V {}",
+            "#[syscall] fn f();",
+            "`#[native]` and `#[syscall]` functions are declared only in `core` and in libraries' packages",
+        ),
+        (
+            "#[intrinsic(list)] struct V {}",
             "intrinsics can only be declared in `core`",
         ),
         (
             "fn f();",
-            "a function without a body must be in a trait, or declared `#[host]` or `#[intrinsic]`",
-        ),
-        (
-            "#[host] fn f() {}",
-            "a `#[host]` or `#[intrinsic]` function cannot have a body",
+            "a function without a body must be in a trait, or declared `#[native]`, `#[syscall]` or `#[intrinsic]`",
         ),
         ("struct S { a: int, a: int }", "`a` is declared more than once"),
         ("enum E { A = 1, B = 1 }", "enum variant value 1 is used more than once"),
@@ -154,7 +178,25 @@ fn declaration_errors() {
     for (src, expected) in cases {
         assert_eq!(errors(src), vec![expected.to_string()], "{src}");
     }
-    assert!(errors("trait Tr { fn f(); } #[host] fn h(); struct P(T: type) {} impl<T> P(T) {}").is_empty());
+    assert!(errors("trait Tr { fn f(); } struct P(T: type) {} impl<T> P(T) {}").is_empty());
+
+    // In a library's package.
+    let not_free =
+        "a `#[native]` or `#[syscall]` function must be a free function without generic or comptime parameters";
+    let cases: &[(&str, &str)] = &[
+        ("#[native(x)] fn f();", "`#[native]` takes no arguments"),
+        ("#[syscall] fn f<T>(x: T);", not_free),
+        ("#[native] fn f(comptime n: int): int;", not_free),
+        ("struct S {} impl S { #[syscall] fn make(): S; }", not_free),
+        (
+            "#[native] fn f() {}",
+            "a `#[native]`, `#[syscall]` or `#[intrinsic]` function cannot have a body",
+        ),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(library_errors(src), vec![expected.to_string()], "{src}");
+    }
+    assert!(library_errors("#[syscall] pub fn h(); mod m { #[native] pub fn g(): int; }").is_empty());
 }
 
 #[test]
@@ -170,6 +212,75 @@ fn types_that_contain_themselves_have_no_size() {
             "`B` contains itself by value, so it has no size; put the inner one behind a reference"
         ]
     );
-    let fine = "struct Node(T: type) { value: T, next: ?&Node(T), children: vec(Node(T)) }";
+    let fine = "struct Node(T: type) { value: T, next: ?&Node(T), children: List(Node(T)) }";
     assert_eq!(errors(fine), Vec::<String>::new());
+}
+
+#[test]
+fn resources_follow_their_rules() {
+    const FILE: &str = "#[resource] pub struct File {}\n";
+    // References to a resource pass, are stored and are copied like any.
+    assert_eq!(
+        library_errors(&format!(
+            "{FILE}
+             struct Holder {{ f: &File, all: List(&mut File), maybe: ?&File }}
+             fn pass(f: &mut File): &mut File {{ let g = f; g }}
+             fn keep(f: &File): Holder {{ let c = || f; Holder {{ f: c(), all: List::new(), maybe: null }} }}"
+        )),
+        Vec::<String>::new()
+    );
+    // No value of one exists.
+    let cases = [
+        (
+            "fn f(): &File { &File {} }",
+            "`File` is a resource, which only its library makes",
+        ),
+        (
+            "fn f(x: File) {}",
+            "`File` has no size, so it cannot be held by value; put it behind a reference, as `&File`",
+        ),
+        (
+            "struct S { f: File }",
+            "`File` has no size, so it cannot be held by value; put it behind a reference, as `&File`",
+        ),
+        (
+            "fn f(x: ?File) {}",
+            "`File` has no size, so it cannot be held by value; put it behind a reference, as `&File`",
+        ),
+        (
+            "fn f(x: List(File)) {}",
+            "`List(File)` holds `File` by value, which has no size; put it behind a reference",
+        ),
+        (
+            "fn f(x: &File) { let v = *x; }",
+            "`File` has no size, so it cannot be held by value; put it behind a reference, as `&File`",
+        ),
+        (
+            "fn f(): int { @sizeof(File) }",
+            "`File` has no size; `@sizeof` and `@alignof` take a type that can be held by value",
+        ),
+    ];
+    for (body, expected) in cases {
+        let found = library_errors(&format!("{FILE}{body}"));
+        assert!(found.iter().any(|message| message == expected), "{body}: {found:?}");
+    }
+    // Never `Copy`.
+    let (mut db, lib) = library(FILE);
+    let file = item(&mut db, lib, "File");
+    let ty = db
+        .types
+        .intern(crate::sema::ty::TyKind::Named { def: file, args: crate::sema::ty::List::EMPTY });
+    assert_eq!(crate::sema::traits::copy(&mut db, ty), Some(false));
+    assert_eq!(
+        library_errors("#[resource] pub struct File { fd: int }"),
+        ["the resource `File` cannot have fields: its state is its library's"]
+    );
+    assert_eq!(
+        library_errors("#[resource] pub struct Pair(T: type) {}"),
+        ["the resource `Pair` cannot take parameters"]
+    );
+    assert_eq!(
+        errors("#[resource] pub struct Mine {}"),
+        ["`#[resource]` types are declared only in libraries' packages"]
+    );
 }

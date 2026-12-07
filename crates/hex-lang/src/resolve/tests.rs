@@ -657,7 +657,7 @@ fn struct_literal_names_may_be_void_variants() {
 fn paths_through_types_are_left_to_sema() {
     let (mut db, app) = app(&[(
         "app.hxl",
-        "enum Color { Red }\nstruct V {}\nfn f() { Color::Red; V::new(); vec::new(); }",
+        "enum Color { Red }\nstruct V {}\nfn f() { Color::Red; V::new(); List::new(); }",
     )]);
     assert!(diagnostics(&mut db, app).is_empty());
     let f = find(&mut db, app, &["f"]);
@@ -666,7 +666,7 @@ fn paths_through_types_are_left_to_sema() {
         vec![
             "Color -> enum app::color",
             "V -> struct app::v",
-            "vec -> struct core::vec"
+            "List -> struct core::list::list"
         ]
     );
 }
@@ -709,7 +709,7 @@ fn queries_are_memoized() {
 fn every_item_kind_resolves() {
     let (mut db, app) = app(&[(
         "app.hxl",
-        "#[host] fn draw(x: f32);\n\
+        "#[syscall] fn draw(x: f32);\n\
          const COUNTER: int = 3;\n\
          enum(u8) Key { Up = 1, Down = Key::Up as u8 + 1 }\n\
          #[linear] struct File { fd: int }\n\

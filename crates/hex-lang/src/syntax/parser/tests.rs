@@ -364,6 +364,7 @@ impl Printer<'_> {
                 }
             }
             StmtKind::Item(item) => format!("(item {})", self.item_name(item)),
+            StmtKind::Defer(expr) => format!("(defer {})", self.expr(expr)),
         }
     }
 
@@ -563,13 +564,13 @@ fn postfix_operators() {
 fn explicit_inference_arguments() {
     assert_eq!(expr("max<f32>(1.0, 2.0)"), "(call max <f32> 1.0 2.0)");
     assert_eq!(expr("f<A, B>(x)"), "(call f <A B> x)");
-    assert_eq!(expr("f<vec(T)>(x)"), "(call f <(call vec T)> x)");
+    assert_eq!(expr("f<List(T)>(x)"), "(call f <(call List T)> x)");
     assert_eq!(expr("x.cast<int>()"), "(call (. x cast) <int>)");
     assert_eq!(expr("f<g<int>(1)>(2)"), "(call f <(call g <int> 1)> 2)");
     assert_eq!(expr("a < b"), "(< a b)");
     assert_eq!(expr("a < b and c > d"), "(and (< a b) (> c d))");
     assert_eq!(expr("a < (b)"), "(< a (paren b))");
-    assert_eq!(expr("f<vec(vec(T))>(x)"), "(call f <(call vec (call vec T))> x)");
+    assert_eq!(expr("f<List(List(T))>(x)"), "(call f <(call List (call List T))> x)");
 }
 
 #[test]
@@ -634,7 +635,7 @@ fn arrays_and_types_as_expressions() {
     assert_eq!(expr("enum { X }"), "(enum _ {X})");
     assert_eq!(expr("type"), "type");
     assert_eq!(expr("type(Eq, Hash)"), "(type Eq Hash)");
-    assert_eq!(expr("vec(*any(Draw))"), "(call vec (* (call any Draw)))");
+    assert_eq!(expr("List(*any(Draw))"), "(call List (* (call any Draw)))");
     assert_eq!(expr("type(fn(int): int)"), "(type (fn (int) int))");
 }
 
@@ -705,6 +706,16 @@ fn control_flow() {
     );
     assert_eq!(expr("return"), "(return)");
     assert_eq!(expr("{ let x = 1; x }"), "{(let x = 1) x}");
+    // `defer` takes an expression ending in `;`, or a block, with or
+    // without one.
+    assert_eq!(
+        body("defer close(f); defer { a(); } defer { b() }; x"),
+        "{(defer (call close f)) (defer {(call a);}) (defer {(call b)}) x}"
+    );
+    assert_eq!(
+        errors("fn f() { defer close(f) }"),
+        vec![ParseErrorKind::Expected { expected: "`;`", found: tt!['}'] }]
+    );
 }
 
 #[test]
@@ -864,13 +875,13 @@ fn functions() {
 #[test]
 fn generic_params_split_closing_angles() {
     let parsed =
-        parse_ok("fn apply<F: type(fn(int): int)>(f: F, x: int): int { f(x) } impl<T: vec(vec(T))> X for Y {}");
+        parse_ok("fn apply<F: type(fn(int): int)>(f: F, x: int): int { f(x) } impl<T: List(List(T))> X for Y {}");
     let ItemKind::Fn(decl) = &parsed.item(0).kind else { panic!() };
     assert_eq!(
         parsed.printer().opt(parsed.out.ast.list(decl.generics)[0].kind),
         "(type (fn (int) int))"
     );
-    let parsed = parse_ok("fn f<N: int>() {} fn g<A, B: vec(A)>() {}");
+    let parsed = parse_ok("fn f<N: int>() {} fn g<A, B: List(A)>() {}");
     assert_eq!(parsed.out.ast.root.len(), 2);
 }
 
@@ -917,7 +928,7 @@ fn traits_and_impls() {
         "trait Ord is type(Eq) {\n    fn cmp(a: &Self, b: &Self): Ordering;\n    const Output: type(Copy) = int;\n    const MAX: Self;\n    fn twice(a: Self): Self { a }\n}\n\
          impl Ord for Vec2 { fn cmp(a: &Self, b: &Self): Ordering { Ordering::Eq } }\n\
          impl<T, W, H> Grid(T, W, H) { pub const N = 1; }\n\
-         impl<T> Show for vec(T) where T is type(Show) {}\n\
+         impl<T> Show for List(T) where T is type(Show) {}\n\
          trait Add(Rhs: type) { fn add(a: Self, b: Rhs): Self; }",
     );
     let p = parsed.printer();
@@ -936,7 +947,7 @@ fn traits_and_impls() {
         Visibility::Pub
     );
     let ItemKind::Impl(show) = &parsed.item(3).kind else { panic!() };
-    assert_eq!(p.expr(show.self_ty), "(call vec T)");
+    assert_eq!(p.expr(show.self_ty), "(call List T)");
     assert_eq!(p.list(parsed.out.ast.list(show.preds)), "(is T (type Show))");
     let ItemKind::Trait(add) = &parsed.item(4).kind else { panic!() };
     assert_eq!(add.params.len(), 1);
@@ -952,7 +963,7 @@ fn module_level_items() {
     let parsed = parse_ok(
         "const GRAVITY: f32 = 9.81;\nconst Num = type(Add, Sub, Mul);\nconst COUNTER: int = 0;\nconst NAME = \"x\";\n\
          use engine::math::Vec2 as V2;\nuse a::{b, c as d, e::{f}};\nmod physics {}\nmod util { fn helper() {} }\n\
-        #[intrinsic(vec_push, 2, \"s\")]\nfn push(v: &mut vec(T), x: T);\n#[host]\nfn draw(x: f32);\n#[a, b] #[c]\npub fn many() {}",
+        #[intrinsic(vec_push, 2, \"s\")]\nfn push(v: &mut List(T), x: T);\n#[builtin]\nfn draw(x: f32);\n#[a, b] #[c]\npub fn many() {}",
     );
     let p = parsed.printer();
     let ItemKind::Const(gravity) = &parsed.item(0).kind else { panic!() };
@@ -988,7 +999,7 @@ fn module_level_items() {
     assert!(matches!(args[1], AttrArg::Lit { lit: Lit::Int(2), .. }));
     assert!(matches!(args[2], AttrArg::Lit { lit: Lit::Str(_), .. }));
     let draw = parsed.item(9);
-    assert_eq!(parsed.name(parsed.out.ast.list(draw.attrs)[0].name), "host");
+    assert_eq!(parsed.name(parsed.out.ast.list(draw.attrs)[0].name), "builtin");
     let ItemKind::Fn(draw_decl) = &draw.kind else { panic!() };
     assert!(draw_decl.body.is_none());
     let many = parsed.item(10);
@@ -1012,7 +1023,7 @@ fn module_level_items() {
 
 #[test]
 fn doc_comments() {
-    let parsed = parse_ok("/// One.\n/// Two.\n#[host]\n/// Three.\npub fn s();");
+    let parsed = parse_ok("/// One.\n/// Two.\n#[builtin]\n/// Three.\npub fn s();");
     assert_eq!(parsed.item(0).docs.len(), 3);
     assert_eq!(
         errors("fn f() { /// Not an item.\n let x = 1; }"),
@@ -1064,6 +1075,25 @@ fn lexer_errors_become_error_nodes() {
     assert!(out.errors.is_empty());
     let ItemKind::Const(decl) = &out.ast[out.ast.list(out.ast.root)[0]].kind else { panic!() };
     assert_eq!(out.ast[decl.value.unwrap()].kind, ExprKind::Error);
+}
+
+#[test]
+fn constants_with_parameters() {
+    let parsed = parse_ok("const Map(K: type, V: type): type = HashMap(K, V, Fx);\nconst N: int = 1;");
+    let p = parsed.printer();
+    let ItemKind::Const(map) = &parsed.item(0).kind else { panic!() };
+    let names: Vec<&str> = parsed
+        .out
+        .ast
+        .list(map.params)
+        .iter()
+        .map(|param| parsed.name(param.name))
+        .collect();
+    assert_eq!(names, ["K", "V"]);
+    assert_eq!(p.expr(parsed.out.ast.list(map.params)[1].ty), "type");
+    assert_eq!(p.opt(map.ty), "type");
+    let ItemKind::Const(plain) = &parsed.item(1).kind else { panic!() };
+    assert!(plain.params.is_empty());
 }
 
 #[test]
@@ -1120,7 +1150,7 @@ use engine::math::Vec2 as V2;
 mod physics {}
 mod util { fn helper() {} }
 
-union Load { ok: vec(u8), not_found, denied: int }
+union Load { ok: List(u8), not_found, denied: int }
 fn load(path: &str): Load { .{ not_found } }
 
 fn max<T: type(Ord)>(a: T, b: T): T { if a.cmp(&b) == .Less { b } else { a } }
@@ -1135,8 +1165,8 @@ fn concat<T, N: int, M: int>(a: [T; N], b: [T; M]): [T; N + M] { a ++ b }
 struct Token { id: int }
 impl Move for Token {}
 fn close(f: File): ?Error { null }
-#[host] fn draw(x: f32);
-#[intrinsic(vec_push)] fn push(v: &mut vec(T), x: T);
+#[builtin] fn draw(x: f32);
+#[intrinsic(vec_push)] fn push(v: &mut List(T), x: T);
 
 fn main() {
     let header: [u8; 4] = [0x7F, 'E' as u8, 'L' as u8, 'F' as u8];
@@ -1187,10 +1217,10 @@ fn main() {
         }
     }
     loop { if done { break result; } }
-    var shapes: vec(&mut any(Draw)) = vec::new();
+    var shapes: List(&mut any(Draw)) = List::new();
     shapes.push(@alloc(Circle { r: 1.0 }));
     for s in &shapes { s.draw(); }
-    var handlers: vec(&mut any(fn(&Event): void)) = vec::new();
+    var handlers: List(&mut any(fn(&Event): void)) = List::new();
     handlers.push(@alloc(|e: &Event| log(e)));
     unsafe {
         let p: *raw u8 = raw_addr();
@@ -1209,7 +1239,7 @@ fn main() {
 fn every_prefix_of_a_program_terminates() {
     let src = "#[intrinsic(s, 1)] pub struct S(T: type) where T is type { a: [T; 3], }\n\
                fn f<T: type(Ord)>(x: T, |y: int|: int { y }): T { match x { .{ a, .. }! | v! if a < b => { x?.y!.0 } _ => @alloc(S { a }) catch |e| try g<int>(e) } }\n\
-               impl<T> Ord for vec(T) { const N: int = 1; } use a::{b, c as d}; trait Q is type(Eq) { fn q(a: &Self): Self; }\n\
+               impl<T> Ord for List(T) { const N: int = 1; } use a::{b, c as d}; trait Q is type(Eq) { fn q(a: &Self): Self; }\n\
                fn h() { outer: for i in 0..=n { while let v! = q.pop() { break :outer v; } } let .{ x, y } = p; var z = |a| a ++ [1; 2]; }";
     for end in 0..=src.len() {
         if !src.is_char_boundary(end) {

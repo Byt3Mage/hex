@@ -3,11 +3,16 @@
 //! `compile` finds what the package needs (`mir::mono`), then compiles
 //! function by function from the package's exports, each function asking
 //! for the ones it calls. What a package uses from elsewhere is compiled
-//! into its own module, except for three kinds of function, which become
-//! imports: `#[host]` functions, from the module `host`; another user
-//! package's exports (`exports`), from that package's module; and the
-//! runtime's allocation, write barriers and collection, from the module
-//! `runtime`.
+//! into its own module, except for the functions a library or the runtime
+//! supplies, and another user package's exports (`exports`). A
+//! `#[native]` function is imported from the module `native` under its
+//! declared name, and another package's export from that package's module.
+//! A call of a `#[syscall]` function is a `SYSCALL` naming an entry of the
+//! module's syscall table, which holds the declared name; as a function
+//! value it is a small function that makes the syscall. Both are linked by
+//! the function's path, such as `time::sleep`. The runtime's allocation and
+//! write barriers are natives too, and its collection a syscall, which
+//! `core` declares and the compiler calls (`Gen::core_fn`).
 //!
 //! Modules:
 //!
@@ -21,7 +26,7 @@
 //! - `hash`: type ids and signature tags shared between modules.
 //! - `emit`: one function's body.
 //! - `helpers`: functions the compiler writes itself, such as allocation
-//!   with a retry after collection, and the `vec` and `string` operations.
+//!   with a retry after collection, and the `List` and `String` operations.
 //! - `tables`: operators, intrinsics and the runtime's functions, as rows.
 //! - `errors`: the limits a function can exceed.
 //! - `exports`: the functions a package exports, and their names.
@@ -41,22 +46,21 @@ pub mod repr;
 pub mod tables;
 
 #[cfg(test)]
-mod host_type_tests;
+mod library_type_tests;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
 
-use hex_vm::{FnType, Function, FunctionId, HandlerSpan, ImportId};
+use hex_vm::{FnType, Function, FunctionId, HandlerSpan, ImportId, SyscallId};
 
 use self::{
     abi::Abi,
     data::StaticKey,
     errors::CodegenErrorKind,
     helpers::Helper,
-    module::{ExportBuf, ImportBuf, ModuleBuf},
+    module::{ExportBuf, ImportBuf, ModuleBuf, SyscallBuf},
     repr::Reprs,
-    tables::runtime::{self, RuntimeFn},
 };
 use crate::{
     db::Db,
@@ -69,6 +73,7 @@ use crate::{
     },
     reflect::Reflection,
     resolve::{DefId, DefKind, PackageId},
+    sema::{items, tables::attributes::ForeignKind, ty::List},
     source::FileId,
     syntax::span::Span,
 };
@@ -82,6 +87,9 @@ pub enum Callable {
     /// first, since only a closure without captures becomes one.
     Thunk(InstanceId),
     Helper(Helper),
+    /// A `#[syscall]` function as a function value: it makes the syscall
+    /// with the arguments it was called with.
+    Syscall(InstanceId),
 }
 
 /// Compiles `package` into a module named after it. `shapes` is shared by
@@ -121,6 +129,9 @@ pub struct Gen<'a> {
     package: PackageId,
     functions: HashMap<Callable, FunctionId>,
     imports: HashMap<(String, String), FunctionId>,
+    /// The entry of the module's syscall table for each `#[syscall]`
+    /// function called.
+    syscalls: HashMap<DefId, SyscallId>,
     /// The export names of each other package whose exports were asked for.
     exports: HashMap<PackageId, HashMap<DefId, String>>,
     /// Functions given an id and still to be written.
@@ -141,6 +152,7 @@ impl<'a> Gen<'a> {
             package,
             functions: HashMap::new(),
             imports: HashMap::new(),
+            syscalls: HashMap::new(),
             exports: HashMap::new(),
             queue: VecDeque::new(),
             placed: HashMap::new(),
@@ -156,6 +168,7 @@ impl<'a> Gen<'a> {
                 Callable::Body(instance) => emit::function(self, id, instance),
                 Callable::Thunk(instance) => helpers::thunk(self, id, instance),
                 Callable::Helper(helper) => helpers::generate(self, id, helper),
+                Callable::Syscall(instance) => helpers::syscall(self, id, instance),
             }
         }
     }
@@ -166,14 +179,20 @@ impl<'a> Gen<'a> {
         Abi::new(self.db, &mut self.reprs, &params, ret)
     }
 
-    /// The function that runs instance `id`: an import for a `#[host]`
-    /// function or another package's export, and otherwise its body,
-    /// written into this module.
+    /// The function that runs instance `id`: an import for a `#[native]`
+    /// function or another package's export, a function making the syscall
+    /// for a `#[syscall]` function, and otherwise its body, written into
+    /// this module.
     pub fn function(&mut self, id: InstanceId) -> FunctionId {
         if let Some(&function) = self.functions.get(&Callable::Body(id)) {
             return function;
         }
         let abi = self.abi(id);
+        if self.syscall_of(id).is_some() {
+            let function = self.add(Callable::Syscall(id), &abi);
+            self.functions.insert(Callable::Body(id), function);
+            return function;
+        }
         let instance = self.db.instances.get(id);
         let function = match self.import_of(&instance) {
             Some(import) => self.import(import, &abi),
@@ -224,21 +243,41 @@ impl<'a> Gen<'a> {
         function
     }
 
-    /// The runtime's function `which`, imported from the module `runtime`.
-    pub fn runtime(&mut self, which: RuntimeFn) -> FunctionId {
-        let (name, narg, nret) = runtime::row(which);
-        let abi = Abi {
-            params: Vec::new(),
-            ret: abi::Pass::Zero,
-            narg,
-            nret,
-        };
-        let import = ImportBuf {
-            module: runtime::RUNTIME_MODULE.to_string(),
-            name: name.to_string(),
-            sig: hex_runtime::word_tag(narg, nret),
-        };
-        self.import(import, &abi)
+    /// The instance of the function `core` binds at its root as `name`,
+    /// such as the runtime's `gc_alloc`, which the compiler calls itself.
+    pub fn core_fn(&mut self, name: &str) -> InstanceId {
+        let def = self
+            .db
+            .core_root(name)
+            .expect("`core` binds the functions the compiler calls");
+        self.db
+            .instances
+            .intern(Instance { item: Item::Def(def), args: List::EMPTY })
+    }
+
+    /// The entry of the module's syscall table that runs instance `id`, if
+    /// it is a `#[syscall]` function, added on first use. The entry names
+    /// the function's path and carries its signature tag and word counts.
+    pub fn syscall_of(&mut self, id: InstanceId) -> Option<SyscallId> {
+        let (kind, def) = mono::foreign(self.db, id)?;
+        if kind != ForeignKind::Syscall {
+            return None;
+        }
+        if let Some(&entry) = self.syscalls.get(&def) {
+            return Some(entry);
+        }
+        let (params, ret) = instance::signature(self.db, id);
+        let sig = hash::signature_tag(self.db, &params, ret);
+        let abi = self.abi(id);
+        let entry = SyscallId::try_from(self.module.syscalls.len()).expect("a module's syscalls fit a `SyscallId`");
+        self.module.syscalls.push(SyscallBuf {
+            name: items::path(self.db, def),
+            sig,
+            narg: abi.narg.min(255) as u8,
+            nret: abi.nret.min(255) as u8,
+        });
+        self.syscalls.insert(def, entry);
+        Some(entry)
     }
 
     /// Fills in a function's table entry once its code is written.
@@ -299,16 +338,13 @@ impl<'a> Gen<'a> {
         if self.db.def(def).kind != DefKind::Fn {
             return None;
         }
-        let name = self
-            .db
-            .name(self.db.def(def).name.expect("functions are named"))
-            .to_string();
-        if self.db.fn_sig(def).attrs.host {
+        if let Some(kind) = self.db.fn_sig(def).attrs.foreign {
+            debug_assert_eq!(kind, ForeignKind::Native, "a syscall is not imported");
             let (params, ret) = (self.db.fn_sig(def).params.clone(), self.db.fn_sig(def).ret);
             let sig = hash::signature_tag(self.db, &params, ret);
             return Some(ImportBuf {
-                module: hex_runtime::host::NAME.to_string(),
-                name,
+                module: hex_runtime::library::NATIVE_MODULE.to_string(),
+                name: items::path(self.db, def),
                 sig,
             });
         }

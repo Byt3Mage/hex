@@ -1,7 +1,7 @@
 //! Reflection: the `TypeInfo` values `@typeinfo` returns, built from the
 //! type system and from layouts.
 //!
-//! `core.hxl` alone decides what a `TypeInfo` holds: its variants, the
+//! `core/reflect.hxl` alone decides what a `TypeInfo` holds: its variants, the
 //! structs they carry, and those structs' fields. The compiler never lists
 //! them itself. It reads the declarations and fills each part by its name
 //! from two tables:
@@ -28,7 +28,7 @@
 //!
 //! # How to change what `TypeInfo` holds
 //!
-//! Edit the declarations in `core.hxl`, then the rows: a new or renamed
+//! Edit the declarations in `core/reflect.hxl`, then the rows: a new or renamed
 //! field needs its row in `tables::facts`, and a new variant needs its row
 //! in `tables::variants` and a case in `tables::variants::variant_of`.
 
@@ -246,15 +246,9 @@ pub fn type_info_ty(db: &mut Db) -> TyId {
     db.types.intern(TyKind::Named { def, args: List::EMPTY })
 }
 
-/// The item `name` at the root of `core`.
+/// The item `name` bound at the root of `core`.
 pub fn core_item(db: &mut Db, name: &str) -> DefId {
-    let core = db.core_package();
-    let items = db.package_items(core);
-    let symbol = db.interner.intern(name);
-    *items.modules[&items.root]
-        .items
-        .get(&symbol)
-        .unwrap_or_else(|| panic!("core declares `{name}`"))
+    db.core_root(name).unwrap_or_else(|| panic!("core declares `{name}`"))
 }
 
 /// The names and types of the fields of a core struct or union, which

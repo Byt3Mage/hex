@@ -438,15 +438,19 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// const_decl = 'const' IDENT [ ':' type ] [ '=' expr ] ';' .
+    /// const_decl = 'const' IDENT [ type_params ] [ ':' type ] [ '=' expr ] ';' .
     /// ```
+    ///
+    /// The checker requires the type and the value of a constant with
+    /// parameters, and rejects parameters on a member.
     pub(super) fn const_decl(&mut self) -> ConstDecl {
         self.advance();
         let name = self.ident();
+        let params = self.type_params();
         let ty = if self.advance_if(tt![:]) { Some(self.ty()) } else { None };
         let value = if self.advance_if(tt![=]) { Some(self.expr()) } else { None };
         self.expect(tt![;]);
-        ConstDecl { name, ty, value }
+        ConstDecl { name, params, ty, value }
     }
 
     /// ```text

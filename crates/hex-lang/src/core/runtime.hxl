@@ -1,0 +1,30 @@
+// The runtime's own functions (spec 12.3): every native and syscall that
+// `core` or the compiler calls, which every runtime that runs Hexlang
+// provides under these paths, such as `core::runtime::gc_alloc`, with these
+// signatures (`hex_runtime::builtins`). The compiler calls the collector's
+// functions itself, around allocation and writes of heap addresses; `core`
+// calls output and a float's text. None of these is `pub`.
+
+/// The address of a new heap object of `size` bytes with the collector's
+/// shape `shape`, or 0 when the heap is full.
+#[native] pub(package) fn gc_alloc(size: u64, shape: u64): u64;
+
+/// The address of a new array object of `count` elements of shape `shape`,
+/// or 0 when the heap is full.
+#[native] pub(package) fn gc_alloc_array(shape: u64, count: u64): u64;
+
+/// The write barrier for the `len` bytes from `start`, before they are
+/// overwritten with values holding heap addresses.
+#[native] pub(package) fn gc_barrier_range(start: u64, len: u64);
+
+/// A full collection, before the caller goes on.
+#[syscall] pub(package) fn gc_collect();
+
+/// Sends `b` to the runtime's output.
+#[syscall] pub(package) fn write(b: &[u8]);
+
+/// The text of the float whose bits are `bits`, as much as fits in `out`,
+/// and its whole length in bytes. `flags` holds 1 for an `f32`'s bits and
+/// 2 for the exponent form; `precision` is the digits after the point, or
+/// negative for the shortest form that reads back as the same value.
+#[native] pub(package) fn float_text(bits: u64, flags: u64, precision: int, out: &mut [u8]): int;

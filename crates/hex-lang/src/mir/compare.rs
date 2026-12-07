@@ -159,12 +159,12 @@ fn deref(b: &mut Builder, db: &mut Db, reference: Operand, ty: TyId) -> Operand 
 /// A signed integer whose order is the IEEE total order of the float `x`:
 /// its bits, with every bit but the sign flipped for negative values.
 fn total_order_key(b: &mut Builder, db: &mut Db, prim: Prim, x: Operand) -> Operand {
-    let (unsigned, signed, which, top) = match prim {
-        Prim::F32 => (Prim::U32, Prim::I32, Intrinsic::F32ToBits, 31),
-        _ => (Prim::U64, Prim::I64, Intrinsic::F64ToBits, 63),
+    let (unsigned, signed, top) = match prim {
+        Prim::F32 => (Prim::U32, Prim::I32, 31),
+        _ => (Prim::U64, Prim::I64, 63),
     };
     let (unsigned_ty, signed_ty) = (db.types.prim(unsigned), db.types.prim(signed));
-    let bits = Operand::Copy(b.temp_of(unsigned_ty, Rvalue::Intrinsic(which, Box::new([x]))));
+    let bits = Operand::Copy(b.temp_of(unsigned_ty, Rvalue::Intrinsic(Intrinsic::Bitcast, Box::new([x]))));
     let bits = Operand::Copy(b.temp_of(signed_ty, Rvalue::Cast(Cast::IntToInt, bits, signed_ty)));
     // `sign` is all ones for a negative value and zero otherwise.
     let shift = Builder::scalar(db, signed, top);

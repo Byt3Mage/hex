@@ -57,7 +57,7 @@ fn expand(input: &DeriveInput) -> Result<Tokens, Error> {
     Ok(quote! {
         const _: () = {
             use ::hex_runtime::{
-                host::HostTypes as __HostTypes,
+                library::LibraryTypes as __LibraryTypes,
                 types::{HexType as __Hex, invalid as __invalid},
                 vm::{Trap as __Trap, abi as __abi, word as __word},
             };
@@ -181,7 +181,7 @@ fn structure(ident: &Ident, name: &LitStr, fields: &Fields) -> Tokens {
                 #(#addrs)*
             }
 
-            fn reach(types: &mut __HostTypes) {
+            fn reach(types: &mut __LibraryTypes) {
                 if types.object::<Self>() {
                     #(#reach)*
                 }
@@ -341,7 +341,7 @@ fn union(ident: &Ident, name: &LitStr, data: &DataEnum) -> Tokens {
                 }
             }
 
-            fn reach(types: &mut __HostTypes) {
+            fn reach(types: &mut __LibraryTypes) {
                 if types.object::<Self>() {
                     #(#reach)*
                 }

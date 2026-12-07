@@ -28,7 +28,7 @@ pub enum Repr {
     /// One register. `traced` marks a heap address the collector follows,
     /// which a store into heap memory protects with a write barrier.
     Scalar { scalar: Scalar, traced: bool },
-    /// A struct, tuple, closure, array, fat reference, `vec` or `string`:
+    /// A struct, tuple, closure, array, fat reference, `List` or `String`:
     /// one part per field or word, in order.
     Parts(Box<[Part]>),
     /// A union or tagged optional: the `u32` tag in the first register,

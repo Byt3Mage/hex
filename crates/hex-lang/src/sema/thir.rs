@@ -90,6 +90,13 @@ pub struct Thir {
 }
 
 impl Thir {
+    /// Whether the body has an error: one reported while checking it, or
+    /// an error node standing for one reported earlier, such as a value
+    /// that failed to parse. Such a body cannot be lowered.
+    pub fn has_errors(&self) -> bool {
+        !self.diagnostics.is_empty() || self.exprs.iter().any(|expr| matches!(expr.kind, TExprKind::Error))
+    }
+
     /// A body with nothing in it, whose value has the error type: what an
     /// item without a body to check gives.
     pub fn empty() -> Thir {
@@ -150,7 +157,7 @@ impl Thir {
                     | TExprKind::Binary { callee: c, .. }
                     | TExprKind::CompoundAssign { callee: c, .. } => callee(c),
                     TExprKind::Type(ty) => types.mentions_params(*ty),
-                    TExprKind::AssocConst(ConstRef::Impl { args, .. }) => list(*args),
+                    TExprKind::AssocConst(ConstRef::Item { args, .. }) => list(*args),
                     TExprKind::AssocConst(ConstRef::Trait { self_ty, trait_args, .. }) => {
                         types.mentions_params(*self_ty) || list(*trait_args)
                     }
@@ -207,7 +214,6 @@ impl Thir {
             | K::Tag(one)
             | K::TagName(one)
             | K::Borrow { place: one, .. }
-            | K::Len(one)
             | K::Unary { operand: one, .. }
             | K::Cast { value: one, .. }
             | K::Coerce { value: one, .. }
@@ -251,7 +257,7 @@ impl Thir {
                             value.into_iter().for_each(|value| f(Child::Expr(value)));
                             f(Child::Pat(pat));
                         }
-                        TStmt::Expr(value) => f(Child::Expr(value)),
+                        TStmt::Expr(value) | TStmt::Defer(value) => f(Child::Expr(value)),
                     }
                 }
                 tail.into_iter().for_each(|tail| f(Child::Expr(tail)));
@@ -517,13 +523,10 @@ pub enum TExprKind {
     },
     /// What a reference or raw pointer points at.
     Deref(TExprId),
-    /// An element of an array, a slice or a `vec`. `checked` puts the
-    /// bounds check in front; the checker's own loops leave it out where
-    /// the index is known to fit.
+    /// An element of an array or a slice, after the bounds check.
     Index {
         base: TExprId,
         index: TExprId,
-        checked: bool,
     },
     /// The value inside an optional that is known to be present.
     Present(TExprId),
@@ -540,11 +543,15 @@ pub enum TExprKind {
     },
     /// `base?.rest`: `null` when the optional `base` is `null`; otherwise
     /// `then`, made optional unless it already is (`flatten`). Inside
-    /// `then`, `Chained` is the value in `base`, where it is.
+    /// `then`, `Chained` is the value in `base`, where it is, or, when
+    /// `take` is set, the value taken out of `base` into a local, which is
+    /// put back once `then` is done: a method that borrows the value
+    /// `&mut` borrows that local, never the optional's payload.
     OptChain {
         base: TExprId,
         then: TExprId,
         flatten: bool,
+        take: bool,
     },
     /// The present value of the optional the innermost enclosing
     /// `OptChain` tests, as a place.
@@ -579,9 +586,6 @@ pub enum TExprKind {
         end: Option<TExprId>,
         mutable: bool,
     },
-    /// The number of elements of the array, slice or `vec` `base`.
-    Len(TExprId),
-
     // ---------------------------------------------------------------------
     // Operations
     /// A call of a function, trait method, intrinsic or `any` method.
@@ -735,6 +739,9 @@ pub enum TStmt {
     Let { pat: TPatId, value: Option<TExprId> },
     /// An expression evaluated for what it does.
     Expr(TExprId),
+    /// `defer e`: `e` runs, for what it does, when the block is left, after
+    /// every later `defer` of the block.
+    Defer(TExprId),
 }
 
 /// An arm of a `match`.
@@ -838,11 +845,14 @@ pub enum Callee {
     Dynamic { method: DefId },
 }
 
-/// An associated constant read through a type, such as `T::N` or `S::N`.
+/// A constant that takes generic arguments: one read through a type, such
+/// as `T::N` or `S::N`, or a constant with parameters, such as `Bounds(i8)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConstRef {
-    /// A constant of an inherent impl, with the impl's generic arguments.
-    Impl { def: DefId, args: List<super::ty::Arg> },
+    /// A constant with its generic arguments: an inherent impl's constant
+    /// with the impl's arguments, or a constant with parameters with its
+    /// own.
+    Item { def: DefId, args: List<super::ty::Arg> },
     /// A constant of a trait: the impl that gives its value, or the
     /// trait's default, is chosen once `self_ty` is concrete.
     Trait {

@@ -1,0 +1,92 @@
+// The builtins, called as `@name(...)`, and the methods of every trait
+// object.
+
+/// Builds `value` in a new heap object.
+#[builtin] #[intrinsic(alloc)] pub fn alloc<T>(value: T): &mut T;
+
+/// Stores `x` in `p` and returns the old value.
+#[builtin] pub fn replace<T>(p: &mut T, x: T): T {
+    let old = read(p);
+    *p = x;
+    old
+}
+
+/// Exchanges the values in `a` and `b`.
+#[builtin] pub fn swap<T>(a: &mut T, b: &mut T) {
+    let x = read(a);
+    *a = read(b);
+    *b = x;
+}
+
+/// Copies every element of `src` into `dst`, which may overlap it. Traps
+/// with code 3 unless the two have the same length. Only for `Copy`
+/// elements: `core` moves others with `move_elems`.
+#[builtin] #[intrinsic(copy)] pub fn copy<T: type(Copy)>(dst: &mut [T], src: &[T]);
+
+/// Takes the value out of `p`, leaving its empty value behind.
+#[builtin] pub fn take<T: type(Empty)>(p: &mut T): T { @replace(p, T::empty()) }
+
+/// Integer arithmetic that wraps instead of trapping on overflow.
+#[builtin] #[intrinsic(wrapping_add)] pub fn wrappingadd<T: type(Int)>(a: T, b: T): T;
+#[builtin] #[intrinsic(wrapping_sub)] pub fn wrappingsub<T: type(Int)>(a: T, b: T): T;
+#[builtin] #[intrinsic(wrapping_mul)] pub fn wrappingmul<T: type(Int)>(a: T, b: T): T;
+#[builtin] #[intrinsic(wrapping_neg)] pub fn wrappingneg<T: type(Int)>(a: T): T;
+
+/// The description of `T`, at compile time and at run time. Each call
+/// gets the fields visible where it is written.
+#[builtin] #[intrinsic(typeinfo)] pub fn typeinfo(T: type): &TypeInfo;
+
+/// Every trait object, whatever its traits.
+impl any {
+    /// The description of the value's type, from its vtable. It lists the
+    /// fields visible wherever that type is.
+    #[intrinsic(any_type_info)] pub fn type_info(x: &Self): &TypeInfo;
+
+    /// The value as a `&T`, or `null` when its type is not `T`. On a
+    /// `&mut any(..)`, `x.cast(T)` calls `cast_mut` instead.
+    pub fn cast(x: &Self, comptime T: type): ?&T {
+        any_ref<T>(x)
+    }
+
+    /// The value as a `&mut T`, or `null` when its type is not `T`.
+    fn cast_mut(x: &mut Self, comptime T: type): ?&mut T {
+        any_mut<T>(x)
+    }
+}
+
+/// The value behind `x` as a `&T` when its vtable is for `T`, and `null`
+/// otherwise.
+#[intrinsic(any_ref)] pub(package) fn any_ref<T>(x: &any): ?&T;
+
+/// `any_ref` for a `&mut any`.
+#[intrinsic(any_mut)] pub(package) fn any_mut<T>(x: &mut any): ?&mut T;
+
+/// The name of `T` as diagnostics write it, such as `List(i64)` for
+/// `List(int)`.
+#[builtin] #[intrinsic(typename)] pub fn typename(T: type): &str;
+
+/// The size of a `T` in bytes, as it is laid out in memory.
+#[builtin] #[intrinsic(sizeof)] pub fn sizeof(T: type): int;
+
+/// The alignment of a `T` in bytes.
+#[builtin] #[intrinsic(alignof)] pub fn alignof(T: type): int;
+
+/// The field of `val` named by `name`, read exactly as `val.name` would
+/// be: through any number of references, as a place, and as an optional
+/// for a union field. It has no result type of its own to declare: the
+/// field gives it.
+#[builtin] #[special(field)] pub fn field<T>(val: T, comptime name: &str);
+
+/// The type of `val`, which is never evaluated: nothing runs and nothing
+/// moves. Usable wherever a body writes a type or a comptime value.
+#[builtin] #[special(typeof)] pub fn typeof<T>(val: T): type;
+
+/// The index of a union value's active variant, in declaration order.
+/// `val` may be the union itself or any number of references to it. A
+/// plain enum gives its backing value with `as` instead.
+#[builtin] #[special(tag)] pub fn tag<T>(val: T): int;
+
+/// The name of a union value's active variant, or of a plain enum value's
+/// variant, in static data. `val` may be the value itself or any number
+/// of references to it.
+#[builtin] #[special(tagname)] pub fn tagname<T>(val: T): &str;

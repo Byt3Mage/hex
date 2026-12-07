@@ -21,7 +21,7 @@ use crate::{
 /// The argument an attribute takes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AttrArgs {
-    /// `#[host]`.
+    /// `#[builtin]`.
     None,
     /// `#[intrinsic(vec_push)]`: exactly one name.
     OneName,
@@ -34,11 +34,27 @@ pub struct AttrRule {
 }
 
 pub const ATTRIBUTES: &[AttrRule] = &[
-    // A function the embedder supplies, bound to a host syscall or native
-    // function at link time.
+    // A function a library or the runtime supplies, which the VM calls
+    // directly, linked by its path from the module `native` (spec 12.3).
     AttrRule {
-        name: "host",
+        name: "native",
         on: &[DefKind::Fn],
+        args: AttrArgs::None,
+    },
+    // A function a library or the runtime supplies, which runs through the
+    // VM's `SYSCALL` and the runtime's dispatch, linked by its path (spec
+    // 12.3).
+    AttrRule {
+        name: "syscall",
+        on: &[DefKind::Fn],
+        args: AttrArgs::None,
+    },
+    // An opaque struct standing for a resource its library holds outside
+    // the VM, which only the library makes and releases (spec 12.3); allowed
+    // only in a library's package.
+    AttrRule {
+        name: "resource",
+        on: &[DefKind::Struct],
         args: AttrArgs::None,
     },
     // A function or type whose behaviour the compiler supplies; allowed only
@@ -48,8 +64,8 @@ pub const ATTRIBUTES: &[AttrRule] = &[
         on: &[DefKind::Fn, DefKind::Struct],
         args: AttrArgs::OneName,
     },
-    // A function at the root of `core` that `@name(...)` calls, named by its
-    // own name; allowed only in `core`.
+    // A function bound at the root of `core` that `@name(...)` calls, named
+    // by its own name; allowed only in `core`.
     AttrRule {
         name: "builtin",
         on: &[DefKind::Fn],
@@ -64,16 +80,27 @@ pub const ATTRIBUTES: &[AttrRule] = &[
     },
 ];
 
+/// How code outside the VM runs a function declared `#[native]` or
+/// `#[syscall]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ForeignKind {
+    Native,
+    Syscall,
+}
+
 /// What an item's attributes say about it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Attrs {
-    pub host: bool,
+    /// `#[native]` or `#[syscall]`.
+    pub foreign: Option<ForeignKind>,
     /// `#[builtin]`: callable as `@name(...)`.
     pub builtin: bool,
     pub intrinsic: Option<Intrinsic>,
     /// `#[special(name)]`: a builtin the checker types itself.
     pub special: Option<Special>,
-    /// True when `#[host]`, `#[intrinsic]` or `#[special]` is present, even malformed:
+    /// `#[resource]`: an opaque struct standing for a library's resource.
+    pub resource: bool,
+    /// True when `#[native]`, `#[syscall]`, `#[intrinsic]` or `#[special]` is present, even malformed:
     /// the body comes from elsewhere, so a mistake in the attribute is not
     /// also reported as a missing body.
     pub body_supplied: bool,
@@ -93,7 +120,7 @@ pub fn check(lower: &mut Lower, item: &Item, kind: DefKind, what: &'static str) 
             lower.error(attr.span, SemaErrorKind::UnknownAttribute { name, what });
             continue;
         };
-        if matches!(rule.name, "host" | "intrinsic" | "special") {
+        if matches!(rule.name, "native" | "syscall" | "intrinsic" | "special") {
             attrs.body_supplied = true;
         }
         let arg_name = match (rule.args, parsed.ast.list(attr.args)) {
@@ -112,7 +139,15 @@ pub fn check(lower: &mut Lower, item: &Item, kind: DefKind, what: &'static str) 
             }
         };
         match rule.name {
-            "host" => attrs.host = true,
+            "native" => attrs.foreign = Some(ForeignKind::Native),
+            "resource" => {
+                if lower.db.is_library(lower.db.def(lower.owner).package) {
+                    attrs.resource = true;
+                } else {
+                    lower.error(attr.span, SemaErrorKind::ResourceOutsideLibrary);
+                }
+            }
+            "syscall" => attrs.foreign = Some(ForeignKind::Syscall),
             "builtin" => {
                 if lower.db.def(lower.owner).package != lower.db.core_package() {
                     lower.error(attr.span, SemaErrorKind::BuiltinOutsideCore);

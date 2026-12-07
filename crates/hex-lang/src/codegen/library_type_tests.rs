@@ -6,8 +6,8 @@
 //! and the signature tags.
 
 use hex_runtime::{
-    host::shapes::traced,
-    types::{HexString, HexType, HexVec, Ref, RefMut, Slice, SliceMut, Str, signature},
+    library::shapes::traced,
+    types::{HexList, HexString, HexType, Ref, RefMut, Slice, SliceMut, Str, signature},
 };
 use hex_vm::abi::Ty;
 
@@ -61,8 +61,8 @@ const SRC: &str = "struct P { x: int, flag: bool, name: &str }
                    struct Big { a: [int; 10] }
                    struct W { small: u8, u: U, o: ?i32, r: &P, pair: [u16; 3] }
                    fn probe(a: i64, b: u8, c: bool, d: char, e: f32, f: &str, g: &[u8], h: &mut [i64],
-                            i: vec(i64), j: string, k: ?&P, l: ?i32, m: [i32; 3], n: E, o: U, p: P,
-                            q: Big, r: &mut vec(P), s: W, t: ?&str, u: void, v: f64) {}";
+                            i: List(i64), j: String, k: ?&P, l: ?i32, m: [i32; 3], n: E, o: U, p: P,
+                            q: Big, r: &mut List(P), s: W, t: ?&str, u: void, v: f64) {}";
 
 /// The Rust side of each of `probe`'s parameters, in order.
 const TYS: [&Ty; 22] = [
@@ -74,7 +74,7 @@ const TYS: [&Ty; 22] = [
     Str::TY,
     <Slice<u8>>::TY,
     <SliceMut<i64>>::TY,
-    <HexVec<i64>>::TY,
+    <HexList<i64>>::TY,
     HexString::TY,
     <Option<Ref<P>>>::TY,
     <Option<i32>>::TY,
@@ -83,7 +83,7 @@ const TYS: [&Ty; 22] = [
     U::TY,
     P::TY,
     Big::TY,
-    <RefMut<HexVec<P>>>::TY,
+    <RefMut<HexList<P>>>::TY,
     W::TY,
     <Option<Str>>::TY,
     <()>::TY,

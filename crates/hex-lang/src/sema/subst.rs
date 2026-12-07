@@ -1,5 +1,5 @@
 //! Substitution: replacing generic parameters with the arguments a use
-//! supplies. Checking `vec(int)` against `struct vec(T: type)`, matching an
+//! supplies. Checking `List(int)` against `struct List(T: type)`, matching an
 //! impl, and calling a generic function all read a declaration written in
 //! terms of its parameters and need it in terms of the arguments.
 //!
@@ -97,6 +97,19 @@ impl Subst {
         if !failures.contains(&diagnostic) {
             failures.push(diagnostic);
         }
+    }
+
+    /// `ty` with every associated type and type function whose parts are
+    /// known resolved, as substituting resolves them, and nothing replaced.
+    /// The checker's types settle in any order, so `Self::Item` of a
+    /// method may be written down before `Self` is known.
+    pub fn normalize(db: &mut Db, ty: TyId) -> TyId {
+        if !db.types.mentions_params(ty) {
+            return ty;
+        }
+        let none = Subst::new();
+        let mut apply = Apply { db, subst: &none, bad_value: false };
+        apply.fold_ty(ty)
     }
 
     /// `ty` with the parameters replaced.

@@ -1,22 +1,26 @@
-//! The collector's shapes for the objects host and native functions
+//! The collector's shapes for the objects syscall handlers and natives
 //! allocate.
 //!
-//! The compiler gives every type its program allocates a shape. A host or
-//! native function may allocate any type in its signatures, or reachable
-//! from them (`HexType::reach`), and any type the host module names with
+//! The compiler gives every type its program allocates a shape. A handler
+//! or a native may allocate any type in its signatures, or reachable from
+//! them (`HexType::reach`), and any type its library names with
 //! `allocates`. Each gets a shape built from its ABI type, added after the
 //! program's: an object holding one value of the type, and, for the
-//! elements of a slice, `vec(T)` or `string`, the array object of them. The
-//! collector reads only the shape an object's header names, so a host-made
-//! object and a compiled one may use different shapes for the same type.
+//! elements of a slice, `List(T)` or `String`, the array object of them. The
+//! collector reads only the shape an object's header names, so an object a
+//! library made and a compiled one may use different shapes for the same type.
 //!
-//! Every address in a host type keeps its object alive: the runtime has no
+//! Every address in a library's type keeps its object alive: the runtime has no
 //! raw-pointer handle.
+//!
+//! A resource (spec 12.3) gets a `FINAL` shape for its cells, naming its
+//! finalizer, under the key of its path, and its entry carries `RESOURCE`, so
+//! `Memory::alloc` refuses it and `Memory::alloc_resource` takes only it.
 //!
 //! The runtime writes a table from each type's key, its ABI tag
 //! (`hex_vm::abi::tag`), to its shape into VM memory, below the collector's
-//! area, and its address to the reserved word `ADDR_HOST_SHAPES`, so every
-//! call, host or native, finds shapes the same way: `[count][(key, shape) *
+//! area, and its address to the reserved word `ADDR_LIBRARY_SHAPES`, so every
+//! call, syscall or native, finds shapes the same way: `[count][(key, shape) *
 //! count]`, sorted by key.
 
 use std::collections::HashMap;
@@ -27,48 +31,63 @@ use hex_vm::{
     word,
 };
 
+use super::resource::{self, Resource};
 use crate::{
     ABORT_NO_SHAPE,
     gc::{ShapeId, ShapeTable, UnionShape},
     types::HexType,
 };
 
-/// The reserved word holding the address of the host's shape table.
-pub const ADDR_HOST_SHAPES: usize = 40;
+/// The reserved word holding the address of the libraries' shape table.
+pub const ADDR_LIBRARY_SHAPES: usize = 40;
 
-/// The types host and native functions may allocate, by tag: objects of
-/// sized types, and buffers of elements.
+/// Set in a table entry's shape word when the type is a resource.
+pub(crate) const RESOURCE: u64 = 1 << 32;
+
+/// The types syscall handlers and natives may allocate, by tag: objects of
+/// sized types, and buffers of elements; and the resources, by the key of
+/// their paths, with the index of each one's finalizer.
 #[derive(Default)]
-pub struct HostTypes(HashMap<u64, Alloc>);
+pub struct LibraryTypes {
+    allocs: HashMap<u64, Alloc>,
+    resources: Vec<(u64, u32)>,
+}
 
-/// What a host function may allocate.
+/// What a handler or a native may allocate.
 #[derive(Clone, Copy)]
 enum Alloc {
     /// An object holding one value of the type.
     Object(&'static Ty<'static>),
-    /// An array object of values of the type, a `vec`'s or a slice's buffer.
+    /// An array object of values of the type, a `List`'s or a slice's buffer.
     Buffer(&'static Ty<'static>),
 }
 
-impl HostTypes {
+impl LibraryTypes {
     /// Adds objects of `T`; whether they are new, so `T`'s parts are added
     /// once and a type that refers to itself is added in finite time.
     pub fn object<T: HexType>(&mut self) -> bool {
-        self.0.insert(const { abi::tag(T::TY) }, Alloc::Object(T::TY)).is_none()
+        self.allocs
+            .insert(const { abi::tag(T::TY) }, Alloc::Object(T::TY))
+            .is_none()
     }
 
     /// Adds buffers of `T`.
     pub fn buffer<T: HexType>(&mut self) {
-        self.0
+        self.allocs
             .insert(const { abi::tag(&Ty::Unsized(T::TY)) }, Alloc::Buffer(T::TY));
+    }
+
+    /// Adds the cells of the resource `P`, finalized by finalizer `finalizer`.
+    pub(crate) fn resource<P: Resource>(&mut self, finalizer: u32) {
+        self.resources.push((const { resource::key::<P>() }, finalizer));
     }
 }
 
 /// Adds a shape to `table` for each of `types`. Gives the lookup entries,
 /// sorted by key.
-pub(crate) fn add(table: &mut ShapeTable, types: &HostTypes) -> Vec<(u64, u64)> {
+pub(crate) fn add(table: &mut ShapeTable, types: &LibraryTypes) -> Vec<(u64, u64)> {
     let mut entries: Vec<(u64, u64)> = types
-        .0
+        .allocs
         .iter()
         .map(|(&key, &alloc)| {
             let shape = match alloc {
@@ -81,6 +100,9 @@ pub(crate) fn add(table: &mut ShapeTable, types: &HostTypes) -> Vec<(u64, u64)> 
             (key, u64::from(shape.0))
         })
         .collect();
+    for &(key, finalizer) in &types.resources {
+        entries.push((key, u64::from(table.add_final(finalizer).0) | RESOURCE));
+    }
     entries.sort_unstable();
     entries
 }
@@ -126,6 +148,16 @@ fn trace<'t>(ty: &'t Ty<'t>, at: u64, out: &mut Traced<'t>) {
     }
 }
 
+/// Whether a value of `ty` may hold a heap address, in any union variant
+/// too.
+pub fn holds_addresses(ty: &Ty) -> bool {
+    let Traced { pointers, unions } = traced(ty);
+    !pointers.is_empty()
+        || unions
+            .iter()
+            .any(|&(_, _, variants)| variants.iter().any(holds_addresses))
+}
+
 /// The shape of an object holding one value of `ty`, as the compiler
 /// builds it.
 fn shape_of(table: &mut ShapeTable, ty: &Ty) -> ShapeId {
@@ -156,13 +188,14 @@ pub(crate) fn encode(entries: &[(u64, u64)]) -> Vec<u8> {
     out
 }
 
-/// The shape for `key`, from the table in `memory`.
+/// The shape for `key`, from the table in `memory`, with `RESOURCE` set when
+/// the type is a resource.
 pub(crate) fn find(memory: &[u8], key: u64) -> Result<word, Trap> {
     let read = |at: usize| -> Result<u64, Trap> {
         let bytes = memory.get(at..(at + 8)).ok_or(Trap::MemoryOOB)?;
         Ok(u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
     };
-    let table = read(ADDR_HOST_SHAPES)? as usize;
+    let table = read(ADDR_LIBRARY_SHAPES)? as usize;
     if table == 0 {
         return Err(Trap::Abort(ABORT_NO_SHAPE));
     }

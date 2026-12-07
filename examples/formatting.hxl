@@ -2,15 +2,15 @@
 // width, alignment, signs, radix and debug output.
 // Prints 3: the number of rows in the table.
 
-struct Item { name: string, count: int, price: f64 }
+struct Item { name: String, count: int, price: f64 }
 
 union Status { ok, failed: int }
 
 pub fn main(): int {
-    let items = vec(Item)::from([
-        Item { name: string::from("bolts"), count: 120, price: 0.15 },
-        Item { name: string::from("nuts"), count: 80, price: 0.1 },
-        Item { name: string::from("washers"), count: 2000, price: 0.02 },
+    let items = List(Item)::from([
+        Item { name: String::from("bolts"), count: 120, price: 0.15 },
+        Item { name: String::from("nuts"), count: 80, price: 0.1 },
+        Item { name: String::from("washers"), count: 2000, price: 0.02 },
     ]);
     @println("item      | count|    cost");
     var total = 0.0;

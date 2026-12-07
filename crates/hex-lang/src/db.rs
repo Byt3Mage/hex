@@ -25,6 +25,7 @@ use crate::{
         self, BlockScope, BlockScopeId, DefData, DefId, DefKind, DefMap, DefResolution, PackageId, PackageItems,
     },
     sema::{
+        alias::{self, Alias},
         check,
         impls::{self, ImplTable},
         items::{self, Adt, AdtKind, AssocTy, FnSig, Generics, ImplHeader, TraitDef},
@@ -62,6 +63,20 @@ pub enum DependencyError {
     Cycle,
 }
 
+/// Why a library's package could not be added.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AddLibraryError {
+    #[error("a package named `{0}` is already added")]
+    Duplicate(String),
+}
+
+/// Files the compiler holds itself rather than reading: `core`'s, and each
+/// library's, under a directory of their own named `<name>`.
+struct Embedded {
+    dir: PathBuf,
+    files: &'static [(&'static str, &'static str)],
+}
+
 /// One activation of a query, as reported in a cycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QueryFrame {
@@ -75,10 +90,12 @@ pub enum QueryFrame {
     TraitDef(DefId),
     ImplHeader(DefId),
     AssocTy(DefId),
+    Alias(DefId),
     ImplTable,
     TypedBody(DefId),
     ConstType(DefId),
     MirBody(InstanceId),
+    InlinedBody(InstanceId),
     ConstEval(InstanceId),
     TypedComptime(ComptimeExpr),
     TypedInstance(InstanceId),
@@ -86,9 +103,32 @@ pub enum QueryFrame {
     Layout(TyId),
 }
 
-/// The path the embedded `core` package is registered under.
+/// The directory the embedded `core` package's files are registered under.
+const CORE_DIR: &str = "<core>";
+/// The path of `core`'s root file.
 pub const CORE_ROOT: &str = "<core>/core.hxl";
-const CORE_SOURCE: &str = include_str!("core.hxl");
+
+/// The files of the embedded `core` package, by path under `CORE_DIR`:
+/// the root file, then one module per file in `core/` (spec 11.5).
+const CORE_FILES: &[(&str, &str)] = &[
+    ("core.hxl", include_str!("core.hxl")),
+    ("core/builtins.hxl", include_str!("core/builtins.hxl")),
+    ("core/cmp.hxl", include_str!("core/cmp.hxl")),
+    ("core/debug.hxl", include_str!("core/debug.hxl")),
+    ("core/fmt.hxl", include_str!("core/fmt.hxl")),
+    ("core/hash.hxl", include_str!("core/hash.hxl")),
+    ("core/iter.hxl", include_str!("core/iter.hxl")),
+    ("core/list.hxl", include_str!("core/list.hxl")),
+    ("core/map.hxl", include_str!("core/map.hxl")),
+    ("core/marker.hxl", include_str!("core/marker.hxl")),
+    ("core/mem.hxl", include_str!("core/mem.hxl")),
+    ("core/num.hxl", include_str!("core/num.hxl")),
+    ("core/ops.hxl", include_str!("core/ops.hxl")),
+    ("core/reflect.hxl", include_str!("core/reflect.hxl")),
+    ("core/runtime.hxl", include_str!("core/runtime.hxl")),
+    ("core/slice.hxl", include_str!("core/slice.hxl")),
+    ("core/text.hxl", include_str!("core/text.hxl")),
+];
 
 /// The lexed and parsed form of one file.
 #[derive(Debug)]
@@ -111,6 +151,10 @@ pub struct Db {
     /// Every function, constant and closure instance; see `mir::instance`.
     pub instances: Instances,
     core_package: PackageId,
+    /// The libraries' packages, which every other package can name.
+    libraries: Vec<PackageId>,
+    /// `core`'s files, then each library's.
+    embedded: Vec<Embedded>,
     runtime: Runtime<QueryFrame>,
     file_ast: Memo<FileId, Rc<ParsedFile>>,
     package_items: Memo<PackageId, Rc<PackageItems>>,
@@ -122,10 +166,12 @@ pub struct Db {
     trait_def: Memo<DefId, Rc<TraitDef>>,
     impl_header: Memo<DefId, Rc<ImplHeader>>,
     assoc_ty: Memo<DefId, Rc<AssocTy>>,
+    alias: Memo<DefId, Alias>,
     impl_table: Memo<(), Rc<ImplTable>>,
     typed_body: Memo<DefId, Rc<Thir>>,
     const_type: Memo<DefId, Option<TyId>>,
     mir_body: Memo<InstanceId, Rc<Body>>,
+    inlined_body: Memo<InstanceId, Rc<Body>>,
     const_eval: Memo<InstanceId, Rc<ConstResult>>,
     typed_comptime: Memo<ComptimeExpr, Rc<Thir>>,
     typed_instance: Memo<InstanceId, Rc<Thir>>,
@@ -163,6 +209,8 @@ impl Db {
             types: Types::new(),
             instances: Instances::default(),
             core_package: PackageId::new(0),
+            libraries: Vec::new(),
+            embedded: vec![Embedded { dir: PathBuf::from(CORE_DIR), files: CORE_FILES }],
             runtime: Runtime::default(),
             file_ast: Memo::default(),
             package_items: Memo::default(),
@@ -174,10 +222,12 @@ impl Db {
             trait_def: Memo::default(),
             impl_header: Memo::default(),
             assoc_ty: Memo::default(),
+            alias: Memo::default(),
             impl_table: Memo::default(),
             typed_body: Memo::default(),
             const_type: Memo::default(),
             mir_body: Memo::default(),
+            inlined_body: Memo::default(),
             const_eval: Memo::default(),
             typed_comptime: Memo::default(),
             typed_instance: Memo::default(),
@@ -187,7 +237,9 @@ impl Db {
             escaping_params: Memo::default(),
             layout: Memo::default(),
         };
-        db.sources.add_text(Path::new(CORE_ROOT), CORE_SOURCE.to_string());
+        for (path, text) in CORE_FILES {
+            db.sources.add_text(&Path::new(CORE_DIR).join(path), text.to_string());
+        }
         db.core_package = db.add_file("core", CORE_ROOT);
         db
     }
@@ -196,7 +248,7 @@ impl Db {
         self.core_package
     }
 
-    /// A `pub` item declared at the root of `core`, such as `Call`.
+    /// A `pub` item bound at the root of `core`, such as `Call`.
     pub fn core_item(&mut self, name: &str) -> Option<DefId> {
         let name = self.interner.intern(name);
         let core = self.core_package;
@@ -205,13 +257,26 @@ impl Db {
         (binding.vis == Visibility::Pub && self.def(binding.def).package == core).then_some(binding.def)
     }
 
-    /// The name of `def` when it is declared at the root of `core`, public
-    /// or not. The compiler recognises its own traits, such as `Eq` and
-    /// the private `Int`, by this name.
+    /// An item bound at the root of `core`, public or not, such as the
+    /// private functions the compiler's own trait implementations run.
+    pub fn core_root(&mut self, name: &str) -> Option<DefId> {
+        let name = self.interner.intern(name);
+        let core = self.core_package;
+        let root = self.package_items(core).root;
+        let binding = *self.def_map(core).modules.get(&root)?.names.get(&name)?;
+        (self.def(binding.def).package == core).then_some(binding.def)
+    }
+
+    /// The name of `def` when it is declared at module level in `core`,
+    /// public or not. The compiler recognises its own traits, such as `Eq`
+    /// and the private `Int`, by this name. The root of `core` binds every
+    /// such item under its name, so no two share one.
     pub fn core_name(&self, def: DefId) -> Option<&str> {
         let data = self.def(def);
-        let at_root = data.parent.is_some_and(|parent| self.def(parent).parent.is_none());
-        if data.package != self.core_package || !at_root {
+        let in_module = data
+            .parent
+            .is_some_and(|parent| self.def(parent).kind == DefKind::Module);
+        if (data.package != self.core_package) || !in_module {
             return None;
         }
         data.name.map(|name| self.name(name))
@@ -231,6 +296,34 @@ impl Db {
         self.packages
             .push(PackageInput { name, root: root.into(), deps: Vec::new() });
         id
+    }
+
+    /// Adds a library's package (spec 12.3): `name`, with `files` by path
+    /// under its own directory, the root file `name.hxl` among them. Every
+    /// package other than `core` and the libraries can name it; a library
+    /// names `core` only.
+    pub fn add_library(
+        &mut self,
+        name: &str,
+        files: &'static [(&'static str, &'static str)],
+    ) -> Result<PackageId, AddLibraryError> {
+        let symbol = self.interner.intern(name);
+        if self.package_by_name(symbol).is_some() {
+            return Err(AddLibraryError::Duplicate(name.to_string()));
+        }
+        let dir = PathBuf::from(format!("<{name}>"));
+        for (path, text) in files {
+            self.sources.add_text(&dir.join(path), text.to_string());
+        }
+        let package = self.add_file(name, dir.join(format!("{name}.hxl")));
+        self.embedded.push(Embedded { dir, files });
+        self.libraries.push(package);
+        Ok(package)
+    }
+
+    /// Whether `package` is a library's.
+    pub fn is_library(&self, package: PackageId) -> bool {
+        self.libraries.contains(&package)
     }
 
     /// Makes `package` depend on `dependency`, which it can then name.
@@ -263,11 +356,19 @@ impl Db {
         false
     }
 
-    /// The packages `package` can name: its dependencies, and `core`.
+    /// The packages `package` can name: its dependencies and `core`, and,
+    /// for a package other than `core` and the libraries, every library.
     pub fn visible_packages(&self, package: PackageId) -> Vec<PackageId> {
         let mut names = self.packages[package.index()].deps.clone();
         if package != self.core_package {
             names.push(self.core_package);
+        }
+        if (package != self.core_package) && !self.is_library(package) {
+            for &library in &self.libraries {
+                if !names.contains(&library) {
+                    names.push(library);
+                }
+            }
         }
         names
     }
@@ -290,8 +391,29 @@ impl Db {
     }
 
     /// The files and directories in the directory `dir`, sorted by name.
+    /// Under `CORE_DIR` they are `core`'s embedded files, and under a
+    /// library's directory its own.
     pub fn fs_entries(&self, dir: &Path) -> Vec<crate::source::DirEntry> {
-        self.fs.entries(dir)
+        let found = self
+            .embedded
+            .iter()
+            .find_map(|embedded| Some((dir.strip_prefix(&embedded.dir).ok()?, embedded.files)));
+        let Some((inside, files)) = found else { return self.fs.entries(dir) };
+        let mut entries: Vec<crate::source::DirEntry> = Vec::new();
+        for (path, _) in files {
+            let Ok(rest) = Path::new(path).strip_prefix(inside) else { continue };
+            let mut parts = rest.components();
+            let Some(first) = parts.next() else { continue };
+            let entry = crate::source::DirEntry {
+                name: first.as_os_str().to_string_lossy().into_owned(),
+                is_dir: parts.next().is_some(),
+            };
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        entries.sort();
+        entries
     }
 
     // ---------------------------------------------------------------------
@@ -448,6 +570,13 @@ impl Db {
         .unwrap_or_else(|_| Rc::new(AssocTy { ty: None, diagnostics: Vec::new() }))
     }
 
+    /// What the constant with parameters `def` is to the types that use
+    /// it (see `sema::alias`), or `None` while it is being worked out,
+    /// which means its value uses itself.
+    pub fn alias(&mut self, def: DefId) -> Option<Alias> {
+        execute(self, def, QueryFrame::Alias(def), |db| &mut db.alias, alias::alias).ok()
+    }
+
     /// Every impl in the compilation, filed by trait and type constructor.
     pub fn impl_table(&mut self) -> Rc<ImplTable> {
         execute(
@@ -502,6 +631,26 @@ impl Db {
             |db, id| Rc::new(lower::mir_body(db, id)),
         )
         .expect("lowering one body never needs another")
+    }
+
+    /// The body the VM back end compiles: the MIR body with its calls of
+    /// small functions inlined (see `mir::inline`).
+    pub fn inlined_body(&mut self, id: InstanceId) -> Rc<Body> {
+        self.try_inlined_body(id)
+            .expect("a body is inlined on its own before any call of it")
+    }
+
+    /// The inlined body, or `None` when it is already being inlined
+    /// further up, as for a call that reaches itself.
+    pub fn try_inlined_body(&mut self, id: InstanceId) -> Option<Rc<Body>> {
+        execute(
+            self,
+            id,
+            QueryFrame::InlinedBody(id),
+            |db| &mut db.inlined_body,
+            |db, id| Rc::new(mir::inline::inlined_body(db, id)),
+        )
+        .ok()
     }
 
     /// The typed form of an expression inside a body that is computed at
@@ -609,6 +758,8 @@ impl Db {
                     let name = self.name(data.name.expect("types are named")).to_string();
                     let kind = crate::sema::errors::SemaErrorKind::ContainsItself { name };
                     out.push(Diagnostic::sema(data.decl_file, data.name_span, kind));
+                } else if self.adt(def).attrs.resource {
+                    out.extend(items::resource_diagnostics(self, def));
                 }
             }
             DefKind::Enum => out.extend(self.adt(def).diagnostics.iter().cloned()),
@@ -626,7 +777,10 @@ impl Db {
             DefKind::Const if items::is_assoc_type(self, def) => {
                 out.extend(self.assoc_ty(def).diagnostics.iter().cloned());
             }
-            DefKind::Const => out.extend(self.typed_body(def).diagnostics.iter().cloned()),
+            DefKind::Const => {
+                out.extend(self.generics(def).diagnostics.iter().cloned());
+                out.extend(self.typed_body(def).diagnostics.iter().cloned());
+            }
             DefKind::Module => {}
         }
         out
@@ -819,7 +973,7 @@ impl Db {
         mir::instance::subst(self, instance)
     }
 
-    /// The element type of an array, a slice or a `vec`; see
+    /// The element type of an array or a slice; see
     /// `mir::types::element`.
     pub fn element(&mut self, ty: TyId) -> Option<TyId> {
         mir::types::element(self, ty)

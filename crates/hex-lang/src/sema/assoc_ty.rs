@@ -62,7 +62,12 @@ impl Lower<'_> {
             return of;
         }
         if let TyKind::Param(param) = self.db.types.kind(of) {
-            let bounds = items::param_bounds(self.db, param);
+            let bounds = match &self.earlier {
+                Some(earlier) if param.owner == self.owner => {
+                    earlier.get(param.index as usize).copied().unwrap_or_default()
+                }
+                _ => items::param_bounds(self.db, param),
+            };
             return match items::find_assoc(self.db, bounds, of, name.name) {
                 Some((item, args)) => self.intern(TyKind::Assoc { of, args, item }),
                 None => self.unknown(expr, base, name),

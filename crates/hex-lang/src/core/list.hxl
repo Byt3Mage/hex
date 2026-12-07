@@ -1,0 +1,250 @@
+// List(T): a growable array. `buf` holds `capacity` elements, of which the
+// first `len` are in use. The rest hold zero bytes, which are not a valid
+// value of every type, or the bytes of an element moved out, which stay
+// until the slot is used again, so a reference taken into the slot before
+// the move still reads a valid `T`. Only this file reads past `len`, and
+// only after writing there.
+
+pub struct List(T: type) { buf: &mut [T], len: int }
+
+impl<T> Move for List(T) {}
+
+/// The elements in use, as a slice.
+impl<T> Deref for List(T) {
+    const Target: type = [T];
+
+    fn deref(v: &Self): &[T] {
+        &v.buf[0..v.len]
+    }
+}
+
+impl<T> DerefMut for List(T) {
+    fn deref_mut(v: &mut Self): &mut [T] {
+        &mut v.buf[0..v.len]
+    }
+}
+
+/// `for x in v`: the elements, moved out in order.
+impl<T> IntoIterator for List(T) {
+    const IntoIter: type(Iterator) = ListIter(T);
+
+    fn into_iter(v: Self): ListIter(T) {
+        ListIter(T) { items: v.into_slice(), at: 0 }
+    }
+}
+
+/// `it.collect()` into a list: the items pushed in order.
+impl<T> Collect(T) for List(T) {
+    fn add(v: &mut Self, x: T) { v.push(x) }
+}
+
+/// The elements of a list taken by value, moved out in order. Those given
+/// are moved out of `items`, so nothing reads them again.
+pub struct ListIter(T: type) { items: &mut [T], at: int }
+
+impl<T> Iterator for ListIter(T) {
+    const Item: type = T;
+
+    fn next(it: &mut Self): ?T {
+        if it.at < it.items.len() {
+            let x = read(get_unchecked(it.items, it.at));
+            it.at = @wrappingadd(it.at, 1);
+            return x;
+        }
+        null
+    }
+}
+
+impl<T> Debug for List(T) {
+    fn debug(v: &Self, out: &mut Formatter) {
+        out.debug_part(v.deref());
+    }
+}
+
+impl<T> List(T) {
+    pub fn new(): Self {
+        List(T) { buf: allocn(0), len: 0 }
+    }
+
+    /// Room for exactly `n` elements. Traps with code 3 when `n` is
+    /// negative.
+    pub fn with_capacity(n: int): Self {
+        List(T) { buf: allocn(n), len: 0 }
+    }
+
+    /// The elements of `a`, in order, with room for exactly them.
+    pub fn from<N: int>(a: [T; N]): Self {
+        let buf = allocn(N);
+        move_elems(buf, &a);
+        List(T) { buf: buf, len: N }
+    }
+
+    /// The number of elements in use.
+    pub fn len(v: &Self): int {
+        v.len
+    }
+
+    /// How many elements fit before the vector grows.
+    pub fn capacity(v: &Self): int {
+        v.buf.len()
+    }
+
+    pub fn is_empty(v: &Self): bool {
+        v.len == 0
+    }
+
+    pub fn push(v: &mut Self, x: T) {
+        v.grow(v.len + 1);
+        v.buf[v.len] = x;
+        v.len += 1;
+    }
+
+    pub fn pop(v: &mut Self): ?T {
+        if v.len == 0 {
+            return null;
+        }
+        v.len -= 1;
+        // Bound first, so `read` takes `T` from its argument and not `?T`
+        // from the return type.
+        let x = read(&v.buf[v.len]);
+        x
+    }
+
+    /// Traps with code 3 unless `0 <= i <= len`.
+    pub fn insert(v: &mut Self, i: int, x: T) {
+        if (i < 0) or (i > v.len) {
+            out_of_bounds();
+        }
+        v.grow(v.len + 1);
+        move_elems(&mut v.buf[(i + 1)..(v.len + 1)], &v.buf[i..v.len]);
+        v.buf[i] = x;
+        v.len += 1;
+    }
+
+    /// Traps with code 3 unless `0 <= i < len`.
+    pub fn remove(v: &mut Self, i: int): T {
+        if (i < 0) or (i >= v.len) {
+            out_of_bounds();
+        }
+        let x = read(&v.buf[i]);
+        move_elems(&mut v.buf[i..(v.len - 1)], &v.buf[(i + 1)..v.len]);
+        v.len -= 1;
+        x
+    }
+
+    /// Removes element `i`, putting the last in its place. Traps with code
+    /// 3 unless `0 <= i < len`.
+    pub fn swap_remove(v: &mut Self, i: int): T {
+        if (i < 0) or (i >= v.len) {
+            out_of_bounds();
+        }
+        let x = read(&v.buf[i]);
+        v.len -= 1;
+        move_elems(&mut v.buf[i..+1], &v.buf[v.len..+1]);
+        x
+    }
+
+    /// Keeps the first `n` elements; nothing happens when `n >= len`.
+    /// Traps with code 3 when `n` is negative.
+    pub fn truncate(v: &mut Self, n: int) {
+        if n < 0 {
+            out_of_bounds();
+        }
+        if n < v.len {
+            v.len = n;
+        }
+    }
+
+    pub fn clear(v: &mut Self) {
+        v.truncate(0);
+    }
+
+    /// Moves every element of `other` to the end, leaving `other` empty.
+    pub fn append(v: &mut Self, other: &mut Self) {
+        v.push_all(&other.buf[0..other.len]);
+        other.clear();
+    }
+
+    /// Moves every element of `other` to the end, consuming `other`.
+    pub fn extend(v: &mut Self, other: Self) {
+        v.push_all(&other.buf[0..other.len]);
+    }
+
+    /// Makes room for `n` more elements. Traps with code 3 when `n` is
+    /// negative.
+    pub fn reserve(v: &mut Self, n: int) {
+        if n < 0 {
+            out_of_bounds();
+        }
+        v.grow(v.len + n);
+    }
+
+    /// Makes the capacity the length.
+    pub fn shrink_to_fit(v: &mut Self) {
+        if v.capacity() != v.len {
+            v.rebuffer(v.len);
+        }
+    }
+
+    /// The elements, as a slice, consuming the vector. Copies nothing.
+    pub fn into_slice(v: Self): &mut [T] {
+        &mut v.buf[0..v.len]
+    }
+
+    /// Makes room for `needed` elements, growing to the largest of twice
+    /// the capacity, `needed` and 4.
+    fn grow(v: &mut Self, needed: int) {
+        let cap = v.capacity();
+        if needed > cap {
+            var new = cap * 2;
+            if needed > new {
+                new = needed;
+            }
+            if new < 4 {
+                new = 4;
+            }
+            v.rebuffer(new);
+        }
+    }
+
+    /// Moves the elements to a new buffer of exactly `cap` elements.
+    fn rebuffer(v: &mut Self, cap: int) {
+        let buf = allocn(cap);
+        move_elems(&mut buf[0..v.len], &v.buf[0..v.len]);
+        v.buf = buf;
+    }
+
+    /// Copies `items` to the end.
+    pub(package) fn push_all(v: &mut Self, items: &[T]) {
+        let len = v.len;
+        let count = items.len();
+        v.grow(len + count);
+        move_elems(&mut v.buf[len..+count], items);
+        v.len = len + count;
+    }
+}
+
+// Constructors that copy a value, so only for `Copy` element types.
+impl<T: type(Copy)> List(T) {
+    /// `n` copies of `x`, with room for exactly them. Traps with code 3
+    /// when `n` is negative.
+    pub fn filled(n: int, x: T): Self {
+        let buf = allocn(n);
+        if n > 0 {
+            buf[0] = x;
+        }
+        // The first `done` slots hold `x`. Each copy repeats them into the
+        // slots after them, doubling `done` until the last copy, which
+        // takes only what is left.
+        var done = 1;
+        while done < n {
+            var count = n - done;
+            if count > done {
+                count = done;
+            }
+            @copy(&mut buf[done..+count], &buf[0..count]);
+            done += count;
+        }
+        List(T) { buf: buf, len: n }
+    }
+}

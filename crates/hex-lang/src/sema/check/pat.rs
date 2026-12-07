@@ -5,10 +5,11 @@
 //! gives its pattern node. Matching a struct, variant or optional through a
 //! reference, `null` included, looks through the reference with a `Deref`
 //! node, and the bindings inside then bind by reference: `&` or `&mut` as
-//! the reference was. A union's payload is never bound by reference: through a
-//! reference, each binding inside the payload's pattern copies its part,
-//! and a binding whose type is `Move` is an error. A payload pattern that
-//! binds nothing only tests the payload.
+//! the reference was. A union's payload, and an optional's value, which is
+//! the payload of a union of `null` and the value, is never bound by
+//! reference: through a reference, each binding inside the payload's
+//! pattern copies its part, and a binding whose type is `Move` is an error.
+//! A payload pattern that binds nothing only tests the payload.
 
 use super::Checker;
 use crate::{
@@ -106,7 +107,14 @@ impl Checker<'_> {
                         inner_ty
                     }
                 };
-                TPatKind::Present(self.pattern_in(*inner, inner_ty, mode))
+                // An optional is a union of `null` and its value, so its
+                // value is copied or moved, never borrowed, as a union's
+                // payload is.
+                let node = self.pattern_in(*inner, inner_ty, BindMode::Value);
+                if mode != BindMode::Value {
+                    self.check_payload_bindings(node);
+                }
+                TPatKind::Present(node)
             }
         };
         self.pat_node(kind, expected, span)
@@ -129,6 +137,15 @@ impl Checker<'_> {
                 let local_ty = self.out[local].ty;
                 self.unify(span, local_ty, ty);
                 TPatKind::Bind { local, mode }
+            }
+            Some(PatRes::Const(def)) if !self.db.generics(def).params.is_empty() => {
+                let name = self
+                    .db
+                    .name(self.db.def(def).name.expect("constants are named"))
+                    .to_string();
+                let expected = self.db.generics(def).params.len();
+                self.error(span, SemaErrorKind::ParamConstWithoutArgs { name, expected });
+                TPatKind::Error
             }
             Some(PatRes::Const(def)) => match self.db.const_type(def) {
                 Some(ty) => {

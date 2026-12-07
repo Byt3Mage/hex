@@ -8,7 +8,7 @@
 //! each stored once. Reading a type never allocates, and equal parts have
 //! equal ids, so the derived equality on `TyKind` is equality of types.
 //!
-//! Types from the core library, such as `vec(T)` and `Ordering`, are
+//! Types from the core library, such as `List(T)` and `Ordering`, are
 //! ordinary `Named` types. The only built-in types are the primitives in
 //! `Prim`.
 //!
@@ -165,7 +165,7 @@ pub enum Field {
     Index(u32),
 }
 
-/// One argument of a named type: a type, as in `vec(int)`, or a value, as
+/// One argument of a named type: a type, as in `List(int)`, or a value, as
 /// in the `8` of `Grid(f32, 8)`. Values of `bool`, `char` and plain enums
 /// are stored as integers; the parameter's declared type says which.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -221,7 +221,7 @@ pub enum TyKind {
         ret: TyId,
     },
     /// A declared struct, union or enum applied to its arguments, such as
-    /// `vec(int)` or `Ordering`.
+    /// `List(int)` or `Ordering`.
     Named {
         def: DefId,
         args: List<Arg>,
@@ -638,6 +638,19 @@ impl Types {
     /// types skip any that do, because the error was already reported.
     pub fn contains_error(&self, ty: TyId) -> bool {
         self.contains(ty, TyId::ERROR)
+    }
+
+    /// Whether an inference variable appears anywhere in `ty`, including
+    /// `ty` itself.
+    pub fn contains_var(&self, ty: TyId) -> bool {
+        if matches!(self.kind(ty), TyKind::Var(..)) {
+            return true;
+        }
+        let mut found = false;
+        self.each_part(self.kind(ty), &mut |part| {
+            found = found || matches!(part, Arg::Ty(part) if self.contains_var(part))
+        });
+        found
     }
 
     /// Whether `target` appears anywhere in `ty`, including `ty` itself.

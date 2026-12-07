@@ -4,7 +4,8 @@
 //! binding pattern refers to, which loop each `break` and `continue`
 //! targets, and which locals each closure captures. Lookups fall back to
 //! the module scope from `DefMap`, then the package's dependencies by
-//! name, then the `core` prelude, then the compiler's built-in names. A
+//! name, then the `core` prelude (inside `core`, every name its root
+//! binds), then the compiler's built-in names. A
 //! path may also start with `package`, the package's root module, or
 //! `super`, the parent module (see `PathRoot`).
 
@@ -69,7 +70,7 @@ pub(crate) fn resolve_def(db: &mut Db, def: DefId) -> Rc<DefResolution> {
     let map = db.def_map(data.package);
     let core = db.core_package();
     let prelude_root = db.package_items(core).root;
-    let prelude = (data.package != core).then(|| db.def_map(core));
+    let prelude = db.def_map(core);
     let deps = super::imports::dependencies(db, data.package);
     let roots = PathRoots::new(db);
     let mut resolver = Resolver {
@@ -112,7 +113,7 @@ struct Resolver<'db> {
     deps: Vec<(Symbol, DefId)>,
     roots: PathRoots,
     /// The root scope of `core`, when resolving outside `core`.
-    prelude: Option<Rc<DefMap>>,
+    prelude: Rc<DefMap>,
     prelude_root: DefId,
     frames: Vec<Frame>,
     /// Enclosing loops, innermost last: each loop's label and expression.
@@ -212,8 +213,9 @@ impl Resolver<'_> {
     }
 
     /// Looks `name` up in the block scopes around the definition, its
-    /// module, the package's dependencies and the prelude: the `pub` items
-    /// at the root of `core`, then the names built into the compiler.
+    /// module, the package's dependencies and the prelude: the names bound
+    /// at the root of `core` (the `pub` ones outside `core`), then the
+    /// names built into the compiler.
     fn lookup_outer(&self, name: Symbol) -> Option<Res> {
         let mut scope = self.data.scope;
         loop {
@@ -236,10 +238,11 @@ impl Resolver<'_> {
         if let Some(&(_, root)) = self.deps.iter().find(|(dep, _)| *dep == name) {
             return Some(Res::Def(root));
         }
-        if let Some(prelude) = &self.prelude
-            && let Some(binding) = prelude.modules[&self.prelude_root].names.get(&name)
-            && binding.vis == Visibility::Pub
-            && self.db.def(binding.def).package == prelude.package
+        // Every module of `core` sees all of its root's names, private
+        // ones too; other packages see the `pub` ones.
+        if let Some(binding) = self.prelude.modules[&self.prelude_root].names.get(&name)
+            && ((binding.vis == Visibility::Pub) || (self.data.package == self.prelude.package))
+            && self.db.def(binding.def).package == self.prelude.package
         {
             return Some(Res::Def(binding.def));
         }
@@ -360,6 +363,12 @@ impl Resolver<'_> {
                 self.all(ast, ast.list(decl.preds));
             }
             ItemKind::Const(decl) => {
+                // A constant's own parameters come after any of its impl's
+                // or trait's, which the checker rejects.
+                self.push_generics(def, ast.list(decl.params).iter().map(|p| p.name));
+                for param in ast.list(decl.params) {
+                    self.expr(ast, param.ty);
+                }
                 self.opt(ast, decl.ty);
                 self.opt(ast, decl.value);
             }
@@ -414,7 +423,7 @@ impl Resolver<'_> {
                     let bindings = self.pattern_bindings(ast, pat);
                     self.add_locals(bindings);
                 }
-                StmtKind::Expr { expr, .. } => self.expr(ast, expr),
+                StmtKind::Expr { expr, .. } | StmtKind::Defer(expr) => self.expr(ast, expr),
                 StmtKind::Item(_) => {}
             }
         }

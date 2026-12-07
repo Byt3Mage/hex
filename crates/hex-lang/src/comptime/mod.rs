@@ -19,7 +19,7 @@
 //! - `unroll` splits a computed value into the items a `comptime for`
 //!   visits (`items`);
 //! - `intrinsics` runs the compiler's own operations, through the table
-//!   in `tables::intrinsics`, with `vec` for `vec`, `string` and `str`.
+//!   in `tables::intrinsics`.
 //!
 //! `const_eval` computes one `const` item, or any instance computed on its
 //! own, for the query of that name; `const_in_type` reads one as an
@@ -27,8 +27,9 @@
 //! value into a comptime argument.
 //!
 //! What cannot run at compile time is refused with an error that names it:
-//! a `#[host]` function, a raw pointer, and any intrinsic without a row in
-//! the table.
+//! a `#[native]` or `#[syscall]` function other than the runtime's output
+//! and float text, a raw pointer, and any intrinsic without a row in the
+//! table.
 
 mod arith;
 mod constants;
@@ -51,7 +52,10 @@ mod tests;
 #[cfg(test)]
 mod type_tests;
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    hash::BuildHasherDefault,
+};
 
 use errors::{ComptimeError, ComptimeErrorKind};
 use memory::{Address, Memory, ObjectKind, ObjectTy, word};
@@ -66,8 +70,11 @@ use crate::{
     reflect::{InfoId, Reflection},
     resolve::{DefId, DefKind},
     sema::{
+        display,
+        errors::SemaErrorKind,
         items,
         poly::Poly,
+        traits,
         ty::{Arg, List, TyId},
     },
     source::FileId,
@@ -110,6 +117,10 @@ pub enum ConstError {
 /// The value of a constant, or why it has none.
 pub type ConstResult = Result<Static, ConstError>;
 
+/// The Fx hash, for the per-call lookups by instance, which see the same
+/// few keys over and over.
+type Fx = BuildHasherDefault<crate::sema::intern::FxHasher>;
+
 /// One evaluation's memory and everything built in it.
 pub struct Machine<'db> {
     db: &'db mut Db,
@@ -121,6 +132,11 @@ pub struct Machine<'db> {
     strings: HashMap<Symbol, Address>,
     /// The constants loaded into memory, by instance.
     loaded: HashMap<InstanceId, Address>,
+    /// The instances `refuse_unchecked` let run. The queries active while
+    /// the machine runs do not change, so neither does its answer.
+    runnable: HashSet<InstanceId, Fx>,
+    /// The plan of each instance called so far.
+    plans: HashMap<InstanceId, std::rc::Rc<exec::Plan>, Fx>,
     vtables: HashMap<(TyId, TyId), Address>,
     reflection: Reflection,
     infos: HashMap<InfoId, Address>,
@@ -150,6 +166,8 @@ impl<'db> Machine<'db> {
             function_ids: HashMap::new(),
             strings: HashMap::new(),
             loaded: HashMap::new(),
+            runnable: HashSet::default(),
+            plans: HashMap::default(),
             vtables: HashMap::new(),
             reflection: Reflection::default(),
             infos: HashMap::new(),
@@ -243,12 +261,39 @@ pub enum TypeValue {
 /// The type the instance `id` gives: a type function applied to its
 /// comptime arguments, or a constant of type `type`.
 pub fn type_value(db: &mut Db, id: InstanceId) -> TypeValue {
-    match &*db.const_eval(id) {
-        Ok(value) => TypeValue::Type(TyId::from_index(word(&value.objects[0].bytes) as u32)),
+    let computed = db.const_eval(id);
+    match &*computed {
+        Ok(value) => {
+            let ty = TyId::from_index(word(&value.objects[0].bytes) as u32);
+            match unmet_bound(db, id, ty) {
+                Some(diagnostic) => TypeValue::Failed(Some(diagnostic)),
+                None => TypeValue::Type(ty),
+            }
+        }
         Err(ConstError::Error(diagnostic)) => TypeValue::Failed(Some(diagnostic.clone())),
         Err(ConstError::Cycle) => TypeValue::Cycle,
         Err(ConstError::Reported) => TypeValue::Failed(None),
     }
+}
+
+/// The first bound of the declared type of the instance `id`, a type
+/// function or constant whose value `ty` was computed, that `ty` does not
+/// satisfy, as an error at the item's name. A type written directly as the
+/// value was checked against the bounds with the item's body.
+fn unmet_bound(db: &mut Db, id: InstanceId, ty: TyId) -> Option<Diagnostic> {
+    let instance = db.instances.get(id);
+    let Item::Def(def) = instance.item else { return None };
+    let bounds = items::call_bounds(db, def, instance.args);
+    for i in 0..bounds.len() {
+        let bound = db.types.trait_ref(db.types.at(bounds, i));
+        if traits::satisfies(db, bound, ty) == Some(false) {
+            let (shown, bound) = (display::show(db, ty), display::show_trait(db, bound));
+            let kind = SemaErrorKind::Unsatisfied { ty: shown, bound };
+            let (file, span) = (db.def(def).file, db.def(def).name_span);
+            return Some(Diagnostic::sema(file, span, kind));
+        }
+    }
+    None
 }
 
 /// The type the type function `def` gives for `args`, once no argument

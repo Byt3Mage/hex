@@ -254,6 +254,12 @@ impl Lowerer<'_> {
             (IntrinsicOp::Len, [Operand::Copy(reference) | Operand::Move(reference)], _) => {
                 Rvalue::Len(self.project(*reference, crate::mir::Proj::Deref))
             }
+            (IntrinsicOp::Element { mutable }, [Operand::Copy(slice) | Operand::Move(slice), index], _) => {
+                let items = self.project(*slice, crate::mir::Proj::Deref);
+                let at = self.b.index_local(self.db, index.clone());
+                let place = self.project(items, crate::mir::Proj::Index(at));
+                Rvalue::Ref { mutable, place }
+            }
             (IntrinsicOp::Trap(trap), [], _) => {
                 self.b.terminate(crate::mir::stmt::Terminator::Trap(trap));
                 return;
@@ -268,7 +274,7 @@ impl Lowerer<'_> {
     // Functions as values
 
     /// A function or trait method used as a value of `fn` type. A function
-    /// the compiler supplies, such as `vec::len` or `Add::add` on `int`,
+    /// the compiler supplies, such as `List::len` or `Add::add` on `int`,
     /// gets a body that performs the operation on its arguments (see
     /// `Lowerer::supplied_body`), so it can be a value like any other.
     pub(super) fn function_value(&mut self, callee: &ThirCallee) -> Operand {

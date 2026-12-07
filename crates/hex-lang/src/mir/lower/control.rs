@@ -97,8 +97,16 @@ impl Lowerer<'_> {
             Some(_) => self.b.body.add_block(),
             None => head,
         };
-        self.loops
-            .insert(id, LoopScope { break_to: exit, continue_to: step, value: *dest });
+        let defers = self.defers.len();
+        self.loops.insert(
+            id,
+            LoopScope {
+                break_to: exit,
+                continue_to: step,
+                value: *dest,
+                defers,
+            },
+        );
         self.b.goto(head);
         self.effect(body);
         if let Some(next) = next {
@@ -125,12 +133,14 @@ impl Lowerer<'_> {
                 }
             }
         }
+        self.run_defers(scope.defers);
         self.b.terminate(Terminator::Goto(scope.break_to));
     }
 
     pub(super) fn continue_into(&mut self, id: LoopId) {
-        let next = self.loops[&id].continue_to;
-        self.b.terminate(Terminator::Goto(next));
+        let scope = self.loops[&id];
+        self.run_defers(scope.defers);
+        self.b.terminate(Terminator::Goto(scope.continue_to));
     }
 
     pub(super) fn return_into(&mut self, value: Option<TExprId>) {
@@ -139,7 +149,23 @@ impl Lowerer<'_> {
             Some(value) => self.expr_into(&ret, value),
             None => self.assign_void(&ret),
         }
+        self.run_defers(0);
         self.b.terminate(Terminator::Return);
+    }
+
+    /// Lowers the pending `defer`s after the first `keep`, last first, for
+    /// an exit that leaves their blocks. They stay pending for the other
+    /// exits; each block drops its own when it ends.
+    pub(super) fn run_defers(&mut self, keep: usize) {
+        for index in (keep..self.defers.len()).rev() {
+            let deferred = self.defers[index];
+            // While a deferred expression runs, its own `defer` and those
+            // after it are no longer pending.
+            let rest = self.defers.split_off(index);
+            self.b.span = self.thir[deferred].span;
+            self.effect(deferred);
+            self.defers.extend(rest);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -197,6 +223,7 @@ impl Lowerer<'_> {
         };
         let call = Rvalue::Call(Callee::Fn(from_residual), Box::new([residual]));
         self.b.assign(Place::local(Local::RETURN), call);
+        self.run_defers(0);
         self.b.terminate(Terminator::Return);
         self.b.switch_to(proceeds);
         let (value, _) = self.payload(&flow, proceed);

@@ -4,7 +4,7 @@
 use core::ops::Range;
 
 use crate::{
-    FnType, Function, FunctionId, ImportId, Module, RawModule, Reg, RelocTarget,
+    FnType, Function, FunctionId, ImportId, Module, RawModule, Reg, RelocTarget, SyscallId,
     instruction::{Instruction, Opcode, inst},
 };
 
@@ -18,6 +18,9 @@ pub enum VerifyErrorKind {
 
     #[error("module has {0} imports; ids must fit in ImportId")]
     TooManyImports(usize),
+
+    #[error("module has {0} syscalls; ids must fit in SyscallId")]
+    TooManySyscalls(usize),
 
     #[error("bytecode functions must start at pc 0 and appear in id order with increasing entry pcs")]
     FunctionLayout,
@@ -45,6 +48,12 @@ pub enum VerifyErrorKind {
 
     #[error("import id {0} does not exist")]
     Import(ImportId),
+
+    #[error("syscall id {0} does not exist")]
+    Syscall(SyscallId),
+
+    #[error("SYSCALL passes other register counts than syscall {0}'s table entry")]
+    SyscallCounts(SyscallId),
 
     #[error("target {0} is not an instruction start in this function")]
     Target(usize),
@@ -140,6 +149,9 @@ enum Form {
     CallR,
     /// Register a, bx = function id: FREF.
     FRef,
+    /// a = window base, b = argument count, c = return count, then one
+    /// syscall-table index word: SYSCALL.
+    Syscall,
 }
 
 fn form_of(op: Opcode) -> Option<Form> {
@@ -246,6 +258,7 @@ fn form_of(op: Opcode) -> Option<Form> {
         Opcode::CALL | Opcode::TCALL => Call,
         Opcode::CALLR | Opcode::TCALLR => CallR,
         Opcode::FREF => FRef,
+        Opcode::SYSCALL => Syscall,
 
         _ => return Option::None,
     })
@@ -256,7 +269,7 @@ fn form_of(op: Opcode) -> Option<Form> {
 fn width(form: Form, i: Instruction) -> usize {
     match form {
         Form::ABK | Form::AK => 3,
-        Form::CmpBranch | Form::AData => 2,
+        Form::CmpBranch | Form::AData | Form::Syscall => 2,
         Form::Table => 2 + (inst::bx(i) as usize),
         _ => 1,
     }
@@ -314,7 +327,9 @@ fn verify_parts(raw: &RawModule<'_>, scratch: &mut [u32]) -> Result<(), VerifyEr
     if raw.imports.len() > ((ImportId::MAX as usize) + 1) {
         return fail(None, None, VerifyErrorKind::TooManyImports(raw.imports.len()));
     }
-
+    if raw.syscalls.len() > ((SyscallId::MAX as usize) + 1) {
+        return fail(None, None, VerifyErrorKind::TooManySyscalls(raw.syscalls.len()));
+    }
     if u32::try_from(raw.data.len()).is_err() {
         return fail(None, None, VerifyErrorKind::DataTooLarge(raw.data.len()));
     }
@@ -362,7 +377,7 @@ fn verify_parts(raw: &RawModule<'_>, scratch: &mut [u32]) -> Result<(), VerifyEr
                     return fail(Some(id), None, VerifyErrorKind::Import(import));
                 }
             }
-            FnType::Host { .. } | FnType::Native { .. } => {}
+            FnType::Native { .. } => {}
         }
     }
 
@@ -481,6 +496,23 @@ fn verify_body(
                 let callee = inst::bx(i) as usize;
                 if callee >= raw.functions.len() {
                     return fail(fid, Some(pc), VerifyErrorKind::Function(callee));
+                }
+            }
+            Form::Syscall => {
+                let window = b.max(c);
+                if ((a as usize) + (window as usize)) > (nreg as usize) {
+                    return fail(
+                        fid,
+                        Some(pc),
+                        VerifyErrorKind::CallWindow { base: a, narg: window, nreg },
+                    );
+                }
+                let index = code[pc + 1];
+                let Some(entry) = raw.syscalls.get(index as usize) else {
+                    return fail(fid, Some(pc), VerifyErrorKind::Syscall(index));
+                };
+                if (entry.narg != b) || (entry.nret != c) {
+                    return fail(fid, Some(pc), VerifyErrorKind::SyscallCounts(index));
                 }
             }
         }

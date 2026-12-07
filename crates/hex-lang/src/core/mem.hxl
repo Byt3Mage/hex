@@ -1,0 +1,39 @@
+// What `List`, `String`, `str`, the map and the iterators are built on.
+// None of these is `pub`.
+
+/// `n` values of `T` on the heap, every byte zero, or an empty slice that
+/// allocates nothing when `n` is 0. Traps with code 3 when `n` is
+/// negative, and with code 5 when memory runs out after a collection.
+#[intrinsic(allocn)] pub(package) fn allocn<T>(n: int): &mut [T];
+
+/// The value at `p`, moved out without changing its bytes: `p`'s place
+/// must then be treated as moved out.
+#[intrinsic(read)] pub(package) fn read<T>(p: &T): T;
+
+/// The bytes of `x` as a `U`. `T` and `U` must have the same layout: the
+/// same scalars, of the same widths, at the same offsets.
+#[intrinsic(bitcast)] pub(package) fn bitcast<T, U>(x: T): U;
+
+/// Moves every element of `src` into `dst`, which may overlap it, as
+/// `@copy` copies them: the elements of `src` are then moved out, and must
+/// not be read again. Traps with code 3 unless the two have the same
+/// length. Any `T`.
+#[intrinsic(copy)] pub(package) fn move_elems<T>(dst: &mut [T], src: &[T]);
+
+/// `&s[i]`, without the bounds check: `i` must be in `0..s.len()`.
+#[intrinsic(get_unchecked)] pub(package) fn get_unchecked<T>(s: &[T], i: int): &T;
+
+/// `&mut s[i]`, without the bounds check: `i` must be in `0..s.len()`.
+#[intrinsic(get_unchecked_mut)] pub(package) fn get_unchecked_mut<T>(s: &mut [T], i: int): &mut T;
+
+/// Traps with code 1: a value past its type's range.
+#[intrinsic(overflow)] pub(package) fn overflow(): never;
+
+/// Traps with code 3: an index or count out of range.
+#[intrinsic(out_of_bounds)] pub(package) fn out_of_bounds(): never;
+
+/// Traps with code 4: a string cut off a character boundary.
+#[intrinsic(char_boundary)] pub(package) fn char_boundary(): never;
+
+/// Traps with code 7: a map indexed with a key it does not hold.
+#[intrinsic(missing_key)] pub(package) fn missing_key(): never;

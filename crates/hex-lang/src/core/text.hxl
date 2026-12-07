@@ -1,0 +1,246 @@
+// Text. `String` is a `List(u8)` that always holds valid UTF-8; `str` is
+// valid UTF-8 behind a reference; `char` is a Unicode scalar value.
+
+pub struct String { bytes: List(u8) }
+
+impl Move for String {}
+
+/// `it.collect()` into a string: the characters pushed in order.
+impl Collect(char) for String {
+    fn add(s: &mut Self, c: char) { s.push(c) }
+}
+
+impl String {
+    pub fn new(): Self {
+        String { bytes: List::new() }
+    }
+
+    /// An empty string with room for `n` bytes. Traps with code 3 when `n`
+    /// is negative.
+    pub fn with_capacity(n: int): Self {
+        String { bytes: List::with_capacity(n) }
+    }
+
+    pub fn from(s: &str): Self {
+        var bytes: List(u8) = List::with_capacity(s.len());
+        bytes.push_all(s.as_bytes());
+        String { bytes: bytes }
+    }
+
+    /// `null` when the bytes are not valid UTF-8.
+    pub fn from_utf8(b: List(u8)): ?Self {
+        if not utf8_valid(&b.buf[0..b.len]) {
+            return null;
+        }
+        String { bytes: b }
+    }
+
+    /// The length in bytes.
+    pub fn len(s: &Self): int {
+        s.bytes.len
+    }
+
+    pub fn as_str(s: &Self): &str {
+        str_unchecked(&s.bytes.buf[0..s.bytes.len])
+    }
+
+    pub fn as_bytes(s: &Self): &[u8] {
+        &s.bytes.buf[0..s.bytes.len]
+    }
+
+    pub fn into_bytes(s: Self): List(u8) {
+        s.bytes
+    }
+
+    /// Appends `c`, encoded as UTF-8.
+    pub fn push(s: &mut Self, c: char) {
+        let c = c as u32;
+        if c < 0x80 {
+            s.bytes.push(c as u8);
+        } else if c < 0x800 {
+            s.bytes.push((0xC0 | (c >> 6)) as u8);
+            s.bytes.push((0x80 | (c & 0x3F)) as u8);
+        } else if c < 0x10000 {
+            s.bytes.push((0xE0 | (c >> 12)) as u8);
+            s.bytes.push((0x80 | ((c >> 6) & 0x3F)) as u8);
+            s.bytes.push((0x80 | (c & 0x3F)) as u8);
+        } else {
+            s.bytes.push((0xF0 | (c >> 18)) as u8);
+            s.bytes.push((0x80 | ((c >> 12) & 0x3F)) as u8);
+            s.bytes.push((0x80 | ((c >> 6) & 0x3F)) as u8);
+            s.bytes.push((0x80 | (c & 0x3F)) as u8);
+        }
+    }
+
+    pub fn push_str(s: &mut Self, t: &str) {
+        s.bytes.push_all(t.as_bytes());
+    }
+
+    pub fn clear(s: &mut Self) {
+        s.bytes.clear();
+    }
+
+    /// Keeps the first `n` bytes; nothing happens when `n >= len`. Traps
+    /// with code 3 when `n` is negative, and with code 4 when `n` is not on
+    /// a character boundary.
+    pub fn truncate(s: &mut Self, n: int) {
+        if n < 0 {
+            out_of_bounds();
+        }
+        if n < s.bytes.len {
+            // A UTF-8 continuation byte is `0b10xx_xxxx`.
+            if (s.bytes.buf[n] & 0xC0) == 0x80 {
+                char_boundary();
+            }
+            s.bytes.len = n;
+        }
+    }
+}
+
+/// The text, as a `str`. A `String` has no `DerefMut`: writing to its bytes
+/// could break the UTF-8.
+impl Deref for String {
+    const Target: type = str;
+
+    fn deref(s: &Self): &str {
+        s.as_str()
+    }
+}
+
+impl Debug for String {
+    fn debug(s: &Self, out: &mut Formatter) {
+        out.debug_part(s.as_str());
+    }
+}
+
+impl str {
+    /// The length in bytes.
+    pub fn len(s: &Self): int {
+        s.as_bytes().len()
+    }
+
+    pub fn as_bytes(s: &Self): &[u8] {
+        bitcast(s)
+    }
+
+    /// `null` when the bytes are not valid UTF-8.
+    pub fn from_utf8(b: &[u8]): ?&str {
+        if not utf8_valid(b) {
+            return null;
+        }
+        str_unchecked(b)
+    }
+
+    /// The characters, in order.
+    pub fn chars(s: &Self): Chars {
+        Chars { bytes: s.as_bytes(), at: 0 }
+    }
+}
+
+/// The characters of a `str`, decoded from its bytes in order. The bytes
+/// are valid UTF-8, so a lead byte says how many continuation bytes
+/// follow it, and they are there.
+pub struct Chars { bytes: &[u8], at: int }
+
+impl Iterator for Chars {
+    const Item: type = char;
+
+    fn next(it: &mut Self): ?char {
+        let b = it.bytes;
+        let i = it.at;
+        if i >= b.len() {
+            return null;
+        }
+        let lead = b[i] as u32;
+        // The lead byte's own bits, then six from each continuation byte.
+        var c = lead;
+        var n = 1;
+        if lead >= 0xF0 {
+            c = ((lead & 0x07) << 18) | (((b[i + 1] as u32) & 0x3F) << 12)
+                | (((b[i + 2] as u32) & 0x3F) << 6) | ((b[i + 3] as u32) & 0x3F);
+            n = 4;
+        } else if lead >= 0xE0 {
+            c = ((lead & 0x0F) << 12) | (((b[i + 1] as u32) & 0x3F) << 6) | ((b[i + 2] as u32) & 0x3F);
+            n = 3;
+        } else if lead >= 0xC0 {
+            c = ((lead & 0x1F) << 6) | ((b[i + 1] as u32) & 0x3F);
+            n = 2;
+        }
+        it.at = i + n;
+        let ch: char = bitcast(c);
+        ch
+    }
+}
+
+/// Whether `b` is valid UTF-8: no overlong forms, no surrogates and nothing
+/// past U+10FFFF.
+pub(package) fn utf8_valid(b: &[u8]): bool {
+    let n = b.len();
+    var i = 0;
+    while i < n {
+        let first = b[i];
+        if first < 0x80 {
+            i += 1;
+            continue;
+        }
+        // The sequence's length, and the range its second byte must lie
+        // in, which rules out the overlong forms, the surrogates and the
+        // code points past U+10FFFF.
+        var len = 0;
+        var lo: u8 = 0x80;
+        var hi: u8 = 0xBF;
+        if (first >= 0xC2) and (first <= 0xDF) {
+            len = 2;
+        } else if first == 0xE0 {
+            len = 3;
+            lo = 0xA0;
+        } else if first == 0xED {
+            len = 3;
+            hi = 0x9F;
+        } else if (first >= 0xE1) and (first <= 0xEF) {
+            len = 3;
+        } else if first == 0xF0 {
+            len = 4;
+            lo = 0x90;
+        } else if first == 0xF4 {
+            len = 4;
+            hi = 0x8F;
+        } else if (first >= 0xF1) and (first <= 0xF3) {
+            len = 4;
+        } else {
+            return false;
+        }
+        if (i + len) > n {
+            return false;
+        }
+        if (b[i + 1] < lo) or (b[i + 1] > hi) {
+            return false;
+        }
+        var k = 2;
+        while k < len {
+            if (b[i + k] & 0xC0) != 0x80 {
+                return false;
+            }
+            k += 1;
+        }
+        i += len;
+    }
+    true
+}
+
+/// `b` as text. `b` must be valid UTF-8.
+pub(package) fn str_unchecked(b: &[u8]): &str {
+    bitcast(b)
+}
+
+impl char {
+    /// The character with code point `c`, or `null` when `c` is not a
+    /// Unicode scalar value: above `0x10FFFF`, or a surrogate.
+    pub fn from_u32(c: u32): ?char {
+        if (c > 0x10FFFF) or ((c >= 0xD800) and (c <= 0xDFFF)) {
+            return null;
+        }
+        let ch: char = bitcast(c);
+        ch
+    }
+}

@@ -204,6 +204,9 @@ macro_rules! tt {
     (catch) => {
         $crate::syntax::token::TokenKind::Catch
     };
+    (defer) => {
+        $crate::syntax::token::TokenKind::Defer
+    };
     (comptime) => {
         $crate::syntax::token::TokenKind::Comptime
     };
@@ -384,6 +387,7 @@ pub enum TokenKind {
     Static,
     Try,
     Catch,
+    Defer,
     Underscore,
 
     // Delimiters
@@ -499,6 +503,7 @@ impl TokenKind {
                 | tt![static]
                 | tt![try]
                 | tt![catch]
+                | tt![defer]
         )
     }
 
@@ -554,6 +559,7 @@ impl TokenKind {
             tt![static] => "`static`",
             tt![try] => "`try`",
             tt![catch] => "`catch`",
+            tt![defer] => "`defer`",
             tt![_] => "`_`",
             tt!['('] => "`(`",
             tt![')'] => "`)`",
@@ -663,6 +669,7 @@ pub fn keyword(text: &str) -> Option<TokenKind> {
         "static" => tt![static],
         "try" => tt![try],
         "catch" => tt![catch],
+        "defer" => tt![defer],
         _ => return None,
     };
     Some(kind)
@@ -751,6 +758,7 @@ mod tests {
         ("static", tt![static]),
         ("try", tt![try]),
         ("catch", tt![catch]),
+        ("defer", tt![defer]),
     ];
 
     #[test]

@@ -20,15 +20,26 @@ use crate::{
         body::{BlockId, Body},
         instance::{self, Instance, Item},
         operand::Operand,
-        stmt::{Stmt, Terminator},
+        place::{Base, Proj},
+        stmt::{Rvalue, Stmt, Terminator},
     },
     resolve::DefKind,
+    sema::tables::attributes::ForeignKind,
 };
 
 /// One running call: its body and an object per local.
 pub(super) struct Frame {
     pub body: Rc<Body>,
     pub locals: Box<[ObjectId]>,
+}
+
+/// What every call of one instance needs, worked out at its first: its
+/// body, the size of each local, and whether each local's address is ever
+/// taken, so its object is kept after the call, which may still hold it.
+pub(super) struct Plan {
+    body: Rc<Body>,
+    sizes: Box<[u64]>,
+    kept: Box<[bool]>,
 }
 
 impl Frame {
@@ -45,7 +56,9 @@ const STACK_GROWTH: usize = 4 << 20;
 impl Machine<'_> {
     /// Runs `instance` with `args` and gives the bytes of its result.
     pub(super) fn run(&mut self, instance: InstanceId, args: Vec<Vec<u8>>) -> Result<Vec<u8>, ComptimeError> {
-        self.refuse_host(instance)?;
+        if let Some(result) = self.foreign(instance, &args) {
+            return result;
+        }
         self.refuse_unchecked(instance)?;
         if self.depth == self.depth_limit {
             return self.fail(ComptimeErrorKind::DepthLimit { limit: self.depth_limit });
@@ -59,31 +72,46 @@ impl Machine<'_> {
         result
     }
 
-    /// A `#[host]` function has no body to run: the embedder supplies it.
-    fn refuse_host(&mut self, instance: InstanceId) -> Result<(), ComptimeError> {
-        let Item::Def(def) = self.db.instances.get(instance).item else { return Ok(()) };
-        if (self.db.def(def).kind == DefKind::Fn) && self.db.fn_sig(def).attrs.host {
-            let name = crate::sema::display::def_name(self.db, def);
-            return self.fail(ComptimeErrorKind::NotAtCompileTime { what: format!("the host function `{name}`") });
-        }
-        Ok(())
+    /// A `#[native]` or `#[syscall]` function has no body: the runtime's
+    /// own ones in `core` that the compiler implements run here
+    /// (`tables::intrinsics::foreign`), and every other is refused. `None`
+    /// for an instance with a body.
+    fn foreign(&mut self, instance: InstanceId, args: &[Vec<u8>]) -> Option<Result<Vec<u8>, ComptimeError>> {
+        let (kind, def) = crate::mir::mono::foreign(self.db, instance)?;
+        let found = self.db.core_name(def).and_then(super::tables::intrinsics::foreign);
+        let Some(run) = found else {
+            let kind = match kind {
+                ForeignKind::Native => "native",
+                ForeignKind::Syscall => "syscall",
+            };
+            let what = format!("the {kind} `{}`", crate::sema::items::path(self.db, def));
+            return Some(self.fail(ComptimeErrorKind::NotAtCompileTime { what }));
+        };
+        let (tys, ret) = crate::mir::instance::signature(self.db, instance);
+        Some(run(
+            self,
+            super::tables::intrinsics::Call { args: args.to_vec(), tys: tys.into_vec(), ret },
+        ))
     }
 
     /// A body is run only once it is checked and its checks passed. One
     /// still being checked or lowered further up is the evaluation's own
     /// caller: the value depends on itself. One with errors, from name
-    /// resolution or from checking, cannot be lowered; its errors are
+    /// resolution, parsing or checking, cannot be lowered; its errors are
     /// reported where they are. An instance that
     /// fails for its own arguments (`instance::check`) is refused with
     /// the first of its problems, since nothing else reports it.
     fn refuse_unchecked(&mut self, instance: InstanceId) -> Result<(), ComptimeError> {
+        if self.runnable.contains(&instance) {
+            return Ok(());
+        }
         let data = self.db.instances.get(instance);
         let Some(owner) = data.owner() else { return Ok(()) };
         match data.item {
             // Checked on its own, apart from the body that holds it, which
             // may be the one being checked.
             Item::Comptime(key) => {
-                if !self.db.typed_comptime(key).diagnostics.is_empty() {
+                if self.db.typed_comptime(key).has_errors() {
                     return self.fail(ComptimeErrorKind::Broken);
                 }
                 if self.db.is_active(QueryFrame::TypedInstance(instance)) {
@@ -108,10 +136,9 @@ impl Machine<'_> {
                 let broken = unresolved
                     || match self.db.def(owner).kind {
                         DefKind::Fn => {
-                            !self.db.fn_sig(owner).diagnostics.is_empty()
-                                || !self.db.typed_body(owner).diagnostics.is_empty()
+                            !self.db.fn_sig(owner).diagnostics.is_empty() || self.db.typed_body(owner).has_errors()
                         }
-                        _ => !self.db.typed_body(owner).diagnostics.is_empty(),
+                        _ => self.db.typed_body(owner).has_errors(),
                     };
                 if broken {
                     return self.fail(ComptimeErrorKind::Broken);
@@ -130,22 +157,50 @@ impl Machine<'_> {
                 };
                 self.fail(ComptimeErrorKind::BadInstance { instance: shown, reason })
             }
-            None => Ok(()),
+            None => {
+                self.runnable.insert(instance);
+                Ok(())
+            }
         }
     }
 
-    fn run_body(&mut self, instance: InstanceId, args: Vec<Vec<u8>>) -> Result<Vec<u8>, ComptimeError> {
+    /// The plan of `instance`'s calls, made at its first.
+    fn plan(&mut self, instance: InstanceId) -> Rc<Plan> {
+        if let Some(plan) = self.plans.get(&instance) {
+            return plan.clone();
+        }
         let body = self.db.mir_body(instance);
+        let sizes = body.locals.iter().map(|decl| self.size(decl.ty)).collect();
+        // A local's address is taken only by `&` and `&x[a..b]` on a place
+        // held in it, rather than reached through a reference.
+        let mut kept = vec![false; body.locals.len()].into_boxed_slice();
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                let Stmt::Assign(_, Rvalue::Ref { place, .. } | Rvalue::SubSlice { place, .. }) = stmt else {
+                    continue;
+                };
+                if let Base::Local(local) = place.base
+                    && !body.projs(*place).contains(&Proj::Deref)
+                {
+                    kept[local.index()] = true;
+                }
+            }
+        }
+        let plan = Rc::new(Plan { body, sizes, kept });
+        self.plans.insert(instance, plan.clone());
+        plan
+    }
+
+    fn run_body(&mut self, instance: InstanceId, args: Vec<Vec<u8>>) -> Result<Vec<u8>, ComptimeError> {
+        let plan = self.plan(instance);
         let file = match self.db.instances.get(instance).item {
             Item::Comptime(key) => Some(self.db.def(key.owner).file),
             _ => self.db.instances.get(instance).owner().map(|def| self.db.def(def).file),
         };
-        let mut locals = Vec::with_capacity(body.locals.len());
-        for decl in &body.locals {
-            let size = self.size(decl.ty);
-            locals.push(self.memory.alloc(size, ObjectKind::Local, ObjectTy::Value(decl.ty)));
-        }
-        let frame = Frame { body, locals: locals.into() };
+        let locals = (plan.body.locals.iter().zip(&plan.sizes))
+            .map(|(decl, &size)| self.memory.alloc(size, ObjectKind::Local, ObjectTy::Value(decl.ty)))
+            .collect();
+        let frame = Frame { body: plan.body.clone(), locals };
         for (index, arg) in args.iter().enumerate() {
             let at = frame.local(index + 1);
             self.memory.write(at, arg);
@@ -167,8 +222,15 @@ impl Machine<'_> {
             }
         }
         self.at = saved;
-        let size = self.size(frame.body.locals[0].ty);
-        Ok(self.memory.read(frame.local(0), size).to_vec())
+        let result = self.memory.read(frame.local(0), plan.sizes[0]).to_vec();
+        // A local whose address does not outlive the call is never read
+        // again, so its object is made over for a later call's local.
+        for (&local, &kept) in frame.locals.iter().zip(&plan.kept) {
+            if !kept {
+                self.memory.release(local);
+            }
+        }
+        Ok(result)
     }
 
     /// Counts one statement or terminator against the limit.

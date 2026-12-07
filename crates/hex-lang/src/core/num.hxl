@@ -1,0 +1,23 @@
+// Numbers: the float conversions, and the compiler's `Int` and `Float`
+// traits.
+
+impl f32 {
+    /// The IEEE 754 bits of the value.
+    pub fn to_bits(x: Self): u32 {
+        bitcast(x)
+    }
+}
+
+impl f64 {
+    /// The IEEE 754 bits of the value.
+    pub fn to_bits(x: Self): u64 {
+        bitcast(x)
+    }
+}
+
+/// The integer types. Implemented by the compiler for every integer
+/// primitive.
+pub(package) trait Int {} // It cannot be implemented here.
+
+/// The float types. Implemented by the compiler for `f32` and `f64`.
+pub(package) trait Float {} // It cannot be implemented here.
