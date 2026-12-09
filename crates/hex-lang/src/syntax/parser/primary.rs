@@ -31,9 +31,16 @@ impl Parser<'_> {
         })
     }
 
-    /// Speculatively parses `<args>` followed by `(`. On failure the parser is
-    /// rewound and `<` is left to be a comparison.
-    pub(super) fn try_inferred_args(&mut self) -> Option<List<ExprId>> {
+    /// Speculatively parses `<args>` after `base`, when what follows the `>`
+    /// makes them explicit inference arguments: a `(`, which starts the
+    /// call they belong to, or, after a name or a path, a token that ends
+    /// or continues an expression and never starts one (`ends_value`), so
+    /// the `<` cannot be a comparison of a valid program. Comparisons do not
+    /// chain, so `f < a > b` is never one; the case left is a list, where
+    /// `g(f < a, b > c)` is two comparisons because `c` starts an
+    /// expression. On failure the parser is rewound and `<` is left to be a
+    /// comparison. The arguments come with whether a call follows.
+    pub(super) fn try_inferred_args(&mut self, base: ExprId) -> Option<(List<ExprId>, bool)> {
         let snap = self.snapshot();
         self.advance();
         let at = self.ast.begin::<ExprId>();
@@ -46,12 +53,27 @@ impl Parser<'_> {
         }
         // Finished before the check so a failed parse rewinds the list too.
         let args = self.ast.finish(at);
-        if (self.attempts == snap.attempts) && self.advance_gt() && self.at(tt!['(']) {
-            Some(args)
-        } else {
-            self.restore(snap);
-            None
+        let closed = (self.attempts == snap.attempts) && self.advance_gt();
+        let names_fn = matches!(self.ast[base].kind, ExprKind::Name(_) | ExprKind::Path { .. });
+        match (closed, self.at(tt!['('])) {
+            (true, true) => Some((args, true)),
+            (true, false) if names_fn && self.ends_value() => Some((args, false)),
+            _ => {
+                self.restore(snap);
+                None
+            }
         }
+    }
+
+    /// Whether the current token can follow a whole expression but never
+    /// starts one: what makes `f<args>` before it explicit arguments of a
+    /// value. A `.`, `&`, `[`, `-` or literal could start the operand of a
+    /// comparison (`.Red`, `&x`, `[1]`), so none of them is here.
+    fn ends_value(&self) -> bool {
+        matches!(
+            self.peek(),
+            tt![')'] | tt![']'] | tt!['}'] | tt![;] | tt![,] | tt![==] | tt![!=] | tt![eof]
+        )
     }
 
     /// ```text
@@ -94,7 +116,8 @@ impl Parser<'_> {
 
     /// ```text
     /// postfix_expr = primary { postfix } .
-    /// postfix      = '(' args ')' | '<' args '>' '(' args ')' | '[' expr ']'
+    /// postfix      = '(' args ')' | '<' args '>' '(' args ')' | '<' args '>'
+    ///              | '[' expr ']'
     ///              | '.' field_name | '?.' field_name | '!' | '::' IDENT | lit_body .
     /// ```
     /// Each `postfix` is a row of `POSTFIX`; the loop ends at a token with no
@@ -127,15 +150,22 @@ impl Parser<'_> {
     }
 
     /// `'<' args '>' '(' args ')'`: a call with explicit inference
-    /// arguments, after a name, a path or a field only. When the `<` does not
-    /// start such arguments it is a comparison, and the postfixes end.
+    /// arguments, after a name, a path or a field only; or `'<' args '>'`
+    /// alone, a function value with them, after a name or a path only
+    /// (`try_inferred_args`). When the `<` does not start such arguments it
+    /// is a comparison, and the postfixes end.
     fn inferred_call(&mut self, at: Postfix) -> Option<ExprId> {
         if !self.can_take_inferred(at.base) {
             return None;
         }
-        let inferred = self.try_inferred_args()?;
-        let args = self.args();
-        let kind = ExprKind::Call { callee: at.base, inferred: Some(inferred), args };
+        let (inferred, call) = self.try_inferred_args(at.base)?;
+        let kind = match call {
+            true => {
+                let args = self.args();
+                ExprKind::Call { callee: at.base, inferred: Some(inferred), args }
+            }
+            false => ExprKind::Instantiate { base: at.base, inferred },
+        };
         Some(self.new_expr(kind, self.span_from(at.start)))
     }
 

@@ -299,3 +299,129 @@ fn same_constructor(types: &Types, a: TyKind, b: TyKind) -> bool {
         _ => false,
     }
 }
+
+/// Whether some values of `owner`'s parameters make `a` and `b` the same
+/// type: unification, each parameter given at most one type, with the
+/// occurs check, so `T` and `Wrapper(T)` never unify while `Pair(T, U)`
+/// and `Pair(U, T)` do, with `T = U`. What is not known in full is taken
+/// to match anything: a value with a parameter in it, as the `N + 1` of
+/// `[int; N + 1]`, another item's parameter or an associated type, and a
+/// type compared whole, as an anonymous enum is, holding one of `owner`'s
+/// parameters. Two types are then called unifiable that may not be, and an
+/// impl is refused that could have been accepted, never the other way.
+pub fn unifiable(types: &Types, owner: DefId, a: TyId, b: TyId) -> bool {
+    let mut unify = Unify { types, owner, bound: Vec::new() };
+    unify.ty(a, b)
+}
+
+/// One unification: the types `owner`'s parameters are given, by index.
+struct Unify<'t> {
+    types: &'t Types,
+    owner: DefId,
+    bound: Vec<(u32, TyId)>,
+}
+
+impl Unify<'_> {
+    /// The parameter of `owner` that `ty` is, if it is one.
+    fn param(&self, ty: TyId) -> Option<u32> {
+        match self.types.kind(ty) {
+            TyKind::Param(param) if param.owner == self.owner => Some(param.index),
+            _ => None,
+        }
+    }
+
+    /// `ty`, or what its parameter is given, followed to the end.
+    fn walk(&self, mut ty: TyId) -> TyId {
+        while let Some(index) = self.param(ty)
+            && let Some(&(_, to)) = self.bound.iter().find(|(i, _)| *i == index)
+        {
+            ty = to;
+        }
+        ty
+    }
+
+    /// Whether `ty`, with the types given so far put in, holds the
+    /// parameter `index`.
+    fn occurs(&self, index: u32, ty: TyId) -> bool {
+        crate::stack::deep(|| {
+            let ty = self.walk(ty);
+            if self.param(ty) == Some(index) {
+                return true;
+            }
+            let mut found = false;
+            self.types.each_part(self.types.kind(ty), &mut |part| {
+                found = found
+                    || match part {
+                        Arg::Ty(part) => self.occurs(index, part),
+                        Arg::Value(_) => false,
+                    };
+            });
+            found
+        })
+    }
+
+    fn ty(&mut self, a: TyId, b: TyId) -> bool {
+        crate::stack::deep(|| self.ty_parts(a, b))
+    }
+
+    fn ty_parts(&mut self, a: TyId, b: TyId) -> bool {
+        let (a, b) = (self.walk(a), self.walk(b));
+        if a == b {
+            return true;
+        }
+        for (param, other) in [(a, b), (b, a)] {
+            if let Some(index) = self.param(param) {
+                if self.occurs(index, other) {
+                    return false;
+                }
+                self.bound.push((index, other));
+                return true;
+            }
+        }
+        let types = self.types;
+        let (x, y) = (types.kind(a), types.kind(b));
+        let unknown = |kind: TyKind| {
+            matches!(
+                kind,
+                TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Var(..) | TyKind::Error(_)
+            )
+        };
+        if unknown(x) || unknown(y) {
+            return true;
+        }
+        if !same_constructor(types, x, y) {
+            return false;
+        }
+        // Compared whole: equal ids were taken above, so they differ unless
+        // a parameter inside makes them the same.
+        if matches!(
+            x,
+            TyKind::Enum { .. } | TyKind::Any(_) | TyKind::Type(_) | TyKind::Closure { .. }
+        ) {
+            return types.mentions_params(a) || types.mentions_params(b);
+        }
+        let mut parts: [Vec<Arg>; 2] = [Vec::new(), Vec::new()];
+        types.each_part(x, &mut |part| parts[0].push(part));
+        types.each_part(y, &mut |part| parts[1].push(part));
+        if parts[0].len() != parts[1].len() {
+            return false;
+        }
+        for (&p, &q) in parts[0].iter().zip(parts[1].iter()) {
+            let fits = match (p, q) {
+                (Arg::Ty(p), Arg::Ty(q)) => self.ty(p, q),
+                (Arg::Value(p), Arg::Value(q)) => {
+                    let open = |value: PolyId| {
+                        let poly = types.poly(value);
+                        poly.has_var_terms() || poly.has_comptime_terms() || poly.mentions(&|_| true)
+                    };
+                    (p == q) || open(p) || open(q)
+                }
+                _ => false,
+            };
+            if !fits {
+                return false;
+            }
+        }
+        true
+    }
+}

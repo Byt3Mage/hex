@@ -298,6 +298,11 @@ pub struct Checker<'db> {
     /// The `loop`s that some `break` leaves, and so produce a value.
     broken: HashSet<LoopId>,
     next_loop: u32,
+    /// Set by a call just before its callee is checked, and taken by the
+    /// first expression checked after it, a parenthesis passing it on: the
+    /// function that expression names is called, not used as a value, so
+    /// its comptime parameters get their arguments (`fn_value`).
+    as_callee: bool,
     unsafe_depth: u32,
     /// The expression being borrowed by `&` or `&mut`, if any, and whether
     /// mutably. Indexing with a range gives a slice, which exists only
@@ -393,6 +398,7 @@ impl<'db> Checker<'db> {
             broken: HashSet::default(),
             next_loop: 0,
             unsafe_depth: 0,
+            as_callee: false,
             borrowed: None,
             sliced: None,
             comptime: false,

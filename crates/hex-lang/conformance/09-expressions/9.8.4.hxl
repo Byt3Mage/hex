@@ -9,3 +9,73 @@ pub fn main() { @println("{size<int>()} {@sizeof(@typeof(pick<u32, bool>(1, true
 //# expect: error 2:25 `size` takes 1 generic argument(s) but 2 were given
 fn size<T>(): int { @sizeof(T) }
 pub fn main() { let s = size<int, bool>(); }
+
+//# case: explicit arguments give only the <...> parameters
+//# expect: output
+//> 5 29 8 1
+struct Test { a: int, b: int, c: int }
+fn parse<T>(comptime vals: &[int]): ?T {
+    var obj: T;
+    var i = 0;
+    comptime for f in @typeinfo(T).struct_type!.fields {
+        if i >= vals.len() { return null; }
+        @field(obj, f.name) = vals[i];
+        i += 1;
+    }
+    obj
+}
+fn sized<T>(comptime extra: int): int { @sizeof(T) + extra }
+pub fn main() {
+    let p = parse<Test>(&[5, 6, 29])!;
+    let missing = match parse<Test>(&[5]) { v! => 0, null => 1 };
+    @println("{p.a} {p.c} {sized<int>(0)} {missing}");
+}
+
+//# case: a comptime parameter is not given among the explicit arguments
+//# expect: error 2:25 `sized` takes 1 generic argument(s) but 2 were given
+fn sized<T>(comptime extra: int): int { @sizeof(T) + extra }
+pub fn main() { let n = sized<int, 3>(3); }
+
+//# case: a function value takes explicit arguments
+//# expect: output
+//> 1 4 2 1 8
+fn pick<T>(a: T, b: T): T { a }
+fn size<T>(): int { @sizeof(T) }
+fn apply<F: type(Call(struct {}))>(f: F): F::Output { f() }
+pub fn main() {
+    let f = pick<int>;
+    let g = size<i32>;
+    let fs = [size<u8>, size<i64>];
+    @println("{f(1, 2)} {g()} {apply(size<u16>)} {fs[0]()} {fs[1]()}");
+}
+
+//# case: a comparison in a list is not taken for explicit arguments
+//# expect: output
+//> true true
+fn both(a: bool, b: bool): bool { a and b }
+pub fn main() { let a = 1; let b = 2; let c = 3; @println("{both(a < b, c > 2)} {both(a < b, c > -1)}"); }
+
+//# case: a method call takes explicit arguments
+//# expect: output
+//> 1 7
+struct S { n: int }
+impl S { fn size<T>(s: &Self): int { @sizeof(T) } fn conv<T>(s: &Self, x: T): T { x } }
+pub fn main() { let s = S { n: 1 }; @println("{s.size<u8>()} {s.conv<i32>(7)}"); }
+
+//# case: a method's explicit arguments fix its parameters
+//# expect: error 3:56 integer literal `300` does not fit in `u8`
+struct S { n: int }
+impl S { fn conv<T>(s: &Self, x: T): T { x } }
+pub fn main() { let s = S { n: 1 }; let v = s.conv<u8>(300); }
+
+//# case: a function with comptime parameters is not a value
+//# expect: error 2:25 `parse` has comptime parameters, whose arguments only a call can supply, so it cannot be used as a value
+fn parse<T>(comptime vals: &[int]): int { vals.len() }
+pub fn main() { let f = parse<int>; }
+
+//# case: a function with comptime parameters is called through parentheses
+//# expect: output
+//> 3 2
+fn parse<T>(comptime vals: &[int]): int { vals.len() }
+fn z(comptime n: int): int { n }
+pub fn main() { @println("{(z)(3)} {(parse<int>)(&[1, 2])}"); }

@@ -8,8 +8,10 @@
 //! a call of an earlier such function with a comptime argument computed
 //! from `N`; its `L` is then that function's length with the argument put
 //! in for `N`, written out in full. The calls pass `N` as a literal, as
-//! arithmetic, or as a call computed at compile time, with `T` inferred
-//! from the value or given with `N` as explicit generic arguments.
+//! arithmetic, or as a call computed at compile time, always among the
+//! call's arguments, with `T` inferred from the value or given as the one
+//! explicit generic argument, since a comptime parameter is never given
+//! in `<...>`.
 //!
 //! Each call is checked twice: by the type of the local it is bound to,
 //! `[E; n]` with the length computed here, which the compiler must accept;
@@ -152,10 +154,9 @@ impl LenFn {
     }
 }
 
-/// The comptime argument of a call, as written, with its value.
-fn comptime_arg(rng: &mut Rng, n: i64, explicit: bool) -> String {
-    // An explicit generic argument is a value a type can hold, so no call.
-    match if explicit { rng.below(2) } else { rng.below(3) } {
+/// The comptime argument of a call, as written.
+fn comptime_arg(rng: &mut Rng, n: i64) -> String {
+    match rng.below(3) {
         0 => n.to_string(),
         1 => {
             let a = rng.below((n as usize) + 1) as i64;
@@ -217,9 +218,9 @@ pub fn lengths(rng: &mut Rng) -> (String, String) {
         });
         let Some((n, expected)) = found else { continue };
         let explicit = rng.below(2) == 0;
-        let arg = comptime_arg(rng, n, explicit);
+        let arg = comptime_arg(rng, n);
         let written = match (fns[k].comptime_n, explicit) {
-            (true, true) => format!("len{k}<{elem}, {arg}>({arg}, {value})"),
+            (true, true) => format!("len{k}<{elem}>({arg}, {value})"),
             (true, false) => format!("len{k}({arg}, {value})"),
             (false, true) => format!("len{k}<{elem}>({value})"),
             (false, false) => format!("len{k}({value})"),

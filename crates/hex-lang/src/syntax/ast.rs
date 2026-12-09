@@ -406,6 +406,12 @@ pub enum ExprKind {
         inferred: Option<List<ExprId>>,
         args: List<ExprId>,
     },
+    /// `f<inferred>` not followed by a call: the function `f`, a name or a
+    /// path, with explicit inference arguments, used as a value.
+    Instantiate {
+        base: ExprId,
+        inferred: List<ExprId>,
+    },
     /// `@name(args)`; `name` excludes the `@`.
     Builtin {
         name: Ident,

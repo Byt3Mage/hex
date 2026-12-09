@@ -212,15 +212,26 @@ impl Checker<'_> {
         fold.fold_ty(ty)
     }
 
-    /// Fixes a function's own generic arguments from `f<A, B>(...)`.
+    /// Fixes a function's `<...>` parameters from `f<A, B>(...)`, in order.
+    /// A comptime parameter written among the `(...)` parameters takes its
+    /// value only from the call's arguments (`bind_comptime_args`), so the
+    /// explicit arguments skip it: `parse<T>(comptime vals: &[int])` is
+    /// called as `parse<Test>(&[1, 2])` (spec 7.1.1).
     fn explicit_args(&mut self, def: DefId, span: Span, own: &[Arg], explicit: &[ExprId]) {
-        if own.len() != explicit.len() {
+        let generics = self.db.generics(def);
+        let inferred: Vec<Arg> = own
+            .iter()
+            .zip(generics.params.iter())
+            .filter(|(_, param)| param.position.is_none())
+            .map(|(&arg, _)| arg)
+            .collect();
+        if inferred.len() != explicit.len() {
             let name = crate::sema::display::def_name(self.db, def);
-            let (expected, found) = (own.len(), explicit.len());
+            let (expected, found) = (inferred.len(), explicit.len());
             let _ = self.error(span, SemaErrorKind::WrongGenericCount { name, expected, found });
             return;
         }
-        for (&arg, &written) in own.iter().zip(explicit) {
+        for (&arg, &written) in inferred.iter().zip(explicit) {
             self.bind_explicit(arg, written);
         }
     }
@@ -240,7 +251,7 @@ impl Checker<'_> {
         let value = value.unwrap_or_else(Poly::error);
         let value = self.db.types.intern_poly(value);
         if self.infer.unify_values(&mut self.db.types, var, value).is_err() {
-            // The parameter is given an explicit argument too.
+            // The parameter already has a value, and it differs.
             let given = self.infer.resolve_value(&mut self.db.types, var);
             let (given, value) = (self.db.types.poly(given).clone(), self.db.types.poly(value).clone());
             let expected = display::show_poly(self.db, &given);
@@ -375,11 +386,18 @@ impl Checker<'_> {
             return self.const_application(expr, callee, def, args);
         }
         let callee = match ast.ast[callee].kind {
-            ExprKind::Field { base, name } => return self.method_call(expr, callee, base, name, args, hint, false),
-            ExprKind::OptField { base, name } => return self.method_call(expr, callee, base, name, args, hint, true),
+            ExprKind::Field { base, name } => {
+                return self.method_call(expr, callee, base, name, explicit, args, hint, false);
+            }
+            ExprKind::OptField { base, name } => {
+                return self.method_call(expr, callee, base, name, explicit, args, hint, true);
+            }
             ExprKind::Name(_) => self.name_value(callee, explicit),
             ExprKind::Path { base, name } => self.path_value(callee, base, name, explicit),
-            _ => self.expr(callee, None),
+            _ => {
+                self.as_callee = true;
+                self.expr(callee, None)
+            }
         };
         let args = match self.comptime_args(expr, callee, args, Receiver::None) {
             Ok(value) => value,

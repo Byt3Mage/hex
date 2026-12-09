@@ -750,6 +750,10 @@ impl Resolver<'_> {
                 | ExprKind::Unwrap(base)
                 | ExprKind::Paren(base)
                 | ExprKind::Unary { operand: base, .. } => self.expr(ast, *base),
+                ExprKind::Instantiate { base, inferred } => {
+                    self.expr(ast, *base);
+                    self.all(ast, ast.list(*inferred));
+                }
                 ExprKind::Call { callee, inferred, args } => {
                     if let ExprKind::Field { name: FieldName::Named(name), .. }
                     | ExprKind::OptField { name: FieldName::Named(name), .. } = ast[*callee].kind

@@ -16,8 +16,9 @@
 //!
 //! `check_impl` reports what is wrong with one impl: it is in the wrong
 //! package, it conflicts with another impl or with a trait the compiler
-//! implements itself, it implements `Copy`, its members do not match its
-//! trait, or its type does not implement a trait its trait requires.
+//! implements itself (the identity `From` included), it implements `Copy`,
+//! its members do not match its trait, or its type does not implement a
+//! trait its trait requires.
 
 use crate::fx::HashMap;
 use std::rc::Rc;
@@ -26,7 +27,7 @@ use super::{
     display,
     errors::SemaErrorKind,
     items,
-    matching::{Fit, Match},
+    matching::{self, Fit, Match},
     subst::Subst,
     tables::auto,
     traits::{self, Answer},
@@ -284,6 +285,12 @@ impl<'db> Check<'db> {
             self.error(self.self_span, SemaErrorKind::ConflictingImpl { trait_name, ty });
             return;
         }
+        if self.converts_to_itself(trait_ref, header.self_ty) {
+            let trait_name = display::show_trait(self.db, trait_ref);
+            let ty = display::show(self.db, header.self_ty);
+            self.error(self.self_span, SemaErrorKind::FromItself { trait_name, ty });
+            return;
+        }
         self.members(trait_ref);
         self.supertraits(trait_ref, header.self_ty);
     }
@@ -304,6 +311,20 @@ impl<'db> Check<'db> {
                     SemaErrorKind::MissingSuperImpl { ty, bound, trait_name },
                 );
             }
+        }
+    }
+
+    /// Whether this impl is of `From(A)` for a type `A` could be, which the
+    /// compiler's identity `From` already is for every type (spec 6.2.4,
+    /// 6.5.9): `impl<E: type(Error)> From(E) for AppError` with `E =
+    /// AppError`. Bounds do not choose impls, so the bound does not help.
+    fn converts_to_itself(&self, trait_ref: TraitRef, self_ty: TyId) -> bool {
+        if trait_ref.def != self.db.lang.from.def {
+            return false;
+        }
+        match *self.db.types.list(trait_ref.args) {
+            [Arg::Ty(source)] => matching::unifiable(&self.db.types, self.impl_def, source, self_ty),
+            _ => false,
         }
     }
 

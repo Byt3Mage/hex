@@ -38,6 +38,12 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         | ExprKind::Unwrap(base)
         | ExprKind::Paren(base)
         | ExprKind::Unary { operand: base, .. } => f(Child::Expr(*base)),
+        ExprKind::Instantiate { base, inferred } => {
+            f(Child::Expr(*base));
+            for &arg in ast.list(*inferred) {
+                f(Child::Expr(arg));
+            }
+        }
         ExprKind::Call { callee, inferred, args } => {
             f(Child::Expr(*callee));
             for &arg in ast.list_or_empty(*inferred) {

@@ -204,6 +204,9 @@ pub struct LangItems {
     /// `Empty`, with `empty`, which the compiler implements for anonymous
     /// structs (`sema::tables::auto`).
     pub empty: TraitWithMethod,
+    /// `From`, with `from`, which the compiler implements for every type
+    /// from itself (`sema::traits::identity_from`).
+    pub from: TraitWithMethod,
     pub control_flow: ControlFlow,
     pub ordering: Ordering,
     pub ranges: Ranges,
@@ -246,6 +249,7 @@ impl LangItems {
             },
             from_residual: TraitWithMethod { def: root, method: root },
             empty: with_method,
+            from: with_method,
             control_flow: ControlFlow { def: root, proceed: 0, exit: 0 },
             ordering: Ordering { def: root, less: 0, equal: 0, greater: 0 },
             ranges: Ranges {
@@ -323,6 +327,7 @@ impl LangItems {
                 method: find.member(from_residual, "from_residual", DefKind::Fn),
             },
             empty: find.with_method("Empty", "empty"),
+            from: find.with_method("From", "from"),
             control_flow: find.control_flow(),
             ordering: find.ordering(),
             ranges: Ranges {

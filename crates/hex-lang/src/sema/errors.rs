@@ -198,6 +198,14 @@ pub enum SemaErrorKind {
     NoMethod { name: String, ty: String },
     #[error("`{name}` takes its first parameter at compile time, so it cannot be called as a method")]
     ComptimeReceiver { name: String },
+    #[error(
+        "`{name}` has comptime parameters, whose arguments only a call can supply, so it cannot be used as a value"
+    )]
+    ComptimeFnValue { name: String },
+    #[error(
+        "`{trait_name}` for `{ty}` could convert `{ty}` into itself, which every type already does through the built-in `From`; implement it for each source type instead"
+    )]
+    FromItself { trait_name: String, ty: String },
     #[error("`{name}` on `{ty}` could be more than one method; call it through its trait or type")]
     AmbiguousMethod { name: String, ty: String },
     #[error("`{name}` on `{ty}` could be the constant of more than one trait; name one as `({ty} as Trait)::{name}`")]

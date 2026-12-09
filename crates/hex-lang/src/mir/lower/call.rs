@@ -147,11 +147,12 @@ impl Lowerer<'_> {
 
     /// A trait method the compiler implements, called with `operands`: an
     /// operator on primitives, a comparison, `Empty::empty` on an anonymous
-    /// struct, or `Call::call` on a function or closure with its arguments
-    /// in a tuple (`mir::builtins`, whose table is checked against `core`
-    /// when the database is made). The operands are those the method
-    /// declares: two references for `eq` and `cmp`, none for `empty`, the
-    /// callee's reference and a tuple for `call`, and one or two
+    /// struct, `From::from` into the argument's own type, or `Call::call` on
+    /// a function or closure with its arguments in a tuple
+    /// (`mir::builtins`, whose table is checked against `core` when the
+    /// database is made). The operands are those the method declares: two
+    /// references for `eq` and `cmp`, none for `empty`, the value for
+    /// `from`, the callee's reference and a tuple for `call`, and one or two
     /// primitives for an operator.
     pub(super) fn builtin_method_into(&mut self, dest: &Place, method: DefId, operands: Vec<Operand>) {
         let Some(op) = builtins::op(self.db, method) else {
@@ -174,6 +175,10 @@ impl Lowerer<'_> {
                     Some(value) => self.b.assign(*dest, Rvalue::Use(value)),
                     None => self.abstract_into(dest, vec![a, b]),
                 }
+            }
+            (BuiltinOp::Identity, [value]) => {
+                let value = value.clone();
+                self.b.assign(*dest, Rvalue::Use(value));
             }
             (BuiltinOp::Empty, []) => {
                 let ty = self.place_ty(dest);

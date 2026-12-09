@@ -27,6 +27,7 @@ impl Checker<'_> {
     /// to what it needs.
     pub(super) fn expr(&mut self, expr: ExprId, hint: Option<TyId>) -> TExprId {
         crate::stack::deep(|| {
+            let as_callee = std::mem::take(&mut self.as_callee);
             if self.comptime
                 && hint.is_some_and(|hint| {
                     let hint = self.resolved(hint);
@@ -39,8 +40,14 @@ impl Checker<'_> {
             let ast = self.ast();
             match &ast.ast[expr].kind {
                 ExprKind::Lit(lit) => self.literal(expr, *lit, hint),
-                ExprKind::Name(_) => self.name_value(expr, &[]),
-                ExprKind::Path { base, name } => self.path_value(expr, *base, *name, &[]),
+                ExprKind::Name(_) => {
+                    let node = self.name_value(expr, &[]);
+                    self.fn_value(expr, node, as_callee)
+                }
+                ExprKind::Path { base, name } => {
+                    let node = self.path_value(expr, *base, *name, &[]);
+                    self.fn_value(expr, node, as_callee)
+                }
                 ExprKind::Field { base, name } => self.field(expr, *base, *name),
                 ExprKind::OptField { base, name } => self.opt_field(expr, *base, *name),
                 ExprKind::Call { callee, inferred, args } => self.call(
@@ -50,6 +57,20 @@ impl Checker<'_> {
                     ast.ast.list(*args),
                     hint,
                 ),
+                ExprKind::Instantiate { base, inferred } => {
+                    let explicit = ast.ast.list(*inferred);
+                    let node = match ast.ast[*base].kind {
+                        ExprKind::Name(_) => self.name_value(*base, explicit),
+                        ExprKind::Path { base: of, name } => self.path_value(*base, of, name, explicit),
+                        // The parser makes one only after a name or a path.
+                        _ => {
+                            let span = self.span(expr);
+                            let reported = self.internal(span, "explicit arguments follow neither a name nor a path");
+                            return self.error_node(span, reported);
+                        }
+                    };
+                    self.fn_value(expr, node, as_callee)
+                }
                 ExprKind::Builtin { name, args } => self.builtin(expr, *name, ast.ast.list(*args), hint),
                 ExprKind::Index { base, index } => self.index(expr, *base, *index),
                 ExprKind::Unwrap(base) => self.unwrap(expr, *base),
@@ -66,7 +87,10 @@ impl Checker<'_> {
                 ExprKind::Assign { lhs, rhs } => self.assign(expr, *lhs, *rhs),
                 ExprKind::CompoundAssign { op, lhs, rhs } => self.compound_assign(expr, *op, *lhs, *rhs),
                 ExprKind::Catch { lhs, binding, handler } => self.catch(expr, *lhs, *binding, *handler),
-                ExprKind::Paren(inner) => self.expr(*inner, hint),
+                ExprKind::Paren(inner) => {
+                    self.as_callee = as_callee;
+                    self.expr(*inner, hint)
+                }
                 ExprKind::Block(block) => self.block(block, hint),
                 ExprKind::Unsafe(block) => {
                     self.unsafe_depth += 1;
@@ -261,6 +285,26 @@ impl Checker<'_> {
     /// A function used as a value, with its type.
     pub(super) fn fn_node(&mut self, expr: ExprId, callee: Callee, ty: TyId) -> TExprId {
         self.node_at(expr, TExprKind::Fn(callee), ty)
+    }
+
+    /// `node`, what `expr` names, unless it is a function with comptime
+    /// parameters used as a value rather than called: a function value is
+    /// called at run time, where nothing gives a comptime parameter its
+    /// argument, which only a call's parentheses give (spec 7.1.1).
+    fn fn_value(&mut self, expr: ExprId, node: TExprId, as_callee: bool) -> TExprId {
+        if as_callee {
+            return node;
+        }
+        let def = match &self.out[node].kind {
+            TExprKind::Fn(Callee::Fn { def, .. } | Callee::Intrinsic { def: Some(def), .. }) => *def,
+            TExprKind::Fn(Callee::Trait { method, .. }) => *method,
+            _ => return node,
+        };
+        if crate::sema::items::comptime_positions(self.db, def).is_empty() {
+            return node;
+        }
+        let name = crate::sema::display::def_name(self.db, def);
+        self.fail(expr, SemaErrorKind::ComptimeFnValue { name })
     }
 
     // ---------------------------------------------------------------------

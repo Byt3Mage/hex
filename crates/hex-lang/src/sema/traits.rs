@@ -14,6 +14,10 @@
 //!    `tables/auto.rs`.
 //! 4. An impl from the impl table, whose own bounds must hold.
 //!
+//! Before these, every type implements `From` from itself (`identity_from`),
+//! so a conversion into the same type always exists; a written `From` impl
+//! that could be one is refused (`impls`).
+//!
 //! A trait with parameters may be implemented several times for one type,
 //! as `Mul(f32)` and `Mul(Vec2)` for `Vec2`. The question then includes the
 //! trait's arguments as far as they are known, and the implementations
@@ -75,6 +79,38 @@ pub enum Source {
 /// for arguments not known yet.
 pub fn solve(db: &mut Db, trait_def: DefId, args: List<Arg>, ty: TyId) -> Answer {
     crate::stack::deep(|| {
+        if (trait_def == db.lang.from.def)
+            && !matches!(db.types.kind(ty), TyKind::Var(..) | TyKind::Error(_))
+            && let Some(answer) = identity_from(db, trait_def, args, ty)
+        {
+            return answer;
+        }
+        solve_ways(db, trait_def, args, ty)
+    })
+}
+
+/// The built-in identity `From`: every type is `From` itself, and its
+/// `from` gives the value back (spec 6.5.9). `None` when the argument
+/// cannot be `ty`, so the four ways answer as for any trait. When it is
+/// `ty`, the identity is the answer. When it may yet turn out to be `ty`,
+/// the identity is the answer only if no other way fits: with another one
+/// fitting too, which of them the argument names is not known yet.
+fn identity_from(db: &mut Db, trait_def: DefId, args: List<Arg>, ty: TyId) -> Option<Answer> {
+    let [Arg::Ty(arg)] = *db.types.list(args) else { return None };
+    let identity = |db: &mut Db| builtin(db.types.intern_list(&[Arg::Ty(ty)]));
+    match Match::new(&db.types).ty(arg, ty) {
+        Fit::No => None,
+        Fit::Yes => Some(identity(db)),
+        Fit::Maybe => Some(match solve_ways(db, trait_def, args, ty) {
+            Answer::No => identity(db),
+            Answer::Yes(_) | Answer::Unknown => Answer::Unknown,
+        }),
+    }
+}
+
+/// `solve` by the four ways, without the identity `From`.
+fn solve_ways(db: &mut Db, trait_def: DefId, args: List<Arg>, ty: TyId) -> Answer {
+    {
         let name = db.core_name(trait_def).map(str::to_string);
         match db.types.kind(ty) {
             TyKind::Var(..) | TyKind::Error(_) => return Answer::Unknown,
@@ -142,7 +178,7 @@ pub fn solve(db: &mut Db, trait_def: DefId, args: List<Arg>, ty: TyId) -> Answer
             }
         }
         from_impl(db, trait_def, args, ty)
-    })
+    }
 }
 
 /// Whether `ty` satisfies the bound `goal`: it implements the trait with

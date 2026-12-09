@@ -1,23 +1,52 @@
-struct Test {
-    a: int,
-    b: int,
-    c: int,
+union Result(T: type, E: type) {
+    ok: T,
+    err: E,
 }
 
-fn parse<T>(vals: &[int]): ?T {
-    var obj: T; // no need for undefined
-    var i = 0;
-    comptime for f in @typeinfo(T).struct_type!.fields {
-        if i >= vals.len() { return null; }
-        @field(obj, f.name) = vals[i];
-        i += 1;
+enum IoError {
+    Failed,
+    Disconnect,
+}
+
+enum AllError {
+    Failed,
+    Shutdown,
+}
+
+impl From(IoError) for AllError {
+    fn from(x: IoError): Self {
+        match x {
+            .Failed => .Failed,
+            .Disconnect => .Shutdown,
+        }
     }
-    obj
+}
+
+impl<T, E> Try for Result(T, E) {
+    const Output: type = T;
+    const Residual: type = E;
+    fn branch(x: Self): ControlFlow(Self::Output, Self::Residual) {
+        match x {
+            .{ ok } => .{ proceed: ok },
+            .{ err } => .{ exit: err }
+        }
+    }
+}
+
+impl<T, E, U: type(From(E)),> FromResidual(E) for Result(T, U) {
+    fn from_residual(r: E): Self { .{ err: From::from(r) } }
+}
+
+fn fallible(): Result(int, &str) { .{ ok: 69 } }
+
+fn test(a: int): Result(int, &str) {
+    let x = try fallible();
+    .{ ok: x + a }
 }
 
 pub fn main() {
-    match parse<Test>(&[5, 6, 29]) {
-        value! => @println("{value:?}"),
-        null => @println("parse failed")
+    match test(5) {
+        .{ ok } => @println("{ok}"),
+        .{ err } => @println("{err:?}"),
     }
 }

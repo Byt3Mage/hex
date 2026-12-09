@@ -1,7 +1,8 @@
 //! The trait methods the compiler implements itself, and what MIR lowering
 //! writes for each: the operators on primitives, `Eq::eq` and `Ord::cmp` on
 //! the types `sema::tables::auto` lists, `Empty::empty` on anonymous
-//! structs, and `Call::call` on functions and closures. A method is known by its definition, found in `core` as a
+//! structs, `From::from` of a type into itself, and `Call::call` on
+//! functions and closures. A method is known by its definition, found in `core` as a
 //! language item (`lang`), never by its name.
 //!
 //! `validate` checks, when the database is made, that every method of every
@@ -25,6 +26,8 @@ pub enum BuiltinOp {
     Order,
     /// `Empty::empty`: each field's own `Empty::empty`, in order.
     Empty,
+    /// `From::from` into the argument's own type: the argument itself.
+    Identity,
     /// `Call::call`: the callee called with the tuple's fields.
     Call,
 }
@@ -36,6 +39,9 @@ pub fn op(db: &Db, method: DefId) -> Option<BuiltinOp> {
     }
     if method == db.lang.empty.method {
         return Some(BuiltinOp::Empty);
+    }
+    if method == db.lang.from.method {
+        return Some(BuiltinOp::Identity);
     }
     let op = OpTrait::ALL
         .into_iter()

@@ -361,15 +361,20 @@ fn computed_values_inside_opaque_terms_are_computed_too() {
              fn probe(): int { let a: [int; 3] = h(7); let b: [int; 5] = g(three() + 1, 7); a.len() + b.len() }"),
         8
     );
-    // An explicit argument and the argument passed for the same comptime
-    // parameter must agree.
+    // A comptime parameter takes its value only from the call's
+    // arguments: the explicit arguments give the `<...>` parameters alone.
+    assert_eq!(
+        int("fn g<T: type(Copy)>(comptime N: int, x: T): [T; N] { [x; N] }
+             fn three(): int { 3 }
+             fn probe(): int { let a: [int; 3] = g<int>(3, 7); let b: [int; 3] = g<int>(three(), 7); a.len() + b.len() }"),
+        6
+    );
     assert_eq!(
         errors(
             "fn g<T: type(Copy)>(comptime N: int, x: T): [T; N] { [x; N] }
-             fn three(): int { 3 }
-             fn main(): int { let a = g<int, 4>(3, 7); let b = g<int, 4>(three(), 7); 0 }"
+             fn main(): int { let a = g<int, 3>(3, 7); 0 }"
         ),
-        ["expected `4`, found `3`", "expected `4`, found `3`"]
+        ["`g` takes 1 generic argument(s) but 2 were given"]
     );
     // Dividing by a size that is zero is reported where it is written.
     assert_eq!(

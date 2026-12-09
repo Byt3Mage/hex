@@ -123,7 +123,8 @@ impl Checker<'_> {
     // Method calls
 
     /// `base.name(args)`, or `base?.name(args)` when `optional`, where
-    /// `field` is the `base.name` expression.
+    /// `field` is the `base.name` expression; `explicit` are the method's
+    /// explicit inference arguments, as in `base.name<T>(args)`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn method_call(
         &mut self,
@@ -131,6 +132,7 @@ impl Checker<'_> {
         field: ExprId,
         base: ExprId,
         name: FieldName,
+        explicit: &[ExprId],
         args: &[ExprId],
         hint: Option<TyId>,
         optional: bool,
@@ -205,7 +207,7 @@ impl Checker<'_> {
             let name = self.db.name(name.name).to_string();
             return self.fail(field, SemaErrorKind::ComptimeReceiver { name });
         }
-        let (fn_ty, mut callee) = self.instantiate_fn(def, field_span, self_ty, &[]);
+        let (fn_ty, mut callee) = self.instantiate_fn(def, field_span, self_ty, explicit);
         // A trait method on a trait object goes through the vtable; a method
         // of an impl for `any` is an ordinary call.
         let in_trait = self

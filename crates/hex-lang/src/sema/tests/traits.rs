@@ -371,3 +371,77 @@ fn impl_member_errors() {
         Vec::<String>::new()
     );
 }
+
+// rule: 6.5.9
+#[test]
+fn every_type_is_from_itself() {
+    let (mut db, _, tys) = probe(
+        "enum IoError { Failed } enum AllError { Io }
+         impl From(IoError) for AllError { fn from(x: IoError): Self { .Io } }
+         fn probe<T>(a: int, b: AllError, c: T, d: IoError) {}",
+    );
+    let from = core(&mut db, "From");
+    let (int, all, t, io) = (tys[0], tys[1], tys[2], tys[3]);
+    let asked = |db: &mut Db, ty: TyId| db.types.intern_list(&[Arg::Ty(ty)]);
+    // A known argument that is the type itself: the identity.
+    for ty in [int, all, t] {
+        let args = asked(&mut db, ty);
+        let answer = traits::solve(&mut db, from, args, ty);
+        assert!(matches!(answer, Answer::Yes(ref found) if found.source == Source::Builtin));
+    }
+    // Another known argument: the written impls answer, as for any trait.
+    let args = asked(&mut db, io);
+    let answer = traits::solve(&mut db, from, args, all);
+    assert!(matches!(answer, Answer::Yes(ref found) if matches!(found.source, Source::Impl { .. })));
+    let args = asked(&mut db, io);
+    assert_eq!(traits::solve(&mut db, from, args, int), Answer::No);
+    // An argument still being inferred: the identity when nothing else fits,
+    // unknown while a written impl fits too.
+    let unknown = var(&mut db, VarKind::Any);
+    let args = asked(&mut db, unknown);
+    let Answer::Yes(found) = traits::solve(&mut db, from, args, int) else {
+        panic!("only the identity fits `i64`")
+    };
+    assert_eq!(db.types.list(found.trait_args), [Arg::Ty(int)]);
+    let unknown = var(&mut db, VarKind::Any);
+    let args = asked(&mut db, unknown);
+    assert_eq!(traits::solve(&mut db, from, args, all), Answer::Unknown);
+}
+
+// rule: 6.2.4, 6.5.9
+#[test]
+fn a_from_impl_that_could_convert_a_type_into_itself_conflicts() {
+    let itself = |trait_name: &str, ty: &str| {
+        format!(
+            "`{trait_name}` for `{ty}` could convert `{ty}` into itself, which every type already does through the built-in `From`; implement it for each source type instead"
+        )
+    };
+    assert_eq!(
+        errors(
+            "struct Wrapper(T: type) { v: T } struct Stack(T: type) { items: List(T) }
+             struct Holder(T: type) { v: ?T }
+             impl<T> From(T) for Wrapper(T) { fn from(x: T): Self { Wrapper(T) { v: x } } }
+             impl<T> From(List(T)) for Stack(T) { fn from(x: List(T)): Self { Stack(T) { items: x } } }
+             impl<T> From(?T) for Holder(T) { fn from(x: ?T): Self { Holder(T) { v: x } } }"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        errors(
+            "trait Error {} struct AppError {}
+             impl<E: type(Error)> From(E) for AppError { fn from(x: E): Self { AppError {} } }"
+        ),
+        [itself("From(E)", "AppError")]
+    );
+    assert_eq!(
+        errors(
+            "struct Pair(A: type, B: type) { a: A, b: B }
+             impl<T, U> From(Pair(T, U)) for Pair(U, T) { fn from(x: Pair(T, U)): Self { Pair(U, T) { a: x.b, b: x.a } } }"
+        ),
+        [itself("From(Pair(T, U))", "Pair(U, T)")]
+    );
+    assert_eq!(
+        errors("struct S {} impl From(S) for S { fn from(x: S): Self { x } }"),
+        [itself("From(S)", "S")]
+    );
+}

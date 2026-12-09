@@ -158,6 +158,9 @@ impl Printer<'_> {
                 out.push(')');
                 out
             }
+            ExprKind::Instantiate { base, inferred } => {
+                format!("(inst {} <{}>)", self.expr(*base), self.list(self.ast.list(*inferred)))
+            }
             ExprKind::Builtin { name, args } => {
                 let mut out = format!("(@{}", self.name(*name));
                 for &arg in self.ast.list(*args) {
@@ -577,6 +580,29 @@ fn explicit_inference_arguments() {
     assert_eq!(expr("a < b and c > d"), "(and (< a b) (> c d))");
     assert_eq!(expr("a < (b)"), "(< a (paren b))");
     assert_eq!(expr("f<List(List(T))>(x)"), "(call f <(call List (call List T))> x)");
+}
+
+// rule: 3.5.3, 9.8.4
+#[test]
+fn explicit_inference_arguments_on_values() {
+    // After a name or a path, a token that ends an expression and never
+    // starts one makes the arguments explicit.
+    assert_eq!(body("let f = pick<int>;"), "{(let f = (inst pick <int>))}");
+    assert_eq!(expr("apply(size<i32>)"), "(call apply (inst size <i32>))");
+    assert_eq!(expr("[size<u8>, size<i64>]"), "[(inst size <u8>) (inst size <i64>)]");
+    assert_eq!(expr("m::f<A, B> == g"), "(== (inst (:: m f) <A B>) g)");
+    assert_eq!(expr("f<List(T)>"), "(inst f <(call List T)>)");
+    // A token that may start an operand leaves two comparisons.
+    assert_eq!(expr("g(a < b, c > d)"), "(call g (< a b) (> c d))");
+    assert_eq!(expr("g(a < b, c > .Red)"), "(call g (< a b) (> c .Red))");
+    assert_eq!(expr("g(a < b, c > -1)"), "(call g (< a b) (> c (- 1)))");
+    assert_eq!(expr("g(a < b, c > &d)"), "(call g (< a b) (> c (& d)))");
+    assert_eq!(expr("g(a < b, c > [1])"), "(call g (< a b) (> c [1]))");
+    // A field takes explicit arguments only before a call.
+    assert_eq!(
+        expr_errors("x.f<int>").first(),
+        Some(&ParseErrorKind::ChainedComparison)
+    );
 }
 
 #[test]
