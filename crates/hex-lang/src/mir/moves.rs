@@ -23,17 +23,27 @@
 //! also keeps such locals that may already hold a value, joined the same
 //! way, and assigning one of them again is an error.
 //!
+//! A `var` declared without a value may be given one a field at a time,
+//! as `var p: Point; p.x = 1; p.y = 2;` does, and a `comptime for` over
+//! `@field` in an instance. Such a local starts with its fields
+//! unassigned rather than its whole value: every struct a field
+//! assignment reaches into is split into its fields (`split_paths`), and
+//! the fields at the ends of the splits start gone. Each assignment fills
+//! its field, and a read of the whole, or of a struct inside it, needs
+//! every field below it filled, by the overlap rule above. A union is
+//! never split: a variant is assigned whole.
+//!
 //! Every path the body can lose is known before the walk: each local's
-//! whole value, which starts unassigned, and each path a move takes. They
-//! are numbered in a table, grouped by local, so a state is three bit
+//! whole value, each path a move takes, and each field a split makes.
+//! They are numbered in a table, grouped by local, so a state is three bit
 //! sets: the paths that may be gone, those of them gone by a move rather
 //! than never assigned, and the assign-once locals that may hold a value.
 //! Joining states is a union. Blocks are visited in reverse postorder
 //! until no entry state grows, then walked once more to report.
 //!
 //! When more than one gone path overlaps a use, the first in the table is
-//! reported: a local's whole value comes before its parts, and parts come
-//! in the order the body first moves them.
+//! reported: a local's whole value comes before its parts, parts come in
+//! the order the body first moves them, and split fields come last.
 //!
 //! The exception: moving an element out of a temporary array by index is
 //! allowed and not tracked. Only lowering makes such temporaries, to take
@@ -59,6 +69,7 @@ use super::{
     operand::Operand,
     place::{Base, Place, Proj},
     stmt::{Callee, Rvalue, Stmt, Terminator},
+    types,
 };
 use crate::{
     bits::Bits,
@@ -72,7 +83,7 @@ use crate::{
 
 /// Every path the body can lose, numbered: by local, a local's whole value
 /// first when it is tracked, then the paths moves take, in the order they
-/// first appear.
+/// first appear, then the fields splits make (`split_paths`).
 struct Paths<'a> {
     /// Each path's local and steps.
     paths: Vec<(Local, &'a [Proj])>,
@@ -80,12 +91,16 @@ struct Paths<'a> {
     of_local: Vec<std::ops::Range<usize>>,
     /// The number of each path.
     ids: HashMap<(Local, &'a [Proj]), usize>,
+    /// The paths that start without a value: each local's whole value, or,
+    /// for a local split into fields, the fields at the ends of its splits.
+    unassigned: Vec<usize>,
 }
 
 impl<'a> Paths<'a> {
     /// The table for `body`: the whole value of every local past the
-    /// arguments, and every path a move in the body takes.
-    fn of(body: &'a Body) -> Paths<'a> {
+    /// arguments, every path a move in the body takes, and the fields of
+    /// `splits`.
+    fn of(body: &'a Body, splits: &'a [(Local, Vec<Proj>)]) -> Paths<'a> {
         let mut found: Vec<Vec<&'a [Proj]>> = vec![Vec::new(); body.locals.len()];
         for list in found.iter_mut().skip(body.arg_count + 1) {
             list.push(&[]);
@@ -106,6 +121,12 @@ impl<'a> Paths<'a> {
                 each_move(stmt, &mut add);
             }
         }
+        for (local, projs) in splits {
+            let list = &mut found[local.index()];
+            if !list.contains(&projs.as_slice()) {
+                list.push(projs);
+            }
+        }
         let mut paths = Vec::new();
         let mut of_local = Vec::with_capacity(found.len());
         let mut ids = HashMap::default();
@@ -117,8 +138,70 @@ impl<'a> Paths<'a> {
             }
             of_local.push(start..paths.len());
         }
-        Paths { paths, of_local, ids }
+        // A split field that is split again holds no value of its own: the
+        // fields it is split into do. The others start unassigned; a local
+        // with no splits starts with its whole value unassigned, the first
+        // path of its range.
+        let split = |local: Local, projs: &[Proj]| {
+            splits
+                .iter()
+                .any(|(other, steps)| (*other == local) && (steps.len() > projs.len()) && steps.starts_with(projs))
+        };
+        let mut unassigned = Vec::new();
+        for (index, range) in of_local.iter().enumerate().skip(body.arg_count + 1) {
+            let local = Local::new(index);
+            match splits.iter().any(|(other, _)| *other == local) {
+                false => unassigned.push(range.start),
+                true => unassigned.extend(
+                    splits
+                        .iter()
+                        .filter(|(other, steps)| (*other == local) && !split(local, steps))
+                        .map(|(_, steps)| ids[&(local, steps.as_slice())]),
+                ),
+            }
+        }
+        Paths { paths, of_local, ids, unassigned }
     }
+}
+
+/// The fields each local is split into because the body assigns fields of
+/// it one at a time: for every struct a field assignment to a local past
+/// the arguments reaches into, each of that struct's fields, as `p.x` and
+/// `p.y` for `p.x = 1`. A split stops at a union, an optional, or a type
+/// whose fields are not known, such as a parameter's in a generic body,
+/// where the assignment needs the whole value as before. A `let` with no
+/// value is never split: it is assigned once, whole.
+fn split_paths(db: &mut Db, body: &Body) -> Vec<(Local, Vec<Proj>)> {
+    let mut splits: Vec<(Local, Vec<Proj>)> = Vec::new();
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            let Stmt::Assign(place, _) = stmt else { continue };
+            let Base::Local(local) = place.base else { continue };
+            let projs = body.projs(*place);
+            let assigned_field = !projs.is_empty() && projs.iter().all(|p| matches!(p, Proj::Field(_)));
+            if (local.index() <= body.arg_count) || body.local(local).once || !assigned_field {
+                continue;
+            }
+            let mut ty = body.local(local).ty;
+            for (depth, proj) in projs.iter().enumerate() {
+                let Proj::Field(index) = *proj else { break };
+                let Some((fields, false)) = types::fields(db, ty) else { break };
+                let Some(&inner) = fields.get(index as usize) else { break };
+                for field in 0..fields.len() {
+                    let mut steps = projs[..depth].to_vec();
+                    steps.push(Proj::Field(field as u32));
+                    if !splits
+                        .iter()
+                        .any(|(other, existing)| (*other == local) && (*existing == steps))
+                    {
+                        splits.push((local, steps));
+                    }
+                }
+                ty = inner;
+            }
+        }
+    }
+    splits
 }
 
 /// Calls `each` on every place `stmt` moves out of.
@@ -217,7 +300,8 @@ pub fn check(db: &mut Db, body: &Body) -> Vec<Diagnostic> {
     // Glue is written by the compiler, takes only references, and moves
     // nothing.
     let Some(owner) = body.source.owner(db) else { return Vec::new() };
-    let paths = Paths::of(body);
+    let splits = split_paths(db, body);
+    let paths = Paths::of(body, &splits);
     let order = body.reverse_postorder();
 
     let mut start = State {
@@ -225,10 +309,10 @@ pub fn check(db: &mut Db, body: &Body) -> Vec<Diagnostic> {
         moved: Bits::new(paths.paths.len()),
         assigned: Bits::new(body.locals.len()),
     };
-    // Every local past the arguments starts unassigned: its whole value is
-    // the first path of its range.
-    for range in &paths.of_local[(body.arg_count + 1)..] {
-        start.gone.set(range.start);
+    // Every local past the arguments starts unassigned, whole or field by
+    // field.
+    for &id in &paths.unassigned {
+        start.gone.set(id);
     }
     // Each block's entry state, once a path reaches it, and whether it grew
     // since the block was last walked.

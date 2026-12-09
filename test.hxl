@@ -1,16 +1,23 @@
 struct Test {
-    int,
-    bool,
-    &str,
+    a: int,
+    b: int,
+    c: int,
 }
 
-fn emp
-fn print_fields(T: type) {
-    comptime for field in @typeinfo(T).struct_type!.fields {
-        @println("{field.name}");
+fn parse<T>(vals: &[int]): ?T {
+    var obj: T; // no need for undefined
+    var i = 0;
+    comptime for f in @typeinfo(T).struct_type!.fields {
+        if i >= vals.len() { return null; }
+        @field(obj, f.name) = vals[i];
+        i += 1;
     }
+    obj
 }
 
 pub fn main() {
-    print_fields(Test);
+    match parse<Test>(&[5, 6, 29]) {
+        value! => @println("{value:?}"),
+        null => @println("parse failed")
+    }
 }

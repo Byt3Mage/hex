@@ -1,0 +1,89 @@
+//# case: a var is assigned field by field
+//# expect: output
+//> 1 2 1 6 5
+struct In { s: int, t: List(int) }
+struct A { x: int, inner: In }
+pub fn main() {
+    var a: A;
+    a.inner.t = List::new();
+    a.inner.t.push(4);
+    a.x = 1;
+    a.inner.s = 2;
+    var b: A;
+    loop { b.inner = In { s: 5, t: List::new() }; b.x = 6; break; }
+    @println("{a.x} {a.inner.s} {a.inner.t.len()} {b.x} {b.inner.s}");
+}
+
+//# case: a generic function assigns each field of its type through @field
+//# expect: output
+//> 1 3 1
+struct P { a: int, b: int, c: int }
+fn parse<T>(vals: &List(int)): ?T {
+    var obj: T;
+    var i = 0;
+    comptime for f in @typeinfo(T).struct_type!.fields {
+        if i >= vals.len() { return null; }
+        @field(obj, f.name) = vals[i];
+        i += 1;
+    }
+    obj
+}
+pub fn main() {
+    var l: List(int) = List::new();
+    l.push(1); l.push(2); l.push(3);
+    let p: P = parse(&l)!;
+    let short: ?P = parse(&List::new());
+    let missing = match short { v! => 0, null => 1 };
+    @println("{p.a} {p.c} {missing}");
+}
+
+//# case: a value is assigned field by field at compile time
+//# expect: output
+//> 9 false
+struct A { x: int, y: bool }
+const C: A = make();
+fn make(): A { var a: A; a.y = false; a.x = 9; a }
+pub fn main() { @println("{C.x} {C.y}"); }
+
+//# case: a field assigned may be read before the others
+//# expect: output
+//> 1
+struct A { x: int, y: bool }
+pub fn main() { var a: A; a.x = 1; @println("{a.x}"); a.y = true; }
+
+//# case: the whole value needs every field
+//# expect: error 2:44 `a` is used before it is assigned
+struct A { x: int, y: bool }
+pub fn main() { var a: A; a.x = 1; let b = a; }
+
+//# case: a borrow of the whole value needs every field
+//# expect: error 2:44 `a` is used before it is assigned
+struct A { x: int, y: bool }
+pub fn main() { var a: A; a.x = 1; let r = &a; }
+
+//# case: a struct inside needs every field of its own
+//# expect: error 3:59 `a` is used before it is assigned
+struct In { s: int, t: int }
+struct A { x: int, inner: In }
+pub fn main() { var a: A; a.x = 1; a.inner.s = 2; let i = a.inner; }
+
+//# case: a field left out on one way to the read
+//# expect: error 2:60 `a` is used before it is assigned
+struct A { x: int, y: bool }
+fn f(c: bool): A { var a: A; a.x = 1; if c { a.y = true; } a }
+pub fn main() {}
+
+//# case: a generic instance that leaves a field out
+//# expect: error 5:5 `obj` is used before it is assigned
+struct P { a: int, b: int }
+fn half<T>(n: int): T {
+    var obj: T;
+    comptime for f in @typeinfo(T).struct_type!.fields { if f.name == "a" { @field(obj, f.name) = n; } }
+    obj
+}
+pub fn main() { let q: P = half(2); }
+
+//# case: a let without a value is assigned whole
+//# expect: error 2:27 cannot assign to an immutable place; declare it with `var`
+struct A { x: int, y: bool }
+pub fn main() { let a: A; a.x = 1; a.y = true; }

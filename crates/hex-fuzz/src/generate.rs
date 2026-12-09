@@ -25,7 +25,8 @@
 //! - a few functions of two `int`s, each of which may call only the
 //!   functions before it, and `main`.
 //!
-//! Bodies use locals of type `int`, `bool`, a struct, a struct on the heap
+//! Bodies use locals of type `int`, `bool`, a struct (made whole, or
+//! declared without a value and assigned field by field), a struct on the heap
 //! (`@alloc`), `[int; 4]`, `?int`, a closure, `List(int)`, `String`,
 //! `Map(int, int)`, and trait objects of one trait, of two, and of a
 //! subtrait, with upcasts between them; tuples and anonymous structs
@@ -325,9 +326,27 @@ impl Gen<'_> {
             }
             3 => {
                 let name = self.name();
-                let fields = self.fields();
                 let n = self.rng.below(self.structs);
-                self.line(&format!("var {name} = S{n} {{ {fields} }};"));
+                match self.rng.below(2) {
+                    0 => {
+                        let fields = self.fields();
+                        self.line(&format!("var {name} = S{n} {{ {fields} }};"));
+                    }
+                    // Declared without a value and assigned field by field,
+                    // in an order of its own.
+                    _ => {
+                        self.line(&format!("var {name}: S{n};"));
+                        let mut order: Vec<&str> = FIELDS.to_vec();
+                        for at in (1..order.len()).rev() {
+                            let other = self.rng.below(at + 1);
+                            order.swap(at, other);
+                        }
+                        for field in order {
+                            let value = self.int();
+                            self.line(&format!("{name}.{field} = {value};"));
+                        }
+                    }
+                }
                 self.declare(name, Ty::Struct(n), true);
             }
             4 => {

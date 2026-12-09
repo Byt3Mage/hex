@@ -54,6 +54,76 @@ fn parts_move_on_their_own() {
     );
 }
 
+const PAIR: &str = "struct In { s: int, t: List(int) } struct A { x: int, inner: In }";
+
+// rule: 9.2.7
+#[test]
+fn vars_are_assigned_field_by_field() {
+    let ok = |body: &str| move_errors(&format!("{PAIR} {body}"));
+    assert_eq!(
+        ok("fn f(): A { var a: A; a.x = 1; a.inner.s = 2; a.inner.t = List::new(); a }"),
+        Vec::<String>::new()
+    );
+    // A field assigned may be read before the rest are.
+    assert_eq!(ok("fn f(): int { var a: A; a.x = 1; a.x }"), Vec::<String>::new());
+    // A struct inside may be assigned whole.
+    assert_eq!(
+        ok("fn f(): A { var a: A; a.inner = In { s: 1, t: List::new() }; a.x = 2; a }"),
+        Vec::<String>::new()
+    );
+    // Every way to the read must assign every field.
+    assert_eq!(
+        ok(
+            "fn f(c: bool): A { var a: A; a.x = 1; if c { a.inner.s = 2; a.inner.t = List::new(); return a; } a.inner = In { s: 3, t: List::new() }; a }"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+// rule: 9.2.7
+#[test]
+fn a_value_assigned_in_part_is_not_used_whole() {
+    let errors = |body: &str| move_errors(&format!("{PAIR} {body}"));
+    let unassigned = ["`a` is used before it is assigned"];
+    assert_eq!(errors("fn f(): A { var a: A; a.x = 1; a }"), unassigned);
+    assert_eq!(errors("fn f(): In { var a: A; a.inner.s = 1; a.inner }"), unassigned);
+    assert_eq!(errors("fn f(): int { var a: A; a.x = 1; a.inner.s }"), unassigned);
+    assert_eq!(errors("fn f() { var a: A; a.x = 1; let r = &a; }"), unassigned);
+    assert_eq!(
+        errors("fn f(c: bool): A { var a: A; a.x = 1; if c { a.inner = In { s: 1, t: List::new() }; } a }"),
+        unassigned
+    );
+    assert_eq!(
+        errors(
+            "fn f(): A { var a: A; var i = 0; while i < 1 { a.x = 1; a.inner = In { s: 1, t: List::new() }; i += 1; } a }"
+        ),
+        unassigned
+    );
+    // A field moved out of a value assigned field by field is gone again.
+    assert_eq!(
+        errors("fn f(): A { var a: A; a.x = 1; a.inner = In { s: 1, t: List::new() }; let t = a.inner.t; a }"),
+        ["`a` is used after it was moved"]
+    );
+}
+
+// rule: 9.2.7
+#[test]
+fn generic_instances_assign_field_by_field() {
+    let src = "struct P { a: int, b: int }
+        fn fill<T>(n: int): T {
+            var obj: T;
+            comptime for f in @typeinfo(T).struct_type!.fields { @field(obj, f.name) = n; }
+            obj
+        }
+        fn half<T>(n: int): T {
+            var obj: T;
+            comptime for f in @typeinfo(T).struct_type!.fields { if f.name == \"a\" { @field(obj, f.name) = n; } }
+            obj
+        }
+        pub fn main() { let p: P = fill(1); let q: P = half(2); }";
+    assert_eq!(move_errors(src), ["`obj` is used before it is assigned"]);
+}
+
 #[test]
 fn nothing_moves_out_of_references_or_elements() {
     assert_eq!(
