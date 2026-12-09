@@ -1,0 +1,66 @@
+//# case: one FromResidual impl passes an error through and converts another
+//# expect: output
+//> failed
+//> Io
+union Result(T: type, E: type) { ok: T, err: E }
+enum IoError { Failed, Disconnect }
+enum AllError { Failed, Io }
+impl From(IoError) for AllError { fn from(x: IoError): Self { .Io } }
+impl<T, E> Try for Result(T, E) {
+    const Output: type = T;
+    const Residual: type = E;
+    fn branch(x: Self): ControlFlow(Self::Output, Self::Residual) {
+        match x { .{ ok } => .{ proceed: ok }, .{ err } => .{ exit: err } }
+    }
+}
+impl<T, E, U: type(From(E))> FromResidual(E) for Result(T, U) {
+    fn from_residual(r: E): Self { .{ err: From::from(r) } }
+}
+fn fallible(): Result(int, &str) { .{ err: "failed" } }
+fn io(): Result(int, IoError) { .{ err: .Disconnect } }
+fn same(a: int): Result(int, &str) { let x = try fallible(); .{ ok: x + a } }
+fn converted(): Result(int, AllError) { let x = try io(); .{ ok: x } }
+pub fn main() {
+    match same(5) { .{ ok } => @println("{ok}"), .{ err } => @println("{err}") }
+    match converted() { .{ ok } => @println("{ok}"), .{ err } => @println("{@tagname(err)}") }
+}
+
+//# case: every type is From itself, in generic code, at compile time and as a value
+//# expect: output
+//> 4 Io 0 9 3 Io
+enum IoError { Failed }
+enum AllError { Io }
+impl From(IoError) for AllError { fn from(x: IoError): Self { .Io } }
+fn wrap<E, U: type(From(E))>(e: E): U { From::from(e) }
+fn id<T>(x: T): T { From::from(x) }
+const C: int = From::from(3);
+pub fn main() {
+    let a: int = wrap(4);
+    let b: AllError = wrap(IoError::Failed);
+    let l: List(int) = List::new();
+    let c = id(l).len();
+    let f: fn(int): int = From::from;
+    let io = IoError::Failed;
+    let d: AllError = From::from(io);
+    @println("{a} {@tagname(b)} {c} {f(9)} {C} {@tagname(d)}");
+}
+
+//# case: a From impl whose source can never be its type
+//# expect: output
+//> 3
+struct Wrapper(T: type) { v: T }
+impl<T> From(T) for Wrapper(T) { fn from(x: T): Self { Wrapper(T) { v: x } } }
+pub fn main() { let w: Wrapper(int) = From::from(3); @println("{w.v}"); }
+
+//# case: a From impl that could convert a type into itself
+//# expect: error 3:34 `From(E)` for `AppError` could convert `AppError` into itself, which every type already does through the built-in `From`; implement it for each source type instead
+trait Error {}
+struct AppError {}
+impl<E: type(Error)> From(E) for AppError { fn from(x: E): Self { AppError {} } }
+pub fn main() {}
+
+//# case: a written From impl for a type from itself
+//# expect: error 2:18 `From(S)` for `S` could convert `S` into itself, which every type already does through the built-in `From`; implement it for each source type instead
+struct S {}
+impl From(S) for S { fn from(x: S): Self { x } }
+pub fn main() {}
