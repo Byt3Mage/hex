@@ -50,3 +50,36 @@ const Summable(R: type): type = type(Copy, Add(R));
 fn twice<T: Summable(T)>(x: T): T::Output { x + x }
 struct S {}
 pub fn main() { let s = twice(S {}); }
+
+//# case: a set of bounds stands among traits in any, type and a supertrait list
+//# expect: output
+//> 13 16 16 16 10
+trait Shape { fn area(s: &Self): int; }
+trait Named { fn id(s: &Self): int; }
+trait Tagged is type(Pack) { fn tag(s: &Self): int { s.area() + s.id() } }
+const Pack: type = type(Shape, Named);
+const Adds(R: type): type = type(Add(R));
+struct Sq { n: int }
+impl Shape for Sq { fn area(s: &Self): int { s.n * s.n } }
+impl Named for Sq { fn id(s: &Self): int { 7 } }
+impl Tagged for Sq {}
+struct Shelf { items: List(&any(Pack)) }
+fn total<T: type(Pack, Copy)>(x: T): int { x.area() + x.id() }
+fn sum<T: type(Adds(T), Copy)>(x: T): T::Output { x + x }
+pub fn main() {
+    let s = Sq { n: 3 };
+    let t = Sq { n: 2 };
+    var shelf = Shelf { items: List::new() };
+    shelf.items.push(&s);
+    shelf.items.push(&t);
+    var areas = 0;
+    for item in &shelf.items { areas += item.area(); }
+    let m: &any(Pack, Tagged) = &s;
+    @println("{areas} {total(s)} {s.tag()} {m.tag()} {sum(5)}");
+}
+
+//# case: a constant that is not a set of bounds is not a trait
+//# expect: error 2:14 `N` is not a trait
+const N: int = 3;
+fn g(x: &any(N)) {}
+pub fn main() {}

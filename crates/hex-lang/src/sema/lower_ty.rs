@@ -905,7 +905,57 @@ impl<'db> Lower<'db> {
     /// The traits listed in `type(...)` or `any(...)`. One that is not a
     /// trait is reported and left out.
     pub fn bounds(&mut self, exprs: &[ExprId]) -> Vec<TraitRef> {
-        exprs.iter().filter_map(|&e| self.trait_ref(e).ok()).collect()
+        let mut out = Vec::new();
+        for &expr in exprs {
+            match self.constraint_const(expr) {
+                Some(Ok(traits)) => out.extend(traits),
+                // Reported, or the error of a constant already reported.
+                Some(Err(_)) => {}
+                None => out.extend(self.trait_ref(expr).ok()),
+            }
+        }
+        out
+    }
+
+    /// The traits of a constant written among bounds whose value is a set
+    /// of them, a `type(…)` (spec 7.6.8): with `const Pack: type =
+    /// type(Draw, Debug);`, `any(Pack)` is `any(Draw, Debug)`, and
+    /// `type(Pack, Eq)` is `type(Draw, Debug, Eq)`. `None` when `expr` does
+    /// not name a constant, so it is read as a trait.
+    fn constraint_const(&mut self, expr: ExprId) -> Option<Result<Vec<TraitRef>, Reported>> {
+        let parsed = self.ast();
+        let name = match &parsed.ast[expr].kind {
+            ExprKind::Paren(inner) => return self.constraint_const(*inner),
+            ExprKind::Name(_) | ExprKind::Path { .. } => expr,
+            ExprKind::Call { callee, inferred: None, .. } => *callee,
+            _ => return None,
+        };
+        let def = match self.res.names.get(&name) {
+            Some(&Res::Def(def)) if self.db.def(def).kind == DefKind::Const => def,
+            _ => return None,
+        };
+        // A constant whose value is no type, as `const N: int = 3;`, names
+        // no trait either.
+        let holds_types = self
+            .db
+            .const_type(def)
+            .is_some_and(|ty| matches!(self.db.types.kind(ty), TyKind::Type(_)));
+        if !holds_types {
+            let what = self.text(expr);
+            return Some(Err(self.reject(expr, SemaErrorKind::NotATrait { what })));
+        }
+        let ty = self.ty(expr);
+        Some(match self.db.types.kind(ty) {
+            TyKind::Type(traits) => {
+                let ids = self.db.types.list(traits).to_vec();
+                Ok(ids.into_iter().map(|id| self.db.types.trait_ref(id)).collect())
+            }
+            TyKind::Error(reported) => Err(reported),
+            _ => {
+                let what = self.text(expr);
+                Err(self.reject(expr, SemaErrorKind::NotATrait { what }))
+            }
+        })
     }
 
     /// A trait, possibly applied to arguments, or the function-type sugar
