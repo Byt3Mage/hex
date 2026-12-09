@@ -16,3 +16,31 @@ pub fn main() {
 //# case: an integer is not Empty
 //# expect: error 1:36 `i64` does not implement `Empty`
 pub fn main() { var n = 1; let a = @take(&mut n); }
+
+//# case: tuples and anonymous structs are Empty when their fields are
+//# expect: output
+//> 5 1 2 true
+//> true 0 0 true
+//> true true true
+fn fresh<T: type(Empty)>(): T { T::empty() }
+pub fn main() {
+    var t: struct { ?int, List(int), struct { s: String, o: ?bool } } = .{ 5, List::new(), .{ s: String::new(), o: true } };
+    t.1.push(3);
+    t.2.s.push_str("hi");
+    let old = @take(&mut t);
+    @println("{old.0!} {old.1.len()} {old.2.s.len()} {old.2.o!}");
+    @println("{t.0 == null} {t.1.len()} {t.2.s.len()} {t.2.o == null}");
+    let unit: struct {} = fresh();
+    let named: struct { a: ?int } = fresh();
+    let f = Empty::empty;
+    let pair: struct { ?u8, ?u8 } = f();
+    @println("{named.a == null} {pair.0 == null} {pair.1 == null}");
+}
+
+//# case: a tuple with a field that is not Empty is not Empty
+//# expect: error 1:66 `struct { i64, ?i64 }` does not implement `Empty`
+pub fn main() { var t: struct { int, ?int } = .{ 1, 2 }; let a = @take(&mut t); }
+
+//# case: an anonymous union is not Empty
+//# expect: error 1:63 `union { a: ?i64 }` does not implement `Empty`
+pub fn main() { var u: union { a: ?int } = .{ a: 1 }; let x = @take(&mut u); }

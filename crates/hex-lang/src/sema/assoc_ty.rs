@@ -193,7 +193,7 @@ impl Lower<'_> {
     /// head that are visible here: the constants of type `type` an
     /// expression `S::name` would find there.
     fn inherent(&mut self, of: TyId, name: Ident) -> Vec<DefId> {
-        let Some(head) = impls::head_of(&self.db.types, of) else { return Vec::new() };
+        let Some(head) = impls::head_of(&mut self.db.types, of) else { return Vec::new() };
         let table = self.db.impl_table();
         let here = self.db.def(self.owner).module;
         let mut found = Vec::new();
@@ -228,7 +228,7 @@ impl Lower<'_> {
     /// Each impl for `of` whose trait declares the associated type `name`,
     /// as the trait with the impl's arguments for `of`, and the item.
     fn impls_declaring(&mut self, of: TyId, name: Ident) -> Vec<(TraitRef, DefId)> {
-        let Some(head) = impls::head_of(&self.db.types, of) else { return Vec::new() };
+        let Some(head) = impls::head_of(&mut self.db.types, of) else { return Vec::new() };
         let table = self.db.impl_table();
         let mut found = Vec::new();
         for &impl_def in table.trait_impls_of(head) {

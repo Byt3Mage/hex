@@ -30,7 +30,7 @@ use crate::{
     sema::{
         tables::intrinsics::Intrinsic,
         thir::{Callee as ThirCallee, TExprId},
-        ty::{Arg, List, TyKind},
+        ty::{Arg, List, TyId, TyKind},
     },
 };
 
@@ -146,11 +146,12 @@ impl Lowerer<'_> {
     }
 
     /// A trait method the compiler implements, called with `operands`: an
-    /// operator on primitives, a comparison, or `Call::call` on a function
-    /// or closure with its arguments in a tuple (`mir::builtins`, whose
-    /// table is checked against `core` when the database is made). The
-    /// operands are those the method declares: two references for `eq` and
-    /// `cmp`, the callee's reference and a tuple for `call`, and one or two
+    /// operator on primitives, a comparison, `Empty::empty` on an anonymous
+    /// struct, or `Call::call` on a function or closure with its arguments
+    /// in a tuple (`mir::builtins`, whose table is checked against `core`
+    /// when the database is made). The operands are those the method
+    /// declares: two references for `eq` and `cmp`, none for `empty`, the
+    /// callee's reference and a tuple for `call`, and one or two
     /// primitives for an operator.
     pub(super) fn builtin_method_into(&mut self, dest: &Place, method: DefId, operands: Vec<Operand>) {
         let Some(op) = builtins::op(self.db, method) else {
@@ -174,6 +175,13 @@ impl Lowerer<'_> {
                     None => self.abstract_into(dest, vec![a, b]),
                 }
             }
+            (BuiltinOp::Empty, []) => {
+                let ty = self.place_ty(dest);
+                match self.builtin_empty(ty) {
+                    Some(value) => self.b.assign(*dest, value),
+                    None => self.abstract_into(dest, Vec::new()),
+                }
+            }
             (BuiltinOp::Call, [function, tuple]) => {
                 let (function, tuple) = (function.clone(), tuple.clone());
                 self.builtin_call_into(dest, function, tuple);
@@ -191,6 +199,36 @@ impl Lowerer<'_> {
                 self.abstract_into(dest, operands);
             }
         }
+    }
+
+    /// `Empty::empty()` for the anonymous struct `ty`, implemented by the
+    /// compiler: the struct of each field's own `Empty::empty()`, in field
+    /// order. A field that is itself an anonymous struct is built the same
+    /// way, so the walk ends with the type's nesting. `None` once the
+    /// failure is reported.
+    fn builtin_empty(&mut self, ty: TyId) -> Option<Rvalue> {
+        crate::stack::deep(|| {
+            // The compiler implements `Empty` only for anonymous structs
+            // (`sema::tables::auto`).
+            let TyKind::Record { union: false, fields } = self.db.types.kind(ty) else {
+                self.malformed("`empty` is implemented by the compiler for a type other than an anonymous struct");
+                return None;
+            };
+            let field_tys: Vec<TyId> = self.db.types.list(fields).iter().map(|&(_, field)| field).collect();
+            let method = self.db.lang.empty.method;
+            let mut values = Vec::with_capacity(field_tys.len());
+            for field in field_tys {
+                let resolved = resolve::trait_method(self.db, method, field, List::EMPTY, List::EMPTY);
+                let value = match self.known(resolved)? {
+                    Resolved::Fn(id) => Rvalue::Call(Callee::Fn(id), Box::new([])),
+                    Resolved::Intrinsic(which, _) => Rvalue::Intrinsic(which, Box::new([])),
+                    Resolved::Builtin => self.builtin_empty(field)?,
+                };
+                let temp = self.b.temp_of(field, value);
+                values.push(self.read(temp, field));
+            }
+            Some(Rvalue::Aggregate(ty, values.into()))
+        })
     }
 
     /// `Call::call(function, tuple)` on a function or closure, implemented

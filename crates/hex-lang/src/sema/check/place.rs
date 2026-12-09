@@ -206,7 +206,7 @@ impl Checker<'_> {
             self.kind(ty),
             TyKind::Param(_) | TyKind::Any(_) | TyKind::Assoc { .. } | TyKind::Call { .. }
         );
-        open || impls::head_of(&self.db.types, ty)
+        open || impls::head_of(&mut self.db.types, ty)
             .is_some_and(|head| !self.db.impl_table().trait_impls(index_trait, head).is_empty())
     }
 

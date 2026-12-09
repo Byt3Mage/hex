@@ -76,3 +76,23 @@ struct S(N: int) { x: int }
 impl<N: int> X(N + 1) for S(N) { fn name(s: &Self): int { 1 } }
 impl<N: int> X(5) for S(N) { fn name(s: &Self): int { 2 } }
 pub fn main() {}
+
+//# case: two impls of one trait for one anonymous struct shape overlap
+//# expect: error 3:21 `struct { C, D }` already implements `Show`
+trait Show { fn show(x: &Self): int; }
+impl<A, B> Show for struct { A, B } { fn show(x: &Self): int { 1 } }
+impl<C, D> Show for struct { C, D } { fn show(x: &Self): int { 2 } }
+pub fn main() {}
+
+//# case: impls for anonymous structs of different shapes do not overlap
+//# expect: output
+//> 1 2 3
+trait Show { fn show(x: &Self): int; }
+impl<A> Show for struct { A } { fn show(x: &Self): int { 1 } }
+impl<A, B> Show for struct { A, B } { fn show(x: &Self): int { 2 } }
+impl<A, B> Show for struct { a: A, b: B } { fn show(x: &Self): int { 3 } }
+pub fn main() {
+    let one: struct { int } = .{ 1 };
+    let named: struct { a: int, b: int } = .{ a: 1, b: 2 };
+    @println("{one.show()} {.{ 1, 2 }.show()} {named.show()}");
+}

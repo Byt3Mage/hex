@@ -447,6 +447,7 @@ listed! {
     TyId => tys,
     Arg => args,
     (Field, TyId) => fields,
+    Field => names,
     (Symbol, i128) => variants,
     TraitRefId => traits,
     (DefId, TyId) => assoc,
@@ -526,6 +527,9 @@ pub struct Types {
     tys: Lists<TyId>,
     args: Lists<Arg>,
     fields: Lists<(Field, TyId)>,
+    /// The field names of an anonymous struct, without their types: the
+    /// head impls for it are filed under (`impls::Head::Record`).
+    names: Lists<Field>,
     variants: Lists<(Symbol, i128)>,
     traits: Lists<TraitRefId>,
     assoc: Lists<(DefId, TyId)>,

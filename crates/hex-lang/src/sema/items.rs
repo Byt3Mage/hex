@@ -957,9 +957,11 @@ pub enum HeadProblem {
 }
 
 /// Checks the head of `impl_def`: its type `self_ty` must be a type
-/// constructor applied to distinct parameters of the impl, and each
-/// parameter must be one of those or a whole argument of the trait, among
-/// `trait_args`, as `T` is in `impl<T> Mul(T) for V`.
+/// constructor applied to distinct parameters of the impl, as `List(T)`,
+/// `[T; N]`, and `struct { x: A, y: B }` are, or a type with no parts, as
+/// a primitive or an anonymous enum is; and each parameter must be one of
+/// those or a whole argument of the trait, among `trait_args`, as `T` is
+/// in `impl<T> Mul(T) for V`.
 pub fn check_head(
     db: &mut Db,
     impl_def: DefId,
@@ -990,6 +992,12 @@ pub fn check_head(
             Arg::Ty(ty) => claim(as_param(db, ty)),
             Arg::Value(value) => claim(db.types.poly(value).as_param()),
         }),
+        // An anonymous struct's constructor is its field names; each
+        // field's type is a part.
+        TyKind::Record { fields, .. } => db.types.list(fields).iter().all(|&(_, ty)| claim(as_param(db, ty))),
+        // An anonymous enum has no parts, so it is its own constructor,
+        // unless its backing type is not known yet.
+        TyKind::Enum { .. } => !db.types.mentions_params(self_ty),
         _ => false,
     };
     if !simple {

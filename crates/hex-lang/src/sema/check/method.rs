@@ -423,7 +423,7 @@ impl Checker<'_> {
     /// the inherent impls of `ty`'s constructor.
     pub(super) fn inherent_items(&mut self, ty: TyId, name: Symbol, kind: DefKind) -> Vec<DefId> {
         let ty = self.resolved(ty);
-        let Some(head) = impls::head_of(&self.db.types, ty) else { return Vec::new() };
+        let Some(head) = impls::head_of(&mut self.db.types, ty) else { return Vec::new() };
         let table = self.db.impl_table();
         let mut found = Vec::new();
         for &impl_def in table.inherent(head) {
@@ -541,8 +541,8 @@ impl Checker<'_> {
         }
         let ty = self.resolved(ty);
         match (
-            impls::head_of(&self.db.types, param),
-            impls::head_of(&self.db.types, ty),
+            impls::head_of(&mut self.db.types, param),
+            impls::head_of(&mut self.db.types, ty),
         ) {
             (Some(a), Some(b)) => a == b,
             (None, None) => self.could_unify(param, ty),

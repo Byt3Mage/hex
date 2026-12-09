@@ -9,7 +9,11 @@
 //!   `Wrap(T)`;
 //! - the traits `Shape` (with a default method), `Named` and `Solid`, a
 //!   subtrait of `Shape`, implemented for every struct with generated
-//!   bodies, and `Shape` for `Wrap(T)` by a generic impl;
+//!   bodies, `Shape` for `Wrap(T)` by a generic impl, `Shape` for the
+//!   tuple `struct { A, B }`, and `Named` for the anonymous struct
+//!   `struct { x: X, y: Y }`;
+//! - `EMPTY`, an anonymous struct made by the compiler's `Empty` at
+//!   compile time;
 //! - generic functions: `pick`, `measure` (a call through a bound),
 //!   `size_of` (a `comptime if` over its parameter), and `total` (a
 //!   `comptime for` over a struct's fields);
@@ -24,8 +28,9 @@
 //! Bodies use locals of type `int`, `bool`, a struct, a struct on the heap
 //! (`@alloc`), `[int; 4]`, `?int`, a closure, `List(int)`, `String`,
 //! `Map(int, int)`, and trait objects of one trait, of two, and of a
-//! subtrait, with upcasts between them; assignment and compound
-//! assignment; `if`, counted `for` loops and loops over lists, `match` on
+//! subtrait, with upcasts between them; tuples and anonymous structs
+//! that call their impls and are emptied by `@take`; assignment and
+//! compound assignment; `if`, counted `for` loops and loops over lists, `match` on
 //! optionals, casts, every integer operator, calls through trait objects
 //! and bounds, recursion, values computed at compile time, and `@println`
 //! of locals and expressions with specs, so both ways of running must
@@ -148,6 +153,9 @@ struct Gen<'r> {
     /// Whether the expression being written is a closure's body, which
     /// must not name a `Move` local.
     in_closure: bool,
+    /// Whether the expression being written is a piece of a format string,
+    /// where a `:` starts the piece's spec, so it must hold none.
+    in_format: bool,
 }
 
 /// A valid program.
@@ -168,6 +176,11 @@ pub fn program(rng: &mut Rng) -> String {
         "    fn area(s: &Self): int { s.n }\n",
         "    fn scaled(s: &Self, k: int): int { s.n - k }\n",
         "}\n",
+        "impl<A: type(Shape), B> Shape for struct { A, B } { fn area(s: &Self): int { s.0.area() + 1 } }\n",
+        "impl<X: type(Named), Y: type(Named)> Named for struct { x: X, y: Y } {\n",
+        "    fn id(s: &Self): int { s.x.id() - s.y.id() }\n",
+        "}\n",
+        "const EMPTY: struct { ?int, struct { s: ?bool, n: ?int } } = Empty::empty();\n",
     ));
     let leaf = Reach { callable: 0, calls: false };
     for n in 0..structs {
@@ -237,6 +250,7 @@ fn function_body(rng: &mut Rng, structs: usize, reach: Reach, params: &[(&str, T
         depth: 0,
         loops: 0,
         in_closure: false,
+        in_format: false,
     };
     let value = g.block(count);
     format!("{}    {value}\n", g.out)
@@ -539,7 +553,9 @@ impl Gen<'_> {
         for _ in 0..(1 + self.rng.below(3)) {
             let piece = match (self.rng.below(3), self.locals.is_empty()) {
                 (0, _) | (_, true) => {
+                    self.in_format = true;
                     let value = self.int();
+                    self.in_format = false;
                     format!("{value}{}", self.rng.pick(INT_SPECS))
                 }
                 _ => {
@@ -627,6 +643,7 @@ impl Gen<'_> {
             13 | 14 => self.container_value(),
             15..=18 if self.reach.calls => self.call(),
             19 if self.reach.calls => self.compile_time(),
+            20 if self.reach.calls && !self.in_format => self.anonymous(),
             _ => {
                 let op = *self.rng.pick(&["+", "-", "*", "/", "%", "&", "|", "^", ">>"]);
                 let (a, b) = (self.int(), self.int());
@@ -735,6 +752,45 @@ impl Gen<'_> {
 
     /// A value computed at compile time: a constant, a call made in
     /// `comptime`, a size, or a sum over a struct's fields.
+    /// An `int` from a tuple or an anonymous struct: a method of its impl,
+    /// called directly or through a bound, or what `@take` leaves and
+    /// takes, the compiler's `Empty` making what it leaves. Only a function
+    /// that may call others writes one, since the impls call the structs'
+    /// own impls, whose bodies may write one too otherwise; and not in a
+    /// format string, since struct literals and type annotations hold `:`.
+    fn anonymous(&mut self) -> String {
+        let (n, m) = (self.rng.below(self.structs), self.rng.below(self.structs));
+        match self.rng.below(5) {
+            0 => {
+                let (fields, flag) = (self.fields(), self.bool());
+                format!("Shape::area(&.{{ S{n} {{ {fields} }}, {flag} }})")
+            }
+            1 => {
+                let (fields, flag, k) = (self.fields(), self.bool(), self.int());
+                format!("measure(&.{{ S{n} {{ {fields} }}, {flag} }}, {k})")
+            }
+            2 => {
+                let (x, y) = (self.fields(), self.fields());
+                let name = self.name();
+                format!(
+                    "{{ let {name}: struct {{ x: S{n}, y: S{m} }} = .{{ x: S{n} {{ {x} }}, y: S{m} {{ {y} }} }}; {name}.id() }}"
+                )
+            }
+            3 => {
+                let (first, pushed, other) = (self.int(), self.int(), self.int());
+                let (t, o) = (self.name(), self.name());
+                format!(
+                    "{{ var {t}: struct {{ ?int, List(int) }} = .{{ {first}, List::new() }}; {t}.1.push({pushed}); \
+                     let {o} = @take(&mut {t}); ({o}.0 or {other}) + {o}.1.len() + ({t}.0 or 7) + {t}.1.len() }}"
+                )
+            }
+            _ => {
+                let other = self.int();
+                format!("((EMPTY.0 or {other}) + (if EMPTY.1.s == null {{ 1 }} else {{ 0 }}) + (EMPTY.1.n or 2))")
+            }
+        }
+    }
+
     fn compile_time(&mut self) -> String {
         let structs = self.structs();
         match self.rng.below(5) {

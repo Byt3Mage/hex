@@ -379,7 +379,7 @@ fn from_impl(db: &mut Db, trait_def: DefId, args: List<Arg>, ty: TyId) -> Answer
 /// place once that argument is known; one still being inferred leaves the
 /// parameter unbound, and the impl fits it either way.
 fn fitting_impls(db: &mut Db, trait_def: DefId, args: List<Arg>, ty: TyId) -> Vec<(DefId, Subst, List<Arg>)> {
-    let Some(head) = impls::head_of(&db.types, ty) else { return Vec::new() };
+    let Some(head) = impls::head_of(&mut db.types, ty) else { return Vec::new() };
     let table = db.impl_table();
     let mut fitting = Vec::new();
     for &impl_def in table.trait_impls(trait_def, head) {

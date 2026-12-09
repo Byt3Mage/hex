@@ -1,6 +1,7 @@
-//! The core traits the compiler implements itself, for types that cannot
-//! have impls written for them: the primitives, and built-in compound
-//! types such as `?T` and `[T; N]`.
+//! The core traits the compiler implements itself, for types whose
+//! implementation no single impl could write: the primitives, built-in
+//! compound types such as `?T` and `[T; N]`, and anonymous structs, whose
+//! impls would need one for each number of fields.
 //!
 //! Traits are named by their name at the root of `core`. Every row
 //! here is a fact `core` does not state, so an impl written for the
@@ -94,7 +95,8 @@ pub enum Shape {
     Array,
     /// `[T]`, compared element by element, then by length.
     Slice,
-    /// An anonymous `struct { ... }`, compared field by field in order.
+    /// An anonymous `struct { ... }`, compared field by field in order,
+    /// and empty when each of its fields is.
     Tuple,
     /// A plain enum, named or anonymous, compared by backing value.
     Enum,
@@ -108,9 +110,10 @@ use Shape::*;
 /// `?T`, implements the trait only when every element type does.
 #[rustfmt::skip]
 const SHAPES: &[(&str, &[Shape])] = &[
-    ("Eq",  &[Optional, Array, Slice, Tuple, Enum, Raw]),
-    ("Ord", &[Optional, Array, Slice, Tuple, Enum]),
-    ("Hash", &[Optional, Array, Slice, Tuple, Enum]),
+    ("Eq",    &[Optional, Array, Slice, Tuple, Enum, Raw]),
+    ("Ord",   &[Optional, Array, Slice, Tuple, Enum]),
+    ("Hash",  &[Optional, Array, Slice, Tuple, Enum]),
+    ("Empty", &[Tuple]),
 ];
 
 /// The traits whose implementations here run a function written in

@@ -1,0 +1,16 @@
+struct Test {
+    int,
+    bool,
+    &str,
+}
+
+fn emp
+fn print_fields(T: type) {
+    comptime for field in @typeinfo(T).struct_type!.fields {
+        @println("{field.name}");
+    }
+}
+
+pub fn main() {
+    print_fields(Test);
+}

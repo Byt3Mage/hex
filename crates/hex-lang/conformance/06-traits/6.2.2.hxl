@@ -30,3 +30,39 @@ pub fn main() {}
 struct V { n: int }
 impl<T> Mul(List(T)) for V { const Output: type = int; fn mul(a: Self, b: List(T)): int { 0 } }
 pub fn main() {}
+
+//# case: anonymous structs, unions, and enums are impl heads
+//# expect: output
+//> tuple 2 named 7 union 9 unit 0 enum 5
+trait Show { fn show(x: &Self): int; }
+impl<A, B> Show for struct { A, B } { fn show(x: &Self): int { 2 } }
+impl<X, Y> Show for struct { x: X, y: Y } { fn show(x: &Self): int { 7 } }
+impl<A, B> Show for union { a: A, b: B } { fn show(x: &Self): int { 9 } }
+impl Show for struct {} { fn show(x: &Self): int { 0 } }
+impl Show for enum(u8) { X, Y = 5 } { fn show(x: &Self): int { *x as int } }
+pub fn main() {
+    let t = .{ 1, true };
+    let p: struct { x: int, y: &str } = .{ x: 1, y: "a" };
+    let u: union { a: int, b: bool } = .{ b: true };
+    let z: struct {} = .{};
+    let e: enum(u8) { X, Y = 5 } = .Y;
+    @println("tuple {t.show()} named {p.show()} union {u.show()} unit {z.show()} enum {e.show()}");
+}
+
+//# case: an anonymous struct head must not fix a field's type
+//# expect: error 2:15 the type of an impl must be a type constructor applied to distinct parameters of the impl
+trait Show { fn show(x: &Self): int; }
+impl Show for struct { int, bool } { fn show(x: &Self): int { 0 } }
+pub fn main() {}
+
+//# case: an anonymous struct head must not repeat a parameter
+//# expect: error 2:18 the type of an impl must be a type constructor applied to distinct parameters of the impl
+trait Show { fn show(x: &Self): int; }
+impl<T> Show for struct { T, T } { fn show(x: &Self): int { 0 } }
+pub fn main() {}
+
+//# case: an anonymous struct's field names in order are its constructor
+//# expect: error 3:77 no method `show` on `struct { y: i64, x: i64 }`
+trait Show { fn show(x: &Self): int; }
+impl<X, Y> Show for struct { x: X, y: Y } { fn show(x: &Self): int { 7 } }
+pub fn main() { let p: struct { y: int, x: int } = .{ y: 1, x: 2 }; let n = p.show(); }

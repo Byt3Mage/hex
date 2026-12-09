@@ -2,8 +2,10 @@
 //!
 //! The table files each impl under its trait and its head, the constructor
 //! of the impl's type: `List` in `impl<T> Show for List(T)`, `?` in
-//! `impl<T> Try for ?T`. Finding the impls for a type is one lookup, and
-//! matching one binds each impl parameter to the matching part of the type.
+//! `impl<T> Try for ?T`, the field names `x` and `y` in
+//! `impl<A, B> Show for struct { x: A, y: B }`. Finding the impls for a
+//! type is one lookup, and matching one binds each impl parameter to the
+//! matching part of the type.
 //!
 //! Coherence (spec 6.2.4): two impls of a trait for one head conflict
 //! unless, at some position inside their trait arguments, they have
@@ -28,7 +30,7 @@ use super::{
     subst::Subst,
     tables::auto,
     traits::{self, Answer},
-    ty::{Arg, GenericId, List, Prim, TraitRef, TyId, TyKind, Types},
+    ty::{Arg, Field, GenericId, List, Prim, TraitRef, TyId, TyKind, Types},
 };
 use crate::{
     db::{Db, ParsedFile},
@@ -57,11 +59,24 @@ pub enum Head {
     Any,
     /// A declared struct, union or enum.
     Named(DefId),
+    /// An anonymous struct or union, tuples included: whether it is a
+    /// union, and its field names in order, which its type keeps them in.
+    /// `struct { x: A, y: B }` and `struct { y: B, x: A }` are different
+    /// heads, as they are different types.
+    Record {
+        union: bool,
+        fields: List<Field>,
+    },
+    /// An anonymous `enum(B) { ... }`, which has no parts to stand for
+    /// parameters: the whole type.
+    Enum(TyId),
 }
 
-/// The head of `ty`, or `None` for types no impl can be written for, such
-/// as function types and anonymous structs.
-pub fn head_of(types: &Types, ty: TyId) -> Option<Head> {
+/// The head of `ty`, or `None` for types no impl can be written for:
+/// function types, closures, `type` values, and what is not known yet. An
+/// anonymous struct's field names are interned here, so its head can be
+/// compared and hashed as one value.
+pub fn head_of(types: &mut Types, ty: TyId) -> Option<Head> {
     Some(match types.kind(ty) {
         TyKind::Prim(prim) => Head::Prim(prim),
         TyKind::Ref { mutable, .. } => Head::Ref { mutable },
@@ -71,7 +86,19 @@ pub fn head_of(types: &Types, ty: TyId) -> Option<Head> {
         TyKind::Slice(_) => Head::Slice,
         TyKind::Any(_) => Head::Any,
         TyKind::Named { def, .. } => Head::Named(def),
-        _ => return None,
+        TyKind::Record { union, fields } => {
+            let names: Vec<Field> = types.list(fields).iter().map(|&(name, _)| name).collect();
+            Head::Record { union, fields: types.intern_list(&names) }
+        }
+        TyKind::Enum { .. } => Head::Enum(ty),
+        TyKind::Fn { .. }
+        | TyKind::Closure { .. }
+        | TyKind::Type(_)
+        | TyKind::Param(_)
+        | TyKind::Assoc { .. }
+        | TyKind::Call { .. }
+        | TyKind::Var(..)
+        | TyKind::Error(_) => return None,
     })
 }
 
@@ -162,7 +189,7 @@ fn well_formed_head(db: &mut Db, impl_def: DefId) -> Option<Head> {
     }
     let trait_args = header.trait_ref.map(|t| t.args);
     items::check_head(db, impl_def, header.self_ty, trait_args).ok()?;
-    head_of(&db.types, header.self_ty)
+    head_of(&mut db.types, header.self_ty)
 }
 
 /// Matches `ty` against the impl's type, giving each impl parameter its
@@ -287,8 +314,10 @@ impl<'db> Check<'db> {
     }
 
     /// The orphan rule: an impl must be in the package that declares the
-    /// trait or the type. Inherent impls of types that are not declared
-    /// anywhere, such as `impl str`, can only be in `core`.
+    /// trait or the type. Types that are not declared anywhere, such as
+    /// `str`, tuples, and other anonymous structs, belong to no package, so
+    /// a trait impl for one is in the trait's package, and an inherent impl
+    /// of one, such as `impl str`, can only be in `core`.
     fn in_right_package(&self, head: Head, trait_def: Option<DefId>) -> bool {
         let package = self.db.def(self.impl_def).package;
         let type_is_local = matches!(head, Head::Named(def) if self.db.def(def).package == package);
@@ -377,7 +406,9 @@ fn implemented_by_compiler(db: &Db, name: &str, head: Head) -> bool {
         Head::Slice => auto::Shape::Slice,
         Head::Raw => auto::Shape::Raw,
         Head::Named(def) if db.def(def).kind == DefKind::Enum => auto::Shape::Enum,
-        Head::Named(_) | Head::Ref { .. } | Head::Any => return false,
+        Head::Enum(_) => auto::Shape::Enum,
+        Head::Record { union: false, .. } => auto::Shape::Tuple,
+        Head::Named(_) | Head::Record { union: true, .. } | Head::Ref { .. } | Head::Any => return false,
     };
     auto::shape_implements(name, shape)
 }
@@ -436,4 +467,71 @@ fn compare_method(db: &mut Db, trait_method: DefId, impl_method: DefId, subst: &
     let expected = display::show(db, expected);
     let found = display::show(db, found);
     Some(SemaErrorKind::MethodMismatch { name, expected, found })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sema::test_support::probe;
+
+    /// The heads of `probe`'s parameter types, in order.
+    fn heads(src: &str) -> (Db, Vec<Option<Head>>) {
+        let (mut db, _, params) = probe(src);
+        let heads = params.iter().map(|&ty| head_of(&mut db.types, ty)).collect();
+        (db, heads)
+    }
+
+    /// An anonymous struct's head is whether it is a union and its field
+    /// names in order, whatever the fields' types; an anonymous enum's is
+    /// the whole type; a function type has none.
+    // rule: 6.2.2
+    #[test]
+    fn an_anonymous_types_head_is_its_shape() {
+        let (_, heads) = heads(
+            "fn probe(
+                a: struct { x: int, y: bool },
+                b: struct { x: bool, y: List(int) },
+                c: struct { y: int, x: bool },
+                d: union { x: int, y: bool },
+                e: struct { int, bool },
+                f: struct { bool, int },
+                g: enum(u8) { A },
+                h: enum(u8) { A, B },
+                i: enum(u8) { A },
+                j: fn(int): int,
+            ) {}",
+        );
+        assert_eq!(heads[0], heads[1], "field types are parts, not the constructor");
+        assert_ne!(heads[0], heads[2], "field order is part of the constructor");
+        assert_ne!(heads[0], heads[3], "a union is not a struct");
+        assert_ne!(heads[0], heads[4], "named fields are not positional ones");
+        assert_eq!(heads[4], heads[5]);
+        assert!(matches!(heads[6], Some(Head::Enum(_))));
+        assert_ne!(heads[6], heads[7]);
+        assert_eq!(heads[6], heads[8], "one anonymous enum type is one head");
+        assert_eq!(heads[9], None);
+    }
+
+    /// The compiler implements `Eq`, `Ord`, `Hash`, and `Empty` for every
+    /// anonymous struct, and the comparisons and `Hash` for every anonymous
+    /// enum, so an impl `core` writes for them conflicts; it implements
+    /// none of them for anonymous unions.
+    // rule: 6.5.3, 6.5.6, 6.5.7
+    #[test]
+    fn the_compiler_implements_core_traits_for_anonymous_types() {
+        let (db, heads) = heads("fn probe(a: struct { int, bool }, b: union { x: int }, c: enum(u8) { A }) {}");
+        let (tuple, union, anonymous_enum) = (heads[0].unwrap(), heads[1].unwrap(), heads[2].unwrap());
+        for name in ["Eq", "Ord", "Hash", "Empty"] {
+            assert!(implemented_by_compiler(&db, name, tuple), "a tuple is `{name}`");
+            assert!(!implemented_by_compiler(&db, name, union), "a union is not `{name}`");
+        }
+        for name in ["Eq", "Ord", "Hash"] {
+            assert!(
+                implemented_by_compiler(&db, name, anonymous_enum),
+                "an anonymous enum is `{name}`"
+            );
+        }
+        assert!(!implemented_by_compiler(&db, "Empty", anonymous_enum));
+        assert!(!implemented_by_compiler(&db, "Add", tuple));
+    }
 }
