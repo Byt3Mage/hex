@@ -75,21 +75,22 @@ impl Writer<'_> {
     /// root, and the result type.
     fn body(&mut self) {
         let thir = self.thir;
-        for decl in thir.locals.iter() {
+        for decl in &thir.locals {
             self.out.push_str(" local");
             self.ty(decl.ty);
             let _ = write!(self.out, " {} {} {}", decl.mutable, decl.unrolled, decl.once);
         }
-        for index in 0..thir.exprs.len() {
+        for expr in &thir.exprs {
             self.out.push_str(" expr");
-            self.ty(thir.exprs[index].ty);
-            self.expr(thir.exprs[index].kind);
+            self.ty(expr.ty);
+            self.expr(expr.kind);
         }
-        for index in 0..thir.pats.len() {
+        for pat in &thir.pats {
             self.out.push_str(" pat");
-            self.ty(thir.pats[index].ty);
-            self.pat(thir.pats[index].kind);
+            self.ty(pat.ty);
+            self.pat(pat.kind);
         }
+
         let _ = write!(self.out, " params {:?}", thir.list(thir.params));
         let _ = write!(self.out, " root {:?}", thir.body);
         if let Some(ty) = thir.value_ty {
