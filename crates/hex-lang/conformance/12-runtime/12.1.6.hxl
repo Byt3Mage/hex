@@ -1,0 +1,7 @@
+//# case: memory that a full collection cannot free is code 5
+//# expect: trap 5
+pub fn main() { let n = 1 << 40; let v: List(int) = List::with_capacity(n); }
+
+//# case: so is live data that outgrows the heap
+//# expect: trap 5
+pub fn main() { var keep: List(List(int)) = List::new(); for i in 0..100000 { keep.push(List::filled(100000, i)); } }

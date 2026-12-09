@@ -1,0 +1,7 @@
+//# case: == calls Eq::eq on references and never moves its operands
+//# expect: output
+//> true 1
+struct T { n: int }
+impl Move for T {}
+impl Eq for T { fn eq(a: &Self, b: &Self): bool { a.n == b.n } }
+pub fn main() { let a = T { n: 1 }; let b = T { n: 1 }; let same = a == b; let c = a; @println("{same} {c.n}"); }

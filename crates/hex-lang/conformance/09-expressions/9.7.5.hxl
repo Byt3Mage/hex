@@ -1,0 +1,28 @@
+//# case: Index gives the index its type, and IndexMut writes
+//# expect: output
+//> 2 7
+struct Grid { cells: [int; 4] }
+struct At { x: int, y: int }
+impl Index(At) for Grid { const Output: type = int; fn index(g: &Self, i: At): &int { &g.cells[(i.y * 2) + i.x] } }
+impl IndexMut(At) for Grid { fn index_mut(g: &mut Self, i: At): &mut int { &mut g.cells[(i.y * 2) + i.x] } }
+pub fn main() { var g = Grid { cells: [1, 2, 3, 4] }; g[.{ x: 0, y: 1 }] += 4; @println("{g[.{ x: 1, y: 0 }]} {g.cells[2]}"); }
+
+//# case: a reference index
+//# expect: output
+//> 5
+struct M { v: int }
+impl Index(&str) for M { const Output: type = int; fn index(m: &Self, k: &str): &int { &m.v } }
+pub fn main() { let m = M { v: 5 }; let v = m["k"]; @println("{v}"); }
+
+//# case: writing needs a mutable place
+//# expect: error 4:55 cannot borrow `&mut` an immutable place; declare it with `var`
+struct Grid { cells: [int; 4] }
+impl Index(int) for Grid { const Output: type = int; fn index(g: &Self, i: int): &int { &g.cells[i] } }
+impl IndexMut(int) for Grid { fn index_mut(g: &mut Self, i: int): &mut int { &mut g.cells[i] } }
+pub fn main() { let g = Grid { cells: [1, 2, 3, 4] }; g[0] = 1; }
+
+//# case: a Move value is not copied out by indexing
+//# expect: error 3:55 cannot move out of a value behind a reference; take it with `@take`, `@replace` or `@swap`
+struct B { l: List(List(int)) }
+impl Index(int) for B { const Output: type = List(int); fn index(b: &Self, i: int): &List(int) { &b.l[i] } }
+pub fn main() { let b = B { l: List::new() }; let x = b[0]; }

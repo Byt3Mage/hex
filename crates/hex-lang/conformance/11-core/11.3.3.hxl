@@ -1,0 +1,14 @@
+//# case: each piece is evaluated once, left to right
+//# expect: output
+//> 1 2 2
+fn next(c: &mut int): int { *c += 1; *c }
+pub fn main() { var c = 0; @println("{next(&mut c)} {next(&mut c)} {c}"); }
+
+//# case: errors point inside the format string
+//# expect: error 1:45 cannot find `y` in this scope
+pub fn main() { let x = 1; @println("a {x + y} b"); }
+
+//# case: a piece is borrowed, so a Move value is not moved
+//# expect: output
+//> ab ab
+pub fn main() { let s = String::from("ab"); @print("{s} "); let t = s; @println("{t}"); }

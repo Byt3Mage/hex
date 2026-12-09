@@ -1,0 +1,18 @@
+//# case: cast gives the reference when the concrete type matches, and null otherwise
+//# expect: output
+//> 8 false 8
+fn present<T>(x: ?&T): bool { match x { null => false, _ => true } }
+pub fn main() {
+    var n = 7;
+    let o: &any = &n;
+    let as_int = o.cast(int)!;
+    let as_bool = o.cast(bool);
+    let m: &mut any = &mut n;
+    let r = m.cast(int)!;
+    *r = 8;
+    @println("{*as_int} {present(as_bool)} {n}");
+}
+
+//# case: cast takes a type known at compile time
+//# expect: error 1:54 `int` is a type, which cannot be used as a value here
+pub fn main() { let n = 1; let o: &any = &n; var t = int; let r = o.cast(t); }

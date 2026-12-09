@@ -1,0 +1,4 @@
+//# case: as_str and as_bytes view the string
+//# expect: output
+//> hé [104, 195, 169] 3
+pub fn main() { let s = String::from("hé"); let t: &str = s.as_str(); let b: &[u8] = s.as_bytes(); @println("{t} {b:?} {b.len()}"); }

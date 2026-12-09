@@ -1,0 +1,14 @@
+//# case: the listed traits are deduplicated and sorted
+//# expect: output
+//> true 5
+trait A { fn a(x: &Self): int; }
+trait B { fn b(x: &Self): bool; }
+impl A for int { fn a(x: &Self): int { *x } }
+impl B for int { fn b(x: &Self): bool { *x > 0 } }
+pub fn main() {
+    let n = 5;
+    let o: &any(B, A, B) = &n;
+    let p: &any(A, B) = o;
+    let same = comptime { any(B, A) == any(A, B) };
+    @println("{same} {p.a()}");
+}

@@ -1,0 +1,28 @@
+//# case: insert past the length traps
+//# expect: trap 3
+pub fn main() { var v: List(int) = List::from([1]); v.insert(2, 0); }
+
+//# case: insert at a negative index traps
+//# expect: trap 3
+pub fn main() { var v: List(int) = List::from([1]); v.insert(-1, 0); }
+
+//# case: remove at the length traps
+//# expect: trap 3
+pub fn main() { var v: List(int) = List::from([1]); let x = v.remove(1); }
+
+//# case: swap_remove on an empty list traps
+//# expect: trap 3
+pub fn main() { var v: List(int) = List::new(); let x = v.swap_remove(0); }
+
+//# case: a negative truncate traps
+//# expect: trap 3
+pub fn main() { var v: List(int) = List::from([1]); v.truncate(-1); }
+
+//# case: a negative reserve traps
+//# expect: trap 3
+pub fn main() { var v: List(int) = List::from([1]); v.reserve(-1); }
+
+//# case: truncate past the length does nothing
+//# expect: output
+//> [1, 2] 2
+pub fn main() { var v: List(int) = List::from([1, 2]); v.truncate(2); v.truncate(9); @println("{v:?} {v.len()}"); }

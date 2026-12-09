@@ -1,0 +1,8 @@
+//# case: an anonymous plain enum backed by an integer type
+//# expect: output
+//> 0 5 1
+pub fn main() {
+    let e: enum(u8) { X, Y = 5 } = .Y;
+    let x: enum(u8) { X, Y = 5 } = .X;
+    @println("{x as int} {e as int} {@sizeof(enum(u8) { X, Y = 5 })}");
+}

@@ -29,8 +29,14 @@ pub enum Repr {
     /// which a store into heap memory protects with a write barrier.
     Scalar { scalar: Scalar, traced: bool },
     /// A struct, tuple, closure, array, fat reference, `List` or `String`:
-    /// one part per field or word, in order.
-    Parts(Box<[Part]>),
+    /// one part per field or word, in order. `width` and `traced` are
+    /// worked out from the parts once, by `Repr::parts`, since a
+    /// representation nests as deep as its type.
+    Parts {
+        parts: Box<[Part]>,
+        width: u8,
+        traced: bool,
+    },
     /// A union or tagged optional: the `u32` tag in the first register,
     /// then the active variant's payload laid out by that variant's own
     /// representation from the second register on.
@@ -39,6 +45,9 @@ pub enum Repr {
         tag_at: u64,
         payload_at: u64,
         variants: Box<[Rc<Repr>]>,
+        /// Worked out from the variants once, by `Repr::union`.
+        width: u8,
+        traced: bool,
     },
     /// Never held in registers.
     Memory,
@@ -54,13 +63,27 @@ pub struct Part {
 }
 
 impl Repr {
+    /// An aggregate of `parts`.
+    pub fn parts(parts: Box<[Part]>) -> Repr {
+        let width = parts.iter().map(|part| part.reg + part.repr.width()).max().unwrap_or(0);
+        let traced = parts.iter().any(|part| part.repr.traced());
+        Repr::Parts { parts, width, traced }
+    }
+
+    /// A union or tagged optional with its tag and payload at `tag_at` and
+    /// `payload_at` in memory.
+    pub fn union(tag_at: u64, payload_at: u64, variants: Box<[Rc<Repr>]>) -> Repr {
+        let width = 1 + variants.iter().map(|variant| variant.width()).max().unwrap_or(0);
+        let traced = variants.iter().any(|variant| variant.traced());
+        Repr::Union { tag_at, payload_at, variants, width, traced }
+    }
+
     /// How many registers the value occupies; 0 for `Zero`.
     pub fn width(&self) -> u8 {
         match self {
             Repr::Zero => 0,
             Repr::Scalar { .. } => 1,
-            Repr::Parts(parts) => parts.iter().map(|part| part.reg + part.repr.width()).max().unwrap_or(0),
-            Repr::Union { variants, .. } => 1 + variants.iter().map(|variant| variant.width()).max().unwrap_or(0),
+            Repr::Parts { width, .. } | Repr::Union { width, .. } => *width,
             Repr::Memory => unreachable!("a `Memory` value has no registers"),
         }
     }
@@ -75,8 +98,7 @@ impl Repr {
         match self {
             Repr::Zero => false,
             Repr::Scalar { traced, .. } => *traced,
-            Repr::Parts(parts) => parts.iter().any(|part| part.repr.traced()),
-            Repr::Union { variants, .. } => variants.iter().any(|variant| variant.traced()),
+            Repr::Parts { traced, .. } | Repr::Union { traced, .. } => *traced,
             Repr::Memory => true,
         }
     }
@@ -94,7 +116,9 @@ impl Reprs {
         if let Some(repr) = self.map.get(&ty) {
             return repr.clone();
         }
-        let repr = Rc::new(self.compute(db, ty));
+        // A representation is built from its parts' and nests as deep as
+        // its type.
+        let repr = Rc::new(crate::stack::deep(|| self.compute(db, ty)));
         self.map.insert(ty, repr.clone());
         repr
     }
@@ -109,21 +133,17 @@ impl Reprs {
         // The ABI passes the whole in registers, so every part fits too.
         match &layout.kind {
             LayoutKind::Zero => Repr::Zero,
-            LayoutKind::Scalar(scalar) => Repr::Scalar {
-                scalar: *scalar,
-                traced: !layout.pointers.is_empty(),
-            },
+            LayoutKind::Scalar(scalar) => Repr::Scalar { scalar: *scalar, traced: !layout.trace.is_empty() },
             LayoutKind::Optional(OptionalRepr::Null) => {
                 let TyKind::Optional(inner) = db.types.kind(ty) else {
                     unreachable!("an optional layout belongs to an optional type")
                 };
                 Rc::unwrap_or_clone(self.of(db, inner))
             }
-            LayoutKind::Optional(OptionalRepr::Tagged(at)) | LayoutKind::Union(at) => Repr::Union {
-                tag_at: at.tag,
-                payload_at: at.payload,
-                variants: at.variants.iter().map(|&variant| self.of(db, variant)).collect(),
-            },
+            LayoutKind::Optional(OptionalRepr::Tagged(at)) | LayoutKind::Union(at) => {
+                let variants = at.variants.iter().map(|&variant| self.of(db, variant)).collect();
+                Repr::union(at.tag, at.payload, variants)
+            }
             LayoutKind::Array { elem, stride, count } => {
                 let elem_repr = self.of(db, *elem);
                 let width = elem_repr.width();
@@ -132,7 +152,7 @@ impl Reprs {
                     offset: index * stride,
                     repr: elem_repr.clone(),
                 });
-                Repr::Parts(parts.collect())
+                Repr::parts(parts.collect())
             }
             LayoutKind::Fields(offsets) => {
                 let mut reg = 0;
@@ -145,7 +165,7 @@ impl Reprs {
                         reg += part.repr.width();
                         part
                     });
-                Repr::Parts(parts.collect())
+                Repr::parts(parts.collect())
             }
         }
     }

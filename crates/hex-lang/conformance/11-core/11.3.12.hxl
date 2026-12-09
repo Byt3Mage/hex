@@ -1,0 +1,16 @@
+//# case: the kinds
+//# expect: output
+//> 255 255 ff FF 11111111 377 1.5e3 "a"
+pub fn main() { let n = 255; let s = "a"; @println("{n} {n:?} {n:x} {n:X} {n:b} {n:o} {1500.0:e} {s:?}"); }
+
+//# case: x needs an integer
+//# expect: error 1:40 `f64` does not implement `Int`
+pub fn main() { let x = 1.5; @println("{x:x}"); }
+
+//# case: e needs a float
+//# expect: error 1:39 `i64` does not implement `Float`
+pub fn main() { let x = 15; @println("{x:e}"); }
+
+//# case: an unknown kind is an error
+//# expect: error 1:42 invalid format spec; a spec is `[[fill]align][+][#][0][width][.precision][kind]`, where the kind is one of `?`, `x`, `X`, `b`, `o`, and `e`
+pub fn main() { let x = 15; @println("{x:E}"); }

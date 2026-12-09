@@ -8,7 +8,7 @@ fn db_with(files: &[(&str, &str)]) -> Db {
     for (path, text) in files {
         fs.insert(*path, *text);
     }
-    Db::new(Box::new(fs))
+    Db::new(Box::new(fs)).expect("core declares what the compiler names")
 }
 
 /// A database with one package, `app`, rooted at `app.hxl`.
@@ -473,7 +473,7 @@ fn patterns() {
     assert_eq!(
         diagnostics(&mut db, app),
         vec![
-            "app.hxl: `a` is bound more than once in the same pattern `a`",
+            "app.hxl: `a` is bound more than once in the same pattern or parameter list `a`",
             "app.hxl: `z` is not bound in every alternative of this pattern `z`",
             "app.hxl: cannot find `n` in this scope `n`",
         ]
@@ -495,6 +495,33 @@ fn patterns() {
         .filter(|l| db.name(l.name.name) == "w")
         .collect();
     assert_eq!(w_locals.len(), 1);
+}
+
+// rule: 4.0.1, 4.4.2, 4.4.4
+#[test]
+fn one_namespace_per_scope() {
+    let (mut db, app) = app(&[(
+        "app.hxl",
+        "struct S { a: int }\n\
+         impl S { fn f(s: &Self) {} const C: int = 1; fn f(s: &Self) {} fn C() {} }\n\
+         trait T { fn g(s: &Self); fn g(s: &Self); }\n\
+         fn h(a: int, .{ b, a }: S, b: int) {}\n\
+         fn k(comptime n: int, n: int) {}\n\
+         fn m() { let f = |x: int, x: int| x; fn core() {} }",
+    )]);
+    assert_eq!(
+        diagnostics(&mut db, app),
+        vec![
+            "app.hxl: `f` is defined more than once in this scope `f`",
+            "app.hxl: `C` is defined more than once in this scope `C`",
+            "app.hxl: `g` is defined more than once in this scope `g`",
+            "app.hxl: `a` is bound more than once in the same pattern or parameter list `a`",
+            "app.hxl: `b` is bound more than once in the same pattern or parameter list `b`",
+            "app.hxl: `n` is bound more than once in the same pattern or parameter list `n`",
+            "app.hxl: `x` is bound more than once in the same pattern or parameter list `x`",
+            "app.hxl: `core` is the name of a dependency, so nothing else in this package may have it `core`",
+        ]
+    );
 }
 
 #[test]
@@ -632,6 +659,35 @@ fn module_files_and_names() {
         diagnostics(&mut db, app),
         vec!["app/twin.hxl: `twin` is defined more than once in this scope ``"]
     );
+    // A module file that cannot be read is reported, not left out.
+    let mut fs = MemoryFileSystem::new();
+    fs.insert("app.hxl", "");
+    fs.insert("app/fine.hxl", "");
+    let mut db = Db::new(Box::new(Unreadable(fs))).expect("core declares what the compiler names");
+    let app = db.add_file("app", "app.hxl");
+    assert_eq!(
+        diagnostics(&mut db, app),
+        vec!["app.hxl: the module file `app/broken.hxl` cannot be read as UTF-8 text ``"]
+    );
+}
+
+/// The files of a `MemoryFileSystem`, and `app/broken.hxl`, which is
+/// listed but cannot be read.
+struct Unreadable(MemoryFileSystem);
+
+impl crate::source::FileSystem for Unreadable {
+    fn read(&self, path: &std::path::Path) -> Option<String> {
+        self.0.read(path)
+    }
+
+    fn entries(&self, dir: &std::path::Path) -> Vec<crate::source::DirEntry> {
+        let mut entries = self.0.entries(dir);
+        if dir == std::path::Path::new("app") {
+            entries.push(crate::source::DirEntry { name: "broken.hxl".to_string(), is_dir: false });
+            entries.sort();
+        }
+        entries
+    }
 }
 
 #[test]

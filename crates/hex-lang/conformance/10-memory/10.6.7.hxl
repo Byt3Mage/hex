@@ -1,0 +1,16 @@
+//# case: an optional's value is copied or taken, never referenced
+//# expect: output
+//> 5 1 1
+fn copy(o: &?int): int { match o { v! => v, null => 0 } }
+fn take(o: &mut ?List(int)): int { let l = @take(o); l!.len() }
+fn gone(o: &?List(int)): int { match o { null => 1, _ => 0 } }
+pub fn main() { let o: ?int = 5; var p: ?List(int) = List::new(); p?.push(1); let n = take(&mut p); @println("{copy(&o)} {n} {gone(&p)}"); }
+
+//# case: a Move value is not bound through a reference
+//# expect: error 1:39 a `Move` payload can only be taken from a union or optional held by value; use `@take` or `@replace` behind a reference
+fn f(o: &?List(int)): int { match o { v! => v.len(), null => 0 } }
+pub fn main() {}
+
+//# case: opt! is a value, not a place
+//# expect: error 1:34 cannot assign to or borrow this expression as a place
+pub fn main() { var o: ?int = 1; o! = 2; }

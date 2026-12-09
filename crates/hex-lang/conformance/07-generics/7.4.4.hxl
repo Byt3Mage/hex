@@ -1,0 +1,40 @@
+//# case: a where gives an associated type a bound
+//# expect: output
+//> 5
+struct Up { at: int, end: int }
+impl Iterator for Up {
+    const Item: type = int;
+    fn next(it: &mut Self): ?int { if it.at == it.end { null } else { it.at += 1; it.at } }
+}
+fn biggest<I: type(Iterator)>(it: I): ?I::Item where I::Item: type(Ord) {
+    var it = it;
+    var best: ?I::Item = null;
+    while true {
+        let x = it.next();
+        if x == null { break; }
+        if best < x { best = x; }
+    }
+    best
+}
+pub fn main() { @println("{biggest(Up { at: 0, end: 5 })!}"); }
+
+//# case: without the fact the associated type has no bound
+//# expect: error 1:64 `&I::Item` does not implement `Ord`
+fn bigger<I: type(Iterator)>(a: &I::Item, b: &I::Item): bool { a < b }
+pub fn main() {}
+
+//# case: only an associated type takes a fact
+//# expect: error 1:26 `where P: K` states the type of an associated type of a parameter
+fn f<T>(x: T): int where T: type(Copy) { 1 }
+pub fn main() {}
+
+//# case: a call requires the fact
+//# expect: error 8:25 `P` does not implement `Ord`
+struct P {}
+struct Ps { done: bool }
+impl Iterator for Ps {
+    const Item: type = P;
+    fn next(it: &mut Self): ?P { if it.done { null } else { it.done = true; P {} } }
+}
+fn count<I: type(Iterator)>(it: I): int where I::Item: type(Ord) { 0 }
+pub fn main() { let n = count(Ps { done: false }); }

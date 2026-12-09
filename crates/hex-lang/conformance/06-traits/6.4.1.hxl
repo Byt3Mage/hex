@@ -1,0 +1,11 @@
+//# case: implementing a core trait gives its syntax
+//# expect: output
+//> 3
+struct N { v: int }
+impl Add(N) for N { const Output: type = N; fn add(a: Self, b: N): N { N { v: a.v + b.v } } }
+pub fn main() { let n = N { v: 1 } + N { v: 2 }; @println("{n.v}"); }
+
+//# case: without the trait there is no syntax
+//# expect: error 2:25 `N` does not implement `Add(N)`
+struct N { v: int }
+pub fn main() { let n = N { v: 1 } + N { v: 2 }; }

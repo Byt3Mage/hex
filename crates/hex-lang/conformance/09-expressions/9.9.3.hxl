@@ -1,0 +1,14 @@
+//# case: .{ } is a tuple, or fills the expected struct, union, or optional
+//# expect: output
+//> 1 true 3 4 5 6
+struct P { x: int, y: int }
+union U { a: int }
+pub fn main() {
+    let t = .{ 1, true };
+    let x = 3;
+    let y = 4;
+    let p: P = .{ x, y };
+    let o: ?P = .{ x: 5, y: 6 };
+    let u: U = .{ a: 1 };
+    @println("{t.0} {t.1} {p.x} {p.y} {o!.x} {o!.y}");
+}

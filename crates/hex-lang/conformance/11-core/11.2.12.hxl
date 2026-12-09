@@ -1,0 +1,16 @@
+//# case: valid UTF-8 has no overlong forms, surrogates, or values past U+10FFFF
+//# expect: output
+//> true false false false false false false false true
+fn ok(b: &[u8]): bool { str::from_utf8(b) != null }
+pub fn main() {
+    let max: [u8; 4] = [0xF4, 0x8F, 0xBF, 0xBF];
+    let overlong2: [u8; 2] = [0xC0, 0xAF];
+    let overlong3: [u8; 3] = [0xE0, 0x80, 0xAF];
+    let overlong4: [u8; 4] = [0xF0, 0x80, 0x80, 0xAF];
+    let surrogate: [u8; 3] = [0xED, 0xA0, 0x80];
+    let past: [u8; 4] = [0xF4, 0x90, 0x80, 0x80];
+    let cut: [u8; 2] = [0xE2, 0x82];
+    let stray: [u8; 1] = [0x80];
+    let last_bmp: [u8; 3] = [0xEF, 0xBF, 0xBF];
+    @println("{ok(&max)} {ok(&overlong2)} {ok(&overlong3)} {ok(&overlong4)} {ok(&surrogate)} {ok(&past)} {ok(&cut)} {ok(&stray)} {ok(&last_bmp)}");
+}

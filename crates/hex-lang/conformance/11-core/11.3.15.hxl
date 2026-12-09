@@ -1,0 +1,12 @@
+//# case: built-in Format implementations
+//# expect: output
+//> 7 -3 200 1.5 2 -0 inf NaN 0.30000000000000004 true c text text 9 9
+pub fn main() {
+    let a: u8 = 200; let neg = -0.0; let t = "text"; let s = String::from(t); let n = 9; let r = &n; let m = &mut 9;
+    @println("{7} {-3} {a} {1.5} {2.0} {neg} {1.0 / 0.0} {0.0 / 0.0} {0.1 + 0.2} {true} {'c'} {t} {s} {r} {m}");
+}
+
+//# case: floats show the shortest text that reads back
+//# expect: output
+//> 0.1 1000000000000000000000 0.0000001 3.4028235e38
+pub fn main() { let f: f32 = 3.4028235e38; @println("{0.1} {1e21} {1e-7} {f:e}"); }

@@ -1,0 +1,5 @@
+//# case: structs, tuples, and closures
+//# expect: output
+//> P { a: 1, b: false } .{ 1, true } <closure>
+struct P { a: int, b: bool }
+pub fn main() { let p = P { a: 1, b: false }; let t = .{ 1, true }; let k = |x: int| x + 1; @println("{p:?} {t:?} {k:?}"); }

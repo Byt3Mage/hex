@@ -1,0 +1,8 @@
+//# case: constants used in a type are computed at compile time
+//# expect: output
+//> 6
+const SIZE: int = 2 * 3;
+pub fn main() {
+    let a: [u8; SIZE] = [0, 0, 0, 0, 0, 0];
+    @println("{@sizeof([u8; SIZE])}");
+}

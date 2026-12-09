@@ -1,0 +1,10 @@
+//# case: a field moves out on its own and the rest stays usable
+//# expect: output
+//> 1 0
+struct P { a: int, l: List(int) }
+pub fn main() { var p = P { a: 1, l: List::new() }; let l = p.l; let a = p.a; p.l = l; let q = p; @println("{a} {q.l.len()}"); }
+
+//# case: a partly moved value cannot be used whole
+//# expect: error 2:74 `p` is used after it was moved
+struct P { a: int, l: List(int) }
+pub fn main() { let p = P { a: 1, l: List::new() }; let l = p.l; let q = p; }

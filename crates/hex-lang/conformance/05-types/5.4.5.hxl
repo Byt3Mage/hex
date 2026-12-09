@@ -1,0 +1,27 @@
+//# case: values in types are exact
+//# expect: output
+//> 9223372036854775807
+struct G(N: int) {}
+impl<N: int> G(N) { fn n(g: &Self): int { N } }
+fn f<N: int>(): G(N * 2 + 1) { G(N * 2 + 1) {} }
+pub fn main() { @println("{f<4611686018427387903>().n()}"); }
+
+//# case: an argument must be a value of its parameter's type
+//# expect: error 2:26 `300` is not a value of `u8`
+struct S(N: u8) { x: int }
+pub fn main() { let s: S(300) = S(300) { x: 1 }; }
+
+//# case: an array length must be a non-negative int
+//# expect: error 1:30 an array cannot have -1 elements
+pub fn main() { let a: [int; 2 - 3] = []; }
+
+//# case: a value made from generic parameters is reported where it is written, with the use
+//# expect: error 1:4 an array cannot have -1 elements
+fn f<N: int>(a: [int; N]): [int; N - 1] { [0; N - 1] }
+pub fn main() { let x: [int; 0] = []; let y = f(x); }
+
+//# case: a value past 64 bits is not wrapped
+//# expect: error 3:27 `9223372036854775808` is not a value of `i64`
+struct S(N: int) { x: int }
+fn f<N: int>(s: &S(N)): int { 0 }
+pub fn main() { let s = S(4611686018427387904 * 2) { x: 1 }; }

@@ -52,7 +52,7 @@ use super::{
 };
 use crate::{
     comptime::statics::StaticId,
-    diagnostics::Diagnostic,
+    diagnostics::{Diagnostic, Reported},
     list::ListArena,
     mir::instance::ComptimeExpr,
     resolve::{DefId, LocalId},
@@ -79,8 +79,14 @@ pub struct Thir {
     /// check, such as an intrinsic.
     pub body: Option<TExprId>,
     /// The type of the body's result: a function's return type, or the
-    /// type of a constant's value.
-    pub value_ty: TyId,
+    /// type of a constant's value. `None` for an item with no body to
+    /// check, and for a trait's constant written with neither a type nor
+    /// a value, which is reported.
+    pub value_ty: Option<TyId>,
+    /// The proof for a body that could not be checked at all, such as one
+    /// whose check needs itself: it has an error that is reported
+    /// elsewhere.
+    pub errors_elsewhere: Option<Reported>,
     /// Whether the body holds a `comptime if` or `comptime for` that
     /// depends on generic parameters. Such a region is checked only per
     /// instance (`Db::typed_instance`), and every instance lowers from
@@ -93,12 +99,31 @@ impl Thir {
     /// Whether the body has an error: one reported while checking it, or
     /// an error node standing for one reported earlier, such as a value
     /// that failed to parse. Such a body cannot be lowered.
-    pub fn has_errors(&self) -> bool {
-        !self.diagnostics.is_empty() || self.exprs.iter().any(|expr| matches!(expr.kind, TExprKind::Error))
+    /// The proof an error node of this body holds, standing where a
+    /// reported error was met, or the proof it could not be checked. Its own diagnostics are proven through the
+    /// database (`Db::body_errors`).
+    pub fn error_node(&self) -> Option<Reported> {
+        if self.errors_elsewhere.is_some() {
+            return self.errors_elsewhere;
+        }
+        let expr = self.exprs.iter().find_map(|expr| match expr.kind {
+            TExprKind::Error(reported) => Some(reported),
+            _ => None,
+        });
+        expr.or_else(|| {
+            self.pats.iter().find_map(|pat| match pat.kind {
+                TPatKind::Error(reported) => Some(reported),
+                _ => None,
+            })
+        })
     }
 
-    /// A body with nothing in it, whose value has the error type: what an
-    /// item without a body to check gives.
+    pub fn has_errors(&self) -> bool {
+        !self.diagnostics.is_empty() || self.error_node().is_some()
+    }
+
+    /// A body with nothing in it and no value: what an item without a body
+    /// to check gives.
     pub fn empty() -> Thir {
         Thir {
             exprs: Vec::new(),
@@ -108,10 +133,19 @@ impl Thir {
             lists: ThirLists::default(),
             params: List::default(),
             body: None,
-            value_ty: TyId::ERROR,
+            value_ty: None,
+            errors_elsewhere: None,
             per_instance: false,
             diagnostics: Vec::new(),
         }
+    }
+
+    /// A body with nothing in it that stands for one that could not be
+    /// checked, for the reason `reported` says is reported.
+    pub fn with_error(reported: Reported) -> Thir {
+        let mut thir = Thir::empty();
+        thir.errors_elsewhere = Some(reported);
+        thir
     }
 
     /// The elements of `list`.
@@ -203,8 +237,9 @@ impl Thir {
             | K::Is { .. }
             | K::Continue(_)
             | K::Trap(_)
-            | K::Deferred
-            | K::Error => {}
+            | K::Deferred(_)
+            | K::Waiting
+            | K::Error(_) => {}
             K::Field { base: one, .. }
             | K::Deref(one)
             | K::Present(one)
@@ -253,8 +288,9 @@ impl Thir {
             K::Block { stmts, tail } => {
                 for stmt in self.list(stmts) {
                     match *stmt {
-                        TStmt::Let { pat, value } => {
+                        TStmt::Let { pat, value, otherwise } => {
                             value.into_iter().for_each(|value| f(Child::Expr(value)));
+                            otherwise.into_iter().for_each(|otherwise| f(Child::Expr(otherwise)));
                             f(Child::Pat(pat));
                         }
                         TStmt::Expr(value) | TStmt::Defer(value) => f(Child::Expr(value)),
@@ -295,7 +331,8 @@ impl Thir {
     /// Calls `f` with each node the pattern `pat` holds directly.
     pub fn for_each_pat_child(&self, pat: TPatId, mut f: impl FnMut(Child)) {
         match self[pat].kind {
-            TPatKind::Wild | TPatKind::Bind { .. } | TPatKind::Null | TPatKind::EnumVariant(_) | TPatKind::Error => {}
+            TPatKind::Wild | TPatKind::Bind { .. } | TPatKind::Null | TPatKind::EnumVariant(_) | TPatKind::Error(_) => {
+            }
             TPatKind::Deref(inner) | TPatKind::Present(inner) => f(Child::Pat(inner)),
             TPatKind::Value(value) => f(Child::Expr(value)),
             TPatKind::Range { lo, hi, .. } => {
@@ -436,17 +473,13 @@ thir_lists! {
     TArm => arms,
     FieldInit => inits,
     FieldPat => field_pats,
+    TLocal => named,
 }
 
 /// A local's declaration.
 #[derive(Clone, Copy, Debug)]
 pub struct TLocalDecl {
     pub ty: TyId,
-    /// The type whose copying or moving reads of the local follow. It is
-    /// `ty`, except in a body checked per instance, where a local outside
-    /// every unrolled `comptime for` keeps the type the generic check gave
-    /// it, so it moves and copies as it does in the generic body.
-    pub move_ty: TyId,
     pub mutable: bool,
     /// The source variable, or `None` for one the checker introduced for
     /// desugared code, which nothing in the source can name.
@@ -455,6 +488,9 @@ pub struct TLocalDecl {
     pub name: Option<Symbol>,
     /// Whether it is declared inside an unrolled `comptime for`.
     pub unrolled: bool,
+    /// Declared by a `let` with no value, so one assignment gives it its
+    /// value; move checking refuses a second (spec 9.2).
+    pub once: bool,
 }
 
 /// A closure expression: its parameters, its body, and what it captures:
@@ -724,19 +760,31 @@ pub enum TExprKind {
     /// A trap that always happens.
     Trap(Trap),
     /// A `comptime if` or `comptime for` that depends on generic
-    /// parameters, checked per instance (see `Thir::per_instance`). It is
-    /// never lowered.
-    Deferred,
-    /// Code with an error, already reported. Never lowered.
-    Error,
+    /// parameters, checked per instance (see `Thir::per_instance`), with
+    /// the locals around it that it names. Only the move check lowers it,
+    /// in a generic body (`mir::moves::check_generic`), as possibly
+    /// reading, moving and assigning each of them.
+    Deferred(List<TLocal>),
+    /// A struct literal whose type is not known yet, put in place once it
+    /// is (`check::later`). Finishing the tree replaces any left over as
+    /// an internal error, so a finished tree holds none.
+    Waiting,
+    /// Code with an error, holding the proof that it is reported. Never
+    /// lowered.
+    Error(Reported),
 }
 
 /// A statement of a block.
 #[derive(Clone, Copy, Debug)]
 pub enum TStmt {
     /// `let pattern = value`; without a value, the locals are assigned
-    /// later.
-    Let { pat: TPatId, value: Option<TExprId> },
+    /// later. `otherwise`, of type `never`, runs when `value` does not
+    /// match the pattern, which only a `let ... else` lets happen.
+    Let {
+        pat: TPatId,
+        value: Option<TExprId>,
+        otherwise: Option<TExprId>,
+    },
     /// An expression evaluated for what it does.
     Expr(TExprId),
     /// `defer e`: `e` runs, for what it does, when the block is left, after
@@ -810,7 +858,8 @@ pub enum TPatKind {
     Or(List<TPatId>),
     /// `pat!`: a present optional whose value matches `pat`.
     Present(TPatId),
-    Error,
+    /// A pattern with an error, holding the proof that it is reported.
+    Error(Reported),
 }
 
 /// How a binding takes its value.

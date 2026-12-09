@@ -1,0 +1,14 @@
+//# case: comptime computes an expression at compile time and binds like a prefix
+//# expect: output
+//> 7 3 6
+fn fib(n: int): int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+pub fn main() {
+    let a = comptime fib(6) - 1;
+    let b = comptime (10 / 3);
+    let c = comptime { comptime 6 };
+    @println("{a} {b} {c}");
+}
+
+//# case: a trap at compile time is a compile error
+//# expect: error 1:35 the code traps at compile time: overflow (code 1)
+pub fn main() { let a = comptime (9223372036854775807 + 1); }

@@ -1,0 +1,18 @@
+//# case: paths start with package, super or a name, the same everywhere
+//# depends: math
+//# expect: output
+//> 3 7 4
+pub struct Vec2 { pub x: int }
+pub fn main() {
+    let v: package::Vec2 = physics::push(Vec2 { x: 2 });
+    @println("{v.x} {math::seven()} {physics::inner::twice(2)}");
+}
+//# file: t/physics.hxl
+use super::Vec2;
+pub fn push(v: super::Vec2): package::Vec2 { Vec2 { x: v.x + 1 } }
+pub mod inner {
+    pub fn twice(x: int): int { super::super::physics::helper(x) * 2 }
+}
+fn helper(x: int): int { x }
+//# file: math.hxl
+pub fn seven(): int { 7 }

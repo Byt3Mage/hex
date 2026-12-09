@@ -1,0 +1,14 @@
+//# case: a literal takes the type its use gives it
+//# expect: output
+//> 300 2.5
+pub fn main() {
+    let x = 300;
+    let y: u16 = x;
+    let f = 2.5;
+    let g: f32 = f;
+    @println("{y} {g}");
+}
+
+//# case: the type a literal takes must hold it
+//# expect: error 1:29 does not fit
+pub fn main() { let z: u8 = 300; }

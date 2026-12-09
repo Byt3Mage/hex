@@ -1,0 +1,50 @@
+//# case: one computed value in generic types is one value wherever it is written
+//# expect: output
+//> 4 1 3 8 2 2
+fn g<T: type(Copy)>(x: T): [u8; @sizeof(T)] { [0; @sizeof(T)] }
+const N(T: type): int = @sizeof(T);
+fn g2<T: type(Copy)>(x: T): [u8; N(T)] { [0; N(T)] }
+trait Sized2 { const N: int; }
+impl Sized2 for i32 { const N: int = 3; }
+fn f<T: type(Sized2)>(): int { let b: [u8; T::N] = [0; T::N]; b.len() }
+struct G(T: type) { x: T }
+impl<T: type> G(T) { const V: int = @sizeof(T); fn n(): int { let b: [u8; Self::V] = [0; Self::V]; b.len() } }
+// A callee's value with the caller's arguments put in is the caller's own.
+fn h<U: type(Copy)>(u: U): int { let a: [u8; @sizeof(U)] = g(u); a.len() }
+struct P(T: type) { a: T, b: T }
+fn h2<A: type, U: type(Copy)>(u: U): int {
+    let a: [u8; @sizeof(P(U))] = g<P(U)>(P(U) { a: u, b: u });
+    a.len()
+}
+pub fn main() {
+    let x: i32 = 5;
+    let y: u8 = 5;
+    let z: i16 = 1;
+    @println("{g(x).len()} {g2(y).len()} {f<i32>()} {G(i64)::n()} {h(z)} {h2<int, u8>(y)}");
+}
+
+//# case: expressions written differently are different values until the arguments are known
+//# expect: error 2:47 expected `[u8; @sizeof(T)]`, found `[u8; N(T)]`
+const N(T: type): int = @sizeof(T);
+fn k<T: type(Copy)>(x: T): [u8; @sizeof(T)] { [0; N(T)] }
+pub fn main() {}
+
+//# case: a value is computed once the call's inferred arguments are known
+//# expect: error 4:22 expected `[u8; 4]`, found `[u8; 8]`
+fn g<T: type(Copy)>(x: T): [u8; @sizeof(T)] { [0; @sizeof(T)] }
+pub fn main() {
+    let x: i64 = 1;
+    let a: [u8; 4] = g(x);
+}
+
+//# case: values that agree once inferred arguments are known
+//# expect: output
+//> 8 4
+fn g<T: type(Copy)>(x: T): [u8; @sizeof(T)] { [0; @sizeof(T)] }
+fn twice<T: type(Copy)>(x: T): [u8; @sizeof(T) * 2] { let a = g(x); [0; @sizeof(T) * 2] }
+pub fn main() {
+    let x: i64 = 1;
+    let a: [u8; 8] = g(x);
+    let w: u16 = 1;
+    @println("{a.len()} {twice(w).len()}");
+}

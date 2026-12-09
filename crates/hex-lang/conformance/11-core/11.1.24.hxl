@@ -1,0 +1,33 @@
+//# case: a pool with stale-handle checks is library code on List
+//# expect: output
+//> 10 true 20 1
+struct Handle { index: int, generation: int }
+struct Slot { generation: int, value: ?int }
+struct Pool { slots: List(Slot), free: List(int) }
+fn add(p: &mut Pool, x: int): Handle {
+    let index! = p.free.pop() else {
+        p.slots.push(Slot { generation: 0, value: x });
+        return Handle { index: p.slots.len() - 1, generation: 0 };
+    };
+    p.slots[index].value = x;
+    Handle { index, generation: p.slots[index].generation }
+}
+fn get(p: &Pool, h: Handle): ?int {
+    let slot = &p.slots[h.index];
+    if slot.generation != h.generation { return null; }
+    slot.value
+}
+fn free(p: &mut Pool, h: Handle) {
+    p.slots[h.index].generation += 1;
+    p.slots[h.index].value = null;
+    p.free.push(h.index);
+}
+pub fn main() {
+    var p = Pool { slots: List::new(), free: List::new() };
+    let a = add(&mut p, 10);
+    let a10 = get(&p, a);
+    free(&mut p, a);
+    let b = add(&mut p, 20);
+    let b20 = get(&p, b);
+    @println("{a10:?} {get(&p, a) == null} {b20:?} {b.generation}");
+}

@@ -2,35 +2,32 @@
 //! and the libraries given: the way the `hex` command and the fuzzer run a
 //! program.
 
+use hex_link::{Image, LinkError};
 use hex_runtime::{Config, Output, Runtime, library::Libraries};
-
-use super::{Error, Package};
 
 /// Why `main` did not run to the end.
 #[derive(Debug, thiserror::Error)]
 pub enum MainError {
     #[error(transparent)]
-    Link(#[from] Error),
+    Link(#[from] LinkError),
     #[error(transparent)]
     Run(#[from] hex_runtime::Error),
     #[error("`{0}` has no `pub fn main()` returning `void` or `int`")]
     NoMain(String),
 }
 
-/// Links `package` with `libraries` and runs `pub fn main()` of the package
+/// Links `image` with `libraries` and runs `pub fn main()` of the package
 /// named `name` on `state`, giving its result when it returns an `int` and
-/// `None` for `void`. What it prints goes to `output`.
-pub fn run_main<S>(
-    package: &Package,
+/// `None` for `void`. What it prints goes to the state's output.
+pub fn run_main<S: Output>(
+    image: &Image,
     name: &str,
     libraries: &Libraries<S>,
     state: &mut S,
-    output: Output,
 ) -> Result<Option<i64>, MainError> {
-    let program = package.program();
+    let program = image.program();
     let modules = program.link(libraries)?;
-    let mut runtime = Runtime::new(modules.view(), Config::default(), &package.shapes, libraries)?;
-    runtime.set_output(output);
+    let mut runtime = Runtime::new(modules.view(), Config::default(), image.shapes(), libraries)?;
     if let Ok(main) = runtime.function::<(), i64>(name, "main") {
         return Ok(Some(runtime.call(state, main, ())?));
     }

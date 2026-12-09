@@ -45,6 +45,13 @@ const EDGES: &[&str] = &[
     "9223372036854775807",
     "-9223372036854775808",
     "18446744073709551615",
+    // Past `i8` and `char`, a square past `i64`, and the first values past
+    // `i64` that exact arithmetic in types must not wrap.
+    "-129",
+    "1114112",
+    "4000000000",
+    "4611686018427387904",
+    "9223372036854775808",
 ];
 
 /// `text` cut into tokens.

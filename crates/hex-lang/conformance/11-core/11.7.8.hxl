@@ -1,0 +1,14 @@
+//# case: a list behind a reference is iterated through its slice
+//# expect: output
+//> 6 [10, 20, 30]
+fn total(v: &List(int)): int { var s = 0; for x in v { s += *x; } s }
+pub fn main() { var v: List(int) = List::from([1, 2, 3]); let t = total(&v); for x in &mut v { *x *= 10; } @println("{t} {v:?}"); }
+
+//# case: a String iterates through chars and as_bytes
+//# expect: output
+//> abc 97 98 99
+pub fn main() { let s = String::from("abc"); for c in s.chars() { @print("{c}"); } for b in s.as_bytes() { @print(" {*b}"); } @println(""); }
+
+//# case: a String has no iteration of its own
+//# expect: error 1:54 `&String` cannot be iterated by `for`
+pub fn main() { let s = String::from("ab"); for c in &s { } }

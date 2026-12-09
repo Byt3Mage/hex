@@ -1,0 +1,8 @@
+//# case: extend consumes the other list
+//# expect: output
+//> [1, 2, 3]
+pub fn main() { var v: List(int) = List::from([1]); v.extend(List::from([2, 3])); @println("{v:?}"); }
+
+//# case: the other list is moved
+//# expect: error 1:110 `o` is used after it was moved
+pub fn main() { var v: List(int) = List::from([1]); let o: List(int) = List::from([2]); v.extend(o); let n = o.len(); }

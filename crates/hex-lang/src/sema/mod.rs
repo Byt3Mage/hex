@@ -7,6 +7,8 @@
 //! - `ty`: the type representation (`TyKind`, interned as `TyId`).
 //! - `intern`: storage that keeps each distinct value or list once.
 //! - `poly`: integer polynomials for array lengths and const arguments.
+//! - `comptime_form`: what a comptime value inside a type computes, which
+//!   identifies it.
 //! - `lower_ty`: types written in the source, turned into `TyId`s.
 //! - `alias`: constants with parameters that stand for a type, substituted
 //!   where they are used.
@@ -38,6 +40,7 @@ pub mod alias;
 pub mod assoc_ty;
 pub mod check;
 pub mod coerce;
+pub mod comptime_form;
 pub mod display;
 pub mod errors;
 pub mod exhaust;
@@ -46,6 +49,7 @@ pub mod infer;
 pub mod intern;
 pub mod items;
 pub mod lower_ty;
+pub mod matching;
 pub mod objects;
 pub mod poly;
 pub mod predicates;
@@ -56,16 +60,9 @@ pub mod thir;
 pub mod thir_fmt;
 pub mod traits;
 pub mod ty;
+pub mod values;
 
-#[cfg(test)]
-mod body_tests;
-#[cfg(test)]
-mod conversions_tests;
-#[cfg(test)]
-mod items_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
-mod thir_tests;
-#[cfg(test)]
-mod traits_tests;
+mod tests;

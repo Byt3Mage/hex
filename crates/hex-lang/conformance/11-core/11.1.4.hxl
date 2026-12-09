@@ -1,0 +1,4 @@
+//# case: List::new is empty and allocates nothing
+//# expect: output
+//> 0 0 true []
+pub fn main() { let v: List(int) = List::new(); @println("{v.len()} {v.capacity()} {v.is_empty()} {v:?}"); }

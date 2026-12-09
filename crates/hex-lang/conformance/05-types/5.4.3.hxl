@@ -1,0 +1,19 @@
+//# case: other operations stay as written terms
+//# expect: error 2:47 expected `G((B / A))`, found `G((A / B))`
+struct G(N: int) {}
+fn f<A: int, B: int>(g: G(A / B)): G(B / A) { g }
+pub fn main() {}
+
+//# case: such a term is computed once its parameters are known
+//# expect: output
+//> 2
+struct G(N: int) {}
+impl<N: int> G(N) { fn n(g: &Self): int { N } }
+fn f<A: int, B: int>(): G(A / B) { G(A / B) {} }
+pub fn main() { @println("{f<5, 2>().n()}"); }
+
+//# case: a term that cannot be computed is an error naming the values
+//# expect: error 2:27 `A / B` has no value here: `5 / 0` divides by zero
+struct G(N: int) {}
+fn f<A: int, B: int>(): G(A / B) { G(A / B) {} }
+pub fn main() { let g = f<5, 0>(); }

@@ -1,0 +1,21 @@
+//# case: any type may be an iterator, and for treats it as core's
+//# expect: output
+//> 321 [3, 2, 1]
+struct Countdown { n: int }
+impl Iterator for Countdown {
+    const Item: type = int;
+    fn next(c: &mut Self): ?int { if c.n == 0 { return null; } c.n -= 1; c.n + 1 }
+}
+pub fn main() { for x in (Countdown { n: 3 }) { @print("{x}"); } let all: List(int) = (Countdown { n: 3 }).collect(); @println(" {all:?}"); }
+
+//# case: core's iterators keep giving null once done
+//# expect: output
+//> 1 null null null
+pub fn main() { var it = [1].iter(); @println("{it.next():?} {it.next():?} {it.next():?} {it.next():?}"); }
+
+//# case: a type may be Iterable, and for borrows through it
+//# expect: output
+//> 6
+struct Bag { items: [int; 3] }
+impl Iterable for Bag { const Iter: type(Iterator) = SliceIter(int); fn iter(b: &Self): SliceIter(int) { b.items.iter() } }
+pub fn main() { let b = Bag { items: [1, 2, 3] }; var s = 0; for x in &b { s += *x; } @println("{s}"); }

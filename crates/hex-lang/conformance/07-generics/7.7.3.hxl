@@ -1,0 +1,8 @@
+//# case: @replace stores and gives back the old value
+//# expect: output
+//> 1 2
+pub fn main() { var a = 1; let old = @replace(&mut a, 2); @println("{old} {a}"); }
+
+//# case: @replace needs a value of the place's type
+//# expect: error 1:55 expected `{integer}`, found `bool`
+pub fn main() { var a = 1; let old = @replace(&mut a, true); }

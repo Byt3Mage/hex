@@ -14,8 +14,9 @@ use super::Lowerer;
 use crate::{
     mir::{
         Trap,
+        body::Lowering,
         builder::Builder,
-        instance::{self, Instance, InstanceId, Item},
+        instance::{self, Instance, Item},
         operand::Operand,
         place::{Place, Proj},
         resolve,
@@ -26,7 +27,7 @@ use crate::{
         coerce::Coercion,
         tables::{casts::Cast, intrinsics::Intrinsic},
         thir::{ConstRef, TExprId, TExprKind},
-        ty::{List, Prim, TyKind},
+        ty::{Prim, TyId, TyKind},
     },
 };
 
@@ -50,15 +51,15 @@ impl Lowerer<'_> {
     /// The place `node` names, or a temporary holding its value when it
     /// names none.
     pub(super) fn place(&mut self, node: TExprId) -> Place {
-        match self.thir[node].kind {
+        crate::stack::deep(|| match self.thir[node].kind {
             TExprKind::Local(local) => self.local(local),
             TExprKind::Const(def) => {
-                let id = self.const_instance(def);
-                Place::constant(id)
+                let ty = self.ty(node);
+                self.const_place(def, ty)
             }
             TExprKind::AssocConst(constant) => {
-                let id = self.assoc_const_instance(constant);
-                Place::constant(id)
+                let ty = self.ty(node);
+                self.assoc_const_place(constant, ty)
             }
             TExprKind::Field { base, index } => {
                 let base = self.place(base);
@@ -80,7 +81,7 @@ impl Lowerer<'_> {
                 self.expr_into(&temp, node);
                 temp
             }
-        }
+        })
     }
 
     /// `base[index]`, after the bounds check.
@@ -248,44 +249,51 @@ impl Lowerer<'_> {
         self.b.assign(*dest, Rvalue::Use(value));
     }
 
-    /// The instance of the constant `def` used by name from this body. A
-    /// constant without generic parameters has no arguments; an associated
-    /// constant used inside its own impl or trait takes that impl's
-    /// arguments from this instance.
-    pub(super) fn const_instance(&mut self, def: DefId) -> InstanceId {
-        let parent = instance::generic_parent(self.db, def);
-        let args = match parent {
-            None => List::EMPTY,
-            Some(parent) => {
-                assert_eq!(
-                    Some(parent),
-                    instance::generic_parent(self.db, self.owner),
-                    "an associated constant is named only inside its own impl or trait"
-                );
-                let mut count = self.db.generics(parent).params.len();
-                if self.db.def(parent).kind == DefKind::Trait {
-                    count += 1;
-                }
-                let current = self.db.instances.get(self.b.body.instance).args;
-                self.db.types.sub_list(current, 0..count)
-            }
+    /// The place of the constant `def` used by name from this body. A
+    /// constant without generic parameters has no arguments; an
+    /// associated constant used inside its own impl or trait takes that
+    /// impl's arguments from this instance, which only an instance knows.
+    fn const_place(&mut self, def: DefId, ty: TyId) -> Place {
+        let Some(parent) = instance::generic_parent(self.db, def) else {
+            return Place::constant(self.db.instances.intern(Instance::plain(def)));
         };
-        self.db.instances.intern(Instance { item: Item::Def(def), args })
+        if Some(parent) != instance::generic_parent(self.db, self.owner) {
+            self.unknown("an associated constant is named outside its own impl or trait");
+            return Place::abstract_const(ty);
+        }
+        let Lowering::Instance(id) = self.b.body.source else {
+            return Place::abstract_const(ty);
+        };
+        let mut count = self.db.generics(parent).params.len();
+        if self.db.def(parent).kind == DefKind::Trait {
+            count += 1;
+        }
+        let current = self.db.instances.get(id).holder().args;
+        let args = self.db.types.sub_list(current, 0..count);
+        match self.instance(Item::Def(def), args) {
+            Some(id) => Place::constant(id),
+            None => Place::abstract_const(ty),
+        }
     }
 
-    /// The instance of an associated constant reached through a type, with
+    /// The place of an associated constant reached through a type, with
     /// this body's arguments filled in.
-    fn assoc_const_instance(&mut self, constant: ConstRef) -> InstanceId {
-        match constant {
+    fn assoc_const_place(&mut self, constant: ConstRef, ty: TyId) -> Place {
+        let found = match constant {
             ConstRef::Item { def, args } => {
                 let args = self.mono_args(args);
-                self.db.instances.intern(Instance { item: Item::Def(def), args })
+                self.instance(Item::Def(def), args)
             }
             ConstRef::Trait { item, self_ty, trait_args } => {
                 let self_ty = self.mono(self_ty);
                 let trait_args = self.mono_args(trait_args);
-                resolve::trait_const(self.db, item, self_ty, trait_args)
+                let found = resolve::trait_const(self.db, item, self_ty, trait_args);
+                self.known(found)
             }
+        };
+        match found {
+            Some(id) => Place::constant(id),
+            None => Place::abstract_const(ty),
         }
     }
 }

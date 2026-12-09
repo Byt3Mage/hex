@@ -1,0 +1,7 @@
+//# case: char is a Unicode scalar value in 4 bytes
+//# expect: output
+//> 😀 128512 4
+pub fn main() {
+    let c = '😀';
+    @println("{c} {c as u32} {@sizeof(char)}");
+}

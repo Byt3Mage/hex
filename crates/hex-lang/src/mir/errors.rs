@@ -22,4 +22,6 @@ pub enum MirErrorKind {
     MoveOutOfConst,
     #[error("cannot assign to a part of `{name}` after `{name}` was moved")]
     AssignToMovedPart { name: String },
+    #[error("`{name}` may already be assigned; declare it with `var` to assign it again")]
+    AssignedTwice { name: String },
 }

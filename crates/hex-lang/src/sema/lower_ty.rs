@@ -5,32 +5,35 @@
 //!
 //! One `Lower` lowers the types of one definition: the names in an
 //! expression are looked up in that definition's resolution. Errors are
-//! collected in `diagnostics`; a type that cannot be lowered becomes
-//! `TyId::ERROR`, so one mistake gives one message.
+//! collected in `diagnostics`; a type that cannot be lowered becomes the
+//! error type, made from the proof that its error is reported
+//! (`Types::error`), so one mistake gives one message.
 //!
 //! Besides types, this module lowers trait references (`Ord`,
 //! `FromResidual(?never)`, `fn(int): bool` in a bound) and values used in
 //! types (the `W * H` in `[T; W * H]`).
 
-use std::{collections::HashMap, rc::Rc};
+use crate::fx::HashMap;
+use std::rc::Rc;
 
 use super::{
     alias::Alias,
-    display,
+    comptime_form, display,
     errors::SemaErrorKind,
     items,
     poly::{Poly, PolyOp},
     predicates, sized,
     subst::Subst,
     traits,
-    ty::{Arg, Field, GenericId, List, Prim, TraitRef, TraitRefId, TyId, TyKind},
+    ty::{Arg, Field, GenericId, List, NotConcrete, Prim, TraitRef, TraitRefId, TyId, TyKind},
+    values,
 };
 use crate::{
-    comptime::{InType, TypeValue},
+    comptime::{ConstError, InType, TypeValue, errors::ComptimeErrorKind},
     db::{Db, ParsedFile},
-    diagnostics::Diagnostic,
+    diagnostics::{Diagnostic, Reported},
     layout,
-    mir::instance::{Instance, InstanceId, Item},
+    mir::instance::{ComptimeExpr, EnvId, Instance, InstanceId, Item, Part},
     resolve::{Builtin, DefId, DefKind, DefResolution, Res},
     source::FileId,
     syntax::{ast::*, span::Span, symbol::Symbol},
@@ -42,7 +45,7 @@ pub struct Lower<'db> {
     pub owner: DefId,
     file: FileId,
     parsed: Rc<ParsedFile>,
-    res: Rc<DefResolution>,
+    pub(super) res: Rc<DefResolution>,
     pub diagnostics: Vec<Diagnostic>,
     /// True while lowering the header of the impl `owner`, where `Self` is
     /// what is being defined and so cannot be used.
@@ -71,7 +74,7 @@ impl<'db> Lower<'db> {
             res,
             diagnostics: Vec::new(),
             in_impl_header: false,
-            typeofs: HashMap::new(),
+            typeofs: HashMap::default(),
             earlier: None,
         }
     }
@@ -82,15 +85,57 @@ impl<'db> Lower<'db> {
         self.parsed.clone()
     }
 
-    pub fn error(&mut self, span: Span, kind: SemaErrorKind) {
-        self.diagnostics.push(Diagnostic::sema(self.file, span, kind));
+    pub fn error(&mut self, span: Span, kind: SemaErrorKind) -> Reported {
+        self.db
+            .report(&mut self.diagnostics, Diagnostic::sema(self.file, span, kind))
+    }
+
+    /// Reports `kind` at `expr`.
+    pub(super) fn reject(&mut self, expr: ExprId, kind: SemaErrorKind) -> Reported {
+        let span = self.parsed.ast[expr].span;
+        self.error(span, kind)
     }
 
     /// Reports `kind` at `expr` and returns the error type.
     pub(super) fn fail(&mut self, expr: ExprId, kind: SemaErrorKind) -> TyId {
+        let reported = self.reject(expr, kind);
+        self.db.types.error(reported)
+    }
+
+    /// Keeps `diagnostic`, found by another query for the type being
+    /// lowered, and gives the proof.
+    fn keep(&mut self, diagnostic: Diagnostic) -> Reported {
+        self.db.report(&mut self.diagnostics, diagnostic)
+    }
+
+    /// The proof for the error node the parser left at `expr`: the parser
+    /// reports every one (or the lexer, for a token it could not read).
+    pub(super) fn parse_error(&mut self, expr: ExprId) -> Reported {
         let span = self.parsed.ast[expr].span;
-        self.error(span, kind);
-        TyId::ERROR
+        self.parse_error_at(span)
+    }
+
+    /// The proof for what the parser found wrong at `span`.
+    pub(super) fn parse_error_at(&mut self, span: Span) -> Reported {
+        let at = Some((self.file, span));
+        let parsed = self.parsed.clone();
+        self.db.reported_among(
+            &parsed.diagnostics,
+            at,
+            "the parser left an error node without reporting it",
+        )
+    }
+
+    /// The proof for the name at `expr`, which name resolution left
+    /// unresolved: it reports why.
+    pub(super) fn unresolved(&mut self, expr: ExprId) -> Reported {
+        let at = Some((self.file, self.parsed.ast[expr].span));
+        let res = self.res.clone();
+        self.db.reported_among(
+            &res.diagnostics,
+            at,
+            "name resolution left a name unresolved without reporting it",
+        )
     }
 
     /// The source text of `expr`, for messages.
@@ -119,7 +164,13 @@ impl<'db> Lower<'db> {
         ty
     }
 
+    /// The type written as `expr`. A type nests as deep as a program
+    /// writes it, so each level runs through `stack::deep`.
     pub fn ty(&mut self, expr: ExprId) -> TyId {
+        crate::stack::deep(|| self.ty_kind(expr))
+    }
+
+    fn ty_kind(&mut self, expr: ExprId) -> TyId {
         let parsed = self.ast();
         match &parsed.ast[expr].kind {
             ExprKind::Paren(inner) => self.ty(*inner),
@@ -146,26 +197,29 @@ impl<'db> Lower<'db> {
                     UnOp::Optional => self.value_ty(*operand),
                     _ => self.ty(*operand),
                 };
-                if inner == TyId::ERROR {
+                if self.db.types.is_error(inner) {
                     return inner;
                 }
                 self.intern(make(inner))
             }
             ExprKind::Array(elems) if elems.len() == 1 => {
                 let elem = self.value_ty(parsed.ast.list(*elems)[0]);
-                if elem == TyId::ERROR {
+                if self.db.types.is_error(elem) {
                     return elem;
                 }
                 self.intern(TyKind::Slice(elem))
             }
             ExprKind::ArrayRepeat { elem, len: written } => {
                 let elem = self.value_ty(*elem);
-                if elem == TyId::ERROR {
+                if self.db.types.is_error(elem) {
                     return elem;
                 }
-                let len = self.value(*written).unwrap_or_else(|| Poly::constant(0));
+                let len = match self.value(*written) {
+                    Ok(len) => len,
+                    Err(reported) => return self.db.types.error(reported),
+                };
                 if let Some(value) = len.as_constant()
-                    && value < 0
+                    && !values::LENGTH.holds(value)
                 {
                     return self.fail(*written, SemaErrorKind::NegativeLength { value });
                 }
@@ -198,7 +252,10 @@ impl<'db> Lower<'db> {
                 Some(&ty) => ty,
                 None => self.fail(expr, SemaErrorKind::TypeOfOutsideBody),
             },
-            ExprKind::Error => TyId::ERROR,
+            ExprKind::Error => {
+                let reported = self.parse_error(expr);
+                self.db.types.error(reported)
+            }
             _ => self.not_a_type(expr),
         }
     }
@@ -222,7 +279,8 @@ impl<'db> Lower<'db> {
             {
                 return self.not_a_type(name);
             }
-            return TyId::ERROR;
+            let reported = self.unresolved(name);
+            return self.db.types.error(reported);
         };
         if let Res::Builtin(Builtin::Any) = res {
             let traits = self.bounds(args);
@@ -232,12 +290,13 @@ impl<'db> Lower<'db> {
         if let Res::Def(def) = res
             && matches!(self.db.def(def).kind, DefKind::Struct | DefKind::Union | DefKind::Enum)
         {
-            // A wrong number of arguments was reported; the type is an error,
-            // so nothing that uses it is reported again.
-            let Some(args) = self.args(name, def, args) else { return TyId::ERROR };
+            let args = match self.args(name, def, args) {
+                Ok(args) => args,
+                Err(reported) => return self.db.types.error(reported),
+            };
             let at = (self.file, self.parsed.ast[name].span);
             if let Some(failed) = predicates::check(self.db, def, args, Some(at)) {
-                self.diagnostics.push(failed);
+                let _ = self.keep(failed);
             }
             let ty = self.intern(TyKind::Named { def, args });
             return self.sized_args(name, ty, args);
@@ -252,6 +311,13 @@ impl<'db> Lower<'db> {
             && !self.db.generics(def).params.is_empty()
         {
             return self.const_call(name, def, args);
+        }
+        // A trait is not a type, with arguments or without; its count of
+        // arguments says nothing.
+        if let Res::Def(def) = res
+            && self.db.def(def).kind == DefKind::Trait
+        {
+            return self.not_a_type(name);
         }
         if !args.is_empty() {
             let name_text = self.text(name);
@@ -319,27 +385,25 @@ impl<'db> Lower<'db> {
         for (param, &arg) in generics.params.iter().zip(args) {
             let arg = match param.is_type(self.db) {
                 true => Arg::Ty(self.ty(arg)),
-                false => match self.value(arg) {
-                    Some(value) => Arg::Value(self.db.types.intern_poly(value)),
-                    None => return TyId::ERROR,
+                false => match self.value_of(arg, Some(param.ty)) {
+                    Ok(value) => Arg::Value(self.db.types.intern_poly(value)),
+                    Err(reported) => return self.db.types.error(reported),
                 },
             };
             lowered.push(arg);
         }
-        let generic = lowered.iter().any(|&arg| match arg {
-            Arg::Ty(ty) => self.db.types.mentions_params(ty),
-            Arg::Value(value) => self.db.types.poly(value).mentions(&|_| true),
-        });
-        // Arguments that depend on generic parameters have no values yet:
-        // the call is kept, and runs once a substitution gives them.
-        if generic {
-            let args = self.db.types.intern_list(&lowered);
-            return self.intern(TyKind::Call { def, args });
-        }
         let args = self.db.types.intern_list(&lowered);
-        let instance = Instance { item: Item::Def(def), args };
-        let id = self.db.instances.intern(instance);
-        self.computed_type(name, id)
+        match Instance::new(self.db, Item::Def(def), args) {
+            Ok(instance) => {
+                let id = self.db.instances.intern(instance);
+                self.computed_type(name, id)
+            }
+            // Arguments that depend on generic parameters have no values
+            // yet: the call is kept, and runs once a substitution gives
+            // them.
+            Err(NotConcrete::Open) => self.intern(TyKind::Call { def, args }),
+            Err(NotConcrete::Erroneous(reported)) => self.db.types.error(reported),
+        }
     }
 
     /// `C(args)`, a constant with parameters used as a type (spec 7.6). A
@@ -355,29 +419,29 @@ impl<'db> Lower<'db> {
         if !is_type {
             return self.not_a_type(name);
         }
-        // A wrong number of arguments was reported.
-        let Some(args) = self.args(name, def, args) else { return TyId::ERROR };
-        let erroneous = self.db.types.list(args).contains(&Arg::Ty(TyId::ERROR));
-        if erroneous {
-            return TyId::ERROR;
-        }
-        let generic = self.db.types.list(args).iter().any(|&arg| match arg {
-            Arg::Ty(ty) => self.db.types.mentions_params(ty),
-            Arg::Value(value) => self.db.types.poly(value).mentions(&|_| true),
-        });
-        if !generic {
+        let args = match self.args(name, def, args) {
+            Ok(args) => args,
+            Err(reported) => return self.db.types.error(reported),
+        };
+        // The instance, once no argument depends on a generic parameter.
+        let instance = match Instance::new(self.db, Item::Def(def), args) {
+            Ok(instance) => Some(instance),
+            Err(NotConcrete::Open) => None,
+            Err(NotConcrete::Erroneous(reported)) => return self.db.types.error(reported),
+        };
+        if instance.is_some() {
             self.const_bounds(name, def, args);
         }
-        match self.db.alias(def) {
-            Some(Alias::Transparent(value)) => Subst::of_params(&self.db.types, def, args).ty(self.db, value),
-            Some(Alias::Computed) if generic => self.intern(TyKind::Call { def, args }),
-            Some(Alias::Computed) => {
-                let id = self.db.instances.intern(Instance { item: Item::Def(def), args });
+        match (self.db.alias(def), instance) {
+            (Some(Alias::Transparent(value)), _) => Subst::of_params(&self.db.types, def, args).ty(self.db, value),
+            (Some(Alias::Computed), None) => self.intern(TyKind::Call { def, args }),
+            (Some(Alias::Computed), Some(instance)) => {
+                let id = self.db.instances.intern(instance);
                 self.computed_type(name, id)
             }
             // Asked while working out whether `def` is transparent, as when
             // its own type uses it.
-            None => {
+            (None, _) => {
                 let name_text = self.text(name);
                 self.fail(name, SemaErrorKind::CyclicConstant { name: name_text })
             }
@@ -398,7 +462,7 @@ impl<'db> Lower<'db> {
                 let bound = subst.trait_ref(self.db, bound);
                 if traits::satisfies(self.db, bound, ty) == Some(false) {
                     let (ty, bound) = (display::show(self.db, ty), display::show_trait(self.db, bound));
-                    self.fail(at, SemaErrorKind::Unsatisfied { ty, bound });
+                    let _ = self.reject(at, SemaErrorKind::Unsatisfied { ty, bound });
                 }
             }
         }
@@ -414,58 +478,60 @@ impl<'db> Lower<'db> {
             return self.not_a_type(name);
         }
         if !items::identity_args(self.db, def).is_empty() {
-            let what = "a generic constant used as a type";
-            return self.fail(name, SemaErrorKind::NeedsComptime { what });
+            let reported = self.missing_args(name, def);
+            return self.db.types.error(reported);
         }
-        let id = self
-            .db
-            .instances
-            .intern(Instance { item: Item::Def(def), args: List::EMPTY });
+        let id = self.db.instances.intern(Instance::plain(def));
         self.computed_type(name, id)
     }
 
     /// The type the instance `id` computes, for the type written at `at`.
     fn computed_type(&mut self, at: ExprId, id: InstanceId) -> TyId {
-        match self.db.type_value(id) {
-            TypeValue::Type(ty) => ty,
-            TypeValue::Failed(Some(diagnostic)) => {
-                if !self.diagnostics.contains(&diagnostic) {
-                    self.diagnostics.push(diagnostic);
-                }
-                TyId::ERROR
-            }
-            TypeValue::Failed(None) => TyId::ERROR,
+        let reported = match self.db.type_value(id) {
+            TypeValue::Type(ty) => return ty,
+            TypeValue::Failed(diagnostic) => self.keep(diagnostic),
+            TypeValue::Reported(reported) => reported,
             TypeValue::Cycle => {
                 let span = self.ast().ast[at].span;
-                let kind = crate::comptime::errors::ComptimeErrorKind::ConstCycle;
-                self.diagnostics.push(Diagnostic::comptime(self.file, span, kind));
-                TyId::ERROR
+                self.keep(Diagnostic::comptime(self.file, span, ComptimeErrorKind::ConstCycle))
             }
-        }
+        };
+        self.db.types.error(reported)
     }
 
     /// The arguments of the named type or trait `def`, checked against its
-    /// generic parameters. `None` after reporting a wrong number of them.
-    fn args(&mut self, at: ExprId, def: DefId, args: &[ExprId]) -> Option<List<Arg>> {
+    /// generic parameters. The proof of the first error otherwise: a wrong
+    /// number of them, or a value argument with no value. Every argument
+    /// is lowered either way, so each mistake is reported.
+    fn args(&mut self, at: ExprId, def: DefId, args: &[ExprId]) -> Result<List<Arg>, Reported> {
         let generics = self.db.generics(def);
         if generics.params.len() != args.len() {
             let name = self.text(at);
             let (expected, found) = (generics.params.len(), args.len());
-            self.fail(at, SemaErrorKind::WrongArgCount { name, expected, found });
-            return None;
+            return Err(self.reject(at, SemaErrorKind::WrongArgCount { name, expected, found }));
         }
+        let mut failed = None;
+        // Lowering an argument may build lists of its own, which the
+        // scratch stack nests, so the list is finished whatever happens.
         let mark = self.db.types.begin();
         for (param, &arg) in generics.params.iter().zip(args) {
             let arg = match param.is_type(self.db) {
                 true => Arg::Ty(self.ty(arg)),
-                false => {
-                    let value = self.value(arg).unwrap_or_else(|| Poly::constant(0));
-                    Arg::Value(self.db.types.intern_poly(value))
-                }
+                false => match self.value_of(arg, Some(param.ty)) {
+                    Ok(value) => Arg::Value(self.db.types.intern_poly(value)),
+                    Err(reported) => {
+                        failed = failed.or(Some(reported));
+                        continue;
+                    }
+                },
             };
             self.db.types.push(arg);
         }
-        Some(self.db.types.finish(mark))
+        let list = self.db.types.finish(mark);
+        match failed {
+            Some(reported) => Err(reported),
+            None => Ok(list),
+        }
     }
 
     /// `Self` inside the struct, union, enum, trait or impl `owner`.
@@ -517,12 +583,12 @@ impl<'db> Lower<'db> {
                 Some(name) => Field::Named(name.name),
                 None => Field::Index(index as u32),
             };
-            if fields.iter().any(|(f, _)| *f == field) {
-                let name = self
-                    .db
-                    .name(decl.name.expect("positional fields are distinct").name)
-                    .to_string();
-                self.error(decl.span, SemaErrorKind::DuplicateField { name });
+            // Positional fields are numbered, so only names repeat.
+            if let Field::Named(name) = field
+                && fields.iter().any(|(f, _)| *f == field)
+            {
+                let name = self.db.name(name).to_string();
+                let _ = self.error(decl.span, SemaErrorKind::Duplicate { name });
             }
             let ty = match decl.ty {
                 Some(ty) => self.value_ty(ty),
@@ -536,44 +602,82 @@ impl<'db> Lower<'db> {
     /// The backing type and variant values of an enum. The backing type
     /// defaults to `int`; a variant without `= value` takes the previous
     /// value plus one, starting at zero.
-    pub fn enum_parts(&mut self, backing: Option<ExprId>, variants: &[Variant]) -> (TyId, Vec<(Symbol, i64)>) {
+    pub fn enum_parts(&mut self, backing: Option<ExprId>, variants: &[Variant]) -> (TyId, Vec<(Symbol, i128)>) {
         let backing_ty = match backing {
             Some(expr) => {
                 let ty = self.ty(expr);
                 let is_int = matches!(self.db.types.kind(ty), TyKind::Prim(p) if p.is_int());
-                if !is_int && ty != TyId::ERROR {
-                    self.fail(expr, SemaErrorKind::BadEnumBacking);
+                if !is_int && !self.db.types.is_error(ty) {
+                    let _ = self.reject(expr, SemaErrorKind::BadEnumBacking);
                 }
                 ty
             }
             None => self.db.types.prim(Prim::I64),
         };
-        let mut out: Vec<(Symbol, i64)> = Vec::with_capacity(variants.len());
-        let mut next: i64 = 0;
+        // A backing type that is not an integer type is reported; its
+        // variants are numbered all the same, and nothing checks them.
+        let backing_class = match values::class(self.db, backing_ty) {
+            class @ values::Class::Int { .. } => Some(class),
+            _ => None,
+        };
+        let mut out: Vec<(Symbol, i128)> = Vec::with_capacity(variants.len());
+        // The value of a variant written without one; `None` after a
+        // variant whose value is not known, which is reported.
+        let mut next: Option<i128> = Some(0);
         for variant in variants {
+            if out.iter().any(|(name, _)| *name == variant.name.name) {
+                let name = self.db.name(variant.name.name).to_string();
+                let _ = self.error(variant.name.span, SemaErrorKind::Duplicate { name });
+            }
+            // Typed as the backing type, and checked against it below, so a
+            // value out of its range keeps its variant.
             let value = match variant.value {
                 None => next,
-                Some(expr) => match self.value(expr).map(|v| v.as_constant()) {
-                    Some(Some(value)) => value,
-                    Some(None) => {
-                        let what = "a variant value that depends on a generic parameter";
-                        self.fail(expr, SemaErrorKind::NeedsComptime { what });
-                        next
+                Some(expr) => match self
+                    .value_parts(expr, backing_class.as_ref().map(|_| backing_ty))
+                    .map(|v| v.as_constant())
+                {
+                    Ok(Some(value)) => Some(value),
+                    // An enum is never generic, and is not declared inside
+                    // a generic function, so its values mention no
+                    // parameter.
+                    Ok(None) => {
+                        let span = self.parsed.ast[expr].span;
+                        let what = "an enum variant's value depends on a generic parameter";
+                        let _ = self
+                            .db
+                            .internal_error(Diagnostic::internal(Some((self.file, span)), what));
+                        None
                     }
-                    // Already reported; the stand-in value is not checked
-                    // for duplicates, so one mistake gives one message.
-                    None => {
-                        out.push((variant.name.name, next));
-                        next = next.wrapping_add(1);
-                        continue;
-                    }
+                    Err(_) => None,
                 },
             };
+            // Each variant's value is a value of the backing type (spec
+            // 5.3.2), reported where it is written, or at the variant for
+            // one after the last.
+            let value = match value {
+                Some(value) if backing_class.as_ref().is_none_or(|class| class.holds(value)) => value,
+                // Reported, which fails the compile; the variant keeps the
+                // value, so its uses are not reported again.
+                Some(value) => {
+                    let ty = display::show(self.db, backing_ty);
+                    let kind = SemaErrorKind::NotAValueOf { value: value.to_string(), ty };
+                    let span = variant.value.map_or(variant.span, |expr| self.parsed.ast[expr].span);
+                    let _ = self.error(span, kind);
+                    value
+                }
+                // Reported, which fails the compile; the variant takes no
+                // value, so one mistake gives one message.
+                None => {
+                    next = None;
+                    continue;
+                }
+            };
             if out.iter().any(|(_, v)| *v == value) {
-                self.error(variant.span, SemaErrorKind::DuplicateVariantValue { value });
+                let _ = self.error(variant.span, SemaErrorKind::DuplicateVariantValue { value });
             }
             out.push((variant.name.name, value));
-            next = value.wrapping_add(1);
+            next = value.checked_add(1);
         }
         (backing_ty, out)
     }
@@ -586,147 +690,256 @@ impl<'db> Lower<'db> {
     /// and plain enum variants. Constants are computed at compile time;
     /// sums and products are polynomials, and the other operations opaque
     /// terms. Anything else needs compile-time evaluation of an
-    /// expression. `None` means the error is already reported.
-    /// The value of the constant `def`, named by `expr` inside a type.
-    /// It is computed at compile time; see `comptime::const_in_type`.
-    fn constant(&mut self, expr: ExprId, def: DefId) -> Option<Poly> {
-        match self.db.const_in_type(def) {
-            InType::Value(value) => Some(Poly::constant(value)),
-            // Reported with the constant.
-            InType::Failed => None,
-            InType::NotScalar => {
-                let what = self.text(expr);
-                self.fail(expr, SemaErrorKind::NotAValue { what });
-                None
+    /// expression. The error is the proof that why it has none is reported.
+    /// A value in a type that is not integer arithmetic, such as `s.n` or
+    /// a struct literal given to a type function: the expression computed
+    /// on its own at compile time, as `ty` when that is known. One that
+    /// depends on generic parameters is a term computed for each instance
+    /// (see `poly`).
+    fn computed(&mut self, expr: ExprId, ty: Option<TyId>) -> Result<Poly, Reported> {
+        // A value of a type with an error has nothing to be computed as.
+        if let Some(reported) = ty.and_then(|ty| Reported::carried(&self.db.types, ty)) {
+            return Err(reported);
+        }
+        let declared = ty.filter(|&ty| !self.db.types.mentions_params(ty));
+        let key = ComptimeExpr {
+            owner: self.owner,
+            expr,
+            ty: declared,
+            env: EnvId::EMPTY,
+            part: Part::Whole,
+        };
+        let typed = self.db.typed_comptime(key);
+        let mut failed = None;
+        for diagnostic in typed.diagnostics.iter() {
+            failed = Some(self.keep(diagnostic.clone()));
+        }
+        if let Some(reported) = failed.or_else(|| typed.error_node()) {
+            return Err(reported);
+        }
+        let args = items::identity_args(self.db, self.owner);
+        let args = self.db.types.intern_list(&args);
+        if !crate::mir::instance::is_closed(self.db, key) {
+            return Ok(Poly::comptime(comptime_form::term(self.db, key, args)));
+        }
+        match crate::comptime::evaluate(self.db, Item::Comptime(key), args)
+            .as_ref()
+            .clone()
+        {
+            Ok(value) => Ok(self.db.as_argument(value)),
+            Err(ConstError::Error(diagnostic)) => Err(self.keep(diagnostic)),
+            Err(ConstError::Cycle) => {
+                let span = self.ast().ast[expr].span;
+                Err(self.keep(Diagnostic::comptime(self.file, span, ComptimeErrorKind::ConstCycle)))
             }
-            InType::Generic => {
-                self.fail(
-                    expr,
-                    SemaErrorKind::NeedsComptime { what: "a generic constant used in a type" },
-                );
-                None
-            }
+            Err(ConstError::Reported(reported)) => Err(reported),
         }
     }
 
-    pub fn value(&mut self, expr: ExprId) -> Option<Poly> {
-        let parsed = self.ast();
-        let kind = &parsed.ast[expr].kind;
-        let value = match kind {
-            ExprKind::Paren(inner) => return self.value(*inner),
-            ExprKind::Lit(Lit::Int(value)) => i64::try_from(*value).ok().map(Poly::constant),
-            ExprKind::Lit(Lit::Bool(value)) => Some(Poly::constant(i64::from(*value))),
-            ExprKind::Lit(Lit::Char(value)) => Some(Poly::constant(i64::from(u32::from(*value)))),
-            ExprKind::Unary { op: UnOp::Neg, operand } => Poly::constant(0).sub(&self.value(*operand)?),
-            ExprKind::Binary {
-                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul),
-                lhs,
-                rhs,
-            } => {
-                let (lhs, rhs) = (self.value(*lhs)?, self.value(*rhs)?);
-                match op {
-                    BinOp::Add => lhs.add(&rhs),
-                    BinOp::Sub => lhs.sub(&rhs),
-                    _ => lhs.mul(&rhs),
+    /// The value of the constant `def`, named by `expr` inside a type
+    /// where a value of type `ty` is expected.
+    /// It is computed at compile time; see `comptime::const_in_type`.
+    fn constant(&mut self, expr: ExprId, def: DefId, ty: Option<TyId>) -> Result<Poly, Reported> {
+        match self.db.const_in_type(def) {
+            InType::Value(value) => {
+                if let Some(declared) = self.db.const_type(def) {
+                    self.value_kind(expr, declared, ty)?;
                 }
+                Ok(Poly::constant(value))
             }
-            // The other integer operations: computed on constants, kept as
-            // opaque terms over parameters (see `poly`).
-            ExprKind::Binary { op, lhs, rhs } if poly_op(*op).is_some() => {
-                let op = poly_op(*op).expect("checked by the guard");
-                let (lhs, rhs) = (self.value(*lhs)?, self.value(*rhs)?);
-                Poly::op_at(op, &lhs, &rhs, Some((self.file, parsed.ast[expr].span)))
+            InType::Failed(reported) => Err(reported),
+            InType::Cycle => {
+                let span = self.ast().ast[expr].span;
+                Err(self.keep(Diagnostic::comptime(self.file, span, ComptimeErrorKind::ConstCycle)))
             }
-            ExprKind::Name(_) => match self.res.names.get(&expr) {
-                Some(&Res::Generic { owner, index }) if !items::param_is_type(self.db, GenericId { owner, index }) => {
-                    Some(Poly::param(GenericId { owner, index }))
-                }
-                // Unresolved names were already reported by name resolution.
-                None => return None,
-                Some(&Res::Def(def)) if self.db.def(def).kind == DefKind::Const => {
-                    return self.constant(expr, def);
-                }
-                Some(_) => {
-                    let what = self.text(expr);
-                    self.fail(expr, SemaErrorKind::NotAValue { what });
-                    return None;
-                }
-            },
-            ExprKind::Path { .. } if matches!(self.res.names.get(&expr), Some(&Res::Def(def)) if self.db.def(def).kind == DefKind::Const) =>
-            {
-                let Some(&Res::Def(def)) = self.res.names.get(&expr) else { unreachable!("checked by the guard") };
-                return self.constant(expr, def);
+            InType::NotScalar => {
+                let what = self.text(expr);
+                Err(self.reject(expr, SemaErrorKind::NotAValue { what }))
             }
-            ExprKind::Path { base, name } => match self.res.names.get(base) {
-                Some(&Res::Def(def)) if self.db.def(def).kind == DefKind::Enum => {
-                    match items::variant_value(self.db, def, name.name) {
-                        Some(value) => Some(Poly::constant(value)),
-                        None => {
-                            let what = self.text(expr);
-                            self.fail(expr, SemaErrorKind::NotAValue { what });
-                            return None;
-                        }
+            InType::Generic => Err(self.missing_args(expr, def)),
+        }
+    }
+
+    /// Reports the constant with parameters `def`, named by `expr` without
+    /// its arguments, as `Z` for `const Z(T: type)`. A name reaches its
+    /// constant only when the constant is not inside a generic impl or
+    /// trait, so the parameters it lacks are its own.
+    fn missing_args(&mut self, expr: ExprId, def: DefId) -> Reported {
+        let name = self.text(expr);
+        let expected = self.db.generics(def).params.len();
+        self.reject(expr, SemaErrorKind::WrongArgCount { name, expected, found: 0 })
+    }
+
+    /// A value whose type is `int`, as an array's length.
+    pub fn value(&mut self, expr: ExprId) -> Result<Poly, Reported> {
+        let int = self.db.types.prim(Prim::I64);
+        self.value_of(expr, Some(int))
+    }
+
+    /// `value` for a value whose type is `ty`, when it is known: a value
+    /// of that type (spec 5.4.5). Its parts must be values of the type's
+    /// kind, and a value known now must be one of the type's values. Every
+    /// integer type stands for every other here, and the range is what is
+    /// checked, so `[T; N]` takes an `N: u8`.
+    pub fn value_of(&mut self, expr: ExprId, ty: Option<TyId>) -> Result<Poly, Reported> {
+        let ty = ty.filter(|&ty| !self.db.types.mentions_params(ty));
+        let value = self.value_parts(expr, ty)?;
+        if let (Some(ty), Some(value)) = (ty, value.as_constant())
+            && let Some((value, ty)) = values::mismatch(self.db, value, ty)
+        {
+            return Err(self.reject(expr, SemaErrorKind::NotAValueOf { value, ty }));
+        }
+        Ok(value)
+    }
+
+    /// Checks that a part of type `found`, written as `expr`, may stand in
+    /// a value of type `ty`: the same type, or two integer types.
+    fn value_kind(&mut self, expr: ExprId, found: TyId, ty: Option<TyId>) -> Result<(), Reported> {
+        let Some(ty) = ty else { return Ok(()) };
+        if (found == ty) || self.db.types.is_error(found) || self.db.types.is_error(ty) {
+            return Ok(());
+        }
+        let ints = (values::class(self.db, found), values::class(self.db, ty));
+        if let (values::Class::Int { .. }, values::Class::Int { .. }) = ints {
+            return Ok(());
+        }
+        let (expected, found) = (display::show(self.db, ty), display::show(self.db, found));
+        Err(self.reject(expr, SemaErrorKind::Mismatch { expected, found }))
+    }
+
+    /// The value written as `expr`, of kind `ty` when given; see
+    /// `value_of`.
+    fn value_parts(&mut self, expr: ExprId, ty: Option<TyId>) -> Result<Poly, Reported> {
+        crate::stack::deep(|| {
+            let parsed = self.ast();
+            let kind = &parsed.ast[expr].kind;
+            let int = self.db.types.prim(Prim::I64);
+            // Each arm gives the value, or `None` when it overflows.
+            let value = match kind {
+                ExprKind::Paren(inner) => return self.value_parts(*inner, ty),
+                ExprKind::Lit(Lit::Int(value)) => {
+                    self.value_kind(expr, int, ty)?;
+                    Some(Poly::constant(i128::from(*value)))
+                }
+                ExprKind::Lit(Lit::Bool(value)) => {
+                    let bool_ty = self.db.types.prim(Prim::Bool);
+                    self.value_kind(expr, bool_ty, ty)?;
+                    Some(Poly::constant(i128::from(*value)))
+                }
+                ExprKind::Lit(Lit::Char(value)) => {
+                    let char_ty = self.db.types.prim(Prim::Char);
+                    self.value_kind(expr, char_ty, ty)?;
+                    Some(Poly::constant(i128::from(u32::from(*value))))
+                }
+                // Arithmetic is on integers: its operands are of the integer
+                // type the result is, or `int`.
+                ExprKind::Unary { op: UnOp::Neg, operand } => {
+                    self.value_kind(expr, int, ty)?;
+                    Poly::constant(0).sub(&self.value_parts(*operand, Some(ty.unwrap_or(int)))?)
+                }
+                ExprKind::Binary { op, lhs, rhs } if let Some(op) = arith(*op) => {
+                    self.value_kind(expr, int, ty)?;
+                    let operand_ty = Some(ty.unwrap_or(int));
+                    let (lhs, rhs) = (self.value_parts(*lhs, operand_ty)?, self.value_parts(*rhs, operand_ty)?);
+                    let at = (self.file, parsed.ast[expr].span);
+                    match arithmetic(op, &lhs, &rhs, at, || self.text(expr)) {
+                        Ok(value) => Some(value),
+                        Err(kind) => return Err(self.reject(expr, kind)),
                     }
                 }
-                _ => {
-                    self.fail(expr, SemaErrorKind::NeedsComptime { what: "this value" });
-                    return None;
-                }
-            },
-            ExprKind::Error => return None,
-            _ => {
-                self.fail(expr, SemaErrorKind::NeedsComptime { what: "this value" });
-                return None;
+                ExprKind::Name(_) => match self.res.names.get(&expr) {
+                    Some(&Res::Generic { owner, index })
+                        if !items::param_is_type(self.db, GenericId { owner, index }) =>
+                    {
+                        let param = GenericId { owner, index };
+                        if let Some(declared) = items::param_type(self.db, param) {
+                            self.value_kind(expr, declared, ty)?;
+                        }
+                        Some(Poly::param(param))
+                    }
+                    None => return Err(self.unresolved(expr)),
+                    Some(&Res::Def(def)) if self.db.def(def).kind == DefKind::Const => {
+                        return self.constant(expr, def, ty);
+                    }
+                    Some(Res::Local(_)) => {
+                        let what = self.text(expr);
+                        return Err(self.reject(expr, SemaErrorKind::LocalInType { what }));
+                    }
+                    Some(_) => {
+                        let what = self.text(expr);
+                        return Err(self.reject(expr, SemaErrorKind::NotAValue { what }));
+                    }
+                },
+                ExprKind::Path { base, name } => match self.res.names.get(&expr) {
+                    Some(&Res::Def(def)) if self.db.def(def).kind == DefKind::Const => {
+                        return self.constant(expr, def, ty);
+                    }
+                    _ => match self.res.names.get(base) {
+                        Some(&Res::Def(def)) if self.db.def(def).kind == DefKind::Enum => {
+                            let enum_ty = self.intern(TyKind::Named { def, args: List::EMPTY });
+                            self.value_kind(expr, enum_ty, ty)?;
+                            match items::variant_value(self.db, def, name.name) {
+                                Some(value) => Some(Poly::constant(value)),
+                                None => {
+                                    let what = self.text(expr);
+                                    return Err(self.reject(expr, SemaErrorKind::NotAValue { what }));
+                                }
+                            }
+                        }
+                        _ => return self.computed(expr, ty),
+                    },
+                },
+                ExprKind::Error => return Err(self.parse_error(expr)),
+                _ => return self.computed(expr, ty),
+            };
+            match value {
+                Some(value) => Ok(value),
+                None => Err(self.reject(expr, SemaErrorKind::ValueOverflow)),
             }
-        };
-        if value.is_none() {
-            self.fail(expr, SemaErrorKind::ValueOverflow);
-        }
-        value
+        })
     }
 
     // ---------------------------------------------------------------------
     // Traits
 
-    /// The traits listed in `type(...)` or `any(...)`.
+    /// The traits listed in `type(...)` or `any(...)`. One that is not a
+    /// trait is reported and left out.
     pub fn bounds(&mut self, exprs: &[ExprId]) -> Vec<TraitRef> {
-        exprs.iter().filter_map(|&e| self.trait_ref(e)).collect()
+        exprs.iter().filter_map(|&e| self.trait_ref(e).ok()).collect()
     }
 
     /// A trait, possibly applied to arguments, or the function-type sugar
     /// `fn(A, B): R` for `Call(struct { A, B })` with `Output = R`.
-    pub fn trait_ref(&mut self, expr: ExprId) -> Option<TraitRef> {
-        let parsed = self.ast();
-        let (name, args): (ExprId, &[ExprId]) = match &parsed.ast[expr].kind {
-            ExprKind::Paren(inner) => return self.trait_ref(*inner),
-            ExprKind::FnType { params, ret } => return self.call_sugar(parsed.ast.list(*params), *ret),
-            ExprKind::Call { callee, inferred: None, args } => (*callee, parsed.ast.list(*args)),
-            ExprKind::Name(_) | ExprKind::Path { .. } => (expr, &[]),
-            ExprKind::Error => return None,
-            _ => {
-                let what = self.text(expr);
-                self.fail(expr, SemaErrorKind::NotATrait { what });
-                return None;
+    pub fn trait_ref(&mut self, expr: ExprId) -> Result<TraitRef, Reported> {
+        crate::stack::deep(|| {
+            let parsed = self.ast();
+            let (name, args): (ExprId, &[ExprId]) = match &parsed.ast[expr].kind {
+                ExprKind::Paren(inner) => return self.trait_ref(*inner),
+                ExprKind::FnType { params, ret } => return Ok(self.call_sugar(parsed.ast.list(*params), *ret)),
+                ExprKind::Call { callee, inferred: None, args } => (*callee, parsed.ast.list(*args)),
+                ExprKind::Name(_) | ExprKind::Path { .. } => (expr, &[]),
+                ExprKind::Error => return Err(self.parse_error(expr)),
+                _ => {
+                    let what = self.text(expr);
+                    return Err(self.reject(expr, SemaErrorKind::NotATrait { what }));
+                }
+            };
+            match self.res.names.get(&name) {
+                Some(&Res::Def(def)) if self.db.def(def).kind == DefKind::Trait => {
+                    let args = self.args(name, def, args)?;
+                    Ok(TraitRef { def, args, assoc: List::EMPTY })
+                }
+                None => Err(self.unresolved(name)),
+                Some(_) => {
+                    let what = self.text(name);
+                    Err(self.reject(name, SemaErrorKind::NotATrait { what }))
+                }
             }
-        };
-        match self.res.names.get(&name) {
-            Some(&Res::Def(def)) if self.db.def(def).kind == DefKind::Trait => {
-                let args = self.args(name, def, args)?;
-                Some(TraitRef { def, args, assoc: List::EMPTY })
-            }
-            None => None,
-            Some(_) => {
-                let what = self.text(name);
-                self.fail(name, SemaErrorKind::NotATrait { what });
-                None
-            }
-        }
+        })
     }
 
-    fn call_sugar(&mut self, params: &[ExprId], ret: Option<ExprId>) -> Option<TraitRef> {
-        let call = self.db.core_item("Call").expect("core declares Call");
-        let output_name = self.db.interner.intern("Output");
-        let output = items::child_named(self.db, call, output_name, DefKind::Const).expect("Call declares Output");
+    fn call_sugar(&mut self, params: &[ExprId], ret: Option<ExprId>) -> TraitRef {
+        let (call, output) = (self.db.lang.call.def, self.db.lang.call.output);
         let fields: Vec<(Field, TyId)> = params
             .iter()
             .enumerate()
@@ -738,11 +951,11 @@ impl<'db> Lower<'db> {
             Some(ret) => self.ty(ret),
             None => self.db.types.prim(Prim::Void),
         };
-        Some(TraitRef {
+        TraitRef {
             def: call,
             args: self.db.types.intern_list(&[Arg::Ty(args)]),
             assoc: self.db.types.intern_list(&[(output, ret)]),
-        })
+        }
     }
 }
 
@@ -767,6 +980,58 @@ fn builtin_prim(builtin: Builtin) -> Option<Prim> {
         Builtin::Str => Prim::Str,
         Builtin::Any => return None,
     })
+}
+
+/// An operation a value in a type may use: a sum, difference or product,
+/// kept as a polynomial, or another integer operation, kept as an opaque
+/// term over parameters (see `poly`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arith {
+    Add,
+    Sub,
+    Mul,
+    Op(PolyOp),
+}
+
+/// The operation the binary operator `op` is in a value in a type, or
+/// `None` when a value in a type may not use it.
+pub(crate) fn arith(op: BinOp) -> Option<Arith> {
+    match op {
+        BinOp::Add => Some(Arith::Add),
+        BinOp::Sub => Some(Arith::Sub),
+        BinOp::Mul => Some(Arith::Mul),
+        _ => poly_op(op).map(Arith::Op),
+    }
+}
+
+/// `lhs op rhs`, written at `at` as the text `what` gives: a sum,
+/// difference or product of polynomials, or another operation, computed
+/// on constants and kept as an opaque term over parameters (see `poly`).
+/// Values in types and integer comptime arguments are both lowered with
+/// it, so one value is one polynomial wherever it is written. The error
+/// when it overflows, or when an operation on two constants fails, which
+/// names their values.
+pub(crate) fn arithmetic(
+    op: Arith,
+    lhs: &Poly,
+    rhs: &Poly,
+    at: (FileId, Span),
+    what: impl FnOnce() -> String,
+) -> Result<Poly, SemaErrorKind> {
+    let computed = match op {
+        Arith::Add => lhs.add(rhs),
+        Arith::Sub => lhs.sub(rhs),
+        Arith::Mul => lhs.mul(rhs),
+        Arith::Op(op) => {
+            let computed = Poly::op_at(op, lhs, rhs, Some(at));
+            if let (None, Some(a), Some(b)) = (&computed, lhs.as_constant(), rhs.as_constant()) {
+                let computed = format!("{a} {} {b}", op.symbol());
+                return Err(SemaErrorKind::ValueFailed { what: what(), computed, reason: op.failure() });
+            }
+            computed
+        }
+    };
+    computed.ok_or(SemaErrorKind::ValueOverflow)
 }
 
 /// The opaque-term operation of a binary operator, for the operators a

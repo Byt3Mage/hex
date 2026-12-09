@@ -1,0 +1,20 @@
+//# case: the receiver is referenced or dereferenced as needed
+//# expect: output
+//> 2 drawn 5
+trait Draw { fn draw(x: &Self): &str; }
+struct C {}
+impl Draw for C { fn draw(x: &Self): &str { "drawn" } }
+struct V { n: int }
+impl V { fn bump(v: &mut Self) { v.n += 1; } fn take(v: Self): int { v.n } }
+pub fn main() {
+    var l: List(int) = List::new();
+    l.push(1); l.push(2);
+    var c = C {};
+    let o: &mut any(Draw) = &mut c;
+    let oo = &o;
+    var v = V { n: 3 };
+    v.bump();
+    let r = &mut v;
+    r.bump();
+    @println("{l.len()} {oo.draw()} {v.take()}");
+}

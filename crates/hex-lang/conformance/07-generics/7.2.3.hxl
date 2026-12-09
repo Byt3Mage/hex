@@ -1,0 +1,27 @@
+//# case: closures and literals are checked once later code fixes their types
+//# expect: output
+//> 42 3
+struct Point { x: int, y: int }
+fn draw(p: Point): int { p.x + p.y }
+pub fn main() {
+    let double = |x| x * 2;
+    let n: int = double(21);
+    var p = .{ x: 1, y: 2 };
+    let d = draw(p);
+    @println("{n} {d}");
+}
+
+//# case: a literal whose type nothing fixes
+//# expect: error 1:25 cannot infer a type here; add a type annotation
+pub fn main() { let p = .{ x: 1, y: 2 }; }
+
+//# case: a use that needs the type before anything fixes it
+//# expect: error 3:50 cannot infer a type here; add a type annotation
+struct Point { x: int, y: int }
+fn draw(p: Point): int { p.x + p.y }
+pub fn main() { var p = .{ x: 1, y: 2 }; let a = p.x; let d = draw(p); }
+
+//# case: a closure that nothing fixes is inferred from its body
+//# expect: output
+//> 5
+pub fn main() { let f = |x| x + 1; @println("{f(4)}"); }

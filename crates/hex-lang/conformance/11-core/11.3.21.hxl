@@ -1,0 +1,19 @@
+//# case: numbers and bool as with Format, chars and text quoted and escaped
+//# expect: output
+//> 1 -2.5 true 'c' '\n' '\'' "a\tb\n\"q\"\\" "x\ry" '\u{1}'
+pub fn main() {
+    let nl = '\n'; let q = '\''; let one = '\u{1}';
+    let t = "a\tb\n\"q\"\\";
+    let s = String::from("x\ry");
+    @println("{1:?} {-2.5:?} {true:?} {'c':?} {nl:?} {q:?} {t:?} {s:?} {one:?}");
+}
+
+//# case: C1 controls are escaped, and other characters are not
+//# expect: output
+//> '\u{85}' "a\u{9f}b c\u{7f}" ' '
+pub fn main() { let c = '\u{85}'; let s = "a\u{9f}b\u{a0}c\u{7f}"; let d = '\u{a0}'; @println("{c:?} {s:?} {d:?}"); }
+
+//# case: only the enclosing quote is escaped
+//# expect: output
+//> '"' "it's" '\'' "say \"hi\""
+pub fn main() { let dq = '"'; let s = "it's"; let sq = '\''; let t = "say \"hi\""; @println("{dq:?} {s:?} {sq:?} {t:?}"); }

@@ -1,0 +1,18 @@
+//# case: closure types, Call, and parameter inference from bounds and uses
+//# expect: output
+//> 2 4 6 9
+fn apply<F: type(fn(int): int)>(f: F, x: int): int { f(x) }
+fn plain(f: fn(int): int): int { f(4) }
+pub fn main() {
+    let a = apply(|x| x * 2, 1);
+    let b = plain(|x| x);
+    let c = |y| y + 1;
+    let d: int = c(5);
+    let k = 3;
+    let e = apply(|x| x * k, 3);
+    @println("{a} {b} {d} {e}");
+}
+
+//# case: two closures have different types
+//# expect: error 1:56 expected another closure: each closure has a type of its own
+pub fn main() { let k = 1; var f = |x: int| x + k; f = |x: int| x - k; }

@@ -1,0 +1,10 @@
+//# case: changing a map while iterating it is safe and never traps
+//# expect: output
+//> true
+pub fn main() {
+    var m: Map(int, int) = Map::new();
+    for i in 0..8 { m.insert(i, i); }
+    var count = 0;
+    for .{ k, x } in &m { m.insert(*k + 100, *x); if *k == 3 { let gone = m.remove(&5); } count += 1; }
+    @println("{count > 0}");
+}

@@ -1,0 +1,5 @@
+//# case: field access looks through any number of references
+//# expect: output
+//> 3 4
+struct P { a: int }
+pub fn main() { var p = P { a: 3 }; let r = &&&p; let a = r.a; let m = &mut p; let mm = &m; @println("{a} {mm.a + 1}"); }

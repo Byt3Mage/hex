@@ -1,0 +1,20 @@
+//# case: where takes compile-time bool expressions on every kind of item
+//# expect: output
+//> 2 true 1 4
+fn half(comptime N: int): int where N % 2 == 0 { N / 2 }
+fn not_void<T>(x: T): bool where T != void { true }
+struct Even(N: int) where N % 2 == 0 { v: [int; N] }
+union Small(T: type) where @sizeof(T) <= 8 { a: T, b: int }
+trait K where @sizeof(Self) <= 8 { fn k(x: &Self): int; }
+impl K for int { fn k(x: &Self): int { *x } }
+fn copies<T>(x: &T): bool where T is type(Copy) { true }
+pub fn main() {
+    let e = Even(2) { v: [1, 2] };
+    let s = Small(int) { a: 1 };
+    @println("{half(4)} {not_void(1) and copies(&1)} {(1).k()} {e.v.len() * 2}");
+}
+
+//# case: a where must be a bool
+//# expect: error 1:34 expected `bool`, found `i64`
+fn f(comptime N: int): int where N { N }
+pub fn main() {}

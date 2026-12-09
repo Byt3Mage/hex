@@ -1,0 +1,15 @@
+//# case: parameters are solved from argument and expected types
+//# expect: output
+//> 3 [0, 0]
+fn first<T: type(Copy)>(xs: &[T]): T { xs[0] }
+fn fill<N: int>(): [int; N] { [0; N] }
+pub fn main() { let a = [3, 4]; let z: [int; 2] = fill(); @println("{first(&a)} {z:?}"); }
+
+//# case: inference does not solve through arithmetic
+//# expect: error 2:35 expected `[i64; 3]`, found `[i64; 2 + _]`
+fn join<N: int, M: int>(a: [int; N]): [int; N + M] { [0; N + M] }
+pub fn main() { let r: [int; 3] = join([1, 2]); }
+
+//# case: a let binding is not generalized
+//# expect: error 1:67 expected `bool`, found `i64`
+pub fn main() { let id = |x| x; let a: int = id(1); let b: bool = id(true); }

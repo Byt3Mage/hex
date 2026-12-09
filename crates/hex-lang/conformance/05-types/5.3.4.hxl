@@ -1,0 +1,12 @@
+//# case: Self is the implementing type
+//# expect: output
+//> 3 4
+trait Make { fn make(): Self; }
+struct P { v: int }
+impl P { fn new(v: int): Self { Self { v } } }
+impl Make for P { fn make(): Self { P::new(4) } }
+pub fn main() {
+    let a = P::new(3);
+    let b: P = Make::make();
+    @println("{a.v} {b.v}");
+}

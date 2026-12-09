@@ -16,16 +16,22 @@ use std::cell::{Cell, RefCell};
 
 use super::{
     errors::SemaErrorKind,
-    poly::{Atom, ComptimeTerm, Poly, PolyOp},
+    items,
+    poly::{Atom, ComptimeTerm, OpTerm, Poly, Unmapped},
     predicates, traits,
-    ty::{Arg, Fold, GenericId, List, PolyId, TraitRef, TyId, TyKind, Types, fold_args, fold_kind, fold_trait_ref},
+    ty::{
+        Arg, Fold, GenericId, List, NotConcrete, PolyId, TraitRef, TyId, TyKind, Types, fold_args, fold_kind,
+        fold_trait_ref,
+    },
+    values,
 };
 use crate::{
     comptime::ConstError,
     db::Db,
-    diagnostics::Diagnostic,
-    mir::instance::{Instance, Item},
+    diagnostics::{Diagnostic, DiagnosticKind, Reported},
+    mir::instance::{ComptimeExpr, Item},
     resolve::DefId,
+    syntax::span::Span,
 };
 
 /// The arguments given for some generic parameters. Parameters without an
@@ -45,6 +51,9 @@ pub struct Subst {
     /// reported where it is written: an opaque term such as `N / D` that
     /// cannot be computed, or a comptime argument whose computation fails.
     failures: RefCell<Vec<Diagnostic>>,
+    /// The definition whose parameters the arguments are for, when known
+    /// (`of_params`): where an overflow is reported.
+    owner: Option<DefId>,
 }
 
 impl Subst {
@@ -60,6 +69,7 @@ impl Subst {
         for (index, &arg) in types.list(args).iter().enumerate() {
             subst.insert(GenericId { owner, index: index as u32 }, arg);
         }
+        subst.owner = Some(owner);
         subst
     }
 
@@ -89,14 +99,43 @@ impl Subst {
         self.failures.borrow().clone()
     }
 
+    /// Notes a value that overflowed, reporting it at the definition whose
+    /// parameters were given values, and gives the proof.
+    fn overflow(&self, db: &mut Db) -> Reported {
+        self.overflowed.set(true);
+        self.report(db, SemaErrorKind::ValueOverflow)
+    }
+
+    /// Reports `kind`, a value the substitution made that is wrong, at the
+    /// definition whose parameters were given values, and gives the proof.
+    fn report(&self, db: &mut Db, kind: SemaErrorKind) -> Reported {
+        let diagnostic = match self.owner {
+            Some(owner) => Diagnostic::sema(db.def(owner).file, db.def(owner).name_span, kind),
+            None => Diagnostic {
+                file: None,
+                span: Span::default(),
+                kind: DiagnosticKind::Sema(kind),
+            },
+        };
+        self.fail(db, diagnostic)
+    }
+
+    /// Says the arguments are for the generic parameters of `owner`, and
+    /// its impl's or trait's, where what goes wrong is reported.
+    pub fn for_owner(mut self, owner: DefId) -> Subst {
+        self.owner = Some(owner);
+        self
+    }
+
     /// Notes a value that could not be computed, keeping it with the
     /// database as well, since no use may be there to report it.
-    fn fail(&self, db: &mut Db, diagnostic: Diagnostic) {
-        db.late_diagnostic(diagnostic.clone());
+    fn fail(&self, db: &mut Db, diagnostic: Diagnostic) -> Reported {
+        let reported = db.late_diagnostic(diagnostic.clone());
         let mut failures = self.failures.borrow_mut();
         if !failures.contains(&diagnostic) {
             failures.push(diagnostic);
         }
+        reported
     }
 
     /// `ty` with every associated type and type function whose parts are
@@ -108,7 +147,7 @@ impl Subst {
             return ty;
         }
         let none = Subst::new();
-        let mut apply = Apply { db, subst: &none, bad_value: false };
+        let mut apply = Apply { db, subst: &none, bad_value: false, failed: None };
         apply.fold_ty(ty)
     }
 
@@ -117,7 +156,7 @@ impl Subst {
         if self.is_empty() {
             return ty;
         }
-        let mut apply = Apply { db, subst: self, bad_value: false };
+        let mut apply = Apply { db, subst: self, bad_value: false, failed: None };
         apply.fold_ty(ty)
     }
 
@@ -125,23 +164,23 @@ impl Subst {
         if self.is_empty() {
             return trait_ref;
         }
-        let mut apply = Apply { db, subst: self, bad_value: false };
+        let mut apply = Apply { db, subst: self, bad_value: false, failed: None };
         let out = fold_trait_ref(trait_ref, &mut apply);
         // A trait's own value arguments are not inside any type.
-        if apply.bad_value {
-            self.overflowed.set(true);
+        if apply.bad_value && apply.failed.is_none() {
+            let _ = self.overflow(db);
         }
         out
     }
 
     pub fn arg(&self, db: &mut Db, arg: Arg) -> Arg {
-        let mut apply = Apply { db, subst: self, bad_value: false };
+        let mut apply = Apply { db, subst: self, bad_value: false, failed: None };
         let out = match arg {
             Arg::Ty(ty) => Arg::Ty(apply.fold_ty(ty)),
             Arg::Value(value) => Arg::Value(apply.fold_value(value)),
         };
-        if apply.bad_value {
-            self.overflowed.set(true);
+        if apply.bad_value && apply.failed.is_none() {
+            let _ = self.overflow(db);
         }
         out
     }
@@ -153,6 +192,10 @@ struct Apply<'a> {
     subst: &'a Subst,
     /// Whether a value directly inside the type being rebuilt overflowed.
     bad_value: bool,
+    /// The proof for a value that could not be computed, reported where
+    /// it is written: what the type that held it is made from, rather
+    /// than an overflow.
+    failed: Option<Reported>,
 }
 
 impl Fold for Apply<'_> {
@@ -165,9 +208,13 @@ impl Fold for Apply<'_> {
         if let TyKind::Param(param) = kind {
             return match self.subst.get(param) {
                 Some(Arg::Ty(arg)) => arg,
-                // A value given for a type parameter was reported where
-                // the argument was written.
-                Some(Arg::Value(_)) => TyId::ERROR,
+                // Type lowering gives a type parameter a type always, the
+                // error type when what is written is not one.
+                Some(Arg::Value(_)) => {
+                    let what = "a type parameter is given a value";
+                    let reported = self.db.internal_error(Diagnostic::internal(None, what));
+                    self.db.types.error(reported)
+                }
                 None => ty,
             };
         }
@@ -177,8 +224,14 @@ impl Fold for Apply<'_> {
         let folded = fold_kind(kind, self);
         let bad = std::mem::replace(&mut self.bad_value, outer);
         if bad {
-            self.subst.overflowed.set(true);
-            return TyId::ERROR;
+            let reported = match self.failed {
+                Some(reported) => reported,
+                None => self.subst.overflow(self.db),
+            };
+            return self.db.types.error(reported);
+        }
+        if let Some(reported) = self.misplaced_value(folded) {
+            return self.db.types.error(reported);
         }
         if let TyKind::Assoc { of, args, item } = folded {
             // Resolve the associated type now that its base may be known.
@@ -195,35 +248,36 @@ impl Fold for Apply<'_> {
         if let TyKind::Named { def, args } = folded
             && let Some(failed) = predicates::check(self.db, def, args, None)
         {
-            self.db.late_diagnostic(failed);
+            let _ = self.db.late_diagnostic(failed);
         }
         self.db.types.intern(folded)
     }
 
+    /// The value with this substitution's values put in for parameters,
+    /// at any depth, and each comptime term computed with its arguments
+    /// substituted (see `comptime_value`).
     fn fold_value(&mut self, value: PolyId) -> PolyId {
-        let types = &self.db.types;
+        let poly = self.db.types.poly(value).clone();
         let subst = self.subst;
-        let value_of = |param| match subst.get(param) {
-            Some(Arg::Value(arg)) => Some(types.poly(arg).clone()),
-            _ => None,
-        };
-        let Some(replaced) = types.poly(value).subst(value_of) else {
-            self.report_failure(value);
-            self.bad_value = true;
-            return value;
-        };
-        let mut failed = false;
-        let computed = replaced.map_atoms(&mut |atom| match atom {
-            Atom::Comptime(term) => {
-                let computed = self.comptime_term(term);
-                failed |= computed.is_none();
-                computed
-            }
-            _ => None,
+        let mapped = poly.map_atoms(&mut |atom| match atom {
+            Atom::Param(param) => Ok(match subst.get(*param) {
+                Some(Arg::Value(arg)) => Some(self.db.types.poly(arg).clone()),
+                _ => None,
+            }),
+            Atom::Comptime(term) => self.comptime_term(term).map(Some).ok_or(()),
+            Atom::Op(_) | Atom::Static(_) | Atom::Error(_) => Ok(None),
         });
-        match computed {
-            Some(computed) if !failed => self.db.types.intern_poly(computed),
-            _ => {
+        match mapped {
+            Ok(mapped) => self.db.types.intern_poly(mapped),
+            Err(failure) => {
+                // An overflow outside any opaque term is reported by the
+                // caller, which knows where the arguments were written; a
+                // comptime term's failure is kept with the database.
+                if let Unmapped::Op { term, lhs, rhs } = failure
+                    && let Some(diagnostic) = value_failed(self.db, &term, &lhs, &rhs)
+                {
+                    self.failed = Some(self.subst.fail(self.db, diagnostic));
+                }
                 self.bad_value = true;
                 value
             }
@@ -231,60 +285,94 @@ impl Fold for Apply<'_> {
     }
 }
 
+/// The error for the opaque term `term`, such as `N / D`, that cannot be
+/// computed with its operands `lhs` and `rhs`, at the place it is written:
+/// `None` for a term with no place.
+pub fn value_failed(db: &mut Db, term: &OpTerm, lhs: &Poly, rhs: &Poly) -> Option<Diagnostic> {
+    let (file, span) = term.at?;
+    let what = db.sources.get(file).text[span.range()].to_string();
+    let (lhs, rhs) = (
+        crate::sema::display::show_poly(db, lhs),
+        crate::sema::display::show_poly(db, rhs),
+    );
+    let computed = format!("{lhs} {} {rhs}", term.op.symbol());
+    let kind = SemaErrorKind::ValueFailed { what, computed, reason: term.op.failure() };
+    Some(Diagnostic::sema(file, span, kind))
+}
+
 impl Apply<'_> {
-    /// Reports the opaque term of `value` that cannot be computed with
-    /// this substitution, such as `N / D` with `D := 0`, where it is
-    /// written. An overflow outside any opaque term is reported by the
-    /// caller, which knows where the arguments were written.
-    fn report_failure(&mut self, value: PolyId) {
-        let types = &self.db.types;
-        let subst = self.subst;
-        let value_of = |param| match subst.get(param) {
-            Some(Arg::Value(arg)) => Some(types.poly(arg).clone()),
-            _ => None,
+    /// The proof for a value known in `kind` that is not a value of the
+    /// type where it is used (spec 5.4.5): an array's length that is not
+    /// a non-negative `int`, or an argument that is not a value of its
+    /// parameter's type. `None` when every value known is one.
+    fn misplaced_value(&mut self, kind: TyKind) -> Option<Reported> {
+        let (def, args) = match kind {
+            TyKind::Array(_, len) => {
+                let value = self.db.types.poly(len).as_constant()?;
+                if values::LENGTH.holds(value) {
+                    return None;
+                }
+                return Some(self.subst.report(self.db, SemaErrorKind::NegativeLength { value }));
+            }
+            TyKind::Named { def, args } | TyKind::Call { def, args } => (def, args),
+            _ => return None,
         };
-        let Some((term, lhs, rhs)) = types.poly(value).failing_op(value_of) else { return };
-        let Some((file, span)) = term.at else { return };
-        let what = self.db.sources.get(file).text[span.range()].to_string();
-        let (lhs, rhs) = (
-            crate::sema::display::show_poly(self.db, &lhs),
-            crate::sema::display::show_poly(self.db, &rhs),
-        );
-        let computed = format!("{lhs} {} {rhs}", term.op.symbol());
-        let reason = match term.op {
-            PolyOp::Div | PolyOp::Rem => "divides by zero or overflows",
-            PolyOp::Shl | PolyOp::Shr => "shifts by an amount outside 0 to 63",
-            PolyOp::BitAnd | PolyOp::BitOr | PolyOp::BitXor => "overflows",
-        };
-        let kind = SemaErrorKind::ValueFailed { what, computed, reason };
-        self.subst.fail(self.db, Diagnostic::sema(file, span, kind));
+        for index in 0..args.len() {
+            let Arg::Value(value) = self.db.types.at(args, index) else { continue };
+            let Some(value) = self.db.types.poly(value).as_constant() else { continue };
+            let Some(ty) = items::param_type(self.db, GenericId { owner: def, index: index as u32 }) else {
+                continue;
+            };
+            if self.db.types.mentions_params(ty) {
+                continue;
+            }
+            if let Some((value, ty)) = values::mismatch(self.db, value, ty) {
+                return Some(self.subst.report(self.db, SemaErrorKind::NotAValueOf { value, ty }));
+            }
+        }
+        None
     }
 
     /// A comptime argument computed from generic parameters, with this
-    /// substitution applied to its arguments: still a term while they
-    /// depend on parameters, and its value once they are concrete. `None`
-    /// when computing it fails; the error is kept with the database.
+    /// substitution applied to its arguments (see `comptime_value`).
+    /// `None` when computing it fails; the error is kept with the
+    /// database.
     fn comptime_term(&mut self, term: &ComptimeTerm) -> Option<Poly> {
         let args = fold_args(term.args, self);
-        let params = params_of(self.db, self.db.types.list(args));
-        if !params.is_empty() {
-            return Some(Poly::comptime(ComptimeTerm {
-                key: term.key,
-                args,
-                params: params.into(),
-            }));
-        }
-        let id = self
-            .db
-            .instances
-            .intern(Instance { item: Item::Comptime(term.key), args });
-        match self.db.const_eval(id).as_ref().clone() {
-            Ok(value) => Some(self.db.as_argument(value)),
-            Err(ConstError::Error(diagnostic)) => {
-                self.subst.fail(self.db, diagnostic);
+        match comptime_value(self.db, term.key, args) {
+            Ok(value) => Some(value),
+            Err(failure) => {
+                if let Some(diagnostic) = failure {
+                    self.failed = Some(self.subst.fail(self.db, diagnostic));
+                }
                 None
             }
-            Err(ConstError::Reported | ConstError::Cycle) => None,
+        }
+    }
+}
+
+/// The comptime expression `key` computed with `args`: still a term while
+/// they mention generic parameters or inference variables, and its value
+/// once they are concrete. The error is the diagnostic for a computation
+/// that fails, or `None` for one already reported.
+pub fn comptime_value(db: &mut Db, key: ComptimeExpr, args: List<Arg>) -> Result<Poly, Option<Diagnostic>> {
+    match db.types.concrete(args) {
+        Ok(()) => {}
+        Err(NotConcrete::Open) => return Ok(Poly::comptime(super::comptime_form::term(db, key, args))),
+        Err(NotConcrete::Erroneous(_)) => return Err(None),
+    }
+    match crate::comptime::evaluate(db, Item::Comptime(key), args)
+        .as_ref()
+        .clone()
+    {
+        Ok(value) => Ok(db.as_argument(value)),
+        Err(ConstError::Error(diagnostic)) => Err(Some(diagnostic)),
+        Err(ConstError::Reported(_)) => Err(None),
+        Err(ConstError::Cycle) => {
+            let file = db.def(key.owner).file;
+            let span = db.file_ast(file).ast[key.expr].span;
+            let kind = crate::comptime::errors::ComptimeErrorKind::ConstCycle;
+            Err(Some(Diagnostic::comptime(file, span, kind)))
         }
     }
 }

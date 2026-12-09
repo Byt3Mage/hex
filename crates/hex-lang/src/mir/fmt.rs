@@ -21,7 +21,7 @@
 use std::fmt::Write;
 
 use super::{
-    body::{Body, LocalKind},
+    body::{Body, LocalKind, Lowering},
     instance,
     operand::{Const, Operand},
     place::{Base, Place, Proj},
@@ -41,7 +41,17 @@ pub fn body(db: &mut Db, body: &Body) -> String {
     let params: Vec<String> = (1..=body.arg_count)
         .map(|index| format!("_{index}: {}", show(db, body.locals[index].ty)))
         .collect();
-    let name = instance::show(db, body.instance);
+    let name = match body.source {
+        Lowering::Instance(id) => instance::show(db, id),
+        Lowering::GenericBody(def) => format!("generic {}", crate::sema::display::def_name(db, def)),
+        Lowering::GenericClosure(closure) => {
+            format!(
+                "generic {}::closure#{}",
+                crate::sema::display::def_name(db, closure.owner),
+                closure.index
+            )
+        }
+    };
     let ret = show(db, body.locals[0].ty);
     writeln!(out, "fn {name}({}): {ret} {{", params.join(", ")).unwrap();
     let names = local_names(db, body);
@@ -73,7 +83,7 @@ pub fn body(db: &mut Db, body: &Body) -> String {
 
 /// The source name of each local that has one.
 fn local_names(db: &mut Db, body: &Body) -> Vec<Option<String>> {
-    let Some(owner) = db.instances.get(body.instance).owner() else {
+    let Some(owner) = body.source.owner(db) else {
         return vec![None; body.locals.len()];
     };
     let resolution = db.resolve_def(owner);
@@ -105,6 +115,7 @@ pub fn place(db: &mut Db, body: &Body, place: &Place) -> String {
     let mut text = match place.base {
         Base::Local(local) => format!("_{}", local.index()),
         Base::Const(id) => format!("const {}", instance::show(db, id)),
+        Base::AbstractConst(ty) => format!("abstract const {}", show(db, ty)),
     };
     for proj in body.projs(*place) {
         text = match proj {
@@ -212,6 +223,7 @@ pub fn rvalue(db: &mut Db, body: &Body, value: &Rvalue) -> String {
             format!("call {callee}({})", operands(db, body, args))
         }
         Rvalue::Intrinsic(which, args) => format!("intrinsic {which:?}({})", operands(db, body, args)),
+        Rvalue::Abstract(args) => format!("abstract({})", operands(db, body, args)),
     }
 }
 

@@ -1,0 +1,17 @@
+//# case: get and get_mut give the value under a key, or null
+//# expect: output
+//> 1 null 41
+pub fn main() {
+    var m: Map(&str, int) = Map::new();
+    let a = "a"; let z = "z";
+    m.insert(a, 1);
+    @print("{m.get(&a):?} {m.get(&z):?} ");
+    let g! = m.get_mut(&a) else { return; };
+    *g += 40;
+    @println("{m[&a]}");
+}
+
+//# case: get_mut of a missing key is null
+//# expect: output
+//> true
+pub fn main() { var m: Map(int, int) = Map::new(); let k = 3; let none = m.get_mut(&k) == null; @println("{none}"); }

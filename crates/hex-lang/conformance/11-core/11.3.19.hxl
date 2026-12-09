@@ -1,0 +1,6 @@
+//# case: the pieces are written in order, text and values alike
+//# expect: output
+//> <a>1<b>2<c>
+struct T { s: &str }
+impl Format for T { fn fmt(t: &Self, out: &mut Formatter, spec: &FormatSpec) { out.write_char('<'); out.write_str(t.s); out.write_char('>'); } }
+pub fn main() { let a = T { s: "a" }; let b = T { s: "b" }; let c = T { s: "c" }; let s = @format("{a}1{b}2{c}"); @println("{s}"); }

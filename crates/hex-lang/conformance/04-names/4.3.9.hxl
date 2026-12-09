@@ -1,0 +1,27 @@
+//# case: fields are private unless marked
+//# expect: error 4:13 `y` is private
+mod m { pub struct P { pub x: int, y: int } pub fn make(): P { P { x: 1, y: 2 } } }
+pub fn main() {
+    let p = m::make();
+    let y = p.y;
+}
+
+//# case: a marked field is visible wherever its visibility says
+//# expect: output
+//> 1
+mod m { pub struct P { pub x: int, y: int } pub fn make(): P { P { x: 1, y: 2 } } }
+pub fn main() { @println("{m::make().x}"); }
+
+//# case: a private field cannot be written in a literal outside its module
+//# expect: error 2:41 `y` is private
+mod m { pub struct P { pub x: int, y: int } }
+pub fn main() { let p = m::P { x: 1, y: 2 }; }
+
+//# case: field visibility does not depend on the type's
+//# expect: output
+//> 3
+mod m {
+    struct Hidden { pub v: int }
+    pub fn make(): Hidden { Hidden { v: 3 } }
+}
+pub fn main() { @println("{m::make().v}"); }

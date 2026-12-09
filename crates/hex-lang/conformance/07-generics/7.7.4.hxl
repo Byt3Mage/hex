@@ -1,0 +1,4 @@
+//# case: @swap exchanges two places
+//# expect: output
+//> b a
+pub fn main() { var x = "a"; var y = "b"; @swap(&mut x, &mut y); @println("{x} {y}"); }

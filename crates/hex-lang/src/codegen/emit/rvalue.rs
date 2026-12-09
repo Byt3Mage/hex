@@ -14,7 +14,7 @@ use super::{
     loc::{Area, At, Loc},
 };
 use crate::{
-    codegen::{frame::Slot, liveness},
+    codegen::{frame::Slot, liveness, repr::Repr},
     layout::{LayoutKind, OptionalRepr, Scalar},
     mir::{Const, Local, Operand, Place, Rvalue, types, vtable},
     sema::{
@@ -48,12 +48,19 @@ impl FnGen<'_, '_> {
     /// The local's storage must need no write barrier, so registers or the
     /// shadow stack, and building must not read the local's old value
     /// while writing the new one: `value` names no part of it, and no
-    /// reference to it exists to read it through.
-    fn in_place(&self, local: Local, value: &Rvalue) -> bool {
-        let storage = matches!(
-            self.frame.slot(local),
-            Slot::Zero | Slot::Regs { .. } | Slot::Stack { .. }
-        );
+    /// reference to it exists to read it through. A value held in
+    /// registers is computed into registers, so it is built on the shadow
+    /// stack only when its type is laid out in memory; one that ran out of
+    /// registers is computed into fresh registers and then stored.
+    fn in_place(&mut self, local: Local, value: &Rvalue) -> bool {
+        let storage = match self.frame.slot(local) {
+            Slot::Zero | Slot::Regs { .. } => true,
+            Slot::Stack { .. } => {
+                let ty = self.body.local(local).ty;
+                matches!(self.repr(ty).as_ref(), Repr::Memory)
+            }
+            Slot::Heap { .. } | Slot::Indirect { .. } => false,
+        };
         if !storage || self.borrowed[local.index()] {
             return false;
         }
@@ -116,6 +123,10 @@ impl FnGen<'_, '_> {
             }
             Rvalue::Call(callee, args) => self.call(callee, args, dst),
             Rvalue::Intrinsic(which, args) => self.intrinsic(*which, args, dst),
+            // Only a broken body holds one, and `function` writes none.
+            Rvalue::Abstract(_) => self
+                .g
+                .internal_error("compiled code holds a value only an instance knows"),
         }
     }
 
@@ -209,11 +220,12 @@ impl FnGen<'_, '_> {
                 let TyKind::Closure { id, args, .. } = self.g.db.types.kind(from_ty) else {
                     unreachable!("only a closure converts to a function")
                 };
-                let instance = self
-                    .g
-                    .db
-                    .instances
-                    .intern(crate::mir::Instance { item: crate::mir::Item::Closure(id), args });
+                let Ok(instance) = crate::mir::Instance::new(self.g.db, crate::mir::Item::Closure(id), args) else {
+                    return self
+                        .g
+                        .internal_error("a closure's generic arguments are not concrete in compiled code");
+                };
+                let instance = self.g.db.instances.intern(instance);
                 let function = self.g.thunk(instance);
                 let reg = self.dst_reg(dst);
                 self.asm.op(fref(reg, function));
@@ -332,10 +344,24 @@ impl FnGen<'_, '_> {
         let mut whole = loc.clone();
         whole.meta = None;
         self.reference(&whole, data);
-        let (rs, re) = (self.operand_reg(start), self.operand_reg(end));
-        let scaled = self.reg();
-        self.asm.ops(&hex_vm::mulk(scaled, rs, stride));
-        self.add_regs(reg, data, scaled);
+        let re = self.operand_reg(end);
+        // A slice from the start begins where the place does and is as
+        // long as its end. The length goes first: `end` may be read from
+        // the destination's own first register.
+        if let Operand::Const(Const::Scalar { bits: 0, .. }) = start {
+            self.asm.op(copy(reg + 1, re));
+            self.asm.op(copy(reg, data));
+            return;
+        }
+        let rs = self.operand_reg(start);
+        match stride {
+            1 => self.add_regs(reg, data, rs),
+            _ => {
+                let scaled = self.reg();
+                self.mul_const(scaled, rs, stride);
+                self.add_regs(reg, data, scaled);
+            }
+        }
         self.asm.op(hex_vm::sub(reg + 1, re, rs));
     }
 

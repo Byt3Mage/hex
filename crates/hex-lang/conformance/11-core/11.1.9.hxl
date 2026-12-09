@@ -1,0 +1,19 @@
+//# case: push adds at the end and pop removes from it
+//# expect: output
+//> 3 [1, 2] 2 1 null true
+pub fn main() {
+    var v: List(int) = List::new();
+    v.push(1); v.push(2); v.push(3);
+    @println("{v.pop():?} {v:?} {v.pop():?} {v.pop():?} {v.pop():?} {v.is_empty()}");
+}
+
+//# case: pop moves a Move element out
+//# expect: output
+//> b a
+pub fn main() {
+    var v: List(String) = List::new();
+    v.push(String::from("a")); v.push(String::from("b"));
+    let b! = v.pop() else { return; };
+    let a! = v.pop() else { return; };
+    @println("{b} {a}");
+}

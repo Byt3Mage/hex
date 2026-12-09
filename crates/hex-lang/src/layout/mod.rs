@@ -27,21 +27,27 @@
 //! - a `type` value exists only at compile time, as the type's number in
 //!   one 8-byte word.
 //!
-//! Each layout also lists what the garbage collector traces inside it: the
-//! offsets of the words that hold heap addresses (`pointers`), and the
-//! unions and tagged optionals whose payload decides what else is traced
-//! (`unions`). Raw pointers keep nothing alive and are not listed.
+//! Each layout also says what the garbage collector traces inside it
+//! (`Trace`): the offsets of the words that hold heap addresses, the unions
+//! and tagged optionals whose payload decides what else is traced, and the
+//! arrays whose elements hold either, each given once with its count. So a
+//! trace grows with how a type is written, never with how many elements
+//! its arrays have. Raw pointers keep nothing alive and are not listed.
 //!
-//! Layouts exist for sized types only: `[T]`, `str` and `any(..)` exist
-//! behind references.
+//! Layouts exist for sized, monomorphic types only: `[T]`, `str` and
+//! `any(..)` exist behind references. Every caller asks only for such a
+//! type: MIR, the interpreter and the back ends take their types from
+//! bodies `mir::verify` passed, which checks that each local's type is
+//! concrete and sized; sema's `@sizeof` and `@alignof` refuse an unsized
+//! type first; reflection asks only of concrete, sized types. A request
+//! for any other type is a compiler bug, kept as an internal error that
+//! stops the compile (`refused`).
 //!
 //! `shape` turns layouts into the collector's object shapes.
 
 pub mod shape;
 pub mod tables;
 
-#[cfg(test)]
-mod shape_tests;
 #[cfg(test)]
 mod tests;
 
@@ -66,12 +72,47 @@ pub struct Layout {
     /// passed in memory.
     pub words: Option<u8>,
     pub kind: LayoutKind,
-    /// Offsets of the words holding heap addresses the collector traces,
-    /// outside any union payload, in increasing order.
+    /// What the collector traces inside the value.
+    pub trace: Trace,
+    /// Whether the value holds an address or a function value anywhere,
+    /// in any union variant too: what static data holding it must relocate
+    /// (`comptime::statics`). Raw pointers never reach static data.
+    pub relocated: bool,
+}
+
+/// What the collector traces inside a value, outside any union's payload
+/// and any array's elements, each list in increasing order of offset.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trace {
+    /// Offsets of the words holding heap addresses.
     pub pointers: Box<[u64]>,
-    /// Unions and tagged optionals inside the value, outside any other
-    /// union's payload, in increasing order of offset.
+    /// Unions and tagged optionals.
     pub unions: Box<[UnionAt]>,
+    /// Arrays whose elements trace something.
+    pub arrays: Box<[ArrayAt]>,
+}
+
+impl Trace {
+    /// Whether the value holds nothing to trace.
+    pub fn is_empty(&self) -> bool {
+        self.pointers.is_empty() && self.unions.is_empty() && self.arrays.is_empty()
+    }
+
+    /// The trace of a value holding one heap address, at offset 0.
+    fn address() -> Trace {
+        Trace { pointers: Box::new([0]), ..Trace::default() }
+    }
+}
+
+/// An array inside a value whose elements trace something: `count`
+/// elements of type `elem` from `offset`, `stride` bytes apart, each traced
+/// as `elem`'s layout says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArrayAt {
+    pub offset: u64,
+    pub count: u64,
+    pub stride: u64,
+    pub elem: TyId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,72 +210,100 @@ pub fn meta_words(db: &Db, ty: TyId) -> usize {
     }
 }
 
+/// The largest size a type may have, so that `@sizeof` gives an `int`
+/// (spec 12.8). Past it, sizes are only known to be past it: the ABI's
+/// arithmetic saturates.
+pub const MAX_SIZE: u64 = i64::MAX as u64;
+
 /// Whether `ty` is a reference with no 0 address, so `?ty` can use 0 for
 /// `null`.
 pub fn has_null_niche(db: &Db, ty: TyId) -> bool {
     matches!(db.types.kind(ty), TyKind::Ref { .. })
 }
 
-/// The layout of `ty`, which must be sized and monomorphic. Computed by
-/// `Db::layout`.
+/// The layout of `ty`, which must be sized and monomorphic, computed from
+/// its parts by `Db::layout`. Each level of a deeply nested type runs
+/// through `stack::deep`.
 pub fn compute(db: &mut Db, ty: TyId) -> Layout {
+    crate::stack::deep(|| compute_kind(db, ty))
+}
+
+fn compute_kind(db: &mut Db, ty: TyId) -> Layout {
     match db.types.kind(ty) {
-        TyKind::Prim(prim) => {
-            let (form, scalar) = tables::prims::prim(prim).expect("`str` has no layout of its own");
-            leaf(form, scalar.map_or(LayoutKind::Zero, LayoutKind::Scalar))
-        }
+        TyKind::Prim(prim) => match tables::prims::prim(prim) {
+            Some((form, scalar)) => leaf(form, scalar.map_or(LayoutKind::Zero, LayoutKind::Scalar)),
+            // `str`, which exists behind references.
+            None => refused(db, "a layout is asked for `str`"),
+        },
         TyKind::Ref { to, .. } if is_unsized(db, to) => Layout {
-            pointers: Box::new([0]),
+            trace: Trace::address(),
+            relocated: true,
             ..words(1 + meta_words(db, to))
         },
         TyKind::Ref { .. } => Layout {
-            pointers: Box::new([0]),
+            trace: Trace::address(),
+            relocated: true,
             ..leaf(Form::ADDR, LayoutKind::Scalar(Scalar::Address))
         },
         TyKind::Raw(to) if is_unsized(db, to) => words(1 + meta_words(db, to)),
         TyKind::Raw(_) => leaf(Form::ADDR, LayoutKind::Scalar(Scalar::Address)),
-        TyKind::Fn { .. } => leaf(Form::int(Int::U64), LayoutKind::Scalar(Scalar::Function)),
+        TyKind::Fn { .. } => Layout {
+            relocated: true,
+            ..leaf(Form::int(Int::U64), LayoutKind::Scalar(Scalar::Function))
+        },
         TyKind::Enum { backing, .. } => db.layout(backing).as_ref().clone(),
         TyKind::Optional(inner) => optional(db, inner),
-        TyKind::Array(elem, len) => {
-            let count = db
-                .types
-                .poly(len)
-                .as_constant()
-                .expect("array lengths are concrete in MIR") as u64;
-            array(db, elem, count)
-        }
+        TyKind::Array(elem, len) => match db.types.poly(len).as_constant().and_then(|len| u64::try_from(len).ok()) {
+            Some(count) => array(db, elem, count),
+            // A concrete array type has a constant, valid length (`sema`'s
+            // value checks).
+            None => refused(db, "a layout is asked for an array whose length is not known"),
+        },
         TyKind::Record { union, fields } => {
             let fields: Vec<TyId> = db.types.list(fields).iter().map(|&(_, ty)| ty).collect();
-            if union { union_of(db, fields) } else { fields_of(db, &fields) }
+            if union { union_of(db, fields).0 } else { fields_of(db, &fields) }
         }
         TyKind::Closure { captures, .. } => {
             let captures = db.types.list(captures).to_vec();
             fields_of(db, &captures)
         }
         TyKind::Named { def, .. } => named(db, ty, def),
-        TyKind::Slice(_) | TyKind::Any(_) => unreachable!("unsized types exist only behind references"),
+        TyKind::Slice(_) | TyKind::Any(_) => refused(db, "a layout is asked for an unsized type"),
         // A type with an error was reported where it was written. Code
         // that mentions it may still be laid out while a constant is
         // computed, before diagnostics stop the compilation, so it gets
         // a layout with no bytes rather than none.
-        TyKind::Error => leaf(Form::VOID, LayoutKind::Zero),
+        TyKind::Error(_) => leaf(Form::VOID, LayoutKind::Zero),
         TyKind::Type(_) => leaf(Form::int(Int::U64), LayoutKind::Scalar(Scalar::Type)),
         TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Var(..) => {
-            unreachable!("layouts are made for monomorphic value types")
+            refused(db, "a layout is asked for a type that is not monomorphic")
         }
     }
 }
 
-/// A layout of `form` the collector finds nothing in.
+/// The layout given for a type no layout is made for (see the module
+/// documentation): the request is kept as an internal error, which stops
+/// the compile, and the layout with no bytes stands in for the code that
+/// follows, which is never written.
+fn refused(db: &mut Db, what: &'static str) -> Layout {
+    let _ = db.internal_error(crate::diagnostics::Diagnostic::internal(None, what));
+    zero()
+}
+
+/// The layout of a type that holds nothing: what stands for one that
+/// could not be laid out, whose error is reported.
+pub fn zero() -> Layout {
+    leaf(Form::VOID, LayoutKind::Zero)
+}
+
 fn leaf(form: Form, kind: LayoutKind) -> Layout {
     Layout {
         size: form.layout.size,
         align: form.layout.align,
         words: form.words,
         kind,
-        pointers: Box::new([]),
-        unions: Box::new([]),
+        trace: Trace::default(),
+        relocated: false,
     }
 }
 
@@ -256,66 +325,100 @@ fn words(count: usize) -> Layout {
 /// A named struct, union or enum.
 fn named(db: &mut Db, ty: TyId, def: crate::resolve::DefId) -> Layout {
     if db.def(def).kind == DefKind::Enum {
+        // `sema::items` gives an enum definition an enum's ADT.
         let AdtKind::Enum { backing, .. } = db.adt(def).kind.clone() else {
-            unreachable!("an enum's ADT is an enum")
+            return refused(db, "an enum's definition has no enum in it");
         };
         return db.layout(backing).as_ref().clone();
     }
-    let (fields, union) = db.fields(ty).expect("a struct or union has fields");
-    if union { union_of(db, fields) } else { fields_of(db, &fields) }
+    // A struct or union holding itself by value has no size. A constant
+    // computed while checking may ask for its layout before the item's own
+    // diagnostics are gathered, so the error is kept here as well, and the
+    // layout holds nothing.
+    if crate::sema::sized::contains_itself(db, def) {
+        let error = crate::sema::sized::contains_itself_error(db, def);
+        let _ = db.late_diagnostic(error);
+        return zero();
+    }
+    let Some((fields, union)) = db.fields(ty) else {
+        return refused(db, "a struct or union has no fields to lay out");
+    };
+    if union { union_of(db, fields).0 } else { fields_of(db, &fields) }
 }
 
 /// An ABI struct of `fields`.
 fn fields_of(db: &mut Db, fields: &[TyId]) -> Layout {
     let mut built = Fields::new();
-    let (mut offsets, mut pointers, mut unions) = (Vec::new(), Vec::new(), Vec::new());
+    let mut offsets = Vec::new();
+    let (mut pointers, mut unions, mut arrays) = (Vec::new(), Vec::new(), Vec::new());
+    let mut relocated = false;
     for &field in fields {
         let layout = db.layout(field);
         let (offset, _) = built.add(form(&layout));
         offsets.push(offset);
-        pointers.extend(layout.pointers.iter().map(|&p| p + offset));
-        unions.extend(layout.unions.iter().map(|u| u.shifted(offset)));
+        relocated |= layout.relocated;
+        let trace = &layout.trace;
+        pointers.extend(trace.pointers.iter().map(|&p| p + offset));
+        unions.extend(trace.unions.iter().map(|u| u.shifted(offset)));
+        arrays.extend(
+            trace
+                .arrays
+                .iter()
+                .map(|a| ArrayAt { offset: a.offset + offset, ..a.clone() }),
+        );
     }
     let form = built.finish();
     let kind = if form.layout.size == 0 { LayoutKind::Zero } else { LayoutKind::Fields(offsets.into()) };
     Layout {
-        pointers: pointers.into(),
-        unions: unions.into(),
+        trace: Trace {
+            pointers: pointers.into(),
+            unions: unions.into(),
+            arrays: arrays.into(),
+        },
+        relocated,
         ..leaf(form, kind)
     }
 }
 
-/// An ABI array of `count` values of `elem`.
+/// An ABI array of `count` values of `elem`. Its trace names the element
+/// type once, however many elements there are.
 fn array(db: &mut Db, elem: TyId, count: u64) -> Layout {
     let layout = db.layout(elem);
     let stride = layout.size;
-    let (mut pointers, mut unions) = (Vec::new(), Vec::new());
-    for index in 0..count {
-        let start = index * stride;
-        pointers.extend(layout.pointers.iter().map(|&p| p + start));
-        unions.extend(layout.unions.iter().map(|u| u.shifted(start)));
-    }
     let form = form(&layout).array(count);
     let kind = if form.layout.size == 0 { LayoutKind::Zero } else { LayoutKind::Array { elem, stride, count } };
+    let trace = match layout.trace.is_empty() || (count == 0) {
+        true => Trace::default(),
+        false => Trace {
+            arrays: Box::new([ArrayAt { offset: 0, count, stride, elem }]),
+            ..Trace::default()
+        },
+    };
     Layout {
-        pointers: pointers.into(),
-        unions: unions.into(),
+        trace,
+        relocated: layout.relocated && (count > 0),
         ..leaf(form, kind)
     }
 }
 
-/// An ABI union of `variants`' payloads.
-fn union_of(db: &mut Db, variants: Vec<TyId>) -> Layout {
+/// An ABI union of `variants`' payloads, and where its tag and payload
+/// are.
+fn union_of(db: &mut Db, variants: Vec<TyId>) -> (Layout, UnionAt) {
     let mut built = Variants::new();
+    let mut relocated = false;
     for &variant in &variants {
-        built.add(form(&db.layout(variant)));
+        let layout = db.layout(variant);
+        built.add(form(&layout));
+        relocated |= layout.relocated;
     }
     let (form, payload) = built.finish();
     let at = UnionAt { tag: 0, payload, variants: variants.into() };
-    Layout {
-        unions: Box::new([at.clone()]),
-        ..leaf(form, LayoutKind::Union(at))
-    }
+    let layout = Layout {
+        trace: Trace { unions: Box::new([at.clone()]), ..Trace::default() },
+        relocated,
+        ..leaf(form, LayoutKind::Union(at.clone()))
+    };
+    (layout, at)
 }
 
 /// `?inner`: the reference itself, or a union of `null` and the value.
@@ -328,8 +431,7 @@ fn optional(db: &mut Db, inner: TyId) -> Layout {
         };
     }
     let void = db.types.prim(Prim::Void);
-    let union = union_of(db, vec![void, inner]);
-    let LayoutKind::Union(at) = union.kind.clone() else { unreachable!("a union lays out as a union") };
+    let (union, at) = union_of(db, vec![void, inner]);
     Layout {
         kind: LayoutKind::Optional(OptionalRepr::Tagged(at)),
         ..union

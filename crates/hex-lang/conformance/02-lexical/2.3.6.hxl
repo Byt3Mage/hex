@@ -1,0 +1,13 @@
+//# case: null is the empty value of every optional type
+//# expect: output
+//> null null null
+pub fn main() {
+    let a: ?int = null;
+    let b: ?&str = null;
+    let c: ??bool = null;
+    @println("{a:?} {b:?} {c:?}");
+}
+
+//# case: null is not a value of a type that is not optional
+//# expect: error 1:30 expected `i64`, found `?
+pub fn main() { let x: int = null; }

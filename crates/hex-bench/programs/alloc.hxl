@@ -1,0 +1,26 @@
+// Garbage-heavy work: strings built and dropped, lists of structs, and a
+// map filled and read back. Measures allocation and collection.
+
+struct Point { x: int, y: int, label: String }
+
+pub fn main(): int {
+    var total = 0;
+    for round in 0..200 {
+        var points = List(Point)::new();
+        for i in 0..100 {
+            var label = String::from("p");
+            label.push_str(if (i % 2) == 0 { "even" } else { "odd" });
+            points.push(Point { x: i, y: round, label: label });
+        }
+        var lengths = Map(int, int)::new();
+        for p in &points {
+            lengths.insert(p.x, p.label.len() + p.y);
+        }
+        for i in 0..100 {
+            if let n! = lengths.get(&i) {
+                total += *n;
+            }
+        }
+    }
+    total
+}

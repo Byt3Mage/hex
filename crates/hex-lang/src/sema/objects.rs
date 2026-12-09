@@ -52,7 +52,7 @@ pub enum Gap {
 
 /// Whether the trait method `method` can be called through a vtable.
 pub fn dynamic(db: &mut Db, method: DefId) -> Result<(), NotDynamic> {
-    let trait_def = db.def(method).parent.expect("a trait method belongs to its trait");
+    let trait_def = db.container(method);
     let self_ty = db
         .types
         .intern(TyKind::Param(GenericId { owner: trait_def, index: GenericId::SELF }));
@@ -76,19 +76,21 @@ pub fn dynamic(db: &mut Db, method: DefId) -> Result<(), NotDynamic> {
 /// Whether `ty` names `self_ty` other than as the owner of an associated
 /// type.
 fn names_self(db: &Db, ty: TyId, self_ty: TyId) -> bool {
-    if ty == self_ty {
-        return true;
-    }
-    match db.types.kind(ty) {
-        TyKind::Assoc { of, .. } if of == self_ty => false,
-        kind => {
-            let mut found = false;
-            db.types.each_part(kind, &mut |part| {
-                found = found || matches!(part, Arg::Ty(part) if names_self(db, part, self_ty));
-            });
-            found
+    crate::stack::deep(|| {
+        if ty == self_ty {
+            return true;
         }
-    }
+        match db.types.kind(ty) {
+            TyKind::Assoc { of, .. } if of == self_ty => false,
+            kind => {
+                let mut found = false;
+                db.types.each_part(kind, &mut |part| {
+                    found = found || matches!(part, Arg::Ty(part) if names_self(db, part, self_ty));
+                });
+                found
+            }
+        }
+    })
 }
 
 /// What keeps `any(listed)`, the type `object`, from implementing

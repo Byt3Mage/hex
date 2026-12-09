@@ -105,6 +105,12 @@ impl Builder {
         Builder::scalar(db, Prim::Bool, u64::from(value))
     }
 
+    /// A new temporary of type `ty` holding a value only an instance
+    /// knows (`Rvalue::Abstract`), read as a copy.
+    pub fn abstract_value(&mut self, ty: TyId) -> Operand {
+        Operand::Copy(self.temp_of(ty, Rvalue::Abstract(Box::new([]))))
+    }
+
     /// A new `int` local holding `value`, for use in `Proj::Index`.
     pub fn index_local(&mut self, db: &mut Db, value: Operand) -> Local {
         let int = db.types.prim(Prim::I64);

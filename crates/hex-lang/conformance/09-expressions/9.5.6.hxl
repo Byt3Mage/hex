@@ -1,0 +1,4 @@
+//# case: bool to integer
+//# expect: output
+//> 1 0
+pub fn main() { @println("{true as u8} {false as i64}"); }

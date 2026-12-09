@@ -1,0 +1,7 @@
+//# case: the reflection types are named without imports
+//# expect: output
+//> ok
+pub fn main() {
+    let t: &TypeInfo = @typeinfo(int);
+    @println("ok");
+}

@@ -1,0 +1,13 @@
+//# case: an anonymous union; a field without a type is void
+//# expect: output
+//> 4 none
+fn show(u: union { some: int, none }) {
+    match u {
+        .{ some: v } => @print("{v} "),
+        .{ none } => @println("none"),
+    }
+}
+pub fn main() {
+    show(.{ some: 4 });
+    show(.{ none });
+}

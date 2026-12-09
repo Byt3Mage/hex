@@ -1,0 +1,12 @@
+//# case: use in a function body is an error
+//# expect: error 3:5 `use` is only allowed at module level
+mod m { pub fn f() {} }
+pub fn main() {
+    use package::m::f;
+}
+
+//# case: mod in a function body is an error
+//# expect: error 2:5 `mod` is only allowed at module level
+pub fn main() {
+    mod inner {}
+}

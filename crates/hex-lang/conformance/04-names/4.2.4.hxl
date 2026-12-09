@@ -1,0 +1,19 @@
+//# case: another package's names, re-exports included, through its root
+//# depends: geo
+//# expect: output
+//> 4 4
+pub fn main() { @println("{geo::sides()} {geo::shapes::sides()}"); }
+//# file: geo.hxl
+pub use package::shapes::sides;
+pub use package::shapes;
+//# file: geo/shapes.hxl
+pub fn sides(): int { 4 }
+
+//# case: a file module of another package is not reachable without a re-export
+//# depends: geo
+//# expect: error 1:22 `shapes` is private
+pub fn main() { geo::shapes::sides(); }
+//# file: geo.hxl
+pub fn root() {}
+//# file: geo/shapes.hxl
+pub fn sides(): int { 4 }

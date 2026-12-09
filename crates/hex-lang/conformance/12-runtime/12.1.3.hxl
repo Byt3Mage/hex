@@ -1,0 +1,3 @@
+//# case: unwrapping null is code 2
+//# expect: trap 2
+pub fn main() { let o: ?int = null; let v = o!; }

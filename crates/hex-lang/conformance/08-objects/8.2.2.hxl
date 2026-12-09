@@ -1,0 +1,33 @@
+//# case: trait objects upcast to subsets, supertraits, and bare any
+//# expect: output
+//> 1 3 a true
+trait A { fn a(x: &Self): int; }
+trait B { fn b(x: &Self): int; }
+trait C { fn c(x: &Self): int; }
+trait Named { fn name(x: &Self): &str; }
+trait Loud is type(Named) { fn loud(x: &Self): int; }
+struct S {}
+impl A for S { fn a(x: &Self): int { 1 } }
+impl B for S { fn b(x: &Self): int { 2 } }
+impl C for S { fn c(x: &Self): int { 3 } }
+impl Named for S { fn name(x: &Self): &str { "a" } }
+impl Loud for S { fn loud(x: &Self): int { 0 } }
+fn present<T>(x: ?&T): bool { match x { null => false, _ => true } }
+pub fn main() {
+    let s = S {};
+    let abc: &any(A, B, C) = &s;
+    let ac: &any(A, C) = abc;
+    let loud: &any(Loud) = &s;
+    let named: &any(Named) = loud;
+    let bare: &any = abc;
+    @println("{ac.a()} {ac.c()} {named.name()} {present(bare.cast(S))}");
+}
+
+//# case: an upcast cannot add a trait
+//# expect: error 6:73 expected `&any(A, B)`, found `&any(A)`
+trait A { fn a(x: &Self): int; }
+trait B { fn b(x: &Self): int; }
+struct S {}
+impl A for S { fn a(x: &Self): int { 1 } }
+impl B for S { fn b(x: &Self): int { 2 } }
+pub fn main() { let s = S {}; let a: &any(A) = &s; let ab: &any(A, B) = a; }

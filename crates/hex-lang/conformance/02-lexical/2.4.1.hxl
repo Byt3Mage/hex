@@ -1,0 +1,8 @@
+//# case: @name is one token
+//# expect: output
+//> 8
+pub fn main() { @println("{@sizeof(int)}"); }
+
+//# case: @ and the name cannot be apart
+//# expect: error 1:25 expected a builtin name after `@`
+pub fn main() { let n = @ sizeof(int); }

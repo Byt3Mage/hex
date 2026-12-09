@@ -1,0 +1,5 @@
+//# case: @tag and @tagname look through references
+//# expect: output
+//> 1 b
+union U { a: int, b: bool }
+pub fn main() { let u = U { b: true }; let r = &&&u; @println("{@tag(r)} {@tagname(r)}"); }

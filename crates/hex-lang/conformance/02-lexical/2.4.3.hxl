@@ -1,0 +1,10 @@
+//# case: a shift needs parentheses inside an angle-bracket list
+//# expect: output
+//> 4
+fn n<N: int>(): int { N }
+pub fn main() { @println("{n<(8 >> 1)>()}"); }
+
+//# case: >> inside an angle-bracket list is split, so > closes the list
+//# expect: error 2:28 `fn(): i64` does not implement `Ord`
+fn n<N: int>(): int { N }
+pub fn main() { @println("{n<8 >> 1>()}"); }

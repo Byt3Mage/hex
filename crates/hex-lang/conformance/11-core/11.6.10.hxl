@@ -1,0 +1,15 @@
+//# case: iter and iter_mut walk the entries
+//# expect: output
+//> 6 60 60
+pub fn main() {
+    var m: Map(int, int) = Map::new();
+    m.insert(1, 10); m.insert(2, 20); m.insert(3, 30);
+    var keys = 0; var values = 0;
+    for .{ k, v } in &m { keys += *k; values += *v; }
+    for .{ k, v } in &mut m { *v *= 2; }
+    var doubled = 0;
+    for e in m.iter() { doubled += *e.1; }
+    var it = m.iter_mut();
+    while let e! = it.next() { *e.1 = *e.1 / 2; }
+    @println("{keys} {values} {doubled / 2}");
+}

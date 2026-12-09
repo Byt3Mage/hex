@@ -1,0 +1,17 @@
+//# case: Self elsewhere in the signature makes a method not dynamic
+//# expect: error 4:63 `same` cannot be called on a trait object: it names `Self` outside its receiver
+trait Same { fn same(x: &Self, y: &Self): bool; }
+struct S {}
+impl Same for S { fn same(x: &Self, y: &Self): bool { true } }
+pub fn main() { let s = S {}; let o: &any(Same) = &s; let b = o.same(o); }
+
+//# case: an associated type the object fixes is allowed
+//# expect: output
+//> 6
+pub fn main() {
+    let k = 3;
+    let f = |x: int| x + k;
+    let o: &any(fn(int): int) = &f;
+    let r: int = Call::call(o, .{ 3 });
+    @println("{r}");
+}

@@ -1,0 +1,10 @@
+//# case: &mut T coerces to &T
+//# expect: output
+//> 2
+fn read(r: &int): int { *r }
+pub fn main() { var a = 2; @println("{read(&mut a)}"); }
+
+//# case: &T does not become &mut T
+//# expect: error 2:34 expected `&mut i64`, found `&{integer}`
+fn write(r: &mut int) { *r = 1; }
+pub fn main() { var a = 2; write(&a); }

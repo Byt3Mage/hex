@@ -1,0 +1,13 @@
+//# case: filter keeps the items its test passes, given behind &
+//# expect: output
+//> [3, 4] ["bb"]
+pub fn main() {
+    let v = [1, 2, 3, 4];
+    let big: List(int) = v.into_iter().filter(|x| *x > 2).collect();
+    let words: List(String) = [String::from("a"), String::from("bb")].into_iter().filter(|s| s.len() > 1).collect();
+    @println("{big:?} {words:?}");
+}
+
+//# case: the test takes the item by reference
+//# expect: error 1:67 expected `&&{integer}`, found `{integer}`
+pub fn main() { let xs = [1, 2]; let x = xs.iter().filter(|x| x > 1).count(); }

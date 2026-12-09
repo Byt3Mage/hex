@@ -1,0 +1,8 @@
+//# case: @take replaces with the empty value
+//# expect: output
+//> 2 0
+pub fn main() { var l: List(int) = List::new(); l.push(1); l.push(2); let t = @take(&mut l); @println("{t.len()} {l.len()}"); }
+
+//# case: @take needs Empty
+//# expect: error 1:39 `bool` does not implement `Empty`
+pub fn main() { var a = true; let t = @take(&mut a); }

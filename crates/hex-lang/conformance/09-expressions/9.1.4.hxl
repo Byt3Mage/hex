@@ -1,0 +1,17 @@
+//# case: and, or, catch, and opt or other short-circuit
+//# expect: output
+//> false true 5 7
+//> done
+fn boom(): bool { @println("evaluated"); true }
+fn boom_int(): int { @println("evaluated"); 0 }
+pub fn main() {
+    let a = false and boom();
+    let b = true or boom();
+    let o: ?int = 5;
+    let c = o or boom_int();
+    let d = (o) catch boom_int();
+    let e: ?int = null;
+    let f = e or 7;
+    @println("{a} {b} {c} {f}");
+    @println("done");
+}

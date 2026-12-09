@@ -1,0 +1,8 @@
+//# case: as never traps
+//# expect: output
+//> -1 255 0 127
+pub fn main() { let a: u8 = 255; let f: f64 = 1e300; let z: f64 = 0.0; @println("{a as i8} {(a as i8) as u8} {(z / z) as int} {f as i8}"); }
+
+//# case: a conversion that is not in the table
+//# expect: error 1:25 cannot cast `bool` as `f64`
+pub fn main() { let a = true as f64; }

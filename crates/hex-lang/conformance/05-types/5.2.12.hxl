@@ -1,0 +1,11 @@
+//# case: the type of types, optionally bounded
+//# expect: output
+//> 8 4
+fn size(comptime t: type): int { @sizeof(t) }
+fn copy_size(comptime t: type(Copy)): int { @sizeof(t) }
+pub fn main() { @println("{size(int)} {copy_size(i32)}"); }
+
+//# case: a bounded type must satisfy its traits
+//# expect: error 2:25 `String` does not implement `Copy`
+fn copy_size(comptime t: type(Copy)): int { @sizeof(t) }
+pub fn main() { let n = copy_size(String); }

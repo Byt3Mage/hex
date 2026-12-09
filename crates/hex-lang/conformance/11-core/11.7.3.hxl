@@ -1,0 +1,8 @@
+//# case: an array by value gives its elements, moved out in order
+//# expect: output
+//> abc
+pub fn main() { for s in [String::from("a"), String::from("b"), String::from("c")] { @print("{s}"); } @println(""); }
+
+//# case: the array is moved
+//# expect: error 1:84 `a` is used after it was moved
+pub fn main() { let a = [String::from("a")]; for s in a { @print("{s}"); } let n = a.len(); }

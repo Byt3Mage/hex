@@ -1,0 +1,13 @@
+//# case: a reference into a reallocated buffer reads the old value
+//# expect: output
+//> 1 1 9
+pub fn main() {
+    var v: List(int) = List::with_capacity(1);
+    v.push(1);
+    let r = &mut v[0];
+    v.push(2);
+    v.push(3);
+    let old = *r;
+    *r = 9;
+    @println("{old} {v[0]} {*r}");
+}

@@ -1,0 +1,5 @@
+//# case: debug output shows private fields
+//# expect: output
+//> P { x: 1, y: 2 }
+mod m { pub struct P { pub x: int, y: int } pub fn make(): P { P { x: 1, y: 2 } } }
+pub fn main() { @println("{m::make():?}"); }

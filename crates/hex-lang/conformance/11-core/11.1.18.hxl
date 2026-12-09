@@ -1,0 +1,8 @@
+//# case: into_slice gives the elements in use, consuming the list
+//# expect: output
+//> 5 2 [5, 1]
+pub fn main() { var v: List(int) = List::with_capacity(9); v.push(3); v.push(1); let s = v.into_slice(); s[0] = 5; @println("{s[0]} {s.len()} {s:?}"); }
+
+//# case: the list is moved
+//# expect: error 1:85 `v` is used after it was moved
+pub fn main() { let v: List(int) = List::from([1]); let s = v.into_slice(); let n = v.len(); }

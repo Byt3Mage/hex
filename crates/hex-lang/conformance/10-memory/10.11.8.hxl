@@ -1,0 +1,18 @@
+//# case: compile-time evaluation follows the same model
+//# expect: output
+//> 2 9
+fn model(): int {
+    var v: List(int) = List::with_capacity(1);
+    v.push(1);
+    let r = &mut v[0];
+    v.push(2);
+    *r = 9;
+    v.len() + (100 * (v[0] - 1))
+}
+fn alias(): int { var x = 1; let a = &mut x; let b = &x; *a = 9; *b }
+pub fn main() { @println("{comptime model()} {comptime alias()}"); }
+
+//# case: a trap at compile time is a compile error
+//# expect: error 1:37 the code traps at compile time: null_unwrap (code 2)
+fn bad(): int { let o: ?int = null; o! }
+pub fn main() { let v = comptime bad(); }

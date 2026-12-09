@@ -1,0 +1,4 @@
+//# case: there are no mutable globals
+//# expect: error 1:1 `let` and `var` are statements; module-level data uses `const`, and there are no mutable globals
+var counter: int = 0;
+pub fn main() {}

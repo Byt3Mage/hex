@@ -1,0 +1,5 @@
+//# case: references and raw pointers are one address
+//# expect: output
+//> 8 8 8 8
+struct P { a: u8, b: u64 }
+pub fn main() { @println("{@sizeof(&int)} {@sizeof(&mut P)} {@sizeof(*raw P)} {@alignof(&P)}"); }

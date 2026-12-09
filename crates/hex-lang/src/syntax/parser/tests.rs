@@ -189,7 +189,8 @@ impl Printer<'_> {
             ExprKind::Binary { op, lhs, rhs } => {
                 format!("({} {} {})", Self::bin_op(*op), self.expr(*lhs), self.expr(*rhs))
             }
-            ExprKind::Is { lhs, rhs } => format!("(is {} {})", self.expr(*lhs), self.expr(*rhs)),
+            ExprKind::Is { lhs, rhs, fact: false } => format!("(is {} {})", self.expr(*lhs), self.expr(*rhs)),
+            ExprKind::Is { lhs, rhs, fact: true } => format!("(: {} {})", self.expr(*lhs), self.expr(*rhs)),
             ExprKind::Cast { expr, ty } => format!("(as {} {})", self.expr(*expr), self.expr(*ty)),
             ExprKind::Catch { lhs, binding, handler } => match binding {
                 Some(pat) => format!(
@@ -345,13 +346,16 @@ impl Printer<'_> {
 
     fn stmt(&self, id: StmtId) -> String {
         match self.ast[id].kind {
-            StmtKind::Let { mutable, pat, ty, value } => {
+            StmtKind::Let { mutable, pat, ty, value, otherwise } => {
                 let mut out = format!("({} {}", if mutable { "var" } else { "let" }, self.pat(pat));
                 if let Some(ty) = ty {
                     out.push_str(&format!(": {}", self.expr(ty)));
                 }
                 if let Some(value) = value {
                     out.push_str(&format!(" = {}", self.expr(value)));
+                }
+                if let Some(otherwise) = otherwise {
+                    out.push_str(&format!(" else {}", self.expr(otherwise)));
                 }
                 out.push(')');
                 out
@@ -410,7 +414,7 @@ fn parse_src(src: &str) -> Parsed {
     let lexed = tokenize(src).expect("test sources are small");
     assert!(lexed.errors.is_empty(), "lex errors: {:?}", lexed.errors);
     let mut interner = Interner::new();
-    let out = parse(src, &lexed.tokens, &mut interner);
+    let out = parse(src, lexed, &mut interner);
     Parsed { out, interner }
 }
 
@@ -461,7 +465,6 @@ fn literals() {
     assert_eq!(expr(r"'\''"), r"'\''");
     assert_eq!(expr("true"), "true");
     assert_eq!(expr("null"), "null");
-    assert_eq!(expr_errors("18446744073709551616"), vec![ParseErrorKind::IntTooLarge]);
 }
 
 #[test]
@@ -525,6 +528,9 @@ fn prefix_operators() {
     assert_eq!(expr("?*T"), "(? (* T))");
     assert_eq!(expr("&mut x.y"), "(&mut (. x y))");
     assert_eq!(expr("&&T"), "(& (& T))");
+    assert_eq!(expr("&&mut x"), "(& (&mut x))");
+    assert_eq!(expr("a & &b"), "(& a (& b))");
+    assert_eq!(expr_errors("!a"), vec![ParseErrorKind::BangNot]);
     assert_eq!(
         expr_errors("&static T"),
         vec![ParseErrorKind::Expected { expected: "expression", found: tt![static] }]
@@ -668,6 +674,14 @@ fn optionals_errors_and_catch() {
     assert_eq!(expr("a catch |e| b or c"), "(or (catch a |e| b) c)");
     assert_eq!(expr("a catch |e| b and c"), "(catch a |e| (and b c))");
     assert_eq!(expr("a catch || 0"), "(catch a (|| 0))");
+    assert_eq!(
+        expr_errors("a && b"),
+        vec![ParseErrorKind::SymbolLogic { symbol: tt![&&], word: tt![and] }]
+    );
+    assert_eq!(
+        expr_errors("a || b"),
+        vec![ParseErrorKind::SymbolLogic { symbol: tt![||], word: tt![or] }]
+    );
     assert_eq!(expr("opt or return x + 1"), "(or opt (return (+ x 1)))");
 }
 
@@ -839,6 +853,14 @@ fn functions() {
         "(is T (type Copy)) (is U type)"
     );
     assert_eq!(p.block(decl.body.as_ref().unwrap()), "{x}");
+
+    // `P: K` in a `where` states a fact; `==` stays an ordinary comparison.
+    let parsed = parse_ok("fn f<I, J>(a: I, b: J) where I::Item: type(Ord), J::Item == I::Item {}");
+    let ItemKind::Fn(decl) = &parsed.item(0).kind else { panic!() };
+    assert_eq!(
+        parsed.printer().list(parsed.out.ast.list(decl.preds)),
+        "(: (:: I Item) (type Ord)) (== (:: J Item) (:: I Item))"
+    );
 
     let parsed = parse_ok("fn signature(x: int): int; fn f(): Vec2 { Vec2 { x: 1.0 } } fn g() {}");
     let ItemKind::Fn(sig) = &parsed.item(0).kind else { panic!() };
@@ -1071,7 +1093,7 @@ fn lexer_errors_become_error_nodes() {
     let src = "const X = 12px;";
     let lexed = tokenize(src).unwrap();
     let mut interner = Interner::new();
-    let out = parse(src, &lexed.tokens, &mut interner);
+    let out = parse(src, lexed, &mut interner);
     assert!(out.errors.is_empty());
     let ItemKind::Const(decl) = &out.ast[out.ast.list(out.ast.root)[0]].kind else { panic!() };
     assert_eq!(out.ast[decl.value.unwrap()].kind, ExprKind::Error);
@@ -1248,7 +1270,7 @@ fn every_prefix_of_a_program_terminates() {
         let prefix = &src[..end];
         let lexed = tokenize(prefix).unwrap();
         let mut interner = Interner::new();
-        let _ = parse(prefix, &lexed.tokens, &mut interner);
+        let _ = parse(prefix, lexed, &mut interner);
     }
 }
 
@@ -1328,7 +1350,14 @@ fn format_strings() {
         body_errors(r#"@print("{f(\"a\")}");"#),
         [ParseErrorKind::QuoteInFormatPiece]
     );
-    for spec in ["{x:q}", "{x:5.}", "{x:>>>}", "{x:5x?}"] {
+    for spec in [
+        "{x:q}",
+        "{x:5.}",
+        "{x:>>>}",
+        "{x:5x?}",
+        "{x:99999999999999999999}",
+        "{x:.99999999999999999999}",
+    ] {
         assert_eq!(
             body_errors(&format!(r#"@print("{spec}");"#)),
             [ParseErrorKind::InvalidFormatSpec],
@@ -1350,4 +1379,64 @@ fn format_strings() {
         body_errors(r#"@print("{x $ y}");"#),
         [ParseErrorKind::InFormatPiece(LexErrorKind::UnexpectedChar('$'))]
     );
+    // A piece splits its own tokens: the `&&` split in the piece is not
+    // put back into the file's tokens when the `<` before the format
+    // string turns out to be a comparison.
+    let parsed = body(r#"a < @format("{((((((((((&&x))))))))))}") + 1;"#);
+    assert!(parsed.contains("formatter"), "{parsed}");
+}
+
+#[test]
+fn concat_assign_is_reported() {
+    assert_eq!(errors("fn f() { a ++= b; }"), vec![ParseErrorKind::ConcatAssign]);
+}
+
+#[test]
+fn counted_ranges_are_not_patterns() {
+    assert_eq!(
+        errors("fn f() { match x { 0..+5 => {}, 1..+=2 => {} } }"),
+        vec![ParseErrorKind::CountedRangePattern, ParseErrorKind::CountedRangePattern]
+    );
+}
+
+#[test]
+fn labels_go_only_on_loops() {
+    assert_eq!(errors("fn f() { blk: { 1 } }"), vec![ParseErrorKind::LabelNotOnLoop]);
+}
+
+#[test]
+fn there_is_no_postfix_question_mark() {
+    assert_eq!(errors("fn f() { let v = o?; }"), vec![ParseErrorKind::PostfixQuestion]);
+}
+
+// rule: 9.2.6
+#[test]
+fn let_else_takes_a_block_after_the_value() {
+    assert_eq!(
+        expr("{ let v! = o else { return; }; v }"),
+        "{(let (! v) = o else {(return);}) v}"
+    );
+    assert_eq!(
+        expr("{ var .{ a } = (if c { x } else { y }) else { break; }; }"),
+        "{(var (pat . {a}) = (paren (if c {x} {y})) else {(break);})}"
+    );
+}
+
+// rule: 9.2.6
+#[test]
+fn a_let_else_value_cannot_end_in_a_brace() {
+    assert_eq!(
+        errors("fn f() { let v = if c { x } else { y } else { return; }; }"),
+        vec![ParseErrorKind::LetElseBrace]
+    );
+    assert_eq!(
+        errors("fn f() { let v = S { a: 1 } else { return; }; }"),
+        vec![ParseErrorKind::LetElseBrace]
+    );
+}
+
+#[test]
+fn only_blocks_are_unsafe() {
+    assert_eq!(errors("unsafe fn f() {}"), vec![ParseErrorKind::UnsafeItem]);
+    assert_eq!(errors("unsafe impl K for S {}"), vec![ParseErrorKind::UnsafeItem]);
 }

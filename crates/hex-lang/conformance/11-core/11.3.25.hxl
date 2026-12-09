@@ -1,0 +1,11 @@
+//# case: a reference shows what it refers to
+//# expect: output
+//> 1 Node { v: 2, next: Node { v: 1, next: null } }
+struct Node { v: int, next: ?&Node }
+pub fn main() { let a = 1; let r = &&a; let n1 = Node { v: 1, next: null }; let n2 = Node { v: 2, next: &n1 }; @println("{r:?} {n2:?}"); }
+
+//# case: past 16 references deep it shows ...
+//# expect: output
+//> Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: Node { v: 1, next: ... } } } } } } } } } } } } } } } } }
+struct Node { v: int, next: ?&Node }
+pub fn main() { var n = Node { v: 1, next: null }; n.next = &n; @println("{n:?}"); }

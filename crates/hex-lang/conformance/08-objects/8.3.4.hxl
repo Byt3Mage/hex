@@ -1,0 +1,20 @@
+//# case: method lookup finds the listed traits and their supertraits
+//# expect: output
+//> n 1 2
+trait Named { fn name(x: &Self): &str; }
+trait Loud is type(Named) { fn loud(x: &Self): int; }
+trait Other { fn other(x: &Self): int; }
+struct S {}
+impl Named for S { fn name(x: &Self): &str { "n" } }
+impl Loud for S { fn loud(x: &Self): int { 1 } }
+impl Other for S { fn other(x: &Self): int { 2 } }
+pub fn main() { let s = S {}; let o: &any(Loud, Other) = &s; @println("{o.name()} {o.loud()} {o.other()}"); }
+
+//# case: a trait the object does not list is not found
+//# expect: error 6:63 no method `other` on `any(Loud)`
+trait Loud { fn loud(x: &Self): int; }
+trait Other { fn other(x: &Self): int; }
+struct S {}
+impl Loud for S { fn loud(x: &Self): int { 1 } }
+impl Other for S { fn other(x: &Self): int { 2 } }
+pub fn main() { let s = S {}; let o: &any(Loud) = &s; let n = o.other(); }

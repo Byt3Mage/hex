@@ -1,0 +1,4 @@
+//# case: the sizes of section 5.1 are guaranteed, and the rest are what the ABI reports
+//# expect: output
+//> 1 2 4 8 4 8 1 4 16 8
+pub fn main() { @println("{@sizeof(i8)} {@sizeof(u16)} {@sizeof(i32)} {@sizeof(u64)} {@sizeof(f32)} {@sizeof(f64)} {@sizeof(bool)} {@sizeof(char)} {@sizeof(?int)} {@sizeof(&int)}"); }

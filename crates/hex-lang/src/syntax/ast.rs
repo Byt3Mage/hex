@@ -440,10 +440,12 @@ pub enum ExprKind {
         lhs: ExprId,
         rhs: ExprId,
     },
-    /// `lhs is rhs`
+    /// `lhs is rhs`, or in a `where` clause, `lhs: rhs`, which also states
+    /// the type of the associated type `lhs` (`fact`).
     Is {
         lhs: ExprId,
         rhs: ExprId,
+        fact: bool,
     },
     /// `expr as ty`
     Cast {
@@ -598,12 +600,14 @@ pub struct Stmt {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StmtKind {
-    /// `let` or, with `mutable`, `var`.
+    /// `let` or, with `mutable`, `var`. `otherwise` is the block of
+    /// `let pat = value else { ... }`, run when `value` does not match.
     Let {
         mutable: bool,
         pat: PatId,
         ty: Option<ExprId>,
         value: Option<ExprId>,
+        otherwise: Option<ExprId>,
     },
     /// `semi` records whether the expression was followed by `;`.
     Expr {

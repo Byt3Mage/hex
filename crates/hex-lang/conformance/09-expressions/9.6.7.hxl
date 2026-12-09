@@ -1,0 +1,23 @@
+//# case: references coerce through Deref, once
+//# expect: output
+//> 2 3 2
+fn len(s: &[int]): int { s.len() }
+fn text(s: &str): int { s.len() }
+pub fn main() {
+    var l: List(int) = List::new();
+    l.push(1); l.push(2);
+    var s = String::new();
+    s.push_str("abc");
+    @println("{len(&l)} {text(&s)} {len(&mut l)}");
+}
+
+//# case: a String does not give a mutable str
+//# expect: error 2:45 expected `&mut str`, found `&mut String`
+fn edit(s: &mut str) {}
+pub fn main() { var s = String::new(); edit(&mut s); }
+
+//# case: Deref takes one step
+//# expect: error 3:91 expected `&[i64]`, found `&Wrap`
+struct Wrap { l: List(int) }
+impl Deref for Wrap { const Target: type = List(int); fn deref(x: &Self): &List(int) { &x.l } }
+pub fn main() { let w = Wrap { l: List::new() }; let ok: &List(int) = &w; let r: &[int] = &w; }

@@ -13,26 +13,27 @@
 //! (`ObjectTy`). An object reached twice is copied once, so references
 //! between objects, cycles included, are kept.
 
-use std::collections::HashMap;
+use crate::fx::HashMap;
 
 use super::{
     Machine,
-    memory::{Address, ObjectId, ObjectKind, ObjectTy, word},
+    errors::ComptimeError,
+    memory::{Address, ObjectId, ObjectTy, word},
 };
 use crate::{
     layout::{LayoutKind, OptionalRepr},
     mir::{InstanceId, types},
     resolve::DefKind,
-    sema::ty::{TyId, TyKind},
+    sema::ty::{Prim, TyId, TyKind, Types},
 };
 
-/// A computed value and every object it reaches.
+/// A computed value and every object it reaches. Object 0, the value,
+/// always exists: a `Static` is only made with it (`Static::new`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Static {
     /// The value's type.
     pub ty: TyId,
-    /// Object 0 is the value.
-    pub objects: Vec<StaticObject>,
+    objects: Vec<StaticObject>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -63,20 +64,58 @@ pub enum Target {
 }
 
 impl Static {
+    /// The value `value` of type `ty`, and the objects it reaches, which
+    /// its relocations count from 1.
+    pub fn new(ty: TyId, value: StaticObject, reached: Vec<StaticObject>) -> Static {
+        let mut objects = Vec::with_capacity(1 + reached.len());
+        objects.push(value);
+        objects.extend(reached);
+        Static { ty, objects }
+    }
+
+    /// Object 0: the value's own bytes.
+    pub fn value(&self) -> &StaticObject {
+        &self.objects[0]
+    }
+
+    /// Every object, the value first.
+    pub fn objects(&self) -> &[StaticObject] {
+        &self.objects
+    }
+
+    /// The value's bits zero-extended to 64, for a scalar.
+    pub fn bits(&self) -> u64 {
+        word(&self.value().bytes)
+    }
+
     /// The text of a `&str` value, read from the object its address points
-    /// into; `None` for a value of any other type.
+    /// into; `None` for a value of any other type, or one whose objects do
+    /// not hold a `&str`'s.
     pub fn text(&self, db: &crate::db::Db) -> Option<String> {
         let TyKind::Ref { to, .. } = db.types.kind(self.ty) else { return None };
-        if db.types.kind(to) != TyKind::Prim(crate::sema::ty::Prim::Str) {
+        if db.types.kind(to) != TyKind::Prim(Prim::Str) {
             return None;
         }
-        let value = &self.objects[0];
-        let len = word(&value.bytes[8..16]) as usize;
+        let value = self.value();
+        let len = usize::try_from(word(value.bytes.get(8..16)?)).ok()?;
         let relocation = value.relocations.iter().find(|r| r.offset == 0)?;
         let Target::Object { index, offset } = relocation.target else { return None };
-        let bytes = &self.objects[index as usize].bytes;
-        let start = offset as usize;
-        String::from_utf8(bytes.get(start..(start + len))?.to_vec()).ok()
+        let bytes = &self.objects.get(usize::try_from(index).ok()?)?.bytes;
+        let start = usize::try_from(offset).ok()?;
+        String::from_utf8(bytes.get(start..start.checked_add(len)?)?.to_vec()).ok()
+    }
+
+    /// The value of a `bool`; `None` for a value of any other type, or one
+    /// whose byte is not a `bool`'s.
+    pub fn as_bool(&self, types: &Types) -> Option<bool> {
+        if types.kind(self.ty) != TyKind::Prim(Prim::Bool) {
+            return None;
+        }
+        match self.value().bytes.first()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
     }
 }
 
@@ -99,7 +138,10 @@ impl Statics {
         if let Some(&id) = self.ids.get(&value) {
             return id;
         }
-        let id = StaticId(u32::try_from(self.list.len()).expect("fewer than 2^32 static values"));
+        // Each value kept takes more than 40 bytes here: before 2^32 of
+        // them, 160 GiB, the compiler stops for lack of memory, as any
+        // allocation that fails stops it, so the number never wraps.
+        let id = StaticId(self.list.len() as u32);
         self.list.push(value.clone());
         self.ids.insert(value, id);
         id
@@ -119,145 +161,197 @@ struct Extraction {
     mutable: bool,
 }
 
+impl Extraction {
+    /// The word of `len` bytes at `at` in copied object `index`.
+    fn read(&self, index: u32, at: u64, len: u64) -> Option<u64> {
+        let bytes = &self.objects.get(index as usize)?.bytes;
+        let start = usize::try_from(at).ok()?;
+        let end = start.checked_add(usize::try_from(len).ok()?)?;
+        Some(word(bytes.get(start..end)?))
+    }
+
+    fn relocate(&mut self, index: u32, relocation: Relocation) {
+        if let Some(object) = self.objects.get_mut(index as usize) {
+            object.relocations.push(relocation);
+        }
+    }
+}
+
+/// What extraction assumes of the value it follows: it was made by a body
+/// `mir::verify` passed, so each part has the bytes its type's layout
+/// gives it, and each address, function and vtable in it was made by this
+/// machine (see `memory`). Breaking either is a compiler bug.
+const MALFORMED: &str = "a computed value does not hold what its type says it holds";
+
 impl Machine<'_> {
     /// `bytes`, a value of type `ty`, and everything it reaches; `None`
     /// when it reaches a `&mut`.
-    pub(super) fn extract(&mut self, bytes: &[u8], ty: TyId) -> Option<Static> {
+    pub(super) fn extract(&mut self, bytes: &[u8], ty: TyId) -> Result<Option<Static>, ComptimeError> {
         let mut out = Extraction {
             objects: vec![StaticObject {
                 bytes: bytes.into(),
                 ty: ObjectTy::Value(ty),
                 relocations: Vec::new(),
             }],
-            copied: HashMap::new(),
+            copied: HashMap::default(),
             mutable: false,
         };
-        self.follow(&mut out, 0, 0, ty);
-        match out.mutable {
-            true => None,
-            false => Some(Static { ty, objects: out.objects }),
+        self.follow(&mut out, 0, 0, ty)?;
+        if out.mutable {
+            return Ok(None);
+        }
+        let mut objects = out.objects.into_iter();
+        match objects.next() {
+            Some(value) => Ok(Some(Static::new(ty, value, objects.collect()))),
+            None => self.internal(MALFORMED),
         }
     }
 
     /// Lists the addresses inside the value of type `ty` at `offset` in
     /// copied object `index`, copying what they reach.
-    fn follow(&mut self, out: &mut Extraction, index: u32, offset: u64, ty: TyId) {
-        let read = |out: &Extraction, at: u64, len: u64| {
-            let bytes = &out.objects[index as usize].bytes;
-            word(&bytes[(at as usize)..((at + len) as usize)])
-        };
-        let layout = self.db.layout(ty);
-        match self.db.types.kind(ty) {
-            TyKind::Ref { to, mutable } => {
-                out.mutable |= mutable;
-                let addr = Address(read(out, offset, 8));
-                self.relocate_object(out, index, offset, addr);
-                if let TyKind::Any(traits) = self.db.types.kind(to) {
-                    for part in 1..=(crate::layout::vtable_count(traits) as u64) {
-                        let at = offset + (8 * part);
-                        let vtable = Address(read(out, at, 8));
-                        let object = vtable.object().expect("an `&any` carries vtables");
-                        let ObjectKind::Vtable { ty: concrete, any, .. } = self.memory.object(object).kind.clone()
-                        else {
-                            unreachable!("an `&any` carries vtables")
-                        };
-                        let target = Target::Vtable { ty: concrete, any };
-                        out.objects[index as usize]
-                            .relocations
-                            .push(Relocation { offset: at, target });
-                    }
-                }
+    fn follow(&mut self, out: &mut Extraction, index: u32, offset: u64, ty: TyId) -> Result<(), ComptimeError> {
+        crate::stack::deep(|| {
+            let layout = self.db.layout(ty);
+            // A part that holds no address and no function value holds
+            // nothing to follow, however large it is.
+            if !layout.relocated {
+                return Ok(());
             }
-            TyKind::Fn { .. } => {
-                let id = read(out, offset, 8);
-                let function = self.functions[(id - 1) as usize];
-                let target = Target::Function {
-                    instance: function.instance,
-                    closure: function.closure,
-                };
-                out.objects[index as usize]
-                    .relocations
-                    .push(Relocation { offset, target });
-            }
-            TyKind::Optional(inner) => match layout.kind.clone() {
-                LayoutKind::Optional(OptionalRepr::Null) if read(out, offset, 8) != 0 => {
-                    self.follow(out, index, offset, inner);
-                }
-                LayoutKind::Optional(OptionalRepr::Tagged(union)) if read(out, offset + union.tag, 4) == 1 => {
-                    self.follow(out, index, offset + union.payload, inner);
-                }
-                _ => {}
-            },
-            TyKind::Array(elem, _) => {
-                let LayoutKind::Array { stride, count, .. } = layout.kind.clone() else { return };
-                for at in 0..count {
-                    self.follow(out, index, offset + (at * stride), elem);
-                }
-            }
-            TyKind::Named { def, .. } if self.db.def(def).kind == DefKind::Enum => {}
-            TyKind::Named { .. } | TyKind::Record { .. } | TyKind::Closure { .. } => {
-                let (fields, union) = types::fields(self.db, ty).expect("structs, unions and closures have fields");
-                match (union, layout.kind.clone()) {
-                    (true, LayoutKind::Union(at)) => {
-                        let tag = read(out, offset + at.tag, 4) as usize;
-                        self.follow(out, index, offset + at.payload, fields[tag]);
-                    }
-                    (false, LayoutKind::Fields(offsets)) => {
-                        for (field, at) in fields.into_iter().zip(offsets.iter()) {
-                            self.follow(out, index, offset + at, field);
+            match self.db.types.kind(ty) {
+                TyKind::Ref { to, mutable } => {
+                    out.mutable |= mutable;
+                    let Some(addr) = out.read(index, offset, 8).map(Address) else { return self.internal(MALFORMED) };
+                    self.relocate_object(out, index, offset, addr)?;
+                    if let TyKind::Any(traits) = self.db.types.kind(to) {
+                        for part in 1..=(crate::layout::vtable_count(traits) as u64) {
+                            let at = offset + (8 * part);
+                            let Some(vtable) = out.read(index, at, 8).map(Address) else {
+                                return self.internal(MALFORMED);
+                            };
+                            let (concrete, any, _) = self.vtable_at(vtable)?;
+                            out.relocate(
+                                index,
+                                Relocation {
+                                    offset: at,
+                                    target: Target::Vtable { ty: concrete, any },
+                                },
+                            );
                         }
                     }
-                    // Every field has no bytes.
-                    _ => {}
+                    Ok(())
                 }
+                TyKind::Fn { .. } => {
+                    let Some(id) = out.read(index, offset, 8) else { return self.internal(MALFORMED) };
+                    let function = self.function_of(id)?;
+                    let target = Target::Function {
+                        instance: function.instance,
+                        closure: function.closure,
+                    };
+                    out.relocate(index, Relocation { offset, target });
+                    Ok(())
+                }
+                TyKind::Optional(inner) => match layout.kind.clone() {
+                    LayoutKind::Optional(OptionalRepr::Null) => match out.read(index, offset, 8) {
+                        Some(0) => Ok(()),
+                        Some(_) => self.follow(out, index, offset, inner),
+                        None => self.internal(MALFORMED),
+                    },
+                    LayoutKind::Optional(OptionalRepr::Tagged(union)) => match out.read(index, offset + union.tag, 4) {
+                        Some(1) => self.follow(out, index, offset + union.payload, inner),
+                        Some(0) => Ok(()),
+                        _ => self.internal(MALFORMED),
+                    },
+                    _ => self.internal(MALFORMED),
+                },
+                TyKind::Array(elem, _) => {
+                    let LayoutKind::Array { stride, count, .. } = layout.kind.clone() else {
+                        return self.internal(MALFORMED);
+                    };
+                    for at in 0..count {
+                        self.follow(out, index, offset + (at * stride), elem)?;
+                    }
+                    Ok(())
+                }
+                TyKind::Named { def, .. } if self.db.def(def).kind == DefKind::Enum => Ok(()),
+                TyKind::Named { .. } | TyKind::Record { .. } | TyKind::Closure { .. } => {
+                    let Some((fields, union)) = types::fields(self.db, ty) else { return self.internal(MALFORMED) };
+                    match (union, layout.kind.clone()) {
+                        (true, LayoutKind::Union(at)) => {
+                            let field = out
+                                .read(index, offset + at.tag, 4)
+                                .and_then(|tag| fields.get(usize::try_from(tag).ok()?).copied());
+                            match field {
+                                Some(field) => self.follow(out, index, offset + at.payload, field),
+                                None => self.internal(MALFORMED),
+                            }
+                        }
+                        (false, LayoutKind::Fields(offsets)) if offsets.len() == fields.len() => {
+                            for (field, at) in fields.into_iter().zip(offsets.iter()) {
+                                self.follow(out, index, offset + at, field)?;
+                            }
+                            Ok(())
+                        }
+                        _ => self.internal(MALFORMED),
+                    }
+                }
+                // Numbers, `bool`, `char`, `void`, plain enums and raw
+                // pointers trace nothing, so were passed above.
+                _ => self.internal(MALFORMED),
             }
-            // Numbers, `bool`, `char`, `void` and plain enums hold no
-            // address; raw pointers never reach a result.
-            _ => {}
-        }
+        })
     }
 
     /// Lists the address `addr`, written at `offset` in copied object
     /// `index`, copying the object it points into. Address 0 is not
     /// listed: it is `null`.
-    fn relocate_object(&mut self, out: &mut Extraction, index: u32, offset: u64, addr: Address) {
-        let Some(object) = addr.object() else { return };
-        let target = self.copy_object(out, object);
+    fn relocate_object(
+        &mut self,
+        out: &mut Extraction,
+        index: u32,
+        offset: u64,
+        addr: Address,
+    ) -> Result<(), ComptimeError> {
+        let Some(object) = addr.object() else { return Ok(()) };
+        let target = self.copy_object(out, object)?;
         let target = Target::Object { index: target, offset: addr.offset() };
-        out.objects[index as usize]
-            .relocations
-            .push(Relocation { offset, target });
+        out.relocate(index, Relocation { offset, target });
+        Ok(())
     }
 
     /// The index of the copy of `object`, copying it on first use.
-    fn copy_object(&mut self, out: &mut Extraction, object: ObjectId) -> u32 {
+    fn copy_object(&mut self, out: &mut Extraction, object: ObjectId) -> Result<u32, ComptimeError> {
         if let Some(&copied) = out.copied.get(&object) {
-            return copied;
+            return Ok(copied);
         }
+        let Some(source) = self.memory.object(object).cloned() else { return self.internal(MALFORMED) };
         let copied = out.objects.len() as u32;
         out.copied.insert(object, copied);
-        let source = self.memory.object(object).clone();
         out.objects.push(StaticObject {
             bytes: source.bytes.clone().into(),
             ty: source.ty,
             relocations: Vec::new(),
         });
         match source.ty {
-            ObjectTy::Value(ty) => self.follow(out, copied, 0, ty),
+            ObjectTy::Value(ty) => self.follow(out, copied, 0, ty)?,
             ObjectTy::Elements { elem, header } => {
                 let start = if header { 8 } else { 0 };
                 let stride = self.size(elem);
-                let count = match (header, stride) {
-                    (true, _) => word(&source.bytes[..8]),
-                    (false, 0) => 0,
-                    (false, _) => ((source.bytes.len() as u64) - start) / stride,
+                let count = match (header, stride, source.bytes.get(..8)) {
+                    (true, _, Some(count)) => word(count),
+                    (true, _, None) => return self.internal(MALFORMED),
+                    (false, 0, _) => 0,
+                    (false, _, _) => (source.bytes.len() as u64) / stride,
                 };
-                for at in 0..count {
-                    self.follow(out, copied, start + (at * stride), elem);
+                // Elements that hold nothing to follow are not visited one
+                // by one.
+                if self.db.layout(elem).relocated {
+                    for at in 0..count {
+                        self.follow(out, copied, start + (at * stride), elem)?;
+                    }
                 }
             }
             ObjectTy::Bytes => {}
         }
-        copied
+        Ok(copied)
     }
 }

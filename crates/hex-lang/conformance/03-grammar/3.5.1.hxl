@@ -1,0 +1,21 @@
+//# case: in an if condition `{` opens the body
+//# expect: error 5:13 `Foo` is a type, which cannot be used as a value here
+struct Foo {}
+impl Eq for Foo { fn eq(a: &Self, b: &Self): bool { true } }
+pub fn main() {
+    let x = Foo {};
+    if x == Foo { @println("same"); }
+}
+
+//# case: a parenthesized literal is allowed in a condition
+//# expect: output
+//> same
+struct Foo { a: int }
+impl Eq for Foo { fn eq(a: &Self, b: &Self): bool { a.a == b.a } }
+pub fn main() {
+    let x = Foo { a: 1 };
+    if x == (Foo { a: 1 }) { @println("same"); }
+    while x == (Foo { a: 2 }) {}
+    match (Foo { a: 1 }) { _ => {} }
+    for i in (Foo { a: 1 }).a..2 {}
+}

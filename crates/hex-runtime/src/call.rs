@@ -17,10 +17,10 @@
 
 use core::marker::PhantomData;
 
-use hex_vm::{FunctionId, ModuleId, Trap, word};
+use hex_vm::{Frame, FunctionId, ModuleId, Trap, word};
 
 use crate::{
-    Error, Runtime,
+    Error, Runtime, Slab,
     gc::Gc,
     types::{HexType, HexValues, Visit, signature, span, span_mut},
 };
@@ -101,10 +101,10 @@ impl Visit for Pass<'_> {
     }
 }
 
-impl<S> Runtime<'_, S> {
+impl<S, R: Slab<word>, F: Slab<Frame>, M: Slab<u8>> Runtime<'_, S, R, F, M> {
     /// The function `name` exported by `module`, which must take `A` and
     /// give `R`.
-    pub fn function<A: HexValues, R: HexType>(&self, module: &str, name: &str) -> Result<HexFn<A, R>, Error> {
+    pub fn function<A: HexValues, T: HexType>(&self, module: &str, name: &str) -> Result<HexFn<A, T>, Error> {
         let missing = || Error::NoFunction { module: module.to_string(), name: name.to_string() };
         let id = self.program.find(module).ok_or_else(missing)?;
         let export = self
@@ -114,7 +114,7 @@ impl<S> Runtime<'_, S> {
             .iter()
             .find(|export| export.name == name)
             .ok_or_else(missing)?;
-        if export.sig != const { signature(A::TYS, R::TY) } {
+        if export.sig != const { signature(A::TYS, T::TY) } {
             return Err(Error::Signature { module: module.to_string(), name: name.to_string() });
         }
         Ok(HexFn {
@@ -125,25 +125,25 @@ impl<S> Runtime<'_, S> {
     }
 
     /// Calls `f` with `args`, lending it `state`, and gives its result.
-    pub fn call<A: HexValues, R: HexType>(&mut self, state: &mut S, f: HexFn<A, R>, args: A) -> Result<R, Error> {
+    pub fn call<A: HexValues, T: HexType>(&mut self, state: &mut S, f: HexFn<A, T>, args: A) -> Result<T, Error> {
         self.call_result = None;
-        let stack = Gc::open(&mut self.memory)?.stack()?;
+        let stack = Gc::open(self.memory.as_mut())?.stack()?;
         let mut pass = Pass {
             words: [0; 255],
             len: 0,
             sp: stack.hi as u64,
             lo: stack.lo as u64,
-            memory: &mut self.memory,
+            memory: self.memory.as_mut(),
             result: Ok(()),
         };
-        let result_at = match R::FORM.words {
+        let result_at = match T::FORM.words {
             Some(_) => None,
-            None => Some(pass.carve(R::FORM.layout.size).map_err(Error::Trapped)?),
+            None => Some(pass.carve(T::FORM.layout.size).map_err(Error::Trapped)?),
         };
         args.each(&mut pass);
         pass.result.map_err(Error::Trapped)?;
         let (words, len, sp) = (pass.words, pass.len, pass.sp);
-        Gc::open(&mut self.memory)?.set_stack(stack, sp as usize)?;
+        Gc::open(self.memory.as_mut())?.set_stack(stack, sp as usize)?;
         self.call_result = result_at;
         self.run(state, f.module, f.function, &words[..len])?;
         self.result(f)
@@ -151,10 +151,10 @@ impl<S> Runtime<'_, S> {
 
     /// The result of the last [`Runtime::call`], of `f`, once it has finished, after
     /// [`Runtime::resume`] when a syscall suspended it.
-    pub fn result<A: HexValues, R: HexType>(&self, _: HexFn<A, R>) -> Result<R, Error> {
-        let result = match (self.call_result, R::FORM.words) {
-            (Some(addr), _) => span(&self.memory, addr, R::FORM.layout.size).and_then(R::read),
-            (None, Some(count)) => R::load(&self.vm.registers[..usize::from(count)]),
+    pub fn result<A: HexValues, T: HexType>(&self, _: HexFn<A, T>) -> Result<T, Error> {
+        let result = match (self.call_result, T::FORM.words) {
+            (Some(addr), _) => span(self.memory.as_ref(), addr, T::FORM.layout.size).and_then(T::read),
+            (None, Some(count)) => T::load(&self.vm.registers.as_ref()[..usize::from(count)]),
             (None, None) => unreachable!("a result not in registers has an address"),
         };
         result.map_err(Error::Trapped)

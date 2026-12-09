@@ -1,0 +1,5 @@
+//# case: structs, tuples, and closures are their fields in order, padded
+//# expect: output
+//> 16 8 8 0 8
+struct P { a: u8, b: u64 }
+pub fn main() { let c = 3; let k = |x: int| x + c; let z = |x: int| x; @println("{@sizeof(P)} {@alignof(P)} {@sizeof(struct { u8, u32 })} {@sizeof(@typeof(z))} {@sizeof(@typeof(k))}"); }

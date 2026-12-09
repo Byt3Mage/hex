@@ -1,0 +1,12 @@
+//# case: a comptime if that depends on a parameter is checked per instantiation
+//# expect: output
+//> 3 1
+fn size<T>(x: &T): int {
+    comptime if T == List(int) { x.len() } else { 1 }
+}
+pub fn main() { var l: List(int) = List::new(); l.push(1); l.push(2); l.push(3); @println("{size(&l)} {size(&true)}"); }
+
+//# case: anything else in a generic body is checked once
+//# expect: error 1:26 no method `len` on `T`
+fn size<T>(x: &T): int { x.len() }
+pub fn main() {}

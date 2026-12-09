@@ -1,0 +1,14 @@
+//# case: evaluation is limited in nested calls
+//# expect: error 1:47 compile-time evaluation nested more than 512 calls
+fn deep(n: int): int { if n == 0 { 0 } else { deep(n - 1) + 1 } }
+pub fn main() { let v = comptime deep(100000); }
+
+//# case: evaluation is limited in steps
+//# expect: error 1:29 compile-time evaluation ran more than 10000000 steps
+fn spin(): int { var i = 0; while true { i += 1; } i }
+pub fn main() { let v = comptime spin(); }
+
+//# case: allocating past the memory limit traps with code 5
+//# expect: error 2:34 the code traps at compile time: out_of_memory (code 5)
+fn grow(): int { let a = [0; 100000000]; a.len() }
+pub fn main() { let v = comptime grow(); }

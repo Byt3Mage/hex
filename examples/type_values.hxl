@@ -1,0 +1,47 @@
+// Values in types: lengths and parameters computed exactly, traits with
+// value arguments, and impls told apart inside their arguments.
+// Shows "12 7 5 6 2".
+
+/// A grid whose size is part of its type.
+struct Grid(W: int, H: int) { cells: [int; W * H] }
+
+impl<W: int, H: int> Grid(W, H) {
+    fn new(): Self { Grid(W, H) { cells: [0; W * H] } }
+    fn len(g: &Self): int { W * H }
+}
+
+/// A grid one column wider, with the same cells first.
+fn widen<W: int, H: int>(g: &Grid(W, H)): Grid(W + 1, H) {
+    var out: Grid(W + 1, H) = Grid::new();
+    var i = 0;
+    while i < g.len() {
+        out.cells[i] = g.cells[i];
+        i += 1;
+    }
+    out
+}
+
+/// A level of detail, chosen by a value argument.
+trait Level(N: int) { fn detail(s: &Self): int; }
+
+struct Map { base: int }
+
+impl Level(5) for Map { fn detail(m: &Self): int { m.base + 5 } }
+impl Level(6) for Map { fn detail(m: &Self): int { m.base + 6 } }
+
+/// What a map gives at level 5, through a bound.
+fn at_five<M: type(Level(5))>(m: &M): int { m.detail() }
+
+/// Impls of one trait that differ only inside an array argument.
+trait Sized3(T: type) { fn tag(s: &Self): int; }
+
+impl Sized3([f32; 3]) for Map { fn tag(m: &Self): int { 1 } }
+impl Sized3([i32; 3]) for Map { fn tag(m: &Self): int { 2 } }
+
+pub fn main() {
+    let g: Grid(3, 3) = Grid::new();
+    let wide = widen(&g);
+    let m = Map { base: 0 };
+    let tag = (Map as Sized3([i32; 3]))::tag(&m);
+    @println("{wide.len()} {@sizeof(Grid(0, 7)) + 7} {at_five(&m)} {(Map as Level(6))::detail(&m)} {tag}");
+}

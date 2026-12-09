@@ -13,7 +13,7 @@ use crate::{
 pub fn app(src: &str) -> (Db, PackageId) {
     let mut fs = MemoryFileSystem::new();
     fs.insert("app.hxl", src);
-    let mut db = Db::new(Box::new(fs));
+    let mut db = Db::new(Box::new(fs)).expect("core declares what the compiler names");
     let app = db.add_file("app", "app.hxl");
     (db, app)
 }
@@ -50,7 +50,7 @@ pub fn errors(src: &str) -> Vec<String> {
 pub fn library(src: &str) -> (Db, PackageId) {
     let files: &'static [(&'static str, &'static str)] =
         Box::leak(Box::new([("lib.hxl", &*Box::leak(src.to_string().into_boxed_str()))]));
-    let mut db = Db::new(Box::new(MemoryFileSystem::new()));
+    let mut db = Db::new(Box::new(MemoryFileSystem::new())).expect("core declares what the compiler names");
     let lib = db.add_library("lib", files).expect("`lib` is free");
     (db, lib)
 }

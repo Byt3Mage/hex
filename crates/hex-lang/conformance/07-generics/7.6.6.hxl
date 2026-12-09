@@ -1,0 +1,24 @@
+//# case: constants are computed once and may name other constants
+//# expect: output
+//> 3 6 [1, 2]
+const A: int = 1 + 2;
+const B: int = A * 2;
+const L: [int; 2] = [1, 2];
+pub fn main() { @println("{A} {B} {L:?}"); }
+
+//# case: a constant must not depend on itself
+//# expect: error 2:16 this constant's value depends on itself
+const A: int = B + 1;
+const B: int = A + 1;
+pub fn main() {}
+
+//# case: a constant's value must not hold a &mut
+//# expect: error 2:7 a constant's value cannot hold a `&mut`, and a `&mut Box2` does: constants are never written
+struct Box2 { v: int }
+const R: &mut Box2 = @alloc(Box2 { v: 1 });
+pub fn main() {}
+
+//# case: only a trait's constant leaves out its value
+//# expect: error 1:7 this constant has no value; only a trait's constant may leave it to the impls
+const A: int;
+pub fn main() {}

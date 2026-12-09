@@ -1,0 +1,4 @@
+//# case: a loop over &v visits the elements v had when it started
+//# expect: output
+//> 3 6
+pub fn main() { var v: List(int) = List::new(); v.push(1); v.push(2); v.push(3); var seen = 0; for x in &v { v.push(*x); seen += 1; } @println("{seen} {v.len()}"); }

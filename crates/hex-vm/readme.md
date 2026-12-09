@@ -82,7 +82,7 @@ All jump targets are absolute pcs within the module.
 | Group        | Opcodes |
 |--------------|---------|
 | Moves        | `COPY`, `LOADI` (±32767), `LOADW` (64-bit) |
-| Integer      | `ADD SUB MUL` (wrapping), `SDIV SREM UDIV UREM` (divide by zero traps; `MIN / -1` wraps), `ADDI SUBI MULI` (imm8), `ADDK SUBK MULK` |
+| Integer      | `ADD SUB MUL` (wrapping), `SDIV SREM UDIV UREM` (divide by zero traps; `MIN / -1` wraps), `ADDI SUBI MULI` (imm8), `ADDK SUBK MULK`, `ADDO SUBO MULO UADDO USUBO UMULO` (signed and unsigned; throw the following word on overflow) |
 | Bitwise      | `AND OR XOR SHL LSHR ASHR` (shift amount taken mod 64), `INOT` |
 | Float (f64)  | `FADD FSUB FMUL FDIV FREM FNEG`, `FADDK FSUBK FMULK FDIVK` |
 | Compare      | `EQ NE`, `SLT SGT SLE SGE`, `ULT UGT ULE UGE`, `FEQ FNE FLT FGT FLE FGE`, `BNOT` |

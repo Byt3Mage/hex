@@ -1,0 +1,17 @@
+//# case: types compare by identity at compile time
+//# expect: output
+//> true false true
+fn not_void<T>(): bool where T != void { true }
+pub fn main() {
+    let a = comptime { List(int) == List(int) };
+    let b = comptime { int == i32 };
+    @println("{a} {b} {not_void<int>()}");
+}
+
+//# case: comparing types is an error at run time
+//# expect: error 1:25 `int` is a type, which cannot be used as a value here
+pub fn main() { let a = int == i32; }
+
+//# case: types have no order
+//# expect: error 1:36 `type` does not implement `Ord`
+pub fn main() { let a = comptime { int < i32 }; }

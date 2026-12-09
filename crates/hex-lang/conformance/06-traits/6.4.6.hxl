@@ -1,0 +1,33 @@
+//# case: try and catch call Try::branch
+//# expect: output
+//> 8
+//> caught 5
+//> fallback -1
+union Res { pub ok: int, pub err: int }
+struct Failure { code: int }
+impl Try for Res {
+    const Output: type = int;
+    const Residual: type = Failure;
+    fn branch(x: Self): ControlFlow(int, Failure) {
+        match x {
+            Res { ok: v } => .{ proceed: v },
+            Res { err: e } => .{ exit: Failure { code: e } },
+        }
+    }
+}
+impl FromResidual(Failure) for Res {
+    fn from_residual(r: Failure): Self { Res { err: r.code } }
+}
+fn double(r: Res): Res { let v = try r; Res { ok: v * 2 } }
+fn show(r: Res): int { match r { Res { ok: v } => v, Res { err: e } => e } }
+pub fn main() {
+    @println("{show(double(Res { ok: 4 }))}");
+    let c = Res { err: 5 } catch |f| { @println("caught {f.code}"); 0 };
+    let d = Res { err: 9 } catch -1;
+    @println("fallback {d}");
+}
+
+//# case: try needs a Try type
+//# expect: error 1:28 `i64` does not implement `Try`
+fn f(): ?int { let x = try 5; x }
+pub fn main() {}

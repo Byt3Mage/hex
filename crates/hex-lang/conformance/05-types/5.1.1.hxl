@@ -1,0 +1,4 @@
+//# case: bool is true or false and takes 1 byte
+//# expect: output
+//> true false 1
+pub fn main() { @println("{true} {false} {@sizeof(bool)}"); }

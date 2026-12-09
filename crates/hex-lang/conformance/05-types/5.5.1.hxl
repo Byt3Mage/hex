@@ -1,0 +1,8 @@
+//# case: a function returning type with comptime parameters is a type function
+//# expect: output
+//> 1 2
+fn Pair(T: type): type { struct { a: T, b: T } }
+pub fn main() {
+    let p: Pair(int) = .{ a: 1, b: 2 };
+    @println("{p.a} {p.b}");
+}

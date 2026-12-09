@@ -34,7 +34,9 @@ pub fn rvalue(value: &mut Rvalue, f: &mut impl FnMut(&mut Place)) {
             operand(a, f);
             operand(b, f);
         }
-        Rvalue::Aggregate(_, os) | Rvalue::Intrinsic(_, os) => os.iter_mut().for_each(|o| operand(o, f)),
+        Rvalue::Aggregate(_, os) | Rvalue::Intrinsic(_, os) | Rvalue::Abstract(os) => {
+            os.iter_mut().for_each(|o| operand(o, f))
+        }
         Rvalue::Call(callee, os) => {
             if let Callee::Value(o) | Callee::Dynamic { object: o, .. } = callee {
                 operand(o, f);

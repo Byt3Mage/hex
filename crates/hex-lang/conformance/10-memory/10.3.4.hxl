@@ -1,0 +1,4 @@
+//# case: nullable references are the size of a reference
+//# expect: output
+//> true true
+pub fn main() { let r: ?&int = null; @println("{@sizeof(?&int) == @sizeof(&int)} {@sizeof(?&mut [int]) == @sizeof(&mut [int])}"); }

@@ -7,8 +7,14 @@
 //!   the length, and one to an `any(..)` its vtables
 //!   (`layout::meta_words`); where those words are travels with the
 //!   address, and the first of them as `meta`;
-//! - `Index(l)` adds the index times the element's size. Lowering checks
-//!   the index first.
+//! - `Index(l)` adds the index times the element's size, once the index is
+//!   below the length: past it, the code traps with code 3, as indexing
+//!   does at run time (spec 9.7). Lowering checks the index first, so the
+//!   check here only keeps memory safe if that ever changes.
+//!
+//! The types a place goes through are the ones `mir::verify` checked, so
+//! each projection applies to the type it is used on; a step that does not
+//! stops with an internal error.
 
 use super::{
     Machine,
@@ -21,10 +27,13 @@ use crate::{
         Base, Place, Proj,
         types::{self, place_ty},
     },
-    sema::ty::{TyId, TyKind},
+    sema::{
+        tables::traps::Trap,
+        ty::{TyId, TyKind},
+    },
 };
 
-use super::memory::{Address, word};
+use super::memory::Address;
 
 /// Where a place is: its address and type, and for an unsized place the
 /// words after the address of the reference that reached it: where they
@@ -38,25 +47,36 @@ pub(super) struct At {
 }
 
 impl Machine<'_> {
-    /// The type of a place in `frame`'s body.
-    pub(super) fn place_ty(&mut self, frame: &Frame, place: &Place) -> TyId {
-        place_ty(self.db, &frame.body, place).expect("lowered places are valid")
+    /// The type of a place in `frame`'s body, which `mir::verify` checked.
+    pub(super) fn place_ty(&mut self, frame: &Frame, place: &Place) -> Result<TyId, ComptimeError> {
+        let ty = place_ty(self.db, &frame.body, place);
+        self.verified(ty)
     }
 
     pub(super) fn place(&mut self, frame: &Frame, place: &Place) -> Result<At, ComptimeError> {
         let mut at = match place.base {
-            Base::Local(local) => At {
-                addr: frame.local(local.index()),
-                ty: frame.body.local(local).ty,
-                meta: 0,
-                meta_at: Address::NULL,
-            },
-            Base::Const(id) => At {
-                addr: self.const_item(id)?,
-                ty: types::base_ty(self.db, &frame.body, place.base).expect("constants have types"),
-                meta: 0,
-                meta_at: Address::NULL,
-            },
+            Base::Local(local) => {
+                let Some(addr) = frame.local(local.index()) else { return self.verified(None) };
+                At {
+                    addr,
+                    ty: frame.body.local(local).ty,
+                    meta: 0,
+                    meta_at: Address::NULL,
+                }
+            }
+            Base::Const(id) => {
+                let addr = self.const_item(id)?;
+                let ty = types::base_ty(self.db, &frame.body, place.base);
+                At {
+                    addr,
+                    ty: self.verified(ty)?,
+                    meta: 0,
+                    meta_at: Address::NULL,
+                }
+            }
+            // Only a generic body holds one, which `mir::verify` refuses in
+            // an instance.
+            Base::AbstractConst(_) => return self.verified(None),
         };
         for &proj in frame.body.projs(*place) {
             at = self.project(frame, at, proj)?;
@@ -65,36 +85,45 @@ impl Machine<'_> {
     }
 
     fn project(&mut self, frame: &Frame, at: At, proj: Proj) -> Result<At, ComptimeError> {
-        let ty = types::project(self.db, at.ty, proj).expect("lowered projections are valid");
+        let ty = types::project(self.db, at.ty, proj);
+        let ty = self.verified(ty)?;
         let addr = match proj {
-            Proj::Field(index) => match &self.db.layout(at.ty).kind {
-                LayoutKind::Fields(offsets) => at.addr.plus(offsets[index as usize]),
-                _ => at.addr,
-            },
-            Proj::Payload(_) => match &self.db.layout(at.ty).kind {
-                LayoutKind::Union(union) => at.addr.plus(union.payload),
-                other => unreachable!("a payload is read from a union, not {other:?}"),
-            },
-            Proj::Present => match &self.db.layout(at.ty).kind {
-                LayoutKind::Optional(OptionalRepr::Null) => at.addr,
-                LayoutKind::Optional(OptionalRepr::Tagged(union)) => at.addr.plus(union.payload),
-                other => unreachable!("a present value is read from an optional, not {other:?}"),
-            },
+            // A field, payload or present value lies inside a sized value,
+            // whose layout says where.
+            Proj::Field(_) | Proj::Payload(_) | Proj::Present => {
+                let layout = self.db.layout(at.ty);
+                let offset = match (proj, &layout.kind) {
+                    (Proj::Field(index), LayoutKind::Fields(offsets)) => offsets.get(index as usize).copied(),
+                    // Every field of a value with no bytes is at its start.
+                    (Proj::Field(_), LayoutKind::Zero) => Some(0),
+                    (Proj::Payload(_), LayoutKind::Union(union)) => Some(union.payload),
+                    (Proj::Present, LayoutKind::Optional(OptionalRepr::Null)) => Some(0),
+                    (Proj::Present, LayoutKind::Optional(OptionalRepr::Tagged(union))) => Some(union.payload),
+                    _ => None,
+                };
+                at.addr.plus(self.verified(offset)?)
+            }
             Proj::Deref => {
                 if matches!(self.db.types.kind(at.ty), TyKind::Raw(_)) {
                     let what = "a raw pointer".to_string();
                     return self.fail(ComptimeErrorKind::NotAtCompileTime { what });
                 }
-                let target = Address(self.memory.read_word(at.addr, 8));
+                let target = Address(self.read_word(at.addr, 8)?);
                 let (meta, meta_at) = match is_unsized(self.db, ty) {
-                    true => (self.memory.read_word(at.addr.plus(8), 8), at.addr.plus(8)),
+                    true => (self.read_word(at.addr.plus(8), 8)?, at.addr.plus(8)),
                     false => (0, Address::NULL),
                 };
                 return Ok(At { addr: target, ty, meta, meta_at });
             }
+            // An array, or a slice reached through a reference, which gives
+            // its length.
             Proj::Index(local) => {
-                let index = word(self.memory.read(frame.local(local.index()), 8));
-                let stride = self.size(ty);
+                let Some(slot) = frame.local(local.index()) else { return self.verified(None) };
+                let index = self.read_word(slot, 8)?;
+                let (_, len, stride) = self.elements(at.addr, at.ty, at.meta)?;
+                if index >= len {
+                    return self.fail(ComptimeErrorKind::Trap(Trap::OutOfBounds));
+                }
                 at.addr.plus(index * stride)
             }
         };

@@ -1,0 +1,31 @@
+//# case: primitives do arithmetic with their own type
+//# expect: output
+//> 7 2.5 255 6 8 12
+pub fn main() {
+    let a: i32 = 3 + 4;
+    let b: f32 = 5.0 / 2.0;
+    let c: u8 = 0xF0 | 0x0F;
+    let d: u16 = 0b0110 & 0b1110;
+    let shift: u8 = 3;
+    let e: i64 = 1 << shift;
+    let big: u64 = 3;
+    let f: u8 = 48 >> big;
+    @println("{a} {b} {c} {d} {e} {f + 6}");
+}
+
+//# case: bool has the bitwise operators but not ~
+//# expect: output
+//> false true true
+pub fn main() { let t = true; let f = false; @println("{t & f} {t | f} {t ^ f}"); }
+
+//# case: ~ on bool is an error
+//# expect: error 1:25 `bool` does not implement `BitNot`
+pub fn main() { let t = ~true; }
+
+//# case: the operands of arithmetic have one type
+//# expect: error 1:57 `i32` does not implement `Add(i64)`
+pub fn main() { let a: i32 = 1; let b: i64 = 2; let c = a + b; }
+
+//# case: floats have no bitwise operators
+//# expect: error 1:43 `f64` does not implement `BitAnd(f64)`
+pub fn main() { let a: f64 = 1.0; let c = a & a; }

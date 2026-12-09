@@ -1,0 +1,11 @@
+//# case: a plain enum converts to its backing value, wrapped
+//# expect: output
+//> 300 44 1
+enum(u16) E { A = 300 }
+enum F { X, Y }
+pub fn main() { @println("{E::A as int} {E::A as u8} {F::Y as i8}"); }
+
+//# case: an integer does not convert to an enum
+//# expect: error 2:25 cannot cast `{integer}` as `F`
+enum F { X, Y }
+pub fn main() { let f = 1 as F; }

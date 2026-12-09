@@ -1,0 +1,4 @@
+//# case: the length of a slice
+//# expect: output
+//> 3 0
+pub fn main() { let a = [1, 2, 3]; let s: &[int] = &a; let e: &[bool] = &[]; @println("{s.len()} {e.len()}"); }

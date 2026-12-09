@@ -1,0 +1,19 @@
+//# case: for runs an Iterator
+//# expect: output
+//> 321
+struct Down { n: int }
+impl Iterator for Down {
+    const Item: type = int;
+    fn next(it: &mut Self): ?int { if it.n == 0 { null } else { it.n -= 1; it.n + 1 } }
+}
+pub fn main() {
+    var out = 0;
+    let d = Down { n: 3 };
+    for x in d { out = (out * 10) + x; }
+    @println("{out}");
+}
+
+//# case: for over a type that cannot be iterated
+//# expect: error 2:49 `Down` cannot be iterated by `for`
+struct Down { n: int }
+pub fn main() { let d = Down { n: 3 }; for x in d {} }

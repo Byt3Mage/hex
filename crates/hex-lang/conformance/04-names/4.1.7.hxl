@@ -1,0 +1,15 @@
+//# case: module-level data is a const
+//# expect: output
+//> 3
+const N: int = 3;
+pub fn main() { @println("{N}"); }
+
+//# case: an expression at module level is an error
+//# expect: error 1:1 expected item, found builtin
+@println("x");
+pub fn main() {}
+
+//# case: a var at module level is an error
+//# expect: error 1:1 there are no mutable globals
+var counter = 0;
+pub fn main() {}

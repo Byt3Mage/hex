@@ -6,12 +6,21 @@
 //! hex --comptime game.hxl
 //!                  runs `main` in the compiler's compile-time interpreter
 //!                  instead of the VM; the two must agree
+//! hex build --lib game.hxl
+//!                  compiles the package `game` and writes its library file,
+//!                  `game.hxlib`, beside its root file
+//! hex --no-cache game.hxl
+//!                  compiles every package, neither reading nor writing the
+//!                  build cache; also for `--comptime` and `build --lib`
 //! ```
 //!
 //! A package is a root file and the directory of modules beside it, named
 //! after the file. Its manifest, `game.toml` beside `game.hxl`, lists its
-//! dependencies, and a package without one depends only on `core`
-//! (section 4.1 of the language definition). The program's `pub fn
+//! dependencies, by root file or library file, and a package without one
+//! depends only on `core` (section 4.1 of the language definition). `hex`
+//! keeps each package's unit in `.hex` beside the root file and compiles
+//! again only the packages whose sources or dependencies changed (section
+//! 12.2). The program's `pub fn
 //! main()` takes nothing and returns `void` or `int`; what it prints goes
 //! to standard output, followed by an `int` result.
 //!
@@ -21,11 +30,14 @@
 //!
 //! - `manifest`: reading a package's manifest.
 //! - `load`: finding every package of the program and registering it.
-//! - `run`: compiling, linking and running `main`.
+//! - `run`: compiling, linking and running `main`, and writing library
+//!   files.
+//! - `cache`: the units kept between builds.
 //! - `time`: the library `time`, which every program can use, such as
 //!   `time::sleep`.
 //! - `crash`: panics in `hex` reported as internal compiler errors.
 
+mod cache;
 mod crash;
 mod load;
 mod manifest;
@@ -35,31 +47,38 @@ mod tests;
 mod time;
 
 use std::{
-    io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
-use hex_runtime::Output;
+use cache::Cache;
+use hex_runtime::Stdout;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let cache = match args.iter().position(|arg| arg == "--no-cache") {
+        Some(at) => {
+            args.remove(at);
+            Cache::Off
+        }
+        None => Cache::Beside,
+    };
 
-    let (run, path): (fn(&Path, Output) -> _, &String) = match args.as_slice() {
+    let (run, path): (fn(&Path, &mut Stdout, Cache) -> _, &String) = match args.as_slice() {
         [path] => (run::program, path),
         [flag, path] if flag == "--comptime" => (run::at_compile_time, path),
+        [build, flag, path] if (build == "build") && (flag == "--lib") => {
+            return build_library(&PathBuf::from(path), cache);
+        }
         _ => {
-            eprintln!("usage: hex [--comptime] <package.hxl | package.toml>");
+            eprintln!(
+                "usage: hex [--no-cache] [--comptime] <package.hxl | package.toml>\n       hex [--no-cache] build --lib <package.hxl>"
+            );
             return ExitCode::from(2);
         }
     };
     let path = PathBuf::from(path);
-    // A program whose output cannot be written, such as into a closed pipe,
-    // keeps running; there is nowhere to report it.
-    let stdout: Output = Box::new(|bytes| {
-        let _ = std::io::stdout().write_all(bytes);
-    });
-    let Some(outcome) = crash::guard(&path, || run(&path, stdout)) else {
+    let Some(outcome) = crash::guard(&path, || run(&path, &mut Stdout, cache)) else {
         return ExitCode::from(3);
     };
     match outcome {
@@ -68,6 +87,23 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(None) => ExitCode::SUCCESS,
+        Err(failure) => {
+            eprintln!("{failure}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `hex build --lib path`: writes the package's library file and says where.
+fn build_library(path: &Path, cache: Cache) -> ExitCode {
+    let Some(outcome) = crash::guard(path, || run::library(path, cache)) else {
+        return ExitCode::from(3);
+    };
+    match outcome {
+        Ok(written) => {
+            println!("wrote {}", written.display());
+            ExitCode::SUCCESS
+        }
         Err(failure) => {
             eprintln!("{failure}");
             ExitCode::FAILURE

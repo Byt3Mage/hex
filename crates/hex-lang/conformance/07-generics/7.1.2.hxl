@@ -1,0 +1,12 @@
+//# case: parenthesized comptime parameters are given explicitly
+//# expect: output
+//> 8 4 [1, 1]
+fn size(comptime T: type): int { @sizeof(T) }
+fn size2(T: type): int { @sizeof(T) }
+fn ones(comptime N: int): [int; N] { [1; N] }
+pub fn main() { @println("{size(int)} {size2(u32)} {ones(2):?}"); }
+
+//# case: a comptime argument must be known at compile time
+//# expect: error 2:41 `n` is known only at run time, but this is computed at compile time
+fn ones(comptime N: int): [int; N] { [1; N] }
+pub fn main() { var n = 2; let a = ones(n); }

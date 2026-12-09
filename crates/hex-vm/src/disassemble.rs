@@ -26,6 +26,8 @@ enum Shape {
     Abc,
     /// a, b, imm8 in c (ADDI/SUBI/MULI)
     Abi,
+    /// a, b, c, then the word thrown on overflow (ADDO/.../UMULO)
+    AbcWord,
     /// a, b, inline 64-bit constant in the following two words (ADDK/.../FDIVK)
     ABK,
     /// a, inline 64-bit constant in the following two words (LOADW)
@@ -60,7 +62,7 @@ enum Shape {
 fn width(shape: Shape, i: Instruction) -> usize {
     match shape {
         Shape::ABK | Shape::AK => 3,
-        Shape::CmpBranch | Shape::AData | Shape::Syscall => 2,
+        Shape::CmpBranch | Shape::AData | Shape::Syscall | Shape::AbcWord => 2,
         Shape::JTable => 2 + (inst::bx(i) as usize),
         _ => 1,
     }
@@ -90,6 +92,7 @@ fn shape_of(op: Opcode) -> Shape {
         Opcode::DADDR => AData,
 
         Opcode::ADDI | Opcode::SUBI | Opcode::MULI => Abi,
+        Opcode::ADDO | Opcode::SUBO | Opcode::MULO | Opcode::UADDO | Opcode::USUBO | Opcode::UMULO => AbcWord,
         Opcode::ADDK | Opcode::SUBK | Opcode::MULK | Opcode::FADDK | Opcode::FSUBK | Opcode::FMULK | Opcode::FDIVK => {
             ABK
         }
@@ -327,6 +330,10 @@ fn render_operands(
         Shape::Abi => {
             let _ = write!(line, "R{a}, R{b}, ${}", inst::imm8(i));
         }
+        Shape::AbcWord => {
+            let thrown = code.get(pc + 1).copied().unwrap_or(0);
+            let _ = write!(line, "R{a}, R{b}, R{c} ; throws {thrown}");
+        }
         Shape::ABK => {
             let _ = write!(line, "R{a}, R{b}, {}", fmt_word(inline_const(code, pc)));
         }
@@ -406,9 +413,15 @@ fn fmt_fn(module: &Module, f: &Function) -> String {
     }
 }
 
-/// A word is an opaque u64; show all plausible interpretations since inline
-/// constants don't carry type tags.
+/// A word is an opaque u64, since inline constants carry no type tags: it
+/// is shown in hex and as an integer, and as a float when its bits are a
+/// normal one.
 fn fmt_word(w: word) -> String {
     let as_f = f64::from_bits(w);
-    format!("0x{w:016x} (i={} f={})", w as i64, as_f)
+    // Small integers read as subnormal floats; a float is shown only when
+    // the bits plausibly hold one.
+    match as_f.is_normal() {
+        true => format!("0x{w:016x} (i={} f={as_f})", w as i64),
+        false => format!("0x{w:016x} (i={})", w as i64),
+    }
 }

@@ -1,0 +1,8 @@
+//# case: an empty buffer gives an empty slice
+//# expect: output
+//> 0 [] 0
+pub fn main() { let v: List(int) = List::new(); let s: &[int] = &v; let w: List(int) = List::with_capacity(0); @println("{s.len()} {s:?} {w.into_slice().len()}"); }
+
+//# case: every index into it is out of bounds
+//# expect: trap 3
+pub fn main() { let v: List(int) = List::new(); let s: &[int] = &v; let x = s[0]; }

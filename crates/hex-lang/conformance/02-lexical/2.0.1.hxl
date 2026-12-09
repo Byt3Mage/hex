@@ -1,0 +1,14 @@
+// Source text is UTF-8, split into tokens before parsing; whitespace only
+// separates tokens.
+//# case: any whitespace separates tokens
+//# expect: output
+//> 7 héllo
+pub   fn
+	main ( )
+{
+    let   x=3+4 ;   @println( "{x} héllo" )  ;
+}
+
+//# case: tokens run together form one token
+//# expect: error 1:17 cannot find `letx`
+pub fn main() { letx = 1; }

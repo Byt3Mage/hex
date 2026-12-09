@@ -1,0 +1,5 @@
+//# case: opt or other, where other may diverge
+//# expect: output
+//> 3 7 -1
+fn get(o: ?int): int { let v = o or return -1; v }
+pub fn main() { let a: ?int = 3; let b: ?int = null; @println("{a or 9} {b or 7} {get(null)}"); }

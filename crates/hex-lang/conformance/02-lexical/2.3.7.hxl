@@ -1,0 +1,35 @@
+//# case: the escapes
+//# expect: output
+//> [a	b] [\] ['] ["] [A] [é] [😀]
+//> [x
+//> y] [0]
+pub fn main() {
+    @print("[a\tb] [\\] [\'] [\"] [\x41] [\u{E9}] [\u{1F600}]\n");
+    let nul = '\0' as int;
+    let cr = '\r' as int;
+    @println("[x\ny] [{nul}]");
+}
+
+//# case: \x is at most 0x7F
+//# expect: error 1:26 at most 0x7F
+pub fn main() { let s = "\x80"; }
+
+//# case: \x takes exactly two hex digits
+//# expect: error 1:26 exactly two hex digits
+pub fn main() { let s = "\x4"; }
+
+//# case: \u must be a Unicode scalar value, not a surrogate
+//# expect: error 1:26 must name a Unicode scalar value
+pub fn main() { let s = "\u{D800}"; }
+
+//# case: \u must not pass U+10FFFF
+//# expect: error 1:26 must name a Unicode scalar value
+pub fn main() { let s = "\u{110000}"; }
+
+//# case: \u takes one to six hex digits
+//# expect: error 1:26 with 1 to 6 hex digits
+pub fn main() { let s = "\u{0000041}"; }
+
+//# case: there are no other escapes
+//# expect: error 1:26 invalid escape sequence
+pub fn main() { let s = "\q"; }

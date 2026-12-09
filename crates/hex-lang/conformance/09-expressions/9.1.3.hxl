@@ -1,0 +1,5 @@
+//# case: a compound assignment reads the place after the right side
+//# expect: output
+//> 101
+fn f(a: &mut [int; 1]): int { a[0] = 100; 1 }
+pub fn main() { var a = [0]; let r = &mut a; a[0] += f(r); @println("{a[0]}"); }

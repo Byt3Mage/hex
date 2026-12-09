@@ -135,6 +135,14 @@ pub enum Rvalue {
     /// An operation of the compiler's own, named by the intrinsic table.
     /// Its result type is the type of the place it is assigned to.
     Intrinsic(Intrinsic, Box<[Operand]>),
+    /// A value only an instance knows, such as a call's result or a size,
+    /// in a generic body lowered with its own parameters for the move
+    /// check (`body::Lowering`). Its operands are read or moved as written;
+    /// its value has the type of the place it is assigned to. In any other
+    /// body it is left only where an internal error was kept with the
+    /// database, so that body never runs: the verifier rejects it there,
+    /// and so do the comptime machine and code generation.
+    Abstract(Box<[Operand]>),
 }
 
 /// What a call calls.
@@ -178,18 +186,19 @@ pub enum Terminator {
 }
 
 impl Terminator {
-    /// The blocks control can go to next.
-    pub fn successors(&self) -> Vec<BlockId> {
-        match self {
-            Terminator::Goto(target) => vec![*target],
-            Terminator::If { then, otherwise, .. } => vec![*then, *otherwise],
-            Terminator::Switch { cases, otherwise, .. } => cases
-                .iter()
-                .map(|&(_, target)| target)
-                .chain(std::iter::once(*otherwise))
-                .collect(),
-            Terminator::Return | Terminator::Trap(_) | Terminator::Unreachable => Vec::new(),
-        }
+    /// The blocks control can go to next, in order: `then` before
+    /// `otherwise`, and a switch's cases before its default.
+    pub fn successors(&self) -> impl Iterator<Item = BlockId> + '_ {
+        let (pair, cases, last): ([Option<BlockId>; 2], &[(u64, BlockId)], Option<BlockId>) = match self {
+            Terminator::Goto(target) => ([Some(*target), None], &[], None),
+            Terminator::If { then, otherwise, .. } => ([Some(*then), Some(*otherwise)], &[], None),
+            Terminator::Switch { cases, otherwise, .. } => ([None, None], cases, Some(*otherwise)),
+            Terminator::Return | Terminator::Trap(_) | Terminator::Unreachable => ([None, None], &[], None),
+        };
+        pair.into_iter()
+            .flatten()
+            .chain(cases.iter().map(|&(_, target)| target))
+            .chain(last)
     }
 
     /// Replaces every block control can go to next with `map` of it.

@@ -136,7 +136,7 @@ impl Gen<'_> {
             }
             // Reported where it happened, or by the evaluation that closed
             // the loop.
-            Err(crate::comptime::ConstError::Reported | crate::comptime::ConstError::Cycle) => None,
+            Err(crate::comptime::ConstError::Reported(_) | crate::comptime::ConstError::Cycle) => None,
         }
     }
 
@@ -144,11 +144,11 @@ impl Gen<'_> {
     /// object 0.
     fn place_static(&mut self, value: &Static) -> u32 {
         let offsets: Vec<u32> = value
-            .objects
+            .objects()
             .iter()
             .map(|object| self.reserve(object.bytes.len().max(1) as u64, 8))
             .collect();
-        for (object, &at) in value.objects.iter().zip(&offsets) {
+        for (object, &at) in value.objects().iter().zip(&offsets) {
             self.write(at, &object.bytes);
             for relocation in &object.relocations {
                 let word = at + (relocation.offset as u32);
@@ -180,40 +180,61 @@ impl Gen<'_> {
     /// The offset of the vtable of `ty` seen as `any`, which is `any(X)`
     /// for one trait or the bare `any`.
     pub fn vtable(&mut self, ty: TyId, any: TyId) -> u32 {
-        if let Some(&at) = self.placed.get(&StaticKey::Vtable(ty, any)) {
-            return at;
-        }
-        let table = vtable::vtable(self.db, ty, any);
-        let at = self.reserve(VTABLE_SLOTS + (8 * table.words.len() as u64), 8);
-        self.placed.insert(StaticKey::Vtable(ty, any), at);
-        let id = super::hash::type_id(self.db, ty);
-        self.write_word(at, id);
-        let size = self.db.layout(ty).size;
-        self.write_word(at + 8, size);
-        let info = self.type_info(ty, Viewer::Everywhere);
-        self.point(at + (vtable::INFO_OFFSET as u32), info);
-        for (slot, word) in table.words.iter().enumerate() {
-            let offset = at + (VTABLE_SLOTS as u32) + (8 * slot as u32);
-            match *word {
-                Word::Method(method) => {
-                    let function = self.function(method);
-                    self.module
-                        .relocations
-                        .push(Relocation { offset, target: RelocTarget::Function { function } });
-                }
-                Word::Super(sup) => {
-                    let target = self.vtable(ty, sup);
-                    self.point(offset, target);
+        crate::stack::deep(|| {
+            if let Some(&at) = self.placed.get(&StaticKey::Vtable(ty, any)) {
+                return at;
+            }
+            let table = vtable::vtable(self.db, ty, any);
+            let at = self.reserve(VTABLE_SLOTS + (8 * table.words.len() as u64), 8);
+            self.placed.insert(StaticKey::Vtable(ty, any), at);
+            let id = self.type_id(ty);
+            self.write_word(at, id);
+            let size = self.db.layout(ty).size;
+            self.write_word(at + 8, size);
+            let info = self.type_info(ty, Viewer::Everywhere);
+            self.point(at + (vtable::INFO_OFFSET as u32), info);
+            for (slot, word) in table.words.iter().enumerate() {
+                let offset = at + (VTABLE_SLOTS as u32) + (8 * slot as u32);
+                match *word {
+                    Word::Method(method) => {
+                        let function = self.function(method);
+                        self.module
+                            .relocations
+                            .push(Relocation { offset, target: RelocTarget::Function { function } });
+                    }
+                    Word::Super(sup) => {
+                        let target = self.vtable(ty, sup);
+                        self.point(offset, target);
+                    }
+                    // Kept as an internal error, which stops the compile before
+                    // the module is used.
+                    Word::Unresolved => {}
                 }
             }
-        }
-        at
+            at
+        })
     }
 
     /// The offset of the description of `ty` that `viewer` sees.
     pub fn type_info(&mut self, ty: TyId, viewer: Viewer) -> u32 {
-        let id = self.reflection.info(self.db, ty, viewer);
-        self.info_object(id)
+        match self.reflection.info(self.db, ty, viewer) {
+            Ok(Some(id)) => self.info_object(id),
+            // Collection reports a description past the limits and stops the
+            // compile before code is generated.
+            Ok(None) => {
+                let what = "a description past the limits reached code generation";
+                let _ = self
+                    .db
+                    .internal_error(crate::diagnostics::Diagnostic::internal(None, what));
+                0
+            }
+            Err(mismatch) => {
+                let _ = self
+                    .db
+                    .internal_error(crate::diagnostics::Diagnostic::internal(None, mismatch.what()));
+                0
+            }
+        }
     }
 
     fn info_object(&mut self, id: InfoId) -> u32 {
@@ -231,7 +252,7 @@ impl Gen<'_> {
 
     /// Writes a reflection value of type `ty` at `at`.
     fn write_value(&mut self, value: &Value, ty: TyId, at: u32) {
-        match value {
+        crate::stack::deep(|| match value {
             Value::Scalar { bits, .. } => {
                 let size = self.db.layout(ty).size as usize;
                 let bytes = bits.to_le_bytes();
@@ -279,6 +300,6 @@ impl Gen<'_> {
                 self.write_value(payload, payload_ty, at + (union.payload as u32));
             }
             Value::Void => {}
-        }
+        })
     }
 }

@@ -1,0 +1,9 @@
+//# case: an access outside VM memory, which only unsafe code can make, is the VM's trap
+//# expect: vm-trap memory-out-of-bounds
+//# comptime: unavailable
+pub fn main() {
+    var a: u64 = 0;
+    let p = unsafe { &mut a as *raw u64 };
+    let big = unsafe { p as *raw [u64; 1000000000] };
+    unsafe { (*big)[999999999] = 1; }
+}

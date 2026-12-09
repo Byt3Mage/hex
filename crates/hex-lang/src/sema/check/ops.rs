@@ -11,13 +11,13 @@
 
 use super::{Checker, Decision};
 use crate::{
-    resolve::DefKind,
+    diagnostics::Reported,
+    lang::OpTrait,
     sema::{
         errors::SemaErrorKind,
-        items,
         tables::{
             casts,
-            operators::{self, Form},
+            operators::{self, Binary, Form, Operator, TraitUnOp},
         },
         thir::{Callee, TExprId, TExprKind},
         ty::{Arg, List, Prim, TraitRef, TyId, TyKind, VarKind},
@@ -30,8 +30,8 @@ impl Checker<'_> {
     // Unary operators
 
     pub(super) fn unary(&mut self, expr: ExprId, op: UnOp, operand: ExprId, hint: Option<TyId>) -> TExprId {
-        match op {
-            UnOp::Neg | UnOp::BitNot => {
+        if let Some(trait_op) = operators::unary(op) {
+            {
                 // An operator never gives an optional: where one is
                 // expected, the result is wrapped after, so the operand is
                 // checked for the type inside.
@@ -50,7 +50,15 @@ impl Checker<'_> {
                     self.out[node].span = self.span(expr);
                     return node;
                 }
-                self.overloaded_unary(expr, op, node)
+                return self.overloaded_unary(expr, trait_op, node);
+            }
+        }
+        match op {
+            // Taken above.
+            UnOp::Neg | UnOp::BitNot => {
+                let span = self.span(expr);
+                let reported = self.internal(span, "an operator with a trait is checked as one without");
+                self.error_node(span, reported)
             }
             UnOp::Not => {
                 let bool_ty = self.prim(Prim::Bool);
@@ -107,11 +115,14 @@ impl Checker<'_> {
         }
         let kind = match self.place(place) {
             super::place::Place::Payload => SemaErrorKind::PayloadNotAPlace,
-            super::place::Place::Immutable if mutable => SemaErrorKind::Immutable { what: "borrow `&mut`" },
+            found if mutable => match self.not_writable(found, "borrow `&mut`") {
+                Some(kind) => kind,
+                None => return,
+            },
             _ => return,
         };
         let span = self.out[place].span;
-        self.error(span, kind);
+        let _ = self.error(span, kind);
     }
 
     fn deref(&mut self, expr: ExprId, operand: ExprId) -> TExprId {
@@ -125,9 +136,9 @@ impl Checker<'_> {
                 }
                 to
             }
-            TyKind::Error => {
+            TyKind::Error(reported) => {
                 let span = self.span(expr);
-                return self.error_node(span);
+                return self.error_node(span, reported);
             }
             TyKind::Var(_, VarKind::Any) => return self.fail(operand, SemaErrorKind::TypeAnnotationsNeeded),
             _ => {
@@ -139,26 +150,20 @@ impl Checker<'_> {
     }
 
     /// `-x` or `~x` through its trait.
-    fn overloaded_unary(&mut self, expr: ExprId, op: UnOp, operand: TExprId) -> TExprId {
-        let operator = operators::unary(op).expect("`-` and `~` have rows");
-        let trait_def = self.core(operator.trait_name);
+    fn overloaded_unary(&mut self, expr: ExprId, trait_op: TraitUnOp, operand: TExprId) -> TExprId {
+        let (op, trait_op) = (trait_op.op(), trait_op.operator().op);
         let ty = self.ty_of(operand);
-        if self.unknown_operand(expr, ty) {
+        if let Some(reported) = self.unknown_operand(expr, ty) {
             let span = self.span(expr);
-            return self.error_node(span);
+            return self.error_node(span, reported);
         }
         let result = self.operator_result(ty);
         let span = self.span(expr);
-        self.require_operator(span, trait_def, ty, List::EMPTY, Some(result));
+        self.require_operator(span, trait_op, ty, List::EMPTY, Some(result));
         let kind = TExprKind::Unary { op, callee: Callee::Primitive, operand };
         let node = self.node(kind, result, span);
-        self.decisions.push(Decision::Operator {
-            node,
-            trait_def,
-            method: operator.method,
-            lhs: ty,
-            args: List::EMPTY,
-        });
+        self.decisions
+            .push(Decision::Operator { node, op: trait_op, lhs: ty, args: List::EMPTY });
         node
     }
 
@@ -167,17 +172,15 @@ impl Checker<'_> {
 
     pub(super) fn binary(&mut self, expr: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId) -> TExprId {
         let bool_ty = self.prim(Prim::Bool);
-        match op {
-            BinOp::And => {
+        match operators::binary(op) {
+            Binary::And => {
                 let lhs = self.check_expr(lhs, bool_ty);
                 let rhs = self.check_expr(rhs, bool_ty);
                 self.node_at(expr, TExprKind::Logic { and: true, lhs, rhs }, bool_ty)
             }
-            BinOp::Or => self.or_expr(expr, lhs, rhs),
-            BinOp::Concat => self.concat(expr, lhs, rhs),
-            _ => {
-                let operator = operators::binary(op).expect("every other binary operator has a row");
-                let trait_def = self.core(operator.trait_name);
+            Binary::Or => self.or_expr(expr, lhs, rhs),
+            Binary::Concat => self.concat(expr, lhs, rhs),
+            Binary::Trait(operator) => {
                 let equality = matches!(op, BinOp::Eq | BinOp::Ne);
                 // `List(T) == U` at compile time reads the left side as a type.
                 let hint = (equality && self.comptime && self.reads_as_type(lhs))
@@ -190,13 +193,13 @@ impl Checker<'_> {
                 match operator.form {
                     Form::Compare => {
                         let right = self.check_expr(rhs, left_ty);
-                        if !self.unknown_operand(lhs, left_ty) {
+                        if self.unknown_operand(lhs, left_ty).is_none() {
                             let span = self.span(expr);
-                            self.require_operator(span, trait_def, left_ty, List::EMPTY, None);
+                            self.require_operator(span, operator.op, left_ty, List::EMPTY, None);
                         }
                         self.node_at(expr, TExprKind::Compare { op, lhs: left, rhs: right }, bool_ty)
                     }
-                    Form::Value => self.overloaded_binary(expr, op, trait_def, operator.method, left, rhs),
+                    Form::Value => self.overloaded_binary(expr, op, operator.op, left, rhs),
                 }
             }
         }
@@ -214,7 +217,7 @@ impl Checker<'_> {
         if !matches!(self.kind(right_ty), TyKind::Type(_)) {
             let span = self.span(rhs);
             let expected = self.intern(TyKind::Type(List::EMPTY));
-            self.mismatch(span, expected, right_ty);
+            let _ = self.mismatch(span, expected, right_ty);
         }
         let bool_ty = self.prim(Prim::Bool);
         self.node_at(expr, TExprKind::Compare { op, lhs: left, rhs: right }, bool_ty)
@@ -227,8 +230,7 @@ impl Checker<'_> {
         &mut self,
         expr: ExprId,
         op: BinOp,
-        trait_def: crate::resolve::DefId,
-        method: &'static str,
+        trait_op: OpTrait,
         left: TExprId,
         rhs: ExprId,
     ) -> TExprId {
@@ -242,8 +244,8 @@ impl Checker<'_> {
             false => self.expr(rhs, None),
         };
         let span = self.span(expr);
-        if self.unknown_operand(expr, left_ty) {
-            return self.error_node(span);
+        if let Some(reported) = self.unknown_operand(expr, left_ty) {
+            return self.error_node(span, reported);
         }
         let result = match literal {
             true => left_ty,
@@ -256,7 +258,7 @@ impl Checker<'_> {
             false => self.ty_of(right),
         };
         let args = self.db.types.intern_list(&[Arg::Ty(right_ty)]);
-        self.require_operator(span, trait_def, left_ty, args, Some(result));
+        self.require_operator(span, trait_op, left_ty, args, Some(result));
         let kind = TExprKind::Binary {
             op,
             callee: Callee::Primitive,
@@ -265,7 +267,7 @@ impl Checker<'_> {
         };
         let node = self.node(kind, result, span);
         self.decisions
-            .push(Decision::Operator { node, trait_def, method, lhs: left_ty, args });
+            .push(Decision::Operator { node, op: trait_op, lhs: left_ty, args });
         node
     }
 
@@ -282,10 +284,10 @@ impl Checker<'_> {
                 let rhs = self.check_expr(rhs, left_ty);
                 self.node_at(expr, TExprKind::Logic { and: false, lhs: left, rhs }, left_ty)
             }
-            TyKind::Error => {
+            TyKind::Error(reported) => {
                 self.expr(rhs, None);
                 let span = self.span(expr);
-                self.error_node(span)
+                self.error_node(span, reported)
             }
             TyKind::Var(_, VarKind::Any) => {
                 self.expr(rhs, None);
@@ -294,8 +296,8 @@ impl Checker<'_> {
             _ => {
                 self.expr(rhs, None);
                 let span = self.span(lhs);
-                self.mismatch_text(span, left_ty, "`bool` or an optional");
-                self.error_node(span)
+                let reported = self.mismatch_text(span, left_ty, "`bool` or an optional");
+                self.error_node(span, reported)
             }
         }
     }
@@ -320,9 +322,9 @@ impl Checker<'_> {
                     None => self.fail(expr, SemaErrorKind::ValueOverflow),
                 }
             }
-            (TyKind::Error, _) | (_, TyKind::Error) => {
+            (TyKind::Error(reported), _) | (_, TyKind::Error(reported)) => {
                 let span = self.span(expr);
-                self.error_node(span)
+                self.error_node(span, reported)
             }
             _ => {
                 let (lhs, rhs) = (self.show(left_ty), self.show(right_ty));
@@ -338,15 +340,25 @@ impl Checker<'_> {
         let place = self.expr(lhs, None);
         let target = self.ty_of(place);
         let value = self.check_expr(rhs, target);
-        self.require_mutable(place, "assign to");
+        let once = match self.out[place].kind {
+            TExprKind::Local(local) => self.out[local].once,
+            _ => false,
+        };
+        if !once {
+            self.require_mutable(place, "assign to");
+        }
         let void = self.prim(Prim::Void);
         self.node_at(expr, TExprKind::Assign { place, value }, void)
     }
 
     /// `a op= b`: the operator's trait, whose `Output` must be `a`'s type.
     pub(super) fn compound_assign(&mut self, expr: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId) -> TExprId {
-        let operator = operators::binary(op).expect("compound operators have rows");
-        let trait_def = self.core(operator.trait_name);
+        // The parser makes compound assignments of these operators only.
+        let Binary::Trait(Operator { op: trait_op, form: Form::Value }) = operators::binary(op) else {
+            let span = self.span(expr);
+            let reported = self.internal(span, "a compound assignment has an operator without an `Output`");
+            return self.error_node(span, reported);
+        };
         let place = self.expr(lhs, None);
         let target = self.ty_of(place);
         let value = match self.literal_kind(target) && !matches!(op, BinOp::Shl | BinOp::Shr) {
@@ -357,21 +369,16 @@ impl Checker<'_> {
         let void = self.prim(Prim::Void);
         let kind = TExprKind::CompoundAssign { op, callee: Callee::Primitive, place, value };
         let node = self.node_at(expr, kind, void);
-        if !self.unknown_operand(lhs, target) {
+        if self.unknown_operand(lhs, target).is_none() {
             let right = match self.literal_kind(target) && !matches!(op, BinOp::Shl | BinOp::Shr) {
                 true => target,
                 false => self.ty_of(value),
             };
             let args = self.db.types.intern_list(&[Arg::Ty(right)]);
             let span = self.span(expr);
-            self.require_operator(span, trait_def, target, args, Some(target));
-            self.decisions.push(Decision::Operator {
-                node,
-                trait_def,
-                method: operator.method,
-                lhs: target,
-                args,
-            });
+            self.require_operator(span, trait_op, target, args, Some(target));
+            self.decisions
+                .push(Decision::Operator { node, op: trait_op, lhs: target, args });
         }
         node
     }
@@ -385,12 +392,23 @@ impl Checker<'_> {
         let from = self.ty_of(node);
         let from = self.resolved(from);
         let span = self.span(expr);
-        if self.is_error(from) || self.is_error(to) {
-            return self.node(TExprKind::Error, to, span);
+        // The node keeps the type cast to, so what uses it is checked.
+        if let Some(reported) = self.erroneous(from).or_else(|| self.erroneous(to)) {
+            return self.node(TExprKind::Error(reported), to, span);
         }
         if let TyKind::Var(_, VarKind::Any) = self.kind(from) {
             return self.fail(value, SemaErrorKind::TypeAnnotationsNeeded);
         }
+        // A reference cast to a raw pointer keeps its pointee type, so the
+        // two pointees are made one; a mismatch is left for the cast table
+        // to reject.
+        let from = match (self.kind(from), self.kind(to)) {
+            (TyKind::Ref { to: inner, .. }, TyKind::Raw(target)) => {
+                let _ = self.infer.unify(&mut self.db.types, target, inner);
+                self.resolved(from)
+            }
+            _ => from,
+        };
         match casts::cast(self.db, from, to) {
             Some(rule) => {
                 if rule.needs_unsafe && (self.unsafe_depth == 0) {
@@ -416,16 +434,13 @@ impl Checker<'_> {
         matches!(self.kind(ty), TyKind::Var(_, VarKind::Int | VarKind::Float))
     }
 
-    /// Reports an operand whose type is unknown or an error; such an
-    /// operand cannot choose an operator.
-    fn unknown_operand(&mut self, at: ExprId, ty: TyId) -> bool {
+    /// Reports an operand whose type is unknown or an error, giving the
+    /// proof; such an operand cannot choose an operator.
+    fn unknown_operand(&mut self, at: ExprId, ty: TyId) -> Option<Reported> {
         match self.known_kind(ty) {
-            TyKind::Error => true,
-            TyKind::Var(_, VarKind::Any) => {
-                self.fail(at, SemaErrorKind::TypeAnnotationsNeeded);
-                true
-            }
-            _ => false,
+            TyKind::Error(reported) => Some(reported),
+            TyKind::Var(_, VarKind::Any) => Some(self.reject(at, SemaErrorKind::TypeAnnotationsNeeded)),
+            _ => None,
         }
     }
 
@@ -439,26 +454,16 @@ impl Checker<'_> {
         }
     }
 
-    /// Requires the operator trait `trait_def(args)` of `lhs`, with its
-    /// `Output` equal to `result` when given. Comparisons give `bool` and
-    /// fix no `Output`.
-    fn require_operator(
-        &mut self,
-        span: Span,
-        trait_def: crate::resolve::DefId,
-        lhs: TyId,
-        args: List<Arg>,
-        result: Option<TyId>,
-    ) {
-        let output_name = self.db.interner.intern("Output");
-        let assoc = match (
-            result,
-            items::child_named(self.db, trait_def, output_name, DefKind::Const),
-        ) {
+    /// Requires the operator trait `op(args)` of `lhs`, with its `Output`
+    /// equal to `result` when given. Comparisons give `bool` and have no
+    /// `Output`.
+    fn require_operator(&mut self, span: Span, op: OpTrait, lhs: TyId, args: List<Arg>, result: Option<TyId>) {
+        let operator = self.db.lang.operator(op);
+        let assoc = match (result, operator.output) {
             (Some(result), Some(output)) => self.db.types.intern_list(&[(output, result)]),
             _ => List::EMPTY,
         };
-        let bound = TraitRef { def: trait_def, args, assoc };
+        let bound = TraitRef { def: operator.def, args, assoc };
         self.require(bound, lhs, span);
     }
 }

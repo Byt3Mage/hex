@@ -1,0 +1,9 @@
+//# case: digits after . are a field index, so t.0.1 is two accesses
+//# expect: output
+//> 2 3 null
+pub fn main() {
+    let t = .{ .{ 1, 2 }, 3 };
+    let o: ?struct { int, bool } = .{ 3, true };
+    let n: ?struct { int, bool } = null;
+    @println("{t.0.1} {o?.0!} {n?.0:?}");
+}

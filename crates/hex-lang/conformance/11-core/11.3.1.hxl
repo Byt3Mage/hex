@@ -1,0 +1,19 @@
+//# case: print, println, and format take a format string literal
+//# expect: output
+//> Bo has 70% health
+//>       3.142 0xff State { Idle }
+//> 5 items
+union State { Idle, Busy: int }
+pub fn main() {
+    let name = "Bo"; let hp = 7; let max = 10;
+    @println("{name} has {(hp * 100) / max}% health");
+    let x = 3.14159; let id = 255; let state = State { Idle };
+    @print("{x:>11.3} {id:#x} {state:?}\n");
+    let a = 2; let b = 3;
+    let s: String = @format("{a + b} items");
+    @println("{s}");
+}
+
+//# case: the format string must be a literal
+//# expect: error 1:39 expected a format string literal, found identifier
+pub fn main() { let s = "x"; @println(s); }

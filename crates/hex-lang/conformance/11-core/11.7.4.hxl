@@ -1,0 +1,4 @@
+//# case: a list by value gives its elements, moved out in order
+//# expect: output
+//> ab
+pub fn main() { let v: List(String) = List::from([String::from("a"), String::from("b")]); var it = v.into_iter(); while let s! = it.next() { @print("{s}"); } @println(""); }

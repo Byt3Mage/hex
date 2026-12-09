@@ -1,0 +1,18 @@
+//# case: compile-time code has the run-time semantics
+//# expect: output
+//> 3 6
+struct Acc { list: List(int) }
+fn build(): int {
+    var a = Acc { list: List::new() };
+    a.list.push(1); a.list.push(2); a.list.push(3);
+    let r = &mut a.list;
+    r[0] = 1;
+    a.list.len()
+}
+fn sum(): int { var t = 0; for x in [1, 2, 3] { t += x; } t }
+pub fn main() { let a = comptime build(); let b = comptime sum(); @println("{a} {b}"); }
+
+//# case: a trap at compile time is a compile error
+//# expect: error 1:38 the code traps at compile time: out_of_bounds (code 3)
+fn at(i: int): int { let a = [1, 2]; a[i] }
+pub fn main() { let v = comptime at(5); }

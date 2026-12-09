@@ -1,0 +1,11 @@
+//# case: pub(super) in the root module is an error
+//# expect: error 1:15 `pub(super)` in the root module: it has no parent
+pub(super) fn f() {}
+pub fn main() {}
+
+//# case: pub(super) in a file module is allowed
+//# expect: output
+//> ok
+pub fn main() { m::f(); }
+//# file: t/m.hxl
+pub(super) fn f() { @println("ok"); }

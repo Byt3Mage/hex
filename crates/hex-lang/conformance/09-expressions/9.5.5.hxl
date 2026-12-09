@@ -1,0 +1,4 @@
+//# case: float to float is the IEEE conversion
+//# expect: output
+//> 0.1 0.10000000149011612
+pub fn main() { let a: f64 = 0.1; let b = a as f32; @println("{b} {b as f64}"); }

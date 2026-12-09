@@ -1,0 +1,6 @@
+//# case: a & method on opt?.m() runs on a copy
+//# expect: output
+//> 5 5
+struct P { a: int }
+impl P { fn get(p: &Self): int { p.a } }
+pub fn main() { let o: ?P = P { a: 5 }; let v = o?.get(); @println("{v!} {o!.a}"); }

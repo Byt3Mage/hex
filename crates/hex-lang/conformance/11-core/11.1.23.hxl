@@ -1,0 +1,15 @@
+//# case: a reference into a removed slot still reads a valid value
+//# expect: output
+//> b a
+pub fn main() {
+    var v: List(String) = List::from([String::from("a"), String::from("b")]);
+    let r = &v[1];
+    let b! = v.pop() else { return; };
+    @println("{*r} {v[0]}");
+    let _ = b;
+}
+
+//# case: the slot reads the new value once written again
+//# expect: output
+//> 3
+pub fn main() { var v: List(int) = List::from([1, 2]); let r = &v[1]; let _ = v.pop(); v.push(3); @println("{*r}"); }

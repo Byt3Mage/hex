@@ -8,27 +8,37 @@
 //! - `[T; N]` and `[T]`: element by element, then, for slices, by length.
 //! - tuples: field by field.
 //!
+//! `partial` is the order `<`, `<=`, `>` and `>=` use on these types (spec
+//! 6.5.3): the same walk as `cmp`, but floats inside compare by IEEE, so a
+//! NaN leaves the two values unordered. It gives `Ordering`'s values as a
+//! `u8` (`Less` 0, `Equal` 1, `Greater` 2), or `UNORDERED`.
+//!
 //! # How to add glue
 //!
 //! Add a variant to `Glue` with its name and signature, and a case in
 //! `body` that writes it with a `Builder`.
 
 use super::{
-    body::{Body, Local},
+    body::{Body, Local, Lowering},
     builder::Builder,
     compare::{self, ordering, ordering_ty},
     instance::InstanceId,
     operand::Operand,
     place::{Place, Proj},
+    resolve::Unresolved,
     stmt::{BinOp, Rvalue, Terminator},
 };
 use crate::{
     db::Db,
+    lang::Order,
     sema::{
         tables::auto::{self, Shape},
         ty::{Prim, TyId, TyKind},
     },
 };
+
+/// The `partial` result for two values with no order between them.
+pub const UNORDERED: u64 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Glue {
@@ -36,6 +46,8 @@ pub enum Glue {
     Eq,
     /// `Ord::cmp(a: &T, b: &T): Ordering`.
     Cmp,
+    /// `partial(a: &T, b: &T): u8`: the order the comparison operators use.
+    Partial,
 }
 
 impl Glue {
@@ -43,6 +55,7 @@ impl Glue {
         match self {
             Glue::Eq => "eq",
             Glue::Cmp => "cmp",
+            Glue::Partial => "partial",
         }
     }
 }
@@ -50,25 +63,35 @@ impl Glue {
 /// The parameter types and return type of glue for `ty`.
 pub fn signature(db: &mut Db, glue: Glue, ty: TyId) -> (Box<[TyId]>, TyId) {
     let reference = db.types.intern(TyKind::Ref { mutable: false, to: ty });
-    let ret = match glue {
+    (Box::new([reference, reference]), result_ty(db, glue))
+}
+
+/// The type glue `glue` gives, whatever it compares.
+fn result_ty(db: &mut Db, glue: Glue) -> TyId {
+    match glue {
         Glue::Eq => db.types.prim(Prim::Bool),
         Glue::Cmp => ordering_ty(db),
-    };
-    (Box::new([reference, reference]), ret)
+        Glue::Partial => db.types.prim(Prim::U8),
+    }
 }
 
 /// The body of the glue instance `id`.
 pub fn body(db: &mut Db, id: InstanceId, glue: Glue, ty: TyId) -> Body {
     let (params, ret) = signature(db, glue, ty);
-    let mut b = Builder::new(Body::new(id, &params, ret));
+    let mut b = Builder::new(Body::new(Lowering::Instance(id), &params, ret));
     let (a, other) = (Place::local(Local::new(1)), Place::local(Local::new(2)));
     let (a, other) = (b.project(a, Proj::Deref), b.project(other, Proj::Deref));
-    let (shape, elems) = auto::shape_of(db, ty).expect("glue is made for built-in shapes");
-    let result = match shape {
-        Shape::Optional => optional(&mut b, db, glue, elems[0], a, other),
-        Shape::Array | Shape::Slice => elements(&mut b, db, glue, elems[0], a, other),
-        Shape::Tuple => fields(&mut b, db, glue, &elems, a, other),
-        Shape::Enum | Shape::Raw => unreachable!("enums and raw pointers compare with one instruction"),
+    let result = match auto::shape_of(db, ty) {
+        Some((Shape::Optional, elems)) => optional(&mut b, db, glue, elems[0], a, other),
+        Some((Shape::Array | Shape::Slice, elems)) => elements(&mut b, db, glue, elems[0], a, other),
+        Some((Shape::Tuple, elems)) => fields(&mut b, db, glue, &elems, a, other),
+        // Glue is made only for the shapes that compare through it.
+        Some((Shape::Enum | Shape::Raw, _)) | None => unknown(
+            &mut b,
+            db,
+            glue,
+            Unresolved::Unknown("glue is made for a type it does not serve"),
+        ),
     };
     b.assign(Place::local(Local::RETURN), Rvalue::Use(result));
     b.terminate(Terminator::Return);
@@ -78,9 +101,38 @@ pub fn body(db: &mut Db, id: InstanceId, glue: Glue, ty: TyId) -> Body {
 /// Compares the elements at `a` and `b` of type `ty`.
 fn compare(b: &mut Builder, db: &mut Db, glue: Glue, ty: TyId, a: Place, other: Place) -> Operand {
     let (a, other) = (compare::borrow(b, db, a, ty), compare::borrow(b, db, other, ty));
-    match glue {
+    let compared = match glue {
         Glue::Eq => compare::equal(b, db, ty, a, other),
         Glue::Cmp => compare::order(b, db, ty, a, other),
+        Glue::Partial => compare::partial(b, db, ty, a, other),
+    };
+    match compared {
+        Ok(value) => value,
+        Err(unresolved) => unknown(b, db, glue, unresolved),
+    }
+}
+
+/// The result of a comparison glue cannot write: a compiler bug, kept
+/// with the database as an internal error, or an argument's error, so the
+/// body never runs.
+fn unknown(b: &mut Builder, db: &mut Db, glue: Glue, unresolved: Unresolved) -> Operand {
+    b.body.broken = Some(unresolved.report(db, None));
+    let ty = result_ty(db, glue);
+    b.abstract_value(ty)
+}
+
+/// The result meaning `name` (`Less`, `Equal` or `Greater`).
+fn ordered(db: &mut Db, glue: Glue, name: Order) -> Operand {
+    match glue {
+        Glue::Partial => {
+            let value = match name {
+                Order::Less => 0,
+                Order::Equal => 1,
+                Order::Greater => 2,
+            };
+            Builder::scalar(db, Prim::U8, value)
+        }
+        _ => ordering(db, name),
     }
 }
 
@@ -88,7 +140,7 @@ fn compare(b: &mut Builder, db: &mut Db, glue: Glue, ty: TyId, a: Place, other: 
 fn same(db: &mut Db, glue: Glue) -> Operand {
     match glue {
         Glue::Eq => Builder::bool(db, true),
-        Glue::Cmp => ordering(db, "Equal"),
+        Glue::Cmp | Glue::Partial => ordered(db, glue, Order::Equal),
     }
 }
 
@@ -102,7 +154,7 @@ fn settles(b: &mut Builder, db: &mut Db, glue: Glue, value: Operand) -> Operand 
 
 fn optional(b: &mut Builder, db: &mut Db, glue: Glue, inner: TyId, a: Place, other: Place) -> Operand {
     let bool_ty = db.types.prim(Prim::Bool);
-    let result_ty = signature(db, glue, inner).1;
+    let result_ty = result_ty(db, glue);
     let result = b.temp(result_ty);
     let join = b.body.add_block();
     let a_present = Operand::Copy(b.temp_of(bool_ty, Rvalue::IsPresent(a)));
@@ -117,7 +169,7 @@ fn optional(b: &mut Builder, db: &mut Db, glue: Glue, inner: TyId, a: Place, oth
     b.switch_to(only_a);
     let value = match glue {
         Glue::Eq => Builder::bool(db, false),
-        Glue::Cmp => ordering(db, "Greater"),
+        Glue::Cmp | Glue::Partial => ordered(db, glue, Order::Greater),
     };
     b.assign(result, Rvalue::Use(value));
     b.goto(join);
@@ -126,7 +178,7 @@ fn optional(b: &mut Builder, db: &mut Db, glue: Glue, inner: TyId, a: Place, oth
     let (_, both_null) = b.branch(b_present);
     let value = match glue {
         Glue::Eq => Builder::bool(db, false),
-        Glue::Cmp => ordering(db, "Less"),
+        Glue::Cmp | Glue::Partial => ordered(db, glue, Order::Less),
     };
     b.assign(result, Rvalue::Use(value));
     b.goto(join);
@@ -139,7 +191,7 @@ fn optional(b: &mut Builder, db: &mut Db, glue: Glue, inner: TyId, a: Place, oth
 
 fn elements(b: &mut Builder, db: &mut Db, glue: Glue, elem: TyId, a: Place, other: Place) -> Operand {
     let (bool_ty, int) = (db.types.prim(Prim::Bool), db.types.prim(Prim::I64));
-    let result_ty = signature(db, glue, elem).1;
+    let result_ty = result_ty(db, glue);
     let result = b.temp(result_ty);
     let a_len = Operand::Copy(b.temp_of(int, Rvalue::Len(a)));
     let b_len = Operand::Copy(b.temp_of(int, Rvalue::Len(other)));
@@ -179,6 +231,7 @@ fn elements(b: &mut Builder, db: &mut Db, glue: Glue, elem: TyId, a: Place, othe
     let value = match glue {
         Glue::Eq => Operand::Copy(b.temp_of(bool_ty, Rvalue::Binary(BinOp::Eq, a_len, b_len))),
         Glue::Cmp => compare::order_scalars(b, db, a_len, b_len),
+        Glue::Partial => compare::partial_scalars(b, db, a_len, b_len, false),
     };
     b.assign(result, Rvalue::Use(value));
     b.goto(join);
@@ -186,10 +239,7 @@ fn elements(b: &mut Builder, db: &mut Db, glue: Glue, elem: TyId, a: Place, othe
 }
 
 fn fields(b: &mut Builder, db: &mut Db, glue: Glue, field_tys: &[TyId], a: Place, other: Place) -> Operand {
-    let result_ty = match glue {
-        Glue::Eq => db.types.prim(Prim::Bool),
-        Glue::Cmp => ordering_ty(db),
-    };
+    let result_ty = result_ty(db, glue);
     let result = b.temp(result_ty);
     let join = b.body.add_block();
     for (index, &field) in field_tys.iter().enumerate() {

@@ -1,6 +1,0 @@
-// Slices.
-
-impl<T> [T] {
-    /// The number of elements.
-    #[intrinsic(slice_len)] pub fn len(s: &Self): int;
-}

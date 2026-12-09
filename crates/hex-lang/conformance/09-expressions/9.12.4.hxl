@@ -1,0 +1,11 @@
+//# case: ranges of literals or constants
+//# expect: output
+//> digit lower small
+const MAX: int = 9;
+fn k(c: char): &str { match c { '0'..='9' => "digit", 'a'..='z' => "lower", _ => "other" } }
+fn m(n: int): &str { match n { 0..MAX => "small", _ => "big" } }
+pub fn main() { @println("{k('5')} {k('q')} {m(3)}"); }
+
+//# case: a range bound must be a literal or constant
+//# expect: error 1:50 a range pattern's bounds are literals or constants
+pub fn main() { let hi = 3; let v = match 1 { 0..hi => 1, _ => 2 }; }

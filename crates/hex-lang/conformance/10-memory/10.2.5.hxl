@@ -1,0 +1,22 @@
+//# case: @replace, @take, and @swap move values behind references
+//# expect: output
+//> 1 0 2 1
+fn go(r: &mut List(int), s: &mut List(int)): int {
+    var fresh: List(int) = List::new();
+    fresh.push(7); fresh.push(8);
+    let old = @replace(r, fresh);
+    let taken = @take(s);
+    @swap(r, s);
+    old.len() + (10 * taken.len())
+}
+pub fn main() {
+    var a: List(int) = List::new(); a.push(1);
+    var b: List(int) = List::new();
+    let n = go(&mut a, &mut b);
+    @println("{n % 10} {n / 10} {b.len()} {if a.len() == 0 { 1 } else { 0 }}");
+}
+
+//# case: nothing moves out through a reference
+//# expect: error 1:34 cannot move out of a value behind a reference; take it with `@take`, `@replace` or `@swap`
+fn f(r: &List(int)): List(int) { *r }
+pub fn main() {}

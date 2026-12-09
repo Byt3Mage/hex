@@ -1,0 +1,16 @@
+//# case: comptime arguments may depend on generic parameters
+//# expect: output
+//> 2 0
+fn count(comptime info: &TypeInfo): int {
+    comptime match *info { TypeInfo { struct_type: s } => s.fields.len(), _ => 0 }
+}
+fn fields<T>(): int { count(@typeinfo(T)) }
+struct P { a: int, b: int }
+pub fn main() { @println("{fields<P>()} {fields<int>()}"); }
+
+//# case: a comptime argument written as a call is computed at compile time
+//# expect: output
+//> [7, 7, 7]
+fn three(): int { 3 }
+fn fill(comptime N: int): [int; N] { [7; N] }
+pub fn main() { let a = fill(three()); @println("{a:?}"); }

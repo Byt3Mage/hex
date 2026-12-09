@@ -1,0 +1,15 @@
+//# case: comparisons do not chain
+//# expect: error 4:19 comparison operators cannot be chained
+pub fn main() {
+    let a = 1;
+    let b = 2;
+    let x = a < b < 3;
+}
+
+//# case: parenthesized comparisons
+//# expect: output
+//> true
+pub fn main() {
+    let a = 1;
+    @println("{(a < 2) == true}");
+}

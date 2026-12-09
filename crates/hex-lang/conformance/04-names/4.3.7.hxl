@@ -1,0 +1,41 @@
+//# case: pub use re-exports a file module to other packages
+//# depends: lib
+//# expect: output
+//> 7
+pub fn main() { @println("{lib::inner::seven()}"); }
+//# file: lib.hxl
+pub use package::inner;
+//# file: lib/inner.hxl
+pub fn seven(): int { 7 }
+
+//# case: a use binds with its own visibility
+//# expect: error 5:20 `f` is private
+mod m {
+    pub mod n { pub fn f(): int { 1 } }
+    use package::m::n::f;
+}
+pub fn main() { m::f(); }
+
+//# case: a use must see what it names
+//# expect: error 2:17 `hidden` is private
+mod m { fn hidden() {} }
+use package::m::hidden;
+pub fn main() {}
+
+//# case: a use of an item under its own name only widens its visibility
+//# expect: output
+//> 8
+mod m {
+    fn eight(): int { 8 }
+    pub use package::m::eight;
+}
+pub fn main() { @println("{m::eight()}"); }
+
+//# case: such a use never narrows visibility
+//# expect: output
+//> 8
+mod m {
+    pub fn eight(): int { 8 }
+    use package::m::eight;
+}
+pub fn main() { @println("{m::eight()}"); }

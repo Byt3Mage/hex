@@ -1,0 +1,10 @@
+//# case: a generic body knows its parameter only through its bounds
+//# expect: output
+//> 7
+fn add<T: type(Add(T))>(a: T, b: T): T::Output { a + b }
+pub fn main() { let x: int = add(3, 4); @println("{x}"); }
+
+//# case: a generic body cannot use what its bounds do not give
+//# expect: error 1:28 `T` does not implement `Add(T)`
+fn add<T>(a: T, b: T): T { a + b }
+pub fn main() {}

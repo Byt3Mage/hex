@@ -7,7 +7,7 @@
 //!
 //! # How to add a trap
 //!
-//! Add a variant to `Trap` and a row to `TRAPS` with its code, the name
+//! Add a variant to `Trap`, an arm to `row` with its code, the name
 //! MIR text uses for it, and the message a host can show for it. Codes are
 //! part of the contract with hosts: never reuse or renumber one.
 
@@ -29,45 +29,52 @@ pub enum Trap {
     MissingKey,
 }
 
-#[rustfmt::skip]
-const TRAPS: &[(Trap, u8, &str, &str)] = &[
-    // trap               code  name in MIR text   message
-    (Trap::Overflow,      1,    "overflow",        "integer arithmetic overflowed"),
-    (Trap::NullUnwrap,    2,    "null_unwrap",     "`!` unwrapped `null`"),
-    (Trap::OutOfBounds,   3,    "out_of_bounds",   "an index or range was out of bounds"),
-    (Trap::CharBoundary,  4,    "char_boundary",   "a `str` was cut inside a character"),
-    (Trap::OutOfMemory,   5,    "out_of_memory",   "memory ran out"),
-    (Trap::StackOverflow, 6,    "stack_overflow",  "the stack overflowed"),
-    (Trap::MissingKey,    7,    "missing_key",     "a map was indexed with a key it does not hold"),
+/// Every trap, for looking one up by its code.
+pub const ALL: [Trap; 7] = [
+    Trap::Overflow,
+    Trap::NullUnwrap,
+    Trap::OutOfBounds,
+    Trap::CharBoundary,
+    Trap::OutOfMemory,
+    Trap::StackOverflow,
+    Trap::MissingKey,
 ];
 
 impl Trap {
     /// The code the trap raises.
     pub fn code(self) -> u8 {
-        row(self).1
+        row(self).0
     }
 
     /// The trap that raises `code`, if any.
     pub fn from_code(code: u64) -> Option<Trap> {
-        TRAPS.iter().find(|row| u64::from(row.1) == code).map(|row| row.0)
+        ALL.into_iter().find(|trap| u64::from(trap.code()) == code)
     }
 
     /// The trap's name in MIR text.
     pub fn name(self) -> &'static str {
-        row(self).2
+        row(self).1
     }
 
     /// What went wrong, for a host to show.
     pub fn message(self) -> &'static str {
-        row(self).3
+        row(self).2
     }
 }
 
-fn row(trap: Trap) -> &'static (Trap, u8, &'static str, &'static str) {
-    TRAPS
-        .iter()
-        .find(|row| row.0 == trap)
-        .expect("every trap has a row in TRAPS")
+/// The trap's code, its name in MIR text, and its message. Every trap is
+/// listed, so a new one cannot be added without them.
+#[rustfmt::skip]
+fn row(trap: Trap) -> (u8, &'static str, &'static str) {
+    match trap {
+        Trap::Overflow => (1, "overflow", "integer arithmetic overflowed"),
+        Trap::NullUnwrap => (2, "null_unwrap", "`!` unwrapped `null`"),
+        Trap::OutOfBounds => (3, "out_of_bounds", "an index or range was out of bounds"),
+        Trap::CharBoundary => (4, "char_boundary", "a `str` was cut inside a character"),
+        Trap::OutOfMemory => (5, "out_of_memory", "memory ran out"),
+        Trap::StackOverflow => (6, "stack_overflow", "the stack overflowed"),
+        Trap::MissingKey => (7, "missing_key", "a map was indexed with a key it does not hold"),
+    }
 }
 
 #[cfg(test)]
@@ -76,11 +83,12 @@ mod tests {
 
     #[test]
     fn codes_and_names_are_unique() {
-        for (i, (trap, code, name, _)) in TRAPS.iter().enumerate() {
-            for (other, other_code, other_name, _) in &TRAPS[(i + 1)..] {
+        for (i, trap) in ALL.iter().enumerate() {
+            assert_eq!(Trap::from_code(u64::from(trap.code())), Some(*trap));
+            for other in &ALL[(i + 1)..] {
                 assert_ne!(trap, other);
-                assert_ne!(code, other_code);
-                assert_ne!(name, other_name);
+                assert_ne!(trap.code(), other.code());
+                assert_ne!(trap.name(), other.name());
             }
         }
         assert_eq!(Trap::OutOfBounds.code(), 3);

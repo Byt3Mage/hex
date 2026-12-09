@@ -1,0 +1,13 @@
+//# case: a bound is the parameter's own type
+//# expect: output
+//> false true
+fn both<T: type(Add(T), Eq)>(a: T, b: T): bool { a == b }
+fn any_type<T: type>(x: T): T { x }
+pub fn main() { let a = any_type(true); @println("{both(1, 2)} {a}"); }
+
+//# case: an argument must meet every bound
+//# expect: error 4:25 `P` does not implement `Eq`
+struct P {}
+impl Add(P) for P { const Output: type = P; fn add(a: Self, b: P): P { a } }
+fn both<T: type(Add(T), Eq)>(a: T, b: T): bool { true }
+pub fn main() { let r = both(P {}, P {}); }

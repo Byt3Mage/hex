@@ -1,0 +1,12 @@
+//# case: unsized types are held behind references and raw pointers
+//# expect: output
+//> ok
+fn f(a: &str, b: &[int], c: &any, d: *raw str) {}
+pub fn main() { @println("ok"); }
+
+//# case: an unsized local is an error
+//# expect: error 2:9 `str` has no size, so it cannot be held by value
+fn f(s: &str) {
+    let x = *s;
+}
+pub fn main() {}

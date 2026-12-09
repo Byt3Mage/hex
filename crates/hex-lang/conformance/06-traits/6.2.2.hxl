@@ -1,0 +1,32 @@
+//# case: an impl head is a type constructor applied to distinct parameters
+//# expect: output
+//> list 2 pair 3 int 4
+trait Show { fn show(x: &Self): int; }
+struct Pair(A: type, B: type) { a: A, b: B }
+impl<T> Show for List(T) { fn show(x: &Self): int { x.len() } }
+impl<A, B> Show for Pair(A, B) { fn show(x: &Self): int { 3 } }
+impl Show for int { fn show(x: &Self): int { *x } }
+pub fn main() {
+    var l: List(int) = List::new(); l.push(1); l.push(2);
+    let p = Pair(int, bool) { a: 1, b: true };
+    @println("list {l.show()} pair {p.show()} int {4.show()}");
+}
+
+//# case: an impl head must not fix an argument
+//# expect: error 2:15 the type of an impl must be a type constructor applied to distinct parameters of the impl
+trait Show { fn show(x: &Self): int; }
+impl Show for List(int) { fn show(x: &Self): int { 0 } }
+pub fn main() {}
+
+//# case: an impl head must not repeat a parameter
+//# expect: error 3:18 the type of an impl must be a type constructor applied to distinct parameters of the impl
+trait Show { fn show(x: &Self): int; }
+struct Pair(A: type, B: type) { a: A, b: B }
+impl<T> Show for Pair(T, T) { fn show(x: &Self): int { 0 } }
+pub fn main() {}
+
+//# case: an impl parameter must be in the type or a whole trait argument
+//# expect: error 2:6 the impl parameter `T` must appear in the impl's type or be a whole argument of its trait
+struct V { n: int }
+impl<T> Mul(List(T)) for V { const Output: type = int; fn mul(a: Self, b: List(T)): int { 0 } }
+pub fn main() {}

@@ -1,0 +1,31 @@
+//# case: a bound on a trait gives its supertraits
+//# expect: output
+//> true false
+trait Named { fn name(x: &Self): &str; }
+trait Loud is type(Named) { fn shout(x: &Self): bool; }
+struct D {}
+impl Named for D { fn name(x: &Self): &str { "d" } }
+impl Loud for D { fn shout(x: &Self): bool { true } }
+fn both<T: type(Loud)>(x: &T): bool { x.shout() and (x.name() == "d") }
+fn eq_by_ord<T: type(Ord)>(a: &T, b: &T): bool { a == b }
+pub fn main() { @println("{both(&D {})} {eq_by_ord(&1, &2)}"); }
+
+//# case: supertraits may require each other
+//# expect: output
+//> 1 2
+trait A is type(B) { fn a(x: &Self): int; }
+trait B is type(A) { fn b(x: &Self): int; }
+struct S {}
+impl A for S { fn a(x: &Self): int { 1 } }
+impl B for S { fn b(x: &Self): int { 2 } }
+fn via_a<T: type(A)>(x: &T): int { x.b() }
+fn via_b<T: type(B)>(x: &T): int { x.a() }
+pub fn main() { let s = S {}; @println("{via_b(&s)} {via_a(&s)}"); }
+
+//# case: an implementor must implement the supertraits
+//# expect: error 4:15 `D` does not implement `Named`, which `Loud` requires
+trait Named { fn name(x: &Self): &str; }
+trait Loud is type(Named) { fn shout(x: &Self): bool; }
+struct D {}
+impl Loud for D { fn shout(x: &Self): bool { true } }
+pub fn main() {}

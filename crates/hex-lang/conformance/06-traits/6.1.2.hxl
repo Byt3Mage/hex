@@ -1,0 +1,125 @@
+//# case: associated constants, with and without defaults, read through T, S, and Self
+//# expect: output
+//> 2 10 3 10 13
+trait Sized2 {
+    const N: int;
+    const M: int = 10;
+    fn total(x: &Self): int { Self::N + Self::M }
+}
+struct A {}
+impl Sized2 for A { const N: int = 2; }
+struct B {}
+impl Sized2 for B { const N: int = 3; const M: int = 10; }
+fn n_of<T: type(Sized2)>(): int { T::N }
+pub fn main() { @println("{n_of<A>()} {A::M} {B::N} {n_of<A>() * 5} {B {}.total()}"); }
+
+//# case: an associated type names a type, with a default
+//# expect: output
+//> 4 8
+trait Holder {
+    const Item: type(Copy) = int;
+    fn make(x: &Self): Self::Item;
+}
+struct I {}
+impl Holder for I { fn make(x: &Self): Self::Item { 4 } }
+struct F {}
+impl Holder for F { const Item: type(Copy) = u8; fn make(x: &Self): u8 { 8 } }
+fn get<T: type(Holder)>(x: &T): T::Item { x.make() }
+pub fn main() { let a: int = get(&I {}); let b: u8 = get(&F {}); @println("{a} {b}"); }
+
+//# case: an inherent constant is found before a trait's
+//# expect: output
+//> 1 2
+trait K { const N: int; }
+struct S {}
+impl S { const N: int = 1; }
+impl K for S { const N: int = 2; }
+fn through<T: type(K)>(): int { T::N }
+pub fn main() { @println("{S::N} {through<S>()}"); }
+
+//# case: one name in two traits is an error
+//# expect: error 6:28 could be the constant of more than one trait
+trait K { const N: int; }
+trait L { const N: int; }
+struct S {}
+impl K for S { const N: int = 1; }
+impl L for S { const N: int = 2; }
+pub fn main() { @println("{S::N}"); }
+
+//# case: an associated type is a value at compile time
+//# expect: output
+//> true false
+trait Out { const Output: type; }
+struct S {}
+impl Out for S { const Output: type = S; }
+struct T2 {}
+impl Out for T2 { const Output: type = int; }
+fn same<T: type(Out)>(): bool { comptime { T::Output == T } }
+pub fn main() { @println("{same<S>()} {same<T2>()}"); }
+
+//# case: a parameter's associated type comes from the first bound that declares it
+//# expect: output
+//> 3
+trait First { const Item: type; fn first(x: &Self): Self::Item; }
+trait Second is type(First) { fn second(x: &Self): int; }
+struct S {}
+impl First for S { const Item: type = int; fn first(x: &Self): int { 3 } }
+impl Second for S { fn second(x: &Self): int { 0 } }
+fn take<T: type(Second)>(x: &T): T::Item { x.first() }
+pub fn main() { let v: int = take(&S {}); @println("{v}"); }
+
+//# case: a type's associated type comes from its one impl that declares it
+//# expect: output
+//> 6
+struct V { n: int }
+impl Mul(int) for V { const Output: type = int; fn mul(a: Self, b: int): int { a.n * b } }
+pub fn main() { let x: V::Output = V { n: 2 } * 3; @println("{x}"); }
+
+//# case: two impls that declare the associated type make it ambiguous
+//# expect: error 4:24 could be the associated type of more than one impl
+struct V { n: int }
+impl Mul(int) for V { const Output: type = int; fn mul(a: Self, b: int): int { a.n * b } }
+impl Mul(V) for V { const Output: type = V; fn mul(a: Self, b: V): V { V { n: a.n * b.n } } }
+pub fn main() { let x: V::Output = V { n: 2 } * 3; }
+
+//# case: a qualified path picks the trait and its arguments
+//# expect: output
+//> 6 4 1 0
+struct V { n: int }
+impl Mul(int) for V { const Output: type = int; fn mul(a: Self, b: int): int { a.n * b } }
+impl Mul(V) for V { const Output: type = V; fn mul(a: Self, b: V): V { V { n: a.n * b.n } } }
+trait K { const N: int; fn zero(): int; }
+trait L { const N: int; }
+struct S {}
+impl K for S { const N: int = 1; fn zero(): int { 0 } }
+impl L for S { const N: int = 2; }
+pub fn main() {
+    let x: (V as Mul(int))::Output = V { n: 2 } * 3;
+    let y: (V as Mul(V))::Output = V { n: 2 } * V { n: 2 };
+    @println("{x} {y.n} {(S as K)::N} {(S as K)::zero()}");
+}
+
+//# case: a qualified path needs the type to implement the trait
+//# expect: error 3:28 `S` does not implement `K`
+trait K { const N: int; }
+struct S {}
+pub fn main() { @println("{(S as K)::N}"); }
+
+//# case: a type's associated type comes from its inherent impls first, with the impl's arguments
+//# expect: output
+//> 1 2 3
+struct W(T: type) { x: T }
+impl<T: type> W(T) {
+    const Elem: type = T;
+    fn a(v: T): Self::Elem { v }
+    fn b(v: T): W(T)::Elem { v }
+}
+fn c(v: int): W(int)::Elem { v }
+pub fn main() { @println("{W(int)::a(1)} {W(int)::b(2)} {c(3)}"); }
+
+//# case: a constant of a generic impl needs the impl's arguments to be known
+//# expect: error 3:14 cannot infer a type here
+struct W(T: type) { x: T }
+impl<T: type> W(T) { const K: int = @sizeof(T); }
+fn f(x: [u8; W::K]): int { x.len() }
+pub fn main() {}

@@ -1,0 +1,23 @@
+//# case: references form to locals, fields, elements, and through other references
+//# expect: output
+//> 1 2 3 4
+struct P { a: int, arr: [int; 1] }
+const C: int = 4;
+pub fn main() { var x = 1; var p = P { a: 2, arr: [3] }; let r = &mut p; let a = &r.a; let e = &mut r.arr[0]; let c = &C; @println("{*&x} {*a} {*e} {*c}"); }
+
+//# case: static data gives only &T
+//# expect: error 2:30 cannot borrow `&mut` a constant: its value is immutable static data
+const C: int = 4;
+pub fn main() { let c = &mut C; }
+
+//# case: a reference to an expression that is not a place refers to a temporary
+//# expect: output
+//> 6 xyz
+pub fn main() {
+    let r = &mut 5;
+    *r += 1;
+    let s = &mut "abc";
+    *s = "xyz";
+    let t: &mut &str = s;
+    @println("{*r} {*t}");
+}

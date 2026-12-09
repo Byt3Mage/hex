@@ -1,0 +1,13 @@
+//# case: a T becomes a present ?T by coercion
+//# expect: output
+//> 3 null
+fn f(x: ?int): ?int { x }
+pub fn main() {
+    let a = f(3);
+    let b = f(null);
+    @println("{a!} {b:?}");
+}
+
+//# case: there is no Some
+//# expect: error 1:31 cannot find `Some`
+pub fn main() { let a: ?int = Some(3); }

@@ -1,0 +1,17 @@
+//# case: a trap ends the task where the check fails, and no user code runs after
+//# expect: trap 3
+//> before
+pub fn main() {
+    defer @println("deferred");
+    @println("before");
+    let a = [1, 2]; let i = 2;
+    let x = a[i];
+    @println("after {x}");
+}
+
+//# case: the same check traps the same way every time
+//# expect: trap 1
+//> 1
+//> 2
+fn bump(n: i8): i8 { n + 100 }
+pub fn main() { @println("1"); @println("2"); let a: i8 = 28; let b = bump(a); @println("{b}"); }

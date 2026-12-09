@@ -1,0 +1,4 @@
+//# case: closures capture copies; a captured reference shares the local
+//# expect: output
+//> 1 7
+pub fn main() { var x = 1; let copy = || x; let r = &mut x; let set = || { *r = 7; }; set(); @println("{copy()} {x}"); }

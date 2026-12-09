@@ -1,0 +1,20 @@
+//# case: Deref coerces references, and indexing, for, and methods look through it
+//# expect: output
+//> 3 20 60 3
+struct Wrap { items: [int; 3] }
+impl Deref for Wrap { const Target: type = [int]; fn deref(x: &Self): &[int] { &x.items } }
+impl DerefMut for Wrap { fn deref_mut(x: &mut Self): &mut [int] { &mut x.items } }
+fn count(s: &[int]): int { s.len() }
+pub fn main() {
+    var w = Wrap { items: [10, 20, 30] };
+    var sum = 0;
+    for x in &w { sum += *x; }
+    w[0] = 7;
+    @println("{count(&w)} {w[1]} {sum} {w.len()}");
+}
+
+//# case: a type without Deref does not coerce
+//# expect: error 3:66 expected `&[i64]`, found `&Wrap`
+struct Wrap { items: [int; 3] }
+fn count(s: &[int]): int { s.len() }
+pub fn main() { let w = Wrap { items: [1, 2, 3] }; let n = count(&w); }

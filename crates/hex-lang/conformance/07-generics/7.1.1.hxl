@@ -1,0 +1,17 @@
+//# case: angle parameters are inferred or given explicitly
+//# expect: output
+//> 2 2.5 1
+fn max<T: type(Ord)>(a: T, b: T): T { if a < b { b } else { a } }
+fn one<T: type(Copy)>(x: int): int { x }
+pub fn main() { @println("{max(1, 2)} {max<f32>(1.0, 2.5)} {one<bool>(1)}"); }
+
+//# case: an angle parameter that cannot be inferred
+//# expect: error 2:25 cannot infer a type here; add a type annotation
+fn one<T: type(Copy)>(x: int): int { x }
+pub fn main() { let a = one(1); }
+
+//# case: a parameter without a kind is a type
+//# expect: output
+//> true
+fn is_type<T>(): bool { comptime { @typeof(T) == type } }
+pub fn main() { @println("{is_type<int>()}"); }

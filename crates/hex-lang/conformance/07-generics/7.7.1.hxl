@@ -1,0 +1,17 @@
+//# case: builtins are written with @, and their plain names stay free
+//# expect: output
+//> 2 1 mine
+fn swap(a: int): &str { "mine" }
+pub fn main() { var a = 1; var b = 2; @swap(&mut a, &mut b); @println("{a} {b} {swap(0)}"); }
+
+//# case: a builtin's plain name is not bound
+//# expect: error 1:39 cannot find `swap` in this scope
+pub fn main() { var a = 1; var b = 2; swap(&mut a, &mut b); }
+
+//# case: a builtin is not a function value
+//# expect: error 1:32 expected `(`, found `;`
+pub fn main() { let f = @sizeof; }
+
+//# case: a builtin is checked as a call of its declaration
+//# expect: error 1:56 expected `&mut {integer}`, found `&mut bool`
+pub fn main() { var a = 1; let b = true; @swap(&mut a, &mut b); }

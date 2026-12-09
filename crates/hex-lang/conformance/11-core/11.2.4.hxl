@@ -1,0 +1,5 @@
+//# case: len counts bytes
+//# expect: output
+//> 0 1 2 3 4
+fn bytes(s: &str): int { String::from(s).len() }
+pub fn main() { let a = bytes("a"); let b = bytes("é"); let c = bytes("€"); let d = bytes("😀"); @println("{String::new().len()} {a} {b} {c} {d}"); }

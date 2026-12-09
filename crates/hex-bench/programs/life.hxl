@@ -1,0 +1,86 @@
+// Conway's Game of Life on a 64 by 32 grid whose edges wrap, for 200
+// generations, starting from a few gliders and blinkers. Measures loops,
+// calls, array indexing, and checked arithmetic.
+
+const WIDTH: int = 64;
+const HEIGHT: int = 32;
+const GENERATIONS: int = 200;
+
+struct Grid { cells: [bool; WIDTH * HEIGHT] }
+
+impl Grid {
+    fn empty(): Grid {
+        Grid { cells: [false; WIDTH * HEIGHT] }
+    }
+
+    fn alive(g: &Self, x: int, y: int): bool {
+        let col = (x + WIDTH) % WIDTH;
+        let row = (y + HEIGHT) % HEIGHT;
+        g.cells[(row * WIDTH) + col]
+    }
+
+    fn set(g: &mut Self, x: int, y: int) {
+        g.cells[(y * WIDTH) + x] = true;
+    }
+
+    fn neighbours(g: &Self, x: int, y: int): int {
+        var count = 0;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if ((dx != 0) or (dy != 0)) and g.alive(x + dx, y + dy) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn step(g: &Self): Grid {
+        var next = Grid::empty();
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let n = g.neighbours(x, y);
+                if (n == 3) or ((n == 2) and g.alive(x, y)) {
+                    next.set(x, y);
+                }
+            }
+        }
+        next
+    }
+
+    fn population(g: &Self): int {
+        var count = 0;
+        for cell in &g.cells {
+            if *cell {
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+/// Places a glider with its top left corner at (`x`, `y`).
+fn glider(g: &mut Grid, x: int, y: int) {
+    g.set(x + 1, y);
+    g.set(x + 2, y + 1);
+    g.set(x, y + 2);
+    g.set(x + 1, y + 2);
+    g.set(x + 2, y + 2);
+}
+
+pub fn main(): int {
+    var grid = Grid::empty();
+    glider(&mut grid, 0, 0);
+    glider(&mut grid, 20, 5);
+    glider(&mut grid, 40, 12);
+    grid.set(30, 20);
+    grid.set(31, 20);
+    grid.set(32, 20);
+    grid.set(50, 25);
+    grid.set(50, 26);
+    grid.set(50, 27);
+    for _ in 0..GENERATIONS {
+        grid = grid.step();
+    }
+    grid.population()
+}

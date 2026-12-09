@@ -1,0 +1,4 @@
+//# case: the double-bracket syntax is not an attribute list
+//# expect: error 1:3 expected identifier, found `[`
+#[[mine]] fn f() {}
+pub fn main() {}

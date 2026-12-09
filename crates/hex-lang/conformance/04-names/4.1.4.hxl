@@ -1,0 +1,32 @@
+//# case: files that do not end in .hxl are ignored
+//# expect: output
+//> ok
+pub fn main() { @println("ok"); }
+//# file: t/notes.txt
+this is not code
+//# file: t/notes.hxl.bak
+neither is this
+
+//# case: files beside the root file are not in the package
+//# expect: error 1:17 cannot find `other`
+pub fn main() { other::f(); }
+//# file: other.hxl
+pub fn f() {}
+
+//# case: a module file whose name is not an identifier is an error
+//# expect: error 1:1 `2d` cannot name a module
+pub fn main() {}
+//# file: t/2d.hxl
+pub fn f() {}
+
+//# case: a module file named after a keyword is an error
+//# expect: error 1:1 `match` cannot name a module
+pub fn main() {}
+//# file: t/match.hxl
+pub fn f() {}
+
+//# case: a module directory whose name is not an identifier is an error
+//# expect: error 1:1 `my-geo` cannot name a module
+pub fn main() {}
+//# file: t/my-geo/shapes.hxl
+pub fn f() {}

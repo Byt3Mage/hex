@@ -1,0 +1,27 @@
+//# case: arrays, slices, and types through Deref are indexed
+//# expect: output
+//> 1 2 3
+pub fn main() {
+    let a = [1, 2, 3];
+    let s: &[int] = &a;
+    var l: List(int) = List::new();
+    l.push(3);
+    @println("{a[0]} {s[1]} {l[0]}");
+}
+
+//# case: a negative index traps with code 3
+//# expect: trap 3
+pub fn main() { let a = [1, 2, 3]; let i = -1; let x = a[i]; }
+
+//# case: an index past the end traps with code 3
+//# expect: trap 3
+pub fn main() { let a = [1, 2, 3]; let s: &[int] = &a; let i = 3; let x = s[i]; }
+
+//# case: an index is an int
+//# expect: error 1:61 expected `i64`, found `u8`
+pub fn main() { let a = [1, 2, 3]; let i: u8 = 1; let x = a[i]; }
+
+//# case: a List is written through DerefMut
+//# expect: output
+//> 9
+pub fn main() { var l: List(int) = List::new(); l.push(1); l[0] = 9; @println("{l[0]}"); }

@@ -1,0 +1,9 @@
+//# case: unsafe code cannot reach past the program's memory
+//# expect: vm-trap memory-out-of-bounds
+//# comptime: unavailable
+pub fn main() {
+    var a: u64 = 0;
+    let p = unsafe { &mut a as *raw u64 };
+    let big = unsafe { p as *raw [u64; 1000000000] };
+    let v = unsafe { (*big)[999999999] };
+}

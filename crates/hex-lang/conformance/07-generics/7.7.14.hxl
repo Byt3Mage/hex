@@ -1,0 +1,10 @@
+//# case: @tagname names a union's variant or an enum's
+//# expect: output
+//> a c Green
+union U { a: int, c }
+enum Color { Red, Green }
+pub fn main() { let x = U { a: 1 }; let y = &U { c }; @println("{@tagname(x)} {@tagname(y)} {@tagname(Color::Green)}"); }
+
+//# case: @tagname needs a union or plain enum
+//# expect: error 1:34 `@tagname` needs a union or a plain enum, not `{float}`
+pub fn main() { let t = @tagname(1.5); }

@@ -1,0 +1,17 @@
+//# case: `raw` is only part of `*raw T`
+//# expect: error 1:21 expected pattern, found `raw`
+pub fn main() { let raw = 1; }
+
+//# case: `static` is reserved
+//# expect: error 1:21 expected pattern, found `static`
+pub fn main() { let static = 1; }
+
+//# case: `*raw T` is a raw pointer type
+//# comptime: unavailable
+//# expect: output
+//> ok
+pub fn main() {
+    var x = 1;
+    unsafe { let p: *raw int = &mut x as *raw int; }
+    @println("ok");
+}

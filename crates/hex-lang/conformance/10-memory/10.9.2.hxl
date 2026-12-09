@@ -1,0 +1,9 @@
+//# case: raw pointers are Copy and used only inside unsafe
+//# expect: output
+//> 2
+//# comptime: unavailable
+pub fn main() { var a = 1; let p = unsafe { &mut a as *raw int }; let q = p; unsafe { *q = 2; } @println("{a}"); }
+
+//# case: dereferencing a raw pointer needs unsafe
+//# expect: error 1:75 dereferencing a raw pointer needs an `unsafe` block
+pub fn main() { var a = 1; let p = unsafe { &mut a as *raw int }; let v = *p; }

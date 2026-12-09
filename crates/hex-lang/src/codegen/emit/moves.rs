@@ -64,15 +64,20 @@ impl FnGen<'_, '_> {
     /// Loads a value laid out by `repr` from `base + offset` into registers
     /// from `dst`.
     pub fn load_repr(&mut self, repr: &Rc<Repr>, dst: u8, base: u8, offset: u64) {
+        // A representation nests as deep as its type.
+        crate::stack::deep(|| self.load_repr_parts(repr, dst, base, offset))
+    }
+
+    fn load_repr_parts(&mut self, repr: &Rc<Repr>, dst: u8, base: u8, offset: u64) {
         match repr.as_ref() {
             Repr::Zero => {}
             Repr::Scalar { scalar, .. } => self.load_scalar(*scalar, dst, base, offset),
-            Repr::Parts(parts) => {
+            Repr::Parts { parts, .. } => {
                 for part in parts.iter() {
                     self.load_repr(&part.repr, dst + part.reg, base, offset + part.offset);
                 }
             }
-            Repr::Union { tag_at, payload_at, variants } => {
+            Repr::Union { tag_at, payload_at, variants, .. } => {
                 let (tag_base, tag_off) = self.reach_offset(base, offset + tag_at);
                 self.asm.op(load32u(dst, tag_base, tag_off));
                 self.switch_variants(dst, variants, |f, variant| {
@@ -86,15 +91,20 @@ impl FnGen<'_, '_> {
     /// Stores a value laid out by `repr` from registers at `src` to
     /// `base + offset`.
     pub fn store_repr(&mut self, repr: &Rc<Repr>, src: u8, base: u8, offset: u64) {
+        // A representation nests as deep as its type.
+        crate::stack::deep(|| self.store_repr_parts(repr, src, base, offset))
+    }
+
+    fn store_repr_parts(&mut self, repr: &Rc<Repr>, src: u8, base: u8, offset: u64) {
         match repr.as_ref() {
             Repr::Zero => {}
             Repr::Scalar { scalar, .. } => self.store_scalar(*scalar, src, base, offset),
-            Repr::Parts(parts) => {
+            Repr::Parts { parts, .. } => {
                 for part in parts.iter() {
                     self.store_repr(&part.repr, src + part.reg, base, offset + part.offset);
                 }
             }
-            Repr::Union { tag_at, payload_at, variants } => {
+            Repr::Union { tag_at, payload_at, variants, .. } => {
                 let (tag_base, tag_off) = self.reach_offset(base, offset + tag_at);
                 self.asm.op(store32(tag_base, tag_off, src));
                 self.switch_variants(src, variants, |f, variant| {
@@ -178,7 +188,7 @@ impl FnGen<'_, '_> {
         self.asm.op(load(marking, zero, ADDR_MARKING));
         let skip = self.asm.label();
         self.asm.branch(Opcode::JEQ, marking, zero, skip);
-        let barrier = self.g.core_fn("gc_barrier_range");
+        let barrier = self.g.core_fn(self.g.db.lang.gc_barrier_range);
         let barrier = self.g.function(barrier);
         let window = self.regs(2);
         if offset == 0 {
@@ -200,7 +210,7 @@ impl FnGen<'_, '_> {
         self.asm.op(load(marking, zero, ADDR_MARKING));
         let skip = self.asm.label();
         self.asm.branch(Opcode::JEQ, marking, zero, skip);
-        let barrier = self.g.core_fn("gc_barrier_range");
+        let barrier = self.g.core_fn(self.g.db.lang.gc_barrier_range);
         let barrier = self.g.function(barrier);
         let window = self.regs(2);
         self.asm.op(copy(window, start));

@@ -1,0 +1,28 @@
+//# case: a false predicate is an error at the call, naming the values
+//# expect: error 2:25 `where N % 2 == 0` does not hold for N = 3
+fn half(comptime N: int): int where N % 2 == 0 { N / 2 }
+pub fn main() { let a = half(3); }
+
+//# case: a struct type written with its arguments
+//# expect: error 2:24 `where N % 2 == 0` does not hold for N = 3
+struct Even(N: int) where N % 2 == 0 { v: [int; N] }
+pub fn main() { let e: Even(3) = Even(3) { v: [1, 2, 3] }; }
+
+//# case: a function value
+//# expect: error 2:39 `where @sizeof(T) == 1` does not hold for T = i64
+fn sized<T>(x: T): int where @sizeof(T) == 1 { 1 }
+pub fn main() { let f: fn(int): int = sized; }
+
+//# case: a use of an impl's function
+//# expect: error 3:50 `where @sizeof(T) == 1` does not hold for T = i64
+struct W(T: type) { v: T }
+impl<T> W(T) where @sizeof(T) == 1 { fn get(w: &Self): int { 1 } }
+pub fn main() { let w = W(int) { v: 1 }; let r = w.get(); }
+
+//# case: a predicate that holds for every use
+//# expect: output
+//> 2 1
+fn half(comptime N: int): int where N % 2 == 0 { N / 2 }
+struct W(T: type) { v: T }
+impl<T> W(T) where @sizeof(T) == 1 { fn get(w: &Self): int { 1 } }
+pub fn main() { let w = W(u8) { v: 1 }; @println("{half(4)} {w.get()}"); }

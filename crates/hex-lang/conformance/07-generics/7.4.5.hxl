@@ -1,0 +1,36 @@
+//# case: an equality fact makes two associated types one
+//# expect: output
+//> 3
+struct Up { at: int, end: int }
+impl Iterator for Up {
+    const Item: type = int;
+    fn next(it: &mut Self): ?int { if it.at == it.end { null } else { it.at += 1; it.at } }
+}
+fn first_of<A: type(Iterator), B: type(Iterator)>(a: A, b: B): ?A::Item where B::Item == A::Item {
+    var b = b;
+    b.next()
+}
+pub fn main() { @println("{first_of(Up { at: 0, end: 1 }, Up { at: 2, end: 3 })!}"); }
+
+//# case: without the fact the types differ
+//# expect: error 3:5 expected `?A::Item`, found `?B::Item`
+fn first_of<A: type(Iterator), B: type(Iterator)>(a: A, b: B): ?A::Item {
+    var b = b;
+    b.next()
+}
+pub fn main() {}
+
+//# case: a call names a false equality
+//# expect: error 12:25 `where B::Item == A::Item` does not hold: `bool` is not `i64`
+struct Up { at: int, end: int }
+impl Iterator for Up {
+    const Item: type = int;
+    fn next(it: &mut Self): ?int { null }
+}
+struct Flags {}
+impl Iterator for Flags {
+    const Item: type = bool;
+    fn next(it: &mut Self): ?bool { null }
+}
+fn first_of<A: type(Iterator), B: type(Iterator)>(a: A, b: B): ?A::Item where B::Item == A::Item { null }
+pub fn main() { let r = first_of(Up { at: 0, end: 1 }, Flags {}); }

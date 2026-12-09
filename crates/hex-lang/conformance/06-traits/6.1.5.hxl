@@ -1,0 +1,14 @@
+//# case: a trait's where holds for the arguments it is used with
+//# expect: output
+//> 1
+trait Small(T: type) where @sizeof(T) <= 8 { fn one(x: &Self): int; }
+struct S {}
+impl Small(u8) for S { fn one(x: &Self): int { 1 } }
+pub fn main() { let s = S {}; @println("{s.one()}"); }
+
+//# case: a trait's where fails for some arguments
+//# expect: error 4:42 `where @sizeof(T) <= 8` does not hold for T = [u8; 16], Self = S
+trait Small(T: type) where @sizeof(T) <= 8 { fn one(x: &Self): int; }
+struct S {}
+impl Small([u8; 16]) for S { fn one(x: &Self): int { 1 } }
+pub fn main() { let s = S {}; @println("{s.one()}"); }

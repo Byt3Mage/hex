@@ -35,6 +35,7 @@ pub fn stores(which: Intrinsic) -> &'static [usize] {
         | Intrinsic::AnyTypeInfo
         | Intrinsic::AnyRef
         | Intrinsic::AnyMut
+        | Intrinsic::Same
         | Intrinsic::AllocN
         | Intrinsic::Read
         | Intrinsic::Bitcast

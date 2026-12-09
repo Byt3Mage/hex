@@ -1,0 +1,5 @@
+//# case: matching binds Copy payloads by copy, even through a reference
+//# expect: output
+//> 1 1
+union U { a: int, b: bool }
+pub fn main() { var u = U { a: 1 }; let r = &u; let v = match r { .{ a: x } => x, _ => 0 }; u = U { b: true }; @println("{v} {v}"); }

@@ -1,0 +1,12 @@
+//# case: prefix minus and tilde call Neg and BitNot
+//# expect: output
+//> -2 flipped
+struct V { n: int }
+impl Neg for V { const Output: type = int; fn neg(a: Self): int { 0 - a.n } }
+impl BitNot for V { const Output: type = &str; fn bit_not(a: Self): &str { "flipped" } }
+pub fn main() { let v = V { n: 2 }; @println("{-v} {~v}"); }
+
+//# case: prefix minus needs Neg
+//# expect: error 2:25 `V` does not implement `Neg`
+struct V { n: int }
+pub fn main() { let x = -V { n: 2 }; }

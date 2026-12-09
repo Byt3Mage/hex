@@ -1,0 +1,4 @@
+//# case: clear removes every entry
+//# expect: output
+//> 0 {} 1
+pub fn main() { var m: Map(int, int) = Map::new(); for i in 0..20 { m.insert(i, i); } m.clear(); @print("{m.len()} {m:?} "); m.insert(5, 5); @println("{m.len()}"); }

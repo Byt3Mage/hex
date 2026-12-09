@@ -1,0 +1,12 @@
+//# case: a map is iterated by reference, giving key and value
+//# expect: output
+//> 3 60 120
+pub fn main() {
+    var m: Map(int, int) = Map::new();
+    m.insert(0, 10); m.insert(1, 20); m.insert(2, 30);
+    var ks = 0; var vs = 0;
+    for .{ k, v } in &m { ks += *k; vs += *v; }
+    for .{ k, v } in &mut m { *v *= 2; }
+    var doubled = 0; for e in m.iter() { doubled += *e.1; }
+    @println("{ks} {vs} {doubled}");
+}

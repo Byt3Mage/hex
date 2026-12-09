@@ -1,0 +1,8 @@
+//# case: an item in a block is local to it
+//# expect: output
+//> 3
+pub fn main() { let v = { fn three(): int { 3 } three() }; @println("{v}"); }
+
+//# case: the item is not seen outside the block
+//# expect: error 1:51 cannot find `three` in this scope
+pub fn main() { { fn three(): int { 3 } } let v = three(); }

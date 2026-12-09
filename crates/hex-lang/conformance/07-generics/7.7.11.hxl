@@ -1,0 +1,24 @@
+//# case: @field reads a field named at compile time, as a place
+//# expect: output
+//> 1 5 true
+struct P { a: int, b: int }
+union U { n: int, f: bool }
+pub fn main() {
+    var p = P { a: 1, b: 2 };
+    let r = &mut p;
+    @field(r, "b") = 5;
+    let u = U { n: 3 };
+    let f: ?bool = @field(u, "f");
+    let a = @field(p, "a");
+    @println("{a} {p.b} {f == null}");
+}
+
+//# case: the name must be a field
+//# expect: error 2:45 no field `z` on `P`
+struct P { a: int }
+pub fn main() { let p = P { a: 1 }; let x = @field(p, "z"); }
+
+//# case: the name must be known at compile time
+//# expect: error 2:68 `n` is known only at run time, but this is computed at compile time
+struct P { a: int }
+pub fn main() { let p = P { a: 1 }; let n = "a"; let x = @field(p, n); }

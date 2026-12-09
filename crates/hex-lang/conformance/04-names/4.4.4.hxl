@@ -1,0 +1,46 @@
+//# case: items in a block are visible throughout it
+//# expect: output
+//> 4
+pub fn main() {
+    let v = later();
+    fn later(): int { 4 }
+    @println("{v}");
+}
+
+//# case: a binding is visible after its statement and may shadow
+//# expect: output
+//> 2
+pub fn main() {
+    let a = 1;
+    let a = a + 1;
+    @println("{a}");
+}
+
+//# case: a binding is not visible in its own initializer
+//# expect: error 2:13 cannot find `a` in this scope
+pub fn main() {
+    let a = a;
+}
+
+//# case: a nested item cannot see the function's locals
+//# expect: error 3:19 cannot find `x` in this scope
+pub fn main() {
+    let x = 1;
+    fn f(): int { x }
+}
+
+//# case: a nested item cannot see the function's generic parameters
+//# expect: error 2:13 cannot find `T` in this scope
+fn outer<T>(x: T) {
+    fn f(y: T) {}
+}
+pub fn main() {}
+
+//# case: closures capture
+//# expect: output
+//> 3
+pub fn main() {
+    let x = 2;
+    let f = || x + 1;
+    @println("{f()}");
+}

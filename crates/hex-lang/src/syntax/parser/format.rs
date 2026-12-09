@@ -25,9 +25,14 @@
 //! it reads the same in both. Text between pieces keeps its escapes until
 //! it is decoded with the rest of the literal's rules.
 
-use super::{ParseErrorKind, Parser, primary::unescape};
+use super::{ParseErrorKind, Parser};
 use crate::{
-    syntax::{ast::*, lexer, span::Span, token::Token},
+    syntax::{
+        ast::*,
+        lexer::{self, LexErrorKind},
+        span::Span,
+        token::Token,
+    },
     tt,
 };
 
@@ -128,14 +133,19 @@ fn parse_spec(text: &str) -> Option<Spec> {
     spec.plus = flag(&mut at, '+');
     spec.alternate = flag(&mut at, '#');
     spec.zero = flag(&mut at, '0');
-    let number = |at: &mut usize| -> Option<u64> {
+    // Decimal digits at `at`: none, or their value, or `Err` when it does
+    // not fit a `u64`.
+    let number = |at: &mut usize| -> Result<Option<u64>, ()> {
         let digits: String = chars[*at..].iter().take_while(|c| c.is_ascii_digit()).collect();
         *at += digits.len();
-        if digits.is_empty() { None } else { digits.parse().ok() }
+        match digits.is_empty() {
+            true => Ok(None),
+            false => digits.parse().map(Some).map_err(|_| ()),
+        }
     };
-    spec.width = number(&mut at).unwrap_or(0);
+    spec.width = number(&mut at).ok()?.unwrap_or(0);
     if flag(&mut at, '.') {
-        spec.precision = Some(number(&mut at)?);
+        spec.precision = Some(number(&mut at).ok()??);
     }
     if let Some(&(_, kind, method)) = chars.get(at).and_then(|c| KINDS.iter().find(|(k, _, _)| k == c)) {
         spec.kind = kind;
@@ -168,6 +178,8 @@ impl<'a> Parser<'a> {
             return self.new_expr(ExprKind::Error, self.span_from(start));
         }
         self.advance();
+        // The argument list may end with a comma, as every list may.
+        self.advance_if(tt![,]);
         self.expect(tt![')']);
         let span = self.span_from(start);
 
@@ -179,7 +191,13 @@ impl<'a> Parser<'a> {
         let make = Ident { name: self.interner.intern("formatter"), span };
         let value = self.new_expr(ExprKind::Builtin { name: make, args }, span);
         let pat = self.new_pat(PatKind::Bind { name: fmt, mutable: true }, span);
-        let kind = StmtKind::Let { mutable: true, pat, ty: None, value: Some(value) };
+        let kind = StmtKind::Let {
+            mutable: true,
+            pat,
+            ty: None,
+            value: Some(value),
+            otherwise: None,
+        };
         stmts.push(self.new_stmt(kind, span));
 
         // The literal's body, between its quotes, and where it starts.
@@ -252,7 +270,13 @@ impl<'a> Parser<'a> {
         if text.is_empty() {
             return;
         }
-        let value = unescape(text);
+        // The text is part of a literal the lexer accepted.
+        let Some(value) = lexer::unescape(text) else {
+            let what = "a run of a format string holds an escape its literal did not";
+            self.error(ParseErrorKind::Internal { what }, span);
+            text.clear();
+            return;
+        };
         text.clear();
         let value = self.interner.intern(&value);
         let lit = self.new_expr(ExprKind::Lit(Lit::Str(value)), span);
@@ -342,15 +366,23 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses the expression at `span`, part of a string literal, as if it
-    /// stood alone: its tokens replace the parser's while it is read.
+    /// stood alone: its tokens and literals replace the parser's while it
+    /// is read. Tokens it splits are its own, so they leave the split log
+    /// with it, and a rewind of the file's tokens never touches them.
     fn piece_expr(&mut self, span: Span) -> Option<ExprId> {
-        let lexed = match lexer::tokenize(self.text(span)) {
-            Ok(lexed) => lexed,
-            Err(_) => return None,
+        // Part of a file the lexer accepted, so never too large.
+        let Ok(lexed) = lexer::tokenize(self.text(span)) else {
+            let what = "a format piece is larger than the file holding it";
+            self.error(ParseErrorKind::Internal { what }, span);
+            return None;
         };
         let shift = |s: Span| Span::new(s.start + span.start, s.end + span.start);
         for error in &lexed.errors {
-            self.error(ParseErrorKind::InFormatPiece(error.kind), shift(error.span));
+            let kind = match error.kind {
+                LexErrorKind::Internal { what } => ParseErrorKind::Internal { what },
+                kind => ParseErrorKind::InFormatPiece(kind),
+            };
+            self.error(kind, shift(error.span));
         }
         let tokens: Vec<Token> = lexed
             .tokens
@@ -358,18 +390,26 @@ impl<'a> Parser<'a> {
             .filter(|token| token.kind != tt![doc_comment])
             .map(|token| Token { kind: token.kind, span: shift(token.span) })
             .collect();
+        let literals = lexed
+            .literals
+            .into_iter()
+            .map(|(start, value)| (start + span.start, value))
+            .collect();
         let saved_tokens = std::mem::replace(&mut self.tokens, tokens);
+        let saved_literals = std::mem::replace(&mut self.literals, literals);
         let saved_docs = std::mem::take(&mut self.doc_at);
-        let (saved_pos, saved_end) = (self.pos, self.last_end);
+        let (saved_pos, saved_end, saved_splits) = (self.pos, self.last_end, self.split_log.len());
         self.pos = 0;
         let expr = self.expr();
         if !self.at(tt![eof]) {
             self.error_expected("`:` or `}`");
         }
         self.tokens = saved_tokens;
+        self.literals = saved_literals;
         self.doc_at = saved_docs;
         self.pos = saved_pos;
         self.last_end = saved_end;
+        self.split_log.truncate(saved_splits);
         Some(expr)
     }
 

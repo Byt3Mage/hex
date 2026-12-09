@@ -1,0 +1,4 @@
+//# case: enumerate counts from 0
+//# expect: output
+//> 0:a 1:b 2:c
+pub fn main() { for .{ i, c } in "abc".chars().enumerate() { @print("{i}:{c}"); if i < 2 { @print(" "); } } @println(""); }

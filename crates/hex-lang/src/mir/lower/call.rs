@@ -15,7 +15,7 @@ use super::{Lowerer, ops::Op};
 use crate::{
     mir::{
         compare,
-        instance::{Instance, Item},
+        instance::Item,
         operand::{Const, Operand},
         place::{Place, Proj},
         resolve::{self, Resolved},
@@ -65,11 +65,13 @@ impl Lowerer<'_> {
                 let env = compare::borrow(&mut self.b, self.db, place, ty);
                 let mut operands = vec![env];
                 operands.extend(self.arguments(args));
-                let body = self.closure_instance(ty);
-                self.b.assign(*dest, Rvalue::Call(Callee::Fn(body), operands.into()));
+                match self.closure_instance(ty) {
+                    Some(body) => self.b.assign(*dest, Rvalue::Call(Callee::Fn(body), operands.into())),
+                    None => self.abstract_into(dest, operands),
+                }
             }
             // Calling borrows the callee, as `Call::call(f: &Self, ..)` does,
-            // so even a callee whose declared type is a move-only `F` is
+            // so even a callee whose type is a move-only `F` is
             // only read; a function value itself is always copyable.
             TyKind::Fn { .. } => {
                 let function = match self.is_place(callee) {
@@ -85,44 +87,44 @@ impl Lowerer<'_> {
     }
 
     /// The body instance of a closure of type `ty`, with the generic
-    /// arguments of the function that holds it.
-    pub(super) fn closure_instance(&mut self, ty: TyId) -> crate::mir::InstanceId {
+    /// arguments of the function that holds it, which only an instance
+    /// knows.
+    pub(super) fn closure_instance(&mut self, ty: TyId) -> Option<crate::mir::InstanceId> {
         let TyKind::Closure { id, args, .. } = self.db.types.kind(ty) else {
             unreachable!("a closure body belongs to a closure type")
         };
-        self.db.instances.intern(Instance { item: Item::Closure(id), args })
+        self.instance(Item::Closure(id), args)
     }
 
-    /// Writes the result of calling `how` with `operands` to `dest`.
+    /// Writes the result of calling `how` with `operands` to `dest`. Only
+    /// an instance knows which body a call runs.
     fn callee_into(&mut self, dest: &Place, how: &ThirCallee, operands: Vec<Operand>) {
-        match how {
+        let (resolved, def) = match how {
             ThirCallee::Fn { def, args } => {
                 let args = self.mono_args(*args);
-                let resolved = resolve::function(self.db, *def, args);
-                self.resolved_into(dest, resolved, operands, *def);
+                (resolve::function(self.db, *def, args), *def)
             }
-            ThirCallee::Trait { method, .. } => {
-                let resolved = self.trait_resolved(how);
-                self.resolved_into(dest, resolved, operands, *method);
+            ThirCallee::Trait { method, self_ty, trait_args, args } => {
+                let self_ty = self.mono(*self_ty);
+                let (trait_args, args) = (self.mono_args(*trait_args), self.mono_args(*args));
+                (
+                    resolve::trait_method(self.db, *method, self_ty, trait_args, args),
+                    *method,
+                )
             }
             ThirCallee::Intrinsic { which, args } => {
                 let args = self.mono_args(*args);
-                self.intrinsic_into(dest, *which, args, operands)
+                return self.intrinsic_into(dest, *which, args, operands);
             }
             ThirCallee::Primitive | ThirCallee::Dynamic { .. } => {
-                unreachable!("{how:?} is handled where the call is lowered")
+                self.unknown("a primitive or dynamic call reached the general call");
+                return self.abstract_into(dest, operands);
             }
-        }
-    }
-
-    /// The body a recorded trait-method call runs.
-    fn trait_resolved(&mut self, how: &ThirCallee) -> Resolved {
-        let ThirCallee::Trait { method, self_ty, trait_args, args } = how else {
-            unreachable!("only trait calls are resolved")
         };
-        let self_ty = self.mono(*self_ty);
-        let (trait_args, args) = (self.mono_args(*trait_args), self.mono_args(*args));
-        resolve::trait_method(self.db, *method, self_ty, trait_args, args)
+        match self.known(resolved) {
+            Some(resolved) => self.resolved_into(dest, resolved, operands, def),
+            None => self.abstract_into(dest, operands),
+        }
     }
 
     /// Writes the result of a resolved call of `method` to `dest`.
@@ -157,10 +159,13 @@ impl Lowerer<'_> {
                 };
                 let [a, b]: [Operand; 2] = operands.try_into().expect("`eq` and `cmp` take two operands");
                 let value = match trait_name.as_deref() {
-                    Some("Eq") => compare::equal(&mut self.b, self.db, to, a, b),
-                    _ => compare::order(&mut self.b, self.db, to, a, b),
+                    Some("Eq") => compare::equal(&mut self.b, self.db, to, a.clone(), b.clone()),
+                    _ => compare::order(&mut self.b, self.db, to, a.clone(), b.clone()),
                 };
-                self.b.assign(*dest, Rvalue::Use(value));
+                match self.known(value) {
+                    Some(value) => self.b.assign(*dest, Rvalue::Use(value)),
+                    None => self.abstract_into(dest, vec![a, b]),
+                }
             }
             Some("Call") => {
                 let [function, tuple]: [Operand; 2] = operands.try_into().expect("`call` takes the callee and a tuple");
@@ -179,8 +184,10 @@ impl Lowerer<'_> {
                 match self.db.types.kind(to) {
                     TyKind::Closure { .. } => {
                         args.insert(0, function);
-                        let body = self.closure_instance(to);
-                        self.b.assign(*dest, Rvalue::Call(Callee::Fn(body), args.into()));
+                        match self.closure_instance(to) {
+                            Some(body) => self.b.assign(*dest, Rvalue::Call(Callee::Fn(body), args.into())),
+                            None => self.abstract_into(dest, args),
+                        }
                     }
                     _ => {
                         let place = *function.place().expect("a reference operand reads a place");
@@ -193,7 +200,10 @@ impl Lowerer<'_> {
                 let op = self.builtin_op(method);
                 self.primitive_into(dest, op, first_ty, operands);
             }
-            None => unreachable!("built-in implementations are of core traits"),
+            None => {
+                self.unknown("a built-in implementation is not of a core trait");
+                self.abstract_into(dest, operands);
+            }
         }
     }
 
@@ -235,6 +245,12 @@ impl Lowerer<'_> {
         let value = match (intrinsic_ops::op(which), operands.as_slice(), ty_arg) {
             (IntrinsicOp::Binary(op), [a, b], _) => Rvalue::Binary(op, a.clone(), b.clone()),
             (IntrinsicOp::Unary(op), [a], _) => Rvalue::Unary(op, a.clone()),
+            // What describes a type is known only for a concrete type.
+            (
+                IntrinsicOp::TypeInfo | IntrinsicOp::TypeName | IntrinsicOp::SizeOf | IntrinsicOp::AlignOf,
+                [],
+                Some(ty),
+            ) if !self.concrete(ty) => Rvalue::Abstract(Box::new([])),
             (IntrinsicOp::TypeInfo, [], Some(ty)) => {
                 let viewer = Viewer::Module(self.db.def(self.owner).module);
                 Rvalue::Use(Operand::Const(Const::TypeInfo { ty, viewer }))
@@ -244,8 +260,19 @@ impl Lowerer<'_> {
                 Rvalue::Use(Operand::Const(Const::Str(self.db.interner.intern(&name))))
             }
             (IntrinsicOp::SizeOf, [], Some(ty)) => {
+                // A size past the limit is refused before a body is lowered
+                // (`mir::sized`).
                 let size = self.db.layout(ty).size;
-                Rvalue::Use(crate::mir::builder::Builder::int(self.db, size as i64))
+                match i64::try_from(size) {
+                    Ok(size) => Rvalue::Use(crate::mir::builder::Builder::int(self.db, size)),
+                    Err(_) => {
+                        let what = "a size past the limit is lowered";
+                        let reported = self
+                            .db
+                            .internal_error(crate::diagnostics::Diagnostic::internal(None, what));
+                        return self.reached_error(reported);
+                    }
+                }
             }
             (IntrinsicOp::AlignOf, [], Some(ty)) => {
                 let align = self.db.layout(ty).align;
@@ -273,33 +300,40 @@ impl Lowerer<'_> {
     // ---------------------------------------------------------------------
     // Functions as values
 
-    /// A function or trait method used as a value of `fn` type. A function
-    /// the compiler supplies, such as `List::len` or `Add::add` on `int`,
-    /// gets a body that performs the operation on its arguments (see
-    /// `Lowerer::supplied_body`), so it can be a value like any other.
-    pub(super) fn function_value(&mut self, callee: &ThirCallee) -> Operand {
+    /// A function or trait method used as a value of `fn` type, which only
+    /// an instance knows. A function the compiler supplies, such as
+    /// `List::len` or `Add::add` on `int`, gets a body that performs the
+    /// operation on its arguments (see `Lowerer::supplied_body`), so it
+    /// can be a value like any other.
+    pub(super) fn function_value(&mut self, callee: &ThirCallee) -> Option<Operand> {
         let id = match callee {
             ThirCallee::Fn { def, args } => {
                 let args = self.mono_args(*args);
-                self.db.instances.intern(Instance { item: Item::Def(*def), args })
+                self.instance(Item::Def(*def), args)
             }
             ThirCallee::Intrinsic { which, args } => {
                 let def = resolve::intrinsic_fn(self.db, *which);
                 let args = self.mono_args(*args);
-                self.db.instances.intern(Instance { item: Item::Def(def), args })
+                self.instance(Item::Def(def), args)
             }
-            ThirCallee::Trait { method, self_ty, trait_args, args } => match self.trait_resolved(callee) {
-                Resolved::Fn(id) | Resolved::Intrinsic(_, id) => id,
-                // The trait's own declaration, instantiated for the type.
-                Resolved::Builtin => {
-                    let self_ty = self.mono(*self_ty);
-                    let (trait_args, own) = (self.mono_args(*trait_args), self.mono_args(*args));
-                    let args = self.db.types.join(trait_args, Some(Arg::Ty(self_ty)), own);
-                    self.db.instances.intern(Instance { item: Item::Def(*method), args })
+            ThirCallee::Trait { method, self_ty, trait_args, args } => {
+                let self_ty = self.mono(*self_ty);
+                let (trait_args, own) = (self.mono_args(*trait_args), self.mono_args(*args));
+                let resolved = resolve::trait_method(self.db, *method, self_ty, trait_args, own);
+                match self.known(resolved)? {
+                    Resolved::Fn(id) | Resolved::Intrinsic(_, id) => Some(id),
+                    // The trait's own declaration, instantiated for the type.
+                    Resolved::Builtin => {
+                        let args = self.db.types.join(trait_args, Some(Arg::Ty(self_ty)), own);
+                        self.instance(Item::Def(*method), args)
+                    }
                 }
-            },
-            other => unreachable!("{other:?} is only ever called"),
-        };
-        Operand::Const(Const::Fn(id))
+            }
+            ThirCallee::Primitive | ThirCallee::Dynamic { .. } => {
+                self.unknown("a primitive or dynamic callee is used as a value");
+                None
+            }
+        }?;
+        Some(Operand::Const(Const::Fn(id)))
     }
 }

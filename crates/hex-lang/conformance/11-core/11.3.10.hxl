@@ -1,0 +1,4 @@
+//# case: width counts characters, not bytes
+//# expect: output
+//> [hé  ] [€€ ] [abcdef]
+pub fn main() { let a = "hé"; let b = "€€"; let c = "abcdef"; @println("[{a:4}] [{b:3}] [{c:3}]"); }

@@ -1,0 +1,9 @@
+//# case: float operations never trap
+//# expect: output
+//> inf -inf true
+pub fn main() {
+    let z: f64 = 0.0;
+    let one: f64 = 1.0;
+    let n = z / z;
+    @println("{one / z} {-one / z} {n != n}");
+}

@@ -1,0 +1,18 @@
+//# case: optionals, List, and String are Empty
+//# expect: output
+//> 1 true 2 0 3 0
+pub fn main() {
+    var o: ?int = 1;
+    let a = @take(&mut o);
+    var l: List(int) = List::new();
+    l.push(1); l.push(2);
+    let m = @take(&mut l);
+    var s = String::new();
+    s.push_str("abc");
+    let t = @take(&mut s);
+    @println("{a!} {o == null} {m.len()} {l.len()} {t.len()} {s.len()}");
+}
+
+//# case: an integer is not Empty
+//# expect: error 1:36 `i64` does not implement `Empty`
+pub fn main() { var n = 1; let a = @take(&mut n); }

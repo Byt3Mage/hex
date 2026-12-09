@@ -1,0 +1,12 @@
+//# case: a type is a compile-time value of type `type`
+//# expect: output
+//> 4
+const T: type = i32;
+fn pick(comptime b: bool): type { if b { T } else { i8 } }
+pub fn main() { @println("{@sizeof(pick(true))}"); }
+
+//# case: a type is not a run-time value
+//# expect: error 2:13 `i32` is a type, which cannot be used as a value here
+pub fn main() {
+    let t = i32;
+}

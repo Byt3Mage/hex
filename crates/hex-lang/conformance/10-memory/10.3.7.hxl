@@ -1,0 +1,8 @@
+//# case: safe code cannot turn a reference into an integer
+//# expect: error 1:36 cannot cast `&{integer}` as `u64`
+pub fn main() { let x = 1; let n = &x as u64; }
+
+//# case: @sizeof of a reference is allowed
+//# expect: output
+//> 8
+pub fn main() { @println("{@sizeof(&int)}"); }

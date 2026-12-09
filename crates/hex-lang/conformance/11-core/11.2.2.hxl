@@ -1,0 +1,19 @@
+//# case: new, with_capacity, and from
+//# expect: output
+//> 0 0 true 3 abc
+pub fn main() {
+    let a = String::new();
+    let b = String::with_capacity(8);
+    let c = String::from("abc");
+    let empty = a.as_str() == "";
+    @println("{a.len()} {b.len()} {empty} {c.len()} {c}");
+}
+
+//# case: from copies its text
+//# expect: output
+//> ab a
+pub fn main() { let t = "a"; var s = String::from(t); s.push('b'); @println("{s} {t}"); }
+
+//# case: a negative capacity traps
+//# expect: trap 3
+pub fn main() { let n = -1; let s = String::with_capacity(n); }

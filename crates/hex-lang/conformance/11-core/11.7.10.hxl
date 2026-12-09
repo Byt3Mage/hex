@@ -1,0 +1,25 @@
+//# case: a loop over &v sees changes to elements it has not reached
+//# expect: output
+//> 103
+pub fn main() { var w: List(int) = List::with_capacity(10); w.push(1); w.push(2); w.push(3); var s = 0; for x in &w { if s == 0 { w[2] = 100; } s += *x; } @println("{s}"); }
+
+//# case: but not pushes, and growth leaves the loop on the old buffer
+//# expect: output
+//> 6 4 3
+pub fn main() {
+    var v: List(int) = List::from([1, 2, 3]);
+    var seen = 0; var steps = 0;
+    for x in &v { if seen == 0 { v.push(9); v[1] = 50; } seen += *x; steps += 1; }
+    @println("{seen} {v.len()} {steps}");
+}
+
+//# case: a map changed during a loop is walked safely
+//# expect: output
+//> true
+pub fn main() {
+    var m: Map(int, int) = Map::new();
+    for i in 0..8 { m.insert(i, i); }
+    var steps = 0;
+    for .{ k, v } in &m { if steps == 0 { for j in 100..140 { m.insert(j, j); } let two = 2; let _ = m.remove(&two); } steps += 1; }
+    @println("{steps >= 7}");
+}

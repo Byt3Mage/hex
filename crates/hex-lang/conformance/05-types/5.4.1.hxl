@@ -1,0 +1,19 @@
+//# case: integers, bool, char and plain enum values are type arguments
+//# expect: output
+//> 3 true x 1
+enum E { A, B }
+struct K(N: int, B: bool, C: char, V: E) {}
+impl<N: int, B: bool, C: char, V: E> K(N, B, C, V) {
+    fn show(k: &Self) { @println("{N} {B} {C} {V as int}"); }
+}
+pub fn main() { let k = K(3, true, 'x', E::B) {}; k.show(); }
+
+//# case: a float cannot be a type argument
+//# expect: error 1:13 a value parameter must be an integer, `bool`, `char` or a plain enum
+struct K(F: f64) {}
+pub fn main() {}
+
+//# case: a string cannot be a type argument
+//# expect: error 1:13 a value parameter must be an integer
+struct K(S: &str) {}
+pub fn main() {}

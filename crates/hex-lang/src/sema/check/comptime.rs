@@ -20,22 +20,25 @@
 //! Otherwise a `comptime if` checks only the branch it takes, and gives
 //! only its code; a `comptime for` checks its body once per item, each
 //! with locals of its own, and gives the copies one after another (see
-//! `comptime_for`).
+//! `comptime_for`). A body makes at most `UNROLL_LIMIT` such copies in
+//! all, a loop's copies counted once for each copy of the loops around it
+//! (spec 12.8.10); a loop that would go past the limit is an error, found
+//! before any of its items is made.
 
 use std::rc::Rc;
 
-use super::{Checker, Jump, LoopTarget};
+use super::{Checker, Decision, Jump, LoopTarget};
 use crate::{
-    comptime::{ConstError, errors::ComptimeErrorKind, statics::StaticId},
-    diagnostics::Diagnostic,
-    mir::instance::{ComptimeExpr, EnvValue, Instance as MirInstance, Item},
+    comptime::{ConstError, NoItems, errors::ComptimeErrorKind, statics::StaticId},
+    diagnostics::{Diagnostic, Reported},
+    mir::instance::{ComptimeExpr, EnvValue, Item, Part},
     resolve::{PatRes, Res},
     sema::{
         errors::SemaErrorKind,
         infer::VarKind,
-        poly::{ComptimeTerm, Poly},
-        subst::params_of,
-        thir::{TExprId, TExprKind, TStmt, Thir},
+        poly::Poly,
+        tables::traps::Trap,
+        thir::{TArm, TExprId, TExprKind, TLocal, TStmt, Thir},
         ty::{Arg, Fold, List, Prim, TyId, TyKind},
     },
     syntax::{
@@ -44,14 +47,18 @@ use crate::{
     },
 };
 
+/// How many copies of `comptime for` bodies one body may make (spec
+/// 12.8.10).
+pub const UNROLL_LIMIT: u64 = 65_536;
+
 impl Checker<'_> {
     // ---------------------------------------------------------------------
     // Expressions computed on their own
 
     /// The key for computing `expr` on its own here, as a `ty` when given.
-    /// `None` after reporting a local named inside `@typeof` whose type is
-    /// not known yet.
-    pub(super) fn comptime_key(&mut self, expr: ExprId, ty: Option<TyId>) -> Option<ComptimeExpr> {
+    /// The error is the proof for a local named inside `@typeof` whose type
+    /// is not known yet.
+    pub(super) fn comptime_key(&mut self, expr: ExprId, ty: Option<TyId>) -> Result<ComptimeExpr, Reported> {
         let mut names = Vec::new();
         self.env_names(expr, false, &mut names);
         let mut env = Vec::new();
@@ -63,20 +70,28 @@ impl Checker<'_> {
                 let ty = self.default_literal(name, ty);
                 match self.known(ty) {
                     Some(ty) => env.push((local, EnvValue::Type(ty))),
-                    None => {
-                        self.fail(name, SemaErrorKind::TypeAnnotationsNeeded);
-                        return None;
-                    }
+                    None => return Err(self.reject(name, SemaErrorKind::TypeAnnotationsNeeded)),
                 }
             }
         }
         let env = self.db.envs.intern(env);
-        Some(ComptimeExpr { owner: self.owner, expr, ty, env })
+        Ok(ComptimeExpr {
+            owner: self.owner,
+            expr,
+            ty,
+            env,
+            part: Part::Whole,
+        })
     }
 
     /// Every name under `expr` that names a local, with that local and
     /// whether it is inside a `@typeof` operand.
     fn env_names(&self, expr: ExprId, in_typeof: bool, out: &mut Vec<(ExprId, crate::resolve::LocalId, bool)>) {
+        crate::stack::deep(|| self.env_names_at(expr, in_typeof, out))
+    }
+
+    /// `env_names`, one level of the expression at a time.
+    fn env_names_at(&self, expr: ExprId, in_typeof: bool, out: &mut Vec<(ExprId, crate::resolve::LocalId, bool)>) {
         let ast = &self.parsed.ast;
         if let ExprKind::Name(_) = ast[expr].kind
             && let Some(Res::Local(local)) = self.res.names.get(&expr)
@@ -89,8 +104,8 @@ impl Checker<'_> {
             Child::Block(block) => {
                 for &stmt in ast.list(block.stmts) {
                     match ast[stmt].kind {
-                        StmtKind::Let { ty, value, .. } => {
-                            for part in ty.into_iter().chain(value) {
+                        StmtKind::Let { ty, value, otherwise, .. } => {
+                            for part in ty.into_iter().chain(value).chain(otherwise) {
                                 self.env_names(part, in_typeof, out);
                             }
                         }
@@ -107,9 +122,14 @@ impl Checker<'_> {
 
     /// Whether `expr` is a call of `@typeof`.
     pub(super) fn is_typeof(&self, expr: ExprId) -> bool {
+        self.typeof_args(expr).is_some()
+    }
+
+    /// The arguments of `expr` when it is a call of `@typeof`.
+    pub(super) fn typeof_args(&self, expr: ExprId) -> Option<crate::syntax::ast::List<ExprId>> {
         match &self.parsed.ast[expr].kind {
-            ExprKind::Builtin { name, .. } => self.db.name(name.name) == "typeof",
-            _ => false,
+            ExprKind::Builtin { name, args, .. } if self.db.name(name.name) == "typeof" => Some(*args),
+            _ => None,
         }
     }
 
@@ -133,73 +153,84 @@ impl Checker<'_> {
         let mut search = super::finish::Unknowns {
             checker_types: &mut self.db.types,
             infer: &self.infer,
+            stand_in: None,
             found: false,
+            failed: None,
         };
         let ty = search.fold_ty(ty);
         (!search.found).then_some(ty)
     }
 
     /// The check of `key` on its own, with its errors reported here as
-    /// well; `None` when it has errors.
-    pub(super) fn comptime_typed(&mut self, key: ComptimeExpr) -> Option<Rc<Thir>> {
+    /// well; the error is the proof of one.
+    pub(super) fn comptime_typed(&mut self, key: ComptimeExpr) -> Result<Rc<Thir>, Reported> {
         let typed = self.db.typed_comptime(key);
+        let mut failed = None;
         for diagnostic in typed.diagnostics.iter() {
-            self.report(diagnostic.clone());
+            failed = Some(self.report(diagnostic.clone()));
         }
-        typed.diagnostics.is_empty().then_some(typed)
+        match failed.or_else(|| typed.error_node()) {
+            Some(reported) => Err(reported),
+            None => Ok(typed),
+        }
     }
 
-    /// Whether `typed`, an expression checked on its own, depends on
-    /// generic parameters that have no values in this check.
-    pub(super) fn depends(&self, typed: &Thir) -> bool {
-        self.inst.is_none() && (typed.mentions_params(&self.db.types) || self.db.types.mentions_params(typed.value_ty))
+    /// Whether `key`, an expression checked on its own, depends on generic
+    /// parameters that have no values in this check (see
+    /// `instance::is_closed`).
+    pub(super) fn depends(&mut self, key: ComptimeExpr) -> bool {
+        self.inst.is_none() && !crate::mir::instance::is_closed(self.db, key)
     }
 
-    /// The value of `key`, computed with this check's arguments; `None`
-    /// after reporting why it could not be computed.
-    pub(super) fn compute(&mut self, key: ComptimeExpr) -> Option<StaticId> {
-        let id = self
-            .db
-            .instances
-            .intern(MirInstance { item: Item::Comptime(key), args: self.args });
-        match self.db.const_eval(id).as_ref().clone() {
-            Ok(value) => Some(self.db.statics.intern(value)),
-            Err(ConstError::Error(diagnostic)) => {
-                self.report(diagnostic);
-                None
-            }
+    /// The value of `key`, computed with this check's arguments; the error
+    /// is the proof that why it could not be computed is reported.
+    pub(super) fn compute(&mut self, key: ComptimeExpr) -> Result<StaticId, Reported> {
+        match crate::comptime::evaluate(self.db, Item::Comptime(key), self.args)
+            .as_ref()
+            .clone()
+        {
+            Ok(value) => Ok(self.db.statics.intern(value)),
+            Err(ConstError::Error(diagnostic)) => Err(self.report(diagnostic)),
             Err(ConstError::Cycle) => {
                 let span = self.span(key.expr);
                 let kind = ComptimeErrorKind::ConstCycle;
-                self.report(Diagnostic::comptime(self.file, span, kind));
-                None
+                Err(self.report(Diagnostic::comptime(self.file, span, kind)))
             }
-            Err(ConstError::Reported) => None,
+            Err(ConstError::Reported(reported)) => Err(reported),
         }
     }
 
-    /// Reports `diagnostic` unless it is already reported.
-    pub(super) fn report(&mut self, diagnostic: Diagnostic) {
-        if !self.out.diagnostics.contains(&diagnostic) {
-            self.out.diagnostics.push(diagnostic);
+    /// The type of `typed`, an expression checked on its own, which always
+    /// has a value: anything else is an internal error at `span`.
+    fn computed_ty(&mut self, typed: &Thir, span: crate::syntax::span::Span) -> TyId {
+        match typed.value_ty {
+            Some(ty) => ty,
+            None => {
+                let reported = self.internal(span, "an expression computed on its own has no type");
+                self.error_ty(reported)
+            }
         }
+    }
+
+    /// Reports `diagnostic`, found here or by a query this check used.
+    pub(super) fn report(&mut self, diagnostic: Diagnostic) -> Reported {
+        self.db.report(&mut self.out.diagnostics, diagnostic)
     }
 
     /// A comptime argument written as `written`, for a parameter of type
     /// `ty`: its value, a term computed for each instance when it depends
-    /// on generic parameters, or `None` after an error.
-    pub(super) fn comptime_arg(&mut self, written: ExprId, ty: TyId) -> Option<Poly> {
+    /// on generic parameters, or the proof of an error.
+    pub(super) fn comptime_arg(&mut self, written: ExprId, ty: TyId) -> Result<Poly, Reported> {
         let declared = (!self.db.types.mentions_params(ty)).then_some(ty);
         let key = self.comptime_key(written, declared)?;
-        let typed = self.comptime_typed(key)?;
-        if self.depends(&typed) {
-            let params = params_of(self.db, self.db.types.list(self.args));
-            let term = ComptimeTerm { key, args: self.args, params: params.into() };
-            return Some(Poly::comptime(term));
+        let _typed = self.comptime_typed(key)?;
+        if self.depends(key) {
+            let term = crate::sema::comptime_form::term(self.db, key, self.args);
+            return Ok(Poly::comptime(term));
         }
         let value = self.compute(key)?;
         let value = self.db.statics.get(value).clone();
-        Some(self.db.as_argument(value))
+        Ok(self.db.as_argument(value))
     }
 
     // ---------------------------------------------------------------------
@@ -213,6 +244,10 @@ impl Checker<'_> {
         match &ast.ast[operand].kind {
             ExprKind::If { cond, then, otherwise } => self.comptime_if(operand, *cond, then, *otherwise, hint),
             ExprKind::For { pat, iter, body, .. } => self.comptime_for(operand, *pat, *iter, body),
+            ExprKind::Match { arms, .. } => {
+                let arms = ast.ast.list(*arms).to_vec();
+                self.comptime_match(operand, &arms, hint)
+            }
             _ if self.comptime => self.expr(operand, hint),
             _ => self.comptime_value(expr, operand, hint),
         }
@@ -223,14 +258,23 @@ impl Checker<'_> {
     fn comptime_value(&mut self, expr: ExprId, operand: ExprId, hint: Option<TyId>) -> TExprId {
         let span = self.span(expr);
         let declared = hint.and_then(|hint| self.known(hint));
-        let Some(key) = self.comptime_key(operand, declared) else { return self.error_node(span) };
-        let Some(typed) = self.comptime_typed(key) else { return self.error_node(span) };
+        let key = match self.comptime_key(operand, declared) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        let typed = match self.comptime_typed(key) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
         // A value that depends on generic parameters is computed for each
         // instance; anything else is computed now, so its errors show here.
-        if !self.depends(&typed) && self.compute(key).is_none() {
-            return self.error_node(span);
+        if !self.depends(key)
+            && let Err(reported) = self.compute(key)
+        {
+            return self.error_node(span, reported);
         }
-        let ty = self.sub(typed.value_ty);
+        let ty = self.computed_ty(&typed, span);
+        let ty = self.sub(ty);
         if self.is_type(ty) {
             let what = self.text(expr);
             return self.fail(expr, SemaErrorKind::TypeAtRunTime { what });
@@ -239,10 +283,23 @@ impl Checker<'_> {
     }
 
     /// A `comptime if` or `comptime for` at `expr` that depends on generic
-    /// parameters: checked again for each instance, with type `ty`.
+    /// parameters: checked again for each instance, with type `ty`. The
+    /// node keeps the locals in scope that the region names, each once,
+    /// for the move check of the generic body.
     fn deferred(&mut self, expr: ExprId, ty: TyId) -> TExprId {
         self.out.per_instance = true;
-        self.node_at(expr, TExprKind::Deferred, ty)
+        let mut names = Vec::new();
+        self.env_names(expr, false, &mut names);
+        let mut named: Vec<TLocal> = Vec::new();
+        for (_, local, _) in names {
+            if let Some(&found) = self.scope.get(&local)
+                && !named.contains(&found)
+            {
+                named.push(found);
+            }
+        }
+        let named = self.list(&named);
+        self.node_at(expr, TExprKind::Deferred(named), ty)
     }
 
     /// `comptime if cond { ... } else ...`. Only the branch the condition
@@ -256,41 +313,189 @@ impl Checker<'_> {
         otherwise: Option<ExprId>,
         hint: Option<TyId>,
     ) -> TExprId {
-        let span = self.span(expr);
-        let Cond::Expr(cond) = cond else {
-            return self.fail(expr, SemaErrorKind::ComptimeIfLet);
-        };
-        let bool_ty = self.prim(Prim::Bool);
-        let Some(key) = self.comptime_key(cond, Some(bool_ty)) else { return self.error_node(span) };
-        let Some(typed) = self.comptime_typed(key) else { return self.error_node(span) };
-        if self.depends(&typed) {
-            let ty = match (hint, otherwise) {
-                (Some(hint), _) => hint,
-                (None, None) => self.prim(Prim::Void),
-                (None, Some(_)) => return self.fail(expr, SemaErrorKind::ComptimeIfNeedsType),
+        crate::stack::deep(|| {
+            let span = self.span(expr);
+            let Cond::Expr(cond) = cond else {
+                return self.fail(expr, SemaErrorKind::ComptimeIfLet);
             };
-            return self.deferred(expr, ty);
-        }
-        let Some(value) = self.compute(key) else { return self.error_node(span) };
-        let taken = self.db.statics.get(value).objects[0].bytes[0] != 0;
-        let void = self.prim(Prim::Void);
-        match (taken, otherwise, hint) {
-            (true, None, _) => self.block(then, Some(void)),
-            (true, Some(_), hint) => self.block(then, hint),
-            (false, None, _) => self.void_node(span),
-            (false, Some(otherwise), hint) => {
-                let ast = self.ast();
-                match &ast.ast[otherwise].kind {
-                    ExprKind::If { cond, then, otherwise: next } => {
-                        self.comptime_if(otherwise, *cond, then, *next, hint)
+            let bool_ty = self.prim(Prim::Bool);
+            let key = match self.comptime_key(cond, Some(bool_ty)) {
+                Ok(value) => value,
+                Err(reported) => return self.error_node(span, reported),
+            };
+            let _typed = match self.comptime_typed(key) {
+                Ok(value) => value,
+                Err(reported) => return self.error_node(span, reported),
+            };
+            if self.depends(key) {
+                let ty = match (hint, otherwise) {
+                    (Some(hint), _) => hint,
+                    (None, None) => self.prim(Prim::Void),
+                    (None, Some(_)) => return self.fail(expr, SemaErrorKind::ComptimeIfNeedsType),
+                };
+                return self.deferred(expr, ty);
+            }
+            let value = match self.compute(key) {
+                Ok(value) => value,
+                Err(reported) => return self.error_node(span, reported),
+            };
+            let Some(taken) = self.db.statics.get(value).as_bool(&self.db.types) else {
+                let reported = self.internal(
+                    span,
+                    "a `comptime if` condition computes to something other than a `bool`",
+                );
+                return self.error_node(span, reported);
+            };
+            let void = self.prim(Prim::Void);
+            match (taken, otherwise, hint) {
+                (true, None, _) => self.block(then, Some(void)),
+                (true, Some(_), hint) => self.block(then, hint),
+                (false, None, _) => self.void_node(span),
+                (false, Some(otherwise), hint) => {
+                    let ast = self.ast();
+                    match &ast.ast[otherwise].kind {
+                        ExprKind::If { cond, then, otherwise: next } => {
+                            self.comptime_if(otherwise, *cond, then, *next, hint)
+                        }
+                        _ => match hint {
+                            Some(hint) => self.check_expr(otherwise, hint),
+                            None => self.expr(otherwise, None),
+                        },
                     }
-                    _ => match hint {
-                        Some(hint) => self.check_expr(otherwise, hint),
-                        None => self.expr(otherwise, None),
-                    },
                 }
             }
+        })
+    }
+
+    /// `comptime match scrutinee { arms }`: the first arm whose pattern and
+    /// guard match the value computed at compile time is the whole node,
+    /// and only it is checked, with its bindings holding what they match
+    /// as static data, as a `comptime for` item does. The arm and each
+    /// binding are computed by the match itself with other bodies
+    /// (`select`), so its patterns mean what they mean at run time.
+    fn comptime_match(&mut self, expr: ExprId, arms: &[MatchArm], hint: Option<TyId>) -> TExprId {
+        let span = self.span(expr);
+        let int = self.prim(Prim::I64);
+        let key = match self.comptime_key(expr, Some(int)) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        let key = ComptimeExpr { part: Part::Arm, ..key };
+        let _typed = match self.comptime_typed(key) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        if self.depends(key) {
+            let ty = hint.unwrap_or_else(|| self.prim(Prim::Void));
+            return self.deferred(expr, ty);
         }
+        let value = match self.compute(key) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        // The match computed as `Part::Arm` gives the position of the arm
+        // taken, an `int`.
+        let taken = self.db.statics.get(value).value().bytes.get(..8);
+        let taken = taken
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+            .map(i64::from_le_bytes);
+        let Some((taken, &arm)) = taken.and_then(|taken| {
+            let taken = usize::try_from(taken).ok()?;
+            Some((taken, arms.get(taken)?))
+        }) else {
+            let reported = self.internal(span, "a `comptime match` computes no arm it has");
+            return self.error_node(span, reported);
+        };
+        // Each binding holds static data while the arm is checked.
+        let mut outer = Vec::new();
+        for local in self.arm_bindings(arm.pat) {
+            if self.res.locals[local.index()].mutable {
+                let at = self.parsed.ast[self.res.locals[local.index()].pat].span;
+                let reported = self.error(at, SemaErrorKind::ComptimeMatchVar);
+                return self.error_node(span, reported);
+            }
+            let binding = ComptimeExpr {
+                part: Part::Binding { arm: taken as u32, local },
+                ty: None,
+                ..key
+            };
+            let value = match self.compute(binding) {
+                Ok(value) => value,
+                Err(reported) => return self.error_node(span, reported),
+            };
+            outer.push((local, self.items.insert(local, value)));
+        }
+        let body = match hint {
+            Some(hint) => self.check_expr(arm.body, hint),
+            None => self.expr(arm.body, None),
+        };
+        for (local, before) in outer {
+            match before {
+                Some(before) => self.items.insert(local, before),
+                None => self.items.remove(&local),
+            };
+        }
+        body
+    }
+
+    /// The locals the pattern `pat` binds, in source order.
+    fn arm_bindings(&self, pat: PatId) -> Vec<crate::resolve::LocalId> {
+        let within = self.parsed.ast[pat].span;
+        (0..self.res.locals.len())
+            .map(crate::resolve::LocalId::new)
+            .filter(|local| {
+                let at = self.parsed.ast[self.res.locals[local.index()].pat].span;
+                (within.start <= at.start) && (at.end <= within.end)
+            })
+            .collect()
+    }
+
+    /// A `comptime match`'s `part` as a body computed at compile time: the
+    /// match with each arm's body replaced by its position (`Part::Arm`),
+    /// or by the binding asked for in the arm asked for (`Part::Binding`),
+    /// where an arm before it, which did not match, traps.
+    pub(super) fn select(&mut self, expr: ExprId, part: Part) -> TExprId {
+        let ast = self.ast();
+        let span = self.span(expr);
+        let ExprKind::Match { scrutinee, arms } = &ast.ast[expr].kind else {
+            let reported = self.internal(span, "something other than a `comptime match` is computed in parts");
+            return self.error_node(span, reported);
+        };
+        let scrutinee = self.expr(*scrutinee, None);
+        let ty = self.ty_of(scrutinee);
+        let bool_ty = self.prim(Prim::Bool);
+        let int = self.prim(Prim::I64);
+        let mut checked = Vec::new();
+        let mut result = int;
+        for (index, arm) in ast.ast.list(*arms).iter().enumerate() {
+            let pat = self.pattern(arm.pat, ty);
+            let guard = arm.guard.map(|guard| self.check_expr(guard, bool_ty));
+            let body = match part {
+                Part::Arm => self.int_node(index as u64, int, arm.span),
+                Part::Binding { arm: taken, local } if index as u32 == taken => {
+                    let id = self.declare(local);
+                    result = self.out[id].ty;
+                    self.node(TExprKind::Local(id), result, arm.span)
+                }
+                _ => {
+                    let never = self.prim(Prim::Never);
+                    self.node(TExprKind::Trap(Trap::NullUnwrap), never, arm.span)
+                }
+            };
+            checked.push(TArm { pat, guard, body, span: arm.span });
+            if let Part::Binding { arm: taken, .. } = part
+                && index as u32 == taken
+            {
+                break;
+            }
+        }
+        let list = self.list(&checked);
+        let node = self.node(TExprKind::Match { scrutinee, arms: list }, result, span);
+        if part == Part::Arm {
+            let arms = checked.iter().map(|arm| (arm.pat, arm.guard.is_some())).collect();
+            self.decisions.push(Decision::Match { node, scrutinee: ty, arms });
+        }
+        node
     }
 
     /// `comptime for pat in iter { body }`: the body once per item, each
@@ -312,28 +517,58 @@ impl Checker<'_> {
             PatKind::Bind { .. } => match self.res.pats.get(&pat) {
                 Some(PatRes::Binding(local)) if !self.res.locals[local.index()].mutable => Some(*local),
                 _ => {
-                    self.error(ast.ast[pat].span, SemaErrorKind::ComptimeForPattern);
-                    return self.error_node(span);
+                    let reported = self.error(ast.ast[pat].span, SemaErrorKind::ComptimeForPattern);
+                    return self.error_node(span, reported);
                 }
             },
             _ => {
-                self.error(ast.ast[pat].span, SemaErrorKind::ComptimeForPattern);
-                return self.error_node(span);
+                let reported = self.error(ast.ast[pat].span, SemaErrorKind::ComptimeForPattern);
+                return self.error_node(span, reported);
             }
         };
-        let Some(key) = self.comptime_key(iter, None) else { return self.error_node(span) };
-        let Some(typed) = self.comptime_typed(key) else { return self.error_node(span) };
-        if self.depends(&typed) {
+        let key = match self.comptime_key(iter, None) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        let typed = match self.comptime_typed(key) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        if self.depends(key) {
             return self.deferred(expr, void);
         }
-        let iter_ty = self.sub(typed.value_ty);
+        let iter_ty = self.computed_ty(&typed, span);
+        let iter_ty = self.sub(iter_ty);
         if !self.unrollable(iter_ty) {
             let ty = self.show(iter_ty);
             return self.fail(iter, SemaErrorKind::ComptimeNotIterable { ty });
         }
-        let Some(value) = self.compute(key) else { return self.error_node(span) };
+        let value = match self.compute(key) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
         let value = self.db.statics.get(value).clone();
-        let items = self.db.static_items(&value).expect("checked to be unrollable");
+        let left = match self.unroll_left {
+            Ok(left) => left,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        let items = match self.db.static_items(&value, left) {
+            Ok(items) => items,
+            Err(NoItems::TooMany { count }) => {
+                let limit = UNROLL_LIMIT;
+                let reported = self.error(span, SemaErrorKind::UnrollLimit { count, limit });
+                self.unroll_left = Err(reported);
+                return self.error_node(span, reported);
+            }
+            // `unrollable` let only values with items through.
+            Err(NoItems::NotIterable) => {
+                let reported = self.internal(span, "a `comptime for` visits a value with no items");
+                return self.error_node(span, reported);
+            }
+            Err(NoItems::Broken(reported)) => return self.error_node(span, reported),
+        };
+        // At most `left`, as `static_items` checked.
+        self.unroll_left = Ok(left - (items.len() as u64));
         let all = self.new_loop();
         let mut copies = Vec::with_capacity(items.len());
         for item in items {
@@ -374,7 +609,7 @@ impl Checker<'_> {
     /// Whether a `comptime for` can visit the items of a `ty`: an array, a
     /// reference to an array or a slice, or a range of an integer type.
     fn unrollable(&mut self, ty: TyId) -> bool {
-        let ranges = ["Range", "RangeInclusive"].map(|name| self.core(name));
+        let ranges = [self.db.lang.ranges.range, self.db.lang.ranges.inclusive];
         match self.kind(ty) {
             TyKind::Array(..) => true,
             TyKind::Ref { to, .. } => matches!(self.kind(to), TyKind::Array(..) | TyKind::Slice(_)),
@@ -401,7 +636,7 @@ impl Checker<'_> {
         let (ty, bounds) = match self.kind(constraint) {
             TyKind::Type(bounds) => (ty, bounds),
             // Reported where the constraint is declared; the test fails.
-            TyKind::Error => (TyId::ERROR, List::EMPTY),
+            TyKind::Error(reported) => (self.error_ty(reported), List::EMPTY),
             _ => {
                 let what = self.text(rhs);
                 return self.fail(rhs, SemaErrorKind::NotAConstraint { what });

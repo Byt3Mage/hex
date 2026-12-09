@@ -1,0 +1,4 @@
+//# case: integer to float gives the nearest float
+//# expect: output
+//> 3 9007199254740992
+pub fn main() { let a = 3; let b: i64 = 9007199254740993; @println("{a as f64} {b as f64}"); }

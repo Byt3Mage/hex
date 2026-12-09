@@ -1,0 +1,9 @@
+//# case: a loop that breaks leaves the rest unreachable
+//# expect: output
+//> a
+pub fn main() { let v: List(String) = List::from([String::from("a"), String::from("b")]); for s in v { @println("{s}"); break; } }
+
+//# case: each element is moved out as it is given
+//# expect: output
+//> ab 0
+pub fn main() { var it = [String::from("a"), String::from("b")].into_iter(); let a! = it.next() else { return; }; let b! = it.next() else { return; }; let none = it.next() == null; @println("{a}{b} {if none { 0 } else { 1 }}"); }

@@ -1,0 +1,10 @@
+//# case: a parameter bounded by Copy is copied
+//# expect: output
+//> 2 2
+fn dup<T: type(Copy)>(x: T): struct { T, T } { .{ x, x } }
+pub fn main() { let p = dup(2); @println("{p.0} {p.1}"); }
+
+//# case: an unbounded parameter is move-only
+//# expect: error 1:36 `x` is used after it was moved
+fn dup<T>(x: T): struct { T, T } { .{ x, x } }
+pub fn main() { let p = dup(1); @println("{p.0}"); }

@@ -57,6 +57,7 @@ fn through_registers<T: HexType + PartialEq + core::fmt::Debug>(value: T) -> Vec
     words
 }
 
+// rule: 12.6.1, 12.6.2
 #[test]
 fn values_round_trip_through_registers() {
     // Signed scalars are sign-extended; a union's tag comes first, then the
@@ -77,6 +78,7 @@ fn values_round_trip_through_registers() {
     assert_eq!(Thing::FORM.words, None);
 }
 
+// rule: 12.6.2
 #[test]
 fn values_round_trip_through_memory() {
     let value = thing();
@@ -101,6 +103,7 @@ fn null_optionals() {
     assert_eq!(<Option<i32>>::FORM.layout.size, 8);
 }
 
+// rule: 12.1.13, 12.3.7, 12.3.8
 #[test]
 fn invalid_values_from_the_vm_are_refused() {
     let invalid = |result: Result<(), Trap>| matches!(result, Err(Trap::Abort(ABORT_INVALID)));

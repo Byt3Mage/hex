@@ -1,0 +1,4 @@
+//# case: push and push_str encode as UTF-8
+//# expect: output
+//> aé€😀bc 12
+pub fn main() { var s = String::new(); s.push('a'); s.push('é'); s.push('€'); s.push('😀'); s.push_str("bc"); @println("{s} {s.len()}"); }

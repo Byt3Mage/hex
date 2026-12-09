@@ -1,0 +1,12 @@
+//# case: filled makes n copies
+//# expect: output
+//> ['x', 'x', 'x'] 3 []
+pub fn main() { let g: List(char) = List::filled(3, 'x'); let e: List(int) = List::filled(0, 1); @println("{g:?} {g.capacity()} {e:?}"); }
+
+//# case: filled needs a Copy element
+//# expect: error 1:39 `String` does not implement `Copy`
+pub fn main() { let g: List(String) = List::filled(2, String::from("s")); }
+
+//# case: a negative count traps
+//# expect: trap 3
+pub fn main() { let n = -2; let g: List(int) = List::filled(n, 0); }

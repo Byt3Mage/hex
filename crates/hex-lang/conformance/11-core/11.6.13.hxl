@@ -1,0 +1,12 @@
+//# case: lookups take &K, and &str keys are the usual text keys
+//# expect: output
+//> 2 1
+fn word(i: int): String { if i % 2 == 0 { String::from("even") } else { String::from("odd") } }
+pub fn main() {
+    var words: List(String) = List::new();
+    for i in 0..3 { words.push(word(i)); }
+    var m: Map(&str, int) = Map::new();
+    for w in &words { let k: &str = w; if let c! = m.get_mut(&k) { *c += 1; } else { m.insert(k, 1); } }
+    let even = "even"; let odd = "odd";
+    @println("{m[&even]} {m[&odd]}");
+}

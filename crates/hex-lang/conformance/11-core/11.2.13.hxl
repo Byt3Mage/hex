@@ -1,0 +1,16 @@
+//# case: converting to bytes needs no check, and from bytes validates
+//# expect: output
+//> [104] true
+pub fn main() {
+    let s = String::from("h");
+    let b = s.into_bytes();
+    @print("{b:?} ");
+    var bytes = b;
+    bytes.push(0xFF);
+    let refused = String::from_utf8(bytes) == null;
+    @println("{refused}");
+}
+
+//# case: a string's bytes are never mutably reachable
+//# expect: error 1:63 expected `&mut [u8]`, found `&[u8]`
+pub fn main() { var s = String::from("a"); let b: &mut [u8] = s.as_bytes(); }

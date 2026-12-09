@@ -1,0 +1,11 @@
+// Twenty thousand formatted lines: the formatting code and the `write`
+// syscall across the host boundary.
+
+pub fn main(): int {
+    var sum = 0;
+    for i in 0..20000 {
+        @println("line {i:>6} of {sum:#x}");
+        sum += i;
+    }
+    sum
+}

@@ -8,8 +8,8 @@
 //! 1. Declare it in its module of `core` (`core/*.hxl`) with
 //!    `#[intrinsic(my_name)]` and its full signature, and no body, and bind
 //!    it in `core.hxl`.
-//! 2. Add a variant to `Intrinsic` and a row `("my_name", Intrinsic::MyName)`
-//!    to `INTRINSICS`.
+//! 2. Add a variant to `Intrinsic`, its arm `Intrinsic::MyName =>
+//!    "my_name"` to `name`, and the variant to `ALL`.
 //! 3. Build. Each later stage matches on every intrinsic with no catch-all,
 //!    so the compiler lists the places that need an arm:
 //!    `mir::tables::intrinsic_ops` (an operation or a constant, or kept),
@@ -33,6 +33,7 @@ pub enum Intrinsic {
     AnyTypeInfo,
     AnyRef,
     AnyMut,
+    Same,
 
     // What `List`, `String`, `str` and the iterators are built on,
     // private to `core`.
@@ -53,44 +54,69 @@ pub enum Intrinsic {
     GetUncheckedMut,
 }
 
-pub const INTRINSICS: &[(&str, Intrinsic)] = &[
-    ("alloc", Intrinsic::Alloc),
-    ("copy", Intrinsic::Copy),
-    ("wrapping_add", Intrinsic::WrappingAdd),
-    ("wrapping_sub", Intrinsic::WrappingSub),
-    ("wrapping_mul", Intrinsic::WrappingMul),
-    ("wrapping_neg", Intrinsic::WrappingNeg),
-    ("typeinfo", Intrinsic::TypeInfo),
-    ("typename", Intrinsic::TypeName),
-    ("sizeof", Intrinsic::SizeOf),
-    ("alignof", Intrinsic::AlignOf),
-    ("any_type_info", Intrinsic::AnyTypeInfo),
-    ("any_ref", Intrinsic::AnyRef),
-    ("any_mut", Intrinsic::AnyMut),
-    ("allocn", Intrinsic::AllocN),
-    ("read", Intrinsic::Read),
-    ("bitcast", Intrinsic::Bitcast),
-    ("overflow", Intrinsic::Overflow),
-    ("out_of_bounds", Intrinsic::OutOfBounds),
-    ("char_boundary", Intrinsic::CharBoundary),
-    ("missing_key", Intrinsic::MissingKey),
-    ("slice_len", Intrinsic::SliceLen),
-    ("get_unchecked", Intrinsic::GetUnchecked),
-    ("get_unchecked_mut", Intrinsic::GetUncheckedMut),
+/// Every intrinsic, for looking one up by its name.
+pub const ALL: &[Intrinsic] = &[
+    Intrinsic::Alloc,
+    Intrinsic::Copy,
+    Intrinsic::WrappingAdd,
+    Intrinsic::WrappingSub,
+    Intrinsic::WrappingMul,
+    Intrinsic::WrappingNeg,
+    Intrinsic::TypeInfo,
+    Intrinsic::TypeName,
+    Intrinsic::SizeOf,
+    Intrinsic::AlignOf,
+    Intrinsic::AnyTypeInfo,
+    Intrinsic::AnyRef,
+    Intrinsic::AnyMut,
+    Intrinsic::Same,
+    Intrinsic::AllocN,
+    Intrinsic::Read,
+    Intrinsic::Bitcast,
+    Intrinsic::Overflow,
+    Intrinsic::OutOfBounds,
+    Intrinsic::CharBoundary,
+    Intrinsic::MissingKey,
+    Intrinsic::SliceLen,
+    Intrinsic::GetUnchecked,
+    Intrinsic::GetUncheckedMut,
 ];
 
 /// The name `which` has in `#[intrinsic(name)]` attributes.
+/// Every intrinsic is listed, so a new one cannot be added without its
+/// name.
 pub fn name(which: Intrinsic) -> &'static str {
-    INTRINSICS
-        .iter()
-        .find(|(_, i)| *i == which)
-        .map(|(n, _)| *n)
-        .expect("every intrinsic has a row in INTRINSICS")
+    match which {
+        Intrinsic::Alloc => "alloc",
+        Intrinsic::Copy => "copy",
+        Intrinsic::WrappingAdd => "wrapping_add",
+        Intrinsic::WrappingSub => "wrapping_sub",
+        Intrinsic::WrappingMul => "wrapping_mul",
+        Intrinsic::WrappingNeg => "wrapping_neg",
+        Intrinsic::TypeInfo => "typeinfo",
+        Intrinsic::TypeName => "typename",
+        Intrinsic::SizeOf => "sizeof",
+        Intrinsic::AlignOf => "alignof",
+        Intrinsic::AnyTypeInfo => "any_type_info",
+        Intrinsic::AnyRef => "any_ref",
+        Intrinsic::AnyMut => "any_mut",
+        Intrinsic::Same => "same",
+        Intrinsic::AllocN => "allocn",
+        Intrinsic::Read => "read",
+        Intrinsic::Bitcast => "bitcast",
+        Intrinsic::Overflow => "overflow",
+        Intrinsic::OutOfBounds => "out_of_bounds",
+        Intrinsic::CharBoundary => "char_boundary",
+        Intrinsic::MissingKey => "missing_key",
+        Intrinsic::SliceLen => "slice_len",
+        Intrinsic::GetUnchecked => "get_unchecked",
+        Intrinsic::GetUncheckedMut => "get_unchecked_mut",
+    }
 }
 
 /// The intrinsic named `name` in an `#[intrinsic(name)]` attribute.
 pub fn intrinsic(name: &str) -> Option<Intrinsic> {
-    INTRINSICS.iter().find(|(n, _)| *n == name).map(|(_, i)| *i)
+    ALL.iter().copied().find(|&which| self::name(which) == name)
 }
 
 #[cfg(test)]
@@ -99,10 +125,11 @@ mod tests {
 
     #[test]
     fn names_and_intrinsics_are_unique() {
-        for (i, (name, value)) in INTRINSICS.iter().enumerate() {
-            for (other_name, other_value) in &INTRINSICS[(i + 1)..] {
-                assert_ne!(name, other_name);
-                assert_ne!(value, other_value);
+        for (i, &value) in ALL.iter().enumerate() {
+            assert_eq!(intrinsic(name(value)), Some(value));
+            for &other in &ALL[(i + 1)..] {
+                assert_ne!(name(value), name(other));
+                assert_ne!(value, other);
             }
         }
         assert_eq!(intrinsic("bitcast"), Some(Intrinsic::Bitcast));

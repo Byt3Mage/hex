@@ -1,0 +1,4 @@
+//# case: a shared reference sees changes made through another
+//# expect: output
+//> 1 5
+pub fn main() { var x = 1; let r = &x; let before = *r; let m = &mut x; *m = 5; @println("{before} {*r}"); }

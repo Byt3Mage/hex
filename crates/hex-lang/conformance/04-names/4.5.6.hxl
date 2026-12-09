@@ -1,0 +1,23 @@
+//# case: builtins are reached as @name
+//# expect: output
+//> 2 1
+pub fn main() {
+    var a = 1;
+    var b = 2;
+    @swap(&mut a, &mut b);
+    @println("{a} {b}");
+}
+
+//# case: a builtin's plain name is not bound
+//# expect: error 4:5 cannot find `swap`
+pub fn main() {
+    var a = 1;
+    var b = 2;
+    swap(&mut a, &mut b);
+}
+
+//# case: a program may declare a function with a builtin's name
+//# expect: output
+//> mine
+fn swap() { @println("mine"); }
+pub fn main() { swap(); }

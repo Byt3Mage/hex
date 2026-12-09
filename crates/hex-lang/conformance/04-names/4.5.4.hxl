@@ -1,0 +1,9 @@
+//# case: the hashers and formatting types are named without imports
+//# expect: output
+//> ok
+pub fn main() {
+    let b: DefaultHasher = DefaultHasher::new();
+    let h: FxHasher = b.build();
+    let a: Align = Align::Left;
+    @println("ok");
+}

@@ -1,0 +1,4 @@
+//# case: negative integers show their two's complement at their width
+//# expect: output
+//> ff FFFF 11111110 37777777777 ffffffffffffffff
+pub fn main() { let a = -1 as i8; let b = -1 as i16; let c = -2 as i8; let d = -1 as i32; let e = -1; @println("{a:x} {b:X} {c:b} {d:o} {e:x}"); }

@@ -1,0 +1,60 @@
+//# case: a trait's functions and constants may leave out their bodies
+//# expect: output
+//> 2 7
+trait T {
+    fn f(s: &Self): int;
+    const N: int;
+}
+struct S {}
+impl T for S {
+    fn f(s: &Self): int { 2 }
+    const N: int = 7;
+}
+pub fn main() {
+    let s = S {};
+    @println("{s.f()} {S::N}");
+}
+
+//# case: a function body of `;` outside a trait is an error
+//# expect: error 1:4 a function without a body must be in a trait
+fn f(): int;
+pub fn main() {}
+
+//# case: a constant without a value outside a trait is an error
+//# expect: error 1:7 only a trait's constant may leave it to the impls
+const N: int;
+pub fn main() {}
+
+//# case: a parameterized constant has a type and a value
+//# expect: output
+//> 3
+const Twice(N: int): int = N * 2 - 1;
+pub fn main() { @println("{Twice(2)}"); }
+
+//# case: a parameterized constant needs a type
+//# expect: error 1:7 a constant with parameters needs a type
+const Twice(N: int) = N * 2;
+pub fn main() {}
+
+//# case: a parameterized constant needs a value
+//# expect: error 1:7 only a trait's constant may leave it to the impls
+const Twice(N: int): int;
+pub fn main() {}
+
+//# case: a parameterized constant cannot be a member
+//# expect: error 3:11 only a constant outside any impl or trait can take parameters
+struct S {}
+impl S {
+    const Twice(N: int): int = N * 2;
+}
+pub fn main() {}
+
+//# case: let at module level is an error
+//# expect: error 1:1 module-level data uses `const`
+let x = 1;
+pub fn main() {}
+
+//# case: var at module level is an error
+//# expect: error 1:1 module-level data uses `const`
+var x = 1;
+pub fn main() {}

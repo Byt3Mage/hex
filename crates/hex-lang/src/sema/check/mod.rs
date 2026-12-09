@@ -36,6 +36,7 @@
 //! - `special`: the builtins the checker types itself, such as `@field`.
 //! - `pat`: patterns.
 //! - `require`: trait requirements, decided now or later.
+//! - `values`: values in types computed from types still being inferred.
 //! - `finish`: the end of a body, where what is left is decided.
 
 mod assoc;
@@ -53,11 +54,10 @@ mod pat;
 mod place;
 mod require;
 mod special;
+mod values;
 
-use std::{
-    collections::{HashMap, HashSet},
-    rc::Rc,
-};
+use crate::fx::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::{
     coerce::{self, Coercion, Pointee},
@@ -77,8 +77,8 @@ use super::{
 use crate::{
     comptime::statics::StaticId,
     db::{Db, ParsedFile},
-    diagnostics::Diagnostic,
-    mir::instance::{ComptimeExpr, EnvValue, InstanceId, Item},
+    diagnostics::{Diagnostic, Reported},
+    mir::instance::{ComptimeExpr, EnvValue, InstanceId, Item, Part},
     resolve::{DefId, DefKind, DefResolution, LocalId},
     source::FileId,
     syntax::{ast::*, span::Span},
@@ -140,18 +140,24 @@ pub fn typed_instance(db: &mut Db, id: InstanceId) -> Rc<Thir> {
 /// type of its value. `None` when the value's type depends on the constant
 /// itself, as in `const A = B; const B = A;`.
 pub fn const_type(db: &mut Db, def: DefId) -> Option<TyId> {
-    let data = db.def(def).clone();
-    let parsed = db.file_ast(data.file);
-    let annotation = match &parsed.ast[data.item.expect("constants are items")].kind {
-        ItemKind::Const(decl) => decl.ty,
-        _ => unreachable!("const_type is asked only for constants"),
+    let found = db.item_kind(
+        def,
+        |kind| match kind {
+            ItemKind::Const(decl) => Some(decl.ty),
+            _ => None,
+        },
+        "a constant's type is asked for of something that is not one",
+    );
+    let annotation = match found {
+        Ok((_, annotation)) => annotation,
+        Err(reported) => return Some(db.types.error(reported)),
     };
     match annotation {
         // The annotation's own errors are reported with the body.
         Some(ty) => Some(Lower::new(db, def).ty(ty)),
         // Its body being checked further up means the value needs itself.
         None if db.is_active(crate::db::QueryFrame::TypedBody(def)) => None,
-        None => Some(db.typed_body(def).value_ty),
+        None => db.typed_body(def).value_ty,
     }
 }
 
@@ -185,16 +191,25 @@ enum Decision {
     /// `trait_def` otherwise.
     Operator {
         node: TExprId,
-        trait_def: DefId,
-        method: &'static str,
+        op: crate::lang::OpTrait,
         lhs: TyId,
         args: List<Arg>,
     },
-    /// Whether the integer literal `node`, of value `value`, fits its type.
-    Literal { node: TExprId, value: u64 },
+    /// Whether two types a `where` fact of `owner`, written as `pred`, says
+    /// are one, as `J::Item == I::Item`, are one for a use at `span`.
+    Equal {
+        span: Span,
+        owner: DefId,
+        pred: ExprId,
+        assoc: TyId,
+        to: TyId,
+    },
+    /// Whether the number literal `node`, `lit`, fits its type.
+    Literal { node: TExprId, lit: Lit },
     /// Whether the pattern of a `let`, a parameter, a `for` or a `catch`
-    /// binding matches every value.
-    Irrefutable(TPatId),
+    /// binding matches every value. `in_let` marks a `let`'s, whose error
+    /// can point to `let ... else`.
+    Irrefutable { pat: TPatId, in_let: bool },
     /// Whether the `match` `node` covers every value of `scrutinee`. Each
     /// arm is its pattern, and whether it has a guard; guarded arms do not
     /// count towards covering a value.
@@ -242,25 +257,31 @@ pub struct Checker<'db> {
     scope: HashMap<LocalId, TLocal>,
     /// How many unrolled `comptime for` copies are being checked.
     unrolled: u32,
+    /// How many more copies of `comptime for` bodies this body may make
+    /// (spec 12.8.10): each loop takes its items' count, so loops inside
+    /// loops take theirs once for each copy around them. Once a loop goes
+    /// past the limit, the proof of its error, which every later loop
+    /// stands for.
+    unroll_left: Result<u64, Reported>,
     /// For a per-instance check, the instance; `None` when the body is
     /// checked once for every instance.
     inst: Option<InstanceArgs>,
-    /// For a per-instance check, the body as checked once for every
-    /// instance, whose locals' types decide how they move.
-    generic: Option<Rc<Thir>>,
     /// The arguments a value computed at compile time is computed with:
     /// the instance's for a per-instance check, and otherwise the owner's
     /// own parameters, which only values that depend on none of them are
     /// computed with.
     args: List<Arg>,
     pending: Vec<Obligation>,
+    /// Values in types waiting for inference (`values`).
+    pending_values: Vec<values::ValueObligation>,
     /// What is decided at the end of the body, in the order it was met.
     decisions: Vec<Decision>,
     /// Whether the bindings of the pattern being checked are declared with
     /// `var`.
     binding_var: bool,
-    /// The return type of the function or closure being checked.
-    ret: TyId,
+    /// The return type of the function or closure being checked; `None`
+    /// outside one, as in a constant's value, which nothing returns from.
+    ret: Option<TyId>,
     /// Where `break` and `continue` naming each enclosing source loop go.
     loops: HashMap<ExprId, LoopTarget>,
     /// The `loop`s that some `break` leaves, and so produce a value.
@@ -275,9 +296,23 @@ pub struct Checker<'db> {
     /// the reference the borrow gives.
     sliced: Option<TExprId>,
     /// Whether the body runs only at compile time, so it may hold `type`
-    /// values: a function that returns `type`, a constant of type `type`,
-    /// or an expression computed on its own (`typed_comptime`).
+    /// values: a function that returns `type`, a constant, or an
+    /// expression computed on its own (`typed_comptime`).
     comptime: bool,
+    /// The first value `finalize` found unresolved because an opaque term
+    /// in it cannot be computed, reported instead of an unknown type.
+    value_failure: Option<(
+        Rc<crate::sema::poly::OpTerm>,
+        crate::sema::poly::Poly,
+        crate::sema::poly::Poly,
+    )>,
+    /// While `finalize` resolves the tree, the proof the error type that
+    /// stands for a type left unknown is made from: an error the body has
+    /// already, or the one reported where the first unknown type is met.
+    unknown_stand_in: Option<Reported>,
+    /// Where `finalize` reports a type left unknown: the node, pattern or
+    /// body whose types it is resolving.
+    finalizing_at: Span,
     /// Whether one expression of the body is checked on its own, to be
     /// computed at compile time (`typed_comptime`): the body's locals have
     /// no values then.
@@ -308,6 +343,9 @@ pub struct Checker<'db> {
     /// Whether the code being checked is in a `defer`, which nothing may
     /// leave; a closure inside one is a body of its own.
     in_defer: bool,
+    /// The outer locals the closures being checked capture: inside a
+    /// closure's body they are read-only copies (spec 9.14.1).
+    captured: Vec<TLocal>,
 }
 
 impl<'db> Checker<'db> {
@@ -322,10 +360,6 @@ impl<'db> Checker<'db> {
                 db.types.intern_list(&args)
             }
         };
-        let generic = match inst.is_some() && (db.def(owner).kind == DefKind::Fn) {
-            true => Some(db.typed_body(owner)),
-            false => None,
-        };
         Checker {
             db,
             owner,
@@ -334,30 +368,35 @@ impl<'db> Checker<'db> {
             res,
             infer: Infer::new(),
             out: Thir::empty(),
-            scope: HashMap::new(),
+            scope: HashMap::default(),
             unrolled: 0,
+            unroll_left: Ok(comptime::UNROLL_LIMIT),
             inst,
-            generic,
             args,
             pending: Vec::new(),
+            pending_values: Vec::new(),
             decisions: Vec::new(),
             binding_var: false,
-            ret: TyId::ERROR,
-            loops: HashMap::new(),
-            broken: HashSet::new(),
+            ret: None,
+            loops: HashMap::default(),
+            broken: HashSet::default(),
             next_loop: 0,
             unsafe_depth: 0,
             borrowed: None,
             sliced: None,
             comptime: false,
+            value_failure: None,
+            unknown_stand_in: None,
+            finalizing_at: Span::default(),
             standalone: false,
             unevaluated: 0,
-            items: HashMap::new(),
+            items: HashMap::default(),
             region: None,
-            typeofs: HashMap::new(),
-            trait_sites: HashMap::new(),
+            typeofs: HashMap::default(),
+            trait_sites: HashMap::default(),
             later: Vec::new(),
             in_defer: false,
+            captured: Vec::new(),
         }
     }
 
@@ -395,19 +434,23 @@ impl<'db> Checker<'db> {
                     let ty = self.sub(ty);
                     let declared = self.declare(local);
                     self.out[declared].ty = ty;
-                    self.out[declared].move_ty = ty;
                 }
             }
         }
         let body = match key.ty {
+            _ if key.part != Part::Whole => {
+                let body = self.select(key.expr, key.part);
+                self.out.value_ty = Some(self.ty_of(body));
+                body
+            }
             Some(ty) => {
                 let ty = self.sub(ty);
-                self.out.value_ty = ty;
+                self.out.value_ty = Some(ty);
                 self.check_expr(key.expr, ty)
             }
             None => {
                 let body = self.expr(key.expr, None);
-                self.out.value_ty = self.ty_of(body);
+                self.out.value_ty = Some(self.ty_of(body));
                 body
             }
         };
@@ -418,15 +461,15 @@ impl<'db> Checker<'db> {
     fn function(&mut self, decl: &FnDecl) {
         let sig = self.db.fn_sig(self.owner);
         let ret = self.sub(sig.ret);
-        self.ret = ret;
+        self.ret = Some(ret);
         self.comptime = self.is_type(ret);
-        self.out.value_ty = ret;
+        self.out.value_ty = Some(ret);
         let parsed = self.parsed.clone();
         let at = self.begin::<TPatId>();
         for (param, &ty) in decl.runtime_params(&parsed.ast).zip(sig.params.iter()) {
             let ty = self.sub(ty);
             let pat = self.pattern(param.pat, ty);
-            self.decisions.push(Decision::Irrefutable(pat));
+            self.decisions.push(Decision::Irrefutable { pat, in_let: false });
             self.push(pat);
         }
         self.out.params = self.finish_list(at);
@@ -442,35 +485,40 @@ impl<'db> Checker<'db> {
     fn const_params(&mut self, decl: &ConstDecl) {
         let span = self.db.def(self.owner).name_span;
         if decl.ty.is_none() {
-            self.error(span, SemaErrorKind::ParamConstWithoutType);
+            let _ = self.error(span, SemaErrorKind::ParamConstWithoutType);
         }
         if items::generic_parent(self.db, self.owner).is_some() {
-            self.error(span, SemaErrorKind::ParamConstInMember);
+            let _ = self.error(span, SemaErrorKind::ParamConstInMember);
         }
     }
 
     fn constant(&mut self, annotation: Option<ExprId>, value: Option<ExprId>) {
         let declared = annotation.map(|ty| self.lower_ty(ty));
-        self.comptime = declared.is_some_and(|ty| self.is_type(ty));
+        // A constant's value is computed at compile time, so it may hold
+        // types whatever its own type is, and one written without a type
+        // may be a type or a constraint, as `const Num = type(Add, Eq);`.
+        self.comptime = true;
         let Some(value) = value else {
-            self.out.value_ty = declared.unwrap_or(TyId::ERROR);
+            self.out.value_ty = declared;
             // Only a trait may leave a constant's value to its impls.
             let in_trait = items::generic_parent(self.db, self.owner)
                 .is_some_and(|parent| self.db.def(parent).kind == DefKind::Trait);
+            let span = self.db.def(self.owner).name_span;
             if !in_trait {
-                let span = self.db.def(self.owner).name_span;
-                self.error(span, SemaErrorKind::ConstWithoutValue);
+                let _ = self.error(span, SemaErrorKind::ConstWithoutValue);
+            } else if declared.is_none() {
+                let _ = self.error(span, SemaErrorKind::ConstWithoutType);
             }
             return;
         };
         let body = match declared {
             Some(ty) => {
-                self.out.value_ty = ty;
+                self.out.value_ty = Some(ty);
                 self.check_expr(value, ty)
             }
             None => {
                 let body = self.expr(value, None);
-                self.out.value_ty = self.ty_of(body);
+                self.out.value_ty = Some(self.ty_of(body));
                 body
             }
         };
@@ -493,16 +541,72 @@ impl<'db> Checker<'db> {
         self.node(kind, ty, span)
     }
 
-    /// The node for code with an error, already reported, at `span`.
-    fn error_node(&mut self, span: Span) -> TExprId {
-        self.node(TExprKind::Error, TyId::ERROR, span)
+    /// The node for code with an error at `span`, which `reported` says
+    /// is reported.
+    fn error_node(&mut self, span: Span, reported: Reported) -> TExprId {
+        let ty = self.db.types.error(reported);
+        self.node(TExprKind::Error(reported), ty, span)
     }
 
     /// Reports `kind` at `expr` and gives an error node there.
     fn fail(&mut self, expr: ExprId, kind: SemaErrorKind) -> TExprId {
         let span = self.span(expr);
-        self.error(span, kind);
-        self.error_node(span)
+        let reported = self.error(span, kind);
+        self.error_node(span, reported)
+    }
+
+    /// Reports `kind` at `expr`.
+    fn reject(&mut self, expr: ExprId, kind: SemaErrorKind) -> Reported {
+        let span = self.span(expr);
+        self.error(span, kind)
+    }
+
+    /// The error type, for an error `reported` says is reported.
+    fn error_ty(&mut self, reported: Reported) -> TyId {
+        self.db.types.error(reported)
+    }
+
+    /// Reports an internal error at `span`: a state the checker believes
+    /// cannot happen (see `diagnostics`).
+    fn internal(&mut self, span: Span, what: &'static str) -> Reported {
+        self.db
+            .internal_error(Diagnostic::internal(Some((self.file, span)), what))
+    }
+
+    /// The proof for the error node the parser left at `expr`: the parser
+    /// reports every one (or the lexer, for a token it could not read).
+    fn parse_error(&mut self, expr: ExprId) -> Reported {
+        let span = self.span(expr);
+        self.parse_error_at(span)
+    }
+
+    /// The proof for what the parser found wrong at `span`.
+    fn parse_error_at(&mut self, span: Span) -> Reported {
+        let at = Some((self.file, span));
+        let parsed = self.parsed.clone();
+        self.db.reported_among(
+            &parsed.diagnostics,
+            at,
+            "the parser left an error node without reporting it",
+        )
+    }
+
+    /// The proof for the name or path at `expr`, which name resolution
+    /// left unresolved or broken off: it reports where.
+    fn unresolved(&mut self, expr: ExprId) -> Reported {
+        let span = self.span(expr);
+        self.unresolved_at(span)
+    }
+
+    /// The proof for what name resolution found wrong at `span`.
+    fn unresolved_at(&mut self, span: Span) -> Reported {
+        let at = Some((self.file, span));
+        let res = self.res.clone();
+        self.db.reported_among(
+            &res.diagnostics,
+            at,
+            "name resolution left a name unresolved without reporting it",
+        )
     }
 
     /// A new pattern node.
@@ -572,11 +676,11 @@ impl<'db> Checker<'db> {
         let id = TLocal::new(self.out.locals.len());
         self.out.locals.push(TLocalDecl {
             ty,
-            move_ty: ty,
             mutable,
             source: Some(local),
             name: Some(name),
             unrolled: self.unrolled > 0,
+            once: false,
         });
         self.scope.insert(local, id);
         id
@@ -589,11 +693,11 @@ impl<'db> Checker<'db> {
         let id = TLocal::new(self.out.locals.len());
         self.out.locals.push(TLocalDecl {
             ty,
-            move_ty: ty,
             mutable: false,
             source: None,
             name: None,
             unrolled: self.unrolled > 0,
+            once: false,
         });
         id
     }
@@ -628,7 +732,12 @@ impl<'db> Checker<'db> {
                 let value = self.db.types.intern_poly(value);
                 match inst.subst.arg(self.db, Arg::Value(value)) {
                     Arg::Value(value) => self.db.types.poly(value).clone(),
-                    Arg::Ty(_) => unreachable!("a value substitutes to a value"),
+                    // Kept as it is; the internal error stops the compile.
+                    Arg::Ty(_) => {
+                        let what = "a value is substituted with a type";
+                        let _ = self.db.internal_error(Diagnostic::internal(None, what));
+                        self.db.types.poly(value).clone()
+                    }
                 }
             }
             None => value,
@@ -655,8 +764,9 @@ impl<'db> Checker<'db> {
         self.parsed.ast[pat].span
     }
 
-    fn error(&mut self, span: Span, kind: SemaErrorKind) {
-        self.out.diagnostics.push(Diagnostic::sema(self.file, span, kind));
+    fn error(&mut self, span: Span, kind: SemaErrorKind) -> Reported {
+        self.db
+            .report(&mut self.out.diagnostics, Diagnostic::sema(self.file, span, kind))
     }
 
     fn text(&self, expr: ExprId) -> String {
@@ -712,8 +822,14 @@ impl<'db> Checker<'db> {
     /// Whether `ty`, as far as it is known, is or holds the error type, so
     /// that a message about it would repeat an earlier one.
     fn is_error(&mut self, ty: TyId) -> bool {
+        self.erroneous(ty).is_some()
+    }
+
+    /// The proof `ty` carries when the error type is in it, with what
+    /// inference knows filled in.
+    fn erroneous(&mut self, ty: TyId) -> Option<Reported> {
         let ty = self.resolved(ty);
-        self.db.types.contains_error(ty)
+        Reported::carried(&self.db.types, ty)
     }
 
     /// A type written in the body, such as a `let` annotation.
@@ -726,19 +842,31 @@ impl<'db> Checker<'db> {
         lower.typeofs = std::mem::take(&mut self.typeofs);
         let ty = lower.ty(expr);
         self.typeofs = std::mem::take(&mut lower.typeofs);
-        self.out.diagnostics.extend(lower.diagnostics);
+        let diagnostics = lower.diagnostics;
+        self.take_lowered(diagnostics);
         self.sub(ty)
+    }
+
+    /// Adds what a type lowering reported, each kept already, to this
+    /// body's diagnostics.
+    fn take_lowered(&mut self, diagnostics: Vec<Diagnostic>) {
+        for diagnostic in diagnostics {
+            if !self.out.diagnostics.contains(&diagnostic) {
+                self.out.diagnostics.push(diagnostic);
+            }
+        }
     }
 
     /// A trait written in the body, as in a qualified path's
     /// `(S as Trait(args))`, with the instance's arguments filled in for a
-    /// per-instance check. `None` after reporting why it is not a trait.
-    fn lower_trait(&mut self, expr: ExprId) -> Option<TraitRef> {
+    /// per-instance check.
+    fn lower_trait(&mut self, expr: ExprId) -> Result<TraitRef, Reported> {
         let mut lower = Lower::new(self.db, self.owner);
         let bound = lower.trait_ref(expr);
-        self.out.diagnostics.extend(lower.diagnostics);
+        let diagnostics = lower.diagnostics;
+        self.take_lowered(diagnostics);
         let bound = bound?;
-        Some(match &self.inst {
+        Ok(match &self.inst {
             Some(inst) => inst.subst.trait_ref(self.db, bound),
             None => bound,
         })
@@ -747,18 +875,12 @@ impl<'db> Checker<'db> {
     /// A value written in a type position in the body, such as the `4` in
     /// `[0; 4]`, with the instance's arguments filled in for a
     /// per-instance check.
-    fn lower_value(&mut self, expr: ExprId) -> Option<Poly> {
+    fn lower_value(&mut self, expr: ExprId) -> Result<Poly, Reported> {
         let mut lower = Lower::new(self.db, self.owner);
         let value = lower.value(expr);
-        self.out.diagnostics.extend(lower.diagnostics);
+        let diagnostics = lower.diagnostics;
+        self.take_lowered(diagnostics);
         value.map(|value| self.sub_value(value))
-    }
-
-    /// A public item of `core`, such as `Range`.
-    fn core(&mut self, name: &str) -> DefId {
-        self.db
-            .core_item(name)
-            .expect("core declares every item the checker names")
     }
 
     // ---------------------------------------------------------------------
@@ -794,9 +916,14 @@ impl<'db> Checker<'db> {
                 }
                 match coerced.coercion {
                     // `&T` to `&T::Target`: the target is `expected`'s pointee.
+                    // `coerce` makes a deref only where `expected` is already
+                    // a reference, not a variable, and inference never
+                    // changes a type that is not a variable.
                     Some(Coercion::Ref { pointee: Pointee::Deref, .. }) => {
                         let TyKind::Ref { mutable, to } = self.kind(expected) else {
-                            unreachable!("a deref coerces to a reference")
+                            let span = self.out[node].span;
+                            let reported = self.internal(span, "a deref coerces to something other than a reference");
+                            return self.error_node(span, reported);
                         };
                         self.deref_call(node, mutable, to)
                     }
@@ -805,7 +932,7 @@ impl<'db> Checker<'db> {
                 }
             }
             Err(Mismatch) => {
-                self.mismatch(span, expected, found);
+                let _ = self.mismatch(span, expected, found);
                 node
             }
         }
@@ -829,23 +956,40 @@ impl<'db> Checker<'db> {
 
     /// Makes two types equal, reporting a mismatch at `span` if they cannot
     /// be.
+    /// `unify`, giving the proof of the mismatch it reports.
+    fn conform(&mut self, span: Span, expected: TyId, found: TyId) -> Result<(), Reported> {
+        match self.infer.unify(&mut self.db.types, expected, found) {
+            Ok(()) => Ok(()),
+            Err(Mismatch) => Err(self.mismatch(span, expected, found)),
+        }
+    }
+
     fn unify(&mut self, span: Span, expected: TyId, found: TyId) -> bool {
         match self.infer.unify(&mut self.db.types, expected, found) {
             Ok(()) => true,
             Err(Mismatch) => {
-                self.mismatch(span, expected, found);
+                let _ = self.mismatch(span, expected, found);
                 false
             }
         }
     }
 
-    fn mismatch(&mut self, span: Span, expected: TyId, found: TyId) {
-        if self.is_error(expected) || self.is_error(found) {
-            return;
+    fn mismatch(&mut self, span: Span, expected: TyId, found: TyId) -> Reported {
+        if let Some(reported) = self.erroneous(expected).or_else(|| self.erroneous(found)) {
+            return reported;
         }
+        let both_closures = matches!(
+            (self.kind(expected), self.kind(found)),
+            (TyKind::Closure { .. }, TyKind::Closure { .. })
+        );
         let expected = self.show(expected);
         let found = self.show(found);
-        self.error(span, SemaErrorKind::Mismatch { expected, found });
+        // Two closures with one signature are written alike, but each has
+        // a type of its own.
+        if both_closures {
+            return self.error(span, SemaErrorKind::OtherClosure { ty: found });
+        }
+        self.error(span, SemaErrorKind::Mismatch { expected, found })
     }
 
     /// Whether `expected` fits `found` without changing anything: a trial

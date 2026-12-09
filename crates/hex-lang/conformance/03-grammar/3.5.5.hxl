@@ -1,0 +1,28 @@
+//# case: return takes a value when one can start
+//# expect: output
+//> 4
+fn f(): int { return -4 * -1; }
+pub fn main() { @println("{f()}"); }
+
+//# case: break takes a value when one can start
+//# expect: output
+//> 3
+pub fn main() {
+    let x = loop { break 3; };
+    @println("{x}");
+}
+
+//# case: return with nothing after it
+//# expect: output
+//> done
+fn f() { return; }
+pub fn main() { f(); @println("done"); }
+
+//# case: return is followed by an expression on the next line
+//# expect: output
+//> 2
+fn f(): int {
+    return
+    2;
+}
+pub fn main() { @println("{f()}"); }

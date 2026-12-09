@@ -1,0 +1,4 @@
+//# case: contains
+//# expect: output
+//> true false false
+pub fn main() { var m: Map(int, bool) = Map::new(); m.insert(1, false); let one = 1; let two = 2; let _ = m.remove(&one); m.insert(1, false); @println("{m.contains(&one)} {m.contains(&two)} {m.is_empty()}"); }

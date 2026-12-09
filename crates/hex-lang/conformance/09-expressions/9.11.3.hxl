@@ -1,0 +1,15 @@
+//# case: while and while let are void loops
+//# expect: output
+//> 3 6
+pub fn main() {
+    var i = 0;
+    while i < 3 { i += 1; }
+    var o: ?int = 3;
+    var s = 0;
+    while let v! = o { s += v; o = if v > 1 { v - 1 } else { null }; }
+    @println("{i} {s}");
+}
+
+//# case: break in while takes no value
+//# expect: error 1:44 only `loop` can break with a value
+pub fn main() { let a = while true { break 1; }; }

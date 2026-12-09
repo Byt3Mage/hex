@@ -1,0 +1,18 @@
+//# case: pub(super) is visible in the parent and modules nested in it
+//# expect: output
+//> 2 2
+mod m {
+    pub(super) fn two(): int { 2 }
+}
+mod o {
+    pub fn get(): int { super::m::two() }
+}
+pub fn main() { @println("{m::two()} {o::get()}"); }
+
+//# case: pub(super) is not visible past the parent
+//# expect: error 5:23 `two` is private
+mod a {
+    pub mod m { pub(super) fn two(): int { 2 } }
+    pub fn ok(): int { m::two() }
+}
+pub fn main() { a::m::two(); }

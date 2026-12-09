@@ -1,0 +1,11 @@
+//# case: @typeinfo gives the description of a type
+//# expect: output
+//> a 2
+struct P { a: int, b: u8 }
+pub fn main() {
+    let i: &TypeInfo = @typeinfo(P);
+    match *i {
+        TypeInfo { struct_type: s } => @println("{s.fields[0].name} {s.fields.len()}"),
+        _ => @println("none"),
+    }
+}

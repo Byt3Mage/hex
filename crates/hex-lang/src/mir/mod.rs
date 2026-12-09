@@ -41,6 +41,8 @@
 //! - `moves`: move checking, the one MIR pass that reports errors.
 //! - `inline`: the body the VM back end compiles, with calls of small
 //!   functions inlined and references to locals forwarded.
+//! - `optimize`: that body with constants folded, checks that cannot fail
+//!   deleted, and assignments nothing reads removed.
 //! - `visit`: every place a statement or terminator names, to rewrite.
 //! - `escape`: where each local lives: registers, shadow stack or heap.
 //! - `errors`: the errors MIR passes report.
@@ -63,6 +65,7 @@ pub mod lower;
 pub mod mono;
 pub mod moves;
 pub mod operand;
+pub mod optimize;
 pub mod place;
 pub mod resolve;
 pub mod simplify;
@@ -75,18 +78,10 @@ pub mod visit;
 pub mod vtable;
 
 #[cfg(test)]
-mod escape_tests;
-#[cfg(test)]
-mod inline_tests;
-#[cfg(test)]
-mod lower_tests;
-#[cfg(test)]
-mod moves_tests;
-#[cfg(test)]
 mod tests;
 
 pub use crate::sema::tables::traps::Trap;
-pub use body::{Block, BlockId, Body, Local, LocalDecl, LocalKind};
+pub use body::{Block, BlockId, Body, Local, LocalDecl, LocalKind, Lowering};
 pub use instance::{Instance, InstanceId, Instances, Item};
 pub use operand::{Const, Operand};
 pub use place::{Base, Place, Proj};

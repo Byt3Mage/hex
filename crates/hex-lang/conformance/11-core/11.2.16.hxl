@@ -1,0 +1,8 @@
+//# case: a string literal is a &str
+//# expect: output
+//> 5 true
+pub fn main() { let s: &str = "hello"; let again = "hello"; @println("{s.len()} {s == again}"); }
+
+//# case: a literal is not a String
+//# expect: error 1:33 expected `String`, found `&str`
+pub fn main() { let s: String = "hello"; }

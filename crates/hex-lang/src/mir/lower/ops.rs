@@ -7,18 +7,21 @@
 //!
 //! Comparisons pass both operands by reference: `==` and `!=` go through
 //! `compare::equal`, and `<`, `<=`, `>` and `>=` through `compare::order`
-//! unless the operands are primitives, which compare directly. A negative
-//! literal is a literal node of its own, never an operation here.
+//! unless the operands are primitives, which compare directly, or `?T`,
+//! arrays, slices and tuples, which go through `compare::partial` so floats
+//! inside them compare by IEEE (spec 6.5.3). A negative literal is a
+//! literal node of its own, never an operation here.
 
 use super::Lowerer;
 use crate::{
+    lang::Order,
     mir::{
         Trap,
         builder::Builder,
         compare,
         operand::{Const, Operand},
         place::{Place, Proj},
-        resolve::{self, Resolved},
+        resolve::{self, Resolved, Unresolved},
         stmt::{self, Callee, Rvalue},
     },
     sema::{
@@ -61,26 +64,37 @@ impl Lowerer<'_> {
         self.b.goto(join);
     }
 
-    /// `a ++ b`: one array of `a`'s elements followed by `b`'s.
+    /// `a ++ b`: one array of `a`'s elements followed by `b`'s. Only an
+    /// instance knows the lengths as numbers; without them the two arrays
+    /// are taken whole into a value only an instance knows.
     pub(super) fn concat_into(&mut self, dest: &Place, lhs: TExprId, rhs: TExprId) {
-        let mut elems = Vec::new();
+        let mut arrays = Vec::new();
         for side in [lhs, rhs] {
             // Each array is taken whole first, so moving its elements out
             // one by one consumes a temporary, never the source.
             let array_ty = self.ty(side);
             let array = self.b.temp(array_ty);
             self.expr_into(&array, side);
+            arrays.push((array, array_ty));
+        }
+        // Each array's element type and length.
+        let mut parts = Vec::with_capacity(arrays.len());
+        for &(array, array_ty) in &arrays {
             let TyKind::Array(elem, len) = self.db.types.kind(array_ty) else {
                 unreachable!("`++` joins arrays")
             };
-            let len = self
-                .db
-                .types
-                .poly(len)
-                .as_constant()
-                .expect("array lengths are concrete in MIR");
+            match self.length(len) {
+                Some(len) => parts.push((array, elem, len)),
+                None => {
+                    let whole = arrays.iter().map(|&(array, ty)| self.read(array, ty)).collect();
+                    return self.abstract_into(dest, whole);
+                }
+            }
+        }
+        let mut elems = Vec::new();
+        for (array, elem, len) in parts {
             for index in 0..len {
-                let constant = Builder::int(self.db, index);
+                let constant = Builder::int(self.db, index as i64);
                 let at = self.b.index_local(self.db, constant);
                 let element = self.project(array, Proj::Index(at));
                 let value = self.read(element, elem);
@@ -97,32 +111,79 @@ impl Lowerer<'_> {
         let ty = self.ty(lhs);
         if compare::is_scalar(self.db, ty) {
             let Op::Binary(op) = op_binary(op) else { unreachable!("comparisons are binary") };
-            let (a, b) = (self.operand(lhs), self.operand(rhs));
+            // Comparing never moves an operand, even one whose type is
+            // a move-only generic parameter: a place is read as a
+            // copy of its bytes.
+            let a = self.compared(lhs);
+            let b = self.compared(rhs);
             return Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Binary(op, a, b)));
         }
         let (a, b) = (self.matched_place(lhs), self.matched_place(rhs));
         let a = compare::borrow(&mut self.b, self.db, a, ty);
         let b = compare::borrow(&mut self.b, self.db, b, ty);
-        match op {
-            BinOp::Eq => compare::equal(&mut self.b, self.db, ty, a, b),
+        let compared = self.compare_refs(op, ty, a.clone(), b.clone());
+        match self.known(compared) {
+            Some(value) => value,
+            // Only an instance knows how values of `ty` compare.
+            None => Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Abstract(Box::new([a, b])))),
+        }
+    }
+
+    /// `a op b` for the references `a` and `b` to values of the non-scalar
+    /// type `ty`, as a `bool` operand.
+    fn compare_refs(&mut self, op: BinOp, ty: TyId, a: Operand, b: Operand) -> Result<Operand, Unresolved> {
+        let bool_ty = self.prim(Prim::Bool);
+        Ok(match op {
+            BinOp::Eq => compare::equal(&mut self.b, self.db, ty, a, b)?,
             BinOp::Ne => {
-                let equal = compare::equal(&mut self.b, self.db, ty, a, b);
+                let equal = compare::equal(&mut self.b, self.db, ty, a, b)?;
                 Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Unary(stmt::UnOp::Not, equal)))
+            }
+            _ if compare::uses_glue(self.db, ty) => {
+                // `partial` gives `Less` 0, `Equal` 1, `Greater` 2, or
+                // unordered 3: `a < b` is 0, `a <= b` is 0 or 1, `a > b`
+                // is 2, and `a >= b` is 1 or 2.
+                let order = compare::partial(&mut self.b, self.db, ty, a, b)?;
+                let (low, high) = match op {
+                    BinOp::Lt => (0, 0),
+                    BinOp::Le => (0, 1),
+                    BinOp::Gt => (2, 2),
+                    _ => (1, 2),
+                };
+                let low = Builder::scalar(self.db, Prim::U8, low);
+                let high = Builder::scalar(self.db, Prim::U8, high);
+                let above = Rvalue::Binary(stmt::BinOp::Ge, order.clone(), low);
+                let above = Operand::Copy(self.b.temp_of(bool_ty, above));
+                let below = Rvalue::Binary(stmt::BinOp::Le, order, high);
+                let below = Operand::Copy(self.b.temp_of(bool_ty, below));
+                Operand::Copy(
+                    self.b
+                        .temp_of(bool_ty, Rvalue::Binary(stmt::BinOp::BitAnd, above, below)),
+                )
             }
             _ => {
                 // `a < b` is `cmp == Less`, `a <= b` is `cmp != Greater`,
                 // `a > b` is `cmp == Greater`, and `a >= b` is `cmp != Less`.
                 let (name, is) = match op {
-                    BinOp::Lt => ("Less", true),
-                    BinOp::Le => ("Greater", false),
-                    BinOp::Gt => ("Greater", true),
-                    _ => ("Less", false),
+                    BinOp::Lt => (Order::Less, true),
+                    BinOp::Le => (Order::Greater, false),
+                    BinOp::Gt => (Order::Greater, true),
+                    _ => (Order::Less, false),
                 };
-                let order = compare::order(&mut self.b, self.db, ty, a, b);
+                let order = compare::order(&mut self.b, self.db, ty, a, b)?;
                 let wanted = compare::ordering(self.db, name);
                 let test = if is { stmt::BinOp::Eq } else { stmt::BinOp::Ne };
                 Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Binary(test, order, wanted)))
             }
+        })
+    }
+
+    /// A scalar operand of a comparison: a place copied, never moved, or
+    /// any other expression's value.
+    fn compared(&mut self, node: TExprId) -> Operand {
+        match self.is_place(node) {
+            true => Operand::Copy(self.place(node)),
+            false => self.operand(node),
         }
     }
 
@@ -140,13 +201,18 @@ impl Lowerer<'_> {
         op: Op,
     ) {
         let resolved = match callee {
-            ThirCallee::Primitive => Resolved::Builtin,
+            ThirCallee::Primitive => Ok(Resolved::Builtin),
             ThirCallee::Trait { method, self_ty, trait_args, args } => {
                 let self_ty = self.mono(*self_ty);
                 let (trait_args, args) = (self.mono_args(*trait_args), self.mono_args(*args));
                 resolve::trait_method(self.db, *method, self_ty, trait_args, args)
             }
-            other => unreachable!("an operator calls a primitive or a trait method, not {other:?}"),
+            _ => Err(Unresolved::Unknown(
+                "an operator calls neither a primitive nor a trait method",
+            )),
+        };
+        let Some(resolved) = self.known(resolved) else {
+            return self.abstract_into(dest, operands);
         };
         match resolved {
             Resolved::Builtin => self.primitive_into(dest, op, ty, operands),

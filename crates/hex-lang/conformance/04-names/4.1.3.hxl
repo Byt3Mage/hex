@@ -1,0 +1,6 @@
+//# case: a directory with no file beside it is a module of its submodules
+//# expect: output
+//> 4
+pub fn main() { @println("{geo::shapes::sides()}"); }
+//# file: t/geo/shapes.hxl
+pub fn sides(): int { 4 }

@@ -1,0 +1,6 @@
+//# case: a trait object reference is an address and a vtable per listed trait
+//# expect: output
+//> 16 16 24
+trait A { fn a(s: &Self): int; }
+trait B { fn b(s: &Self): int; }
+pub fn main() { @println("{@sizeof(&any)} {@sizeof(&any(A))} {@sizeof(&any(A, B))}"); }

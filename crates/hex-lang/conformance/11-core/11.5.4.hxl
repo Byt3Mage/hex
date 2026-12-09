@@ -1,0 +1,15 @@
+//# case: moving elements over overlapping ranges, as insert and remove do
+//# expect: output
+//> ["z", "a", "b", "c"] ["a", "b", "c"] true
+pub fn main() {
+    var v: List(String) = List::from([String::from("a"), String::from("b"), String::from("c")]);
+    v.insert(0, String::from("z"));
+    @print("{v:?} ");
+    let z = v.remove(0);
+    let back = z.as_str() == "z";
+    @println("{v:?} {back}");
+}
+
+//# case: move_elems is core's alone
+//# expect: error 1:57 cannot find `move_elems` in this scope
+pub fn main() { var a = [1, 2]; let b = [3, 4]; let _ = move_elems(&mut a, &b); }

@@ -1,0 +1,30 @@
+//# case: a moved-from place is usable again once assigned
+//# expect: output
+//> 0
+pub fn main() { var l: List(int) = List::new(); let m = l; l = List::new(); @println("{l.len()}"); }
+
+//# case: reading a moved-from place is an error
+//# expect: error 1:68 `l` is used after it was moved
+pub fn main() { var l: List(int) = List::new(); let m = l; let n = l.len(); }
+
+//# case: a generic function that nothing calls is checked too
+//# expect: error 1:33 `x` is used after it was moved
+fn dup<T>(x: T): T { let a = x; x }
+pub fn main() {}
+
+//# case: and one bounded by Copy copies
+//# expect: output
+//> ok
+fn two<T: type(Copy)>(x: T): T { let a = x; x }
+pub fn main() { @println("ok"); }
+
+//# case: around a comptime region of a generic function, what the region does not name is checked
+//# expect: error 1:80 `y` is used after it was moved
+fn f<T>(x: T, y: T): T { let a = y; comptime if T is type(Copy) { let b = x; } y }
+pub fn main() {}
+
+//# case: and what it names may have been given a value there
+//# expect: output
+//> 2
+fn f<T>(x: T, y: T): int { var z = x; let a = z; comptime if T is type(Copy) { z = y; } else { z = y; } 2 }
+pub fn main() { @println("{f(1, 2)}"); }

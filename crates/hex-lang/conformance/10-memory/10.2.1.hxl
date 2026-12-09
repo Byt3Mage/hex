@@ -1,0 +1,10 @@
+//# case: passing a Move value by value hands it on
+//# expect: output
+//> 2
+fn take(l: List(int)): int { l.len() }
+pub fn main() { var l: List(int) = List::new(); l.push(1); l.push(2); @println("{take(l)}"); }
+
+//# case: a moved value cannot be passed again
+//# expect: error 2:74 `l` is used after it was moved
+fn take(l: List(int)): int { l.len() }
+pub fn main() { let l: List(int) = List::new(); let a = take(l); let b = take(l); }

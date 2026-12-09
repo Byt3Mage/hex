@@ -1,0 +1,26 @@
+//# case: the method names, Ordering, and ControlFlow
+//# expect: output
+//> 3 -1 1 0 1 6 2 1 4 1 -4 -3
+//> Ordering::Less Ordering::Equal Ordering::Greater
+//> 5 x
+pub fn main() {
+    let a = Add::add(1, 2);
+    let b = Sub::sub(1, 2);
+    let c = Mul::mul(1, 1);
+    let d = Div::div(1, 2);
+    let e = Rem::rem(7, 3);
+    let f = BitOr::bit_or(4, 2);
+    let g = BitAnd::bit_and(6, 3);
+    let h = BitXor::bit_xor(5, 4);
+    let i = Shl::shl(1, 2);
+    let j = Shr::shr(2, 1);
+    let k = Neg::neg(4);
+    let l = BitNot::bit_not(2);
+    @println("{a} {b} {c} {d} {e} {f} {g} {h} {i} {j} {k} {l}");
+    let o = [Ord::cmp(&1, &2), Ord::cmp(&2, &2), Ord::cmp(&3, &2)];
+    @println("{o[0]:?} {o[1]:?} {o[2]:?}");
+    let p: ControlFlow(int, &str) = .{ proceed: 5 };
+    let q: ControlFlow(int, &str) = .{ exit: "x" };
+    match p { ControlFlow { proceed: v } => @print("{v} "), ControlFlow { exit: s } => @print("{s} ") }
+    match q { ControlFlow { proceed: v } => @println("{v}"), ControlFlow { exit: s } => @println("{s}") }
+}

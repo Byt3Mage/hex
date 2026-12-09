@@ -1,0 +1,21 @@
+//# case: parameterized constants name every argument
+//# expect: output
+//> 0 4 2
+const Upto(N: int): Range(int) = 0..N;
+const Twice(N: int): int = N * 2;
+pub fn main() { let b = Upto(4); @println("{b.start} {b.end} {Twice(1)}"); }
+
+//# case: a parameterized constant needs its type
+//# expect: error 1:7 a constant with parameters needs a type, written `: T` before `=`
+const Twice(N: int) = N * 2;
+pub fn main() {}
+
+//# case: only module-level constants take parameters
+//# expect: error 1:17 only a constant outside any impl or trait can take parameters
+trait K { const N(M: int): int = M; }
+pub fn main() {}
+
+//# case: the value is checked once against the parameters' bounds
+//# expect: error 1:28 no associated item `N` on `T`
+const Size(T: type): int = T::N;
+pub fn main() {}

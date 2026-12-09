@@ -1,0 +1,26 @@
+//# case: Map is HashMap with the default hasher, Move, Empty, and Debug
+//# expect: output
+//> {"a": 1} 0 true
+pub fn main() {
+    var m: HashMap(String, int, DefaultHasher) = HashMap::new();
+    m.insert(String::from("a"), 1);
+    let same: Map(String, int) = m;
+    var e: Map(int, int) = Map::new();
+    e.insert(1, 1);
+    let taken = @take(&mut e);
+    @println("{same:?} {e.len()} {taken.len() == 1}");
+}
+
+//# case: a map is Move
+//# expect: error 1:71 `m` is used after it was moved
+pub fn main() { let m: Map(int, int) = Map::new(); let n = m; let k = m.len(); }
+
+//# case: keys need Eq and Hash
+//# expect: error 2:38 `K` does not implement `Eq`
+struct K { x: int }
+pub fn main() { var m: Map(K, int) = Map::new(); m.insert(K { x: 1 }, 1); }
+
+//# case: keys and values may be Move
+//# expect: output
+//> 1 ab
+pub fn main() { var m: Map(String, List(int)) = Map::new(); m.insert(String::from("ab"), List::from([1])); let k = String::from("ab"); @println("{m[&k].len()} {k}"); }

@@ -1,0 +1,19 @@
+//# case: a single name in a pattern is a constant when it resolves to one
+//# expect: output
+//> zero other
+const ZERO: int = 0;
+fn name(x: int): &str {
+    match x {
+        ZERO => "zero",
+        _ => "other",
+    }
+}
+pub fn main() { @println("{name(0)} {name(1)}"); }
+
+//# case: and a new binding otherwise
+//# expect: output
+//> 5
+pub fn main() {
+    let v = match 5 { other => other };
+    @println("{v}");
+}

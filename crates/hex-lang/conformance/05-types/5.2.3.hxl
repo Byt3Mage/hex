@@ -1,0 +1,20 @@
+//# case: a fixed array of N values, N a compile-time integer
+//# expect: output
+//> 3 24 0
+const N: int = 3;
+pub fn main() {
+    let a: [int; N] = [1, 2, 3];
+    let z: [int; 0] = [];
+    @println("{a.len()} {@sizeof([int; N])} {z.len()}");
+}
+
+//# case: the length must be known at compile time
+//# expect: error 3:18 `n` is a local, whose value is not known at compile time
+pub fn main() {
+    let n = 3;
+    let a: [int; n] = [1, 2, 3];
+}
+
+//# case: an array's length must match
+//# expect: error 1:35 expected `[i64; 2]`, found `[i64; 3]`
+pub fn main() { let a: [int; 2] = [1, 2, 3]; }

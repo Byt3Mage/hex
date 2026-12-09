@@ -1,0 +1,21 @@
+//# case: the orderings call Ord::cmp
+//# expect: output
+//> true true false false
+struct P { a: int }
+impl Eq for P { fn eq(x: &Self, y: &Self): bool { x.a == y.a } }
+impl Ord for P {
+    fn cmp(x: &Self, y: &Self): Ordering {
+        if x.a < y.a { Ordering::Less } else if x.a > y.a { Ordering::Greater } else { Ordering::Equal }
+    }
+}
+pub fn main() {
+    let p = P { a: 1 };
+    let q = P { a: 2 };
+    @println("{p < q} {p <= p} {p > q} {q >= P { a: 3 }}");
+}
+
+//# case: ordering needs Ord
+//# expect: error 3:25 `P` does not implement `Ord`
+struct P { a: int }
+impl Eq for P { fn eq(x: &Self, y: &Self): bool { x.a == y.a } }
+pub fn main() { let b = P { a: 1 } < P { a: 2 }; }

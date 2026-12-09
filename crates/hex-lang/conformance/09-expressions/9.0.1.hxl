@@ -1,0 +1,13 @@
+//# case: a block's value is its last expression, or void
+//# expect: output
+//> 3 true
+pub fn main() {
+    let a = { let x = 1; x + 2 };
+    let v = { let y = 1; };
+    let is_void = comptime { @typeof(v) == void };
+    @println("{a} {is_void}");
+}
+
+//# case: let is not an expression
+//# expect: error 1:25 expected expression, found `let`
+pub fn main() { let a = let b = 1; }

@@ -1,0 +1,8 @@
+//# case: bitcast is core's alone
+//# expect: error 1:30 cannot find `bitcast` in this scope
+pub fn main() { let x: u32 = bitcast(1.0 as f32); }
+
+//# case: the conversions core builds on it
+//# expect: output
+//> [104, 105] 3f800000 'A'
+pub fn main() { let s = "hi"; let one: f32 = 1.0; @println("{s.as_bytes():?} {one.to_bits():x} {char::from_u32(65):?}"); }

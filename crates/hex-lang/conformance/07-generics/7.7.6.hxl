@@ -1,0 +1,18 @@
+//# case: @copy copies overlapping Copy elements as one copy
+//# expect: output
+//> [1, 1, 2, 3]
+pub fn main() {
+    var a = [1, 2, 3, 4];
+    let src: &[int] = &a[0..3];
+    let copy = [src[0], src[1], src[2]];
+    @copy(&mut a[1..4], &copy);
+    @println("{a:?}");
+}
+
+//# case: lengths that differ trap with code 3
+//# expect: trap 3
+pub fn main() { var a = [1, 2, 3]; let b = [9, 9]; @copy(&mut a, &b); }
+
+//# case: @copy needs Copy elements
+//# expect: error 1:73 `List(i64)` does not implement `Copy`
+pub fn main() { var a = [List(int)::new()]; let b = [List(int)::new()]; @copy(&mut a, &b); }

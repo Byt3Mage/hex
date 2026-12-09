@@ -13,7 +13,7 @@ use crate::{
         tables::binops::{self, Kind},
     },
     layout::{LayoutKind, Scalar},
-    mir::{BinOp, Operand, UnOp, types},
+    mir::{Base, BinOp, Const, Operand, Proj, UnOp, types},
     sema::{tables::casts::Cast, ty::TyId},
 };
 
@@ -27,11 +27,17 @@ impl FnGen<'_, '_> {
     }
 
     /// A register holding a one-register operand: the register of the
-    /// local it names, or a scratch one it is loaded into.
+    /// local, or of the field of a local, it names when that is held in
+    /// registers, or else a scratch one it is loaded into.
     pub fn operand_reg(&mut self, operand: &Operand) -> u8 {
         if let Some(place) = operand.place()
-            && let Some(local) = place.as_local()
-            && let super::loc::At::Regs(reg) = self.local_loc(local).at
+            && let Base::Local(_) = place.base
+            && self
+                .body
+                .projs(*place)
+                .iter()
+                .all(|proj| matches!(proj, Proj::Field(_)))
+            && let super::loc::At::Regs(reg) = self.place(place).at
         {
             return reg;
         }
@@ -51,7 +57,21 @@ impl FnGen<'_, '_> {
 
     /// `dst = a op b`.
     pub fn binary(&mut self, op: BinOp, a: &Operand, b: &Operand, dst: u8) {
+        if std::mem::take(&mut self.checking) {
+            return self.checked(op, a, b, dst);
+        }
         let scalar = self.operand_scalar(a);
+        if let Some((var, value)) = const_operand(op, scalar, a, b) {
+            let reg = self.operand_reg(var);
+            let opcode = match op {
+                BinOp::Add => Opcode::ADD,
+                BinOp::Sub => Opcode::SUB,
+                _ => Opcode::MUL,
+            };
+            self.const_op(opcode, dst, reg, value);
+            self.normalize(dst, scalar);
+            return;
+        }
         let (ra, rb) = (self.operand_reg(a), self.operand_reg(b));
         let kind = kind_of(scalar);
         let row = binops::row(op, kind);
@@ -350,4 +370,24 @@ pub fn max_unsigned(bytes: u8) -> u64 {
 /// The smallest signed integer of `bytes`, sign-extended to 64 bits.
 pub fn min_signed(bytes: u8) -> u64 {
     (-(1i128 << ((u32::from(bytes) * 8) - 1))) as i64 as u64
+}
+
+/// For an integer sum, difference, or product with a constant: the other
+/// operand and the constant, which the instruction's constant forms take.
+/// The constant must be the right operand of a difference.
+fn const_operand<'o>(op: BinOp, scalar: Scalar, a: &'o Operand, b: &'o Operand) -> Option<(&'o Operand, u64)> {
+    if !matches!(scalar, Scalar::Int { .. }) {
+        return None;
+    }
+    let constant = |operand: &Operand| match operand {
+        Operand::Const(Const::Scalar { bits, .. }) => Some(*bits),
+        _ => None,
+    };
+    match op {
+        BinOp::Add | BinOp::Mul => constant(b)
+            .map(|bits| (a, bits))
+            .or_else(|| constant(a).map(|bits| (b, bits))),
+        BinOp::Sub => constant(b).map(|bits| (a, bits)),
+        _ => None,
+    }
 }

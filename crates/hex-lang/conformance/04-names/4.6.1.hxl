@@ -1,0 +1,9 @@
+//# case: an unknown attribute is an error
+//# expect: error 1:3 unknown attribute `inline` on a function
+#[inline] fn f() {}
+pub fn main() {}
+
+//# case: an attribute on an item that does not accept it is an error
+//# expect: error 1:3 unknown attribute `native` on a struct
+#[native] struct S {}
+pub fn main() {}

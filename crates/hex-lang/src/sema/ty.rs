@@ -14,7 +14,7 @@
 //!
 //! # How to add a primitive type
 //!
-//! Add the variant to `Prim` and its spelling to `PRIM_NAMES`, and add the
+//! Add the variant to `Prim`, to `ALL_PRIMS`, and its spelling to `Prim::name`, and add the
 //! same spelling as a row in the `builtins!` table in `resolve/mod.rs` so
 //! the name resolves. `lower_ty` maps the resolved builtin to the `Prim`.
 
@@ -23,20 +23,17 @@ use std::{hash::Hash, marker::PhantomData};
 pub use crate::list::List;
 
 use super::{
+    infer::VALUE_VARS,
     intern::{Interner, Lists},
     poly::Poly,
 };
-use crate::{resolve::DefId, syntax::symbol::Symbol};
+use crate::{diagnostics::Reported, resolve::DefId, syntax::symbol::Symbol};
 
 /// An interned type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TyId(u32);
 
 impl TyId {
-    /// The type of an expression that already has a reported error. Using
-    /// it instead of a guess means one mistake produces one diagnostic.
-    pub const ERROR: TyId = TyId(0);
-
     /// The type's number, as a `type` value holds it at compile time.
     pub fn index(self) -> u32 {
         self.0
@@ -73,32 +70,45 @@ pub enum Prim {
     Str,
 }
 
-/// How each primitive is written, for diagnostics.
-pub const PRIM_NAMES: &[(Prim, &str)] = &[
-    (Prim::Bool, "bool"),
-    (Prim::Char, "char"),
-    (Prim::Void, "void"),
-    (Prim::Never, "never"),
-    (Prim::I8, "i8"),
-    (Prim::I16, "i16"),
-    (Prim::I32, "i32"),
-    (Prim::I64, "i64"),
-    (Prim::U8, "u8"),
-    (Prim::U16, "u16"),
-    (Prim::U32, "u32"),
-    (Prim::U64, "u64"),
-    (Prim::F32, "f32"),
-    (Prim::F64, "f64"),
-    (Prim::Str, "str"),
+/// Every primitive.
+pub const ALL_PRIMS: [Prim; 15] = [
+    Prim::Bool,
+    Prim::Char,
+    Prim::Void,
+    Prim::Never,
+    Prim::I8,
+    Prim::I16,
+    Prim::I32,
+    Prim::I64,
+    Prim::U8,
+    Prim::U16,
+    Prim::U32,
+    Prim::U64,
+    Prim::F32,
+    Prim::F64,
+    Prim::Str,
 ];
 
 impl Prim {
+    /// How the primitive is written, for diagnostics.
     pub fn name(self) -> &'static str {
-        PRIM_NAMES
-            .iter()
-            .find(|(prim, _)| *prim == self)
-            .map(|(_, name)| *name)
-            .expect("every primitive has a row in PRIM_NAMES")
+        match self {
+            Prim::Bool => "bool",
+            Prim::Char => "char",
+            Prim::Void => "void",
+            Prim::Never => "never",
+            Prim::I8 => "i8",
+            Prim::I16 => "i16",
+            Prim::I32 => "i32",
+            Prim::I64 => "i64",
+            Prim::U8 => "u8",
+            Prim::U16 => "u16",
+            Prim::U32 => "u32",
+            Prim::U64 => "u64",
+            Prim::F32 => "f32",
+            Prim::F64 => "f64",
+            Prim::Str => "str",
+        }
     }
 
     pub fn is_int(self) -> bool {
@@ -235,7 +245,7 @@ pub enum TyKind {
     /// value.
     Enum {
         backing: TyId,
-        variants: List<(Symbol, i64)>,
+        variants: List<(Symbol, i128)>,
     },
     /// `any(A, B)`: a value of unknown type with these traits, only ever
     /// behind a reference.
@@ -277,8 +287,9 @@ pub enum TyKind {
         def: DefId,
         args: List<Arg>,
     },
-    /// A type that could not be determined; see `TyId::ERROR`.
-    Error,
+    /// A type that could not be worked out, holding the proof that its
+    /// error is reported; see `Types::error`.
+    Error(Reported),
 }
 
 /// A rewrite of the parts of a type: substitution, resolving inference
@@ -301,9 +312,16 @@ pub trait Fold {
 
 /// `kind` with every directly contained type and value passed through
 /// `fold`. The fold decides whether to recurse further.
+/// `kind` with each part folded. Every fold reaches the parts of a type
+/// through here, and a type nests as deep as a program writes it, so each
+/// level runs through `stack::deep`.
 pub fn fold_kind(kind: TyKind, fold: &mut impl Fold) -> TyKind {
+    crate::stack::deep(|| fold_parts(kind, fold))
+}
+
+fn fold_parts(kind: TyKind, fold: &mut impl Fold) -> TyKind {
     match kind {
-        TyKind::Prim(_) | TyKind::Param(_) | TyKind::Var(..) | TyKind::Error => kind,
+        TyKind::Prim(_) | TyKind::Param(_) | TyKind::Var(..) | TyKind::Error(_) => kind,
         TyKind::Ref { mutable, to } => TyKind::Ref { mutable, to: fold.fold_ty(to) },
         TyKind::Raw(to) => TyKind::Raw(fold.fold_ty(to)),
         TyKind::Optional(to) => TyKind::Optional(fold.fold_ty(to)),
@@ -429,9 +447,67 @@ listed! {
     TyId => tys,
     Arg => args,
     (Field, TyId) => fields,
-    (Symbol, i64) => variants,
+    (Symbol, i128) => variants,
     TraitRefId => traits,
     (DefId, TyId) => assoc,
+}
+
+/// What a type or value holds anywhere inside it, worked out once when it
+/// is first interned, so the questions below cost one lookup and folds can
+/// return a type that has nothing for them to change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Flags(u8);
+
+impl Flags {
+    /// A `Var` type.
+    const TY_VAR: Flags = Flags(1);
+    /// A value mentioning a value variable (`infer::VALUE_VARS`), or a
+    /// comptime term computed from inference variables.
+    const VALUE_VAR: Flags = Flags(1 << 1);
+    /// What `Types::mentions_params` asks: a parameter, an associated type,
+    /// an unevaluated type call, a `Var`, or a value mentioning anything
+    /// generic or holding a comptime term not computed yet.
+    const PARAMS: Flags = Flags(1 << 2);
+    /// The error type, or the error value (`Poly::error`).
+    const ERROR: Flags = Flags(1 << 3);
+    /// Neither `PARAMS` nor `ERROR` anywhere inside: what
+    /// `Types::is_concrete` asks. Set from the other flags once they are
+    /// final, so it never disagrees with them.
+    const CONCRETE: Flags = Flags(1 << 4);
+
+    fn has(self, flags: Flags) -> bool {
+        (self.0 & flags.0) != 0
+    }
+
+    fn with(self, flags: Flags) -> Flags {
+        Flags(self.0 | flags.0)
+    }
+
+    /// What a type takes from one of its parts: every flag but `CONCRETE`,
+    /// which says something of the part alone and is set again by
+    /// `finished` for the whole.
+    fn inherited(self) -> Flags {
+        Flags(self.0 & !Flags::CONCRETE.0)
+    }
+
+    /// The flags, with `CONCRETE` set when nothing generic or erroneous is
+    /// inside.
+    fn finished(self) -> Flags {
+        match self.has(Flags::PARAMS.with(Flags::ERROR)) {
+            true => self,
+            false => self.with(Flags::CONCRETE),
+        }
+    }
+}
+
+/// Why a type or an argument list cannot be instantiated now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotConcrete {
+    /// It still depends on a generic parameter or an inference variable,
+    /// or holds a comptime term not computed yet.
+    Open,
+    /// It holds the error type, whose error is reported.
+    Erroneous(Reported),
 }
 
 /// Every type of one compilation, each stored once, with the lists, trait
@@ -439,34 +515,168 @@ listed! {
 #[derive(Default)]
 pub struct Types {
     kinds: Interner<TyKind>,
+    /// The flags of each type, by `TyId`.
+    flags: Vec<Flags>,
+    /// How deeply each type nests (see `nesting`), by `TyId`.
+    nestings: Vec<u32>,
     trait_refs: Interner<TraitRef>,
     polys: Interner<Poly>,
+    /// The flags of each value, by `PolyId`.
+    poly_flags: Vec<Flags>,
     tys: Lists<TyId>,
     args: Lists<Arg>,
     fields: Lists<(Field, TyId)>,
-    variants: Lists<(Symbol, i64)>,
+    variants: Lists<(Symbol, i128)>,
     traits: Lists<TraitRefId>,
     assoc: Lists<(DefId, TyId)>,
 }
 
 impl Types {
-    /// An interner holding only `Error`, at `TyId::ERROR`.
+    /// An empty interner. The error type is added by the first
+    /// `Types::error`, so it exists only once an error is reported.
     pub fn new() -> Types {
-        let mut types = Types::default();
-        let error = types.intern(TyKind::Error);
-        assert_eq!(error, TyId::ERROR);
-        types
+        Types::default()
     }
 
     /// The id of `kind`, adding it on first use.
     #[inline]
     pub fn intern(&mut self, kind: TyKind) -> TyId {
-        TyId(self.kinds.intern(kind))
+        let id = TyId(self.kinds.intern(kind));
+        // A type seen for the first time gets its flags from its parts,
+        // which were all interned before it.
+        if (id.0 as usize) == self.flags.len() {
+            let flags = self.flags_of(kind);
+            self.flags.push(flags);
+            let mut deepest = 0;
+            self.each_part(kind, &mut |part| {
+                if let Arg::Ty(part) = part {
+                    deepest = deepest.max(self.nestings[part.0 as usize]);
+                }
+            });
+            self.nestings.push(deepest + 1);
+        }
+        id
+    }
+
+    /// The flags of a new type `kind`: its own, and those of every part.
+    fn flags_of(&self, kind: TyKind) -> Flags {
+        let own = match kind {
+            TyKind::Var(..) => Flags::TY_VAR.with(Flags::PARAMS),
+            TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. } => Flags::PARAMS,
+            TyKind::Error(_) => Flags::ERROR,
+            _ => Flags::default(),
+        };
+        let mut flags = own;
+        self.each_part(kind, &mut |part| flags = flags.with(self.arg_flags(part).inherited()));
+        flags.finished()
+    }
+
+    /// The flags of a new value: a parameter or a comptime term not
+    /// computed yet makes it generic, one mentioning an inference variable
+    /// has variables too, and the error value is erroneous.
+    fn poly_flags_of(poly: &Poly) -> Flags {
+        let mut flags = Flags::default();
+        if poly.as_error().is_some() {
+            flags = flags.with(Flags::ERROR);
+        }
+        if poly.mentions(&|param| param.owner == VALUE_VARS) || poly.has_var_terms() {
+            flags = flags.with(Flags::VALUE_VAR.with(Flags::PARAMS));
+        }
+        if poly.mentions(&|_| true) || poly.has_comptime_terms() {
+            flags = flags.with(Flags::PARAMS);
+        }
+        flags.finished()
+    }
+
+    #[inline]
+    fn flags(&self, ty: TyId) -> Flags {
+        self.flags[ty.0 as usize]
+    }
+
+    /// The flags of a type or a value.
+    #[inline]
+    fn arg_flags(&self, arg: Arg) -> Flags {
+        match arg {
+            Arg::Ty(ty) => self.flags(ty),
+            Arg::Value(value) => self.poly_flags[value.0 as usize],
+        }
+    }
+
+    /// Whether an inference variable, of a type or of a value, appears
+    /// anywhere in `ty`: whether resolving variables could change it.
+    #[inline]
+    pub fn has_vars(&self, ty: TyId) -> bool {
+        self.flags(ty).has(Flags::TY_VAR.with(Flags::VALUE_VAR))
+    }
+
+    /// Whether an inference variable appears anywhere in `arg`, inside the
+    /// arguments of a comptime term too.
+    pub fn arg_has_vars(&self, arg: Arg) -> bool {
+        self.arg_flags(arg).has(Flags::TY_VAR.with(Flags::VALUE_VAR))
+    }
+
+    /// Whether `ty` is fully known: no generic parameter, inference
+    /// variable, associated type, unevaluated type call, comptime term
+    /// not computed yet, or error type anywhere inside it. Only such a
+    /// type has a layout, implementations and a body to run.
+    #[inline]
+    pub fn is_concrete(&self, ty: TyId) -> bool {
+        self.flags(ty).has(Flags::CONCRETE)
+    }
+
+    /// `is_concrete` for a type or a value argument.
+    #[inline]
+    pub fn arg_is_concrete(&self, arg: Arg) -> bool {
+        self.arg_flags(arg).has(Flags::CONCRETE)
+    }
+
+    /// Whether every argument of `args` is concrete, and why not when one
+    /// is not: an error type anywhere wins, since its error is reported
+    /// already and nothing should wait for it.
+    pub fn concrete(&self, args: List<Arg>) -> Result<(), NotConcrete> {
+        let mut open = false;
+        for &arg in self.list(args) {
+            if let Some(reported) = Reported::carried_arg(self, arg) {
+                return Err(NotConcrete::Erroneous(reported));
+            }
+            open = open || self.arg_flags(arg).has(Flags::PARAMS);
+        }
+        match open {
+            true => Err(NotConcrete::Open),
+            false => Ok(()),
+        }
+    }
+
+    /// The type numbered `index` (`TyId::index`), or `None` when no type
+    /// has that number.
+    pub fn ty_at(&self, index: u32) -> Option<TyId> {
+        ((index as usize) < self.flags.len()).then_some(TyId(index))
     }
 
     #[inline]
     pub fn kind(&self, id: TyId) -> TyKind {
         *self.kinds.get(id.0)
+    }
+
+    /// The type of something that could not be worked out, whose error
+    /// `reported` says is reported. Using it instead of a guess means one
+    /// mistake produces one diagnostic.
+    pub fn error(&mut self, reported: Reported) -> TyId {
+        self.intern(TyKind::Error(reported))
+    }
+
+    /// The proof held by `ty` when it is the error type itself;
+    /// `Reported::carried` asks whether the error type is anywhere inside.
+    pub fn as_error(&self, ty: TyId) -> Option<Reported> {
+        match self.kind(ty) {
+            TyKind::Error(reported) => Some(reported),
+            _ => None,
+        }
+    }
+
+    /// Whether `ty` is the error type itself.
+    pub fn is_error(&self, ty: TyId) -> bool {
+        self.as_error(ty).is_some()
     }
 
     pub fn prim(&mut self, prim: Prim) -> TyId {
@@ -552,12 +762,24 @@ impl Types {
     }
 
     pub fn intern_poly(&mut self, poly: Poly) -> PolyId {
-        PolyId(self.polys.intern(poly))
+        let flags = Types::poly_flags_of(&poly);
+        let id = PolyId(self.polys.intern(poly));
+        // A value seen for the first time gets its flags.
+        if (id.0 as usize) == self.poly_flags.len() {
+            self.poly_flags.push(flags);
+        }
+        id
     }
 
     /// The constant `value`, as an interned value.
-    pub fn constant(&mut self, value: i64) -> PolyId {
+    pub fn constant(&mut self, value: i128) -> PolyId {
         self.intern_poly(Poly::constant(value))
+    }
+
+    /// The value of something that could not be worked out, whose error
+    /// `reported` says is reported: the value counterpart of `error`.
+    pub fn value_error(&mut self, reported: Reported) -> PolyId {
+        self.intern_poly(Poly::error(reported))
     }
 
     #[inline]
@@ -574,15 +796,29 @@ impl Types {
         self.list(traits).iter().map(|&id| self.trait_ref(id))
     }
 
+    /// How deeply `ty` nests: 1 for a type with no types inside it, 2 for
+    /// `&int`. Generic code that uses itself with ever larger types is
+    /// told apart by it (spec 12.8).
+    /// Worked out when the type is interned, from its parts'.
+    pub fn nesting(&self, ty: TyId) -> usize {
+        self.nestings[ty.0 as usize] as usize
+    }
+
     /// Calls `part` on each type and value directly inside `kind`, such as
     /// a field's type or an array length, as an `Arg`. The read-only twin
     /// of `fold_kind`.
     pub fn each_part(&self, kind: TyKind, part: &mut impl FnMut(Arg)) {
+        // Every reading walk reaches the parts of a type through here, and
+        // a type nests as deep as a program writes it.
+        crate::stack::deep(|| self.each_part_of(kind, part))
+    }
+
+    fn each_part_of(&self, kind: TyKind, part: &mut impl FnMut(Arg)) {
         let tys =
             |list: List<TyId>, part: &mut dyn FnMut(Arg)| self.list(list).iter().for_each(|&ty| part(Arg::Ty(ty)));
         let args = |list: List<Arg>, part: &mut dyn FnMut(Arg)| self.list(list).iter().for_each(|&arg| part(arg));
         match kind {
-            TyKind::Prim(_) | TyKind::Param(_) | TyKind::Var(..) | TyKind::Error => {}
+            TyKind::Prim(_) | TyKind::Param(_) | TyKind::Var(..) | TyKind::Error(_) => {}
             TyKind::Ref { to, .. } | TyKind::Raw(to) | TyKind::Optional(to) | TyKind::Slice(to) => part(Arg::Ty(to)),
             TyKind::Array(elem, len) => {
                 part(Arg::Ty(elem));
@@ -618,51 +854,38 @@ impl Types {
     /// anywhere, in a value such as an array length too: whether it still
     /// depends on something not known yet.
     pub fn mentions_params(&self, ty: TyId) -> bool {
-        match self.kind(ty) {
-            TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Var(..) => true,
-            kind => {
-                let mut found = false;
-                self.each_part(kind, &mut |part| {
-                    found = found
-                        || match part {
-                            Arg::Ty(part) => self.mentions_params(part),
-                            Arg::Value(value) => self.poly(value).mentions(&|_| true),
-                        }
-                });
-                found
-            }
-        }
+        self.flags(ty).has(Flags::PARAMS)
     }
 
     /// Whether `ty` is or contains the error type. Checks that compare two
     /// types skip any that do, because the error was already reported.
     pub fn contains_error(&self, ty: TyId) -> bool {
-        self.contains(ty, TyId::ERROR)
+        self.flags(ty).has(Flags::ERROR)
+    }
+
+    /// `contains_error` for a type or a value argument.
+    pub fn arg_contains_error(&self, arg: Arg) -> bool {
+        self.arg_flags(arg).has(Flags::ERROR)
     }
 
     /// Whether an inference variable appears anywhere in `ty`, including
     /// `ty` itself.
     pub fn contains_var(&self, ty: TyId) -> bool {
-        if matches!(self.kind(ty), TyKind::Var(..)) {
-            return true;
-        }
-        let mut found = false;
-        self.each_part(self.kind(ty), &mut |part| {
-            found = found || matches!(part, Arg::Ty(part) if self.contains_var(part))
-        });
-        found
+        self.flags(ty).has(Flags::TY_VAR)
     }
 
     /// Whether `target` appears anywhere in `ty`, including `ty` itself.
     pub fn contains(&self, ty: TyId, target: TyId) -> bool {
-        if ty == target {
-            return true;
-        }
-        let mut found = false;
-        self.each_part(self.kind(ty), &mut |part| {
-            found = found || matches!(part, Arg::Ty(part) if self.contains(part, target))
-        });
-        found
+        crate::stack::deep(|| {
+            if ty == target {
+                return true;
+            }
+            let mut found = false;
+            self.each_part(self.kind(ty), &mut |part| {
+                found = found || matches!(part, Arg::Ty(part) if self.contains(part, target))
+            });
+            found
+        })
     }
 }
 
@@ -683,15 +906,9 @@ mod tests {
     }
 
     #[test]
-    fn error_is_the_first_type() {
-        let types = Types::new();
-        assert_eq!(types.kind(TyId::ERROR), TyKind::Error);
-    }
-
-    #[test]
     fn every_primitive_has_a_name() {
-        for &(prim, name) in PRIM_NAMES {
-            assert_eq!(prim.name(), name);
+        for (i, prim) in ALL_PRIMS.iter().enumerate() {
+            assert!(ALL_PRIMS[(i + 1)..].iter().all(|other| other.name() != prim.name()));
         }
         assert!(Prim::U8.is_int() && !Prim::U8.is_float());
         assert!(Prim::F32.is_float() && !Prim::Bool.is_int());

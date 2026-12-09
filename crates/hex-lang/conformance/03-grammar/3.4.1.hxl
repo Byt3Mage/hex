@@ -1,0 +1,31 @@
+//# case: a one-name path in a pattern is a binding when no constant has the name
+//# expect: output
+//> 7
+pub fn main() {
+    match 7 {
+        n => @println("{n}"),
+    }
+}
+
+//# case: a one-name path in a pattern is a constant when one has the name
+//# expect: output
+//> three other
+const THREE: int = 3;
+fn name(x: int): &str {
+    match x {
+        THREE => "three",
+        _ => "other",
+    }
+}
+pub fn main() { @println("{name(3)} {name(4)}"); }
+
+//# case: a path of several names is a constant or variant
+//# expect: output
+//> b
+enum E { A, B }
+pub fn main() {
+    match E::B {
+        E::A => @println("a"),
+        E::B => @println("b"),
+    }
+}

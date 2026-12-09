@@ -1,0 +1,26 @@
+//# case: a negative literal is checked whole
+//# expect: output
+//> -9223372036854775808 -128 0
+pub fn main() { let a = -9223372036854775808; let b: i8 = -128; let c: u8 = -0; @println("{a} {b} {c}"); }
+
+//# case: a literal must fit its type
+//# expect: error 1:29 integer literal `128` does not fit in `i8`
+pub fn main() { let a: i8 = 128; }
+
+//# case: a negative literal must not be unsigned
+//# expect: error 1:30 integer literal `-1` does not fit in `u32`
+pub fn main() { let a: u32 = -1; }
+
+//# case: a float literal must round to a finite value of its type
+//# expect: error 1:30 float literal `1e40` does not fit in `f32`
+pub fn main() { let a: f32 = 1e40; }
+
+//# case: a negative float literal is checked whole, and one too small to tell from zero rounds to it
+//# expect: output
+//> -340282350000000000000000000000000000000 0 true
+pub fn main() { let a: f32 = -3.4028235e38; let b: f32 = 1e-50; @println("{a} {b} {b == 0.0}"); }
+
+//# case: a float literal in a pattern must fit too
+//# expect: error 1:31 float literal `-1e39` does not fit in `f32`
+fn f(x: f32): int { match x { -1e39 => 1, _ => 0 } }
+pub fn main() {}

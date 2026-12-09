@@ -1,0 +1,15 @@
+//# case: if let and while let take refutable patterns
+//# expect: output
+//> 5 3
+pub fn main() {
+    let o: ?int = 5;
+    if let v! = o { @print("{v} "); }
+    var n: ?int = 1;
+    var count = 0;
+    while let k! = n { count += k; n = if k < 2 { k + 1 } else { null }; }
+    @println("{count}");
+}
+
+//# case: a let pattern without else must be irrefutable
+//# expect: error 1:38 this pattern does not match `null`; use `let ... else`, `if let`, or `match`
+pub fn main() { let o: ?int = 5; let v! = o; }

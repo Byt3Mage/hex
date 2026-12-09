@@ -1,0 +1,33 @@
+//# case: the compiler's Hash agrees with Eq
+//# expect: output
+//> 1 2 3 4 5 6 7
+enum E { A, B }
+pub fn main() {
+    var floats: Map(f64, int) = Map(f64, int)::new();
+    floats.insert(0.0, 1);
+    var tuples: Map(struct { int, bool }, int) = Map(struct { int, bool }, int)::new();
+    tuples.insert(.{ 1, true }, 2);
+    var opts: Map(?int, int) = Map(?int, int)::new();
+    opts.insert(null, 3);
+    var arrays: Map([u8; 2], int) = Map([u8; 2], int)::new();
+    arrays.insert([1, 2], 4);
+    var enums: Map(E, int) = Map(E, int)::new();
+    enums.insert(E::B, 5);
+    var strings: Map(String, int) = Map(String, int)::new();
+    var k = String::new();
+    k.push_str("key");
+    strings.insert(k, 6);
+    var chars: Map(char, int) = Map(char, int)::new();
+    chars.insert('c', 7);
+    let neg: f64 = -0.0;
+    var text = String::new();
+    text.push_str("key");
+    let none: ?int = null;
+    @println("{*floats.get(&neg)!} {*tuples.get(&.{ 1, true })!} {*opts.get(&none)!} {*arrays.get(&[1, 2])!} {*enums.get(&E::B)!} {*strings.get(&text)!} {*chars.get(&'c')!}");
+}
+
+//# case: a tuple holding a type without Hash has no Hash
+//# expect: error 3:54 `struct { P, i64 }` does not implement `Hash`
+struct P {}
+impl Eq for P { fn eq(a: &Self, b: &Self): bool { true } }
+pub fn main() { var m: Map(struct { P, int }, int) = Map(struct { P, int }, int)::new(); m.insert(.{ P {}, 1 }, 1); }

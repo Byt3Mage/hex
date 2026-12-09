@@ -1,0 +1,3 @@
+//# case: an allocation that cannot be met traps with code 5
+//# expect: trap 5
+pub fn main() { let l: List(int) = List::with_capacity(1000000000000); }

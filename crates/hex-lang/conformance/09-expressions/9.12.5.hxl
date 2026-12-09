@@ -1,0 +1,11 @@
+//# case: struct patterns, named or inferred, with ..
+//# expect: output
+//> 1 2 origin x 3
+struct V { x: int, y: int }
+fn d(v: V): &str { match v { V { x: 0, y: 0 } => "origin", .{ x, .. } => "x" } }
+pub fn main() { let V { x, y } = V { x: 1, y: 2 }; let .{ y: w, .. } = V { x: 0, y: 3 }; @println("{x} {y} {d(V { x: 0, y: 0 })} {d(V { x: 1, y: 0 })} {w}"); }
+
+//# case: a struct pattern names all fields or uses ..
+//# expect: error 2:21 missing field(s) `y`
+struct V { x: int, y: int }
+pub fn main() { let V { x } = V { x: 1, y: 2 }; }

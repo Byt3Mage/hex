@@ -1,0 +1,20 @@
+//# case: a raw pointer is usable inside unsafe
+//# comptime: unavailable
+//# expect: output
+//> 7
+pub fn main() {
+    var x = 6;
+    unsafe {
+        let p = &mut x as *raw int;
+        *p = 7;
+    }
+    @println("{x}");
+}
+
+//# case: a raw pointer cannot be used outside unsafe
+//# expect: error 4:13 dereferencing a raw pointer needs an `unsafe` block
+pub fn main() {
+    var x = 6;
+    let p: *raw int = unsafe { &mut x as *raw int };
+    let y = *p;
+}

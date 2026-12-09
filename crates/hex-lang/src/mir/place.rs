@@ -15,7 +15,7 @@
 //! places of one body compare equal.
 
 use super::{body::Local, instance::InstanceId};
-use crate::list::List;
+use crate::{list::List, sema::ty::TyId};
 
 /// Where a place starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -24,6 +24,11 @@ pub enum Base {
     /// A constant, as immutable static data. Constants of generic items
     /// differ per instance, so this names the instance.
     Const(InstanceId),
+    /// A constant of type `.0` whose instance only an instance of the body
+    /// knows, in a generic body lowered for the move check: read-only like
+    /// any constant, so moving out of it is still an error. Like
+    /// `Rvalue::Abstract`, it is never in a body that runs.
+    AbstractConst(TyId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,6 +63,14 @@ impl Place {
     /// The constant of `instance` itself.
     pub fn constant(instance: InstanceId) -> Place {
         Place { base: Base::Const(instance), proj: List::default() }
+    }
+
+    /// A constant of type `ty` only an instance knows, itself.
+    pub fn abstract_const(ty: TyId) -> Place {
+        Place {
+            base: Base::AbstractConst(ty),
+            proj: List::default(),
+        }
     }
 
     /// The local, when the place is a local with no projections.

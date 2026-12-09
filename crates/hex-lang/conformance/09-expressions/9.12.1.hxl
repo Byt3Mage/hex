@@ -1,0 +1,8 @@
+//# case: _ matches anything and binds nothing
+//# expect: output
+//> 1
+pub fn main() { let _ = 5; let v = match 3 { _ => 1 }; @println("{v}"); }
+
+//# case: _ is not a value
+//# expect: error 1:36 `_` is only a pattern, not an expression
+pub fn main() { let _ = 5; let a = _; }

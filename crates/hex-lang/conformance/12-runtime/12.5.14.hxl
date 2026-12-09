@@ -1,0 +1,5 @@
+//# case: void, never, and an empty struct take nothing
+//# expect: output
+//> 0 0 0
+struct Empty {}
+pub fn main() { @println("{@sizeof(void)} {@sizeof(never)} {@sizeof(Empty)}"); }

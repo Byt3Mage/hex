@@ -1,0 +1,9 @@
+//# case: map applies f to each item
+//# expect: output
+//> [2, 4, 6] ["1", "2"]
+pub fn main() {
+    let v = [1, 2, 3];
+    let d: List(int) = v.iter().map(|x| *x * 2).collect();
+    let s: List(String) = [1, 2].into_iter().map(|x| @format("{x}")).collect();
+    @println("{d:?} {s:?}");
+}

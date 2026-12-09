@@ -15,15 +15,15 @@ struct Shapes {
 
 fn shapes() -> Shapes {
     let mut table = ShapeTable::new();
-    let node = table.add_struct(16, &[0], &[]);
-    let ptr = table.add_struct(8, &[0], &[]);
+    let node = table.add_struct(16, &[0], &[], &[]);
+    let ptr = table.add_struct(8, &[0], &[], &[]);
     let ptrs = table.add_array(ptr, 8);
     let union = UnionShape {
         tag_offset: 0,
         payload_offset: 8,
         variants: vec![ShapeId::LEAF, node],
     };
-    let tagged = table.add_struct(24, &[], &[union]);
+    let tagged = table.add_struct(24, &[], &[union], &[]);
     Shapes { table, node, ptrs, tagged }
 }
 
@@ -86,6 +86,7 @@ fn unreachable_objects_are_freed_and_reused() {
     assert_eq!(read(&memory, again + 8), 0);
 }
 
+// rule: 10.4.4
 #[test]
 fn interior_pointers_keep_objects_alive() {
     let mut memory = vec![0u8; 4 << 20];
@@ -121,6 +122,7 @@ fn arrays_are_traced_in_chunks() {
     assert_eq!(used(&mut memory), before);
 }
 
+// rule: 10.4.8
 #[test]
 fn union_payloads_are_traced_by_tag() {
     let mut memory = vec![0u8; 4 << 20];
@@ -162,6 +164,7 @@ fn gray_stack_overflow_loses_nothing() {
     assert_eq!(used(&mut memory), before);
 }
 
+// rule: 10.4.3, 10.4.5
 #[test]
 fn barrier_preserves_the_snapshot() {
     let mut memory = vec![0u8; 4 << 20];
@@ -191,6 +194,7 @@ fn barrier_preserves_the_snapshot() {
     assert_eq!(used(&mut memory), 32);
 }
 
+// rule: 10.4.6
 #[test]
 fn allocation_paces_the_cycle() {
     let mut memory = vec![0u8; 4 << 20];
@@ -235,6 +239,7 @@ fn stacks_and_large_spans_return_pages() {
     assert_eq!(gc.stats().unwrap().used, 0);
 }
 
+// rule: 10.4.7
 #[test]
 fn exhaustion_returns_null() {
     let mut memory = vec![0u8; 1 << 20];
@@ -269,6 +274,7 @@ fn external(memory: &mut [u8]) -> u64 {
     Gc::open(memory).unwrap().stats().unwrap().external
 }
 
+// rule: 12.3.15
 #[test]
 fn dead_open_resources_are_released_once_then_freed() {
     let mut memory = vec![0u8; 64 * PAGE_SIZE];
@@ -312,6 +318,7 @@ fn dead_open_resources_are_released_once_then_freed() {
     assert_eq!(used(&mut memory), 0);
 }
 
+// rule: 12.3.16
 #[test]
 fn open_cost_requests_cycles() {
     let mut memory = vec![0u8; 64 * PAGE_SIZE];
@@ -335,4 +342,118 @@ fn open_cost_requests_cycles() {
     assert!(!Gc::open(&mut memory).unwrap().take_request().unwrap());
     alloc_resource(&mut memory, 8, shape, 300);
     assert!(Gc::open(&mut memory).unwrap().take_request().unwrap());
+}
+
+#[test]
+fn linked_shapes_keep_their_ids() {
+    use hex_link::{Shape, ShapeId as LinkedId, UnionShape as LinkedUnion};
+    // A struct without pointers is a `LEAF` record of its own, so the ids
+    // after it still match the linker's.
+    let linked = [
+        Shape::Leaf,
+        Shape::Struct {
+            size: 8,
+            pointers: Box::new([]),
+            unions: Box::new([]),
+            arrays: Box::new([]),
+        },
+        Shape::Struct {
+            size: 16,
+            pointers: Box::new([0]),
+            unions: Box::new([]),
+            arrays: Box::new([]),
+        },
+        Shape::Array { elem: LinkedId(2), stride: 16 },
+        Shape::Struct {
+            size: 24,
+            pointers: Box::new([]),
+            unions: Box::new([LinkedUnion {
+                tag: 0,
+                payload: 8,
+                variants: Box::new([LinkedId(1), LinkedId(2)]),
+            }]),
+            arrays: Box::new([]),
+        },
+    ];
+    let table = ShapeTable::of(&linked).expect("the shapes are well formed");
+    let encoded = table.encode();
+    let count = u32::from_le_bytes(encoded[0..4].try_into().unwrap());
+    assert_eq!(count, 5, "one record per linked shape");
+    let record = |i: usize| {
+        let at = u32::from_le_bytes(encoded[(8 + (4 * i))..(12 + (4 * i))].try_into().unwrap()) as usize;
+        encoded[at]
+    };
+    // Each record starts with its kind: `LEAF`, `LEAF`, `STRUCT`, `ARRAY`, `STRUCT`.
+    assert_eq!([record(0), record(1), record(2), record(3), record(4)], [0, 0, 1, 2, 1]);
+}
+
+#[test]
+fn inline_arrays_trace_each_element() {
+    let mut memory = vec![0u8; 4 << 20];
+    let mut table = ShapeTable::new();
+    let node = table.add_struct(16, &[0], &[], &[]);
+    // `[n: u64][kids: [ptr; 3]]`, the array kept whole in the shape.
+    let ptr = table.add_struct(8, &[0], &[], &[]);
+    let array = super::ArrayShape { offset: 8, count: 3, stride: 8, elem: ptr };
+    let holder = table.add_struct(32, &[], &[], &[array]);
+    Gc::init(&mut memory, super::RESERVED, &table.encode(), &Config::default()).unwrap();
+
+    let parent = alloc(&mut memory, 32, holder);
+    let first = alloc(&mut memory, 16, node);
+    let last = alloc(&mut memory, 16, node);
+    let garbage = alloc(&mut memory, 16, node);
+    write(&mut memory, parent + 8, first);
+    write(&mut memory, parent + 24, last);
+    write(&mut memory, first + 8, 11);
+    write(&mut memory, last + 8, 33);
+    assert_eq!(used(&mut memory), 80);
+
+    collect(&mut memory, &[parent]);
+    // Both elements that hold objects keep them; the unreachable one goes.
+    assert_eq!(used(&mut memory), 64);
+    assert_eq!((read(&memory, first + 8), read(&memory, last + 8)), (11, 33));
+    let _ = garbage;
+}
+
+#[test]
+fn shapes_past_32_bit_offsets_are_refused() {
+    use hex_link::{ArrayShape as LinkedArray, Shape, ShapeId as LinkedId};
+    let shapes = [
+        Shape::Leaf,
+        Shape::Struct {
+            size: 8,
+            pointers: Box::new([0]),
+            unions: Box::new([]),
+            arrays: Box::new([]),
+        },
+        Shape::Struct {
+            size: 8 << 32,
+            pointers: Box::new([]),
+            unions: Box::new([]),
+            arrays: Box::new([LinkedArray {
+                offset: 0,
+                count: 1 << 32,
+                stride: 8,
+                elem: LinkedId(1),
+            }]),
+        },
+    ];
+    assert_eq!(ShapeTable::of(&shapes).err(), Some(super::ShapeError::TooLarge));
+    // An element after the object's end is malformed, not traced.
+    let shapes = [
+        Shape::Leaf,
+        Shape::Struct {
+            size: 8,
+            pointers: Box::new([0]),
+            unions: Box::new([]),
+            arrays: Box::new([]),
+        },
+        Shape::Struct {
+            size: 16,
+            pointers: Box::new([]),
+            unions: Box::new([]),
+            arrays: Box::new([LinkedArray { offset: 8, count: 2, stride: 8, elem: LinkedId(1) }]),
+        },
+    ];
+    assert_eq!(ShapeTable::of(&shapes).err(), Some(super::ShapeError::Malformed));
 }

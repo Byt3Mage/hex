@@ -1,0 +1,11 @@
+//# case: a for over a range or slice gives what the while loop does
+//# expect: output
+//> 45 45 6 6
+pub fn main() {
+    var a = 0; for i in 0..10 { a += i; }
+    var b = 0; var i = 0; while i < 10 { b += i; i += 1; }
+    let xs = [1, 2, 3];
+    var c = 0; for x in &xs { c += *x; }
+    var d = 0; var j = 0; while j < xs.len() { d += xs[j]; j += 1; }
+    @println("{a} {b} {c} {d}");
+}

@@ -1,0 +1,5 @@
+//# case: @alloc builds a value on the heap and gives a &mut
+//# expect: output
+//> 3 4
+struct P { v: int }
+pub fn main() { let p = @alloc(P { v: 3 }); let a = p.v; p.v = 4; @println("{a} {p.v}"); }

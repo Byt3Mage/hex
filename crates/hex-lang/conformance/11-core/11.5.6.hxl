@@ -1,0 +1,17 @@
+//# case: out of bounds traps with code 3
+//# expect: trap 3
+pub fn main() { var v: List(int) = List::new(); let x = v.remove(0); }
+
+//# case: off a character boundary traps with code 4
+//# expect: trap 4
+pub fn main() { var s = String::from("é"); s.truncate(1); }
+
+//# case: a missing key traps with code 7
+//# expect: trap 7
+pub fn main() { let m: Map(int, int) = Map::new(); let k = 1; let x = m[&k]; }
+
+//# case: counting past the end traps with code 1
+//# expect: trap 1
+//> 254
+//> 255
+pub fn main() { let start: u8 = 254; for x in start.. { @println("{x}"); } }

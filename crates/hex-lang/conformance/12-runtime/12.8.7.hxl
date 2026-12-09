@@ -1,0 +1,10 @@
+//# case: a map is visited in the same order on every run and at compile time
+//# expect: output
+//> [1, 6, 2, 3, 5, 9, 4]
+pub fn main() {
+    var m: Map(int, bool) = Map::new();
+    for k in [3, 1, 4, 5, 9, 2, 6] { m.insert(k, true); }
+    var order: List(int) = List::new();
+    for k in m.keys() { order.push(*k); }
+    @println("{order:?}");
+}

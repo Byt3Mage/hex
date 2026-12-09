@@ -1,0 +1,50 @@
+//# case: a default body is used unless the impl replaces it
+//# expect: output
+//> hi p
+//> yo q
+trait Greet {
+    fn name(x: &Self): &str;
+    fn greet(x: &Self) { @println("hi {x.name()}"); }
+}
+struct P {}
+impl Greet for P { fn name(x: &Self): &str { "p" } }
+struct Q {}
+impl Greet for Q {
+    fn name(x: &Self): &str { "q" }
+    fn greet(x: &Self) { @println("yo {x.name()}"); }
+}
+pub fn main() {
+    let p = P {};
+    p.greet();
+    Greet::greet(&Q {});
+}
+
+//# case: a receiver is an ordinary first parameter of any of the three forms
+//# expect: output
+//> 1 2 3
+trait Count {
+    fn by_ref(x: &Self): int;
+    fn by_mut(x: &mut Self): int;
+    fn by_value(x: Self): int;
+}
+struct C { n: int }
+impl Count for C {
+    fn by_ref(x: &Self): int { x.n }
+    fn by_mut(x: &mut Self): int { x.n += 1; x.n }
+    fn by_value(x: Self): int { x.n + 1 }
+}
+pub fn main() {
+    var c = C { n: 1 };
+    let a = c.by_ref();
+    let b = c.by_mut();
+    let d = c.by_value();
+    @println("{a} {b} {d}");
+}
+
+//# case: self is not a keyword
+//# expect: output
+//> 7
+trait Get { fn get(self: &Self): int; }
+struct G { v: int }
+impl Get for G { fn get(self: &Self): int { self.v } }
+pub fn main() { let self = G { v: 7 }; @println("{self.get()}"); }

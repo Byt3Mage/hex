@@ -1,0 +1,10 @@
+//# case: files and directories beside a module are its submodules
+//# expect: output
+//> 2 3 3
+pub fn main() {
+    @println("{physics::step(1)} {package::physics::collide::hit()} {physics::collide::hit()}");
+}
+//# file: t/physics.hxl
+pub fn step(x: int): int { x + 1 }
+//# file: t/physics/collide.hxl
+pub fn hit(): int { super::step(2) }

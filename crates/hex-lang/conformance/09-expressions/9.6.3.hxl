@@ -1,0 +1,10 @@
+//# case: a closure without captures coerces to a function type
+//# expect: output
+//> 6
+fn apply(f: fn(int): int, x: int): int { f(x) }
+pub fn main() { @println("{apply(|x: int| x * 2, 3)}"); }
+
+//# case: a closure with captures does not
+//# expect: error 2:42 expected `fn(i64): i64`, found `closure(i64): i64`
+fn apply(f: fn(int): int, x: int): int { f(x) }
+pub fn main() { let k = 2; let r = apply(|x: int| x * k, 3); }

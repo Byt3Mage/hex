@@ -1,0 +1,17 @@
+//# case: labels on loops, with break and continue
+//# expect: output
+//> 7 2
+pub fn main() {
+    let v = outer: loop { inner: loop { break :outer 7; } };
+    var n = 0;
+    rows: for i in 0..3 { for j in 0..3 { if j == 1 { continue :rows; } n += 1; if i == 1 { break :rows; } } }
+    @println("{v} {n}");
+}
+
+//# case: only loops take labels
+//# expect: error 1:17 only `while`, `for` and `loop` take labels
+pub fn main() { blk: { } }
+
+//# case: an unknown label
+//# expect: error 1:31 use of undeclared label `nope`
+pub fn main() { loop { break :nope; } }

@@ -1,0 +1,21 @@
+//# case: struct literals name every field once, with shorthand
+//# expect: output
+//> 1 2 3
+struct V { x: int, y: int }
+union U { a: int, b: bool }
+pub fn main() { let y = 2; let v = V { x: 1, y }; let u = U { a: 3 }; @println("{v.x} {v.y} {u.a!}"); }
+
+//# case: a missing field
+//# expect: error 2:25 missing field(s) `y`
+struct V { x: int, y: int }
+pub fn main() { let v = V { x: 1 }; }
+
+//# case: a field named twice
+//# expect: error 2:38 `x` is declared more than once
+struct V { x: int, y: int }
+pub fn main() { let v = V { x: 1, x: 2, y: 3 }; }
+
+//# case: a union literal names exactly one field
+//# expect: error 2:25 a union literal or pattern names exactly one field
+union U { a: int, b: bool }
+pub fn main() { let u = U { a: 1, b: true }; }

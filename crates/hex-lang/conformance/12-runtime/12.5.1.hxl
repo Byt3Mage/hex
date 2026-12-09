@@ -1,0 +1,4 @@
+//# case: integers and floats are their width
+//# expect: output
+//> 1 2 4 8 1 2 4 8 4 8
+pub fn main() { @println("{@sizeof(i8)} {@sizeof(i16)} {@sizeof(i32)} {@sizeof(i64)} {@sizeof(u8)} {@sizeof(u16)} {@sizeof(u32)} {@sizeof(u64)} {@sizeof(f32)} {@sizeof(f64)}"); }

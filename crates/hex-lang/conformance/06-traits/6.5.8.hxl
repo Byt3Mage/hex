@@ -1,0 +1,11 @@
+//# case: == on a user type needs a written Eq
+//# expect: error 2:25 `P` does not implement `Eq`
+struct P { a: int }
+pub fn main() { let b = P { a: 1 } == P { a: 1 }; }
+
+//# case: a written Eq gives ==
+//# expect: output
+//> true
+struct P { a: int }
+impl Eq for P { fn eq(x: &Self, y: &Self): bool { x.a == y.a } }
+pub fn main() { let p = P { a: 1 }; @println("{p == P { a: 1 }}"); }

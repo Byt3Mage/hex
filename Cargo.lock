@@ -46,10 +46,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "hex-bench"
+version = "0.1.0"
+dependencies = [
+ "hex-lang",
+ "hex-link",
+ "hex-runtime",
+]
+
+[[package]]
 name = "hex-cli"
 version = "0.1.0"
 dependencies = [
  "hex-lang",
+ "hex-link",
  "hex-runtime",
  "thiserror",
  "toml",
@@ -69,6 +79,7 @@ name = "hex-fuzz"
 version = "0.1.0"
 dependencies = [
  "hex-lang",
+ "hex-link",
  "hex-runtime",
 ]
 
@@ -76,9 +87,18 @@ dependencies = [
 name = "hex-lang"
 version = "0.1.0"
 dependencies = [
+ "hex-link",
  "hex-runtime",
  "hex-vm",
  "stacker",
+ "thiserror",
+]
+
+[[package]]
+name = "hex-link"
+version = "0.1.0"
+dependencies = [
+ "hex-vm",
  "thiserror",
 ]
 
@@ -87,6 +107,7 @@ name = "hex-runtime"
 version = "0.1.0"
 dependencies = [
  "hex-derive",
+ "hex-link",
  "hex-vm",
  "thiserror",
 ]

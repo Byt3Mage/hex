@@ -1,0 +1,16 @@
+//# case: generic code given a trait object calls through its vtable
+//# expect: output
+//> 1 2 1 2
+trait Id { fn id(x: &Self): int; }
+struct A {}
+struct B {}
+impl Id for A { fn id(x: &Self): int { 1 } }
+impl Id for B { fn id(x: &Self): int { 2 } }
+fn get<T: type(Id)>(x: &T): int { x.id() }
+pub fn main() {
+    let a = A {};
+    let b = B {};
+    let objs: [&any(Id); 2] = [&a, &b];
+    let f = Id::id;
+    @println("{get(objs[0])} {get(objs[1])} {Id::id(objs[0])} {f(objs[1])}");
+}

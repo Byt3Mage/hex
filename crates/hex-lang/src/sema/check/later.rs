@@ -15,7 +15,7 @@
 //! first remaining one is checked as it stands: a closure's parameters are
 //! inferred from its body, and a literal with no type is an error.
 
-use std::collections::HashMap;
+use crate::fx::HashMap;
 
 use super::{Checker, LoopTarget};
 use crate::{
@@ -50,7 +50,7 @@ enum Waiting {
 /// The state of the checker where a waiting item is written, restored to
 /// check it.
 pub(super) struct Context {
-    ret: TyId,
+    ret: Option<TyId>,
     loops: HashMap<ExprId, LoopTarget>,
     unsafe_depth: u32,
     unevaluated: u32,
@@ -68,7 +68,7 @@ impl Checker<'_> {
     pub(super) fn defer_closure(&mut self, expr: ExprId, closure: ClosureIndex) {
         // The body returns from the closure and cannot reach the loops
         // around it, so the loops are not kept.
-        let context = self.context(HashMap::new());
+        let context = self.context(HashMap::default());
         let start = self.span(expr).start;
         self.later.push(Later {
             start,
@@ -81,7 +81,7 @@ impl Checker<'_> {
     /// stands for it.
     pub(super) fn defer_literal(&mut self, expr: ExprId) -> TExprId {
         let ty = self.fresh();
-        let node = self.node_at(expr, super::TExprKind::Error, ty);
+        let node = self.node_at(expr, super::TExprKind::Waiting, ty);
         let context = self.context(self.loops.clone());
         let start = self.span(expr).start;
         self.later.push(Later {
@@ -123,9 +123,8 @@ impl Checker<'_> {
     fn ready(&mut self, index: usize) -> bool {
         match self.later[index].what {
             Waiting::Closure { closure, .. } => {
-                let TyKind::Closure { params, .. } = self.kind(self.out[closure].ty) else {
-                    unreachable!("a closure has a closure type")
-                };
+                // Not a closure type: `closure_body` reports it once checked.
+                let TyKind::Closure { params, .. } = self.kind(self.out[closure].ty) else { return true };
                 (0..params.len()).all(|i| {
                     let ty = self.db.types.at(params, i);
                     !self.unknown(ty)
@@ -141,7 +140,10 @@ impl Checker<'_> {
         let ty = self.out[node].ty;
         let ast = self.ast();
         let ExprKind::StructLit { fields, .. } = &ast.ast[expr].kind else {
-            unreachable!("only struct literals are deferred")
+            let span = self.span(expr);
+            let reported = self.internal(span, "something other than a struct literal waits for its type");
+            self.out[node].kind = super::TExprKind::Error(reported);
+            return;
         };
         let inits = ast.ast.list(*fields);
         let checked = match self.unknown(ty) {
@@ -151,10 +153,12 @@ impl Checker<'_> {
             }
             true => {
                 self.check_loosely(inits);
-                let failed = self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded);
+                let span = self.span(expr);
+                let reported = self.error(span, SemaErrorKind::TypeAnnotationsNeeded);
                 // Uses of the literal's value are not reported again.
-                let _ = self.infer.unify(&mut self.db.types, ty, TyId::ERROR);
-                failed
+                let error = self.error_ty(reported);
+                let _ = self.infer.unify(&mut self.db.types, ty, error);
+                self.error_node(span, reported)
             }
         };
         self.out[node] = self.out[checked];

@@ -1,0 +1,6 @@
+//# case: a union is a u32 tag, then its payloads
+//# expect: output
+//> 16 8 8 4
+union U { a: u8, b: u64, c }
+union V { a: u8, b: u16 }
+pub fn main() { @println("{@sizeof(U)} {@alignof(U)} {@sizeof(V)} {@alignof(V)}"); }

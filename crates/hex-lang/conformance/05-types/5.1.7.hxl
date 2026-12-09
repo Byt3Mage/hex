@@ -1,0 +1,14 @@
+//# case: never is the type of what does not finish, and coerces to any type
+//# expect: output
+//> 3 0
+fn pick(x: ?int): int {
+    let v: int = match x { v! => v, null => return 0 };
+    v
+}
+pub fn main() { @println("{pick(3)} {@sizeof(never)}"); }
+
+//# case: never has no values
+//# expect: error 2:20 expected `never`, found `{integer}`
+pub fn main() {
+    let n: never = 1;
+}

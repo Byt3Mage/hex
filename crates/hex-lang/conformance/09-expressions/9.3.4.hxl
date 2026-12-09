@@ -1,0 +1,12 @@
+//# case: division truncates toward zero and remainder takes the dividend's sign
+//# expect: output
+//> -3 3 -1 1 0
+pub fn main() { let m: i8 = -128; let n: i8 = -1; @println("{-7 / 2} {-7 / -2} {-7 % 2} {7 % -2} {m % n}"); }
+
+//# case: integer division by zero is the VM trap
+//# expect: vm-trap division-by-zero
+pub fn main() { let a = 1; let z = 0; let b = a / z; }
+
+//# case: remainder by zero is the VM trap
+//# expect: vm-trap division-by-zero
+pub fn main() { let a = 1; let z = 0; let b = a % z; }

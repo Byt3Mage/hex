@@ -1,0 +1,21 @@
+//# case: a literal body follows a name, a path, Self, or a call of one
+//# expect: output
+//> 1 2 3 4
+struct P { x: int }
+struct G(T: type) { v: T }
+mod m { pub struct Q { pub y: int } }
+impl P { fn make(): Self { Self { x: 3 } } }
+pub fn main() {
+    let a = P { x: 1 };
+    let b = m::Q { y: 2 };
+    let c = P::make();
+    let d = G(int) { v: 4 };
+    @println("{a.x} {b.y} {c.x} {d.v}");
+}
+
+//# case: a literal body cannot follow any other expression
+//# expect: error 3:14 `P` is a type, which cannot be used as a value here
+struct P { x: int }
+pub fn main() {
+    let a = (P) { x: 1 };
+}

@@ -1,0 +1,5 @@
+//# case: trait objects cannot be compared
+//# expect: error 3:61 `any(Eq)` does not implement `Eq`: `eq` cannot be called through it, because it names `Self` outside its receiver
+struct S {}
+impl Eq for S { fn eq(a: &Self, b: &Self): bool { true } }
+pub fn main() { let s = S {}; let o: &any(Eq) = &s; let b = *o == *o; }

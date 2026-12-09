@@ -1,0 +1,28 @@
+//# case: an impl gives every item that has no default
+//# expect: output
+//> 1 2 3
+trait K { const A: int; const B: int = 2; fn c(x: &Self): int; fn d(x: &Self): int { 0 } }
+struct S {}
+impl K for S { const A: int = 1; fn c(x: &Self): int { 3 } }
+pub fn main() { let s = S {}; @println("{S::A} {S::B} {s.c() + s.d()}"); }
+
+//# case: a missing method is an error
+//# expect: error 3:6 this impl is missing `c`
+trait K { fn c(x: &Self): int; }
+struct S {}
+impl K for S {}
+pub fn main() {}
+
+//# case: a missing constant is an error
+//# expect: error 3:6 this impl is missing `A`
+trait K { const A: int; }
+struct S {}
+impl K for S {}
+pub fn main() {}
+
+//# case: an item the trait does not declare is an error
+//# expect: error 3:45 `e` is not a member of trait `K`
+trait K { fn c(x: &Self): int; }
+struct S {}
+impl K for S { fn c(x: &Self): int { 1 } fn e(x: &Self): int { 2 } }
+pub fn main() {}

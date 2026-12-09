@@ -1,0 +1,8 @@
+//# case: indexing reads and writes the value in place
+//# expect: output
+//> 1 11 1
+pub fn main() { var m: Map(int, int) = Map::new(); m.insert(5, 1); let k = 5; let a = m[&k]; m[&k] += 10; @println("{a} {m[&k]} {m.len()}"); }
+
+//# case: indexing a missing key traps with code 7, and never inserts
+//# expect: trap 7
+pub fn main() { var m: Map(int, int) = Map::new(); let k = 5; m[&k] = 1; }

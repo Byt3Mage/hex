@@ -6,7 +6,7 @@
 //! is reached by, such as `step` or `physics::step`: the shortest path,
 //! and the first in alphabetical order among equally short ones.
 
-use std::collections::HashSet;
+use crate::fx::HashSet;
 
 use crate::{
     db::Db,
@@ -21,7 +21,7 @@ pub fn exports(db: &mut Db, package: PackageId) -> Vec<(DefId, String)> {
     let map = db.def_map(package);
     let root = db.package_items(package).root;
     let mut found: Vec<(DefId, String)> = Vec::new();
-    let mut named: HashSet<DefId> = HashSet::new();
+    let mut named: HashSet<DefId> = HashSet::default();
     // Modules to visit, breadth first, each with the path that reaches it.
     let mut modules: Vec<(DefId, String)> = vec![(root, String::new())];
     let mut visited = vec![root];

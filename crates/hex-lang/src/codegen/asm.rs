@@ -3,7 +3,9 @@
 //! address in the module's code, and jumps name labels whose addresses are
 //! filled in when the function is finished. Code written last can be moved
 //! earlier with `move_to`, for parts whose content depends on what comes
-//! after them.
+//! after them. A shape id is loaded only with `shape`, which notes where,
+//! so linking can give it the id of the merged shape table
+//! (`hex_link::Unit`).
 //!
 //! Jump targets are absolute addresses in the module's code. `JMP` holds
 //! its target in the instruction's 24-bit field; compare-and-branch
@@ -11,6 +13,7 @@
 //! `bool` use `JNE value, zero`, never `JMP_T`/`JMP_F`, whose 16-bit target
 //! field would cap a module at 65536 instructions.
 
+use hex_link::{ShapeId, load_shape};
 use hex_vm::{Instruction, Opcode, Reg, encode_abc, encode_ax, inst, jtable, loadi, loadw};
 
 /// A position in the function's code, bound once.
@@ -35,6 +38,15 @@ pub struct Asm {
     /// Each label's index in `code`, once bound.
     labels: Vec<Option<u32>>,
     fixups: Vec<(Fixup, Label)>,
+    /// The index in `code` of each `load_shape`.
+    shapes: Vec<usize>,
+}
+
+/// A finished function: its code, and the module address of each shape id
+/// it loads.
+pub struct Assembled {
+    pub code: Vec<Instruction>,
+    pub shape_sites: Vec<u32>,
 }
 
 impl Asm {
@@ -45,6 +57,7 @@ impl Asm {
             code: Vec::new(),
             labels: Vec::new(),
             fixups: Vec::new(),
+            shapes: Vec::new(),
         }
     }
 
@@ -107,14 +120,20 @@ impl Asm {
         }
     }
 
+    /// Writes the id of the shape `shape` of the unit's table to `dst`.
+    pub fn shape(&mut self, dst: Reg, shape: ShapeId) {
+        self.shapes.push(self.code.len());
+        self.ops(&load_shape(dst, shape));
+    }
+
     /// The index in `code` of the next instruction, for `move_to`.
     pub fn at(&self) -> usize {
         self.code.len()
     }
 
     /// Moves the code from index `from` to the end so that it starts at
-    /// index `to` instead, before the code that was at `to..from`. Labels
-    /// and jumps move with the code they belong to: a label bound at an
+    /// index `to` instead, before the code that was at `to..from`. Labels,
+    /// jumps and shape loads move with the code they belong to: a label bound at an
     /// index below `from` belongs to the code before it, so no label may be
     /// bound at `from` before the moved code is written.
     pub fn move_to(&mut self, from: usize, to: usize) {
@@ -138,11 +157,15 @@ impl Asm {
                 Fixup::Jump(at) | Fixup::Word(at) => *at = place(*at),
             }
         }
+        for at in &mut self.shapes {
+            *at = place(*at);
+        }
         self.code[to..].rotate_right(moved);
     }
 
-    /// The function's code with every jump target filled in.
-    pub fn finish(mut self) -> Vec<Instruction> {
+    /// The function's code with every jump target filled in, and where it
+    /// loads shape ids.
+    pub fn finish(mut self) -> Assembled {
         for (fixup, label) in std::mem::take(&mut self.fixups) {
             let index = self.labels[label.0 as usize].expect("every label used is bound");
             let target = self.base + index;
@@ -154,6 +177,7 @@ impl Asm {
                 Fixup::Word(at) => self.code[at] = target,
             }
         }
-        self.code
+        let shape_sites = self.shapes.iter().map(|&at| self.base + (at as u32)).collect();
+        Assembled { code: self.code, shape_sites }
     }
 }

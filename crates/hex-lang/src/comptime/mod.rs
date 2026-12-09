@@ -31,7 +31,7 @@
 //! and float text, a raw pointer, and any intrinsic without a row in the
 //! table.
 
-mod arith;
+pub(crate) mod arith;
 mod constants;
 pub mod errors;
 mod exec;
@@ -44,29 +44,24 @@ pub mod tables;
 mod unroll;
 
 #[cfg(test)]
-mod const_tests;
-#[cfg(test)]
-mod region_tests;
-#[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod type_tests;
 
-use std::{
-    collections::{HashMap, HashSet},
-    hash::BuildHasherDefault,
-};
+use crate::{diagnostics::Reported, fx::HashMap};
+use std::rc::Rc;
 
 use errors::{ComptimeError, ComptimeErrorKind};
-use memory::{Address, Memory, ObjectKind, ObjectTy, word};
+use memory::{Address, Fault, Memory, ObjectId, ObjectKind, ObjectTy};
 use statics::Static;
-pub use unroll::items;
+pub use unroll::{NoItems, items};
 
 use crate::{
     db::Db,
     diagnostics::Diagnostic,
     layout::{LayoutKind, Scalar},
-    mir::instance::{self, InstanceId, Item},
+    mir::{
+        instance::{self, InstanceId, Item},
+        vtable::Word,
+    },
     reflect::{InfoId, Reflection},
     resolve::{DefId, DefKind},
     sema::{
@@ -74,8 +69,9 @@ use crate::{
         errors::SemaErrorKind,
         items,
         poly::Poly,
+        tables::traps::Trap,
         traits,
-        ty::{Arg, List, TyId},
+        ty::{Arg, List, NotConcrete, TyId},
     },
     source::FileId,
     syntax::{span::Span, symbol::Symbol},
@@ -108,7 +104,7 @@ pub enum ConstError {
     /// reports.
     Error(Diagnostic),
     /// It needs code with errors of its own, reported where they are.
-    Reported,
+    Reported(Reported),
     /// It was asked for while it was being computed: its value depends on
     /// itself. The evaluation that closed the loop reports it.
     Cycle,
@@ -116,10 +112,6 @@ pub enum ConstError {
 
 /// The value of a constant, or why it has none.
 pub type ConstResult = Result<Static, ConstError>;
-
-/// The Fx hash, for the per-call lookups by instance, which see the same
-/// few keys over and over.
-type Fx = BuildHasherDefault<crate::sema::intern::FxHasher>;
 
 /// One evaluation's memory and everything built in it.
 pub struct Machine<'db> {
@@ -132,16 +124,14 @@ pub struct Machine<'db> {
     strings: HashMap<Symbol, Address>,
     /// The constants loaded into memory, by instance.
     loaded: HashMap<InstanceId, Address>,
-    /// The instances `refuse_unchecked` let run. The queries active while
-    /// the machine runs do not change, so neither does its answer.
-    runnable: HashSet<InstanceId, Fx>,
-    /// The plan of each instance called so far.
-    plans: HashMap<InstanceId, std::rc::Rc<exec::Plan>, Fx>,
+    /// The plan of each instance called so far, made once it was checked
+    /// (`exec::Machine::plan`). The queries active while the machine runs
+    /// do not change, so neither does that check's answer.
+    plans: HashMap<InstanceId, std::rc::Rc<exec::Plan>>,
     vtables: HashMap<(TyId, TyId), Address>,
     reflection: Reflection,
     infos: HashMap<InfoId, Address>,
-    /// A static object with no bytes, whose address empty slices and
-    /// strings use: a reference is never 0, which is `null`.
+    /// The address of `Memory::EMPTY`, which empty slices and strings use.
     empty: Address,
     steps: u64,
     depth: usize,
@@ -151,32 +141,37 @@ pub struct Machine<'db> {
     pub depth_limit: usize,
     /// The file and span of the statement running, for errors.
     at: (Option<FileId>, Span),
+    /// Whether the body running is `core`'s, and the statement of the
+    /// innermost body running that is not, if any: an error met in `core`'s
+    /// code, such as a trap in `List`'s indexing or a limit reached in
+    /// `push`, is reported where the program's own code led to it.
+    in_core: bool,
+    user_at: (Option<FileId>, Span),
     /// What the program wrote to the output, as `@print` does.
     pub output: Vec<u8>,
 }
 
 impl<'db> Machine<'db> {
     pub fn new(db: &'db mut Db) -> Machine<'db> {
-        let mut memory = Memory::default();
-        let empty = Address::new(memory.alloc(0, ObjectKind::Static, ObjectTy::Bytes), 0);
         Machine {
             db,
-            memory,
+            memory: Memory::default(),
             functions: Vec::new(),
-            function_ids: HashMap::new(),
-            strings: HashMap::new(),
-            loaded: HashMap::new(),
-            runnable: HashSet::default(),
+            function_ids: HashMap::default(),
+            strings: HashMap::default(),
+            loaded: HashMap::default(),
             plans: HashMap::default(),
-            vtables: HashMap::new(),
+            vtables: HashMap::default(),
             reflection: Reflection::default(),
-            infos: HashMap::new(),
-            empty,
+            infos: HashMap::default(),
+            empty: Address::new(Memory::EMPTY, 0),
             steps: 0,
             depth: 0,
             step_limit: STEP_LIMIT,
             depth_limit: DEPTH_LIMIT,
             at: (None, Span::default()),
+            in_core: false,
+            user_at: (None, Span::default()),
             output: Vec::new(),
         }
     }
@@ -187,14 +182,132 @@ impl<'db> Machine<'db> {
         self.run(instance, args)
     }
 
-    /// An error of this kind at the statement running.
+    /// An error of this kind at the statement running, or, inside `core`,
+    /// at the program's own statement that led there.
     fn fail<T>(&self, kind: ComptimeErrorKind) -> Result<T, ComptimeError> {
-        Err(ComptimeError { kind, file: self.at.0, span: self.at.1 })
+        let (file, span) = match self.in_core {
+            true => self.user_at,
+            false => self.at,
+        };
+        Err(ComptimeError { kind, file, span })
+    }
+
+    /// Stops with an internal error at the statement running: a state the
+    /// compiler believes cannot happen. The database keeps it, so it stops
+    /// the compile wherever this evaluation was asked for.
+    fn internal<T>(&mut self, what: &'static str) -> Result<T, ComptimeError> {
+        let at = self.at.0.map(|file| (file, self.at.1));
+        let reported = self.db.internal_error(Diagnostic::internal(at, what));
+        self.fail(ComptimeErrorKind::Internal { what, reported })
     }
 
     /// The size in bytes of a value of `ty`.
     fn size(&mut self, ty: TyId) -> u64 {
         self.db.layout(ty).size
+    }
+
+    /// The `len` bytes at `at`. Memory refuses an access outside the
+    /// objects, which no checked program makes (see `memory`).
+    fn read(&mut self, at: Address, len: u64) -> Result<Vec<u8>, ComptimeError> {
+        match self.memory.read(at, len) {
+            Ok(bytes) => Ok(bytes.to_vec()),
+            Err(Fault) => self.internal(FAULT),
+        }
+    }
+
+    /// The word of `len` bytes, at most 8, at `at`.
+    fn read_word(&mut self, at: Address, len: u64) -> Result<u64, ComptimeError> {
+        match self.memory.read_word(at, len) {
+            Ok(value) => Ok(value),
+            Err(Fault) => self.internal(FAULT),
+        }
+    }
+
+    fn write(&mut self, at: Address, bytes: &[u8]) -> Result<(), ComptimeError> {
+        match self.memory.write(at, bytes) {
+            Ok(()) => Ok(()),
+            Err(Fault) => self.internal(FAULT),
+        }
+    }
+
+    fn write_word(&mut self, at: Address, len: u64, value: u64) -> Result<(), ComptimeError> {
+        match self.memory.write_word(at, len, value) {
+            Ok(()) => Ok(()),
+            Err(Fault) => self.internal(FAULT),
+        }
+    }
+
+    /// A new object of `size` zero bytes, or the out-of-memory trap when it
+    /// would take the evaluation past `MEMORY_LIMIT`.
+    fn alloc(&mut self, size: u64, kind: ObjectKind, ty: ObjectTy) -> Result<ObjectId, ComptimeError> {
+        match self.memory.alloc(size, kind, ty) {
+            Some(id) => Ok(id),
+            None => self.fail(ComptimeErrorKind::Trap(Trap::OutOfMemory)),
+        }
+    }
+
+    /// The concrete type, the `any` type and the words of the vtable at
+    /// `at`. Every vtable address a checked program holds was made by
+    /// `vtable` (see `memory`).
+    fn vtable_at(&mut self, at: Address) -> Result<(TyId, TyId, Box<[Word]>), ComptimeError> {
+        let found = at
+            .object()
+            .and_then(|object| self.memory.object(object))
+            .map(|object| &object.kind);
+        match found {
+            Some(ObjectKind::Vtable { ty, any, words }) => Ok((*ty, *any, words.clone())),
+            _ => self.internal(FAULT),
+        }
+    }
+
+    /// The function a function value `id` names. Every function value a
+    /// checked program holds was made by `function` (see `memory`).
+    fn function_of(&mut self, id: u64) -> Result<Function, ComptimeError> {
+        let found = id
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| self.functions.get(index).copied());
+        match found {
+            Some(function) => Ok(function),
+            None => self.internal(FAULT),
+        }
+    }
+
+    /// `value`, or an internal error when it is `None`, which a body
+    /// `mir::verify` passed never gives: the caller names the property it
+    /// relies on.
+    fn verified<T>(&mut self, value: Option<T>) -> Result<T, ComptimeError> {
+        match value {
+            Some(value) => Ok(value),
+            None => self.internal(UNVERIFIED),
+        }
+    }
+}
+
+/// An access memory refused (see `memory`).
+const FAULT: &str = "compile-time code reaches memory outside the objects it holds";
+
+/// A property of a body that `mir::verify` checks before the body runs
+/// (`Db::checked_body`) does not hold.
+const UNVERIFIED: &str = "compile-time code breaks an invariant of MIR that was checked";
+
+/// The value of `item` with `args`, computed once and kept by
+/// `Db::const_eval`. Arguments holding the error type give `Reported`,
+/// since their error is reported already; arguments that are not known
+/// yet are a compiler bug, since every caller asks only once they are,
+/// and give an internal error.
+pub fn evaluate(db: &mut Db, item: Item, args: List<Arg>) -> Rc<ConstResult> {
+    match instance::Instance::new(db, item, args) {
+        Ok(instance) => {
+            let id = db.instances.intern(instance);
+            db.const_eval(id)
+        }
+        Err(NotConcrete::Erroneous(reported)) => Rc::new(Err(ConstError::Reported(reported))),
+        Err(NotConcrete::Open) => {
+            let at = instance::item_at(db, item);
+            let error = Diagnostic::internal(at, "a value is computed before its generic arguments are known");
+            Rc::new(Err(ConstError::Reported(db.internal_error(error))))
+        }
     }
 }
 
@@ -210,7 +323,9 @@ pub fn const_eval(db: &mut Db, id: InstanceId) -> ConstResult {
             let ty = match db.def(def).kind {
                 DefKind::Fn => instance::signature(db, id).1,
                 _ => {
-                    let Some(declared) = db.const_type(def) else { return Err(ConstError::Reported) };
+                    // No type yet means the constant's type is being worked
+                    // out further up: its value needs itself.
+                    let Some(declared) = db.const_type(def) else { return Err(ConstError::Cycle) };
                     let subst = instance::subst(db, &instance);
                     subst.ty(db, declared)
                 }
@@ -222,12 +337,21 @@ pub fn const_eval(db: &mut Db, id: InstanceId) -> ConstResult {
             let file = db.def(key.owner).file;
             (ty, file, db.file_ast(file).ast[key.expr].span)
         }
-        _ => unreachable!("only items and comptime expressions are computed on their own"),
+        Item::Closure(_) | Item::Glue(..) => {
+            let at = instance::item_at(db, instance.item);
+            let reported = db.internal_error(Diagnostic::internal(
+                at,
+                "a closure or glue body is computed on its own",
+            ));
+            return Err(ConstError::Reported(reported));
+        }
     };
     let cycles = db.cycles_seen();
     let result = {
         let mut machine = Machine::new(db);
-        machine.run(id, Vec::new()).map(|bytes| machine.extract(&bytes, ty))
+        machine
+            .run(id, Vec::new())
+            .and_then(|bytes| machine.extract(&bytes, ty))
     };
     let error = |kind, file: Option<FileId>, span| {
         let (file, span) = match file {
@@ -237,12 +361,20 @@ pub fn const_eval(db: &mut Db, id: InstanceId) -> ConstResult {
         Err(ConstError::Error(Diagnostic::comptime(file, span, kind)))
     };
     match result {
-        Err(e) if e.kind == ComptimeErrorKind::Broken => Err(ConstError::Reported),
+        // Reported where it is, or kept with the database as an internal
+        // error.
+        Err(ComptimeError {
+            kind: ComptimeErrorKind::Broken(reported) | ComptimeErrorKind::Internal { reported, .. },
+            ..
+        }) => Err(ConstError::Reported(reported)),
         Err(e) => error(e.kind, e.file, e.span),
         // A query that met a cycle on the way gave a stand-in result, so
         // the value cannot be trusted: some item it needed depends on it.
         Ok(_) if db.cycles_seen() != cycles => error(ComptimeErrorKind::ConstCycle, None, name_span),
-        Ok(None) => error(ComptimeErrorKind::MutableInConstant, None, name_span),
+        Ok(None) => {
+            let ty = crate::sema::display::show(db, ty);
+            error(ComptimeErrorKind::MutableInConstant { ty }, None, name_span)
+        }
         Ok(Some(value)) => Ok(value),
     }
 }
@@ -251,9 +383,12 @@ pub fn const_eval(db: &mut Db, id: InstanceId) -> ConstResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeValue {
     Type(TyId),
-    /// The computation failed. The diagnostic, if any, belongs where the
-    /// type is written; `None` when it is reported elsewhere.
-    Failed(Option<Diagnostic>),
+    /// The computation failed with this diagnostic, which belongs where
+    /// the type is written.
+    Failed(Diagnostic),
+    /// The computation needed code whose errors are reported where they
+    /// are.
+    Reported(Reported),
     /// The type depends on itself.
     Cycle,
 }
@@ -264,15 +399,21 @@ pub fn type_value(db: &mut Db, id: InstanceId) -> TypeValue {
     let computed = db.const_eval(id);
     match &*computed {
         Ok(value) => {
-            let ty = TyId::from_index(word(&value.objects[0].bytes) as u32);
+            // A `type` value is only ever made by `Const::Type`, from a
+            // type the compiler has (see `memory`).
+            let Some(ty) = u32::try_from(value.bits()).ok().and_then(|index| db.types.ty_at(index)) else {
+                let at = instance::item_at(db, db.instances.get(id).item);
+                let what = "a computed `type` value names no type";
+                return TypeValue::Reported(db.internal_error(Diagnostic::internal(at, what)));
+            };
             match unmet_bound(db, id, ty) {
-                Some(diagnostic) => TypeValue::Failed(Some(diagnostic)),
+                Some(diagnostic) => TypeValue::Failed(diagnostic),
                 None => TypeValue::Type(ty),
             }
         }
-        Err(ConstError::Error(diagnostic)) => TypeValue::Failed(Some(diagnostic.clone())),
+        Err(ConstError::Error(diagnostic)) => TypeValue::Failed(diagnostic.clone()),
         Err(ConstError::Cycle) => TypeValue::Cycle,
-        Err(ConstError::Reported) => TypeValue::Failed(None),
+        Err(ConstError::Reported(reported)) => TypeValue::Reported(*reported),
     }
 }
 
@@ -300,55 +441,59 @@ fn unmet_bound(db: &mut Db, id: InstanceId, ty: TyId) -> Option<Diagnostic> {
 /// depends on a generic parameter; `None` while one does. This runs when a
 /// substitution makes a `TyKind::Call` concrete. A failure gives the error
 /// type, and its diagnostic is kept with the database
-/// (`Db::late_diagnostics`), since no item is being checked to hold it.
+/// (`Db::late_diagnostic`), since no item is being checked to hold it.
 pub fn type_call(db: &mut Db, def: DefId, args: List<Arg>) -> Option<TyId> {
-    let generic = db.types.list(args).iter().any(|&arg| match arg {
-        Arg::Ty(ty) => db.types.mentions_params(ty),
-        Arg::Value(value) => db.types.poly(value).mentions(&|_| true),
-    });
-    if generic {
-        return None;
-    }
-    let id = db.instances.intern(instance::Instance { item: Item::Def(def), args });
-    Some(match type_value(db, id) {
-        TypeValue::Type(ty) => ty,
-        TypeValue::Failed(Some(diagnostic)) => {
-            db.late_diagnostic(diagnostic);
-            TyId::ERROR
-        }
-        TypeValue::Failed(None) => TyId::ERROR,
+    let id = match instance::Instance::new(db, Item::Def(def), args) {
+        Ok(instance) => db.instances.intern(instance),
+        Err(NotConcrete::Open) => return None,
+        Err(NotConcrete::Erroneous(reported)) => return Some(db.types.error(reported)),
+    };
+    let reported = match type_value(db, id) {
+        TypeValue::Type(ty) => return Some(ty),
+        TypeValue::Failed(diagnostic) => db.late_diagnostic(diagnostic),
+        TypeValue::Reported(reported) => reported,
         TypeValue::Cycle => {
             let span = db.def(def).name_span;
             let file = db.def(def).file;
-            db.late_diagnostic(Diagnostic::comptime(file, span, ComptimeErrorKind::ConstCycle));
-            TyId::ERROR
+            db.late_diagnostic(Diagnostic::comptime(file, span, ComptimeErrorKind::ConstCycle))
         }
-    })
+    };
+    Some(db.types.error(reported))
 }
 
 /// A computed value as a comptime argument holds it: an integer, `bool`,
-/// `char` or plain enum as its number, sign-extended by its type, and any
+/// `char` or plain enum as its exact number (see `scalar_number`), and any
 /// other value as static data, compared by what it holds.
 pub fn as_argument(db: &mut Db, value: Static) -> Poly {
     if !items::is_scalar(db, value.ty) {
         return Poly::static_value(db.statics.intern(value));
     }
-    let bits = word(&value.objects[0].bytes);
-    let number = match &db.layout(value.ty).kind {
-        LayoutKind::Scalar(Scalar::Int { bytes, signed: true }) => arith::sign_extend(bits, u64::from(*bytes)),
-        _ => bits as i64,
-    };
+    let number = scalar_number(db, value.ty, value.bits());
     Poly::constant(number)
+}
+
+/// The exact number the bits `bits` of a scalar of type `ty` stand for:
+/// a signed integer sign-extended by its size, and an unsigned integer,
+/// `bool`, `char` or enum backed by one as the bits are.
+pub fn scalar_number(db: &mut Db, ty: TyId, bits: u64) -> i128 {
+    match &db.layout(ty).kind {
+        LayoutKind::Scalar(Scalar::Int { bytes, signed: true }) => {
+            i128::from(arith::sign_extend(bits, u64::from(*bytes)))
+        }
+        _ => i128::from(bits),
+    }
 }
 
 /// A constant used as a value inside a type, as in `[u8; SIZE]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InType {
-    /// Its value, as a type argument holds it: integers sign-extended by
-    /// their type, `bool`, `char` and enums as their bits.
-    Value(i64),
-    /// It has no value; the reason is reported with the constant.
-    Failed,
+    /// Its value, exactly, as a type argument holds it (see
+    /// `scalar_number`).
+    Value(i128),
+    /// It has no value, for the reason this proof says is reported.
+    Failed(Reported),
+    /// Its type is being worked out further up: its value needs itself.
+    Cycle,
     /// Its type is not an integer, `bool`, `char` or plain enum, the only
     /// values a type can hold.
     NotScalar,
@@ -361,24 +506,22 @@ pub fn const_in_type(db: &mut Db, def: DefId) -> InType {
     if !items::identity_args(db, def).is_empty() {
         return InType::Generic;
     }
-    let Some(ty) = db.const_type(def) else { return InType::Failed };
+    let Some(ty) = db.const_type(def) else { return InType::Cycle };
+    if let Some(reported) = Reported::carried(&db.types, ty) {
+        return InType::Failed(reported);
+    }
     let layout = db.layout(ty);
-    let signed = match &layout.kind {
-        LayoutKind::Scalar(Scalar::Int { bytes, signed: true }) => Some(u64::from(*bytes)),
-        LayoutKind::Scalar(Scalar::Int { .. } | Scalar::Bool | Scalar::Char) => None,
-        _ => return InType::NotScalar,
-    };
-    let id = db
-        .instances
-        .intern(instance::Instance { item: Item::Def(def), args: List::EMPTY });
+    if !matches!(
+        &layout.kind,
+        LayoutKind::Scalar(Scalar::Int { .. } | Scalar::Bool | Scalar::Char)
+    ) {
+        return InType::NotScalar;
+    }
+    let id = db.instances.intern(instance::Instance::plain(def));
     match &*db.const_eval(id) {
-        Ok(value) => {
-            let bits = word(&value.objects[0].bytes);
-            InType::Value(match signed {
-                Some(bytes) => arith::sign_extend(bits, bytes),
-                None => bits as i64,
-            })
-        }
-        Err(_) => InType::Failed,
+        Ok(value) => InType::Value(scalar_number(db, ty, value.bits())),
+        Err(ConstError::Error(diagnostic)) => InType::Failed(db.late_diagnostic(diagnostic.clone())),
+        Err(ConstError::Reported(reported)) => InType::Failed(*reported),
+        Err(ConstError::Cycle) => InType::Cycle,
     }
 }

@@ -20,9 +20,11 @@
 
 pub use super::ty::VarKind;
 use super::{
-    poly::Poly,
+    poly::{OpTerm, Poly},
     ty::{Arg, Fold, GenericId, List, PolyId, Prim, TraitRefId, TyId, TyKind, Types, VarId, fold_kind},
 };
+use std::rc::Rc;
+
 use crate::resolve::DefId;
 
 /// The owner of value variables. A value variable is written as a generic
@@ -131,11 +133,26 @@ impl Infer {
         replaced.unwrap_or_else(|| value.clone())
     }
 
+    /// The opaque term of `value`, such as `N / D`, that cannot be computed
+    /// once its bound variables are replaced, with its operands then: what
+    /// keeps a value whose variables are all bound from resolving.
+    pub fn failing_value(&self, types: &Types, value: PolyId) -> Option<(Rc<OpTerm>, Poly, Poly)> {
+        types.poly(value).failing_op(|param| match param.owner == VALUE_VARS {
+            true => self.values[param.index as usize].map(|bound| self.resolve_poly(types, types.poly(bound))),
+            false => None,
+        })
+    }
+
     /// Makes `a` and `b` the same type, binding variables in either.
     /// The error type is equal to everything, since it was already reported.
     /// On a mismatch some variables may already be bound; the checker
     /// reports the mismatch and carries on, or rolls back to a snapshot.
     pub fn unify(&mut self, types: &mut Types, a: TyId, b: TyId) -> Result<(), Mismatch> {
+        crate::stack::deep(|| self.unify_kinds(types, a, b))
+    }
+
+    /// `unify`, one level of the types at a time.
+    fn unify_kinds(&mut self, types: &mut Types, a: TyId, b: TyId) -> Result<(), Mismatch> {
         let a = self.shallow(types, a);
         let b = self.shallow(types, b);
         if a == b {
@@ -144,9 +161,9 @@ impl Infer {
         match (types.kind(a), types.kind(b)) {
             // A variable meeting the error type becomes it, so the error
             // spreads instead of leaving the variable unknown.
-            (TyKind::Var(x, _), TyKind::Error) => self.set(x, b),
-            (TyKind::Error, TyKind::Var(y, _)) => self.set(y, a),
-            (TyKind::Error, _) | (_, TyKind::Error) => Ok(()),
+            (TyKind::Var(x, _), TyKind::Error(_)) => self.set(x, b),
+            (TyKind::Error(_), TyKind::Var(y, _)) => self.set(y, a),
+            (TyKind::Error(_), _) | (_, TyKind::Error(_)) => Ok(()),
             // The less specific variable is bound to the more specific one,
             // so joining a variable with a literal keeps the literal's kind.
             (TyKind::Var(x, kx), TyKind::Var(y, ky)) => match (kx, ky) {
@@ -270,7 +287,10 @@ impl Infer {
     }
 
     /// Makes two values equal: equal already, or one is an unbound value
-    /// variable, which is bound to the other.
+    /// variable, which is bound to the other. A variable is never bound to
+    /// a value that holds it, as `?N = ?N + 1` would make it: no value is
+    /// one more than itself, and the binding would never resolve. The
+    /// error value is equal to anything.
     pub fn unify_values(&mut self, types: &mut Types, a: PolyId, b: PolyId) -> Result<(), Mismatch> {
         let a = self.resolve_value(types, a);
         let b = self.resolve_value(types, b);
@@ -281,11 +301,19 @@ impl Infer {
             if let Some(param) = types.poly(var).as_param()
                 && param.owner == VALUE_VARS
             {
+                if types.poly(other).mentions(&|p| p == param) {
+                    return Err(Mismatch);
+                }
                 self.values[param.index as usize] = Some(other);
                 return Ok(());
             }
         }
-        Err(Mismatch)
+        // The error value stands for anything, as the error type does, so
+        // its error is not reported again as a mismatch.
+        match types.poly(a).as_error().or_else(|| types.poly(b).as_error()) {
+            Some(_) => Ok(()),
+            None => Err(Mismatch),
+        }
     }
 
     /// Whether `value` still holds an unbound value variable.
@@ -352,6 +380,10 @@ impl Fold for Resolve<'_> {
     }
 
     fn fold_ty(&mut self, ty: TyId) -> TyId {
+        // Nothing to resolve.
+        if !self.types.has_vars(ty) {
+            return ty;
+        }
         let ty = self.infer.shallow(self.types, ty);
         let folded = fold_kind(self.types.kind(ty), self);
         self.types.intern(folded)
@@ -425,7 +457,12 @@ mod tests {
         let f2 = types.intern(TyKind::Fn { params: ints, ret: shared });
         assert_eq!(infer.unify(&mut types, f1, f2), Err(Mismatch));
         // The error type is equal to everything.
-        assert_eq!(infer.unify(&mut types, TyId::ERROR, shared), Ok(()));
+        let reported = crate::diagnostics::Reports::default().keep(crate::diagnostics::Diagnostic::internal(
+            None,
+            "a stand-in error for the test",
+        ));
+        let error = types.error(reported);
+        assert_eq!(infer.unify(&mut types, error, shared), Ok(()));
     }
 
     #[test]

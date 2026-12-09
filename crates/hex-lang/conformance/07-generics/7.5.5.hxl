@@ -1,0 +1,12 @@
+//# case: a comptime block runs at compile time
+//# expect: output
+//> 55
+pub fn main() {
+    let s = comptime {
+        var t = 0;
+        var i = 0;
+        while i <= 10 { t += i; i += 1; }
+        t
+    };
+    @println("{s}");
+}

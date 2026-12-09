@@ -1,0 +1,4 @@
+//# case: references are Copy plain addresses, and &mut only allows writes
+//# expect: output
+//> 3 3 true
+pub fn main() { var x = 3; let r = &x; let s = r; let m = &mut x; let n = m; @println("{*r} {*s} {comptime { &mut int is type(Copy) }}"); }

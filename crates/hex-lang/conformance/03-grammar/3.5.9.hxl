@@ -1,0 +1,70 @@
+//# case: an arm with a block body needs no comma
+//# expect: output
+//> one
+pub fn main() {
+    match 1 {
+        1 => { @println("one"); }
+        _ => { @println("other"); }
+    }
+}
+
+//# case: every block-like body needs no comma
+//# expect: output
+//> 1 2 3 4 5 6
+pub fn main() {
+    var n = 0;
+    for i in 0..6 {
+        match i {
+            0 => { n = 1; }
+            1 => if true { n = 2; }
+            2 => while n < 3 { n += 1; }
+            3 => for _ in 0..1 { n = 4; }
+            4 => loop { n = 5; break; }
+            _ => match n { _ => { n = 6; } }
+        }
+        @print("{n}");
+        if i < 5 { @print(" "); }
+    }
+    @println("");
+}
+
+//# case: a block-like body ends at its brace
+//# expect: error 3:42 expected `=>`, found `,`
+pub fn main() {
+    let x = match 1 {
+        1 => if true { 2 } else { 3 } - 1,
+        _ => 0,
+    };
+}
+
+//# case: any other body needs a comma before the next arm
+//# expect: error 4:9 expected `,`, found integer literal
+pub fn main() {
+    match 1 {
+        _ => @println("one")
+        1 => @println("other"),
+    }
+}
+
+//# case: the last arm's comma may be left out
+//# expect: output
+//> 2
+pub fn main() {
+    let x = match 1 {
+        1 => 2,
+        _ => 3
+    };
+    @println("{x}");
+}
+
+//# case: a closure with a return type has a block body
+//# expect: output
+//> 3
+pub fn main() {
+    let f = |x: int|: int { x + 1 };
+    @println("{f(2)}");
+}
+
+//# case: a closure with a return type and no block is an error
+//# expect: error 1:39 needs a block body
+pub fn main() { let f = |x: int|: int x + 1; }

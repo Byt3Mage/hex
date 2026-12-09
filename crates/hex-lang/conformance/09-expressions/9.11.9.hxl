@@ -1,0 +1,21 @@
+//# case: return in a constant's value has no function to leave
+//# expect: error 1:18 `return` is used outside a function
+const X: int = { return 5; };
+pub fn main() {}
+
+//# case: nor in a comptime expression inside a function
+//# expect: error 1:39 `return` is used outside a function
+fn f(): int { let x: int = comptime { return 1; }; x }
+pub fn main() {}
+
+//# case: try in a constant's value has no function to leave
+//# expect: error 2:27 `try` is used outside a function
+const A: ?int = null;
+const B: int = comptime { try A };
+pub fn main() {}
+
+//# case: return leaves the function it is in
+//# expect: output
+//> 3
+fn f(x: int): int { if x > 2 { return 3; } x }
+pub fn main() { @println("{f(7)}"); }

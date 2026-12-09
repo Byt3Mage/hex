@@ -1,0 +1,19 @@
+//# case: try returns R::from_residual(r) when R implements it
+//# expect: output
+//> null 3
+fn first(a: ?int): ?int { let v = try a; v + 2 }
+pub fn main() { let x = first(null); let y = first(1); @println("{x:?} {y!}"); }
+
+//# case: the return type must implement FromResidual of the residual
+//# expect: error 1:35 `bool` does not implement `FromResidual(?never)`
+fn first(a: ?int): bool { let v = try a; true }
+pub fn main() {}
+
+//# case: there is no implicit conversion of the error at the call
+//# expect: error 5:25 `B` does not implement `FromResidual(EA)`
+union A { ok: int, err: int }
+union B { ok: int, err: int }
+struct EA { c: int }
+impl Try for A { const Output: type = int; const Residual: type = EA; fn branch(x: Self): ControlFlow(int, EA) { match x { .{ ok: v } => .{ proceed: v }, .{ err: e } => .{ exit: EA { c: e } } } } }
+fn g(a: A): B { let v = try a; B { ok: v } }
+pub fn main() {}

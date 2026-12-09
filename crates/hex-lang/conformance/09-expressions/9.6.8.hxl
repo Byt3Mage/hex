@@ -1,0 +1,8 @@
+//# case: otherwise the two types must be the same
+//# expect: error 1:35 expected `[i64; 2]`, found `[i64; 3]`
+pub fn main() { let a: [int; 2] = [1, 2, 3]; }
+
+//# case: unification fixes unknown parts
+//# expect: output
+//> 0
+pub fn main() { var l = List::new(); let t: List(u8) = l; @println("{t.len()}"); }

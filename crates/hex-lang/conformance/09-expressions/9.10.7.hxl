@@ -1,0 +1,12 @@
+//# case: ?. copies a Copy field and moves a Move field
+//# expect: output
+//> 1 0
+struct P { a: int, l: List(int) }
+pub fn main() { let o: ?P = P { a: 1, l: List::new() }; let a = o?.a; let l = o?.l; @println("{a!} {l!.len()}"); }
+
+//# case: a Move field through a reference is an error
+//# expect: error 3:27 cannot move out of a value behind a reference; take it with `@take`, `@replace` or `@swap`
+struct P { a: int, l: List(int) }
+struct H { o: ?P }
+fn f(h: &H): ?List(int) { h.o?.l }
+pub fn main() {}

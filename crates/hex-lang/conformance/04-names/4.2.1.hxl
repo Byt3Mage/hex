@@ -1,0 +1,19 @@
+//# case: use, use with as, and groups
+//# expect: output
+//> 1 2 3 4
+mod m {
+    pub fn a(): int { 1 }
+    pub fn b(): int { 2 }
+    pub fn c(): int { 3 }
+    pub mod n { pub fn d(): int { 4 } }
+}
+use package::m::a;
+use package::m::b as bee;
+use package::m::{c, n::d as dee};
+pub fn main() { @println("{a()} {bee()} {c()} {dee()}"); }
+
+//# case: there are no glob imports
+//# expect: error 2:17 expected identifier, found `*`
+mod m { pub fn a() {} }
+use package::m::*;
+pub fn main() {}

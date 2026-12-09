@@ -1,0 +1,23 @@
+//# case: explicit inference arguments
+//# expect: output
+//> 8
+fn size<T>(): int { @sizeof(T) }
+pub fn main() { @println("{size<i64>()}"); }
+
+//# case: when `<args>(` does not follow, `<` is a comparison
+//# expect: output
+//> true
+pub fn main() {
+    let a = 1;
+    let b = 2;
+    @println("{a < b}");
+}
+
+//# case: `a < b > c` is an error
+//# expect: error 5:19 comparison operators cannot be chained
+pub fn main() {
+    let a = 1;
+    let b = 2;
+    let c = 3;
+    let x = a < b > c;
+}

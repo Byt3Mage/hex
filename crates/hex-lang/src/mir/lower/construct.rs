@@ -76,17 +76,14 @@ impl Lowerer<'_> {
         self.b.assign(*dest, Rvalue::Aggregate(ty, values.into()));
     }
 
-    /// `[value; n]`, of type `ty`.
+    /// `[value; n]`, of type `ty`. Only an instance knows `n` as a number.
     pub(super) fn repeat_into(&mut self, dest: &Place, ty: TyId, elem: TExprId) {
         let TyKind::Array(_, len) = self.db.types.kind(ty) else { unreachable!("`[x; n]` is an array") };
-        let count = self
-            .db
-            .types
-            .poly(len)
-            .as_constant()
-            .expect("array lengths are concrete in MIR");
         let value = self.operand(elem);
-        self.b.assign(*dest, Rvalue::Repeat(value, count as u64));
+        match self.length(len) {
+            Some(count) => self.b.assign(*dest, Rvalue::Repeat(value, count)),
+            None => self.abstract_into(dest, vec![value]),
+        }
     }
 
     /// Closure `index`, of type `ty`: the values it captures.

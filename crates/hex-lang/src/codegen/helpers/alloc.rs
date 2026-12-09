@@ -12,9 +12,12 @@ use crate::{
 /// Writes the helper and gives its register count. Arguments arrive in r0
 /// and r1; the address leaves in r0.
 pub fn alloc(g: &mut Gen, asm: &mut Asm, array: bool) -> u8 {
-    let alloc = g.core_fn(if array { "gc_alloc_array" } else { "gc_alloc" });
+    let alloc = match array {
+        true => g.core_fn(g.db.lang.gc_alloc_array),
+        false => g.core_fn(g.db.lang.gc_alloc),
+    };
     let alloc = g.function(alloc);
-    let collect = g.core_fn("gc_collect");
+    let collect = g.core_fn(g.db.lang.gc_collect);
     let collect = g.syscall_of(collect).expect("`gc_collect` is a syscall");
     let done = asm.label();
     // r2..r4: the runtime call's window; r4 also holds 0 for comparisons.

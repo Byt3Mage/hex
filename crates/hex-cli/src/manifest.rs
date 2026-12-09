@@ -2,17 +2,18 @@
 //! it, such as `game.toml` beside `game.hxl`. It holds one key:
 //!
 //! ```toml
-//! dependencies = ["../math/math.hxl", "vendor/physics/physics.hxl"]
+//! dependencies = ["../math/math.hxl", "vendor/physics.hxlib"]
 //! ```
 //!
-//! Each dependency is the path of its root file, relative to the manifest.
+//! Each dependency is the path of its root file or of its library file,
+//! relative to the manifest.
 
 use std::path::{Path, PathBuf};
 
 use crate::run::Failure;
 
-/// The root files of the dependencies the manifest at `path` lists, or none
-/// when there is no manifest.
+/// The root files or library files of the dependencies the manifest at
+/// `path` lists, or none when there is no manifest.
 pub fn dependencies(path: &Path) -> Result<Vec<PathBuf>, Failure> {
     let Ok(text) = std::fs::read_to_string(path) else { return Ok(Vec::new()) };
     let bad = |reason: String| Failure::Manifest { path: path.to_path_buf(), reason };
@@ -27,13 +28,17 @@ pub fn dependencies(path: &Path) -> Result<Vec<PathBuf>, Failure> {
                 for item in items {
                     let toml::Value::String(root) = item else {
                         return Err(bad(
-                            "each dependency is the path of its root file, as a string".to_string()
+                            "each dependency is the path of its root file or library file, as a string".to_string(),
                         ));
                     };
                     roots.push(dir.join(root));
                 }
             }
-            ("dependencies", _) => return Err(bad("`dependencies` is a list of root file paths".to_string())),
+            ("dependencies", _) => {
+                return Err(bad(
+                    "`dependencies` is a list of root file and library file paths".to_string()
+                ));
+            }
             (other, _) => return Err(bad(format!("unknown key `{other}`"))),
         }
     }

@@ -1,0 +1,5 @@
+//# case: p! matches a present optional
+//# expect: output
+//> 5 none big
+fn f(o: ?int): &str { match o { 0..10! => "small", _! => "big", null => "none" } }
+pub fn main() { let o: ?int = 5; let v = match o { x! => x, null => 0 }; @println("{v} {f(null)} {f(50)}"); }

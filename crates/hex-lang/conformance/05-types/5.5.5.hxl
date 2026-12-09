@@ -1,0 +1,9 @@
+//# case: a parameterized type constant is transparent
+//# expect: output
+//> 1
+const Pair(T: type): type = struct { a: T, b: T };
+fn first<T: type(Copy)>(p: &Pair(T)): T { p.a }
+pub fn main() {
+    let p: Pair(int) = .{ a: 1, b: 2 };
+    @println("{first(&p)}");
+}

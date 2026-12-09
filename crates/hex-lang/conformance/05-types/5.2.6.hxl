@@ -1,0 +1,14 @@
+//# case: a tuple has positional fields
+//# expect: output
+//> 1 x
+pub fn main() {
+    let t: struct { int, char } = .{ 1, 'x' };
+    @println("{t.0} {t.1}");
+}
+
+//# case: a tuple has no field past its last
+//# expect: error 3:13 no field `2` on `struct { i64, char }`
+pub fn main() {
+    let t: struct { int, char } = .{ 1, 'x' };
+    let z = t.2;
+}

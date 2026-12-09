@@ -605,8 +605,9 @@ macro_rules! growable {
 }
 
 // `List(T)` is described by its structure, `{ buf: &mut [T], len: int }`,
-// since a generic Rust type cannot build the name `List(T)` at compile time;
-// `String` by its name.
+// since a generic Rust type cannot build the name `List(T)` at compile time.
+// `String` is a struct like any other, described by its name, so a `String`
+// never passes for a `List(u8)` and its bytes stay valid UTF-8.
 growable!(
     HexList<T>,
     T,

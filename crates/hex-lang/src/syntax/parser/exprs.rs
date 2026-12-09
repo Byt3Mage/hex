@@ -38,18 +38,20 @@ impl Parser<'_> {
     /// expr = range_expr [ ( '=' | COMPOUND_OP ) expr ] .
     /// ```
     pub(super) fn expr_r(&mut self, r: Restrictions) -> ExprId {
-        let start = self.start();
-        let lhs = self.range_expr(r);
-        if self.advance_if(tt![=]) {
-            let rhs = self.expr_r(r);
-            return self.new_expr(ExprKind::Assign { lhs, rhs }, self.span_from(start));
-        }
-        if let Some(op) = self.compound_op(r) {
-            self.advance();
-            let rhs = self.expr_r(r);
-            return self.new_expr(ExprKind::CompoundAssign { op, lhs, rhs }, self.span_from(start));
-        }
-        lhs
+        crate::stack::deep(|| {
+            let start = self.start();
+            let lhs = self.range_expr(r);
+            if self.advance_if(tt![=]) {
+                let rhs = self.expr_r(r);
+                return self.new_expr(ExprKind::Assign { lhs, rhs }, self.span_from(start));
+            }
+            if let Some(op) = self.compound_op(r) {
+                self.advance();
+                let rhs = self.expr_r(r);
+                return self.new_expr(ExprKind::CompoundAssign { op, lhs, rhs }, self.span_from(start));
+            }
+            lhs
+        })
     }
 
     /// ```text
@@ -107,11 +109,11 @@ impl Parser<'_> {
         let start = self.start();
         let mut lhs = self.and_expr(r);
         loop {
-            if self.advance_if(tt![or]) {
+            if self.advance_logic(tt![or], tt![||]) {
                 let rhs = self.and_expr(r);
                 lhs = self.new_expr(ExprKind::Binary { op: BinOp::Or, lhs, rhs }, self.span_from(start));
             } else if self.advance_if(tt![catch]) {
-                let binding = if self.at(tt![|]) && (self.nth(1) != tt![|]) {
+                let binding = if self.at(tt![|]) {
                     self.advance();
                     let pat = self.pattern_single();
                     self.expect(tt![|]);
@@ -133,7 +135,7 @@ impl Parser<'_> {
     pub(super) fn and_expr(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
         let mut lhs = self.not_expr(r);
-        while self.advance_if(tt![and]) {
+        while self.advance_logic(tt![and], tt![&&]) {
             let rhs = self.not_expr(r);
             lhs = self.new_expr(ExprKind::Binary { op: BinOp::And, lhs, rhs }, self.span_from(start));
         }
@@ -144,13 +146,15 @@ impl Parser<'_> {
     /// not_expr = 'not' not_expr | cmp_expr .
     /// ```
     pub(super) fn not_expr(&mut self, r: Restrictions) -> ExprId {
-        if !self.at(tt![not]) {
-            return self.cmp_expr(r);
-        }
-        let start = self.start();
-        self.advance();
-        let operand = self.not_expr(r);
-        self.new_expr(ExprKind::Unary { op: UnOp::Not, operand }, self.span_from(start))
+        crate::stack::deep(|| {
+            if !self.at(tt![not]) {
+                return self.cmp_expr(r);
+            }
+            let start = self.start();
+            self.advance();
+            let operand = self.not_expr(r);
+            self.new_expr(ExprKind::Unary { op: UnOp::Not, operand }, self.span_from(start))
+        })
     }
 
     /// The comparison operator at the cursor, from `ops::COMPARISON`.
@@ -161,7 +165,7 @@ impl Parser<'_> {
     pub(super) fn comparison(&mut self, op: Comparison, lhs: ExprId, rhs: ExprId, start: u32) -> ExprId {
         let kind = match op {
             Comparison::Bin(op) => ExprKind::Binary { op, lhs, rhs },
-            Comparison::Is => ExprKind::Is { lhs, rhs },
+            Comparison::Is => ExprKind::Is { lhs, rhs, fact: false },
         };
         self.new_expr(kind, self.span_from(start))
     }
@@ -210,7 +214,12 @@ impl Parser<'_> {
         let start = self.start();
         let mut lhs = self.binary_expr(r, level + 1);
         while let Some(op) = self.bin_op(level, r) {
-            self.advance();
+            let token = self.advance();
+            // `a ++= b` is `++` then `=`: reported, and read as `a ++ b`.
+            if (op == BinOp::Concat) && self.at(tt![=]) {
+                let eq = self.advance();
+                self.error(ParseErrorKind::ConcatAssign, token.span.to(eq.span));
+            }
             let rhs = self.binary_expr(r, level + 1);
             lhs = self.new_expr(ExprKind::Binary { op, lhs, rhs }, self.span_from(start));
         }
@@ -236,14 +245,31 @@ impl Parser<'_> {
     /// ```
     /// The operators are the rows of `ops::PREFIX`.
     pub(super) fn prefix_expr(&mut self, r: Restrictions) -> ExprId {
-        let start = self.start();
-        let Some((op, tokens)) = ops::prefix(self.peek(), self.nth(1)) else {
-            return self.postfix_expr(r);
-        };
-        for _ in 0..tokens {
-            self.advance();
-        }
-        let operand = self.prefix_expr(r);
-        self.new_expr(ExprKind::Unary { op, operand }, self.span_from(start))
+        crate::stack::deep(|| {
+            let start = self.start();
+            // `!x` is reported and read as `not x`, so the rest still checks.
+            if self.at(tt![!]) {
+                let span = self.token().span;
+                self.error(ParseErrorKind::BangNot, span);
+                self.advance();
+                let operand = self.prefix_expr(r);
+                return self.new_expr(ExprKind::Unary { op: UnOp::Not, operand }, self.span_from(start));
+            }
+            // `&&x` is a reference to a reference: the outer `&` is split off,
+            // and the inner one, with any `mut`, is the operand's own prefix.
+            if self.at(tt![&&]) {
+                self.split_amp();
+                let operand = self.prefix_expr(r);
+                return self.new_expr(ExprKind::Unary { op: UnOp::Ref, operand }, self.span_from(start));
+            }
+            let Some((op, tokens)) = ops::prefix(self.peek(), self.nth(1)) else {
+                return self.postfix_expr(r);
+            };
+            for _ in 0..tokens {
+                self.advance();
+            }
+            let operand = self.prefix_expr(r);
+            self.new_expr(ExprKind::Unary { op, operand }, self.span_from(start))
+        })
     }
 }

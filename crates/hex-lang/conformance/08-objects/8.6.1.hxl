@@ -1,0 +1,16 @@
+//# case: type_info gives the concrete type's description
+//# expect: output
+//> struct_type 2 primitive
+struct P { a: int, b: int }
+trait K { fn k(x: &Self); }
+impl K for P { fn k(x: &Self) {} }
+impl K for int { fn k(x: &Self) {} }
+pub fn main() {
+    let p = P { a: 1, b: 2 };
+    var n = 3;
+    let o: &any(K) = &p;
+    let m: &mut any(K) = &mut n;
+    let info = o.type_info();
+    let count = match *info { TypeInfo { struct_type: s } => s.fields.len(), _ => 0 };
+    @println("{@tagname(info)} {count} {@tagname(m.type_info())}");
+}

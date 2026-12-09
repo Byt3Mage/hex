@@ -1,0 +1,11 @@
+//# case: == and != call Eq
+//# expect: output
+//> true false true
+struct P { a: int, b: int }
+impl Eq for P { fn eq(x: &Self, y: &Self): bool { x.a == y.a } }
+pub fn main() {
+    let p = P { a: 1, b: 2 };
+    let q = P { a: 1, b: 3 };
+    let r = P { a: 2, b: 2 };
+    @println("{p == q} {p == r} {p != r}");
+}

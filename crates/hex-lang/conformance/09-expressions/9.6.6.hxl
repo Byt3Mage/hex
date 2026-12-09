@@ -1,0 +1,18 @@
+//# case: behind a reference, arrays become slices and values become trait objects
+//# expect: output
+//> 3 3 7
+trait K { fn k(x: &Self): int; }
+impl K for int { fn k(x: &Self): int { *x } }
+fn len(s: &[int]): int { s.len() }
+pub fn main() {
+    var a = [1, 2, 3];
+    let m: &[int] = &mut a;
+    let n = 7;
+    let o: &any(K) = &n;
+    @println("{len(&a)} {m.len()} {o.k()}");
+}
+
+//# case: an array value does not become a slice
+//# expect: error 2:45 expected `&[i64]`, found `[{integer}; 2]`
+fn len(s: &[int]): int { s.len() }
+pub fn main() { let a = [1, 2]; let n = len(a); }

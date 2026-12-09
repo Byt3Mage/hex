@@ -1,0 +1,12 @@
+//# case: an assignment finds its place, with its index check, before the value
+//# expect: trap 3
+fn loud(): int { @println("value"); 1 }
+pub fn main() { var a = [0, 0]; let i = 5; a[i] = loud(); }
+
+//# case: the place is found first, then the value
+//# expect: output
+//> place value
+//> 7
+fn at(): int { @print("place "); 0 }
+fn val(): int { @println("value"); 7 }
+pub fn main() { var a = [0]; a[at()] = val(); @println("{a[0]}"); }

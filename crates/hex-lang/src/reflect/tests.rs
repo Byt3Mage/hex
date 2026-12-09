@@ -68,7 +68,15 @@ fn described(src: &str) -> Vec<String> {
     let (mut db, package, tys) = probe(src);
     let viewer = root(&mut db, package);
     let mut reflection = Reflection::default();
-    let ids: Vec<InfoId> = tys.iter().map(|&ty| reflection.info(&mut db, ty, viewer)).collect();
+    let ids: Vec<InfoId> = tys
+        .iter()
+        .map(|&ty| {
+            reflection
+                .info(&mut db, ty, viewer)
+                .expect("reflection's tables are valid")
+                .expect("a description within the limits")
+        })
+        .collect();
     ids.iter()
         .map(|id| {
             let value = reflection.list()[id.0 as usize].value.clone();
@@ -83,7 +91,7 @@ fn every_variant_and_field_of_core_has_a_row() {
     let info = type_info_ty(&mut db);
     let variants = declared_fields(&mut db, info);
     let declared: Vec<&str> = variants.iter().map(|(name, _)| name.as_str()).collect();
-    let rows: Vec<&str> = tables::variants::names().collect();
+    let rows: Vec<&str> = tables::variants::KINDS.iter().map(|kind| kind.name()).collect();
     assert_eq!(declared, rows, "`TypeInfo`'s variants and `reflect::tables::variants`");
 
     // Every core struct a description can hold, found from the payloads.
@@ -124,13 +132,26 @@ fn structs_list_fields_with_their_offsets() {
     assert_eq!(
         described("struct P { a: u8, b: &int, c: u16 } fn probe(p: P, t: struct { bool, f32 }) {}"),
         [
-            "struct_type: { name: \"P\", size: 24, align: 8, fields: [\
+            "struct_type: { name: \"P\", kind: Named, size: 24, align: 8, fields: [\
              { name: \"a\", ty: &u8, offset: 0 }, \
              { name: \"b\", ty: &&i64, offset: 8 }, \
              { name: \"c\", ty: &u16, offset: 16 }] }",
-            "struct_type: { name: \"struct { bool, f32 }\", size: 8, align: 4, fields: [\
+            "struct_type: { name: \"struct { bool, f32 }\", kind: Tuple, size: 8, align: 4, fields: [\
              { name: \"0\", ty: &bool, offset: 0 }, \
              { name: \"1\", ty: &f32, offset: 4 }] }",
+        ]
+    );
+}
+
+#[test]
+fn anonymous_structs_and_unions_say_so() {
+    assert_eq!(
+        described("fn probe(s: struct { x: u8 }, u: union { a: u8, b }) {}"),
+        [
+            "struct_type: { name: \"struct { x: u8 }\", kind: Anonymous, size: 1, align: 1, fields: [\
+             { name: \"x\", ty: &u8, offset: 0 }] }",
+            "union_type: { name: \"union { a: u8, b: void }\", kind: Anonymous, size: 8, align: 4, tag_offset: 0, \
+             payload_offset: 4, fields: [{ name: \"a\", ty: &u8, offset: 4 }, { name: \"b\", ty: &void, offset: 4 }] }",
         ]
     );
 }
@@ -144,7 +165,7 @@ fn unions_enums_and_arrays() {
              fn probe(u: U, e: E, a: [u16; 3]) {}"
         ),
         [
-            "union_type: { name: \"U\", size: 16, align: 8, tag_offset: 0, payload_offset: 8, fields: [\
+            "union_type: { name: \"U\", kind: Named, size: 16, align: 8, tag_offset: 0, payload_offset: 8, fields: [\
              { name: \"r\", ty: &&i64, offset: 8 }, \
              { name: \"n\", ty: &u8, offset: 8 }] }",
             "enum_type: { name: \"E\", backing: &u8, variants: [\
@@ -171,8 +192,8 @@ fn every_other_kind_of_type() {
             "raw_type: { elem: &bool }",
             "fn_type: { params: [&i64, &char], ret: &f64 }",
             "ref_type: { to: &any(Show), mutable: false }",
-            "struct_type: { name: \"List(i64)\", size: 24, align: 8, fields: [] }",
-            "struct_type: { name: \"String\", size: 24, align: 8, fields: [] }",
+            "struct_type: { name: \"List(i64)\", kind: Named, size: 24, align: 8, fields: [] }",
+            "struct_type: { name: \"String\", kind: Named, size: 24, align: 8, fields: [] }",
             "primitive: Never",
         ]
     );
@@ -187,12 +208,18 @@ fn unsized_types_and_type_are_described_without_a_size() {
     let mut found = Vec::new();
     for ty in tys {
         let TyKind::Ref { to, .. } = db.types.kind(ty) else { unreachable!("references") };
-        let id = reflection.info(&mut db, to, viewer);
+        let id = reflection
+            .info(&mut db, to, viewer)
+            .expect("reflection's tables are valid")
+            .expect("a description within the limits");
         let value = reflection.list()[id.0 as usize].value.clone();
         found.push(show(&mut db, &reflection, &value));
     }
     let type_ty = db.types.intern(TyKind::Type(List::EMPTY));
-    let id = reflection.info(&mut db, type_ty, viewer);
+    let id = reflection
+        .info(&mut db, type_ty, viewer)
+        .expect("reflection's tables are valid")
+        .expect("a description within the limits");
     let value = reflection.list()[id.0 as usize].value.clone();
     found.push(show(&mut db, &reflection, &value));
     assert_eq!(
@@ -211,7 +238,10 @@ fn a_type_that_reaches_itself_points_at_its_own_description() {
     let (mut db, package, tys) = probe("struct Node { value: int, next: ?&Node } fn probe(n: Node) {}");
     let viewer = root(&mut db, package);
     let mut reflection = Reflection::default();
-    let node = reflection.info(&mut db, tys[0], viewer);
+    let node = reflection
+        .info(&mut db, tys[0], viewer)
+        .expect("reflection's tables are valid")
+        .expect("a description within the limits");
     // `Node`, `i64`, `?&Node` and `&Node`: the reference leads back to `Node`.
     assert_eq!(reflection.list().len(), 4);
     let Value::Union { payload, .. } = &reflection.list()[3].value else { panic!("a union value") };
@@ -233,12 +263,15 @@ fn each_viewer_sees_the_fields_it_can_name() {
     let inside = Viewer::Module(shapes);
     let mut reflection = Reflection::default();
     let mut names = |db: &mut Db, ty: TyId, viewer: Viewer| -> Vec<String> {
-        let id = reflection.info(db, ty, viewer);
+        let id = reflection
+            .info(db, ty, viewer)
+            .expect("reflection's tables are valid")
+            .expect("a description within the limits");
         let Value::Union { payload, .. } = reflection.list()[id.0 as usize].value.clone() else {
             panic!("a union")
         };
         let Value::Struct { fields, .. } = *payload else { panic!("a `StructInfo`") };
-        let Value::Slice { items, .. } = &fields[3] else { panic!("the fields") };
+        let Value::Slice { items, .. } = &fields[4] else { panic!("the fields") };
         items
             .iter()
             .map(|field| {
@@ -254,7 +287,8 @@ fn each_viewer_sees_the_fields_it_can_name() {
     assert_eq!(names(&mut db, open, Viewer::Everywhere), ["x"]);
     // A private type is seen only where its private fields are too.
     let closed_fn = crate::sema::items::children(&mut db, shapes)
-        .into_iter()
+        .iter()
+        .copied()
         .find(|&def| db.def(def).kind == DefKind::Fn)
         .expect("`closed` is declared");
     let closed = db.fn_sig(closed_fn).ret;
@@ -272,10 +306,7 @@ fn lowered(src: &str, name: &str) -> (String, Vec<String>) {
         .collect();
     assert_eq!(errors, Vec::<String>::new(), "{src}");
     let def = item(&mut db, package, name);
-    let id = db.instances.intern(crate::mir::instance::Instance {
-        item: crate::mir::instance::Item::Def(def),
-        args: List::EMPTY,
-    });
+    let id = db.instances.intern(crate::mir::instance::Instance::plain(def));
     let program = crate::mir::mono::collect(&mut db, &[id]);
     let infos = program
         .infos
@@ -288,10 +319,11 @@ fn lowered(src: &str, name: &str) -> (String, Vec<String>) {
             format!("{} {seen_by}", display::show(&mut db, ty))
         })
         .collect();
-    let body = db.mir_body(id);
+    let body = db.checked_body(id).expect("the instance passes its checks");
     (crate::mir::fmt::body(&mut db, &body), infos)
 }
 
+// rule: 7.8.4
 #[test]
 fn typeinfo_and_typename_lower_to_constants() {
     let (text, infos) = lowered(
@@ -308,6 +340,7 @@ fn typeinfo_and_typename_lower_to_constants() {
     assert!(text.contains("const \"List(i64)\""), "{text}");
 }
 
+// rule: 7.8.3, 7.8.4
 #[test]
 fn types_behind_vtables_are_described_for_everyone() {
     let (_, infos) = lowered(

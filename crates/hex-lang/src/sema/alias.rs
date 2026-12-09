@@ -37,11 +37,16 @@ pub enum Alias {
 
 /// What the constant `def` is to its uses; see `Alias`.
 pub fn alias(db: &mut Db, def: DefId) -> Alias {
-    let data = db.def(def).clone();
-    let parsed = db.file_ast(data.file);
-    let ItemKind::Const(decl) = &parsed.ast[data.item.expect("constants are items")].kind else {
-        unreachable!("alias is asked only for constants")
-    };
+    let found = db.item_kind(
+        def,
+        |kind| match kind {
+            ItemKind::Const(decl) => Some(decl),
+            _ => None,
+        },
+        "whether a constant is an alias is asked of something that is not one",
+    );
+    // An internal error, which stops the compile.
+    let Ok((parsed, decl)) = found else { return Alias::Computed };
     let Some(value) = decl.value else { return Alias::Computed };
     let is_type = db
         .const_type(def)
@@ -65,52 +70,54 @@ pub fn alias(db: &mut Db, def: DefId) -> Alias {
 /// arguments, a compound type built from type expressions, an associated
 /// type, or a constant that is a type itself or transparent.
 fn is_type_expr(db: &mut Db, ast: &Ast, res: &DefResolution, expr: ExprId) -> bool {
-    match &ast[expr].kind {
-        ExprKind::Paren(inner) => is_type_expr(db, ast, res, *inner),
-        // A name of a type, a parameter or a constant; one that is a value
-        // is reported where the value is checked.
-        ExprKind::Name(_) | ExprKind::SelfType => true,
-        // A type reached through modules, or an associated type.
-        ExprKind::Path { .. } => true,
-        ExprKind::Call { callee, inferred: None, args } => {
-            let applied = match res.names.get(callee) {
-                Some(Res::Builtin(_)) => true,
-                Some(&Res::Def(callee)) => match db.def(callee).kind {
-                    DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::Trait => true,
-                    DefKind::Const => matches!(db.alias(callee), Some(Alias::Transparent(_))),
+    crate::stack::deep(|| {
+        match &ast[expr].kind {
+            ExprKind::Paren(inner) => is_type_expr(db, ast, res, *inner),
+            // A name of a type, a parameter or a constant; one that is a value
+            // is reported where the value is checked.
+            ExprKind::Name(_) | ExprKind::SelfType => true,
+            // A type reached through modules, or an associated type.
+            ExprKind::Path { .. } => true,
+            ExprKind::Call { callee, inferred: None, args } => {
+                let applied = match res.names.get(callee) {
+                    Some(Res::Builtin(_)) => true,
+                    Some(&Res::Def(callee)) => match db.def(callee).kind {
+                        DefKind::Struct | DefKind::Union | DefKind::Enum | DefKind::Trait => true,
+                        DefKind::Const => matches!(db.alias(callee), Some(Alias::Transparent(_))),
+                        _ => false,
+                    },
                     _ => false,
-                },
-                _ => false,
-            };
-            applied && ast.list(*args).iter().all(|&arg| is_type_arg(db, ast, res, arg))
+                };
+                applied && ast.list(*args).iter().all(|&arg| is_type_arg(db, ast, res, arg))
+            }
+            ExprKind::Unary {
+                op: UnOp::Ref | UnOp::RefMut | UnOp::RawPtr | UnOp::Optional,
+                operand,
+            } => is_type_expr(db, ast, res, *operand),
+            ExprKind::Array(elems) if elems.len() == 1 => is_type_expr(db, ast, res, ast.list(*elems)[0]),
+            ExprKind::ArrayRepeat { elem, len } => is_type_expr(db, ast, res, *elem) && is_value_expr(ast, *len),
+            ExprKind::FnType { params, ret } => {
+                ast.list(*params).iter().all(|&p| is_type_expr(db, ast, res, p))
+                    && ret.is_none_or(|ret| is_type_expr(db, ast, res, ret))
+            }
+            ExprKind::StructType { fields } | ExprKind::UnionType { fields } => ast
+                .list(*fields)
+                .iter()
+                .all(|field| field.ty.is_none_or(|ty| is_type_expr(db, ast, res, ty))),
+            ExprKind::EnumType { backing, variants } => {
+                backing.is_none_or(|b| is_type_expr(db, ast, res, b))
+                    && ast
+                        .list(*variants)
+                        .iter()
+                        .all(|v| v.value.is_none_or(|value| is_value_expr(ast, value)))
+            }
+            ExprKind::TypeType { bounds } => ast
+                .list_or_empty(*bounds)
+                .iter()
+                .all(|&bound| is_type_expr(db, ast, res, bound)),
+            _ => false,
         }
-        ExprKind::Unary {
-            op: UnOp::Ref | UnOp::RefMut | UnOp::RawPtr | UnOp::Optional,
-            operand,
-        } => is_type_expr(db, ast, res, *operand),
-        ExprKind::Array(elems) if elems.len() == 1 => is_type_expr(db, ast, res, ast.list(*elems)[0]),
-        ExprKind::ArrayRepeat { elem, len } => is_type_expr(db, ast, res, *elem) && is_value_expr(ast, *len),
-        ExprKind::FnType { params, ret } => {
-            ast.list(*params).iter().all(|&p| is_type_expr(db, ast, res, p))
-                && ret.is_none_or(|ret| is_type_expr(db, ast, res, ret))
-        }
-        ExprKind::StructType { fields } | ExprKind::UnionType { fields } => ast
-            .list(*fields)
-            .iter()
-            .all(|field| field.ty.is_none_or(|ty| is_type_expr(db, ast, res, ty))),
-        ExprKind::EnumType { backing, variants } => {
-            backing.is_none_or(|b| is_type_expr(db, ast, res, b))
-                && ast
-                    .list(*variants)
-                    .iter()
-                    .all(|v| v.value.is_none_or(|value| is_value_expr(ast, value)))
-        }
-        ExprKind::TypeType { bounds } => ast
-            .list_or_empty(*bounds)
-            .iter()
-            .all(|&bound| is_type_expr(db, ast, res, bound)),
-        _ => false,
-    }
+    })
 }
 
 /// Whether `arg`, an argument of a type, is a type expression or a value
@@ -123,7 +130,7 @@ fn is_type_arg(db: &mut Db, ast: &Ast, res: &DefResolution, arg: ExprId) -> bool
 /// `bool` or `char` literal, a name, a path, or integer arithmetic on
 /// those (see `Lower::value`).
 fn is_value_expr(ast: &Ast, expr: ExprId) -> bool {
-    match &ast[expr].kind {
+    crate::stack::deep(|| match &ast[expr].kind {
         ExprKind::Paren(inner) | ExprKind::Unary { op: UnOp::Neg, operand: inner } => is_value_expr(ast, *inner),
         ExprKind::Lit(Lit::Int(_) | Lit::Bool(_) | Lit::Char(_)) | ExprKind::Name(_) | ExprKind::Path { .. } => true,
         ExprKind::Binary { op, lhs, rhs } => {
@@ -143,5 +150,5 @@ fn is_value_expr(ast: &Ast, expr: ExprId) -> bool {
                 && is_value_expr(ast, *rhs)
         }
         _ => false,
-    }
+    })
 }

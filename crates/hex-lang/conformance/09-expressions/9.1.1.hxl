@@ -1,0 +1,10 @@
+//# case: subexpressions run left to right
+//# expect: output
+//> abcd 3
+fn say(s: &str, v: int): int { @print("{s}"); v }
+fn add(a: int, b: int): int { a + b }
+pub fn main() {
+    let r = add(say("a", 1), say("b", 2));
+    let p = .{ say("c", 0), say("d", 0) };
+    @println(" {r}");
+}

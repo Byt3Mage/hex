@@ -1,0 +1,23 @@
+//# case: a type is a range_expr, so type operators and calls nest
+//# expect: output
+//> 2 null 1
+struct Box(T: type) { v: T }
+pub fn main() {
+    let a: Box(?&[int]) = Box(?&[int]) { v: null };
+    let xs = [1, 2];
+    let s: &[int] = &xs;
+    let b: ?&[int] = s;
+    let o: ?int = 1;
+    let c: &?int = &o;
+    @println("{b!.len()} {a.v:?} {(*c)!}");
+}
+
+//# case: with struct literals off, braces after a name open the body
+//# expect: output
+//> yes
+struct S {}
+pub fn main() {
+    let x = 1;
+    while x == 2 {}
+    if x == 1 { @println("yes"); }
+}

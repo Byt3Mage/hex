@@ -1,0 +1,10 @@
+//# case: a predicate tells the body nothing
+//# expect: error 1:58 `x` is used after it was moved
+fn dup<T>(x: T): struct { T, T } where T is type(Copy) { .{ x, x } }
+pub fn main() { let p = dup(1); }
+
+//# case: a bound tells the body what it needs
+//# expect: output
+//> 1 1
+fn dup<T: type(Copy)>(x: T): struct { T, T } { .{ x, x } }
+pub fn main() { let p = dup(1); @println("{p.0} {p.1}"); }

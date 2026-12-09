@@ -53,11 +53,7 @@ impl Checker<'_> {
         if items::is_assoc_type(self.db, def) {
             return Some(self.type_as_value(expr));
         }
-        let parent = self
-            .db
-            .def(def)
-            .parent
-            .expect("an associated constant belongs to an impl or trait");
+        let parent = self.db.container(def);
         let args = self.fresh_args(parent);
         let args = self.db.types.intern_list(&args);
         if self.db.def(parent).kind == DefKind::Trait {
@@ -86,9 +82,12 @@ impl Checker<'_> {
     ) -> TExprId {
         let span = self.span(expr);
         let of = self.named_type(of);
-        let Some(bound) = self.lower_trait(trait_expr) else { return self.error_node(span) };
-        if of == TyId::ERROR {
-            return self.error_node(span);
+        let bound = match self.lower_trait(trait_expr) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        if let Some(reported) = self.db.types.as_error(of) {
+            return self.error_node(span, reported);
         }
         if let Some(def) = items::child_named(self.db, bound.def, name.name, DefKind::Fn) {
             let node = self.item_value(expr, def, Some(of), explicit);
@@ -111,7 +110,7 @@ impl Checker<'_> {
     /// must implement it.
     fn trait_const(&mut self, expr: ExprId, def: DefId, ty: TyId, args: List<Arg>) -> TExprId {
         let span = self.span(expr);
-        let parent = self.db.def(def).parent.expect("a trait constant belongs to its trait");
+        let parent = self.db.container(def);
         let mut subst = self.parent_subst(parent, args);
         // The trait's constant is written in terms of its `Self`.
         subst.insert(GenericId { owner: parent, index: GenericId::SELF }, Arg::Ty(ty));

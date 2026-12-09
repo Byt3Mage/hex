@@ -1,0 +1,23 @@
+//# case: errors are ordinary union values decided by Try
+//# expect: output
+//> fallback 3 1
+union Load { ok: int, not_found, denied: int }
+struct Failed { code: int }
+impl Try for Load {
+    const Output: type = int;
+    const Residual: type = Failed;
+    fn branch(x: Self): ControlFlow(int, Failed) {
+        match x { .{ ok: v } => .{ proceed: v }, .{ not_found } => .{ exit: Failed { code: 0 } }, .{ denied: c } => .{ exit: Failed { code: c } } }
+    }
+}
+impl FromResidual(Failed) for Load {
+    fn from_residual(r: Failed): Self { if r.code == 0 { Load { not_found } } else { Load { denied: r.code } } }
+}
+fn load(n: int): Load { if n > 0 { Load { ok: n } } else if n == 0 { Load { not_found } } else { Load { denied: -n } } }
+fn twice(n: int): Load { let v = try load(n); Load { ok: v } }
+fn code(l: Load): int { match l { .{ denied: c } => c, _ => -1 } }
+pub fn main() {
+    let a = load(3) catch |e| 0;
+    let b = load(0) catch |e| { @print("fallback "); e.code };
+    @println("{a} {code(twice(-1))}");
+}

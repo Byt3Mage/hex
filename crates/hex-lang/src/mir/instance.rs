@@ -21,13 +21,14 @@
 //! when the body has compile-time code that depends on its arguments.
 //! Before it is lowered, `check` makes sure it can be.
 
-use std::{collections::HashMap, rc::Rc};
+use crate::fx::HashMap;
+use std::rc::Rc;
 
 use super::glue::{self, Glue};
 use crate::{
     comptime::{ConstError, errors::ComptimeErrorKind, statics::StaticId},
     db::Db,
-    diagnostics::Diagnostic,
+    diagnostics::{Diagnostic, Reported},
     resolve::{DefId, DefKind, LocalId},
     sema::{
         display::{self, def_name},
@@ -35,7 +36,7 @@ use crate::{
         predicates,
         subst::Subst,
         thir::{TExprKind, Thir},
-        ty::{Arg, ClosureId, List, TyId, TyKind},
+        ty::{Arg, ClosureId, List, NotConcrete, TyId, TyKind},
     },
     source::FileId,
     syntax::{ast::ExprId, span::Span},
@@ -67,6 +68,21 @@ pub struct ComptimeExpr {
     pub expr: ExprId,
     pub ty: Option<TyId>,
     pub env: EnvId,
+    /// What of `expr` is computed: all of it, or for a `comptime match`,
+    /// which arm it takes or a binding of that arm.
+    pub part: Part,
+}
+
+/// What a `ComptimeExpr` computes of its expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Part {
+    /// The expression's value.
+    Whole,
+    /// The position of the arm a `comptime match` takes, as an `int`.
+    Arm,
+    /// The value `local` holds in arm `arm` of a `comptime match`, the arm
+    /// it takes.
+    Binding { arm: u32, local: crate::resolve::LocalId },
 }
 
 /// Expressions computed on their own are few and scattered, so their
@@ -101,7 +117,7 @@ pub struct Envs {
 
 impl Default for Envs {
     fn default() -> Envs {
-        let mut envs = Envs { list: Vec::new(), ids: HashMap::new() };
+        let mut envs = Envs { list: Vec::new(), ids: HashMap::default() };
         let empty = envs.intern(Vec::new());
         assert_eq!(empty, EnvId::EMPTY);
         envs
@@ -133,14 +149,58 @@ impl Envs {
 pub struct Instance {
     pub item: Item,
     /// Every generic argument, in the order the module doc gives. All are
-    /// concrete: no generic parameter or inference variable is left. The
-    /// one exception is an `Item::Comptime` that depends on no generic
-    /// parameter, which a generic body computes with its own parameters
-    /// as arguments; nothing it computes reads them.
+    /// concrete: no generic parameter, inference variable, comptime term
+    /// not computed yet, or error type is left (`Types::is_concrete`). An
+    /// `Item::Comptime` that depends on no generic parameter (`is_closed`)
+    /// has none at all, so it is one instance whoever computes it.
     pub args: List<Arg>,
+    /// Only `Instance::new` makes an instance, so every one keeps the rule
+    /// above.
+    _checked: Checked,
 }
 
+/// The proof that an instance was made by `Instance::new`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Checked;
+
 impl Instance {
+    /// `item` with `args`, when they are concrete; the reason they are not
+    /// otherwise. A glue body takes no arguments, and its type must be
+    /// concrete instead.
+    pub fn new(db: &mut Db, item: Item, args: List<Arg>) -> Result<Instance, NotConcrete> {
+        let args = match item {
+            Item::Comptime(key) if is_closed(db, key) => List::EMPTY,
+            Item::Glue(_, ty) => match (db.types.is_concrete(ty), Reported::carried(&db.types, ty)) {
+                (true, _) => List::EMPTY,
+                (false, Some(reported)) => return Err(NotConcrete::Erroneous(reported)),
+                (false, None) => return Err(NotConcrete::Open),
+            },
+            _ => args,
+        };
+        db.types.concrete(args)?;
+        Ok(Instance { item, args, _checked: Checked })
+    }
+
+    /// The definition `def`, which has no generic parameters, with no
+    /// arguments. No arguments are always concrete.
+    pub fn plain(def: DefId) -> Instance {
+        Instance {
+            item: Item::Def(def),
+            args: List::EMPTY,
+            _checked: Checked,
+        }
+    }
+
+    /// The instance whose checked body holds this one's: for a closure,
+    /// the function that holds it with the same arguments, which are
+    /// concrete since the closure's are; the instance itself otherwise.
+    pub fn holder(&self) -> Instance {
+        match self.item {
+            Item::Closure(closure) => Instance { item: Item::Def(closure.owner), ..*self },
+            _ => *self,
+        }
+    }
+
     /// The definition whose generic parameters `args` gives values to:
     /// the item itself, the function that holds a closure, or the
     /// definition that holds an expression computed at compile time. Glue
@@ -153,6 +213,23 @@ impl Instance {
             Item::Glue(..) => None,
         }
     }
+}
+
+/// Whether the expression computed at compile time `key` depends on no
+/// generic parameter of the definition that holds it: nothing in its
+/// checked tree mentions one, nor does its value's type, and it names no
+/// associated constant of that definition's impl or trait, whose value
+/// each instance chooses. Such an expression has one value for every
+/// instance.
+pub fn is_closed(db: &mut Db, key: ComptimeExpr) -> bool {
+    let typed = db.typed_comptime(key);
+    if typed.mentions_params(&db.types) || typed.value_ty.is_some_and(|ty| db.types.mentions_params(ty)) {
+        return false;
+    }
+    !typed
+        .exprs
+        .iter()
+        .any(|expr| matches!(expr.kind, TExprKind::Const(def) if generic_parent(db, def).is_some()))
 }
 
 /// An interned instance.
@@ -183,20 +260,32 @@ pub use crate::sema::items::{generic_parent, instance_params};
 
 /// The substitution that turns the instance's declaration into the
 /// instance: each generic parameter of the owner, its parent and the
-/// parent's `Self`, mapped to its argument.
+/// parent's `Self`, mapped to its argument. A closed expression computed
+/// at compile time (`is_closed`) has no arguments, and needs none.
 pub fn subst(db: &mut Db, instance: &Instance) -> Subst {
-    let Some(owner) = instance.owner() else { return Subst::new() };
+    match (instance.owner(), instance.item) {
+        (None, _) => Subst::new(),
+        (Some(_), Item::Comptime(_)) if instance.args.is_empty() => Subst::new(),
+        (Some(owner), _) => params_subst(db, owner, instance.args),
+    }
+}
+
+/// The substitution that gives the generic parameters of `owner`, its
+/// parent and the parent's `Self` the arguments `args`, in instance order,
+/// concrete or not.
+pub fn params_subst(db: &mut Db, owner: DefId, args: List<Arg>) -> Subst {
     let params = instance_params(db, owner);
-    assert_eq!(
-        params.len(),
-        instance.args.len(),
-        "an instance has exactly one argument per generic parameter"
-    );
+    // An instance has exactly one argument per generic parameter.
+    if params.len() != args.len() {
+        let at = Some((db.def(owner).file, db.def(owner).name_span));
+        let what = "an instance has a different number of arguments than its definition has parameters";
+        let _ = db.internal_error(Diagnostic::internal(at, what));
+    }
     let mut subst = Subst::new();
-    for (param, &arg) in params.into_iter().zip(db.types.list(instance.args).iter()) {
+    for (param, &arg) in params.into_iter().zip(db.types.list(args).iter()) {
         subst.insert(param, arg);
     }
-    subst
+    subst.for_owner(owner)
 }
 
 /// The parameter types and return type of the instance's body. A
@@ -219,10 +308,7 @@ pub fn signature(db: &mut Db, id: InstanceId) -> (Box<[TyId]>, TyId) {
             (params, subst.ty(db, sig.ret))
         }
         Item::Closure(closure) => {
-            let owner = db.instances.intern(Instance {
-                item: Item::Def(closure.owner),
-                args: instance.args,
-            });
+            let owner = db.instances.intern(instance.holder());
             let index = crate::sema::thir::ClosureIndex::new(closure.index as usize);
             let declared = typed(db, owner)[index].ty;
             let ty = subst.ty(db, declared);
@@ -237,12 +323,34 @@ pub fn signature(db: &mut Db, id: InstanceId) -> (Box<[TyId]>, TyId) {
         }
         Item::Glue(glue, ty) => glue::signature(db, glue, ty),
         Item::Comptime(key) => {
-            let ty = match key.ty {
+            let ty = match key.ty.or_else(|| db.typed_comptime(key).value_ty) {
                 Some(ty) => ty,
-                None => db.typed_comptime(key).value_ty,
+                // An expression checked on its own always has a value.
+                None => {
+                    let file = db.def(key.owner).file;
+                    let span = db.file_ast(file).ast[key.expr].span;
+                    let what = "an expression computed on its own has no type";
+                    let reported = db.internal_error(Diagnostic::internal(Some((file, span)), what));
+                    db.types.error(reported)
+                }
             };
             (Box::new([]), subst.ty(db, ty))
         }
+    }
+}
+
+/// Where `item` is written, for a problem with it that has no place of
+/// its own: a definition's name, or an expression computed at compile
+/// time. Glue and closures are shown at the definition that holds them,
+/// and glue at none.
+pub fn item_at(db: &mut Db, item: Item) -> Option<(FileId, Span)> {
+    match item {
+        Item::Def(def) | Item::Closure(ClosureId { owner: def, .. }) => Some((db.def(def).file, db.def(def).name_span)),
+        Item::Comptime(key) => {
+            let file = db.def(key.owner).file;
+            Some((file, db.file_ast(file).ast[key.expr].span))
+        }
+        Item::Glue(..) => None,
     }
 }
 
@@ -267,24 +375,23 @@ fn show_instance(db: &mut Db, instance: &Instance) -> String {
                 Some(parent) => format!("{}::", def_name(db, parent)),
                 None => String::new(),
             };
-            let own_count = db.generics(def).params.len();
+            let generics = db.generics(def);
+            let own_count = generics.params.len();
+            // A function that takes only `(...)` comptime parameters, such
+            // as a type function, is written as its call.
+            let called = (own_count > 0) && generics.params.iter().all(|param| param.position.is_some());
             let args = db.types.list(instance.args).to_vec();
-            let own: Vec<String> = args[(args.len() - own_count)..]
-                .iter()
-                .map(|&arg| match arg {
-                    Arg::Ty(ty) => display::show(db, ty),
-                    Arg::Value(value) => display::show_value(db, value),
-                })
-                .collect();
-            let own = if own.is_empty() { String::new() } else { format!("<{}>", own.join(", ")) };
+            let own_args = args[(args.len() - own_count)..].iter().copied().enumerate();
+            let own = display::show_args(db, def, own_args);
+            let own = match (own.is_empty(), called) {
+                (true, _) => String::new(),
+                (false, true) => format!("({})", own.join(", ")),
+                (false, false) => format!("<{}>", own.join(", ")),
+            };
             format!("{prefix}{}{own}", def_name(db, def))
         }
         Item::Closure(closure) => {
-            let owner = Instance {
-                item: Item::Def(closure.owner),
-                args: instance.args,
-            };
-            format!("{}::closure#{}", show_instance(db, &owner), closure.index)
+            format!("{}::closure#{}", show_instance(db, &instance.holder()), closure.index)
         }
         Item::Glue(glue, ty) => format!("{}::<{}>", glue.name(), display::show(db, ty)),
         Item::Comptime(key) => {
@@ -345,8 +452,7 @@ pub fn check(db: &mut Db, id: InstanceId, at: Option<(FileId, Span)>) -> Problem
         for key in keys {
             {
                 debug_assert_eq!(key.owner, owner);
-                let value = db.instances.intern(Instance { item: Item::Comptime(key), args });
-                match db.const_eval(value).as_ref() {
+                match crate::comptime::evaluate(db, Item::Comptime(key), args).as_ref() {
                     Ok(_) => {}
                     Err(ConstError::Error(diagnostic)) => {
                         if !inside.contains(diagnostic) {
@@ -358,7 +464,7 @@ pub fn check(db: &mut Db, id: InstanceId, at: Option<(FileId, Span)>) -> Problem
                         let span = db.file_ast(file).ast[key.expr].span;
                         inside.push(Diagnostic::comptime(file, span, ComptimeErrorKind::ConstCycle));
                     }
-                    Err(ConstError::Reported) => {}
+                    Err(ConstError::Reported(_)) => {}
                 }
             }
         }
@@ -387,14 +493,26 @@ fn substitution_failures(db: &mut Db, instance: &Instance, typed: &Thir) -> Vec<
         subst.ty(db, ty);
     }
     let mut failures = subst.failures();
-    if failures.is_empty() && subst.overflowed() {
-        let owner = instance.owner().expect("glue is not substituted");
-        let (file, span) = (db.def(owner).file, db.def(owner).name_span);
-        failures.push(Diagnostic::sema(
-            file,
-            span,
-            crate::sema::errors::SemaErrorKind::ValueOverflow,
-        ));
+    // Each value argument is a value of its parameter's type (spec 5.4.5).
+    if let Some(owner) = instance.owner() {
+        let params = instance_params(db, owner);
+        for (param, &arg) in params.into_iter().zip(db.types.list(instance.args).to_vec().iter()) {
+            let Arg::Value(value) = arg else { continue };
+            let Some(value) = db.types.poly(value).as_constant() else { continue };
+            let Some(ty) = crate::sema::items::param_type(db, param) else { continue };
+            if db.types.mentions_params(ty) {
+                continue;
+            }
+            if let Some((value, ty)) = crate::sema::values::mismatch(db, value, ty) {
+                let (file, span) = (db.def(owner).file, db.def(owner).name_span);
+                let kind = crate::sema::errors::SemaErrorKind::NotAValueOf { value, ty };
+                let diagnostic = Diagnostic::sema(file, span, kind);
+                let _ = db.late_diagnostic(diagnostic.clone());
+                if !failures.contains(&diagnostic) {
+                    failures.push(diagnostic);
+                }
+            }
+        }
     }
     failures
 }
@@ -411,11 +529,8 @@ pub fn typed(db: &mut Db, id: InstanceId) -> Rc<Thir> {
     }
     let instance = db.instances.get(id);
     match instance.item {
-        Item::Closure(closure) => {
-            let owner = db.instances.intern(Instance {
-                item: Item::Def(closure.owner),
-                args: instance.args,
-            });
+        Item::Closure(_) => {
+            let owner = db.instances.intern(instance.holder());
             db.typed_instance(owner)
         }
         _ => db.typed_instance(id),

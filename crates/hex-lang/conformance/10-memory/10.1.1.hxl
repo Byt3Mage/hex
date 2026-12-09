@@ -1,0 +1,7 @@
+//# case: a reference to a local stays valid after its function returns
+//# expect: output
+//> 42 7
+struct H { r: &int }
+fn make(): &int { let x = 42; &x }
+fn wrap(): H { let y = 7; H { r: &y } }
+pub fn main() { let a = make(); let h = wrap(); var junk: List(List(int)) = List::new(); for i in 0..1000 { junk.push(List::new()); } @println("{*a} {*h.r}"); }

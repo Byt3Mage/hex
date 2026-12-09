@@ -1,0 +1,25 @@
+//# case: From converts the payload inside a FromResidual impl
+//# expect: output
+//> 42
+struct Small { code: int }
+struct Big { code: int }
+impl From(Small) for Big { fn from(x: Small): Self { Big { code: x.code * 2 } } }
+union Low { pub ok: int, pub err: Small }
+union High { pub ok: int, pub err: Big }
+impl Try for Low {
+    const Output: type = int;
+    const Residual: type = Small;
+    fn branch(x: Self): ControlFlow(int, Small) {
+        match x { Low { ok: v } => .{ proceed: v }, Low { err: e } => .{ exit: e } }
+    }
+}
+impl FromResidual(Small) for High {
+    fn from_residual(r: Small): Self { High { err: Big::from(r) } }
+}
+fn lift(x: Low): High { let v = try x; High { ok: v } }
+pub fn main() {
+    match lift(Low { err: Small { code: 21 } }) {
+        High { ok: v } => @println("{v}"),
+        High { err: b } => @println("{b.code}"),
+    }
+}

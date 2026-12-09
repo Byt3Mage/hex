@@ -1,0 +1,16 @@
+//# case: a type comes from context or as
+//# expect: output
+//> 5 5
+pub fn main() {
+    let a: u8 = 5;
+    let b = 5 as u8;
+    @println("{a} {b}");
+}
+
+//# case: an integer suffix is an error
+//# expect: error 1:25 cannot have a suffix
+pub fn main() { let x = 5u8; }
+
+//# case: a float suffix is an error
+//# expect: error 1:25 cannot have a suffix
+pub fn main() { let x = 1.0f32; }

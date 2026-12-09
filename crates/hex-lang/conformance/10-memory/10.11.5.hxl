@@ -1,0 +1,5 @@
+//# case: a variant change while holding a reference to the union
+//# expect: output
+//> 1 false
+union U { n: int, b: bool }
+pub fn main() { var u = U { n: 1 }; let r = &u; let a = r.n!; u = U { b: false }; @println("{a} {r.b!}"); }

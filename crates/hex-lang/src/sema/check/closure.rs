@@ -105,25 +105,38 @@ impl Checker<'_> {
     /// against the types of its declaration `closure`.
     pub(super) fn closure_body(&mut self, expr: ExprId, closure: ClosureIndex) {
         let ast = self.ast();
+        let span = self.span(expr);
         let ExprKind::Closure { params, body, .. } = &ast.ast[expr].kind else {
-            unreachable!("a closure is written as a closure expression")
+            let _ = self.internal(span, "a closure is written as something other than a closure");
+            return;
         };
         let TyKind::Closure { params: param_tys, ret, .. } = self.kind(self.out[closure].ty) else {
-            unreachable!("a closure has a closure type")
+            let _ = self.internal(span, "a closure has a type other than a closure type");
+            return;
         };
         let mut pats: Vec<TPatId> = Vec::with_capacity(param_tys.len());
         for (index, param) in ast.ast.list(*params).iter().enumerate() {
             let ty = self.db.types.at(param_tys, index);
             let pat = self.pattern(param.pat, ty);
-            self.decisions.push(Decision::Irrefutable(pat));
+            self.decisions.push(Decision::Irrefutable { pat, in_let: false });
             pats.push(pat);
         }
         // The body returns from the closure, and cannot reach the loops
         // around it; a `defer` around it does not hold its body.
-        let outer_ret = std::mem::replace(&mut self.ret, ret);
+        let outer_ret = self.ret.replace(ret);
         let outer_loops = std::mem::take(&mut self.loops);
         let outer_defer = std::mem::replace(&mut self.in_defer, false);
+        let outer_captured = self.captured.len();
+        let captures = self.out[closure].captures;
+        let locals: Vec<_> = (self.out.list(captures).iter())
+            .filter_map(|&capture| match self.out[capture].kind {
+                TExprKind::Local(local) => Some(local),
+                _ => None,
+            })
+            .collect();
+        self.captured.extend(locals);
         let body = self.check_expr(*body, ret);
+        self.captured.truncate(outer_captured);
         self.ret = outer_ret;
         self.loops = outer_loops;
         self.in_defer = outer_defer;
@@ -143,7 +156,7 @@ impl Checker<'_> {
                 // What is known by now may fix the bound's arguments, as the
                 // receiver of `it.map(f)` fixes `Self::Item`.
                 self.settle(false);
-                let call = self.core("Call");
+                let call = self.db.lang.call.def;
                 let hint = self.shallow(hint);
                 let waiting = self
                     .pending
@@ -164,7 +177,7 @@ impl Checker<'_> {
             }
             TyKind::Fn { params, ret } => Some((self.db.types.list(params).to_vec(), ret)),
             TyKind::Param(param) => {
-                let call = self.core("Call");
+                let call = self.db.lang.call.def;
                 let bounds = items::param_bounds(self.db, param);
                 let bounds = crate::sema::traits::elaborate(self.db, bounds, hint);
                 let bound = bounds.into_iter().find(|b| b.def == call)?;

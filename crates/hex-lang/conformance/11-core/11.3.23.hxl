@@ -1,0 +1,16 @@
+//# case: unions as written, and enums by name
+//# expect: output
+//> U { n: 3 } U { s: "z" } U { none } .{ b: true } C::Green
+union U { n: int, s: String, none }
+enum C { Red, Green }
+pub fn main() {
+    let u = U { n: 3 }; let w = U { s: String::from("z") }; let e = U { none };
+    let an: union { a: int, b: bool } = .{ b: true };
+    @println("{u:?} {w:?} {e:?} {an:?} {C::Green:?}");
+}
+
+//# case: a Move payload is shown without moving it
+//# expect: output
+//> U { s: "z" } z
+union U { n: int, s: String }
+pub fn main() { let w = U { s: String::from("z") }; @print("{w:?} "); let .{ s } = w else { return; }; @println("{s}"); }

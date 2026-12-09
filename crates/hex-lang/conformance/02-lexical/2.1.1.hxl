@@ -1,0 +1,7 @@
+//# case: a line comment runs to the end of the line
+//# expect: output
+//> 3
+pub fn main() {
+    let x = 3; // } this brace is in the comment
+    @println("{x}");
+}

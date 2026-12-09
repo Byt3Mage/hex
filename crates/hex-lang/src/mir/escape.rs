@@ -68,7 +68,9 @@ pub fn escaping_params(db: &mut Db, id: InstanceId) -> Rc<[bool]> {
     if super::mono::is_foreign(db, id) {
         return assume_escaping(db, id);
     }
-    let body = db.mir_body(id);
+    // A body that failed its checks is never compiled; nothing is known of
+    // what it keeps.
+    let Ok(body) = db.checked_body(id) else { return assume_escaping(db, id) };
     let flow = Flow::run(db, &body);
     (0..body.arg_count)
         .map(|index| flow.escaped[body.arg(index).index()])
@@ -134,7 +136,11 @@ impl Flow {
                 self.operand(db, body, o)
             }
             Rvalue::Repeat(o, _) | Rvalue::Variant { payload: o, .. } => self.operand(db, body, o),
-            Rvalue::Aggregate(_, operands) => operands.iter().flat_map(|o| self.operand(db, body, o)).collect(),
+            // A value only an instance knows is never in a body that runs;
+            // it may hold whatever its operands do.
+            Rvalue::Aggregate(_, operands) | Rvalue::Abstract(operands) => {
+                operands.iter().flat_map(|o| self.operand(db, body, o)).collect()
+            }
             Rvalue::Call(callee, operands) => {
                 let args: Vec<Vec<Local>> = operands.iter().map(|o| self.operand(db, body, o)).collect();
                 let kept: Vec<bool> = match callee {
@@ -237,7 +243,7 @@ impl Flow {
 /// Whether a value of type `ty` can hold the address of a local: it is or
 /// contains a reference or a raw pointer, directly or in a captured value.
 fn holds_addresses(db: &mut Db, ty: TyId) -> bool {
-    match db.types.kind(ty) {
+    crate::stack::deep(|| match db.types.kind(ty) {
         TyKind::Ref { .. } | TyKind::Raw(_) => true,
         TyKind::Optional(inner) | TyKind::Array(inner, _) | TyKind::Slice(inner) => holds_addresses(db, inner),
         TyKind::Named { .. } | TyKind::Record { .. } | TyKind::Closure { .. } => match types::fields(db, ty) {
@@ -245,5 +251,5 @@ fn holds_addresses(db: &mut Db, ty: TyId) -> bool {
             None => false,
         },
         _ => false,
-    }
+    })
 }

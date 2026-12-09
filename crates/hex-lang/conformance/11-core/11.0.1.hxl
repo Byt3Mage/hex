@@ -1,0 +1,10 @@
+//# case: core functions taking a reference first are methods, auto-referencing locals
+//# expect: output
+//> 2 2 true
+pub fn main() {
+    var v: List(int) = List::new();
+    v.push(1);
+    List::push(&mut v, 2);
+    let s = "hé";
+    @println("{v.len()} {List::len(&v)} {s.len() == 3}");
+}

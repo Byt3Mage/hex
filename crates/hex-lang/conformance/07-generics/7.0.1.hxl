@@ -1,0 +1,12 @@
+//# case: type and value parameters are one concept, in either bracket
+//# expect: output
+//> 3 3 [0, 0] [0, 0, 0]
+fn len_of<T: type, N: int>(a: &[T; N]): int { N }
+fn zeros(comptime N: int): [int; N] { [0; N] }
+fn zeros_inferred<N: int>(): [int; N] { [0; N] }
+pub fn main() {
+    let a = [1, 2, 3];
+    let z = zeros(2);
+    let w: [int; 3] = zeros_inferred();
+    @println("{len_of(&a)} {len_of<int, 3>(&a)} {z:?} {w:?}");
+}

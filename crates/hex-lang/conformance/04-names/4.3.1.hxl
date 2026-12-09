@@ -1,0 +1,14 @@
+//# case: a private item is visible in its module and modules nested in it
+//# expect: output
+//> 1 1
+fn secret(): int { 1 }
+mod m {
+    pub fn peek(): int { super::secret() }
+    pub mod n { pub fn peek(): int { super::super::secret() } }
+}
+pub fn main() { @println("{m::peek()} {m::n::peek()}"); }
+
+//# case: a private item is not visible from a sibling or parent module
+//# expect: error 2:20 `secret` is private
+mod m { fn secret(): int { 1 } }
+pub fn main() { m::secret(); }

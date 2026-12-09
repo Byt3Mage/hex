@@ -1,0 +1,13 @@
+//# case: a generic parameter may stand for an unsized type
+//# expect: output
+//> true
+fn same<T: type(Eq)>(a: &T, b: &T): bool { a == b }
+pub fn main() {
+    let s = same("a", "a");
+    @println("{s}");
+}
+
+//# case: an instance whose body holds one by value is an error
+//# expect: error 1:21 `str` has no size; `@sizeof` and `@alignof`
+fn size<T>(): int { @sizeof(T) }
+pub fn main() { let n = size<str>(); }

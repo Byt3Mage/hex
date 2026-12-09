@@ -1,0 +1,18 @@
+//# case: decimal, hexadecimal, octal and binary integers with underscores
+//# expect: output
+//> 42 1000 255 15 10 255
+pub fn main() {
+    @println("{42} {1_000} {0xFF} {0o17} {0b1010} {0x_f_f}");
+}
+
+//# case: the largest literal is u64::MAX
+//# expect: output
+//> 18446744073709551615
+pub fn main() {
+    let x: u64 = 18446744073709551615;
+    @println("{x}");
+}
+
+//# case: a literal past u64::MAX is an error
+//# expect: error 1:30 too large
+pub fn main() { let x: u64 = 18446744073709551616; }

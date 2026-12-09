@@ -1,0 +1,6 @@
+//# case: a plain enum is its backing integer
+//# expect: output
+//> 2 2 8 7
+enum(u16) E { X = 1, Y = 7 }
+enum F { A }
+pub fn main() { @println("{@sizeof(E)} {@alignof(E)} {@sizeof(F)} {E::Y as u16}"); }

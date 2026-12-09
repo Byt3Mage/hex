@@ -1,0 +1,17 @@
+//# case: Copy is the absence of Move
+//# expect: output
+//> true false
+struct A {}
+struct B {}
+impl Move for B {}
+pub fn main() {
+    let a = comptime { A is type(Copy) };
+    let b = comptime { B is type(Copy) };
+    @println("{a} {b}");
+}
+
+//# case: Copy must not be implemented by hand
+//# expect: error 2:6 `Copy` cannot be implemented: a type is `Copy` when it is not `Move`
+struct A {}
+impl Copy for A {}
+pub fn main() {}

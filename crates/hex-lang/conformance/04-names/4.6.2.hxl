@@ -1,0 +1,14 @@
+//# case: a program's package cannot declare a native
+//# expect: error 1:14 declared only in `core` and in libraries' packages
+#[native] fn f();
+pub fn main() {}
+
+//# case: a program's package cannot declare a syscall
+//# expect: error 1:15 declared only in `core` and in libraries' packages
+#[syscall] fn f();
+pub fn main() {}
+
+//# case: a native has no body
+//# expect: error 1:14 cannot have a body
+#[native] fn f() {}
+pub fn main() {}

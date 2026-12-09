@@ -1,0 +1,9 @@
+//# case: any is used behind references
+//# expect: output
+//> true
+pub fn main() { let x = 1; let a: &any = &x; let b = a.cast(int); @println("{b != null}"); }
+
+//# case: any is unsized and cannot be held by value
+//# expect: error 1:9 `any` has no size, so it cannot be held by value; put it behind a reference, as `&any`
+fn f(x: any) {}
+pub fn main() {}

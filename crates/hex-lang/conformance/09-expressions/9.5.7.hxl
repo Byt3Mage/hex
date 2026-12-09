@@ -1,0 +1,4 @@
+//# case: char to integer gives the code point, wrapped
+//# expect: output
+//> 97 8364 172
+pub fn main() { @println("{'a' as int} {'€' as u32} {'€' as u8}"); }

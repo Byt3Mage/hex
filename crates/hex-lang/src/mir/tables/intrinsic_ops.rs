@@ -11,11 +11,15 @@
 //! `Runtime` arm.
 
 use crate::{
+    db::Db,
     mir::{
         Trap,
         stmt::{BinOp, UnOp},
     },
-    sema::tables::intrinsics::Intrinsic,
+    sema::{
+        tables::intrinsics::Intrinsic,
+        ty::{Prim, TyId, TyKind},
+    },
 };
 
 /// What a call of an intrinsic lowers to.
@@ -44,6 +48,18 @@ pub enum IntrinsicOp {
     Runtime,
 }
 
+/// How many words of a reference of type `ty` `@same` compares, which the
+/// interpreter and the back ends agree on (spec 7.7.17): two for a slice or
+/// `str`, its address and its length, and one otherwise, the address alone
+/// even for a trait object, whose second word is its vtable.
+pub fn same_words(db: &Db, ty: TyId) -> usize {
+    let TyKind::Ref { to, .. } = db.types.kind(ty) else { unreachable!("`@same` takes references") };
+    match db.types.kind(to) {
+        TyKind::Slice(_) | TyKind::Prim(Prim::Str) => 2,
+        _ => 1,
+    }
+}
+
 /// What a call of `which` lowers to. The match names every intrinsic, so
 /// a new one does not compile until this stage says what it is.
 pub fn op(which: Intrinsic) -> IntrinsicOp {
@@ -69,6 +85,7 @@ pub fn op(which: Intrinsic) -> IntrinsicOp {
         | Intrinsic::AnyTypeInfo
         | Intrinsic::AnyRef
         | Intrinsic::AnyMut
+        | Intrinsic::Same
         | Intrinsic::AllocN
         | Intrinsic::Read
         | Intrinsic::Bitcast => IntrinsicOp::Runtime,

@@ -10,14 +10,19 @@
 //! 3. a free function of that name in scope whose first parameter accepts
 //!    the receiver.
 //!
+//! A receiver that is still an untyped integer or float literal takes its
+//! default type, `int` or `float`, before any of this (spec 7.2.6), so its
+//! type's own functions are found as its traits' are.
+//!
 //! References in front of the receiver are looked through to find its
 //! type. The receiver is then passed as the first argument of an ordinary
 //! call, as the first parameter wants it: as it is, as `&x` or `&mut x`,
 //! or as `*x`. `x?.f(args)` calls `f` on the value inside the optional,
 //! where it is, and gives `null` when there is none.
 
-use super::{Checker, place::MAX_DEREFS};
+use super::{Checker, call::Receiver, place::MAX_DEREFS};
 use crate::{
+    diagnostics::Reported,
     resolve::{DefId, DefKind, ItemScope, Res},
     sema::{
         assoc_ty,
@@ -26,7 +31,7 @@ use crate::{
         tables::intrinsics::Intrinsic,
         thir::{Callee, TExprId, TExprKind},
         traits::{self, Answer},
-        ty::{Arg, GenericId, List, TyId, TyKind, VarKind},
+        ty::{Arg, GenericId, List, Prim, TyId, TyKind, VarKind},
     },
     syntax::{ast::*, symbol::Symbol},
 };
@@ -58,14 +63,14 @@ impl Checker<'_> {
             };
         }
         if self.broken_module_path(base) {
-            // Name resolution has reported where the path broke off.
             let span = self.span(expr);
-            return self.error_node(span);
+            let reported = self.unresolved(base);
+            return self.error_node(span, reported);
         }
         let ty = self.named_type(base);
-        if ty == TyId::ERROR {
+        if let Some(reported) = self.db.types.as_error(ty) {
             let span = self.span(expr);
-            return self.error_node(span);
+            return self.error_node(span, reported);
         }
         self.assoc_value(expr, base, ty, name, explicit)
     }
@@ -75,7 +80,7 @@ impl Checker<'_> {
     /// that lacks the next name, and a name that is not found at all, have
     /// both been reported, so the path is not looked at again as a type.
     fn broken_module_path(&self, base: ExprId) -> bool {
-        match self.res.names.get(&base) {
+        crate::stack::deep(|| match self.res.names.get(&base) {
             Some(&Res::Def(def)) => self.db.def(def).kind == DefKind::Module,
             Some(_) => false,
             None => match self.ast().ast[base].kind {
@@ -83,7 +88,7 @@ impl Checker<'_> {
                 ExprKind::Path { base, .. } => self.broken_module_path(base),
                 _ => false,
             },
-        }
+        })
     }
 
     /// The item `name` of the type `ty`: a variant, or a function or a
@@ -135,11 +140,14 @@ impl Checker<'_> {
         let base_ty = self.ty_of(base_node);
         let receiver_ty = match optional {
             true => self.optional_inner(base, base_ty),
-            false => Some(base_ty),
+            false => Ok(base_ty),
         };
-        let Some(mut receiver_ty) = receiver_ty else {
-            self.check_args_loosely(args);
-            return self.error_node(span);
+        let mut receiver_ty = match receiver_ty {
+            Ok(receiver_ty) => receiver_ty,
+            Err(reported) => {
+                self.check_args_loosely(args);
+                return self.error_node(span, reported);
+            }
         };
         let (mut lookup, _) = self.strip_refs(receiver_ty);
         let FieldName::Named(name) = name else {
@@ -148,13 +156,21 @@ impl Checker<'_> {
             return self.fail(field, SemaErrorKind::NoMethod { name, ty });
         };
         match self.known_kind(lookup) {
-            TyKind::Error => {
+            TyKind::Error(reported) => {
                 self.check_args_loosely(args);
-                return self.error_node(span);
+                return self.error_node(span, reported);
             }
             TyKind::Var(_, VarKind::Any) => {
                 self.check_args_loosely(args);
                 return self.fail(base, SemaErrorKind::TypeAnnotationsNeeded);
+            }
+            TyKind::Var(_, kind @ (VarKind::Int | VarKind::Float)) => {
+                let default = match kind {
+                    VarKind::Int => self.prim(Prim::I64),
+                    _ => self.prim(Prim::F64),
+                };
+                self.unify(span, default, lookup);
+                lookup = default;
             }
             _ => {}
         }
@@ -171,12 +187,24 @@ impl Checker<'_> {
             base_node = self.deref_place(place, lookup, target);
             (receiver_ty, lookup) = (target, target);
         }
-        let Some((def, self_ty)) = self.find_method(field, lookup, name.name) else {
-            self.check_args_loosely(args);
-            return self.error_node(span);
+        let (def, self_ty) = match self.find_method(field, lookup, name.name) {
+            Ok(found) => found,
+            Err(reported) => {
+                self.check_args_loosely(args);
+                return self.error_node(span, reported);
+            }
         };
         let def = self.mutable_cast(def, receiver_ty, lookup);
         let field_span = self.span(field);
+        // The receiver is the first parameter (spec 9.8.2), which a value
+        // computed at run time cannot be when it is a comptime parameter.
+        if self.comptime_first(def) {
+            // Only the arguments for run-time parameters are expressions.
+            let runtime = items::runtime_args(self.db, def, args, Receiver::Runtime.first());
+            self.check_args_loosely(&runtime);
+            let name = self.db.name(name.name).to_string();
+            return self.fail(field, SemaErrorKind::ComptimeReceiver { name });
+        }
         let (fn_ty, mut callee) = self.instantiate_fn(def, field_span, self_ty, &[]);
         // A trait method on a trait object goes through the vtable; a method
         // of an impl for `any` is an ordinary call.
@@ -189,7 +217,8 @@ impl Checker<'_> {
             callee = Callee::Dynamic { method: def };
         }
         let TyKind::Fn { params, ret } = self.kind(fn_ty) else {
-            unreachable!("functions have function types")
+            let reported = self.internal(span, "a method has a type other than a function type");
+            return self.error_node(span, reported);
         };
         let params = self.db.types.list(params).to_vec();
         let Some((&first, rest)) = params.split_first() else {
@@ -209,14 +238,28 @@ impl Checker<'_> {
         };
         let receiver = self.pass_receiver(receiver, base_node, first);
         // The method's comptime parameters take their arguments here; the
-        // arguments start after the receiver.
+        // arguments start after the receiver. A trait method's own
+        // arguments are listed on their own. A method called through a
+        // vtable has no comptime parameters (spec 8.3.2).
         let args = match callee {
-            Callee::Fn { def, args: generic_args } => self.bind_comptime_args(expr, def, generic_args, args, 1),
-            _ => Some(args.to_vec()),
+            Callee::Fn { def, args: generic_args } => {
+                self.bind_comptime_args(expr, def, generic_args, args, Receiver::Runtime)
+            }
+            Callee::Trait { method, args: own, .. } => {
+                self.bind_comptime_args(expr, method, own, args, Receiver::Runtime)
+            }
+            Callee::Dynamic { method } if !items::comptime_positions(self.db, method).is_empty() => {
+                Err(self.internal(span, "a method with comptime parameters is called through a vtable"))
+            }
+            _ => Ok(args.to_vec()),
         };
-        let Some(args) = args else { return self.error_node(span) };
-        let Some(rest) = self.check_args(expr, rest, &args, ret, if optional { None } else { hint }) else {
-            return self.error_node(span);
+        let args = match args {
+            Ok(args) => args,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        let rest = match self.check_args(expr, rest, &args, ret, if optional { None } else { hint }) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
         };
         let mut all = Vec::with_capacity(rest.len() + 1);
         all.push(receiver);
@@ -250,30 +293,28 @@ impl Checker<'_> {
     }
 
     /// The method `name` for a receiver whose type, references looked
-    /// through, is `ty`, and the type to instantiate it for; `None` after
-    /// reporting that there is none, or more than one.
-    fn find_method(&mut self, field: ExprId, ty: TyId, name: Symbol) -> Option<(DefId, Option<TyId>)> {
+    /// through, is `ty`, and the type to instantiate it for; otherwise the
+    /// proof that there is none, or more than one, is reported.
+    fn find_method(&mut self, field: ExprId, ty: TyId, name: Symbol) -> Result<(DefId, Option<TyId>), Reported> {
         let mut tiers = vec![self.inherent_items(ty, name, DefKind::Fn)];
         tiers.push(self.trait_items(ty, name, DefKind::Fn));
         for found in tiers {
             match found.as_slice() {
                 [] => continue,
-                [def] => return Some((*def, Some(ty))),
+                [def] => return Ok((*def, Some(ty))),
                 _ => {
                     let (name, ty) = (self.db.name(name).to_string(), self.show(ty));
-                    self.fail(field, SemaErrorKind::AmbiguousMethod { name, ty });
-                    return None;
+                    return Err(self.reject(field, SemaErrorKind::AmbiguousMethod { name, ty }));
                 }
             }
         }
         if let Some(&def) = self.res.method_fns.get(&field)
             && self.first_param_accepts(def, ty)
         {
-            return Some((def, None));
+            return Ok((def, None));
         }
         let (name, ty) = (self.db.name(name).to_string(), self.show(ty));
-        self.fail(field, SemaErrorKind::NoMethod { name, ty });
-        None
+        Err(self.reject(field, SemaErrorKind::NoMethod { name, ty }))
     }
 
     /// `cast_mut` in place of `any`'s `cast` when the receiver reaches the
@@ -354,16 +395,16 @@ impl Checker<'_> {
                 // A shared borrow only reads, so it may borrow a union
                 // payload's copy. A mutable one would change that copy and
                 // not the union.
-                let error = match self.place(written) {
-                    super::place::Place::Immutable if mutable => {
-                        Some(SemaErrorKind::Immutable { what: "borrow `&mut`" })
+                let error = match mutable {
+                    true => {
+                        let found = self.place(written);
+                        self.not_writable(found, "borrow `&mut`")
                     }
-                    super::place::Place::Payload if mutable => Some(SemaErrorKind::PayloadNotAPlace),
-                    _ => None,
+                    false => None,
                 };
                 if let Some(error) = error {
                     let span = self.out[written].span;
-                    self.error(span, error);
+                    let _ = self.error(span, error);
                 }
                 let ty = self.intern(TyKind::Ref { mutable, to: receiver_ty });
                 let span = self.out[receiver].span;
@@ -433,8 +474,16 @@ impl Checker<'_> {
                     scope = block.parent;
                 }
                 ItemScope::Module(module) => {
+                    // Collection gives every item the scope of a module it
+                    // collects into its package's modules, and the map has
+                    // every one of those modules, its cycle fallback too.
                     let map = self.db.def_map(data.package);
-                    candidates.extend(map.modules[&module].names.values().map(|b| b.def));
+                    match map.modules.get(&module) {
+                        Some(names) => candidates.extend(names.names.values().map(|b| b.def)),
+                        None => {
+                            let _ = self.internal(data.name_span, "a body's module is not in its package");
+                        }
+                    }
                     break;
                 }
             }
@@ -444,13 +493,18 @@ impl Checker<'_> {
         let root = self.db.package_items(core).root;
         let map = self.db.def_map(core);
         let inside = data.package == core;
-        candidates.extend(
-            map.modules[&root]
-                .names
-                .values()
-                .filter(|b| inside || (b.vis == Visibility::Pub))
-                .map(|b| b.def),
-        );
+        match map.modules.get(&root) {
+            Some(names) => candidates.extend(
+                names
+                    .names
+                    .values()
+                    .filter(|b| inside || (b.vis == Visibility::Pub))
+                    .map(|b| b.def),
+            ),
+            None => {
+                let _ = self.internal(data.name_span, "the root of `core` is not among its modules");
+            }
+        }
         let bounds = match self.kind(ty) {
             TyKind::Param(param) => items::param_bounds(self.db, param),
             TyKind::Any(traits) => traits,
@@ -470,6 +524,10 @@ impl Checker<'_> {
     /// receiver of type `ty`: its type, references looked through, has the
     /// same constructor, or is one of the function's own type parameters.
     fn first_param_accepts(&mut self, def: DefId, ty: TyId) -> bool {
+        // A comptime first parameter accepts no receiver (spec 9.8.2).
+        if self.comptime_first(def) {
+            return false;
+        }
         let sig = self.db.fn_sig(def);
         let Some(&first) = sig.params.first() else { return false };
         let mut param = first;
@@ -490,6 +548,13 @@ impl Checker<'_> {
             (None, None) => self.could_unify(param, ty),
             _ => false,
         }
+    }
+
+    /// Whether the first parameter `def` declares is a comptime one.
+    fn comptime_first(&mut self, def: DefId) -> bool {
+        items::comptime_positions(self.db, def)
+            .iter()
+            .any(|&(position, _)| position == 0)
     }
 
     /// Whether a function in an impl is visible from this body.

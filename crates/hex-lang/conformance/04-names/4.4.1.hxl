@@ -1,0 +1,11 @@
+//# case: a type and a function cannot share a name in one scope
+//# expect: error 2:4 `Point` is defined more than once in this scope
+struct Point {}
+fn Point() {}
+pub fn main() {}
+
+//# case: types are values in the one namespace
+//# expect: output
+//> 8
+const T: type = int;
+pub fn main() { @println("{@sizeof(T)}"); }

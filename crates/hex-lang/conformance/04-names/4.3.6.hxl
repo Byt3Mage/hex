@@ -1,0 +1,17 @@
+//# case: a file module is visible in its whole package
+//# expect: output
+//> 6
+pub fn main() { @println("{a::b::get()}"); }
+//# file: t/a.hxl
+pub fn six(): int { 6 }
+//# file: t/a/b.hxl
+pub fn get(): int { package::a::six() }
+
+//# case: a file module is not visible to other packages
+//# depends: lib
+//# expect: error 1:22 `inner` is private
+pub fn main() { lib::inner::f(); }
+//# file: lib.hxl
+pub fn root() {}
+//# file: lib/inner.hxl
+pub fn f() {}

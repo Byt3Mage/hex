@@ -1,0 +1,10 @@
+//# case: a payload changes by assigning the whole variant
+//# expect: output
+//> 2
+union U { a: int, b: bool }
+pub fn main() { var u = U { a: 1 }; u = U { a: 2 }; @println("{u.a!}"); }
+
+//# case: a payload is not assigned on its own
+//# expect: error 2:37 a union field cannot be assigned or borrowed; assign a whole variant instead
+union U { a: int, b: bool }
+pub fn main() { var u = U { a: 1 }; u.a = 2; }

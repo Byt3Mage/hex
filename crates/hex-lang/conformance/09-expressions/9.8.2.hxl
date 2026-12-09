@@ -1,0 +1,43 @@
+//# case: method lookup tries inherent impls, then traits, then free functions
+//# expect: output
+//> inherent trait free 3
+struct S {}
+impl S { fn who(s: &Self): &str { "inherent" } }
+trait T { fn who(s: &Self): &str; fn other(s: &Self): &str; }
+impl T for S { fn who(s: &Self): &str { "trait" } fn other(s: &Self): &str { "trait" } }
+fn free(s: &S): &str { "free" }
+pub fn main() { let s = S {}; let a = [1, 2, 3]; @println("{s.who()} {s.other()} {s.free()} {a.len()}"); }
+
+//# case: two traits with one method name is an error
+//# expect: error 6:39 `m` on `S` could be more than one method; call it through its trait or type
+trait A { fn m(s: &Self): int; }
+trait B { fn m(s: &Self): int; }
+struct S {}
+impl A for S { fn m(s: &Self): int { 1 } }
+impl B for S { fn m(s: &Self): int { 2 } }
+pub fn main() { let s = S {}; let r = s.m(); }
+
+//# case: lookup goes through Deref targets
+//# expect: output
+//> 2 true
+fn first_even(s: &[int]): bool { (s[0] % 2) == 0 }
+pub fn main() { var l: List(int) = List::new(); l.push(2); l.push(3); @println("{l.len()} {l.first_even()}"); }
+
+//# case: the receiver is for the first parameter, which a comptime parameter cannot take
+//# expect: error 3:37 `f` takes its first parameter at compile time, so it cannot be called as a method
+struct S { x: int }
+impl S { fn f(T: type, s: &Self): int { s.x + @sizeof(T) } }
+pub fn main() { let s = S { x: 1 }; s.f(int); }
+
+//# case: a free function with a comptime first parameter is not a method candidate
+//# expect: error 3:37 no method `g` on `S`
+struct S { x: int }
+fn g(comptime n: int, s: &S): int { s.x + n }
+pub fn main() { let s = S { x: 1 }; s.g(2); }
+
+//# case: comptime parameters after the receiver take the arguments at their positions
+//# expect: output
+//> 152 152
+struct S { x: int }
+impl S { fn g(self: &Self, n: int, comptime k: int): int { (self.x * 100) + (n * 10) + k } }
+pub fn main() { let s = S { x: 1 }; @println("{s.g(5, 2)} {S::g(&s, 5, 2)}"); }

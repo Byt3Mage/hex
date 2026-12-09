@@ -1,0 +1,12 @@
+[package]
+name = "hex-link"
+version = "0.1.0"
+edition = "2024"
+description = "Hex: compiled units and the linker that joins them into a program for hex-vm"
+
+[lib]
+doctest = false
+
+[dependencies]
+hex-vm = { path = "../hex-vm", default-features = false, features = ["alloc"] }
+thiserror = { version = "2.0.18", default-features = false }

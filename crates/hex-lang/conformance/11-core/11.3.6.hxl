@@ -1,0 +1,4 @@
+//# case: align left, centre, and right, with numbers right and the rest left by default
+//# expect: output
+//> [ab   ] [ ab  ] [   ab] [ab   ] [  255] [255  ] [true  ]
+pub fn main() { let s = "ab"; let n = 255; @println("[{s:<5}] [{s:^5}] [{s:>5}] [{s:5}] [{n:5}] [{n:<5}] [{true:6}]"); }

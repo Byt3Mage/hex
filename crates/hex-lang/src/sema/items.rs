@@ -12,14 +12,14 @@ use super::{
     lower_ty::Lower,
     poly::Poly,
     subst::Subst,
-    tables::attributes::{self, Attrs},
+    tables::attributes::Attrs,
     traits,
     ty::{Arg, Field, GenericId, List, Prim, TraitRef, TraitRefId, TyId, TyKind},
 };
 use crate::{
     db::Db,
     diagnostics::Diagnostic,
-    resolve::{DefId, DefKind},
+    resolve::{DefId, DefKind, Res},
     syntax::{ast::*, symbol::Symbol},
 };
 
@@ -36,6 +36,9 @@ pub struct Generics {
     /// for each set of arguments, which must all be `true` (see
     /// `predicates`). They never add bounds to the parameters.
     pub preds: Box<[ExprId]>,
+    /// What the item's `where` states as facts (spec 7.4), which hold
+    /// inside the item and the items in it.
+    pub facts: Vec<Fact>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -52,6 +55,16 @@ pub struct GenericParam {
     /// position. `None` for a parameter in `<...>`, which is inferred, and
     /// for the parameters of types and traits.
     pub position: Option<u32>,
+}
+
+/// A fact a `where` states (spec 7.4), about an associated type of a
+/// parameter or of `Self`, as `I::Item`, written `assoc` here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fact {
+    /// `I::Item: type(Ord)`: it implements these traits.
+    Bound { assoc: TyId, bounds: List<TraitRefId> },
+    /// `J::Item == I::Item`, written as `pred`: it is `to`.
+    Equal { assoc: TyId, to: TyId, pred: ExprId },
 }
 
 impl GenericParam {
@@ -90,7 +103,7 @@ pub enum AdtKind {
     Union(Vec<(Field, TyId)>),
     Enum {
         backing: TyId,
-        variants: Vec<(Symbol, i64)>,
+        variants: Vec<(Symbol, i128)>,
     },
 }
 
@@ -183,6 +196,11 @@ pub fn generics(db: &mut Db, def: DefId) -> Rc<Generics> {
     let mut out: Vec<GenericParam> = Vec::with_capacity(params.len());
     lower.earlier = Some(Vec::with_capacity(params.len()));
     for (name, kind, position) in params {
+        // One namespace holds every parameter of the list (spec 4.0.1).
+        if out.iter().any(|earlier| earlier.name == name.name) {
+            let text = lower.db.name(name.name).to_string();
+            let _ = lower.error(name.span, SemaErrorKind::Duplicate { name: text });
+        }
         let ty = param_ty(&mut lower, kind, position.is_some());
         let param = GenericParam { name: name.name, ty, position };
         let bounds = param.bounds(lower.db).unwrap_or_default();
@@ -191,30 +209,142 @@ pub fn generics(db: &mut Db, def: DefId) -> Rc<Generics> {
         }
         out.push(param);
     }
+    let facts = where_facts(&mut lower, preds);
     Rc::new(Generics {
         params: out,
         preds: preds.into(),
+        facts,
         diagnostics: lower.diagnostics,
     })
 }
 
-pub fn fn_sig(db: &mut Db, def: DefId) -> Rc<FnSig> {
-    let mut lower = Lower::new(db, def);
+/// The facts an item's `where` states (spec 7.4). An `A == B` between two
+/// types is a fact when one side is an associated type of a parameter or
+/// of `Self`; any other predicate is only a check.
+fn where_facts(lower: &mut Lower, preds: &[ExprId]) -> Vec<Fact> {
     let parsed = lower.ast();
-    let item = &parsed.ast[lower.db.def(def).item.expect("functions are items")];
-    let ItemKind::Fn(decl) = &item.kind else { unreachable!("fn_sig is asked only for functions") };
+    let mut facts = Vec::new();
+    for &pred in preds {
+        match parsed.ast[pred].kind {
+            ExprKind::Is { lhs, rhs, fact: true } => {
+                let assoc = lower.ty(lhs);
+                let kind = lower.ty(rhs);
+                if !is_param_assoc(&lower.db.types, assoc) {
+                    if !lower.db.types.is_error(assoc) {
+                        let _ = lower.error(parsed.ast[lhs].span, SemaErrorKind::FactNotAssoc);
+                    }
+                    continue;
+                }
+                match lower.db.types.kind(kind) {
+                    TyKind::Type(bounds) => facts.push(Fact::Bound { assoc, bounds }),
+                    TyKind::Error(_) => {}
+                    _ => {
+                        let what = lower.text(rhs);
+                        let _ = lower.error(parsed.ast[rhs].span, SemaErrorKind::NotAConstraint { what });
+                    }
+                }
+            }
+            ExprKind::Binary { op: BinOp::Eq, lhs, rhs } => {
+                // Only an equation naming an associated type of a parameter
+                // is a fact, and its sides are types then; any other, as
+                // `N == 3`, is a predicate between values, checked as one.
+                if !lower.names_param_assoc(lhs) && !lower.names_param_assoc(rhs) {
+                    continue;
+                }
+                let (a, b) = (lower.ty(lhs), lower.ty(rhs));
+                if lower.db.types.is_error(a) || lower.db.types.is_error(b) {
+                    continue;
+                }
+                if is_param_assoc(&lower.db.types, a) {
+                    facts.push(Fact::Equal { assoc: a, to: b, pred });
+                } else if is_param_assoc(&lower.db.types, b) {
+                    facts.push(Fact::Equal { assoc: b, to: a, pred });
+                }
+            }
+            _ => {}
+        }
+    }
+    facts
+}
+
+/// Whether `ty` is an associated type of a generic parameter, at any depth,
+/// as `I::Item` or `I::IntoIter::Item`.
+fn is_param_assoc(types: &crate::sema::ty::Types, ty: TyId) -> bool {
+    crate::stack::deep(|| match types.kind(ty) {
+        TyKind::Assoc { of, .. } => matches!(types.kind(of), TyKind::Param(_)) || is_param_assoc(types, of),
+        _ => false,
+    })
+}
+
+/// The facts that hold where the compiler is now (spec 7.4): those of the
+/// item whose signature or body the innermost query checks, and of the
+/// impl or trait it is in. Any other innermost query, as another item's
+/// signature, sees none.
+pub fn facts_here(db: &mut Db) -> Vec<Fact> {
+    let Some(owner) = db.fact_scope() else { return Vec::new() };
+    let mut facts = db.generics(owner).facts.clone();
+    if let Some(parent) = generic_parent(db, owner) {
+        facts.extend(db.generics(parent).facts.iter().copied());
+    }
+    facts
+}
+
+/// The type an `A == B` fact that holds here makes the associated type
+/// `item` of `of`, if one does.
+pub fn fact(db: &mut Db, of: TyId, args: List<Arg>, item: DefId) -> Option<TyId> {
+    let facts = facts_here(db);
+    if facts.is_empty() {
+        return None;
+    }
+    let assoc = db.types.intern(TyKind::Assoc { of, args, item });
+    facts.iter().find_map(|fact| match *fact {
+        Fact::Equal { assoc: written, to, .. } if written == assoc => Some(to),
+        _ => None,
+    })
+}
+
+pub fn fn_sig(db: &mut Db, def: DefId) -> Rc<FnSig> {
+    let found = db.item_kind(
+        def,
+        |kind| match kind {
+            ItemKind::Fn(decl) => Some(decl),
+            _ => None,
+        },
+        "a signature is asked for of something that is not a function",
+    );
+    let (parsed, decl) = match found {
+        Ok(found) => found,
+        Err(reported) => {
+            let ret = db.types.error(reported);
+            return Rc::new(FnSig {
+                params: Vec::new(),
+                ret,
+                attrs: db.def(def).attrs,
+                diagnostics: Vec::new(),
+            });
+        }
+    };
+    let decl = &decl;
+    let mut lower = Lower::new(db, def);
     // Comptime parameters are generic parameters (see `generics`); only
     // the others are passed at run time.
     let mut params = Vec::with_capacity(decl.params.len());
     for param in decl.runtime_params(&parsed.ast) {
-        // The parser reports a parameter without a type.
-        params.push(param.ty.map_or(TyId::ERROR, |ty| lower.value_ty(ty)));
+        let ty = match param.ty {
+            Some(ty) => lower.value_ty(ty),
+            // The parser reports a parameter without a type.
+            None => {
+                let reported = lower.parse_error_at(param.span);
+                lower.db.types.error(reported)
+            }
+        };
+        params.push(ty);
     }
     let ret = match decl.ret {
         Some(ret) => lower.value_ty(ret),
         None => lower.db.types.prim(Prim::Void),
     };
-    let attrs = attributes::check(&mut lower, item, DefKind::Fn, "a function");
+    let attrs = lower.db.def(def).attrs;
     let in_trait = lower
         .db
         .def(def)
@@ -222,8 +352,12 @@ pub fn fn_sig(db: &mut Db, def: DefId) -> Rc<FnSig> {
         .is_some_and(|p| lower.db.def(p).kind == DefKind::Trait);
     let span = decl.name.span;
     match (decl.body.is_some(), attrs.body_supplied) {
-        (true, true) => lower.error(span, SemaErrorKind::UnexpectedBody),
-        (false, false) if !in_trait => lower.error(span, SemaErrorKind::MissingBody),
+        (true, true) => {
+            let _ = lower.error(span, SemaErrorKind::UnexpectedBody);
+        }
+        (false, false) if !in_trait => {
+            let _ = lower.error(span, SemaErrorKind::MissingBody);
+        }
         _ => {}
     }
     // A `#[native]` or `#[syscall]` function is linked by its path, so the
@@ -233,7 +367,7 @@ pub fn fn_sig(db: &mut Db, def: DefId) -> Rc<FnSig> {
     if attrs.foreign.is_some() {
         let package = lower.db.def(def).package;
         if (package != lower.db.core_package()) && !lower.db.is_library(package) {
-            lower.error(span, SemaErrorKind::ForeignOutsideLibrary);
+            let _ = lower.error(span, SemaErrorKind::ForeignOutsideLibrary);
         }
         let free = lower
             .db
@@ -243,34 +377,48 @@ pub fn fn_sig(db: &mut Db, def: DefId) -> Rc<FnSig> {
         let generic = !parsed.ast.list(decl.generics).is_empty()
             || (decl.runtime_params(&parsed.ast).count() != parsed.ast.list(decl.params).len());
         if !free || generic {
-            lower.error(span, SemaErrorKind::ForeignNotFree);
+            let _ = lower.error(span, SemaErrorKind::ForeignNotFree);
         }
     }
     Rc::new(FnSig { params, ret, attrs, diagnostics: lower.diagnostics })
 }
 
 pub fn adt(db: &mut Db, def: DefId) -> Rc<Adt> {
-    let mut lower = Lower::new(db, def);
-    let parsed = lower.ast();
-    let item = &parsed.ast[lower.db.def(def).item.expect("types are items")];
-    let (kind, def_kind, what) = match &item.kind {
-        ItemKind::Struct(decl) => (
-            AdtKind::Struct(lower.fields(parsed.ast.list(decl.fields))),
-            DefKind::Struct,
-            "a struct",
-        ),
-        ItemKind::Union(decl) => (
-            AdtKind::Union(lower.fields(parsed.ast.list(decl.fields))),
-            DefKind::Union,
-            "a union",
-        ),
-        ItemKind::Enum(decl) => {
-            let (backing, variants) = lower.enum_parts(decl.backing, parsed.ast.list(decl.variants));
-            (AdtKind::Enum { backing, variants }, DefKind::Enum, "an enum")
-        }
-        _ => unreachable!("adt is asked only for structs, unions and enums"),
+    /// The declaration of a struct, union or enum.
+    enum AdtDecl {
+        Struct(TypeDecl),
+        Union(TypeDecl),
+        Enum(EnumDecl),
+    }
+    let found = db.item_kind(
+        def,
+        |kind| match kind {
+            ItemKind::Struct(decl) => Some(AdtDecl::Struct(decl)),
+            ItemKind::Union(decl) => Some(AdtDecl::Union(decl)),
+            ItemKind::Enum(decl) => Some(AdtDecl::Enum(decl)),
+            _ => None,
+        },
+        "fields are asked for of something that is not a struct, union or enum",
+    );
+    // An internal error, which stops the compile; the type has no fields.
+    let Ok((parsed, decl)) = found else {
+        let attrs = db.def(def).attrs;
+        return Rc::new(Adt {
+            kind: AdtKind::Struct(Vec::new()),
+            attrs,
+            diagnostics: Vec::new(),
+        });
     };
-    let attrs = attributes::check(&mut lower, item, def_kind, what);
+    let mut lower = Lower::new(db, def);
+    let kind = match decl {
+        AdtDecl::Struct(decl) => AdtKind::Struct(lower.fields(parsed.ast.list(decl.fields))),
+        AdtDecl::Union(decl) => AdtKind::Union(lower.fields(parsed.ast.list(decl.fields))),
+        AdtDecl::Enum(decl) => {
+            let (backing, variants) = lower.enum_parts(decl.backing, parsed.ast.list(decl.variants));
+            AdtKind::Enum { backing, variants }
+        }
+    };
+    let attrs = lower.db.def(def).attrs;
     Rc::new(Adt { kind, attrs, diagnostics: lower.diagnostics })
 }
 
@@ -279,7 +427,7 @@ pub fn adt(db: &mut Db, def: DefId) -> Rc<Adt> {
 /// payload, which only the library's Rust code sees.
 pub fn resource_diagnostics(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
     let data = db.def(def).clone();
-    let name = db.name(data.name.expect("types are named")).to_string();
+    let name = crate::sema::display::def_name(db, def);
     let error = |kind| Diagnostic::sema(data.decl_file, data.name_span, kind);
     if !db.generics(def).params.is_empty() {
         return vec![error(SemaErrorKind::ResourceGeneric { name })];
@@ -294,27 +442,26 @@ pub fn resource_diagnostics(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
     Vec::new()
 }
 
-/// Whether `ty` is a resource type: a struct written `#[resource]`. Read from
-/// the AST, so it can be asked while the struct's own fields are lowered;
-/// a `#[resource]` outside a library's package is reported by `adt`.
+/// Whether `ty` is a resource type: a struct of a library's package written
+/// `#[resource]` (see `tables::attributes`).
 pub fn is_resource(db: &mut Db, ty: TyId) -> bool {
     let TyKind::Named { def, .. } = db.types.kind(ty) else { return false };
-    let data = db.def(def);
-    let (DefKind::Struct, Some(item), file) = (data.kind, data.item, data.file) else { return false };
-    let parsed = db.file_ast(file);
-    let resource = db.interner.intern("resource");
-    parsed
-        .ast
-        .list(parsed.ast[item].attrs)
-        .iter()
-        .any(|attr| attr.name.name == resource)
+    db.def(def).attrs.resource
 }
 
 pub fn trait_def(db: &mut Db, def: DefId) -> Rc<TraitDef> {
+    let found = db.item_kind(
+        def,
+        |kind| match kind {
+            ItemKind::Trait(decl) => Some(decl),
+            _ => None,
+        },
+        "a trait is asked for of something that is not one",
+    );
+    // An internal error, which stops the compile; the trait is empty.
+    let Ok((parsed, decl)) = found else { return Rc::default() };
+    let decl = &decl;
     let mut lower = Lower::new(db, def);
-    let parsed = lower.ast();
-    let item = &parsed.ast[lower.db.def(def).item.expect("traits are items")];
-    let ItemKind::Trait(decl) = &item.kind else { unreachable!("trait_def is asked only for traits") };
     let supers = match decl.supers {
         Some(expr) => match &parsed.ast[expr].kind {
             ExprKind::TypeType { bounds } => lower.bounds(parsed.ast.list_or_empty(*bounds)),
@@ -322,7 +469,6 @@ pub fn trait_def(db: &mut Db, def: DefId) -> Rc<TraitDef> {
         },
         None => Vec::new(),
     };
-    attributes::check(&mut lower, item, DefKind::Trait, "a trait");
     let children = children(lower.db, def);
     let of_kind = |db: &Db, kind| children.iter().copied().filter(|&c| db.def(c).kind == kind).collect();
     let methods = of_kind(lower.db, DefKind::Fn);
@@ -336,19 +482,43 @@ pub fn trait_def(db: &mut Db, def: DefId) -> Rc<TraitDef> {
 }
 
 pub fn impl_header(db: &mut Db, def: DefId) -> Rc<ImplHeader> {
+    let found = db.item_kind(
+        def,
+        |kind| match kind {
+            ItemKind::Impl(decl) => Some(decl),
+            _ => None,
+        },
+        "an impl's header is asked for of something that is not one",
+    );
+    let (parsed, decl) = match found {
+        Ok(found) => found,
+        Err(reported) => {
+            let self_ty = db.types.error(reported);
+            return Rc::new(ImplHeader {
+                inherent: false,
+                trait_ref: None,
+                self_ty,
+                diagnostics: Vec::new(),
+            });
+        }
+    };
     let mut lower = Lower::new(db, def);
     lower.in_impl_header = true;
-    let parsed = lower.ast();
-    let item = &parsed.ast[lower.db.def(def).item.expect("impls are items")];
-    let ItemKind::Impl(decl) = &item.kind else { unreachable!("impl_header is asked only for impls") };
-    let trait_ref = decl.trait_ref.and_then(|t| lower.trait_ref(t));
+    let trait_ref = decl.trait_ref.and_then(|t| lower.trait_ref(t).ok());
     let self_ty = lower.ty(decl.self_ty);
-    let param_count = lower.db.generics(def).params.len();
-    if !head_is_simple(lower.db, def, self_ty, param_count) {
-        let span = parsed.ast[decl.self_ty].span;
-        lower.error(span, SemaErrorKind::ImplHeadNotSimple);
+    let trait_args = trait_ref.map(|t| t.args);
+    match check_head(lower.db, def, self_ty, trait_args) {
+        Ok(()) => {}
+        Err(HeadProblem::NotSimple) => {
+            let span = parsed.ast[decl.self_ty].span;
+            let _ = lower.error(span, SemaErrorKind::ImplHeadNotSimple);
+        }
+        Err(HeadProblem::Unplaced(index)) => {
+            let param = parsed.ast.list(decl.generics)[index];
+            let name = lower.db.name(param.name.name).to_string();
+            let _ = lower.error(param.span, SemaErrorKind::ImplParamUnplaced { name });
+        }
     }
-    attributes::check(&mut lower, item, DefKind::Impl, "an impl");
     Rc::new(ImplHeader {
         inherent: decl.trait_ref.is_none(),
         trait_ref,
@@ -358,13 +528,39 @@ pub fn impl_header(db: &mut Db, def: DefId) -> Rc<ImplHeader> {
 }
 
 pub fn assoc_ty(db: &mut Db, def: DefId) -> Rc<AssocTy> {
-    let mut lower = Lower::new(db, def);
-    let parsed = lower.ast();
-    let item = &parsed.ast[lower.db.def(def).item.expect("constants are items")];
-    let ItemKind::Const(decl) = &item.kind else {
-        unreachable!("assoc_ty is asked only for constants")
+    let found = db.item_kind(
+        def,
+        |kind| match kind {
+            ItemKind::Const(decl) => Some(decl),
+            _ => None,
+        },
+        "an associated type is asked for of something that is not a constant",
+    );
+    let (_, decl) = match found {
+        Ok(found) => found,
+        Err(reported) => {
+            return Rc::new(AssocTy {
+                ty: Some(db.types.error(reported)),
+                diagnostics: Vec::new(),
+            });
+        }
     };
-    let ty = decl.value.map(|value| lower.ty(value));
+    let mut lower = Lower::new(db, def);
+    let in_impl = lower
+        .db
+        .def(def)
+        .parent
+        .is_some_and(|parent| lower.db.def(parent).kind == DefKind::Impl);
+    let ty = match decl.value {
+        Some(value) => Some(lower.ty(value)),
+        // Only a trait may leave its associated type to the impls.
+        None if in_impl => {
+            let span = lower.db.def(def).name_span;
+            let reported = lower.error(span, SemaErrorKind::ConstWithoutValue);
+            Some(lower.db.types.error(reported))
+        }
+        None => None,
+    };
     Rc::new(AssocTy { ty, diagnostics: lower.diagnostics })
 }
 
@@ -390,11 +586,11 @@ fn param_ty(lower: &mut Lower, kind: Option<ExprId>, comptime_fn_param: bool) ->
     let allowed = match lower.db.types.kind(ty) {
         TyKind::Prim(prim) => prim.is_int() || matches!(prim, Prim::Bool | Prim::Char),
         TyKind::Named { def, .. } => lower.db.def(def).kind == DefKind::Enum,
-        TyKind::Error => true,
+        TyKind::Error(_) => true,
         _ => false,
     };
     if !allowed {
-        lower.error(parsed.ast[kind].span, SemaErrorKind::BadValueParam);
+        let _ = lower.error(parsed.ast[kind].span, SemaErrorKind::BadValueParam);
     }
     ty
 }
@@ -430,7 +626,23 @@ pub fn param_is_type(db: &mut Db, param: GenericId) -> bool {
         ItemKind::Const(decl) => parsed.ast.list(decl.params).get(param.index as usize).map(|p| p.ty),
         _ => None,
     };
-    kind.is_none_or(|kind| matches!(parsed.ast[kind].kind, ExprKind::TypeType { .. }))
+    let Some(kind) = kind else { return true };
+    match &parsed.ast[kind].kind {
+        ExprKind::TypeType { .. } => true,
+        // A constant naming a constraint, as `T: Num` with
+        // `const Num = type(Add, Eq);`, makes a type parameter too.
+        ExprKind::Name(_) | ExprKind::Path { .. } => {
+            let res = db.resolve_def(param.owner);
+            match res.names.get(&kind) {
+                Some(&Res::Def(def)) if db.def(def).kind == DefKind::Const => {
+                    let ty = Lower::new(db, param.owner).ty(kind);
+                    matches!(db.types.kind(ty), TyKind::Type(_))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// The name of a generic parameter, for messages.
@@ -460,65 +672,13 @@ pub fn own_args(db: &mut Db, owner: DefId) -> Vec<Arg> {
         .collect()
 }
 
-/// Whether the struct or union `def` contains a value of its own type,
-/// directly or through fields, arrays, optionals and tuples, which would
-/// give it no finite size. A reference, a `List` or a `String` holds an
-/// address instead of the value, so containing one of those is fine.
-pub fn contains_itself(db: &mut Db, def: DefId) -> bool {
-    let args = own_args(db, def);
-    let args = db.types.intern_list(&args);
-    let ty = db.types.intern(TyKind::Named { def, args });
-    let mut seen = Vec::new();
-    field_types(db, ty)
-        .into_iter()
-        .any(|field| reaches(db, def, field, &mut seen))
-}
-
-/// Whether a value of type `ty` holds a value of the struct or union
-/// `target`. `seen` keeps types already searched, so a cycle that does not
-/// pass through `target` ends.
-fn reaches(db: &mut Db, target: DefId, ty: TyId, seen: &mut Vec<TyId>) -> bool {
-    if seen.contains(&ty) {
-        return false;
-    }
-    seen.push(ty);
-    match db.types.kind(ty) {
-        TyKind::Named { def, .. } if def == target => true,
-        TyKind::Array(inner, _) | TyKind::Optional(inner) => reaches(db, target, inner, seen),
-        TyKind::Named { .. } | TyKind::Record { .. } => field_types(db, ty)
-            .into_iter()
-            .any(|field| reaches(db, target, field, seen)),
-        _ => false,
-    }
-}
-
-/// The field types of a struct, union or tuple type held by value, with
-/// its arguments filled in; none for any other type.
-fn field_types(db: &mut Db, ty: TyId) -> Vec<TyId> {
-    match db.types.kind(ty) {
-        TyKind::Named { def, args } => {
-            let fields = match db.adt(def).kind.clone() {
-                AdtKind::Struct(fields) | AdtKind::Union(fields) => fields,
-                AdtKind::Enum { .. } => return Vec::new(),
-            };
-            let mut subst = Subst::new();
-            for (index, &arg) in db.types.list(args).iter().enumerate() {
-                subst.insert(GenericId { owner: def, index: index as u32 }, arg);
-            }
-            fields.iter().map(|&(_, field)| subst.ty(db, field)).collect()
-        }
-        TyKind::Record { fields, .. } => db.types.list(fields).iter().map(|&(_, field)| field).collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// Whether a value of `ty` can be a value inside a type: an integer,
 /// `bool`, `char` or plain enum, held as a number.
 pub fn is_scalar(db: &Db, ty: TyId) -> bool {
     match db.types.kind(ty) {
         TyKind::Prim(prim) => prim.is_int() || matches!(prim, Prim::Bool | Prim::Char),
         TyKind::Named { def, .. } => db.def(def).kind == DefKind::Enum,
-        TyKind::Enum { .. } | TyKind::Error => true,
+        TyKind::Enum { .. } | TyKind::Error(_) => true,
         _ => false,
     }
 }
@@ -551,11 +711,25 @@ pub fn runtime_args(db: &mut Db, def: DefId, args: &[ExprId], first: usize) -> V
 /// The visibility field `index` of the struct or union `def` is declared
 /// with.
 pub fn field_vis(db: &mut Db, def: DefId, index: usize) -> Visibility {
-    let data = db.def(def).clone();
-    let parsed = db.file_ast(data.file);
-    match &parsed.ast[data.item.expect("types are items")].kind {
-        ItemKind::Struct(decl) | ItemKind::Union(decl) => parsed.ast.list(decl.fields)[index].vis,
-        _ => unreachable!("only structs and unions have declared fields"),
+    let found = db.item_kind(
+        def,
+        |kind| match kind {
+            ItemKind::Struct(decl) | ItemKind::Union(decl) => Some(decl),
+            _ => None,
+        },
+        "a field's visibility is asked for of something that is not a struct or union",
+    );
+    match found {
+        Ok((parsed, decl)) => match parsed.ast.list(decl.fields).get(index) {
+            Some(field) => field.vis,
+            None => {
+                let at = Some((db.def(def).file, db.def(def).name_span));
+                let _ = db.internal_error(Diagnostic::internal(at, "a field past a struct's last is named"));
+                Visibility::Private
+            }
+        },
+        // An internal error, which stops the compile.
+        Err(_) => Visibility::Private,
     }
 }
 
@@ -586,6 +760,11 @@ pub fn instance_params(db: &mut Db, owner: DefId) -> Vec<GenericId> {
     }
     let count = db.generics(owner).params.len();
     params.extend((0..count).map(|index| GenericId { owner, index: index as u32 }));
+    // A trait's own `where` is computed for an implementing type too, which
+    // its `Self` follows its parameters as.
+    if db.def(owner).kind == DefKind::Trait {
+        params.push(GenericId { owner, index: GenericId::SELF });
+    }
     params
 }
 
@@ -611,6 +790,10 @@ pub fn identity_args(db: &mut Db, def: DefId) -> Vec<Arg> {
         }
     }
     args.extend(own_args(db, def));
+    if db.def(def).kind == DefKind::Trait {
+        let param = GenericId { owner: def, index: GenericId::SELF };
+        args.push(Arg::Ty(db.types.intern(TyKind::Param(param))));
+    }
     args
 }
 
@@ -650,6 +833,18 @@ pub fn assoc_bounds(db: &mut Db, item: DefId, of: TyId, args: List<Arg>) -> List
         let bound = subst.trait_ref(db, bound);
         out.push(db.types.intern_trait_ref(bound));
     }
+    // A `P: K` fact that holds here adds K's traits.
+    let facts = facts_here(db);
+    if !facts.is_empty() {
+        let assoc = db.types.intern(TyKind::Assoc { of, args, item });
+        for fact in facts {
+            if let Fact::Bound { assoc: written, bounds } = fact
+                && written == assoc
+            {
+                out.extend(db.types.list(bounds).iter().copied());
+            }
+        }
+    }
     db.types.intern_list(&out)
 }
 
@@ -677,22 +872,17 @@ pub fn param_bounds(db: &mut Db, param: GenericId) -> List<TraitRefId> {
 
 /// The definitions declared directly inside `parent`, such as a trait's
 /// methods or an impl's constants, in source order.
-pub fn children(db: &mut Db, parent: DefId) -> Vec<DefId> {
+pub fn children(db: &mut Db, parent: DefId) -> Rc<[DefId]> {
     let package = db.def(parent).package;
     let items = db.package_items(package);
-    items
-        .defs
-        .iter()
-        .copied()
-        .filter(|&d| db.def(d).parent == Some(parent))
-        .collect()
+    items.children.get(&parent).cloned().unwrap_or_else(|| Rc::new([]))
 }
 
-/// The member of `parent` with this name and kind.
+/// The member of `parent` with this name and kind: the first declared,
+/// when a mistaken program declares two.
 pub fn child_named(db: &mut Db, parent: DefId, name: Symbol, kind: DefKind) -> Option<DefId> {
-    children(db, parent)
-        .into_iter()
-        .find(|&c| db.def(c).kind == kind && db.def(c).name == Some(name))
+    let package = db.def(parent).package;
+    db.package_items(package).members.get(&(parent, name, kind)).copied()
 }
 
 /// The associated type named `name` in any of `bounds` or their
@@ -720,20 +910,32 @@ pub fn is_assoc_type(db: &mut Db, def: DefId) -> bool {
     }
     let data = db.def(def).clone();
     let parsed = db.file_ast(data.file);
-    let ItemKind::Const(decl) = &parsed.ast[data.item.expect("constants are items")].kind else {
+    let Some(ItemKind::Const(decl)) = data.item.map(|item| parsed.ast[item].kind) else {
         return false;
     };
     decl.ty
         .is_some_and(|ty| matches!(parsed.ast[ty].kind, ExprKind::TypeType { .. }))
 }
 
-/// The type an impl's associated-type constant stands for.
+/// The type an impl's associated-type constant stands for. An impl's has
+/// one always (`assoc_ty`), so one without is an internal error.
 pub fn assoc_value(db: &mut Db, def: DefId) -> TyId {
-    db.assoc_ty(def).ty.unwrap_or(TyId::ERROR)
+    if let Some(ty) = db.assoc_ty(def).ty {
+        return ty;
+    }
+    let at = Some((db.def(def).file, db.def(def).name_span));
+    let reported = db.internal_error(Diagnostic::internal(at, "an impl's associated type has no value"));
+    db.types.error(reported)
 }
 
 /// The value of the variant `name` of the enum `def`.
-pub fn variant_value(db: &mut Db, def: DefId, name: Symbol) -> Option<i64> {
+/// The declared type of the value parameter `param`, or `None` while
+/// its owner's parameters are being worked out.
+pub fn param_type(db: &mut Db, param: GenericId) -> Option<TyId> {
+    db.generics(param.owner).params.get(param.index as usize).map(|p| p.ty)
+}
+
+pub fn variant_value(db: &mut Db, def: DefId, name: Symbol) -> Option<i128> {
     match &db.adt(def).kind {
         AdtKind::Enum { variants, .. } => variants.iter().find(|(n, _)| *n == name).map(|(_, v)| *v),
         _ => None,
@@ -743,11 +945,28 @@ pub fn variant_value(db: &mut Db, def: DefId, name: Symbol) -> Option<i64> {
 // -------------------------------------------------------------------------
 // Impl heads
 
-/// The coherence rule from the syntax doc: an impl's type must be a type
-/// constructor applied to distinct parameters of the impl, using every one,
-/// so finding the impl for a type is a single lookup on its constructor.
-pub fn head_is_simple(db: &mut Db, impl_def: DefId, self_ty: TyId, param_count: usize) -> bool {
-    // Each impl parameter may appear once; `claim` records it.
+/// What is wrong with an impl's head (spec 6.2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadProblem {
+    /// The type is not a type constructor applied to distinct parameters
+    /// of the impl.
+    NotSimple,
+    /// The impl parameter at this index is neither in the type nor a whole
+    /// argument of the trait, so no use of the impl can give it a value.
+    Unplaced(usize),
+}
+
+/// Checks the head of `impl_def`: its type `self_ty` must be a type
+/// constructor applied to distinct parameters of the impl, and each
+/// parameter must be one of those or a whole argument of the trait, among
+/// `trait_args`, as `T` is in `impl<T> Mul(T) for V`.
+pub fn check_head(
+    db: &mut Db,
+    impl_def: DefId,
+    self_ty: TyId,
+    trait_args: Option<List<Arg>>,
+) -> Result<(), HeadProblem> {
+    // Each impl parameter may appear in the type once; `claim` records it.
     let mut seen: Vec<u32> = Vec::new();
     let mut claim = |param: Option<GenericId>| match param {
         Some(p) if p.owner == impl_def && !seen.contains(&p.index) => {
@@ -761,7 +980,7 @@ pub fn head_is_simple(db: &mut Db, impl_def: DefId, self_ty: TyId, param_count: 
         _ => None,
     };
     let simple = match db.types.kind(self_ty) {
-        TyKind::Error => return true,
+        TyKind::Error(_) => return Ok(()),
         TyKind::Prim(_) => true,
         // Only the bare `any`, which covers every `any(..)` (see `Head::Any`).
         TyKind::Any(traits) => traits.is_empty(),
@@ -773,7 +992,26 @@ pub fn head_is_simple(db: &mut Db, impl_def: DefId, self_ty: TyId, param_count: 
         }),
         _ => false,
     };
-    simple && (seen.len() == param_count)
+    if !simple {
+        return Err(HeadProblem::NotSimple);
+    }
+    for &arg in trait_args.map_or(&[][..], |args| db.types.list(args)) {
+        let param = match arg {
+            Arg::Ty(ty) => as_param(db, ty),
+            Arg::Value(value) => db.types.poly(value).as_param(),
+        };
+        if let Some(param) = param
+            && (param.owner == impl_def)
+            && !seen.contains(&param.index)
+        {
+            seen.push(param.index);
+        }
+    }
+    let count = db.generics(impl_def).params.len();
+    match (0..count).find(|&index| !seen.contains(&(index as u32))) {
+        Some(index) => Err(HeadProblem::Unplaced(index)),
+        None => Ok(()),
+    }
 }
 
 /// The path of `def` from its package's root, such as `time::sleep`: the
@@ -784,7 +1022,11 @@ pub fn path(db: &Db, def: DefId) -> String {
     let mut at = Some(def);
     while let Some(current) = at {
         let data = db.def(current);
-        names.push(db.name(data.name.expect("modules and functions are named")));
+        // Only an impl has no name; a function in one is linked by the
+        // impl's path without it.
+        if let Some(name) = data.name {
+            names.push(db.name(name));
+        }
         at = data.parent;
     }
     names.reverse();

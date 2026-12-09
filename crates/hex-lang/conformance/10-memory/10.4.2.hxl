@@ -1,0 +1,5 @@
+//# case: @alloc gives a &mut to a new object
+//# expect: output
+//> 4 5
+struct P { a: int }
+pub fn main() { let p: &mut P = @alloc(P { a: 4 }); let q = @alloc(P { a: 0 }); q.a = 5; @println("{p.a} {q.a}"); }

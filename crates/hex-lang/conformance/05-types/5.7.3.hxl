@@ -1,0 +1,13 @@
+//# case: optional references are the size of the reference
+//# expect: output
+//> true true true true true true
+pub fn main() {
+    @println("{@sizeof(?&int) == @sizeof(&int)} {@sizeof(?&[int]) == @sizeof(&[int])} {@sizeof(?&str) == @sizeof(&str)} {@sizeof(?&any) == @sizeof(&any)} {@sizeof(?&mut int) == @sizeof(&mut int)} {@sizeof(?&mut [int]) == @sizeof(&mut [int])}");
+}
+
+//# case: every other optional is a tagged union
+//# expect: output
+//> true true true
+pub fn main() {
+    @println("{@sizeof(?u8) > 1} {@sizeof(?i32) > 4} {@sizeof(??&[int]) > @sizeof(&[int])}");
+}

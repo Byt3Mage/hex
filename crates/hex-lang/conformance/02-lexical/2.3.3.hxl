@@ -1,0 +1,11 @@
+//# case: a string literal is a &str
+//# expect: output
+//> text 4
+pub fn main() {
+    let s: &str = "text";
+    @println("{s} {s.len()}");
+}
+
+//# case: a string literal is not a String
+//# expect: error 1:33 expected `String`, found `&str`
+pub fn main() { let s: String = "text"; }

@@ -1,0 +1,9 @@
+//# case: literal patterns
+//# expect: output
+//> neg a s yes none
+fn n(x: int): &str { match x { -1 => "neg", 42 => "answer", _ => "other" } }
+fn c(x: char): &str { match x { 'a' => "a", _ => "other" } }
+fn s(x: &str): &str { match x { "s" => "s", _ => "other" } }
+fn b(x: bool): &str { match x { true => "yes", false => "no" } }
+fn o(x: ?int): &str { match x { null => "none", _ => "some" } }
+pub fn main() { let t = "s"; @println("{n(-1)} {c('a')} {s(t)} {b(true)} {o(null)}"); }

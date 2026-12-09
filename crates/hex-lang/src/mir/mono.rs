@@ -12,24 +12,34 @@
 //! function in them is used too. An upcast uses no new vtable: every one
 //! it reaches was made by the coercion that made the object.
 //!
-//! Generic code that uses itself with a larger type, as `f<T>` calling
-//! `f<&T>` does, has no last instance: an instance whose argument types
-//! nest more than `ARG_DEPTH_LIMIT` deep is reported at the use that makes
-//! it, and not collected.
+//! Generic code that uses itself with ever larger arguments, as `f<T>`
+//! calling `f<&T>` or `f<N>` calling `f<N + 1>` does, has no last instance.
+//! Each generic instance belongs to a chain started by a use in code
+//! without generic arguments (its `Start`). An instance whose argument
+//! types nest more than `DEPTH_LIMIT` levels deeper than those of the
+//! chain's first instance, or that is nested in instances of its own item
+//! more than `CHAIN_LIMIT` times along the chain, is reported at the use
+//! that started the chain, and not collected (spec 12.8).
 //!
 //! Before an instance is lowered it is checked for its own arguments
 //! (`instance::check`): its `where` predicates, and, for a body that is
 //! checked per instance, that check and the values it computes at compile
 //! time. An instance that fails is not lowered; its problems are reported
-//! at the use that made it.
+//! at the use that made it, except a failed predicate, which is reported
+//! at the use that gave it its arguments: the use in code without generic
+//! arguments that the chain of generic instances leading to it starts at.
 //!
 //! A program also needs the `TypeInfo` of every type a body names with
 //! `@typeinfo`, as that body's module sees it, and of every type behind a
 //! vtable, as any code sees it (`Viewer::Everywhere`), since the vtable
 //! points at it. The descriptions of the types these mention are found
-//! when they are built (`reflect::Reflection`).
+//! when they are built (`reflect::Reflection`); a description that would
+//! reach past the limits of `reflect::past_limit` is reported at the use that
+//! needs it, or at the use that started its body's chain.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::hash_map::Entry;
+
+use crate::fx::{HashMap, HashSet};
 
 use super::{
     instance::{self, Instance, InstanceId, Item},
@@ -40,7 +50,7 @@ use super::{
     vtable::{self, Vtable, Word},
 };
 use crate::{
-    db::Db,
+    db::{Db, Unchecked},
     diagnostics::Diagnostic,
     index::IdMap,
     reflect::Viewer,
@@ -50,7 +60,7 @@ use crate::{
         errors::SemaErrorKind,
         items,
         tables::attributes::ForeignKind,
-        ty::{Arg, Fold, List, TyId, TyKind, Types, fold_kind},
+        ty::{Arg, TyId, TyKind},
     },
     source::FileId,
     syntax::span::Span,
@@ -78,27 +88,67 @@ pub struct Program {
 pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
     let mut program = Program::default();
     let mut seen: IdMap<InstanceId, ()> = IdMap::new();
-    let mut vtables: HashMap<(TyId, TyId), usize> = HashMap::new();
+    let mut vtables: HashMap<(TyId, TyId), usize> = HashMap::default();
+    // The members of `program.infos`, for finding them without a search.
+    let mut infos: HashSet<(TyId, Viewer)> = HashSet::default();
+    // The chain each generic instance belongs to, and the generic instance
+    // that first used it, if any.
+    let mut starts: IdMap<InstanceId, Start> = IdMap::new();
+    let mut parents: IdMap<InstanceId, InstanceId> = IdMap::new();
     for &root in roots {
-        if seen.insert(root, ()).is_none() && accept(db, root, None, &mut program) {
+        if seen.insert(root, ()).is_none() && accept(db, root, None, None, &mut program) {
             program.instances.push(root);
         }
     }
     let mut next = 0;
     while next < program.instances.len() {
         let id = program.instances[next];
-        let body = db.mir_body(id);
         next += 1;
-        let file = db.instances.get(id).owner().map(|def| db.def(def).file);
-        let mut found: Vec<(InstanceId, Span)> = Vec::new();
-        for info in types::reflected(&body) {
-            if !program.infos.contains(&info) {
-                program.infos.push(info);
+        // An instance whose move check fails is reported, and what it uses
+        // is not collected: it never runs. One that holds an error is walked
+        // for its uses alone, so a use that made a broken instance is shown;
+        // the error stops the compile before code is generated.
+        let body = match db.checked_body(id) {
+            Ok(body) => body,
+            Err(Unchecked { erroneous: Some(body), .. }) => body,
+            Err(unchecked) => {
+                for error in unchecked.errors.iter() {
+                    if !program.diagnostics.contains(error) {
+                        program.diagnostics.push(error.clone());
+                    }
+                }
+                continue;
             }
-        }
+        };
+        let file = db.instances.get(id).owner().map(|def| db.def(def).file);
+        let generic = !db.instances.get(id).args.is_empty();
+        let start = if generic { starts.get(&id).copied() } else { None };
+        let origin = start.and_then(|start| start.at);
+        let mut found: Vec<(InstanceId, Span)> = Vec::new();
+        // A description is reported where its body's chain starts, or, in
+        // code without generic arguments, where it is asked for.
+        let mut describe = |db: &mut Db, info: (TyId, Viewer), span: Span, program: &mut Program| {
+            if !infos.insert(info) {
+                return;
+            }
+            program.infos.push(info);
+            if let Some(past) = crate::reflect::past_limit(db, info.0, info.1) {
+                let kind = past.error(db, info.0);
+                let diagnostic = match origin.or(file.map(|file| (file, span))) {
+                    Some((file, span)) => Diagnostic::sema(file, span, kind),
+                    None => Diagnostic::internal(None, "a description is needed by no use"),
+                };
+                if !program.diagnostics.contains(&diagnostic) {
+                    program.diagnostics.push(diagnostic);
+                }
+            }
+        };
         for block in &body.blocks {
             for (stmt, &span) in block.stmts.iter().zip(&block.spans) {
                 let Stmt::Assign(place, value) = stmt else { continue };
+                for info in types::reflected_in(value) {
+                    describe(db, info, span, &mut program);
+                }
                 for used in types::rvalue_instances(value) {
                     found.push((used, span));
                 }
@@ -118,11 +168,12 @@ pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
                             match *word {
                                 Word::Method(method) => found.push((method, span)),
                                 Word::Super(sup) => pending.push(sup),
+                                // Kept as an internal error, which stops the
+                                // compile.
+                                Word::Unresolved => {}
                             }
                         }
-                        if !program.infos.contains(&(ty, Viewer::Everywhere)) {
-                            program.infos.push((ty, Viewer::Everywhere));
-                        }
+                        describe(db, (ty, Viewer::Everywhere), span, &mut program);
                         slot.insert(program.vtables.len());
                         program.vtables.push(table);
                     }
@@ -131,7 +182,22 @@ pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
         }
         for (used, span) in found {
             let at = file.map(|file| (file, span));
-            if !is_foreign(db, used) && seen.insert(used, ()).is_none() && accept(db, used, at, &mut program) {
+            let from = origin.or(at);
+            if is_foreign(db, used) || seen.insert(used, ()).is_some() {
+                continue;
+            }
+            let used_start = match start {
+                Some(start) => {
+                    parents.insert(used, id);
+                    start
+                }
+                None => Start { at, depth: arg_depth(db, used) },
+            };
+            starts.insert(used, used_start);
+            if grows_past_limits(db, used, used_start, &parents, &mut program) {
+                continue;
+            }
+            if accept(db, used, at, from, &mut program) {
                 program.instances.push(used);
             }
         }
@@ -139,34 +205,77 @@ pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
     program
 }
 
-/// How deeply the types of one instance's arguments may nest. Deeper ones
-/// come from generic code that uses itself with a larger type, as `f<T>`
-/// calling `f<&T>` does, whose instances never end.
-const ARG_DEPTH_LIMIT: usize = 64;
+/// How much deeper than those of its chain's first instance the types of
+/// an instance's arguments may nest (spec 12.8).
+pub const DEPTH_LIMIT: usize = 64;
+
+/// How many times an instance may be nested in instances of its own item
+/// along its chain (spec 12.8).
+pub const CHAIN_LIMIT: usize = 512;
+
+/// The chain a generic instance belongs to: the use in code without
+/// generic arguments that started it, and how deeply the argument types of
+/// the instance made there nest.
+#[derive(Clone, Copy, Debug)]
+struct Start {
+    at: Option<(FileId, Span)>,
+    depth: usize,
+}
+
+/// Whether the instance `id`, of the chain `start`, passes the limits on
+/// generic growth; if so, it is reported at the use that started the chain.
+/// `parents` holds the generic instance that first used each one.
+fn grows_past_limits(
+    db: &mut Db,
+    id: InstanceId,
+    start: Start,
+    parents: &IdMap<InstanceId, InstanceId>,
+    program: &mut Program,
+) -> bool {
+    let owner = db.instances.get(id).owner();
+    let deeper = arg_depth(db, id) > (start.depth + DEPTH_LIMIT);
+    if !deeper {
+        let mut nested = 0;
+        let mut at = id;
+        while let Some(&parent) = parents.get(&at) {
+            if (owner.is_some()) && (db.instances.get(parent).owner() == owner) {
+                nested += 1;
+            }
+            at = parent;
+        }
+        if nested <= CHAIN_LIMIT {
+            return false;
+        }
+    }
+    let name = owner
+        .map(|def| crate::sema::display::def_name(db, def))
+        .unwrap_or_default();
+    let kind = match deeper {
+        true => SemaErrorKind::EndlessInstances { name, limit: DEPTH_LIMIT },
+        false => SemaErrorKind::EndlessInstanceChain { name, limit: CHAIN_LIMIT },
+    };
+    let diagnostic = match start.at {
+        Some((file, span)) => Diagnostic::sema(file, span, kind),
+        None => Diagnostic::internal(None, "a chain of generic instances starts at no use"),
+    };
+    if !program.diagnostics.contains(&diagnostic) {
+        program.diagnostics.push(diagnostic);
+    }
+    true
+}
 
 /// Whether the instance `id`, made by the use at `at`, can be lowered. Its
-/// problems, if any, go to the program's diagnostics.
-fn accept(db: &mut Db, id: InstanceId, at: Option<(FileId, Span)>, program: &mut Program) -> bool {
-    if let Some((file, span)) = at
-        && arg_depth(db, id) > ARG_DEPTH_LIMIT
-    {
-        let name = db
-            .instances
-            .get(id)
-            .owner()
-            .map(|def| crate::sema::display::def_name(db, def))
-            .unwrap_or_default();
-        let diagnostic = Diagnostic::sema(
-            file,
-            span,
-            SemaErrorKind::EndlessInstances { name, limit: ARG_DEPTH_LIMIT },
-        );
-        if !program.diagnostics.contains(&diagnostic) {
-            program.diagnostics.push(diagnostic);
-        }
-        return false;
-    }
-    let problems = instance::check(db, id, at);
+/// problems, if any, go to the program's diagnostics: a failed `where` at
+/// `origin`, the use in code without generic arguments that gave the
+/// instance its arguments, and the rest at `at`.
+fn accept(
+    db: &mut Db,
+    id: InstanceId,
+    at: Option<(FileId, Span)>,
+    origin: Option<(FileId, Span)>,
+    program: &mut Program,
+) -> bool {
+    let problems = instance::check(db, id, origin);
     let mut add = |diagnostic: Diagnostic| {
         if !program.diagnostics.contains(&diagnostic) {
             program.diagnostics.push(diagnostic);
@@ -201,10 +310,7 @@ pub fn roots(db: &mut Db, package: PackageId) -> Vec<InstanceId> {
         let kind = db.def(def).kind;
         let is_root = (kind == DefKind::Fn) && has_body(db, def) && items::identity_args(db, def).is_empty();
         if is_root {
-            roots.push(
-                db.instances
-                    .intern(Instance { item: Item::Def(def), args: List::EMPTY }),
-            );
+            roots.push(db.instances.intern(Instance::plain(def)));
         }
     }
     roots
@@ -214,36 +320,13 @@ pub fn roots(db: &mut Db, package: PackageId) -> Vec<InstanceId> {
 /// 2 for `&int`.
 fn arg_depth(db: &mut Db, id: InstanceId) -> usize {
     let args = db.instances.get(id).args;
-    let mut depth = Depth { types: &mut db.types, current: 0, deepest: 0 };
-    for i in 0..args.len() {
-        if let Arg::Ty(ty) = depth.types.at(args, i) {
-            depth.fold_ty(ty);
-        }
-    }
-    depth.deepest
-}
-
-/// The fold that measures how deeply a type nests. It never goes deeper
-/// than an accepted instance's types plus the one level a use adds.
-struct Depth<'t> {
-    types: &'t mut Types,
-    current: usize,
-    deepest: usize,
-}
-
-impl Fold for Depth<'_> {
-    fn types(&mut self) -> &mut Types {
-        self.types
-    }
-
-    fn fold_ty(&mut self, ty: TyId) -> TyId {
-        self.current += 1;
-        self.deepest = self.deepest.max(self.current);
-        let kind = self.types.kind(ty);
-        fold_kind(kind, self);
-        self.current -= 1;
-        ty
-    }
+    (0..args.len())
+        .filter_map(|i| match db.types.at(args, i) {
+            Arg::Ty(ty) => Some(db.types.nesting(ty)),
+            Arg::Value(_) => None,
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// What a reference type points at.
@@ -262,7 +345,7 @@ fn operand_bases(value: &Rvalue) -> Vec<Base> {
         Rvalue::Use(o) | Rvalue::Unary(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Coerce(_, o, _) => operands.push(o),
         Rvalue::Repeat(o, _) | Rvalue::Variant { payload: o, .. } => operands.push(o),
         Rvalue::Binary(_, a, b) | Rvalue::Overflows(_, a, b) => operands.extend([a, b]),
-        Rvalue::Aggregate(_, os) | Rvalue::Intrinsic(_, os) => operands.extend(os.iter()),
+        Rvalue::Aggregate(_, os) | Rvalue::Intrinsic(_, os) | Rvalue::Abstract(os) => operands.extend(os.iter()),
         Rvalue::Call(callee, os) => {
             if let Callee::Value(o) | Callee::Dynamic { object: o, .. } = callee {
                 operands.push(o);
@@ -298,11 +381,15 @@ pub fn is_foreign(db: &mut Db, id: InstanceId) -> bool {
     foreign(db, id).is_some()
 }
 
-fn has_body(db: &mut Db, def: DefId) -> bool {
+/// Whether the function or constant `def` is written with a body: a
+/// function's block, or a constant's value.
+pub(crate) fn has_body(db: &mut Db, def: DefId) -> bool {
     let data = db.def(def).clone();
+    let Some(item) = data.item else { return false };
     let parsed = db.file_ast(data.file);
-    match &parsed.ast[data.item.expect("functions are items")].kind {
+    match &parsed.ast[item].kind {
         crate::syntax::ast::ItemKind::Fn(decl) => decl.body.is_some(),
+        crate::syntax::ast::ItemKind::Const(decl) => decl.value.is_some(),
         _ => false,
     }
 }

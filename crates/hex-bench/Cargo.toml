@@ -1,0 +1,13 @@
+[package]
+name = "hex-bench"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "hex-bench"
+path = "src/main.rs"
+
+[dependencies]
+hex-lang = { path = "../hex-lang" }
+hex-link = { path = "../hex-link" }
+hex-runtime = { path = "../hex-runtime" }

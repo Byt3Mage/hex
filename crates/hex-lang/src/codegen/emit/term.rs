@@ -53,7 +53,7 @@ impl FnGen<'_, '_> {
                 self.switch(reg, &cases, otherwise);
                 self.goto(otherwise, next);
             }
-            Terminator::Return => self.ret(),
+            Terminator::Return => self.ret(next),
             Terminator::Trap(trap) => {
                 let code = self.reg();
                 self.asm.op(hex_vm::loadi(code, i64::from(trap.code())));
@@ -95,8 +95,9 @@ impl FnGen<'_, '_> {
         }
     }
 
-    /// Moves the result into registers 0 on and jumps to the exit.
-    fn ret(&mut self) {
+    /// Moves the result into registers 0 on and jumps to the exit, which
+    /// the last block falls into, `next` being `None` there.
+    fn ret(&mut self, next: Option<Label>) {
         if let Pass::Regs(width) = self.frame.abi.ret {
             let ty = self.body.local(Local::RETURN).ty;
             let from = self.local_loc(Local::RETURN);
@@ -111,7 +112,9 @@ impl FnGen<'_, '_> {
                 }
             }
         }
-        let exit = self.exit_label();
-        self.asm.jmp(exit);
+        if next.is_some() {
+            let exit = self.exit_label();
+            self.asm.jmp(exit);
+        }
     }
 }

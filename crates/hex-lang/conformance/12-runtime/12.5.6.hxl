@@ -1,0 +1,4 @@
+//# case: slice and str references are an address and a length
+//# expect: output
+//> 16 16 16
+pub fn main() { @println("{@sizeof(&[u8])} {@sizeof(&mut [int])} {@sizeof(&str)}"); }

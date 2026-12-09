@@ -1,5 +1,5 @@
 //! Inlining and reference forwarding (spec 12.7): the form of a body the
-//! VM back end compiles. The interpreter runs bodies as lowered, so
+//! VM back end compiles, which `optimize` then simplifies. The interpreter runs bodies as lowered, so
 //! comparing the two also checks this pass.
 //!
 //! **Inlining.** A call of a known function is replaced by the callee's
@@ -32,22 +32,34 @@ use std::rc::Rc;
 
 use super::{
     body::{Block, BlockId, Body, Local, LocalDecl, LocalKind},
-    instance::{InstanceId, Item},
+    instance::{self, InstanceId, Item},
     mono::is_foreign,
     operand::Operand,
     place::{Base, Place, Proj},
     stmt::{Callee, Rvalue, Stmt, Terminator},
     visit,
 };
-use crate::{db::Db, syntax::span::Span};
+use crate::{db::Db, diagnostics::Diagnostic, syntax::span::Span};
 
 /// The most statements a leaf may have, over all its blocks.
 pub const LIMIT: usize = 12;
 
-/// The body of `id` with its calls of leaves inlined and its references
-/// forwarded. Computed by `Db::inlined_body`.
+/// The body of `id` with its calls of leaves inlined, its references
+/// forwarded, and the result optimized. Computed by `Db::inlined_body`.
 pub fn inlined_body(db: &mut Db, id: InstanceId) -> Body {
-    let mut body = (*db.mir_body(id)).clone();
+    let mut body = match db.checked_body(id) {
+        Ok(body) => (*body).clone(),
+        // Code generation is asked only for instances that passed their
+        // checks (`mono::collect`); one that failed must not run.
+        Err(_unchecked) => {
+            let at = instance::item_at(db, db.instances.get(id).item);
+            let reported = db.internal_error(Diagnostic::internal(
+                at,
+                "code generation reached a body that failed its checks",
+            ));
+            return Body::broken(db, id, reported);
+        }
+    };
     // Blocks a splice adds are visited too: the callee's hold no call,
     // and the block after them holds the rest of the split one.
     let mut index = 0;
@@ -66,6 +78,7 @@ pub fn inlined_body(db: &mut Db, id: InstanceId) -> Body {
                 at += 1;
                 continue;
             };
+            // A callee that must not run makes its caller one too.
             let span = body.blocks[index].spans[at];
             if leaf.blocks.len() > 1 {
                 // The rest of this block is now the block after the callee's.
@@ -77,6 +90,7 @@ pub fn inlined_body(db: &mut Db, id: InstanceId) -> Body {
         index += 1;
     }
     forward(&mut body);
+    super::optimize::run(db, &mut body);
     body
 }
 
@@ -88,6 +102,10 @@ fn leaf(db: &mut Db, caller: InstanceId, callee: InstanceId) -> Option<Rc<Body>>
         return None;
     }
     let body = db.try_inlined_body(callee)?;
+    // A broken body is never compiled, so the call of it is kept.
+    if body.broken.is_some() {
+        return None;
+    }
     let stmts: usize = body.blocks.iter().map(|block| block.stmts.len()).sum();
     let calls = body
         .blocks
@@ -108,8 +126,7 @@ fn loops(body: &Body) -> bool {
     let mut path = vec![(BlockId::ENTRY, 0)];
     state[0] = 1;
     while let Some((block, done)) = path.pop() {
-        let successors = body.block(block).terminator().successors();
-        let Some(&next) = successors.get(done) else {
+        let Some(next) = body.block(block).terminator().successors().nth(done) else {
             state[block.index()] = 2;
             continue;
         };

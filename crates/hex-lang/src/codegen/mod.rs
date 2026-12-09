@@ -1,12 +1,14 @@
-//! The hex back end: one package's MIR becomes one hex-vm module.
+//! The hex back end: one package's MIR becomes one hex-vm module, in a
+//! `hex_link::Unit` with the shapes its code allocates with.
 //!
 //! `compile` finds what the package needs (`mir::mono`), then compiles
 //! function by function from the package's exports, each function asking
 //! for the ones it calls. What a package uses from elsewhere is compiled
 //! into its own module, except for the functions a library or the runtime
 //! supplies, and another user package's exports (`exports`). A
-//! `#[native]` function is imported from the module `native` under its
-//! declared name, and another package's export from that package's module.
+//! `#[native]` function is imported from the module of natives
+//! (`hex_link::NATIVE`) under its path, and another package's export from
+//! that package's module.
 //! A call of a `#[syscall]` function is a `SYSCALL` naming an entry of the
 //! module's syscall table, which holds the declared name; as a function
 //! value it is a small function that makes the syscall. Both are linked by
@@ -14,10 +16,13 @@
 //! write barriers are natives too, and its collection a syscall, which
 //! `core` declares and the compiler calls (`Gen::core_fn`).
 //!
+//! A unit's shapes are its own: the package's code numbers them from 0, as
+//! `Shapes` interns them, and the linker merges every unit's into one
+//! table, rewriting each shape id the code loads (`asm::Asm::shape`).
+//!
 //! Modules:
 //!
-//! - `asm`: instructions, labels and jumps.
-//! - `module`: `ModuleBuf`, the module being built.
+//! - `asm`: instructions, labels, jumps and shape loads.
 //! - `repr`: how a value is spread across registers.
 //! - `abi`: how arguments and results are passed.
 //! - `liveness`: live intervals and linear-scan register assignment.
@@ -41,31 +46,24 @@ pub mod frame;
 pub mod hash;
 pub mod helpers;
 pub mod liveness;
-pub mod module;
 pub mod repr;
 pub mod tables;
 
 #[cfg(test)]
-mod library_type_tests;
-#[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
+use crate::fx::HashMap;
+
+use hex_link::{ExportBuf, ImportBuf, ModuleBuf, NATIVE, SyscallBuf, Unit};
 use hex_vm::{FnType, Function, FunctionId, HandlerSpan, ImportId, SyscallId};
 
-use self::{
-    abi::Abi,
-    data::StaticKey,
-    errors::CodegenErrorKind,
-    helpers::Helper,
-    module::{ExportBuf, ImportBuf, ModuleBuf, SyscallBuf},
-    repr::Reprs,
-};
+use self::{abi::Abi, asm::Asm, data::StaticKey, errors::CodegenErrorKind, helpers::Helper, repr::Reprs};
 use crate::{
     db::Db,
     diagnostics::Diagnostic,
-    layout::shape::Shapes,
+    layout::shape::{SHAPE_LIMIT, ShapeId, Shapes, TooManyShapes},
     mir::{
         InstanceId, Item,
         instance::{self, Instance},
@@ -73,7 +71,7 @@ use crate::{
     },
     reflect::Reflection,
     resolve::{DefId, DefKind, PackageId},
-    sema::{items, tables::attributes::ForeignKind, ty::List},
+    sema::{items, tables::attributes::ForeignKind, ty::TyId},
     source::FileId,
     syntax::span::Span,
 };
@@ -92,39 +90,66 @@ pub enum Callable {
     Syscall(InstanceId),
 }
 
-/// Compiles `package` into a module named after it. `shapes` is shared by
-/// every package of a program, so shape ids agree across its modules.
-pub fn compile(db: &mut Db, package: PackageId, shapes: &mut Shapes) -> Result<ModuleBuf, Vec<Diagnostic>> {
+/// Compiles `package` into a unit whose module is named after it.
+pub fn compile(db: &mut Db, package: PackageId) -> Result<Unit, Vec<Diagnostic>> {
     let roots = mono::roots(db, package);
     let program = mono::collect(db, &roots);
     if !program.diagnostics.is_empty() {
         return Err(program.diagnostics);
     }
     let name = db.name(db.package(package).name).to_string();
-    let mut g = Gen::new(db, shapes, package, name);
+    let mut g = Gen::new(db, package, name);
     for (def, name) in exports::exports(g.db, package) {
-        let root = g.db.instances.intern(Instance {
-            item: Item::Def(def),
-            args: crate::sema::ty::List::EMPTY,
-        });
+        let root = g.db.instances.intern(Instance::plain(def));
         let function = g.function(root);
         let (params, ret) = instance::signature(g.db, root);
         let sig = hash::signature_tag(g.db, &params, ret);
         g.module.exports.push(ExportBuf { name, function, sig });
     }
     g.drain();
-    match g.diagnostics.is_empty() {
-        true => Ok(g.module),
-        false => Err(g.diagnostics),
+    if !g.diagnostics.is_empty() {
+        return Err(g.diagnostics);
     }
+    // Code generation may compute constants and type functions for the
+    // first time; anything reported while it ran stops the compile.
+    if !g.db.reported().is_empty() {
+        return Err(g.db.reported().to_vec());
+    }
+    let resources = resources(g.db, package);
+    let mut type_ids: Vec<(u64, String)> = g.type_ids.into_values().collect();
+    type_ids.sort();
+    Ok(Unit {
+        module: g.module,
+        shapes: g.shapes.into_list(),
+        shape_sites: g.shape_sites,
+        resources,
+        type_ids,
+    })
+}
+
+/// The path of every `#[resource]` struct `package` declares.
+fn resources(db: &mut Db, package: PackageId) -> Vec<String> {
+    let defs = db.package_items(package).defs.clone();
+    let mut out = Vec::new();
+    for def in defs {
+        if (db.def(def).kind == DefKind::Struct) && db.adt(def).attrs.resource {
+            out.push(items::path(db, def));
+        }
+    }
+    out
 }
 
 /// The module being built, and everything shared by its functions.
 pub struct Gen<'a> {
     pub db: &'a mut Db,
-    pub shapes: &'a mut Shapes,
+    /// The shapes the unit's code allocates with, by the unit's own ids.
+    pub shapes: Shapes,
     pub reprs: Reprs,
     pub module: ModuleBuf,
+    /// The module address of each shape id the code loads.
+    shape_sites: Vec<u32>,
+    /// The type id of each type the code names one for, with its ABI name.
+    type_ids: HashMap<TyId, (u64, String)>,
     pub reflection: Reflection,
     package: PackageId,
     functions: HashMap<Callable, FunctionId>,
@@ -142,20 +167,22 @@ pub struct Gen<'a> {
 }
 
 impl<'a> Gen<'a> {
-    fn new(db: &'a mut Db, shapes: &'a mut Shapes, package: PackageId, name: String) -> Gen<'a> {
+    fn new(db: &'a mut Db, package: PackageId, name: String) -> Gen<'a> {
         Gen {
             db,
-            shapes,
+            shapes: Shapes::default(),
             reprs: Reprs::default(),
             module: ModuleBuf { name, ..ModuleBuf::default() },
+            shape_sites: Vec::new(),
+            type_ids: HashMap::default(),
             reflection: Reflection::default(),
             package,
-            functions: HashMap::new(),
-            imports: HashMap::new(),
-            syscalls: HashMap::new(),
-            exports: HashMap::new(),
+            functions: HashMap::default(),
+            imports: HashMap::default(),
+            syscalls: HashMap::default(),
+            exports: HashMap::default(),
             queue: VecDeque::new(),
-            placed: HashMap::new(),
+            placed: HashMap::default(),
             diagnostics: Vec::new(),
         }
     }
@@ -243,16 +270,10 @@ impl<'a> Gen<'a> {
         function
     }
 
-    /// The instance of the function `core` binds at its root as `name`,
-    /// such as the runtime's `gc_alloc`, which the compiler calls itself.
-    pub fn core_fn(&mut self, name: &str) -> InstanceId {
-        let def = self
-            .db
-            .core_root(name)
-            .expect("`core` binds the functions the compiler calls");
-        self.db
-            .instances
-            .intern(Instance { item: Item::Def(def), args: List::EMPTY })
+    /// The instance of the function `def` of `core`, such as the
+    /// runtime's `gc_alloc`, which the compiler calls itself (see `lang`).
+    pub fn core_fn(&mut self, def: DefId) -> InstanceId {
+        self.db.instances.intern(Instance::plain(def))
     }
 
     /// The entry of the module's syscall table that runs instance `id`, if
@@ -281,6 +302,23 @@ impl<'a> Gen<'a> {
     }
 
     /// Fills in a function's table entry once its code is written.
+    /// The type id of `ty`, noted with its ABI name for the unit's table.
+    pub fn type_id(&mut self, ty: TyId) -> u64 {
+        if let Some(&(id, _)) = self.type_ids.get(&ty) {
+            return id;
+        }
+        let id = hash::type_id(self.db, ty);
+        self.type_ids.insert(ty, (id, hash::abi_name(self.db, ty)));
+        id
+    }
+
+    /// Adds a finished function's code to the module's.
+    pub fn append(&mut self, asm: Asm) {
+        let assembled = asm.finish();
+        self.module.instructions.extend(assembled.code);
+        self.shape_sites.extend(assembled.shape_sites);
+    }
+
     pub fn define(&mut self, id: FunctionId, entry_pc: usize, nreg: u8) {
         let function = &mut self.module.functions[usize::from(id)];
         function.ty = FnType::Hxvm { entry_pc };
@@ -343,7 +381,7 @@ impl<'a> Gen<'a> {
             let (params, ret) = (self.db.fn_sig(def).params.clone(), self.db.fn_sig(def).ret);
             let sig = hash::signature_tag(self.db, &params, ret);
             return Some(ImportBuf {
-                module: hex_runtime::library::NATIVE_MODULE.to_string(),
+                module: NATIVE.to_string(),
                 name: items::path(self.db, def),
                 sig,
             });
@@ -376,6 +414,34 @@ impl<'a> Gen<'a> {
         let function = instance::show(self.db, instance);
         self.diagnostics
             .push(Diagnostic::codegen(at, CodegenErrorKind::FrameTooLarge { function }));
+    }
+
+    /// Keeps an internal error with the database (`Db::internal_error`):
+    /// a state code generation believes cannot happen. The compile stops
+    /// with it, so nothing is written for the code that met it.
+    pub fn internal_error(&mut self, what: &'static str) {
+        let _ = self.db.internal_error(Diagnostic::internal(None, what));
+    }
+
+    /// The shape of `@alloc`'s object for `ty` (`array: false`), or of a
+    /// buffer of `ty` elements (`array: true`). When the unit's table is
+    /// full, that is reported once, the unit is not written, and the leaf
+    /// shape stands in for the code that follows, which is never used.
+    pub fn shape(&mut self, ty: TyId, array: bool) -> ShapeId {
+        let found = match array {
+            false => self.shapes.of(self.db, ty),
+            true => self.shapes.array_of(self.db, ty),
+        };
+        match found {
+            Ok(id) => id,
+            Err(TooManyShapes) => {
+                let error = Diagnostic::codegen(None, CodegenErrorKind::TooManyShapes { limit: SHAPE_LIMIT });
+                if !self.diagnostics.contains(&error) {
+                    self.diagnostics.push(error);
+                }
+                ShapeId::LEAF
+            }
+        }
     }
 
     /// Reports that the function being written needs more registers than

@@ -1,0 +1,5 @@
+//# case: an array is N elements
+//# expect: output
+//> 6 2 0 48
+struct P { a: u8, b: u64 }
+pub fn main() { @println("{@sizeof([u16; 3])} {@alignof([u16; 3])} {@sizeof([int; 0])} {@sizeof([P; 3])}"); }

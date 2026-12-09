@@ -55,7 +55,7 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         ExprKind::Index { base: lhs, index: rhs }
         | ExprKind::ArrayRepeat { elem: lhs, len: rhs }
         | ExprKind::Binary { lhs, rhs, .. }
-        | ExprKind::Is { lhs, rhs }
+        | ExprKind::Is { lhs, rhs, .. }
         | ExprKind::Cast { expr: lhs, ty: rhs }
         | ExprKind::Catch { lhs, handler: rhs, .. }
         | ExprKind::Assign { lhs, rhs }
@@ -155,8 +155,8 @@ mod tests {
     fn children(body: &str) -> Vec<String> {
         let src = format!("fn f() {{ {body} }}");
         let mut interner = Interner::new();
-        let tokens = tokenize(&src).expect("small source").tokens;
-        let out = parse(&src, &tokens, &mut interner);
+        let lexed = tokenize(&src).expect("small source");
+        let out = parse(&src, lexed, &mut interner);
         assert!(out.errors.is_empty(), "{:?}", out.errors);
         let ItemKind::Fn(decl) = &out.ast[out.ast.list(out.ast.root)[0]].kind else {
             panic!("not a function")

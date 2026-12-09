@@ -1,0 +1,39 @@
+//# case: List and String are Move
+//# expect: output
+//> false false
+pub fn main() {
+    let l = comptime { List(int) is type(Copy) };
+    let s = comptime { String is type(Copy) };
+    @println("{l} {s}");
+}
+
+//# case: references, function values, and raw pointers are Copy
+//# expect: output
+//> true true true true
+fn f(x: int): int { x }
+pub fn main() {
+    let l: List(int) = List::new();
+    let r = &l;
+    let g = f;
+    let a = comptime { @typeof(r) is type(Copy) };
+    let b = comptime { &mut List(int) is type(Copy) };
+    let c = comptime { @typeof(g) is type(Copy) };
+    let d = comptime { *raw List(int) is type(Copy) };
+    @println("{a} {b} {c} {d}");
+}
+
+//# case: a closure is Copy exactly when its captures are
+//# expect: output
+//> true false
+fn copyable<T>(x: &T): bool { comptime { T is type(Copy) } }
+pub fn main() {
+    let n = 1;
+    let s = String::new();
+    let a = || n + 1;
+    let b = || s.len();
+    @println("{copyable(&a)} {copyable(&b)}");
+}
+
+//# case: a List cannot be used after it moves
+//# expect: error 1:68 `a` is used after it was moved
+pub fn main() { let a: List(int) = List::new(); let b = a; let c = a; }

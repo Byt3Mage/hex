@@ -1,0 +1,4 @@
+//# case: reserve makes room for len + n
+//# expect: output
+//> 2 20 20
+pub fn main() { var v: List(int) = List::from([1, 2]); v.reserve(18); let c = v.capacity(); v.reserve(3); @println("{v.len()} {c} {v.capacity()}"); }

@@ -1,0 +1,8 @@
+//# case: x binds immutably and var x mutably
+//# expect: output
+//> 3 4
+pub fn main() { let v = match 3 { x => x }; let w = match 3 { var y => { y += 1; y } }; @println("{v} {w}"); }
+
+//# case: an immutable binding cannot be assigned
+//# expect: error 1:42 cannot assign to an immutable place; declare it with `var`
+pub fn main() { let w = match 3 { y => { y += 1; y } }; }

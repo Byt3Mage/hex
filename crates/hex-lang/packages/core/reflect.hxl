@@ -1,0 +1,70 @@
+// Reflection
+//
+// What `@typeinfo` returns. The compiler fills each field by its name, from
+// the table in `reflect/tables/facts.rs`; a field added here needs a row
+// there, and a variant needs a row in `reflect/tables/variants.rs`.
+
+/// One description per kind of type. A struct, tuple or closure is a
+/// `struct_type`, `List(T)` and `String` included.
+pub union TypeInfo {
+    pub primitive: Primitive,
+    pub struct_type: StructInfo,
+    pub union_type: UnionInfo,
+    pub enum_type: EnumInfo,
+    pub array_type: ArrayInfo,
+    pub slice_type: ElemInfo,
+    pub optional_type: ElemInfo,
+    pub ref_type: RefInfo,
+    pub raw_type: ElemInfo,
+    pub fn_type: FnInfo,
+    pub any_type: AnyInfo,
+    pub str_type: void,
+    pub type_type: void,
+}
+
+/// The primitive types other than `str`.
+pub enum Primitive { Bool, Char, Void, Never, I8, I16, I32, I64, U8, U16, U32, U64, F32, F64 }
+
+/// A struct, tuple or closure: its fields in declaration order.
+pub struct StructInfo { pub name: &str, pub kind: StructKind, pub size: int, pub align: int, pub fields: &[Field] }
+
+/// What a `StructInfo` describes: a declared struct, an anonymous struct
+/// with named fields, a tuple, or a closure, whose fields are what it
+/// captures.
+pub enum StructKind { Named, Anonymous, Tuple, Closure }
+
+/// A union: each variant is a field, all at the payload's offset.
+pub struct UnionInfo {
+    pub name: &str,
+    pub kind: UnionKind,
+    pub size: int,
+    pub align: int,
+    pub tag_offset: int,
+    pub payload_offset: int,
+    pub fields: &[Field],
+}
+
+/// What a `UnionInfo` describes: a declared union, or an anonymous one.
+pub enum UnionKind { Named, Anonymous }
+
+/// A field of a struct or a variant of a union. A tuple's fields are named
+/// by their positions.
+pub struct Field { pub name: &str, pub ty: &TypeInfo, pub offset: int }
+
+/// A plain enum: its backing type and its variants.
+pub struct EnumInfo { pub name: &str, pub backing: &TypeInfo, pub variants: &[EnumVariant] }
+
+pub struct EnumVariant { pub name: &str, pub value: i64 }
+
+/// `[T; N]`: `len` values of `elem`, `stride` bytes apart.
+pub struct ArrayInfo { pub elem: &TypeInfo, pub len: int, pub stride: int }
+
+/// The one type inside a slice, an optional or a raw pointer.
+pub struct ElemInfo { pub elem: &TypeInfo }
+
+pub struct RefInfo { pub to: &TypeInfo, pub mutable: bool }
+
+pub struct FnInfo { pub params: &[&TypeInfo], pub ret: &TypeInfo }
+
+/// `any(..)`: the names of its traits.
+pub struct AnyInfo { pub traits: &[&str] }

@@ -1,0 +1,13 @@
+//# case: an empty impl of Move makes a type move-only
+//# expect: output
+//> 3
+struct Token { n: int }
+impl Move for Token {}
+fn take(t: Token): int { t.n }
+pub fn main() { let t = Token { n: 3 }; @println("{take(t)}"); }
+
+//# case: Move has no methods
+//# expect: error 2:26 `m` is not a member of trait `Move`
+struct Token {}
+impl Move for Token { fn m(x: &Self) {} }
+pub fn main() {}

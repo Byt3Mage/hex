@@ -1,0 +1,4 @@
+//# case: assignment replaces the old value and runs nothing
+//# expect: output
+//> 0
+pub fn main() { var l: List(int) = List::new(); l.push(1); let r = &l; l = List::new(); @println("{l.len()}"); }

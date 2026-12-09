@@ -1,0 +1,9 @@
+//# case: truncate keeps the first n bytes, and clear none
+//# expect: output
+//> hé 3 0 true
+pub fn main() { var s = String::from("héllo"); s.truncate(3); @print("{s} {s.len()} "); s.clear(); let empty = s.as_str() == ""; @println("{s.len()} {empty}"); }
+
+//# case: truncate past the length does nothing
+//# expect: output
+//> ab
+pub fn main() { var s = String::from("ab"); s.truncate(5); @println("{s}"); }

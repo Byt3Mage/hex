@@ -1,0 +1,12 @@
+//# case: and, or, and not take bool, and or on an optional is the default
+//# expect: output
+//> true 3 4
+pub fn main() { let o: ?int = null; let p: ?int = 4; @println("{not false and (true or false)} {o or 3} {p or 3}"); }
+
+//# case: and needs bool operands
+//# expect: error 1:25 expected `bool`, found `{integer}`
+pub fn main() { let a = 1 and true; }
+
+//# case: a left operand of unknown type asks for an annotation
+//# expect: error 1:29 cannot infer a type here; add a type annotation
+pub fn main() { let f = |x| x or true; }

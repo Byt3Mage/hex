@@ -1,0 +1,19 @@
+//# case: growth doubles, from at least 4
+//# expect: output
+//> 4 4 8 16
+pub fn main() {
+    var v: List(int) = List::new();
+    v.push(0);
+    let a = v.capacity();
+    for i in 0..3 { v.push(i); }
+    let b = v.capacity();
+    v.push(9);
+    let c = v.capacity();
+    for i in 0..8 { v.push(i); }
+    @println("{a} {b} {c} {v.capacity()}");
+}
+
+//# case: growth takes the length needed when that is larger
+//# expect: output
+//> 3 13
+pub fn main() { var v: List(int) = List::from([1, 2, 3]); let a = v.capacity(); var o: List(int) = List::filled(10, 0); v.append(&mut o); @println("{a} {v.capacity()}"); }

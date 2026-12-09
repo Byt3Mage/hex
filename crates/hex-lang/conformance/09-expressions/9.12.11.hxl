@@ -1,0 +1,10 @@
+//# case: field shorthand binds, var binds mutably, and field: p matches
+//# expect: output
+//> 1 3 yes
+struct V { x: int, y: int }
+pub fn main() {
+    let V { x, var y } = V { x: 1, y: 2 };
+    y += 1;
+    let z = match (V { x: 0, y: 7 }) { V { x: 0, y: 7 } => "yes", _ => "no" };
+    @println("{x} {y} {z}");
+}

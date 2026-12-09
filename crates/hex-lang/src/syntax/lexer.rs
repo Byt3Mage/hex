@@ -1,10 +1,13 @@
 //! Source text to tokens. The whole file is tokenized up front into a
 //! `Vec<Token>` ending in exactly one `Eof`; each token is a kind and a byte
-//! span, and the parser reads literal values back from the source text.
+//! span. A literal's value is decoded in the same pass that checks it, so
+//! its rules live here alone, and kept in `LexOutput::literals`.
 //! Lexing never stops: an invalid character, literal or comment becomes an
 //! `Error` token plus a `LexError`.
 
 use thiserror::Error;
+
+use crate::fx::HashMap;
 
 use super::{
     span::Span,
@@ -30,10 +33,14 @@ pub enum LexErrorKind {
     CharTooLong,
     #[error("invalid escape sequence")]
     InvalidEscape,
+    #[error("`\\x` escapes take exactly two hex digits")]
+    HexEscapeDigits,
     #[error("`\\x` escapes must be at most 0x7F")]
     HexEscapeOutOfRange,
     #[error("invalid unicode escape; expected `\\u{{...}}` with 1 to 6 hex digits")]
     InvalidUnicodeEscape,
+    #[error("`\\u{{...}}` escapes must name a Unicode scalar value")]
+    UnicodeEscapeNotScalar,
     #[error("invalid digit for a base-{base} literal")]
     InvalidDigit { base: u32 },
     #[error("base-{base} literal has no digits")]
@@ -42,6 +49,13 @@ pub enum LexErrorKind {
     MissingExponentDigits,
     #[error("numeric literals cannot have a suffix")]
     InvalidNumberSuffix,
+    #[error("integer literal is too large; the largest is 18446744073709551615")]
+    IntTooLarge,
+    #[error("float literal is too large for any float type")]
+    FloatTooLarge,
+    /// A state the lexer believes cannot happen (see `diagnostics`).
+    #[error("internal compiler error: {what}")]
+    Internal { what: &'static str },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -63,7 +77,20 @@ pub struct SourceTooLarge {
 #[derive(Clone, Debug, Default)]
 pub struct LexOutput {
     pub tokens: Vec<Token>,
+    /// The value of every integer, float, string and character token, by
+    /// the offset its token starts at.
+    pub literals: HashMap<u32, LitValue>,
     pub errors: Vec<LexError>,
+}
+
+/// The value of a literal token, decoded as it is read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LitValue {
+    Int(u64),
+    Float(f64),
+    /// The string with its escapes resolved.
+    Str(Box<str>),
+    Char(char),
 }
 
 pub fn tokenize(src: &str) -> Result<LexOutput, SourceTooLarge> {
@@ -76,10 +103,37 @@ pub fn tokenize(src: &str) -> Result<LexOutput, SourceTooLarge> {
         bytes: src.as_bytes(),
         pos: start,
         tokens: Vec::with_capacity((src.len() / 4) + 1),
+        literals: HashMap::default(),
         errors: Vec::new(),
     };
     lexer.run();
-    Ok(LexOutput { tokens: lexer.tokens, errors: lexer.errors })
+    Ok(LexOutput {
+        tokens: lexer.tokens,
+        literals: lexer.literals,
+        errors: lexer.errors,
+    })
+}
+
+/// `text` with its escapes resolved, by the rules of a string literal's
+/// body, or `None` when it holds an invalid escape. For text taken from a
+/// literal already lexed, such as the runs of a format string.
+pub fn unescape(text: &str) -> Option<String> {
+    let mut lexer = Lexer {
+        src: text,
+        bytes: text.as_bytes(),
+        pos: 0,
+        tokens: Vec::new(),
+        literals: HashMap::default(),
+        errors: Vec::new(),
+    };
+    let mut out = String::with_capacity(text.len());
+    while let Some(byte) = lexer.peek() {
+        match byte {
+            b'\\' => out.push(lexer.lex_escape()?),
+            _ => out.extend(lexer.bump_char()),
+        }
+    }
+    lexer.errors.is_empty().then_some(out)
 }
 
 struct Lexer<'src> {
@@ -87,6 +141,7 @@ struct Lexer<'src> {
     bytes: &'src [u8],
     pos: usize,
     tokens: Vec<Token>,
+    literals: HashMap<u32, LitValue>,
     errors: Vec<LexError>,
 }
 
@@ -125,11 +180,12 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    /// Advances past one UTF-8 encoded character. `pos` must be on a char boundary.
-    fn bump_char(&mut self) {
-        if let Some(byte) = self.peek() {
-            self.pos += utf8_len(byte);
-        }
+    /// Advances past the character at `pos`, which is on a char boundary,
+    /// and gives it; `None` at the end.
+    fn bump_char(&mut self) -> Option<char> {
+        let c = self.src[self.pos..].chars().next()?;
+        self.pos += c.len_utf8();
+        Some(c)
     }
 
     fn token(&mut self, kind: TokenKind, start: usize) {
@@ -259,6 +315,7 @@ impl<'src> Lexer<'src> {
         let field_index = self.follows_dot(start);
         self.consume_decimal_digits();
         let mut kind = tt![int_lit];
+        let digits_end = self.pos;
 
         if !field_index {
             if (self.peek() == Some(b'.')) && matches!(self.peek_at(1), Some(b'0'..=b'9')) {
@@ -279,7 +336,58 @@ impl<'src> Lexer<'src> {
             self.error(LexErrorKind::InvalidNumberSuffix, start, self.pos);
             return tt![error];
         }
-        kind
+        match kind {
+            tt![int_lit] => self.int_value(start, start, digits_end, 10),
+            _ => self.float_value(start),
+        }
+    }
+
+    /// Records the value of the integer literal at `start`, whose digits in
+    /// `base` lie between `from` and `to`, underscores among them. One
+    /// past `u64::MAX` is reported (spec 2.3.1).
+    fn int_value(&mut self, start: usize, from: usize, to: usize, base: u32) -> TokenKind {
+        let mut value: u64 = 0;
+        for &byte in self.bytes[from..to].iter().filter(|&&b| b != b'_') {
+            let Some(digit) = char::from(byte).to_digit(base) else {
+                let what = "an integer literal the lexer accepted holds a digit outside its base";
+                self.error(LexErrorKind::Internal { what }, start, self.pos);
+                return tt![error];
+            };
+            match value
+                .checked_mul(u64::from(base))
+                .and_then(|v| v.checked_add(u64::from(digit)))
+            {
+                Some(next) => value = next,
+                None => {
+                    self.error(LexErrorKind::IntTooLarge, start, self.pos);
+                    return tt![error];
+                }
+            }
+        }
+        self.literals.insert(start as u32, LitValue::Int(value));
+        tt![int_lit]
+    }
+
+    /// Records the value of the float literal from `start` to the cursor,
+    /// read to the nearest `f64`. One too large for `f64` fits no float type
+    /// (spec 9.3.2), so it is reported.
+    fn float_value(&mut self, start: usize) -> TokenKind {
+        let digits: String = self.src[start..self.pos].chars().filter(|&c| c != '_').collect();
+        match digits.parse::<f64>() {
+            Ok(value) if value.is_finite() => {
+                self.literals.insert(start as u32, LitValue::Float(value));
+                tt![float_lit]
+            }
+            Ok(_) => {
+                self.error(LexErrorKind::FloatTooLarge, start, self.pos);
+                tt![error]
+            }
+            Err(_) => {
+                let what = "a float literal the lexer accepted does not read as a number";
+                self.error(LexErrorKind::Internal { what }, start, self.pos);
+                tt![error]
+            }
+        }
     }
 
     /// Rust-style exponent: `e` or `E`, an optional sign, then digits and
@@ -334,12 +442,13 @@ impl<'src> Lexer<'src> {
             self.error(LexErrorKind::MissingDigits { base }, start, self.pos);
             return tt![error];
         }
-        tt![int_lit]
+        self.int_value(start, start + 2, self.pos, base)
     }
 
     fn lex_string(&mut self) -> TokenKind {
         let start = self.pos;
         self.pos += 1;
+        let mut value = String::new();
         let mut ok = true;
         loop {
             match self.peek() {
@@ -351,21 +460,25 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                     break;
                 }
-                Some(b'\\') => {
-                    if !self.lex_escape() {
-                        ok = false;
-                    }
-                }
-                Some(_) => self.bump_char(),
+                Some(b'\\') => match self.lex_escape() {
+                    Some(c) => value.push(c),
+                    None => ok = false,
+                },
+                Some(_) => value.extend(self.bump_char()),
             }
         }
-        if ok { tt![str_lit] } else { tt![error] }
+        if !ok {
+            return tt![error];
+        }
+        self.literals.insert(start as u32, LitValue::Str(value.into()));
+        tt![str_lit]
     }
 
     fn lex_char(&mut self) -> TokenKind {
         let start = self.pos;
         self.pos += 1;
         let mut ok = true;
+        let mut value = None;
         let mut count: u32 = 0;
         loop {
             match self.peek() {
@@ -378,13 +491,14 @@ impl<'src> Lexer<'src> {
                     break;
                 }
                 Some(b'\\') => {
-                    if !self.lex_escape() {
-                        ok = false;
+                    match self.lex_escape() {
+                        Some(c) => value = Some(c),
+                        None => ok = false,
                     }
                     count += 1;
                 }
                 Some(_) => {
-                    self.bump_char();
+                    value = self.bump_char();
                     count += 1;
                 }
             }
@@ -397,64 +511,75 @@ impl<'src> Lexer<'src> {
             self.error(LexErrorKind::CharTooLong, start, self.pos);
             return tt![error];
         }
-        if ok { tt![char_lit] } else { tt![error] }
-    }
-
-    /// Validates one escape sequence starting at `\`. Returns `false` if it is
-    /// invalid; the diagnostic is already recorded unless input ended, in which
-    /// case the enclosing literal reports itself as unterminated.
-    fn lex_escape(&mut self) -> bool {
-        let start = self.pos;
-        self.pos += 1;
-        match self.peek() {
-            Some(b'n' | b'r' | b't' | b'0' | b'\\' | b'\'' | b'"') => {
-                self.pos += 1;
-                true
+        match (ok, value) {
+            (true, Some(c)) => {
+                self.literals.insert(start as u32, LitValue::Char(c));
+                tt![char_lit]
             }
-            Some(b'x') => {
-                self.pos += 1;
-                self.lex_hex_escape(start)
-            }
-            Some(b'u') => {
-                self.pos += 1;
-                self.lex_unicode_escape(start)
-            }
-            Some(_) => {
-                self.bump_char();
-                self.error(LexErrorKind::InvalidEscape, start, self.pos);
-                false
-            }
-            None => false,
+            _ => tt![error],
         }
     }
 
+    /// Reads one escape sequence starting at `\` and gives the character it
+    /// stands for, or `None` if it is invalid; the diagnostic is already
+    /// recorded unless input ended, in which case the enclosing literal
+    /// reports itself as unterminated.
+    fn lex_escape(&mut self) -> Option<char> {
+        let start = self.pos;
+        self.pos += 1;
+        let simple = match self.peek()? {
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'0' => '\0',
+            b'\\' => '\\',
+            b'\'' => '\'',
+            b'"' => '"',
+            b'x' => {
+                self.pos += 1;
+                return self.lex_hex_escape(start);
+            }
+            b'u' => {
+                self.pos += 1;
+                return self.lex_unicode_escape(start);
+            }
+            _ => {
+                self.bump_char();
+                self.error(LexErrorKind::InvalidEscape, start, self.pos);
+                return None;
+            }
+        };
+        self.pos += 1;
+        Some(simple)
+    }
+
     /// `\xHH` with exactly two hex digits and a value of at most 0x7F.
-    fn lex_hex_escape(&mut self, start: usize) -> bool {
+    fn lex_hex_escape(&mut self, start: usize) -> Option<char> {
         let mut value: u32 = 0;
         for _ in 0..2 {
-            match self.peek() {
-                Some(byte) if byte.is_ascii_hexdigit() => {
-                    value = (value * 16) + hex_value(byte);
+            match self.peek().and_then(|byte| char::from(byte).to_digit(16)) {
+                Some(digit) => {
+                    value = (value * 16) + digit;
                     self.pos += 1;
                 }
                 _ => {
-                    self.error(LexErrorKind::InvalidEscape, start, self.pos);
-                    return false;
+                    self.error(LexErrorKind::HexEscapeDigits, start, self.pos);
+                    return None;
                 }
             }
         }
         if value > 0x7F {
             self.error(LexErrorKind::HexEscapeOutOfRange, start, self.pos);
-            return false;
+            return None;
         }
-        true
+        char::from_u32(value)
     }
 
     /// `\u{H...}` with 1 to 6 hex digits naming a Unicode scalar value.
-    fn lex_unicode_escape(&mut self, start: usize) -> bool {
+    fn lex_unicode_escape(&mut self, start: usize) -> Option<char> {
         if !self.consume(b'{') {
             self.error(LexErrorKind::InvalidUnicodeEscape, start, self.pos);
-            return false;
+            return None;
         }
         let mut value: u32 = 0;
         let mut digits: u32 = 0;
@@ -464,24 +589,28 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                     break;
                 }
-                Some(byte) if byte.is_ascii_hexdigit() => {
+                Some(byte) if let Some(digit) = char::from(byte).to_digit(16) => {
                     if digits < 6 {
-                        value = (value * 16) + hex_value(byte);
+                        value = (value * 16) + digit;
                     }
                     digits += 1;
                     self.pos += 1;
                 }
                 _ => {
                     self.error(LexErrorKind::InvalidUnicodeEscape, start, self.pos);
-                    return false;
+                    return None;
                 }
             }
         }
-        if (digits == 0) || (digits > 6) || char::from_u32(value).is_none() {
+        if (digits == 0) || (digits > 6) {
             self.error(LexErrorKind::InvalidUnicodeEscape, start, self.pos);
-            return false;
+            return None;
         }
-        true
+        let value = char::from_u32(value);
+        if value.is_none() {
+            self.error(LexErrorKind::UnicodeEscapeNotScalar, start, self.pos);
+        }
+        value
     }
 
     fn lex_doc_comment(&mut self) -> TokenKind {
@@ -585,10 +714,23 @@ impl<'src> Lexer<'src> {
             b'*' => self.with_eq(tt![*], tt![*=]),
             b'/' => self.with_eq(tt![/], tt![/=]),
             b'%' => self.with_eq(tt![%], tt![%=]),
-            // There is no `&&` or `||`, so `&&T` is two `&` and `||` is an
+            // `&&` and `||` are single tokens so the parser can report them
+            // between operands; in an operand, `&&` is two `&` and `||` an
             // empty closure parameter list.
-            b'&' => self.with_eq(tt![&], tt![&=]),
-            b'|' => self.with_eq(tt![|], tt![|=]),
+            b'&' => {
+                if self.consume(b'&') {
+                    tt![&&]
+                } else {
+                    self.with_eq(tt![&], tt![&=])
+                }
+            }
+            b'|' => {
+                if self.consume(b'|') {
+                    tt![||]
+                } else {
+                    self.with_eq(tt![|], tt![|=])
+                }
+            }
             b'^' => self.with_eq(tt![^], tt![^=]),
             other => {
                 self.error(LexErrorKind::UnexpectedChar(char::from(other)), start, self.pos);
@@ -608,24 +750,6 @@ fn is_ident_start(byte: u8) -> bool {
 
 fn is_ident_continue(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || (byte == b'_')
-}
-
-fn utf8_len(lead: u8) -> usize {
-    match lead {
-        0x00..=0x7F => 1,
-        0xC0..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        _ => 4,
-    }
-}
-
-fn hex_value(byte: u8) -> u32 {
-    match byte {
-        b'0'..=b'9' => u32::from(byte - b'0'),
-        b'a'..=b'f' => u32::from(byte - b'a') + 10,
-        b'A'..=b'F' => u32::from(byte - b'A') + 10,
-        _ => 0,
-    }
 }
 
 #[cfg(test)]
@@ -997,7 +1121,8 @@ mod tests {
                 tt![ident],
             ],
         );
-        assert_lexes("|| 0", &[tt![|], tt![|], tt![int_lit]]);
+        assert_lexes("|| 0", &[tt![||], tt![int_lit]]);
+        assert_lexes("| | 0", &[tt![|], tt![|], tt![int_lit]]);
         assert_lexes(
             "|a: int|: int { a }",
             &[
@@ -1017,7 +1142,8 @@ mod tests {
 
     #[test]
     fn references_and_pointers() {
-        assert_lexes("&&T", &[tt![&], tt![&], tt![ident]]);
+        assert_lexes("&&T", &[tt![&&], tt![ident]]);
+        assert_lexes("& &T", &[tt![&], tt![&], tt![ident]]);
         assert_lexes("&mut [T]", &[tt![&], tt![mut], tt!['['], tt![ident], tt![']']]);
         assert_lexes("*raw u8", &[tt![*], tt![raw], tt![ident]]);
         assert_lexes("&any(Draw)", &[tt![&], tt![ident], tt!['('], tt![ident], tt![')']]);
@@ -1182,6 +1308,25 @@ mod tests {
         assert_eq!(error_kinds("1.5f32"), vec![LexErrorKind::InvalidNumberSuffix]);
         assert_eq!(kinds("12px"), vec![tt![error], tt![eof]]);
         assert_eq!(lex("0b102").errors[0].span, Span::new(4, 5));
+        assert_eq!(error_kinds("18446744073709551616"), vec![LexErrorKind::IntTooLarge]);
+        assert_eq!(error_kinds("0x1_0000_0000_0000_0000"), vec![LexErrorKind::IntTooLarge]);
+        assert_eq!(error_kinds("1e309 1.8e308"), vec![LexErrorKind::FloatTooLarge; 2]);
+        assert_eq!(kinds("1e400"), vec![tt![error], tt![eof]]);
+    }
+
+    #[test]
+    fn literal_values() {
+        let value = |src: &str| lex(src).literals.get(&0).cloned();
+        assert_eq!(value("18446744073709551615"), Some(LitValue::Int(u64::MAX)));
+        assert_eq!(value("0xFF_FF"), Some(LitValue::Int(0xFFFF)));
+        assert_eq!(value("0b1010"), Some(LitValue::Int(10)));
+        assert_eq!(value("1_000.25"), Some(LitValue::Float(1000.25)));
+        assert_eq!(value("1e_1_0"), Some(LitValue::Float(1e10)));
+        assert_eq!(value(r#""a\n\x41\u{1F600}é""#), Some(LitValue::Str("a\nA😀é".into())));
+        assert_eq!(value(r"'\''"), Some(LitValue::Char('\'')));
+        assert_eq!(value("'€'"), Some(LitValue::Char('€')));
+        assert_eq!(unescape(r"a\tb\u{41}"), Some("a\tbA".to_string()));
+        assert_eq!(unescape(r"\q"), None);
     }
 
     #[test]
@@ -1189,10 +1334,13 @@ mod tests {
         let src = r#""a\n\r\t\0\\\'\"\u{1F600}\x41\x7F é""#;
         assert_lexes(src, &[tt![str_lit]]);
         assert_eq!(error_kinds(r#""bad\q""#), vec![LexErrorKind::InvalidEscape]);
-        assert_eq!(error_kinds(r#""\x4""#), vec![LexErrorKind::InvalidEscape]);
+        assert_eq!(error_kinds(r#""\x4""#), vec![LexErrorKind::HexEscapeDigits]);
         assert_eq!(error_kinds(r#""\x80""#), vec![LexErrorKind::HexEscapeOutOfRange]);
-        assert_eq!(error_kinds(r#""\u{110000}""#), vec![LexErrorKind::InvalidUnicodeEscape]);
-        assert_eq!(error_kinds(r#""\u{D800}""#), vec![LexErrorKind::InvalidUnicodeEscape]);
+        assert_eq!(
+            error_kinds(r#""\u{110000}""#),
+            vec![LexErrorKind::UnicodeEscapeNotScalar]
+        );
+        assert_eq!(error_kinds(r#""\u{D800}""#), vec![LexErrorKind::UnicodeEscapeNotScalar]);
         assert_eq!(error_kinds(r#""\u{}""#), vec![LexErrorKind::InvalidUnicodeEscape]);
         assert_eq!(
             error_kinds(r#""\u{1234567}""#),

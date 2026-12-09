@@ -1,0 +1,23 @@
+//# case: a computed constant is computed once per argument and opaque until known
+//# expect: output
+//> 8 4 true
+const Wide(T: type): type(Copy) = if @sizeof(T) > 4 { u64 } else { u32 };
+fn width<T>(): int { @sizeof(Wide(T)) }
+fn copies<T>(x: Wide(T)): Wide(T) { x }
+pub fn main() {
+    let c = copies<u8>(7);
+    let same = comptime { Wide(u8) == u32 };
+    @println("{width<int>()} {width<u8>()} {same and (c == 7)}");
+}
+
+//# case: a computed type has only its declared bound in generic code
+//# expect: error 2:46 `Wide(T)` does not implement `Add(Wide(T))`
+const Wide(T: type): type(Copy) = if @sizeof(T) > 4 { u64 } else { u32 };
+fn sum<T>(a: Wide(T), b: Wide(T)): Wide(T) { a + b }
+pub fn main() {}
+
+//# case: a constant with parameters is named with its arguments
+//# expect: error 2:14 `Z` takes 1 argument(s) but 0 were given
+const Z(T: type): int = 3;
+fn f(x: [u8; Z]) {}
+pub fn main() {}

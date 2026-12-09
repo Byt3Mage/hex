@@ -1,0 +1,4 @@
+//# case: # adds the prefix of x, X, b, and o
+//# expect: output
+//> 0xff 0xFF 0b101 0o17 ff
+pub fn main() { let n = 255; @println("{n:#x} {n:#X} {5:#b} {15:#o} {n:x}"); }

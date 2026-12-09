@@ -1,0 +1,6 @@
+//# case: a named type constructor shows its fields to generic code
+//# expect: output
+//> 1
+struct Pair(T: type) { a: T, b: T }
+fn first<T: type(Copy)>(p: &Pair(T)): T { p.a }
+pub fn main() { @println("{first(&Pair(int) { a: 1, b: 2 })}"); }

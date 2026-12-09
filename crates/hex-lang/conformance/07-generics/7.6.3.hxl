@@ -1,0 +1,11 @@
+//# case: @alloc works at compile time
+//# expect: output
+//> 5
+struct Node { v: int }
+fn make(): int { let n = @alloc(Node { v: 5 }); n.v }
+pub fn main() { let v = comptime make(); @println("{v}"); }
+
+//# case: raw pointers are not available at compile time
+//# expect: error 1:47 a raw pointer is not available at compile time
+fn addr(): bool { var a = 1; let p = unsafe { &mut a as *raw int }; p == p }
+pub fn main() { let v = comptime addr(); }

@@ -1,0 +1,31 @@
+//# case: references coerce to trait objects of traits the type implements
+//# expect: output
+//> 3 4
+trait Get { fn get(x: &Self): int; }
+trait Set { fn set(x: &mut Self, v: int); }
+struct C { v: int }
+impl Get for C { fn get(x: &Self): int { x.v } }
+impl Set for C { fn set(x: &mut Self, v: int) { x.v = v; } }
+pub fn main() {
+    var c = C { v: 3 };
+    let g: &any(Get) = &c;
+    let a = g.get();
+    let m: &mut any(Get, Set) = &mut c;
+    m.set(4);
+    @println("{a} {m.get()}");
+}
+
+//# case: the type must implement every listed trait
+//# expect: error 5:65 expected `&mut any(Get, Set)`, found `&mut C`
+trait Get { fn get(x: &Self): int; }
+trait Set { fn set(x: &mut Self, v: int); }
+struct C { v: int }
+impl Get for C { fn get(x: &Self): int { x.v } }
+pub fn main() { var c = C { v: 3 }; let m: &mut any(Get, Set) = &mut c; }
+
+//# case: a shared reference does not become a mutable trait object
+//# expect: error 4:60 expected `&mut any(Get)`, found `&C`
+trait Get { fn get(x: &Self): int; }
+struct C { v: int }
+impl Get for C { fn get(x: &Self): int { x.v } }
+pub fn main() { let c = C { v: 3 }; let m: &mut any(Get) = &c; }

@@ -1,0 +1,8 @@
+//# case: a str is iterated through chars
+//# expect: output
+//> h é 😀 3
+pub fn main() { let s = "hé😀"; var n = 0; for c in s.chars() { @print("{c} "); n += 1; } @println("{n}"); }
+
+//# case: a str has no iteration of its own
+//# expect: error 1:40 `&str` cannot be iterated by `for`
+pub fn main() { let s = "ab"; for c in s { } }

@@ -1,0 +1,14 @@
+//# case: a method with parameters of its own is not dynamic
+//# expect: error 4:63 `show` cannot be called on a trait object: it has generic or comptime parameters
+trait Show { fn show<T>(x: &Self, y: T): int; fn plain(x: &Self): int; }
+struct S {}
+impl Show for S { fn show<T>(x: &Self, y: T): int { 1 } fn plain(x: &Self): int { 2 } }
+pub fn main() { let s = S {}; let o: &any(Show) = &s; let n = o.show(1); }
+
+//# case: the other methods of the trait stay callable
+//# expect: output
+//> 2
+trait Show { fn show<T>(x: &Self, y: T): int; fn plain(x: &Self): int; }
+struct S {}
+impl Show for S { fn show<T>(x: &Self, y: T): int { 1 } fn plain(x: &Self): int { 2 } }
+pub fn main() { let s = S {}; let o: &any(Show) = &s; @println("{o.plain()}"); }

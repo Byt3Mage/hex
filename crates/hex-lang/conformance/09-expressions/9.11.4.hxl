@@ -1,0 +1,4 @@
+//# case: loop repeats until break, which gives its value
+//# expect: output
+//> 8
+pub fn main() { var n = 1; let v = loop { n *= 2; if n > 5 { break n; } }; @println("{v}"); }

@@ -13,39 +13,78 @@
 //! - every rvalue's operands have the types it needs, and its type is the
 //!   type of the place it is assigned to;
 //! - conditions are `bool`, and a `Switch` switches on an integer, a
-//!   `bool`, a `char` or an enum.
+//!   `bool`, a `char` or an enum;
+//! - only a generic body lowered for the move check holds what only an
+//!   instance knows (`Rvalue::Abstract`, `Base::AbstractConst`);
+//! - in an instance, every local's type is concrete and sized, so it has a
+//!   layout;
+//! - each coercion is one its two types allow;
+//! - each intrinsic left to run is one that runs (`IntrinsicOp::Runtime`),
+//!   with the argument and result types it needs;
+//! - each dynamic call's route and slot reach a method of the object's
+//!   traits (`vtable::follow`).
 //!
-//! The result types of `Intrinsic` and `Callee::Dynamic` calls are not
+//! The result types of `Abstract` and `Callee::Dynamic` calls are not
 //! known from the MIR alone; they take the type of their destination.
+//!
+//! `check` is what every instance body passes before it runs or is
+//! compiled (`Db::checked_body`): the comptime interpreter and the back
+//! ends rely on each property above, and say which where they do.
 
 use super::{
-    body::{Body, LocalKind},
+    bitcast,
+    body::{Body, LocalKind, Lowering},
     instance,
     operand::Operand,
-    place::{Place, Proj},
+    place::{Base, Place, Proj},
     stmt::{BinOp, Callee, Rvalue, Stmt, Terminator, UnOp},
+    tables::intrinsic_ops::{self, IntrinsicOp},
     types,
+    vtable::{self, Slot},
 };
 use crate::{
     db::Db,
+    diagnostics::Reported,
+    layout::is_unsized,
     resolve::DefKind,
     sema::{
+        coerce::{Coercion, Pointee},
         display::show,
-        tables::casts,
+        tables::{casts, intrinsics::Intrinsic},
         ty::{Prim, TyId, TyKind},
     },
 };
 
 /// Every broken invariant of `body`; empty when it is well formed.
 pub fn verify(db: &mut Db, body: &Body) -> Vec<String> {
-    let mut verifier = Verifier {
-        db,
-        body,
-        at: String::from("body"),
-        errors: Vec::new(),
-    };
+    let mut verifier = Verifier::new(db, body);
     verifier.run();
     verifier.errors
+}
+
+/// Why a body may not run or be compiled.
+#[derive(Debug)]
+pub enum Unverified {
+    /// It holds a type or value with an error in it, whose error is
+    /// reported where it was made; what does not fit around it follows
+    /// from that error.
+    Erroneous(Reported),
+    /// It breaks an invariant: a compiler bug, described.
+    Malformed(String),
+}
+
+/// Whether `body` may run and be compiled: every invariant holds, and no
+/// type in it holds an error.
+pub fn check(db: &mut Db, body: &Body) -> Result<(), Unverified> {
+    let mut verifier = Verifier::new(db, body);
+    verifier.run();
+    if let Some(reported) = verifier.erroneous {
+        return Err(Unverified::Erroneous(reported));
+    }
+    match verifier.errors.into_iter().next() {
+        Some(problem) => Err(Unverified::Malformed(problem)),
+        None => Ok(()),
+    }
 }
 
 struct Verifier<'a> {
@@ -55,10 +94,45 @@ struct Verifier<'a> {
     /// `bb2 terminator`.
     at: String,
     errors: Vec<String>,
+    /// The proof of an error held by a type the body uses, once one is
+    /// seen.
+    erroneous: Option<Reported>,
 }
 
-impl Verifier<'_> {
+impl<'a> Verifier<'a> {
+    fn new(db: &'a mut Db, body: &'a Body) -> Verifier<'a> {
+        Verifier {
+            db,
+            body,
+            at: String::from("body"),
+            errors: Vec::new(),
+            erroneous: None,
+        }
+    }
+
+    /// Whether `ty` holds an error, remembering its proof.
+    fn erroneous(&mut self, ty: TyId) -> bool {
+        match Reported::carried(&self.db.types, ty) {
+            Some(reported) => {
+                self.erroneous.get_or_insert(reported);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn run(&mut self) {
+        let instance = matches!(self.body.source, Lowering::Instance(_));
+        for index in 0..self.body.locals.len() {
+            let ty = self.body.locals[index].ty;
+            if self.erroneous(ty) || !instance {
+                continue;
+            }
+            if !self.db.types.is_concrete(ty) || is_unsized(self.db, ty) {
+                let shown = show(self.db, ty);
+                self.error(format!("_{index} has the type `{shown}`, which has no layout"));
+            }
+        }
         self.layout();
         for (b, block) in self.body.blocks.iter().enumerate() {
             for (i, stmt) in block.stmts.iter().enumerate() {
@@ -106,9 +180,12 @@ impl Verifier<'_> {
         match stmt {
             Stmt::Assign(place, rvalue) => {
                 let dest = self.place(place);
-                let value = self.rvalue(rvalue);
+                let value = match rvalue {
+                    Rvalue::Intrinsic(which, args) => self.intrinsic(*which, args, dest),
+                    _ => self.rvalue(rvalue),
+                };
                 if let (Some(dest), Some(value)) = (dest, value)
-                    && dest != value
+                    && !self.same(dest, value)
                 {
                     let (value, dest) = (show(self.db, value), show(self.db, dest));
                     self.error(format!("assigns `{value}` to a place of type `{dest}`"));
@@ -148,6 +225,9 @@ impl Verifier<'_> {
 
     /// The type of `place`, reporting what makes it invalid.
     fn place(&mut self, place: &Place) -> Option<TyId> {
+        if let Base::AbstractConst(_) = place.base {
+            self.only_generic("reads a constant only an instance knows");
+        }
         let Some(mut ty) = types::base_ty(self.db, self.body, place.base) else {
             self.error(format!("the base {:?} has no type", place.base));
             return None;
@@ -182,7 +262,7 @@ impl Verifier<'_> {
     /// Requires `operand` to have type `expected`.
     fn expect(&mut self, operand: &Operand, expected: TyId) {
         if let Some(found) = self.operand(operand)
-            && found != expected
+            && !self.same(expected, found)
         {
             let (found, expected) = (show(self.db, found), show(self.db, expected));
             self.error(format!("expects `{expected}`, found `{found}`"));
@@ -212,14 +292,21 @@ impl Verifier<'_> {
             Rvalue::Unary(op, operand) => self.unary(*op, operand),
             Rvalue::Cast(cast, operand, to) => {
                 let from = self.operand(operand)?;
-                if casts::cast(self.db, from, *to).map(|rule| rule.cast) != Some(*cast) {
+                let decided = |rule: Option<casts::CastRule>| rule.map(|rule| rule.cast) == Some(*cast);
+                let fits = decided(casts::cast(self.db, from, *to))
+                    || ((from == *to) && decided(casts::by_class(self.db, from, *to)));
+                if !fits {
                     let (from, shown) = (show(self.db, from), show(self.db, *to));
                     self.error(format!("casts `{from}` to `{shown}` with {cast:?}"));
                 }
                 Some(*to)
             }
-            Rvalue::Coerce(_, operand, to) => {
-                self.operand(operand)?;
+            Rvalue::Coerce(coercion, operand, to) => {
+                let from = self.operand(operand)?;
+                if !self.coerces(*coercion, from, *to) {
+                    let (from, shown) = (show(self.db, from), show(self.db, *to));
+                    self.error(format!("coerces `{from}` to `{shown}` with {coercion:?}"));
+                }
                 Some(*to)
             }
             Rvalue::Ref { mutable, place } => {
@@ -259,7 +346,7 @@ impl Verifier<'_> {
             }
             Rvalue::Repeat(operand, count) => {
                 let elem = self.operand(operand)?;
-                let count = self.db.types.constant(*count as i64);
+                let count = self.db.types.constant(i128::from(*count));
                 Some(self.db.types.intern(TyKind::Array(elem, count)))
             }
             Rvalue::Null(ty) => {
@@ -287,12 +374,22 @@ impl Verifier<'_> {
                 Some(self.db.types.prim(Prim::I64))
             }
             Rvalue::Call(callee, args) => self.call(callee, args),
-            Rvalue::Intrinsic(_, args) => {
+            Rvalue::Intrinsic(which, args) => self.intrinsic(*which, args, None),
+            Rvalue::Abstract(args) => {
+                self.only_generic("holds a value only an instance knows");
                 for arg in args.iter() {
                     self.operand(arg);
                 }
                 None
             }
+        }
+    }
+
+    /// Reports `what` unless the body is a generic one lowered for the
+    /// move check, the only body that holds what only an instance knows.
+    fn only_generic(&mut self, what: &str) {
+        if let Lowering::Instance(_) = self.body.source {
+            self.error(format!("{what} in an instance"));
         }
     }
 
@@ -319,7 +416,7 @@ impl Verifier<'_> {
                 (a_ty == b_ty) && (self.is_int(a_ty) || self.is_prim(a_ty, Prim::Bool))
             }
             BinOp::Shl | BinOp::Shr => self.is_int(a_ty) && self.is_int(b_ty),
-            BinOp::Eq | BinOp::Ne => (a_ty == b_ty) && self.is_comparable(a_ty),
+            BinOp::Eq | BinOp::Ne => self.same(a_ty, b_ty) && self.is_comparable(a_ty),
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => (a_ty == b_ty) && self.is_ordered(a_ty),
         };
         if !fits {
@@ -348,7 +445,9 @@ impl Verifier<'_> {
 
     fn aggregate(&mut self, ty: TyId, operands: &[Operand]) -> Option<TyId> {
         let expected: Vec<TyId> = match self.db.types.kind(ty) {
-            TyKind::Array(elem, len) if self.db.types.poly(len).as_constant() == Some(operands.len() as i64) => {
+            TyKind::Array(elem, len)
+                if self.db.types.poly(len).as_constant() == i128::try_from(operands.len()).ok() =>
+            {
                 vec![elem; operands.len()]
             }
             _ => match types::fields(self.db, ty) {
@@ -376,14 +475,24 @@ impl Verifier<'_> {
                     _ => return self.wrong("calls a value of type", function_ty),
                 }
             }
-            Callee::Dynamic { object, .. } => {
+            Callee::Dynamic { object, route, slot } => {
                 let object_ty = self.operand(object)?;
-                let is_any = match self.db.types.kind(object_ty) {
-                    TyKind::Ref { to, .. } => matches!(self.db.types.kind(to), TyKind::Any(_)),
-                    _ => false,
+                let any = match self.db.types.kind(object_ty) {
+                    TyKind::Ref { to, .. } if matches!(self.db.types.kind(to), TyKind::Any(_)) => Some(to),
+                    _ => None,
                 };
-                if !is_any {
-                    self.wrong("calls a method dynamically on", object_ty);
+                match any {
+                    Some(any) => {
+                        if !matches!(vtable::follow(self.db, any, route, *slot), Some(Slot::Method { .. })) {
+                            let shown = show(self.db, any);
+                            self.error(format!(
+                                "calls slot {slot} by {route:?}, which is no method of `{shown}`"
+                            ));
+                        }
+                    }
+                    None => {
+                        self.wrong("calls a method dynamically on", object_ty);
+                    }
                 }
                 for arg in args {
                     self.operand(arg);
@@ -402,6 +511,118 @@ impl Verifier<'_> {
             self.expect(arg, param);
         }
         Some(ret)
+    }
+
+    /// Whether `coercion` turns a value of type `from` into one of type
+    /// `to`.
+    fn coerces(&mut self, coercion: Coercion, from: TyId, to: TyId) -> bool {
+        if self.erroneous(from) | self.erroneous(to) {
+            return true;
+        }
+        let types = &self.db.types;
+        match (coercion, types.kind(from), types.kind(to)) {
+            (Coercion::Never, TyKind::Prim(Prim::Never), _) => true,
+            (Coercion::WrapOptional, _, TyKind::Optional(inner)) => inner == from,
+            (Coercion::ClosureToFn, TyKind::Closure { captures, .. }, TyKind::Fn { .. }) => captures.is_empty(),
+            (
+                Coercion::Ref { to_shared, pointee },
+                TyKind::Ref { mutable: had, to: a },
+                TyKind::Ref { mutable: has, to: b },
+            ) => {
+                let shares = match to_shared {
+                    true => !has,
+                    false => had == has,
+                };
+                let converts = match (pointee, types.kind(a), types.kind(b)) {
+                    (Pointee::Same, _, _) => a == b,
+                    (Pointee::ArrayToSlice, TyKind::Array(x, _), TyKind::Slice(y)) => x == y,
+                    (Pointee::ToAny, kind, TyKind::Any(_)) => !matches!(kind, TyKind::Any(_)),
+                    (Pointee::Upcast, TyKind::Any(_), TyKind::Any(_)) => true,
+                    // The checker writes a deref as a call, so none is left.
+                    _ => false,
+                };
+                shares && converts
+            }
+            _ => false,
+        }
+    }
+
+    /// The type of the intrinsic call `which` on `args`, assigned to a
+    /// place of type `dest` when it is known, after checking that the
+    /// interpreter and the back ends can run it as they do.
+    fn intrinsic(&mut self, which: Intrinsic, args: &[Operand], dest: Option<TyId>) -> Option<TyId> {
+        let tys: Vec<Option<TyId>> = args.iter().map(|arg| self.operand(arg)).collect();
+        if intrinsic_ops::op(which) != IntrinsicOp::Runtime {
+            self.error(format!("keeps the intrinsic {which:?}, which lowers to an operation"));
+            return None;
+        }
+        let (Some(tys), Some(dest)) = (tys.into_iter().collect::<Option<Vec<TyId>>>(), dest) else {
+            return dest;
+        };
+        if tys.iter().any(|&ty| self.erroneous(ty)) || self.erroneous(dest) {
+            return Some(dest);
+        }
+        let kind = |db: &Db, ty: TyId| db.types.kind(ty);
+        let referent = |db: &Db, ty: TyId| match db.types.kind(ty) {
+            TyKind::Ref { to, .. } => Some(to),
+            _ => None,
+        };
+        let any_ref =
+            |db: &Db, ty: TyId| referent(db, ty).is_some_and(|to| matches!(db.types.kind(to), TyKind::Any(_)));
+        let slice_ref = |db: &Db, ty: TyId| match referent(db, ty).map(|to| db.types.kind(to)) {
+            Some(TyKind::Slice(elem)) => Some(elem),
+            _ => None,
+        };
+        let fits = match (which, tys.as_slice()) {
+            (Intrinsic::Alloc, &[value]) => referent(self.db, dest) == Some(value),
+            (Intrinsic::Copy, &[dst, src]) => {
+                matches!(kind(self.db, dst), TyKind::Ref { mutable: true, .. })
+                    && slice_ref(self.db, dst).is_some()
+                    && (slice_ref(self.db, dst) == slice_ref(self.db, src))
+                    && self.is_prim(dest, Prim::Void)
+            }
+            (Intrinsic::AnyTypeInfo, &[object]) => {
+                let info = crate::reflect::type_info_ty(self.db);
+                any_ref(self.db, object) && (referent(self.db, dest) == Some(info))
+            }
+            (Intrinsic::AnyRef | Intrinsic::AnyMut, &[object]) => {
+                let wanted = match kind(self.db, dest) {
+                    TyKind::Optional(inner) => referent(self.db, inner),
+                    _ => None,
+                };
+                any_ref(self.db, object) && wanted.is_some_and(|to| self.db.types.is_concrete(to))
+            }
+            (Intrinsic::Same, &[a, b]) => (a == b) && referent(self.db, a).is_some() && self.is_prim(dest, Prim::Bool),
+            (Intrinsic::AllocN, &[count]) => self.is_int(count) && slice_ref(self.db, dest).is_some(),
+            (Intrinsic::Read, &[reference]) => referent(self.db, reference) == Some(dest),
+            (Intrinsic::Bitcast, &[value]) => bitcast::same_layout(self.db, value, dest),
+            _ => false,
+        };
+        if !fits {
+            let (shown, dest) = (
+                tys.iter().map(|&ty| show(self.db, ty)).collect::<Vec<_>>().join(", "),
+                show(self.db, dest),
+            );
+            self.error(format!("calls the intrinsic {which:?} on ({shown}) for a `{dest}`"));
+        }
+        Some(dest)
+    }
+
+    /// Whether a value of type `found` may be stored where `expected` is
+    /// wanted: the same type, or two `type` values, whose bounds sema
+    /// checked and which are laid out alike. A type with an error in it is
+    /// not compared: its error is the body's (`erroneous`).
+    fn same(&mut self, expected: TyId, found: TyId) -> bool {
+        if expected == found {
+            return true;
+        }
+        if self.erroneous(expected) | self.erroneous(found) {
+            return true;
+        }
+        matches!(
+            (self.db.types.kind(expected), self.db.types.kind(found)),
+            (TyKind::Type(_), TyKind::Type(_))
+        )
     }
 
     fn is_prim(&self, ty: TyId, prim: Prim) -> bool {

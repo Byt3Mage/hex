@@ -1,0 +1,7 @@
+//# case: nothing runs at scope end; defer does
+//# expect: output
+//> body
+//> deferred
+struct T { n: int }
+impl Move for T {}
+pub fn main() { { let t = T { n: 1 }; defer @println("deferred"); @println("body"); } }

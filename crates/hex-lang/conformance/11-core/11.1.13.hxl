@@ -1,0 +1,4 @@
+//# case: truncate keeps the first n, clear keeps none, and the capacity stays
+//# expect: output
+//> [1, 2] 5 [] 5
+pub fn main() { var v: List(int) = List::from([1, 2, 3, 4, 5]); v.truncate(2); @print("{v:?} {v.capacity()} "); v.clear(); @println("{v:?} {v.capacity()}"); }

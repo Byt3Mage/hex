@@ -1,0 +1,8 @@
+//# case: with_capacity makes room ahead
+//# expect: output
+//> 0 100
+pub fn main() { var m: Map(int, int) = Map::with_capacity(100); let n = m.len(); for i in 0..100 { m.insert(i, i); } @println("{n} {m.len()}"); }
+
+//# case: a negative capacity traps
+//# expect: trap 3
+pub fn main() { let n = -1; let m: Map(int, int) = Map::with_capacity(n); }

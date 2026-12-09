@@ -1,0 +1,16 @@
+//# case: `opt!=x` is a comparison
+//# expect: output
+//> false
+pub fn main() {
+    let opt: ?int = 3;
+    let x: ?int = 3;
+    @println("{opt!=x}");
+}
+
+//# case: `opt! == x` unwraps first
+//# expect: output
+//> true
+pub fn main() {
+    let opt: ?int = 3;
+    @println("{opt! == 3}");
+}

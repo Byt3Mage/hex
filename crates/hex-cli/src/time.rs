@@ -12,15 +12,17 @@
 //!
 //! # How to add a function
 //!
-//! Write it as `fn name(cx: &mut Context<()>, ...) -> Result<R, Trap>` with
+//! Write it as `fn name<S>(cx: &mut Context<S>, ...) -> Result<R, Trap>` with
 //! Rust types that are Hexlang types, declare it in `FILES` as
 //! `#[syscall] pub fn name(...)` with the same types, and add it in
-//! `install` under its path, `time::name`.
+//! `bind` under its path, `time::name`, as `name::<S>`. Its functions
+//! touch no state, so the library works with any.
 
 use std::{thread, time::Duration};
 
 use hex_runtime::{
-    library::{Builder, Context, Library},
+    Output,
+    library::{Binder, Context, Library, Source},
     syscall_fn,
     vm::Trap,
 };
@@ -36,14 +38,16 @@ const FILES: &[(&str, &str)] = &[(
 ",
 )];
 
-impl Library<()> for Time {
-    fn install(b: &mut Builder<()>) {
-        b.package("time", FILES).syscall("time::sleep", syscall_fn!(sleep));
+impl<S: Output + 'static> Library<S> for Time {
+    const PACKAGE: Source = Source { name: "time", files: FILES };
+
+    fn bind(b: &mut Binder<S>) {
+        b.syscall("time::sleep", syscall_fn!(sleep::<S>));
     }
 }
 
 /// `time::sleep(ms: int)`: waits `ms` milliseconds; a negative wait is none.
-fn sleep(_: &mut Context<()>, ms: i64) -> Result<(), Trap> {
+fn sleep<S>(_: &mut Context<S>, ms: i64) -> Result<(), Trap> {
     thread::sleep(Duration::from_millis(ms.max(0) as u64));
     Ok(())
 }

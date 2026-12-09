@@ -1,0 +1,10 @@
+//# case: FromResidual builds the return value of try
+//# expect: output
+//> 3 null
+fn first(a: ?int, b: ?int): ?int { let x = try a; let y = try b; x + y }
+pub fn main() { let r = first(1, 2); let s = first(1, null); @println("{r:?} {s:?}"); }
+
+//# case: the function's return type must take the residual
+//# expect: error 1:34 `i64` does not implement `FromResidual(?never)`
+fn first(a: ?int): int { let x = try a; x }
+pub fn main() {}

@@ -8,10 +8,12 @@
 
 use super::Checker;
 use crate::{
+    diagnostics::Reported,
     resolve::{DefId, DefKind, Res},
     sema::{
+        display,
         errors::SemaErrorKind,
-        items,
+        items, lower_ty,
         poly::Poly,
         subst::Subst,
         thir::{Callee, FieldInit, TExprId, TExprKind},
@@ -61,6 +63,35 @@ impl Checker<'_> {
         }
         for owner in parent.into_iter().chain([def]) {
             self.require_bounds(owner, &subst, span);
+        }
+        // The `where` facts of the function and of its impl or trait must
+        // hold for these arguments, like the parameters' bounds: a bound on
+        // an associated type is required, and two types said to be one are
+        // compared once inference knows them.
+        for owner in parent.into_iter().chain([def]) {
+            let facts = self.db.generics(owner).facts.clone();
+            for fact in facts {
+                match fact {
+                    items::Fact::Bound { assoc, bounds } => {
+                        let ty = subst.ty(self.db, assoc);
+                        let ty = self.normalize(ty, span);
+                        for i in 0..bounds.len() {
+                            let bound = self.db.types.trait_ref(self.db.types.at(bounds, i));
+                            let bound = subst.trait_ref(self.db, bound);
+                            let bound = self.normalize_trait_ref(bound, span);
+                            self.require(bound, ty, span);
+                        }
+                    }
+                    items::Fact::Equal { assoc, to, pred } => {
+                        let assoc = subst.ty(self.db, assoc);
+                        let assoc = self.normalize(assoc, span);
+                        let to = subst.ty(self.db, to);
+                        let to = self.normalize(to, span);
+                        self.decisions
+                            .push(super::Decision::Equal { span, owner, pred, assoc, to });
+                    }
+                }
+            }
         }
         if let (Some(parent), Some(var)) = (parent, self_var) {
             // A trait method needs `Self` to implement the trait.
@@ -124,7 +155,7 @@ impl Checker<'_> {
         explicit: &[ExprId],
     ) -> (TyId, Callee) {
         let instance = self.instantiate(def, span);
-        let parent = self.db.def(def).parent.expect("functions have a parent");
+        let parent = self.db.container(def);
         if let Some(self_ty) = self_ty {
             match (self.db.def(parent).kind, instance.self_var) {
                 (DefKind::Trait, Some(var)) => {
@@ -184,12 +215,9 @@ impl Checker<'_> {
     /// Fixes a function's own generic arguments from `f<A, B>(...)`.
     fn explicit_args(&mut self, def: DefId, span: Span, own: &[Arg], explicit: &[ExprId]) {
         if own.len() != explicit.len() {
-            let name = self
-                .db
-                .name(self.db.def(def).name.expect("functions are named"))
-                .to_string();
+            let name = crate::sema::display::def_name(self.db, def);
             let (expected, found) = (own.len(), explicit.len());
-            self.error(span, SemaErrorKind::WrongGenericCount { name, expected, found });
+            let _ = self.error(span, SemaErrorKind::WrongGenericCount { name, expected, found });
             return;
         }
         for (&arg, &written) in own.iter().zip(explicit) {
@@ -198,19 +226,60 @@ impl Checker<'_> {
     }
 
     /// Gives the value argument `var`, still a variable, the value of
-    /// `written` computed at compile time as a `ty`: an argument that is
-    /// not a number, such as a `&str` or a `&TypeInfo`, or a number that is
-    /// not written as a value a type can hold, such as a call. It is
-    /// computed on its own (`comptime_arg`), for each instance when it
-    /// depends on generic parameters.
-    fn bind_computed(&mut self, var: PolyId, written: ExprId, ty: TyId) {
-        let value = self.comptime_arg(written, ty).unwrap_or_else(|| {
-            // The argument stands for the error already reported, so it is
-            // not reported again as unknown.
-            Poly::constant(0)
-        });
+    /// `written`, an argument of a comptime parameter of type `ty`. A
+    /// number is lowered as a value in a type is (`scalar_arg`); any other
+    /// value, such as a `&str` or a `&TypeInfo`, is computed on its own
+    /// (`comptime_arg`), for each instance when it depends on generic
+    /// parameters.
+    fn bind_comptime(&mut self, var: PolyId, written: ExprId, ty: TyId) {
+        let value = match items::is_scalar(self.db, ty) {
+            true => self.scalar_arg(written, ty),
+            false => self.comptime_arg(written, ty),
+        };
+        // A failed argument is the error value, which carries its proof.
+        let value = value.unwrap_or_else(Poly::error);
         let value = self.db.types.intern_poly(value);
-        let _ = self.infer.unify_values(&mut self.db.types, var, value);
+        if self.infer.unify_values(&mut self.db.types, var, value).is_err() {
+            // The parameter is given an explicit argument too.
+            let given = self.infer.resolve_value(&mut self.db.types, var);
+            let (given, value) = (self.db.types.poly(given).clone(), self.db.types.poly(value).clone());
+            let expected = display::show_poly(self.db, &given);
+            let found = display::show_poly(self.db, &value);
+            self.fail(written, SemaErrorKind::Mismatch { expected, found });
+        }
+    }
+
+    /// A number given to a comptime parameter of type `ty`, written as
+    /// `written`: its arithmetic lowered as a value in a type is
+    /// (`lower_ty::arithmetic`), so an argument and a length in the
+    /// callee's signature that compute the same are one polynomial. Each
+    /// operand that is not a value a type can hold, such as a call, is
+    /// computed on its own (`comptime_arg`). The error is the proof of one.
+    fn scalar_arg(&mut self, written: ExprId, ty: TyId) -> Result<Poly, Reported> {
+        crate::stack::deep(|| {
+            if self.is_type_value(written) {
+                return self.lower_value(written);
+            }
+            let ast = self.ast();
+            match ast.ast[written].kind {
+                ExprKind::Paren(inner) => self.scalar_arg(inner, ty),
+                ExprKind::Unary { op: UnOp::Neg, operand } => {
+                    match Poly::constant(0).sub(&self.scalar_arg(operand, ty)?) {
+                        Some(negated) => Ok(negated),
+                        None => Err(self.reject(written, SemaErrorKind::ValueOverflow)),
+                    }
+                }
+                ExprKind::Binary { op, lhs, rhs } if let Some(op) = lower_ty::arith(op) => {
+                    let (lhs, rhs) = (self.scalar_arg(lhs, ty)?, self.scalar_arg(rhs, ty)?);
+                    let at = (self.file, self.span(written));
+                    match lower_ty::arithmetic(op, &lhs, &rhs, at, || self.text(written)) {
+                        Ok(value) => Ok(value),
+                        Err(kind) => Err(self.reject(written, kind)),
+                    }
+                }
+                _ => self.comptime_arg(written, ty),
+            }
+        })
     }
 
     /// Whether `expr` is written as a value a type can hold: a number,
@@ -219,7 +288,7 @@ impl Checker<'_> {
     /// argument, such as a call or the item of a `comptime for`, is
     /// computed on its own.
     fn is_type_value(&self, expr: ExprId) -> bool {
-        match &self.parsed.ast[expr].kind {
+        crate::stack::deep(|| match &self.parsed.ast[expr].kind {
             ExprKind::Paren(inner) | ExprKind::Unary { op: UnOp::Neg, operand: inner } => self.is_type_value(*inner),
             ExprKind::Name(_) => !matches!(self.res.names.get(&expr), Some(Res::Local(_))),
             ExprKind::Lit(Lit::Int(_) | Lit::Bool(_) | Lit::Char(_)) | ExprKind::Path { .. } => true,
@@ -239,7 +308,7 @@ impl Checker<'_> {
                     && self.is_type_value(*rhs)
             }
             _ => false,
-        }
+        })
     }
 
     /// Gives the generic argument `arg`, still a variable, the type or
@@ -252,18 +321,17 @@ impl Checker<'_> {
                 self.unify(span, var, ty);
             }
             Arg::Value(var) => match self.lower_value(written) {
-                Some(value) => {
+                Ok(value) => {
                     let value = self.db.types.intern_poly(value);
                     if self.infer.unify_values(&mut self.db.types, var, value).is_err() {
                         let what = self.text(written);
                         self.fail(written, SemaErrorKind::NotAValue { what });
                     }
                 }
-                // Reported; the argument stands for the error, so it is not
-                // reported again as unknown.
-                None => {
-                    let zero = self.db.types.constant(0);
-                    let _ = self.infer.unify_values(&mut self.db.types, var, zero);
+                // The argument is the error value, which carries its proof.
+                Err(reported) => {
+                    let error = self.db.types.value_error(reported);
+                    let _ = self.infer.unify_values(&mut self.db.types, var, error);
                 }
             },
         }
@@ -313,81 +381,117 @@ impl Checker<'_> {
             ExprKind::Path { base, name } => self.path_value(callee, base, name, explicit),
             _ => self.expr(callee, None),
         };
-        let Some(args) = self.comptime_args(expr, callee, args, 0) else {
-            let span = self.span(expr);
-            return self.error_node(span);
+        let args = match self.comptime_args(expr, callee, args, Receiver::None) {
+            Ok(value) => value,
+            Err(reported) => {
+                let span = self.span(expr);
+                return self.error_node(span, reported);
+            }
         };
         self.call_value(expr, callee, &args, hint)
     }
 
     /// Gives the comptime parameters of the function the node `callee`
     /// names their arguments, at their positions among `args`, and gives
-    /// the arguments passed at run time. Argument `i` is for parameter
-    /// `i + first`, so a method call, whose receiver is not among `args`,
-    /// passes 1. A callee that is not such a function takes every argument
-    /// at run time. `None` after reporting a wrong number of arguments.
+    /// the arguments passed at run time; see `bind_comptime_args`. A callee
+    /// that is not a function item takes every argument at run time.
     pub(super) fn comptime_args(
         &mut self,
         expr: ExprId,
         callee: TExprId,
         args: &[ExprId],
-        first: usize,
-    ) -> Option<Vec<ExprId>> {
-        let TExprKind::Fn(Callee::Fn { def, args: generic_args }) = self.out[callee].kind else {
-            return Some(args.to_vec());
-        };
-        self.bind_comptime_args(expr, def, generic_args, args, first)
+        receiver: Receiver,
+    ) -> Result<Vec<ExprId>, Reported> {
+        match self.out[callee].kind {
+            TExprKind::Fn(Callee::Fn { def, args: generic_args }) => {
+                self.bind_comptime_args(expr, def, generic_args, args, receiver)
+            }
+            // A trait method's own arguments are listed on their own.
+            TExprKind::Fn(Callee::Trait { method, args: own, .. }) => {
+                self.bind_comptime_args(expr, method, own, args, receiver)
+            }
+            _ => Ok(args.to_vec()),
+        }
     }
 
     /// `comptime_args` for a call of the function `def`, whose generic
-    /// arguments, still variables, are `generic_args`.
+    /// arguments, still variables, end with its own: `generic_args` lists
+    /// its impl's or trait's first, when it has them. Each written argument
+    /// at the position of a comptime parameter (`receiver` says where the
+    /// written arguments start) gives that parameter its value, and the
+    /// rest are passed at run time. The error is the proof for a wrong
+    /// number of arguments.
     pub(super) fn bind_comptime_args(
         &mut self,
         expr: ExprId,
         def: DefId,
         generic_args: List<Arg>,
         args: &[ExprId],
-        first: usize,
-    ) -> Option<Vec<ExprId>> {
+        receiver: Receiver,
+    ) -> Result<Vec<ExprId>, Reported> {
         let comptime = items::comptime_positions(self.db, def);
         if comptime.is_empty() {
-            return Some(args.to_vec());
+            return Ok(args.to_vec());
         }
+        let span = self.span(expr);
+        let first = receiver.first();
         // The function's own arguments come after its impl's or trait's.
-        let own_start = generic_args.len() - self.db.generics(def).params.len();
-        let expected = (comptime.len() + self.db.fn_sig(def).params.len()) - first;
+        let Some(own_start) = generic_args.len().checked_sub(self.db.generics(def).params.len()) else {
+            return Err(self.internal(
+                span,
+                "a call lists fewer generic arguments than its callee has parameters",
+            ));
+        };
+        // The receiver of a method call is never a comptime argument
+        // (`method::method_call` refuses such a method), so every comptime
+        // position is at or after `first`.
+        if comptime.iter().any(|&(position, _)| position < first) {
+            return Err(self.internal(span, "a method call's receiver is given to a comptime parameter"));
+        }
+        let declared = comptime.len() + self.db.fn_sig(def).params.len();
+        let Some(expected) = declared.checked_sub(first) else {
+            return Err(self.internal(span, "a method call's callee has no parameter for its receiver"));
+        };
         if args.len() != expected {
-            self.fail(expr, SemaErrorKind::WrongCallArgs { expected, found: args.len() });
+            let reported = self.reject(expr, SemaErrorKind::WrongCallArgs { expected, found: args.len() });
             self.check_args_loosely(args);
-            // The comptime arguments stand for the error already reported,
-            // so they are not reported again as unknown.
+            // The comptime arguments are the error type and the error
+            // value, which carry the proof.
             for (_, index) in comptime {
-                match self.db.types.at(generic_args, own_start + index) {
+                let Some(arg) = self.db.types.list(generic_args).get(own_start + index).copied() else {
+                    return Err(self.internal(span, "a comptime parameter has no generic argument"));
+                };
+                match arg {
                     Arg::Ty(var) => {
-                        let span = self.span(expr);
-                        self.unify(span, var, TyId::ERROR);
+                        let error = self.error_ty(reported);
+                        self.unify(span, var, error);
                     }
                     Arg::Value(var) => {
-                        let zero = self.db.types.constant(0);
-                        let _ = self.infer.unify_values(&mut self.db.types, var, zero);
+                        let error = self.db.types.value_error(reported);
+                        let _ = self.infer.unify_values(&mut self.db.types, var, error);
                     }
                 }
             }
-            return None;
+            return Err(reported);
         }
         let generics = self.db.generics(def);
         for (position, index) in comptime {
-            let arg = self.db.types.at(generic_args, own_start + index);
-            let written = args[position - first];
-            let ty = generics.params[index].ty;
+            // In range: `expected` counts every parameter after `first`,
+            // and `position` is one of them.
+            let (Some(&arg), Some(&written), Some(param)) = (
+                self.db.types.list(generic_args).get(own_start + index),
+                args.get(position - first),
+                generics.params.get(index),
+            ) else {
+                return Err(self.internal(span, "a comptime parameter's position is outside its call"));
+            };
+            let ty = param.ty;
             match arg {
-                Arg::Value(var) if !items::is_scalar(self.db, ty) || !self.is_type_value(written) => {
-                    self.bind_computed(var, written, ty)
-                }
-                _ => self.bind_explicit(arg, written),
+                Arg::Value(var) => self.bind_comptime(var, written, ty),
+                Arg::Ty(_) => self.bind_explicit(arg, written),
             }
         }
-        Some(items::runtime_args(self.db, def, args, first))
+        Ok(items::runtime_args(self.db, def, args, first))
     }
 
     /// Calls the value of the node `callee` with `args`: a function item
@@ -399,8 +503,9 @@ impl Checker<'_> {
         let node = match self.known_kind(ty) {
             TyKind::Fn { params, ret } | TyKind::Closure { params, ret, .. } => {
                 let params = self.db.types.list(params).to_vec();
-                let Some(args) = self.check_args(expr, &params, args, ret, hint) else {
-                    return self.error_node(span);
+                let args = match self.check_args(expr, &params, args, ret, hint) {
+                    Ok(value) => value,
+                    Err(reported) => return self.error_node(span, reported),
                 };
                 let kind = match self.out[callee].kind {
                     TExprKind::Fn(item) => TExprKind::Call { callee: item, args },
@@ -408,20 +513,21 @@ impl Checker<'_> {
                 };
                 self.node(kind, ret, span)
             }
-            TyKind::Error => {
+            TyKind::Error(reported) => {
                 self.check_args_loosely(args);
-                return self.error_node(span);
+                return self.error_node(span, reported);
             }
             TyKind::Var(_, VarKind::Any) => {
                 self.check_args_loosely(args);
                 let span = self.out[callee].span;
-                self.error(span, SemaErrorKind::TypeAnnotationsNeeded);
-                return self.error_node(span);
+                let reported = self.error(span, SemaErrorKind::TypeAnnotationsNeeded);
+                return self.error_node(span, reported);
             }
             _ => match self.call_trait(ty) {
                 Some((params, tuple_ty, ret, method)) => {
-                    let Some(args) = self.check_args(expr, &params, args, ret, hint) else {
-                        return self.error_node(span);
+                    let args = match self.check_args(expr, &params, args, ret, hint) {
+                        Ok(value) => value,
+                        Err(reported) => return self.error_node(span, reported),
                     };
                     let fields: Vec<FieldInit> = self
                         .out
@@ -441,8 +547,8 @@ impl Checker<'_> {
                     self.check_args_loosely(args);
                     let ty = self.show(ty);
                     let span = self.out[callee].span;
-                    self.error(span, SemaErrorKind::NotCallable { ty });
-                    return self.error_node(span);
+                    let reported = self.error(span, SemaErrorKind::NotCallable { ty });
+                    return self.error_node(span, reported);
                 }
             },
         };
@@ -458,7 +564,8 @@ impl Checker<'_> {
     /// of a value whose type implements `Call`, such as a parameter
     /// bounded by `fn(int): bool`.
     fn call_trait(&mut self, ty: TyId) -> Option<(Vec<TyId>, TyId, TyId, Callee)> {
-        let call = self.core("Call");
+        let call_trait = self.db.lang.call;
+        let call = call_trait.def;
         let ty = self.resolved(ty);
         let args_var = self.fresh();
         let asked = self.db.types.intern_list(&[Arg::Ty(args_var)]);
@@ -468,16 +575,14 @@ impl Checker<'_> {
         let &[Arg::Ty(args_ty)] = self.db.types.list(found.trait_args) else { return None };
         let TyKind::Record { fields, .. } = self.kind(args_ty) else { return None };
         let params = self.db.types.list(fields).iter().map(|&(_, t)| t).collect();
-        let output_name = self.db.interner.intern("Output");
-        let output = items::child_named(self.db, call, output_name, DefKind::Const)?;
+        let output = call_trait.output;
         // A bound that leaves `Output` open, as `F: type(Call(struct { T }))`
         // does, gives it as `F::Output`.
         let ret = match traits::assoc_of(self.db, ty, found.trait_args, output) {
             Some(ret) => ret,
             None => self.intern(TyKind::Assoc { of: ty, args: found.trait_args, item: output }),
         };
-        let call_name = self.db.interner.intern("call");
-        let method = items::child_named(self.db, call, call_name, DefKind::Fn)?;
+        let method = call_trait.method;
         let callee = Callee::Trait {
             method,
             self_ty: ty,
@@ -488,7 +593,7 @@ impl Checker<'_> {
     }
 
     /// Checks the arguments of a call against the parameters, giving their
-    /// nodes; `None` after reporting a wrong number of them. The expected
+    /// nodes, or the proof for a wrong number of them. The expected
     /// result type is unified with `ret` first, when it fits, so it can
     /// guide the arguments, as in `@alloc(.{ x: 0.0 })` for a `&mut Vec2`.
     pub(super) fn check_args(
@@ -498,14 +603,21 @@ impl Checker<'_> {
         args: &[ExprId],
         ret: TyId,
         hint: Option<TyId>,
-    ) -> Option<List<TExprId>> {
+    ) -> Result<List<TExprId>, Reported> {
         if params.len() != args.len() {
             let (expected, found) = (params.len(), args.len());
-            self.fail(expr, SemaErrorKind::WrongCallArgs { expected, found });
+            let reported = self.reject(expr, SemaErrorKind::WrongCallArgs { expected, found });
             self.check_args_loosely(args);
-            return None;
+            return Err(reported);
         }
-        if let Some(hint) = hint {
+        // A reference to a trait object is reached by coercing the result,
+        // never by giving a parameter the `any` type, so it guides nothing:
+        // `@alloc(Circle { .. })` for a `&mut any(Draw)` allocates a `Circle`.
+        let to_object = hint.is_some_and(|hint| match self.kind(hint) {
+            TyKind::Ref { to, .. } => matches!(self.kind(to), TyKind::Any(_)),
+            _ => false,
+        });
+        if let Some(hint) = hint.filter(|_| !to_object) {
             let snapshot = self.infer.snapshot();
             if self.infer.unify(&mut self.db.types, ret, hint).is_err() {
                 self.infer.rollback(snapshot);
@@ -516,7 +628,7 @@ impl Checker<'_> {
             let node = self.check_expr(arg, param);
             self.push(node);
         }
-        Some(self.finish_list(at))
+        Ok(self.finish_list(at))
     }
 
     /// Checks arguments whose parameters are unknown, so their own errors
@@ -543,21 +655,24 @@ impl Checker<'_> {
         }
         let span = self.span(expr);
         let (ty, callee) = self.instantiate_fn(def, span, None, &[]);
-        let TyKind::Fn { params, ret } = self.kind(ty) else {
-            unreachable!("functions have function types")
-        };
         // Like any call, a comptime parameter such as the `T: type` of
         // `@typename(T)` takes its argument from its place among `args`.
-        let generic_args = match callee {
-            Callee::Fn { args, .. } | Callee::Intrinsic { args, .. } => args,
-            _ => unreachable!("a builtin is a function"),
+        let (
+            TyKind::Fn { params, ret },
+            Callee::Fn { args: generic_args, .. } | Callee::Intrinsic { args: generic_args, .. },
+        ) = (self.kind(ty), callee)
+        else {
+            let reported = self.internal(span, "a builtin is not a function");
+            return self.error_node(span, reported);
         };
-        let Some(args) = self.bind_comptime_args(expr, def, generic_args, args, 0) else {
-            return self.error_node(span);
+        let args = match self.bind_comptime_args(expr, def, generic_args, args, Receiver::None) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
         };
         let params = self.db.types.list(params).to_vec();
-        let Some(args) = self.check_args(expr, &params, &args, ret, hint) else {
-            return self.error_node(span);
+        let args = match self.check_args(expr, &params, &args, ret, hint) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
         };
         self.node(TExprKind::Call { callee, args }, ret, span)
     }
@@ -582,9 +697,20 @@ impl Fold for Normalize<'_, '_> {
         &mut self.checker.db.types
     }
 
+    /// A value computed from types still being inferred waits for them
+    /// (`values`).
+    fn fold_value(&mut self, value: PolyId) -> PolyId {
+        self.checker.defer_value(value, self.span)
+    }
+
     fn fold_ty(&mut self, ty: TyId) -> TyId {
         let kind = self.checker.db.types.kind(ty);
+        let waiting = self.checker.pending_values.len();
         let folded = fold_kind(kind, self);
+        if self.checker.pending_values.len() > waiting {
+            let holder = self.checker.db.types.intern(folded);
+            self.checker.values_held_by(waiting, holder);
+        }
         if let TyKind::Call { def, args } = folded {
             // A type function whose arguments are known by now runs.
             let checker = &mut *self.checker;
@@ -615,15 +741,31 @@ impl Fold for Normalize<'_, '_> {
             };
         }
         let var = self.checker.fresh();
-        let trait_def = self
-            .checker
-            .db
-            .def(item)
-            .parent
-            .expect("an associated type belongs to its trait");
+        let trait_def = self.checker.db.container(item);
         let assoc = self.checker.db.types.intern_list(&[(item, var)]);
         let bound = crate::sema::ty::TraitRef { def: trait_def, args, assoc };
         self.checker.require(bound, of, self.span);
         var
+    }
+}
+
+/// Where the arguments written in a call's parentheses start among the
+/// callee's declared parameters, comptime ones included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Receiver {
+    /// `f(args)`: argument `i` is for parameter `i`.
+    None,
+    /// `x.f(args)`: the receiver `x` is for parameter 0, which is passed at
+    /// run time (spec 9.8.2), and argument `i` is for parameter `i + 1`.
+    Runtime,
+}
+
+impl Receiver {
+    /// The declared position of the first written argument.
+    pub(super) fn first(self) -> usize {
+        match self {
+            Receiver::None => 0,
+            Receiver::Runtime => 1,
+        }
     }
 }

@@ -1,0 +1,8 @@
+//# case: an optional is a T or null
+//# expect: output
+//> 3 null
+pub fn main() {
+    let a: ?int = 3;
+    let b: ?int = null;
+    @println("{a!} {b:?}");
+}

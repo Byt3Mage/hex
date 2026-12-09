@@ -1,0 +1,15 @@
+//# case: cycles are collected once unreachable
+//# expect: output
+//> 100000
+struct N { next: ?&mut N, v: int }
+pub fn main() {
+    var total = 0;
+    for i in 0..50000 {
+        let a = @alloc(N { next: null, v: 1 });
+        let b = @alloc(N { next: null, v: 1 });
+        a.next = b;
+        b.next = a;
+        total += a.v + a.next!.v;
+    }
+    @println("{total}");
+}

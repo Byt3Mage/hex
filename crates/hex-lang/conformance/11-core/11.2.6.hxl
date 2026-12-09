@@ -1,0 +1,8 @@
+//# case: into_bytes gives the bytes, consuming the string
+//# expect: output
+//> [104, 105] 2
+pub fn main() { let s = String::from("hi"); let b = s.into_bytes(); @println("{b:?} {b.len()}"); }
+
+//# case: the string is moved
+//# expect: error 1:77 `s` is used after it was moved
+pub fn main() { let s = String::from("hi"); let b = s.into_bytes(); let n = s.len(); }

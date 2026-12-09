@@ -172,9 +172,11 @@ pub struct Layout {
     pub align: u64,
 }
 
-/// `offset` rounded up to a multiple of `align`, a power of two.
+/// `offset` rounded up to a multiple of `align`, a power of two. Like
+/// every size and offset here, it saturates instead of wrapping: a type
+/// too large for the compiler's limit is never taken for a small one.
 pub const fn align_to(offset: u64, align: u64) -> u64 {
-    (offset + (align - 1)) & !(align - 1)
+    offset.saturating_add(align - 1) & !(align - 1)
 }
 
 const fn max(a: u64, b: u64) -> u64 {
@@ -220,7 +222,7 @@ impl Form {
     /// `len` of these back to back.
     pub const fn array(self, len: u64) -> Form {
         let layout = Layout {
-            size: self.layout.size * len,
+            size: self.layout.size.saturating_mul(len),
             align: self.layout.align,
         };
         let words = match self.words {
@@ -263,7 +265,7 @@ impl Fields {
     /// in registers.
     pub const fn add(&mut self, field: Form) -> (u64, u8) {
         let offset = align_to(self.offset, field.layout.align);
-        self.offset = offset + field.layout.size;
+        self.offset = offset.saturating_add(field.layout.size);
         self.align = max(self.align, field.layout.align);
         let word = match self.words {
             Some(word) => word,
@@ -325,7 +327,10 @@ impl Variants {
     pub const fn finish(self) -> (Form, u64) {
         let payload = align_to(4, self.align);
         let align = max(self.align, 4);
-        let layout = Layout { size: align_to(payload + self.size, align), align };
+        let layout = Layout {
+            size: align_to(payload.saturating_add(self.size), align),
+            align,
+        };
         // The tag's register, then the widest payload's.
         let words = match self.words {
             Some(words) => Some(1 + (words as u64)),

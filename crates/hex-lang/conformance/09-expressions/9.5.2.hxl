@@ -1,0 +1,4 @@
+//# case: integer to integer keeps low bits, or extends by the source's sign
+//# expect: output
+//> 44 -1 255 65535 -1
+pub fn main() { let a: i32 = 300; let b: i8 = -1; let c: u8 = 255; @println("{a as u8} {b as i64} {c as i32} {b as u16} {(c as i8) as i64}"); }

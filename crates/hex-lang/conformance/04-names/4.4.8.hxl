@@ -1,0 +1,28 @@
+//# case: an impl's function is reached as T::f or x.f()
+//# expect: output
+//> 2 2
+struct S { v: int }
+impl S { fn get(s: &Self): int { s.v } }
+pub fn main() {
+    let s = S { v: 2 };
+    @println("{S::get(&s)} {s.get()}");
+}
+
+//# case: an impl's function is not in scope by its bare name
+//# expect: error 4:13 cannot find `get` in this scope
+struct S { v: int }
+impl S { fn get(s: &Self): int { s.v } }
+pub fn main() {
+    let x = get(&S { v: 1 });
+}
+
+//# case: a trait's function is reached as Trait::f or by method lookup
+//# expect: output
+//> 3 3
+trait T { fn three(s: &Self): int; }
+struct S {}
+impl T for S { fn three(s: &Self): int { 3 } }
+pub fn main() {
+    let s = S {};
+    @println("{T::three(&s)} {s.three()}");
+}

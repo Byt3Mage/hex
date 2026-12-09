@@ -1,0 +1,9 @@
+//# case: catch evaluates a handler of the Output type, with an optional binding, that may diverge
+//# expect: output
+//> 5 7 -1
+fn f(o: ?int): int { let v = o catch return -1; v }
+pub fn main() { let a: ?int = 5; let b: ?int = null; @println("{a catch 0} {b catch |n| 7} {f(null)}"); }
+
+//# case: the handler has the Output type
+//# expect: error 1:50 expected `i64`, found `bool`
+pub fn main() { let a: ?int = 5; let b = a catch true; }

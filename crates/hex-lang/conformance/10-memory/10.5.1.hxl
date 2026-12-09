@@ -1,0 +1,6 @@
+//# case: every local is referenceable, wherever it lives
+//# expect: output
+//> 2 3
+fn bump(r: &mut int) { *r += 1; }
+fn escape(): &int { let y = 3; &y }
+pub fn main() { var x = 1; bump(&mut x); @println("{x} {*escape()}"); }

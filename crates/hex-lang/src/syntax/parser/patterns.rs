@@ -4,7 +4,7 @@
 //! pattern `p!`. Paths in patterns are stored as expressions so name
 //! resolution treats them like any other path.
 
-use super::Parser;
+use super::{ParseErrorKind, Parser};
 use crate::{
     syntax::{ast::*, span::Span},
     tt,
@@ -37,13 +37,15 @@ impl Parser<'_> {
     ///
     /// A pattern without top-level `|`, with any number of postfix `!`.
     pub(super) fn pattern_single(&mut self) -> PatId {
-        let start = self.start();
-        let mut pat = self.pattern_atom();
-        while self.advance_if(tt![!]) {
-            let span = self.span_from(start);
-            pat = self.new_pat(PatKind::Present(pat), span);
-        }
-        pat
+        crate::stack::deep(|| {
+            let start = self.start();
+            let mut pat = self.pattern_atom();
+            while self.advance_if(tt![!]) {
+                let span = self.span_from(start);
+                pat = self.new_pat(PatKind::Present(pat), span);
+            }
+            pat
+        })
     }
 
     /// ```text
@@ -107,7 +109,7 @@ impl Parser<'_> {
             | tt![null]
             | tt![-] => {
                 let lit = self.lit_pat();
-                if self.at(tt![..]) || self.at(tt![..=]) {
+                if self.at_range_pattern() {
                     return self.range_tail(start, lit);
                 }
                 self.new_pat(PatKind::Lit(lit), self.span_from(start))
@@ -150,7 +152,7 @@ impl Parser<'_> {
         if self.at(tt!['{']) {
             return self.pat_body(start, Some(path));
         }
-        if self.at(tt![..]) || self.at(tt![..=]) {
+        if self.at_range_pattern() {
             return self.range_tail(start, path);
         }
         if let ExprKind::Name(name) = self.ast[path].kind {
@@ -199,11 +201,23 @@ impl Parser<'_> {
         }
     }
 
+    /// Whether a range pattern's operator comes next: `..` or `..=`, or a
+    /// counted range's, which `range_tail` reports.
+    fn at_range_pattern(&self) -> bool {
+        matches!(self.peek(), tt![..] | tt![..=] | tt![..+] | tt![..+=])
+    }
+
     /// ```text
     /// range_tail = ( '..' | '..=' ) ( path | lit_pat ) .
     /// ```
     pub(super) fn range_tail(&mut self, start: u32, lo: ExprId) -> PatId {
-        let inclusive = self.advance().kind == tt![..=];
+        let token = self.advance();
+        // A counted range is an expression only; reported, it is read as
+        // the range with the same end, so the rest of the match parses.
+        if matches!(token.kind, tt![..+] | tt![..+=]) {
+            self.error(ParseErrorKind::CountedRangePattern, token.span);
+        }
+        let inclusive = matches!(token.kind, tt![..=] | tt![..+=]);
         let hi = self.range_bound();
         self.new_pat(PatKind::Range { start: lo, end: hi, inclusive }, self.span_from(start))
     }

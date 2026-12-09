@@ -1,0 +1,10 @@
+//# case: unsafe blocks
+//# expect: output
+//> 3
+//# comptime: unavailable
+pub fn main() { var a = 3; let p = unsafe { &mut a as *raw int }; let v = unsafe { *p }; @println("{v}"); }
+
+//# case: there is no unsafe function
+//# expect: error 1:1 only blocks can be `unsafe`; there are no unsafe functions, traits or impls
+unsafe fn f() {}
+pub fn main() {}

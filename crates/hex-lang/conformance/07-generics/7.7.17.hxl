@@ -1,0 +1,37 @@
+//# case: @same compares places, not values
+//# expect: output
+//> true false true
+//> true false false
+//> true true
+//> true false
+trait Named { fn name(x: &Self): int; }
+trait Loud { fn loud(x: &Self): int; }
+struct S { v: int }
+impl Named for S { fn name(x: &Self): int { x.v } }
+impl Loud for S { fn loud(x: &Self): int { x.v * 10 } }
+pub fn main() {
+    let a = 5;
+    let b = 5;
+    var m = 7;
+    let r = &a;
+    // Two references to one place, two places with equal values, and a
+    // `&mut` taken as `&`.
+    let mm = &mut m;
+    @println("{@same(r, &a)} {@same(&a, &b)} {r == &b}");
+    // A slice is the same place only with the same start and length.
+    let xs = [1, 2, 3];
+    let all: &[int] = &xs;
+    let first_two: &[int] = &xs[0..2];
+    let again: &[int] = &xs[0..3];
+    @println("{@same(all, again)} {@same(all, first_two)} {@same(&xs[1..2], &xs[0..1])}");
+    // A value seen through two trait objects is the same place, whatever
+    // their vtables.
+    let s = S { v: 1 };
+    let named: &any(Named) = &s;
+    let loud: &any(Loud) = &s;
+    let a1: &any = named;
+    let a2: &any = loud;
+    @println("{@same(a1, a2)} {@same(mm, mm)}");
+    let t = "text";
+    @println("{@same(t, t)} {@same(t, &t[0..2])}");
+}

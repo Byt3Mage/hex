@@ -1,0 +1,27 @@
+//# case: a &mut method takes the value out and puts it back
+//# expect: output
+//> 2
+pub fn main() {
+    var o: ?List(int) = List::new();
+    o?.push(1);
+    o?.push(2);
+    let n = o?.len();
+    @println("{n!}");
+}
+
+//# case: while the method runs the optional is null to the arguments
+//# expect: output
+//> true 1
+struct B { v: int }
+impl B { fn set(b: &mut Self, x: bool): bool { b.v = 1; x } }
+fn is_null(o: &?B): bool { match *o { null => true, _ => false } }
+pub fn main() {
+    var o: ?B = B { v: 0 };
+    let r = &o;
+    let x = o?.set(is_null(r));
+    @println("{x!} {o!.v}");
+}
+
+//# case: opt must be a mutable place
+//# expect: error 1:50 cannot borrow `&mut` an immutable place; declare it with `var`
+pub fn main() { let o: ?List(int) = List::new(); o?.push(1); }

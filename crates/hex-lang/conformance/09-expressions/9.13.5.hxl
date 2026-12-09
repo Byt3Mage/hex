@@ -1,0 +1,4 @@
+//# case: there is no postfix ?
+//# expect: error 1:32 there is no postfix `?`; propagate with `try e`
+fn g(o: ?int): ?int { let v = o?; v }
+pub fn main() {}

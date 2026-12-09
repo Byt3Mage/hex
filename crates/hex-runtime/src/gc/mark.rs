@@ -125,22 +125,20 @@ impl Gc<'_> {
     }
 
     fn trace_struct(&mut self, at: usize, rec: usize) -> R<u64> {
-        let nwords = self.m.r32(rec + 4)? as usize;
+        let npointers = self.m.r32(rec + 4)? as usize;
         let nunions = self.m.r32(rec + 8)?;
-        let blocks = nwords.div_ceil(64);
+        let narrays = self.m.r32(rec + 12)?;
 
-        for b in 0..blocks {
-            let mut bits = self.m.r64(rec + 16 + (8 * b))?;
-            while bits != 0 {
-                let word = (b * 64) + (bits.trailing_zeros() as usize);
-                let v = self.m.r64(at + (8 * word))?;
-                self.color(v)?;
-                bits &= bits - 1;
-            }
+        let mut p = rec + 16;
+        for _ in 0..npointers {
+            let offset = self.m.r32(p)? as usize;
+            let v = self.m.r64(at + offset)?;
+            self.color(v)?;
+            p += 4;
         }
 
-        let mut work = (nwords as u64) + 1;
-        let mut u = rec + 16 + (8 * blocks);
+        let mut work = (npointers as u64) + 1;
+        let mut u = p;
         for _ in 0..nunions {
             let tag_off = self.m.r32(u)? as usize;
             let payload_off = self.m.r32(u + 4)? as usize;
@@ -151,6 +149,22 @@ impl Gc<'_> {
                 work += self.trace(at + payload_off, variant, 0)?;
             }
             u += 12 + (4 * nvariants);
+        }
+
+        // An inline array is traced whole: its size is fixed by its type, as a struct's is.
+        let mut a = u;
+        for _ in 0..narrays {
+            let offset = self.m.r32(a)? as usize;
+            let count = self.m.r32(a + 4)? as usize;
+            let stride = self.m.r32(a + 8)? as usize;
+            let elem = self.m.r32(a + 12)?;
+            if self.m.r8(self.shape_record(elem)?)? != LEAF {
+                for i in 0..count {
+                    let element = i.checked_mul(stride).ok_or(Trap::MemoryOOB)?;
+                    work += self.trace(at + offset + element, elem, 0)?;
+                }
+            }
+            a += 16;
         }
         Ok(work)
     }

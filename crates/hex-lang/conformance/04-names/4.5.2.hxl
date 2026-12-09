@@ -1,0 +1,16 @@
+//# case: the prelude's types are named without imports
+//# expect: output
+//> 3 hi 2 1 Ordering::Less 4
+pub fn main() {
+    var xs: List(int) = List::new();
+    xs.push(1); xs.push(2); xs.push(3);
+    var s: String = String::new();
+    s.push('h'); s.push('i');
+    var m: HashMap(int, int, DefaultHasher) = HashMap::new();
+    m.insert(1, 2);
+    let n: Map(int, int) = Map::new();
+    let o: Ordering = 1.cmp(&2);
+    let r: Range(int) = 0..4;
+    let it: SliceIter(int) = xs.iter();
+    @println("{xs.len()} {s} {m.get(&1)!} {n.len() + 1} {o:?} {r.end}");
+}

@@ -1,0 +1,5 @@
+//# case: a reference to a zero-sized value is valid
+//# expect: output
+//> 0 true
+struct Z {}
+pub fn main() { let z = Z {}; let r = &z; let v = &{}; let a: [int; 0] = []; let s: &[int] = &a; @println("{s.len()} {@sizeof(Z) == 0}"); }

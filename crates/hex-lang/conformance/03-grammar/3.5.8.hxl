@@ -1,0 +1,15 @@
+//# case: the void value is {}
+//# expect: output
+//> {}
+pub fn main() {
+    let v: void = {};
+    @println("{v:?}");
+}
+
+//# case: () is not a value
+//# expect: error 1:25 `()` is not a value
+pub fn main() { let v = (); }
+
+//# case: _ is only a pattern
+//# expect: error 1:25 `_` is only a pattern
+pub fn main() { let v = _; }

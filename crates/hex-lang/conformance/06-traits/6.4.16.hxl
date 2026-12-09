@@ -1,0 +1,18 @@
+//# case: a map key's Hash writes what its Eq compares
+//# expect: output
+//> 1 true
+struct Key { id: int, note: int }
+impl Eq for Key { fn eq(a: &Self, b: &Self): bool { a.id == b.id } }
+impl Hash for Key { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { h.write(x.id as u64); } }
+pub fn main() {
+    var m: Map(Key, int) = Map(Key, int)::new();
+    m.insert(Key { id: 7, note: 1 }, 1);
+    let found = m.get(&Key { id: 7, note: 2 });
+    @println("{*found!} {m.contains(&Key { id: 7, note: 3 })}");
+}
+
+//# case: a map key needs Hash
+//# expect: error 3:40 `Key` does not implement `Hash`
+struct Key { id: int }
+impl Eq for Key { fn eq(a: &Self, b: &Self): bool { a.id == b.id } }
+pub fn main() { var m: Map(Key, int) = Map(Key, int)::new(); m.insert(Key { id: 1 }, 1); }

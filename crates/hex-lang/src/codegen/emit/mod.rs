@@ -13,7 +13,8 @@
 //!   copy arguments that live on the stack or the heap out of their
 //!   registers, and allocate every heap local;
 //! - exit: give the frame back and return. A `Return` first moves the
-//!   result into registers 0 on, then jumps here;
+//!   result into registers 0 on, then jumps here, unless it ends the last
+//!   block, which falls into it;
 //! - traps: one `THROW` per trap code the body raises.
 //!
 //! Each statement works in scratch registers from `first_scratch` up, and
@@ -28,9 +29,12 @@
 //! - `term`: checks and terminators.
 //! - `intrinsic`: intrinsics.
 //! - `arith`: arithmetic, overflow tests and conversions.
+//! - `checked`: an overflow test, its check, and its operation written as
+//!   one checked instruction.
 
 pub mod arith;
 pub mod call;
+pub mod checked;
 pub mod intrinsic;
 pub mod loc;
 pub mod moves;
@@ -40,7 +44,7 @@ pub mod term;
 use std::rc::Rc;
 
 use hex_runtime::gc;
-use hex_vm::{FunctionId, Opcode, add, load, loadi, store, sub, throw};
+use hex_vm::{FunctionId, Opcode, add, load, loadi, store, throw};
 
 use self::loc::{Area, At, Loc};
 use super::{
@@ -84,12 +88,26 @@ pub struct FnGen<'g, 'a> {
     /// Whether the function needs a stack frame even with no temporaries:
     /// a stack local, or code that writes the frame's bytes.
     uses_stack: bool,
+    /// How many times each local is read (see `liveness::read_counts`).
+    read_counts: Vec<u32>,
+    /// Set while the operation of a checked statement triple is written,
+    /// so `binary` writes the checked instruction (see `checked`).
+    checking: bool,
 }
 
 /// Writes instance `instance`'s body as function `id`.
 pub fn function(g: &mut Gen, id: FunctionId, instance: InstanceId) {
     let body = g.db.inlined_body(instance);
     let abi = g.abi(instance);
+    if body.broken.is_some() {
+        // Lowering met an internal error, kept with the database, which
+        // stops the compile; the module is discarded, so the body is a
+        // placeholder that never runs.
+        let start = g.module.instructions.len();
+        g.module.instructions.push(hex_vm::unreachable());
+        g.define(id, start, 0);
+        return;
+    }
     if !abi.fits() {
         // Reported when the function was given its id; the module is
         // discarded, so the body is a placeholder that never runs.
@@ -113,6 +131,7 @@ pub fn function(g: &mut Gen, id: FunctionId, instance: InstanceId) {
     let first_scratch = u32::from(frame.first_scratch);
     let uses_stack = frame.locals_size > 0;
     let borrowed = super::liveness::borrowed(&body);
+    let read_counts = super::liveness::read_counts(&body);
     let f = FnGen {
         g,
         body,
@@ -127,6 +146,8 @@ pub fn function(g: &mut Gen, id: FunctionId, instance: InstanceId) {
         traps: Vec::new(),
         borrowed,
         uses_stack,
+        read_counts,
+        checking: false,
     };
     f.write(id, instance, start);
 }
@@ -141,12 +162,25 @@ impl FnGen<'_, '_> {
         for (index, block) in body.blocks.iter().enumerate() {
             let label = self.blocks[index];
             self.asm.bind(label);
-            for stmt in &block.stmts {
-                match stmt {
+            let mut at = 0;
+            while at < block.stmts.len() {
+                // A checked operation's three statements are one instruction.
+                if self.checked_at(&block.stmts, at) {
+                    let Stmt::Assign(place, value) = &block.stmts[at + 2] else {
+                        unreachable!("a checked operation ends in its assignment")
+                    };
+                    self.checking = true;
+                    self.assign(place, value);
+                    self.release(self.frame.first_scratch.into(), 0);
+                    at += 3;
+                    continue;
+                }
+                match &block.stmts[at] {
                     Stmt::Assign(place, value) => self.assign(place, value),
                     Stmt::Check { cond, expected, trap } => self.check(cond, *expected, *trap),
                 }
                 self.release(self.frame.first_scratch.into(), 0);
+                at += 1;
             }
             let next = body.blocks.get(index + 1).map(|_| self.blocks[index + 1]);
             self.terminator(block.terminator(), next);
@@ -241,9 +275,8 @@ impl FnGen<'_, '_> {
         let entry_pc = start;
 
         let nreg = self.max_reg;
-        let code = self.asm.finish();
         let g = self.g;
-        g.module.instructions.extend(code);
+        g.append(self.asm);
         if nreg > 255 {
             let instance_data = g.db.instances.get(instance);
             let at = g.place_of(&instance_data);
@@ -315,21 +348,40 @@ impl FnGen<'_, '_> {
 
     /// `dst = src + value`.
     pub fn add_const(&mut self, dst: u8, src: u8, value: u64) {
-        match i8::try_from(value as i64) {
-            Ok(small) => self.asm.op(hex_vm::addi(
-                dst,
-                src,
-                hex_vm::Imm8::from_int(i64::from(small)).expect("fits"),
-            )),
-            Err(_) => self.asm.ops(&hex_vm::addk(dst, src, value)),
-        }
+        self.const_op(Opcode::ADD, dst, src, value);
     }
 
     /// `dst = src - value`.
     pub fn sub_const(&mut self, dst: u8, src: u8, value: u64) {
-        let k = self.reg();
-        self.asm.konst(k, value);
-        self.asm.op(sub(dst, src, k));
+        self.const_op(Opcode::SUB, dst, src, value);
+    }
+
+    /// `dst = src * value`.
+    pub fn mul_const(&mut self, dst: u8, src: u8, value: u64) {
+        self.const_op(Opcode::MUL, dst, src, value);
+    }
+
+    /// `dst = src op value` for `ADD`, `SUB`, or `MUL`, wrapping: the
+    /// one-word immediate form when `value` fits a signed byte, the
+    /// constant form otherwise.
+    pub fn const_op(&mut self, op: Opcode, dst: u8, src: u8, value: u64) {
+        let Ok(byte) = i8::try_from(value as i64) else {
+            let konst = match op {
+                Opcode::ADD => hex_vm::addk(dst, src, value),
+                Opcode::SUB => hex_vm::subk(dst, src, value),
+                Opcode::MUL => hex_vm::mulk(dst, src, value),
+                other => unreachable!("`{other:?}` has no constant form"),
+            };
+            return self.asm.ops(&konst);
+        };
+        let imm = hex_vm::Imm8::from_int(i64::from(byte)).expect("a byte fits");
+        let small = match op {
+            Opcode::ADD => hex_vm::addi(dst, src, imm),
+            Opcode::SUB => hex_vm::subi(dst, src, imm),
+            Opcode::MUL => hex_vm::muli(dst, src, imm),
+            other => unreachable!("`{other:?}` has no constant form"),
+        };
+        self.asm.op(small);
     }
 
     /// `dst = a + b` on addresses.
@@ -341,11 +393,11 @@ impl FnGen<'_, '_> {
     /// in `dst`.
     pub fn alloc_object(&mut self, ty: crate::sema::ty::TyId, dst: u8) {
         let size = self.g.db.layout(ty).size;
-        let shape = self.g.shapes.of(self.g.db, ty);
+        let shape = self.g.shape(ty, false);
         let helper = self.g.helper(Helper::Alloc);
         let window = self.regs(2);
         self.asm.konst(window, size);
-        self.asm.konst(window + 1, u64::from(shape.0));
+        self.asm.shape(window + 1, shape);
         self.asm.op(hex_vm::call(window, u32::from(helper)));
         self.reach(window, 2);
         self.asm.op(hex_vm::copy(dst, window));

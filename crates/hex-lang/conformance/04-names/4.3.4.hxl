@@ -1,0 +1,15 @@
+//# case: pub is visible wherever its parent module is
+//# depends: lib
+//# expect: output
+//> 4 4
+pub fn main() { @println("{lib::four()} {lib::m::four()}"); }
+//# file: lib.hxl
+pub fn four(): int { 4 }
+pub mod m { pub fn four(): int { 4 } }
+
+//# case: pub inside a private module is not visible past that module's reach
+//# depends: lib
+//# expect: error 1:22 `m` is private
+pub fn main() { lib::m::four(); }
+//# file: lib.hxl
+mod m { pub fn four(): int { 4 } }

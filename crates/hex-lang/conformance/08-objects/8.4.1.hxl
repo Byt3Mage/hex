@@ -1,0 +1,25 @@
+//# case: a trait object implements a listed trait whose methods are all dynamic
+//# expect: output
+//> 4
+trait Size { fn size(x: &Self): int; }
+struct S {}
+impl Size for S { fn size(x: &Self): int { 4 } }
+fn measure<T: type(Size)>(x: &T): int { x.size() }
+pub fn main() { let s = S {}; let o: &any(Size) = &s; @println("{measure(o)}"); }
+
+//# case: one method that is not dynamic keeps it from implementing the trait
+//# expect: error 5:63 `any(Size)` does not implement `Size`: `make` cannot be called through it, because it does not take `&Self` or `&mut Self` first
+trait Size { fn size(x: &Self): int; fn make(): Self; }
+struct S {}
+impl Size for S { fn size(x: &Self): int { 4 } fn make(): Self { S {} } }
+fn measure<T: type(Size)>(x: &T): int { x.size() }
+pub fn main() { let s = S {}; let o: &any(Size) = &s; let n = measure(o); }
+
+//# case: a supertrait's methods count too
+//# expect: error 6:64 `any(Keyed)` does not implement `Keyed`: `eq` cannot be called through it, because it names `Self` outside its receiver
+trait Keyed is type(Eq) { fn key(x: &Self): int; }
+struct S {}
+impl Eq for S { fn eq(a: &Self, b: &Self): bool { true } }
+impl Keyed for S { fn key(x: &Self): int { 1 } }
+fn keyof<T: type(Keyed)>(x: &T): int { x.key() }
+pub fn main() { let s = S {}; let o: &any(Keyed) = &s; let n = keyof(o); }

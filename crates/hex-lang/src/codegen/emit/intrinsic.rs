@@ -3,7 +3,7 @@
 //! over `allocn`, `@copy`, `read` and `bitcast`. An empty buffer is
 //! `EMPTY_BUFFER`, which is never 0, so a reference to it is never `null`.
 
-use hex_vm::{Opcode, call, copy, mcopy, mulk};
+use hex_vm::{Opcode, and, call, copy, eq, mcopy, mulk};
 
 use super::{
     FnGen,
@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     codegen::{helpers::Helper, tables::intrinsics},
-    mir::{Operand, Trap, types},
+    mir::{Operand, Trap, tables::intrinsic_ops::same_words, types},
     sema::{
         tables::intrinsics::Intrinsic,
         ty::{TyId, TyKind},
@@ -121,7 +121,7 @@ pub fn any_cast(f: &mut FnGen, args: &[Operand], dst: &Loc) {
     let object = f.value_regs(&args[0]);
     let id = f.reg();
     f.load_word(id, object + 1, 0);
-    let expected = crate::codegen::hash::type_id(f.g.db, wanted);
+    let expected = f.g.type_id(wanted);
     let expected = f.konst_reg(expected);
     let reg = f.dst_reg(dst);
     f.asm.konst(reg, 0);
@@ -129,6 +129,22 @@ pub fn any_cast(f: &mut FnGen, args: &[Operand], dst: &Loc) {
     f.asm.branch(Opcode::JNE, id, expected, done);
     f.asm.op(copy(reg, object));
     f.asm.bind(done);
+}
+
+/// `@same(a, b)`: whether the references refer to the same place, as the
+/// interpreter decides (`same_words`): the address,
+/// and for a slice or `str` the length too.
+pub fn same_place(f: &mut FnGen, args: &[Operand], dst: &Loc) {
+    let ty = f.arg_ty(&args[0]);
+    let words = same_words(f.g.db, ty);
+    let (a, b) = (f.value_regs(&args[0]), f.value_regs(&args[1]));
+    let reg = f.dst_reg(dst);
+    f.asm.op(eq(reg, a, b));
+    if words == 2 {
+        let len = f.reg();
+        f.asm.op(eq(len, a + 1, b + 1));
+        f.asm.op(and(reg, reg, len));
+    }
 }
 
 /// `bitcast(x)`: the operand's bytes as the result. The two types have
@@ -165,7 +181,7 @@ pub fn copy_elements(f: &mut FnGen, args: &[Operand], _: &Loc) {
 /// none.
 pub fn allocn(f: &mut FnGen, args: &[Operand], dst: &Loc) {
     let elem = f.slice_elem(dst.ty);
-    let shape = f.g.shapes.array_of(f.g.db, elem);
+    let shape = f.g.shape(elem, true);
     let n = f.operand_reg(&args[0]);
     let zero = f.frame.zero;
     f.trap_when(Opcode::JSLT, n, zero, Trap::OutOfBounds);
@@ -174,8 +190,9 @@ pub fn allocn(f: &mut FnGen, args: &[Operand], dst: &Loc) {
     f.asm.op(copy(first + 1, n));
     let done = f.asm.label();
     f.asm.branch(Opcode::JEQ, n, zero, done);
-    let shape = f.konst_reg(u64::from(shape.0));
-    let array = f.call_helper(Helper::AllocArray, &[shape, n]);
+    let shape_reg = f.reg();
+    f.asm.shape(shape_reg, shape);
+    let array = f.call_helper(Helper::AllocArray, &[shape_reg, n]);
     // The elements follow the array's count word.
     f.add_const(first, array, 8);
     f.asm.bind(done);

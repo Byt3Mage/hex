@@ -1,0 +1,20 @@
+//# case: the shift amount may be any integer type; >> depends on signedness
+//# expect: output
+//> 8 -2 127 16
+pub fn main() {
+    let s: u8 = 3;
+    let a: i64 = 1 << s;
+    let b: i8 = -8;
+    let c: u8 = 255;
+    let one: i64 = 1;
+    let w: u16 = 1;
+    @println("{a} {b >> 2} {c >> 1} {w << (one * 4)}");
+}
+
+//# case: a negative shift amount traps with code 1
+//# expect: trap 1
+pub fn main() { let a = 1; let s = -1; let b = a << s; }
+
+//# case: an amount at the bit width traps with code 1
+//# expect: trap 1
+pub fn main() { let a: u8 = 1; let s = 8; let b = a << s; }

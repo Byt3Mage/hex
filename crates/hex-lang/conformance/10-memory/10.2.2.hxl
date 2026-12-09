@@ -1,0 +1,15 @@
+//# case: a reference taken before a move reaches the new owner's elements, and the old buffer after growth
+//# expect: output
+//> 9 1 1
+pub fn main() {
+    var a: List(int) = List::with_capacity(1);
+    a.push(1);
+    let r = &mut a[0];
+    var b = a;
+    *r = 9;
+    let seen = b[0];
+    b.push(2);
+    b.push(3);
+    *r = 5;
+    @println("{seen} {b.len() - 2} {if b[0] == 9 { 1 } else { 0 }}");
+}

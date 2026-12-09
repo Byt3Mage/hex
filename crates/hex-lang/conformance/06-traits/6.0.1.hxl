@@ -1,0 +1,15 @@
+//# case: one trait serves static and dynamic dispatch
+//# expect: output
+//> static 3
+//> dynamic 4
+trait Size { fn size(x: &Self): int; }
+struct A { n: int }
+impl Size for A { fn size(x: &Self): int { x.n } }
+fn by_bound<T: type(Size)>(x: &T): int { x.size() }
+fn by_object(x: &any(Size)): int { x.size() }
+pub fn main() {
+    let a = A { n: 3 };
+    @println("static {by_bound(&a)}");
+    let b = A { n: 4 };
+    @println("dynamic {by_object(&b)}");
+}

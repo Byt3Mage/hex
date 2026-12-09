@@ -1,0 +1,9 @@
+//# case: int, uint and float are i64, u64 and f64
+//# expect: output
+//> true true true
+pub fn main() {
+    let a: i64 = 1; let b: int = a;
+    let c: u64 = 2; let d: uint = c;
+    let e: f64 = 1.5; let f: float = e;
+    @println("{comptime (int == i64)} {comptime (uint == u64)} {comptime (float == f64)}");
+}

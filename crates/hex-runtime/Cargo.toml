@@ -6,5 +6,6 @@ edition = "2024"
 
 [dependencies]
 hex-vm = { workspace = true }
+hex-link = { path = "../hex-link" }
 hex-derive = { path = "../hex-derive" }
 thiserror = "2.0.18"

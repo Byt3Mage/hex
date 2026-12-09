@@ -7,18 +7,19 @@ mod imports;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use crate::fx::HashMap;
 
 use thiserror::Error;
 
 pub(crate) use body::resolve_def;
 pub use body::{DefResolution, Local};
-pub(crate) use collect::package_items;
 pub use collect::{Import, ModuleData, PackageItems};
+pub(crate) use collect::{package_items, package_items_cycle};
 pub use imports::{Binding, DefMap, ModuleScope};
 pub(crate) use imports::{def_map, visible};
 
 use crate::{
+    sema::tables::attributes::Attrs,
     source::FileId,
     syntax::{
         ast::{ItemId, Visibility},
@@ -113,6 +114,9 @@ pub struct DefData {
     pub package: PackageId,
     pub vis: Visibility,
     pub scope: ItemScope,
+    /// What its `#[...]` attributes say, checked when it was collected;
+    /// none for a module without a declaration.
+    pub attrs: Attrs,
 }
 
 // # How to add a built-in name
@@ -224,6 +228,8 @@ pub enum ResolveErrorKind {
     DependencyName { name: String },
     #[error("root file of package `{package}` not found at `{path}`")]
     PackageRootNotFound { package: String, path: String },
+    #[error("the module file `{path}` cannot be read as UTF-8 text")]
+    UnreadableModule { path: String },
     #[error("`{what}` is only allowed at module level")]
     ModuleLevelOnly { what: &'static str },
     #[error("use of undeclared label `{name}`")]
@@ -232,7 +238,7 @@ pub enum ResolveErrorKind {
     BreakOutsideLoop,
     #[error("`continue` outside of a loop")]
     ContinueOutsideLoop,
-    #[error("`{name}` is bound more than once in the same pattern")]
+    #[error("`{name}` is bound more than once in the same pattern or parameter list")]
     DuplicateBinding { name: String },
     #[error("`{name}` is not bound in every alternative of this pattern")]
     OrPatternMismatch { name: String },

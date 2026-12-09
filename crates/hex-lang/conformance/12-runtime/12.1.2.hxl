@@ -1,0 +1,15 @@
+//# case: integer overflow is code 1
+//# expect: trap 1
+pub fn main() { let a: i32 = 2147483647; let b = a + 1; }
+
+//# case: MIN / -1 is code 1
+//# expect: trap 1
+pub fn main() { let a = -9223372036854775807 - 1; let b = -1; let c = a / b; }
+
+//# case: a shift by the bit width is code 1
+//# expect: trap 1
+pub fn main() { let c = 1; let s = 64; let d = c << s; }
+
+//# case: a negative shift is code 1
+//# expect: trap 1
+pub fn main() { let c: u8 = 1; let s = -1; let d = c >> s; }

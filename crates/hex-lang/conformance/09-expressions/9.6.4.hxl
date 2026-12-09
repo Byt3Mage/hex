@@ -1,0 +1,8 @@
+//# case: T coerces to ?T, one level deep
+//# expect: output
+//> 3
+pub fn main() { let a: ?int = 3; @println("{a!}"); }
+
+//# case: not two levels
+//# expect: error 1:48 expected `??i64`, found `i64`
+pub fn main() { let a: int = 1; let b: ??int = a; }

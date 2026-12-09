@@ -1,0 +1,9 @@
+//# case: the order is the same on every run and at compile time
+//# expect: output
+//> {"a": 1, "d": 4, "b": 2, "c": 3}
+pub fn main() {
+    var m: Map(&str, int) = Map::new();
+    let a = "a"; let b = "b"; let c = "c"; let d = "d";
+    m.insert(a, 1); m.insert(b, 2); m.insert(c, 3); m.insert(d, 4);
+    @println("{m:?}");
+}

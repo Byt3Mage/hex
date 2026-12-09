@@ -1,0 +1,8 @@
+//# case: fill pads with its character, a space by default
+//# expect: output
+//> [**ab] [ab  ] [--7]
+pub fn main() { let s = "ab"; @println("[{s:*>4}] [{s:4}] [{7:->3}]"); }
+
+//# case: a fill needs an align after it
+//# expect: error 1:45 invalid format spec
+pub fn main() { let s = "ab"; @println("[{s:*4}]"); }

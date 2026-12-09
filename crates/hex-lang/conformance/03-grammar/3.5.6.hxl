@@ -1,0 +1,17 @@
+//# case: prefix operators bind tighter than as
+//# expect: output
+//> 255
+pub fn main() {
+    let x: i8 = 1;
+    @println("{-x as u8}");
+}
+
+//# case: &?T is a reference to an optional, ?&T an optional reference
+//# expect: output
+//> 5 null
+pub fn main() {
+    let o: ?int = 5;
+    let a: &?int = &o;
+    let b: ?&int = null;
+    @println("{(*a)!} {b:?}");
+}

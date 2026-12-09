@@ -1,0 +1,12 @@
+//# case: @formatter writes to the output or builds a String
+//# expect: output
+//> hi
+//> built 3
+pub fn main() {
+    var out = @formatter(true);
+    out.write_str("hi\n");
+    var text = @formatter(false);
+    text.write_str("abc");
+    let s = text.finish();
+    @println("built {s.len()}");
+}

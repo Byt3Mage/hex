@@ -1,0 +1,25 @@
+//# case: locals, fields, tuple fields, elements, dereferences, and @field are places
+//# expect: output
+//> 1 2 3 4 5 6
+struct P { a: int }
+pub fn main() {
+    var x = 0;
+    x = 1;
+    var p = P { a: 0 };
+    p.a = 2;
+    var t = .{ 0, 0 };
+    t.1 = 3;
+    var arr = [0];
+    arr[0] = 4;
+    var y = 0;
+    let r = &mut y;
+    *r = 5;
+    var q = P { a: 0 };
+    @field(q, "a") = 6;
+    @println("{x} {p.a} {t.1} {arr[0]} {y} {q.a}");
+}
+
+//# case: a call result is not a place
+//# expect: error 2:17 cannot assign to or borrow this expression as a place
+fn f(): int { 1 }
+pub fn main() { f() = 2; }

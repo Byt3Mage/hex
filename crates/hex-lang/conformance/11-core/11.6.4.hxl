@@ -1,0 +1,4 @@
+//# case: len and is_empty
+//# expect: output
+//> 0 true 2 false
+pub fn main() { var m: Map(int, int) = Map::new(); let a = m.len(); let b = m.is_empty(); m.insert(1, 1); m.insert(2, 2); m.insert(1, 3); @println("{a} {b} {m.len()} {m.is_empty()}"); }

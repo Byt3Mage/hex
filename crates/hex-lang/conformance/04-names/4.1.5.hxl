@@ -1,0 +1,14 @@
+//# case: an inline module
+//# expect: output
+//> 5
+mod m {
+    pub fn five(): int { 5 }
+}
+pub fn main() { @println("{m::five()}"); }
+
+//# case: an inline module and a file module of one name are a duplicate
+//# expect: error 1:1 `m` is defined more than once in this scope
+mod m {}
+pub fn main() {}
+//# file: t/m.hxl
+pub fn f() {}

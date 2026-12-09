@@ -1,0 +1,21 @@
+//# case: identifiers of letters, digits and underscores
+//# expect: output
+//> 6
+pub fn main() {
+    let _a1 = 1;
+    let A_b2 = 2;
+    let __ = 3;
+    @println("{_a1 + A_b2 + __}");
+}
+
+//# case: `_` alone is not a name
+//# expect: error 1:25 `_` is only a pattern
+pub fn main() { let x = _; }
+
+//# case: keywords are reserved
+//# expect: error 1:21 expected pattern, found `match`
+pub fn main() { let match = 1; }
+
+//# case: an identifier cannot start with a digit
+//# expect: error 1:21 cannot have a suffix
+pub fn main() { let 1x = 1; }

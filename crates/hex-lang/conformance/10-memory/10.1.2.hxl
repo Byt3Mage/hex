@@ -1,0 +1,10 @@
+//# case: a reference to a union sees the current variant
+//# expect: output
+//> 5 true
+union U { n: int, b: bool }
+pub fn main() { var u = U { n: 5 }; let r = &u; let first = r.n; u = U { b: true }; @println("{first!} {r.b!}"); }
+
+//# case: there are no references into payloads
+//# expect: error 2:46 a union field cannot be assigned or borrowed; assign a whole variant instead
+union U { n: int, b: bool }
+pub fn main() { var u = U { n: 5 }; let r = &u.n; }

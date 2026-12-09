@@ -1,0 +1,11 @@
+//# case: float to integer saturates, and NaN gives 0
+//# expect: output
+//> 2 -2 255 0 -128 0
+pub fn main() {
+    let a: f64 = 2.9;
+    let b: f64 = -2.9;
+    let big: f64 = 1000.0;
+    let neg: f64 = -5.0;
+    let z: f64 = 0.0;
+    @println("{a as int} {b as int} {big as u8} {neg as u8} {(neg * big) as i8} {(z / z) as i32}");
+}

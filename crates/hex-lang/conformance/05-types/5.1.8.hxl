@@ -1,0 +1,12 @@
+//# case: str is UTF-8 text used as &str
+//# expect: output
+//> héllo 6
+pub fn main() {
+    let s: &str = "héllo";
+    @println("{s} {s.len()}");
+}
+
+//# case: str is unsized
+//# expect: error 1:9 `str` has no size, so it cannot be held by value
+fn f(s: str) {}
+pub fn main() {}

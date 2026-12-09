@@ -1,0 +1,4 @@
+//# case: any other optional is a union of void and its value
+//# expect: output
+//> 16 8 8 4
+pub fn main() { @println("{@sizeof(?int)} {@sizeof(?u8)} {@alignof(?int)} {@alignof(?u8)}"); }

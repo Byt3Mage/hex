@@ -1,0 +1,13 @@
+//# case: a char literal is one scalar value
+//# expect: output
+//> a é 😀
+pub fn main() {
+    let a: char = 'a';
+    let b: char = 'é';
+    let c: char = '😀';
+    @println("{a} {b} {c}");
+}
+
+//# case: two characters are not a char literal
+//# expect: error 1:25 exactly one character
+pub fn main() { let c = 'ab'; }

@@ -1,0 +1,16 @@
+//# case: transparent items are seen through by inference
+//# expect: output
+//> 2 9
+const Pairs(K: type): type = Map(K, int);
+fn count<K: type(Eq, Hash)>(m: &Pairs(K)): int { m.len() }
+trait Has { const Item: type; fn get(x: &Self): Self::Item; }
+struct S {}
+impl Has for S { const Item: type = int; fn get(x: &Self): int { 9 } }
+fn plus_one<T: type(Has)>(x: &T): T::Item { x.get() }
+pub fn main() {
+    var m: Map(int, int) = Map::new();
+    m.insert(1, 1);
+    m.insert(2, 2);
+    let v: int = plus_one(&S {});
+    @println("{count(&m)} {v}");
+}

@@ -1,0 +1,44 @@
+//# case: primitives compare, and floats compare by IEEE
+//# expect: output
+//> true true true true
+//> false true false false
+//> Ordering::Less Ordering::Equal
+pub fn main() {
+    @println("{1 < 2} {'a' < 'b'} {false < true} {2.5 >= 2.5}");
+    let z: f64 = 0.0;
+    let n = z / z;
+    @println("{n == n} {n != n} {n < 1.0} {n > 1.0}");
+    let neg: f64 = -0.0;
+    @println("{Ord::cmp(&neg, &z):?} {Ord::cmp(&1.5, &1.5):?}");
+}
+
+//# case: -0.0 equals 0.0 under the operators
+//# expect: output
+//> true false
+pub fn main() { let neg: f64 = -0.0; let z: f64 = 0.0; @println("{neg == z} {neg < z}"); }
+
+//# case: plain enums compare by their backing values and str by its bytes
+//# expect: output
+//> true true false true true true
+enum(u8) E { A = 5, B = 2 }
+pub fn main() {
+    let ab = "ab";
+    let b = "b";
+    let a = "a";
+    let x = "x";
+    let y = "x";
+    @println("{E::B < E::A} {E::A == E::A} {E::A < E::B} {ab < b} {a < ab} {x == y}");
+}
+
+//# case: String compares as its text
+//# expect: output
+//> false true true
+pub fn main() {
+    var a = String::new();
+    a.push_str("ab");
+    var b = String::new();
+    b.push_str("b");
+    var c = String::new();
+    c.push_str("ab");
+    @println("{a == b} {a < b} {a == c}");
+}

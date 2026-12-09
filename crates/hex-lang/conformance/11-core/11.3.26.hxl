@@ -1,0 +1,14 @@
+//# case: functions, trait objects, and private fields
+//# expect: output
+//> <fn> <any> Hidden { x: 1, y: 2 }
+struct Hidden { pub x: int, y: int }
+trait T {}
+impl T for Hidden {}
+fn f(): int { 1 }
+pub fn main() { let h = Hidden { x: 1, y: 2 }; let g = f; let o: &any(T) = &h; @println("{g:?} {o:?} {h:?}"); }
+
+//# case: a raw pointer
+//# comptime: unavailable
+//# expect: output
+//> <raw>
+pub fn main() { var a = 1; let r = unsafe { &mut a as *raw int }; @println("{r:?}"); }

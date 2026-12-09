@@ -1,0 +1,16 @@
+//# case: matching through a reference binds fields by reference
+//# expect: output
+//> 2
+struct P { a: int }
+pub fn main() { var p = P { a: 1 }; let r = &mut p; let P { a } = r; *a += 1; @println("{p.a}"); }
+
+//# case: matching a value copies Copy fields and moves Move fields
+//# expect: error 2:81 `p` is used after it was moved
+struct P { a: int, l: List(int) }
+pub fn main() { let p = P { a: 1, l: List::new() }; let P { a, l } = p; let q = p; }
+
+//# case: union payloads are never bound by reference
+//# expect: error 2:36 a `Move` payload can only be taken from a union or optional held by value; use `@take` or `@replace` behind a reference
+union U { l: List(int), n: int }
+fn f(u: &U): int { match u { .{ l: x } => x.len(), _ => 0 } }
+pub fn main() {}

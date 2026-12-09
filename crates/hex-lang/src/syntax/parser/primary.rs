@@ -9,7 +9,7 @@ use super::{
     format, ops,
 };
 use crate::{
-    syntax::{ast::*, span::Span},
+    syntax::{ast::*, lexer::LitValue, span::Span},
     tt,
 };
 
@@ -22,13 +22,13 @@ impl Parser<'_> {
     }
 
     pub(super) fn can_be_struct_ty(&self, expr: ExprId) -> bool {
-        match &self.ast[expr].kind {
+        crate::stack::deep(|| match &self.ast[expr].kind {
             ExprKind::Name(_) | ExprKind::Path { .. } | ExprKind::SelfType => true,
             ExprKind::Call { callee, .. } => {
                 matches!(self.ast[*callee].kind, ExprKind::Name(_) | ExprKind::Path { .. })
             }
             _ => false,
-        }
+        })
     }
 
     /// Speculatively parses `<args>` followed by `(`. On failure the parser is
@@ -109,6 +109,14 @@ impl Parser<'_> {
             }
         }
         expr
+    }
+
+    /// `'?'` after an expression, which Hexlang does not have: reported,
+    /// and the expression kept as it is.
+    fn postfix_question(&mut self, at: Postfix) -> Option<ExprId> {
+        let span = self.advance().span;
+        self.error(ParseErrorKind::PostfixQuestion, span);
+        Some(at.base)
     }
 
     /// `'(' args ')'`: a call.
@@ -195,44 +203,39 @@ impl Parser<'_> {
         })
     }
 
-    /// Consumes a literal token and returns its value. The cursor must be on
-    /// an integer, float, string, character, `true`, `false` or `null` token.
-    pub(super) fn literal_value(&mut self) -> (Lit, Span) {
+    /// Consumes a literal token and returns its value, which the lexer
+    /// decoded. The cursor must be on an integer, float, string, character,
+    /// `true`, `false` or `null` token. `None` after an internal error: a
+    /// number, string or character token without its value.
+    pub(super) fn literal_value(&mut self) -> Option<(Lit, Span)> {
         let token = self.advance();
-        let text = self.text(token.span);
-        let lit = match token.kind {
-            tt![int_lit] => match parse_int(text) {
-                Some(value) => Lit::Int(value),
-                None => {
-                    self.error(ParseErrorKind::IntTooLarge, token.span);
-                    Lit::Int(0)
-                }
-            },
-            tt![float_lit] => {
-                let digits: String = text.chars().filter(|&c| c != '_').collect();
-                Lit::float(digits.parse::<f64>().unwrap_or(0.0))
+        let decoded = self.literals.get(&token.span.start);
+        let lit = match (token.kind, decoded) {
+            (tt![true], _) => Lit::Bool(true),
+            (tt![false], _) => Lit::Bool(false),
+            (tt![null], _) => Lit::Null,
+            (tt![int_lit], Some(&LitValue::Int(value))) => Lit::Int(value),
+            (tt![float_lit], Some(&LitValue::Float(value))) => Lit::float(value),
+            (tt![str_lit], Some(LitValue::Str(value))) => Lit::Str(self.interner.intern(value)),
+            (tt![char_lit], Some(&LitValue::Char(value))) => Lit::Char(value),
+            _ => {
+                let what = "a literal token has no value from the lexer";
+                self.error(ParseErrorKind::Internal { what }, token.span);
+                return None;
             }
-            tt![str_lit] => {
-                let value = unescape(&text[1..(text.len() - 1)]);
-                Lit::Str(self.interner.intern(&value))
-            }
-            tt![char_lit] => {
-                let value = unescape(&text[1..(text.len() - 1)]);
-                Lit::Char(value.chars().next().unwrap_or('\0'))
-            }
-            tt![true] => Lit::Bool(true),
-            tt![false] => Lit::Bool(false),
-            _ => Lit::Null,
         };
-        (lit, token.span)
+        Some((lit, token.span))
     }
 
     /// ```text
     /// literal = INT | FLOAT | STRING | CHAR | 'true' | 'false' | 'null' .
     /// ```
     pub(super) fn literal(&mut self) -> ExprId {
-        let (lit, span) = self.literal_value();
-        self.new_expr(ExprKind::Lit(lit), span)
+        let start = self.start();
+        match self.literal_value() {
+            Some((lit, span)) => self.new_expr(ExprKind::Lit(lit), span),
+            None => self.new_expr(ExprKind::Error, self.span_from(start)),
+        }
     }
 
     /// ```text
@@ -261,14 +264,15 @@ impl Parser<'_> {
     }
 
     /// Whether the token at the cursor can start an expression: a prefix
-    /// operator, `not`, `..` aside, or a token with a row in `PRIMARY`. A
+    /// operator, `not`, `&&` (two `&`), `!` (reported as `not`), `..` aside,
+    /// or a token with a row in `PRIMARY`. A
     /// `{` cannot where struct literals are turned off, so it is left to
     /// open a body.
     pub(super) fn can_start_expr(&self, r: Restrictions) -> bool {
         let token = self.peek();
         match token {
             tt!['{'] => !r.no_struct,
-            tt![not] => true,
+            tt![not] | tt![&&] | tt![!] => true,
             _ => ops::is_prefix(token) || dispatch::rule(&PRIMARY, token).is_some(),
         }
     }
@@ -280,6 +284,14 @@ impl Parser<'_> {
             let label = self.ident();
             self.advance();
             return self.loop_expr(start, Some(label));
+        }
+        // `name: { ... }` labels a block, which only loops may have: the
+        // label is reported and the block parsed on its own.
+        if (self.nth(1) == tt![:]) && (self.nth(2) == tt!['{']) {
+            let label = self.ident();
+            let colon = self.advance();
+            self.error(ParseErrorKind::LabelNotOnLoop, label.span.to(colon.span));
+            return self.expr();
         }
         let name = self.ident();
         self.new_expr(ExprKind::Name(name), name.span)
@@ -505,6 +517,7 @@ const PRIMARY: Table<PrimaryRule> = dispatch::table(&[
     (tt![for],       |p, r| p.unlabelled_loop(r)),
     (tt![loop],      |p, r| p.unlabelled_loop(r)),
     (tt![|],         |p, _| p.closure()),
+    (tt![||],        |p, _| p.closure()),
     (tt![return],    |p, r| p.return_expr(r)),
     (tt![break],     |p, r| p.break_expr(r)),
     (tt![continue],  |p, r| p.continue_expr(r)),
@@ -527,51 +540,7 @@ const POSTFIX: Table<PostfixRule> = dispatch::table(&[
     (tt![.],   |p, at| p.field(at)),
     (tt![?.],  |p, at| p.opt_field(at)),
     (tt![!],   |p, at| p.unwrap(at)),
+    (tt![?],   |p, at| p.postfix_question(at)),
     (tt![::],  |p, at| p.path_step(at)),
     (tt!['{'], |p, at| p.struct_lit(at)),
 ]);
-
-/// The value of an integer literal the lexer accepted, or `None` if it does
-/// not fit in `u64`.
-fn parse_int(text: &str) -> Option<u64> {
-    let digits: String = text.chars().filter(|&c| c != '_').collect();
-    let (radix, body) = match digits.get(..2) {
-        Some("0x") => (16, &digits[2..]),
-        Some("0o") => (8, &digits[2..]),
-        Some("0b") => (2, &digits[2..]),
-        _ => (10, &digits[..]),
-    };
-    u64::from_str_radix(body, radix).ok()
-}
-
-/// Resolves the escapes of a string or char literal body the lexer accepted.
-pub(super) fn unescape(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            Some('0') => out.push('\0'),
-            Some('x') => {
-                let hex: String = chars.by_ref().take(2).collect();
-                let value = u32::from_str_radix(&hex, 16).unwrap_or(0);
-                out.push(char::from_u32(value).unwrap_or('\0'));
-            }
-            Some('u') => {
-                chars.next();
-                let hex: String = chars.by_ref().take_while(|&c| c != '}').collect();
-                let value = u32::from_str_radix(&hex, 16).unwrap_or(0);
-                out.push(char::from_u32(value).unwrap_or('\0'));
-            }
-            Some(other) => out.push(other),
-            None => {}
-        }
-    }
-    out
-}

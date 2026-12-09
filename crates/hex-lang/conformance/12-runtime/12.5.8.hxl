@@ -1,0 +1,4 @@
+//# case: an optional reference is the reference, with 0 for null
+//# expect: output
+//> 8 16 true
+pub fn main() { let o: ?&int = null; @println("{@sizeof(?&int)} {@sizeof(?&str)} {o == null}"); }

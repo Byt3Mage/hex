@@ -1,0 +1,23 @@
+//# case: if takes a bool or a pattern, and its branches agree
+//# expect: output
+//> 1 2 5
+pub fn main() {
+    let a = if true { 1 } else { 0 };
+    let o: ?int = 5;
+    let b: ?int = if false { null } else { 2 };
+    var c = 0;
+    if var v! = o { v += 0; c = v; }
+    @println("{a} {b!} {c}");
+}
+
+//# case: without else, if is void
+//# expect: error 1:30 expected `i64`, found `void`
+pub fn main() { let a: int = if true { 1 }; }
+
+//# case: the branches must agree
+//# expect: error 1:46 expected `{integer}`, found `bool`
+pub fn main() { let a = if true { 1 } else { false }; }
+
+//# case: the condition is a bool
+//# expect: error 1:20 expected `bool`, found `{integer}`
+pub fn main() { if 1 { } }

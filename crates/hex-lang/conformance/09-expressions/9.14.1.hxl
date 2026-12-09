@@ -1,0 +1,19 @@
+//# case: closures capture by copy, or by move
+//# expect: output
+//> 1 2
+pub fn main() {
+    var n = 1;
+    let f = || n;
+    n = 2;
+    let l: List(int) = List::new();
+    let g = || l.len();
+    @println("{f()} {n}");
+}
+
+//# case: a moved capture cannot be used after
+//# expect: error 1:77 `l` is used after it was moved
+pub fn main() { let l: List(int) = List::new(); let g = || l.len(); let m = l; }
+
+//# case: captures are immutable
+//# expect: error 1:41 cannot assign to a value a closure captures: it is an immutable copy; capture a `&mut` to change the local
+pub fn main() { var n = 1; let f = || { n = 2; }; }

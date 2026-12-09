@@ -1,0 +1,6 @@
+//# case: {x:?} calls Debug
+//# expect: output
+//> <point 1>
+struct P { a: int }
+impl Debug for P { fn debug(x: &Self, out: &mut Formatter) { out.write_str("<point "); out.write_char('1'); out.write_str(">"); } }
+pub fn main() { let p = P { a: 1 }; @println("{p:?}"); }

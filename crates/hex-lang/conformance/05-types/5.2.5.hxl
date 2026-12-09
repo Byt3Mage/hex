@@ -1,0 +1,7 @@
+//# case: an anonymous struct with named fields
+//# expect: output
+//> 1 2
+pub fn main() {
+    let p: struct { a: int, b: int } = .{ a: 1, b: 2 };
+    @println("{p.a} {p.b}");
+}

@@ -5,7 +5,6 @@
 //! their default types.
 
 use super::{Checker, Obligation, finish::Unknowns};
-use crate::resolve::DefId;
 use crate::sema::{
     display,
     errors::SemaErrorKind,
@@ -14,6 +13,7 @@ use crate::sema::{
     ty::{Arg, Fold, List, PolyId, TraitRef, TyId, TyKind, Types, fold_trait_ref},
 };
 use crate::syntax::span::Span;
+use crate::{diagnostics::Reported, resolve::DefId};
 
 impl Checker<'_> {
     /// Requires `ty` to implement `bound`, now if inference knows enough,
@@ -44,7 +44,7 @@ impl Checker<'_> {
                 let answer = traits::listed(self.db, listed, obligation.bound.def, args, ty);
                 if let (Answer::Yes(_), Err(why)) = (&answer, objects::dynamic(self.db, method)) {
                     let method = display::def_name(self.db, method);
-                    self.error(
+                    let _ = self.error(
                         obligation.span,
                         SemaErrorKind::NotDynamic { method, reason: why.reason() },
                     );
@@ -101,7 +101,7 @@ impl Checker<'_> {
             }
             Answer::Unknown if last_chance => {
                 if !self.is_error(ty) {
-                    self.error(obligation.span, SemaErrorKind::TypeAnnotationsNeeded);
+                    let _ = self.error(obligation.span, SemaErrorKind::TypeAnnotationsNeeded);
                 }
                 true
             }
@@ -129,13 +129,20 @@ impl Checker<'_> {
     /// such as an operator's result, become the error type, so nothing
     /// that depends on them is reported again.
     pub(super) fn unsatisfied(&mut self, obligation: &Obligation) {
+        let reported = match self.erroneous(obligation.ty) {
+            Some(reported) => reported,
+            None => self.report_unsatisfied(obligation),
+        };
+        let error = self.error_ty(reported);
         for i in 0..obligation.bound.assoc.len() {
             let (_, want) = self.db.types.at(obligation.bound.assoc, i);
-            let _ = self.infer.unify(&mut self.db.types, want, TyId::ERROR);
+            let _ = self.infer.unify(&mut self.db.types, want, error);
         }
-        if self.is_error(obligation.ty) {
-            return;
-        }
+    }
+
+    /// Reports `obligation`, a requirement that does not hold on a type
+    /// with no error in it.
+    fn report_unsatisfied(&mut self, obligation: &Obligation) -> Reported {
         let ty = self.show(obligation.ty);
         // The associated types are what the requirement was asked to find,
         // not part of what failed.
@@ -176,7 +183,9 @@ impl Checker<'_> {
         let mut search = Unknowns {
             checker_types: &mut self.db.types,
             infer: &self.infer,
+            stand_in: None,
             found: false,
+            failed: None,
         };
         search.fold_ty(ty);
         search.found
@@ -202,16 +211,25 @@ impl Checker<'_> {
 
     /// Decides every waiting requirement that can now be decided, as often
     /// as deciding one teaches inference something new.
+    /// Values in types that wait on inference are decided alongside, since
+    /// each can teach the other.
     pub(super) fn settle(&mut self, last_chance: bool) {
         loop {
             let waiting = std::mem::take(&mut self.pending);
-            let before = waiting.len();
+            let waiting_values = std::mem::take(&mut self.pending_values);
+            let before = waiting.len() + waiting_values.len();
             for obligation in waiting {
                 if !self.decide(&obligation, last_chance) {
                     self.pending.push(obligation);
                 }
             }
-            if self.pending.is_empty() || (self.pending.len() == before) {
+            for obligation in waiting_values {
+                if !self.decide_value(&obligation, last_chance) {
+                    self.pending_values.push(obligation);
+                }
+            }
+            let after = self.pending.len() + self.pending_values.len();
+            if (after == 0) || (after == before) {
                 return;
             }
         }

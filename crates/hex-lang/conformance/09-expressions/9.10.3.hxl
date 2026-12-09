@@ -1,0 +1,13 @@
+//# case: ?. maps fields and methods, keeping null
+//# expect: output
+//> 2 3 true
+struct P { a: int }
+impl P { fn twice(p: &Self): int { p.a * 2 } }
+pub fn main() {
+    let o: ?P = P { a: 1 };
+    let n: ?P = null;
+    let x: ?int = o?.twice();
+    let y: ?int = o?.a;
+    let z = n?.a;
+    @println("{x!} {y! + 2} {z == null}");
+}

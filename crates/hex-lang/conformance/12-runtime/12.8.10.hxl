@@ -1,0 +1,30 @@
+//# case: unrolling past the limit is an error at the loop, before its items are made
+//# expect: error 1:37 this `comptime for` would make 1000000000 more copies of its body, past the limit of 65536 copies in one body
+pub fn main() { var s = 0; comptime for i in 0..1000000000 { s += 1; } }
+
+//# case: copies of nested loops count once for each copy around them
+//# expect: error 3:41 this `comptime for` would make 256 more copies of its body, past the limit of 65536 copies in one body
+pub fn main() {
+    var s = 0;
+    comptime for i in 0..256 { comptime for j in 0..256 { s += 1; } }
+}
+
+//# case: after the limit, later loops are not reported again
+//# expect: error 3:14 this `comptime for` would make 70000 more copies of its body, past the limit of 65536 copies in one body
+pub fn main() {
+    var s = 0;
+    comptime for i in 0..70000 { s += 1; }
+    comptime for k in [1, 2, 3] { s += k; }
+}
+
+//# case: loops within the limit unroll
+//# expect: output
+//> 400 3
+pub fn main() {
+    var s = 0;
+    comptime for i in 0..20 { comptime for j in 0..20 { s += 1; } }
+    var t = 0;
+    comptime for k in 5..=4 { t += 100; }
+    comptime for k in [1, 1, 1] { t += k; }
+    @println("{s} {t}");
+}

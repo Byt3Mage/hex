@@ -1,0 +1,9 @@
+//# case: a qualified path picks the trait
+//# expect: output
+//> 1 2
+trait A { fn id(): int; }
+trait B { fn id(): int; }
+struct S {}
+impl A for S { fn id(): int { 1 } }
+impl B for S { fn id(): int { 2 } }
+pub fn main() { @println("{(S as A)::id()} {(S as B)::id()}"); }

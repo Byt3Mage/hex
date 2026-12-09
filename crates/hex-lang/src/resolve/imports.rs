@@ -10,10 +10,8 @@
 //! another package reads that package's `DefMap`, so its `pub use`
 //! re-exports are seen; dependencies form no cycle, so it is complete.
 
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    rc::Rc,
-};
+use crate::fx::HashMap;
+use std::{collections::hash_map::Entry, rc::Rc};
 
 use super::{
     DefId, DefKind, Import, PackageId, PackageItems, ResolveErrorKind,
@@ -54,16 +52,17 @@ pub struct DefMap {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// How far resolving an import got.
 enum Step {
     Done(DefId),
     /// A name on the path may still be bound by an unresolved import.
     Deferred,
-    Failed(Span, ResolveErrorKind),
+    Failed(Diagnostic),
 }
 
 pub(crate) fn def_map(db: &mut Db, package: PackageId) -> Rc<DefMap> {
     let items = db.package_items(package);
-    let mut modules: HashMap<DefId, ModuleScope> = HashMap::new();
+    let mut modules: HashMap<DefId, ModuleScope> = HashMap::default();
     let mut pending: Vec<Import> = Vec::new();
     for (&module, data) in &items.modules {
         let mut scope = ModuleScope::default();
@@ -101,11 +100,16 @@ pub(crate) fn def_map(db: &mut Db, package: PackageId) -> Rc<DefMap> {
         let mut progress = false;
         let mut index = 0;
         while index < pending.len() {
-            match resolver.resolve(&pending, &pending[index], false) {
+            match resolver.resolve(&pending, &pending[index]) {
                 Step::Deferred => index += 1,
-                step => {
+                Step::Done(def) => {
                     let import = pending.remove(index);
-                    resolver.finish(&import, step);
+                    resolver.bind(&import, def);
+                    progress = true;
+                }
+                Step::Failed(diagnostic) => {
+                    pending.remove(index);
+                    resolver.diagnostics.push(diagnostic);
                     progress = true;
                 }
             }
@@ -114,9 +118,19 @@ pub(crate) fn def_map(db: &mut Db, package: PackageId) -> Rc<DefMap> {
             break;
         }
     }
+    // What is left waits on itself, as two imports naming each other do:
+    // resolved as if nothing were pending, a name still missing is an
+    // error, and none can wait.
     for import in &pending {
-        let step = resolver.resolve(&pending, import, true);
-        resolver.finish(import, step);
+        match resolver.resolve(&[], import) {
+            Step::Done(def) => resolver.bind(import, def),
+            Step::Failed(diagnostic) => resolver.diagnostics.push(diagnostic),
+            Step::Deferred => {
+                let at = Some((import.file, import.bound().span));
+                let what = "an import waits on another when none is pending";
+                resolver.diagnostics.push(Diagnostic::internal(at, what));
+            }
+        }
     }
     resolver.check_dependency_names();
     Rc::new(DefMap {
@@ -152,38 +166,47 @@ impl ImportResolver<'_> {
         self.db.name(symbol).to_string()
     }
 
-    fn finish(&mut self, import: &Import, step: Step) {
-        match step {
-            Step::Done(def) => {
-                let bound = import.bound();
-                let scope = self.modules.get_mut(&import.module).expect("every module has a scope");
-                match scope.names.entry(bound.name) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(Binding {
-                            def,
-                            vis: import.vis,
-                            file: import.file,
-                            span: bound.span,
-                        });
-                    }
-                    // Naming what the module already has under that name
-                    // only widens the name's visibility, as `pub use
-                    // package::physics;` does for a file module at the root.
-                    Entry::Occupied(mut slot) if slot.get().def == def => {
-                        if wider(import.vis, slot.get().vis) {
-                            slot.get_mut().vis = import.vis;
-                        }
-                    }
-                    Entry::Occupied(_) => {
-                        let name = self.db.name(bound.name).to_string();
-                        let kind = ResolveErrorKind::Duplicate { name };
-                        self.diagnostics
-                            .push(Diagnostic::resolve(import.file, bound.span, kind));
-                    }
+    /// The error `kind` at `span` in `import`'s file.
+    fn failed(import: &Import, span: Span, kind: ResolveErrorKind) -> Step {
+        Step::Failed(Diagnostic::resolve(import.file, span, kind))
+    }
+
+    /// The internal error of a module of `import`'s path without a scope:
+    /// every module has one.
+    fn no_scope(import: &Import, span: Span) -> Diagnostic {
+        Diagnostic::internal(Some((import.file, span)), "a module has no scope")
+    }
+
+    /// Binds the name `import` brings into its module to `def`.
+    fn bind(&mut self, import: &Import, def: DefId) {
+        let bound = import.bound();
+        let Some(scope) = self.modules.get_mut(&import.module) else {
+            self.diagnostics.push(Self::no_scope(import, bound.span));
+            return;
+        };
+        match scope.names.entry(bound.name) {
+            Entry::Vacant(slot) => {
+                slot.insert(Binding {
+                    def,
+                    vis: import.vis,
+                    file: import.file,
+                    span: bound.span,
+                });
+            }
+            // Naming what the module already has under that name
+            // only widens the name's visibility, as `pub use
+            // package::physics;` does for a file module at the root.
+            Entry::Occupied(mut slot) if slot.get().def == def => {
+                if wider(import.vis, slot.get().vis) {
+                    slot.get_mut().vis = import.vis;
                 }
             }
-            Step::Failed(span, kind) => self.diagnostics.push(Diagnostic::resolve(import.file, span, kind)),
-            Step::Deferred => unreachable!("deferred imports are retried, never finished"),
+            Entry::Occupied(_) => {
+                let name = self.db.name(bound.name).to_string();
+                let kind = ResolveErrorKind::Duplicate { name };
+                self.diagnostics
+                    .push(Diagnostic::resolve(import.file, bound.span, kind));
+            }
         }
     }
 
@@ -215,9 +238,10 @@ impl ImportResolver<'_> {
         }
     }
 
-    /// Resolves one import against the names known so far. With `last` set, a
-    /// name that is still missing is an error rather than a reason to wait.
-    fn resolve(&mut self, pending: &[Import], import: &Import, last: bool) -> Step {
+    /// Resolves one import against the names known so far. A name that is
+    /// missing waits while an import in `pending` may still bind it, and is
+    /// an error otherwise.
+    fn resolve(&mut self, pending: &[Import], import: &Import) -> Step {
         let first = import.path[0];
         // `package` and `super` start the path, `super` as often as it
         // climbs; any other first segment is looked up from the module.
@@ -232,13 +256,13 @@ impl ImportResolver<'_> {
                     }
                     match self.db.def(module).parent {
                         Some(parent) => module = parent,
-                        None => return Step::Failed(segment.span, ResolveErrorKind::SuperAtRoot),
+                        None => return Self::failed(import, segment.span, ResolveErrorKind::SuperAtRoot),
                     }
                     climbs += 1;
                 }
                 (module, &import.path[climbs..])
             }
-            None => match self.lookup(pending, import.module, first, last) {
+            None => match self.lookup(pending, import, first) {
                 Ok(def) => (def, &import.path[1..]),
                 Err(step) => return step,
             },
@@ -250,9 +274,9 @@ impl ImportResolver<'_> {
         while let Some((&segment, tail)) = rest.split_first() {
             if let Some(root) = self.roots.of(segment.name) {
                 let kind = ResolveErrorKind::PathRootInside { name: root.text() };
-                return Step::Failed(segment.span, kind);
+                return Self::failed(import, segment.span, kind);
             }
-            match self.member(pending, current, previous, segment, import.module, last) {
+            match self.member(pending, import, current, previous, segment) {
                 Ok(def) => current = def,
                 Err(step) => return step,
             }
@@ -262,74 +286,85 @@ impl ImportResolver<'_> {
         Step::Done(current)
     }
 
-    /// The first segment `name` of a path in `module`: a name in the
-    /// module's scope, then a dependency, then a name of the prelude.
-    fn lookup(&mut self, pending: &[Import], module: DefId, name: Ident, last: bool) -> Result<DefId, Step> {
-        if let Some(binding) = self.modules[&module].names.get(&name.name) {
+    /// The first segment `name` of `import`'s path: a name in the scope of
+    /// its module, then a dependency, then a name of the prelude.
+    fn lookup(&mut self, pending: &[Import], import: &Import, name: Ident) -> Result<DefId, Step> {
+        let module = import.module;
+        let Some(scope) = self.modules.get(&module) else {
+            return Err(Step::Failed(Self::no_scope(import, name.span)));
+        };
+        if let Some(binding) = scope.names.get(&name.name) {
             return Ok(binding.def);
         }
-        if !last && Self::may_bind(pending, module, name.name) {
+        if Self::may_bind(pending, module, name.name) {
             return Err(Step::Deferred);
         }
         if let Some(&(_, root)) = self.deps.iter().find(|(dep, _)| *dep == name.name) {
             return Ok(root);
         }
         if let Some((prelude, root)) = &self.prelude
-            && let Some(binding) = prelude.modules[root].names.get(&name.name)
+            && let Some(binding) = prelude.modules.get(root).and_then(|scope| scope.names.get(&name.name))
             && binding.vis == Visibility::Pub
         {
             return Ok(binding.def);
         }
         let text = self.text(name.name);
-        Err(Step::Failed(
+        Err(Self::failed(
+            import,
             name.span,
             ResolveErrorKind::UnresolvedImport { name: text },
         ))
     }
 
-    /// Looks up `segment` inside the module `current`, which `previous` named.
+    /// Looks up `segment` of `import`'s path inside the module `current`,
+    /// which `previous` named.
     fn member(
         &mut self,
         pending: &[Import],
+        import: &Import,
         current: DefId,
         previous: Ident,
         segment: Ident,
-        from: DefId,
-        last: bool,
     ) -> Result<DefId, Step> {
         let info = self.db.def(current).clone();
         if info.kind != DefKind::Module {
             let name = self.text(previous.name);
-            return Err(Step::Failed(previous.span, ResolveErrorKind::NotAModule { name }));
+            return Err(Self::failed(
+                import,
+                previous.span,
+                ResolveErrorKind::NotAModule { name },
+            ));
         }
-        let not_found = |this: &Self| {
-            Step::Failed(
-                segment.span,
-                ResolveErrorKind::NotInModule {
-                    name: this.text(segment.name),
-                    module: this.text(previous.name),
-                },
-            )
-        };
         // Another package's scopes are complete; this package's may still
         // be waiting for an import.
-        let binding = match info.package == self.items.package {
-            true => self.modules[&current].names.get(&segment.name).copied(),
-            false => self.db.def_map(info.package).modules[&current]
-                .names
-                .get(&segment.name)
-                .copied(),
+        let ours = info.package == self.items.package;
+        let scope = match ours {
+            true => self
+                .modules
+                .get(&current)
+                .map(|scope| scope.names.get(&segment.name).copied()),
+            false => self
+                .db
+                .def_map(info.package)
+                .modules
+                .get(&current)
+                .map(|scope| scope.names.get(&segment.name).copied()),
         };
+        let Some(binding) = scope else { return Err(Step::Failed(Self::no_scope(import, segment.span))) };
         match binding {
-            Some(binding) if visible(self.db, binding.vis, current, from) => Ok(binding.def),
-            Some(_) => Err(Step::Failed(
-                segment.span,
-                ResolveErrorKind::Private { name: self.text(segment.name) },
-            )),
-            None if (info.package == self.items.package) && !last && Self::may_bind(pending, current, segment.name) => {
-                Err(Step::Deferred)
+            Some(binding) if visible(self.db, binding.vis, current, import.module) => Ok(binding.def),
+            Some(_) => {
+                let kind = ResolveErrorKind::Private { name: self.text(segment.name) };
+                Err(Self::failed(import, segment.span, kind))
             }
-            None => Err(not_found(self)),
+            None if ours && Self::may_bind(pending, current, segment.name) => Err(Step::Deferred),
+            None => {
+                let kind = ResolveErrorKind::NotInModule {
+                    name: self.text(segment.name),
+                    module: self.text(previous.name),
+                };
+                Err(Self::failed(import, segment.span, kind))
+            }
         }
     }
 }

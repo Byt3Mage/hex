@@ -1,0 +1,9 @@
+//# case: a wild access inside unsafe is caught by the VM's bounds check
+//# expect: vm-trap memory-out-of-bounds
+//# comptime: unavailable
+pub fn main() {
+    var a: u8 = 0;
+    let p = unsafe { &mut a as *raw u8 };
+    let big = unsafe { p as *raw [u8; 4000000000] };
+    unsafe { (*big)[3999999999] = 1; }
+}

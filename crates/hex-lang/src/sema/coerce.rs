@@ -146,7 +146,7 @@ fn optional_layers(db: &Db, infer: &Infer, mut ty: TyId) -> (usize, bool) {
                 layers += 1;
                 ty = inner;
             }
-            TyKind::Var(_, VarKind::Any) | TyKind::Error => return (layers, false),
+            TyKind::Var(_, VarKind::Any) | TyKind::Error(_) => return (layers, false),
             // Everything else is known not to be an optional. That includes
             // a generic parameter, which is opaque inside its body: `T` is
             // wrapped into `?T` even though `T` may later be an optional.
@@ -205,19 +205,17 @@ fn coerce_pointee(
 /// `mutable`; `None` when it does not, or that is not known yet.
 pub fn deref_target(db: &mut Db, infer: &mut Infer, ty: TyId, mutable: bool) -> Option<TyId> {
     let ty = infer.resolve(&mut db.types, ty);
-    let deref = db.core_item("Deref").expect("core declares Deref");
+    let deref = db.lang.deref.def;
     if !matches!(traits::solve(db, deref, List::EMPTY, ty), Answer::Yes(_)) {
         return None;
     }
     if mutable {
-        let deref_mut = db.core_item("DerefMut").expect("core declares DerefMut");
+        let deref_mut = db.lang.deref_mut.def;
         if !matches!(traits::solve(db, deref_mut, List::EMPTY, ty), Answer::Yes(_)) {
             return None;
         }
     }
-    let name = db.interner.intern("Target");
-    let target = super::items::child_named(db, deref, name, crate::resolve::DefKind::Const)?;
-    traits::assoc_of(db, ty, List::EMPTY, target)
+    traits::assoc_of(db, ty, List::EMPTY, db.lang.deref.output)
 }
 
 /// Whether two trait lists name the same traits in the same order, so the
@@ -262,7 +260,7 @@ fn upcast(
 /// Whether a pointee's type is known well enough to build a vtable for it:
 /// not an unknown type, and not already an `any`.
 fn is_known(kind: TyKind) -> bool {
-    !matches!(kind, TyKind::Var(_, VarKind::Any) | TyKind::Any(_) | TyKind::Error)
+    !matches!(kind, TyKind::Var(_, VarKind::Any) | TyKind::Any(_) | TyKind::Error(_))
 }
 
 /// Requires `ty` to implement `bound`, unifying the trait's arguments with
@@ -282,7 +280,7 @@ fn implement(
     for i in 0..bound.args.len() {
         let arg = match db.types.at(bound.args, i) {
             Arg::Ty(t) => Arg::Ty(infer.resolve(&mut db.types, t)),
-            arg @ Arg::Value(_) => arg,
+            Arg::Value(v) => Arg::Value(infer.resolve_value(&mut db.types, v)),
         };
         db.types.push(arg);
     }
@@ -293,7 +291,7 @@ fn implement(
                 let (want, have) = (db.types.at(args, i), db.types.at(found.trait_args, i));
                 match (want, have) {
                     (Arg::Ty(want), Arg::Ty(have)) => infer.unify(&mut db.types, want, have)?,
-                    _ if want == have => {}
+                    (Arg::Value(want), Arg::Value(have)) => infer.unify_values(&mut db.types, want, have)?,
                     _ => return Err(Mismatch),
                 }
             }

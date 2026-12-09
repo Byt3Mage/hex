@@ -1,0 +1,17 @@
+//# case: a String derefs to str and coerces to &str
+//# expect: output
+//> 3 hé true
+fn show(s: &str): &str { s }
+pub fn main() { let s = String::from("hé"); let t: &str = &s; let same = t == "hé"; @println("{s.len()} {show(&s)} {same}"); }
+
+//# case: a String has no DerefMut
+//# expect: error 1:62 expected `&mut str`, found `&mut String`
+pub fn main() { var s = String::from("a"); let t: &mut str = &mut s; }
+
+//# case: its bytes are seen only by core
+//# expect: error 1:52 `bytes` is private
+pub fn main() { let s = String::from("a"); let b = s.bytes; }
+
+//# case: str and [u8] are distinct types
+//# expect: error 1:51 expected `&[u8]`, found `&str`
+pub fn main() { let s: &str = "a"; let b: &[u8] = s; }

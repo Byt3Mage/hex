@@ -1,0 +1,12 @@
+//# case: a list is a Move value
+//# expect: error 1:82 `v` is used after it was moved
+pub fn main() { let v: List(int) = List::from([1]); let w = v; let n = w.len() + v.len(); }
+
+//# case: its fields are seen only by core
+//# expect: error 1:57 `buf` is private
+pub fn main() { let v: List(int) = List::new(); let b = v.buf; }
+
+//# case: moving a list moves its elements with it
+//# expect: output
+//> 2 [1, 2]
+pub fn main() { var v: List(int) = List::from([1]); v.push(2); let w = v; @println("{w.len()} {w:?}"); }

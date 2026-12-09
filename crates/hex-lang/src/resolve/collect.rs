@@ -10,8 +10,9 @@
 //! a `child.hxl` is a module with no items of its own, holding only its
 //! submodules. An inline `mod name { … }` has no files.
 
+use crate::fx::HashMap;
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::hash_map::Entry,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -20,6 +21,7 @@ use super::{BlockScope, BlockScopeId, DefData, DefId, DefKind, ItemScope, Packag
 use crate::{
     db::{Db, ParsedFile},
     diagnostics::Diagnostic,
+    sema::tables::attributes::{self, Attrs},
     source::FileId,
     syntax::{
         ast::*,
@@ -75,11 +77,61 @@ pub struct PackageItems {
     /// Maps the first item of a block to that block's scope.
     pub block_of_item: HashMap<(FileId, ItemId), BlockScopeId>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The definitions declared directly inside each definition that has
+    /// any, in collection order.
+    pub children: Children,
+    /// The first child of each parent with each name and kind, so a
+    /// member is found without walking its parent's children.
+    pub members: Members,
 }
+
+/// Each parent's children, in collection order.
+pub type Children = HashMap<DefId, Rc<[DefId]>>;
+
+/// The first child of a parent with a name and kind.
+pub type Members = HashMap<(DefId, Symbol, DefKind), DefId>;
 
 pub(crate) fn package_items(db: &mut Db, package: PackageId) -> Rc<PackageItems> {
     let input = db.package(package).clone();
     let mut diagnostics = Vec::new();
+    let (root, root_file) = root_module(db, package, &mut diagnostics);
+    let dir = input.root.with_extension("");
+    let ast = db.file_ast(root_file);
+    let dependencies = db
+        .visible_packages(package)
+        .into_iter()
+        .map(|dep| db.package(dep).name)
+        .collect();
+    let mut collector = Collector {
+        db,
+        package,
+        dependencies,
+        modules: HashMap::default(),
+        defs: vec![root],
+        files: vec![root_file],
+        block_of_item: HashMap::default(),
+        diagnostics,
+    };
+    let items = ast.ast.root;
+    collector.collect_module(root, &ast, items, Some(dir), None);
+    let (children, members) = index_members(collector.db, &collector.defs);
+    Rc::new(PackageItems {
+        children,
+        members,
+        package,
+        root,
+        modules: collector.modules,
+        defs: collector.defs,
+        files: collector.files,
+        block_of_item: collector.block_of_item,
+        diagnostics: collector.diagnostics,
+    })
+}
+
+/// The root module of `package`, and the file holding its items, with a
+/// root file that cannot be read reported in `diagnostics`.
+fn root_module(db: &mut Db, package: PackageId, diagnostics: &mut Vec<Diagnostic>) -> (DefId, FileId) {
+    let input = db.package(package).clone();
     let root_file = match db.load_file(&input.root) {
         Some(file) => file,
         None => {
@@ -108,34 +160,64 @@ pub(crate) fn package_items(db: &mut Db, package: PackageId) -> Rc<PackageItems>
         package,
         vis: Visibility::Pub,
         scope: ItemScope::Module(placeholder),
+        attrs: Attrs::default(),
     });
-    let dir = input.root.with_extension("");
-    let ast = db.file_ast(root_file);
-    let mut collector = Collector {
-        db,
-        package,
-        modules: HashMap::new(),
-        defs: vec![root],
-        files: vec![root_file],
-        block_of_item: HashMap::new(),
-        diagnostics,
+    (root, root_file)
+}
+
+/// The items of `package` when collecting them asked for themselves,
+/// which collection never does: an empty root module, and `internal`.
+pub(crate) fn package_items_cycle(db: &mut Db, package: PackageId, internal: Diagnostic) -> Rc<PackageItems> {
+    let mut diagnostics = vec![internal];
+    let (root, file) = root_module(db, package, &mut diagnostics);
+    let module = ModuleData {
+        def: root,
+        file,
+        dir: None,
+        parent: None,
+        items: HashMap::default(),
+        imports: Vec::new(),
     };
-    let items = ast.ast.root;
-    collector.collect_module(root, &ast, items, Some(dir), None);
     Rc::new(PackageItems {
         package,
         root,
-        modules: collector.modules,
-        defs: collector.defs,
-        files: collector.files,
-        block_of_item: collector.block_of_item,
-        diagnostics: collector.diagnostics,
+        modules: HashMap::from_iter([(root, module)]),
+        defs: vec![root],
+        files: vec![file],
+        block_of_item: HashMap::default(),
+        diagnostics,
+        children: HashMap::default(),
+        members: HashMap::default(),
     })
+}
+
+/// The children of every parent among `defs`, and the first member of
+/// each parent by name and kind, both in collection order.
+fn index_members(db: &Db, defs: &[DefId]) -> (Children, Members) {
+    let mut children: HashMap<DefId, Vec<DefId>> = HashMap::default();
+    let mut members = HashMap::default();
+    for &def in defs {
+        let data = db.def(def);
+        let Some(parent) = data.parent else { continue };
+        children.entry(parent).or_default().push(def);
+        if let Some(name) = data.name {
+            members.entry((parent, name, data.kind)).or_insert(def);
+        }
+    }
+    let children = children
+        .into_iter()
+        .map(|(parent, list)| (parent, list.into()))
+        .collect();
+    (children, members)
 }
 
 struct Collector<'db> {
     db: &'db mut Db,
     package: PackageId,
+    /// The names of the packages this one can name, which none of its
+    /// items may have (spec 4.4.2); import resolution checks module
+    /// scopes, and collection the scopes of blocks.
+    dependencies: Vec<Symbol>,
     modules: HashMap<DefId, ModuleData>,
     defs: Vec<DefId>,
     files: Vec<FileId>,
@@ -150,6 +232,15 @@ impl Collector<'_> {
 
     fn text(&self, symbol: Symbol) -> String {
         self.db.name(symbol).to_string()
+    }
+
+    /// The attributes of `item` in `file`, of the definition kind `kind`
+    /// (`None` for a `use`), checked once here for every item, with their
+    /// errors reported (see `sema::tables::attributes`).
+    fn attrs(&mut self, ast: &Ast, file: FileId, item: &Item, kind: Option<DefKind>) -> Attrs {
+        let (attrs, errors) = attributes::check(self.db, self.package, file, ast, item, kind);
+        self.diagnostics.extend(errors);
+        attrs
     }
 
     /// Adds `name` to a scope's names, reporting a duplicate instead if taken.
@@ -179,7 +270,7 @@ impl Collector<'_> {
             file,
             dir: dir.clone(),
             parent,
-            items: HashMap::new(),
+            items: HashMap::default(),
             imports: Vec::new(),
         };
         let scope = ItemScope::Module(def);
@@ -187,12 +278,21 @@ impl Collector<'_> {
             let item = &ast.ast[item_id];
             match &item.kind {
                 ItemKind::Mod(decl) => {
-                    let child =
-                        self.alloc_module(decl.name.name, decl.name.span, file, file, Some(item_id), def, item.vis);
+                    let attrs = self.attrs(&ast.ast, file, item, Some(DefKind::Module));
+                    let child = self.alloc_module(
+                        decl.name.name,
+                        decl.name.span,
+                        file,
+                        Some(item_id),
+                        def,
+                        item.vis,
+                        attrs,
+                    );
                     self.declare(&mut data.items, file, decl.name, child);
                     self.collect_module(child, ast, decl.items, None, Some(def));
                 }
                 ItemKind::Use(tree) => {
+                    self.attrs(&ast.ast, file, item, None);
                     let mut prefix = Vec::new();
                     flatten_use(&ast.ast, tree, &mut prefix, &mut |path, alias| {
                         data.imports
@@ -201,7 +301,7 @@ impl Collector<'_> {
                 }
                 _ => {
                     let child = self.collect_item(&ast.ast, file, item_id, def, def, scope);
-                    if let Some(name) = item_name(item) {
+                    if let (Some(child), Some(name)) = (child, item_name(item)) {
                         self.declare(&mut data.items, file, name, child);
                     }
                 }
@@ -236,10 +336,15 @@ impl Collector<'_> {
                 },
             };
             let child_dir = dir.join(stem);
-            let Some(child_file) = path.and_then(|path| self.db.load_file(&path)) else {
-                if entry.is_dir {
-                    self.directory_module(def, file, stem, child_dir, data);
-                }
+            let Some(path) = path else {
+                self.directory_module(def, file, stem, child_dir, data);
+                continue;
+            };
+            // A module file that cannot be read would leave its module, and
+            // the impls in it, out of the package.
+            let Some(child_file) = self.db.load_file(&path) else {
+                let path = path.display().to_string();
+                self.error(file, Span::default(), ResolveErrorKind::UnreadableModule { path });
                 continue;
             };
             if !module_name(stem) {
@@ -258,10 +363,10 @@ impl Collector<'_> {
                 name.name,
                 name.span,
                 child_file,
-                child_file,
                 None,
                 def,
                 Visibility::PubPackage,
+                Attrs::default(),
             );
             self.declare(&mut data.items, child_file, name, child);
             let child_ast = self.db.file_ast(child_file);
@@ -283,14 +388,22 @@ impl Collector<'_> {
             name: self.db.interner.intern(stem),
             span: Span::default(),
         };
-        let child = self.alloc_module(name.name, name.span, file, file, None, parent, Visibility::PubPackage);
+        let child = self.alloc_module(
+            name.name,
+            name.span,
+            file,
+            None,
+            parent,
+            Visibility::PubPackage,
+            Attrs::default(),
+        );
         self.declare(&mut data.items, file, name, child);
         let mut child_data = ModuleData {
             def: child,
             file,
             dir: Some(dir.clone()),
             parent: Some(parent),
-            items: HashMap::new(),
+            items: HashMap::default(),
             imports: Vec::new(),
         };
         self.collect_files(child, file, &dir, &mut child_data);
@@ -307,38 +420,42 @@ impl Collector<'_> {
     }
 
     /// Allocates a module definition named `name`, declared at `name_span`
-    /// in `decl_file` (by `item`, for an inline module), whose items are in
-    /// `file`, inside the module `parent`.
+    /// in `file` (by `item`, for an inline module), which holds its items,
+    /// inside the module `parent`, with the attributes `attrs`.
     #[allow(clippy::too_many_arguments)]
     fn alloc_module(
         &mut self,
         name: Symbol,
         name_span: Span,
         file: FileId,
-        decl_file: FileId,
         item: Option<ItemId>,
         parent: DefId,
         vis: Visibility,
+        attrs: Attrs,
     ) -> DefId {
         let child = self.db.alloc_def(DefData {
             kind: DefKind::Module,
             name: Some(name),
             name_span,
             file,
-            decl_file,
+            decl_file: file,
             item,
             parent: Some(parent),
             module: DefId::new(self.db.defs.len()),
             package: self.package,
             vis,
             scope: ItemScope::Module(parent),
+            attrs,
         });
         self.defs.push(child);
         child
     }
 
-    /// Allocates a definition for a non-module item and collects the items
-    /// nested in it: members of traits and impls, and items in blocks.
+    /// Allocates a definition for an item other than a module or a `use`
+    /// and collects the items nested in it: members of traits and impls,
+    /// and items in blocks. A `use` or `mod` here is in a block, where it
+    /// is reported (spec 4.1.6) and gives `None`; a module's own are
+    /// collected by `collect_module`.
     fn collect_item(
         &mut self,
         ast: &Ast,
@@ -347,7 +464,7 @@ impl Collector<'_> {
         owner: DefId,
         module: DefId,
         scope: ItemScope,
-    ) -> DefId {
+    ) -> Option<DefId> {
         let item = &ast[item_id];
         let kind = match &item.kind {
             ItemKind::Fn(_) => DefKind::Fn,
@@ -357,7 +474,11 @@ impl Collector<'_> {
             ItemKind::Trait(_) => DefKind::Trait,
             ItemKind::Impl(_) => DefKind::Impl,
             ItemKind::Const(_) => DefKind::Const,
-            ItemKind::Use(_) | ItemKind::Mod(_) => unreachable!("modules and imports are collected by collect_module"),
+            ItemKind::Use(_) | ItemKind::Mod(_) => {
+                let what = if matches!(item.kind, ItemKind::Use(_)) { "use" } else { "mod" };
+                self.error(file, item.span, ResolveErrorKind::ModuleLevelOnly { what });
+                return None;
+            }
         };
         let name = item_name(item);
         // The root module has no parent for `pub(super)` to name.
@@ -374,6 +495,7 @@ impl Collector<'_> {
                 }
             }
         }
+        let attrs = self.attrs(ast, file, item, Some(kind));
         let def = self.db.alloc_def(DefData {
             kind,
             name: name.map(|n| n.name),
@@ -386,6 +508,7 @@ impl Collector<'_> {
             package: self.package,
             vis: item.vis,
             scope,
+            attrs,
         });
         self.defs.push(def);
         let ctx = Ctx { file, owner: def, module, scope };
@@ -420,9 +543,7 @@ impl Collector<'_> {
                 }
                 self.walk_opt(ast, ctx, decl.supers);
                 self.walk_all(ast, ctx, ast.list(decl.preds));
-                for &member in ast.list(decl.items) {
-                    self.collect_item(ast, file, member, def, module, scope);
-                }
+                self.collect_members(ast, file, ast.list(decl.items), def, module, scope);
             }
             ItemKind::Impl(decl) => {
                 for generic in ast.list(decl.generics) {
@@ -431,9 +552,7 @@ impl Collector<'_> {
                 self.walk_opt(ast, ctx, decl.trait_ref);
                 self.walk_expr(ast, ctx, decl.self_ty);
                 self.walk_all(ast, ctx, ast.list(decl.preds));
-                for &member in ast.list(decl.items) {
-                    self.collect_item(ast, file, member, def, module, scope);
-                }
+                self.collect_members(ast, file, ast.list(decl.items), def, module, scope);
             }
             ItemKind::Const(decl) => {
                 for param in ast.list(decl.params) {
@@ -444,7 +563,27 @@ impl Collector<'_> {
             }
             ItemKind::Use(_) | ItemKind::Mod(_) => {}
         }
-        def
+        Some(def)
+    }
+
+    /// Collects the members of the trait or impl `owner`, which share one
+    /// namespace (spec 4.0.1): a second member of a name is reported.
+    fn collect_members(
+        &mut self,
+        ast: &Ast,
+        file: FileId,
+        members: &[ItemId],
+        owner: DefId,
+        module: DefId,
+        scope: ItemScope,
+    ) {
+        let mut names = HashMap::default();
+        for &member in members {
+            let def = self.collect_item(ast, file, member, owner, module, scope);
+            if let (Some(def), Some(name)) = (def, item_name(&ast[member])) {
+                self.declare(&mut names, file, name, def);
+            }
+        }
     }
 
     fn walk_opt(&mut self, ast: &Ast, ctx: Ctx, expr: Option<ExprId>) {
@@ -472,62 +611,60 @@ impl Collector<'_> {
     }
 
     fn walk_block(&mut self, ast: &Ast, ctx: Ctx, block: &Block) {
-        let items: Vec<ItemId> = ast
-            .list(block.stmts)
-            .iter()
-            .filter_map(|&stmt| match ast[stmt].kind {
-                StmtKind::Item(item) => Some(item),
-                _ => None,
-            })
-            .collect();
-        let inner = if items.is_empty() {
-            ctx
-        } else {
-            let scope = self
-                .db
-                .alloc_block_scope(BlockScope { parent: ctx.scope, items: HashMap::new() });
-            self.block_of_item.insert((ctx.file, items[0]), scope);
-            let mut names = HashMap::new();
-            for &item_id in &items {
-                let item = &ast[item_id];
-                match &item.kind {
-                    ItemKind::Use(_) => {
-                        self.error(ctx.file, item.span, ResolveErrorKind::ModuleLevelOnly { what: "use" });
-                    }
-                    ItemKind::Mod(_) => {
-                        self.error(ctx.file, item.span, ResolveErrorKind::ModuleLevelOnly { what: "mod" });
-                    }
-                    _ => {
-                        let def =
-                            self.collect_item(ast, ctx.file, item_id, ctx.owner, ctx.module, ItemScope::Block(scope));
-                        if let Some(name) = item_name(item) {
-                            self.declare(&mut names, ctx.file, name, def);
+        crate::stack::deep(|| {
+            let items: Vec<ItemId> = ast
+                .list(block.stmts)
+                .iter()
+                .filter_map(|&stmt| match ast[stmt].kind {
+                    StmtKind::Item(item) => Some(item),
+                    _ => None,
+                })
+                .collect();
+            let inner = if items.is_empty() {
+                ctx
+            } else {
+                let scope = self
+                    .db
+                    .alloc_block_scope(BlockScope { parent: ctx.scope, items: HashMap::default() });
+                self.block_of_item.insert((ctx.file, items[0]), scope);
+                let mut names = HashMap::default();
+                for &item_id in &items {
+                    let def = self.collect_item(ast, ctx.file, item_id, ctx.owner, ctx.module, ItemScope::Block(scope));
+                    if let (Some(def), Some(name)) = (def, item_name(&ast[item_id])) {
+                        if self.dependencies.contains(&name.name) {
+                            let text = self.text(name.name);
+                            let kind = ResolveErrorKind::DependencyName { name: text };
+                            self.error(ctx.file, name.span, kind);
                         }
+                        self.declare(&mut names, ctx.file, name, def);
                     }
                 }
-            }
-            self.db.block_scopes[scope.index()].items = names;
-            Ctx { scope: ItemScope::Block(scope), ..ctx }
-        };
-        for &stmt in ast.list(block.stmts) {
-            match ast[stmt].kind {
-                StmtKind::Let { ty, value, .. } => {
-                    self.walk_opt(ast, inner, ty);
-                    self.walk_opt(ast, inner, value);
+                self.db.block_scopes[scope.index()].items = names;
+                Ctx { scope: ItemScope::Block(scope), ..ctx }
+            };
+            for &stmt in ast.list(block.stmts) {
+                match ast[stmt].kind {
+                    StmtKind::Let { ty, value, otherwise, .. } => {
+                        self.walk_opt(ast, inner, ty);
+                        self.walk_opt(ast, inner, value);
+                        self.walk_opt(ast, inner, otherwise);
+                    }
+                    StmtKind::Expr { expr, .. } | StmtKind::Defer(expr) => self.walk_expr(ast, inner, expr),
+                    StmtKind::Item(_) => {}
                 }
-                StmtKind::Expr { expr, .. } | StmtKind::Defer(expr) => self.walk_expr(ast, inner, expr),
-                StmtKind::Item(_) => {}
             }
-        }
-        self.walk_opt(ast, inner, block.tail);
+            self.walk_opt(ast, inner, block.tail);
+        })
     }
 
     /// Visits every subexpression to find blocks that declare items.
     fn walk_expr(&mut self, ast: &Ast, ctx: Ctx, expr: ExprId) {
-        visit::for_each_child(ast, expr, |child| match child {
-            Child::Expr(expr) => self.walk_expr(ast, ctx, expr),
-            Child::Block(block) => self.walk_block(ast, ctx, block),
-        });
+        crate::stack::deep(|| {
+            visit::for_each_child(ast, expr, |child| match child {
+                Child::Expr(expr) => self.walk_expr(ast, ctx, expr),
+                Child::Block(block) => self.walk_block(ast, ctx, block),
+            });
+        })
     }
 }
 

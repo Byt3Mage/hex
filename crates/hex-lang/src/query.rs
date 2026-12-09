@@ -30,7 +30,8 @@ macro_rules! dense_key {
 impl Key for () {}
 impl Key for u64 {}
 
-use std::{collections::HashMap, hash::Hash};
+use crate::fx::HashMap;
+use std::hash::Hash;
 
 /// A query that was asked for while it was already being computed. `frames`
 /// runs from the first activation of the repeated query to the request that
@@ -54,7 +55,7 @@ pub struct Memo<K, V> {
 
 impl<K, V> Default for Memo<K, V> {
     fn default() -> Self {
-        Self { dense: Vec::new(), sparse: HashMap::new() }
+        Self { dense: Vec::new(), sparse: HashMap::default() }
     }
 }
 

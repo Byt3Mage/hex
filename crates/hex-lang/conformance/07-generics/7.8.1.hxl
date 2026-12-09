@@ -1,0 +1,17 @@
+//# case: TypeInfo has a variant per kind of type, the same at compile time and run time
+//# expect: output
+//> primitive struct_type union_type enum_type array_type slice_type optional_type ref_type raw_type fn_type any_type str_type type_type
+//> struct_type struct_type struct_type
+//> struct_type struct_type
+union U { a: int }
+enum E { A }
+struct S { a: int }
+fn kind(i: &TypeInfo): &str { @tagname(i) }
+pub fn main() {
+    let t = 1;
+    let c = || t;
+    @println("{kind(@typeinfo(int))} {kind(@typeinfo(S))} {kind(@typeinfo(U))} {kind(@typeinfo(E))} {kind(@typeinfo([int; 2]))} {kind(@typeinfo([int]))} {kind(@typeinfo(?int))} {kind(@typeinfo(&int))} {kind(@typeinfo(*raw int))} {kind(@typeinfo(fn(int): int))} {kind(@typeinfo(any))} {kind(@typeinfo(str))} {kind(@typeinfo(type))}");
+    @println("{kind(@typeinfo(struct { int, bool }))} {kind(@typeinfo(@typeof(c)))} {kind(@typeinfo(struct { a: int }))}");
+    let at_compile = comptime kind(@typeinfo(List(int)));
+    @println("{at_compile} {kind(@typeinfo(String))}");
+}

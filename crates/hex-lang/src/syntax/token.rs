@@ -146,6 +146,12 @@ macro_rules! tt {
     (|) => {
         $crate::syntax::token::TokenKind::Pipe
     };
+    (&&) => {
+        $crate::syntax::token::TokenKind::AmpAmp
+    };
+    (||) => {
+        $crate::syntax::token::TokenKind::PipePipe
+    };
     (^) => {
         $crate::syntax::token::TokenKind::Caret
     };
@@ -436,6 +442,13 @@ pub enum TokenKind {
     Percent,
     Amp,
     Pipe,
+    /// `&&`, which is no operator: in an operand it is two `&`, and between
+    /// operands it is reported, since logic is written `and`.
+    AmpAmp,
+    /// `||`, which is no operator: in an operand it is an empty closure
+    /// parameter list, and between operands it is reported, since logic is
+    /// written `or`.
+    PipePipe,
     Caret,
     Tilde,
     Shl,
@@ -597,6 +610,8 @@ impl TokenKind {
             tt![%] => "`%`",
             tt![&] => "`&`",
             tt![|] => "`|`",
+            tt![&&] => "`&&`",
+            tt![||] => "`||`",
             tt![^] => "`^`",
             tt![~] => "`~`",
             tt![<<] => "`<<`",
@@ -682,6 +697,21 @@ pub struct Token {
 }
 
 impl Token {
+    /// `&&` as two `&`, for an operand such as `&&x`, a reference to a
+    /// reference. Returns `None` for any other token kind.
+    pub fn split_first_amp(self) -> Option<(Token, Token)> {
+        if self.kind != tt![&&] {
+            return None;
+        }
+        let mid = self.span.start + 1;
+        let first = Token {
+            kind: tt![&],
+            span: Span::new(self.span.start, mid),
+        };
+        let second = Token { kind: tt![&], span: Span::new(mid, self.span.end) };
+        Some((first, second))
+    }
+
     /// Splits a leading `>` off `>>`, `>=`, or `>>=` so the parser can close
     /// an angle-bracket list. Returns `None` for any other token.
     pub fn split_first_gt(self) -> Option<(Token, Token)> {

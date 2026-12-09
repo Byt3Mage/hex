@@ -143,6 +143,11 @@ fn run_case(source: &str, valid: bool) -> Outcome {
             key: format!("disagree: {}", first_line(&output)),
             output,
         },
+        Some(code) if code == i32::from(case::WRONG_LENGTH) => Outcome::Bug {
+            kind: "length",
+            key: format!("length: {}", first_line(&output)),
+            output,
+        },
         Some(code) if code == i32::from(case::REJECTED) => Outcome::Bug {
             kind: "rejected",
             key: format!("rejected: {}", error_text(&output)),

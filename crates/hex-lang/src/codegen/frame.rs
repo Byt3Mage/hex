@@ -29,7 +29,7 @@ use super::{
 use crate::{
     db::Db,
     mir::{
-        Base, Body, Local, Proj,
+        Base, Body, Local, Operand, Proj, Rvalue, Stmt,
         escape::{self, Home},
         types,
     },
@@ -160,7 +160,11 @@ impl Frame {
             registers.take(ptr, 1, whole);
             slots[local.index()] = Some(Slot::Heap { ptr });
         }
-        // The rest by first position.
+        // The rest by first position. A local assigned as a copy of
+        // another whose life ends at that copy takes the other's registers
+        // when they are free for the rest of its life, so the copy costs
+        // nothing.
+        let copies = copied_from(body, &positions);
         let mut order: Vec<usize> = (0..count)
             .filter(|&index| tracked[index] && slots[index].is_none())
             .collect();
@@ -168,7 +172,18 @@ impl Frame {
         for index in order {
             let repr = reprs.of(db, body.locals[index].ty);
             let range = ranges[index].unwrap_or((0, 0));
-            slots[index] = Some(match registers.find(repr.width(), range) {
+            let shared = copies[index].and_then(|(from, at)| match &slots[from.index()] {
+                Some(Slot::Regs { first, .. })
+                    if (body.locals[from.index()].ty == body.locals[index].ty)
+                        && (ranges[from.index()].map(|r| r.1) == Some(at))
+                        && (range.0 == at)
+                        && registers.free(*first, repr.width(), (at + 1, range.1)) =>
+                {
+                    Some(*first)
+                }
+                _ => None,
+            });
+            slots[index] = Some(match shared.or_else(|| registers.find(repr.width(), range)) {
                 Some(first) => {
                     registers.take(first, repr.width(), range);
                     Slot::Regs { first, repr }
@@ -235,4 +250,23 @@ fn indexed_in_place(db: &mut Db, body: &Body) -> Vec<bool> {
         }
     }
     indexed
+}
+
+/// For each local assigned as a whole copy of another local, that other
+/// local and the position of the first such copy.
+fn copied_from(body: &Body, positions: &Positions) -> Vec<Option<(Local, u32)>> {
+    let mut copies = vec![None; body.locals.len()];
+    for (b, block) in body.blocks.iter().enumerate() {
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            let Stmt::Assign(dest, Rvalue::Use(Operand::Copy(src) | Operand::Move(src))) = stmt else {
+                continue;
+            };
+            if let (Some(to), Some(from)) = (dest.as_local(), src.as_local())
+                && copies[to.index()].is_none()
+            {
+                copies[to.index()] = Some((from, positions.start[b] + (i as u32)));
+            }
+        }
+    }
+    copies
 }

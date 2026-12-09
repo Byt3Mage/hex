@@ -1,0 +1,9 @@
+//# case: fresh memory is zeroed and literals name every field
+//# expect: output
+//> 0 0 null
+pub fn main() { var l: List(?int) = List::with_capacity(4); let a = [0; 3]; let p = @alloc([0; 2]); l.push(null); @println("{a[2]} {p[1]} {l[0]:?}"); }
+
+//# case: a literal must name every field
+//# expect: error 2:25 missing field(s) `b`
+struct P { a: int, b: int }
+pub fn main() { let p = P { a: 1 }; }

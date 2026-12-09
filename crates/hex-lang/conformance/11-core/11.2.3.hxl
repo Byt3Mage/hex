@@ -1,0 +1,9 @@
+//# case: from_utf8 takes valid bytes and refuses invalid ones
+//# expect: output
+//> hé true
+pub fn main() {
+    let good: [u8; 3] = [0x68, 0xC3, 0xA9];
+    let bad: [u8; 2] = [0xC3, 0x28];
+    let s! = String::from_utf8(List::from(good)) else { return; };
+    @println("{s} {String::from_utf8(List::from(bad)) == null}");
+}

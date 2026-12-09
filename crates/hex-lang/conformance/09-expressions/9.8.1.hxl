@@ -1,0 +1,18 @@
+//# case: calls of function items, function values, closures, and function fields
+//# expect: output
+//> 3 4 5 6
+fn three(): int { 3 }
+fn inc(x: int): int { x + 1 }
+struct H { f: fn(int): int }
+pub fn main() {
+    let g = inc;
+    let c = |x: int| x + 2;
+    let h = H { f: inc };
+    @println("{three()} {g(3)} {c(3)} {(h.f)(5)}");
+}
+
+//# case: a function field is not called as a method
+//# expect: error 3:47 no method `f` on `H`
+struct H { f: fn(int): int }
+fn inc(x: int): int { x + 1 }
+pub fn main() { let h = H { f: inc }; let r = h.f(1); }

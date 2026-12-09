@@ -1,0 +1,13 @@
+//# case: a reference converts to a raw pointer inside unsafe
+//# expect: output
+//> 5
+//# comptime: unavailable
+pub fn main() { var a = 5; let p = unsafe { &mut a as *raw int }; let q = unsafe { &a as *raw int }; @println("{unsafe { *q }}"); }
+
+//# case: the conversion needs unsafe
+//# expect: error 1:36 a cast involving a raw pointer needs an `unsafe` block
+pub fn main() { var a = 5; let p = &mut a as *raw int; }
+
+//# case: the pointee type stays the same
+//# expect: error 1:50 cannot cast `&mut i64` as `*raw u8`
+pub fn main() { var a: int = 5; let p = unsafe { &mut a as *raw u8 }; }

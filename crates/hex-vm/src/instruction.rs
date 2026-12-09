@@ -89,6 +89,8 @@ define_opcodes! {
     SEXT8, SEXT16, SEXT32, // sign-extend low bits to 64
     ADD, SUB, MUL, // signed/unsigned int arithmetic
     ADDI, SUBI, MULI, // int arithmetic with small signed immediate
+    ADDO, SUBO, MULO, // signed int arithmetic that throws the next word on overflow
+    UADDO, USUBO, UMULO, // unsigned int arithmetic that throws the next word on overflow
     SDIV, SREM, // signed int division
     UDIV, UREM, // unsigned int division
     AND, OR, XOR, SHL, LSHR, ASHR, // bitwise / logical
@@ -344,6 +346,38 @@ pub const fn sub(dst: Reg, a: Reg, b: Reg) -> Instruction {
 #[inline(always)]
 pub const fn mul(dst: Reg, a: Reg, b: Reg) -> Instruction {
     encode_abc(Opcode::MUL, dst, a, b)
+}
+
+/// `dst = a op b` for one of the checked opcodes, throwing `thrown` when
+/// the result leaves the 64-bit range: the instruction, then `thrown`.
+#[inline(always)]
+const fn encode_checked(op: Opcode, dst: Reg, a: Reg, b: Reg, thrown: u32) -> [Instruction; 2] {
+    [encode_abc(op, dst, a, b), thrown]
+}
+
+#[inline(always)]
+pub const fn addo(dst: Reg, a: Reg, b: Reg, thrown: u32) -> [Instruction; 2] {
+    encode_checked(Opcode::ADDO, dst, a, b, thrown)
+}
+#[inline(always)]
+pub const fn subo(dst: Reg, a: Reg, b: Reg, thrown: u32) -> [Instruction; 2] {
+    encode_checked(Opcode::SUBO, dst, a, b, thrown)
+}
+#[inline(always)]
+pub const fn mulo(dst: Reg, a: Reg, b: Reg, thrown: u32) -> [Instruction; 2] {
+    encode_checked(Opcode::MULO, dst, a, b, thrown)
+}
+#[inline(always)]
+pub const fn uaddo(dst: Reg, a: Reg, b: Reg, thrown: u32) -> [Instruction; 2] {
+    encode_checked(Opcode::UADDO, dst, a, b, thrown)
+}
+#[inline(always)]
+pub const fn usubo(dst: Reg, a: Reg, b: Reg, thrown: u32) -> [Instruction; 2] {
+    encode_checked(Opcode::USUBO, dst, a, b, thrown)
+}
+#[inline(always)]
+pub const fn umulo(dst: Reg, a: Reg, b: Reg, thrown: u32) -> [Instruction; 2] {
+    encode_checked(Opcode::UMULO, dst, a, b, thrown)
 }
 
 #[inline(always)]

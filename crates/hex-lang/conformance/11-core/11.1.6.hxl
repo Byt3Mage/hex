@@ -1,0 +1,8 @@
+//# case: List::from takes an array's elements, with room for exactly them
+//# expect: output
+//> [4, 5, 6] 3 ["a", "b"]
+pub fn main() {
+    let v = List::from([4, 5, 6]);
+    let s: List(String) = List::from([String::from("a"), String::from("b")]);
+    @println("{v:?} {v.capacity()} {s:?}");
+}

@@ -11,6 +11,7 @@
 use super::Lowerer;
 use crate::{
     mir::{
+        body::Lowering,
         operand::{Const, Operand},
         place::Place,
         stmt::{Rvalue, Terminator},
@@ -29,10 +30,12 @@ use crate::{
 impl Lowerer<'_> {
     /// Writes the value of `node` to `dest`.
     pub(super) fn expr_into(&mut self, dest: &Place, node: TExprId) {
-        let saved = self.b.span;
-        self.b.span = self.thir[node].span;
-        self.value_into(dest, node);
-        self.b.span = saved;
+        crate::stack::deep(|| {
+            let saved = self.b.span;
+            self.b.span = self.thir[node].span;
+            self.value_into(dest, node);
+            self.b.span = saved;
+        })
     }
 
     /// The value of `node`.
@@ -92,27 +95,30 @@ impl Lowerer<'_> {
                     .expect("every literal but `null` is a constant");
                 self.assign_operand(dest, Operand::Const(constant));
             }
-            TExprKind::Fn(callee) => {
-                let value = self.function_value(&callee);
-                self.assign_operand(dest, value);
-            }
-            TExprKind::ConstParam(param) => {
-                let value = self.const_param(param, ty);
-                self.assign_operand(dest, value);
-            }
+            TExprKind::Fn(callee) => match self.function_value(&callee) {
+                Some(value) => self.assign_operand(dest, value),
+                None => self.abstract_into(dest, Vec::new()),
+            },
+            TExprKind::ConstParam(param) => match self.const_param(param, ty) {
+                Some(value) => self.assign_operand(dest, value),
+                None => self.abstract_into(dest, Vec::new()),
+            },
             TExprKind::EnumVariant(index) => {
                 let constant = self.variant_constant(ty, index);
                 self.assign_operand(dest, Operand::Const(constant));
             }
             TExprKind::Type(of) => {
                 let of = self.mono(of);
-                self.assign_operand(dest, Operand::Const(Const::Type(of)));
+                match self.concrete(of) {
+                    true => self.assign_operand(dest, Operand::Const(Const::Type(of))),
+                    false => self.abstract_into(dest, Vec::new()),
+                }
             }
             TExprKind::Static(id) => self.assign_operand(dest, Operand::Const(Const::Static(id))),
-            TExprKind::Comptime(key) => {
-                let value = self.computed(key);
-                self.assign_operand(dest, Operand::Const(Const::Static(value)));
-            }
+            TExprKind::Comptime(key) => match self.computed(key) {
+                Some(value) => self.assign_operand(dest, Operand::Const(Const::Static(value))),
+                None => self.abstract_into(dest, Vec::new()),
+            },
             TExprKind::Void => self.assign_void(dest),
 
             // ---- Places
@@ -218,8 +224,29 @@ impl Lowerer<'_> {
             TExprKind::Try(value) => self.try_into(dest, value),
             TExprKind::Catch { lhs, binding, handler } => self.catch_into(dest, lhs, binding, handler),
             TExprKind::Trap(trap) => self.b.terminate(Terminator::Trap(trap)),
-            TExprKind::Deferred | TExprKind::Error => {
-                unreachable!("an instance lowers from a tree without errors, checked for it")
+            // Code that exists only per instance: in a generic body, a
+            // region that may do anything to the locals it names.
+            TExprKind::Deferred(named) => match self.b.body.source {
+                Lowering::Instance(_) => {
+                    self.unknown("an instance's tree holds code not yet chosen for it");
+                    self.abstract_into(dest, Vec::new());
+                }
+                Lowering::GenericBody(_) | Lowering::GenericClosure(_) => self.region_into(dest, named),
+            },
+            TExprKind::Error(reported) => {
+                self.reached_error(reported);
+                self.abstract_into(dest, Vec::new());
+            }
+            // Finishing the tree leaves none.
+            TExprKind::Waiting => {
+                let file = self.db.def(self.owner).file;
+                let what = "a struct literal still waiting for its type is lowered";
+                let reported = self.db.internal_error(crate::diagnostics::Diagnostic::internal(
+                    Some((file, self.b.span)),
+                    what,
+                ));
+                self.reached_error(reported);
+                self.abstract_into(dest, Vec::new());
             }
         }
     }
@@ -251,17 +278,26 @@ impl Lowerer<'_> {
     }
 
     /// The value of the value parameter `param` of type `ty` in this
-    /// instance: static data, or a scalar.
-    fn const_param(&mut self, param: crate::sema::ty::GenericId, ty: TyId) -> Operand {
-        let Some(Arg::Value(value)) = self.subst.get(param) else {
-            unreachable!("a value parameter has a value argument")
+    /// instance: static data, or a scalar. Only an instance knows it.
+    fn const_param(&mut self, param: crate::sema::ty::GenericId, ty: TyId) -> Option<Operand> {
+        let value = match self.subst.get(param) {
+            Some(Arg::Value(value)) => self.db.types.poly(value),
+            _ => {
+                self.unknown("a value parameter has no value");
+                return None;
+            }
         };
-        let value = self.db.types.poly(value);
         if let Some(id) = value.as_static() {
-            return Operand::Const(Const::Static(id));
+            return Some(Operand::Const(Const::Static(id)));
         }
-        let value = value.as_constant().expect("instance arguments are concrete");
-        Operand::Const(Const::Scalar { ty, bits: truncate(self, value as u64, ty) })
+        let Some(value) = value.as_constant() else {
+            self.unknown("a value parameter's value is not a known number");
+            return None;
+        };
+        Some(Operand::Const(Const::Scalar {
+            ty,
+            bits: truncate(self, value as u64, ty),
+        }))
     }
 
     /// Variant `index` of the enum type `ty`, as its backing value.
@@ -286,7 +322,7 @@ impl Lowerer<'_> {
         let defers = self.defers.len();
         for stmt in stmts {
             match *stmt {
-                TStmt::Let { pat, value } => self.let_stmt(pat, value),
+                TStmt::Let { pat, value, otherwise } => self.let_stmt(pat, value, otherwise),
                 TStmt::Expr(node) => {
                     self.b.span = self.thir[node].span;
                     self.effect(node);
@@ -312,9 +348,26 @@ impl Lowerer<'_> {
 
     /// `let pat = value;`, or `let pat;`, which leaves the bindings to be
     /// assigned later.
-    fn let_stmt(&mut self, pat: crate::sema::thir::TPatId, value: Option<TExprId>) {
+    /// With `otherwise`, a value that does not match runs it instead of
+    /// binding; it has type `never`, so it does not come back.
+    fn let_stmt(&mut self, pat: crate::sema::thir::TPatId, value: Option<TExprId>, otherwise: Option<TExprId>) {
         let Some(value) = value else { return };
         self.b.span = self.thir[pat].span;
+        if let Some(otherwise) = otherwise {
+            let fail = self.b.body.add_block();
+            let place = self.matched_place(value);
+            self.test(pat, place, fail);
+            self.bind(pat, place);
+            let join = self.b.body.add_block();
+            self.b.goto(join);
+            self.b.switch_to(fail);
+            self.b.span = self.thir[otherwise].span;
+            self.effect(otherwise);
+            // The checker proved `otherwise` leaves.
+            self.b.terminate(Terminator::Unreachable);
+            self.b.switch_to(join);
+            return;
+        }
         if let TPatKind::Bind { local, mode: crate::sema::thir::BindMode::Value } = self.thir[pat].kind {
             let place = self.local(local);
             self.expr_into(&place, value);

@@ -1,0 +1,24 @@
+//# case: an array of an unsized type holds it
+//# expect: error 1:11 `str` has no size
+fn f(a: &[str; 2]) {}
+pub fn main() {}
+
+//# case: an optional of an unsized type holds it
+//# expect: error 1:11 `any` has no size
+fn f(a: &?any) {}
+pub fn main() {}
+
+//# case: a struct with an unsized field holds it
+//# expect: error 1:15 `str` has no size
+struct S { s: str }
+pub fn main() {}
+
+//# case: List(str) holds str through its buffer
+//# expect: error 1:10 `List(str)` holds `str` by value, which has no size
+fn f(l: &List(str)) {}
+pub fn main() {}
+
+//# case: a reference to a slice of str holds str
+//# expect: error 1:11 `str` has no size
+fn f(l: &[str]) {}
+pub fn main() {}

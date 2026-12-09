@@ -1,0 +1,4 @@
+//# case: a function value is one u64
+//# expect: output
+//> 8 8
+pub fn main() { @println("{@sizeof(fn(int): int)} {@sizeof(fn())}"); }

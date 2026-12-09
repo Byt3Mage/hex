@@ -20,10 +20,11 @@
 
 use super::{Checker, Decision, Jump, LoopTarget, place::MAX_DEREFS};
 use crate::{
-    resolve::DefKind,
+    diagnostics::Reported,
+    lang::TraitWithOutput,
+    resolve::DefId,
     sema::{
         errors::SemaErrorKind,
-        items,
         thir::{Callee, LoopId, TArm, TExprId, TExprKind, TPatKind},
         traits::{self, Answer},
         ty::{Arg, List, Prim, TraitRef, TyId, TyKind, VarKind},
@@ -32,11 +33,12 @@ use crate::{
 };
 
 /// Where `for` gets its iterator from (spec 9.11).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Source {
     /// `Iterable::iter`, or `IterableMut::iter_mut` when `mutable`, on the
-    /// reference iterated, after following `derefs` `Deref` targets.
-    Container { mutable: bool, derefs: u32 },
+    /// reference iterated, after following the `Deref` targets `through` in
+    /// order, each the target of the one before it.
+    Container { mutable: bool, through: Vec<TyId> },
     /// A `&mut` to an iterator, advanced in place.
     InPlace,
     /// The value itself, an iterator.
@@ -199,8 +201,11 @@ impl Checker<'_> {
         // is passed: `&mut` that local, or the `&mut` to an iterator that
         // is advanced in place.
         let mut stmts = Vec::new();
+        // The iterator is made and advanced from the iterated value, so a
+        // trait it lacks is reported there.
+        let at = self.out[value].span;
         let advanced = source.map(|source| {
-            let (iterator, in_place) = self.iterator(value, source, span);
+            let (iterator, in_place) = self.iterator(value, source, at);
             let (declare, local) = self.bind_temp(iterator);
             self.out[local].mutable = true;
             stmts.push(declare);
@@ -214,20 +219,18 @@ impl Checker<'_> {
                 }
             }
         });
-        let next = advanced.map(|advanced| self.next_call(advanced, span));
+        let next = advanced.map(|advanced| self.next_call(advanced, at));
         let item = match next {
-            Some(next) => match self.kind(self.ty_of(next)) {
-                TyKind::Optional(item) => item,
-                _ => TyId::ERROR,
-            },
-            None => TyId::ERROR,
+            Ok((_, item)) => item,
+            Err(reported) => self.error_ty(reported),
         };
         let pat = self.pattern(pat, item);
-        self.decisions.push(Decision::Irrefutable(pat));
+        self.decisions.push(Decision::Irrefutable { pat, in_let: false });
         let void = self.prim(Prim::Void);
         let body = self.block(body, Some(void));
-        let Some(next) = next else {
-            return self.error_node(span);
+        let next = match next {
+            Ok((next, _)) => next,
+            Err(reported) => return self.error_node(span, reported),
         };
         // `if let pat! = next(it) { body } else { break }`, repeated.
         let optional = self.ty_of(next);
@@ -242,43 +245,46 @@ impl Checker<'_> {
 
     /// Where `for` gets its iterator from in `value`, the checked `iter`
     /// (spec 9.11). Reports an error and gives `None` when nothing fits.
-    fn source(&mut self, iter: ExprId, value: TExprId) -> Option<Source> {
+    fn source(&mut self, iter: ExprId, value: TExprId) -> Result<Source, Reported> {
         let ty = self.ty_of(value);
         let ty = self.resolved(ty);
         match self.kind(ty) {
-            TyKind::Error => return None,
-            TyKind::Var(_, VarKind::Any) => {
-                self.fail(iter, SemaErrorKind::TypeAnnotationsNeeded);
-                return None;
-            }
+            TyKind::Error(reported) => return Err(reported),
+            TyKind::Var(_, VarKind::Any) => return Err(self.reject(iter, SemaErrorKind::TypeAnnotationsNeeded)),
             // A number literal's type is a number, never iterable.
             TyKind::Var(..) => {}
             TyKind::Ref { to, .. } if self.unknown(to) => {
-                self.fail(iter, SemaErrorKind::TypeAnnotationsNeeded);
-                return None;
+                return Err(self.reject(iter, SemaErrorKind::TypeAnnotationsNeeded));
             }
             TyKind::Ref { mutable, to } => {
                 // The pointee, or one of its `Deref` targets in turn.
-                let container = if mutable { "IterableMut" } else { "Iterable" };
-                let mut target = Some(to);
-                for derefs in 0..=MAX_DEREFS {
-                    let Some(at) = target else { break };
+                let container = match mutable {
+                    true => self.db.lang.iterable_mut.def,
+                    false => self.db.lang.iterable.def,
+                };
+                let mut through = Vec::new();
+                let mut at = to;
+                loop {
                     if self.implements(container, at) {
-                        return Some(Source::Container { mutable, derefs });
+                        return Ok(Source::Container { mutable, through });
                     }
-                    target = self.deref_target(at, mutable);
+                    if through.len() == (MAX_DEREFS as usize) {
+                        break;
+                    }
+                    let Some(target) = self.deref_target(at, mutable) else { break };
+                    through.push(target);
+                    at = target;
                 }
-                if mutable && self.implements("Iterator", to) {
-                    return Some(Source::InPlace);
+                if mutable && self.implements(self.db.lang.iterator.def, to) {
+                    return Ok(Source::InPlace);
                 }
             }
-            _ if self.implements("Iterator", ty) => return Some(Source::Iterator),
-            _ if self.implements("IntoIterator", ty) => return Some(Source::Into),
+            _ if self.implements(self.db.lang.iterator.def, ty) => return Ok(Source::Iterator),
+            _ if self.implements(self.db.lang.into_iterator.def, ty) => return Ok(Source::Into),
             _ => {}
         }
         let ty = self.show(ty);
-        self.fail(iter, SemaErrorKind::NotIterable { ty });
-        None
+        Err(self.reject(iter, SemaErrorKind::NotIterable { ty }))
     }
 
     /// Whether `ty` is a type inference has not found yet.
@@ -287,10 +293,9 @@ impl Checker<'_> {
         matches!(self.kind(ty), TyKind::Var(_, VarKind::Any))
     }
 
-    /// Whether `ty` implements the core trait `name`, or may once its
-    /// inference variables are known.
-    fn implements(&mut self, name: &str, ty: TyId) -> bool {
-        let trait_def = self.core(name);
+    /// Whether `ty` implements the core trait `trait_def`, or may once
+    /// its inference variables are known.
+    fn implements(&mut self, trait_def: DefId, ty: TyId) -> bool {
         let ty = self.resolved(ty);
         !matches!(traits::solve(self.db, trait_def, List::EMPTY, ty), Answer::No)
     }
@@ -299,46 +304,39 @@ impl Checker<'_> {
     /// to an iterator to advance in place.
     fn iterator(&mut self, value: TExprId, source: Source, span: Span) -> (TExprId, bool) {
         match source {
-            Source::Container { mutable, derefs } => {
+            Source::Container { mutable, through } => {
                 // `value` as a reference to the type that implements the
-                // trait, through `derefs` targets.
+                // trait. `value` is a reference, as `source` found, and each
+                // `deref` call is a reference to the next target.
                 let mut reference = value;
-                for _ in 0..derefs {
-                    let TyKind::Ref { to, .. } = self.kind(self.ty_of(reference)) else { break };
-                    let target = self.deref_target(to, mutable).expect("`source` found the target");
+                for target in through {
                     reference = self.deref_call(reference, mutable, target);
                 }
-                let (trait_name, method, item) = match mutable {
-                    true => ("IterableMut", "iter_mut", "IterMut"),
-                    false => ("Iterable", "iter", "Iter"),
+                let container = match mutable {
+                    true => self.db.lang.iterable_mut,
+                    false => self.db.lang.iterable,
                 };
-                (self.trait_call(trait_name, method, item, reference, span), false)
+                (self.trait_call(container, true, reference, span), false)
             }
             Source::InPlace => (value, true),
             Source::Iterator => (value, false),
-            Source::Into => (
-                self.trait_call("IntoIterator", "into_iter", "IntoIter", value, span),
-                false,
-            ),
+            Source::Into => (self.trait_call(self.db.lang.into_iterator, false, value, span), false),
         }
     }
 
-    /// `Trait::method(arg)` for the core trait `trait_name`, whose `Self`
-    /// is `arg`'s type, or what it refers to when `arg` is a reference the
-    /// method takes. Its type is the trait's associated type `item`.
-    fn trait_call(&mut self, trait_name: &str, method: &str, item: &str, arg: TExprId, span: Span) -> TExprId {
+    /// `Trait::method(arg)` for the core trait `used`, whose `Self` is
+    /// `arg`'s type, or what it refers to when `by_ref` and `arg` is a
+    /// reference. Its type is the trait's associated type.
+    fn trait_call(&mut self, used: TraitWithOutput, by_ref: bool, arg: TExprId, span: Span) -> TExprId {
         let arg_ty = self.ty_of(arg);
-        let self_ty = match (method, self.kind(arg_ty)) {
-            ("into_iter", _) => arg_ty,
-            (_, TyKind::Ref { to, .. }) => to,
+        let self_ty = match (by_ref, self.kind(arg_ty)) {
+            (true, TyKind::Ref { to, .. }) => to,
             _ => arg_ty,
         };
-        let trait_def = self.core(trait_name);
+        let (trait_def, method) = (used.def, used.method);
         let result = self.fresh();
-        let item = self.trait_item(trait_def, item, DefKind::Const);
-        let assoc = self.db.types.intern_list(&[(item, result)]);
+        let assoc = self.db.types.intern_list(&[(used.output, result)]);
         self.require(TraitRef { def: trait_def, args: List::EMPTY, assoc }, self_ty, span);
-        let method = self.trait_item(trait_def, method, DefKind::Fn);
         let callee = Callee::Trait {
             method,
             self_ty,
@@ -350,16 +348,19 @@ impl Checker<'_> {
     }
 
     /// `Iterator::next(advanced)`, where `advanced` is a `&mut` to an
-    /// iterator. Its type is `?Item`.
-    fn next_call(&mut self, advanced: TExprId, span: Span) -> TExprId {
-        let TyKind::Ref { to: iterator, .. } = self.kind(self.ty_of(advanced)) else {
-            unreachable!("`next` takes a `&mut`")
+    /// iterator, and its `Item`: the call's type is `?Item`.
+    fn next_call(&mut self, advanced: TExprId, span: Span) -> (TExprId, TyId) {
+        let iterator = match self.kind(self.ty_of(advanced)) {
+            TyKind::Ref { to, .. } => to,
+            _ => {
+                let reported = self.internal(span, "`next` is passed something other than a `&mut`");
+                self.error_ty(reported)
+            }
         };
-        let trait_def = self.core("Iterator");
+        let iterator_trait = self.db.lang.iterator;
+        let (trait_def, method) = (iterator_trait.def, iterator_trait.method);
         let item = self.fresh();
-        let item_def = self.trait_item(trait_def, "Item", DefKind::Const);
-        let assoc = self.db.types.intern_list(&[(item_def, item)]);
-        let method = self.trait_item(trait_def, "next", DefKind::Fn);
+        let assoc = self.db.types.intern_list(&[(iterator_trait.output, item)]);
         let bound = TraitRef { def: trait_def, args: List::EMPTY, assoc };
         self.require_for(bound, iterator, span, Some(method));
         let callee = Callee::Trait {
@@ -370,7 +371,7 @@ impl Checker<'_> {
         };
         let args = self.list(&[advanced]);
         let optional = self.intern(TyKind::Optional(item));
-        self.node(TExprKind::Call { callee, args }, optional, span)
+        (self.node(TExprKind::Call { callee, args }, optional, span), item)
     }
 
     // ---------------------------------------------------------------------
@@ -394,7 +395,8 @@ impl Checker<'_> {
                 return self.fail(expr, SemaErrorKind::LeavesDefer { what: "break" });
             }
             let span = self.span(expr);
-            return self.error_node(span);
+            let reported = self.unresolved(expr);
+            return self.error_node(span, reported);
         };
         let value = match (target.value, value) {
             (Some(break_ty), Some(value)) => {
@@ -426,7 +428,7 @@ impl Checker<'_> {
             None if self.res.labels.contains_key(&expr) => {
                 return self.fail(expr, SemaErrorKind::LeavesDefer { what: "continue" });
             }
-            None => TExprKind::Error,
+            None => TExprKind::Error(self.unresolved(expr)),
         };
         self.node_at(expr, kind, never)
     }
@@ -438,7 +440,12 @@ impl Checker<'_> {
             }
             return self.fail(expr, SemaErrorKind::LeavesDefer { what: "return" });
         }
-        let ret = self.ret;
+        let Some(ret) = self.ret else {
+            if let Some(value) = value {
+                self.expr(value, None);
+            }
+            return self.fail(expr, SemaErrorKind::LeavesNoFunction { what: "return" });
+        };
         let value = match value {
             Some(value) => Some(self.check_expr(value, ret)),
             None => {
@@ -458,12 +465,8 @@ impl Checker<'_> {
     /// The `Output` and `Residual` of the `Try` implementation of `ty`,
     /// required at `at`.
     fn try_parts(&mut self, at: ExprId, ty: TyId) -> (TyId, TyId) {
-        let try_trait = self.core("Try");
-        let output_name = self.db.interner.intern("Output");
-        let residual_name = self.db.interner.intern("Residual");
-        let output = items::child_named(self.db, try_trait, output_name, DefKind::Const).expect("Try declares Output");
-        let residual =
-            items::child_named(self.db, try_trait, residual_name, DefKind::Const).expect("Try declares Residual");
+        let lang = self.db.lang.try_;
+        let (try_trait, output, residual) = (lang.def, lang.output, lang.residual);
         let (output_ty, residual_ty) = (self.fresh(), self.fresh());
         let bound = TraitRef {
             def: try_trait,
@@ -485,19 +488,21 @@ impl Checker<'_> {
         if self.in_defer {
             return self.fail(expr, SemaErrorKind::LeavesDefer { what: "try" });
         }
+        let Some(ret) = self.ret else {
+            return self.fail(expr, SemaErrorKind::LeavesNoFunction { what: "try" });
+        };
         let ty = self.ty_of(value);
         if let TyKind::Var(_, VarKind::Any) = self.kind(ty) {
             return self.fail(operand, SemaErrorKind::TypeAnnotationsNeeded);
         }
         let (output, residual) = self.try_parts(operand, ty);
-        let from_residual = self.core("FromResidual");
+        let from_residual = self.db.lang.from_residual.def;
         let bound = TraitRef {
             def: from_residual,
             args: self.db.types.intern_list(&[Arg::Ty(residual)]),
             assoc: List::EMPTY,
         };
         let span = self.span(expr);
-        let ret = self.ret;
         self.require(bound, ret, span);
         self.node_at(expr, TExprKind::Try(value), output)
     }
@@ -514,7 +519,7 @@ impl Checker<'_> {
         let (output, residual) = self.try_parts(lhs, ty);
         let binding = binding.map(|binding| {
             let pat = self.pattern(binding, residual);
-            self.decisions.push(Decision::Irrefutable(pat));
+            self.decisions.push(Decision::Irrefutable { pat, in_let: false });
             pat
         });
         let handler = self.check_expr(handler, output);

@@ -1,0 +1,13 @@
+//# case: a computed constant is opaque in generic code until its arguments are known
+//# expect: output
+//> 8 true
+const Size(T: type): int = @sizeof(T);
+fn size_of<T>(): int { Size(T) }
+fn is_eight<T>(): bool { comptime { Size(T) == 8 } }
+pub fn main() { @println("{size_of<int>()} {is_eight<u64>()}"); }
+
+//# case: a computed type is known only by its declared bound
+//# expect: error 2:47 `Wide(T)` does not implement `Add(Wide(T))`
+const Wide(T: type): type(Copy) = if @sizeof(T) > 4 { int } else { i32 };
+fn use_wide<T>(a: Wide(T), b: Wide(T)): int { a + b }
+pub fn main() {}

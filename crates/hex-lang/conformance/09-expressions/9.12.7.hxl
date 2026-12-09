@@ -1,0 +1,8 @@
+//# case: enum variants and constants as patterns
+//# expect: output
+//> red green limit
+enum Color { Red, Green }
+const LIMIT: int = 10;
+fn c(x: Color): &str { match x { .Red => "red", Color::Green => "green" } }
+fn l(n: int): &str { match n { LIMIT => "limit", _ => "other" } }
+pub fn main() { @println("{c(Color::Red)} {c(Color::Green)} {l(10)}"); }

@@ -1,0 +1,8 @@
+//# case: with concrete arguments a type function gives an ordinary type
+//# expect: output
+//> 16 3
+fn Pair(T: type): type { struct { a: T, b: T } }
+pub fn main() {
+    let p: Pair(int) = .{ a: 1, b: 2 };
+    @println("{@sizeof(Pair(int))} {p.a + p.b}");
+}

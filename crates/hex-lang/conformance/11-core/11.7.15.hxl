@@ -1,0 +1,4 @@
+//# case: filter_map keeps the values that are not null
+//# expect: output
+//> [3, 6]
+pub fn main() { let v = [1, 2, 3, 4, 5, 6]; let t: List(int) = v.iter().filter_map(|x| if *x % 3 == 0 { *x } else { null }).collect(); @println("{t:?}"); }

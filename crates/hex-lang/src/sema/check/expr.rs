@@ -8,6 +8,7 @@
 
 use super::{Checker, Decision, place::MAX_DEREFS};
 use crate::{
+    diagnostics::Reported,
     resolve::{DefKind, LocalId, Res},
     sema::{
         errors::SemaErrorKind,
@@ -25,74 +26,77 @@ impl Checker<'_> {
     /// branches convert their value to it. The caller converts the result
     /// to what it needs.
     pub(super) fn expr(&mut self, expr: ExprId, hint: Option<TyId>) -> TExprId {
-        if self.comptime
-            && hint.is_some_and(|hint| {
-                let hint = self.resolved(hint);
-                self.is_type(hint)
-            })
-            && self.reads_as_type(expr)
-        {
-            return self.type_as_value(expr);
-        }
-        let ast = self.ast();
-        match &ast.ast[expr].kind {
-            ExprKind::Lit(lit) => self.literal(expr, *lit, hint),
-            ExprKind::Name(_) => self.name_value(expr, &[]),
-            ExprKind::Path { base, name } => self.path_value(expr, *base, *name, &[]),
-            ExprKind::Field { base, name } => self.field(expr, *base, *name),
-            ExprKind::OptField { base, name } => self.opt_field(expr, *base, *name),
-            ExprKind::Call { callee, inferred, args } => self.call(
-                expr,
-                *callee,
-                inferred.map(|list| ast.ast.list(list)),
-                ast.ast.list(*args),
-                hint,
-            ),
-            ExprKind::Builtin { name, args } => self.builtin(expr, *name, ast.ast.list(*args), hint),
-            ExprKind::Index { base, index } => self.index(expr, *base, *index),
-            ExprKind::Unwrap(base) => self.unwrap(expr, *base),
-            ExprKind::StructLit { ty, fields } => self.struct_lit(expr, *ty, ast.ast.list(*fields), hint),
-            ExprKind::EnumLit(name) => self.enum_lit(expr, *name, hint),
-            ExprKind::Array(elems) => self.array(expr, ast.ast.list(*elems), hint),
-            ExprKind::ArrayRepeat { elem, len } => self.array_repeat(expr, *elem, *len, hint),
-            ExprKind::Range { start, end, is_count, inclusive } => {
-                self.range(expr, *start, *end, *is_count, *inclusive)
+        crate::stack::deep(|| {
+            if self.comptime
+                && hint.is_some_and(|hint| {
+                    let hint = self.resolved(hint);
+                    self.is_type(hint)
+                })
+                && self.reads_as_type(expr)
+            {
+                return self.type_as_value(expr);
             }
-            ExprKind::Unary { op, operand } => self.unary(expr, *op, *operand, hint),
-            ExprKind::Binary { op, lhs, rhs } => self.binary(expr, *op, *lhs, *rhs),
-            ExprKind::Cast { expr: value, ty } => self.cast(expr, *value, *ty),
-            ExprKind::Assign { lhs, rhs } => self.assign(expr, *lhs, *rhs),
-            ExprKind::CompoundAssign { op, lhs, rhs } => self.compound_assign(expr, *op, *lhs, *rhs),
-            ExprKind::Catch { lhs, binding, handler } => self.catch(expr, *lhs, *binding, *handler),
-            ExprKind::Paren(inner) => self.expr(*inner, hint),
-            ExprKind::Block(block) => self.block(block, hint),
-            ExprKind::Unsafe(block) => {
-                self.unsafe_depth += 1;
-                let node = self.block(block, hint);
-                self.unsafe_depth -= 1;
-                node
+            let ast = self.ast();
+            match &ast.ast[expr].kind {
+                ExprKind::Lit(lit) => self.literal(expr, *lit, hint),
+                ExprKind::Name(_) => self.name_value(expr, &[]),
+                ExprKind::Path { base, name } => self.path_value(expr, *base, *name, &[]),
+                ExprKind::Field { base, name } => self.field(expr, *base, *name),
+                ExprKind::OptField { base, name } => self.opt_field(expr, *base, *name),
+                ExprKind::Call { callee, inferred, args } => self.call(
+                    expr,
+                    *callee,
+                    inferred.map(|list| ast.ast.list(list)),
+                    ast.ast.list(*args),
+                    hint,
+                ),
+                ExprKind::Builtin { name, args } => self.builtin(expr, *name, ast.ast.list(*args), hint),
+                ExprKind::Index { base, index } => self.index(expr, *base, *index),
+                ExprKind::Unwrap(base) => self.unwrap(expr, *base),
+                ExprKind::StructLit { ty, fields } => self.struct_lit(expr, *ty, ast.ast.list(*fields), hint),
+                ExprKind::EnumLit(name) => self.enum_lit(expr, *name, hint),
+                ExprKind::Array(elems) => self.array(expr, ast.ast.list(*elems), hint),
+                ExprKind::ArrayRepeat { elem, len } => self.array_repeat(expr, *elem, *len, hint),
+                ExprKind::Range { start, end, is_count, inclusive } => {
+                    self.range(expr, *start, *end, *is_count, *inclusive)
+                }
+                ExprKind::Unary { op, operand } => self.unary(expr, *op, *operand, hint),
+                ExprKind::Binary { op, lhs, rhs } => self.binary(expr, *op, *lhs, *rhs),
+                ExprKind::Cast { expr: value, ty } => self.cast(expr, *value, *ty),
+                ExprKind::Assign { lhs, rhs } => self.assign(expr, *lhs, *rhs),
+                ExprKind::CompoundAssign { op, lhs, rhs } => self.compound_assign(expr, *op, *lhs, *rhs),
+                ExprKind::Catch { lhs, binding, handler } => self.catch(expr, *lhs, *binding, *handler),
+                ExprKind::Paren(inner) => self.expr(*inner, hint),
+                ExprKind::Block(block) => self.block(block, hint),
+                ExprKind::Unsafe(block) => {
+                    self.unsafe_depth += 1;
+                    let node = self.block(block, hint);
+                    self.unsafe_depth -= 1;
+                    node
+                }
+                ExprKind::If { cond, then, otherwise } => self.if_expr(expr, *cond, then, *otherwise, hint),
+                ExprKind::Match { scrutinee, arms } => self.match_expr(expr, *scrutinee, ast.ast.list(*arms), hint),
+                ExprKind::While { cond, body, .. } => self.while_loop(expr, *cond, body),
+                ExprKind::For { pat, iter, body, .. } => self.for_loop(expr, *pat, *iter, body),
+                ExprKind::Loop { body, .. } => self.loop_expr(expr, body, hint),
+                ExprKind::Break { value, .. } => self.break_expr(expr, *value),
+                ExprKind::Continue { .. } => self.continue_expr(expr),
+                ExprKind::Return(value) => self.return_expr(expr, *value),
+                ExprKind::Closure { params, ret, .. } => self.closure(expr, ast.ast.list(*params), *ret, hint),
+                ExprKind::Is { lhs, rhs, .. } => self.is_test(expr, *lhs, *rhs),
+                ExprKind::SelfType
+                | ExprKind::FnType { .. }
+                | ExprKind::StructType { .. }
+                | ExprKind::UnionType { .. }
+                | ExprKind::EnumType { .. }
+                | ExprKind::TypeType { .. } => self.type_as_value(expr),
+                ExprKind::Error => {
+                    let span = self.span(expr);
+                    let reported = self.parse_error(expr);
+                    self.error_node(span, reported)
+                }
             }
-            ExprKind::If { cond, then, otherwise } => self.if_expr(expr, *cond, then, *otherwise, hint),
-            ExprKind::Match { scrutinee, arms } => self.match_expr(expr, *scrutinee, ast.ast.list(*arms), hint),
-            ExprKind::While { cond, body, .. } => self.while_loop(expr, *cond, body),
-            ExprKind::For { pat, iter, body, .. } => self.for_loop(expr, *pat, *iter, body),
-            ExprKind::Loop { body, .. } => self.loop_expr(expr, body, hint),
-            ExprKind::Break { value, .. } => self.break_expr(expr, *value),
-            ExprKind::Continue { .. } => self.continue_expr(expr),
-            ExprKind::Return(value) => self.return_expr(expr, *value),
-            ExprKind::Closure { params, ret, .. } => self.closure(expr, ast.ast.list(*params), *ret, hint),
-            ExprKind::Is { lhs, rhs } => self.is_test(expr, *lhs, *rhs),
-            ExprKind::SelfType
-            | ExprKind::FnType { .. }
-            | ExprKind::StructType { .. }
-            | ExprKind::UnionType { .. }
-            | ExprKind::EnumType { .. }
-            | ExprKind::TypeType { .. } => self.type_as_value(expr),
-            ExprKind::Error => {
-                let span = self.span(expr);
-                self.error_node(span)
-            }
-        }
+        })
     }
 
     /// A type written where a value is needed: a value of type `type` in
@@ -112,20 +116,24 @@ impl Checker<'_> {
     /// or a borrow, `List(int)` a type or a call. Where a `type` is
     /// expected it is read as the type.
     pub(super) fn reads_as_type(&self, expr: ExprId) -> bool {
-        let ast = &self.parsed.ast;
-        let names_type = |name: ExprId| match self.res.names.get(&name) {
-            Some(Res::Def(def)) => matches!(self.db.def(*def).kind, DefKind::Struct | DefKind::Union | DefKind::Enum),
-            Some(Res::Builtin(builtin)) => *builtin == crate::resolve::Builtin::Any,
-            _ => false,
-        };
-        match &ast[expr].kind {
-            ExprKind::ArrayRepeat { .. } => true,
-            ExprKind::Array(elems) => elems.len() == 1,
-            ExprKind::Unary { op, .. } => matches!(op, UnOp::Ref | UnOp::RefMut | UnOp::RawPtr | UnOp::Optional),
-            ExprKind::Call { callee, .. } => names_type(*callee),
-            ExprKind::Paren(inner) => self.reads_as_type(*inner),
-            _ => false,
-        }
+        crate::stack::deep(|| {
+            let ast = &self.parsed.ast;
+            let names_type = |name: ExprId| match self.res.names.get(&name) {
+                Some(Res::Def(def)) => {
+                    matches!(self.db.def(*def).kind, DefKind::Struct | DefKind::Union | DefKind::Enum)
+                }
+                Some(Res::Builtin(builtin)) => *builtin == crate::resolve::Builtin::Any,
+                _ => false,
+            };
+            match &ast[expr].kind {
+                ExprKind::ArrayRepeat { .. } => true,
+                ExprKind::Array(elems) => elems.len() == 1,
+                ExprKind::Unary { op, .. } => matches!(op, UnOp::Ref | UnOp::RefMut | UnOp::RawPtr | UnOp::Optional),
+                ExprKind::Call { callee, .. } => names_type(*callee),
+                ExprKind::Paren(inner) => self.reads_as_type(*inner),
+                _ => false,
+            }
+        })
     }
 
     // ---------------------------------------------------------------------
@@ -141,8 +149,8 @@ impl Checker<'_> {
             }
             Lit::Char(_) => self.prim(Prim::Char),
             Lit::Bool(_) => self.prim(Prim::Bool),
-            Lit::Null => match hint.map(|h| self.kind(h)) {
-                Some(TyKind::Optional(_)) => self.shallow(hint.expect("matched above")),
+            Lit::Null => match hint {
+                Some(hint) if matches!(self.kind(hint), TyKind::Optional(_)) => self.shallow(hint),
                 _ => {
                     let inner = self.fresh();
                     self.intern(TyKind::Optional(inner))
@@ -150,10 +158,10 @@ impl Checker<'_> {
             },
         };
         let node = self.node_at(expr, TExprKind::Lit { lit, negative: false }, ty);
-        if let Lit::Int(value) = lit {
+        if let Lit::Int(_) | Lit::Float(_) = lit {
             // Its range is checked once its type is known, with the sign a
             // `-` in front gives it.
-            self.decisions.push(Decision::Literal { node, value });
+            self.decisions.push(Decision::Literal { node, lit });
         }
         node
     }
@@ -171,9 +179,9 @@ impl Checker<'_> {
     /// inference, as in `f<int>(x)`.
     pub(super) fn name_value(&mut self, expr: ExprId, explicit: &[ExprId]) -> TExprId {
         let Some(&res) = self.res.names.get(&expr) else {
-            // An unresolved name was reported by name resolution.
             let span = self.span(expr);
-            return self.error_node(span);
+            let reported = self.unresolved(expr);
+            return self.error_node(span, reported);
         };
         if !explicit.is_empty() && !matches!(res, Res::Def(def) if self.db.def(def).kind == DefKind::Fn) {
             let name = self.text(expr);
@@ -280,13 +288,19 @@ impl Checker<'_> {
     /// A block: its last expression's value, or `void` without one, or
     /// `never` when a statement never finishes. With a hint, the last
     /// expression is converted to it and the block has the hinted type.
+    /// Without a last expression, a statement with an error, such as a
+    /// `return` with no function to leave, might have been meant to leave
+    /// the block, so the block has the error's type instead of `void`.
     pub(super) fn block(&mut self, block: &Block, hint: Option<TyId>) -> TExprId {
         let ast = self.ast();
         let mut diverges = false;
+        let mut erroneous = None;
         let at = self.begin::<TStmt>();
         for &stmt in ast.ast.list(block.stmts) {
             let stmt = match ast.ast[stmt].kind {
-                StmtKind::Let { mutable, pat, ty, value } => self.let_stmt(mutable, pat, ty, value),
+                StmtKind::Let { mutable, pat, ty, value, otherwise } => {
+                    self.let_stmt(mutable, pat, ty, value, otherwise)
+                }
                 StmtKind::Expr { expr, semi } => {
                     let node = match semi {
                         true => self.expr(expr, None),
@@ -299,6 +313,7 @@ impl Checker<'_> {
                     };
                     let ty = self.ty_of(node);
                     diverges |= self.kind(ty) == TyKind::Prim(Prim::Never);
+                    erroneous = erroneous.or_else(|| self.erroneous(ty));
                     TStmt::Expr(node)
                 }
                 StmtKind::Defer(expr) => self.defer_stmt(expr),
@@ -313,6 +328,7 @@ impl Checker<'_> {
                 (Some(node), self.ty_of(node))
             }
             (None, _) if diverges => (None, self.prim(Prim::Never)),
+            (None, _) if let Some(reported) = erroneous => (None, self.error_ty(reported)),
             (None, Some(expected)) => {
                 let void = self.prim(Prim::Void);
                 let end = Span {
@@ -328,7 +344,19 @@ impl Checker<'_> {
         self.node(TExprKind::Block { stmts, tail }, ty, block.span)
     }
 
-    fn let_stmt(&mut self, mutable: bool, pat: PatId, ty: Option<ExprId>, value: Option<ExprId>) -> TStmt {
+    /// `let pat: ty = value else { otherwise };`, every part but the pattern
+    /// optional. Without `otherwise` the pattern must be irrefutable; with
+    /// it, the pattern may be refutable and `otherwise` must have type
+    /// `never`. The resolver keeps the pattern's bindings out of
+    /// `otherwise`.
+    fn let_stmt(
+        &mut self,
+        mutable: bool,
+        pat: PatId,
+        ty: Option<ExprId>,
+        value: Option<ExprId>,
+        otherwise: Option<ExprId>,
+    ) -> TStmt {
         let declared = ty.map(|ty| self.lower_ty(ty));
         let (value, ty) = match (declared, value) {
             (Some(declared), Some(value)) => (Some(self.check_expr(value, declared)), declared),
@@ -339,9 +367,33 @@ impl Checker<'_> {
             (Some(declared), None) => (None, declared),
             (None, None) => (None, self.fresh()),
         };
+        let first = self.out.locals.len();
         let pat = self.binding_pattern(pat, ty, mutable);
-        self.decisions.push(Decision::Irrefutable(pat));
-        TStmt::Let { pat, value }
+        let otherwise = otherwise.map(|otherwise| self.let_else(otherwise));
+        if value.is_none() {
+            for index in first..self.out.locals.len() {
+                let decl = &mut self.out.locals[index];
+                decl.once = decl.source.is_some() && !decl.mutable;
+            }
+        }
+        if otherwise.is_none() {
+            self.decisions.push(Decision::Irrefutable { pat, in_let: true });
+        }
+        TStmt::Let { pat, value, otherwise }
+    }
+
+    /// The `else` block of a `let ... else`, which must leave: its type is
+    /// `never`.
+    fn let_else(&mut self, otherwise: ExprId) -> TExprId {
+        let node = self.expr(otherwise, None);
+        let ty = self.ty_of(node);
+        // An error in the block was reported already.
+        if !matches!(self.kind(ty), TyKind::Prim(Prim::Never) | TyKind::Error(_)) {
+            let found = self.show(ty);
+            let span = self.out[node].span;
+            let _ = self.error(span, SemaErrorKind::LetElseFallsThrough { found });
+        }
+        node
     }
 
     /// Binds `value` to a local of the checker's own, giving the statement
@@ -351,7 +403,7 @@ impl Checker<'_> {
         let (ty, span) = (self.out[value].ty, self.out[value].span);
         let local = self.temp(ty);
         let pat = self.pat_node(TPatKind::Bind { local, mode: BindMode::Value }, ty, span);
-        (TStmt::Let { pat, value: Some(value) }, local)
+        (TStmt::Let { pat, value: Some(value), otherwise: None }, local)
     }
 
     /// A read of the local `local`, at `span`.
@@ -388,7 +440,10 @@ impl Checker<'_> {
             let (ty, span) = (self.out[node].ty, self.out[node].span);
             let to = match self.kind(ty) {
                 TyKind::Ref { to, .. } | TyKind::Raw(to) => to,
-                _ => TyId::ERROR,
+                _ => {
+                    let reported = self.internal(span, "a reference is looked through on a type that is none");
+                    self.error_ty(reported)
+                }
             };
             node = self.node(TExprKind::Deref(node), to, span);
         }
@@ -403,13 +458,13 @@ impl Checker<'_> {
         let base_ty = self.ty_of(base);
         let (ty, derefs) = self.strip_refs(base_ty);
         match self.field_of(expr, ty, name) {
-            Some((index, field_ty, union)) => {
+            Ok((index, field_ty, union)) => {
                 let base = self.derefs(base, derefs);
                 self.field_node(expr, base, index, field_ty, union, derefs)
             }
-            None => {
+            Err(reported) => {
                 let span = self.span(expr);
-                self.error_node(span)
+                self.error_node(span, reported)
             }
         }
     }
@@ -443,13 +498,16 @@ impl Checker<'_> {
     fn opt_field(&mut self, expr: ExprId, base: ExprId, name: FieldName) -> TExprId {
         let base_node = self.expr(base, None);
         let base_ty = self.ty_of(base_node);
-        let Some(inner) = self.optional_inner(base, base_ty) else {
-            let span = self.span(expr);
-            return self.error_node(span);
+        let inner = match self.optional_inner(base, base_ty) {
+            Ok(value) => value,
+            Err(reported) => {
+                let span = self.span(expr);
+                return self.error_node(span, reported);
+            }
         };
         let (ty, derefs) = self.strip_refs(inner);
         match self.field_of(expr, ty, name) {
-            Some((index, field_ty, union)) => {
+            Ok((index, field_ty, union)) => {
                 let span = self.span(base);
                 let chained = self.node(TExprKind::Chained, inner, span);
                 let reached = self.derefs(chained, derefs);
@@ -461,9 +519,9 @@ impl Checker<'_> {
                     ty,
                 )
             }
-            None => {
+            Err(reported) => {
                 let span = self.span(expr);
-                self.error_node(span)
+                self.error_node(span, reported)
             }
         }
     }
@@ -487,28 +545,24 @@ impl Checker<'_> {
 
     /// The `T` of an optional `?T` that `expr` has, reporting anything
     /// else.
-    pub(super) fn optional_inner(&mut self, expr: ExprId, ty: TyId) -> Option<TyId> {
+    pub(super) fn optional_inner(&mut self, expr: ExprId, ty: TyId) -> Result<TyId, Reported> {
         match self.known_kind(ty) {
-            TyKind::Optional(inner) => Some(inner),
-            TyKind::Error => None,
-            TyKind::Var(_, VarKind::Any) => {
-                let span = self.span(expr);
-                self.error(span, SemaErrorKind::TypeAnnotationsNeeded);
-                None
-            }
+            TyKind::Optional(inner) => Ok(inner),
+            TyKind::Error(reported) => Err(reported),
+            TyKind::Var(_, VarKind::Any) => Err(self.reject(expr, SemaErrorKind::TypeAnnotationsNeeded)),
             _ => {
                 let inner = self.fresh();
                 let optional = self.intern(TyKind::Optional(inner));
-                self.mismatch(self.span(expr), optional, ty);
-                None
+                Err(self.mismatch(self.span(expr), optional, ty))
             }
         }
     }
 
     /// The position and type of the field `name` of `ty`, which has no
     /// references in front, and whether `ty` is a union. Reports a missing
-    /// or private field.
-    pub(super) fn field_of(&mut self, expr: ExprId, ty: TyId, name: FieldName) -> Option<(u32, TyId, bool)> {
+    /// or private field. The error is the proof that why it has no such
+    /// field is reported.
+    pub(super) fn field_of(&mut self, expr: ExprId, ty: TyId, name: FieldName) -> Result<(u32, TyId, bool), Reported> {
         let (fields, owner, union) = match self.known_kind(ty) {
             TyKind::Named { def, args } => {
                 let (fields, union) = match self.db.adt(def).kind.clone() {
@@ -521,11 +575,8 @@ impl Checker<'_> {
                 (fields, Some(def), union)
             }
             TyKind::Record { union, fields } => (self.db.types.list(fields).to_vec(), None, union),
-            TyKind::Error => return None,
-            TyKind::Var(_, VarKind::Any) => {
-                self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded);
-                return None;
-            }
+            TyKind::Error(reported) => return Err(reported),
+            TyKind::Var(_, VarKind::Any) => return Err(self.reject(expr, SemaErrorKind::TypeAnnotationsNeeded)),
             _ => (Vec::new(), None, false),
         };
         let found = fields.iter().position(|(field, _)| match (field, name) {
@@ -534,13 +585,22 @@ impl Checker<'_> {
             _ => false,
         });
         let Some(index) = found else {
+            // A name the parser found missing was already reported. An
+            // empty name given to `@field` is reported below.
+            if let FieldName::Named(ident) = name
+                && self.db.name(ident.name).is_empty()
+            {
+                let parsed = self.parsed.clone();
+                if let Some(reported) = self.db.reported_in(&parsed.diagnostics) {
+                    return Err(reported);
+                }
+            }
             let name = match name {
                 FieldName::Named(ident) => self.db.name(ident.name).to_string(),
                 FieldName::Index { index, .. } => index.to_string(),
             };
             let ty = self.show(ty);
-            self.fail(expr, SemaErrorKind::NoField { name, ty });
-            return None;
+            return Err(self.reject(expr, SemaErrorKind::NoField { name, ty }));
         };
         if let Some(def) = owner
             && !self.field_visible(def, index)
@@ -549,9 +609,9 @@ impl Checker<'_> {
                 FieldName::Named(ident) => self.db.name(ident.name).to_string(),
                 FieldName::Index { index, .. } => index.to_string(),
             };
-            self.fail(expr, SemaErrorKind::Private { name });
+            let _ = self.reject(expr, SemaErrorKind::Private { name });
         }
-        Some((index as u32, fields[index].1, union))
+        Ok((index as u32, fields[index].1, union))
     }
 
     /// Whether field `index` of the struct or union `def` is visible here.
@@ -573,14 +633,14 @@ impl Checker<'_> {
         // A type with no `Index` of its own is indexed through its `Deref`
         // target, as a `List(T)` is through `[T]`, as many times as needed.
         let mut derefs_left = MAX_DEREFS;
-        let (ty, elem) = loop {
+        let ty = loop {
             let base_ty = self.ty_of(base_node);
             let (ty, derefs) = self.strip_refs(base_ty);
-            if let TyKind::Array(elem, _) | TyKind::Slice(elem) = self.known_kind(ty) {
+            if let TyKind::Array(..) | TyKind::Slice(_) = self.known_kind(ty) {
                 base_node = self.derefs(base_node, derefs);
-                break (ty, elem);
+                break ty;
             }
-            let open = matches!(self.kind(ty), TyKind::Var(..) | TyKind::Error);
+            let open = matches!(self.kind(ty), TyKind::Var(..) | TyKind::Error(_));
             if !open
                 && (derefs_left > 0)
                 && !self.has_index(ty)
@@ -591,14 +651,14 @@ impl Checker<'_> {
                 base_node = self.deref_place(place, ty, target);
                 continue;
             }
-            break (ty, TyId::ERROR);
+            break ty;
         };
         let elem = match self.known_kind(ty) {
-            TyKind::Array(..) | TyKind::Slice(_) => elem,
-            TyKind::Error => {
+            TyKind::Array(elem, _) | TyKind::Slice(elem) => elem,
+            TyKind::Error(reported) => {
                 self.expr(index, None);
                 let span = self.span(expr);
-                return self.error_node(span);
+                return self.error_node(span, reported);
             }
             TyKind::Var(_, VarKind::Any) => {
                 self.expr(index, None);
@@ -690,9 +750,9 @@ impl Checker<'_> {
         let base_ty = self.ty_of(node);
         match self.known_kind(base_ty) {
             TyKind::Optional(inner) => self.node_at(expr, TExprKind::Unwrap(node), inner),
-            TyKind::Error => {
+            TyKind::Error(reported) => {
                 let span = self.span(expr);
-                self.error_node(span)
+                self.error_node(span, reported)
             }
             TyKind::Var(_, VarKind::Any) => self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded),
             _ => {

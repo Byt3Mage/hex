@@ -1,0 +1,17 @@
+//# case: read is core's alone
+//# expect: error 1:41 cannot find `read` in this scope
+pub fn main() { let a = 1; let b: int = read(&a); }
+
+//# case: moving out leaves the bytes, and the checked index reads its element
+//# expect: output
+//> b b 1
+pub fn main() {
+    var v: List(String) = List::from([String::from("a"), String::from("b")]);
+    let r = &v[1];
+    let b! = v.pop() else { return; };
+    @println("{b} {*r} {v.len()}");
+}
+
+//# case: get_unchecked is core's alone
+//# expect: error 1:61 cannot find `get_unchecked` in this scope
+pub fn main() { let a = [1, 2]; let s: &[int] = &a; let x = get_unchecked(s, 0); }

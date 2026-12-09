@@ -14,9 +14,15 @@ use super::{
     stmt::{Stmt, Terminator},
 };
 use crate::{
+    db::Db,
+    diagnostics::Reported,
     list::List,
+    resolve::DefId,
     resolve::LocalId,
-    sema::{intern::Lists, ty::TyId},
+    sema::{
+        intern::Lists,
+        ty::{ClosureId, TyId},
+    },
     syntax::span::Span,
 };
 
@@ -73,6 +79,8 @@ pub struct LocalDecl {
     pub kind: LocalKind,
     /// Declared with `var`, so it may be assigned after it is first set.
     pub mutable: bool,
+    /// Declared by a `let` with no value: assigned exactly once.
+    pub once: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -94,32 +102,116 @@ impl Block {
     }
 }
 
+/// What a body is lowered from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lowering {
+    /// A concrete instance: the only bodies that run or are compiled.
+    Instance(InstanceId),
+    /// A generic function or constant with its own parameters as the
+    /// arguments, for the move check only. What only an instance knows is
+    /// `Rvalue::Abstract` or `Base::AbstractConst` in it.
+    GenericBody(DefId),
+    /// A closure of a generic function, likewise.
+    GenericClosure(ClosureId),
+}
+
+impl Lowering {
+    /// The definition whose source the body is written in: the item, the
+    /// function that holds a closure, or the definition that holds an
+    /// expression computed at compile time. Glue has none.
+    pub fn owner(self, db: &Db) -> Option<DefId> {
+        match self {
+            Lowering::Instance(id) => db.instances.get(id).owner(),
+            Lowering::GenericBody(def) => Some(def),
+            Lowering::GenericClosure(closure) => Some(closure.owner),
+        }
+    }
+
+    /// The instance, for a body that is one.
+    pub fn instance(self) -> Option<InstanceId> {
+        match self {
+            Lowering::Instance(id) => Some(id),
+            Lowering::GenericBody(_) | Lowering::GenericClosure(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Body {
-    pub instance: InstanceId,
+    /// What the body is lowered from.
+    pub source: Lowering,
     pub locals: Vec<LocalDecl>,
     /// How many locals after `_0` are arguments.
     pub arg_count: usize,
     pub blocks: Vec<Block>,
     /// The projection lists of the body's places.
     pub projs: Lists<Proj>,
+    /// The internal error lowering this instance met, kept with the
+    /// database (`Db::internal_error`): the body then holds values only a
+    /// generic body may hold (`Rvalue::Abstract`), and must never run.
+    pub broken: Option<Reported>,
 }
 
 impl Body {
     /// A body with its return place, its arguments, and an empty entry
     /// block.
-    pub fn new(instance: InstanceId, params: &[TyId], ret: TyId) -> Body {
-        let ret = LocalDecl { ty: ret, kind: LocalKind::Return, mutable: false };
-        let args = params
-            .iter()
-            .map(|&ty| LocalDecl { ty, kind: LocalKind::Arg(None), mutable: false });
+    /// The body of instance `id` that must never run, made when its own
+    /// could not be had: its signature's locals, and one block that ends
+    /// as unreachable.
+    pub fn broken(db: &mut Db, id: InstanceId, reported: Reported) -> Body {
+        let (params, ret) = super::instance::signature(db, id);
+        let mut body = Body::new(Lowering::Instance(id), &params, ret);
+        body.finish(BlockId::ENTRY, Terminator::Unreachable, Span::default());
+        body.broken = Some(reported);
+        body
+    }
+
+    pub fn new(source: Lowering, params: &[TyId], ret: TyId) -> Body {
+        let ret = LocalDecl {
+            ty: ret,
+            kind: LocalKind::Return,
+            mutable: false,
+            once: false,
+        };
+        let args = params.iter().map(|&ty| LocalDecl {
+            ty,
+            kind: LocalKind::Arg(None),
+            mutable: false,
+            once: false,
+        });
         Body {
-            instance,
+            source,
             locals: std::iter::once(ret).chain(args).collect(),
             arg_count: params.len(),
             blocks: vec![Block::default()],
             projs: Lists::default(),
+            broken: None,
         }
+    }
+
+    /// The blocks reachable from the entry, in reverse postorder: each
+    /// block before the blocks it leads to, except along a loop's way
+    /// back, so a block comes after every block that must run before it.
+    pub fn reverse_postorder(&self) -> Vec<BlockId> {
+        let mut seen = vec![false; self.blocks.len()];
+        let mut post = Vec::with_capacity(self.blocks.len());
+        // Each entry is a block and how many of its successors are done.
+        let mut stack = vec![(BlockId::ENTRY, 0)];
+        seen[BlockId::ENTRY.index()] = true;
+        while let Some((block, done)) = stack.pop() {
+            match self.blocks[block.index()].terminator().successors().nth(done) {
+                Some(next) => {
+                    stack.push((block, done + 1));
+                    if !seen[next.index()] {
+                        seen[next.index()] = true;
+                        stack.push((next, 0));
+                    }
+                }
+                None => post.push(block),
+            }
+        }
+        post.reverse();
+        post
     }
 
     /// The projections of `place`, from left to right.
@@ -173,7 +265,7 @@ impl Body {
 
     /// Adds a local after every existing one.
     pub fn add_local(&mut self, ty: TyId, kind: LocalKind, mutable: bool) -> Local {
-        self.locals.push(LocalDecl { ty, kind, mutable });
+        self.locals.push(LocalDecl { ty, kind, mutable, once: false });
         Local::new(self.locals.len() - 1)
     }
 

@@ -68,35 +68,37 @@ fn scalars(db: &mut Db, ty: TyId) -> Option<Vec<(u64, u64)>> {
 /// Adds the scalars of `ty`, placed at `at`, to `out`; `false` for a union
 /// or a tagged optional.
 fn add(db: &mut Db, ty: TyId, at: u64, out: &mut Vec<(u64, u64)>) -> bool {
-    let layout = db.layout(ty);
-    match &layout.kind {
-        LayoutKind::Zero => true,
-        LayoutKind::Scalar(_) => {
-            out.push((at, layout.size));
-            true
-        }
-        // A reference's own bytes, with 0 for `null`.
-        LayoutKind::Optional(OptionalRepr::Null) => match db.types.kind(ty) {
-            TyKind::Optional(inner) => add(db, inner, at, out),
-            _ => unreachable!("only an optional has an optional layout"),
-        },
-        LayoutKind::Array { elem, stride, count } => {
-            let (elem, stride) = (*elem, *stride);
-            (0..*count).all(|index| add(db, elem, at + (index * stride), out))
-        }
-        LayoutKind::Fields(offsets) => match db.fields(ty) {
-            Some((fields, _)) => fields
-                .iter()
-                .zip(offsets.iter())
-                .all(|(&field, &offset)| add(db, field, at + offset, out)),
-            // A reference to a slice, a `str` or an `any`: 8-byte words.
-            None => {
-                out.extend(offsets.iter().map(|&offset| (at + offset, 8)));
+    crate::stack::deep(|| {
+        let layout = db.layout(ty);
+        match &layout.kind {
+            LayoutKind::Zero => true,
+            LayoutKind::Scalar(_) => {
+                out.push((at, layout.size));
                 true
             }
-        },
-        LayoutKind::Union(_) | LayoutKind::Optional(OptionalRepr::Tagged(_)) => false,
-    }
+            // A reference's own bytes, with 0 for `null`.
+            LayoutKind::Optional(OptionalRepr::Null) => match db.types.kind(ty) {
+                TyKind::Optional(inner) => add(db, inner, at, out),
+                _ => unreachable!("only an optional has an optional layout"),
+            },
+            LayoutKind::Array { elem, stride, count } => {
+                let (elem, stride) = (*elem, *stride);
+                (0..*count).all(|index| add(db, elem, at + (index * stride), out))
+            }
+            LayoutKind::Fields(offsets) => match db.fields(ty) {
+                Some((fields, _)) => fields
+                    .iter()
+                    .zip(offsets.iter())
+                    .all(|(&field, &offset)| add(db, field, at + offset, out)),
+                // A reference to a slice, a `str` or an `any`: 8-byte words.
+                None => {
+                    out.extend(offsets.iter().map(|&offset| (at + offset, 8)));
+                    true
+                }
+            },
+            LayoutKind::Union(_) | LayoutKind::Optional(OptionalRepr::Tagged(_)) => false,
+        }
+    })
 }
 
 #[cfg(test)]

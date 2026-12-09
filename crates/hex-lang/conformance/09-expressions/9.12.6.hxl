@@ -1,0 +1,11 @@
+//# case: union patterns match one variant
+//# expect: output
+//> idle 5
+union State { idle, running: int }
+fn f(s: State): &str { match s { State { idle } => "idle", .{ running: r } => "run" } }
+pub fn main() { let r = match (State { running: 5 }) { .{ running: r } => r, _ => 0 }; @println("{f(State { idle })} {r}"); }
+
+//# case: a union pattern takes no ..
+//# expect: error 2:50 a union pattern matches one variant and takes no `..`
+union State { idle, running: int }
+pub fn main() { let r = match (State { idle }) { State { running: r, .. } => 1, _ => 0 }; }

@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 hex-lang = { path = "../hex-lang" }
+hex-link = { path = "../hex-link" }
 hex-runtime = { path = "../hex-runtime" }
 thiserror = "2.0.18"
 toml = "0.9"

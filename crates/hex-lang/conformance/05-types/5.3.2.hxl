@@ -1,0 +1,28 @@
+//# case: plain enum values count up from 0, or on from the last given
+//# expect: output
+//> 0 5 6 8 1
+enum Color { Red, Green = 5, Blue }
+enum(u8) Small { A }
+pub fn main() {
+    @println("{Color::Red as int} {Color::Green as int} {Color::Blue as int} {@sizeof(Color)} {@sizeof(Small)}");
+}
+
+//# case: the backing type must be an integer type
+//# expect: error 1:6 an enum's backing type must be an integer type
+enum(f32) E { A }
+pub fn main() {}
+
+//# case: a plain enum takes no parameters
+//# expect: error 1:7 expected `{`, found `(`
+enum E(T: type) { A }
+pub fn main() {}
+
+//# case: a variant's value must be a value of the backing type
+//# expect: error 1:18 `300` is not a value of `u8`
+enum(u8) E { A = 300 }
+pub fn main() {}
+
+//# case: so must a value counted on from the previous variant
+//# expect: error 1:23 `256` is not a value of `u8`
+enum(u8) E { A = 255, B }
+pub fn main() {}

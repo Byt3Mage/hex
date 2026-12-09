@@ -1,0 +1,12 @@
+//# case: a cast to the same type does nothing
+//# expect: output
+//> 3
+pub fn main() { let a = 3; @println("{a as int}"); }
+
+//# case: integers do not convert to raw pointers
+//# expect: error 1:34 cannot cast `{integer}` as `*raw i64`
+pub fn main() { let p = unsafe { 16 as *raw int }; }
+
+//# case: raw pointers do not convert to integers
+//# expect: error 1:84 cannot cast `*raw i64` as `u64`
+pub fn main() { var a = 1; let p = unsafe { &mut a as *raw int }; let n = unsafe { p as u64 }; }

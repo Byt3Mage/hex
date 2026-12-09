@@ -5,33 +5,40 @@
 //! `impl<T> Try for ?T`. Finding the impls for a type is one lookup, and
 //! matching one binds each impl parameter to the matching part of the type.
 //!
-//! Coherence: two impls of a trait for one head must differ in the
-//! constructor of some trait argument, as `Mul(f32)` and `Mul(Vec2)` do.
-//! An argument written as an impl parameter matches every constructor, so
-//! it conflicts with any other impl that matches elsewhere.
+//! Coherence (spec 6.2.4): two impls of a trait for one head conflict
+//! unless, at some position inside their trait arguments, they have
+//! different constructors or different constant values, as `Mul(f32)` and
+//! `Mul(Vec2)` do, or `Mul([f32; 3])` and `Mul([i32; 3])`. An impl
+//! parameter, or a value with one in it such as `N + 1`, could be
+//! anything there (`matching::Match::overlap`).
 //!
 //! `check_impl` reports what is wrong with one impl: it is in the wrong
 //! package, it conflicts with another impl or with a trait the compiler
 //! implements itself, it implements `Copy`, its members do not match its
 //! trait, or its type does not implement a trait its trait requires.
 
-use std::{collections::HashMap, rc::Rc};
+use crate::fx::HashMap;
+use std::rc::Rc;
 
 use super::{
     display,
     errors::SemaErrorKind,
     items,
+    matching::{Fit, Match},
     subst::Subst,
     tables::auto,
     traits::{self, Answer},
-    ty::{Arg, GenericId, PolyId, Prim, TraitRef, TyId, TyKind, Types},
+    ty::{Arg, GenericId, List, Prim, TraitRef, TyId, TyKind, Types},
 };
 use crate::{
-    db::Db,
+    db::{Db, ParsedFile},
     diagnostics::Diagnostic,
     resolve::{DefId, DefKind},
     source::FileId,
-    syntax::{ast::ItemKind, span::Span},
+    syntax::{
+        ast::{ImplDecl, ItemKind},
+        span::Span,
+    },
 };
 
 /// The constructor of a type, which impls are filed under.
@@ -72,9 +79,12 @@ pub fn head_of(types: &Types, ty: TyId) -> Option<Head> {
 #[derive(Debug, Default)]
 pub struct ImplTable {
     /// The impls of each trait for each head, in source order, packages in
-    /// the order they were added. When two conflict, `check_impl` reports
-    /// the later one.
+    /// the order they were added. An impl that conflicts with one filed
+    /// before it is not filed, so a lookup never meets both.
     trait_impls: HashMap<(DefId, Head), Vec<DefId>>,
+    /// Each impl left out for a conflict, with the one it conflicts with,
+    /// for `check_impl` to report.
+    conflicts: HashMap<DefId, DefId>,
     /// The impls of every trait for each head, in source order.
     trait_impls_of: HashMap<Head, Vec<DefId>>,
     /// Inherent impls, `impl T { ... }`. A type may have several.
@@ -96,6 +106,11 @@ impl ImplTable {
     pub fn inherent(&self, head: Head) -> &[DefId] {
         self.inherent.get(&head).map_or(&[], |impls| impls)
     }
+
+    /// The impl filed before `impl_def` that it conflicts with, if any.
+    pub fn conflict(&self, impl_def: DefId) -> Option<DefId> {
+        self.conflicts.get(&impl_def).copied()
+    }
 }
 
 /// Builds the table from every impl in every package. Impls whose header
@@ -106,15 +121,29 @@ pub fn impl_table(db: &mut Db, (): ()) -> Rc<ImplTable> {
     for package in packages {
         let items = db.package_items(package);
         for &def in &items.defs {
-            if db.def(def).kind != DefKind::Impl || !is_well_formed(db, def) {
+            if db.def(def).kind != DefKind::Impl {
                 continue;
             }
+            let Some(head) = well_formed_head(db, def) else { continue };
             let header = db.impl_header(def);
-            let head = head_of(&db.types, header.self_ty).expect("a well-formed impl has a head");
             match header.trait_ref {
                 Some(trait_ref) => {
-                    table.trait_impls.entry((trait_ref.def, head)).or_default().push(def);
-                    table.trait_impls_of.entry(head).or_default().push(def);
+                    let filed = table.trait_impls.entry((trait_ref.def, head)).or_default();
+                    let earlier = filed.iter().copied().find(|&earlier| {
+                        let theirs = trait_args(db, earlier);
+                        Match::overlap(&db.types, def, earlier)
+                            .args(trait_ref.args, theirs)
+                            .possible()
+                    });
+                    match earlier {
+                        Some(earlier) => {
+                            table.conflicts.insert(def, earlier);
+                        }
+                        None => {
+                            filed.push(def);
+                            table.trait_impls_of.entry(head).or_default().push(def);
+                        }
+                    }
                 }
                 None => table.inherent.entry(head).or_default().push(def),
             }
@@ -123,55 +152,35 @@ pub fn impl_table(db: &mut Db, (): ()) -> Rc<ImplTable> {
     Rc::new(table)
 }
 
-/// Whether the impl's header lowered without errors and follows the
-/// coherence rule, so it can be filed and matched.
-fn is_well_formed(db: &mut Db, impl_def: DefId) -> bool {
+/// The head the impl is filed under, when its header lowered without
+/// errors and follows the coherence rule, so it can be filed and matched;
+/// `None` otherwise.
+fn well_formed_head(db: &mut Db, impl_def: DefId) -> Option<Head> {
     let header = db.impl_header(impl_def);
-    if header.self_ty == TyId::ERROR || (!header.inherent && header.trait_ref.is_none()) {
-        return false;
+    if db.types.is_error(header.self_ty) || (!header.inherent && header.trait_ref.is_none()) {
+        return None;
     }
-    let param_count = db.generics(impl_def).params.len();
-    items::head_is_simple(db, impl_def, header.self_ty, param_count)
+    let trait_args = header.trait_ref.map(|t| t.args);
+    items::check_head(db, impl_def, header.self_ty, trait_args).ok()?;
+    head_of(&db.types, header.self_ty)
 }
 
 /// Matches `ty` against the impl's type, giving each impl parameter its
 /// part of `ty`: matching `&int` against `impl<T> ... for &T` gives
-/// `T := int`. `None` if `ty` does not have the impl's shape.
+/// `T := int`. `None` if `ty` does not have the impl's shape. An impl for
+/// the bare `any` covers every `any(..)` type.
 pub fn match_head(db: &mut Db, impl_def: DefId, ty: TyId) -> Option<Subst> {
     let pattern = db.impl_header(impl_def).self_ty;
-    // Each pair is a part of the impl's type, which must be one of its
-    // parameters, and the matching part of `ty`.
-    let pairs: Vec<(Arg, Arg)> = match (db.types.kind(pattern), db.types.kind(ty)) {
-        (TyKind::Prim(a), TyKind::Prim(b)) if a == b => Vec::new(),
-        (TyKind::Ref { mutable: m1, to: p }, TyKind::Ref { mutable: m2, to: t }) if m1 == m2 => {
-            vec![(Arg::Ty(p), Arg::Ty(t))]
-        }
-        (TyKind::Raw(p), TyKind::Raw(t))
-        | (TyKind::Optional(p), TyKind::Optional(t))
-        | (TyKind::Slice(p), TyKind::Slice(t)) => vec![(Arg::Ty(p), Arg::Ty(t))],
-        (TyKind::Array(p, p_len), TyKind::Array(t, t_len)) => {
-            vec![(Arg::Ty(p), Arg::Ty(t)), (Arg::Value(p_len), Arg::Value(t_len))]
-        }
-        (TyKind::Any(pattern_traits), TyKind::Any(_)) if pattern_traits.is_empty() => Vec::new(),
-        (TyKind::Named { def: d1, args: pattern_args }, TyKind::Named { def: d2, args }) if d1 == d2 => {
-            let (pattern_args, args) = (db.types.list(pattern_args), db.types.list(args));
-            pattern_args.iter().copied().zip(args.iter().copied()).collect()
-        }
-        _ => return None,
-    };
-    let mut subst = Subst::new();
-    for (pattern, arg) in pairs {
-        let param = match (pattern, arg) {
-            (Arg::Ty(p), Arg::Ty(_)) => match db.types.kind(p) {
-                TyKind::Param(param) => param,
-                _ => return None,
-            },
-            (Arg::Value(p), Arg::Value(_)) => db.types.poly(p).as_param()?,
-            _ => return None,
-        };
-        subst.insert(param, arg);
+    if let (TyKind::Any(traits), TyKind::Any(_)) = (db.types.kind(pattern), db.types.kind(ty))
+        && traits.is_empty()
+    {
+        return Some(Subst::new());
     }
-    Some(subst)
+    let mut found = Match::binding(&db.types, impl_def, true, Subst::new());
+    match found.ty(pattern, ty) {
+        Fit::No => None,
+        Fit::Maybe | Fit::Yes => Some(found.subst),
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -180,9 +189,19 @@ pub fn match_head(db: &mut Db, impl_def: DefId, ty: TyId) -> Option<Subst> {
 /// Every problem with the impl `impl_def` that its header query does not
 /// already report. Asked once, when diagnostics are collected.
 pub fn check_impl(db: &mut Db, impl_def: DefId) -> Vec<Diagnostic> {
-    let mut check = Check::new(db, impl_def);
-    if is_well_formed(check.db, impl_def) {
-        check.placement();
+    let found = db.item_kind(
+        impl_def,
+        |kind| match kind {
+            ItemKind::Impl(decl) => Some(decl),
+            _ => None,
+        },
+        "an impl is checked that is not one",
+    );
+    // An internal error, which stops the compile.
+    let Ok((parsed, decl)) = found else { return Vec::new() };
+    let mut check = Check::new(db, impl_def, &parsed, decl);
+    if let Some(head) = well_formed_head(check.db, impl_def) {
+        check.placement(head);
     }
     check.out
 }
@@ -199,11 +218,8 @@ struct Check<'db> {
 }
 
 impl<'db> Check<'db> {
-    fn new(db: &'db mut Db, impl_def: DefId) -> Check<'db> {
+    fn new(db: &'db mut Db, impl_def: DefId, parsed: &ParsedFile, decl: ImplDecl) -> Check<'db> {
         let data = db.def(impl_def).clone();
-        let parsed = db.file_ast(data.file);
-        let item = &parsed.ast[data.item.expect("impls are items")];
-        let ItemKind::Impl(decl) = &item.kind else { unreachable!("check_impl is asked only for impls") };
         let self_span = parsed.ast[decl.self_ty].span;
         let trait_span = decl.trait_ref.map_or(self_span, |t| parsed.ast[t].span);
         Check {
@@ -222,9 +238,8 @@ impl<'db> Check<'db> {
 
     /// Checks that the impl may exist at all, then its members. Each check
     /// stops at its first error, since later ones would repeat it.
-    fn placement(&mut self) {
+    fn placement(&mut self, head: Head) {
         let header = self.db.impl_header(self.impl_def);
-        let head = head_of(&self.db.types, header.self_ty).expect("a well-formed impl has a head");
         if !self.in_right_package(head, header.trait_ref.map(|t| t.def)) {
             self.error(self.self_span, SemaErrorKind::OrphanImpl);
             return;
@@ -236,13 +251,13 @@ impl<'db> Check<'db> {
             return;
         }
         let builtin = trait_name.is_some_and(|name| implemented_by_compiler(self.db, &name, head));
-        if builtin || self.conflicts_with_earlier(trait_ref.def, head) {
+        if builtin || self.conflicts_with_earlier() {
             let trait_name = display::show_trait(self.db, trait_ref);
             let ty = display::show(self.db, header.self_ty);
             self.error(self.self_span, SemaErrorKind::ConflictingImpl { trait_name, ty });
             return;
         }
-        self.members(trait_ref.def);
+        self.members(trait_ref);
         self.supertraits(trait_ref, header.self_ty);
     }
 
@@ -265,20 +280,10 @@ impl<'db> Check<'db> {
         }
     }
 
-    /// Whether an earlier impl of the trait for the same head matches every
-    /// trait argument this one does.
-    fn conflicts_with_earlier(&mut self, trait_def: DefId, head: Head) -> bool {
-        let table = self.db.impl_table();
-        let impls = table.trait_impls(trait_def, head);
-        let position = impls
-            .iter()
-            .position(|&i| i == self.impl_def)
-            .expect("a well-formed impl is in the table");
-        let mine = arg_keys(self.db, self.impl_def);
-        impls[..position].iter().any(|&earlier| {
-            let theirs = arg_keys(self.db, earlier);
-            mine.iter().zip(theirs.iter()).all(|(a, b)| a.overlaps(b))
-        })
+    /// Whether an impl of the trait for the same head, filed before this
+    /// one, could match the same trait arguments (spec 6.2.4).
+    fn conflicts_with_earlier(&mut self) -> bool {
+        self.db.impl_table().conflict(self.impl_def).is_some()
     }
 
     /// The orphan rule: an impl must be in the package that declares the
@@ -296,9 +301,9 @@ impl<'db> Check<'db> {
     /// Checks the impl's members against its trait: each member must be in
     /// the trait with a matching signature, and each trait member without a
     /// default must be in the impl.
-    fn members(&mut self, trait_def: DefId) {
+    fn members(&mut self, trait_ref: TraitRef) {
+        let trait_def = trait_ref.def;
         let header = self.db.impl_header(self.impl_def);
-        let trait_ref = header.trait_ref.expect("only trait impls have their members checked");
         // The trait's `Self` and parameters, as this impl gives them.
         let mut subst = Subst::new();
         subst.insert(
@@ -310,9 +315,16 @@ impl<'db> Check<'db> {
         }
         let trait_members = items::children(self.db, trait_def);
         let impl_members = items::children(self.db, self.impl_def);
-        for &member in &impl_members {
+        for &member in impl_members.iter() {
             let data = self.db.def(member).clone();
-            let name = data.name.expect("impl members are named");
+            // Only an impl has no name, and an impl holds none.
+            let Some(name) = data.name else {
+                let at = Some((data.file, data.name_span));
+                let _ = self
+                    .db
+                    .internal_error(Diagnostic::internal(at, "an impl member has no name"));
+                continue;
+            };
             match items::child_named(self.db, trait_def, name, data.kind) {
                 Some(in_trait) if data.kind == DefKind::Fn => {
                     if let Some(kind) = compare_method(self.db, in_trait, member, &subst) {
@@ -327,9 +339,16 @@ impl<'db> Check<'db> {
                 }
             }
         }
-        for &member in &trait_members {
+        for &member in trait_members.iter() {
             let data = self.db.def(member).clone();
-            let name = data.name.expect("trait members are named");
+            // Only an impl has no name, and a trait holds none.
+            let Some(name) = data.name else {
+                let at = Some((data.file, data.name_span));
+                let _ = self
+                    .db
+                    .internal_error(Diagnostic::internal(at, "a trait member has no name"));
+                continue;
+            };
             let implemented = impl_members
                 .iter()
                 .any(|&m| (self.db.def(m).name == Some(name)) && (self.db.def(m).kind == data.kind));
@@ -341,51 +360,11 @@ impl<'db> Check<'db> {
     }
 }
 
-/// What tells one impl's trait argument apart from another's.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ArgKey {
-    /// An impl parameter, which matches any argument.
-    Any,
-    /// A type with a constructor.
-    Head(Head),
-    /// A type with no constructor, such as an array, compared whole.
-    Other(TyId),
-    /// A value, such as the `8` in `Grid(8)`.
-    Value(PolyId),
-}
-
-impl ArgKey {
-    /// Whether some argument could match both keys.
-    fn overlaps(&self, other: &ArgKey) -> bool {
-        match (self, other) {
-            (ArgKey::Any, _) | (_, ArgKey::Any) => true,
-            _ => self == other,
-        }
-    }
-}
-
-/// The keys of a trait impl's arguments, in order.
-fn arg_keys(db: &mut Db, impl_def: DefId) -> Vec<ArgKey> {
-    let header = db.impl_header(impl_def);
-    let Some(trait_ref) = header.trait_ref else { return Vec::new() };
-    let types = &db.types;
-    types
-        .list(trait_ref.args)
-        .iter()
-        .map(|&arg| match arg {
-            Arg::Ty(ty) => match types.kind(ty) {
-                TyKind::Param(_) | TyKind::Error => ArgKey::Any,
-                _ => match head_of(types, ty) {
-                    Some(head) => ArgKey::Head(head),
-                    None => ArgKey::Other(ty),
-                },
-            },
-            Arg::Value(value) => match types.poly(value).as_param() {
-                Some(_) => ArgKey::Any,
-                None => ArgKey::Value(value),
-            },
-        })
-        .collect()
+/// The trait arguments of a trait impl; none for an inherent one.
+fn trait_args(db: &mut Db, impl_def: DefId) -> List<Arg> {
+    db.impl_header(impl_def)
+        .trait_ref
+        .map_or(List::EMPTY, |trait_ref| trait_ref.args)
 }
 
 /// Whether the compiler already implements the core trait `name` for every
@@ -408,21 +387,21 @@ fn implemented_by_compiler(db: &Db, name: &str, head: Head) -> bool {
 fn has_default(db: &mut Db, member: DefId) -> bool {
     let data = db.def(member).clone();
     let parsed = db.file_ast(data.file);
-    match &parsed.ast[data.item.expect("trait members are items")].kind {
-        ItemKind::Fn(decl) => decl.body.is_some(),
-        ItemKind::Const(decl) => decl.value.is_some(),
+    match data.item.map(|item| parsed.ast[item].kind) {
+        Some(ItemKind::Fn(decl)) => decl.body.is_some(),
+        Some(ItemKind::Const(decl)) => decl.value.is_some(),
         _ => false,
     }
 }
 
 /// Compares an impl's method with the trait's, after giving the trait's
 /// `Self` and parameters their values in `subst`. The trait method's own
-/// generic parameters stand for the impl method's, in order. Returns the
+/// generic parameters stand for the impl method's, in order, and a
+/// comptime one must be at the same position among the parameters as the
+/// impl method's. Returns the
 /// error to report, if any.
 fn compare_method(db: &mut Db, trait_method: DefId, impl_method: DefId, subst: &Subst) -> Option<SemaErrorKind> {
-    let name = db
-        .name(db.def(impl_method).name.expect("methods are named"))
-        .to_string();
+    let name = display::def_name(db, impl_method);
     let trait_generics = db.generics(trait_method);
     let impl_generics = db.generics(impl_method);
     if trait_generics.params.len() != impl_generics.params.len() {
@@ -434,8 +413,10 @@ fn compare_method(db: &mut Db, trait_method: DefId, impl_method: DefId, subst: &
     }
     for (expected, found) in trait_generics.params.iter().zip(impl_generics.params.iter()) {
         // The trait's parameter types, bounds included, with the trait's
-        // parameters replaced by the impl's.
-        let same = subst.ty(db, expected.ty) == found.ty;
+        // parameters replaced by the impl's, and each comptime parameter
+        // at the trait's position, so a call's arguments mean the same
+        // whichever impl it reaches.
+        let same = (subst.ty(db, expected.ty) == found.ty) && (expected.position == found.position);
         if !same {
             return Some(SemaErrorKind::MethodGenericsMismatch { name });
         }

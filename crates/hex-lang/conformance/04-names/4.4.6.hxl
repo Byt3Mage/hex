@@ -1,0 +1,17 @@
+//# case: :: names variants, associated functions and modules
+//# expect: output
+//> 1 2 3
+enum Color { Red = 1 }
+struct V { x: int }
+impl V { fn new(): V { V { x: 2 } } }
+mod math { pub fn three(): int { 3 } }
+pub fn main() { @println("{Color::Red as int} {V::new().x} {math::three()}"); }
+
+//# case: :: on a value is an error
+//# expect: error 5:13 `v` is not a type
+struct V { x: int }
+impl V { fn get(v: &Self): int { v.x } }
+pub fn main() {
+    let v = V { x: 1 };
+    let a = v::get();
+}

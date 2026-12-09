@@ -1,0 +1,17 @@
+//# case: counted ranges evaluate their start once
+//# expect: output
+//> start 2 5 start 2 6
+fn start(): int { @print("start "); 2 }
+pub fn main() { let r = start()..+3; @print("{r.start} {r.end} "); let q = start()..+=4; @println("{q.start} {q.end}"); }
+
+//# case: the sum traps on overflow
+//# expect: trap 1
+pub fn main() { let a: i8 = 100; let n: i8 = 100; let r = a..+n; }
+
+//# case: ..+n has no start
+//# expect: error 1:25 a count range `..+` must have a start
+pub fn main() { let r = ..+3; }
+
+//# case: counted ranges are not patterns
+//# expect: error 1:37 a counted range is not a pattern; write `lo..hi` or `lo..=hi`
+pub fn main() { match 3 { _ => {}, 0..+5 => {} } }

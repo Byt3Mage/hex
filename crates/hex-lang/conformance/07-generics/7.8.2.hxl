@@ -1,0 +1,21 @@
+//# case: struct and union descriptions, with their kinds
+//# expect: output
+//> a primitive 0 b primitive 8 16 8 StructKind::Named
+//> StructKind::Tuple StructKind::Anonymous StructKind::Closure
+//> UnionKind::Named 2 8
+//> A 3 B 7
+struct P { a: int, b: u8 }
+union U { x: int, y }
+enum E { A = 3, B = 7 }
+fn skind(i: &TypeInfo): StructKind { match *i { TypeInfo { struct_type: s } => s.kind, _ => StructKind::Named } }
+pub fn main() {
+    match *@typeinfo(P) {
+        TypeInfo { struct_type: s } => @println("{s.fields[0].name} {@tagname(s.fields[0].ty)} {s.fields[0].offset} {s.fields[1].name} {@tagname(s.fields[1].ty)} {s.fields[1].offset} {s.size} {s.align} {s.kind:?}"),
+        _ => {}
+    }
+    let n = 1;
+    let c = || n;
+    @println("{skind(@typeinfo(struct { int })):?} {skind(@typeinfo(struct { a: int })):?} {skind(@typeinfo(@typeof(c))):?}");
+    match *@typeinfo(U) { TypeInfo { union_type: u } => @println("{u.kind:?} {u.fields.len()} {u.payload_offset}"), _ => {} }
+    match *@typeinfo(E) { TypeInfo { enum_type: e } => @println("{e.variants[0].name} {e.variants[0].value} {e.variants[1].name} {e.variants[1].value}"), _ => {} }
+}

@@ -1,0 +1,13 @@
+//# case: a reference to a whole union reads the current tag
+//# expect: output
+//> 3 run
+union State { running: struct { timer: int }, idle }
+struct E { state: State }
+fn tick(e: &mut E) { match e.state { .{ running } => e.state = .{ running: .{ timer: running.timer - 1 } }, .{ idle } => {} } }
+fn name(s: &State): &str { match *s { .{ running } => "run", .{ idle } => "idle" } }
+pub fn main() { var e = E { state: .{ running: .{ timer: 4 } } }; tick(&mut e); let t = match e.state { .{ running } => running.timer, _ => 0 }; @println("{t} {name(&e.state)}"); }
+
+//# case: a payload cannot be borrowed
+//# expect: error 2:50 a union field cannot be assigned or borrowed; assign a whole variant instead
+union U { a: int, b: bool }
+pub fn main() { var u = U { a: 1 }; let r = &mut u.a; }

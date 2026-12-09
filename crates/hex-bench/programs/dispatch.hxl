@@ -1,0 +1,34 @@
+// Calls through trait objects of three types in a loop: vtable lookups
+// and indirect calls.
+
+trait Shape {
+    fn area(s: &Self): int;
+}
+
+struct Square { side: int }
+struct Rect { w: int, h: int }
+struct Circle { r: int }
+
+impl Shape for Square { fn area(s: &Self): int { s.side * s.side } }
+impl Shape for Rect { fn area(s: &Self): int { s.w * s.h } }
+impl Shape for Circle { fn area(s: &Self): int { 3 * s.r * s.r } }
+
+fn total(shapes: &[&any(Shape)]): int {
+    var sum = 0;
+    for s in shapes {
+        sum += s.area();
+    }
+    sum
+}
+
+pub fn main(): int {
+    let square = Square { side: 3 };
+    let rect = Rect { w: 2, h: 5 };
+    let circle = Circle { r: 2 };
+    let shapes: [&any(Shape); 3] = [&square, &rect, &circle];
+    var sum = 0;
+    for _ in 0..50000 {
+        sum += total(&shapes);
+    }
+    sum
+}

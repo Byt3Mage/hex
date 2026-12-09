@@ -1,0 +1,6 @@
+//# case: references are stored in heap objects and closures and returned
+//# expect: output
+//> 3 4
+struct H { r: &int }
+fn keep(x: &int): H { H { r: x } }
+pub fn main() { let a = 3; let h = @alloc(keep(&a)); let b = 4; let r = &b; let f = || *r; @println("{*h.r} {f()}"); }

@@ -1,0 +1,29 @@
+//# case: doc comments on an item, a field and a variant
+//# expect: output
+//> 2
+/// A point.
+struct P {
+    /// Across.
+    x: int,
+}
+enum E {
+    /// The first.
+    A,
+    B,
+}
+pub fn main() {
+    //// Four slashes make a plain comment, allowed anywhere.
+    let p = P { x: 2 };
+    @println("{p.x}");
+}
+
+//# case: a doc comment on a statement is an error
+//# expect: error 2:5 a doc comment must come before an item
+pub fn main() {
+    /// Not an item.
+    let x = 1;
+}
+
+//# case: a doc comment with nothing after it is an error
+//# expect: error 1:1 a doc comment must come before an item
+/// Nothing follows.

@@ -1,0 +1,20 @@
+//# case: a type written where a bound is declared must meet it at the definition
+//# expect: error 1:36 `T` does not implement `Copy`
+const Plain(T: type): type(Copy) = T;
+pub fn main() {}
+
+//# case: each branch is checked against the bound
+//# expect: error 1:68 `List(i64)` does not implement `Copy`
+const Pick(T: type): type(Copy) = if @sizeof(T) > 4 { int } else { List(int) };
+pub fn main() {}
+
+//# case: a computed type value is checked once known, at the item's name
+//# expect: error 1:4 `Make(true)` cannot be used here: `List(i64)` does not implement `Copy`
+fn Make(comptime move: bool): type(Copy) { comptime if move { List(int) } else { int } }
+pub fn main() { let a: Make(true) = List::new(); }
+
+//# case: bounds that hold
+//# expect: output
+//> 8
+const Pick(T: type): type(Copy) = if @sizeof(T) > 4 { int } else { u8 };
+pub fn main() { @println("{@sizeof(Pick(u64))}"); }

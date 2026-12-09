@@ -24,13 +24,17 @@ pub enum SemaErrorKind {
     },
     #[error("`{what}` is not a value")]
     NotAValue { what: String },
+    #[error("`{what}` is a local, whose value is not known at compile time")]
+    LocalInType { what: String },
+    #[error(
+        "`where P: K` states the type of an associated type of a parameter, as `I::Item`; a parameter's own type is written where it is declared"
+    )]
+    FactNotAssoc,
     #[error("this length or argument overflows a 64-bit integer")]
     ValueOverflow,
     #[error("no associated type `{name}` on `{on}`")]
     UnknownAssoc { name: String, on: String },
-    #[error("{what} needs compile-time evaluation, which is not supported yet")]
-    NeedsComptime { what: &'static str },
-    #[error("`{what}` has no value for these arguments: `{computed}` {reason}")]
+    #[error("`{what}` has no value here: `{computed}` {reason}")]
     ValueFailed {
         what: String,
         computed: String,
@@ -45,9 +49,22 @@ pub enum SemaErrorKind {
     #[error("`{instance}` is used here; the errors in it are reported where they are")]
     InstantiatedHere { instance: String },
     #[error(
-        "`{name}` uses itself with a larger type each time, so its instances never end; its types nest past {limit} levels here"
+        "`{name}` uses itself with ever larger types from here: its types nest more than {limit} levels deeper than at this use, past hex's limit"
     )]
     EndlessInstances { name: String, limit: usize },
+    #[error(
+        "`{name}` uses itself with ever larger arguments from here: it is nested in itself more than {limit} times, past hex's limit"
+    )]
+    EndlessInstanceChain { name: String, limit: usize },
+    #[error("the description of `{ty}` reaches types nested more than {limit} levels deeper than it, past hex's limit")]
+    DescriptionTooDeep { ty: String, limit: usize },
+    #[error("the description of `{ty}` reaches a chain of more than {limit} types, past hex's limit")]
+    DescriptionTooLong { ty: String, limit: usize },
+    /// Past `layout::MAX_SIZE`, which is 2^63 - 1.
+    #[error(
+        "the description of `{ty}` reaches `{part}`, a value of which takes more than 2^63 - 1 bytes, past hex's limit"
+    )]
+    DescriptionTooLarge { ty: String, part: String },
 
     // Attributes and bodies.
     #[error("unknown attribute `{name}` on {what}")]
@@ -64,9 +81,9 @@ pub enum SemaErrorKind {
     ContainsItself { name: String },
     #[error("builtins can only be declared in `core`")]
     BuiltinOutsideCore,
-    #[error("a function without a body must be in a trait, or declared `#[native]`, `#[syscall]` or `#[intrinsic]`")]
+    #[error("a function without a body must be in a trait, or declared `#[native]`, `#[syscall]`, or `#[intrinsic]`")]
     MissingBody,
-    #[error("a `#[native]`, `#[syscall]` or `#[intrinsic]` function cannot have a body")]
+    #[error("a `#[native]`, `#[syscall]`, or `#[intrinsic]` function cannot have a body")]
     UnexpectedBody,
     #[error("a `#[native]` or `#[syscall]` function must be a free function without generic or comptime parameters")]
     ForeignNotFree,
@@ -74,14 +91,18 @@ pub enum SemaErrorKind {
     ForeignOutsideLibrary,
 
     // Declarations.
+    /// A name given twice where one namespace holds both (spec 4.0.1): a
+    /// field, a variant or a generic parameter, or a field of a literal.
     #[error("`{name}` is declared more than once")]
-    DuplicateField { name: String },
+    Duplicate { name: String },
     #[error("enum variant value {value} is used more than once")]
-    DuplicateVariantValue { value: i64 },
+    DuplicateVariantValue { value: i128 },
     #[error("an enum's backing type must be an integer type")]
     BadEnumBacking,
     #[error("the type of an impl must be a type constructor applied to distinct parameters of the impl")]
     ImplHeadNotSimple,
+    #[error("the impl parameter `{name}` must appear in the impl's type or be a whole argument of its trait")]
+    ImplParamUnplaced { name: String },
     #[error("`Self` cannot be used in the header of an impl")]
     SelfInImplHeader,
     // Impls.
@@ -107,6 +128,9 @@ pub enum SemaErrorKind {
     // Bodies: types.
     #[error("expected `{expected}`, found `{found}`")]
     Mismatch { expected: String, found: String },
+    /// `Mismatch` with the kind of type expected described in words.
+    #[error("expected {expected}, found `{found}`")]
+    MismatchKind { expected: &'static str, found: String },
     #[error("cannot infer a type here; add a type annotation")]
     TypeAnnotationsNeeded,
     /// A bare name in `.{ ... }`, left to the literal's type because it
@@ -127,14 +151,27 @@ pub enum SemaErrorKind {
     HoldsUnsized { ty: String, part: String },
     #[error("`{ty}` has no size; `@sizeof` and `@alignof` take a type that can be held by value")]
     NoSize { ty: String },
+    /// Past `layout::MAX_SIZE`, which is 2^63 - 1.
+    #[error("a value of `{ty}` takes more than 2^63 - 1 bytes, past hex's limit")]
+    TooLarge { ty: String },
     #[error("`bitcast` cannot turn `{from}` into `{to}`: they do not have the same scalars at the same offsets")]
     BitcastLayouts { from: String, to: String },
-    #[error("an array cannot have {value} elements; its length must not be negative")]
-    NegativeLength { value: i64 },
-    #[error("integer literal `{value}` does not fit in `{ty}`")]
-    LiteralOutOfRange { value: String, ty: String },
+    #[error("an array cannot have {value} elements; its length must be a non-negative `int`")]
+    NegativeLength { value: i128 },
+    #[error("{kind} literal `{value}` does not fit in `{ty}`")]
+    LiteralOutOfRange {
+        kind: &'static str,
+        value: String,
+        ty: String,
+    },
     #[error("this constant has no value; only a trait's constant may leave it to the impls")]
     ConstWithoutValue,
+    #[error("this constant has neither a type nor a value, so nothing gives it a type")]
+    ConstWithoutType,
+    #[error("`{value}` is not a value of `{ty}`")]
+    NotAValueOf { value: String, ty: String },
+    #[error("{what} depends on itself")]
+    DependsOnItself { what: String },
     #[error("the type of `{name}` depends on itself")]
     CyclicConstant { name: String },
     #[error("a constant with parameters needs a type, written `: T` before `=`")]
@@ -153,8 +190,14 @@ pub enum SemaErrorKind {
     NoAssocItem { name: String, on: String },
     #[error("no variant `{name}` in `{ty}`")]
     NoVariant { name: String, ty: String },
+    #[error(
+        "this `comptime for` would make {count} more copies of its body, past the limit of {limit} copies in one body"
+    )]
+    UnrollLimit { count: u128, limit: u64 },
     #[error("no method `{name}` on `{ty}`")]
     NoMethod { name: String, ty: String },
+    #[error("`{name}` takes its first parameter at compile time, so it cannot be called as a method")]
+    ComptimeReceiver { name: String },
     #[error("`{name}` on `{ty}` could be more than one method; call it through its trait or type")]
     AmbiguousMethod { name: String, ty: String },
     #[error("`{name}` on `{ty}` could be the constant of more than one trait; name one as `({ty} as Trait)::{name}`")]
@@ -209,8 +252,26 @@ pub enum SemaErrorKind {
     NotAPlace,
     #[error("a union field cannot be assigned or borrowed; assign a whole variant instead")]
     PayloadNotAPlace,
+    #[error(
+        "no variable `{name}` for the shorthand field `{name}`; only a `void` field may be written without a value"
+    )]
+    ShorthandWithoutVariable { name: String },
+    #[error(
+        "expected another closure: each closure has a type of its own, even with one signature `{ty}`; use `fn(...)` for closures without captures, or `&any(fn(...))`"
+    )]
+    OtherClosure { ty: String },
+    #[error("cannot {what} a constant: its value is immutable static data")]
+    StaticImmutable { what: &'static str },
+    #[error("cannot {what} a value a closure captures: it is an immutable copy; capture a `&mut` to change the local")]
+    CapturedImmutable { what: &'static str },
+    #[error("a range pattern's bounds are literals or constants")]
+    RangeBoundNotConstant,
+    #[error("a union pattern matches one variant and takes no `..`")]
+    UnionPatternRest,
     #[error("cannot {what} an immutable place; declare it with `var`")]
     Immutable { what: &'static str },
+    #[error("cannot {what} a place reached through a shared reference `&`; it needs a `&mut`")]
+    ThroughShared { what: &'static str },
     #[error("cannot cast `{from}` as `{to}`")]
     BadCast { from: String, to: String },
     #[error("{what} needs an `unsafe` block")]
@@ -221,6 +282,8 @@ pub enum SemaErrorKind {
     BreakWithValue,
     #[error("`{what}` cannot leave a `defer`")]
     LeavesDefer { what: &'static str },
+    #[error("`{what}` is used outside a function, so there is no function for it to leave")]
+    LeavesNoFunction { what: &'static str },
     #[error("`#[resource]` types are declared only in libraries' packages")]
     ResourceOutsideLibrary,
     #[error("the resource `{name}` cannot take parameters")]
@@ -245,6 +308,8 @@ pub enum SemaErrorKind {
     ComptimeIfNeedsType,
     #[error("a `comptime for` binds each item to one immutable name or `_`")]
     ComptimeForPattern,
+    #[error("a `comptime match` binds what it matches to immutable names")]
+    ComptimeMatchVar,
     #[error("`comptime for` iterates arrays, slices and integer ranges, not `{ty}`")]
     ComptimeNotIterable { ty: String },
     #[error(
@@ -263,8 +328,12 @@ pub enum SemaErrorKind {
     },
     #[error("`match` does not cover `{missing}`")]
     NonExhaustive { missing: String },
-    #[error("this pattern does not match `{missing}`; use `if let` or `match`")]
-    RefutablePattern { missing: String },
+    #[error("this pattern does not match `{missing}`; use {instead}")]
+    RefutablePattern { missing: String, instead: &'static str },
+    #[error(
+        "the `else` of a `let ... else` must leave, by `return`, `break`, `continue`, or a trap, but its type is `{found}`"
+    )]
+    LetElseFallsThrough { found: String },
     #[error(
         "a `Move` payload can only be taken from a union or optional held by value; use `@take` or `@replace` behind a reference"
     )]

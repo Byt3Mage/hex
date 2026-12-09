@@ -1,0 +1,26 @@
+//# case: a Formatter collects text, values, and debug output
+//# expect: output
+//> abc***5|ff|1.5e3|[1, 2]
+fn spec(fill: char, align: Align, width: int, kind: FormatKind): FormatSpec {
+    FormatSpec { fill, align, width, precision: null, plus: false, alternate: false, zero: false, kind }
+}
+pub fn main() {
+    var f = @formatter(false);
+    f.write_str("ab");
+    f.write_char('c');
+    let n = 5;
+    f.value(&n, spec('*', Align::Right, 4, FormatKind::Display));
+    f.write_char('|');
+    f.radix(&255, spec(' ', Align::Default, 0, FormatKind::LowerHex));
+    f.write_char('|');
+    f.exponent(&1500.0, spec(' ', Align::Default, 0, FormatKind::Exponent));
+    f.write_char('|');
+    f.debug(&[1, 2], spec(' ', Align::Default, 0, FormatKind::Debug));
+    let s: String = f.finish();
+    @println("{s}");
+}
+
+//# case: a Formatter made for output writes there
+//# expect: output
+//> direct
+pub fn main() { var f = @formatter(true); f.write_str("direct\n"); }

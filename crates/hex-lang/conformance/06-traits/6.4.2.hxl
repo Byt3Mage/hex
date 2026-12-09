@@ -1,0 +1,24 @@
+//# case: each binary operator calls its trait
+//# expect: output
+//> add sub mul div rem bit_and bit_or bit_xor shl shr
+struct O {}
+impl Add(int) for O { const Output: type = &str; fn add(a: Self, b: int): &str { "add" } }
+impl Sub(int) for O { const Output: type = &str; fn sub(a: Self, b: int): &str { "sub" } }
+impl Mul(int) for O { const Output: type = &str; fn mul(a: Self, b: int): &str { "mul" } }
+impl Div(int) for O { const Output: type = &str; fn div(a: Self, b: int): &str { "div" } }
+impl Rem(int) for O { const Output: type = &str; fn rem(a: Self, b: int): &str { "rem" } }
+impl BitAnd(int) for O { const Output: type = &str; fn bit_and(a: Self, b: int): &str { "bit_and" } }
+impl BitOr(int) for O { const Output: type = &str; fn bit_or(a: Self, b: int): &str { "bit_or" } }
+impl BitXor(int) for O { const Output: type = &str; fn bit_xor(a: Self, b: int): &str { "bit_xor" } }
+impl Shl(int) for O { const Output: type = &str; fn shl(a: Self, b: int): &str { "shl" } }
+impl Shr(int) for O { const Output: type = &str; fn shr(a: Self, b: int): &str { "shr" } }
+pub fn main() {
+    let o = O {};
+    @println("{o + 1} {o - 1} {o * 1} {o / 1} {o % 1} {o & 1} {o | 1} {o ^ 1} {o << 1} {o >> 1}");
+}
+
+//# case: the right operand has the trait's argument type
+//# expect: error 3:25 `O` does not implement `Add(bool)`
+struct O {}
+impl Add(int) for O { const Output: type = int; fn add(a: Self, b: int): int { b } }
+pub fn main() { let x = O {} + true; }

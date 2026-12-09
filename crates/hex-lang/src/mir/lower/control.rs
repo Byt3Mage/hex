@@ -172,16 +172,23 @@ impl Lowerer<'_> {
     // `try` and `catch`
 
     /// Calls `Try::branch` on the value of `node` and tests the result:
-    /// continues where it proceeds, and gives the place of the
-    /// `ControlFlow`, the positions of its `proceed` and `exit` variants,
-    /// and the block taken where it exits.
-    fn branch(&mut self, node: TExprId) -> (Place, u32, u32, BlockId) {
+    /// continues where it proceeds, and gives where it exits. Only an
+    /// instance knows which `Try` implementation runs; without it, whether
+    /// the value proceeds is a value only an instance knows too, so both
+    /// ways stay in the graph.
+    fn branch(&mut self, node: TExprId) -> Branch {
         let (u32_ty, bool_ty) = (self.prim(Prim::U32), self.prim(Prim::Bool));
         let ty = self.ty(node);
         let value = self.operand(node);
-        let method = resolve::core_method(self.db, "Try", "branch");
-        let Resolved::Fn(branch) = resolve::trait_method(self.db, method, ty, List::EMPTY, List::EMPTY) else {
-            unreachable!("`Try` is implemented in Hexlang")
+        let method = self.db.lang.try_.branch;
+        let resolved = resolve::trait_method(self.db, method, ty, List::EMPTY, List::EMPTY);
+        let branch = match self.known(resolved) {
+            Some(Resolved::Fn(branch)) => branch,
+            Some(_) => {
+                self.unknown("`Try::branch` is not written in Hexlang");
+                return self.unknown_branch(vec![value]);
+            }
+            None => return self.unknown_branch(vec![value]),
         };
         let flow_ty = instance::signature(self.db, branch).1;
         let flow = self
@@ -189,16 +196,27 @@ impl Lowerer<'_> {
             .temp_of(flow_ty, Rvalue::Call(Callee::Fn(branch), Box::new([value])));
         let names = self.field_names(flow_ty);
         let proceed = self.db.interner.intern("proceed");
-        let proceed = names
-            .iter()
-            .position(|n| *n == Field::Named(proceed))
-            .expect("ControlFlow has `proceed`") as u32;
+        let Some(proceed) = names.iter().position(|n| *n == Field::Named(proceed)) else {
+            self.unknown("`ControlFlow` has no `proceed` variant");
+            return self.unknown_branch(vec![Operand::Copy(flow)]);
+        };
+        // `ControlFlow` has two variants, `proceed` and `exit`.
+        let proceed = proceed as u32;
         let exit = 1 - proceed;
         let active = Operand::Copy(self.b.temp_of(u32_ty, Rvalue::VariantIndex(flow)));
         let wanted = Builder::scalar(self.db, Prim::U32, u64::from(proceed));
         let proceeds = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Binary(BinOp::Eq, active, wanted)));
         let (_, exits) = self.b.branch(proceeds);
-        (flow, proceed, exit, exits)
+        Branch::Known { flow, proceed, exit, exits }
+    }
+
+    /// A branch whose `Try` implementation only an instance knows: whether
+    /// it proceeds is a value only an instance knows, made from `operands`.
+    fn unknown_branch(&mut self, operands: Vec<Operand>) -> Branch {
+        let bool_ty = self.prim(Prim::Bool);
+        let proceeds = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Abstract(operands.into())));
+        let (_, exits) = self.b.branch(proceeds);
+        Branch::Unknown { exits }
     }
 
     /// Reads payload `index` of the `ControlFlow` at `flow`.
@@ -210,39 +228,94 @@ impl Lowerer<'_> {
 
     /// `try e`.
     pub(super) fn try_into(&mut self, dest: &Place, value: TExprId) {
-        let (flow, proceed, exit, exits) = self.branch(value);
+        let branch = self.branch(value);
         let proceeds = self.b.block;
-        self.b.switch_to(exits);
-        let (residual, residual_ty) = self.payload(&flow, exit);
-        let ret_ty = self.b.body.local(Local::RETURN).ty;
-        let method = resolve::core_method(self.db, "FromResidual", "from_residual");
-        let trait_args = self.db.types.intern_list(&[Arg::Ty(residual_ty)]);
-        let resolved = resolve::trait_method(self.db, method, ret_ty, trait_args, List::EMPTY);
-        let Resolved::Fn(from_residual) = resolved else {
-            unreachable!("`FromResidual` is implemented in Hexlang")
-        };
-        let call = Rvalue::Call(Callee::Fn(from_residual), Box::new([residual]));
-        self.b.assign(Place::local(Local::RETURN), call);
+        self.b.switch_to(branch.exits());
+        let ret = Place::local(Local::RETURN);
+        match branch {
+            Branch::Known { flow, exit, .. } => {
+                let (residual, residual_ty) = self.payload(&flow, exit);
+                let ret_ty = self.b.body.local(Local::RETURN).ty;
+                let method = self.db.lang.from_residual.method;
+                let trait_args = self.db.types.intern_list(&[Arg::Ty(residual_ty)]);
+                let resolved = resolve::trait_method(self.db, method, ret_ty, trait_args, List::EMPTY);
+                match self.known(resolved) {
+                    Some(Resolved::Fn(from_residual)) => {
+                        let call = Rvalue::Call(Callee::Fn(from_residual), Box::new([residual]));
+                        self.b.assign(ret, call);
+                    }
+                    Some(_) => {
+                        self.unknown("`FromResidual::from_residual` is not written in Hexlang");
+                        self.abstract_into(&ret, vec![residual]);
+                    }
+                    None => self.abstract_into(&ret, vec![residual]),
+                }
+            }
+            Branch::Unknown { .. } => self.abstract_into(&ret, Vec::new()),
+        }
         self.run_defers(0);
         self.b.terminate(Terminator::Return);
         self.b.switch_to(proceeds);
-        let (value, _) = self.payload(&flow, proceed);
-        self.b.assign(*dest, Rvalue::Use(value));
+        match branch {
+            Branch::Known { flow, proceed, .. } => {
+                let (value, _) = self.payload(&flow, proceed);
+                self.b.assign(*dest, Rvalue::Use(value));
+            }
+            Branch::Unknown { .. } => self.abstract_into(dest, Vec::new()),
+        }
     }
 
     /// `lhs catch |binding| handler`.
     pub(super) fn catch_into(&mut self, dest: &Place, lhs: TExprId, binding: Option<TPatId>, handler: TExprId) {
-        let (flow, proceed, exit, exits) = self.branch(lhs);
+        let branch = self.branch(lhs);
         let join = self.b.body.add_block();
-        let (value, _) = self.payload(&flow, proceed);
-        self.b.assign(*dest, Rvalue::Use(value));
+        match branch {
+            Branch::Known { flow, proceed, .. } => {
+                let (value, _) = self.payload(&flow, proceed);
+                self.b.assign(*dest, Rvalue::Use(value));
+            }
+            Branch::Unknown { .. } => self.abstract_into(dest, Vec::new()),
+        }
         self.b.goto(join);
-        self.b.switch_to(exits);
+        self.b.switch_to(branch.exits());
         if let Some(binding) = binding {
-            let place = self.project(flow, Proj::Payload(exit));
+            let place = match branch {
+                Branch::Known { flow, exit, .. } => self.project(flow, Proj::Payload(exit)),
+                Branch::Unknown { .. } => {
+                    let ty = self.pat_ty(binding);
+                    self.b.temp_of(ty, Rvalue::Abstract(Box::new([])))
+                }
+            };
             self.bind(binding, place);
         }
         self.expr_into(dest, handler);
         self.b.goto(join);
+    }
+}
+
+/// How `try` and `catch` test a value (see `Lowerer::branch`). The code
+/// continues in the block where the value proceeds.
+#[derive(Clone, Copy)]
+enum Branch {
+    /// `Try::branch` gave the `ControlFlow` at `flow`, whose variants
+    /// `proceed` and `exit` hold the value and the residual; `exits` is
+    /// the block taken where it exits.
+    Known {
+        flow: Place,
+        proceed: u32,
+        exit: u32,
+        exits: BlockId,
+    },
+    /// Only an instance knows the `Try` implementation; `exits` is the
+    /// block taken where the value does not proceed.
+    Unknown { exits: BlockId },
+}
+
+impl Branch {
+    /// The block taken where the value exits.
+    fn exits(self) -> BlockId {
+        match self {
+            Branch::Known { exits, .. } | Branch::Unknown { exits } => exits,
+        }
     }
 }

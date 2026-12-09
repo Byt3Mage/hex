@@ -1,0 +1,15 @@
+//# case: Move and Copy are markers that bounds can name
+//# expect: output
+//> 3 4
+struct Token { n: int }
+impl Move for Token {}
+fn consume<T: type(Move)>(x: T): T { x }
+fn twice<T: type(Copy)>(x: T): struct { T, T } { .{ x, x } }
+pub fn main() { let t = consume(Token { n: 3 }); let p = twice(4); @println("{t.n} {p.1}"); }
+
+//# case: a Copy bound rejects a Move type
+//# expect: error 4:25 `Token` does not implement `Copy`
+struct Token { n: int }
+impl Move for Token {}
+fn twice<T: type(Copy)>(x: T): struct { T, T } { .{ x, x } }
+pub fn main() { let p = twice(Token { n: 1 }); }

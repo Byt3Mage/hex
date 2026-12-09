@@ -1,0 +1,5 @@
+//# case: @sizeof and @alignof give int
+//# expect: output
+//> 1 8 16 8 4
+struct P { a: int, b: u8 }
+pub fn main() { let s: int = @sizeof(u8); @println("{s} {@sizeof(int)} {@sizeof(P)} {@alignof(P)} {@alignof(u32)}"); }

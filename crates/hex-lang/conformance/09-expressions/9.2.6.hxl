@@ -1,0 +1,66 @@
+//# case: let else binds on a match and runs the block otherwise
+//# expect: output
+//> 8 -1 22 3 none
+union Shape { circle: int, square: int, dot }
+fn radius(s: Shape): int {
+    let .{ circle: r } = s else { return -1; };
+    r * 2
+}
+pub fn main() {
+    @print("{radius(Shape { circle: 4 })} {radius(Shape { dot })} ");
+    var total = 0;
+    for i in 0..4 {
+        let o: ?int = if i % 2 == 0 { i } else { null };
+        var v! = o else { continue; };
+        v += 10;
+        total += v;
+    }
+    var n = 0;
+    while true {
+        let next: ?int = if n < 3 { n } else { null };
+        let k! = next else { break; };
+        n = k + 1;
+    }
+    @print("{total} {n} ");
+    let none: ?int = null;
+    let w! = none else { @println("none"); return; };
+    @println("{w}");
+}
+
+//# case: a value that does not match leaves it unmoved for the else block
+//# expect: output
+//> 2 6
+union U { l: List(int), n: int }
+fn f(u: U): int {
+    let .{ l } = u else {
+        return match u { .{ n } => n, _ => 0 };
+    };
+    l.len()
+}
+pub fn main() {
+    var xs: List(int) = List::new();
+    xs.push(1);
+    xs.push(2);
+    @println("{f(U { l: xs })} {f(U { n: 6 })}");
+}
+
+//# case: the else block may trap
+//# expect: trap 2
+pub fn main() { let o: ?int = null; let none: ?int = null; let v! = o else { none!; return; }; @println("{v}"); }
+
+//# case: the else block must leave
+//# expect: error 1:50 the `else` of a `let ... else` must leave, by `return`, `break`, `continue`, or a trap, but its type is `{integer}`
+pub fn main() { let o: ?int = 5; let v! = o else { 0 }; }
+
+//# case: the bindings are not in scope in the else block
+//# expect: error 1:63 cannot find `v` in this scope
+pub fn main() { let o: ?int = 5; let v! = o else { @println("{v}"); return; }; }
+
+//# case: a value in parentheses may end in a brace
+//# expect: output
+//> 5
+pub fn main() { let o: ?int = 5; let v! = (if true { o } else { null }) else { return; }; @println("{v}"); }
+
+//# case: the value cannot end in a brace
+//# expect: error 1:40 the value of a `let ... else` cannot end in `}`; put it in parentheses
+pub fn main() { let o: ?int = 5; let v = if true { o } else { null } else { return; }; }

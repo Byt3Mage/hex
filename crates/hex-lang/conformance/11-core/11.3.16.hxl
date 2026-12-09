@@ -1,0 +1,27 @@
+//# case: Int and Float hold for the primitives
+//# expect: output
+//> ff 1.5e0
+struct V { x: int, y: f64 }
+fn plain(kind: FormatKind): FormatSpec {
+    FormatSpec { fill: ' ', align: Align::Default, width: 0, precision: null, plus: false, alternate: false, zero: false, kind }
+}
+impl Format for V {
+    fn fmt(v: &Self, out: &mut Formatter, spec: &FormatSpec) {
+        out.radix(&v.x, plain(FormatKind::LowerHex));
+        out.write_char(' ');
+        out.exponent(&v.y, plain(FormatKind::Exponent));
+    }
+}
+pub fn main() { let v = V { x: 255, y: 1.5 }; @println("{v}"); }
+
+//# case: they cannot be implemented, or named
+//# expect: error 2:6 cannot find `Int` in this scope
+struct N { n: int }
+impl Int for N {}
+pub fn main() {}
+
+//# case: a float does not implement Int
+//# expect: error 2:80 `f64` does not implement `Int`
+struct V { x: int }
+impl Format for V { fn fmt(v: &Self, out: &mut Formatter, spec: &FormatSpec) { out.radix(&1.5, *spec); } }
+pub fn main() {}

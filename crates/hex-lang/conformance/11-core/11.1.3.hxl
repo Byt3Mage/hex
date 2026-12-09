@@ -1,0 +1,19 @@
+//# case: for takes a list by value, or borrows it
+//# expect: output
+//> 60 ab
+pub fn main() {
+    var v: List(int) = List::from([1, 2, 3]);
+    for x in &mut v { *x *= 10; }
+    var s = 0;
+    for x in &v { s += *x; }
+    var names: List(String) = List::new();
+    names.push(String::from("a"));
+    names.push(String::from("b"));
+    @print("{s} ");
+    for n in names { @print("{n}"); }
+    @println("");
+}
+
+//# case: for x in v moves the list
+//# expect: error 1:91 `v` is used after it was moved
+pub fn main() { let v: List(int) = List::from([1]); for x in v { @print("{x}"); } let n = v.len(); }

@@ -1,0 +1,16 @@
+//# case: a by-value method moves the value out of the optional
+//# expect: output
+//> 3
+struct T { n: int }
+impl Move for T {}
+impl T { fn into(t: Self): int { t.n } }
+pub fn main() { let o: ?T = T { n: 3 }; let v = o?.into(); @println("{v!}"); }
+
+//# case: through a reference it is an error
+//# expect: error 5:21 cannot move out of a value behind a reference; take it with `@take`, `@replace` or `@swap`
+struct T { n: int }
+impl Move for T {}
+impl T { fn into(t: Self): int { t.n } }
+struct H { o: ?T }
+fn f(h: &H): ?int { h.o?.into() }
+pub fn main() {}

@@ -9,7 +9,7 @@ use crate::{
         items::AdtKind,
         tables::builtins::Special,
         thir::{TExprId, TExprKind},
-        ty::{Prim, TyId, TyKind},
+        ty::{Prim, TyKind},
     },
     syntax::{
         ast::*,
@@ -46,19 +46,26 @@ impl Checker<'_> {
         let span = self.span(expr);
         let str_ty = self.prim(Prim::Str);
         let str_ref = self.intern(TyKind::Ref { mutable: false, to: str_ty });
-        let Some(key) = self.comptime_key(name, Some(str_ref)) else { return self.error_node(span) };
-        let Some(typed) = self.comptime_typed(key) else { return self.error_node(span) };
-        if self.depends(&typed) {
+        let key = match self.comptime_key(name, Some(str_ref)) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        let _typed = match self.comptime_typed(key) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        if self.depends(key) {
             return self.fail(name, SemaErrorKind::GenericFieldName);
         }
-        let Some(value) = self.compute(key) else { return self.error_node(span) };
-        let text = self
-            .db
-            .statics
-            .get(value)
-            .clone()
-            .text(self.db)
-            .expect("a `&str` value holds text");
+        let value = match self.compute(key) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        // The name is checked as a `&str`, whose value holds text.
+        let Some(text) = self.db.statics.get(value).clone().text(self.db) else {
+            let reported = self.internal(span, "a `&str` computed at compile time holds no text");
+            return self.error_node(span, reported);
+        };
         // A tuple's fields are named by their positions, as reflection names
         // them.
         let span_of_name = self.span(name);
@@ -70,8 +77,9 @@ impl Checker<'_> {
             }),
         };
         let (ty, derefs) = self.strip_refs(base_ty);
-        let Some((index, field_ty, union)) = self.field_of(expr, ty, field) else {
-            return self.error_node(span);
+        let (index, field_ty, union) = match self.field_of(expr, ty, field) {
+            Ok(found) => found,
+            Err(reported) => return self.error_node(span, reported),
         };
         let base = self.derefs(base, derefs);
         self.field_node(expr, base, index, field_ty, union, derefs)
@@ -116,9 +124,9 @@ impl Checker<'_> {
             ),
             TyKind::Record { union, .. } => (union, false),
             TyKind::Enum { .. } => (false, true),
-            TyKind::Error => {
+            TyKind::Error(reported) => {
                 let span = self.span(expr);
-                return self.error_node(span);
+                return self.error_node(span, reported);
             }
             _ => (false, false),
         };
@@ -143,11 +151,14 @@ impl Checker<'_> {
     /// of `e`, for `lower_ty`. `e` is checked but never evaluated, so the
     /// body's locals may be named in it even in code computed on its own.
     pub(super) fn type_operands(&mut self, ty: ExprId) {
-        if self.is_typeof(ty) {
+        crate::stack::deep(|| self.type_operands_at(ty))
+    }
+
+    /// `type_operands`, one level of the type at a time.
+    fn type_operands_at(&mut self, ty: ExprId) {
+        if let Some(args) = self.typeof_args(ty) {
             let ast = self.ast();
-            let ExprKind::Builtin { args, .. } = &ast.ast[ty].kind else {
-                unreachable!("checked by `is_typeof`")
-            };
+            let args = &args;
             let found = match ast.ast.list(*args)[..] {
                 [operand] => {
                     self.unevaluated += 1;
@@ -158,11 +169,9 @@ impl Checker<'_> {
                 }
                 _ => {
                     self.check_args_loosely(ast.ast.list(*args));
-                    self.fail(
-                        ty,
-                        SemaErrorKind::SpecialArgs { name: "typeof", expected: "one expression" },
-                    );
-                    TyId::ERROR
+                    let kind = SemaErrorKind::SpecialArgs { name: "typeof", expected: "one expression" };
+                    let reported = self.reject(ty, kind);
+                    self.error_ty(reported)
                 }
             };
             self.typeofs.insert(ty, found);

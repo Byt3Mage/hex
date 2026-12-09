@@ -12,11 +12,10 @@
 
 use super::Checker;
 use crate::{
-    resolve::DefKind,
     sema::{
         coerce::{Coercion, Pointee},
         errors::SemaErrorKind,
-        impls, items,
+        impls,
         thir::{Callee, TExprId, TExprKind},
         traits::{self, Answer},
         ty::{Arg, List, TraitRef, TyId, TyKind},
@@ -42,14 +41,21 @@ pub(super) struct TraitSite {
     trait_args: List<Arg>,
     /// The trait and method that write the place: `IndexMut::index_mut`
     /// or `DerefMut::deref_mut`.
-    mutable: (&'static str, &'static str),
+    mutable: crate::lang::TraitWithMethod,
 }
 
 /// Whether a node names a location, and whether it may change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Place {
     Mutable,
+    /// A `let` local, or a part of one.
     Immutable,
+    /// Reached through a shared `&` reference.
+    Shared,
+    /// A local a closure captures, inside the closure's body.
+    Captured,
+    /// A constant, or a part of one: immutable static data.
+    Static,
     /// A value with no location of its own, such as `f()` or `1 + 2`.
     Temporary,
     /// A read of a union field, such as `u.a`. A value like a temporary,
@@ -60,27 +66,31 @@ pub(super) enum Place {
 impl Checker<'_> {
     /// What kind of place `node` is.
     pub(super) fn place(&mut self, node: TExprId) -> Place {
-        match self.out[node].kind {
-            TExprKind::Local(local) => match self.out[local].mutable {
-                true => Place::Mutable,
-                false => Place::Immutable,
-            },
-            // A part of a temporary or of a payload is still a value to read.
-            TExprKind::Field { base, .. } | TExprKind::Index { base, .. } => match self.place(base) {
-                Place::Temporary | Place::Payload => Place::Immutable,
-                place => place,
-            },
-            TExprKind::Deref(operand) => {
-                let ty = self.out[operand].ty;
-                match self.kind(ty) {
-                    TyKind::Ref { mutable: true, .. } | TyKind::Raw(_) => Place::Mutable,
-                    TyKind::Ref { mutable: false, .. } => Place::Immutable,
-                    _ => Place::Temporary,
+        crate::stack::deep(|| {
+            match self.out[node].kind {
+                TExprKind::Local(local) if self.captured.contains(&local) => Place::Captured,
+                TExprKind::Local(local) => match self.out[local].mutable {
+                    true => Place::Mutable,
+                    false => Place::Immutable,
+                },
+                // A part of a temporary or of a payload is still a value to read.
+                TExprKind::Field { base, .. } | TExprKind::Index { base, .. } => match self.place(base) {
+                    Place::Temporary | Place::Payload => Place::Immutable,
+                    place => place,
+                },
+                TExprKind::Deref(operand) => {
+                    let ty = self.out[operand].ty;
+                    match self.kind(ty) {
+                        TyKind::Ref { mutable: true, .. } | TyKind::Raw(_) => Place::Mutable,
+                        TyKind::Ref { mutable: false, .. } => Place::Shared,
+                        _ => Place::Temporary,
+                    }
                 }
+                TExprKind::UnionField { .. } => Place::Payload,
+                TExprKind::Const(_) | TExprKind::AssocConst(_) | TExprKind::Static(_) => Place::Static,
+                _ => Place::Temporary,
             }
-            TExprKind::UnionField { .. } => Place::Payload,
-            _ => Place::Temporary,
-        }
+        })
     }
 
     /// Requires `node` to be a mutable place, as the target of an
@@ -90,12 +100,30 @@ impl Checker<'_> {
         self.make_mutable(node);
         let kind = match self.place(node) {
             Place::Mutable => return,
-            Place::Immutable => SemaErrorKind::Immutable { what },
             Place::Temporary => SemaErrorKind::NotAPlace,
-            Place::Payload => SemaErrorKind::PayloadNotAPlace,
+            place => match self.not_writable(place, what) {
+                Some(kind) => kind,
+                // Writable after all.
+                None => return,
+            },
         };
         let span = self.out[node].span;
-        self.error(span, kind);
+        let _ = self.error(span, kind);
+    }
+
+    /// Why `place` cannot be written, for the action `what`, such as
+    /// "assign to" or "borrow `&mut`": a `let`, a target behind `&`, or a
+    /// union field. `None` for a place that can be written, and for a
+    /// temporary, whose error depends on the action.
+    pub(super) fn not_writable(&self, place: Place, what: &'static str) -> Option<SemaErrorKind> {
+        match place {
+            Place::Immutable => Some(SemaErrorKind::Immutable { what }),
+            Place::Shared => Some(SemaErrorKind::ThroughShared { what }),
+            Place::Captured => Some(SemaErrorKind::CapturedImmutable { what }),
+            Place::Static => Some(SemaErrorKind::StaticImmutable { what }),
+            Place::Payload => Some(SemaErrorKind::PayloadNotAPlace),
+            Place::Mutable | Place::Temporary => None,
+        }
     }
 }
 
@@ -113,7 +141,8 @@ impl Checker<'_> {
     /// that needs the place mutable turns it into `index_mut`
     /// (`make_mutable`).
     pub(super) fn index_trait(&mut self, expr: ExprId, base: TExprId, ty: TyId, index: ExprId) -> TExprId {
-        let index_trait = self.core("Index");
+        let index_lang = self.db.lang.index;
+        let index_trait = index_lang.def;
         // A type with no impl of `Index` at all, such as `int`, cannot be
         // indexed, whatever the index is.
         if !self.has_index(ty) {
@@ -146,13 +175,12 @@ impl Checker<'_> {
         let index_ty = self.ty_of(index_node);
         let trait_args = self.db.types.intern_list(&[Arg::Ty(index_ty)]);
         let output = self.fresh();
-        let output_def = self.trait_item(index_trait, "Output", DefKind::Const);
-        let assoc = self.db.types.intern_list(&[(output_def, output)]);
+        let assoc = self.db.types.intern_list(&[(index_lang.output, output)]);
         let span = self.span(expr);
         self.require(TraitRef { def: index_trait, args: trait_args, assoc }, ty, span);
         let borrowed = self.intern(TyKind::Ref { mutable: false, to: ty });
         let borrow = self.node(TExprKind::Borrow { place: base, mutable: false }, borrowed, span);
-        let method = self.trait_item(index_trait, "index", DefKind::Fn);
+        let method = index_lang.method;
         let callee = Callee::Trait { method, self_ty: ty, trait_args, args: List::EMPTY };
         let args = self.list(&[borrow, index_node]);
         let reference = self.intern(TyKind::Ref { mutable: false, to: output });
@@ -164,7 +192,7 @@ impl Checker<'_> {
             base,
             ty,
             trait_args,
-            mutable: ("IndexMut", "index_mut"),
+            mutable: self.db.lang.index_mut,
         };
         self.trait_sites.insert(place, site);
         place
@@ -173,7 +201,7 @@ impl Checker<'_> {
     /// Whether `ty` may implement `Index` for some index: it has impls of
     /// it, or is a type whose impls only its bounds or its value tell.
     pub(super) fn has_index(&mut self, ty: TyId) -> bool {
-        let index_trait = self.core("Index");
+        let index_trait = self.db.lang.index.def;
         let open = matches!(
             self.kind(ty),
             TyKind::Param(_) | TyKind::Any(_) | TyKind::Assoc { .. } | TyKind::Call { .. }
@@ -194,10 +222,9 @@ impl Checker<'_> {
     /// (`make_mutable`).
     pub(super) fn deref_place(&mut self, base: TExprId, ty: TyId, target: TyId) -> TExprId {
         let span = self.out[base].span;
-        let deref = self.core("Deref");
         let borrowed = self.intern(TyKind::Ref { mutable: false, to: ty });
         let borrow = self.node(TExprKind::Borrow { place: base, mutable: false }, borrowed, span);
-        let method = self.trait_item(deref, "deref", DefKind::Fn);
+        let method = self.db.lang.deref.method;
         let callee = Callee::Trait {
             method,
             self_ty: ty,
@@ -214,7 +241,7 @@ impl Checker<'_> {
             base,
             ty,
             trait_args: List::EMPTY,
-            mutable: ("DerefMut", "deref_mut"),
+            mutable: self.db.lang.deref_mut,
         };
         self.trait_sites.insert(place, site);
         place
@@ -227,9 +254,13 @@ impl Checker<'_> {
     pub(super) fn deref_call(&mut self, reference: TExprId, mutable: bool, target: TyId) -> TExprId {
         let span = self.out[reference].span;
         let TyKind::Ref { mutable: unique, to: ty } = self.kind(self.out[reference].ty) else {
-            unreachable!("a deref takes a reference")
+            let reported = self.internal(span, "a `deref` is passed something other than a reference");
+            return self.error_node(span, reported);
         };
-        let (trait_name, method_name) = if mutable { ("DerefMut", "deref_mut") } else { ("Deref", "deref") };
+        let method = match mutable {
+            true => self.db.lang.deref_mut.method,
+            false => self.db.lang.deref.method,
+        };
         // A `&mut T` passed to `deref` is first made shared.
         let reference = match (unique, mutable) {
             (true, false) => {
@@ -239,8 +270,6 @@ impl Checker<'_> {
             }
             _ => reference,
         };
-        let trait_def = self.core(trait_name);
-        let method = self.trait_item(trait_def, method_name, DefKind::Fn);
         let callee = Callee::Trait {
             method,
             self_ty: ty,
@@ -259,13 +288,12 @@ impl Checker<'_> {
     /// Called by every use that writes a place or borrows it `&mut`, before
     /// `place` decides whether it may.
     pub(super) fn make_mutable(&mut self, node: TExprId) {
-        match self.out[node].kind {
+        crate::stack::deep(|| match self.out[node].kind {
             TExprKind::Field { base, .. } | TExprKind::Index { base, .. } => self.make_mutable(base),
             TExprKind::Deref(_) => {
                 let Some(site) = self.trait_sites.remove(&node) else { return };
                 let span = self.out[node].span;
-                let (trait_name, method_name) = site.mutable;
-                let trait_def = self.core(trait_name);
+                let trait_def = site.mutable.def;
                 self.require(
                     TraitRef {
                         def: trait_def,
@@ -279,9 +307,10 @@ impl Checker<'_> {
                 let borrowed = self.intern(TyKind::Ref { mutable: true, to: site.ty });
                 self.out[site.borrow].kind = TExprKind::Borrow { place: site.base, mutable: true };
                 self.out[site.borrow].ty = borrowed;
-                let method = self.trait_item(trait_def, method_name, DefKind::Fn);
+                let method = site.mutable.method;
                 let TExprKind::Call { args, .. } = self.out[site.call].kind else {
-                    unreachable!("a trait site's call is a call")
+                    let _ = self.internal(span, "a place written through a trait is not a call");
+                    return;
                 };
                 let callee = Callee::Trait {
                     method,
@@ -294,17 +323,6 @@ impl Checker<'_> {
                 self.out[site.call].ty = self.intern(TyKind::Ref { mutable: true, to: output });
             }
             _ => {}
-        }
-    }
-
-    /// The item `name` of the core trait `trait_def`, which declares it.
-    pub(super) fn trait_item(
-        &mut self,
-        trait_def: crate::resolve::DefId,
-        name: &str,
-        kind: DefKind,
-    ) -> crate::resolve::DefId {
-        let name = self.db.interner.intern(name);
-        items::child_named(self.db, trait_def, name, kind).expect("core declares every item of its traits")
+        })
     }
 }

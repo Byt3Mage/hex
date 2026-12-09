@@ -1,0 +1,4 @@
+//# case: @typename writes the type as diagnostics do
+//# expect: output
+//> List(i64) &str ?[u8; 2]
+pub fn main() { @println("{@typename(List(int))} {@typename(&str)} {@typename(?[u8; 2])}"); }

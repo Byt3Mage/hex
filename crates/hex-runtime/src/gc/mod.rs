@@ -89,9 +89,9 @@ use self::{
     mem::{Mem, R, addr},
 };
 
-use crate::ABORT_OOM;
+use crate::OUT_OF_MEMORY;
 
-pub use shape::{ShapeId, ShapeTable, UnionShape};
+pub use shape::{ArrayShape, ShapeError, ShapeId, ShapeTable, UnionShape};
 
 pub const ADDR_MARKING: usize = 8;
 pub const ADDR_CONTROL: usize = 16;
@@ -224,7 +224,7 @@ impl<'a> Gc<'a> {
     /// `start` must be at least [`RESERVED`].
     pub fn init(memory: &'a mut [u8], start: usize, shapes: &[u8], config: &Config) -> R<Self> {
         let len = memory.len();
-        let oom = Trap::Abort(ABORT_OOM);
+        let oom = OUT_OF_MEMORY;
         let mut m = Mem(memory);
         if start < RESERVED {
             return Err(oom);

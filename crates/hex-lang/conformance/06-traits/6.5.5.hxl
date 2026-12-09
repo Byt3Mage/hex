@@ -1,0 +1,45 @@
+//# case: function values and closures implement Call, and fn types are sugar for it
+//# expect: output
+//> 4 13 4 13
+fn double(x: int): int { x * 2 }
+fn apply<F: type(fn(int): int)>(f: F, x: int): int { f(x) }
+fn apply_call<F: type(Call(struct { int }))>(f: F, x: int): F::Output { f(x) }
+pub fn main() {
+    let k = 10;
+    let add = |x: int| x + k;
+    let d = double;
+    let a: int = apply_call(d, 2);
+    let b: int = apply_call(add, 3);
+    @println("{apply(d, 2)} {apply(add, 3)} {a} {b}");
+}
+
+//# case: a bound may name an earlier parameter's associated type
+//# expect: output
+//> 2 4 6
+struct Upto { at: int, end: int }
+impl Iterator for Upto {
+    const Item: type = int;
+    fn next(it: &mut Self): ?int { if it.at == it.end { null } else { it.at += 1; it.at } }
+}
+struct Mapped(I: type, F: type) { it: I, f: F }
+impl<I: type(Iterator), F: type(Call(struct { I::Item }))> Iterator for Mapped(I, F) {
+    const Item: type = F::Output;
+    fn next(m: &mut Self): ?F::Output { let x = try m.it.next(); (m.f)(x) }
+}
+pub fn main() {
+    let m = Mapped(Upto, fn(int): int) { it: Upto { at: 0, end: 3 }, f: |x: int| x * 2 };
+    var out = 0;
+    for v in m { out = (out * 10) + v; }
+    @println("{out / 100} {(out / 10) % 10} {out % 10}");
+}
+
+//# case: a value that is not callable does not meet a fn bound
+//# expect: error 2:36 `i64` does not implement `Call(struct { i64 })`
+fn apply<F: type(fn(int): int)>(f: F, x: int): int { f(x) }
+pub fn main() { let n = 3; let r = apply(n, 1); }
+
+//# case: a function of the wrong signature does not meet a fn bound
+//# expect: error 3:39 `fn(bool): i64` does not implement `Call(struct { i64 })`
+fn apply<F: type(fn(int): int)>(f: F, x: int): int { f(x) }
+fn flag(x: bool): int { 0 }
+pub fn main() { let g = flag; let r = apply(g, 1); }

@@ -1,0 +1,4 @@
+//# case: swap_remove moves the last element into the hole
+//# expect: output
+//> 1 [5, 2, 3, 4] 4 [5, 2, 3]
+pub fn main() { var v: List(int) = List::from([1, 2, 3, 4, 5]); let a = v.swap_remove(0); @print("{a} {v:?} "); let b = v.swap_remove(3); @println("{b} {v:?}"); }

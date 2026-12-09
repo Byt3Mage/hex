@@ -3,10 +3,12 @@
 members = [
     "crates/hex-runtime",
     "crates/hex-vm",
+    "crates/hex-link",
     "crates/hex-lang",
     "crates/hex-derive",
     "crates/hex-cli",
     "crates/hex-fuzz",
+    "crates/hex-bench",
 ]
 resolver = "2"
 

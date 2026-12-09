@@ -1,0 +1,5 @@
+//# case: a union field read gives an optional and never traps
+//# expect: output
+//> 5 true
+union U { n: int, b: bool }
+pub fn main() { let u = U { n: 5 }; let n: ?int = u.n; let b: ?bool = u.b; @println("{n!} {b == null}"); }

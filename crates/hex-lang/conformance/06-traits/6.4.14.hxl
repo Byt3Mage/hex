@@ -1,0 +1,19 @@
+//# case: for over a value turns it into an iterator
+//# expect: output
+//> 12
+struct Count { n: int }
+struct CountIter { at: int, end: int }
+impl Iterator for CountIter {
+    const Item: type = int;
+    fn next(it: &mut Self): ?int { if it.at == it.end { null } else { it.at += 1; it.at - 1 } }
+}
+impl IntoIterator for Count {
+    const IntoIter: type(Iterator) = CountIter;
+    fn into_iter(x: Self): CountIter { CountIter { at: 0, end: x.n } }
+}
+pub fn main() {
+    var out = 0;
+    let c = Count { n: 3 };
+    for i in c { out = (out * 10) + i; }
+    @println("{out}");
+}

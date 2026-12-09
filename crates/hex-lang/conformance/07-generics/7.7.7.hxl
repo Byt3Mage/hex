@@ -1,0 +1,9 @@
+//# case: wrapping arithmetic wraps instead of trapping
+//# expect: output
+//> -128 127 0 -128
+pub fn main() {
+    let a: i8 = 127;
+    let b: i8 = -128;
+    let c: u8 = 16;
+    @println("{@wrappingadd(a, 1)} {@wrappingsub(b, 1)} {@wrappingmul(c, c)} {@wrappingneg(b)}");
+}

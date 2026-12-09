@@ -1,0 +1,9 @@
+//# case: @tag gives a union value's variant index
+//# expect: output
+//> 0 2 1
+union U { a: int, b: bool, c }
+pub fn main() { let x = U { a: 1 }; let y = U { c }; let r = &&U { b: true }; @println("{@tag(x)} {@tag(y)} {@tag(r)}"); }
+
+//# case: @tag needs a union
+//# expect: error 1:30 `@tag` needs a union, not `{integer}`
+pub fn main() { let t = @tag(1); }

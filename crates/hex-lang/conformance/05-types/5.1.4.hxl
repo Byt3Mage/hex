@@ -1,0 +1,11 @@
+//# case: unsigned integers and their sizes
+//# expect: output
+//> 255 65535 4294967295 18446744073709551615 1 2 4 8
+pub fn main() {
+    let a: u8 = 255; let b: u16 = 65535; let c: u32 = 4294967295; let d: u64 = 18446744073709551615;
+    @println("{a} {b} {c} {d} {@sizeof(u8)} {@sizeof(u16)} {@sizeof(u32)} {@sizeof(u64)}");
+}
+
+//# case: an unsigned type has no negative values
+//# expect: error 1:29 integer literal `-1` does not fit in `u8`
+pub fn main() { let a: u8 = -1; }

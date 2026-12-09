@@ -1,0 +1,15 @@
+//# case: static data gives &T, never &mut
+//# expect: error 2:30 cannot borrow `&mut` a constant: its value is immutable static data
+const L: [int; 1] = [1];
+pub fn main() { let r = &mut L; }
+
+//# case: a constant cannot hold a List
+//# expect: error 1:7 a constant's value cannot hold a `&mut`, and a `List(i64)` does: constants are never written
+const L: List(int) = List::new();
+pub fn main() {}
+
+//# case: a constant can hold a slice
+//# expect: output
+//> 2
+const S: &[int] = &[1, 2];
+pub fn main() { @println("{S.len()}"); }

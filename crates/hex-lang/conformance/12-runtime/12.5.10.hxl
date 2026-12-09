@@ -1,0 +1,4 @@
+//# case: List and String are a buffer and a length
+//# expect: output
+//> 24 24 8
+pub fn main() { @println("{@sizeof(List(u8))} {@sizeof(String)} {@alignof(List(bool))}"); }

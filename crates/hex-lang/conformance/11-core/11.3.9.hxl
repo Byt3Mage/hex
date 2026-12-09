@@ -1,0 +1,9 @@
+//# case: 0 pads numbers with zeros after the sign and prefix
+//# expect: output
+//> 00000255 -0000005 0x000000ff +0007.50
+pub fn main() { let n = 255; let m = -5; @println("{n:08} {m:08} {n:#010x} {7.5:+08.2}"); }
+
+//# case: with 0, fill and align are ignored
+//# expect: output
+//> -0000005
+pub fn main() { let m = -5; @println("{m:*<08}"); }

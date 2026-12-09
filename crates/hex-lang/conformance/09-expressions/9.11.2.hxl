@@ -1,0 +1,27 @@
+//# case: match runs the first arm that matches with a true guard
+//# expect: output
+//> small big other
+fn kind(n: int): &str { match n { x if x < 10 => "small", 0..=100 => "big", _ => "other" } }
+pub fn main() { @println("{kind(3)} {kind(50)} {kind(500)}"); }
+
+//# case: integer ranges are checked exactly
+//# expect: output
+//> low high
+fn half(b: u8): &str { match b { 0..=127 => "low", 128..=255 => "high" } }
+pub fn main() { @println("{half(1)} {half(200)}"); }
+
+//# case: char matches need no arm for the surrogates
+//# expect: output
+//> lower
+fn k(c: char): &str { match c { '\0'..='\u{D7FF}' => "lower", '\u{E000}'..='\u{10FFFF}' => "upper" } }
+pub fn main() { @println("{k('a')}"); }
+
+//# case: a missing case is named
+//# expect: error 1:24 `match` does not cover `255`
+fn half(b: u8): &str { match b { 0..=127 => "low", 128..=254 => "high" } }
+pub fn main() {}
+
+//# case: a guarded arm does not count toward exhaustiveness
+//# expect: error 1:22 `match` does not cover `false`
+fn f(b: bool): int { match b { true => 1, false if true => 0 } }
+pub fn main() {}

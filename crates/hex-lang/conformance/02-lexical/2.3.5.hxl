@@ -1,0 +1,8 @@
+//# case: true and false are bool
+//# expect: output
+//> true false
+pub fn main() {
+    let t: bool = true;
+    let f: bool = false;
+    @println("{t} {f}");
+}

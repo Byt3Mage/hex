@@ -377,12 +377,16 @@ impl Printer<'_> {
                         self.out.push(' ');
                     }
                     match *stmt {
-                        TStmt::Let { pat, value } => {
+                        TStmt::Let { pat, value, otherwise } => {
                             self.out.push_str("(let ");
                             self.pat(pat);
                             if let Some(value) = value {
                                 self.out.push(' ');
                                 self.expr(value);
+                            }
+                            if let Some(otherwise) = otherwise {
+                                self.out.push_str(" else ");
+                                self.expr(otherwise);
                             }
                             self.out.push(')');
                         }
@@ -470,8 +474,9 @@ impl Printer<'_> {
             TExprKind::Trap(trap) => {
                 let _ = write!(self.out, "(trap {})", trap.name());
             }
-            TExprKind::Deferred => self.out.push_str("deferred"),
-            TExprKind::Error => self.out.push_str("error"),
+            TExprKind::Deferred(_) => self.out.push_str("deferred"),
+            TExprKind::Waiting => self.out.push_str("waiting"),
+            TExprKind::Error(_) => self.out.push_str("error"),
         }
     }
 
@@ -574,7 +579,7 @@ impl Printer<'_> {
                 self.pat(inner);
                 self.out.push(')');
             }
-            TPatKind::Error => self.out.push_str("error"),
+            TPatKind::Error(_) => self.out.push_str("error"),
         }
     }
 }
@@ -585,7 +590,13 @@ fn unary_text(op: UnOp) -> &'static str {
         UnOp::Neg => "-",
         UnOp::BitNot => "~",
         UnOp::Not => "not",
-        _ => unreachable!("only `-`, `~` and `not` are operator nodes"),
+        UnOp::Deref => "*",
+        UnOp::RawPtr => "*raw",
+        UnOp::Optional => "?",
+        UnOp::Ref => "&",
+        UnOp::RefMut => "&mut",
+        UnOp::Try => "try",
+        UnOp::Comptime => "comptime",
     }
 }
 

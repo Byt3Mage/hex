@@ -1,0 +1,18 @@
+//# case: type values in comptime positions
+//# expect: output
+//> 4
+const T: type = i32;
+fn sz(comptime t: type): int { @sizeof(t) }
+pub fn main() { @println("{sz(T)}"); }
+
+//# case: a parameter of type type is a comptime position
+//# expect: output
+//> 2
+fn f(t: type): int { @sizeof(t) }
+pub fn main() { @println("{f(i16)}"); }
+
+//# case: a type value in code that runs at run time is an error
+//# expect: error 2:19 `int` is a type, which cannot be used as a value here
+pub fn main() {
+    let t: type = int;
+}

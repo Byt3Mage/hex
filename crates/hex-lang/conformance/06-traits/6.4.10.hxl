@@ -1,0 +1,12 @@
+//# case: @take leaves the Empty value behind
+//# expect: output
+//> 5 0
+struct Bag { n: int }
+impl Move for Bag {}
+impl Empty for Bag { fn empty(): Self { Bag { n: 0 } } }
+pub fn main() { var b = Bag { n: 5 }; let t = @take(&mut b); @println("{t.n} {b.n}"); }
+
+//# case: @take needs Empty
+//# expect: error 2:47 `Bag` does not implement `Empty`
+struct Bag { n: int }
+pub fn main() { var b = Bag { n: 5 }; let t = @take(&mut b); }

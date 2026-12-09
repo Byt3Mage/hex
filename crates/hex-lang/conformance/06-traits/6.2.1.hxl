@@ -1,0 +1,25 @@
+//# case: trait impls and inherent impls
+//# expect: output
+//> 3 area 6
+trait Shape { fn area(x: &Self): int; }
+struct R { w: int, h: int }
+impl R { fn new(w: int, h: int): R { R { w, h } } fn width(x: &Self): int { x.w } }
+impl Shape for R { fn area(x: &Self): int { x.w * x.h } }
+pub fn main() { let r = R::new(3, 2); @println("{r.width()} area {r.area()}"); }
+
+//# case: a trait impl with generic parameters and a where
+//# expect: output
+//> 5
+trait Total { fn total(x: &Self): int; }
+struct Pair(T: type) { a: T, b: T }
+impl<T: type(Copy)> Total for Pair(T) where @sizeof(T) == 8 {
+    fn total(x: &Self): int { (@sizeof(T) as int) - 3 }
+}
+pub fn main() { let p = Pair(int) { a: 1, b: 2 }; @println("{p.total()}"); }
+
+//# case: only a trait can be implemented
+//# expect: error 3:6 `T2` is not a trait
+struct S {}
+struct T2 {}
+impl T2 for S {}
+pub fn main() {}

@@ -1,0 +1,33 @@
+//# case: for over a reference iterates through Iterable and IterableMut
+//# expect: output
+//> 6 12 4
+struct Bag { items: [int; 3] }
+struct BagIter { bag: &Bag, at: int }
+impl Iterator for BagIter {
+    const Item: type = &int;
+    fn next(it: &mut Self): ?&int { if it.at == 3 { null } else { it.at += 1; &it.bag.items[it.at - 1] } }
+}
+struct BagIterMut { bag: &mut Bag, at: int }
+impl Iterator for BagIterMut {
+    const Item: type = &mut int;
+    fn next(it: &mut Self): ?&mut int { if it.at == 3 { null } else { it.at += 1; &mut it.bag.items[it.at - 1] } }
+}
+impl Iterable for Bag {
+    const Iter: type(Iterator) = BagIter;
+    fn iter(x: &Self): BagIter { BagIter { bag: x, at: 0 } }
+}
+impl IterableMut for Bag {
+    const IterMut: type(Iterator) = BagIterMut;
+    fn iter_mut(x: &mut Self): BagIterMut { BagIterMut { bag: x, at: 0 } }
+}
+pub fn main() {
+    var b = Bag { items: [1, 2, 3] };
+    var s = 0;
+    for x in &b { s += *x; }
+    for x in &mut b { *x *= 2; }
+    var t = 0;
+    for x in &b { t += *x; }
+    var it = b.iter();
+    it.next();
+    @println("{s} {t} {*it.next()!}");
+}

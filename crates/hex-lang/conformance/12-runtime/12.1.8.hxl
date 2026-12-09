@@ -1,0 +1,3 @@
+//# case: a missing map key is code 7
+//# expect: trap 7
+pub fn main() { var m: Map(int, int) = Map::new(); m.insert(1, 1); let k = 2; let v = m[&k]; }

@@ -1,0 +1,5 @@
+//# case: arrays passed by value are copied
+//# expect: output
+//> 0 9
+fn change(a: [int; 3]): int { var b = a; b[0] = 9; b[0] }
+pub fn main() { let a = [0, 0, 0]; let c = change(a); @println("{a[0]} {c}"); }

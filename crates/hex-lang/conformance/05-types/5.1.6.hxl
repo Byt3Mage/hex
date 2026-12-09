@@ -1,0 +1,8 @@
+//# case: void has the one value {} and no size
+//# expect: output
+//> {} 0
+fn f() {}
+pub fn main() {
+    let v: void = f();
+    @println("{v:?} {@sizeof(void)}");
+}

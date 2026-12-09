@@ -107,6 +107,7 @@ pub fn base_ty(db: &mut Db, body: &Body, base: Base) -> Option<TyId> {
             let subst = instance::subst(db, &instance);
             Some(subst.ty(db, declared))
         }
+        Base::AbstractConst(ty) => Some(ty),
     }
 }
 
@@ -190,24 +191,15 @@ pub fn callees(body: &super::Body) -> Vec<super::InstanceId> {
     out
 }
 
-/// Every type a body takes the `TypeInfo` of, with its viewer, in order
-/// of first appearance.
-pub fn reflected(body: &super::Body) -> Vec<(TyId, crate::reflect::Viewer)> {
-    use super::stmt::Stmt;
-    let mut out = Vec::new();
-    for block in &body.blocks {
-        for stmt in &block.stmts {
-            let Stmt::Assign(_, rvalue) = stmt else { continue };
-            for operand in rvalue_operands(rvalue) {
-                if let Operand::Const(Const::TypeInfo { ty, viewer }) = operand
-                    && !out.contains(&(*ty, *viewer))
-                {
-                    out.push((*ty, *viewer));
-                }
-            }
-        }
-    }
-    out
+/// Every type `rvalue` takes the `TypeInfo` of, with its viewer.
+pub fn reflected_in(rvalue: &super::stmt::Rvalue) -> Vec<(TyId, crate::reflect::Viewer)> {
+    rvalue_operands(rvalue)
+        .into_iter()
+        .filter_map(|operand| match operand {
+            Operand::Const(Const::TypeInfo { ty, viewer }) => Some((*ty, *viewer)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The operands an rvalue reads.

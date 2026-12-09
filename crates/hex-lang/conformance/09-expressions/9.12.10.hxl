@@ -1,0 +1,10 @@
+//# case: alternatives
+//# expect: output
+//> edge mid
+fn f(n: int): &str { match n { 0 | 10 => "edge", _ => "mid" } }
+pub fn main() { @println("{f(10)} {f(5)}"); }
+
+//# case: alternatives bind the same names
+//# expect: error 2:58 `a` is not bound in every alternative of this pattern
+union U { x: int, y: int }
+pub fn main() { let v = match (U { x: 1 }) { .{ x: a } | .{ y: b } => 1 }; }

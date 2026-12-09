@@ -1,0 +1,4 @@
+//# case: skip_while starts at the first item its test fails
+//# expect: output
+//> 51
+pub fn main() { let v = [1, 2, 5, 1]; for x in v.iter().skip_while(|x| **x < 3) { @print("{*x}"); } @println(""); }

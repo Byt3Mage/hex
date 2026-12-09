@@ -1,0 +1,12 @@
+//# case: a constraint constant is a trait alias
+//# expect: output
+//> 7
+const Num = type(Add(int), Copy);
+fn twice<T: Num>(x: T): T::Output { x + 3 }
+pub fn main() { @println("{twice(4)}"); }
+
+//# case: a type outside the constraint is rejected
+//# expect: error 3:25 `&str` does not implement `Add(i64)`
+const Num: type = type(Add(int), Copy);
+fn twice<T: Num>(x: T): T::Output { x + 3 }
+pub fn main() { let s = twice("a"); }

@@ -1,0 +1,4 @@
+//# case: take gives the first n items
+//# expect: output
+//> 12 0 123
+pub fn main() { let v = [1, 2, 3]; for x in v.iter().take(2) { @print("{*x}"); } @print(" {v.iter().take(0).count()} "); for x in v.iter().take(9) { @print("{*x}"); } @println(""); }

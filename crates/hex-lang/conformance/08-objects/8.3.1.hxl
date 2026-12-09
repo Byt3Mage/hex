@@ -1,0 +1,14 @@
+//# case: a method whose receiver is &Self or &mut Self is dynamic
+//# expect: output
+//> 2 3
+trait Counter { fn get(x: &Self): int; fn bump(x: &mut Self); }
+struct C { n: int }
+impl Counter for C { fn get(x: &Self): int { x.n } fn bump(x: &mut Self) { x.n += 1; } }
+pub fn main() { var c = C { n: 2 }; let o: &mut any(Counter) = &mut c; let a = o.get(); o.bump(); @println("{a} {o.get()}"); }
+
+//# case: a method taking Self by value is not dynamic
+//# expect: error 4:63 `eat` cannot be called on a trait object: it does not take `&Self` or `&mut Self` first
+trait Food { fn eat(x: Self): int; }
+struct F {}
+impl Food for F { fn eat(x: Self): int { 1 } }
+pub fn main() { let f = F {}; let o: &any(Food) = &f; let n = o.eat(); }

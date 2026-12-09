@@ -1,0 +1,5 @@
+//# case: try on an optional returns null from a function returning any optional
+//# expect: output
+//> true
+fn g(o: ?int): ?bool { let v = try o; v > 0 }
+pub fn main() { @println("{g(null) == null}"); }

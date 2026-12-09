@@ -1,0 +1,9 @@
+//# case: comparing references compares their targets
+//# expect: output
+//> true true false true
+pub fn main() {
+    var a = 1;
+    var b = 1;
+    let c = 2;
+    @println("{&a == &b} {&mut a == &mut b} {&a == &c} {&a < &c}");
+}

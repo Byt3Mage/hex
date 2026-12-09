@@ -30,12 +30,12 @@
 //! works routes out from the `any(..)` type alone.
 
 use super::{
-    body::{Body, Local},
+    body::{Body, Local, Lowering},
     builder::Builder,
     instance::{self, Instance, InstanceId, Item},
     operand::Operand,
     place::Place,
-    resolve::{self, Resolved},
+    resolve::{self, Resolved, Unresolved},
     stmt::{Callee, Rvalue, Terminator},
 };
 use crate::{
@@ -75,6 +75,10 @@ pub struct Shape {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Word {
     Method(InstanceId),
+    /// A method whose body could not be chosen for the type: a compiler
+    /// bug, kept with the database as an internal error, which stops the
+    /// compile.
+    Unresolved,
     /// The address of the same type's vtable as this `any(Y)`.
     Super(TyId),
 }
@@ -131,25 +135,27 @@ pub fn shape(db: &mut Db, self_ty: TyId, trait_ref: TraitRef) -> Shape {
 
 /// Appends the layout of `trait_ref` to `shape`.
 fn fill(db: &mut Db, self_ty: TyId, trait_ref: TraitRef, shape: &mut Shape) {
-    shape.serves.push(trait_ref);
-    let supers = traits::supertraits(db, trait_ref, self_ty);
-    let inline = match supers.first() {
-        Some(&first) if !first_chain(db, first).contains(&trait_ref.def) => Some(first),
-        _ => None,
-    };
-    if let Some(first) = inline {
-        fill(db, self_ty, first, shape);
-    }
-    for method in db.trait_def(trait_ref.def).methods.clone() {
-        if objects::dynamic(db, method).is_ok() {
-            shape.slots.push(Slot::Method { method, of: trait_ref });
+    crate::stack::deep(|| {
+        shape.serves.push(trait_ref);
+        let supers = traits::supertraits(db, trait_ref, self_ty);
+        let inline = match supers.first() {
+            Some(&first) if !first_chain(db, first).contains(&trait_ref.def) => Some(first),
+            _ => None,
+        };
+        if let Some(first) = inline {
+            fill(db, self_ty, first, shape);
         }
-    }
-    let others = match inline {
-        Some(_) => &supers[1..],
-        None => &supers[..],
-    };
-    shape.slots.extend(others.iter().copied().map(Slot::Super));
+        for method in db.trait_def(trait_ref.def).methods.clone() {
+            if objects::dynamic(db, method).is_ok() {
+                shape.slots.push(Slot::Method { method, of: trait_ref });
+            }
+        }
+        let others = match inline {
+            Some(_) => &supers[1..],
+            None => &supers[..],
+        };
+        shape.slots.extend(others.iter().copied().map(Slot::Super));
+    })
 }
 
 /// `trait_ref`'s trait, then its first supertrait, and that one's first
@@ -178,7 +184,7 @@ pub fn vtable(db: &mut Db, ty: TyId, any: TyId) -> Vtable {
                 .slots
                 .into_iter()
                 .map(|slot| match slot {
-                    Slot::Method { method, of } => Word::Method(method_instance(db, method, ty, of)),
+                    Slot::Method { method, of } => method_word(db, method, ty, of),
                     Slot::Super(sup) => Word::Super(single(db, sup)),
                 })
                 .collect()
@@ -188,14 +194,26 @@ pub fn vtable(db: &mut Db, ty: TyId, any: TyId) -> Vtable {
     Vtable { ty, any, words }
 }
 
-/// The function a vtable of `ty` holds for `method` of `of`.
-fn method_instance(db: &mut Db, method: DefId, ty: TyId, of: TraitRef) -> InstanceId {
-    match resolve::trait_method(db, method, ty, of.args, List::EMPTY) {
-        Resolved::Fn(id) | Resolved::Intrinsic(_, id) => id,
+/// The word a vtable of `ty` holds for `method` of `of`: the function
+/// that runs it.
+fn method_word(db: &mut Db, method: DefId, ty: TyId, of: TraitRef) -> Word {
+    let found = match resolve::trait_method(db, method, ty, of.args, List::EMPTY) {
+        Ok(Resolved::Fn(id) | Resolved::Intrinsic(_, id)) => Ok(id),
         // The trait's declaration, whose body the compiler supplies.
-        Resolved::Builtin => {
+        Ok(Resolved::Builtin) => {
             let args = db.types.join(of.args, Some(Arg::Ty(ty)), List::EMPTY);
-            db.instances.intern(Instance { item: Item::Def(method), args })
+            Instance::new(db, Item::Def(method), args)
+                .map(|instance| db.instances.intern(instance))
+                .map_err(Unresolved::from)
+        }
+        Err(unresolved) => Err(unresolved),
+    };
+    match found {
+        Ok(id) => Word::Method(id),
+        Err(unresolved) => {
+            let at = instance::item_at(db, Item::Def(method));
+            let _ = unresolved.report(db, at);
+            Word::Unresolved
         }
     }
 }
@@ -222,6 +240,32 @@ pub fn method_route(db: &mut Db, object: TyId, method: DefId) -> (Route, u32) {
         }
     }
     best.expect("the method belongs to the object's traits or their supertraits")
+}
+
+/// The slot that `route` and `slot` reach on a reference to the `any(..)`
+/// type `object`: the trait of the reference's vtable `route.part`, then
+/// the supertrait at each slot `route.loads` names, then `slot` of that
+/// trait's vtable. `None` when a step names no such vtable or slot. Every
+/// concrete vtable for a trait has the slots of its `shape`, so what this
+/// finds is what each one holds.
+pub fn follow(db: &mut Db, object: TyId, route: &Route, slot: u32) -> Option<Slot> {
+    let TyKind::Any(traits) = db.types.kind(object) else { return None };
+    let part = usize::try_from(route.part).ok()?;
+    if part >= traits.len() {
+        return None;
+    }
+    let mut trait_ref = db.types.trait_ref(db.types.at(traits, part));
+    for &load in route.loads.iter() {
+        let slots = shape(db, object, trait_ref).slots;
+        match slots.get(usize::try_from(load).ok()?) {
+            Some(Slot::Super(sup)) => trait_ref = *sup,
+            _ => return None,
+        }
+    }
+    shape(db, object, trait_ref)
+        .slots
+        .get(usize::try_from(slot).ok()?)
+        .cloned()
 }
 
 /// The route to each vtable a reference to `to` carries, from a reference
@@ -262,41 +306,43 @@ fn search(
     goal: &Goal,
     visiting: &mut Vec<DefId>,
 ) -> Option<(Vec<u32>, u32)> {
-    let shape = shape(db, self_ty, trait_ref);
-    match goal {
-        Goal::Method(method) => {
-            let found = shape
-                .slots
-                .iter()
-                .position(|slot| matches!(slot, Slot::Method { method: m, .. } if m == method));
-            if let Some(slot) = found {
-                return Some((Vec::new(), slot as u32));
+    crate::stack::deep(|| {
+        let shape = shape(db, self_ty, trait_ref);
+        match goal {
+            Goal::Method(method) => {
+                let found = shape
+                    .slots
+                    .iter()
+                    .position(|slot| matches!(slot, Slot::Method { method: m, .. } if m == method));
+                if let Some(slot) = found {
+                    return Some((Vec::new(), slot as u32));
+                }
+            }
+            Goal::Trait(want) => {
+                if shape.serves.contains(want) {
+                    return Some((Vec::new(), 0));
+                }
             }
         }
-        Goal::Trait(want) => {
-            if shape.serves.contains(want) {
-                return Some((Vec::new(), 0));
+        visiting.push(trait_ref.def);
+        let mut best: Option<(Vec<u32>, u32)> = None;
+        for (index, slot) in shape.slots.iter().enumerate() {
+            let Slot::Super(sup) = slot else { continue };
+            if visiting.contains(&sup.def) {
+                continue;
+            }
+            if let Some((mut loads, found)) = search(db, self_ty, *sup, goal, visiting)
+                && best
+                    .as_ref()
+                    .is_none_or(|(shortest, _)| (loads.len() + 1) < shortest.len())
+            {
+                loads.insert(0, index as u32);
+                best = Some((loads, found));
             }
         }
-    }
-    visiting.push(trait_ref.def);
-    let mut best: Option<(Vec<u32>, u32)> = None;
-    for (index, slot) in shape.slots.iter().enumerate() {
-        let Slot::Super(sup) = slot else { continue };
-        if visiting.contains(&sup.def) {
-            continue;
-        }
-        if let Some((mut loads, found)) = search(db, self_ty, *sup, goal, visiting)
-            && best
-                .as_ref()
-                .is_none_or(|(shortest, _)| (loads.len() + 1) < shortest.len())
-        {
-            loads.insert(0, index as u32);
-            best = Some((loads, found));
-        }
-    }
-    visiting.pop();
-    best
+        visiting.pop();
+        best
+    })
 }
 
 /// The body of the trait method instance `id` of `def` when its `Self` is
@@ -314,7 +360,7 @@ pub fn dispatch_body(db: &mut Db, id: InstanceId, def: DefId) -> Option<Body> {
     }
     let (params, ret) = instance::signature(db, id);
     let (route, slot) = method_route(db, object, def);
-    let mut b = Builder::new(Body::new(id, &params, ret));
+    let mut b = Builder::new(Body::new(Lowering::Instance(id), &params, ret));
     let receiver = Operand::Copy(Place::local(Local::new(1)));
     let rest: Box<[Operand]> = (2..=params.len())
         .map(|index| Operand::Move(Place::local(Local::new(index))))

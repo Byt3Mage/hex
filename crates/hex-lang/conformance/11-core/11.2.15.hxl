@@ -1,0 +1,14 @@
+//# case: a String is Move
+//# expect: error 1:63 `s` is used after it was moved
+pub fn main() { let s = String::from("a"); let t = s; let n = s.len(); }
+
+//# case: a &str into a String keeps the old buffer when the string grows
+//# expect: output
+//> ab abcdefghij
+pub fn main() {
+    var s = String::with_capacity(2);
+    s.push_str("ab");
+    let view: &str = &s;
+    s.push_str("cdefghij");
+    @println("{view} {s}");
+}

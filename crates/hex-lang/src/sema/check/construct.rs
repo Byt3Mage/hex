@@ -4,13 +4,14 @@
 
 use super::Checker;
 use crate::{
+    diagnostics::Reported,
+    lang::OpTrait,
     resolve::{DefId, DefKind, Res},
     sema::{
         alias::Alias,
         errors::SemaErrorKind,
         items::{self, AdtKind},
         subst::Subst,
-        tables::operators,
         thir::{FieldInit as TFieldInit, TExprId, TExprKind},
         ty::{Arg, Field, List, Prim, TyId, TyKind, VarKind},
     },
@@ -56,8 +57,8 @@ impl Checker<'_> {
                         let name = self.text(expr);
                         let expected = self.db.generics(def).params.len();
                         let span = self.span(expr);
-                        self.error(span, SemaErrorKind::ParamConstWithoutArgs { name, expected });
-                        TyId::ERROR
+                        let reported = self.error(span, SemaErrorKind::ParamConstWithoutArgs { name, expected });
+                        self.error_ty(reported)
                     }
                 }
             }
@@ -78,48 +79,45 @@ impl Checker<'_> {
         args
     }
 
-    /// The fields of a struct or union type, with its arguments filled in.
-    /// `None` when `ty` has no fields to fill, after reporting why.
-    pub(super) fn layout(&mut self, at: crate::syntax::span::Span, ty: TyId) -> Option<Layout> {
+    /// The fields of a struct or union type, with its arguments filled in;
+    /// the proof that why `ty` has no fields to fill is reported otherwise.
+    pub(super) fn layout(&mut self, at: crate::syntax::span::Span, ty: TyId) -> Result<Layout, Reported> {
         match self.known_kind(ty) {
             TyKind::Named { def, args } => {
                 let (fields, union) = match self.db.adt(def).kind.clone() {
                     AdtKind::Struct(fields) => (fields, false),
                     AdtKind::Union(fields) => (fields, true),
-                    AdtKind::Enum { .. } => {
-                        self.mismatch_text(at, ty, "a struct or union");
-                        return None;
-                    }
+                    AdtKind::Enum { .. } => return Err(self.mismatch_text(at, ty, "a struct or union")),
                 };
                 let subst = Subst::of_params(&self.db.types, def, args);
                 let fields = fields.iter().map(|&(f, t)| (f, subst.ty(self.db, t))).collect();
-                Some(Layout { fields, union, owner: Some(def) })
+                Ok(Layout { fields, union, owner: Some(def) })
             }
-            TyKind::Record { union, fields } => Some(Layout {
+            TyKind::Record { union, fields } => Ok(Layout {
                 fields: self.db.types.list(fields).to_vec(),
                 union,
                 owner: None,
             }),
-            TyKind::Error => None,
-            TyKind::Var(_, VarKind::Any) => {
-                self.error(at, SemaErrorKind::TypeAnnotationsNeeded);
-                None
-            }
-            _ => {
-                self.mismatch_text(at, ty, "a struct or union");
-                None
-            }
+            TyKind::Error(reported) => Err(reported),
+            TyKind::Var(_, VarKind::Any) => Err(self.error(at, SemaErrorKind::TypeAnnotationsNeeded)),
+            _ => Err(self.mismatch_text(at, ty, "a struct or union")),
         }
     }
 
     /// Reports that `found` was not the kind of type a literal or pattern
     /// needs, described in words.
-    pub(super) fn mismatch_text(&mut self, at: crate::syntax::span::Span, found: TyId, expected: &str) {
-        if self.is_error(found) {
-            return;
+    /// The proof, from `found` when it holds the error type already.
+    pub(super) fn mismatch_text(
+        &mut self,
+        at: crate::syntax::span::Span,
+        found: TyId,
+        expected: &'static str,
+    ) -> Reported {
+        if let Some(reported) = self.erroneous(found) {
+            return reported;
         }
         let found = self.show(found);
-        self.error(at, SemaErrorKind::Mismatch { expected: expected.to_string(), found });
+        self.error(at, SemaErrorKind::MismatchKind { expected, found })
     }
 
     // ---------------------------------------------------------------------
@@ -156,9 +154,12 @@ impl Checker<'_> {
             let name = self.show(resolved);
             return self.fail(expr, SemaErrorKind::ResourceLiteral { name });
         }
-        let Some(layout) = self.layout(span, target) else {
-            self.check_loosely(inits);
-            return self.error_node(span);
+        let layout = match self.layout(span, target) {
+            Ok(value) => value,
+            Err(reported) => {
+                self.check_loosely(inits);
+                return self.error_node(span, reported);
+            }
         };
         let positional = layout.fields.iter().any(|(f, _)| matches!(f, Field::Index(_)));
         let mut filled = vec![false; layout.fields.len()];
@@ -184,7 +185,17 @@ impl Checker<'_> {
                             let void = self.prim(Prim::Void);
                             let field_ty = layout.fields[index].1;
                             let span = self.span(value);
-                            self.unify(span, field_ty, void);
+                            // Only a `void` field may be written alone; one
+                            // whose type is still unknown becomes `void`.
+                            match self.kind(field_ty) {
+                                TyKind::Prim(Prim::Void) | TyKind::Var(..) | TyKind::Error(_) => {
+                                    self.unify(span, field_ty, void);
+                                }
+                                _ => {
+                                    let name = self.db.name(ident.name).to_string();
+                                    let _ = self.error(span, SemaErrorKind::ShorthandWithoutVariable { name });
+                                }
+                            }
                             self.fill(&mut filled, index, ident.name, value);
                             void_variant = Some(index as u32);
                             continue;
@@ -219,8 +230,8 @@ impl Checker<'_> {
             let value = self.check_expr(value, layout.fields[index].1);
             values.push(TFieldInit { index: index as u32, value });
         }
-        if !self.check_filled(expr, &layout, &filled, positional, next) {
-            return self.error_node(span);
+        if let Err(reported) = self.check_filled(expr, &layout, &filled, positional, next) {
+            return self.error_node(span, reported);
         }
         let kind = match (layout.union, void_variant) {
             (true, Some(index)) => TExprKind::UnionVariant { index, payload: None },
@@ -245,7 +256,12 @@ impl Checker<'_> {
         let mut values = Vec::with_capacity(inits.len());
         let mut fields = Vec::with_capacity(inits.len());
         for (index, init) in inits.iter().enumerate() {
-            let FieldInit::Positional(value) = *init else { unreachable!("checked by `is_tuple`") };
+            // `is_tuple` let only positional fields through.
+            let FieldInit::Positional(value) = *init else {
+                let span = self.span(expr);
+                let reported = self.internal(span, "a tuple literal has a named field");
+                return self.error_node(span, reported);
+            };
             // Name resolution leaves a bare name here unreported, as it
             // could have been a void union variant.
             if matches!(self.ast().ast[value].kind, ExprKind::Name(_)) && !self.res.names.contains_key(&value) {
@@ -269,10 +285,7 @@ impl Checker<'_> {
         if found.is_none() {
             let name = self.db.name(name).to_string();
             let ty = match layout.owner {
-                Some(def) => self
-                    .db
-                    .name(self.db.def(def).name.expect("types are named"))
-                    .to_string(),
+                Some(def) => crate::sema::display::def_name(self.db, def),
                 None => "this struct".to_string(),
             };
             self.fail(at, SemaErrorKind::NoField { name, ty });
@@ -284,30 +297,36 @@ impl Checker<'_> {
     fn fill(&mut self, filled: &mut [bool], index: usize, name: Symbol, at: ExprId) {
         if filled[index] {
             let name = self.db.name(name).to_string();
-            self.fail(at, SemaErrorKind::DuplicateField { name });
+            self.fail(at, SemaErrorKind::Duplicate { name });
         }
         filled[index] = true;
     }
 
     /// Reports fields a struct literal leaves out, or a union literal that
-    /// does not give exactly one. Whether the literal can be built: a
-    /// struct with fields missing still has its type, but a union without
-    /// exactly one variant has nothing to build.
-    fn check_filled(&mut self, expr: ExprId, layout: &Layout, filled: &[bool], positional: bool, given: usize) -> bool {
+    /// does not give exactly one. A struct with fields missing still has
+    /// its type, so what uses it is checked, but a union without exactly
+    /// one variant has nothing to build: the error is the proof of that.
+    fn check_filled(
+        &mut self,
+        expr: ExprId,
+        layout: &Layout,
+        filled: &[bool],
+        positional: bool,
+        given: usize,
+    ) -> Result<(), Reported> {
         let count = filled.iter().filter(|f| **f).count();
         if layout.union {
             if count != 1 {
-                self.fail(expr, SemaErrorKind::UnionNeedsOneField);
-                return false;
+                return Err(self.reject(expr, SemaErrorKind::UnionNeedsOneField));
             }
-            return true;
+            return Ok(());
         }
         if positional {
             if given != layout.fields.len() {
                 let (expected, found) = (layout.fields.len(), given);
-                self.fail(expr, SemaErrorKind::WrongFieldCount { expected, found });
+                let _ = self.reject(expr, SemaErrorKind::WrongFieldCount { expected, found });
             }
-            return true;
+            return Ok(());
         }
         let missing: Vec<String> = layout
             .fields
@@ -321,9 +340,9 @@ impl Checker<'_> {
             .collect();
         if !missing.is_empty() {
             let names = missing.join(", ");
-            self.fail(expr, SemaErrorKind::MissingFields { names });
+            let _ = self.reject(expr, SemaErrorKind::MissingFields { names });
         }
-        true
+        Ok(())
     }
 
     /// Checks the values of a literal whose type is unknown, so their own
@@ -351,15 +370,15 @@ impl Checker<'_> {
     pub(super) fn variant_value(&mut self, expr: ExprId, ty: TyId, name: Ident) -> TExprId {
         let Some(variants) = self.enum_variants(ty) else {
             return match self.known_kind(ty) {
-                TyKind::Error => {
+                TyKind::Error(reported) => {
                     let span = self.span(expr);
-                    self.error_node(span)
+                    self.error_node(span, reported)
                 }
                 TyKind::Var(_, VarKind::Any) => self.fail(expr, SemaErrorKind::TypeAnnotationsNeeded),
                 _ => {
                     let span = self.span(expr);
-                    self.mismatch_text(span, ty, "an enum");
-                    self.error_node(span)
+                    let reported = self.mismatch_text(span, ty, "an enum");
+                    self.error_node(span, reported)
                 }
             };
         };
@@ -398,7 +417,7 @@ impl Checker<'_> {
         for &value in &elems[values.len()..] {
             values.push(self.check_expr(value, elem));
         }
-        let len = self.db.types.constant(elems.len() as i64);
+        let len = self.db.types.constant(i128::try_from(elems.len()).unwrap_or(i128::MAX));
         let ty = self.intern(TyKind::Array(elem, len));
         let values = self.list(&values);
         self.node_at(expr, TExprKind::Array(values), ty)
@@ -412,14 +431,14 @@ impl Checker<'_> {
         let elem = self.ty_of(value);
         // The length is part of the type, so it must be known now.
         match self.lower_value(len) {
-            Some(len) => {
+            Ok(len) => {
                 let len = self.db.types.intern_poly(len);
                 let ty = self.intern(TyKind::Array(elem, len));
                 self.node_at(expr, TExprKind::Repeat(value), ty)
             }
-            None => {
+            Err(reported) => {
                 let span = self.span(expr);
-                self.error_node(span)
+                self.error_node(span, reported)
             }
         }
     }
@@ -462,10 +481,8 @@ impl Checker<'_> {
         let first = self.expr(start, None);
         let elem = self.ty_of(first);
         let (declare, local) = self.bind_temp(first);
-        let add = operators::binary(BinOp::Add).expect("`+` has a row");
-        let trait_def = self.core(add.trait_name);
         let lhs = self.local_node(local, span);
-        let end = self.overloaded_binary(expr, BinOp::Add, trait_def, add.method, lhs, count);
+        let end = self.overloaded_binary(expr, BinOp::Add, OpTrait::Add, lhs, count);
         let end_ty = self.ty_of(end);
         self.unify(span, elem, end_ty);
         let resolved = self.resolved(elem);
@@ -480,18 +497,23 @@ impl Checker<'_> {
 
     /// A value of the core range struct `ty`, from its bounds.
     fn range_node(&mut self, ty: TyId, start: Option<TExprId>, end: Option<TExprId>, span: Span) -> TExprId {
-        let TyKind::Named { def, .. } = self.kind(ty) else { unreachable!("ranges are core structs") };
-        let AdtKind::Struct(fields) = self.db.adt(def).kind.clone() else {
-            unreachable!("ranges are core structs")
+        let fields = match self.kind(ty) {
+            TyKind::Named { def, .. } => match self.db.adt(def).kind.clone() {
+                AdtKind::Struct(fields) => fields,
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
         };
         let mut values = Vec::with_capacity(2);
         for (name, bound) in [("start", start), ("end", end)] {
             let Some(value) = bound else { continue };
             let name = self.db.interner.intern(name);
-            let index = fields
-                .iter()
-                .position(|(field, _)| *field == Field::Named(name))
-                .expect("a range struct has a field for each of its bounds");
+            // Each range struct of `core` has a field for each of its
+            // bounds (`range_type`).
+            let Some(index) = fields.iter().position(|(field, _)| *field == Field::Named(name)) else {
+                let reported = self.internal(span, "a range struct lacks a field for one of its bounds");
+                return self.error_node(span, reported);
+            };
             values.push(TFieldInit { index: index as u32, value });
         }
         let fields = self.list(&values);
@@ -500,15 +522,15 @@ impl Checker<'_> {
 
     /// The core range struct for a range with or without each bound.
     pub(super) fn range_type(&mut self, start: bool, end: bool, inclusive: bool, elem: Option<TyId>) -> TyId {
-        let name = match (start, end, inclusive) {
-            (true, true, false) => "Range",
-            (true, true, true) => "RangeInclusive",
-            (true, false, _) => "RangeFrom",
-            (false, true, false) => "RangeTo",
-            (false, true, true) => "RangeToInclusive",
-            (false, false, _) => "RangeFull",
+        let ranges = self.db.lang.ranges;
+        let def = match (start, end, inclusive) {
+            (true, true, false) => ranges.range,
+            (true, true, true) => ranges.inclusive,
+            (true, false, _) => ranges.from,
+            (false, true, false) => ranges.to,
+            (false, true, true) => ranges.to_inclusive,
+            (false, false, _) => ranges.full,
         };
-        let def = self.core(name);
         let args = match elem {
             Some(elem) => self.db.types.intern_list(&[Arg::Ty(elem)]),
             None => List::EMPTY,

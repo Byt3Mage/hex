@@ -1,0 +1,30 @@
+//# case: references, shared and mutable
+//# expect: output
+//> 2 3 8
+pub fn main() {
+    var x = 2;
+    let r: &int = &x;
+    let a = *r;
+    let m: &mut int = &mut x;
+    *m = 3;
+    @println("{a} {x} {@sizeof(&int)}");
+}
+
+//# case: a shared reference cannot write
+//# expect: error 4:5 cannot assign to a place reached through a shared reference `&`; it needs a `&mut`
+pub fn main() {
+    var x = 2;
+    let r: &int = &x;
+    *r = 3;
+}
+
+//# case: a reference keeps what it points at alive
+//# expect: output
+//> 5
+fn make(): &int { @alloc(5) }
+pub fn main() {
+    let r = make();
+    var junk: List(List(int)) = List::new();
+    for i in 0..2000 { junk.push(List::from([i, i, i, i])); }
+    @println("{*r}");
+}

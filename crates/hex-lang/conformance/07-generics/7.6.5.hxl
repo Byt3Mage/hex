@@ -1,0 +1,17 @@
+//# case: a comptime parameter may have any type and equal values share an instance
+//# expect: output
+//> 3 true
+struct Spec { n: int, flag: bool }
+fn Make(comptime s: Spec): type { [int; s.n] }
+pub fn main() {
+    let a: Make(.{ n: 3, flag: true }) = [1, 2, 3];
+    let b: Make(.{ n: 3, flag: true }) = a;
+    let same = comptime { Make(.{ n: 3, flag: true }) == Make(.{ n: 3, flag: true }) };
+    @println("{b.len()} {same}");
+}
+
+//# case: a comptime argument must not use run-time values
+//# expect: error 3:46 `k` is known only at run time, but this is computed at compile time
+struct Spec { n: int }
+fn Make(comptime s: Spec): type { [int; s.n] }
+pub fn main() { var k = 3; let a: Make(.{ n: k }) = [1, 2, 3]; }

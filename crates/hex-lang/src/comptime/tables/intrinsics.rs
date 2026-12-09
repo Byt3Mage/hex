@@ -40,6 +40,7 @@ pub fn run(which: Intrinsic) -> Option<Run> {
         Intrinsic::AnyTypeInfo => misc::any_type_info,
         Intrinsic::AnyRef => misc::any_cast,
         Intrinsic::AnyMut => misc::any_cast,
+        Intrinsic::Same => misc::same_place,
         Intrinsic::AllocN => misc::allocn,
         Intrinsic::Read => misc::read,
         Intrinsic::Bitcast => misc::same,
@@ -78,13 +79,14 @@ mod tests {
     use super::*;
     use crate::{
         mir::tables::intrinsic_ops::{IntrinsicOp, op},
-        sema::tables::intrinsics::INTRINSICS,
+        sema::tables::intrinsics::{ALL, name},
     };
 
     /// Every intrinsic MIR keeps as an operation runs at compile time.
     #[test]
     fn exactly_runtime_intrinsics_run() {
-        for &(name, which) in INTRINSICS {
+        for &which in ALL {
+            let name = name(which);
             let kept = op(which) == IntrinsicOp::Runtime;
             assert_eq!(run(which).is_some(), kept, "`{name}`");
         }

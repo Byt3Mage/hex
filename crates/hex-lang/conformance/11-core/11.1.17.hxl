@@ -1,0 +1,4 @@
+//# case: shrink_to_fit makes the capacity the length
+//# expect: output
+//> 3 [1, 2, 3] 0
+pub fn main() { var v: List(int) = List::with_capacity(10); v.push(1); v.push(2); v.push(3); v.shrink_to_fit(); var e: List(int) = List::with_capacity(4); e.shrink_to_fit(); @println("{v.capacity()} {v:?} {e.capacity()}"); }

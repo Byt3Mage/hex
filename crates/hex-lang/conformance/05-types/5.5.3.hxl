@@ -1,0 +1,15 @@
+//# case: applied to a generic body's parameters, the result is opaque
+//# expect: error 2:30 no field `a` on `Pair(T)`
+fn Pair(T: type): type { struct { a: T, b: T } }
+fn first<T>(p: Pair(T)): T { p.a }
+pub fn main() {}
+
+//# case: a generic call through it names its arguments
+//# expect: output
+//> 8
+fn Pair(T: type): type { struct { a: T, b: T } }
+fn size<T>(p: &Pair(T)): int { @sizeof(T) }
+pub fn main() {
+    let p: Pair(int) = .{ a: 1, b: 2 };
+    @println("{size<int>(&p)}");
+}

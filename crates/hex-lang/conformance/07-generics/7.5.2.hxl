@@ -1,0 +1,15 @@
+//# case: a comptime value in run-time code reads like a constant
+//# expect: output
+//> 8 4 2
+fn size<T>(x: &T): int { comptime @sizeof(T) }
+pub fn main() {
+    let x: u32 = 1;
+    let a = comptime @sizeof(@typeof(x));
+    var total = 0;
+    comptime for i in 0..2 { total += comptime (i + 1) - i; }
+    @println("{size(&1)} {a} {total}");
+}
+
+//# case: a comptime value cannot read a run-time local
+//# expect: error 1:45 `x` is known only at run time, but this is computed at compile time
+pub fn main() { let x = 1; let a = comptime x + 1; }

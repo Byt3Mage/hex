@@ -1,0 +1,25 @@
+//# case: after growth a reference points into the old buffers
+//# expect: output
+//> 1 1 7
+pub fn main() {
+    var m: Map(int, int) = Map::new();
+    let k = 0;
+    m.insert(k, 1);
+    let r = &m[&k];
+    for i in 1..100 { m.insert(i, i); }
+    m[&k] = 7;
+    @println("{*r} {*r} {m[&k]}");
+}
+
+//# case: after a removal a reference still reads a valid value
+//# expect: output
+//> true
+pub fn main() {
+    var m: Map(int, int) = Map::new();
+    for i in 0..6 { m.insert(i, i * 10); }
+    let k = 2;
+    let r = &m[&k];
+    let _ = m.remove(&k);
+    let v = *r;
+    @println("{(v % 10) == 0}");
+}

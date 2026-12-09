@@ -1,0 +1,11 @@
+//# case: a function value; `: R` left out is void
+//# expect: output
+//> 3 hi
+fn add(a: int, b: int): int { a + b }
+fn hi() { @println("hi"); }
+pub fn main() {
+    let f: fn(int, int): int = add;
+    let g: fn() = hi;
+    @print("{f(1, 2)} ");
+    g();
+}

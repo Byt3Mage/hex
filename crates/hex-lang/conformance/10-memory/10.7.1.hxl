@@ -1,0 +1,11 @@
+//# case: string literals and constants are static data shared by every use
+//# expect: output
+//> abc 3 true
+const L: [int; 3] = [1, 2, 3];
+const R: &[int] = &[4, 5];
+pub fn main() { let s = "abc"; let a = &L; let b = &L; @println("{s} {L.len()} {R[1] == 5}"); }
+
+//# case: a constant cannot be written
+//# expect: error 2:17 cannot assign to a constant: its value is immutable static data
+const L: [int; 3] = [1, 2, 3];
+pub fn main() { L[0] = 9; }

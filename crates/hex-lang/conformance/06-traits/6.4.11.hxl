@@ -1,0 +1,26 @@
+//# case: indexing a type goes through Index and IndexMut
+//# expect: output
+//> 2 9
+struct Grid { cells: [int; 4] }
+struct At { x: int, y: int }
+impl Index(At) for Grid {
+    const Output: type = int;
+    fn index(g: &Self, i: At): &int { &g.cells[(i.y * 2) + i.x] }
+}
+impl IndexMut(At) for Grid {
+    fn index_mut(g: &mut Self, i: At): &mut int { &mut g.cells[(i.y * 2) + i.x] }
+}
+pub fn main() {
+    var g = Grid { cells: [1, 2, 3, 4] };
+    g[.{ x: 1, y: 1 }] = 9;
+    @println("{g[.{ x: 1, y: 0 }]} {g[.{ x: 1, y: 1 }]}");
+}
+
+//# case: writing through an index needs IndexMut
+//# expect: error 6:55 `Grid` does not implement `IndexMut(i64)`
+struct Grid { cells: [int; 4] }
+impl Index(int) for Grid {
+    const Output: type = int;
+    fn index(g: &Self, i: int): &int { &g.cells[i] }
+}
+pub fn main() { var g = Grid { cells: [1, 2, 3, 4] }; g[0] = 5; }

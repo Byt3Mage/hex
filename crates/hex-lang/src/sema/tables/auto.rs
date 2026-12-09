@@ -40,6 +40,7 @@ use crate::{
         TyId, TyKind,
     },
 };
+use crate::{lang::LangItems, resolve::DefId};
 
 const INTS: &[Prim] = &[I8, I16, I32, I64, U8, U16, U32, U64];
 const NUMBERS: &[Prim] = &[I8, I16, I32, I64, U8, U16, U32, U64, F32, F64];
@@ -113,12 +114,12 @@ const SHAPES: &[(&str, &[Shape])] = &[
 ];
 
 /// The traits whose implementations here run a function written in
-/// `core` rather than code the compiler emits: the function bound at the
-/// root of `core` under the name in the row, called with `Self` and then the method's own
-/// generic arguments.
+/// `core` rather than code the compiler emits: the function the row picks
+/// from the items the compiler names (`lang`), called with `Self` and then
+/// the method's own generic arguments.
 #[rustfmt::skip]
-const BODIES: &[(&str, &str)] = &[
-    ("Hash", "hash_builtin"),
+const BODIES: &[(&str, fn(&LangItems) -> DefId)] = &[
+    ("Hash", |lang| lang.hash_builtin),
 ];
 
 /// How `prim` implements the core trait `name`, or `None` if it does not.
@@ -139,11 +140,11 @@ pub fn shape_implements(name: &str, shape: Shape) -> bool {
 
 /// The function in `core` that implements the core trait `name` for
 /// the types in these tables, if it is written in Hexlang.
-pub fn body(name: &str) -> Option<&'static str> {
+pub fn body(name: &str, lang: &LangItems) -> Option<DefId> {
     BODIES
         .iter()
         .find(|(trait_name, _)| *trait_name == name)
-        .map(|&(_, body)| body)
+        .map(|&(_, body)| body(lang))
 }
 
 /// The shape of `ty` and its element types, or `None` if it is not one of

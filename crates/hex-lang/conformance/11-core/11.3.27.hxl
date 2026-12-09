@@ -1,0 +1,5 @@
+//# case: the output of code computing a constant is discarded
+//# expect: output
+//> 4
+const K: int = comptime { @println("hidden"); 4 };
+pub fn main() { @println("{K}"); }

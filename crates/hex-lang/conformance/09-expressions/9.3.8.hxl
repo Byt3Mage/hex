@@ -1,0 +1,7 @@
+//# case: user types get operators through the traits, typed by the impl's Output
+//# expect: output
+//> 6 2.5
+struct V { n: int }
+impl Add(int) for V { const Output: type = int; fn add(a: Self, b: int): int { a.n + b } }
+impl Add(f64) for V { const Output: type = f64; fn add(a: Self, b: f64): f64 { b } }
+pub fn main() { let a = V { n: 4 } + 2; let b = V { n: 0 } + 2.5; @println("{a} {b}"); }

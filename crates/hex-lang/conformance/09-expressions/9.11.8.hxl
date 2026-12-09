@@ -1,0 +1,60 @@
+//# case: defers run in reverse at every exit, reading variables as they are then
+//# expect: output
+//> body 2 1
+//> loop 0 loop 1 
+//> ret 7 deferred 9
+fn f(): int { var x = 7; defer { @println("deferred {x}"); } x = 9; @print("ret {x - 2} "); x - 2 }
+pub fn main() {
+    {
+        defer @println("1");
+        defer @print("2 ");
+        @print("body ");
+    }
+    for i in 0..2 { defer @print("loop {i} "); }
+    @println("");
+    let r = f();
+}
+
+//# case: a defer not yet reached does not run, and break and continue run them
+//# expect: output
+//> a b
+pub fn main() {
+    loop {
+        defer @println("b");
+        @print("a ");
+        break;
+        defer @println("never");
+    }
+}
+
+//# case: try runs pending defers
+//# expect: output
+//> cleanup
+//> null
+fn f(o: ?int): ?int { defer @println("cleanup"); let v = try o; v }
+pub fn main() { let r = f(null); @println("{r:?}"); }
+
+//# case: nothing may leave a defer
+//# expect: error 1:23 `return` cannot leave a `defer`
+fn f(): int { defer { return 1; } 0 }
+pub fn main() {}
+
+//# case: a defer block gives void
+//# expect: error 1:25 expected `void`, found `{integer}`
+pub fn main() { defer { 1 } }
+
+//# case: a deferred use of a value moved before some exit
+//# expect: error 2:65 `l` is used after it was moved
+fn take(l: List(int)) {}
+pub fn main() { let l: List(int) = List::new(); defer { let n = l.len(); } take(l); }
+
+//# case: a trap does not run pending defers
+//# expect: trap 2
+//> before
+pub fn main() { defer @println("never"); @println("before"); let o: ?int = null; let v = o!; }
+
+//# case: compile-time code runs defers too
+//# expect: output
+//> 21
+fn f(): int { var x = 1; { defer x = x * 2; x += 9; } x + 1 }
+pub fn main() { let v = comptime f(); @println("{v}"); }

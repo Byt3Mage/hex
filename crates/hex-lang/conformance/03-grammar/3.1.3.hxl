@@ -1,0 +1,15 @@
+//# case: a parameter needs a type
+//# expect: error 1:6 function parameters need a type
+fn f(x): int { 1 }
+pub fn main() {}
+
+//# case: a comptime parameter cannot hold a var binding
+//# expect: error 1:15 cannot contain a `var` binding
+fn f(comptime var n: int): int { n }
+pub fn main() {}
+
+//# case: a comptime parameter with a pattern
+//# expect: output
+//> 5
+fn f(comptime n: int, var m: int): int { m += n; m }
+pub fn main() { @println("{f(2, 3)}"); }

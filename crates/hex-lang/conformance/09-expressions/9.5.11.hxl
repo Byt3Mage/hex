@@ -1,0 +1,9 @@
+//# case: raw pointers convert between pointee types inside unsafe
+//# expect: output
+//> 1
+//# comptime: unavailable
+pub fn main() { var a: u32 = 1; let p = unsafe { &mut a as *raw u32 }; let q = unsafe { p as *raw u8 }; @println("{unsafe { *q }}"); }
+
+//# case: the conversion needs unsafe
+//# expect: error 1:80 a cast involving a raw pointer needs an `unsafe` block
+pub fn main() { var a: u32 = 1; let p = unsafe { &mut a as *raw u32 }; let q = p as *raw u8; }

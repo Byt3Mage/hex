@@ -1,0 +1,15 @@
+//# case: @typeof gives an expression's type without evaluating it
+//# expect: output
+//> 0 i64 8
+fn bump(n: &mut int): int { *n += 1; *n }
+pub fn main() {
+    var n = 0;
+    let t: @typeof(bump(&mut n)) = 8;
+    let size = comptime @sizeof(@typeof(n));
+    @println("{n} {@typename(@typeof(t))} {size}");
+}
+
+//# case: @typeof is not usable in signatures
+//# expect: error 1:15 `@typeof` can only be used inside a body
+fn f(x: int): @typeof(x) { x }
+pub fn main() {}

@@ -4,14 +4,17 @@
 //! # How to add a variant
 //!
 //! 1. Add it to `TypeInfo` in `core/reflect.hxl`, with its payload type.
-//! 2. Add a row to `VARIANTS` naming it and its payload: `record` for a
-//!    core struct filled from `facts`, `nothing` for `void`, or a function
-//!    of its own.
-//! 3. Return its name from `variant_of` for the types it describes.
+//! 2. Add a case to `Kind`, to `KINDS`, and to `Kind::name` and
+//!    `Kind::payload`: `Payload::Record` names the core struct filled from
+//!    `facts`, `Payload::Void` is `void`.
+//! 3. Return it from `variant_of` for the types it describes.
+//!
+//! `reflect::validate` compares all of this with the declarations when the
+//! database is made, so a mismatch stops the compiler before it compiles
+//! anything.
 
 use crate::{
     db::Db,
-    reflect::{Fact, Subject},
     resolve::DefKind,
     sema::{
         items::AdtKind,
@@ -19,93 +22,130 @@ use crate::{
     },
 };
 
-/// What fills a variant's payload for a type it describes.
-pub type Payload = fn(&mut Db, TyId) -> Fact;
+/// The kinds of type a description tells apart: one per `TypeInfo`
+/// variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Primitive,
+    Struct,
+    Union,
+    Enum,
+    Array,
+    Slice,
+    Optional,
+    Ref,
+    Raw,
+    Fn,
+    Any,
+    Str,
+    Type,
+}
 
-#[rustfmt::skip]
-const VARIANTS: &[(&str, Payload)] = &[
-    ("primitive",     primitive),
-    ("struct_type",   record),
-    ("union_type",    record),
-    ("enum_type",     record),
-    ("array_type",    record),
-    ("slice_type",    record),
-    ("optional_type", record),
-    ("ref_type",      record),
-    ("raw_type",      record),
-    ("fn_type",       record),
-    ("any_type",      record),
-    ("str_type",      nothing),
-    ("type_type",     nothing),
+/// Every kind, in the order `TypeInfo` declares its variants.
+pub const KINDS: [Kind; 13] = [
+    Kind::Primitive,
+    Kind::Struct,
+    Kind::Union,
+    Kind::Enum,
+    Kind::Array,
+    Kind::Slice,
+    Kind::Optional,
+    Kind::Ref,
+    Kind::Raw,
+    Kind::Fn,
+    Kind::Any,
+    Kind::Str,
+    Kind::Type,
 ];
+
+/// What fills a variant's payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Payload {
+    /// The variant of core's `Primitive` naming the primitive.
+    Primitive,
+    /// The core struct of this name, filled from `facts` for the whole
+    /// type.
+    Record(&'static str),
+    /// `void`.
+    Void,
+}
+
+impl Kind {
+    /// The name of the `TypeInfo` variant.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Primitive => "primitive",
+            Kind::Struct => "struct_type",
+            Kind::Union => "union_type",
+            Kind::Enum => "enum_type",
+            Kind::Array => "array_type",
+            Kind::Slice => "slice_type",
+            Kind::Optional => "optional_type",
+            Kind::Ref => "ref_type",
+            Kind::Raw => "raw_type",
+            Kind::Fn => "fn_type",
+            Kind::Any => "any_type",
+            Kind::Str => "str_type",
+            Kind::Type => "type_type",
+        }
+    }
+
+    pub fn payload(self) -> Payload {
+        match self {
+            Kind::Primitive => Payload::Primitive,
+            Kind::Struct => Payload::Record("StructInfo"),
+            Kind::Union => Payload::Record("UnionInfo"),
+            Kind::Enum => Payload::Record("EnumInfo"),
+            Kind::Array => Payload::Record("ArrayInfo"),
+            Kind::Slice | Kind::Optional | Kind::Raw => Payload::Record("ElemInfo"),
+            Kind::Ref => Payload::Record("RefInfo"),
+            Kind::Fn => Payload::Record("FnInfo"),
+            Kind::Any => Payload::Record("AnyInfo"),
+            Kind::Str | Kind::Type => Payload::Void,
+        }
+    }
+}
 
 /// The variant of core's `Primitive` naming each primitive.
 #[rustfmt::skip]
-const PRIMITIVES: &[(Prim, &str)] = &[
+pub const PRIMITIVES: &[(Prim, &str)] = &[
     (Prim::Bool, "Bool"), (Prim::Char, "Char"), (Prim::Void, "Void"), (Prim::Never, "Never"),
     (Prim::I8, "I8"), (Prim::I16, "I16"), (Prim::I32, "I32"), (Prim::I64, "I64"),
     (Prim::U8, "U8"), (Prim::U16, "U16"), (Prim::U32, "U32"), (Prim::U64, "U64"),
     (Prim::F32, "F32"), (Prim::F64, "F64"),
 ];
 
-/// The names of the variants with rows, in row order.
-pub fn names() -> impl Iterator<Item = &'static str> {
-    VARIANTS.iter().map(|(name, _)| *name)
-}
-
-/// What fills the payload of `variant`.
-pub fn payload(variant: &str) -> Payload {
-    VARIANTS
-        .iter()
-        .find(|(name, _)| *name == variant)
-        .map(|(_, payload)| *payload)
-        .unwrap_or_else(|| panic!("`TypeInfo` variant `{variant}` has no row in `reflect::tables::variants`"))
-}
-
-/// The variant that describes `ty`, which is monomorphic.
-pub fn variant_of(db: &mut Db, ty: TyId) -> &'static str {
-    match db.types.kind(ty) {
-        TyKind::Prim(Prim::Str) => "str_type",
-        TyKind::Prim(_) => "primitive",
-        TyKind::Ref { .. } => "ref_type",
-        TyKind::Raw(_) => "raw_type",
-        TyKind::Optional(_) => "optional_type",
-        TyKind::Array(..) => "array_type",
-        TyKind::Slice(_) => "slice_type",
-        TyKind::Fn { .. } => "fn_type",
-        TyKind::Any(_) => "any_type",
-        TyKind::Type(_) => "type_type",
-        TyKind::Record { union: true, .. } => "union_type",
-        TyKind::Record { union: false, .. } | TyKind::Closure { .. } => "struct_type",
-        TyKind::Enum { .. } => "enum_type",
+/// The kind of `ty`, or `None` for a type that is not monomorphic, which
+/// has no description.
+pub fn variant_of(db: &mut Db, ty: TyId) -> Option<Kind> {
+    Some(match db.types.kind(ty) {
+        TyKind::Prim(Prim::Str) => Kind::Str,
+        TyKind::Prim(_) => Kind::Primitive,
+        TyKind::Ref { .. } => Kind::Ref,
+        TyKind::Raw(_) => Kind::Raw,
+        TyKind::Optional(_) => Kind::Optional,
+        TyKind::Array(..) => Kind::Array,
+        TyKind::Slice(_) => Kind::Slice,
+        TyKind::Fn { .. } => Kind::Fn,
+        TyKind::Any(_) => Kind::Any,
+        TyKind::Type(_) => Kind::Type,
+        TyKind::Record { union: true, .. } => Kind::Union,
+        TyKind::Record { union: false, .. } | TyKind::Closure { .. } => Kind::Struct,
+        TyKind::Enum { .. } => Kind::Enum,
         TyKind::Named { def, .. } => match (db.def(def).kind, &db.adt(def).kind) {
-            (DefKind::Enum, _) => "enum_type",
-            (_, AdtKind::Union(_)) => "union_type",
-            _ => "struct_type",
+            (DefKind::Enum, _) => Kind::Enum,
+            (_, AdtKind::Union(_)) => Kind::Union,
+            _ => Kind::Struct,
         },
-        TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Var(..) | TyKind::Error => {
-            unreachable!("reflection describes monomorphic types")
+        TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Var(..) | TyKind::Error(_) => {
+            return None;
         }
-    }
+    })
 }
 
-/// A primitive's variant of `Primitive`.
-fn primitive(db: &mut Db, ty: TyId) -> Fact {
-    let TyKind::Prim(prim) = db.types.kind(ty) else { unreachable!("chosen for primitives") };
-    let name = PRIMITIVES
-        .iter()
-        .find(|(p, _)| *p == prim)
-        .map(|(_, name)| *name)
-        .expect("every primitive but `str` has a `Primitive` variant");
-    Fact::Variant(name)
-}
-
-/// A core struct describing the type, filled from `facts`.
-fn record(_: &mut Db, ty: TyId) -> Fact {
-    Fact::Record(Subject::Type(ty))
-}
-
-/// A `void` payload.
-fn nothing(_: &mut Db, _: TyId) -> Fact {
-    Fact::Void
+/// The name of the variant of core's `Primitive` naming `ty`, or `None`
+/// for a type that is not a primitive with one.
+pub fn primitive(db: &mut Db, ty: TyId) -> Option<&'static str> {
+    let TyKind::Prim(prim) = db.types.kind(ty) else { return None };
+    PRIMITIVES.iter().find(|(p, _)| *p == prim).map(|(_, name)| *name)
 }

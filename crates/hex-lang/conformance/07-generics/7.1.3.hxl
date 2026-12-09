@@ -1,0 +1,10 @@
+//# case: type constructors take type and value parameters in parentheses
+//# expect: output
+//> 3 2.5
+struct Grid(T: type, N: int) { cells: [T; N] }
+pub fn main() { let g = Grid(f32, 3) { cells: [1.0, 2.5, 3.0] }; @println("{g.cells.len()} {g.cells[1]}"); }
+
+//# case: a type constructor needs all its arguments
+//# expect: error 2:24 `Grid` takes 2 argument(s) but 1 were given
+struct Grid(T: type, N: int) { cells: [T; N] }
+pub fn main() { let g: Grid(f32) = Grid(f32) { cells: [1.0] }; }

@@ -1,0 +1,17 @@
+//# case: an impl applies when its own bounds hold
+//# expect: output
+//> 7
+trait Show { fn show(x: &Self): int; }
+struct W(T: type) { v: T }
+struct N { n: int }
+impl Show for N { fn show(x: &Self): int { x.n } }
+impl<T: type(Show)> Show for W(T) { fn show(x: &Self): int { x.v.show() } }
+pub fn main() { let w = W(N) { v: N { n: 7 } }; @println("{w.show()}"); }
+
+//# case: an impl whose bounds fail does not apply
+//# expect: error 5:50 `W(i64)` does not implement `Show`
+trait Show { fn show(x: &Self): int; }
+struct W(T: type) { v: T }
+impl<T: type(Show)> Show for W(T) { fn show(x: &Self): int { x.v.show() } }
+fn shown<T: type(Show)>(x: &T): int { x.show() }
+pub fn main() { let w = W(int) { v: 1 }; let r = shown(&w); }

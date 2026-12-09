@@ -127,6 +127,8 @@ enum Form {
     AB,
     /// Registers a, b, c: binary ops, comparisons, MCOPY, MFILL.
     Abc,
+    /// Registers a, b, c, then one word thrown on overflow: ADDO..UMULO.
+    AbcWord,
     /// Registers a, b, then a two-word inline constant: ADDK..FDIVK.
     ABK,
     /// Register a, then a two-word inline constant: LOADW.
@@ -226,6 +228,8 @@ fn form_of(op: Opcode) -> Option<Form> {
         | Opcode::MCOPY
         | Opcode::MFILL => Abc,
 
+        Opcode::ADDO | Opcode::SUBO | Opcode::MULO | Opcode::UADDO | Opcode::USUBO | Opcode::UMULO => AbcWord,
+
         Opcode::DADDR => AData,
 
         Opcode::ADDK | Opcode::SUBK | Opcode::MULK | Opcode::FADDK | Opcode::FSUBK | Opcode::FMULK | Opcode::FDIVK => {
@@ -269,7 +273,7 @@ fn form_of(op: Opcode) -> Option<Form> {
 fn width(form: Form, i: Instruction) -> usize {
     match form {
         Form::ABK | Form::AK => 3,
-        Form::CmpBranch | Form::AData | Form::Syscall => 2,
+        Form::CmpBranch | Form::AData | Form::Syscall | Form::AbcWord => 2,
         Form::Table => 2 + (inst::bx(i) as usize),
         _ => 1,
     }
@@ -465,7 +469,7 @@ fn verify_body(
                 reg(a, pc)?;
                 reg(b, pc)?;
             }
-            Form::Abc => {
+            Form::Abc | Form::AbcWord => {
                 reg(a, pc)?;
                 reg(b, pc)?;
                 reg(c, pc)?;

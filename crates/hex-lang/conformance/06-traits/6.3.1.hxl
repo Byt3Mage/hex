@@ -1,0 +1,11 @@
+//# case: a Copy value is copied when used
+//# expect: output
+//> 1 1
+struct P { x: int }
+pub fn main() { let a = P { x: 1 }; let b = a; @println("{a.x} {b.x}"); }
+
+//# case: a Move value can only be moved
+//# expect: error 3:50 `a` is used after it was moved
+struct T {}
+impl Move for T {}
+pub fn main() { let a = T {}; let b = a; let c = a; }

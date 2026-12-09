@@ -1,0 +1,47 @@
+//# case: inner block scopes come before outer ones
+//# expect: output
+//> 3 2 1
+fn x(): int { 1 }
+pub fn main() {
+    let a = x();
+    let x = 2;
+    let b = x;
+    let c = { let x = 3; x };
+    @println("{c} {b} {a}");
+}
+
+//# case: module items and imports come before dependencies
+//# depends: math
+//# expect: output
+//> 9
+mod inner { pub fn value(): int { 9 } }
+use package::inner as m;
+pub fn main() { @println("{m::value()}"); }
+//# file: math.hxl
+pub fn value(): int { 1 }
+
+//# case: user names shadow prelude names
+//# expect: output
+//> 5
+struct List { n: int }
+pub fn main() {
+    let l = List { n: 5 };
+    @println("{l.n}");
+}
+
+//# case: an item with a dependency's name is an error
+//# depends: math
+//# expect: error 1:4 `math` is the name of a dependency
+fn math() {}
+pub fn main() {}
+//# file: math.hxl
+pub fn f() {}
+
+//# case: an import with a dependency's name is an error
+//# depends: math
+//# expect: error 2:22 `math` is the name of a dependency
+mod m { pub fn f() {} }
+use package::m::f as math;
+pub fn main() {}
+//# file: math.hxl
+pub fn f() {}

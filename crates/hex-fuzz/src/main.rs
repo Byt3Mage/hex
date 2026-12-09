@@ -18,7 +18,9 @@
 //! - **disagree:** a program that compiled ended one way at compile time
 //!   and another on the VM: a different value or trap;
 //! - **rejected:** a generated program did not compile, or stopped at
-//!   compile time for a reason that is not a trap or a limit.
+//!   compile time for a reason that is not a trap or a limit;
+//! - **length:** an array of a computed length in a generated program
+//!   had another length when it ran.
 //!
 //! Each distinct bug is saved once, as the case's source and what the
 //! child printed, under `target/fuzz/`. `hex-fuzz` exits with 1 when it
@@ -26,12 +28,14 @@
 //!
 //! - `mutate`: the random source and the mutations.
 //! - `generate`: valid programs.
+//! - `lengths`: the generic functions of computed lengths in them.
 //! - `case`: one case, compiled and run, in the child process.
 //! - `drive`: the cases, the child processes and the bugs they find.
 
 mod case;
 mod drive;
 mod generate;
+mod lengths;
 mod mutate;
 
 use std::process::ExitCode;

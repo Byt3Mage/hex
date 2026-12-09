@@ -1,0 +1,24 @@
+//# case: addition overflow traps with code 1
+//# expect: trap 1
+pub fn main() { let a: i8 = 127; let one: i8 = 1; let b = a + one; }
+
+//# case: subtraction overflow traps
+//# expect: trap 1
+pub fn main() { let a: u8 = 0; let one: u8 = 1; let b = a - one; }
+
+//# case: multiplication overflow traps
+//# expect: trap 1
+pub fn main() { let a: i64 = 9223372036854775807; let two: i64 = 2; let b = a * two; }
+
+//# case: negation of MIN traps
+//# expect: trap 1
+pub fn main() { let a: i32 = -2147483648; let b = -a; }
+
+//# case: MIN / -1 traps
+//# expect: trap 1
+pub fn main() { let a: i16 = -32768; let m: i16 = -1; let b = a / m; }
+
+//# case: the wrapping builtins wrap
+//# expect: output
+//> -128 255 0 -128
+pub fn main() { let a: i8 = 127; let z: u8 = 0; let m: u16 = 256; let n: i8 = -128; @println("{@wrappingadd(a, 1)} {@wrappingsub(z, 1)} {@wrappingmul(m, m)} {@wrappingneg(n)}"); }

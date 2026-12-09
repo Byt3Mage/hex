@@ -5,9 +5,10 @@
 //! printing the same text. A panic ends the process with Rust's code 101.
 //!
 //! A generated case (`VALID`) must also compile, and its `main` must run
-//! to an end at compile time that the VM can match.
+//! to an end at compile time that the VM can match, without printing
+//! `lengths::MISMATCH`.
 
-use std::{cell::RefCell, io::Read, process::ExitCode, rc::Rc};
+use std::{io::Read, process::ExitCode};
 
 use hex_lang::driver::evaluate::Stopped;
 use hex_lang::{
@@ -21,6 +22,9 @@ use hex_lang::{
     sema::tables::traps::Trap as LanguageTrap,
     source::MemoryFileSystem,
 };
+use hex_link::Image;
+
+use crate::lengths::MISMATCH;
 use hex_runtime::{Error as RunError, library::Libraries, vm::Trap as VmTrap};
 
 /// The argument that makes `hex-fuzz` run one case.
@@ -35,6 +39,11 @@ pub const DISAGREE: u8 = 2;
 /// The code a generated case exits with when it does not compile, or
 /// stops at compile time for a reason no run on the VM shares.
 pub const REJECTED: u8 = 3;
+
+/// The code a generated case exits with when a run printed
+/// `lengths::MISMATCH`: an array of a computed length that is not the
+/// length its type says.
+pub const WRONG_LENGTH: u8 = 4;
 
 /// The steps `main` may take at compile time. A program that needs more is
 /// not run on the VM either, since it may never end.
@@ -55,7 +64,15 @@ pub fn run(valid: bool) -> ExitCode {
     }
     let mut fs = MemoryFileSystem::new();
     fs.insert("fuzz.hxl", &source);
-    let mut db = Db::new(Box::new(fs));
+    let mut db = match Db::new(Box::new(fs)) {
+        Ok(db) => db,
+        Err(errors) => {
+            for error in &errors {
+                eprintln!("{}", error.kind);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
     let package = db.add_file("fuzz", "fuzz.hxl");
     let compiled = match driver::compile(&mut db) {
         Ok(compiled) => compiled,
@@ -72,11 +89,18 @@ pub fn run(valid: bool) -> ExitCode {
     // The fuzzer installs no library, so a program that calls a native or
     // syscall other than the runtime's does not link, cannot run on the VM,
     // and has nothing to be compared with.
-    let libraries = Libraries::<()>::default();
-    if compiled.program().link(&libraries).is_err() {
+    let libraries = Libraries::<Vec<u8>>::default();
+    let image = match Image::new(compiled) {
+        Ok(image) => image,
+        Err(error) => {
+            eprintln!("linking: {error}");
+            return ExitCode::from(REJECTED);
+        }
+    };
+    if image.program().link(&libraries).is_err() {
         return ExitCode::SUCCESS;
     }
-    let (at_compile_time, comptime_text) = match evaluate::at_compile_time(&mut db, package, "main", STEPS) {
+    let (at_compile_time, comptime_text) = match evaluate::at_compile_time(&mut db, package, "main", &[], STEPS) {
         Ok(finished) => (Ending::Value(finished.value), finished.output),
         Err(Stopped {
             kind: Some(ComptimeErrorKind::Trap(trap)), output, ..
@@ -99,10 +123,8 @@ pub fn run(valid: bool) -> ExitCode {
         }
         Err(_) => return ExitCode::SUCCESS,
     };
-    let vm_text = Rc::new(RefCell::new(Vec::new()));
-    let sink = vm_text.clone();
-    let output = Box::new(move |bytes: &[u8]| sink.borrow_mut().extend_from_slice(bytes));
-    let on_vm = match run_main(&compiled, "fuzz", &libraries, &mut (), output) {
+    let mut vm_text = Vec::new();
+    let on_vm = match run_main(&image, "fuzz", &libraries, &mut vm_text) {
         Ok(value) => Ok(Ending::Value(value)),
         // The interpreter runs any `main`; the VM only one that is exported.
         Err(MainError::NoMain(_)) => return ExitCode::SUCCESS,
@@ -129,14 +151,18 @@ pub fn run(valid: bool) -> ExitCode {
         eprintln!("at compile time: {at_compile_time:?}\non the VM: {on_vm:?}");
         return ExitCode::from(DISAGREE);
     }
-    let vm_text = vm_text.borrow();
-    if *vm_text != comptime_text {
+    if vm_text != comptime_text {
         eprintln!(
             "printed at compile time: {:?}\nprinted on the VM: {:?}",
             String::from_utf8_lossy(&comptime_text),
             String::from_utf8_lossy(&vm_text)
         );
         return ExitCode::from(DISAGREE);
+    }
+    let printed = String::from_utf8_lossy(&vm_text);
+    if let Some(line) = printed.lines().find(|line| line.starts_with(MISMATCH)) {
+        eprintln!("{line}");
+        return ExitCode::from(WRONG_LENGTH);
     }
     ExitCode::SUCCESS
 }

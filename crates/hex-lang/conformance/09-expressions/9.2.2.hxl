@@ -1,0 +1,22 @@
+//# case: a branch that leaves does not count against a later read
+//# expect: output
+//> 2 3 4
+fn pick(c: bool): int { let x: int; if c { x = 2; } else { return 0; } x }
+fn first(): int {
+    let x: int;
+    loop { if true { x = 3; break; } }
+    x
+}
+pub fn main() { let y: int; if true { y = 4; } else { y = 5; } @println("{pick(true)} {first()} {y}"); }
+
+//# case: a while body may not run
+//# expect: error 1:79 `x` is used before it is assigned
+pub fn main() { var x: int; var i = 0; while i < 1 { x = 1; i += 1; } let y = x; }
+
+//# case: one branch is not enough
+//# expect: error 1:56 `x` is used before it is assigned
+pub fn main() { let x: int; if true { x = 1; } let y = x; }
+
+//# case: a let assigned on a loop's every turn
+//# expect: error 1:40 `x` may already be assigned; declare it with `var` to assign it again
+pub fn main() { let x: int; loop { x = 1; } }

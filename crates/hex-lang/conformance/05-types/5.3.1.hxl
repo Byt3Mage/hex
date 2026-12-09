@@ -1,0 +1,15 @@
+//# case: struct and union declarations with parameters and predicates
+//# expect: output
+//> 16 2.5 3
+struct Grid(T: type, W: int, H: int) where W > 0 { cells: [T; W * H] }
+union Either(A: type, B: type) { left: A, right: B }
+pub fn main() {
+    let g: Grid(f32, 2, 2) = Grid(f32, 2, 2) { cells: [0.0, 2.5, 0.0, 0.0] };
+    let e: Either(int, bool) = Either(int, bool) { left: 3 };
+    @println("{@sizeof(Grid(f32, 2, 2))} {g.cells[1]} {e.left!}");
+}
+
+//# case: a failing predicate is an error
+//# expect: error 2:33 `where W > 0` does not hold for W = 0
+struct Grid(W: int) where W > 0 { cells: [int; W] }
+pub fn main() { let n = @sizeof(Grid(0)); }

@@ -2,10 +2,8 @@
 //! compiler has loaded, each under a `FileId`, and reads through a
 //! `FileSystem` so tests can supply files from memory.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use crate::fx::HashMap;
+use std::path::{Path, PathBuf};
 
 /// Identifies one source file loaded into a `SourceMap`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

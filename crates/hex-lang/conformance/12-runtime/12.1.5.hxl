@@ -1,0 +1,7 @@
+//# case: slicing a str off a character boundary is code 4
+//# expect: trap 4
+pub fn main() { let s = "é"; let t = &s[1..]; }
+
+//# case: truncating a String off a boundary is code 4
+//# expect: trap 4
+pub fn main() { var s = String::from("é"); s.truncate(1); }

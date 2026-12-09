@@ -1,0 +1,15 @@
+//# case: append moves every element and leaves the other empty
+//# expect: output
+//> [1, 2, 3] [] 0
+pub fn main() { var v: List(int) = List::from([1]); var o: List(int) = List::from([2, 3]); v.append(&mut o); @println("{v:?} {o:?} {o.len()}"); }
+
+//# case: the other list stays usable
+//# expect: output
+//> ["a", "b"] ["c"]
+pub fn main() {
+    var v: List(String) = List::from([String::from("a")]);
+    var o: List(String) = List::from([String::from("b")]);
+    v.append(&mut o);
+    o.push(String::from("c"));
+    @println("{v:?} {o:?}");
+}

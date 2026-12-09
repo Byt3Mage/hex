@@ -1,0 +1,10 @@
+//# case: a generic body is checked at its definition even when unused
+//# expect: error 1:44 `&T` does not implement `Ord`
+fn less<T: type(Eq)>(a: &T, b: &T): bool { a < b }
+pub fn main() {}
+
+//# case: a generic body that uses only its bounds compiles for every argument
+//# expect: output
+//> true false
+fn same<T: type(Eq)>(a: &T, b: &T): bool { a == b }
+pub fn main() { @println("{same(&1, &1)} {same(&[1, 2], &[2, 1])}"); }

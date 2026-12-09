@@ -1,0 +1,78 @@
+//# case: impls of one trait differ in the constructor of a trait argument
+//# expect: output
+//> 6 8
+struct V { n: int }
+impl Mul(int) for V { const Output: type = V; fn mul(a: Self, b: int): V { V { n: a.n * b } } }
+impl Mul(V) for V { const Output: type = V; fn mul(a: Self, b: V): V { V { n: a.n * b.n } } }
+pub fn main() { let a = V { n: 2 } * 3; let b = V { n: 2 } * V { n: 4 }; @println("{a.n} {b.n}"); }
+
+//# case: two impls of one trait for one type overlap
+//# expect: error 4:12 `S` already implements `K`
+trait K { fn k(x: &Self): int; }
+struct S {}
+impl K for S { fn k(x: &Self): int { 1 } }
+impl K for S { fn k(x: &Self): int { 2 } }
+pub fn main() {}
+
+//# case: an impl parameter as a trait argument overlaps every constructor
+//# expect: error 3:19 `V` already implements `Mul(i64)`
+struct V { n: int }
+impl<T> Mul(T) for V { const Output: type = int; fn mul(a: Self, b: T): int { 0 } }
+impl Mul(int) for V { const Output: type = int; fn mul(a: Self, b: int): int { 1 } }
+pub fn main() {}
+
+//# case: impls for different arguments of one constructor overlap
+//# expect: error 4:15 `W(U)` already implements `K`
+trait K { fn k(x: &Self): int; }
+struct W(T: type) { v: T }
+impl<T> K for W(T) { fn k(x: &Self): int { 1 } }
+impl<U> K for W(U) { fn k(x: &Self): int { 2 } }
+pub fn main() {}
+
+//# case: an impl parameter as a trait argument takes the argument of each use
+//# expect: output
+//> 5 true 7
+struct V { n: int }
+impl<T> Mul(T) for V { const Output: type = T; fn mul(a: Self, b: T): T { b } }
+pub fn main() {
+    let x: int = V { n: 1 } * 5;
+    let y = V { n: 1 } * true;
+    let z = V { n: 2 } * 7;
+    @println("{x} {y} {z}");
+}
+
+//# case: impls differ inside a trait argument
+//# expect: output
+//> 1 2 3
+trait K(T: type) { fn k(x: &Self): int; }
+struct S {}
+impl K([f32; 3]) for S { fn k(x: &Self): int { 1 } }
+impl K([i32; 3]) for S { fn k(x: &Self): int { 2 } }
+impl K([i32; 4]) for S { fn k(x: &Self): int { 3 } }
+pub fn main() { let s = S {}; @println("{(S as K([f32; 3]))::k(&s)} {(S as K([i32; 3]))::k(&s)} {(S as K([i32; 4]))::k(&s)}"); }
+
+//# case: impls differ in constant values
+//# expect: output
+//> 5 6
+trait X(M: int) { fn name(s: &Self): int; }
+struct S {}
+impl X(5) for S { fn name(s: &Self): int { 5 } }
+impl X(6) for S { fn name(s: &Self): int { 6 } }
+fn five<U: type(X(5))>(u: &U): int { u.name() }
+pub fn main() { let s = S {}; @println("{five(&s)} {(S as X(6))::name(&s)}"); }
+
+//# case: an impl parameter inside a trait argument overlaps what is in its place
+//# expect: error 4:31 `S(T)` already implements `K(struct { i64 })`
+trait K(A: type) { fn k(x: &Self): int; }
+struct S(T: type) { x: T }
+impl<T> K(struct { T }) for S(T) { fn k(x: &Self): int { 1 } }
+impl<T> K(struct { int }) for S(T) { fn k(x: &Self): int { 2 } }
+pub fn main() {}
+
+//# case: a value with a parameter in it overlaps every value
+//# expect: error 4:23 `S(N)` already implements `X(5)`
+trait X(M: int) { fn name(s: &Self): int; }
+struct S(N: int) { x: int }
+impl<N: int> X(N + 1) for S(N) { fn name(s: &Self): int { 1 } }
+impl<N: int> X(5) for S(N) { fn name(s: &Self): int { 2 } }
+pub fn main() {}

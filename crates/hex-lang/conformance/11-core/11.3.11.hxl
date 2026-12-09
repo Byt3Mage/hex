@@ -1,0 +1,9 @@
+//# case: precision sets a float's digits after the point
+//# expect: output
+//> 3 3.14 3.1416 2.50
+pub fn main() { let x = 3.14159; @println("{x:.0} {x:.2} {x:.4} {2.5:.2}"); }
+
+//# case: other built-in types ignore it
+//# expect: output
+//> 15 true c abc
+pub fn main() { let n = 15; let s = "abc"; @println("{n:.2} {true:.3} {'c':.1} {s:.1}"); }

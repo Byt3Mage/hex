@@ -1,0 +1,53 @@
+//# case: the consumers
+//# expect: output
+//> 6 6 3 21 720 true false 4 3 1 6 null
+pub fn main() {
+    let v = List::from([1, 2, 3, 4, 5, 6]);
+    let f = v.iter().fold(0, |a, x| a + *x);
+    let r = v.iter().map(|x| *x).reduce(|a, b| a * b);
+    let none = [1].iter().map(|x| *x).filter(|x| *x > 5).min();
+    @println("{v.iter().count()} {v.iter().last():?} {v.iter().nth(2):?} {f} {r:?} {v.iter().any(|x| **x > 5)} {v.iter().all(|x| **x > 5)} {v.iter().find(|x| **x > 3):?} {v.iter().position(|x| **x == 4):?} {v.iter().min():?} {v.iter().max():?} {none:?}");
+}
+
+//# case: min_by gives the first least item and max_by the last greatest
+//# expect: output
+//> 1 2 9
+struct P { k: int, tag: int }
+pub fn main() {
+    let ps = [P { k: 1, tag: 0 }, P { k: 0, tag: 1 }, P { k: 1, tag: 2 }, P { k: 0, tag: 3 }];
+    let lo! = ps.iter().min_by(|a, b| a.k.cmp(&b.k)) else { return; };
+    let hi! = ps.iter().max_by(|a, b| a.k.cmp(&b.k)) else { return; };
+    let xs = [3, 9, 2];
+    let top! = xs.into_iter().max_by(|a, b| a.cmp(b)) else { return; };
+    @println("{lo.tag} {hi.tag} {top}");
+}
+
+//# case: sum adds values or references, and collect builds what the context asks for
+//# expect: output
+//> 21 3.5 [2, 4] héo 30 2
+pub fn main() {
+    let v = [1, 2, 3, 4, 5, 6];
+    let total: int = v.iter().sum();
+    let fs = [1.5, 2.0];
+    let ftotal: f64 = fs.into_iter().sum();
+    let evens: List(int) = v.into_iter().filter(|x| (*x % 2) == 0).take(2).collect();
+    let word: String = "héllo".chars().filter(|c| *c != 'l').collect();
+    let m: Map(int, int) = [.{ 1, 10 }, .{ 2, 20 }, .{ 1, 30 }].into_iter().collect();
+    let one = 1;
+    @println("{total} {ftotal} {evens:?} {word} {m[&one]} {m.len()}");
+}
+
+//# case: an integer sum traps on overflow
+//# expect: trap 1
+pub fn main() { let xs: [i8; 2] = [100, 100]; let s: i8 = xs.iter().sum(); }
+
+//# case: for_each runs a closure on each item
+//# expect: output
+//> 123
+pub fn main() { [1, 2, 3].into_iter().for_each(|x| @print("{x}")); @println(""); }
+
+//# case: min and max need ordered items
+//# expect: error 3:48 `P` does not implement `Ord`
+struct P { k: int }
+impl Eq for P { fn eq(a: &Self, b: &Self): bool { a.k == b.k } }
+pub fn main() { let ps = [P { k: 1 }]; let m = ps.into_iter().max(); }

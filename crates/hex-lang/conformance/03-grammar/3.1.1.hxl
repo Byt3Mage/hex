@@ -1,0 +1,35 @@
+//# case: a bare name in a union is a void field
+//# expect: output
+//> 1
+union U { none, some: int }
+pub fn main() {
+    let u = U { some: 1 };
+    match u {
+        U { none } => @println("0"),
+        U { some: v } => @println("{v}"),
+    }
+}
+
+//# case: positional fields in a struct
+//# expect: output
+//> 3 4
+struct P { int, int }
+pub fn main() {
+    let p = P { 3, 4 };
+    @println("{p.0} {p.1}");
+}
+
+//# case: a bare name in a struct is a positional field's type
+//# expect: error 1:12 cannot find `flag`
+struct S { flag }
+pub fn main() {}
+
+//# case: a positional field in a union is an error
+//# expect: error 1:14 union fields must be named
+union U { a, ?int }
+pub fn main() {}
+
+//# case: a struct cannot mix named and positional fields
+//# expect: error 1:10 a struct cannot mix named and positional fields
+struct S { x: int, int }
+pub fn main() {}

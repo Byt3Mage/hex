@@ -1,0 +1,21 @@
+//# case: is tests a type against a constraint
+//# expect: output
+//> true false true false
+const Num: type = type(Add(int));
+struct Token {}
+impl Move for Token {}
+pub fn main() {
+    let a = comptime { int is type(Copy) };
+    let b = comptime { Token is type(Copy) };
+    let c = comptime { int is Num };
+    let d = comptime { bool is Num };
+    @println("{a} {b} {c} {d}");
+}
+
+//# case: is needs a constraint on its right
+//# expect: error 1:43 `int` is not a constraint; `is` tests a type against `type(...)`
+pub fn main() { let a = comptime { int is int }; }
+
+//# case: is only in code that runs at compile time
+//# expect: error 1:25 `is` can only be used in code that runs at compile time, such as `comptime if` or `where`
+pub fn main() { let a = int is type(Copy); }

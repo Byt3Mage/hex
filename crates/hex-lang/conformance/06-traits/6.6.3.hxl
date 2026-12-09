@@ -1,0 +1,12 @@
+//# case: the compiler's impls meet bounds
+//# expect: output
+//> 5 true true
+fn sum<T: type(Add(T))>(a: T, b: T): T::Output { a + b }
+fn same<T: type(Eq)>(a: &T, b: &T): bool { a == b }
+fn less<T: type(Ord)>(a: &T, b: &T): bool { a < b }
+pub fn main() {
+    let s: int = sum(2, 3);
+    let n: ?int = null;
+    let o: ?int = 1;
+    @println("{s} {same(&[1, 2], &[1, 2])} {less(&n, &o)}");
+}

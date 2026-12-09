@@ -1,0 +1,14 @@
+//# case: a path's first segment is looked up like any name
+//# expect: output
+//> 2
+mod physics { pub fn step(): int { 2 } }
+use package::physics as ph;
+pub fn main() { @println("{ph::step()}"); }
+
+//# case: a local's name cannot start a path
+//# expect: error 4:5 `physics` is not a type
+mod physics { pub fn step(): int { 2 } }
+pub fn main() {
+    let physics = 1;
+    physics::step();
+}

@@ -1,0 +1,32 @@
+//# case: empty ranges, and an inclusive range ending at the type's largest value
+//# expect: output
+//> 0 253 254 255 3
+pub fn main() {
+    var e = 0; for x in 5..5 { e += 1; } for x in 6..5 { e += 1; } for x in 6..=5 { e += 1; }
+    @print("{e} ");
+    let top: u8 = 253;
+    var n = 0;
+    for x in top..=255 { @print("{x} "); n += 1; }
+    @println("{n}");
+}
+
+//# case: a char range skips the surrogates
+//# expect: output
+//> 4 true
+pub fn main() { var n = 0; var last = 'a'; let end = '\u{E001}'; for c in '\u{D7FE}'..=end { n += 1; last = c; } let at_end = last == end; @println("{n} {at_end}"); }
+
+//# case: the last char is U+10FFFF, and a char RangeFrom traps past it
+//# expect: trap 1
+//> 1
+//> 2
+pub fn main() { var n = 0; for c in '\u{10FFFE}'.. { n += 1; @println("{n}"); } }
+
+//# case: RangeFrom gives the last value, then traps
+//# expect: trap 1
+//> 126
+//> 127
+pub fn main() { let lo: i8 = 126; for x in lo.. { @println("{x}"); } }
+
+//# case: other types have no ranges to iterate
+//# expect: error 1:26 `Range(f64)` does not implement `IntoIterator`
+pub fn main() { for x in 0.0..1.0 { } }

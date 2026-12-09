@@ -1,0 +1,15 @@
+//# case: a Debug impl shows its type under ?
+//# expect: output
+//> W<(1, 2)> {"a": 1}
+struct W { x: int, y: int }
+impl Debug for W {
+    fn debug(w: &Self, out: &mut Formatter) { out.write_str("W<("); out.debug_part(&w.x); out.write_str(", "); out.debug_part(&w.y); out.write_str(")>"); }
+}
+pub fn main() { let w = W { x: 1, y: 2 }; var m: Map(String, int) = Map::new(); m.insert(String::from("a"), 1); @println("{w:?} {m:?}"); }
+
+//# case: debug_part keeps the depth count that ends a cycle
+//# expect: output
+//> L(L(L(L(L(L(L(L(L(L(L(L(L(L(L(L(L(...)))))))))))))))))
+struct L { next: ?&L }
+impl Debug for L { fn debug(l: &Self, out: &mut Formatter) { out.write_str("L("); out.debug_part(&l.next); out.write_str(")"); } }
+pub fn main() { var n = L { next: null }; n.next = &n; @println("{n:?}"); }

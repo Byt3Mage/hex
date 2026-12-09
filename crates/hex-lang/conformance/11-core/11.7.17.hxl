@@ -1,0 +1,4 @@
+//# case: zip pairs items until either ends
+//# expect: output
+//> 1a 2b
+pub fn main() { let n = [1, 2, 3]; for .{ x, c } in n.iter().zip("ab".chars()) { @print("{*x}{c}"); if *x < 2 { @print(" "); } } @println(""); }

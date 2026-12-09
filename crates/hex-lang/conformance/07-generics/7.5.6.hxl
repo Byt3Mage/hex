@@ -1,0 +1,39 @@
+//# case: comptime match takes the first matching arm, with guards and bindings
+//# expect: output
+//> struct 2
+//> int
+//> other
+fn kind<T>(): &str {
+    comptime match *@typeinfo(T) {
+        TypeInfo { struct_type: s } if s.fields.len() == 2 => "struct 2",
+        TypeInfo { primitive: Primitive::I64 } => "int",
+        _ => "other",
+    }
+}
+struct P { a: int, b: int }
+pub fn main() { @println("{kind<P>()}"); @println("{kind<int>()}"); @println("{kind<bool>()}"); }
+
+//# case: comptime for over a binding's fields
+//# expect: output
+//> a b 
+struct P { a: int, b: int }
+pub fn main() {
+    comptime match *@typeinfo(P) {
+        TypeInfo { struct_type: s } => { comptime for f in s.fields { @print("{f.name} "); } }
+        _ => {}
+    }
+    @println("");
+}
+
+//# case: only the chosen arm is checked
+//# expect: output
+//> 1
+pub fn main() { let v = comptime match 1 { 1 => 1, _ => 1 + true }; @println("{v}"); }
+
+//# case: the arms must cover every value
+//# expect: error 1:34 `match` does not cover `false`
+pub fn main() { let v = comptime match true { true => 1 }; }
+
+//# case: a var binding is an error
+//# expect: error 1:44 a `comptime match` binds what it matches to immutable names
+pub fn main() { let v = comptime match 3 { var n => 1 }; }

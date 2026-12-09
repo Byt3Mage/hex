@@ -1,0 +1,45 @@
+//# case: for takes its iterator from &U, &mut U, an Iterator, or IntoIterator
+//# expect: output
+//> 6 [2, 4, 6] 3 6 6
+struct Up { at: int, end: int }
+impl Iterator for Up { const Item: type = int; fn next(it: &mut Self): ?int { if it.at == it.end { null } else { it.at += 1; it.at } } }
+pub fn main() {
+    var l: List(int) = List::new();
+    l.push(1); l.push(2); l.push(3);
+    var s = 0;
+    for x in &l { s += *x; }
+    for x in &mut l { *x *= 2; }
+    var c = 0;
+    let up = Up { at: 0, end: 3 };
+    for _ in up { c += 1; }
+    var r = 0;
+    for i in 0..4 { r += i; }
+    var a = 0;
+    for x in [1, 2, 3] { a += x; }
+    @println("{s} {l:?} {c} {r} {a}");
+}
+
+//# case: a &mut iterator that breaks early leaves the rest
+//# expect: output
+//> 1 2 3
+struct Up { at: int, end: int }
+impl Iterator for Up { const Item: type = int; fn next(it: &mut Self): ?int { if it.at == it.end { null } else { it.at += 1; it.at } } }
+pub fn main() {
+    var u = Up { at: 0, end: 3 };
+    for x in &mut u { @print("{x} "); break; }
+    for x in &mut u { @print("{x} "); if x == 2 { break; } }
+    for x in &mut u { @println("{x}"); }
+}
+
+//# case: break and continue refer to the for loop
+//# expect: output
+//> 1 3 
+pub fn main() { for i in 0..10 { if i == 0 { continue; } if i == 4 { break; } if i == 2 { continue; } @print("{i} "); } @println(""); }
+
+//# case: a type that cannot be iterated is named
+//# expect: error 1:26 `bool` cannot be iterated by `for`
+pub fn main() { for x in true { } }
+
+//# case: the pattern must be irrefutable
+//# expect: error 1:45 this pattern does not match `null`; use `if let` or `match`
+pub fn main() { let a: [?int; 1] = [1]; for v! in a { } }

@@ -1,0 +1,14 @@
+//# case: a place is writable through var or &mut
+//# expect: output
+//> 2 3
+struct P { a: int }
+pub fn main() { var p = P { a: 1 }; p.a = 2; let x = p.a; let r = &mut p; r.a = 3; @println("{x} {p.a}"); }
+
+//# case: a place through & is not writable
+//# expect: error 2:49 cannot assign to a place reached through a shared reference `&`; it needs a `&mut`
+struct P { a: int }
+pub fn main() { var p = P { a: 1 }; let r = &p; r.a = 3; }
+
+//# case: &mut needs a mutable place
+//# expect: error 1:41 cannot borrow `&mut` an immutable place; declare it with `var`
+pub fn main() { let a = 1; let r = &mut a; }

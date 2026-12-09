@@ -1,0 +1,14 @@
+//# case: a Format impl is padded for it
+//# expect: output
+//> [(3, 4)    ] [    (3, 4)] [**(3, 4)**]
+struct V { x: int, y: int }
+impl Format for V {
+    fn fmt(v: &Self, out: &mut Formatter, spec: &FormatSpec) { out.write_str(@format("({v.x}, {v.y})").as_str()); }
+}
+pub fn main() { let v = V { x: 3, y: 4 }; @println("[{v:10}] [{v:>10}] [{v:*^10}]"); }
+
+//# case: debug output is padded too
+//# expect: output
+//> [[1, 2]  ] [P { a: 1 }..]
+struct P { a: int }
+pub fn main() { let a = [1, 2]; let p = P { a: 1 }; @println("[{a:8?}] [{p:.<12?}]"); }

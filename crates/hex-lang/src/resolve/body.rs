@@ -9,7 +9,8 @@
 //! path may also start with `package`, the package's root module, or
 //! `super`, the parent module (see `PathRoot`).
 
-use std::{collections::HashMap, rc::Rc};
+use crate::fx::HashMap;
+use std::rc::Rc;
 
 use super::{
     Builtin, DefData, DefId, DefKind, DefMap, ItemScope, LocalId, PackageItems, PatRes, Res, ResolveErrorKind,
@@ -131,6 +132,15 @@ impl Resolver<'_> {
         self.out.diagnostics.push(Diagnostic::resolve(file, span, kind));
     }
 
+    /// Reports the believed-unreachable state `what` at `span` (see
+    /// `diagnostics`).
+    fn internal(&mut self, span: Span, what: &'static str) {
+        let file = self.file();
+        self.out
+            .diagnostics
+            .push(Diagnostic::internal(Some((file, span)), what));
+    }
+
     fn text(&self, symbol: Symbol) -> String {
         self.db.name(symbol).to_string()
     }
@@ -152,15 +162,11 @@ impl Resolver<'_> {
         let Some(parent) = self.data.parent else {
             return;
         };
-        let parent_data = self.db.def(parent).clone();
-        if !matches!(parent_data.kind, DefKind::Impl | DefKind::Trait) {
-            return;
-        }
-        let item = parent_data.item.expect("impls and traits are items");
+        let Some(item) = self.db.def(parent).item else { return };
         match &ast[item].kind {
             ItemKind::Impl(decl) => self.push_generics(parent, ast.list(decl.generics).iter().map(|g| g.name)),
             ItemKind::Trait(decl) => self.push_generics(parent, ast.list(decl.params).iter().map(|p| p.name)),
-            _ => unreachable!("the parent's kind was checked"),
+            _ => return,
         }
         self.frames.push(Frame::SelfType(parent));
     }
@@ -228,7 +234,9 @@ impl Resolver<'_> {
                     scope = block.parent;
                 }
                 ItemScope::Module(module) => {
-                    if let Some(binding) = self.map.modules[&module].names.get(&name) {
+                    // Every module has a scope; `module_member` reports one
+                    // without.
+                    if let Some(binding) = self.map.modules.get(&module).and_then(|scope| scope.names.get(&name)) {
                         return Some(Res::Def(binding.def));
                     }
                     break;
@@ -240,7 +248,11 @@ impl Resolver<'_> {
         }
         // Every module of `core` sees all of its root's names, private
         // ones too; other packages see the `pub` ones.
-        if let Some(binding) = self.prelude.modules[&self.prelude_root].names.get(&name)
+        if let Some(binding) = self
+            .prelude
+            .modules
+            .get(&self.prelude_root)
+            .and_then(|scope| scope.names.get(&name))
             && ((binding.vis == Visibility::Pub) || (self.data.package == self.prelude.package))
             && self.db.def(binding.def).package == self.prelude.package
         {
@@ -310,19 +322,14 @@ impl Resolver<'_> {
                         self.error(ast[param.pat].span, ResolveErrorKind::ComptimeParamPattern);
                     }
                 }
-                let comptime = decl.comptime_generics(ast).map(|(_, _, name)| name);
-                self.push_generics(def, ast.list(decl.generics).iter().map(|g| g.name).chain(comptime));
+                let comptime: Vec<Ident> = decl.comptime_generics(ast).map(|(_, _, name)| name).collect();
+                let generics = ast.list(decl.generics).iter().map(|g| g.name);
+                self.push_generics(def, generics.chain(comptime.iter().copied()));
                 for generic in ast.list(decl.generics) {
                     self.opt(ast, generic.kind);
                 }
                 self.frames.push(Frame::Locals(Vec::new()));
-                for param in ast.list(decl.params) {
-                    self.opt(ast, param.ty);
-                    if !param.is_comptime(ast) {
-                        let bindings = self.pattern_bindings(ast, param.pat);
-                        self.add_locals(bindings);
-                    }
-                }
+                self.params(ast, ast.list(decl.params), Some(&comptime));
                 self.opt(ast, decl.ret);
                 self.all(ast, ast.list(decl.preds));
                 if let Some(body) = &decl.body {
@@ -403,32 +410,66 @@ impl Resolver<'_> {
     // ---------------------------------------------------------------------
     // Blocks and patterns
 
-    fn block(&mut self, ast: &Ast, block: &Block) {
-        let depth = self.frames.len();
-        let first_item = ast.list(block.stmts).iter().find_map(|&stmt| match ast[stmt].kind {
-            StmtKind::Item(item) => Some(item),
-            _ => None,
-        });
-        if let Some(item) = first_item
-            && let Some(&scope) = self.items.block_of_item.get(&(self.file(), item))
-        {
-            self.frames.push(Frame::Items(scope));
-        }
-        self.frames.push(Frame::Locals(Vec::new()));
-        for &stmt in ast.list(block.stmts) {
-            match ast[stmt].kind {
-                StmtKind::Let { pat, ty, value, .. } => {
-                    self.opt(ast, ty);
-                    self.opt(ast, value);
-                    let bindings = self.pattern_bindings(ast, pat);
-                    self.add_locals(bindings);
-                }
-                StmtKind::Expr { expr, .. } | StmtKind::Defer(expr) => self.expr(ast, expr),
-                StmtKind::Item(_) => {}
+    /// Resolves the parameters `params` of a function, whose comptime
+    /// parameters are the generic parameters `comptime` and bind no local,
+    /// or of a closure (`None`), all of whose parameters bind locals. Each
+    /// parameter's bindings are in scope after it, so a later parameter's
+    /// type sees the earlier ones, and one namespace holds them all (spec
+    /// 4.4.4): a name bound twice among them, or also a comptime
+    /// parameter's, is reported.
+    fn params(&mut self, ast: &Ast, params: &[Param], comptime: Option<&[Ident]>) {
+        let mut bound: Vec<(Symbol, LocalId)> = Vec::new();
+        for param in params {
+            self.opt(ast, param.ty);
+            if comptime.is_some() && param.is_comptime(ast) {
+                continue;
             }
+            let first = bound.len();
+            self.pattern(ast, param.pat, &mut bound, None);
+            for &(name, local) in &bound[first..] {
+                if comptime.is_some_and(|comptime| comptime.iter().any(|c| c.name == name)) {
+                    let text = self.text(name);
+                    let span = self.out.locals[local.index()].name.span;
+                    self.error(span, ResolveErrorKind::DuplicateBinding { name: text });
+                }
+            }
+            self.add_locals(bound[first..].to_vec());
         }
-        self.opt(ast, block.tail);
-        self.frames.truncate(depth);
+    }
+
+    fn block(&mut self, ast: &Ast, block: &Block) {
+        crate::stack::deep(|| {
+            let depth = self.frames.len();
+            let first_item = ast.list(block.stmts).iter().find_map(|&stmt| match ast[stmt].kind {
+                StmtKind::Item(item) => Some(item),
+                _ => None,
+            });
+            // Collection walked this block too, and gave its items a scope.
+            if let Some(item) = first_item {
+                match self.items.block_of_item.get(&(self.file(), item)) {
+                    Some(&scope) => self.frames.push(Frame::Items(scope)),
+                    None => self.internal(block.span, "a block's items were not collected"),
+                }
+            }
+            self.frames.push(Frame::Locals(Vec::new()));
+            for &stmt in ast.list(block.stmts) {
+                match ast[stmt].kind {
+                    StmtKind::Let { pat, ty, value, otherwise, .. } => {
+                        self.opt(ast, ty);
+                        self.opt(ast, value);
+                        // The `else` block runs when the pattern did not match,
+                        // so the pattern's bindings are not in scope in it.
+                        self.opt(ast, otherwise);
+                        let bindings = self.pattern_bindings(ast, pat);
+                        self.add_locals(bindings);
+                    }
+                    StmtKind::Expr { expr, .. } | StmtKind::Defer(expr) => self.expr(ast, expr),
+                    StmtKind::Item(_) => {}
+                }
+            }
+            self.opt(ast, block.tail);
+            self.frames.truncate(depth);
+        })
     }
 
     /// Resolves a pattern and returns the locals it binds, without putting
@@ -449,7 +490,7 @@ impl Resolver<'_> {
         out: &mut Vec<(Symbol, LocalId)>,
         shared: Option<&HashMap<Symbol, LocalId>>,
     ) {
-        match &ast[pat].kind {
+        crate::stack::deep(|| match &ast[pat].kind {
             PatKind::Wild | PatKind::Lit(_) | PatKind::EnumVariant(_) | PatKind::Error => {}
             PatKind::Bind { name, mutable } => {
                 if !*mutable && let Some(def) = self.const_named(name.name) {
@@ -524,7 +565,7 @@ impl Resolver<'_> {
                     }
                 }
             }
-        }
+        })
     }
 
     // ---------------------------------------------------------------------
@@ -549,56 +590,60 @@ impl Resolver<'_> {
     /// Resolves the module part of a path and returns what the whole path
     /// names, or `None` once the path leaves modules or fails.
     fn path(&mut self, ast: &Ast, expr: ExprId) -> Option<Res> {
-        match &ast[expr].kind {
-            ExprKind::Name(ident) => {
-                let ident = *ident;
-                let res = match self.roots.of(ident.name) {
-                    Some(PathRoot::Package) => Res::Def(self.items.root),
-                    Some(PathRoot::Super) => match self.db.def(self.data.module).parent {
-                        Some(parent) => Res::Def(parent),
-                        None => {
-                            self.error(ident.span, ResolveErrorKind::SuperAtRoot);
-                            return None;
-                        }
-                    },
-                    None => self.name(expr, ident, false)?,
-                };
-                self.out.names.insert(expr, res);
-                Some(res)
-            }
-            ExprKind::Path { base, name } => {
-                let (base, name) = (*base, *name);
-                let Some(Res::Def(module)) = self.path(ast, base) else {
-                    return None;
-                };
-                if self.db.def(module).kind != DefKind::Module {
-                    return None;
+        crate::stack::deep(|| {
+            match &ast[expr].kind {
+                ExprKind::Name(ident) => {
+                    let ident = *ident;
+                    let res = match self.roots.of(ident.name) {
+                        Some(PathRoot::Package) => Res::Def(self.items.root),
+                        Some(PathRoot::Super) => match self.db.def(self.data.module).parent {
+                            Some(parent) => Res::Def(parent),
+                            None => {
+                                self.error(ident.span, ResolveErrorKind::SuperAtRoot);
+                                return None;
+                            }
+                        },
+                        None => self.name(expr, ident, false)?,
+                    };
+                    self.out.names.insert(expr, res);
+                    Some(res)
                 }
-                let def = match self.roots.of(name.name) {
-                    // `super::super` climbs again; `super` anywhere else, and
-                    // `package` anywhere but the head, is an error.
-                    Some(PathRoot::Super) if self.roots.is_super_chain(ast, base) => match self.db.def(module).parent {
-                        Some(parent) => parent,
-                        None => {
-                            self.error(name.span, ResolveErrorKind::SuperAtRoot);
-                            return None;
-                        }
-                    },
-                    Some(root) => {
-                        self.error(name.span, ResolveErrorKind::PathRootInside { name: root.text() });
+                ExprKind::Path { base, name } => {
+                    let (base, name) = (*base, *name);
+                    let Some(Res::Def(module)) = self.path(ast, base) else {
+                        return None;
+                    };
+                    if self.db.def(module).kind != DefKind::Module {
                         return None;
                     }
-                    None => self.module_member(module, name)?,
-                };
-                let res = Res::Def(def);
-                self.out.names.insert(expr, res);
-                Some(res)
+                    let def = match self.roots.of(name.name) {
+                        // `super::super` climbs again; `super` anywhere else, and
+                        // `package` anywhere but the head, is an error.
+                        Some(PathRoot::Super) if self.roots.is_super_chain(ast, base) => {
+                            match self.db.def(module).parent {
+                                Some(parent) => parent,
+                                None => {
+                                    self.error(name.span, ResolveErrorKind::SuperAtRoot);
+                                    return None;
+                                }
+                            }
+                        }
+                        Some(root) => {
+                            self.error(name.span, ResolveErrorKind::PathRootInside { name: root.text() });
+                            return None;
+                        }
+                        None => self.module_member(module, name)?,
+                    };
+                    let res = Res::Def(def);
+                    self.out.names.insert(expr, res);
+                    Some(res)
+                }
+                _ => {
+                    self.expr(ast, expr);
+                    None
+                }
             }
-            _ => {
-                self.expr(ast, expr);
-                None
-            }
-        }
+        })
     }
 
     fn module_member(&mut self, module: DefId, name: Ident) -> Option<DefId> {
@@ -610,10 +655,11 @@ impl Resolver<'_> {
             true => self.map.clone(),
             false => self.db.def_map(module_data.package),
         };
-        let found = map.modules[&module]
-            .names
-            .get(&name.name)
-            .map(|binding| (binding.def, binding.vis));
+        let Some(scope) = map.modules.get(&module) else {
+            self.internal(name.span, "a module has no scope");
+            return None;
+        };
+        let found = scope.names.get(&name.name).map(|binding| (binding.def, binding.vis));
         match found {
             Some((def, vis)) if visible(self.db, vis, module, self.data.module) => Some(def),
             Some(_) => {
@@ -680,164 +726,162 @@ impl Resolver<'_> {
     }
 
     fn expr(&mut self, ast: &Ast, expr: ExprId) {
-        let span = ast[expr].span;
-        match &ast[expr].kind {
-            ExprKind::Lit(_) | ExprKind::EnumLit(_) | ExprKind::Error => {}
-            ExprKind::Name(ident) => match self.roots.of(ident.name) {
-                Some(root) => self.error(span, ResolveErrorKind::PathRootAlone { name: root.text() }),
-                None => {
-                    self.name(expr, *ident, false);
+        crate::stack::deep(|| {
+            let span = ast[expr].span;
+            match &ast[expr].kind {
+                ExprKind::Lit(_) | ExprKind::EnumLit(_) | ExprKind::Error => {}
+                ExprKind::Name(ident) => match self.roots.of(ident.name) {
+                    Some(root) => self.error(span, ResolveErrorKind::PathRootAlone { name: root.text() }),
+                    None => {
+                        self.name(expr, *ident, false);
+                    }
+                },
+                ExprKind::SelfType => match self.self_owner() {
+                    Some(owner) => {
+                        self.out.names.insert(expr, Res::SelfType(owner));
+                    }
+                    None => self.error(span, ResolveErrorKind::SelfOutsideImpl),
+                },
+                ExprKind::Path { .. } => {
+                    self.path(ast, expr);
                 }
-            },
-            ExprKind::SelfType => match self.self_owner() {
-                Some(owner) => {
-                    self.out.names.insert(expr, Res::SelfType(owner));
+                ExprKind::Field { base, .. }
+                | ExprKind::OptField { base, .. }
+                | ExprKind::Unwrap(base)
+                | ExprKind::Paren(base)
+                | ExprKind::Unary { operand: base, .. } => self.expr(ast, *base),
+                ExprKind::Call { callee, inferred, args } => {
+                    if let ExprKind::Field { name: FieldName::Named(name), .. }
+                    | ExprKind::OptField { name: FieldName::Named(name), .. } = ast[*callee].kind
+                        && let Some(def) = self.function_named(name.name)
+                    {
+                        self.out.method_fns.insert(*callee, def);
+                    }
+                    self.expr(ast, *callee);
+                    if let Some(inferred) = inferred {
+                        self.all(ast, ast.list(*inferred));
+                    }
+                    self.all(ast, ast.list(*args));
                 }
-                None => self.error(span, ResolveErrorKind::SelfOutsideImpl),
-            },
-            ExprKind::Path { .. } => {
-                self.path(ast, expr);
-            }
-            ExprKind::Field { base, .. }
-            | ExprKind::OptField { base, .. }
-            | ExprKind::Unwrap(base)
-            | ExprKind::Paren(base)
-            | ExprKind::Unary { operand: base, .. } => self.expr(ast, *base),
-            ExprKind::Call { callee, inferred, args } => {
-                if let ExprKind::Field { name: FieldName::Named(name), .. }
-                | ExprKind::OptField { name: FieldName::Named(name), .. } = ast[*callee].kind
-                    && let Some(def) = self.function_named(name.name)
-                {
-                    self.out.method_fns.insert(*callee, def);
+                ExprKind::Builtin { args, .. } | ExprKind::Array(args) => self.all(ast, ast.list(*args)),
+                ExprKind::Index { base: lhs, index: rhs }
+                | ExprKind::ArrayRepeat { elem: lhs, len: rhs }
+                | ExprKind::Binary { lhs, rhs, .. }
+                | ExprKind::Is { lhs, rhs, .. }
+                | ExprKind::Cast { expr: lhs, ty: rhs }
+                | ExprKind::Assign { lhs, rhs }
+                | ExprKind::CompoundAssign { lhs, rhs, .. } => {
+                    self.expr(ast, *lhs);
+                    self.expr(ast, *rhs);
                 }
-                self.expr(ast, *callee);
-                if let Some(inferred) = inferred {
-                    self.all(ast, ast.list(*inferred));
+                ExprKind::Catch { lhs, binding, handler } => {
+                    self.expr(ast, *lhs);
+                    let depth = self.frames.len();
+                    if let Some(binding) = binding {
+                        let bindings = self.pattern_bindings(ast, *binding);
+                        self.frames.push(Frame::Locals(bindings));
+                    }
+                    self.expr(ast, *handler);
+                    self.frames.truncate(depth);
                 }
-                self.all(ast, ast.list(*args));
-            }
-            ExprKind::Builtin { args, .. } | ExprKind::Array(args) => self.all(ast, ast.list(*args)),
-            ExprKind::Index { base: lhs, index: rhs }
-            | ExprKind::ArrayRepeat { elem: lhs, len: rhs }
-            | ExprKind::Binary { lhs, rhs, .. }
-            | ExprKind::Is { lhs, rhs }
-            | ExprKind::Cast { expr: lhs, ty: rhs }
-            | ExprKind::Assign { lhs, rhs }
-            | ExprKind::CompoundAssign { lhs, rhs, .. } => {
-                self.expr(ast, *lhs);
-                self.expr(ast, *rhs);
-            }
-            ExprKind::Catch { lhs, binding, handler } => {
-                self.expr(ast, *lhs);
-                let depth = self.frames.len();
-                if let Some(binding) = binding {
-                    let bindings = self.pattern_bindings(ast, *binding);
-                    self.frames.push(Frame::Locals(bindings));
+                ExprKind::StructLit { ty, fields } => {
+                    self.opt(ast, *ty);
+                    for field in ast.list(*fields) {
+                        match field {
+                            FieldInit::Named { value, .. } => self.expr(ast, *value),
+                            FieldInit::Positional(value) => match ast[*value].kind {
+                                ExprKind::Name(ident) => {
+                                    self.name(*value, ident, true);
+                                }
+                                _ => self.expr(ast, *value),
+                            },
+                        }
+                    }
                 }
-                self.expr(ast, *handler);
-                self.frames.truncate(depth);
-            }
-            ExprKind::StructLit { ty, fields } => {
-                self.opt(ast, *ty);
-                for field in ast.list(*fields) {
-                    match field {
-                        FieldInit::Named { value, .. } => self.expr(ast, *value),
-                        FieldInit::Positional(value) => match ast[*value].kind {
-                            ExprKind::Name(ident) => {
-                                self.name(*value, ident, true);
-                            }
-                            _ => self.expr(ast, *value),
-                        },
+                ExprKind::Range { start, end, is_count: _, inclusive: _ } => {
+                    self.opt(ast, *start);
+                    self.opt(ast, *end);
+                }
+                ExprKind::Block(block) | ExprKind::Unsafe(block) => self.block(ast, block),
+                ExprKind::If { cond, then, otherwise } => {
+                    let depth = self.frames.len();
+                    self.cond(ast, *cond);
+                    self.block(ast, then);
+                    self.frames.truncate(depth);
+                    self.opt(ast, *otherwise);
+                }
+                ExprKind::Match { scrutinee, arms } => {
+                    self.expr(ast, *scrutinee);
+                    for arm in ast.list(*arms) {
+                        let depth = self.frames.len();
+                        let bindings = self.pattern_bindings(ast, arm.pat);
+                        self.frames.push(Frame::Locals(bindings));
+                        self.opt(ast, arm.guard);
+                        self.expr(ast, arm.body);
+                        self.frames.truncate(depth);
+                    }
+                }
+                ExprKind::While { label, cond, body } => {
+                    self.in_loop(*label, expr, |this| {
+                        let depth = this.frames.len();
+                        this.cond(ast, *cond);
+                        this.block(ast, body);
+                        this.frames.truncate(depth);
+                    });
+                }
+                ExprKind::For { label, pat, iter, body } => {
+                    self.expr(ast, *iter);
+                    self.in_loop(*label, expr, |this| {
+                        let depth = this.frames.len();
+                        let bindings = this.pattern_bindings(ast, *pat);
+                        this.frames.push(Frame::Locals(bindings));
+                        this.block(ast, body);
+                        this.frames.truncate(depth);
+                    });
+                }
+                ExprKind::Loop { label, body } => {
+                    self.in_loop(*label, expr, |this| this.block(ast, body));
+                }
+                ExprKind::Break { label, value } => {
+                    if let Some(target) = self.label_target(*label, span, true) {
+                        self.out.labels.insert(expr, target);
+                    }
+                    self.opt(ast, *value);
+                }
+                ExprKind::Continue { label } => {
+                    if let Some(target) = self.label_target(*label, span, false) {
+                        self.out.labels.insert(expr, target);
+                    }
+                }
+                ExprKind::Return(value) => self.opt(ast, *value),
+                ExprKind::Closure { params, ret, body } => {
+                    let depth = self.frames.len();
+                    let loops = std::mem::take(&mut self.loops);
+                    self.out.captures.entry(expr).or_default();
+                    self.frames.push(Frame::Closure(expr));
+                    self.frames.push(Frame::Locals(Vec::new()));
+                    self.params(ast, ast.list(*params), None);
+                    self.opt(ast, *ret);
+                    self.expr(ast, *body);
+                    self.frames.truncate(depth);
+                    self.loops = loops;
+                }
+                ExprKind::FnType { params, ret } => {
+                    self.all(ast, ast.list(*params));
+                    self.opt(ast, *ret);
+                }
+                ExprKind::StructType { fields } | ExprKind::UnionType { fields } => self.fields(ast, ast.list(*fields)),
+                ExprKind::EnumType { backing, variants } => {
+                    self.opt(ast, *backing);
+                    self.variants(ast, ast.list(*variants));
+                }
+                ExprKind::TypeType { bounds } => {
+                    if let Some(bounds) = bounds {
+                        self.all(ast, ast.list(*bounds));
                     }
                 }
             }
-            ExprKind::Range { start, end, is_count: _, inclusive: _ } => {
-                self.opt(ast, *start);
-                self.opt(ast, *end);
-            }
-            ExprKind::Block(block) | ExprKind::Unsafe(block) => self.block(ast, block),
-            ExprKind::If { cond, then, otherwise } => {
-                let depth = self.frames.len();
-                self.cond(ast, *cond);
-                self.block(ast, then);
-                self.frames.truncate(depth);
-                self.opt(ast, *otherwise);
-            }
-            ExprKind::Match { scrutinee, arms } => {
-                self.expr(ast, *scrutinee);
-                for arm in ast.list(*arms) {
-                    let depth = self.frames.len();
-                    let bindings = self.pattern_bindings(ast, arm.pat);
-                    self.frames.push(Frame::Locals(bindings));
-                    self.opt(ast, arm.guard);
-                    self.expr(ast, arm.body);
-                    self.frames.truncate(depth);
-                }
-            }
-            ExprKind::While { label, cond, body } => {
-                self.in_loop(*label, expr, |this| {
-                    let depth = this.frames.len();
-                    this.cond(ast, *cond);
-                    this.block(ast, body);
-                    this.frames.truncate(depth);
-                });
-            }
-            ExprKind::For { label, pat, iter, body } => {
-                self.expr(ast, *iter);
-                self.in_loop(*label, expr, |this| {
-                    let depth = this.frames.len();
-                    let bindings = this.pattern_bindings(ast, *pat);
-                    this.frames.push(Frame::Locals(bindings));
-                    this.block(ast, body);
-                    this.frames.truncate(depth);
-                });
-            }
-            ExprKind::Loop { label, body } => {
-                self.in_loop(*label, expr, |this| this.block(ast, body));
-            }
-            ExprKind::Break { label, value } => {
-                if let Some(target) = self.label_target(*label, span, true) {
-                    self.out.labels.insert(expr, target);
-                }
-                self.opt(ast, *value);
-            }
-            ExprKind::Continue { label } => {
-                if let Some(target) = self.label_target(*label, span, false) {
-                    self.out.labels.insert(expr, target);
-                }
-            }
-            ExprKind::Return(value) => self.opt(ast, *value),
-            ExprKind::Closure { params, ret, body } => {
-                let depth = self.frames.len();
-                let loops = std::mem::take(&mut self.loops);
-                self.out.captures.entry(expr).or_default();
-                self.frames.push(Frame::Closure(expr));
-                self.frames.push(Frame::Locals(Vec::new()));
-                for param in ast.list(*params) {
-                    self.opt(ast, param.ty);
-                    let bindings = self.pattern_bindings(ast, param.pat);
-                    self.add_locals(bindings);
-                }
-                self.opt(ast, *ret);
-                self.expr(ast, *body);
-                self.frames.truncate(depth);
-                self.loops = loops;
-            }
-            ExprKind::FnType { params, ret } => {
-                self.all(ast, ast.list(*params));
-                self.opt(ast, *ret);
-            }
-            ExprKind::StructType { fields } | ExprKind::UnionType { fields } => self.fields(ast, ast.list(*fields)),
-            ExprKind::EnumType { backing, variants } => {
-                self.opt(ast, *backing);
-                self.variants(ast, ast.list(*variants));
-            }
-            ExprKind::TypeType { bounds } => {
-                if let Some(bounds) = bounds {
-                    self.all(ast, ast.list(*bounds));
-                }
-            }
-        }
+        })
     }
 }
 
@@ -885,10 +929,10 @@ impl PathRoots {
 
     /// Whether the path `expr` is `super` or `super::super...`.
     fn is_super_chain(self, ast: &Ast, expr: ExprId) -> bool {
-        match ast[expr].kind {
+        crate::stack::deep(|| match ast[expr].kind {
             ExprKind::Name(ident) => ident.name == self.sup,
             ExprKind::Path { base, name } => (name.name == self.sup) && self.is_super_chain(ast, base),
             _ => false,
-        }
+        })
     }
 }

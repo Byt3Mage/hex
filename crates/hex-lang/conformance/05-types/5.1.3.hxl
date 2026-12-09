@@ -1,0 +1,16 @@
+//# case: signed integers and their sizes
+//# expect: output
+//> -128 127 -32768 2147483647 -9223372036854775808 1 2 4 8
+pub fn main() {
+    let a: i8 = -128; let b: i8 = 127; let c: i16 = -32768; let d: i32 = 2147483647;
+    let e: i64 = -9223372036854775808;
+    @println("{a} {b} {c} {d} {e} {@sizeof(i8)} {@sizeof(i16)} {@sizeof(i32)} {@sizeof(i64)}");
+}
+
+//# case: two's complement wraps the bits
+//# expect: output
+//> 255 -1
+pub fn main() {
+    let a: i8 = -1;
+    @println("{a as u8} {(255 as u8) as i8}");
+}

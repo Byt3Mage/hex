@@ -1,0 +1,17 @@
+//# case: behind a reference a Move payload is taken with @replace and put back
+//# expect: output
+//> 2 0
+union U { l: List(int), none }
+fn grow(u: &mut U): int {
+    match @replace(u, .{ none }) {
+        .{ l } => { var l = l; l.push(1); l.push(2); let n = l.len(); *u = .{ l }; n }
+        .{ none } => 0,
+    }
+}
+pub fn main() { var u: U = .{ l: List::new() }; let n = grow(&mut u); let m = match u { .{ l } => l.len() - 2, _ => 9 }; @println("{n} {m}"); }
+
+//# case: a Move payload is not bound through a reference
+//# expect: error 2:33 a `Move` payload can only be taken from a union or optional held by value; use `@take` or `@replace` behind a reference
+union U { l: List(int), none }
+fn f(u: &U): int { match u { .{ l } => l.len(), _ => 0 } }
+pub fn main() {}

@@ -1,0 +1,11 @@
+//# case: field reads copy Copy payloads and move Move ones
+//# expect: output
+//> 3 0
+union U { n: int, l: List(int) }
+pub fn main() { let u = U { n: 3 }; let n = u.n; let v = U { l: List::new() }; let l = v.l; @println("{n!} {l!.len()}"); }
+
+//# case: a Move payload is not read through a reference
+//# expect: error 2:27 a `Move` payload can only be taken from a union or optional held by value; use `@take` or `@replace` behind a reference
+union U { n: int, l: List(int) }
+fn f(u: &U): ?List(int) { u.l }
+pub fn main() {}

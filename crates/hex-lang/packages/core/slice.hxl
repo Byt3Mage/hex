@@ -1,0 +1,22 @@
+// Slices, and arrays seen as slices.
+
+impl<T> [T] {
+    /// The number of elements.
+    #[intrinsic(slice_len)] pub fn len(s: &Self): int;
+}
+
+/// An array as a slice of all its elements, so an array has every method a
+/// slice has: `a.len()` on a `[T; N]` is `N`.
+impl<T, N: int> Deref for [T; N] {
+    const Target: type = [T];
+
+    fn deref(a: &Self): &[T] {
+        a
+    }
+}
+
+impl<T, N: int> DerefMut for [T; N] {
+    fn deref_mut(a: &mut Self): &mut [T] {
+        a
+    }
+}

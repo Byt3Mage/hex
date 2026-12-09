@@ -1,0 +1,12 @@
+//# case: an untyped literal takes its default type for method lookup
+//# expect: output
+//> 4609434218613702656 42
+trait Twice { fn twice(x: Self): Self; }
+impl Twice for int { fn twice(x: Self): Self { x * 2 } }
+pub fn main() { let m = 1.5; let x = 21; @println("{m.to_bits()} {x.twice()}"); }
+
+//# case: a method the default type lacks is an error
+//# expect: error 3:37 no method `twice` on `i64`
+trait Twice { fn twice(x: Self): Self; }
+impl Twice for i32 { fn twice(x: Self): Self { x * 2 } }
+pub fn main() { let x = 21; let y = x.twice(); }

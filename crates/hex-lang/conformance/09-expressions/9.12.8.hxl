@@ -1,0 +1,4 @@
+//# case: tuple patterns by position
+//# expect: output
+//> 1 true 3
+pub fn main() { let .{ a, b } = .{ 1, true }; let v = match .{ 2, 3 } { .{ 2, x } => x, _ => 0 }; @println("{a} {b} {v}"); }

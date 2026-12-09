@@ -28,6 +28,7 @@ pub fn emit(which: Intrinsic) -> Option<Emit> {
         Intrinsic::AnyTypeInfo => e::any_type_info,
         Intrinsic::AnyRef => e::any_cast,
         Intrinsic::AnyMut => e::any_cast,
+        Intrinsic::Same => e::same_place,
         Intrinsic::AllocN => e::allocn,
         Intrinsic::Read => e::read,
         Intrinsic::Bitcast => e::same,
@@ -55,14 +56,15 @@ mod tests {
     use super::*;
     use crate::{
         mir::tables::intrinsic_ops::{IntrinsicOp, op},
-        sema::tables::intrinsics::INTRINSICS,
+        sema::tables::intrinsics::{ALL, name},
     };
 
     /// Every intrinsic MIR keeps as an operation has a function, and no
     /// other intrinsic has one.
     #[test]
     fn exactly_runtime_intrinsics_are_written() {
-        for &(name, which) in INTRINSICS {
+        for &which in ALL {
+            let name = name(which);
             let kept = op(which) == IntrinsicOp::Runtime;
             assert_eq!(emit(which).is_some(), kept, "`{name}`");
         }

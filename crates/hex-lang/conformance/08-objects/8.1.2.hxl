@@ -1,0 +1,8 @@
+//# case: any may list any traits, and bare any lists none
+//# expect: output
+//> 5 true
+trait A { fn a(x: &Self): int; }
+trait B { fn b(x: &Self): bool; }
+impl A for int { fn a(x: &Self): int { *x } }
+impl B for int { fn b(x: &Self): bool { *x > 0 } }
+pub fn main() { let n = 5; let o: &any(A, B) = &n; let bare: &any() = &n; @println("{o.a()} {bare.cast(int) != null}"); }

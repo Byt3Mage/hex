@@ -1,0 +1,4 @@
+//# case: remove shifts the rest down
+//# expect: output
+//> 3 [1, 2, 4, 5] 5 [1, 2, 4]
+pub fn main() { var v: List(int) = List::from([1, 2, 3, 4, 5]); let a = v.remove(2); @print("{a} {v:?} "); let b = v.remove(3); @println("{b} {v:?}"); }

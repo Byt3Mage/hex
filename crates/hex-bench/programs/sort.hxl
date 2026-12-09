@@ -1,0 +1,42 @@
+// Quicksort of 20,000 pseudo-random integers from a linear congruential
+// generator, checked by a weighted sum. Measures comparisons, swaps, and
+// recursion.
+
+const COUNT: int = 20000;
+
+fn quicksort(v: &mut List(int), lo: int, hi: int) {
+    if lo >= hi {
+        return;
+    }
+    let pivot = v[(lo + hi) / 2];
+    var i = lo;
+    var j = hi;
+    while i <= j {
+        while v[i] < pivot { i += 1; }
+        while v[j] > pivot { j -= 1; }
+        if i <= j {
+            let held = v[i];
+            v[i] = v[j];
+            v[j] = held;
+            i += 1;
+            j -= 1;
+        }
+    }
+    quicksort(v, lo, j);
+    quicksort(v, i, hi);
+}
+
+pub fn main(): int {
+    var v = List(int)::with_capacity(COUNT);
+    var seed = 12345;
+    for _ in 0..COUNT {
+        seed = @wrappingadd(@wrappingmul(seed, 6364136223846793005), 1442695040888963407);
+        v.push((seed >> 33) % 100000);
+    }
+    quicksort(&mut v, 0, COUNT - 1);
+    var sum = 0;
+    for i in 0..COUNT {
+        sum = @wrappingadd(sum, @wrappingmul(v[i], i % 1000));
+    }
+    sum
+}

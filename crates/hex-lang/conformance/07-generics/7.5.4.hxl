@@ -1,0 +1,35 @@
+//# case: comptime for over arrays, slices, and integer ranges
+//# expect: output
+//> 6 3 10 6
+pub fn main() {
+    var a = 0;
+    comptime for x in [1, 2, 3] { a += x; }
+    var b = 0;
+    comptime for x in &[1, 2] { b += x; }
+    var c = 0;
+    comptime for i in 1..=4 { c += i; }
+    var d = 0;
+    comptime for i in 0..10 { if i == 4 { break; } if i == 0 { continue; } d += i; }
+    @println("{a} {b} {c} {d}");
+}
+
+//# case: the body is lowered once per item, so each copy may have its own type
+//# expect: output
+//> 1 true 2.5
+pub fn main() {
+    comptime for t in [int, bool, f64] {
+        comptime if t == int { @print("1 "); } else if t == bool { @print("true "); } else { @println("2.5"); }
+    }
+}
+
+//# case: comptime for takes one immutable name
+//# expect: error 1:30 a `comptime for` binds each item to one immutable name or `_`
+pub fn main() { comptime for var x in [1, 2] { } }
+
+//# case: break with a value is not allowed
+//# expect: error 1:58 only `loop` can break with a value
+pub fn main() { let a = comptime for x in [1, 2] { break x; }; }
+
+//# case: the items must be known at compile time
+//# expect: error 1:51 `a` is known only at run time, but this is computed at compile time
+pub fn main() { let a = [1, 2]; comptime for x in a { } }

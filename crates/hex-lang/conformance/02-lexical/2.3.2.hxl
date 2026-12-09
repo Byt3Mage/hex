@@ -1,0 +1,10 @@
+//# case: float forms
+//# expect: output
+//> 1.5 20000000000 10000000000 0.0025 1000.25
+pub fn main() {
+    @println("{1.5} {2.0e10} {1e10} {2.5E-3} {1_000.25}");
+}
+
+//# case: `1.` is not a float
+//# expect: error 1:27 expected field name
+pub fn main() { let x = 1.; }

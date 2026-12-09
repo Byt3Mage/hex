@@ -1,0 +1,4 @@
+//# case: there are no finalizers written in Hexlang
+//# expect: error 1:3 unknown attribute `finalizer` on a function
+#[finalizer] fn done() {}
+pub fn main() {}

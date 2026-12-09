@@ -1,0 +1,15 @@
+//# case: new is empty, and with_hasher uses the builder given
+//# expect: output
+//> 0 {} 2 7
+struct Seeded { seed: u64 }
+impl BuildHasher for Seeded {
+    const Hasher: type(Hasher) = FxHasher;
+    fn new(): Self { Seeded { seed: 0 } }
+    fn build(b: &Self): FxHasher { var h = DefaultHasher::new().build(); h.write(b.seed); h }
+}
+pub fn main() {
+    let e: Map(int, int) = Map::new();
+    var m: HashMap(int, int, Seeded) = HashMap::with_hasher(Seeded { seed: 99 });
+    m.insert(1, 5); m.insert(2, 7);
+    @println("{e.len()} {e:?} {m.len()} {m[&2]}");
+}

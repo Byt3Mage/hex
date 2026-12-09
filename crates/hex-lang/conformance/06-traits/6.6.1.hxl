@@ -1,0 +1,23 @@
+//# case: a parameter implements its bounds and their supertraits
+//# expect: output
+//> true
+fn same<T: type(Ord)>(a: &T, b: &T): bool { Eq::eq(a, b) and (Ord::cmp(a, b) == Ordering::Equal) }
+pub fn main() { @println("{same(&3, &3)}"); }
+
+//# case: a trait object implements a trait whose methods are dynamic
+//# expect: output
+//> 9
+trait Size { fn size(x: &Self): int; }
+struct A {}
+impl Size for A { fn size(x: &Self): int { 9 } }
+fn measure<T: type(Size)>(x: &T): int { x.size() }
+pub fn main() { let a = A {}; let o: &any(Size) = &a; @println("{measure(o)}"); }
+
+//# case: a trait object does not implement Eq
+//# expect: error 6:61 `any(Eq)` does not implement `Eq`: `eq` cannot be called through it, because it names `Self` outside its receiver
+fn same<T: type(Eq)>(a: &T, b: &T): bool { a == b }
+trait Size { fn size(x: &Self): int; }
+struct A {}
+impl Size for A { fn size(x: &Self): int { 9 } }
+impl Eq for A { fn eq(x: &Self, y: &Self): bool { true } }
+pub fn main() { let a = A {}; let o: &any(Eq) = &a; let r = same(o, o); }

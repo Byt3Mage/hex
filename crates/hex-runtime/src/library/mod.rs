@@ -1,23 +1,25 @@
 //! Libraries: what an embedder installs to give programs syscalls and
 //! natives (spec 12.3).
 //!
-//! A library is a Rust type implementing [`Library`]. Its `install` adds,
-//! to a [`Builder`], its Hexlang package, and through the package the
-//! handlers of its syscalls and its natives, each under the path its
-//! declaration has in the package, and the types they allocate.
+//! A library is a Rust type implementing [`Library`], in two halves. Its
+//! `PACKAGE` is its Hexlang package, the [`Source`] the compiler reads. Its
+//! `bind` adds, through a [`Binder`] for that package, the handlers of its
+//! syscalls and its natives, each under the path its declaration has in
+//! the package, its resources, and the types they allocate.
 //! [`Builder::build`] checks the packages and paths and gives
-//! [`Libraries`]: the packages for the compiler, the module `native` the
-//! program links its natives from, and the syscalls, the runtime's own
-//! first, each with its position as its syscode.
+//! [`Libraries`]: the packages for the compiler, and the bindings the
+//! program is linked against (`hex_link::Bindings`): the module of natives
+//! the program imports from, the syscalls, the runtime's own first, each
+//! with its position as its syscode, and the resources.
 //!
 //! ```text
 //! fn read(cx: &mut Context<S>, fd: i64, buf: SliceMut<u8>) -> Result<i64, Trap>   // syscall
 //! fn length(mem: &mut Memory, v: Vec2) -> Result<f32, Trap>                         // native
 //!
 //! impl<S: AsMut<Files>> Library<S> for Io {
-//!     fn install(b: &mut Builder<S>) {
-//!         b.package("io", IO_FILES)                       // io.hxl declares both
-//!             .syscall("io::read", syscall_fn!(read))     // #[syscall] pub fn read(...)
+//!     const PACKAGE: Source = Source { name: "io", files: IO_FILES };   // io.hxl declares both
+//!     fn bind(b: &mut Binder<S>) {
+//!         b.syscall("io::read", syscall_fn!(read))        // #[syscall] pub fn read(...)
 //!             .native("io::length", native_fn!(length));  // #[native] pub fn length(...)
 //!     }
 //! }
@@ -44,7 +46,7 @@
 //! captures nothing and is a plain `fn`.
 //!
 //! A library may also make an opaque `#[resource]` struct of its package a
-//! resource (spec 12.3), registered with `PackageBuilder::resource` and the
+//! resource (spec 12.3), registered with `Binder::resource` and the
 //! payload type naming it. Its handlers and natives open one with
 //! `Memory::alloc_resource` and close it with `Memory::take_resource`; its
 //! finalizer, `fn(&mut S, Owned<P>)`, runs with the embedder's state when the
@@ -59,9 +61,9 @@ pub mod memory;
 pub mod resource;
 pub mod shapes;
 
+use hex_link::NATIVE;
 use hex_vm::{
-    Ctx, Export, FnType, Function, HandlerSpan, Module, NativeFn, RawModule, SyscallInfo, Syscalls, Syscode, Trap,
-    VerifyError,
+    Ctx, Export, FnType, Function, HandlerSpan, NativeFn, RawModule, SyscallInfo, Syscalls, Syscode, Trap,
     abi::{self, Ty},
     word,
 };
@@ -72,18 +74,14 @@ pub use self::{
     shapes::LibraryTypes,
 };
 use crate::{
-    Output, builtins,
+    Output, builtins, gc,
     types::{HexType, signature, span, span_mut},
 };
 
-/// The module natives are linked from.
-pub const NATIVE_MODULE: &str = "native";
-
 /// The glue a syscall's handler is called through, with the embedder's
-/// state, the program's output and the call: `Ok(Some(value))` when it
-/// suspends the run with `value`. Only the runtime's own `write` uses the
-/// output.
-pub(crate) type Handler<S> = fn(&mut S, &mut Output, Ctx<'_>) -> Result<Option<u64>, Trap>;
+/// state and the call: `Ok(Some(value))` when it suspends the run with
+/// `value`.
+pub(crate) type Handler<S> = fn(&mut S, Ctx<'_>) -> Result<Option<u64>, Trap>;
 
 /// What a syscall's handler gives back: its result, or a request to stop
 /// the run, which [`crate::Runtime::resume`] later continues with the
@@ -350,7 +348,7 @@ impl NativeGlue {
 #[macro_export]
 macro_rules! syscall_fn {
     ($f:path) => {
-        $crate::library::SyscallGlue::new($f, |state, _, ctx| $crate::library::run_syscall($f, state, ctx))
+        $crate::library::SyscallGlue::new($f, |state, ctx| $crate::library::run_syscall($f, state, ctx))
     };
 }
 
@@ -417,7 +415,7 @@ impl<S> FinalizerGlue<S> {
 }
 
 /// The finalizer made of the Rust function `f`, `fn(&mut S, Owned<P>)`, for
-/// `PackageBuilder::resource`.
+/// `Binder::resource`.
 #[macro_export]
 macro_rules! finalizer_fn {
     ($f:path) => {
@@ -434,19 +432,22 @@ pub(crate) struct FinalizerEntry<S> {
     pub(crate) finalize: Finalize<S>,
 }
 
-/// A library: a Hexlang package, and the syscalls and natives its
-/// declarations name.
+/// A library: a Hexlang package, and the syscalls, natives and resources
+/// its declarations name.
 pub trait Library<S> {
-    /// Adds the library's package, with its handlers, natives and allocated
-    /// types.
-    fn install(b: &mut Builder<S>);
+    /// The library's Hexlang package.
+    const PACKAGE: Source;
+
+    /// Adds the handlers, natives, resources and allocated types of the
+    /// package's declarations.
+    fn bind(b: &mut Binder<'_, S>);
 }
 
 /// A library's Hexlang package: its name, and its files by path under its
 /// own directory, the root file `name.hxl` first, as the compiler carries
 /// `core`'s.
 #[derive(Clone, Copy, Debug)]
-pub struct Package {
+pub struct Source {
     pub name: &'static str,
     pub files: &'static [(&'static str, &'static str)],
 }
@@ -480,7 +481,7 @@ pub(crate) struct SyscallEntry<S> {
 
 /// Collects what libraries install. [`Builder::build`] checks it.
 pub struct Builder<S> {
-    packages: Vec<Package>,
+    packages: Vec<Source>,
     syscalls: Vec<SyscallEntry<S>>,
     finalizers: Vec<FinalizerEntry<S>>,
     functions: Vec<Function>,
@@ -491,15 +492,16 @@ pub struct Builder<S> {
     error: Option<LibraryError>,
 }
 
-impl<S> Default for Builder<S> {
+impl<S: Output> Default for Builder<S> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<S> Builder<S> {
+impl<S: Output> Builder<S> {
     /// A builder holding the runtime's own syscalls and natives, which
-    /// `core` declares (`builtins`), and no library.
+    /// `core` declares (`builtins`), and no library. The runtime's `write`
+    /// gives the program's output to the state, so the state must take it.
     pub fn new() -> Self {
         let mut b = Builder {
             packages: Vec::new(),
@@ -513,33 +515,21 @@ impl<S> Builder<S> {
         builtins::install(&mut b);
         b
     }
+}
 
-    /// Installs the library `L`.
+impl<S> Builder<S> {
+    /// Installs the library `L`: its package, then what it binds to the
+    /// package's declarations.
     pub fn with<L: Library<S>>(mut self) -> Self {
-        L::install(&mut self);
-        self
-    }
-
-    /// Adds a library's Hexlang package, whose syscalls and natives are
-    /// then added through the [`PackageBuilder`] given back.
-    pub fn package(
-        &mut self,
-        name: &'static str,
-        files: &'static [(&'static str, &'static str)],
-    ) -> PackageBuilder<'_, S> {
-        if (name == "core") || (name == NATIVE_MODULE) {
-            self.fail(LibraryError::ReservedPackage(name));
-        } else if self.packages.iter().any(|package| package.name == name) {
-            self.fail(LibraryError::DuplicatePackage(name));
+        let source = L::PACKAGE;
+        if (source.name == "core") || (source.name == NATIVE) {
+            self.fail(LibraryError::ReservedPackage(source.name));
+        } else if self.packages.iter().any(|package| package.name == source.name) {
+            self.fail(LibraryError::DuplicatePackage(source.name));
         }
-        self.packages.push(Package { name, files });
-        PackageBuilder { builder: self, package: name }
-    }
-
-    /// Lets the library's handlers and natives allocate `T`, which no
-    /// signature reaches.
-    pub fn allocates<T: HexType>(&mut self) {
-        T::reach(&mut self.types);
+        self.packages.push(source);
+        L::bind(&mut Binder { builder: &mut self, package: source.name });
+        self
     }
 
     /// The libraries, once every package and path is known to be the
@@ -579,7 +569,7 @@ impl<S> Builder<S> {
             .push(SyscallEntry { path, tag, narg, nret, handler, result });
     }
 
-    /// Adds the native `path` to the module `native`.
+    /// Adds the native `path` to the module of natives.
     pub(crate) fn push_native(&mut self, path: &'static str, ptr: NativeFn, params: &[Ty], result: &Ty, tag: u64) {
         self.claim(path);
         let (narg, nret) = window(path, params, result);
@@ -612,15 +602,15 @@ impl<S> Builder<S> {
     }
 }
 
-/// Adds a library's syscalls and natives, each by its path in the
-/// library's package, such as `time::sleep`: the path its declaration
+/// Adds a library's syscalls, natives and resources, each by its path in
+/// the library's package, such as `time::sleep`: the path its declaration
 /// `#[syscall] fn sleep(ms: int);` in `time.hxl` has.
-pub struct PackageBuilder<'b, S> {
+pub struct Binder<'b, S> {
     builder: &'b mut Builder<S>,
     package: &'static str,
 }
 
-impl<S> PackageBuilder<'_, S> {
+impl<S> Binder<'_, S> {
     /// Adds the syscall `path`, answered by `glue`.
     pub fn syscall(&mut self, path: &'static str, glue: SyscallGlue<S>) -> &mut Self {
         if self.check(path) {
@@ -638,6 +628,13 @@ impl<S> PackageBuilder<'_, S> {
             self.builder
                 .push_native(path, glue.ptr, glue.sig.params, glue.sig.result, glue.sig.tag);
         }
+        self
+    }
+
+    /// Lets the library's handlers and natives allocate `T`, which no
+    /// signature reaches.
+    pub fn allocates<T: HexType>(&mut self) -> &mut Self {
+        T::reach(&mut self.builder.types);
         self
     }
 
@@ -707,10 +704,11 @@ fn fingerprint<S>(syscalls: &[SyscallEntry<S>]) -> u64 {
     hash
 }
 
-/// The installed libraries, checked: their packages, the module `native`,
-/// and the syscalls the runtime dispatches, the runtime's own first.
+/// The installed libraries, checked: their packages, the module of
+/// natives, the syscalls the runtime dispatches, the runtime's own first,
+/// and the resources.
 pub struct Libraries<S> {
-    packages: Vec<Package>,
+    packages: Vec<Source>,
     pub(crate) syscalls: Vec<SyscallEntry<S>>,
     /// The resources' finalizers, by the index their `FINAL` shapes name.
     pub(crate) finalizers: Vec<FinalizerEntry<S>>,
@@ -722,7 +720,7 @@ pub struct Libraries<S> {
     fingerprint: u64,
 }
 
-impl<S> Default for Libraries<S> {
+impl<S: Output> Default for Libraries<S> {
     /// The runtime's own functions, with no library.
     fn default() -> Self {
         Builder::new().build().expect("the runtime's own paths are its own")
@@ -732,34 +730,8 @@ impl<S> Default for Libraries<S> {
 impl<S> Libraries<S> {
     /// The libraries' Hexlang packages, which the compiler makes visible to
     /// every package of the program.
-    pub fn packages(&self) -> &[Package] {
+    pub fn packages(&self) -> &[Source] {
         &self.packages
-    }
-
-    /// The module `native`, to verify and link with the program.
-    pub fn raw(&self) -> RawModule<'_> {
-        RawModule {
-            name: NATIVE_MODULE,
-            instructions: &[],
-            functions: &self.functions,
-            handlers: &[],
-            imports: &[],
-            exports: &self.exports,
-            syscalls: &[],
-            data: &[],
-            relocations: &[],
-        }
-    }
-
-    /// The module `native`, verified.
-    pub fn module(&self) -> Result<Module<'_>, VerifyError> {
-        Module::verify_alloc(self.raw())
-    }
-
-    /// The path of each resource, which linking checks against the `#[resource]`
-    /// declarations.
-    pub fn resources(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.finalizers.iter().map(|entry| entry.path)
     }
 
     /// Runs the finalizer of each resource on the release list in `memory`, lending each
@@ -772,6 +744,32 @@ impl<S> Libraries<S> {
             (entry.finalize)(state, span(memory, payload, entry.size)?)?;
         }
         Ok(())
+    }
+}
+
+/// What a program is linked against: the natives, the resources, and the
+/// memory the runtime keeps below the program's static data.
+impl<S> hex_link::Bindings for Libraries<S> {
+    fn natives(&self) -> RawModule<'_> {
+        RawModule {
+            name: NATIVE,
+            instructions: &[],
+            functions: &self.functions,
+            handlers: &[],
+            imports: &[],
+            exports: &self.exports,
+            syscalls: &[],
+            data: &[],
+            relocations: &[],
+        }
+    }
+
+    fn resources(&self) -> impl Iterator<Item = &str> {
+        self.finalizers.iter().map(|entry| entry.path)
+    }
+
+    fn data_start(&self) -> word {
+        gc::RESERVED as word
     }
 }
 

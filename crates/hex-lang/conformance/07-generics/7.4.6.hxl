@@ -1,0 +1,42 @@
+//# case: facts hold inside an impl and its functions
+//# expect: output
+//> 3
+struct Up { at: int, end: int }
+impl Iterator for Up {
+    const Item: type = int;
+    fn next(it: &mut Self): ?int { if it.at == it.end { null } else { it.at += 1; it.at } }
+}
+struct Max(I: type) { it: I }
+impl<I: type(Iterator)> Max(I) where I::Item: type(Ord) {
+    fn run(m: Self): ?I::Item {
+        var it = m.it;
+        var best: ?I::Item = null;
+        while true {
+            let x = it.next();
+            if x == null { break; }
+            if best < x { best = x; }
+        }
+        best
+    }
+}
+pub fn main() { let m = Max(Up) { it: Up { at: 0, end: 3 } }; @println("{m.run()!}"); }
+
+//# case: a fact does not hold in another item
+//# expect: error 2:63 `&I::Item` does not implement `Ord`
+fn outer<I: type(Iterator)>(a: &I::Item, b: &I::Item): bool where I::Item: type(Ord) { inner<I>(a, b) }
+fn inner<I: type(Iterator)>(a: &I::Item, b: &I::Item): bool { a < b }
+pub fn main() {}
+
+//# case: an impl applies only when its facts hold
+//# expect: error 11:56 `P` does not implement `Ord`
+struct P {}
+struct Ps {}
+impl Iterator for Ps {
+    const Item: type = P;
+    fn next(it: &mut Self): ?P { null }
+}
+struct Max(I: type) { it: I }
+impl<I: type(Iterator)> Max(I) where I::Item: type(Ord) {
+    fn run(m: Self): ?I::Item { null }
+}
+pub fn main() { let m = Max(Ps) { it: Ps {} }; let r = m.run(); }

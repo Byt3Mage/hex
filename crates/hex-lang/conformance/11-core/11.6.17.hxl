@@ -1,0 +1,39 @@
+//# case: FxHasher rotates, xors, and multiplies, then mixes
+//# expect: output
+//> 37e8d29469497cd2 34efcae1d54beba1
+pub fn main() {
+    var h = DefaultHasher::new().build();
+    h.write(1);
+    var b = DefaultHasher::new().build();
+    let text = "abcdefghi";
+    b.write_bytes(text.as_bytes());
+    @println("{h.finish():x} {b.finish():x}");
+}
+
+//# case: write_bytes writes the length, then little-endian words
+//# expect: output
+//> true
+pub fn main() {
+    var a = DefaultHasher::new().build();
+    let text = "abcdefghi";
+    a.write_bytes(text.as_bytes());
+    var b = DefaultHasher::new().build();
+    b.write(9);
+    b.write(0x6867666564636261);
+    b.write(0x69);
+    @println("{a.finish() == b.finish()}");
+}
+
+//# case: a type with its own Eq hashes what Eq compares
+//# expect: output
+//> 2 two
+struct Name { text: &str }
+impl Eq for Name { fn eq(a: &Self, b: &Self): bool { a.text.len() == b.text.len() } }
+impl Hash for Name { fn hash<H: type(Hasher)>(n: &Self, h: &mut H) { h.write(n.text.len() as u64); } }
+pub fn main() {
+    var m: Map(Name, &str) = Map::new();
+    m.insert(Name { text: "ab" }, "two");
+    m.insert(Name { text: "abc" }, "three");
+    let probe = Name { text: "zz" };
+    @println("{m.len()} {m[&probe]}");
+}

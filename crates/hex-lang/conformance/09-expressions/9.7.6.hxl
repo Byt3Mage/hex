@@ -1,0 +1,22 @@
+//# case: slicing with every kind of range
+//# expect: output
+//> [2, 3] [1, 2] [3, 4] [2, 3, 4] [2, 3] [2, 3, 4] bc
+pub fn main() {
+    var a = [1, 2, 3, 4];
+    let s = "abcd";
+    let m: &mut [int] = &mut a[0..1];
+    m[0] = 1;
+    @println("{&a[1..3]:?} {&a[..2]:?} {&a[2..]:?} {&a[1..=3]:?} {&a[1..+2]:?} {&a[1..+=2]:?} {&s[1..3]}");
+}
+
+//# case: a bound past the end traps with code 3
+//# expect: trap 3
+pub fn main() { let a = [1, 2]; let hi = 3; let s = &a[0..hi]; }
+
+//# case: lo above hi traps with code 3
+//# expect: trap 3
+pub fn main() { let a = [1, 2]; let lo = 2; let hi = 1; let s = &a[lo..hi]; }
+
+//# case: a str bound off a character boundary traps with code 4
+//# expect: trap 4
+pub fn main() { let s = "é"; let one = 1; let t = &s[0..one]; }

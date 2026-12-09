@@ -34,7 +34,7 @@ use hex_vm::{
 use super::resource::{self, Resource};
 use crate::{
     ABORT_NO_SHAPE,
-    gc::{ShapeId, ShapeTable, UnionShape},
+    gc::{ArrayShape, ShapeId, ShapeTable, UnionShape},
     types::HexType,
 };
 
@@ -111,11 +111,14 @@ pub(crate) fn add(table: &mut ShapeTable, types: &LibraryTypes) -> Vec<(u64, u64
 #[derive(Debug, Default)]
 pub struct Traced<'t> {
     /// Offsets of the words holding heap addresses, outside any union's
-    /// payload, in increasing order.
+    /// payload and any array, in increasing order.
     pub pointers: Vec<u64>,
     /// Each union's tag offset, payload offset and variants, outside any
-    /// other union's payload, in increasing order of offset.
+    /// other union's payload and any array, in increasing order of offset.
     pub unions: Vec<(u64, u64, &'t [Ty<'t>])>,
+    /// Each array whose elements trace something: its offset, count,
+    /// stride and element type, kept whole as the compiler keeps it.
+    pub arrays: Vec<(u64, u64, u64, &'t Ty<'t>)>,
 }
 
 /// Where the collector looks inside a value of `ty`, by the compiler's
@@ -139,9 +142,10 @@ fn trace<'t>(ty: &'t Ty<'t>, at: u64, out: &mut Traced<'t>) {
         }
         Ty::Union(variants) => out.unions.push((at, at + abi::payload_offset(ty), variants)),
         Ty::Array(elem, len) => {
-            let stride = abi::size(elem);
-            for index in 0..*len {
-                trace(elem, at + (index * stride), out);
+            let inner = traced(elem);
+            let empty = inner.pointers.is_empty() && inner.unions.is_empty() && inner.arrays.is_empty();
+            if !empty && (*len > 0) {
+                out.arrays.push((at, *len, abi::size(elem), elem));
             }
         }
         Ty::Unsized(_) | Ty::Named(..) => unreachable!("only sized, unnamed types are traced"),
@@ -149,20 +153,21 @@ fn trace<'t>(ty: &'t Ty<'t>, at: u64, out: &mut Traced<'t>) {
 }
 
 /// Whether a value of `ty` may hold a heap address, in any union variant
-/// too.
+/// or array element too.
 pub fn holds_addresses(ty: &Ty) -> bool {
-    let Traced { pointers, unions } = traced(ty);
+    let Traced { pointers, unions, arrays } = traced(ty);
     !pointers.is_empty()
         || unions
             .iter()
             .any(|&(_, _, variants)| variants.iter().any(holds_addresses))
+        || arrays.iter().any(|&(_, _, _, elem)| holds_addresses(elem))
 }
 
 /// The shape of an object holding one value of `ty`, as the compiler
 /// builds it.
 fn shape_of(table: &mut ShapeTable, ty: &Ty) -> ShapeId {
-    let Traced { pointers, unions } = traced(ty);
-    if pointers.is_empty() && unions.is_empty() {
+    let Traced { pointers, unions, arrays } = traced(ty);
+    if pointers.is_empty() && unions.is_empty() && arrays.is_empty() {
         return ShapeId::LEAF;
     }
     let pointers: Vec<u32> = pointers.iter().map(|&offset| offset as u32).collect();
@@ -174,7 +179,16 @@ fn shape_of(table: &mut ShapeTable, ty: &Ty) -> ShapeId {
             variants: variants.iter().map(|variant| shape_of(table, variant)).collect(),
         })
         .collect();
-    table.add_struct(abi::size(ty) as u32, &pointers, &unions)
+    let arrays: Vec<ArrayShape> = arrays
+        .iter()
+        .map(|&(offset, count, stride, elem)| ArrayShape {
+            offset: offset as u32,
+            count: count as u32,
+            stride: stride as u32,
+            elem: shape_of(table, elem),
+        })
+        .collect();
+    table.add_struct(abi::size(ty) as u32, &pointers, &unions, &arrays)
 }
 
 /// The table's bytes.

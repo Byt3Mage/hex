@@ -45,7 +45,7 @@ pub fn generate(g: &mut Gen, id: FunctionId, helper: Helper) {
         Helper::AllocArray => alloc::alloc(g, &mut asm, true),
         Helper::IntToF32 { signed } => convert::int_to_f32(&mut asm, signed),
     };
-    g.module.instructions.extend(asm.finish());
+    g.append(asm);
     g.define(id, start, nreg);
 }
 
@@ -72,7 +72,7 @@ pub fn thunk(g: &mut Gen, id: FunctionId, closure: InstanceId) {
     }
     asm.op(tcall(window, u32::from(body)));
     let nreg = u32::from(window) + abi.narg.max(abi.nret);
-    g.module.instructions.extend(asm.finish());
+    g.append(asm);
     g.define(id, start, nreg.min(255) as u8);
 }
 
@@ -88,6 +88,6 @@ pub fn syscall(g: &mut Gen, id: FunctionId, instance: InstanceId) {
     let mut asm = Asm::new(start);
     asm.ops(&make_syscall(0, narg, nret, index));
     asm.op(ret());
-    g.module.instructions.extend(asm.finish());
+    g.append(asm);
     g.define(id, start, narg.max(nret));
 }

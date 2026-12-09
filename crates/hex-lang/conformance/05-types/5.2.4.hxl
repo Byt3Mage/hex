@@ -1,0 +1,13 @@
+//# case: a slice lives behind a reference
+//# expect: output
+//> 2 16
+pub fn main() {
+    let a = [1, 2];
+    let s: &[int] = &a;
+    @println("{s.len()} {@sizeof(&[int])}");
+}
+
+//# case: a slice cannot be held by value
+//# expect: error 1:9 `[i64]` has no size
+fn f(s: [int]) {}
+pub fn main() {}

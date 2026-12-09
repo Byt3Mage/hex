@@ -1,0 +1,7 @@
+//# case: an integer division by zero is the VM's trap
+//# expect: vm-trap division-by-zero
+pub fn main() { let a = 1; let z = 0; let b = a / z; }
+
+//# case: so is a remainder by zero
+//# expect: vm-trap division-by-zero
+pub fn main() { let a: u8 = 1; let z: u8 = 0; let b = a % z; }

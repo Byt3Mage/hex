@@ -1,0 +1,14 @@
+//# case: a value that implements Call can be called
+//# expect: output
+//> 7
+struct Adder { n: int }
+impl Call(struct { int }) for Adder {
+    const Output: type = int;
+    fn call(f: &Self, args: struct { int }): int { f.n + args.0 }
+}
+pub fn main() { let a = Adder { n: 5 }; @println("{a(2)}"); }
+
+//# case: calling a value that does not implement Call
+//# expect: error 2:49 `Adder` cannot be called
+struct Adder { n: int }
+pub fn main() { let a = Adder { n: 5 }; let x = a(2); }

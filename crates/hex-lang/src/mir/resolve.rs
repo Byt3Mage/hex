@@ -8,17 +8,27 @@
 //! A trait method called with an `any(..)` as `Self`, as a generic
 //! function instantiated for a trait object does, runs a body that calls
 //! it through the object's vtable (`mir::vtable::dispatch_body`).
+//!
+//! Every function here answers `Unresolved` instead of a body when the
+//! types are not concrete or no single implementation is found: inside a
+//! generic body checked on its own that is expected, and lowering writes
+//! the call as a value only an instance knows; for an instance it is a
+//! compiler bug, which lowering reports as an internal error.
 
 use super::instance::{Instance, InstanceId, Item};
 use crate::{
     db::Db,
+    diagnostics::{Diagnostic, Reported},
     resolve::{DefId, DefKind},
     sema::{
         items,
+        subst::Subst,
         tables::{auto, intrinsics::Intrinsic},
-        traits::{self, Answer, Source},
-        ty::{Arg, GenericId, List, TyId, TyKind},
+        traits::{self, Answer, Found, Source},
+        ty::{Arg, GenericId, List, NotConcrete, TyId, TyKind},
     },
+    source::FileId,
+    syntax::span::Span,
 };
 
 /// What calling a function or trait method runs.
@@ -35,30 +45,64 @@ pub enum Resolved {
     Builtin,
 }
 
+/// Why a call or constant has no body to choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unresolved {
+    /// What only an instance knows is not known, as in a generic body
+    /// checked on its own, or, for an instance, a compiler bug, which the
+    /// caller reports as an internal error with this text.
+    Unknown(&'static str),
+    /// An argument holds the error type, whose error is reported.
+    Erroneous(Reported),
+}
+
+impl Unresolved {
+    /// The proof the caller keeps the body from running with: the
+    /// argument's error, or the internal error kept now, at `at`.
+    pub fn report(self, db: &mut Db, at: Option<(FileId, Span)>) -> Reported {
+        match self {
+            Unresolved::Unknown(what) => db.internal_error(Diagnostic::internal(at, what)),
+            Unresolved::Erroneous(reported) => reported,
+        }
+    }
+}
+
+impl From<NotConcrete> for Unresolved {
+    fn from(not: NotConcrete) -> Unresolved {
+        match not {
+            NotConcrete::Open => Unresolved::Unknown("a callee's generic arguments are not concrete"),
+            NotConcrete::Erroneous(reported) => Unresolved::Erroneous(reported),
+        }
+    }
+}
+
 /// The instance of the function `def` with `args`, or its intrinsic when it
 /// is marked `#[intrinsic]`.
-pub fn function(db: &mut Db, def: DefId, args: List<Arg>) -> Resolved {
-    let id = db.instances.intern(Instance { item: Item::Def(def), args });
-    match db.fn_sig(def).attrs.intrinsic {
+pub fn function(db: &mut Db, def: DefId, args: List<Arg>) -> Result<Resolved, Unresolved> {
+    let id = intern(db, Item::Def(def), args)?;
+    Ok(match db.fn_sig(def).attrs.intrinsic {
         Some(which) => Resolved::Intrinsic(which, id),
         None => Resolved::Fn(id),
-    }
+    })
 }
 
 /// What the trait method `method` runs for `self_ty`, with the trait's
 /// arguments `trait_args` and the method's own arguments `own`. Every type
 /// must be concrete.
-pub fn trait_method(db: &mut Db, method: DefId, self_ty: TyId, trait_args: List<Arg>, own: List<Arg>) -> Resolved {
+pub fn trait_method(
+    db: &mut Db,
+    method: DefId,
+    self_ty: TyId,
+    trait_args: List<Arg>,
+    own: List<Arg>,
+) -> Result<Resolved, Unresolved> {
     let trait_def = db.def(method).parent.expect("a trait method belongs to its trait");
     debug_assert_eq!(db.def(trait_def).kind, DefKind::Trait);
     if matches!(db.types.kind(self_ty), TyKind::Any(_)) {
         let args = db.types.join(trait_args, Some(Arg::Ty(self_ty)), own);
-        return Resolved::Fn(db.instances.intern(Instance { item: Item::Def(method), args }));
+        return Ok(Resolved::Fn(intern(db, Item::Def(method), args)?));
     }
-    let found = match traits::solve(db, trait_def, trait_args, self_ty) {
-        Answer::Yes(found) => found,
-        answer => unreachable!("a concrete trait call has one implementation, found {answer:?}"),
-    };
+    let found = implementation(db, trait_def, trait_args, self_ty)?;
     match found.source {
         Source::Builtin => match builtin_body(db, trait_def) {
             // `Self` first, then the method's own arguments.
@@ -66,18 +110,13 @@ pub fn trait_method(db: &mut Db, method: DefId, self_ty: TyId, trait_args: List<
                 let args = db.types.join(List::EMPTY, Some(Arg::Ty(self_ty)), own);
                 function(db, body, args)
             }
-            None => Resolved::Builtin,
+            None => Ok(Resolved::Builtin),
         },
         Source::Impl { def: impl_def, subst } => {
             let name = db.def(method).name.expect("trait methods are named");
             match items::child_named(db, impl_def, name, DefKind::Fn) {
                 Some(impl_method) => {
-                    let count = db.generics(impl_def).params.len();
-                    let impl_args = db.types.collect((0..count).map(|index| {
-                        subst
-                            .get(GenericId { owner: impl_def, index: index as u32 })
-                            .expect("a matched impl has every argument")
-                    }));
+                    let impl_args = impl_args(db, impl_def, &subst)?;
                     let args = db.types.join(impl_args, None, own);
                     function(db, impl_method, args)
                 }
@@ -88,7 +127,9 @@ pub fn trait_method(db: &mut Db, method: DefId, self_ty: TyId, trait_args: List<
                 }
             }
         }
-        Source::Bound => unreachable!("bounds only answer for generic types, and MIR has none"),
+        // A bound is an implementation only inside the generic body that
+        // declares it; no instance calls through one.
+        Source::Bound => Err(Unresolved::Unknown("a call through a bound has no body to run")),
     }
 }
 
@@ -96,44 +137,62 @@ pub fn trait_method(db: &mut Db, method: DefId, self_ty: TyId, trait_args: List<
 /// `self_ty`, with the trait's arguments `trait_args`: the chosen impl's
 /// constant of that name with the impl's arguments, or the trait's default
 /// with the trait's arguments and `Self`. Every type must be concrete.
-pub fn trait_const(db: &mut Db, item: DefId, self_ty: TyId, trait_args: List<Arg>) -> InstanceId {
+pub fn trait_const(db: &mut Db, item: DefId, self_ty: TyId, trait_args: List<Arg>) -> Result<InstanceId, Unresolved> {
     let trait_def = db.def(item).parent.expect("a trait constant belongs to its trait");
-    let found = match traits::solve(db, trait_def, trait_args, self_ty) {
-        Answer::Yes(found) => found,
-        answer => unreachable!("a concrete trait constant has one implementation, found {answer:?}"),
-    };
-    let (impl_def, subst) = match found.source {
-        Source::Impl { def, subst } => (def, subst),
+    let found = implementation(db, trait_def, trait_args, self_ty)?;
+    let Source::Impl { def: impl_def, subst } = found.source else {
         // The compiler's own implementations, and the `any(..)` that
         // implements a trait only when the trait has no constant left to
-        // fix, declare no constants.
-        other => unreachable!("only a written impl gives a constant, not {other:?}"),
+        // fix, declare no constants; a bound has no value.
+        return Err(Unresolved::Unknown(
+            "an associated constant has no impl to take it from",
+        ));
     };
     let name = db.def(item).name.expect("trait constants are named");
-    let (def, args) = match items::child_named(db, impl_def, name, DefKind::Const) {
+    match items::child_named(db, impl_def, name, DefKind::Const) {
         Some(given) => {
-            let count = db.generics(impl_def).params.len();
-            let impl_args = db.types.collect((0..count).map(|index| {
-                subst
-                    .get(GenericId { owner: impl_def, index: index as u32 })
-                    .expect("a matched impl has every argument")
-            }));
-            (given, impl_args)
+            let args = impl_args(db, impl_def, &subst)?;
+            intern(db, Item::Def(given), args)
         }
         // The impl leaves the constant to the trait's default.
-        None => (
-            item,
-            db.types.join(found.trait_args, Some(Arg::Ty(self_ty)), List::EMPTY),
-        ),
-    };
-    db.instances.intern(Instance { item: Item::Def(def), args })
+        None => {
+            let args = db.types.join(found.trait_args, Some(Arg::Ty(self_ty)), List::EMPTY);
+            intern(db, Item::Def(item), args)
+        }
+    }
 }
 
-/// The method `name` of the core trait `trait_name`.
-pub fn core_method(db: &mut Db, trait_name: &str, name: &str) -> DefId {
-    let trait_def = db.core_item(trait_name).expect("core declares the trait");
-    let name = db.interner.intern(name);
-    items::child_named(db, trait_def, name, DefKind::Fn).expect("core declares the method")
+/// The one implementation of `trait_def` with `trait_args` for the
+/// concrete `self_ty`.
+fn implementation(db: &mut Db, trait_def: DefId, trait_args: List<Arg>, self_ty: TyId) -> Result<Found, Unresolved> {
+    db.types.concrete(trait_args)?;
+    if !db.types.is_concrete(self_ty) {
+        return Err(NotConcrete::Open.into());
+    }
+    match traits::solve(db, trait_def, trait_args, self_ty) {
+        Answer::Yes(found) => Ok(found),
+        _ => Err(Unresolved::Unknown("a concrete trait use has no single implementation")),
+    }
+}
+
+/// The arguments of the impl `impl_def`, in its parameters' order, as
+/// matching it gave them.
+fn impl_args(db: &mut Db, impl_def: DefId, subst: &Subst) -> Result<List<Arg>, Unresolved> {
+    let count = db.generics(impl_def).params.len();
+    let mark = db.types.begin();
+    for index in 0..count {
+        let Some(arg) = subst.get(GenericId { owner: impl_def, index: index as u32 }) else {
+            return Err(Unresolved::Unknown("a matched impl is missing an argument"));
+        };
+        db.types.push(arg);
+    }
+    Ok(db.types.finish(mark))
+}
+
+/// The instance of `item` with `args`, interned.
+fn intern(db: &mut Db, item: Item, args: List<Arg>) -> Result<InstanceId, Unresolved> {
+    let instance = Instance::new(db, item, args)?;
+    Ok(db.instances.intern(instance))
 }
 
 /// The function in `core` marked `#[intrinsic]` with `which`; each
@@ -151,9 +210,5 @@ pub fn intrinsic_fn(db: &mut Db, which: Intrinsic) -> DefId {
 /// (`sema::tables::auto::body`).
 fn builtin_body(db: &mut Db, trait_def: DefId) -> Option<DefId> {
     let name = db.core_name(trait_def)?.to_string();
-    let body = auto::body(&name)?;
-    Some(
-        db.core_root(body)
-            .expect("core declares every function the auto table names"),
-    )
+    auto::body(&name, &db.lang)
 }

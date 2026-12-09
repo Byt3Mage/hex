@@ -1,0 +1,4 @@
+//# case: capturing a reference shares the local
+//# expect: output
+//> 3
+pub fn main() { var n = 1; let r = &mut n; let f = || { *r += 2; }; f(); @println("{n}"); }

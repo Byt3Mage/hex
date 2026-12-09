@@ -1,0 +1,17 @@
+//# case: ??T has two layers
+//# expect: output
+//> outer inner 3
+fn show(x: ??int) {
+    match x {
+        null => @print("outer "),
+        null! => @print("inner "),
+        v!! => @println("{v}"),
+    }
+}
+pub fn main() {
+    show(null);
+    let i: ?int = null;
+    show(i);
+    let v: ?int = 3;
+    show(v);
+}

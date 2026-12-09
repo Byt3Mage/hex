@@ -1,0 +1,4 @@
+//# case: str::len and str::as_bytes
+//# expect: output
+//> 4 [97, 226, 130, 172]
+pub fn main() { let s = "a€"; @println("{s.len()} {s.as_bytes():?}"); }

@@ -1,0 +1,18 @@
+//# case: integer arithmetic in type arguments is normalized
+//# expect: output
+//> 5
+fn join<N: int, M: int>(a: [int; N], b: [int; M]): [int; M + N] { a ++ b }
+pub fn main() {
+    let c: [int; 2 + 3] = join([1, 2], [3, 4, 5]);
+    @println("{c.len()}");
+}
+
+//# case: generic code sees N + M and M + N as one type
+//# expect: output
+//> 3
+struct G(N: int) {}
+fn swap<N: int, M: int>(g: G(N + M)): G(M + N) { g }
+pub fn main() {
+    let g = swap<1, 2>(G(3) {});
+    @println("3");
+}

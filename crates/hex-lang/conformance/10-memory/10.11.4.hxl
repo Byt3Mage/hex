@@ -1,0 +1,5 @@
+//# case: returning a reference to a local keeps it valid
+//# expect: output
+//> 5 6
+fn make(n: int): &int { let x = n; &x }
+pub fn main() { let a = make(5); let b = make(6); @println("{*a} {*b}"); }

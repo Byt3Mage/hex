@@ -17,9 +17,28 @@
 //! its whole interval. A local that does not fit the register budget is
 //! left out, and its caller places it on the shadow stack instead.
 
-use crate::mir::{Body, Local, Operand, Place, Proj, Rvalue, Stmt, Terminator, stmt::Callee};
+use crate::{
+    bits::Bits,
+    mir::{Body, Local, Operand, Place, Proj, Rvalue, Stmt, Terminator, stmt::Callee},
+};
 
 /// The locals a statement reads, and the local it writes whole.
+/// How many times each local is read, over the whole body.
+pub fn read_counts(body: &Body) -> Vec<u32> {
+    let mut counts = vec![0u32; body.locals.len()];
+    let mut reads = Vec::new();
+    for block in &body.blocks {
+        for stmt in &block.stmts {
+            stmt_uses(body, stmt, &mut reads);
+        }
+        term_reads(body, block.terminator(), &mut reads);
+    }
+    for local in reads {
+        counts[local.index()] += 1;
+    }
+    counts
+}
+
 fn stmt_uses(body: &Body, stmt: &Stmt, reads: &mut Vec<Local>) -> Option<Local> {
     match stmt {
         Stmt::Assign(dest, value) => {
@@ -79,7 +98,7 @@ pub fn rvalue_reads(body: &Body, value: &Rvalue, reads: &mut Vec<Local>) {
             operand_reads(body, a, reads);
             operand_reads(body, b, reads);
         }
-        Rvalue::Aggregate(_, operands) | Rvalue::Intrinsic(_, operands) => {
+        Rvalue::Aggregate(_, operands) | Rvalue::Intrinsic(_, operands) | Rvalue::Abstract(operands) => {
             operands.iter().for_each(|o| operand_reads(body, o, reads));
         }
         Rvalue::Call(callee, operands) => {
@@ -137,7 +156,9 @@ pub fn stmt_places(stmt: &Stmt) -> Vec<&Place> {
                     operand(a, &mut places);
                     operand(b, &mut places);
                 }
-                Rvalue::Aggregate(_, os) | Rvalue::Intrinsic(_, os) => os.iter().for_each(|o| operand(o, &mut places)),
+                Rvalue::Aggregate(_, os) | Rvalue::Intrinsic(_, os) | Rvalue::Abstract(os) => {
+                    os.iter().for_each(|o| operand(o, &mut places))
+                }
                 Rvalue::Call(callee, os) => {
                     if let Callee::Value(o) | Callee::Dynamic { object: o, .. } = callee {
                         operand(o, &mut places);
@@ -187,46 +208,41 @@ pub fn intervals(body: &Body, positions: &Positions, tracked: &[bool]) -> Vec<Op
     let count = body.locals.len();
     let blocks = body.blocks.len();
     // Per block: locals read before being written, and locals written.
-    let mut gen_set = vec![vec![false; count]; blocks];
-    let mut kill = vec![vec![false; count]; blocks];
+    let mut gen_set = vec![Bits::new(count); blocks];
+    let mut kill = vec![Bits::new(count); blocks];
     let mut reads = Vec::new();
     for (b, block) in body.blocks.iter().enumerate() {
         reads.clear();
         term_reads(body, block.terminator(), &mut reads);
         for &local in &reads {
-            gen_set[b][local.index()] = true;
+            gen_set[b].set(local.index());
         }
         for stmt in block.stmts.iter().rev() {
             reads.clear();
             if let Some(written) = stmt_uses(body, stmt, &mut reads) {
-                gen_set[b][written.index()] = false;
-                kill[b][written.index()] = true;
+                gen_set[b].clear(written.index());
+                kill[b].set(written.index());
             }
             for &local in &reads {
-                gen_set[b][local.index()] = true;
+                gen_set[b].set(local.index());
             }
         }
     }
-    let successors: Vec<Vec<usize>> = body
-        .blocks
-        .iter()
-        .map(|block| block.terminator().successors().into_iter().map(|b| b.index()).collect())
-        .collect();
-    let mut live_in = vec![vec![false; count]; blocks];
-    let mut live_out = vec![vec![false; count]; blocks];
+    // Backward data flow to a fixed point: a block's live-out is the union
+    // of its successors' live-in, and its live-in is what it reads first
+    // plus what passes through it unwritten.
+    let mut live_in = vec![Bits::new(count); blocks];
+    let mut live_out = vec![Bits::new(count); blocks];
     let mut changed = true;
     while changed {
         changed = false;
         for b in (0..blocks).rev() {
-            for local in 0..count {
-                let out = successors[b].iter().any(|&s| live_in[s][local]);
-                let inn = gen_set[b][local] || (out && !kill[b][local]);
-                if (out != live_out[b][local]) || (inn != live_in[b][local]) {
-                    live_out[b][local] = out;
-                    live_in[b][local] = inn;
-                    changed = true;
-                }
+            let mut out = Bits::new(count);
+            for s in body.blocks[b].terminator().successors() {
+                out.union(&live_in[s.index()]);
             }
+            changed |= live_in[b].assign_transfer(&gen_set[b], &out, &kill[b]);
+            live_out[b] = out;
         }
     }
 
@@ -243,13 +259,11 @@ pub fn intervals(body: &Body, positions: &Positions, tracked: &[bool]) -> Vec<Op
     for (b, block) in body.blocks.iter().enumerate() {
         let first = positions.start[b];
         let term = first + (block.stmts.len() as u32);
-        for local in 0..count {
-            if live_in[b][local] {
-                extend(local, first);
-            }
-            if live_out[b][local] {
-                extend(local, term);
-            }
+        for local in live_in[b].iter() {
+            extend(local, first);
+        }
+        for local in live_out[b].iter() {
+            extend(local, term);
         }
         for (i, stmt) in block.stmts.iter().enumerate() {
             reads.clear();
@@ -296,12 +310,23 @@ impl Registers {
 
     /// The lowest run of `width` registers free over `range`, if any.
     pub fn find(&self, width: u8, range: (u32, u32)) -> Option<u8> {
-        let free = |reg: usize| self.busy[reg].iter().all(|&(lo, hi)| (hi < range.0) || (lo > range.1));
         let budget = self.busy.len();
-        let width = usize::from(width);
-        (0..=budget.saturating_sub(width))
-            .find(|&first| (first..(first + width)).all(free))
+        let width_regs = usize::from(width);
+        (0..=budget.saturating_sub(width_regs))
+            .find(|&first| self.free(first as u8, width, range))
             .map(|first| first as u8)
+    }
+
+    /// Whether the `width` registers from `first` are free over `range`.
+    /// A range whose end is before its start is free wherever nothing is
+    /// busy across the gap between them.
+    pub fn free(&self, first: u8, width: u8, range: (u32, u32)) -> bool {
+        let regs = usize::from(first)..(usize::from(first) + usize::from(width));
+        regs.into_iter().all(|reg| {
+            self.busy
+                .get(reg)
+                .is_some_and(|busy| busy.iter().all(|&(lo, hi)| (hi < range.0) || (lo > range.1)))
+        })
     }
 
     /// One past the highest register ever taken.

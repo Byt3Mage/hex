@@ -1,0 +1,18 @@
+//# case: a type implements Format to choose how it shows
+//# expect: output
+//> (3, 4) <+3, +4>
+struct V { x: int, y: int }
+impl Format for V {
+    fn fmt(v: &Self, out: &mut Formatter, spec: &FormatSpec) {
+        match spec.plus {
+            false => { out.write_char('('); out.value(&v.x, *spec); out.write_str(", "); out.value(&v.y, *spec); out.write_char(')'); }
+            true => { out.write_char('<'); out.value(&v.x, *spec); out.write_str(", "); out.value(&v.y, *spec); out.write_char('>'); }
+        }
+    }
+}
+pub fn main() { let v = V { x: 3, y: 4 }; @println("{v} {v:+}"); }
+
+//# case: without Format a type cannot be shown plainly
+//# expect: error 2:47 `V` does not implement `Format`
+struct V { x: int }
+pub fn main() { let v = V { x: 1 }; @println("{v}"); }

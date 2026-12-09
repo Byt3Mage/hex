@@ -1,0 +1,23 @@
+// The sieve of Eratosthenes up to one million, in a list: indexing,
+// stores, and tight loops.
+
+const LIMIT: int = 1000000;
+
+pub fn main(): int {
+    var composite = List(bool)::with_capacity(LIMIT + 1);
+    for _ in 0..=LIMIT {
+        composite.push(false);
+    }
+    var count = 0;
+    for n in 2..=LIMIT {
+        if not composite[n] {
+            count += 1;
+            var multiple = n * n;
+            while multiple <= LIMIT {
+                composite[multiple] = true;
+                multiple += n;
+            }
+        }
+    }
+    count
+}

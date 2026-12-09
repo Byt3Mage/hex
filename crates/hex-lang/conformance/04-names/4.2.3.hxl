@@ -1,0 +1,13 @@
+//# case: super in the root module is an error
+//# expect: error 1:17 the root module has no parent for `super` to name
+pub fn main() { super::f(); }
+
+//# case: package only starts a path
+//# expect: error 2:20 `package` only starts a path
+mod m { pub fn f() {} }
+pub fn main() { m::package::m::f(); }
+
+//# case: super only starts a path
+//# expect: error 2:23 `super` only starts a path
+mod m { pub fn f() {} pub mod n {} }
+pub fn main() { m::n::super::f(); }

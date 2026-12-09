@@ -8,7 +8,7 @@
 
 use thiserror::Error;
 
-use crate::{sema::tables::traps::Trap, syntax::span::Span};
+use crate::{diagnostics::Reported, sema::tables::traps::Trap, syntax::span::Span};
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ComptimeErrorKind {
@@ -24,10 +24,13 @@ pub enum ComptimeErrorKind {
     NotAtCompileTime { what: String },
     #[error("this constant's value depends on itself")]
     ConstCycle,
-    #[error("a constant's value cannot hold a `&mut`: constants are never written")]
-    MutableInConstant,
+    #[error("a constant's value cannot hold a `&mut`, and a `{ty}` does: constants are never written")]
+    MutableInConstant { ty: String },
     #[error("compile-time evaluation reached code that cannot run")]
     Unreachable,
+    /// A description past the limits of spec 12.8, with its error.
+    #[error("{0}")]
+    PastLimit(Box<crate::sema::errors::SemaErrorKind>),
     /// A generic function called at compile time whose instance cannot be
     /// used: a `where` predicate fails, or checking it for its arguments
     /// found an error.
@@ -36,7 +39,11 @@ pub enum ComptimeErrorKind {
     /// The evaluation needed code that has errors of its own, which are
     /// reported where they are; this one is not reported again.
     #[error("compile-time evaluation needs code that has errors")]
-    Broken,
+    Broken(Reported),
+    /// A state the compiler believes cannot happen, kept with the database
+    /// as an internal error (`Db::internal_error`), which reports it.
+    #[error("internal compiler error: {what}")]
+    Internal { what: &'static str, reported: Reported },
 }
 
 /// An error and the span of the statement that was running. The span is

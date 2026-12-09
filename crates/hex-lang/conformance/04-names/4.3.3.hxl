@@ -1,0 +1,13 @@
+//# case: pub(package) is visible in the whole package
+//# expect: output
+//> 3
+mod a { pub mod b { pub(package) fn three(): int { 3 } } }
+mod c { pub fn get(): int { package::a::b::three() } }
+pub fn main() { @println("{c::get()}"); }
+
+//# case: pub(package) is not visible in another package
+//# depends: lib
+//# expect: error 1:22 `three` is private
+pub fn main() { lib::three(); }
+//# file: lib.hxl
+pub(package) fn three(): int { 3 }

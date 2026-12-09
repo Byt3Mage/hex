@@ -2,7 +2,8 @@
 //! names compare and hash as integers and every distinct name is stored
 //! once per compilation.
 
-use std::{collections::HashMap, rc::Rc};
+use crate::fx::HashMap;
+use std::rc::Rc;
 
 /// Interned string handle. Equality is identity of the interned text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

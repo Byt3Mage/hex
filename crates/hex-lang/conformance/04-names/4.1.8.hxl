@@ -1,0 +1,22 @@
+//# case: a package uses its dependencies by name
+//# depends: math
+//# expect: output
+//> 6
+pub fn main() { @println("{math::twice(3)}"); }
+//# file: math.hxl
+pub fn twice(x: int): int { x * 2 }
+
+//# case: a package without dependencies cannot name another package
+//# expect: error 1:17 cannot find `math`
+pub fn main() { math::twice(3); }
+//# file: math.hxl
+pub fn twice(x: int): int { x * 2 }
+
+//# case: every package depends on core
+//# expect: output
+//> 2
+pub fn main() {
+    var xs: core::List(int) = core::List::new();
+    xs.push(2);
+    @println("{xs[0]}");
+}

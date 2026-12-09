@@ -1,0 +1,11 @@
+//# case: block comments nest
+//# expect: output
+//> 5
+pub fn main() {
+    /* outer /* inner */ still a comment */ let x = 5;
+    @println("{x}");
+}
+
+//# case: an unclosed block comment is an error
+//# expect: error 1:17 unterminated block comment
+pub fn main() { /* /* */ }

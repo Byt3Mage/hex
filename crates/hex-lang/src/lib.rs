@@ -4,13 +4,20 @@
 //! (`sema::thir`) with their sugar expanded, and the trees are lowered to
 //! the monomorphic `mir`, the boundary to the back ends, which
 //! lay values out in memory as `layout` says. `codegen` is the hex back
-//! end: it turns a package's MIR into one hex-vm module, and `driver`
-//! compiles every package of a program and links the modules with
-//! `hex-runtime`'s. Every step is a memoized query on `db::Db`, built on
+//! end: it turns a package's MIR into one hex-vm module, in a
+//! `hex_link::Unit` with its own shape table, and `driver` compiles every
+//! package of a program into units for `hex_link` to join. Every step is a memoized query on `db::Db`, built on
 //! the small query engine in `query`. Tables keyed by ids are vectors
-//! indexed by them (`index`), and lists of nodes and ids live in arenas
-//! (`list`). Problems from every pass are reported as
-//! `diagnostics::Diagnostic`s.
+//! indexed by them (`index`), lists of nodes and ids live in arenas
+//! (`list`), sets of small numbers are bit sets (`bits`), and every hash
+//! table uses the Fx hash (`fx`). Problems from every pass are reported as
+//! `diagnostics::Diagnostic`s. Recursive passes grow the stack as a
+//! program's nesting needs (`stack`).
+//!
+//! `core`, the package every package depends on, is Hexlang source laid
+//! out as a package in `packages/` beside `src/`: `packages/core.hxl` and
+//! the modules in `packages/core/`. The compiler carries it inside itself
+//! (`db`), so paths such as `core/runtime.hxl` below are under `packages/`.
 //!
 //! The stages call upward only through `db::Db`: type checking reaches the
 //! interpreter and MIR instances, and layout reaches field types, through
@@ -47,12 +54,15 @@
 //! | a native or syscall of the runtime's own | `core/runtime.hxl` and `hex_runtime::builtins` |
 //! | a diagnostic kind | `diagnostics` |
 
+pub mod bits;
 pub mod codegen;
 pub mod comptime;
 pub mod db;
 pub mod diagnostics;
 pub mod driver;
+pub mod fx;
 pub mod index;
+pub mod lang;
 pub mod layout;
 pub mod list;
 pub mod mir;
@@ -61,4 +71,5 @@ pub mod reflect;
 pub mod resolve;
 pub mod sema;
 pub mod source;
+pub mod stack;
 pub mod syntax;

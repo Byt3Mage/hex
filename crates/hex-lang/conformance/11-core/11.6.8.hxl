@@ -1,0 +1,29 @@
+//# case: remove takes the entry out
+//# expect: output
+//> 2 null 1 ab
+pub fn main() {
+    var m: Map(int, String) = Map::new();
+    m.insert(1, String::from("ab")); m.insert(2, String::from("cd"));
+    let k = 2;
+    let gone = m.remove(&k);
+    let again = m.remove(&k);
+    let one = 1;
+    @println("{k} {again:?} {m.len()} {m[&one]}");
+    let _ = gone;
+}
+
+//# case: removal keeps the other entries findable
+//# expect: output
+//> 99 0
+pub fn main() {
+    var m: Map(int, int) = Map::new();
+    for i in 0..100 { m.insert(i, i); }
+    for i in 0..100 { if i % 2 == 0 { let _ = m.remove(&i); } }
+    var found = 0;
+    for i in 0..100 { if m.contains(&i) { found += 1; } }
+    var odd_missing = 0;
+    for i in 0..100 { if (i % 2 == 1) and not m.contains(&i) { odd_missing += 1; } }
+    let last = 99;
+    @println("{m[&last]} {odd_missing}");
+    let _ = found;
+}

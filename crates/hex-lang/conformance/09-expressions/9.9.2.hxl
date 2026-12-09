@@ -1,0 +1,10 @@
+//# case: a void shorthand builds the variant and other shorthand reads a variable
+//# expect: output
+//> 1 0
+union U { idle, count: int }
+pub fn main() { let count = 4; let a = U { idle }; let b = U { count }; @println("{@tag(b)} {@tag(a)}"); }
+
+//# case: a non-void shorthand needs a variable
+//# expect: error 2:29 no variable `count` for the shorthand field `count`; only a `void` field may be written without a value
+union U { idle, count: int }
+pub fn main() { let b = U { count }; }

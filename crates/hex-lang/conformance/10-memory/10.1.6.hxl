@@ -1,0 +1,7 @@
+//# case: every failed check traps
+//# expect: trap 3
+pub fn main() { let a = [1]; let i = 1; let x = a[i]; }
+
+//# case: unwrapping null traps
+//# expect: trap 2
+pub fn main() { let o: ?int = null; let v = o!; }

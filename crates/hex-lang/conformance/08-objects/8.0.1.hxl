@@ -1,0 +1,22 @@
+//# case: trait objects call through a vtable, closures of different types in one list
+//# expect: output
+//> circle 1 square 2
+//> 3 4
+trait Draw { fn draw(x: &Self); }
+struct Circle { r: int }
+struct Square { s: int }
+impl Draw for Circle { fn draw(x: &Self) { @print("circle {x.r} "); } }
+impl Draw for Square { fn draw(x: &Self) { @println("square {x.s}"); } }
+pub fn main() {
+    var shapes: List(&mut any(Draw)) = List::new();
+    shapes.push(@alloc(Circle { r: 1 }));
+    shapes.push(@alloc(Square { s: 2 }));
+    for s in &shapes { s.draw(); }
+    var fs: List(&mut any(fn(int): int)) = List::new();
+    let k = 1;
+    fs.push(@alloc(|x: int| x + k));
+    fs.push(@alloc(|x: int| x * 2));
+    let f = fs[0];
+    let g = fs[1];
+    @println("{(*f)(2)} {(*g)(2)}");
+}

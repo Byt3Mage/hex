@@ -1,0 +1,10 @@
+//# case: a body with a dependent comptime if is checked for each instantiation
+//# expect: output
+//> 2 0
+fn count<T>(x: &T): int { comptime if T == List(int) { x.len() } else { 0 } }
+pub fn main() { var l: List(int) = List::new(); l.push(1); l.push(1); @println("{count(&l)} {count(&1)}"); }
+
+//# case: an error in one instantiation is reported where it is, with a note at the use
+//# expect: error 1:51 no method `len` on `i64`
+fn count<T>(x: &T): int { comptime if T != bool { x.len() } else { 0 } }
+pub fn main() { let r = count(&1); }

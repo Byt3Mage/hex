@@ -1,0 +1,30 @@
+//# case: logic uses and, or and not
+//# expect: output
+//> false true true
+pub fn main() {
+    let a = true;
+    let b = false;
+    @println("{a and b} {a or b} {not b}");
+}
+
+//# case: there is no &&
+//# expect: error 1:30 there is no `&&` operator; logic is written `and`
+pub fn main() { let x = true && false; }
+
+//# case: there is no ||
+//# expect: error 1:30 there is no `||` operator; logic is written `or`
+pub fn main() { let x = true || false; }
+
+//# case: there is no prefix !
+//# expect: error 1:25 there is no prefix `!`; logic is written `not`
+pub fn main() { let x = !true; }
+
+//# case: in an operand, && is two & and || an empty closure parameter list
+//# expect: output
+//> 3 1
+pub fn main() {
+    let x = 3;
+    let r: &&int = &&x;
+    let f = || 1;
+    @println("{**r} {f()}");
+}

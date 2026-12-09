@@ -1,0 +1,44 @@
+//# case: a type that holds a Move value is Move
+//# expect: error 4:68 `h` is used after it was moved
+struct Token {}
+impl Move for Token {}
+struct Holder { t: Token }
+pub fn main() { let h = Holder { t: Token {} }; let a = h; let b = h; }
+
+//# case: an array of Move values is Move
+//# expect: error 3:66 `h` is used after it was moved
+struct Token {}
+impl Move for Token {}
+pub fn main() { let h = [Token {}, Token {}]; let a = h; let b = h; }
+
+//# case: an optional Move value is Move
+//# expect: error 3:62 `h` is used after it was moved
+struct Token {}
+impl Move for Token {}
+pub fn main() { let h: ?Token = Token {}; let a = h; let b = h; }
+
+//# case: a tuple with a Move value is Move
+//# expect: error 3:62 `h` is used after it was moved
+struct Token {}
+impl Move for Token {}
+pub fn main() { let h = .{ 1, Token {} }; let a = h; let b = h; }
+
+//# case: a union with a Move payload is Move
+//# expect: error 4:56 `h` is used after it was moved
+struct Token {}
+impl Move for Token {}
+union U { t: Token, n: int }
+pub fn main() { let h = U { n: 1 }; let a = h; let b = h; }
+
+//# case: a closure that captures a Move value is Move
+//# expect: error 3:81 `f` is used after it was moved
+struct Token {}
+impl Move for Token {}
+pub fn main() { let t = Token {}; let f = || { let u = t; }; let a = f; let b = f; }
+
+//# case: a type without Move parts is Copy
+//# expect: output
+//> 1 2
+struct Inner { a: int }
+struct Outer { i: Inner, b: [int; 1], c: ?int }
+pub fn main() { let o = Outer { i: Inner { a: 1 }, b: [2], c: null }; let p = o; @println("{o.i.a} {p.b[0]}"); }

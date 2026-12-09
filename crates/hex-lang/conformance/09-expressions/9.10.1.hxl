@@ -1,0 +1,8 @@
+//# case: opt! gives the value
+//# expect: output
+//> 3
+pub fn main() { let o: ?int = 3; @println("{o!}"); }
+
+//# case: opt! on null traps with code 2
+//# expect: trap 2
+pub fn main() { let o: ?int = null; let v = o!; }

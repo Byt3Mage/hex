@@ -1,0 +1,16 @@
+//# case: ++ joins arrays
+//# expect: output
+//> [1, 2, 3] 3
+pub fn main() { let a = [1, 2]; let b = [3]; let c = a ++ b; @println("{c:?} {c.len()}"); }
+
+//# case: ++ moves its operands
+//# expect: error 1:97 `a` is used after it was moved
+pub fn main() { let a = [List(int)::new()]; let b = [List(int)::new()]; let c = a ++ b; let d = a; }
+
+//# case: ++ applies only to arrays
+//# expect: error 1:61 `++` cannot be applied to `&[i64]` and `&[i64]`
+pub fn main() { let a = [1, 2]; let s: &[int] = &a; let c = s ++ s; }
+
+//# case: there is no ++=
+//# expect: error 1:32 there is no `++=`; write `a = a ++ b`
+pub fn main() { var a = [1]; a ++= [2]; }

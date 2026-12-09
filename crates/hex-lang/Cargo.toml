@@ -10,6 +10,7 @@ doctest = false
 thiserror = "2.0.18"
 stacker = "0.1"
 hex-vm = { workspace = true }
+hex-link = { path = "../hex-link" }
 hex-runtime = { path = "../hex-runtime" }
 
 [lints.clippy]

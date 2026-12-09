@@ -10,7 +10,7 @@
 
 use std::rc::Rc;
 
-use hex_vm::{daddr, load, mulk};
+use hex_vm::{daddr, load};
 
 use super::FnGen;
 use crate::{
@@ -118,6 +118,12 @@ impl FnGen<'_, '_> {
                     None => Loc::mem(ty, self.frame.zero, 0, Area::Static),
                 }
             }
+            // Only a broken body holds one, and `function` writes none.
+            Base::AbstractConst(ty) => {
+                self.g
+                    .internal_error("compiled code reads a constant only an instance knows");
+                Loc::mem(ty, self.frame.zero, 0, Area::Static)
+            }
         };
         let body = self.body.clone();
         for &proj in body.projs(*place) {
@@ -151,7 +157,7 @@ impl FnGen<'_, '_> {
             _ => 0,
         };
         let (reg, part) = match repr.as_ref() {
-            Repr::Parts(parts) => (parts[index].reg, parts[index].repr.clone()),
+            Repr::Parts { parts, .. } => (parts[index].reg, parts[index].repr.clone()),
             _ => (0, self.repr(ty)),
         };
         loc.part(ty, reg, offset, &part)
@@ -217,16 +223,23 @@ impl FnGen<'_, '_> {
         let stride = self.g.db.layout(elem).size;
         let index = self.read_word(index);
         let scaled = self.reg();
-        self.asm.ops(&mulk(scaled, index, stride));
+        // One-byte elements are found at the index itself.
+        let offset_reg = match stride {
+            1 => index,
+            _ => {
+                self.mul_const(scaled, index, stride);
+                scaled
+            }
+        };
         match loc.at {
             At::Mem { base, offset, area } => {
-                self.add_regs(scaled, scaled, base);
+                self.add_regs(scaled, offset_reg, base);
                 Loc::mem(elem, scaled, offset, area)
             }
             // An array with no elements has no bytes, and no index fits it:
             // the bounds check in front traps, so the element is never
             // reached, and any location stands for it.
-            At::Zero => Loc::mem(elem, scaled, 0, Area::Any),
+            At::Zero => Loc::mem(elem, offset_reg, 0, Area::Any),
             At::Regs(_) => unreachable!("an array indexed at run time lives in memory"),
         }
     }

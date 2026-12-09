@@ -1,0 +1,4 @@
+//# case: skip gives the items after the first n
+//# expect: output
+//> 3 0 123
+pub fn main() { let v = [1, 2, 3]; for x in v.iter().skip(2) { @print("{*x}"); } @print(" {v.iter().skip(5).count()} "); for x in v.iter().skip(0) { @print("{*x}"); } @println(""); }

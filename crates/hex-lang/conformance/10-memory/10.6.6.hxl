@@ -1,0 +1,6 @@
+//# case: unions are stored inline
+//# expect: output
+//> 16 true
+union U { a: int, b: u8 }
+struct S { u: U }
+pub fn main() { @println("{@sizeof(U)} {@sizeof(S) == @sizeof(U)}"); }

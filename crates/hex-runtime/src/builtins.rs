@@ -36,7 +36,7 @@ const WRITE_TAG: u64 = signature(WRITE_PARAMS, &VOID);
 
 /// Adds the runtime's own syscalls and natives to `b`.
 #[rustfmt::skip]
-pub(crate) fn install<S>(b: &mut Builder<S>) {
+pub(crate) fn install<S: Output>(b: &mut Builder<S>) {
     // `fn gc_collect()`: a full collection runs before the caller goes on.
     b.push_syscall("core::runtime::gc_collect", NO_PARAMS, &VOID, COLLECT_TAG, collect::<S>);
     // `fn write(b: &[u8])`: the bytes go to the program's output.
@@ -56,7 +56,7 @@ pub(crate) fn install<S>(b: &mut Builder<S>) {
 
 /// `gc_collect()`: finishes the running cycle, then runs a complete one, so
 /// every object unreachable now is freed.
-fn collect<S>(_: &mut S, _: &mut Output, ctx: Ctx<'_>) -> Result<Option<u64>, Trap> {
+fn collect<S>(_: &mut S, ctx: Ctx<'_>) -> Result<Option<u64>, Trap> {
     let registers: &[word] = ctx.regs;
     let mut gc = Gc::open(ctx.mem)?;
     gc.finish()?;
@@ -67,12 +67,12 @@ fn collect<S>(_: &mut S, _: &mut Output, ctx: Ctx<'_>) -> Result<Option<u64>, Tr
     Ok(None)
 }
 
-/// `write(b: &[u8])`: gives the bytes `b` names to the output.
-fn write<S>(_: &mut S, output: &mut Output, ctx: Ctx<'_>) -> Result<Option<u64>, Trap> {
+/// `write(b: &[u8])`: gives the bytes `b` names to the state's output.
+fn write<S: Output>(state: &mut S, ctx: Ctx<'_>) -> Result<Option<u64>, Trap> {
     let &[ptr, len] = ctx.args() else { return Err(Trap::Unreachable) };
     let bytes = text::range(ptr, len)
         .and_then(|range| ctx.mem.get(range))
         .ok_or(Trap::MemoryOOB)?;
-    output(bytes);
+    state.write(bytes);
     Ok(None)
 }

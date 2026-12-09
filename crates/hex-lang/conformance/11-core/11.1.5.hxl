@@ -1,0 +1,8 @@
+//# case: with_capacity makes room for exactly n
+//# expect: output
+//> 0 7 0
+pub fn main() { let v: List(int) = List::with_capacity(7); let e: List(int) = List::with_capacity(0); @println("{v.len()} {v.capacity()} {e.capacity()}"); }
+
+//# case: a negative capacity traps
+//# expect: trap 3
+pub fn main() { let n = -1; let v: List(int) = List::with_capacity(n); }

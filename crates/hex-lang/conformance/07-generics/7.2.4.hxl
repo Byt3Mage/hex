@@ -1,0 +1,10 @@
+//# case: literals take their type from inference, or int and float
+//# expect: output
+//> 1 8 2.5 8 i64 f64
+pub fn main() {
+    let a: u8 = 1;
+    let b = 1;
+    let c: f32 = 2.5;
+    let d = 2.5;
+    @println("{a} {@sizeof(@typeof(b))} {c} {@sizeof(@typeof(d))} {@typename(@typeof(b))} {@typename(@typeof(d))}");
+}

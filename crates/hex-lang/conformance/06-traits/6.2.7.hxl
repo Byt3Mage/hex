@@ -1,0 +1,28 @@
+//# case: a trait method's comptime parameters take their arguments at every kind of call
+//# expect: output
+//> 11 11 6 11 8
+trait T {
+    fn f(self: &Self, n: int, U: type): int;
+    fn g(self: &Self, n: int, comptime k: int): int { n * k }
+}
+struct S { x: int }
+impl T for S { fn f(self: &Self, n: int, U: type): int { self.x + n + @sizeof(U) } }
+fn through<X: type(T)>(x: &X): int { x.f(2, i32) + X::f(x, 0, bool) - 1 }
+pub fn main() {
+    let s = S { x: 1 };
+    @println("{s.f(2, int)} {T::f(&s, 2, int)} {s.g(2, 3)} {S::f(&s, 2, int)} {through(&s)}");
+}
+
+//# case: an impl method's comptime parameter must be at the trait's position
+//# expect: error 3:19 the generic parameters of `f` must match the trait's
+trait T { fn f(self: &Self, n: int, comptime k: int): int; }
+struct S { x: int }
+impl T for S { fn f(self: &Self, comptime k: int, n: int): int { n + k } }
+pub fn main() {}
+
+//# case: an impl method's parameter types must be the trait's
+//# expect: error 3:19 `f` must have the trait's signature `fn(&S, i64): i64`, but has `fn(&S, bool): i64`
+trait T { fn f(self: &Self, n: int): int; }
+struct S { x: int }
+impl T for S { fn f(self: &Self, n: bool): int { 0 } }
+pub fn main() {}

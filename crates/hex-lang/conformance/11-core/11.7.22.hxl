@@ -1,0 +1,13 @@
+//# case: an adapter does nothing until iterated, and asks only for what it needs
+//# expect: output
+//> 0 2
+struct Count { n: int, asked: &mut int }
+impl Iterator for Count { const Item: type = int; fn next(c: &mut Self): ?int { *c.asked += 1; c.n += 1; c.n } }
+pub fn main() {
+    var asked = 0;
+    let mapped = (Count { n: 0, asked: &mut asked }).map(|x| x * 2);
+    @print("{asked} ");
+    var it = mapped.take(2);
+    while let x! = it.next() { }
+    @println("{asked}");
+}

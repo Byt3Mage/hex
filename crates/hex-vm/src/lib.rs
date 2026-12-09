@@ -213,23 +213,6 @@ pub struct Runner<'a, B: Budget> {
     pub budget: &'a mut B,
 }
 
-impl<'a, B: Budget> Runner<'a, B> {
-    #[inline(always)]
-    fn get_reg<T: AsWord>(&self, reg: Reg) -> T {
-        T::from_word(self.registers[self.curr_frame.base + (reg as usize)])
-    }
-
-    #[inline(always)]
-    fn set_reg<T: AsWord>(&mut self, reg: Reg, v: T) {
-        self.registers[self.curr_frame.base + (reg as usize)] = T::into_word(v);
-    }
-
-    #[inline(always)]
-    fn two_reg<T: AsWord>(&self, reg_a: Reg, reg_b: Reg) -> (T, T) {
-        (self.get_reg(reg_a), self.get_reg(reg_b))
-    }
-}
-
 /// Byte range `[ptr + off, ptr + off + len)`, or `None` if any step overflows
 /// or the address does not fit in `usize`.
 #[inline(always)]
@@ -245,7 +228,7 @@ fn mem_range(ptr: word, off: word, len: usize) -> Option<Range<usize>> {
 /// the same module.
 #[inline(always)]
 pub fn run<B: Budget, H: Host>(
-    mut vm: Runner<'_, B>,
+    vm: Runner<'_, B>,
     set: ModuleSet<'_>,
     host: &mut H,
     memory: &mut [u8],
@@ -256,11 +239,49 @@ pub fn run<B: Budget, H: Host>(
     let mut instructions: &[Instruction] = module.instructions();
     let mut syscodes: &[Syscode] = set.syscodes(vm.curr_frame.module)?;
 
-    while vm.curr_frame.pc < instructions.len() {
-        // pc of the instruction being executed.
-        let here = vm.curr_frame.pc;
-        let i = instructions[here];
-        vm.curr_frame.pc += 1;
+    // The current frame's pc and register base live in locals, so they stay
+    // in machine registers. `save!` writes them back to `vm.curr_frame`
+    // before the frame is stored, replaced, or left, and `load!` reads them
+    // from a frame that became current.
+    let mut pc = vm.curr_frame.pc;
+    let mut base = vm.curr_frame.base;
+
+    loop {
+        // pc of the instruction being executed. One bounds check fetches it,
+        // and running past the end of the code is an error.
+        let here = pc;
+        let Some(&i) = instructions.get(here) else {
+            return Err(Error::PcOOB);
+        };
+        pc += 1;
+
+        macro_rules! save {
+            () => {{
+                vm.curr_frame.pc = pc;
+                vm.curr_frame.base = base;
+            }};
+        }
+
+        macro_rules! load {
+            () => {{
+                pc = vm.curr_frame.pc;
+                base = vm.curr_frame.base;
+            }};
+        }
+
+        // Register `$r` of the current frame, as a `$ty`.
+        macro_rules! get {
+            ($ty:ty, $r:expr) => {
+                <$ty as AsWord>::from_word(vm.registers[base + ($r as usize)])
+            };
+        }
+
+        // Write `$v` to register `$r` of the current frame.
+        macro_rules! set {
+            ($r:expr, $v:expr) => {{
+                vm.registers[base + ($r as usize)] = AsWord::into_word($v);
+            }};
+        }
 
         // Reload `module`, `instructions` and `syscodes` from the current
         // frame's module.
@@ -278,7 +299,8 @@ pub fn run<B: Budget, H: Host>(
         macro_rules! charge {
             () => {{
                 if !vm.budget.charge() {
-                    vm.curr_frame.pc = here;
+                    pc = here;
+                    save!();
                     return Ok(RunOutcome::OutOfBudget);
                 }
             }};
@@ -291,7 +313,7 @@ pub fn run<B: Budget, H: Host>(
                 if target <= here {
                     charge!();
                 }
-                vm.curr_frame.pc = target;
+                pc = target;
             }};
         }
 
@@ -300,9 +322,9 @@ pub fn run<B: Budget, H: Host>(
         macro_rules! cmp_branch {
             ($cond:expr) => {{
                 if $cond {
-                    jump!(instructions[vm.curr_frame.pc] as usize);
+                    jump!(instructions[pc] as usize);
                 } else {
-                    vm.curr_frame.pc += 1;
+                    pc += 1;
                 }
             }};
         }
@@ -310,9 +332,9 @@ pub fn run<B: Budget, H: Host>(
         // Load and decode a constant from the instruction stream.
         macro_rules! load_const {
             ($ty: ty) => {{
-                let lo = instructions[vm.curr_frame.pc] as u64;
-                let hi = instructions[vm.curr_frame.pc + 1] as u64;
-                vm.curr_frame.pc += 2;
+                let lo = instructions[pc] as u64;
+                let hi = instructions[pc + 1] as u64;
+                pc += 2;
                 <$ty as AsWord>::from_word((hi << 32) | lo)
             }};
         }
@@ -332,16 +354,30 @@ pub fn run<B: Budget, H: Host>(
                 let mut check_pc = here;
                 loop {
                     if let Some(h) = module.handler_for(vm.curr_frame.id, check_pc) {
-                        vm.set_reg(h.catch_reg, thrown);
-                        vm.curr_frame.pc = h.entry_pc;
+                        set!(h.catch_reg, thrown);
+                        pc = h.entry_pc;
                         break;
                     }
                     // Pop frames until a handler is found or the stack is empty.
                     // pop_frame! keeps `module` in sync with the restored frame.
                     pop_frame!(RunOutcome::Trapped(uncaught));
-                    check_pc = vm.curr_frame.pc - 1;
+                    check_pc = pc - 1;
                 }
                 continue;
+            }};
+        }
+
+        // `R[a] = R[b] op R[c]` on `$ty`, or throw the word that follows the
+        // instruction when `$op` reports an overflow.
+        macro_rules! checked {
+            ($ty:ty, $op:ident) => {{
+                let thrown = instructions[pc] as word;
+                pc += 1;
+                let (a, b) = (get!($ty, inst::b(i)), get!($ty, inst::c(i)));
+                match a.$op(b) {
+                    Some(value) => set!(inst::a(i), value),
+                    None => trap!(thrown, Trap::UncaughtThrow(thrown)),
+                }
             }};
         }
 
@@ -349,13 +385,13 @@ pub fn run<B: Budget, H: Host>(
         // sign-extension, u64 for zero-extension) and write it to R[a].
         macro_rules! mem_load {
             ($ty:ty, $ext:ty) => {{
-                let ptr = vm.get_reg::<word>(inst::b(i));
+                let ptr = get!(word, inst::b(i));
                 let off = inst::c(i) as word;
                 match mem_range(ptr, off, size_of::<$ty>()).and_then(|r| memory.get(r)) {
                     Some(slice) => {
                         let mut bytes = [0u8; size_of::<$ty>()];
                         bytes.copy_from_slice(slice);
-                        vm.set_reg(inst::a(i), (<$ty>::from_le_bytes(bytes) as $ext) as word);
+                        set!(inst::a(i), (<$ty>::from_le_bytes(bytes) as $ext) as word);
                     }
                     None => trap!(Trap::MemoryOOB),
                 }
@@ -365,11 +401,11 @@ pub fn run<B: Budget, H: Host>(
         // Truncate R[a] to `$ty` and store it to `[R[b] + c]`.
         macro_rules! mem_store {
             ($ty:ty) => {{
-                let ptr = vm.get_reg::<word>(inst::b(i));
+                let ptr = get!(word, inst::b(i));
                 let off = inst::c(i) as word;
                 match mem_range(ptr, off, size_of::<$ty>()).and_then(|r| memory.get_mut(r)) {
                     Some(slice) => {
-                        let val = vm.get_reg::<word>(inst::a(i)) as $ty;
+                        let val = get!(word, inst::a(i)) as $ty;
                         slice.copy_from_slice(&<$ty>::to_le_bytes(val));
                     }
                     None => trap!(Trap::MemoryOOB),
@@ -383,9 +419,11 @@ pub fn run<B: Budget, H: Host>(
                 if *vm.frame_top >= vm.frames.len() {
                     trap!(Trap::StackOverflow);
                 }
+                save!();
                 vm.frames[*vm.frame_top] = *vm.curr_frame;
                 *vm.frame_top += 1;
                 *vm.curr_frame = $frame;
+                load!();
             }};
         }
 
@@ -394,11 +432,13 @@ pub fn run<B: Budget, H: Host>(
         macro_rules! pop_frame {
             ($outcome:expr) => {{
                 if *vm.frame_top == 0 {
+                    save!();
                     return Ok($outcome);
                 }
                 let from = vm.curr_frame.module;
                 *vm.frame_top -= 1;
                 *vm.curr_frame = vm.frames[*vm.frame_top];
+                load!();
                 if vm.curr_frame.module != from {
                     sync_module!();
                 }
@@ -444,8 +484,8 @@ pub fn run<B: Budget, H: Host>(
             ($mid:expr, $id:expr) => {{
                 charge!();
                 let (callee_mod, callee_id, func) = resolve!($mid, $id);
-                let base = vm.curr_frame.base + (inst::a(i) as usize);
-                if (base + callee_need!(func)) > vm.registers.len() {
+                let callee_base = base + (inst::a(i) as usize);
+                if (callee_base + callee_need!(func)) > vm.registers.len() {
                     trap!(Trap::StackOverflow);
                 }
 
@@ -454,7 +494,7 @@ pub fn run<B: Budget, H: Host>(
                         let from = vm.curr_frame.module;
                         push_frame!(Frame {
                             pc: entry_pc,
-                            base,
+                            base: callee_base,
                             id: callee_id,
                             module: callee_mod
                         });
@@ -462,10 +502,12 @@ pub fn run<B: Budget, H: Host>(
                             sync_module!();
                         }
                     }
-                    FnType::Native { ptr } => match ptr(Ctx::new(vm.registers, memory, base, func.narg, func.nret)) {
-                        Flow::Continue => {}
-                        Flow::Trap(f) => trap!(f),
-                    },
+                    FnType::Native { ptr } => {
+                        match ptr(Ctx::new(vm.registers, memory, callee_base, func.narg, func.nret)) {
+                            Flow::Continue => {}
+                            Flow::Trap(f) => trap!(f),
+                        }
+                    }
                     FnType::Extern { .. } => {
                         return Err(Error::ExternTarget { module: callee_mod, function: callee_id });
                     }
@@ -474,7 +516,6 @@ pub fn run<B: Budget, H: Host>(
             ($mid:expr, $id:expr, tail) => {{
                 charge!();
                 let (callee_mod, callee_id, func) = resolve!($mid, $id);
-                let base = vm.curr_frame.base;
                 let src = base + (inst::a(i) as usize);
                 let narg = func.narg as usize;
                 let len = vm.registers.len();
@@ -486,7 +527,7 @@ pub fn run<B: Budget, H: Host>(
                 match func.ty {
                     FnType::Hxvm { entry_pc } => {
                         let from = vm.curr_frame.module;
-                        vm.curr_frame.pc = entry_pc;
+                        pc = entry_pc;
                         vm.curr_frame.id = callee_id;
                         vm.curr_frame.module = callee_mod;
                         if callee_mod != from {
@@ -506,325 +547,334 @@ pub fn run<B: Budget, H: Host>(
 
         match inst::op(i) {
             // Moves
-            Opcode::COPY => vm.set_reg(inst::a(i), vm.get_reg::<word>(inst::b(i))),
-            Opcode::LOADI => vm.set_reg(inst::a(i), inst::bx_imm(i)),
+            Opcode::COPY => set!(inst::a(i), get!(word, inst::b(i))),
+            Opcode::LOADI => set!(inst::a(i), inst::bx_imm(i)),
             Opcode::LOADW => {
                 let k = load_const!(word);
-                vm.set_reg(inst::a(i), k);
+                set!(inst::a(i), k);
             }
 
             // Unary operations
-            Opcode::INOT => vm.set_reg(inst::a(i), !vm.get_reg::<u64>(inst::b(i))),
-            Opcode::BNOT => vm.set_reg(inst::a(i), !vm.get_reg::<bool>(inst::b(i))),
-            Opcode::INEG => vm.set_reg(inst::a(i), vm.get_reg::<i64>(inst::b(i)).wrapping_neg()),
-            Opcode::FNEG => vm.set_reg(inst::a(i), -vm.get_reg::<f64>(inst::b(i))),
+            Opcode::INOT => set!(inst::a(i), !get!(u64, inst::b(i))),
+            Opcode::BNOT => set!(inst::a(i), !get!(bool, inst::b(i))),
+            Opcode::INEG => set!(inst::a(i), get!(i64, inst::b(i)).wrapping_neg()),
+            Opcode::FNEG => set!(inst::a(i), -get!(f64, inst::b(i))),
 
             // Conversions. Float -> int uses Rust `as`: saturating, NaN -> 0.
-            Opcode::ITOF => vm.set_reg(inst::a(i), vm.get_reg::<i64>(inst::b(i)) as f64),
-            Opcode::UTOF => vm.set_reg(inst::a(i), vm.get_reg::<u64>(inst::b(i)) as f64),
-            Opcode::FTOI => vm.set_reg(inst::a(i), vm.get_reg::<f64>(inst::b(i)) as i64),
-            Opcode::FTOU => vm.set_reg(inst::a(i), vm.get_reg::<f64>(inst::b(i)) as u64),
-            Opcode::F32TOF64 => vm.set_reg(inst::a(i), f32::from_bits(vm.get_reg::<u32>(inst::b(i))) as f64),
-            Opcode::F64TOF32 => vm.set_reg(inst::a(i), (vm.get_reg::<f64>(inst::b(i)) as f32).to_bits()),
-            Opcode::SEXT8 => vm.set_reg(inst::a(i), (vm.get_reg::<u64>(inst::b(i)) as i8) as i64),
-            Opcode::SEXT16 => vm.set_reg(inst::a(i), (vm.get_reg::<u64>(inst::b(i)) as i16) as i64),
-            Opcode::SEXT32 => vm.set_reg(inst::a(i), (vm.get_reg::<u64>(inst::b(i)) as i32) as i64),
+            Opcode::ITOF => set!(inst::a(i), get!(i64, inst::b(i)) as f64),
+            Opcode::UTOF => set!(inst::a(i), get!(u64, inst::b(i)) as f64),
+            Opcode::FTOI => set!(inst::a(i), get!(f64, inst::b(i)) as i64),
+            Opcode::FTOU => set!(inst::a(i), get!(f64, inst::b(i)) as u64),
+            Opcode::F32TOF64 => set!(inst::a(i), f32::from_bits(get!(u32, inst::b(i))) as f64),
+            Opcode::F64TOF32 => set!(inst::a(i), (get!(f64, inst::b(i)) as f32).to_bits()),
+            Opcode::SEXT8 => set!(inst::a(i), (get!(u64, inst::b(i)) as i8) as i64),
+            Opcode::SEXT16 => set!(inst::a(i), (get!(u64, inst::b(i)) as i16) as i64),
+            Opcode::SEXT32 => set!(inst::a(i), (get!(u64, inst::b(i)) as i32) as i64),
 
             // Signed/unsigned integer arithmetic
             Opcode::ADD => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a.wrapping_add(b));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a.wrapping_add(b));
             }
             Opcode::SUB => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a.wrapping_sub(b));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a.wrapping_sub(b));
             }
             Opcode::MUL => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a.wrapping_mul(b));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a.wrapping_mul(b));
             }
             Opcode::ADDI => {
-                let a = vm.get_reg::<u64>(inst::b(i));
-                vm.set_reg(inst::a(i), a.wrapping_add(inst::imm8(i) as u64));
+                let a = get!(u64, inst::b(i));
+                set!(inst::a(i), a.wrapping_add(inst::imm8(i) as u64));
             }
             Opcode::SUBI => {
-                let a = vm.get_reg::<u64>(inst::b(i));
-                vm.set_reg(inst::a(i), a.wrapping_sub(inst::imm8(i) as u64));
+                let a = get!(u64, inst::b(i));
+                set!(inst::a(i), a.wrapping_sub(inst::imm8(i) as u64));
             }
             Opcode::MULI => {
-                let a = vm.get_reg::<u64>(inst::b(i));
-                vm.set_reg(inst::a(i), a.wrapping_mul(inst::imm8(i) as u64));
+                let a = get!(u64, inst::b(i));
+                set!(inst::a(i), a.wrapping_mul(inst::imm8(i) as u64));
             }
 
+            // Checked arithmetic: the word after the instruction is thrown,
+            // as THROW throws, when the result leaves the 64-bit range.
+            Opcode::ADDO => checked!(i64, checked_add),
+            Opcode::SUBO => checked!(i64, checked_sub),
+            Opcode::MULO => checked!(i64, checked_mul),
+            Opcode::UADDO => checked!(u64, checked_add),
+            Opcode::USUBO => checked!(u64, checked_sub),
+            Opcode::UMULO => checked!(u64, checked_mul),
+
             Opcode::ADDK => {
-                let a = vm.get_reg::<u64>(inst::b(i));
+                let a = get!(u64, inst::b(i));
                 let b = load_const!(u64);
-                vm.set_reg(inst::a(i), a.wrapping_add(b));
+                set!(inst::a(i), a.wrapping_add(b));
             }
             Opcode::SUBK => {
-                let a = vm.get_reg::<u64>(inst::b(i));
+                let a = get!(u64, inst::b(i));
                 let b = load_const!(u64);
-                vm.set_reg(inst::a(i), a.wrapping_sub(b));
+                set!(inst::a(i), a.wrapping_sub(b));
             }
             Opcode::MULK => {
-                let a = vm.get_reg::<u64>(inst::b(i));
+                let a = get!(u64, inst::b(i));
                 let b = load_const!(u64);
-                vm.set_reg(inst::a(i), a.wrapping_mul(b));
+                set!(inst::a(i), a.wrapping_mul(b));
             }
 
             Opcode::FADDK => {
-                let a = vm.get_reg::<f64>(inst::b(i));
+                let a = get!(f64, inst::b(i));
                 let b = load_const!(f64);
-                vm.set_reg(inst::a(i), a + b);
+                set!(inst::a(i), a + b);
             }
             Opcode::FSUBK => {
-                let a = vm.get_reg::<f64>(inst::b(i));
+                let a = get!(f64, inst::b(i));
                 let b = load_const!(f64);
-                vm.set_reg(inst::a(i), a - b);
+                set!(inst::a(i), a - b);
             }
             Opcode::FMULK => {
-                let a = vm.get_reg::<f64>(inst::b(i));
+                let a = get!(f64, inst::b(i));
                 let b = load_const!(f64);
-                vm.set_reg(inst::a(i), a * b);
+                set!(inst::a(i), a * b);
             }
             Opcode::FDIVK => {
-                let a = vm.get_reg::<f64>(inst::b(i));
+                let a = get!(f64, inst::b(i));
                 let b = load_const!(f64);
-                vm.set_reg(inst::a(i), a / b);
+                set!(inst::a(i), a / b);
             }
 
             // Signed integer division: only a zero divisor traps.
             // i64::MIN / -1 wraps to i64::MIN and i64::MIN % -1 is 0.
             Opcode::SDIV => {
-                let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(i64, inst::b(i)), get!(i64, inst::c(i)));
                 if b == 0 {
                     trap!(Trap::DivisionByZero);
                 }
-                vm.set_reg(inst::a(i), a.wrapping_div(b));
+                set!(inst::a(i), a.wrapping_div(b));
             }
             Opcode::SREM => {
-                let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(i64, inst::b(i)), get!(i64, inst::c(i)));
                 if b == 0 {
                     trap!(Trap::DivisionByZero);
                 }
-                vm.set_reg(inst::a(i), a.wrapping_rem(b));
+                set!(inst::a(i), a.wrapping_rem(b));
             }
 
             // Unsigned integer division
             Opcode::UDIV => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
                 match a.checked_div(b) {
-                    Some(v) => vm.set_reg(inst::a(i), v),
+                    Some(v) => set!(inst::a(i), v),
                     None => trap!(Trap::DivisionByZero),
                 }
             }
             Opcode::UREM => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
                 match a.checked_rem(b) {
-                    Some(v) => vm.set_reg(inst::a(i), v),
+                    Some(v) => set!(inst::a(i), v),
                     None => trap!(Trap::DivisionByZero),
                 }
             }
 
             // Bitwise
             Opcode::AND => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a & b);
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a & b);
             }
             Opcode::OR => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a | b);
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a | b);
             }
             Opcode::XOR => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a ^ b);
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a ^ b);
             }
             Opcode::SHL => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a.wrapping_shl(b as u32));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a.wrapping_shl(b as u32));
             }
             Opcode::LSHR => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a.wrapping_shr(b as u32));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a.wrapping_shr(b as u32));
             }
             Opcode::ASHR => {
-                let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a.wrapping_shr(b as u32));
+                let (a, b) = (get!(i64, inst::b(i)), get!(i64, inst::c(i)));
+                set!(inst::a(i), a.wrapping_shr(b as u32));
             }
 
             // Floating point arithmetic
             Opcode::FADD => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a + b);
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
+                set!(inst::a(i), a + b);
             }
             Opcode::FSUB => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a - b);
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
+                set!(inst::a(i), a - b);
             }
             Opcode::FMUL => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a * b);
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
+                set!(inst::a(i), a * b);
             }
             Opcode::FDIV => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a / b);
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
+                set!(inst::a(i), a / b);
             }
             Opcode::FREM => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a % b);
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
+                set!(inst::a(i), a % b);
             }
 
             Opcode::EQ => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a == b);
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a == b);
             }
             Opcode::NE => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a != b);
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a != b);
             }
 
             Opcode::SGT => {
-                let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a > b);
+                let (a, b) = (get!(i64, inst::b(i)), get!(i64, inst::c(i)));
+                set!(inst::a(i), a > b);
             }
             Opcode::SLT => {
-                let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a < b);
+                let (a, b) = (get!(i64, inst::b(i)), get!(i64, inst::c(i)));
+                set!(inst::a(i), a < b);
             }
             Opcode::SGE => {
-                let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a >= b);
+                let (a, b) = (get!(i64, inst::b(i)), get!(i64, inst::c(i)));
+                set!(inst::a(i), a >= b);
             }
             Opcode::SLE => {
-                let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a <= b);
+                let (a, b) = (get!(i64, inst::b(i)), get!(i64, inst::c(i)));
+                set!(inst::a(i), a <= b);
             }
 
             Opcode::UGT => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a > b);
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a > b);
             }
             Opcode::ULT => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a < b);
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a < b);
             }
             Opcode::UGE => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a >= b);
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a >= b);
             }
             Opcode::ULE => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a <= b);
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
+                set!(inst::a(i), a <= b);
             }
 
             Opcode::FEQ => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a == b);
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
+                set!(inst::a(i), a == b);
             }
             Opcode::FNE => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a != b);
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
+                set!(inst::a(i), a != b);
             }
             Opcode::FGT => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a > b);
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
+                set!(inst::a(i), a > b);
             }
             Opcode::FLT => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a < b);
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
+                set!(inst::a(i), a < b);
             }
             Opcode::FGE => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a >= b);
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
+                set!(inst::a(i), a >= b);
             }
             Opcode::FLE => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
-                vm.set_reg(inst::a(i), a <= b);
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
+                set!(inst::a(i), a <= b);
             }
 
             // Jumps. Backward jumps charge budget.
             Opcode::JMP => jump!(inst::ax(i) as usize),
             Opcode::JMP_T => {
-                if vm.get_reg::<bool>(inst::a(i)) {
+                if get!(bool, inst::a(i)) {
                     jump!(inst::bx(i) as usize);
                 }
             }
             Opcode::JMP_F => {
-                if !vm.get_reg::<bool>(inst::a(i)) {
+                if !get!(bool, inst::a(i)) {
                     jump!(inst::bx(i) as usize);
                 }
             }
             Opcode::JEQ => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
                 cmp_branch!(a == b);
             }
             Opcode::JNE => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
                 cmp_branch!(a != b);
             }
             Opcode::JSLT => {
-                let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(i64, inst::b(i)), get!(i64, inst::c(i)));
                 cmp_branch!(a < b);
             }
             Opcode::JSGT => {
-                let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(i64, inst::b(i)), get!(i64, inst::c(i)));
                 cmp_branch!(a > b);
             }
             Opcode::JSLE => {
-                let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(i64, inst::b(i)), get!(i64, inst::c(i)));
                 cmp_branch!(a <= b);
             }
             Opcode::JSGE => {
-                let (a, b) = vm.two_reg::<i64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(i64, inst::b(i)), get!(i64, inst::c(i)));
                 cmp_branch!(a >= b);
             }
             Opcode::JULT => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
                 cmp_branch!(a < b);
             }
             Opcode::JUGT => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
                 cmp_branch!(a > b);
             }
             Opcode::JULE => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
                 cmp_branch!(a <= b);
             }
             Opcode::JUGE => {
-                let (a, b) = vm.two_reg::<u64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(u64, inst::b(i)), get!(u64, inst::c(i)));
                 cmp_branch!(a >= b);
             }
             Opcode::JFEQ => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
                 cmp_branch!(a == b);
             }
             Opcode::JFNE => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
                 cmp_branch!(a != b);
             }
             Opcode::JFLT => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
                 cmp_branch!(a < b);
             }
             Opcode::JFGT => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
                 cmp_branch!(a > b);
             }
             Opcode::JFLE => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
                 cmp_branch!(a <= b);
             }
             Opcode::JFGE => {
-                let (a, b) = vm.two_reg::<f64>(inst::b(i), inst::c(i));
+                let (a, b) = (get!(f64, inst::b(i)), get!(f64, inst::c(i)));
                 cmp_branch!(a >= b);
             }
 
             // Jump table: pc points at the default target word; case k is at pc + 1 + k.
             Opcode::JTABLE => {
-                let idx = vm.get_reg::<u64>(inst::a(i));
+                let idx = get!(u64, inst::a(i));
                 let count = inst::bx(i) as u64;
                 let slot = if idx < count { (idx as usize) + 1 } else { 0 };
-                match instructions.get(vm.curr_frame.pc + slot) {
+                match instructions.get(pc + slot) {
                     Some(&target) => jump!(target as usize),
                     None => return Err(Error::PcOOB),
                 }
@@ -847,9 +897,9 @@ pub fn run<B: Budget, H: Host>(
             // Bulk memory: a = dst ptr, b = src ptr / fill byte, c = length (all registers).
             // Both ranges are bounds-checked in full before any byte is written.
             Opcode::MCOPY => {
-                let dst = vm.get_reg::<word>(inst::a(i));
-                let src = vm.get_reg::<word>(inst::b(i));
-                let len = vm.get_reg::<word>(inst::c(i));
+                let dst = get!(word, inst::a(i));
+                let src = get!(word, inst::b(i));
+                let len = get!(word, inst::c(i));
                 let ranges = usize::try_from(len)
                     .ok()
                     .and_then(|len| Some((mem_range(src, 0, len)?, mem_range(dst, 0, len)?)));
@@ -861,9 +911,9 @@ pub fn run<B: Budget, H: Host>(
                 }
             }
             Opcode::MFILL => {
-                let dst = vm.get_reg::<word>(inst::a(i));
-                let val = vm.get_reg::<word>(inst::b(i)) as u8;
-                let len = vm.get_reg::<word>(inst::c(i));
+                let dst = get!(word, inst::a(i));
+                let val = get!(word, inst::b(i)) as u8;
+                let len = get!(word, inst::c(i));
                 match usize::try_from(len)
                     .ok()
                     .and_then(|len| mem_range(dst, 0, len))
@@ -873,13 +923,13 @@ pub fn run<B: Budget, H: Host>(
                     None => trap!(Trap::MemoryOOB),
                 }
             }
-            Opcode::MSIZE => vm.set_reg(inst::a(i), memory.len() as word),
+            Opcode::MSIZE => set!(inst::a(i), memory.len() as word),
 
             Opcode::DADDR => {
-                let offset = instructions[vm.curr_frame.pc] as word;
-                vm.curr_frame.pc += 1;
-                let base = set.data_base(vm.curr_frame.module)?;
-                vm.set_reg(inst::a(i), base + offset);
+                let offset = instructions[pc] as word;
+                pc += 1;
+                let data = set.data_base(vm.curr_frame.module)?;
+                set!(inst::a(i), data + offset);
             }
 
             // Calls. Every call charges budget. CALL/TCALL name a function of the
@@ -887,11 +937,11 @@ pub fn run<B: Budget, H: Host>(
             Opcode::CALL => call!(vm.curr_frame.module, inst::bx(i) as FunctionId),
             Opcode::TCALL => call!(vm.curr_frame.module, inst::bx(i) as FunctionId, tail),
             Opcode::CALLR => {
-                let (mid, fid) = unpack_fn_ref(vm.get_reg::<word>(inst::b(i)));
+                let (mid, fid) = unpack_fn_ref(get!(word, inst::b(i)));
                 call!(mid, fid)
             }
             Opcode::TCALLR => {
-                let (mid, fid) = unpack_fn_ref(vm.get_reg::<word>(inst::b(i)));
+                let (mid, fid) = unpack_fn_ref(get!(word, inst::b(i)));
                 call!(mid, fid, tail)
             }
 
@@ -900,16 +950,19 @@ pub fn run<B: Budget, H: Host>(
             // instruction, with the host having written its returns.
             Opcode::SYSCALL => {
                 charge!();
-                let index = instructions[vm.curr_frame.pc] as usize;
-                vm.curr_frame.pc += 1;
+                let index = instructions[pc] as usize;
+                pc += 1;
                 let (narg, nret) = (inst::b(i), inst::c(i));
-                let base = vm.curr_frame.base + (inst::a(i) as usize);
-                if (base + (narg.max(nret) as usize)) > vm.registers.len() {
+                let window = base + (inst::a(i) as usize);
+                if (window + (narg.max(nret) as usize)) > vm.registers.len() {
                     trap!(Trap::StackOverflow);
                 }
-                match host.syscall(syscodes[index], Ctx::new(vm.registers, memory, base, narg, nret))? {
+                match host.syscall(syscodes[index], Ctx::new(vm.registers, memory, window, narg, nret))? {
                     Flow::Continue => {}
-                    Flow::Suspend(v) => return Ok(RunOutcome::Suspended(v)),
+                    Flow::Suspend(v) => {
+                        save!();
+                        return Ok(RunOutcome::Suspended(v));
+                    }
                     Flow::Trap(f) => trap!(f),
                 }
             }
@@ -918,22 +971,24 @@ pub fn run<B: Budget, H: Host>(
             // always names the defining module.
             Opcode::FREF => {
                 let (mid, fid, _) = resolve!(vm.curr_frame.module, inst::bx(i) as FunctionId);
-                vm.set_reg(inst::a(i), pack_fn_ref(mid, fid));
+                set!(inst::a(i), pack_fn_ref(mid, fid));
             }
 
             // Terminators
             Opcode::RET => pop_frame!(RunOutcome::Completed),
             Opcode::THROW => {
-                let thrown = vm.get_reg::<word>(inst::a(i));
+                let thrown = get!(word, inst::a(i));
                 trap!(thrown, Trap::UncaughtThrow(thrown))
             }
             Opcode::UNREACHABLE => trap!(Trap::Unreachable),
-            Opcode::HALT => return Ok(RunOutcome::Completed),
+            Opcode::HALT => {
+                save!();
+                return Ok(RunOutcome::Completed);
+            }
 
             op => return Err(Error::UnknownOp(op)),
         }
     }
-    Err(Error::PcOOB)
 }
 
 #[inline]

@@ -1,9 +1,10 @@
 //! Running bodies: one call at a time, statement by statement. Each call
 //! gets a fresh object per local, sized by the local's layout; arguments
 //! are written into `_1` to `_n`, and the result is read from `_0` at
-//! `return`. Locals are never freed: a reference to one may be kept past
-//! its call, as escape analysis allows at run time, and the step limit
-//! bounds how much one evaluation can allocate.
+//! `return`. A local whose address is taken is kept after its call, since
+//! a reference to it may outlive the call; every other local's object is
+//! made over for a later call's local. The step limit and `MEMORY_LIMIT`
+//! bound how much one evaluation can allocate.
 
 use std::rc::Rc;
 
@@ -18,7 +19,7 @@ use crate::{
     mir::{
         InstanceId,
         body::{BlockId, Body},
-        instance::{self, Instance, Item},
+        instance::{self, Item},
         operand::Operand,
         place::{Base, Proj},
         stmt::{Rvalue, Stmt, Terminator},
@@ -43,15 +44,12 @@ pub(super) struct Plan {
 }
 
 impl Frame {
-    /// The address of local `index`.
-    pub fn local(&self, index: usize) -> Address {
-        Address::new(self.locals[index], 0)
+    /// The address of local `index`, or `None` when the body has no such
+    /// local, which `mir::verify` rules out.
+    pub fn local(&self, index: usize) -> Option<Address> {
+        self.locals.get(index).map(|&object| Address::new(object, 0))
     }
 }
-
-/// The stack left below which a call grows the stack, and by how much.
-const STACK_RED_ZONE: usize = 256 << 10;
-const STACK_GROWTH: usize = 4 << 20;
 
 impl Machine<'_> {
     /// Runs `instance` with `args` and gives the bytes of its result.
@@ -59,7 +57,7 @@ impl Machine<'_> {
         if let Some(result) = self.foreign(instance, &args) {
             return result;
         }
-        self.refuse_unchecked(instance)?;
+        let plan = self.plan(instance)?;
         if self.depth == self.depth_limit {
             return self.fail(ComptimeErrorKind::DepthLimit { limit: self.depth_limit });
         }
@@ -67,7 +65,7 @@ impl Machine<'_> {
         // Each call the program nests is a Rust call here, so the stack is
         // grown as it runs low: `depth_limit` calls fit whatever stack the
         // compiler was started on, a test thread's 2 MiB included.
-        let result = stacker::maybe_grow(STACK_RED_ZONE, STACK_GROWTH, || self.run_body(instance, args));
+        let result = crate::stack::deep(|| self.run_body(instance, &plan, args));
         self.depth -= 1;
         result
     }
@@ -102,46 +100,40 @@ impl Machine<'_> {
     /// fails for its own arguments (`instance::check`) is refused with
     /// the first of its problems, since nothing else reports it.
     fn refuse_unchecked(&mut self, instance: InstanceId) -> Result<(), ComptimeError> {
-        if self.runnable.contains(&instance) {
-            return Ok(());
-        }
         let data = self.db.instances.get(instance);
         let Some(owner) = data.owner() else { return Ok(()) };
         match data.item {
             // Checked on its own, apart from the body that holds it, which
             // may be the one being checked.
             Item::Comptime(key) => {
-                if self.db.typed_comptime(key).has_errors() {
-                    return self.fail(ComptimeErrorKind::Broken);
+                let typed = self.db.typed_comptime(key);
+                if let Some(reported) = self.db.body_errors(&typed) {
+                    return self.fail(ComptimeErrorKind::Broken(reported));
                 }
                 if self.db.is_active(QueryFrame::TypedInstance(instance)) {
                     return self.fail(ComptimeErrorKind::ConstCycle);
                 }
             }
             _ => {
-                let checked = match data.item {
-                    Item::Closure(_) => self
-                        .db
-                        .instances
-                        .intern(Instance { item: Item::Def(owner), args: data.args }),
-                    _ => instance,
-                };
+                let checked = self.db.instances.intern(data.holder());
                 let active = self.db.is_active(QueryFrame::TypedBody(owner))
                     || self.db.is_active(QueryFrame::TypedInstance(checked))
                     || self.db.is_active(QueryFrame::MirBody(instance));
                 if active {
                     return self.fail(ComptimeErrorKind::ConstCycle);
                 }
-                let unresolved = !self.db.resolve_def(owner).diagnostics.is_empty();
-                let broken = unresolved
-                    || match self.db.def(owner).kind {
-                        DefKind::Fn => {
-                            !self.db.fn_sig(owner).diagnostics.is_empty() || self.db.typed_body(owner).has_errors()
-                        }
-                        _ => self.db.typed_body(owner).has_errors(),
-                    };
-                if broken {
-                    return self.fail(ComptimeErrorKind::Broken);
+                let resolved = self.db.resolve_def(owner);
+                let mut broken = self.db.reported_in(&resolved.diagnostics);
+                if broken.is_none() && self.db.def(owner).kind == DefKind::Fn {
+                    let sig = self.db.fn_sig(owner);
+                    broken = self.db.reported_in(&sig.diagnostics);
+                }
+                if broken.is_none() {
+                    let body = self.db.typed_body(owner);
+                    broken = self.db.body_errors(&body);
+                }
+                if let Some(reported) = broken {
+                    return self.fail(ComptimeErrorKind::Broken(reported));
                 }
             }
         }
@@ -157,19 +149,24 @@ impl Machine<'_> {
                 };
                 self.fail(ComptimeErrorKind::BadInstance { instance: shown, reason })
             }
-            None => {
-                self.runnable.insert(instance);
-                Ok(())
-            }
+            None => Ok(()),
         }
     }
 
-    /// The plan of `instance`'s calls, made at its first.
-    fn plan(&mut self, instance: InstanceId) -> Rc<Plan> {
+    /// The plan of `instance`'s calls, made at its first once its body is
+    /// checked (`refuse_unchecked`) and move-checked (`Db::checked_body`):
+    /// no other body runs.
+    fn plan(&mut self, instance: InstanceId) -> Result<Rc<Plan>, ComptimeError> {
         if let Some(plan) = self.plans.get(&instance) {
-            return plan.clone();
+            return Ok(plan.clone());
         }
-        let body = self.db.mir_body(instance);
+        self.refuse_unchecked(instance)?;
+        // Its move errors, or the internal error that broke it, are kept
+        // with the database, which reports them.
+        let body = match self.db.checked_body(instance) {
+            Ok(body) => body,
+            Err(unchecked) => return self.fail(ComptimeErrorKind::Broken(unchecked.reported)),
+        };
         let sizes = body.locals.iter().map(|decl| self.size(decl.ty)).collect();
         // A local's address is taken only by `&` and `&x[a..b]` on a place
         // held in it, rather than reached through a reference.
@@ -188,41 +185,63 @@ impl Machine<'_> {
         }
         let plan = Rc::new(Plan { body, sizes, kept });
         self.plans.insert(instance, plan.clone());
-        plan
+        Ok(plan)
     }
 
-    fn run_body(&mut self, instance: InstanceId, args: Vec<Vec<u8>>) -> Result<Vec<u8>, ComptimeError> {
-        let plan = self.plan(instance);
-        let file = match self.db.instances.get(instance).item {
-            Item::Comptime(key) => Some(self.db.def(key.owner).file),
-            _ => self.db.instances.get(instance).owner().map(|def| self.db.def(def).file),
+    fn run_body(&mut self, instance: InstanceId, plan: &Plan, args: Vec<Vec<u8>>) -> Result<Vec<u8>, ComptimeError> {
+        let owner = match self.db.instances.get(instance).item {
+            Item::Comptime(key) => Some(key.owner),
+            _ => self.db.instances.get(instance).owner(),
         };
-        let locals = (plan.body.locals.iter().zip(&plan.sizes))
-            .map(|(decl, &size)| self.memory.alloc(size, ObjectKind::Local, ObjectTy::Value(decl.ty)))
-            .collect();
-        let frame = Frame { body: plan.body.clone(), locals };
-        for (index, arg) in args.iter().enumerate() {
-            let at = frame.local(index + 1);
-            self.memory.write(at, arg);
+        let file = owner.map(|def| self.db.def(def).file);
+        let in_core = owner.is_some_and(|def| self.db.def(def).package == self.db.core_package());
+        // A call whose locals do not fit traps, as running out of memory
+        // does at run time.
+        let mut locals = Vec::with_capacity(plan.body.locals.len());
+        for (decl, &size) in plan.body.locals.iter().zip(&plan.sizes) {
+            locals.push(self.alloc(size, ObjectKind::Local, ObjectTy::Value(decl.ty))?);
         }
-        let saved = self.at;
+        let frame = Frame { body: plan.body.clone(), locals: locals.into() };
+        // `mir::verify` checked that `_1` to `_n` are the arguments, and
+        // the caller passed one value of each parameter's type.
+        if args.len() != plan.body.arg_count {
+            return self.verified(None);
+        }
+        for (index, arg) in args.iter().enumerate() {
+            let Some(at) = frame.local(index + 1) else { return self.verified(None) };
+            self.write(at, arg)?;
+        }
+        let saved = (self.at, self.in_core, self.user_at);
+        self.in_core = in_core;
         let mut block = BlockId::ENTRY;
         loop {
-            let data = &frame.body.blocks[block.index()];
+            // `mir::verify` checked that every jump names a block, and that
+            // each block is finished.
+            let Some(data) = frame.body.blocks.get(block.index()) else { return self.verified(None) };
+            let Some(term) = data.term.as_ref() else { return self.verified(None) };
             for (stmt, &span) in data.stmts.iter().zip(&data.spans) {
                 self.at = (file, span);
+                if !in_core {
+                    self.user_at = self.at;
+                }
                 self.step()?;
                 self.stmt(&frame, stmt)?;
             }
             self.at = (file, data.term_span);
+            if !in_core {
+                self.user_at = self.at;
+            }
             self.step()?;
-            match self.terminator(&frame, data.terminator())? {
+            match self.terminator(&frame, term)? {
                 Some(next) => block = next,
                 None => break,
             }
         }
-        self.at = saved;
-        let result = self.memory.read(frame.local(0), plan.sizes[0]).to_vec();
+        (self.at, self.in_core, self.user_at) = saved;
+        let (Some(result_at), Some(&result_size)) = (frame.local(0), plan.sizes.first()) else {
+            return self.verified(None);
+        };
+        let result = self.read(result_at, result_size)?;
         // A local whose address does not outlive the call is never read
         // again, so its object is made over for a later call's local.
         for (&local, &kept) in frame.locals.iter().zip(&plan.kept) {
@@ -245,11 +264,10 @@ impl Machine<'_> {
     fn stmt(&mut self, frame: &Frame, stmt: &Stmt) -> Result<(), ComptimeError> {
         match stmt {
             Stmt::Assign(dest, rvalue) => {
-                let ty = self.place_ty(frame, dest);
+                let ty = self.place_ty(frame, dest)?;
                 let bytes = self.rvalue(frame, rvalue, ty)?;
                 let at = self.place(frame, dest)?;
-                self.memory.write(at.addr, &bytes);
-                Ok(())
+                self.write(at.addr, &bytes)
             }
             Stmt::Check { cond, expected, trap } => match self.bool(frame, cond)? == *expected {
                 true => Ok(()),
@@ -280,8 +298,9 @@ impl Machine<'_> {
         }
     }
 
-    /// An operand of type `bool`.
+    /// An operand of type `bool`, which `mir::verify` checked it is.
     fn bool(&mut self, frame: &Frame, operand: &Operand) -> Result<bool, ComptimeError> {
-        Ok(self.operand(frame, operand)?[0] != 0)
+        let byte = self.operand(frame, operand)?.first().copied();
+        Ok(self.verified(byte)? != 0)
     }
 }

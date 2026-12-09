@@ -1,0 +1,17 @@
+//# case: any behind a reference, with or without traits
+//# expect: output
+//> 3
+trait Three { fn three(s: &Self): int; }
+struct S {}
+impl Three for S { fn three(s: &Self): int { 3 } }
+pub fn main() {
+    let s = S {};
+    let a: &any = &s;
+    let t: &any(Three) = &s;
+    @println("{t.three()}");
+}
+
+//# case: any is unsized
+//# expect: error 1:9 `any` has no size, so it cannot be held by value
+fn f(a: any) {}
+pub fn main() {}

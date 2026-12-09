@@ -1,0 +1,36 @@
+//# case: a transparent constant is substituted, in generic code too
+//# expect: output
+//> 1 2
+const Counts(K: type): type = Map(K, int);
+fn total<K: type(Eq, Hash)>(m: &Counts(K)): int { m.len() }
+fn plain<K: type(Eq, Hash)>(m: &HashMap(K, int, DefaultHasher)): int { m.len() }
+pub fn main() {
+    var a: Counts(bool) = Map::new();
+    a.insert(true, 1);
+    var b: Map(int, int) = Counts::new();
+    b.insert(1, 1);
+    b.insert(2, 2);
+    @println("{total(&a)} {plain(&b)}");
+}
+
+//# case: an impl head written through a transparent constant must still be simple
+//# expect: error 3:15 the type of an impl must be a type constructor applied to distinct parameters of the impl
+trait K { fn k(x: &Self): int; }
+const Ints(V: type): type = Map(int, V);
+impl<V> K for Ints(V) { fn k(x: &Self): int { 0 } }
+pub fn main() {}
+
+//# case: an impl head through a transparent constant that comes out simple
+//# expect: output
+//> 0
+trait K { fn k(x: &Self): int; }
+const Same(T: type): type = List(T);
+impl<T> K for Same(T) { fn k(x: &Self): int { x.len() } }
+pub fn main() { let l: List(int) = List::new(); @println("{l.k()}"); }
+
+//# case: a constant declared with a bound is transparent too
+//# expect: output
+//> 3
+const W(T: type): type(Copy) = int;
+fn add<T>(a: W(T), b: W(T)): int { a + b }
+pub fn main() { @println("{add<bool>(1, 2)}"); }

@@ -1,0 +1,19 @@
+//# case: six entries fit the first eight slots, and a seventh doubles them
+//# expect: output
+//> 50 50 7
+pub fn main() {
+    var m: Map(int, int) = Map::new();
+    for i in 0..6 { m.insert(i, i); }
+    let k = 0;
+    let r = &mut m[&k];
+    *r = 50;
+    let before = m[&k];
+    m.insert(6, 6);
+    *r = 99;
+    @println("{before} {m[&k]} {m.len()}");
+}
+
+//# case: a map allocates nothing before its first insert
+//# expect: output
+//> 0 {}
+pub fn main() { let m: Map(String, int) = Map::new(); @println("{m.len()} {m:?}"); }

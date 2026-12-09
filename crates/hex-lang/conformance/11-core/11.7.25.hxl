@@ -1,0 +1,8 @@
+//# case: chain gives the items, then the other's
+//# expect: output
+//> 1234
+pub fn main() { let a = [1, 2]; let b = [3, 4]; for x in a.iter().chain(b.iter()) { @print("{*x}"); } @println(""); }
+
+//# case: the other's items must be of the same type
+//# expect: error 1:55 `Chained(SliceIter(i64), SliceIter(bool))` does not implement `Iterator`
+pub fn main() { let a = [1]; let b = [true]; for x in a.iter().chain(b.iter()) { } }

@@ -1,0 +1,22 @@
+//# case: comptime if checks and lowers only the branch taken
+//# expect: output
+//> 2 small big
+fn label<T>(): &str { comptime if @sizeof(T) <= 4 { "small" } else if @sizeof(T) <= 8 { "big" } else { "huge" } }
+pub fn main() {
+    let n = comptime if true { 2 } else { 1 + true };
+    @println("{n} {label<u8>()} {label<int>()}");
+}
+
+//# case: a dependent comptime if without a context is void
+//# expect: output
+//> done
+fn side<T>(x: &T) { comptime if T == int { let a = 1; } }
+pub fn main() { side(&1); side(&true); @println("done"); }
+
+//# case: comptime if takes a bool
+//# expect: error 1:29 expected `bool`, found `{integer}`
+pub fn main() { comptime if 1 { } }
+
+//# case: comptime if does not take let
+//# expect: error 1:43 `comptime if` takes a `bool` condition, not `let`
+pub fn main() { let o: ?int = 1; comptime if let v! = o { } }

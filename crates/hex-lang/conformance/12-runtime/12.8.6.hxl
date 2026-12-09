@@ -1,0 +1,10 @@
+//# case: which NaN a float operation gives depends on the machine
+//# expect: output
+//> true true
+pub fn main() {
+    let zero = 0.0;
+    let bits = (zero / zero).to_bits();
+    let known = (bits == 0xfff8000000000000) or (bits == 0x7ff8000000000000);
+    let nan = zero / zero;
+    @println("{known} {nan != nan}");
+}

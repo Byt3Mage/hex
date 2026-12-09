@@ -1,0 +1,5 @@
+//# case: never coerces to any type
+//# expect: output
+//> 3
+fn pick(c: bool): int { let v: int = if c { 3 } else { return 0 }; v }
+pub fn main() { @println("{pick(true)}"); }

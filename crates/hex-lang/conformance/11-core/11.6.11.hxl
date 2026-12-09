@@ -1,0 +1,15 @@
+//# case: keys and values follow iter's order
+//# expect: output
+//> true 6 600
+pub fn main() {
+    var m: Map(int, int) = Map::new();
+    m.insert(1, 100); m.insert(2, 200); m.insert(3, 300);
+    var ks: List(int) = List::new(); var es: List(int) = List::new();
+    for k in m.keys() { ks.push(*k); }
+    for e in m.iter() { es.push(*e.0); }
+    var same = ks.len() == es.len();
+    for i in 0..ks.len() { same = same and (ks[i] == es[i]); }
+    var ksum = 0; for k in m.keys() { ksum += *k; }
+    var vsum = 0; for v in m.values() { vsum += *v; }
+    @println("{same} {ksum} {vsum}");
+}

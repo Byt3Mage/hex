@@ -44,12 +44,13 @@ mod ops;
 mod patterns;
 mod primary;
 
-use std::collections::HashMap;
+use crate::fx::HashMap;
 
 use thiserror::Error;
 
 use super::{
     ast::*,
+    lexer::{LexOutput, LitValue},
     span::Span,
     symbol::{Interner, Symbol},
     token::{Token, TokenKind},
@@ -60,8 +61,6 @@ use crate::tt;
 pub enum ParseErrorKind {
     #[error("expected {expected}, found {found}")]
     Expected { expected: &'static str, found: TokenKind },
-    #[error("integer literal is too large")]
-    IntTooLarge,
     #[error("invalid tuple field index")]
     InvalidFieldIndex,
     #[error("comparison operators cannot be chained; use parentheses")]
@@ -76,6 +75,22 @@ pub enum ParseErrorKind {
     UnderscoreExpr,
     #[error("return types are written `: R`, not `-> R`")]
     ArrowReturnType,
+    #[error("only blocks can be `unsafe`; there are no unsafe functions, traits or impls")]
+    UnsafeItem,
+    #[error("the value of a `let ... else` cannot end in `}}`; put it in parentheses")]
+    LetElseBrace,
+    #[error("there is no postfix `?`; propagate with `try e`")]
+    PostfixQuestion,
+    #[error("only `while`, `for` and `loop` take labels")]
+    LabelNotOnLoop,
+    #[error("there is no `++=`; write `a = a ++ b`")]
+    ConcatAssign,
+    #[error("a counted range is not a pattern; write `lo..hi` or `lo..=hi`")]
+    CountedRangePattern,
+    #[error("there is no prefix `!`; logic is written `not`")]
+    BangNot,
+    #[error("there is no {symbol} operator; logic is written {word}")]
+    SymbolLogic { symbol: TokenKind, word: TokenKind },
     #[error("a doc comment must come before an item, field or variant")]
     MisplacedDocComment,
     #[error("`let` and `var` are statements; module-level data uses `const`, and there are no mutable globals")]
@@ -103,11 +118,14 @@ pub enum ParseErrorKind {
     #[error("a `{{}}` in a format string needs an expression")]
     EmptyFormatPiece,
     #[error(
-        "invalid format spec; a spec is `[[fill]align][+][#][0][width][.precision][kind]`, where the kind is one of `?`, `x`, `X`, `b`, `o` and `e`"
+        "invalid format spec; a spec is `[[fill]align][+][#][0][width][.precision][kind]`, where the kind is one of `?`, `x`, `X`, `b`, `o`, and `e`"
     )]
     InvalidFormatSpec,
     #[error("{0}")]
     InFormatPiece(crate::syntax::lexer::LexErrorKind),
+    /// A state the parser believes cannot happen (see `diagnostics`).
+    #[error("internal compiler error: {what}")]
+    Internal { what: &'static str },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -123,10 +141,10 @@ pub struct ParseOutput {
     pub errors: Vec<ParseError>,
 }
 
-/// Parses one file. `tokens` must come from `lexer::tokenize(src)`; lexer
+/// Parses one file. `lexed` must come from `lexer::tokenize(src)`; lexer
 /// errors are not repeated here, and `Error` tokens parse as error nodes.
-pub fn parse(src: &str, tokens: &[Token], interner: &mut Interner) -> ParseOutput {
-    let mut parser = Parser::new(src, tokens, interner);
+pub fn parse(src: &str, lexed: LexOutput, interner: &mut Interner) -> ParseOutput {
+    let mut parser = Parser::new(src, &lexed.tokens, lexed.literals, interner);
     let root = parser.items(false);
     parser.ast.root = root;
     parser.report_unused_docs();
@@ -178,6 +196,8 @@ struct Parser<'a> {
     src: &'a str,
     /// The lexer's tokens without doc comments, ending in exactly one `Eof`.
     tokens: Vec<Token>,
+    /// The value of each literal token, by the offset it starts at.
+    literals: HashMap<u32, LitValue>,
     docs: Vec<DocGroup>,
     /// Maps a token index to the doc group directly before it.
     doc_at: HashMap<usize, usize>,
@@ -199,10 +219,10 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str, raw: &[Token], interner: &'a mut Interner) -> Self {
+    fn new(src: &'a str, raw: &[Token], literals: HashMap<u32, LitValue>, interner: &'a mut Interner) -> Self {
         let mut tokens = Vec::with_capacity(raw.len() + 1);
         let mut docs = Vec::new();
-        let mut doc_at = HashMap::new();
+        let mut doc_at = HashMap::default();
         let mut pending: Vec<Span> = Vec::new();
         for token in raw {
             if token.kind == tt![doc_comment] {
@@ -224,6 +244,7 @@ impl<'a> Parser<'a> {
         Self {
             src,
             tokens,
+            literals,
             docs,
             doc_at,
             doc_log: Vec::new(),
@@ -291,6 +312,33 @@ impl<'a> Parser<'a> {
 
     fn at_gt(&self) -> bool {
         matches!(self.peek(), tt![>] | tt![>>] | tt![>=] | tt![>>=])
+    }
+
+    /// Consumes the first `&` of a `&&`, leaving the second as the current
+    /// token.
+    fn split_amp(&mut self) {
+        let token = self.token();
+        if let Some((first, rest)) = token.split_first_amp() {
+            self.split_log.push((self.pos, token));
+            self.tokens[self.pos] = rest;
+            self.last_end = first.span.end;
+        }
+    }
+
+    /// Whether the cursor is at the logic word `word`, consuming it. The
+    /// symbol other languages use for it, `symbol`, is reported and read as
+    /// the word, so the rest still checks.
+    fn advance_logic(&mut self, word: TokenKind, symbol: TokenKind) -> bool {
+        if self.advance_if(word) {
+            return true;
+        }
+        if !self.at(symbol) {
+            return false;
+        }
+        let span = self.token().span;
+        self.error(ParseErrorKind::SymbolLogic { symbol, word }, span);
+        self.advance();
+        true
     }
 
     /// Consumes one `>`, splitting it off `>>`, `>=` or `>>=` if needed.

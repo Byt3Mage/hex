@@ -1,0 +1,11 @@
+//# case: slices and arrays are iterated by reference, shared or not
+//# expect: output
+//> 6 5 [20, 30]
+pub fn main() {
+    let arr = [1, 2, 3]; var t = 0; for x in &arr { t += *x; }
+    var m = [1, 2]; for x in &mut m { *x += 1; }
+    var s = 0; for x in m.iter() { s += *x; }
+    let sl: &mut [int] = &mut m;
+    var it = sl.iter_mut(); while let x! = it.next() { *x *= 10; }
+    @println("{t} {s} {m:?}");
+}

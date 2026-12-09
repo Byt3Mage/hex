@@ -82,8 +82,13 @@ impl Parser<'_> {
         match self.peek() {
             tt![ident] => AttrArg::Name(self.ident()),
             tt![int_lit] | tt![float_lit] | tt![str_lit] | tt![char_lit] | tt![true] | tt![false] | tt![null] => {
-                let (lit, span) = self.literal_value();
-                AttrArg::Lit { lit, span }
+                let start = self.start();
+                match self.literal_value() {
+                    Some((lit, span)) => AttrArg::Lit { lit, span },
+                    // An internal error is reported; the argument stands
+                    // for it.
+                    None => AttrArg::Name(Ident { name: self.missing, span: Span::new(start, start) }),
+                }
             }
             _ => {
                 self.error_expected("attribute argument");
@@ -108,6 +113,12 @@ impl Parser<'_> {
         let attrs = self.attrs();
         let docs = self.ast.finish(docs_at);
         let vis = self.visibility();
+        // `unsafe fn` and `unsafe impl` do not exist: reported, and the item
+        // is parsed without it.
+        if self.at(tt![unsafe]) && matches!(self.nth(1), tt![fn] | tt![impl] | tt![trait]) {
+            let span = self.advance().span;
+            self.error(ParseErrorKind::UnsafeItem, span);
+        }
         let member = matches!(ctx, ItemContext::Trait | ItemContext::Impl);
         let kind = match dispatch::rule(&ITEMS, self.peek()) {
             Some(rule) if rule.member || !member => (rule.parse)(self),
@@ -201,7 +212,7 @@ impl Parser<'_> {
     }
 
     pub(super) fn pat_has_var(&self, pat: PatId) -> bool {
-        match &self.ast[pat].kind {
+        crate::stack::deep(|| match &self.ast[pat].kind {
             PatKind::Bind { mutable, .. } => *mutable,
             PatKind::Struct { fields, .. } => self.ast.list(*fields).iter().any(|field| match field {
                 FieldPat::Named { pat, .. } | FieldPat::Positional(pat) => self.pat_has_var(*pat),
@@ -214,7 +225,7 @@ impl Parser<'_> {
             | PatKind::Range { .. }
             | PatKind::EnumVariant(_)
             | PatKind::Error => false,
-        }
+        })
     }
 
     /// ```text
@@ -261,17 +272,26 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// where_clause = 'where' expr_ns { ',' expr_ns } .
+    /// where_clause = 'where' where_item { ',' where_item } .
+    /// where_item   = expr_ns [ ':' range_expr_ns ] .
     /// ```
     ///
-    /// `where A is B, C is D` before a `{` or `;`.
+    /// `where A is B, C: D` before a `{` or `;`. `C: D` states the type of
+    /// the associated type `C`, and is kept as an `is` test marked as a
+    /// fact.
     pub(super) fn where_clause(&mut self) -> List<ExprId> {
         if !self.advance_if(tt![where]) {
             return List::default();
         }
         let at = self.ast.begin::<ExprId>();
         loop {
-            let pred = self.expr_r(Restrictions::NO_STRUCT);
+            let start = self.start();
+            let mut pred = self.expr_r(Restrictions::NO_STRUCT);
+            if self.advance_if(tt![:]) {
+                let rhs = self.range_expr(Restrictions::NO_STRUCT);
+                let kind = ExprKind::Is { lhs: pred, rhs, fact: true };
+                pred = self.new_expr(kind, self.span_from(start));
+            }
             self.ast.push(pred);
             if !self.advance_if(tt![,]) || self.at(tt!['{']) || self.at(tt![;]) {
                 break;

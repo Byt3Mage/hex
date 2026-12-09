@@ -3,14 +3,19 @@ use hex_vm::{
     copy, jeq, jmp, jne, load, loadi, loadw, ret, store, subi, syscall, throw, word,
 };
 
+use hex_link::Shape;
+
 use crate::{
-    Config, Error, Runtime,
-    gc::{self, ShapeTable},
-    library::{Builder, Context, Libraries, Library, Reply},
+    Config, Error, Output, Runtime, gc,
+    library::{Binder, Builder, Context, Libraries, Library, Reply, Source},
     syscall_fn,
     types::signature,
     vm::Trap,
 };
+
+/// The tests' state is a counter their syscalls add to; their programs
+/// print nothing, so output is discarded.
+impl Output for i64 {}
 
 const ALLOC: Instruction = 1;
 
@@ -138,12 +143,27 @@ fn functions() -> [Function; 2] {
     ]
 }
 
+/// The shape id of a node in `node_shapes`.
+const NODE: i64 = 1;
+
+/// The program shapes of the collector tests: a node of two words, the
+/// first a pointer to the next node, as shape `NODE`.
+fn node_shapes() -> [Shape; 2] {
+    [
+        Shape::Leaf,
+        Shape::Struct {
+            size: 16,
+            pointers: Box::new([0]),
+            unions: Box::new([]),
+            arrays: Box::new([]),
+        },
+    ]
+}
+
 #[test]
 fn collections_reclaim_memory_under_churn() {
-    let mut shapes = ShapeTable::new();
-    let node = shapes.add_struct(16, &[0], &[]);
-
-    let code = churn(200_000, node.0 as i64);
+    let shapes = node_shapes();
+    let code = churn(200_000, NODE);
     let functions = functions();
     let raw = RawModule {
         name: "churn",
@@ -170,12 +190,11 @@ fn collections_reclaim_memory_under_churn() {
     assert!(stats.used < (200_000 * 16), "used {} bytes", stats.used);
 }
 
+// rule: 10.4.8
 #[test]
 fn shadow_stack_keeps_objects_alive() {
-    let mut shapes = ShapeTable::new();
-    let node = shapes.add_struct(16, &[0], &[]);
-
-    let code = stack_root(node.0 as i64);
+    let shapes = node_shapes();
+    let code = stack_root(NODE);
     let functions = functions();
     let raw = RawModule {
         name: "stack",
@@ -207,9 +226,10 @@ fn shadow_stack_keeps_objects_alive() {
 struct Counter;
 
 impl Library<i64> for Counter {
-    fn install(b: &mut Builder<i64>) {
-        b.package("test", &[])
-            .syscall("test::add", syscall_fn!(add_to))
+    const PACKAGE: Source = Source { name: "test", files: &[] };
+
+    fn bind(b: &mut Binder<i64>) {
+        b.syscall("test::add", syscall_fn!(add_to))
             .syscall("test::wait", syscall_fn!(wait));
     }
 }
@@ -223,6 +243,7 @@ fn wait(cx: &mut Context<i64>) -> Result<Reply<i64>, Trap> {
     Ok(Reply::Suspend(*cx.state as u64))
 }
 
+// rule: 10.1.4, 10.8.1, 12.3.9
 #[test]
 fn library_syscalls_run_suspend_and_resume() {
     let libraries = Builder::new().with::<Counter>().build().unwrap();
@@ -268,7 +289,7 @@ fn library_syscalls_run_suspend_and_resume() {
     let module = Module::verify_alloc(raw).unwrap();
     let set = ModuleSetBuf::link(vec![module], &libraries, gc::RESERVED as word).unwrap();
     let config = Config { memory_size: 1 << 20, ..Config::default() };
-    let mut runtime = Runtime::new(set.view(), config, &ShapeTable::new(), &libraries).unwrap();
+    let mut runtime = Runtime::new(set.view(), config, &[], &libraries).unwrap();
 
     let mut count = 10;
     assert!(matches!(
@@ -281,26 +302,28 @@ fn library_syscalls_run_suspend_and_resume() {
     assert!(matches!(runtime.resume(&mut count, 1i64), Err(Error::NotSuspended)));
 }
 
+// rule: 12.3.10, 12.4.1
 #[test]
 fn library_paths_are_their_own() {
     struct Clash;
     impl Library<i64> for Clash {
-        fn install(b: &mut Builder<i64>) {
-            b.package("clash", &[]).syscall("clash::add", syscall_fn!(add_to));
-            b.package("test", &[]);
-        }
+        const PACKAGE: Source = Source { name: "test", files: &[] };
+
+        fn bind(_: &mut Binder<i64>) {}
     }
     struct Outside;
     impl Library<i64> for Outside {
-        fn install(b: &mut Builder<i64>) {
-            b.package("outside", &[]).syscall("core::add", syscall_fn!(add_to));
+        const PACKAGE: Source = Source { name: "outside", files: &[] };
+
+        fn bind(b: &mut Binder<i64>) {
+            b.syscall("core::add", syscall_fn!(add_to));
         }
     }
     struct Reserved;
     impl Library<i64> for Reserved {
-        fn install(b: &mut Builder<i64>) {
-            b.package("core", &[]);
-        }
+        const PACKAGE: Source = Source { name: "core", files: &[] };
+
+        fn bind(_: &mut Binder<i64>) {}
     }
     use crate::library::LibraryError;
     let error = |libraries: Result<Libraries<i64>, LibraryError>| libraries.err();
@@ -316,6 +339,29 @@ fn library_paths_are_their_own() {
         error(Builder::new().with::<Reserved>().build()),
         Some(LibraryError::ReservedPackage("core"))
     );
+    struct Native;
+    impl Library<i64> for Native {
+        const PACKAGE: Source = Source { name: "native", files: &[] };
+
+        fn bind(_: &mut Binder<i64>) {}
+    }
+    assert_eq!(
+        error(Builder::new().with::<Native>().build()),
+        Some(LibraryError::ReservedPackage("native"))
+    );
+    struct Twice;
+    impl Library<i64> for Twice {
+        const PACKAGE: Source = Source { name: "twice", files: &[] };
+
+        fn bind(b: &mut Binder<i64>) {
+            b.syscall("twice::add", syscall_fn!(add_to))
+                .syscall("twice::add", syscall_fn!(add_to));
+        }
+    }
+    assert_eq!(
+        error(Builder::new().with::<Twice>().build()),
+        Some(LibraryError::DuplicatePath("twice::add"))
+    );
 
     // The runtime's own syscalls come first, and libraries' follow in order.
     use hex_vm::Syscalls;
@@ -327,6 +373,7 @@ fn library_paths_are_their_own() {
     assert_ne!(libraries.fingerprint(), Libraries::<i64>::default().fingerprint());
 }
 
+// rule: 12.4.1
 #[test]
 fn a_set_runs_only_under_the_libraries_it_was_linked_against() {
     let libraries = Builder::new().with::<Counter>().build().unwrap();
@@ -354,13 +401,14 @@ fn a_set_runs_only_under_the_libraries_it_was_linked_against() {
     let config = Config { memory_size: 1 << 20, ..Config::default() };
     let other = Libraries::<i64>::default();
     assert!(matches!(
-        Runtime::new(set.view(), config.clone(), &ShapeTable::new(), &other),
+        Runtime::new(set.view(), config.clone(), &[], &other),
         Err(Error::LibrariesMismatch)
     ));
     let rebuilt = Builder::new().with::<Counter>().build().unwrap();
-    assert!(Runtime::new(set.view(), config, &ShapeTable::new(), &rebuilt).is_ok());
+    assert!(Runtime::new(set.view(), config, &[], &rebuilt).is_ok());
 }
 
+// rule: 12.3.12, 12.3.18
 #[test]
 fn resources_are_plain_and_their_own() {
     use crate::{
@@ -393,27 +441,34 @@ fn resources_are_plain_and_their_own() {
 
     struct Good;
     impl Library<i64> for Good {
-        fn install(b: &mut Builder<i64>) {
-            b.package("res", &[]).resource(finalizer_fn!(drop_handle));
+        const PACKAGE: Source = Source { name: "res", files: &[] };
+
+        fn bind(b: &mut Binder<i64>) {
+            b.resource(finalizer_fn!(drop_handle));
         }
     }
     struct Holding;
     impl Library<i64> for Holding {
-        fn install(b: &mut Builder<i64>) {
-            b.package("res", &[]).resource(finalizer_fn!(drop_named));
+        const PACKAGE: Source = Source { name: "res", files: &[] };
+
+        fn bind(b: &mut Binder<i64>) {
+            b.resource(finalizer_fn!(drop_named));
         }
     }
     struct Outside;
     impl Library<i64> for Outside {
-        fn install(b: &mut Builder<i64>) {
-            b.package("res", &[]).resource(finalizer_fn!(drop_elsewhere));
+        const PACKAGE: Source = Source { name: "res", files: &[] };
+
+        fn bind(b: &mut Binder<i64>) {
+            b.resource(finalizer_fn!(drop_elsewhere));
         }
     }
     struct Twice;
     impl Library<i64> for Twice {
-        fn install(b: &mut Builder<i64>) {
-            b.package("res", &[])
-                .resource(finalizer_fn!(drop_handle))
+        const PACKAGE: Source = Source { name: "res", files: &[] };
+
+        fn bind(b: &mut Binder<i64>) {
+            b.resource(finalizer_fn!(drop_handle))
                 .resource(finalizer_fn!(drop_handle));
         }
     }
@@ -422,7 +477,10 @@ fn resources_are_plain_and_their_own() {
         .with::<Good>()
         .build()
         .expect("`Handle` is plain data of its package");
-    assert_eq!(libraries.resources().collect::<Vec<_>>(), ["res::Handle"]);
+    assert_eq!(
+        hex_link::Bindings::resources(&libraries).collect::<Vec<_>>(),
+        ["res::Handle"]
+    );
     assert_eq!(
         error(Builder::new().with::<Holding>().build()),
         Some(LibraryError::ResourceHoldsAddresses("res::Named"))

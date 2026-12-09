@@ -1,0 +1,11 @@
+//# case: a type without Move is Copy for a bound
+//# expect: output
+//> 1
+struct P { a: int }
+fn copy_of<T: type(Copy)>(x: &T): T { *x }
+pub fn main() { let p = P { a: 1 }; let q = copy_of(&p); @println("{q.a}"); }
+
+//# case: a type with Move is not Copy for a bound
+//# expect: error 2:57 `List(i64)` does not implement `Copy`
+fn copy_of<T: type(Copy)>(x: &T): T { *x }
+pub fn main() { let l: List(int) = List::new(); let q = copy_of(&l); }

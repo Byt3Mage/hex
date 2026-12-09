@@ -1,0 +1,5 @@
+//# case: print and println give void, and format a new String
+//# expect: output
+//> ab
+//> 3
+pub fn main() { let v: void = @print("a"); let w: void = @println("b"); let s: String = @format("{1 + 2}"); @println("{s}"); let _ = v; let _ = w; }

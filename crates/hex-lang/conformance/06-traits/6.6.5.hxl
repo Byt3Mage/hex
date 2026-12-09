@@ -1,0 +1,29 @@
+//# case: the trait's arguments select among impls
+//# expect: output
+//> 3 8
+struct V { n: f32 }
+impl Mul(f32) for V { const Output: type = V; fn mul(a: Self, b: f32): V { V { n: a.n * b } } }
+impl Mul(V) for V { const Output: type = V; fn mul(a: Self, b: V): V { V { n: a.n * b.n } } }
+pub fn main() {
+    let a = V { n: 1.5 } * 2.0;
+    let b = V { n: 2.0 } * V { n: 4.0 };
+    @println("{a.n} {b.n}");
+}
+
+//# case: inference settles the arguments
+//# expect: output
+//> 5 true
+trait Conv(T: type) { fn conv(x: &Self): T; }
+struct S { n: int }
+impl Conv(int) for S { fn conv(x: &Self): int { x.n } }
+impl Conv(bool) for S { fn conv(x: &Self): bool { x.n > 0 } }
+fn want_int(x: int): int { x }
+pub fn main() { let s = S { n: 5 }; let a = want_int(s.conv()); let b: bool = s.conv(); @println("{a} {b}"); }
+
+//# case: arguments that never become known leave more than one impl
+//# expect: error 5:45 cannot infer a type here; add a type annotation
+trait Conv(T: type) { fn conv(x: &Self): T; }
+struct S { n: int }
+impl Conv(int) for S { fn conv(x: &Self): int { x.n } }
+impl Conv(bool) for S { fn conv(x: &Self): bool { x.n > 0 } }
+pub fn main() { let s = S { n: 5 }; let a = s.conv(); }

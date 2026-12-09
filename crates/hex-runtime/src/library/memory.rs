@@ -25,7 +25,7 @@ use super::{
     shapes,
 };
 use crate::{
-    ABORT_INVALID, ABORT_NO_SHAPE, ABORT_OOM,
+    ABORT_INVALID, ABORT_NO_SHAPE, OUT_OF_MEMORY,
     gc::{self, Gc, RES_PAYLOAD},
     types::{
         EMPTY_BUFFER, HexList, HexString, HexType, HexValues, Ref, RefMut, Slice, SliceMut, Str, Visit, span, span_mut,
@@ -148,7 +148,7 @@ impl<'c> Memory<'c> {
 
     /// A new open resource whose payload is `payload` and whose cost, what it holds outside
     /// the heap, is `cost` (spec 12.3). Its library must have registered `P` with
-    /// `PackageBuilder::resource`.
+    /// `Binder::resource`.
     pub fn alloc_resource<P: Resource>(
         &mut self,
         payload: P,
@@ -235,7 +235,7 @@ impl<'c> Memory<'c> {
         mark.result?;
         gc.finish()?;
         match alloc(&mut gc)? {
-            0 => Err(Trap::Abort(ABORT_OOM)),
+            0 => Err(OUT_OF_MEMORY),
             obj => Ok(obj),
         }
     }

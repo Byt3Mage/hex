@@ -1,0 +1,11 @@
+//# case: an index out of bounds is code 3
+//# expect: trap 3
+pub fn main() { let a = [1, 2, 3]; let i = 3; let x = a[i]; }
+
+//# case: a range out of bounds is code 3
+//# expect: trap 3
+pub fn main() { let a = [1, 2, 3]; let hi = 4; let s = &a[1..hi]; }
+
+//# case: a negative count is code 3
+//# expect: trap 3
+pub fn main() { let n = -1; let v: List(int) = List::filled(n, 0); }

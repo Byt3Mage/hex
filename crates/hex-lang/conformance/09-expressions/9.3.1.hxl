@@ -1,0 +1,12 @@
+//# case: as is the only numeric conversion
+//# expect: output
+//> 3
+pub fn main() { let a: i32 = 1; let b: i64 = 2; let c = (a as i64) + b; @println("{c}"); }
+
+//# case: no implicit conversion between numeric types
+//# expect: error 1:57 `i32` does not implement `Add(i64)`
+pub fn main() { let a: i32 = 1; let b: i64 = 2; let c = a + b; }
+
+//# case: no implicit conversion on assignment
+//# expect: error 1:46 expected `i64`, found `i32`
+pub fn main() { let a: i32 = 1; let b: i64 = a; }

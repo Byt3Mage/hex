@@ -1,0 +1,13 @@
+//# case: parameters are patterns, and a return type needs a block
+//# expect: output
+//> 3 5
+struct P { a: int, b: int }
+pub fn main() {
+    let sum = |P { a, b }: P| a + b;
+    let g = |a: int, b: int|: int { a + b };
+    @println("{sum(P { a: 1, b: 2 })} {g(2, 3)}");
+}
+
+//# case: a return type without a block body
+//# expect: error 1:39 a closure with a return type needs a block body
+pub fn main() { let g = |a: int|: int a; }

@@ -1,0 +1,4 @@
+//# case: a reference outlives a move and reads the old bytes
+//# expect: output
+//> 1 1
+pub fn main() { var l: List(int) = List::new(); l.push(1); let r = &l; let m = l; @println("{r.len()} {m.len()}"); }
