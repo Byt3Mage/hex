@@ -307,6 +307,16 @@ fn methods_and_generics() {
             "`f` uses itself with ever larger arguments from here: it is nested in itself more than 512 times, past hex's limit"
         ]
     );
+    // A chain goes on through the comparisons the compiler writes itself, as
+    // for `?T`: growth through them is stopped too. Found in the audit.
+    assert_eq!(
+        errors(
+            "struct W(T: type) { v: T } impl<T: type(Eq)> Eq for W(T) { fn eq(a: &Self, b: &Self): bool { let x: ?W(W(T)) = null; x == x } } fn g(): int { let a = W(int) { v: 1 }; if a == a { 1 } else { 0 } }"
+        ),
+        [
+            "`eq` uses itself with ever larger types from here: its types nest more than 64 levels deeper than at this use, past hex's limit"
+        ]
+    );
     // The limit is on growth, not on the types written: a deep type written
     // out is passed to generic code as any other.
     let deep = "?".repeat(70);

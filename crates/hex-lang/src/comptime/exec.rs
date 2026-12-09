@@ -215,10 +215,9 @@ impl Machine<'_> {
         self.in_core = in_core;
         let mut block = BlockId::ENTRY;
         loop {
-            // `mir::verify` checked that every jump names a block, and that
-            // each block is finished.
+            // `mir::verify` checked that every jump names a block.
             let Some(data) = frame.body.blocks.get(block.index()) else { return self.verified(None) };
-            let Some(term) = data.term.as_ref() else { return self.verified(None) };
+            let term = &data.term;
             for (stmt, &span) in data.stmts.iter().zip(&data.spans) {
                 self.at = (file, span);
                 if !in_core {

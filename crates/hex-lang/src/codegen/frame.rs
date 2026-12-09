@@ -24,12 +24,13 @@ use hex_vm::abi::align_to;
 use super::{
     abi::{Abi, Pass},
     liveness::{self, Positions, Registers},
-    repr::{Repr, Reprs},
+    repr::{Form, Repr, Reprs},
 };
 use crate::{
     db::Db,
+    diagnostics::{Diagnostic, Reported},
     mir::{
-        Base, Body, Local, Operand, Proj, Rvalue, Stmt,
+        Base, Body, Local, Operand, Place, Proj, Rvalue, Stmt,
         escape::{self, Home},
         types,
     },
@@ -63,27 +64,49 @@ pub struct Frame {
     pub zero: u8,
     /// Holds the shadow-stack pointer for the whole function.
     pub sp: u8,
-    /// The first register free for scratch values.
-    pub first_scratch: u8,
+    /// The first register free for scratch values: 256 when none is.
+    pub first_scratch: u32,
     /// Bytes of shadow stack the `Stack` slots take, from `sp` up.
     pub locals_size: u32,
 }
 
+/// Why a function has no frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    /// Its stack locals take more than the 4 GiB a frame's offsets reach.
+    TooLarge,
+    /// Its arguments, results, heap addresses, `zero` and `sp` take more
+    /// than the 256 registers a function has.
+    TooManyRegisters,
+    /// A local was left unplaced, an internal error kept with the
+    /// database.
+    Internal(Reported),
+}
+
 impl Frame {
-    /// The frame of `body`, or `None` when its stack locals take more than
-    /// the 4 GiB a frame's offsets reach.
-    pub fn plan(db: &mut Db, reprs: &mut Reprs, body: &Body, abi: Abi) -> Option<Frame> {
+    /// The frame of `body`.
+    pub fn plan(db: &mut Db, reprs: &mut Reprs, body: &Body, abi: Abi) -> Result<Frame, FrameError> {
+        // Both come from the instance's signature: the body's arguments
+        // as lowering binds its parameters, and the ABI's from the same
+        // parameter types.
+        if abi.params.len() != body.arg_count {
+            let what = "a body's arguments differ from its signature's";
+            return Err(FrameError::Internal(
+                db.internal_error(Diagnostic::internal(None, what)),
+            ));
+        }
         let homes = escape::placement(db, body);
         let indexed = indexed_in_place(db, body);
         let param_regs = abi.param_regs();
         let count = body.locals.len();
         let mut slots: Vec<Option<Slot>> = vec![None; count];
-        let mut registers = Registers::new(LOCAL_BUDGET);
+        let mut registers = Registers::default();
         let positions = Positions::new(body);
         let whole = (0, positions.end);
 
-        // Locals that may live in registers, decided by linear scan below.
-        let mut tracked = vec![false; count];
+        // Locals that may live in registers, decided by linear scan below:
+        // the representation each would be held in.
+        let mut held: Vec<Option<Rc<Repr>>> = vec![None; count];
         // Registers a local must start in: the argument registers.
         let mut precolored: Vec<Option<u8>> = vec![None; count];
         // Locals needing a register for their address all along.
@@ -98,12 +121,12 @@ impl Frame {
                 continue;
             }
             let local = Local::new(index);
-            let repr = reprs.of(db, body.local(local).ty);
+            let form = reprs.of(db, body.local(local).ty);
             let param = index.checked_sub(1).filter(|&p| p < body.arg_count);
             let home = homes[index];
-            let slot = match (repr.as_ref(), param) {
-                (Repr::Zero, _) => Some(Slot::Zero),
-                (Repr::Memory, Some(p)) => match home {
+            let slot = match (&form, param) {
+                (form, _) if form.is_zero() => Some(Slot::Zero),
+                (Form::Memory, Some(p)) => match home {
                     Home::Heap => {
                         pointers.push(local);
                         None
@@ -117,10 +140,10 @@ impl Frame {
                     pointers.push(local);
                     None
                 }
-                (Repr::Memory, None) => Some(Slot::Stack { offset: 0 }),
+                (Form::Memory, None) => Some(Slot::Stack { offset: 0 }),
                 (_, _) if (home == Home::Stack) || indexed[index] => Some(Slot::Stack { offset: 0 }),
-                (_, param) => {
-                    tracked[index] = true;
+                (Form::Regs(repr), param) => {
+                    held[index] = Some(repr.clone());
                     precolored[index] = param.map(|p| param_regs[p]);
                     None
                 }
@@ -143,20 +166,23 @@ impl Frame {
             }
         }
 
+        let tracked: Vec<bool> = held.iter().map(Option::is_some).collect();
         let ranges = liveness::intervals(body, &positions, &tracked);
         // Arguments first, in the registers they arrive in.
         for index in 0..count {
-            if let (Some(reg), Some(range)) = (precolored[index], ranges[index]) {
-                let repr = reprs.of(db, body.locals[index].ty);
+            if let (Some(reg), Some(range), Some(repr)) = (precolored[index], ranges[index], held[index].clone()) {
                 registers.take(reg, repr.width(), range);
                 slots[index] = Some(Slot::Regs { first: reg, repr });
             }
         }
-        // Registers holding a heap local's address, for the whole function.
+        // Registers holding a heap local's address, for the whole function:
+        // within the budget when there is room, and anywhere below `zero`
+        // and `sp` otherwise.
         for &local in &pointers {
             let ptr = registers
-                .find(1, whole)
-                .expect("the register budget holds every heap address");
+                .find(1, whole, usize::from(LOCAL_BUDGET))
+                .or_else(|| registers.find(1, whole, Registers::FILE - 2))
+                .ok_or(FrameError::TooManyRegisters)?;
             registers.take(ptr, 1, whole);
             slots[local.index()] = Some(Slot::Heap { ptr });
         }
@@ -165,12 +191,12 @@ impl Frame {
         // when they are free for the rest of its life, so the copy costs
         // nothing.
         let copies = copied_from(body, &positions);
-        let mut order: Vec<usize> = (0..count)
-            .filter(|&index| tracked[index] && slots[index].is_none())
+        let mut order: Vec<(usize, Rc<Repr>)> = (0..count)
+            .filter(|&index| slots[index].is_none())
+            .filter_map(|index| Some((index, held[index].clone()?)))
             .collect();
-        order.sort_by_key(|&index| ranges[index].map_or(0, |range| range.0));
-        for index in order {
-            let repr = reprs.of(db, body.locals[index].ty);
+        order.sort_by_key(|&(index, _)| ranges[index].map_or(0, |range| range.0));
+        for (index, repr) in order {
             let range = ranges[index].unwrap_or((0, 0));
             let shared = copies[index].and_then(|(from, at)| match &slots[from.index()] {
                 Some(Slot::Regs { first, .. })
@@ -183,7 +209,8 @@ impl Frame {
                 }
                 _ => None,
             });
-            slots[index] = Some(match shared.or_else(|| registers.find(repr.width(), range)) {
+            let found = shared.or_else(|| registers.find(repr.width(), range, usize::from(LOCAL_BUDGET)));
+            slots[index] = Some(match found {
                 Some(first) => {
                     registers.take(first, repr.width(), range);
                     Slot::Regs { first, repr }
@@ -193,30 +220,39 @@ impl Frame {
         }
         // Arguments arrive in, and results leave from, registers 0 on, so
         // `zero` and `sp` sit above both.
-        let top = registers.top().max(abi.narg as u8).max(abi.nret as u8);
+        let top = registers.top().max(usize::from(abi.window()));
+        let (Ok(zero), Ok(sp)) = (u8::try_from(top), u8::try_from(top + 1)) else {
+            return Err(FrameError::TooManyRegisters);
+        };
 
         // Shadow-stack offsets.
         let mut locals_size = 0u32;
-        let mut slots: Vec<Slot> = slots
-            .into_iter()
-            .map(|slot| slot.expect("every local is placed"))
-            .collect();
+        // Every local is placed above: by its kind in the first loop, and
+        // the ones it leaves open, heap locals and locals for linear scan,
+        // by the loops over `pointers` and over `tracked`.
+        let Some(mut slots) = slots.into_iter().collect::<Option<Vec<Slot>>>() else {
+            let what = "frame planning leaves a local unplaced";
+            return Err(FrameError::Internal(
+                db.internal_error(Diagnostic::internal(None, what)),
+            ));
+        };
         for (index, slot) in slots.iter_mut().enumerate() {
             if let Slot::Stack { offset } = slot {
                 let layout = db.layout(body.locals[index].ty);
                 let at = align_to(u64::from(locals_size), layout.align.max(8));
-                *offset = u32::try_from(at).ok()?;
-                locals_size = u32::try_from(at.checked_add(layout.size)?).ok()?;
+                let end = at.checked_add(layout.size).ok_or(FrameError::TooLarge)?;
+                *offset = u32::try_from(at).map_err(|_| FrameError::TooLarge)?;
+                locals_size = u32::try_from(end).map_err(|_| FrameError::TooLarge)?;
             }
         }
-        let locals_size = u32::try_from(align_to(u64::from(locals_size), 8)).ok()?;
+        let locals_size = u32::try_from(align_to(u64::from(locals_size), 8)).map_err(|_| FrameError::TooLarge)?;
 
-        Some(Frame {
+        Ok(Frame {
             slots,
             abi,
-            zero: top,
-            sp: top + 1,
-            first_scratch: top + 2,
+            zero,
+            sp,
+            first_scratch: u32::from(sp) + 1,
             locals_size,
         })
     }
@@ -230,22 +266,27 @@ impl Frame {
 /// with a value known only at run time.
 fn indexed_in_place(db: &mut Db, body: &Body) -> Vec<bool> {
     let mut indexed = vec![false; body.locals.len()];
+    let mut places: Vec<&Place> = Vec::new();
     for block in &body.blocks {
-        for stmt in &block.stmts {
-            for place in liveness::stmt_places(stmt) {
-                let Base::Local(local) = place.base else { continue };
-                let mut ty = body.local(local).ty;
-                for &proj in body.projs(*place) {
-                    match proj {
-                        Proj::Deref => break,
-                        Proj::Index(_) if matches!(db.types.kind(ty), TyKind::Array(..)) => {
-                            indexed[local.index()] = true;
-                            break;
-                        }
-                        _ => {}
+        places.clear();
+        block.for_each_place(|place| places.push(place));
+        for place in &places {
+            let Base::Local(local) = place.base else { continue };
+            let mut ty = body.local(local).ty;
+            for &proj in body.projs(**place) {
+                match proj {
+                    Proj::Deref => break,
+                    Proj::Index(_) if matches!(db.types.kind(ty), TyKind::Array(..)) => {
+                        indexed[local.index()] = true;
+                        break;
                     }
-                    ty = types::project(db, ty, proj).expect("lowered places are valid");
+                    _ => {}
                 }
+                // A projection that does not apply has been reported by
+                // the verifier, which keeps such a body from code
+                // generation; nothing past it is indexed.
+                let Some(next) = types::project(db, ty, proj) else { break };
+                ty = next;
             }
         }
     }

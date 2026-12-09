@@ -14,3 +14,11 @@ resolver = "2"
 
 [workspace.dependencies]
 hex-vm = { path = "crates/hex-vm" }
+
+# The fuzzer's build (`cargo build --profile fuzz -p hex-fuzz`): optimized,
+# with integer overflow and debug assertions checked, so an overflow a
+# release build would wrap is found as a crash.
+[profile.fuzz]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true

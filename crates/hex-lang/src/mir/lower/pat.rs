@@ -15,11 +15,11 @@
 use super::Lowerer;
 use crate::{
     mir::{
-        body::BlockId,
+        builder::{Structured, Target},
         compare,
         operand::Operand,
         place::{Place, Proj},
-        stmt::{BinOp, Rvalue, Terminator, UnOp},
+        stmt::{BinOp, Rvalue},
     },
     sema::{
         thir::{BindMode, TExprId, TPatId, TPatKind},
@@ -30,7 +30,7 @@ use crate::{
 impl Lowerer<'_> {
     /// Tests the value at `place` against `pat`, jumping to `fail` when it
     /// does not match and continuing otherwise.
-    pub(super) fn test(&mut self, pat: TPatId, place: Place, fail: BlockId) {
+    pub(super) fn test(&mut self, pat: TPatId, place: Place, fail: Target) {
         crate::stack::deep(|| {
             let thir = self.thir.clone();
             let ty = self.pat_ty(pat);
@@ -45,8 +45,7 @@ impl Lowerer<'_> {
                 TPatKind::Null => {
                     let bool_ty = self.prim(Prim::Bool);
                     let present = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::IsPresent(place)));
-                    let absent = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Unary(UnOp::Not, present)));
-                    self.branch_or_fail(absent, fail);
+                    self.require(present, false, fail);
                 }
                 TPatKind::Range { lo, hi, inclusive } => {
                     let bool_ty = self.prim(Prim::Bool);
@@ -54,10 +53,10 @@ impl Lowerer<'_> {
                     let value = Operand::Copy(place);
                     let low = Rvalue::Binary(BinOp::Le, lo, value.clone());
                     let low = Operand::Copy(self.b.temp_of(bool_ty, low));
-                    self.branch_or_fail(low, fail);
+                    self.require(low, true, fail);
                     let op = if inclusive { BinOp::Le } else { BinOp::Lt };
                     let high = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Binary(op, value, hi)));
-                    self.branch_or_fail(high, fail);
+                    self.require(high, true, fail);
                 }
                 TPatKind::Struct { fields } => {
                     for field in thir.list(fields) {
@@ -76,25 +75,21 @@ impl Lowerer<'_> {
                     let constant = Operand::Const(self.variant_constant(ty, index));
                     self.test_scalar(place, constant, fail);
                 }
-                TPatKind::Or(alternatives) => {
-                    let matched = self.b.body.add_block();
-                    let (&last, rest) = thir
-                        .list(alternatives)
-                        .split_last()
-                        .expect("an or-pattern has alternatives");
-                    for &alternative in rest {
-                        let next = self.b.body.add_block();
-                        self.test(alternative, place, next);
-                        self.b.goto(matched);
-                        self.b.switch_to(next);
-                    }
-                    self.test(last, place, fail);
-                    self.b.goto(matched);
-                }
+                // Each alternative is tried in turn; the last one that does
+                // not match fails the pattern. An or-pattern with no
+                // alternatives matches nothing.
+                TPatKind::Or(alternatives) => match thir.list(alternatives).split_last() {
+                    Some((&last, rest)) => self.alternatives(
+                        rest,
+                        |this, &alternative, next| this.test(alternative, place, next),
+                        |this| this.test(last, place, fail),
+                    ),
+                    None => self.b.jump(fail),
+                },
                 TPatKind::Present(inner) => {
                     let bool_ty = self.prim(Prim::Bool);
                     let present = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::IsPresent(place)));
-                    self.branch_or_fail(present, fail);
+                    self.require(present, true, fail);
                     let value = self.project(place, Proj::Present);
                     self.test(inner, value, fail);
                 }
@@ -139,21 +134,19 @@ impl Lowerer<'_> {
                     let value = self.project(place, Proj::Present);
                     self.bind(inner, value);
                 }
+                // The names are bound from the alternative that matched,
+                // found by testing them again in order.
                 TPatKind::Or(alternatives) => {
-                    let bound = self.b.body.add_block();
-                    let (&last, rest) = thir
-                        .list(alternatives)
-                        .split_last()
-                        .expect("an or-pattern has alternatives");
-                    for &alternative in rest {
-                        let next = self.b.body.add_block();
-                        self.test(alternative, place, next);
-                        self.bind(alternative, place);
-                        self.b.goto(bound);
-                        self.b.switch_to(next);
+                    if let Some((&last, rest)) = thir.list(alternatives).split_last() {
+                        self.alternatives(
+                            rest,
+                            |this, &alternative, next| {
+                                this.test(alternative, place, next);
+                                this.bind(alternative, place);
+                            },
+                            |this| this.bind(last, place),
+                        );
                     }
-                    self.bind(last, place);
-                    self.b.goto(bound);
                 }
                 TPatKind::Wild
                 | TPatKind::Value(_)
@@ -166,34 +159,23 @@ impl Lowerer<'_> {
         })
     }
 
-    /// Continues when `cond` is true, and jumps to `fail` otherwise.
-    pub(super) fn branch_or_fail(&mut self, cond: Operand, fail: BlockId) {
-        let then = self.b.body.add_block();
-        self.b.body.finish(
-            self.b.block,
-            Terminator::If { cond, then, otherwise: fail },
-            self.b.span,
-        );
-        self.b.switch_to(then);
-    }
-
     /// Fails unless the union at `place` holds variant `index`.
-    fn test_variant(&mut self, place: Place, index: u32, fail: BlockId) {
+    fn test_variant(&mut self, place: Place, index: u32, fail: Target) {
         let same = self.is_variant(place, index);
-        self.branch_or_fail(same, fail);
+        self.require(same, true, fail);
     }
 
     /// Fails unless the scalar at `place` equals `value`.
-    fn test_scalar(&mut self, place: Place, value: Operand, fail: BlockId) {
+    fn test_scalar(&mut self, place: Place, value: Operand, fail: Target) {
         let bool_ty = self.prim(Prim::Bool);
         let same = Rvalue::Binary(BinOp::Eq, Operand::Copy(place), value);
         let same = Operand::Copy(self.b.temp_of(bool_ty, same));
-        self.branch_or_fail(same, fail);
+        self.require(same, true, fail);
     }
 
     /// Fails unless the value at `place` equals the value of `node`, a
     /// literal or a constant.
-    fn test_value(&mut self, place: Place, node: TExprId, ty: TyId, fail: BlockId) {
+    fn test_value(&mut self, place: Place, node: TExprId, ty: TyId, fail: Target) {
         if compare::is_scalar(self.db, ty) {
             let value = self.operand(node);
             return self.test_scalar(place, value, fail);
@@ -204,7 +186,7 @@ impl Lowerer<'_> {
 
     /// Fails unless the values of type `ty` at `place` and `other` are
     /// equal by `Eq`, which only an instance knows how to test.
-    fn test_equal(&mut self, place: Place, other: Place, ty: TyId, fail: BlockId) {
+    fn test_equal(&mut self, place: Place, other: Place, ty: TyId, fail: Target) {
         let a = compare::borrow(&mut self.b, self.db, place, ty);
         let b = compare::borrow(&mut self.b, self.db, other, ty);
         let same = compare::equal(&mut self.b, self.db, ty, a.clone(), b.clone());
@@ -215,6 +197,6 @@ impl Lowerer<'_> {
                 Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Abstract(Box::new([a, b]))))
             }
         };
-        self.branch_or_fail(same, fail);
+        self.require(same, true, fail);
     }
 }

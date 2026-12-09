@@ -100,6 +100,13 @@ impl Mem<'_> {
     }
 }
 
+/// `base + by`, for an address or an offset read from memory, which may be anything: past
+/// the end of the addresses it is a `MemoryOOB` trap, as an access there would be.
+#[inline(always)]
+pub fn offset(base: usize, by: usize) -> R<usize> {
+    base.checked_add(by).ok_or(Trap::MemoryOOB)
+}
+
 /// A VM word used as an address.
 #[inline(always)]
 pub fn addr(w: word) -> R<usize> {

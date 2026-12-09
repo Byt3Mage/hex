@@ -38,7 +38,7 @@ use hex_lang::{
     source::MemoryFileSystem,
 };
 use hex_link::Image;
-use hex_runtime::{Config, Output, Runtime, library::Libraries};
+use hex_runtime::{Config, Runtime, State, library::Libraries};
 
 /// Where a benchmark's source comes from.
 enum Source {
@@ -51,7 +51,9 @@ enum Source {
 #[derive(Default)]
 struct Printed(usize);
 
-impl Output for Printed {
+impl State for Printed {
+    type Suspend = !;
+
     fn write(&mut self, bytes: &[u8]) {
         self.0 += bytes.len();
     }
@@ -220,7 +222,7 @@ fn measure(source: &str, expected: i64) -> Result<Times, String> {
     })?;
     let compiled = Instant::now();
 
-    let libraries = Libraries::<Printed>::default();
+    let libraries = Libraries::<Printed>::runtime().map_err(|err| err.to_string())?;
     let image = Image::new(units).map_err(|err| err.to_string())?;
     let program = image.program();
     let modules = program.link(&libraries).map_err(|err| err.to_string())?;
@@ -232,7 +234,10 @@ fn measure(source: &str, expected: i64) -> Result<Times, String> {
     let linked = Instant::now();
 
     let mut printed = Printed::default();
-    let result = runtime.call(&mut printed, main, ()).map_err(|err| err.to_string())?;
+    let result = runtime
+        .call(&mut printed, main, ())
+        .map_err(|err| err.to_string())?
+        .value();
     let ran = Instant::now();
     if result != expected {
         return Err(format!("`main` returned {result}, not {expected}"));

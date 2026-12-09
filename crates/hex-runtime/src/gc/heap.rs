@@ -72,18 +72,32 @@ fn bad<T>() -> R<T> {
 }
 
 impl Gc<'_> {
+    /// The address of page `idx`. An index read from memory may be anything: one past the
+    /// last page stands for the end of memory, where every access traps, and adding an
+    /// offset within a page to it cannot overflow.
     #[inline(always)]
     pub(super) fn page(&self, idx: usize) -> usize {
-        self.heap + (idx * PAGE_SIZE)
+        match idx < self.npages {
+            // Inside the heap: checked by `Gc::open`.
+            true => self.heap + (idx * PAGE_SIZE),
+            false => self.m.0.len(),
+        }
     }
 
     #[inline(always)]
     pub(super) fn entry(&self, idx: usize) -> R<u32> {
+        if idx >= self.npages {
+            return bad();
+        }
+        // Inside the page table: checked by `Gc::open`.
         self.m.r32(self.table + (4 * idx))
     }
 
     #[inline(always)]
     fn set_entry(&mut self, idx: usize, entry: u32) -> R<()> {
+        if idx >= self.npages {
+            return bad();
+        }
         self.m.w32(self.table + (4 * idx), entry)
     }
 
@@ -369,7 +383,7 @@ impl Gc<'_> {
         if self.m.r8(rec)? != FINAL {
             return bad();
         }
-        self.m.r32(rec + 4)
+        self.m.r32(super::mem::offset(rec, 4)?)
     }
 
     /// What the sweep does with the dead resource cell at `obj`: whether it keeps it. An open

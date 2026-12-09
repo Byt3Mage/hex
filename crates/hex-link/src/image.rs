@@ -43,9 +43,10 @@ struct Merged {
 
 impl Merged {
     fn new() -> Merged {
-        let mut merged = Merged { shapes: Vec::new(), ids: BTreeMap::new() };
-        merged.intern(Shape::Leaf).expect("the table has room for `Leaf`");
-        merged
+        Merged {
+            shapes: alloc::vec![Shape::Leaf],
+            ids: BTreeMap::from([(Shape::Leaf, ShapeId::LEAF)]),
+        }
     }
 
     /// The id of `shape`, added when it is new.
@@ -108,7 +109,14 @@ impl Image {
                     }
                 }
             }
-            for at in shape_sites {
+            // Each site is rewritten once: a site listed twice would have
+            // its merged id read back as a local one.
+            let mut sites = shape_sites;
+            sites.sort_unstable();
+            if let Some(pair) = sites.windows(2).find(|pair| pair[0] == pair[1]) {
+                return Err(LinkError::RepeatedSite { module: module.name.clone(), at: pair[0] });
+            }
+            for at in sites {
                 let site = at as usize;
                 let malformed = || LinkError::MalformedSite { module: module.name.clone(), at };
                 let local = loaded_shape(&module.instructions, site).ok_or_else(malformed)?;

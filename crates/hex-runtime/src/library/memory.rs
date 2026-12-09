@@ -14,7 +14,10 @@
 //! every kept address stays valid. A value the function wrote into its own
 //! call window is in the register file, so it needs no `keep`.
 
-use core::ops::{Deref, DerefMut};
+use core::{
+    num::NonZeroU64,
+    ops::{Deref, DerefMut},
+};
 
 use hex_vm::{Trap, word};
 
@@ -25,11 +28,11 @@ use super::{
     shapes,
 };
 use crate::{
-    ABORT_INVALID, ABORT_NO_SHAPE, OUT_OF_MEMORY,
+    HOST_INVALID, HOST_NO_SHAPE, OUT_OF_MEMORY,
     gc::{self, Gc, RES_PAYLOAD},
     types::{
-        EMPTY_BUFFER, HexList, HexString, HexType, HexValues, Ref, RefMut, Slice, SliceMut, Str, Visit, span, span_mut,
-        traced,
+        Bytes, BytesMut, EMPTY_BUFFER, HexList, HexString, HexType, HexValues, Ref, RefMut, Slice, SliceMut, Str,
+        Visit, span, span_mut, traced,
     },
 };
 
@@ -78,6 +81,12 @@ impl Visit for Mark<'_, '_> {
     }
 }
 
+/// The bytes of the payload of the resource `r` refers to.
+fn payload<P: Resource>(memory: &[u8], r: ResourceRef<P>) -> Result<Bytes<'_>, Trap> {
+    let at = r.addr().checked_add(RES_PAYLOAD as u64).ok_or(Trap::MemoryOOB)?;
+    span(memory, at, P::FORM.layout.size).map(Bytes::new)
+}
+
 impl<'c> Memory<'c> {
     pub(crate) fn new(memory: &'c mut [u8], registers: &'c [word]) -> Self {
         Memory { memory, registers }
@@ -85,7 +94,7 @@ impl<'c> Memory<'c> {
 
     /// The value `r` points at.
     pub fn read<T: HexType>(&self, r: impl Into<Ref<T>>) -> Result<T, Trap> {
-        T::read(span(self.memory, r.into().addr(), T::FORM.layout.size)?)
+        T::read(Bytes::new(span(self.memory, r.into().addr(), T::FORM.layout.size)?))
     }
 
     /// Stores `value` where `r` points.
@@ -106,7 +115,7 @@ impl<'c> Memory<'c> {
         }
         let size = T::FORM.layout.size;
         let at = index.checked_mul(size).and_then(|offset| addr.checked_add(offset));
-        T::read(span(self.memory, at.ok_or(Trap::MemoryOOB)?, size)?)
+        T::read(Bytes::new(span(self.memory, at.ok_or(Trap::MemoryOOB)?, size)?))
     }
 
     /// Each element of `s`, in order. The elements' bytes are bounds-checked
@@ -114,9 +123,13 @@ impl<'c> Memory<'c> {
     pub fn iter<T: HexType>(&self, s: impl Elements<T>) -> Result<impl Iterator<Item = Result<T, Trap>> + '_, Trap> {
         let (addr, len) = s.span();
         let stride = T::FORM.layout.size;
-        let bytes = span(self.memory, addr, stride.checked_mul(len).ok_or(Trap::MemoryOOB)?)?;
+        let bytes = Bytes::new(span(
+            self.memory,
+            addr,
+            stride.checked_mul(len).ok_or(Trap::MemoryOOB)?,
+        )?);
         let stride = stride as usize;
-        Ok((0..(len as usize)).map(move |index| T::read(&bytes[(index * stride)..])))
+        Ok((0..(len as usize)).map(move |index| bytes.read(index * stride)))
     }
 
     /// Stores `value` as element `index` of `s`.
@@ -124,7 +137,10 @@ impl<'c> Memory<'c> {
         if index >= s.len() {
             return Err(Trap::MemoryOOB);
         }
-        self.store(s.addr() + (index * T::FORM.layout.size), &value)
+        let at = index
+            .checked_mul(T::FORM.layout.size)
+            .and_then(|offset| s.addr().checked_add(offset));
+        self.store(at.ok_or(Trap::MemoryOOB)?, &value)
     }
 
     /// The text of `s`.
@@ -139,11 +155,11 @@ impl<'c> Memory<'c> {
     pub fn alloc<T: HexType>(&mut self, value: T, keep: impl HexValues) -> Result<RefMut<T>, Trap> {
         let shape = shapes::find(self.memory, const { tag(T::TY) })?;
         if (shape & shapes::RESOURCE) != 0 {
-            return Err(Trap::Abort(ABORT_NO_SHAPE));
+            return Err(Trap::Host(HOST_NO_SHAPE));
         }
         let obj = self.allocate(&value, &keep, |gc| gc.alloc(T::FORM.layout.size, shape))?;
-        value.write(span_mut(self.memory, obj, T::FORM.layout.size)?);
-        Ok(RefMut::from_addr(obj).expect("allocations are never at address 0"))
+        value.write(BytesMut::new(span_mut(self.memory, obj.get(), T::FORM.layout.size)?))?;
+        Ok(RefMut::from_nonzero(obj))
     }
 
     /// A new open resource whose payload is `payload` and whose cost, what it holds outside
@@ -157,13 +173,14 @@ impl<'c> Memory<'c> {
     ) -> Result<ResourceRef<P>, Trap> {
         let shape = shapes::find(self.memory, const { resource::key::<P>() })?;
         if (shape & shapes::RESOURCE) == 0 {
-            return Err(Trap::Abort(ABORT_NO_SHAPE));
+            return Err(Trap::Host(HOST_NO_SHAPE));
         }
         let shape = shape & !shapes::RESOURCE;
         let size = P::FORM.layout.size;
         let cell = self.allocate(&(), &keep, |gc| gc.alloc_resource(size, shape, cost))?;
-        payload.write(span_mut(self.memory, cell + (RES_PAYLOAD as u64), size)?);
-        Ok(ResourceRef::from_addr(cell).expect("allocations are never at address 0"))
+        let payload_at = cell.get().checked_add(RES_PAYLOAD as u64).ok_or(Trap::MemoryOOB)?;
+        payload.write(BytesMut::new(span_mut(self.memory, payload_at, size)?))?;
+        Ok(ResourceRef::from_nonzero(cell))
     }
 
     /// A copy of the payload of the resource `r` refers to while it is open, or `None` once
@@ -172,8 +189,7 @@ impl<'c> Memory<'c> {
         if !gc::resource_open(self.memory, r.addr())? {
             return Ok(None);
         }
-        let payload = span(self.memory, r.addr() + (RES_PAYLOAD as u64), P::FORM.layout.size)?;
-        P::read(payload).map(Some)
+        P::read(payload(self.memory, r)?).map(Some)
     }
 
     /// Closes the resource `r` refers to: the first time, through any reference, its payload,
@@ -182,8 +198,7 @@ impl<'c> Memory<'c> {
         if !Gc::open(self.memory)?.close_resource(r.addr())? {
             return Ok(None);
         }
-        let payload = span(self.memory, r.addr() + (RES_PAYLOAD as u64), P::FORM.layout.size)?;
-        P::read(payload).map(|payload| Some(Owned::new(payload)))
+        P::read(payload(self.memory, r)?).map(|payload| Some(Owned::new(payload)))
     }
 
     /// A new `String` holding `text`.
@@ -200,16 +215,17 @@ impl<'c> Memory<'c> {
         }
         let shape = shapes::find(self.memory, const { tag(&Ty::Unsized(T::TY)) })?;
         let buf = self.allocate(&Items(items), &keep, |gc| gc.alloc_array(shape, count))?;
+        // The elements follow the array's count word.
+        let elements = buf.get().checked_add(8).ok_or(Trap::MemoryOOB)?;
         // Values of no bytes have nothing to write.
         let stride = T::FORM.layout.size;
         if stride > 0 {
-            let bytes = span_mut(self.memory, buf + 8, stride * count)?;
+            let bytes = span_mut(self.memory, elements, stride.checked_mul(count).ok_or(Trap::MemoryOOB)?)?;
             for (item, bytes) in items.iter().zip(bytes.chunks_exact_mut(stride as usize)) {
-                item.write(bytes);
+                item.write(BytesMut::new(bytes))?;
             }
         }
-        // The elements follow the array's count word.
-        Ok(HexList::from_words(buf + 8, count, count))
+        Ok(HexList::from_words(elements, count, count))
     }
 
     /// Runs `alloc`; on a full heap, collects once, keeping `value` and
@@ -219,9 +235,8 @@ impl<'c> Memory<'c> {
         value: &impl HexValues,
         keep: &impl HexValues,
         alloc: impl Fn(&mut Gc) -> Result<word, Trap>,
-    ) -> Result<u64, Trap> {
-        let obj = alloc(&mut Gc::open(self.memory)?)?;
-        if obj != 0 {
+    ) -> Result<NonZeroU64, Trap> {
+        if let Some(obj) = NonZeroU64::new(alloc(&mut Gc::open(self.memory)?)?) {
             return Ok(obj);
         }
         let mut gc = Gc::open(self.memory)?;
@@ -234,10 +249,7 @@ impl<'c> Memory<'c> {
         keep.each(&mut mark);
         mark.result?;
         gc.finish()?;
-        match alloc(&mut gc)? {
-            0 => Err(OUT_OF_MEMORY),
-            obj => Ok(obj),
-        }
+        NonZeroU64::new(alloc(&mut gc)?).ok_or(OUT_OF_MEMORY)
     }
 
     /// Writes `value` at `at`, after the write barrier when it holds heap
@@ -247,15 +259,39 @@ impl<'c> Memory<'c> {
         if const { traced(T::TY) } {
             Gc::open(self.memory)?.barrier_range(at, size)?;
         }
-        value.write(span_mut(self.memory, at, size)?);
-        Ok(())
+        value.write(BytesMut::new(span_mut(self.memory, at, size)?))
     }
 
     fn text_at(&self, addr: u64, len: u64) -> Result<&str, Trap> {
-        let start = usize::try_from(addr).map_err(|_| Trap::MemoryOOB)?;
-        let end = start.checked_add(len as usize).ok_or(Trap::MemoryOOB)?;
-        let bytes = self.memory.get(start..end).ok_or(Trap::MemoryOOB)?;
-        core::str::from_utf8(bytes).map_err(|_| Trap::Abort(ABORT_INVALID))
+        core::str::from_utf8(span(self.memory, addr, len)?).map_err(|_| Trap::Host(HOST_INVALID))
+    }
+
+    /// The bytes `s` refers to.
+    pub fn bytes(&self, s: impl Into<Slice<u8>>) -> Result<&[u8], Trap> {
+        let s = s.into();
+        span(self.memory, s.addr(), s.len())
+    }
+
+    /// The bytes `s` refers to, to write. Bytes hold no heap address, so writing them needs
+    /// no barrier.
+    pub fn bytes_mut(&mut self, s: SliceMut<u8>) -> Result<&mut [u8], Trap> {
+        span_mut(self.memory, s.addr(), s.len())
+    }
+
+    /// The collector, for the runtime's own natives.
+    pub(crate) fn gc(&mut self) -> Result<Gc<'_>, Trap> {
+        Gc::open(self.memory)
+    }
+
+    /// A full collection, with the register file and the shadow stack as its roots, for the
+    /// runtime's `gc_collect`.
+    pub(crate) fn collect(&mut self) -> Result<(), Trap> {
+        let mut gc = Gc::open(self.memory)?;
+        gc.finish()?;
+        gc.begin_cycle()?;
+        gc.mark_registers(self.registers)?;
+        gc.mark_stack()?;
+        gc.finish()
     }
 }
 

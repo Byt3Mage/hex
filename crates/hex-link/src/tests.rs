@@ -7,21 +7,20 @@ use alloc::{
     vec::Vec,
 };
 
-use hex_vm::{Export, FnType, Function, HandlerSpan, RawModule, SyscallInfo, Syscalls, inst, ret, syscall, word};
+use hex_vm::{Export, Function, RawModule, SyscallInfo, Syscalls, inst, ret, syscall, word};
 
 use crate::{
-    ArrayShape, Bindings, Image, ImportBuf, LinkError, ModuleBuf, NATIVE, Shape, ShapeId, SyscallBuf, UnionShape, Unit,
-    load_shape,
+    ArrayShape, Bindings, FnKind, FunctionBuf, Image, ImportBuf, LinkError, ModuleBuf, NATIVE, Shape, ShapeId,
+    SyscallBuf, UnionShape, Unit, load_shape,
 };
 
 /// A bytecode function whose code starts at `entry_pc`, returning one word.
-fn function(entry_pc: usize) -> Function {
-    Function {
-        ty: FnType::Hxvm { entry_pc },
+fn function(entry_pc: usize) -> FunctionBuf {
+    FunctionBuf {
+        kind: FnKind::Bytecode { entry_pc },
         narg: 0,
         nret: 1,
         nreg: 2,
-        handlers: HandlerSpan::default(),
     }
 }
 
@@ -150,6 +149,15 @@ fn malformed_units_are_refused() {
         Image::new(vec![stray]),
         Err(LinkError::MalformedSite { at: 3, .. })
     ));
+
+    // A site listed twice would be rewritten twice, its merged id read
+    // back as one of the unit's own.
+    let mut twice = unit("twice", vec![Shape::Leaf], &[0]);
+    twice.shape_sites.push(0);
+    assert!(matches!(
+        Image::new(vec![twice]),
+        Err(LinkError::RepeatedSite { at: 0, .. })
+    ));
 }
 
 /// A host with no natives, the syscalls `syscalls` numbered in order, and
@@ -209,12 +217,11 @@ fn calls_native(path: &str) -> Unit {
         name: path.to_string(),
         sig: 7,
     });
-    unit.module.functions.push(Function {
-        ty: FnType::Extern { import: 0 },
+    unit.module.functions.push(FunctionBuf {
+        kind: FnKind::Import { import: 0 },
         narg: 0,
         nret: 0,
         nreg: 0,
-        handlers: HandlerSpan::default(),
     });
     unit
 }
@@ -352,12 +359,11 @@ fn everything() -> Unit {
         name: "lib::f".to_string(),
         sig: 7,
     });
-    module.functions.push(Function {
-        ty: FnType::Extern { import: 0 },
+    module.functions.push(FunctionBuf {
+        kind: FnKind::Import { import: 0 },
         narg: 2,
         nret: 1,
         nreg: 2,
-        handlers: HandlerSpan { start: 1, end: 3 },
     });
     module
         .exports
@@ -387,10 +393,11 @@ fn everything() -> Unit {
 #[test]
 fn units_read_back_as_written() {
     let unit = everything();
-    let bytes = unit.encode();
+    let bytes = unit.encode().expect("the unit encodes");
     let read = Unit::decode(&bytes).expect("the bytes are a unit");
     // Read back, it encodes to the same bytes.
-    assert_eq!(read.encode(), bytes);
+    assert_eq!(read.encode(), Ok(bytes));
+    assert_eq!(read.module.functions, unit.module.functions);
     assert_eq!(read.shapes, unit.shapes);
     assert_eq!(read.shape_sites, unit.shape_sites);
     assert_eq!(read.type_ids, unit.type_ids);
@@ -401,7 +408,7 @@ fn units_read_back_as_written() {
 #[test]
 fn bytes_that_are_no_unit_are_refused() {
     use crate::DecodeError;
-    let bytes = everything().encode();
+    let bytes = everything().encode().expect("the unit encodes");
     assert_eq!(Unit::decode(b"HXLB").err(), Some(DecodeError::Magic("unit")));
     assert_eq!(Unit::decode(&bytes[..2]).err(), Some(DecodeError::Magic("unit")));
     let mut later = bytes.clone();
@@ -442,14 +449,14 @@ fn library_files_read_back_as_written() {
         files,
         unit: everything(),
     };
-    let bytes = library.encode();
+    let bytes = library.encode().expect("the file encodes");
     let read = LibraryFile::decode(&bytes).expect("the bytes are a library file");
-    assert_eq!(read.encode(), bytes);
+    assert_eq!(read.encode(), Ok(bytes.clone()));
     assert_eq!((read.name.as_str(), read.sources), ("physics", library.sources));
     assert_eq!(read.files, library.files);
     assert_eq!(read.unit.encode(), library.unit.encode());
     assert_eq!(
-        LibraryFile::decode(&everything().encode()).err(),
+        LibraryFile::decode(&everything().encode().expect("the unit encodes")).err(),
         Some(crate::DecodeError::Magic("library file"))
     );
     for end in 6..bytes.len() {

@@ -40,10 +40,12 @@ impl Dir {
 
     /// Keeps `file` for its package, replacing any kept before.
     pub fn write(&self, file: &LibraryFile) {
-        // A cache that cannot be written only means the next build compiles
-        // this package again.
-        if std::fs::create_dir_all(&self.0).is_ok() {
-            let _ = std::fs::write(self.path(&file.name), file.encode());
+        // A cache that cannot be written, or a file too large to encode,
+        // only means the next build compiles this package again.
+        if let Ok(bytes) = file.encode()
+            && std::fs::create_dir_all(&self.0).is_ok()
+        {
+            let _ = std::fs::write(self.path(&file.name), bytes);
         }
     }
 

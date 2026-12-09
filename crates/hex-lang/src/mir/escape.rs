@@ -72,9 +72,7 @@ pub fn escaping_params(db: &mut Db, id: InstanceId) -> Rc<[bool]> {
     // what it keeps.
     let Ok(body) = db.checked_body(id) else { return assume_escaping(db, id) };
     let flow = Flow::run(db, &body);
-    (0..body.arg_count)
-        .map(|index| flow.escaped[body.arg(index).index()])
-        .collect()
+    body.args().map(|arg| flow.escaped[arg.index()]).collect()
 }
 
 /// Every parameter kept: the answer for a body that calls itself, directly
@@ -102,8 +100,7 @@ impl Flow {
             borrowed: vec![false; count],
             escaped: vec![false; count],
         };
-        for index in 0..body.arg_count {
-            let arg = body.arg(index);
+        for arg in body.args() {
             flow.holds[arg.index()].push(arg);
         }
         let mut changed = true;
@@ -113,13 +110,16 @@ impl Flow {
                 for stmt in &block.stmts {
                     if let Stmt::Assign(dest, value) = stmt {
                         let held = flow.rvalue(db, body, value, &mut changed);
-                        let dest_ty = types::place_ty(db, body, dest).expect("lowered places are valid");
-                        if holds_addresses(db, dest_ty) {
+                        // Every place of a verified body has a type; one
+                        // without is taken to hold addresses, which can only
+                        // put more on the heap.
+                        let holds = types::place_ty(db, body, dest).is_none_or(|ty| holds_addresses(db, ty));
+                        if holds {
                             flow.store(body, dest, held, &mut changed);
                         }
                     }
                 }
-                if let Some(Terminator::Return) = block.term {
+                if let Terminator::Return = block.term {
                     let returned = flow.holds[Local::RETURN.index()].clone();
                     flow.escape(&returned, &mut changed);
                 }
@@ -199,8 +199,9 @@ impl Flow {
     /// reference's local holds.
     fn operand(&self, db: &mut Db, body: &Body, operand: &Operand) -> Vec<Local> {
         let Some(Place { base: Base::Local(local), .. }) = operand.place() else { return Vec::new() };
-        let ty = types::operand_ty(db, body, operand).expect("lowered operands are valid");
-        match holds_addresses(db, ty) {
+        // As in `run`: an operand without a type is taken to hold addresses.
+        let holds = types::operand_ty(db, body, operand).is_none_or(|ty| holds_addresses(db, ty));
+        match holds {
             true => self.holds[local.index()].clone(),
             false => Vec::new(),
         }

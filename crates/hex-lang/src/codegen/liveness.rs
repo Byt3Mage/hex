@@ -19,10 +19,9 @@
 
 use crate::{
     bits::Bits,
-    mir::{Body, Local, Operand, Place, Proj, Rvalue, Stmt, Terminator, stmt::Callee},
+    mir::{Body, Local, Operand, Place, Proj, Rvalue, Stmt, Terminator},
 };
 
-/// The locals a statement reads, and the local it writes whole.
 /// How many times each local is read, over the whole body.
 pub fn read_counts(body: &Body) -> Vec<u32> {
     let mut counts = vec![0u32; body.locals.len()];
@@ -39,6 +38,7 @@ pub fn read_counts(body: &Body) -> Vec<u32> {
     counts
 }
 
+/// The locals a statement reads, and the local it writes whole.
 fn stmt_uses(body: &Body, stmt: &Stmt, reads: &mut Vec<Local>) -> Option<Local> {
     match stmt {
         Stmt::Assign(dest, value) => {
@@ -61,11 +61,11 @@ fn stmt_uses(body: &Body, stmt: &Stmt, reads: &mut Vec<Local>) -> Option<Local> 
 
 /// The locals a terminator reads.
 fn term_reads(body: &Body, term: &Terminator, reads: &mut Vec<Local>) {
-    match term {
-        Terminator::If { cond, .. } => operand_reads(body, cond, reads),
-        Terminator::Switch { value, .. } => operand_reads(body, value, reads),
-        Terminator::Return => reads.push(Local::RETURN),
-        Terminator::Goto(_) | Terminator::Trap(_) | Terminator::Unreachable => {}
+    if let Some(operand) = term.operand() {
+        operand_reads(body, operand, reads);
+    }
+    if let Terminator::Return = term {
+        reads.push(Local::RETURN);
     }
 }
 
@@ -89,33 +89,9 @@ fn operand_reads(body: &Body, operand: &Operand, reads: &mut Vec<Local>) {
 
 /// The locals computing `value` reads.
 pub fn rvalue_reads(body: &Body, value: &Rvalue, reads: &mut Vec<Local>) {
-    match value {
-        Rvalue::Use(o) | Rvalue::Unary(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Coerce(_, o, _) => {
-            operand_reads(body, o, reads)
-        }
-        Rvalue::Repeat(o, _) | Rvalue::Variant { payload: o, .. } => operand_reads(body, o, reads),
-        Rvalue::Binary(_, a, b) | Rvalue::Overflows(_, a, b) => {
-            operand_reads(body, a, reads);
-            operand_reads(body, b, reads);
-        }
-        Rvalue::Aggregate(_, operands) | Rvalue::Intrinsic(_, operands) | Rvalue::Abstract(operands) => {
-            operands.iter().for_each(|o| operand_reads(body, o, reads));
-        }
-        Rvalue::Call(callee, operands) => {
-            if let Callee::Value(o) | Callee::Dynamic { object: o, .. } = callee {
-                operand_reads(body, o, reads);
-            }
-            operands.iter().for_each(|o| operand_reads(body, o, reads));
-        }
-        Rvalue::SubSlice { place, start, end, .. } => {
-            place_reads(body, place, reads);
-            operand_reads(body, start, reads);
-            operand_reads(body, end, reads);
-        }
-        Rvalue::Ref { place, .. } | Rvalue::IsPresent(place) | Rvalue::VariantIndex(place) | Rvalue::Len(place) => {
-            place_reads(body, place, reads)
-        }
-        Rvalue::Null(_) => {}
+    value.for_each_operand(|operand| operand_reads(body, operand, reads));
+    if let Some(place) = value.named_place() {
+        place_reads(body, place, reads);
     }
 }
 
@@ -134,52 +110,6 @@ pub fn borrowed(body: &Body) -> Vec<bool> {
         }
     }
     borrowed
-}
-
-/// Every place a statement names, read or written.
-pub fn stmt_places(stmt: &Stmt) -> Vec<&Place> {
-    fn operand<'a>(o: &'a Operand, places: &mut Vec<&'a Place>) {
-        if let Some(place) = o.place() {
-            places.push(place);
-        }
-    }
-    let mut places = Vec::new();
-    match stmt {
-        Stmt::Assign(dest, value) => {
-            places.push(dest);
-            match value {
-                Rvalue::Use(o) | Rvalue::Unary(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Coerce(_, o, _) => {
-                    operand(o, &mut places)
-                }
-                Rvalue::Repeat(o, _) | Rvalue::Variant { payload: o, .. } => operand(o, &mut places),
-                Rvalue::Binary(_, a, b) | Rvalue::Overflows(_, a, b) => {
-                    operand(a, &mut places);
-                    operand(b, &mut places);
-                }
-                Rvalue::Aggregate(_, os) | Rvalue::Intrinsic(_, os) | Rvalue::Abstract(os) => {
-                    os.iter().for_each(|o| operand(o, &mut places))
-                }
-                Rvalue::Call(callee, os) => {
-                    if let Callee::Value(o) | Callee::Dynamic { object: o, .. } = callee {
-                        operand(o, &mut places);
-                    }
-                    os.iter().for_each(|o| operand(o, &mut places));
-                }
-                Rvalue::SubSlice { place, start, end, .. } => {
-                    places.push(place);
-                    operand(start, &mut places);
-                    operand(end, &mut places);
-                }
-                Rvalue::Ref { place, .. }
-                | Rvalue::IsPresent(place)
-                | Rvalue::VariantIndex(place)
-                | Rvalue::Len(place) => places.push(place),
-                Rvalue::Null(_) => {}
-            }
-        }
-        Stmt::Check { cond, .. } => operand(cond, &mut places),
-    }
-    places
 }
 
 /// Positions of a body: `start[b]` is block `b`'s first, and its
@@ -290,36 +220,46 @@ pub fn intervals(body: &Body, positions: &Positions, tracked: &[bool]) -> Vec<Op
     ranges
 }
 
-/// Registers in use over time, for linear scan.
+/// The VM's registers in use over time, for linear scan: all 256 of them,
+/// so any run of registers inside the file can be taken, while each search
+/// stays below the limit it is given.
 pub struct Registers {
     /// Per register, the intervals it is busy for.
     busy: Vec<Vec<(u32, u32)>>,
 }
 
-impl Registers {
-    pub fn new(budget: u8) -> Registers {
-        Registers { busy: vec![Vec::new(); usize::from(budget)] }
+impl Default for Registers {
+    fn default() -> Registers {
+        Registers { busy: vec![Vec::new(); Registers::FILE] }
     }
+}
 
-    /// Marks `width` registers from `first` busy over `range`.
+impl Registers {
+    /// The number of registers a VM function can name.
+    pub const FILE: usize = 256;
+
+    /// Marks `width` registers from `first` busy over `range`; registers
+    /// past the file are not tracked.
     pub fn take(&mut self, first: u8, width: u8, range: (u32, u32)) {
-        for reg in first..(first + width) {
-            self.busy[usize::from(reg)].push(range);
+        let regs = usize::from(first)..(usize::from(first) + usize::from(width));
+        for busy in self.busy.iter_mut().take(regs.end).skip(regs.start) {
+            busy.push(range);
         }
     }
 
-    /// The lowest run of `width` registers free over `range`, if any.
-    pub fn find(&self, width: u8, range: (u32, u32)) -> Option<u8> {
-        let budget = self.busy.len();
-        let width_regs = usize::from(width);
-        (0..=budget.saturating_sub(width_regs))
-            .find(|&first| self.free(first as u8, width, range))
-            .map(|first| first as u8)
+    /// The lowest run of `width` registers free over `range` that ends at
+    /// or below register `limit`, if any.
+    pub fn find(&self, width: u8, range: (u32, u32), limit: usize) -> Option<u8> {
+        let limit = limit.min(Registers::FILE);
+        let last = limit.checked_sub(usize::from(width))?;
+        (0..=last)
+            .filter_map(|first| u8::try_from(first).ok())
+            .find(|&first| self.free(first, width, range))
     }
 
     /// Whether the `width` registers from `first` are free over `range`.
     /// A range whose end is before its start is free wherever nothing is
-    /// busy across the gap between them.
+    /// busy across the gap between them. A run past the file is not free.
     pub fn free(&self, first: u8, width: u8, range: (u32, u32)) -> bool {
         let regs = usize::from(first)..(usize::from(first) + usize::from(width));
         regs.into_iter().all(|reg| {
@@ -330,10 +270,10 @@ impl Registers {
     }
 
     /// One past the highest register ever taken.
-    pub fn top(&self) -> u8 {
+    pub fn top(&self) -> usize {
         self.busy
             .iter()
             .rposition(|ranges| !ranges.is_empty())
-            .map_or(0, |reg| (reg as u8) + 1)
+            .map_or(0, |reg| reg + 1)
     }
 }

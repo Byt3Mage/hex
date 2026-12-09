@@ -55,15 +55,12 @@ pub fn run(db: &mut Db, body: &mut Body, facts: &Facts) -> bool {
         }
         body.blocks[index].stmts = kept;
         body.blocks[index].spans = kept_spans;
-        let mut term = body.blocks[index]
-            .term
-            .take()
-            .expect("every block of a lowered body is finished");
+        let mut term = std::mem::replace(&mut body.blocks[index].term, Terminator::Unreachable);
         changed |= rename_term(body, facts, &mut term);
         changed |= constants_term(db, body, facts, &mut term);
         let (term, jumped) = branch(db, body, facts, term);
         changed |= jumped;
-        body.blocks[index].term = Some(term);
+        body.blocks[index].term = term;
     }
     changed
 }

@@ -6,19 +6,23 @@
 //! What is checked:
 //!
 //! - the local layout (`_0` returns, then the arguments) and that every
-//!   block is finished and jumps only to blocks that exist;
+//!   block jumps only to blocks that exist;
 //! - every place: its base exists and each projection applies to the type
 //!   it is used on (`types::project`), and an index is held in an `int`;
 //! - no reference or slice is taken into a union's payload;
 //! - every rvalue's operands have the types it needs, and its type is the
 //!   type of the place it is assigned to;
+//! - every operand reads a value of a sized type;
+//! - in an instance, a scalar constant is of an integer, float, `bool`,
+//!   `char` or enum type, whose value one register holds;
 //! - conditions are `bool`, and a `Switch` switches on an integer, a
 //!   `bool`, a `char` or an enum;
 //! - only a generic body lowered for the move check holds what only an
 //!   instance knows (`Rvalue::Abstract`, `Base::AbstractConst`);
 //! - in an instance, every local's type is concrete and sized, so it has a
 //!   layout;
-//! - each coercion is one its two types allow;
+//! - each coercion is one its two types allow, an upcast reaching every
+//!   wanted trait (`vtable::upcast_routes`);
 //! - each intrinsic left to run is one that runs (`IntrinsicOp::Runtime`),
 //!   with the argument and result types it needs;
 //! - each dynamic call's route and slot reach a method of the object's
@@ -28,14 +32,15 @@
 //! known from the MIR alone; they take the type of their destination.
 //!
 //! `check` is what every instance body passes before it runs or is
-//! compiled (`Db::checked_body`): the comptime interpreter and the back
-//! ends rely on each property above, and say which where they do.
+//! compiled (`Db::checked_body`), and again once inlined and optimized
+//! (`inline::inlined_body`): the comptime interpreter and the back ends
+//! rely on each property above, and say which where they do.
 
 use super::{
     bitcast,
     body::{Body, LocalKind, Lowering},
     instance,
-    operand::Operand,
+    operand::{Const, Operand},
     place::{Base, Place, Proj},
     stmt::{BinOp, Callee, Rvalue, Stmt, Terminator, UnOp},
     tables::intrinsic_ops::{self, IntrinsicOp},
@@ -140,10 +145,7 @@ impl<'a> Verifier<'a> {
                 self.stmt(stmt);
             }
             self.at = format!("bb{b} terminator");
-            match &block.term {
-                Some(term) => self.terminator(term),
-                None => self.error("the block is not finished".to_string()),
-            }
+            self.terminator(&block.term);
         }
     }
 
@@ -254,8 +256,32 @@ impl<'a> Verifier<'a> {
 
     fn operand(&mut self, operand: &Operand) -> Option<TyId> {
         match operand {
-            Operand::Copy(place) | Operand::Move(place) => self.place(place),
-            Operand::Const(constant) => Some(types::const_ty(self.db, constant)),
+            // A value is read whole, so it has a size: an unsized place is
+            // only borrowed, measured or sliced, each of which names the
+            // place itself.
+            Operand::Copy(place) | Operand::Move(place) => {
+                let ty = self.place(place)?;
+                if is_unsized(self.db, ty) {
+                    let shown = show(self.db, ty);
+                    self.error(format!("reads a value of the unsized type `{shown}`"));
+                }
+                Some(ty)
+            }
+            Operand::Const(constant) => {
+                // Its bits are one register's: an integer, a float, a
+                // `bool`, a `char` or an enum's backing value. A generic
+                // body's literal may be of a parameter type, which each
+                // instance makes one of those.
+                if let (Const::Scalar { ty, .. }, Lowering::Instance(_)) = (constant, &self.body.source)
+                    && !self.is_ordered(*ty)
+                {
+                    let shown = show(self.db, *ty);
+                    self.error(format!(
+                        "a scalar constant of `{shown}`, which is no primitive scalar or enum"
+                    ));
+                }
+                Some(types::const_ty(self.db, constant))
+            }
         }
     }
 
@@ -292,9 +318,7 @@ impl<'a> Verifier<'a> {
             Rvalue::Unary(op, operand) => self.unary(*op, operand),
             Rvalue::Cast(cast, operand, to) => {
                 let from = self.operand(operand)?;
-                let decided = |rule: Option<casts::CastRule>| rule.map(|rule| rule.cast) == Some(*cast);
-                let fits = decided(casts::cast(self.db, from, *to))
-                    || ((from == *to) && decided(casts::by_class(self.db, from, *to)));
+                let fits = casts::cast(self.db, from, *to).map(|rule| rule.cast) == Some(*cast);
                 if !fits {
                     let (from, shown) = (show(self.db, from), show(self.db, *to));
                     self.error(format!("casts `{from}` to `{shown}` with {cast:?}"));
@@ -319,10 +343,11 @@ impl<'a> Verifier<'a> {
                 let int = self.db.types.prim(Prim::I64);
                 self.expect(start, int);
                 self.expect(end, int);
+                // Lowering slices arrays and slices; a `str` is sliced by a
+                // `core` function, which checks character boundaries first.
                 let ty = self.place(place)?;
                 let to = match types::element(self.db, ty) {
                     Some(elem) => self.db.types.intern(TyKind::Slice(elem)),
-                    None if self.is_prim(ty, Prim::Str) => ty,
                     None => {
                         let shown = show(self.db, ty);
                         self.error(format!("slices `{shown}`"));
@@ -519,11 +544,12 @@ impl<'a> Verifier<'a> {
         if self.erroneous(from) | self.erroneous(to) {
             return true;
         }
-        let types = &self.db.types;
-        match (coercion, types.kind(from), types.kind(to)) {
+        let kinds = (self.db.types.kind(from), self.db.types.kind(to));
+        match (coercion, kinds.0, kinds.1) {
             (Coercion::Never, TyKind::Prim(Prim::Never), _) => true,
             (Coercion::WrapOptional, _, TyKind::Optional(inner)) => inner == from,
             (Coercion::ClosureToFn, TyKind::Closure { captures, .. }, TyKind::Fn { .. }) => captures.is_empty(),
+            (Coercion::Bounds, TyKind::Type(_), TyKind::Type(_)) => true,
             (
                 Coercion::Ref { to_shared, pointee },
                 TyKind::Ref { mutable: had, to: a },
@@ -533,11 +559,11 @@ impl<'a> Verifier<'a> {
                     true => !has,
                     false => had == has,
                 };
-                let converts = match (pointee, types.kind(a), types.kind(b)) {
+                let converts = match (pointee, self.db.types.kind(a), self.db.types.kind(b)) {
                     (Pointee::Same, _, _) => a == b,
                     (Pointee::ArrayToSlice, TyKind::Array(x, _), TyKind::Slice(y)) => x == y,
                     (Pointee::ToAny, kind, TyKind::Any(_)) => !matches!(kind, TyKind::Any(_)),
-                    (Pointee::Upcast, TyKind::Any(_), TyKind::Any(_)) => true,
+                    (Pointee::Upcast, TyKind::Any(_), TyKind::Any(_)) => vtable::upcast_routes(self.db, a, b).is_some(),
                     // The checker writes a deref as a call, so none is left.
                     _ => false,
                 };
@@ -609,20 +635,10 @@ impl<'a> Verifier<'a> {
     }
 
     /// Whether a value of type `found` may be stored where `expected` is
-    /// wanted: the same type, or two `type` values, whose bounds sema
-    /// checked and which are laid out alike. A type with an error in it is
-    /// not compared: its error is the body's (`erroneous`).
+    /// wanted: the same type. A type with an error in it is not compared:
+    /// its error is the body's (`erroneous`), and such a body never runs.
     fn same(&mut self, expected: TyId, found: TyId) -> bool {
-        if expected == found {
-            return true;
-        }
-        if self.erroneous(expected) | self.erroneous(found) {
-            return true;
-        }
-        matches!(
-            (self.db.types.kind(expected), self.db.types.kind(found)),
-            (TyKind::Type(_), TyKind::Type(_))
-        )
+        (expected == found) || (self.erroneous(expected) | self.erroneous(found))
     }
 
     fn is_prim(&self, ty: TyId, prim: Prim) -> bool {
@@ -650,7 +666,10 @@ impl<'a> Verifier<'a> {
     fn is_comparable(&self, ty: TyId) -> bool {
         match self.db.types.kind(ty) {
             TyKind::Prim(prim) => !matches!(prim, Prim::Void | Prim::Never | Prim::Str),
-            TyKind::Raw(_) | TyKind::Type(_) => true,
+            // A raw pointer to an unsized type is several words, which
+            // lowering compares one by one (`compare::raw_words`).
+            TyKind::Raw(to) => !crate::layout::is_unsized(self.db, to),
+            TyKind::Type(_) => true,
             _ => self.is_enum(ty),
         }
     }

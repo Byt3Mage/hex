@@ -1,0 +1,96 @@
+union ParsedCommands {
+    command: Commands
+    error: &str,
+}
+
+// Compiler automatically derives Empty 
+// for anonymous structs.
+const Commands: type(Empty) = struct {
+    ls: int,
+    rm: String,
+}
+
+fn parse<T: type(Empty)>() -> T {
+    //
+}
+
+let commands = parse<Commands>()
+
+
+impl Commands {
+    fn parse(args: &str): ParsedCommands {
+        var ls: ?int = null;
+        var rm: ?String = null;
+
+        let bytes: &[u8] = args.as_bytes();
+        let len = bytes.len();
+
+        var pos = 0;
+
+        while pos <  len {
+            let start = pos;
+
+            // TODO: skip trivia (--, -, whitespace)
+
+            while let byte! = bytes.get(pos)
+                && byte.is_ascii_alphanumeric()
+            {
+                pos += 1;
+            }
+
+            match &args[start..pos] {
+                "ls" => {
+                    match ls {
+                        v! => return .{ error: "ls already parsed "}
+                        null =>  ls = // TODO: parse int
+                    }
+
+                }
+                "rm" => {
+                    match rm {
+                        v! => return .{ error: "rm already parsed "}
+                        null =>  rm = String::from(/* copy string arg*/);
+                    }
+                }
+            }
+        }
+
+        let ls = ls or return .{ error: "ls argument missing" };
+        let rm = rm or return .{ error: "rm argument missing" };
+
+        .{ command: .{ ls, rm } }
+    }
+}
+
+trait Parse {
+    const Error: type;
+
+    fn parse(args: &[String]): union {ok: Self, err: Self::Error};
+}
+
+fn parse<T: type(Parse)>(args: &[String]): T {
+    T::parse(args)
+}
+
+
+impl Parse for Command {
+    const Error: type = &str;
+
+    fn parse(args: &[String]): union {ok: Self, err: &str } {
+        // Parse here
+    }
+}
+
+fn main(args: &[String] ) {
+    let command = match parse<Command>(args) {
+        .{ ok } => ok,
+        .{ err } => @println("failed to parse command");
+    };
+
+    // OR just call T::parse directly
+    
+    let command = match Command::parse(args) {
+        .{ ok } => ok,
+        .{ err } => @println("failed to parse command");
+    };
+}

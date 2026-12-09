@@ -83,13 +83,10 @@ const ROWS: &[(BinOp, Kind, Opcode, bool)] = &[
     (BinOp::Ge,     Float,    Opcode::FGE,   false),
 ];
 
-/// The row for `op` on operands of `kind`.
-pub fn row(op: BinOp, kind: Kind) -> Row {
-    let &(op, kind, opcode, wraps) = ROWS
-        .iter()
-        .find(|row| (row.0 == op) && (row.1 == kind))
-        .unwrap_or_else(|| panic!("no VM operation for {op:?} on {kind:?} operands"));
-    Row { op, kind, opcode, wraps }
+/// The row for `op` on operands of `kind`, if the VM has one.
+pub fn row(op: BinOp, kind: Kind) -> Option<Row> {
+    let &(op, kind, opcode, wraps) = ROWS.iter().find(|row| (row.0 == op) && (row.1 == kind))?;
+    Some(Row { op, kind, opcode, wraps })
 }
 
 #[cfg(test)]
@@ -120,15 +117,13 @@ mod tests {
     #[test]
     fn every_allowed_operation_has_a_row() {
         for op in ALL {
-            row(op, Kind::Signed);
-            row(op, Kind::Unsigned);
+            assert!(row(op, Kind::Signed).is_some(), "{op:?} on signed integers");
+            assert!(row(op, Kind::Unsigned).is_some(), "{op:?} on unsigned integers");
             let bitwise = matches!(
                 op,
                 BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
             );
-            if !bitwise {
-                row(op, Kind::Float);
-            }
+            assert_eq!(row(op, Kind::Float).is_some(), !bitwise, "{op:?} on floats");
         }
     }
 

@@ -17,6 +17,7 @@ use crate::{
         poly::{OpTerm, Poly},
         predicates,
         subst::{self, Subst},
+        tables::casts,
         thir::{Callee, ConstRef, TExprId, TExprKind, TPatId, Thir},
         traits::{self, Answer, Source},
         ty::{Arg, Fold, List, PolyId, Prim, TyId, TyKind, Types, fold_kind},
@@ -48,6 +49,7 @@ impl Checker<'_> {
                     }
                 }
                 Decision::Literal { node, lit } => self.check_literal(node, lit),
+                Decision::Cast { node, value, from, to } => self.decide_cast(node, value, from, to),
                 Decision::Irrefutable { pat, in_let } => self.check_irrefutable(pat, in_let),
                 Decision::Match { node, scrutinee, arms } => self.check_match(node, scrutinee, &arms),
                 Decision::Equal { span, owner, pred, assoc, to } => self.check_equal(span, owner, pred, assoc, to),
@@ -149,6 +151,27 @@ impl Checker<'_> {
             let ty = prim.name().to_string();
             let _ = self.error(span, SemaErrorKind::LiteralOutOfRange { kind, value, ty });
         }
+    }
+
+    /// Decides the operation of the cast `node` of `value` from `from` to
+    /// `to` again, now that `from` is known.
+    fn decide_cast(&mut self, node: TExprId, value: TExprId, from: TyId, to: TyId) {
+        let (from, to) = (self.resolved(from), self.resolved(to));
+        // `from` was an integer or float literal's type, which inference
+        // makes an integer or float type, `i64` or `f64` by default, and
+        // `to` is a type written out. The table allows a cast by the classes
+        // of the two types, and the literal's class is among those of the
+        // type it became, so the rule that allowed the cast still does.
+        self.out[node].kind = match casts::cast(self.db, from, to) {
+            Some(rule) => TExprKind::Cast { value, cast: rule.cast },
+            None => {
+                let span = self.out[node].span;
+                TExprKind::Error(self.internal(
+                    span,
+                    "a cast allowed for a number literal is not once its type is known",
+                ))
+            }
+        };
     }
 
     /// Decides what the operator `node` calls, now that its operand types
@@ -404,7 +427,9 @@ impl Checker<'_> {
                 trait_args: self.finalize_args(trait_args, known),
                 args: self.finalize_args(args, known),
             },
-            Callee::Intrinsic { which, args } => Callee::Intrinsic { which, args: self.finalize_args(args, known) },
+            Callee::Intrinsic { which, def, args } => {
+                Callee::Intrinsic { which, def, args: self.finalize_args(args, known) }
+            }
             other => other,
         }
     }

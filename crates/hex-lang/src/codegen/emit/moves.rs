@@ -17,25 +17,41 @@ use hex_vm::{
 };
 
 use super::{
-    ADDR_MARKING, FnGen,
+    ADDR_MARKING, Emit, FnGen, Malformed,
     loc::{Area, At, Loc},
 };
-use crate::{codegen::repr::Repr, layout::Scalar};
+use crate::{
+    codegen::{
+        asm::{Label, Pending},
+        repr::{Form, Repr},
+    },
+    layout::Scalar,
+};
+
+/// What moving a value held in memory into or out of registers is: `Loc`
+/// puts a value in registers only when its form is `Form::Regs`
+/// (`FnGen::value_loc`, a local's `Slot::Regs`, a call's `Pass::Regs` and
+/// the parts of those).
+const IN_MEMORY: Malformed = Malformed("a value held in memory is moved through registers");
 
 impl FnGen<'_, '_> {
     /// Moves the value at `from` to `to`; both have the same type.
-    pub fn move_to(&mut self, from: &Loc, to: &Loc) {
-        let repr = self.repr(to.ty);
+    pub fn move_to(&mut self, from: &Loc, to: &Loc) -> Emit {
+        let form = self.form(to.ty);
         match (from.at, to.at) {
             (At::Zero, _) | (_, At::Zero) => {}
-            (At::Regs(src), At::Regs(dst)) => self.copy_regs(dst, src, repr.width()),
-            (At::Mem { base, offset, .. }, At::Regs(dst)) => self.load_repr(&repr, dst, base, offset),
+            (At::Regs(src), At::Regs(dst)) => self.copy_regs(dst, src, form.width()),
+            (At::Mem { base, offset, .. }, At::Regs(dst)) => {
+                let Form::Regs(repr) = form else { return Err(IN_MEMORY) };
+                self.load_repr(&repr, dst, base, offset);
+            }
             (At::Regs(src), At::Mem { base, offset, area }) => {
-                self.barrier(&repr, area, base, offset, to.ty);
-                self.store_repr(&repr, src, base, offset);
+                let Form::Regs(repr) = &form else { return Err(IN_MEMORY) };
+                self.barrier(&form, area, base, offset, to.ty);
+                self.store_repr(repr, src, base, offset);
             }
             (At::Mem { base: src, offset: src_at, .. }, At::Mem { base, offset, area }) => {
-                self.barrier(&repr, area, base, offset, to.ty);
+                self.barrier(&form, area, base, offset, to.ty);
                 let size = self.g.db.layout(to.ty).size;
                 let dst = self.address(base, offset);
                 let src = self.address(src, src_at);
@@ -44,6 +60,7 @@ impl FnGen<'_, '_> {
                 self.asm.op(mcopy(dst, src, len));
             }
         }
+        Ok(())
     }
 
     /// Copies `width` registers from `src` to `dst`, in the order that
@@ -84,7 +101,6 @@ impl FnGen<'_, '_> {
                     f.load_repr(variant, dst + 1, base, offset + payload_at)
                 });
             }
-            Repr::Memory => unreachable!("a `Memory` value is never loaded into registers"),
         }
     }
 
@@ -111,7 +127,6 @@ impl FnGen<'_, '_> {
                     f.store_repr(variant, src + 1, base, offset + payload_at)
                 });
             }
-            Repr::Memory => unreachable!("a `Memory` value is never held in registers"),
         }
     }
 
@@ -121,26 +136,27 @@ impl FnGen<'_, '_> {
         if variants.iter().all(|variant| variant.width() == 0) {
             return;
         }
-        let end = self.asm.label();
-        let cases: Vec<_> = variants
+        let (end, end_at) = self.asm.label();
+        // A variant with a payload gets its own label; one without goes to
+        // the end.
+        let arms: Vec<Option<(Label, Pending)>> = variants
             .iter()
-            .map(|variant| match variant.width() {
-                0 => end,
-                _ => self.asm.label(),
-            })
+            .map(|variant| (variant.width() > 0).then(|| self.asm.label()))
             .collect();
-        self.asm.table(tag, end, &cases);
-        for (variant, &label) in variants.iter().zip(&cases) {
-            if label == end {
-                continue;
-            }
-            self.asm.bind(label);
+        let cases: Vec<Label> = arms
+            .iter()
+            .map(|arm| arm.as_ref().map_or(end, |(label, _)| *label))
+            .collect();
+        self.jump_table(tag, end, &cases);
+        for (variant, arm) in variants.iter().zip(arms) {
+            let Some((_, at)) = arm else { continue };
+            self.asm.bind(at);
             let mark = self.mark();
             each(self, variant);
             self.release(mark.0, mark.1);
             self.asm.jmp(end);
         }
-        self.asm.bind(end);
+        self.asm.bind(end_at);
     }
 
     pub fn load_scalar(&mut self, scalar: Scalar, dst: u8, base: u8, offset: u64) {
@@ -170,11 +186,11 @@ impl FnGen<'_, '_> {
         self.asm.op(op);
     }
 
-    /// The write barrier before storing a value of type `ty` laid out by
-    /// `repr` at `base + offset`, when the memory may be the heap and the
+    /// The write barrier before storing a value of type `ty` held as
+    /// `form` at `base + offset`, when the memory may be the heap and the
     /// value may hold heap addresses.
-    pub fn barrier(&mut self, repr: &Repr, area: Area, base: u8, offset: u64, ty: crate::sema::ty::TyId) {
-        if (area != Area::Any) || !repr.traced() {
+    pub fn barrier(&mut self, form: &Form, area: Area, base: u8, offset: u64, ty: crate::sema::ty::TyId) {
+        if (area != Area::Any) || !form.traced() {
             return;
         }
         let size = self.g.db.layout(ty).size;
@@ -186,7 +202,7 @@ impl FnGen<'_, '_> {
         let zero = self.frame.zero;
         let marking = self.reg();
         self.asm.op(load(marking, zero, ADDR_MARKING));
-        let skip = self.asm.label();
+        let (skip, skip_at) = self.asm.label();
         self.asm.branch(Opcode::JEQ, marking, zero, skip);
         let barrier = self.g.core_fn(self.g.db.lang.gc_barrier_range);
         let barrier = self.g.function(barrier);
@@ -199,7 +215,7 @@ impl FnGen<'_, '_> {
         self.asm.konst(window + 1, size);
         self.asm.op(hex_vm::call(window, u32::from(barrier)));
         self.reach(window, 2);
-        self.asm.bind(skip);
+        self.asm.bind(skip_at);
     }
 
     /// The write barrier before overwriting `len` bytes, a count held in a
@@ -208,7 +224,7 @@ impl FnGen<'_, '_> {
         let zero = self.frame.zero;
         let marking = self.reg();
         self.asm.op(load(marking, zero, ADDR_MARKING));
-        let skip = self.asm.label();
+        let (skip, skip_at) = self.asm.label();
         self.asm.branch(Opcode::JEQ, marking, zero, skip);
         let barrier = self.g.core_fn(self.g.db.lang.gc_barrier_range);
         let barrier = self.g.function(barrier);
@@ -217,7 +233,7 @@ impl FnGen<'_, '_> {
         self.asm.op(copy(window + 1, len));
         self.asm.op(hex_vm::call(window, u32::from(barrier)));
         self.reach(window, 2);
-        self.asm.bind(skip);
+        self.asm.bind(skip_at);
     }
 }
 

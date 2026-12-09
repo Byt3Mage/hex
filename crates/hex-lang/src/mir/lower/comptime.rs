@@ -28,11 +28,19 @@ impl Lowerer<'_> {
         if !self.concrete(ty) {
             return self.abstract_into(dest, Vec::new());
         }
+        // A concrete type satisfies a bound or does not: an answer that
+        // cannot be told is a compiler bug, and keeps the body from running.
         let mut holds = true;
         for i in 0..bounds.len() {
             let bound = self.db.types.trait_ref(self.db.types.at(bounds, i));
             let bound = self.subst.trait_ref(self.db, bound);
-            holds &= traits::satisfies(self.db, bound, ty) == Some(true);
+            match traits::satisfies(self.db, bound, ty) {
+                Some(satisfied) => holds &= satisfied,
+                None => {
+                    self.malformed("whether a concrete type satisfies a bound cannot be told");
+                    return self.abstract_into(dest, Vec::new());
+                }
+            }
         }
         let value = Builder::bool(self.db, holds);
         self.b.assign(*dest, Rvalue::Use(value));

@@ -204,8 +204,9 @@ pub fn check_generic(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
     }
     let closures = db.typed_body(def).closures.len();
     for index in 0..closures {
-        let body = lower::generic_closure(db, ClosureId { owner: def, index: index as u32 });
-        out.extend(check(db, &body));
+        if let Some(body) = lower::generic_closure(db, ClosureId { owner: def, index: index as u32 }) {
+            out.extend(check(db, &body));
+        }
     }
     out
 }
@@ -229,42 +230,46 @@ pub fn check(db: &mut Db, body: &Body) -> Vec<Diagnostic> {
     for range in &paths.of_local[(body.arg_count + 1)..] {
         start.gone.set(range.start);
     }
-    let mut entry: Vec<Option<State>> = vec![None; body.blocks.len()];
-    entry[BlockId::ENTRY.index()] = Some(start);
-    // The blocks whose entry state grew, by their place in `order`; the
-    // first is walked next.
+    // Each block's entry state, once a path reaches it, and whether it grew
+    // since the block was last walked.
+    let mut entry: Vec<Option<(State, bool)>> = vec![None; body.blocks.len()];
+    entry[BlockId::ENTRY.index()] = Some((start, true));
+    // The place of each block in `order`; the earliest block whose entry
+    // state grew is walked next.
     let mut position = vec![0; body.blocks.len()];
     for (at, &block) in order.iter().enumerate() {
         position[block.index()] = at;
     }
-    let mut pending = Bits::new(order.len());
-    pending.set(0);
     let mut next = 0;
     while next < order.len() {
-        if !pending.has(next) {
-            next += 1;
-            continue;
-        }
-        pending.clear(next);
         let block = order[next];
-        let state = entry[block.index()]
-            .clone()
-            .expect("a pending block has an entry state");
+        let state = match &mut entry[block.index()] {
+            Some((state, grew @ true)) => {
+                *grew = false;
+                state.clone()
+            }
+            _ => {
+                next += 1;
+                continue;
+            }
+        };
         let mut walk = Walk { body, paths: &paths, state, errors: None };
         walk.block(block);
         let mut earliest = next + 1;
         for target in body.blocks[block.index()].terminator().successors() {
             let grew = match &mut entry[target.index()] {
-                Some(existing) => existing.merge(&walk.state),
+                Some((existing, pending)) => {
+                    let grew = existing.merge(&walk.state);
+                    *pending |= grew;
+                    grew
+                }
                 slot @ None => {
-                    *slot = Some(walk.state.clone());
+                    *slot = Some((walk.state.clone(), true));
                     true
                 }
             };
             if grew {
-                let at = position[target.index()];
-                pending.set(at);
-                earliest = earliest.min(at);
+                earliest = earliest.min(position[target.index()]);
             }
         }
         next = earliest;
@@ -272,7 +277,7 @@ pub fn check(db: &mut Db, body: &Body) -> Vec<Diagnostic> {
 
     let mut errors = Vec::new();
     for &block in &order {
-        let Some(state) = entry[block.index()].clone() else { continue };
+        let Some((state, _)) = entry[block.index()].clone() else { continue };
         let mut walk = Walk {
             body,
             paths: &paths,

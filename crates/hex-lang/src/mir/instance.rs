@@ -92,7 +92,7 @@ impl crate::query::Key for ComptimeExpr {}
 /// An interned environment of a `ComptimeExpr`: a list of locals with what
 /// each holds, sorted by local.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct EnvId(u32);
+pub struct EnvId(usize);
 
 impl EnvId {
     /// The environment that gives no local anything.
@@ -116,11 +116,13 @@ pub struct Envs {
 }
 
 impl Default for Envs {
+    /// The environments with only the empty one, `EnvId::EMPTY`.
     fn default() -> Envs {
-        let mut envs = Envs { list: Vec::new(), ids: HashMap::default() };
-        let empty = envs.intern(Vec::new());
-        assert_eq!(empty, EnvId::EMPTY);
-        envs
+        let empty: Rc<[(LocalId, EnvValue)]> = Rc::from([]);
+        Envs {
+            list: vec![empty.clone()],
+            ids: HashMap::from_iter([(empty, EnvId::EMPTY)]),
+        }
     }
 }
 
@@ -134,14 +136,14 @@ impl Envs {
         if let Some(&id) = self.ids.get(&entries) {
             return id;
         }
-        let id = EnvId(u32::try_from(self.list.len()).expect("fewer than 2^32 environments"));
+        let id = EnvId(self.list.len());
         self.list.push(entries.clone());
         self.ids.insert(entries, id);
         id
     }
 
     pub fn get(&self, id: EnvId) -> Rc<[(LocalId, EnvValue)]> {
-        self.list[id.0 as usize].clone()
+        self.list[id.0].clone()
     }
 }
 
@@ -166,7 +168,11 @@ struct Checked;
 impl Instance {
     /// `item` with `args`, when they are concrete; the reason they are not
     /// otherwise. A glue body takes no arguments, and its type must be
-    /// concrete instead.
+    /// concrete instead. Every other item takes one argument per generic
+    /// parameter of its owner, in the order of the module doc: the checker
+    /// and the resolver build each list that way, so a list of another
+    /// length is a compiler bug, kept with the database as an internal
+    /// error, and the instance is refused as erroneous.
     pub fn new(db: &mut Db, item: Item, args: List<Arg>) -> Result<Instance, NotConcrete> {
         let args = match item {
             Item::Comptime(key) if is_closed(db, key) => List::EMPTY,
@@ -177,6 +183,21 @@ impl Instance {
             },
             _ => args,
         };
+        let owner = match item {
+            Item::Def(def) => Some(def),
+            Item::Closure(closure) => Some(closure.owner),
+            Item::Comptime(key) if !args.is_empty() => Some(key.owner),
+            Item::Comptime(_) | Item::Glue(..) => None,
+        };
+        if let Some(owner) = owner
+            && (instance_params(db, owner).len() != args.len())
+        {
+            let at = item_at(db, item);
+            let what = "an instance is made with a different number of arguments than its definition has parameters";
+            return Err(NotConcrete::Erroneous(
+                db.internal_error(Diagnostic::internal(at, what)),
+            ));
+        }
         db.types.concrete(args)?;
         Ok(Instance { item, args, _checked: Checked })
     }
@@ -189,6 +210,14 @@ impl Instance {
             args: List::EMPTY,
             _checked: Checked,
         }
+    }
+
+    /// Whether the instance depends on types it was made for: it has
+    /// generic arguments, or it is glue, whose type is its argument. The
+    /// uses of such an instance belong to the chain of generic instances
+    /// that made it (`mono`).
+    pub fn is_generic(&self) -> bool {
+        !self.args.is_empty() || matches!(self.item, Item::Glue(..))
     }
 
     /// The instance whose checked body holds this one's: for a closure,
@@ -298,10 +327,19 @@ pub fn signature(db: &mut Db, id: InstanceId) -> (Box<[TyId]>, TyId) {
     let subst = subst(db, &instance);
     match instance.item {
         // A constant's body computes its value from nothing.
-        Item::Def(def) if db.def(def).kind == DefKind::Const => {
-            let ty = db.const_type(def).expect("lowered constants have a type");
-            (Box::new([]), subst.ty(db, ty))
-        }
+        // An instance is made of a constant only once its type is known:
+        // a constant without one is an error where it is declared, and
+        // nothing that names it is lowered (`lower::mir_body`). Without a
+        // type, the value has the error type, carrying an internal error.
+        Item::Def(def) if db.def(def).kind == DefKind::Const => match db.const_type(def) {
+            Some(ty) => (Box::new([]), subst.ty(db, ty)),
+            None => {
+                let at = Some((db.def(def).file, db.def(def).name_span));
+                let what = "an instance is made of a constant without a type";
+                let reported = db.internal_error(Diagnostic::internal(at, what));
+                (Box::new([]), db.types.error(reported))
+            }
+        },
         Item::Def(def) => {
             let sig = db.fn_sig(def);
             let params = sig.params.iter().map(|&param| subst.ty(db, param)).collect();
@@ -309,17 +347,26 @@ pub fn signature(db: &mut Db, id: InstanceId) -> (Box<[TyId]>, TyId) {
         }
         Item::Closure(closure) => {
             let owner = db.instances.intern(instance.holder());
-            let index = crate::sema::thir::ClosureIndex::new(closure.index as usize);
-            let declared = typed(db, owner)[index].ty;
-            let ty = subst.ty(db, declared);
-            let TyKind::Closure { params, ret, .. } = db.types.kind(ty) else {
-                unreachable!("a closure expression has a closure type")
-            };
-            let env = db.types.intern(TyKind::Ref { mutable: false, to: ty });
-            let params = std::iter::once(env)
-                .chain(db.types.list(params).iter().copied())
-                .collect();
-            (params, ret)
+            let declared = typed(db, owner)
+                .closures
+                .get(closure.index as usize)
+                .map(|closure| closure.ty);
+            let found = declared.and_then(|declared| {
+                let ty = subst.ty(db, declared);
+                closure_signature(db, ty)
+            });
+            match found {
+                Some(signature) => signature,
+                // An instance is made of a closure only from its type, which
+                // names a closure of the tree of the function that holds it,
+                // and that closure's node has that closure type.
+                None => {
+                    let at = item_at(db, instance.item);
+                    let what = "a closure instance names no closure of its tree";
+                    let reported = db.internal_error(Diagnostic::internal(at, what));
+                    (Box::new([]), db.types.error(reported))
+                }
+            }
         }
         Item::Glue(glue, ty) => glue::signature(db, glue, ty),
         Item::Comptime(key) => {
@@ -337,6 +384,19 @@ pub fn signature(db: &mut Db, id: InstanceId) -> (Box<[TyId]>, TyId) {
             (Box::new([]), subst.ty(db, ty))
         }
     }
+}
+
+/// The parameter types and return type of the body of a closure of type
+/// `ty`: a reference to the closure value, then the closure's own
+/// parameters, as `Call::call(f: &Self, ...)` takes them. `None` when `ty`
+/// is not a closure type.
+pub fn closure_signature(db: &mut Db, ty: TyId) -> Option<(Box<[TyId]>, TyId)> {
+    let TyKind::Closure { params, ret, .. } = db.types.kind(ty) else { return None };
+    let env = db.types.intern(TyKind::Ref { mutable: false, to: ty });
+    let params = std::iter::once(env)
+        .chain(db.types.list(params).iter().copied())
+        .collect();
+    Some((params, ret))
 }
 
 /// Where `item` is written, for a problem with it that has no place of
@@ -438,8 +498,8 @@ pub fn check(db: &mut Db, id: InstanceId, at: Option<(FileId, Span)>) -> Problem
     if inside.is_empty() && !matches!(instance.item, Item::Glue(..)) {
         inside = super::bitcast::failures(db, &instance, &typed);
     }
-    if inside.is_empty() && !matches!(instance.item, Item::Glue(..)) {
-        let owner = instance.owner().expect("only glue has no owner");
+    // Glue has no tree, and so no owner.
+    if let (true, Some(owner)) = (inside.is_empty(), instance.owner()) {
         // A closure's arguments are those of the function that holds it,
         // whose tree holds the closure's body.
         let args = instance.args;
@@ -451,7 +511,6 @@ pub fn check(db: &mut Db, id: InstanceId, at: Option<(FileId, Span)>) -> Problem
         });
         for key in keys {
             {
-                debug_assert_eq!(key.owner, owner);
                 match crate::comptime::evaluate(db, Item::Comptime(key), args).as_ref() {
                     Ok(_) => {}
                     Err(ConstError::Error(diagnostic)) => {

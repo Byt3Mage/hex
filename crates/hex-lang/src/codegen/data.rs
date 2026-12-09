@@ -23,7 +23,7 @@
 
 use hex_vm::{RelocTarget, Relocation};
 
-use super::Gen;
+use super::{Gen, errors::Limit};
 use crate::{
     comptime::statics::StaticId,
     comptime::statics::{Static, Target},
@@ -52,19 +52,32 @@ pub enum StaticKey {
 }
 
 impl Gen<'_> {
-    /// Reserves `size` zeroed bytes aligned to `align` and gives their offset.
+    /// Reserves `size` zeroed bytes aligned to `align` and gives their
+    /// offset. Data past the module's limit is reported once and not
+    /// reserved, and offset 0 stands in; the module is discarded, and
+    /// writes outside the data are dropped (`write`).
     pub fn reserve(&mut self, size: u64, align: u64) -> u32 {
-        let data = &mut self.module.data;
-        let at = data.len().next_multiple_of(align.max(1) as usize);
-        let end = at + (size as usize);
-        assert!(end <= (u32::MAX as usize), "a module's data fits 4 GiB");
-        data.resize(end, 0);
-        at as u32
+        let len = self.module.data.len() as u64;
+        let at = len.checked_next_multiple_of(align.max(1));
+        let end = at.and_then(|at| at.checked_add(size));
+        match (at, end) {
+            (Some(at), Some(end)) if end <= Limit::Data.max() => {
+                // Both fit `u32`, the data's limit.
+                self.module.data.resize(end as usize, 0);
+                at as u32
+            }
+            _ => {
+                self.module_too_large(Limit::Data);
+                0
+            }
+        }
     }
 
     fn write(&mut self, at: u32, bytes: &[u8]) {
         let start = at as usize;
-        self.module.data[start..(start + bytes.len())].copy_from_slice(bytes);
+        if let Some(slot) = self.module.data.get_mut(start..(start + bytes.len())) {
+            slot.copy_from_slice(bytes);
+        }
     }
 
     fn write_word(&mut self, at: u32, value: u64) {
@@ -184,7 +197,19 @@ impl Gen<'_> {
             if let Some(&at) = self.placed.get(&StaticKey::Vtable(ty, any)) {
                 return at;
             }
-            let table = vtable::vtable(self.db, ty, any);
+            // `any` is a part of an `any(..)` (`vtable::parts`) or a
+            // vtable's supertrait word, which `vtable::vtable` serves. One
+            // that is not is a compiler bug, and gets an empty vtable.
+            let table = match vtable::vtable(self.db, ty, any) {
+                Some(table) => table,
+                None => {
+                    let what = "a vtable is asked for a type that is no part of an `any`";
+                    let _ = self
+                        .db
+                        .internal_error(crate::diagnostics::Diagnostic::internal(None, what));
+                    vtable::Vtable { ty, any, words: Box::new([]) }
+                }
+            };
             let at = self.reserve(VTABLE_SLOTS + (8 * table.words.len() as u64), 8);
             self.placed.insert(StaticKey::Vtable(ty, any), at);
             let id = self.type_id(ty);
@@ -250,13 +275,27 @@ impl Gen<'_> {
         at
     }
 
+    /// Keeps a reflection value that does not fit its type as an internal
+    /// error, which stops the compile, so the static data it was written
+    /// into is discarded. `reflect` builds each value from its type's own
+    /// declaration (`reflect::declared_fields`) and checks it against the
+    /// layout (`Mismatch`), so none reaches here.
+    fn refuse(&mut self, what: &'static str) {
+        let _ = self
+            .db
+            .internal_error(crate::diagnostics::Diagnostic::internal(None, what));
+    }
+
     /// Writes a reflection value of type `ty` at `at`.
     fn write_value(&mut self, value: &Value, ty: TyId, at: u32) {
         crate::stack::deep(|| match value {
             Value::Scalar { bits, .. } => {
                 let size = self.db.layout(ty).size as usize;
                 let bytes = bits.to_le_bytes();
-                self.write(at, &bytes[..size]);
+                match bytes.get(..size) {
+                    Some(bytes) => self.write(at, bytes),
+                    None => self.refuse("a scalar of static data is wider than a word"),
+                }
             }
             Value::Str(text) => {
                 let (bytes, len) = self.string(*text);
@@ -294,9 +333,13 @@ impl Gen<'_> {
             }
             Value::Union { ty, tag, payload } => {
                 let layout = self.db.layout(*ty);
-                let LayoutKind::Union(union) = layout.kind.clone() else { unreachable!("`TypeInfo` is a union") };
+                let LayoutKind::Union(union) = layout.kind.clone() else {
+                    return self.refuse("a union of static data is not laid out as a union");
+                };
+                let Some(&(_, payload_ty)) = declared_fields(self.db, *ty).get(*tag as usize) else {
+                    return self.refuse("a union of static data has a tag past its variants");
+                };
                 self.write(at + (union.tag as u32), &tag.to_le_bytes());
-                let payload_ty = declared_fields(self.db, *ty)[*tag as usize].1;
                 self.write_value(payload, payload_ty, at + (union.payload as u32));
             }
             Value::Void => {}

@@ -71,6 +71,17 @@ impl Ordering {
     }
 }
 
+/// The union `ControlFlow` that `Try::branch` gives, with the positions of
+/// its two variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlFlow {
+    pub def: DefId,
+    /// The variant holding the value `try` goes on with.
+    pub proceed: u32,
+    /// The variant holding the residual `try` returns.
+    pub exit: u32,
+}
+
 /// The range structs, which range expressions build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ranges {
@@ -190,6 +201,7 @@ pub struct LangItems {
     pub iterable_mut: TraitWithOutput,
     pub try_: TryTrait,
     pub from_residual: TraitWithMethod,
+    pub control_flow: ControlFlow,
     pub ordering: Ordering,
     pub ranges: Ranges,
     pub type_info: DefId,
@@ -230,6 +242,7 @@ impl LangItems {
                 residual: root,
             },
             from_residual: TraitWithMethod { def: root, method: root },
+            control_flow: ControlFlow { def: root, proceed: 0, exit: 0 },
             ordering: Ordering { def: root, less: 0, equal: 0, greater: 0 },
             ranges: Ranges {
                 range: root,
@@ -305,6 +318,7 @@ impl LangItems {
                 def: from_residual,
                 method: find.member(from_residual, "from_residual", DefKind::Fn),
             },
+            control_flow: find.control_flow(),
             ordering: find.ordering(),
             ranges: Ranges {
                 range: find.root("Range"),
@@ -375,6 +389,32 @@ impl Finder<'_> {
             method: self.member(def, method, DefKind::Fn),
             output: self.member(def, output, DefKind::Const),
         }
+    }
+
+    /// The union `ControlFlow`, with the positions of `proceed` and `exit`.
+    fn control_flow(&mut self) -> ControlFlow {
+        let def = self.root("ControlFlow");
+        let fields = match &self.db.adt(def).kind {
+            AdtKind::Union(fields) => fields.clone(),
+            _ => Vec::new(),
+        };
+        let mut position = |name: &str| {
+            let symbol = self.db.interner.intern(name);
+            let field = crate::sema::ty::Field::Named(symbol);
+            match fields.iter().position(|&(found, _)| found == field) {
+                Some(position) => position as u32,
+                None => {
+                    let _ = self.missing();
+                    0
+                }
+            }
+        };
+        let (proceed, exit) = (position("proceed"), position("exit"));
+        // `try` tests for `proceed` and takes anything else as `exit`.
+        if fields.len() != 2 {
+            let _ = self.missing();
+        }
+        ControlFlow { def, proceed, exit }
     }
 
     /// The enum `Ordering`, with the values of `Less`, `Equal` and

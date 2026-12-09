@@ -54,19 +54,22 @@ pub fn database(files: &[(&str, &str)]) -> Db {
 /// first `nret` result words or the runtime's error. Memory is small, so
 /// programs that allocate run the collector many times.
 pub fn run(image: &Image, module: &str, function: &str, args: &[word], nret: usize) -> Result<Vec<word>, Error> {
-    let libraries = Libraries::<()>::default();
+    let libraries = Libraries::<()>::runtime().expect("the runtime's own functions install");
     let program = image.program();
     let modules = program.link(&libraries).unwrap_or_else(|err| panic!("{err}"));
     let config = Config { memory_size: 1 << 20, ..Config::default() };
     let mut runtime = Runtime::new(modules.view(), config, image.shapes(), &libraries)?;
     let (module, function) = entry(modules.view(), module, function).expect("the function is exported");
-    runtime.execute(&mut (), module, function, args)?;
-    Ok(runtime.results(nret).to_vec())
+    runtime.execute(&mut (), module, function, args)?.value();
+    Ok(runtime
+        .results(nret)
+        .expect("the register file holds the results")
+        .to_vec())
 }
 
 /// The code of every module of `image`, as text for failure messages.
 pub fn listing(image: &Image) -> String {
-    let libraries = Libraries::<()>::default();
+    let libraries = Libraries::<()>::runtime().expect("the runtime's own functions install");
     let tables = image.program();
     let set = tables.link(&libraries).expect("linked before running");
     let view = set.view();

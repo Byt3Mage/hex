@@ -2,34 +2,29 @@
 //! casts. Every result is left normalized (see `repr`).
 
 use hex_vm::{
-    Opcode, and, bnot, copy, encode_abc, eq, f32tof64, f64tof32, fneg, ftoi, ftou, ineg, itof, mul, ne, not, sdiv,
-    sext8, sext16, sext32, slt, udiv, uge, ugt, ult, utof, xor,
+    Opcode, and, ashr, bnot, copy, encode_abc, eq, f32tof64, f64tof32, fneg, ftoi, ftou, ineg, itof, mul, ne, not,
+    sdiv, sext8, sext16, sext32, shl, slt, udiv, uge, ugt, ult, utof, xor,
 };
 
-use super::FnGen;
+use super::{ConstOp, Emit, FnGen, Malformed, loc::At};
 use crate::{
     codegen::{
         helpers::Helper,
+        repr::Repr,
         tables::binops::{self, Kind},
     },
-    layout::{LayoutKind, Scalar},
-    mir::{Base, BinOp, Const, Operand, Proj, UnOp, types},
+    layout::Scalar,
+    mir::{Base, BinOp, Const, Operand, Proj, UnOp},
     sema::{tables::casts::Cast, ty::TyId},
 };
 
 impl FnGen<'_, '_> {
-    /// The scalar a value of `ty` is.
-    pub fn scalar_of(&mut self, ty: TyId) -> Scalar {
-        match self.g.db.layout(ty).kind.clone() {
-            LayoutKind::Scalar(scalar) => scalar,
-            other => unreachable!("arithmetic on a scalar, not {other:?}"),
-        }
-    }
-
     /// A register holding a one-register operand: the register of the
     /// local, or of the field of a local, it names when that is held in
-    /// registers, or else a scratch one it is loaded into.
-    pub fn operand_reg(&mut self, operand: &Operand) -> u8 {
+    /// registers, or else a scratch one it is loaded into. The operands
+    /// asked for so are scalars (`mir::verify` checks each operation's
+    /// operand types), which `value_loc` puts in a register.
+    pub fn operand_reg(&mut self, operand: &Operand) -> Emit<u8> {
         if let Some(place) = operand.place()
             && let Base::Local(_) = place.base
             && self
@@ -37,44 +32,36 @@ impl FnGen<'_, '_> {
                 .projs(*place)
                 .iter()
                 .all(|proj| matches!(proj, Proj::Field(_)))
-            && let super::loc::At::Regs(reg) = self.place(place).at
+            && let At::Regs(reg) = self.place(place)?.at
         {
-            return reg;
+            return Ok(reg);
         }
-        let ty = types::operand_ty(self.g.db, &self.body, operand).expect("lowered operands are valid");
+        let ty = self.operand_ty(operand)?;
         let loc = self.value_loc(ty);
-        self.operand_to(operand, &loc);
+        self.operand_to(operand, &loc)?;
         match loc.at {
-            super::loc::At::Regs(reg) => reg,
-            _ => unreachable!("a scalar operand is held in a register"),
+            At::Regs(reg) => Ok(reg),
+            _ => Err(Malformed("a one-register operand is not held in a register")),
         }
-    }
-
-    pub fn operand_scalar(&mut self, operand: &Operand) -> Scalar {
-        let ty = types::operand_ty(self.g.db, &self.body, operand).expect("lowered operands are valid");
-        self.scalar_of(ty)
     }
 
     /// `dst = a op b`.
-    pub fn binary(&mut self, op: BinOp, a: &Operand, b: &Operand, dst: u8) {
-        if std::mem::take(&mut self.checking) {
-            return self.checked(op, a, b, dst);
+    pub fn binary(&mut self, op: BinOp, a: &Operand, b: &Operand, dst: u8) -> Emit {
+        if let Some((op, signed)) = self.checking.take() {
+            return self.checked(op, signed, a, b, dst);
         }
-        let scalar = self.operand_scalar(a);
-        if let Some((var, value)) = const_operand(op, scalar, a, b) {
-            let reg = self.operand_reg(var);
-            let opcode = match op {
-                BinOp::Add => Opcode::ADD,
-                BinOp::Sub => Opcode::SUB,
-                _ => Opcode::MUL,
-            };
-            self.const_op(opcode, dst, reg, value);
+        let scalar = self.operand_scalar(a)?;
+        if let Some((const_op, var, value)) = const_operand(op, scalar, a, b) {
+            let reg = self.operand_reg(var)?;
+            self.const_op(const_op, dst, reg, value);
             self.normalize(dst, scalar);
-            return;
+            return Ok(());
         }
-        let (ra, rb) = (self.operand_reg(a), self.operand_reg(b));
+        let (ra, rb) = (self.operand_reg(a)?, self.operand_reg(b)?);
         let kind = kind_of(scalar);
-        let row = binops::row(op, kind);
+        // `mir::verify` passes each operation only on the operands it is
+        // defined for, each of which has a row.
+        let row = binops::row(op, kind).ok_or(Malformed("a binary operation has no VM operation for its operands"))?;
         match scalar {
             Scalar::Float { bytes: 4 } => {
                 let (fa, fb) = (self.reg(), self.reg());
@@ -92,15 +79,15 @@ impl FnGen<'_, '_> {
                 }
             }
         }
+        Ok(())
     }
 
     /// `dst = whether a op b overflows its integer type`.
-    pub fn overflows(&mut self, op: BinOp, a: &Operand, b: &Operand, dst: u8) {
-        let scalar = self.operand_scalar(a);
-        let Scalar::Int { bytes, signed } = scalar else {
-            unreachable!("only integer operations overflow")
-        };
-        let (ra, rb) = (self.operand_reg(a), self.operand_reg(b));
+    pub fn overflows(&mut self, op: BinOp, a: &Operand, b: &Operand, dst: u8) -> Emit {
+        let a_ty = self.operand_ty(a)?;
+        let (bytes, signed) = self.int_of(a_ty)?;
+        let scalar = Scalar::Int { bytes, signed };
+        let (ra, rb) = (self.operand_reg(a)?, self.operand_reg(b)?);
         let zero = self.frame.zero;
         let narrow = bytes < 8;
         match op {
@@ -155,19 +142,19 @@ impl FnGen<'_, '_> {
                 // product by `a` does not give `b` back; for signed values,
                 // `a == -1` is tested apart, since `MIN / -1` itself
                 // overflows.
-                let done = self.asm.label();
+                let (done, done_at) = self.asm.label();
                 let (r, q) = (self.reg(), self.reg());
                 self.asm.op(hex_vm::loadi(dst, 0));
                 self.asm.branch(Opcode::JEQ, ra, zero, done);
                 if signed {
                     let (minus_one, min) = (self.reg(), self.reg());
-                    let general = self.asm.label();
+                    let (general, general_at) = self.asm.label();
                     self.asm.konst(minus_one, u64::MAX);
                     self.asm.branch(Opcode::JNE, ra, minus_one, general);
                     self.asm.konst(min, i64::MIN as u64);
                     self.asm.op(eq(dst, rb, min));
                     self.asm.jmp(done);
-                    self.asm.bind(general);
+                    self.asm.bind(general_at);
                     self.asm.op(mul(r, ra, rb));
                     self.asm.op(sdiv(q, r, ra));
                 } else {
@@ -175,7 +162,7 @@ impl FnGen<'_, '_> {
                     self.asm.op(udiv(q, r, ra));
                 }
                 self.asm.op(ne(dst, q, rb));
-                self.asm.bind(done);
+                self.asm.bind(done_at);
             }
             BinOp::Div => match signed {
                 // `MIN / -1`.
@@ -196,8 +183,10 @@ impl FnGen<'_, '_> {
                 self.asm.konst(width, u64::from(bytes) * 8);
                 self.asm.op(uge(dst, rb, width));
             }
-            _ => unreachable!("only arithmetic and shifts overflow"),
+            // `mir::verify` tests only operations that can overflow.
+            _ => return Err(Malformed("an operation that cannot overflow is tested for overflow")),
         }
+        Ok(())
     }
 
     /// `dst = whether normalizing r to the width of scalar changes it`.
@@ -209,9 +198,9 @@ impl FnGen<'_, '_> {
     }
 
     /// `dst = op a`.
-    pub fn unary(&mut self, op: UnOp, a: &Operand, dst: u8) {
-        let scalar = self.operand_scalar(a);
-        let ra = self.operand_reg(a);
+    pub fn unary(&mut self, op: UnOp, a: &Operand, dst: u8) -> Emit {
+        let scalar = self.operand_scalar(a)?;
+        let ra = self.operand_reg(a)?;
         match (op, scalar) {
             (UnOp::Neg, Scalar::Float { bytes: 8 }) => self.asm.op(fneg(dst, ra)),
             (UnOp::Neg, Scalar::Float { .. }) => {
@@ -229,33 +218,34 @@ impl FnGen<'_, '_> {
             }
             (UnOp::Not, _) => self.asm.op(bnot(dst, ra)),
         }
+        Ok(())
     }
 
-    /// `dst = a as to`, by the rule `cast`.
-    pub fn cast(&mut self, cast: Cast, a: &Operand, to: TyId, dst: u8) {
-        let from_ty = types::operand_ty(self.g.db, &self.body, a).expect("lowered operands are valid");
+    /// `dst = a as to`, by the rule `cast`, which `mir::verify` checked is
+    /// the rule for the operand's type and `to` (`sema::tables::casts`).
+    pub fn cast(&mut self, cast: Cast, a: &Operand, to: TyId, dst: u8) -> Emit {
+        let from_ty = self.operand_ty(a)?;
         match cast {
             Cast::Identity | Cast::BoolToInt | Cast::ByteToChar | Cast::RefToRaw | Cast::RawToRaw => {
-                let width = self.repr(to).width();
+                let width = self.form(to).width();
                 let src = self.value_loc(from_ty);
-                self.operand_to(a, &src);
-                if let super::loc::At::Regs(first) = src.at {
+                self.operand_to(a, &src)?;
+                if let At::Regs(first) = src.at {
                     self.copy_regs(dst, first, width);
                 }
             }
             Cast::IntToInt | Cast::CharToInt | Cast::EnumToInt => {
-                let ra = self.operand_reg(a);
+                let ra = self.operand_reg(a)?;
                 self.asm.op(copy(dst, ra));
-                let target = self.scalar_of(to);
+                let target = self.scalar_of(to)?;
                 self.normalize(dst, target);
             }
             Cast::IntToFloat => {
-                let from = self.scalar_of(from_ty);
-                let target = self.scalar_of(to);
-                let ra = self.operand_reg(a);
-                let Scalar::Int { bytes, signed } = from else { unreachable!("an integer source") };
-                match target {
-                    Scalar::Float { bytes: 4 } if bytes == 8 => {
+                let (bytes, signed) = self.int_of(from_ty)?;
+                let float = self.float_of(to)?;
+                let ra = self.operand_reg(a)?;
+                match float {
+                    4 if bytes == 8 => {
                         // An `f64` holds only 53 bits, so a wide integer is
                         // rounded once, straight to `f32`.
                         let helper = self.g.helper(Helper::IntToF32 { signed });
@@ -265,58 +255,57 @@ impl FnGen<'_, '_> {
                         self.reach(window, 1);
                         self.asm.op(copy(dst, window));
                     }
-                    Scalar::Float { bytes: float } => {
+                    _ => {
                         self.asm.op(if signed { itof(dst, ra) } else { utof(dst, ra) });
                         if float == 4 {
                             self.asm.op(f64tof32(dst, dst));
                         }
                     }
-                    _ => unreachable!("a float target"),
                 }
             }
             Cast::FloatToInt => {
-                let from = self.scalar_of(from_ty);
-                let target = self.scalar_of(to);
-                let ra = self.operand_reg(a);
+                let from = self.float_of(from_ty)?;
+                let (bytes, signed) = self.int_of(to)?;
+                let ra = self.operand_reg(a)?;
                 let wide = match from {
-                    Scalar::Float { bytes: 4 } => {
+                    4 => {
                         let t = self.reg();
                         self.asm.op(f32tof64(t, ra));
                         t
                     }
                     _ => ra,
                 };
-                let Scalar::Int { bytes, signed } = target else { unreachable!("an integer target") };
                 self.asm.op(if signed { ftoi(dst, wide) } else { ftou(dst, wide) });
                 if bytes < 8 {
                     self.clamp(dst, bytes, signed);
                 }
             }
             Cast::FloatToFloat => {
-                let from = self.scalar_of(from_ty);
-                let target = self.scalar_of(to);
-                let ra = self.operand_reg(a);
+                let from = self.float_of(from_ty)?;
+                let target = self.float_of(to)?;
+                let ra = self.operand_reg(a)?;
                 match (from, target) {
-                    (Scalar::Float { bytes: 4 }, Scalar::Float { bytes: 8 }) => self.asm.op(f32tof64(dst, ra)),
-                    (Scalar::Float { bytes: 8 }, Scalar::Float { bytes: 4 }) => self.asm.op(f64tof32(dst, ra)),
+                    (4, 8) => self.asm.op(f32tof64(dst, ra)),
+                    (8, 4) => self.asm.op(f64tof32(dst, ra)),
                     _ => self.asm.op(copy(dst, ra)),
                 }
             }
         }
+        Ok(())
     }
 
     /// Saturates the 64-bit integer in `reg` to an integer of `bytes`.
     fn clamp(&mut self, reg: u8, bytes: u8, signed: bool) {
         let bound = self.reg();
-        let done = self.asm.label();
+        let (done, done_at) = self.asm.label();
         match signed {
             true => {
-                let above = self.asm.label();
+                let (above, above_at) = self.asm.label();
                 self.asm.konst(bound, min_signed(bytes));
                 self.asm.branch(Opcode::JSGE, reg, bound, above);
                 self.asm.op(copy(reg, bound));
                 self.asm.jmp(done);
-                self.asm.bind(above);
+                self.asm.bind(above_at);
                 self.asm
                     .konst(bound, (min_signed(bytes) as i64).wrapping_neg().wrapping_sub(1) as u64);
                 self.asm.branch(Opcode::JSLE, reg, bound, done);
@@ -328,7 +317,7 @@ impl FnGen<'_, '_> {
                 self.asm.op(copy(reg, bound));
             }
         }
-        self.asm.bind(done);
+        self.asm.bind(done_at);
     }
 
     /// Brings the integer in `reg` back to the width of `scalar`:
@@ -336,16 +325,43 @@ impl FnGen<'_, '_> {
     pub fn normalize(&mut self, reg: u8, scalar: Scalar) {
         let Scalar::Int { bytes, signed } = scalar else { return };
         match (bytes, signed) {
-            (8, _) => {}
+            (8.., _) => {}
             (1, true) => self.asm.op(sext8(reg, reg)),
             (2, true) => self.asm.op(sext16(reg, reg)),
             (4, true) => self.asm.op(sext32(reg, reg)),
+            // Integers are 1, 2, 4 or 8 bytes (`layout`); any other width
+            // is extended by shifting its sign bit to the top and back.
+            (_, true) => {
+                let shift = self.reg();
+                self.asm.konst(shift, 64 - (u64::from(bytes) * 8));
+                self.asm.op(shl(reg, reg, shift));
+                self.asm.op(ashr(reg, reg, shift));
+            }
             (_, false) => {
                 let mask = self.reg();
                 self.asm.konst(mask, max_unsigned(bytes));
                 self.asm.op(and(reg, reg, mask));
             }
-            _ => unreachable!("integers are 1, 2, 4 or 8 bytes"),
+        }
+    }
+
+    /// Puts each integer of a value held in registers from `first`, laid
+    /// out by `repr`, in its type's form. A union's integers depend on its
+    /// variant, and `bitcast`, the one caller, is never given a union.
+    pub fn normalize_repr(&mut self, repr: &Repr, first: u8) {
+        // A representation nests as deep as its type.
+        crate::stack::deep(|| self.normalize_parts(repr, first))
+    }
+
+    fn normalize_parts(&mut self, repr: &Repr, first: u8) {
+        match repr {
+            Repr::Scalar { scalar, .. } => self.normalize(first, *scalar),
+            Repr::Parts { parts, .. } => {
+                for part in parts.iter() {
+                    self.normalize_repr(&part.repr, first + part.reg);
+                }
+            }
+            Repr::Zero | Repr::Union { .. } => {}
         }
     }
 }
@@ -359,23 +375,26 @@ pub fn kind_of(scalar: Scalar) -> Kind {
     }
 }
 
-/// The largest unsigned integer of `bytes`.
+/// The largest unsigned integer of `bytes`, 8 bytes at most.
 pub fn max_unsigned(bytes: u8) -> u64 {
-    match bytes {
-        8 => u64::MAX,
-        _ => (1u64 << (u32::from(bytes) * 8)) - 1,
+    match u32::from(bytes) * 8 {
+        bits @ 0..64 => (1u64 << bits) - 1,
+        _ => u64::MAX,
     }
 }
 
-/// The smallest signed integer of `bytes`, sign-extended to 64 bits.
+/// The smallest signed integer of `bytes`, sign-extended to 64 bits: of
+/// 1 byte at least and 8 at most.
 pub fn min_signed(bytes: u8) -> u64 {
-    (-(1i128 << ((u32::from(bytes) * 8) - 1))) as i64 as u64
+    let bits = (u32::from(bytes) * 8).clamp(8, 64);
+    (-(1i128 << (bits - 1))) as i64 as u64
 }
 
-/// For an integer sum, difference, or product with a constant: the other
-/// operand and the constant, which the instruction's constant forms take.
-/// The constant must be the right operand of a difference.
-fn const_operand<'o>(op: BinOp, scalar: Scalar, a: &'o Operand, b: &'o Operand) -> Option<(&'o Operand, u64)> {
+/// For an integer sum, difference, or product with a constant: the
+/// operation, the other operand and the constant, which the instruction's
+/// constant forms take. The constant must be the right operand of a
+/// difference.
+fn const_operand<'o>(op: BinOp, scalar: Scalar, a: &'o Operand, b: &'o Operand) -> Option<(ConstOp, &'o Operand, u64)> {
     if !matches!(scalar, Scalar::Int { .. }) {
         return None;
     }
@@ -383,11 +402,15 @@ fn const_operand<'o>(op: BinOp, scalar: Scalar, a: &'o Operand, b: &'o Operand) 
         Operand::Const(Const::Scalar { bits, .. }) => Some(*bits),
         _ => None,
     };
+    let either = |op: ConstOp| {
+        constant(b)
+            .map(|bits| (op, a, bits))
+            .or_else(|| constant(a).map(|bits| (op, b, bits)))
+    };
     match op {
-        BinOp::Add | BinOp::Mul => constant(b)
-            .map(|bits| (a, bits))
-            .or_else(|| constant(a).map(|bits| (b, bits))),
-        BinOp::Sub => constant(b).map(|bits| (a, bits)),
+        BinOp::Add => either(ConstOp::Add),
+        BinOp::Mul => either(ConstOp::Mul),
+        BinOp::Sub => constant(b).map(|bits| (ConstOp::Sub, a, bits)),
         _ => None,
     }
 }

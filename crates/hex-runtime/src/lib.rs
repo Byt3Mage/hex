@@ -19,16 +19,17 @@
 //! collector and the installed [`library::Libraries`], and answers the program's syscalls.
 //! It holds nothing of the embedder's: a call lends it the embedder's state, `S`, which
 //! syscall handlers get through their `Context` and which goes back when the call returns.
-//! Handlers and natives see that state and VM memory, never the runtime itself. The state
-//! is also where the program's output goes: `S` implements [`Output`], and the runtime's own
-//! `write` syscall gives it the bytes.
+//! Handlers and natives see that state and VM memory, never the runtime itself. `S`
+//! implements [`State`]: it names what a handler suspends the run with, and it is where the
+//! program's output goes, the runtime's own `write` syscall giving it the bytes.
 //!
 //! The register file, the frame stack and VM memory are the runtime's storage, `R`, `F` and
 //! `M`, any slabs that lend `&mut [_]` (`Box`, arrays, borrowed slices), as the VM's own
 //! are. [`Runtime::new`] allocates boxes; [`Runtime::with_storage`] takes the embedder's,
 //! so nothing is allocated on targets without a heap allocator to spare.
-//! [`Runtime::function`] and [`Runtime::call`] call a Hexlang function with Rust values; a
-//! handler that suspends stops the call, and [`Runtime::resume`] goes on with its result.
+//! [`Runtime::function`] and [`Runtime::call`] call a Hexlang function with Rust values,
+//! giving a [`Run`]: the function's result, or the value a handler suspended the call with,
+//! after which [`Runtime::resume`] gives the handler's syscall its result and goes on.
 //!
 //! - `builtins`: the runtime's own natives and syscalls, which `core` declares.
 //! - `library`: libraries, their syscall handlers and natives.
@@ -59,6 +60,7 @@ use hex_vm::{
 };
 
 use crate::{
+    call::Calling,
     gc::{Gc, ShapeTable},
     library::{Libraries, give, shapes},
     types::{HexType, signature},
@@ -70,6 +72,8 @@ pub mod builtins;
 pub mod call;
 pub mod gc;
 pub mod library;
+#[cfg(feature = "fuzz")]
+pub mod probe;
 pub mod text;
 pub mod types;
 
@@ -81,28 +85,37 @@ mod tests;
 
 /// The trap for running out of memory: the language's trap code 5, the one
 /// compiled code raises after a full collection fails (spec 12.1), so a
-/// host sees one code wherever the heap fills. Abort code 1, which meant
+/// host sees one code wherever the heap fills. Host trap code 1, which meant
 /// this before, is retired and never reused.
 pub const OUT_OF_MEMORY: Trap = Trap::UncaughtThrow(5);
-/// Abort code for a value from the VM that is not valid for its Rust type.
-pub const ABORT_INVALID: u8 = 2;
-/// Abort code for allocating, from a syscall handler or a native, a type no library has a
-/// shape for.
-pub const ABORT_NO_SHAPE: u8 = 3;
+/// Host trap code for a value from the VM that is not valid for its Rust type.
+pub const HOST_INVALID: u8 = 2;
+/// Host trap code for allocating, from a syscall handler or a native, a type no library has
+/// a shape for.
+pub const HOST_NO_SHAPE: u8 = 3;
 
-/// Where the program's output goes: the embedder's state implements it, and the runtime's
-/// own `write` syscall gives it the bytes of each `@print`. The default discards them.
-pub trait Output {
+/// The embedder's state, which the runtime lends syscall handlers: what a handler that
+/// stops the run suspends it with, and where the program's output goes. The runtime's own
+/// `write` syscall gives `write` the bytes of each `@print`; the default discards them.
+pub trait State {
+    /// What a syscall's handler suspends the run with, which [`Runtime::call`] gives the
+    /// embedder; `!` for a state whose handlers never suspend.
+    type Suspend;
+
     fn write(&mut self, bytes: &[u8]) {
         let _ = bytes;
     }
 }
 
 /// No state, and output discarded.
-impl Output for () {}
+impl State for () {
+    type Suspend = !;
+}
 
 /// Output kept, for reading once the program stops.
-impl Output for Vec<u8> {
+impl State for Vec<u8> {
+    type Suspend = !;
+
     fn write(&mut self, bytes: &[u8]) {
         self.extend_from_slice(bytes);
     }
@@ -112,7 +125,9 @@ impl Output for Vec<u8> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stdout;
 
-impl Output for Stdout {
+impl State for Stdout {
+    type Suspend = !;
+
     fn write(&mut self, bytes: &[u8]) {
         use std::io::Write;
         // Output that cannot be written, such as into a closed pipe, is dropped: the program
@@ -125,9 +140,9 @@ impl Output for Stdout {
 pub enum Error {
     #[error(transparent)]
     Vm(#[from] hex_vm::Error),
-    /// Memory is too small for the heap, or the collector's metadata in memory is inconsistent.
-    #[error("collector: {0}")]
-    Gc(#[from] Trap),
+    /// Memory is too small for the runtime's heap and stack.
+    #[error("memory cannot hold the runtime: {0}")]
+    Setup(Trap),
     /// The program's object shapes cannot be loaded: a compiler's bug, or an object too large
     /// for this runtime.
     #[error("the program's object shapes cannot be loaded: {0:?}")]
@@ -139,20 +154,19 @@ pub enum Error {
     /// The module set places static data inside the runtime's reserved low memory.
     #[error("static data starts at {0}, inside the runtime's reserved low memory")]
     DataInReserved(word),
-    /// The program trapped and no handler caught it.
+    /// The program trapped and no handler caught it, or the runtime trapped on its behalf,
+    /// such as on collector metadata the program's unsafe code overwrote.
     #[error("program trapped: {0}")]
-    Trapped(Trap),
+    Trapped(#[from] Trap),
     /// No module of that name exports a function of that name.
     #[error("`{module}` exports no `{name}`")]
     NoFunction { module: String, name: String },
     /// The function's Hexlang types are not the Rust types asked for.
     #[error("`{module}::{name}` does not have the signature asked for")]
     Signature { module: String, name: String },
-    /// A syscall's handler suspended the run with this value; [`Runtime::resume`] goes on.
-    #[error("the program is suspended in a syscall, with {0}")]
-    Suspended(u64),
-    /// [`Runtime::resume`] was called with no suspended syscall.
-    #[error("no syscall is suspended")]
+    /// [`Runtime::resume`] was called with no suspended syscall, or for another call than
+    /// the suspended one.
+    #[error("no syscall of this call is suspended")]
     NotSuspended,
     /// [`Runtime::resume`] was given a result of another type than the syscall's.
     #[error("the result given to a suspended syscall is not of its type")]
@@ -184,39 +198,76 @@ impl Default for Config {
     }
 }
 
-/// Where a suspended syscall's result goes: the register its window starts at, and the
-/// type the handler gives.
+/// A syscall's handler stopping the run: the value it suspends with, and where its result
+/// goes, the register its window starts at, with the type the handler gives.
+struct Suspension<X> {
+    value: X,
+    pending: Pending,
+}
+
+/// Where a suspended syscall's result goes once [`Runtime::resume`] gives it.
 #[derive(Clone, Copy)]
-pub struct Suspension {
-    value: u64,
+struct Pending {
     window: usize,
     result: &'static Ty<'static>,
 }
 
+/// How a run of the program stopped short of an error: it finished with the value `T`, or
+/// a syscall's handler suspended it with the value `X`, the state's `Suspend`, and
+/// [`Runtime::resume`] goes on once the embedder has the syscall's result.
+#[must_use = "a run may be suspended rather than finished"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Run<T, X> {
+    Finished(T),
+    Suspended(X),
+}
+
+impl<T> Run<T, !> {
+    /// The value of a run that cannot suspend.
+    pub fn value(self) -> T {
+        match self {
+            Run::Finished(value) => value,
+            Run::Suspended(never) => never,
+        }
+    }
+}
+
+impl<T, X> Run<T, X> {
+    /// The value, if the run finished.
+    pub fn finished(self) -> Option<T> {
+        match self {
+            Run::Finished(value) => Some(value),
+            Run::Suspended(_) => None,
+        }
+    }
+}
+
 /// The syscalls the program can make, by syscode: the runtime's own, then the libraries'.
-struct Host<'h, S> {
+struct Host<'h, S: State> {
     libraries: &'h Libraries<S>,
     state: &'h mut S,
 }
 
-impl<S> hex_vm::Host for Host<'_, S> {
-    type Suspend = Suspension;
+impl<S: State> hex_vm::Host for Host<'_, S> {
+    type Suspend = Suspension<S::Suspend>;
 
-    fn syscall(&mut self, code: Syscode, ctx: Ctx) -> Result<Flow<Suspension>, hex_vm::Error> {
+    fn syscall(&mut self, code: Syscode, mut ctx: Ctx) -> Result<Flow<Self::Suspend>, hex_vm::Error> {
         let Some(entry) = self.libraries.syscalls.get(usize::from(code)) else {
             return Err(hex_vm::Error::UnknownSys(code));
         };
-        let (window, narg, nret) = (ctx.arg_base(), ctx.nargs(), ctx.nrets());
-        let Ctx { regs, mem, .. } = ctx;
-        let answer = (entry.handler)(self.state, Ctx::new(regs, &mut *mem, window, narg, nret));
+        let window = ctx.arg_base();
+        let flow = (entry.handler)(self.state, ctx.reborrow());
         // A collection during the handler may have found dead resources.
-        if let Err(trap) = self.libraries.release(self.state, mem) {
+        if let Err(trap) = self.libraries.release(self.state, ctx.memory()) {
             return Ok(Flow::Trap(trap));
         }
-        Ok(match answer {
-            Ok(None) => Flow::Continue,
-            Ok(Some(value)) => Flow::Suspend(Suspension { value, window, result: entry.result }),
-            Err(trap) => Flow::Trap(trap),
+        Ok(match flow {
+            Flow::Continue => Flow::Continue,
+            Flow::Suspend(value) => Flow::Suspend(Suspension {
+                value,
+                pending: Pending { window, result: entry.result },
+            }),
+            Flow::Trap(trap) => Flow::Trap(trap),
         })
     }
 }
@@ -227,7 +278,13 @@ pub trait Slab<T>: AsRef<[T]> + AsMut<[T]> {}
 
 impl<T, A: AsRef<[T]> + AsMut<[T]>> Slab<T> for A {}
 
-pub struct Runtime<'m, S = (), R: Slab<word> = Box<[word]>, F: Slab<Frame> = Box<[Frame]>, M: Slab<u8> = Box<[u8]>> {
+pub struct Runtime<
+    'm,
+    S: State = (),
+    R: Slab<word> = Box<[word]>,
+    F: Slab<Frame> = Box<[Frame]>,
+    M: Slab<u8> = Box<[u8]>,
+> {
     program: ModuleSet<'m>,
     vm: VM<R, F, u64>,
     memory: M,
@@ -236,12 +293,12 @@ pub struct Runtime<'m, S = (), R: Slab<word> = Box<[word]>, F: Slab<Frame> = Box
     /// The installed libraries, whose syscalls the runtime dispatches.
     libraries: &'m Libraries<S>,
     /// The syscall the run is suspended in, if any.
-    suspended: Option<Suspension>,
-    /// Where the last [`Runtime::call`]'s result goes when it is passed in memory.
-    call_result: Option<u64>,
+    suspended: Option<Pending>,
+    /// The function [`Runtime::call`] is running, and where its result is.
+    calling: Option<Calling>,
 }
 
-impl<'m, S> Runtime<'m, S> {
+impl<'m, S: State> Runtime<'m, S> {
     /// A runtime with storage of `config`'s sizes, allocated; see [`Runtime::with_storage`].
     pub fn new(
         program: ModuleSet<'m>,
@@ -259,7 +316,7 @@ impl<'m, S> Runtime<'m, S> {
     }
 }
 
-impl<'m, S, R: Slab<word>, F: Slab<Frame>, M: Slab<u8>> Runtime<'m, S, R, F, M> {
+impl<'m, S: State, R: Slab<word>, F: Slab<Frame>, M: Slab<u8>> Runtime<'m, S, R, F, M> {
     /// Lays out `storage`'s memory for `program`: its static data, then the libraries' shape
     /// table, then the collector and its heap, then the shadow stack, taken from the heap.
     /// The heap persists across calls. `storage` is the register file, the frame stack and
@@ -314,13 +371,19 @@ impl<'m, S, R: Slab<word>, F: Slab<Frame>, M: Slab<u8>> Runtime<'m, S, R, F, M> 
         let table_end = table_at + table.len();
         memory
             .get_mut(table_at..table_end)
-            .ok_or(OUT_OF_MEMORY)?
+            .ok_or(Error::Setup(OUT_OF_MEMORY))?
             .copy_from_slice(&table);
-        let mut gc = Gc::init(&mut *memory, table_end, &shapes.encode(), &config.gc)?;
-        let stack = gc.alloc_stack(config.stack_size)?.ok_or(OUT_OF_MEMORY)?;
-        gc.set_stack(stack, stack.hi)?;
+        let mut gc = Gc::init(&mut *memory, table_end, &shapes.encode(), &config.gc).map_err(Error::Setup)?;
+        let stack = gc
+            .alloc_stack(config.stack_size)
+            .map_err(Error::Setup)?
+            .ok_or(Error::Setup(OUT_OF_MEMORY))?;
+        gc.set_stack(stack, stack.hi).map_err(Error::Setup)?;
         let at = shapes::ADDR_LIBRARY_SHAPES;
-        memory[at..(at + 8)].copy_from_slice(&(table_at as u64).to_le_bytes());
+        memory
+            .get_mut(at..(at + 8))
+            .ok_or(Error::Setup(OUT_OF_MEMORY))?
+            .copy_from_slice(&(table_at as u64).to_le_bytes());
 
         Ok(Self {
             program,
@@ -329,14 +392,21 @@ impl<'m, S, R: Slab<word>, F: Slab<Frame>, M: Slab<u8>> Runtime<'m, S, R, F, M> 
             slice: config.slice,
             libraries,
             suspended: None,
-            call_result: None,
+            calling: None,
         })
     }
 
     /// Calls function `func` of module `module` with `args`, lending it `state`, and runs it
     /// until it finishes, when its results are in [`Runtime::results`], or a syscall
-    /// suspends it, which is [`Error::Suspended`].
-    pub fn execute(&mut self, state: &mut S, module: ModuleId, func: FunctionId, args: &[word]) -> Result<(), Error> {
+    /// suspends it, which [`Runtime::resume_execute`] goes on from.
+    pub fn execute(
+        &mut self,
+        state: &mut S,
+        module: ModuleId,
+        func: FunctionId,
+        args: &[word],
+    ) -> Result<Run<(), S::Suspend>, Error> {
+        self.calling = None;
         // Each call starts with an empty shadow stack, whatever a trapped call left behind.
         let mut gc = Gc::open(self.memory.as_mut())?;
         let stack = gc.stack()?;
@@ -344,27 +414,41 @@ impl<'m, S, R: Slab<word>, F: Slab<Frame>, M: Slab<u8>> Runtime<'m, S, R, F, M> 
         self.run(state, module, func, args)
     }
 
-    /// Gives the suspended syscall its result, `result`, and goes on running, lending it
-    /// `state`, as [`Runtime::execute`] does. A function called with [`Runtime::call`] gives
-    /// its result through [`Runtime::result`] once it finishes.
-    pub fn resume<T: HexType>(&mut self, state: &mut S, result: T) -> Result<(), Error> {
-        let suspension = self.suspended.take().ok_or(Error::NotSuspended)?;
-        if const { signature(&[], T::TY) } != signature(&[], suspension.result) {
-            self.suspended = Some(suspension);
-            return Err(Error::ResumeType);
+    /// Gives the syscall that suspended a run [`Runtime::execute`] started its result,
+    /// `result`, and goes on running, lending it `state`.
+    pub fn resume_execute<T: HexType>(&mut self, state: &mut S, result: T) -> Result<Run<(), S::Suspend>, Error> {
+        if self.calling.is_some() {
+            return Err(Error::NotSuspended);
         }
-        give(
-            &result,
-            self.vm.registers.as_mut(),
-            suspension.window,
-            self.memory.as_mut(),
-        )
-        .map_err(Error::Trapped)?;
+        self.give_suspended(result)?;
         self.drive(state)
     }
 
+    /// Writes `result` where the suspended syscall's result goes, once it is of the
+    /// syscall's type.
+    fn give_suspended<T: HexType>(&mut self, result: T) -> Result<(), Error> {
+        let pending = self.suspended.ok_or(Error::NotSuspended)?;
+        if const { signature(&[], T::TY) } != signature(&[], pending.result) {
+            return Err(Error::ResumeType);
+        }
+        self.suspended = None;
+        give(
+            &result,
+            self.vm.registers.as_mut(),
+            pending.window,
+            self.memory.as_mut(),
+        )?;
+        Ok(())
+    }
+
     /// Runs function `func` of module `module` with `args`, on the shadow stack as it is.
-    fn run(&mut self, state: &mut S, module: ModuleId, func: FunctionId, args: &[word]) -> Result<(), Error> {
+    fn run(
+        &mut self,
+        state: &mut S,
+        module: ModuleId,
+        func: FunctionId,
+        args: &[word],
+    ) -> Result<Run<(), S::Suspend>, Error> {
         self.suspended = None;
         self.vm.set_entry(self.program, module, func, args)?;
         self.drive(state)
@@ -372,21 +456,21 @@ impl<'m, S, R: Slab<word>, F: Slab<Frame>, M: Slab<u8>> Runtime<'m, S, R, F, M> 
 
     /// Runs the program from where it stands, in budget slices, starting requested
     /// collection cycles between them, until it finishes, traps or suspends.
-    fn drive(&mut self, state: &mut S) -> Result<(), Error> {
+    fn drive(&mut self, state: &mut S) -> Result<Run<(), S::Suspend>, Error> {
         let program = self.program;
         let mut host = Host { libraries: self.libraries, state };
         let outcome = loop {
             self.vm.set_budget(self.slice);
             match hex_vm::run(self.vm.runner(), program, &mut host, self.memory.as_mut())? {
-                RunOutcome::Completed => break Ok(()),
+                RunOutcome::Completed => break Ok(Run::Finished(())),
                 RunOutcome::OutOfBudget => {
                     let mut gc = Gc::open(self.memory.as_mut())?;
                     start_requested_cycle(&mut gc, self.vm.registers.as_ref())?;
                 }
                 RunOutcome::Trapped(trap) => break Err(Error::Trapped(trap)),
                 RunOutcome::Suspended(suspension) => {
-                    self.suspended = Some(suspension);
-                    break Err(Error::Suspended(suspension.value));
+                    self.suspended = Some(suspension.pending);
+                    break Ok(Run::Suspended(suspension.value));
                 }
             }
         };
@@ -406,9 +490,10 @@ impl<'m, S, R: Slab<word>, F: Slab<Frame>, M: Slab<u8>> Runtime<'m, S, R, F, M> 
         Ok(())
     }
 
-    /// The first `n` registers: the results of the last completed [`Runtime::execute`].
-    pub fn results(&self, n: usize) -> &[word] {
-        &self.vm.registers.as_ref()[..n]
+    /// The first `n` registers: the results of the last completed [`Runtime::execute`], or
+    /// `None` when the register file holds fewer.
+    pub fn results(&self, n: usize) -> Option<&[word]> {
+        self.vm.registers.as_ref().get(..n)
     }
 
     /// The collector, for statistics and idle-time steps.

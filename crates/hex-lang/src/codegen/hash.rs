@@ -16,60 +16,94 @@
 //! path, such as `game::Box(i32, &game::P)`. Items of `core` are written
 //! without the package, as `List(i32)`, `String` and `str` are. Both hashes
 //! are written straight into the tag; no text is built.
+//!
+//! Both are made only for monomorphic types: the signatures of instances
+//! and of non-generic functions, and the types of instance bodies, which
+//! `mir::verify` checks are concrete. A type that is not, or a `List` that
+//! does not take one type, which the checker gives every `List`, is
+//! `Malformed`.
 
-use core::fmt::{Result, Write};
+use core::fmt::{self, Write};
 
 use hex_vm::abi::{Float, Int, Signature, Tag};
 
+use super::emit::{Emit, Malformed};
 use crate::{
     db::Db,
     layout::{has_null_niche, is_unsized},
     resolve::DefId,
-    sema::ty::{Arg, Field, List, Prim, TraitRefId, TyId, TyKind},
+    sema::ty::{Arg, Field, List, PolyId, Prim, TraitRefId, TyId, TyKind},
 };
 
+/// What a name is written into: a `String` or a `Tag`, whose `write_str`
+/// never fails, so writing one never does either: the text written is
+/// `str`s and integers, whose formatting never fails.
+trait Sink: Write {
+    fn put(&mut self, text: &str) {
+        let _ = self.write_str(text);
+    }
+
+    fn put_fmt(&mut self, args: fmt::Arguments<'_>) {
+        let _ = self.write_fmt(args);
+    }
+}
+
+impl Sink for String {}
+impl Sink for Tag {}
+
+/// What a type that is not monomorphic is, met where only monomorphic
+/// types are.
+const NOT_MONOMORPHIC: Malformed = Malformed("a type that is not monomorphic reaches code generation");
+
 /// The id a vtable carries for its type.
-pub fn type_id(db: &Db, ty: TyId) -> u64 {
+pub fn type_id(db: &Db, ty: TyId) -> Emit<u64> {
     let mut tag = Tag::new();
-    name(db, ty, &mut tag);
-    tag.value()
+    name(db, ty, &mut tag)?;
+    Ok(tag.value())
 }
 
 /// The ABI name `type_id` hashes, such as `game::Box(i32, &game::P)`.
-pub fn abi_name(db: &Db, ty: TyId) -> String {
+pub fn abi_name(db: &Db, ty: TyId) -> Emit<String> {
     let mut out = String::new();
-    text(db, ty, &mut out).expect("a string takes any text");
-    out
+    text(db, ty, &mut out)?;
+    Ok(out)
 }
 
 /// The signature tag of a Hexlang function exported or imported between
 /// packages: its parameter and result types.
-pub fn signature_tag(db: &Db, params: &[TyId], ret: TyId) -> u64 {
+pub fn signature_tag(db: &Db, params: &[TyId], ret: TyId) -> Emit<u64> {
     let mut sig = Signature::new();
     for &param in params {
-        describe(db, param, sig.param());
+        describe(db, param, sig.param())?;
     }
-    describe(db, ret, sig.result());
-    sig.finish()
+    describe(db, ret, sig.result())?;
+    Ok(sig.finish())
+}
+
+/// The value of a constant array length or value argument.
+fn constant(db: &Db, value: PolyId) -> Emit<i128> {
+    db.types.poly(value).as_constant().ok_or(NOT_MONOMORPHIC)
 }
 
 /// Writes `ty` as the ABI sees it, following `layout`'s rules for what each
 /// type is made of.
-fn describe(db: &Db, ty: TyId, tag: &mut Tag) {
+fn describe(db: &Db, ty: TyId, tag: &mut Tag) -> Emit {
     crate::stack::deep(|| {
         match db.types.kind(ty) {
             // `{ buf: &mut [T], len: int }`, by its structure, as a generic
             // Rust type can describe it.
             TyKind::Named { def, args } if db.core_name(def) == Some("List") => {
-                let &[Arg::Ty(elem)] = db.types.list(args) else { unreachable!("`List` takes one type") };
-                describe(db, elem, tag.struct_of(2).struct_of(2).addr_of().unsized_of());
+                let &[Arg::Ty(elem)] = db.types.list(args) else {
+                    return Err(Malformed("a `List` does not take one type"));
+                };
+                describe(db, elem, tag.struct_of(2).struct_of(2).addr_of().unsized_of())?;
                 tag.int(Int::U64).int(Int::I64);
             }
-            TyKind::Prim(Prim::Str) | TyKind::Named { .. } => name(db, ty, tag),
+            TyKind::Named { .. } => name(db, ty, tag)?,
             TyKind::Prim(prim) => prim_form(prim, tag),
             TyKind::Ref { to, .. } | TyKind::Raw(to) if is_unsized(db, to) => {
                 let words = 1 + crate::layout::meta_words(db, to);
-                describe(db, to, tag.struct_of(words).addr_of());
+                describe(db, to, tag.struct_of(words).addr_of())?;
                 match db.types.kind(to) {
                     // The vtables, static data the ABI knows nothing about.
                     TyKind::Any(_) => {
@@ -82,22 +116,19 @@ fn describe(db: &Db, ty: TyId, tag: &mut Tag) {
                     }
                 };
             }
-            TyKind::Ref { to, .. } | TyKind::Raw(to) => describe(db, to, tag.addr_of()),
-            TyKind::Slice(elem) => describe(db, elem, tag.unsized_of()),
-            TyKind::Any(_) => name(db, ty, tag),
+            TyKind::Ref { to, .. } | TyKind::Raw(to) => describe(db, to, tag.addr_of())?,
+            TyKind::Slice(elem) => describe(db, elem, tag.unsized_of())?,
+            TyKind::Any(_) => name(db, ty, tag)?,
             TyKind::Fn { .. } | TyKind::Type(_) => {
                 tag.int(Int::U64);
             }
-            TyKind::Enum { backing, .. } => describe(db, backing, tag),
-            TyKind::Optional(inner) if has_null_niche(db, inner) => describe(db, inner, tag),
-            TyKind::Optional(inner) => describe(db, inner, tag.union_of(2).struct_of(0)),
+            TyKind::Enum { backing, .. } => describe(db, backing, tag)?,
+            TyKind::Optional(inner) if has_null_niche(db, inner) => describe(db, inner, tag)?,
+            TyKind::Optional(inner) => describe(db, inner, tag.union_of(2).struct_of(0))?,
             TyKind::Array(elem, len) => {
-                let len = db
-                    .types
-                    .poly(len)
-                    .as_constant()
-                    .expect("array lengths are concrete in MIR") as u64;
-                describe(db, elem, tag.array_of(len));
+                // A length is never negative: `layout` lays out none.
+                let len = u64::try_from(constant(db, len)?).map_err(|_| NOT_MONOMORPHIC)?;
+                describe(db, elem, tag.array_of(len))?;
             }
             TyKind::Record { union, fields } => {
                 if union {
@@ -106,22 +137,23 @@ fn describe(db: &Db, ty: TyId, tag: &mut Tag) {
                     tag.struct_of(fields.len())
                 };
                 for &(_, field) in db.types.list(fields) {
-                    describe(db, field, tag);
+                    describe(db, field, tag)?;
                 }
             }
             TyKind::Closure { captures, .. } => {
                 tag.struct_of(captures.len());
                 for &capture in db.types.list(captures) {
-                    describe(db, capture, tag);
+                    describe(db, capture, tag)?;
                 }
             }
             TyKind::Error(_) => {
                 tag.struct_of(0);
             }
             TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Var(..) => {
-                unreachable!("tags are made for monomorphic types")
+                return Err(NOT_MONOMORPHIC);
             }
         }
+        Ok(())
     })
 }
 
@@ -139,167 +171,171 @@ fn prim_form(prim: Prim, tag: &mut Tag) {
         Prim::F32 => tag.float(Float::F32),
         Prim::F64 => tag.float(Float::F64),
         Prim::Void | Prim::Never => tag.struct_of(0),
-        Prim::Str => unreachable!("`str` is described by its name"),
+        // `str` is described by its name, so it never passes for its
+        // bytes.
+        Prim::Str => {
+            tag.begin_name();
+            tag.put(Prim::Str.name());
+            tag.end_name()
+        }
     };
 }
 
 /// Writes `ty`'s name as a named type.
-fn name(db: &Db, ty: TyId, tag: &mut Tag) {
+fn name(db: &Db, ty: TyId, tag: &mut Tag) -> Emit {
     tag.begin_name();
-    text(db, ty, tag).expect("a tag takes any text");
+    text(db, ty, tag)?;
     tag.end_name();
+    Ok(())
 }
 
 /// `ty`'s text with full paths.
-fn text(db: &Db, ty: TyId, out: &mut impl Write) -> Result {
+fn text(db: &Db, ty: TyId, out: &mut impl Sink) -> Emit {
     crate::stack::deep(|| {
         match db.types.kind(ty) {
-            TyKind::Prim(prim) => out.write_str(prim.name()),
+            TyKind::Prim(prim) => out.put(prim.name()),
             TyKind::Ref { mutable, to } => {
-                out.write_str(if mutable { "&mut " } else { "&" })?;
-                text(db, to, out)
+                out.put(if mutable { "&mut " } else { "&" });
+                text(db, to, out)?;
             }
             TyKind::Raw(to) => {
-                out.write_str("*raw ")?;
-                text(db, to, out)
+                out.put("*raw ");
+                text(db, to, out)?;
             }
             TyKind::Optional(to) => {
-                out.write_str("?")?;
-                text(db, to, out)
+                out.put("?");
+                text(db, to, out)?;
             }
             TyKind::Array(elem, len) => {
-                out.write_str("[")?;
+                out.put("[");
                 text(db, elem, out)?;
-                let len = db
-                    .types
-                    .poly(len)
-                    .as_constant()
-                    .expect("array lengths are concrete in MIR");
-                write!(out, "; {len}]")
+                let len = constant(db, len)?;
+                out.put_fmt(format_args!("; {len}]"));
             }
             TyKind::Slice(elem) => {
-                out.write_str("[")?;
+                out.put("[");
                 text(db, elem, out)?;
-                out.write_str("]")
+                out.put("]");
             }
             TyKind::Fn { params, ret } => {
-                out.write_str("fn")?;
+                out.put("fn");
                 list(db, db.types.list(params), out)?;
-                out.write_str(": ")?;
-                text(db, ret, out)
+                out.put(": ");
+                text(db, ret, out)?;
             }
             // A closure is its own type, named by the body that holds it, that
             // body's arguments, and its position there, so two closures of
             // one signature are never one type.
             TyKind::Closure { id, args, params, ret, .. } => {
-                write!(out, "closure#{} in ", id.index)?;
-                path(db, id.owner, out)?;
+                out.put_fmt(format_args!("closure#{} in ", id.index));
+                path(db, id.owner, out);
                 arguments(db, db.types.list(args), out)?;
                 list(db, db.types.list(params), out)?;
-                out.write_str(": ")?;
-                text(db, ret, out)
+                out.put(": ");
+                text(db, ret, out)?;
             }
             TyKind::Named { def, args } => {
-                path(db, def, out)?;
-                arguments(db, db.types.list(args), out)
+                path(db, def, out);
+                arguments(db, db.types.list(args), out)?;
             }
             TyKind::Record { union, fields } => {
-                out.write_str(if union { "union { " } else { "struct { " })?;
+                out.put(if union { "union { " } else { "struct { " });
                 for (index, &(field, ty)) in db.types.list(fields).iter().enumerate() {
                     if index > 0 {
-                        out.write_str(", ")?;
+                        out.put(", ");
                     }
                     if let Field::Named(field) = field {
-                        write!(out, "{}: ", db.name(field))?;
+                        out.put_fmt(format_args!("{}: ", db.name(field)));
                     }
                     text(db, ty, out)?;
                 }
-                out.write_str(" }")
+                out.put(" }");
             }
             TyKind::Enum { backing, variants } => {
-                out.write_str("enum(")?;
+                out.put("enum(");
                 text(db, backing, out)?;
-                out.write_str(") { ")?;
+                out.put(") { ");
                 for (index, &(variant, value)) in db.types.list(variants).iter().enumerate() {
                     if index > 0 {
-                        out.write_str(", ")?;
+                        out.put(", ");
                     }
-                    write!(out, "{} = {value}", db.name(variant))?;
+                    out.put_fmt(format_args!("{} = {value}", db.name(variant)));
                 }
-                out.write_str(" }")
+                out.put(" }");
             }
-            TyKind::Any(traits) => bounded(db, "any", traits, out),
-            TyKind::Type(traits) => bounded(db, "type", traits, out),
-            TyKind::Error(_) => out.write_str("{error}"),
+            TyKind::Any(traits) => bounded(db, "any", traits, out)?,
+            TyKind::Type(traits) => bounded(db, "type", traits, out)?,
+            TyKind::Error(_) => out.put("{error}"),
             TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Var(..) => {
-                unreachable!("names are made for monomorphic types")
+                return Err(NOT_MONOMORPHIC);
             }
         }
+        Ok(())
     })
 }
 
 /// `(a, b)`.
-fn list(db: &Db, tys: &[TyId], out: &mut impl Write) -> Result {
-    out.write_str("(")?;
+fn list(db: &Db, tys: &[TyId], out: &mut impl Sink) -> Emit {
+    out.put("(");
     for (index, &ty) in tys.iter().enumerate() {
         if index > 0 {
-            out.write_str(", ")?;
+            out.put(", ");
         }
         text(db, ty, out)?;
     }
-    out.write_str(")")
+    out.put(")");
+    Ok(())
 }
 
 /// A named type's arguments, `(a, b)`, or nothing when it has none.
-fn arguments(db: &Db, args: &[Arg], out: &mut impl Write) -> Result {
+fn arguments(db: &Db, args: &[Arg], out: &mut impl Sink) -> Emit {
     if args.is_empty() {
         return Ok(());
     }
-    out.write_str("(")?;
+    out.put("(");
     for (index, arg) in args.iter().enumerate() {
         if index > 0 {
-            out.write_str(", ")?;
+            out.put(", ");
         }
         match *arg {
             Arg::Ty(ty) => text(db, ty, out)?,
             Arg::Value(value) => {
-                let value = db
-                    .types
-                    .poly(value)
-                    .as_constant()
-                    .expect("value arguments are concrete in MIR");
-                write!(out, "{value}")?;
+                let value = constant(db, value)?;
+                out.put_fmt(format_args!("{value}"));
             }
         }
     }
-    out.write_str(")")
+    out.put(")");
+    Ok(())
 }
 
 /// `any` or `type`, then its bounds, as `any(game::Show, Eq)`.
-fn bounded(db: &Db, keyword: &str, traits: List<TraitRefId>, out: &mut impl Write) -> Result {
-    out.write_str(keyword)?;
+fn bounded(db: &Db, keyword: &str, traits: List<TraitRefId>, out: &mut impl Sink) -> Emit {
+    out.put(keyword);
     if traits.is_empty() {
         return Ok(());
     }
-    out.write_str("(")?;
+    out.put("(");
     for (index, bound) in db.types.trait_refs(traits).enumerate() {
         if index > 0 {
-            out.write_str(", ")?;
+            out.put(", ");
         }
-        path(db, bound.def, out)?;
+        path(db, bound.def, out);
         arguments(db, db.types.list(bound.args), out)?;
         for &(item, ty) in db.types.list(bound.assoc) {
-            out.write_str("<")?;
-            path(db, item, out)?;
-            out.write_str(" = ")?;
+            out.put("<");
+            path(db, item, out);
+            out.put(" = ");
             text(db, ty, out)?;
-            out.write_str(">")?;
+            out.put(">");
         }
     }
-    out.write_str(")")
+    out.put(")");
+    Ok(())
 }
 
-/// The full path of `def` (see `sema::display::write_path`).
-fn path(db: &Db, def: DefId, out: &mut impl Write) -> Result {
-    crate::sema::display::write_path(db, def, out)
+/// The full path of `def` (see `sema::display::write_path`), written to a
+/// sink, which takes any text.
+fn path(db: &Db, def: DefId, out: &mut impl Sink) {
+    let _ = crate::sema::display::write_path(db, def, out);
 }

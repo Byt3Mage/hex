@@ -16,7 +16,7 @@ use hex_vm::{
     word,
 };
 
-use super::{HexType, invalid, word_at};
+use super::{Bytes, BytesMut, HexType, Words, WordsMut, invalid};
 use crate::library::LibraryTypes;
 
 macro_rules! ints {
@@ -27,20 +27,20 @@ macro_rules! ints {
 
                 // A register holds the integer extended to 64 bits, so its
                 // low bytes are the value.
-                fn load(regs: &[word]) -> Result<Self, Trap> {
-                    Ok(regs[0] as $ty)
+                fn load(regs: Words<'_>) -> Result<Self, Trap> {
+                    Ok(regs.word(0)? as $ty)
                 }
 
-                fn store(&self, regs: &mut [word]) {
-                    regs[0] = Int::$int.extend(*self as u64);
+                fn store(&self, mut regs: WordsMut<'_>) -> Result<(), Trap> {
+                    regs.set(0, Int::$int.extend(*self as u64))
                 }
 
-                fn read(bytes: &[u8]) -> Result<Self, Trap> {
-                    Ok(<$ty>::from_le_bytes(bytes[..size_of::<$ty>()].try_into().expect("the integer's bytes")))
+                fn read(bytes: Bytes<'_>) -> Result<Self, Trap> {
+                    bytes.array(0).map(<$ty>::from_le_bytes)
                 }
 
-                fn write(&self, bytes: &mut [u8]) {
-                    bytes[..size_of::<$ty>()].copy_from_slice(&self.to_le_bytes());
+                fn write(&self, mut bytes: BytesMut<'_>) -> Result<(), Trap> {
+                    bytes.put(0, &self.to_le_bytes())
                 }
             }
         )*
@@ -55,41 +55,50 @@ ints! {
 impl HexType for () {
     const TY: &'static Ty<'static> = &VOID;
 
-    fn load(_: &[word]) -> Result<Self, Trap> {
+    fn load(_: Words<'_>) -> Result<Self, Trap> {
         Ok(())
     }
 
-    fn store(&self, _: &mut [word]) {}
-
-    fn read(_: &[u8]) -> Result<Self, Trap> {
+    fn store(&self, _: WordsMut<'_>) -> Result<(), Trap> {
         Ok(())
     }
 
-    fn write(&self, _: &mut [u8]) {}
+    fn read(_: Bytes<'_>) -> Result<Self, Trap> {
+        Ok(())
+    }
+
+    fn write(&self, _: BytesMut<'_>) -> Result<(), Trap> {
+        Ok(())
+    }
+}
+
+/// The `bool` a word holds: 0 or 1, and nothing else.
+fn bool_of(word: word) -> Result<bool, Trap> {
+    match word {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(invalid()),
+    }
 }
 
 /// `bool` is a `u8` holding 0 or 1.
 impl HexType for bool {
     const TY: &'static Ty<'static> = &Ty::Int(Int::U8);
 
-    fn load(regs: &[word]) -> Result<Self, Trap> {
-        match regs[0] {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(invalid()),
-        }
+    fn load(regs: Words<'_>) -> Result<Self, Trap> {
+        bool_of(regs.word(0)?)
     }
 
-    fn store(&self, regs: &mut [word]) {
-        regs[0] = u64::from(*self);
+    fn store(&self, mut regs: WordsMut<'_>) -> Result<(), Trap> {
+        regs.set(0, u64::from(*self))
     }
 
-    fn read(bytes: &[u8]) -> Result<Self, Trap> {
-        Self::load(&[u64::from(bytes[0])])
+    fn read(bytes: Bytes<'_>) -> Result<Self, Trap> {
+        bool_of(u64::from(u8::read(bytes)?))
     }
 
-    fn write(&self, bytes: &mut [u8]) {
-        bytes[0] = u8::from(*self);
+    fn write(&self, bytes: BytesMut<'_>) -> Result<(), Trap> {
+        u8::from(*self).write(bytes)
     }
 }
 
@@ -97,20 +106,23 @@ impl HexType for bool {
 impl HexType for char {
     const TY: &'static Ty<'static> = &Ty::Int(Int::U32);
 
-    fn load(regs: &[word]) -> Result<Self, Trap> {
-        u32::try_from(regs[0]).ok().and_then(char::from_u32).ok_or_else(invalid)
+    fn load(regs: Words<'_>) -> Result<Self, Trap> {
+        u32::try_from(regs.word(0)?)
+            .ok()
+            .and_then(char::from_u32)
+            .ok_or_else(invalid)
     }
 
-    fn store(&self, regs: &mut [word]) {
-        regs[0] = u64::from(u32::from(*self));
+    fn store(&self, mut regs: WordsMut<'_>) -> Result<(), Trap> {
+        regs.set(0, u64::from(u32::from(*self)))
     }
 
-    fn read(bytes: &[u8]) -> Result<Self, Trap> {
+    fn read(bytes: Bytes<'_>) -> Result<Self, Trap> {
         char::from_u32(u32::read(bytes)?).ok_or_else(invalid)
     }
 
-    fn write(&self, bytes: &mut [u8]) {
-        u32::from(*self).write(bytes);
+    fn write(&self, bytes: BytesMut<'_>) -> Result<(), Trap> {
+        u32::from(*self).write(bytes)
     }
 }
 
@@ -118,40 +130,40 @@ impl HexType for char {
 impl HexType for f32 {
     const TY: &'static Ty<'static> = &Ty::Float(Float::F32);
 
-    fn load(regs: &[word]) -> Result<Self, Trap> {
-        Ok(f32::from_bits(regs[0] as u32))
+    fn load(regs: Words<'_>) -> Result<Self, Trap> {
+        Ok(f32::from_bits(regs.word(0)? as u32))
     }
 
-    fn store(&self, regs: &mut [word]) {
-        regs[0] = u64::from(self.to_bits());
+    fn store(&self, mut regs: WordsMut<'_>) -> Result<(), Trap> {
+        regs.set(0, u64::from(self.to_bits()))
     }
 
-    fn read(bytes: &[u8]) -> Result<Self, Trap> {
+    fn read(bytes: Bytes<'_>) -> Result<Self, Trap> {
         Ok(f32::from_bits(u32::read(bytes)?))
     }
 
-    fn write(&self, bytes: &mut [u8]) {
-        self.to_bits().write(bytes);
+    fn write(&self, bytes: BytesMut<'_>) -> Result<(), Trap> {
+        self.to_bits().write(bytes)
     }
 }
 
 impl HexType for f64 {
     const TY: &'static Ty<'static> = &Ty::Float(Float::F64);
 
-    fn load(regs: &[word]) -> Result<Self, Trap> {
-        Ok(f64::from_bits(regs[0]))
+    fn load(regs: Words<'_>) -> Result<Self, Trap> {
+        Ok(f64::from_bits(regs.word(0)?))
     }
 
-    fn store(&self, regs: &mut [word]) {
-        regs[0] = self.to_bits();
+    fn store(&self, mut regs: WordsMut<'_>) -> Result<(), Trap> {
+        regs.set(0, self.to_bits())
     }
 
-    fn read(bytes: &[u8]) -> Result<Self, Trap> {
-        Ok(f64::from_bits(word_at(bytes)))
+    fn read(bytes: Bytes<'_>) -> Result<Self, Trap> {
+        Ok(f64::from_bits(bytes.word(0)?))
     }
 
-    fn write(&self, bytes: &mut [u8]) {
-        self.to_bits().write(bytes);
+    fn write(&self, bytes: BytesMut<'_>) -> Result<(), Trap> {
+        self.to_bits().write(bytes)
     }
 }
 
@@ -159,36 +171,30 @@ impl HexType for f64 {
 impl<T: HexType, const N: usize> HexType for [T; N] {
     const TY: &'static Ty<'static> = &Ty::Array(T::TY, N as u64);
 
-    fn load(regs: &[word]) -> Result<Self, Trap> {
+    fn load(regs: Words<'_>) -> Result<Self, Trap> {
         let width = usize::from(T::FORM.words.unwrap_or(0));
-        let items: [Result<T, Trap>; N] = core::array::from_fn(|index| T::load(&regs[(index * width)..]));
-        if let Some(Err(trap)) = items.iter().find(|item| item.is_err()) {
-            return Err(*trap);
-        }
-        Ok(items.map(|item| item.unwrap_or_else(|_| unreachable!("every item loaded"))))
+        items(|index| regs.load(index * width))
     }
 
-    fn store(&self, regs: &mut [word]) {
+    fn store(&self, mut regs: WordsMut<'_>) -> Result<(), Trap> {
         let width = usize::from(T::FORM.words.unwrap_or(0));
         for (index, item) in self.iter().enumerate() {
-            item.store(&mut regs[(index * width)..]);
+            regs.store(index * width, item)?;
         }
+        Ok(())
     }
 
-    fn read(bytes: &[u8]) -> Result<Self, Trap> {
+    fn read(bytes: Bytes<'_>) -> Result<Self, Trap> {
         let stride = T::FORM.layout.size as usize;
-        let items: [Result<T, Trap>; N] = core::array::from_fn(|index| T::read(&bytes[(index * stride)..]));
-        if let Some(Err(trap)) = items.iter().find(|item| item.is_err()) {
-            return Err(*trap);
-        }
-        Ok(items.map(|item| item.unwrap_or_else(|_| unreachable!("every item read"))))
+        items(|index| bytes.read(index * stride))
     }
 
-    fn write(&self, bytes: &mut [u8]) {
+    fn write(&self, mut bytes: BytesMut<'_>) -> Result<(), Trap> {
         let stride = T::FORM.layout.size as usize;
         for (index, item) in self.iter().enumerate() {
-            item.write(&mut bytes[(index * stride)..]);
+            bytes.write(index * stride, item)?;
         }
+        Ok(())
     }
 
     fn addrs(&self, each: &mut impl FnMut(word)) {
@@ -204,50 +210,66 @@ impl<T: HexType, const N: usize> HexType for [T; N] {
     }
 }
 
+/// `N` items, each made by `item` from its index, in order; the first
+/// trap stops it. The first item fills the array until the rest are made,
+/// so no item is ever missing; with no items, the array is the empty one.
+fn items<T: Copy, const N: usize>(mut item: impl FnMut(usize) -> Result<T, Trap>) -> Result<[T; N], Trap> {
+    let mut array: Option<[T; N]> = None;
+    for index in 0..N {
+        let value = item(index)?;
+        array.get_or_insert([value; N])[index] = value;
+    }
+    match array {
+        Some(array) => Ok(array),
+        // `N` is 0, the one length the loop makes no array for.
+        None => <[T; N]>::try_from(&[][..]).map_err(|_| invalid()),
+    }
+}
+
 /// `?T`: `T`'s own address when `T` is a handle that is never null,
 /// otherwise a union of `null` (tag 0) and the value (tag 1).
 impl<T: HexType> HexType for Option<T> {
     const TY: &'static Ty<'static> = if T::NULLABLE { T::TY } else { &Ty::Union(&[VOID, *T::TY]) };
 
-    fn load(regs: &[word]) -> Result<Self, Trap> {
-        match (T::NULLABLE, regs[0]) {
+    fn load(regs: Words<'_>) -> Result<Self, Trap> {
+        match (T::NULLABLE, regs.word(0)?) {
             (true, 0) | (false, 0) => Ok(None),
             (true, _) => T::load(regs).map(Some),
-            (false, 1) => T::load(&regs[1..]).map(Some),
+            (false, 1) => regs.load(1).map(Some),
             (false, _) => Err(invalid()),
         }
     }
 
-    fn store(&self, regs: &mut [word]) {
+    fn store(&self, mut regs: WordsMut<'_>) -> Result<(), Trap> {
         match (T::NULLABLE, self) {
-            (_, None) => regs[0] = 0,
+            (_, None) => regs.set(0, 0),
             (true, Some(value)) => value.store(regs),
             (false, Some(value)) => {
-                regs[0] = 1;
-                value.store(&mut regs[1..]);
+                regs.set(0, 1)?;
+                regs.store(1, value)
             }
         }
     }
 
-    fn read(bytes: &[u8]) -> Result<Self, Trap> {
+    fn read(bytes: Bytes<'_>) -> Result<Self, Trap> {
         let payload = const { if T::NULLABLE { 0 } else { payload_offset(Self::TY) as usize } };
-        let tag = if T::NULLABLE { word_at(bytes) } else { u64::from(u32::read(bytes)?) };
+        let tag = if T::NULLABLE { bytes.word(0)? } else { u64::from(u32::read(bytes)?) };
         match (T::NULLABLE, tag) {
             (_, 0) => Ok(None),
-            (true, _) | (false, 1) => T::read(&bytes[payload..]).map(Some),
+            (true, _) | (false, 1) => bytes.read(payload).map(Some),
             (false, _) => Err(invalid()),
         }
     }
 
-    fn write(&self, bytes: &mut [u8]) {
+    fn write(&self, mut bytes: BytesMut<'_>) -> Result<(), Trap> {
         let payload = const { if T::NULLABLE { 0 } else { payload_offset(Self::TY) as usize } };
         match (T::NULLABLE, self) {
             (true, None) => 0u64.write(bytes),
             (true, Some(value)) => value.write(bytes),
             (false, None) => 0u32.write(bytes),
             (false, Some(value)) => {
-                1u32.write(bytes);
-                value.write(&mut bytes[payload..]);
+                bytes.write(0, &1u32)?;
+                bytes.write(payload, value)
             }
         }
     }
@@ -356,6 +378,11 @@ impl<T> RefMut<T> {
     /// The handle for address `addr`, or `None` for 0.
     pub fn from_addr(addr: u64) -> Option<Self> {
         NonZeroU64::new(addr).map(|addr| RefMut { addr, of: PhantomData })
+    }
+
+    /// The handle for the non-zero address `addr`.
+    pub fn from_nonzero(addr: NonZeroU64) -> Self {
+        RefMut { addr, of: PhantomData }
     }
 
     pub fn addr(self) -> u64 {
@@ -472,20 +499,20 @@ macro_rules! reference {
             const TY: &'static Ty<'static> = &Ty::Addr(T::POINTEE);
             const NULLABLE: bool = true;
 
-            fn load(regs: &[word]) -> Result<Self, Trap> {
-                Ok($name { addr: nonzero(regs[0])?, of: PhantomData })
+            fn load(regs: Words<'_>) -> Result<Self, Trap> {
+                Ok($name { addr: nonzero(regs.word(0)?)?, of: PhantomData })
             }
 
-            fn store(&self, regs: &mut [word]) {
-                regs[0] = self.addr.get();
+            fn store(&self, mut regs: WordsMut<'_>) -> Result<(), Trap> {
+                regs.set(0, self.addr.get())
             }
 
-            fn read(bytes: &[u8]) -> Result<Self, Trap> {
-                Self::load(&[word_at(bytes)])
+            fn read(bytes: Bytes<'_>) -> Result<Self, Trap> {
+                Ok($name { addr: nonzero(bytes.word(0)?)?, of: PhantomData })
             }
 
-            fn write(&self, bytes: &mut [u8]) {
-                self.addr.get().write(bytes);
+            fn write(&self, bytes: BytesMut<'_>) -> Result<(), Trap> {
+                self.addr.get().write(bytes)
             }
 
             fn addrs(&self, each: &mut impl FnMut(word)) {
@@ -512,22 +539,22 @@ macro_rules! slice {
             const TY: &'static Ty<'static> = $ty;
             const NULLABLE: bool = true;
 
-            fn load(regs: &[word]) -> Result<Self, Trap> {
-                Ok($name { addr: nonzero(regs[0])?, len: regs[1], $(of: PhantomData::<fn() -> $t>)? })
+            fn load(regs: Words<'_>) -> Result<Self, Trap> {
+                Ok($name { addr: nonzero(regs.word(0)?)?, len: regs.word(1)?, $(of: PhantomData::<fn() -> $t>)? })
             }
 
-            fn store(&self, regs: &mut [word]) {
-                regs[0] = self.addr.get();
-                regs[1] = self.len;
+            fn store(&self, mut regs: WordsMut<'_>) -> Result<(), Trap> {
+                regs.set(0, self.addr.get())?;
+                regs.set(1, self.len)
             }
 
-            fn read(bytes: &[u8]) -> Result<Self, Trap> {
-                Self::load(&[word_at(bytes), word_at(&bytes[8..])])
+            fn read(bytes: Bytes<'_>) -> Result<Self, Trap> {
+                Ok($name { addr: nonzero(bytes.word(0)?)?, len: bytes.word(8)?, $(of: PhantomData::<fn() -> $t>)? })
             }
 
-            fn write(&self, bytes: &mut [u8]) {
-                self.addr.get().write(bytes);
-                self.len.write(&mut bytes[8..]);
+            fn write(&self, mut bytes: BytesMut<'_>) -> Result<(), Trap> {
+                bytes.write(0, &self.addr.get())?;
+                bytes.write(8, &self.len)
             }
 
             fn addrs(&self, each: &mut impl FnMut(word)) {
@@ -570,24 +597,24 @@ macro_rules! growable {
         impl$(<$t: HexType>)? HexType for $name$(<$t>)? {
             const TY: &'static Ty<'static> = $ty;
 
-            fn load(regs: &[word]) -> Result<Self, Trap> {
-                Ok($name { buf: regs[0], cap: regs[1], len: regs[2], $(of: PhantomData::<fn() -> $t>)? })
+            fn load(regs: Words<'_>) -> Result<Self, Trap> {
+                Ok($name { buf: regs.word(0)?, cap: regs.word(1)?, len: regs.word(2)?, $(of: PhantomData::<fn() -> $t>)? })
             }
 
-            fn store(&self, regs: &mut [word]) {
-                regs[0] = self.buf;
-                regs[1] = self.cap;
-                regs[2] = self.len;
+            fn store(&self, mut regs: WordsMut<'_>) -> Result<(), Trap> {
+                regs.set(0, self.buf)?;
+                regs.set(1, self.cap)?;
+                regs.set(2, self.len)
             }
 
-            fn read(bytes: &[u8]) -> Result<Self, Trap> {
-                Self::load(&[word_at(bytes), word_at(&bytes[8..]), word_at(&bytes[16..])])
+            fn read(bytes: Bytes<'_>) -> Result<Self, Trap> {
+                Ok($name { buf: bytes.word(0)?, cap: bytes.word(8)?, len: bytes.word(16)?, $(of: PhantomData::<fn() -> $t>)? })
             }
 
-            fn write(&self, bytes: &mut [u8]) {
-                self.buf.write(bytes);
-                self.cap.write(&mut bytes[8..]);
-                self.len.write(&mut bytes[16..]);
+            fn write(&self, mut bytes: BytesMut<'_>) -> Result<(), Trap> {
+                bytes.write(0, &self.buf)?;
+                bytes.write(8, &self.cap)?;
+                bytes.write(16, &self.len)
             }
 
             fn addrs(&self, each: &mut impl FnMut(word)) {

@@ -30,16 +30,16 @@
 //! works routes out from the `any(..)` type alone.
 
 use super::{
-    body::{Body, Local, Lowering},
-    builder::Builder,
+    body::{Block, Body, Local, Lowering},
     instance::{self, Instance, InstanceId, Item},
     operand::Operand,
     place::Place,
     resolve::{self, Resolved, Unresolved},
-    stmt::{Callee, Rvalue, Terminator},
+    stmt::{Callee, Rvalue, Stmt, Terminator},
 };
 use crate::{
     db::Db,
+    diagnostics::Diagnostic,
     resolve::{DefId, DefKind},
     sema::{
         objects, traits,
@@ -106,8 +106,9 @@ pub struct Route {
 
 /// The `any` types whose vtables a reference to `any` carries, in order:
 /// `any(X)` for each listed trait, or the bare `any` when none is listed.
+/// A type that is no `any(..)` has none.
 pub fn parts(db: &mut Db, any: TyId) -> Vec<TyId> {
-    let TyKind::Any(traits) = db.types.kind(any) else { unreachable!("parts are asked of `any`") };
+    let TyKind::Any(traits) = db.types.kind(any) else { return Vec::new() };
     if traits.is_empty() {
         return vec![any];
     }
@@ -173,9 +174,11 @@ fn first_chain(db: &mut Db, trait_ref: TraitRef) -> Vec<DefId> {
     chain
 }
 
-/// The vtable of `ty` seen as `any`, which is `any(X)` or the bare `any`.
-pub fn vtable(db: &mut Db, ty: TyId, any: TyId) -> Vtable {
-    let TyKind::Any(traits) = db.types.kind(any) else { unreachable!("a vtable is made for `any`") };
+/// The vtable of `ty` seen as `any`, which is `any(X)` or the bare `any`,
+/// as `parts` and the supertrait words of vtables give them; `None` for
+/// any other type.
+pub fn vtable(db: &mut Db, ty: TyId, any: TyId) -> Option<Vtable> {
+    let TyKind::Any(traits) = db.types.kind(any) else { return None };
     let words = match traits.len() {
         0 => Box::new([]) as Box<[Word]>,
         1 => {
@@ -189,9 +192,9 @@ pub fn vtable(db: &mut Db, ty: TyId, any: TyId) -> Vtable {
                 })
                 .collect()
         }
-        _ => unreachable!("a vtable serves one trait"),
+        _ => return None,
     };
-    Vtable { ty, any, words }
+    Some(Vtable { ty, any, words })
 }
 
 /// The word a vtable of `ty` holds for `method` of `of`: the function
@@ -225,11 +228,15 @@ enum Goal {
 }
 
 /// The route and slot of `method` on a reference to the `any(..)` type
-/// `object`.
-pub fn method_route(db: &mut Db, object: TyId, method: DefId) -> (Route, u32) {
-    let TyKind::Any(traits) = db.types.kind(object) else {
-        unreachable!("a dynamic call is made on `any`")
-    };
+/// `object`; `None` when `object` is no `any(..)`, or `method` is no
+/// dynamic method of its traits or of the traits they require. A dynamic
+/// call the checker allows names a dynamic method of the object's traits
+/// (`sema::objects`), and so does a trait method whose `Self` is an
+/// `any(..)` that implements its trait, since such an `any(..)` holds
+/// every method of the trait dynamically; `vtable::shape` gives every
+/// dynamic method of a trait and its supertraits a slot.
+pub fn method_route(db: &mut Db, object: TyId, method: DefId) -> Option<(Route, u32)> {
+    let TyKind::Any(traits) = db.types.kind(object) else { return None };
     let mut best: Option<(Route, u32)> = None;
     for part in 0..traits.len() {
         let trait_ref = db.types.trait_ref(db.types.at(traits, part));
@@ -239,7 +246,7 @@ pub fn method_route(db: &mut Db, object: TyId, method: DefId) -> (Route, u32) {
             best = Some((Route { part: part as u32, loads: loads.into() }, slot));
         }
     }
-    best.expect("the method belongs to the object's traits or their supertraits")
+    best
 }
 
 /// The slot that `route` and `slot` reach on a reference to the `any(..)`
@@ -269,14 +276,18 @@ pub fn follow(db: &mut Db, object: TyId, route: &Route, slot: u32) -> Option<Slo
 }
 
 /// The route to each vtable a reference to `to` carries, from a reference
-/// to `from`, as a checked upcast allows.
-pub fn upcast_routes(db: &mut Db, from: TyId, to: TyId) -> Vec<Route> {
+/// to `from`; `None` when the two are not both `any(..)`, or a wanted
+/// trait is not reached. An upcast the checker allows wants only traits
+/// that `from`'s traits are or require (`sema::coerce::upcast`), and
+/// `vtable::shape` serves or reaches every trait a trait requires, so each
+/// is reached; the verifier checks it of every body (`mir::verify`).
+pub fn upcast_routes(db: &mut Db, from: TyId, to: TyId) -> Option<Vec<Route>> {
     let (TyKind::Any(have), TyKind::Any(wanted)) = (db.types.kind(from), db.types.kind(to)) else {
-        unreachable!("an upcast is from `any` to `any`")
+        return None;
     };
     // Every vtable starts with the header the bare `any` needs.
     if wanted.is_empty() {
-        return vec![Route { part: 0, loads: Box::new([]) }];
+        return Some(vec![Route { part: 0, loads: Box::new([]) }]);
     }
     (0..wanted.len())
         .map(|w| {
@@ -290,7 +301,7 @@ pub fn upcast_routes(db: &mut Db, from: TyId, to: TyId) -> Vec<Route> {
                     best = Some(Route { part: part as u32, loads: loads.into() });
                 }
             }
-            best.expect("an upcast reaches each wanted trait")
+            best
         })
         .collect()
 }
@@ -359,14 +370,24 @@ pub fn dispatch_body(db: &mut Db, id: InstanceId, def: DefId) -> Option<Body> {
         return None;
     }
     let (params, ret) = instance::signature(db, id);
-    let (route, slot) = method_route(db, object, def);
-    let mut b = Builder::new(Body::new(Lowering::Instance(id), &params, ret));
+    let Some((route, slot)) = method_route(db, object, def) else {
+        let at = instance::item_at(db, Item::Def(def));
+        let what = "a trait method on an `any` that implements its trait has no slot";
+        let reported = db.internal_error(Diagnostic::internal(at, what));
+        return Some(Body::broken(db, id, reported));
+    };
+    let mut body = Body::new(Lowering::Instance(id), &params, ret);
     let receiver = Operand::Copy(Place::local(Local::new(1)));
     let rest: Box<[Operand]> = (2..=params.len())
         .map(|index| Operand::Move(Place::local(Local::new(index))))
         .collect();
     let callee = Callee::Dynamic { route, slot, object: receiver };
-    b.assign(Place::local(Local::RETURN), Rvalue::Call(callee, rest));
-    b.terminate(Terminator::Return);
-    Some(b.finish())
+    let call = Stmt::Assign(Place::local(Local::RETURN), Rvalue::Call(callee, rest));
+    body.blocks.push(Block {
+        stmts: vec![call],
+        spans: vec![Default::default()],
+        term: Terminator::Return,
+        term_span: Default::default(),
+    });
+    Some(body)
 }

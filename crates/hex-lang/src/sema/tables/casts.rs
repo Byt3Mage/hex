@@ -107,11 +107,8 @@ pub fn cast(db: &Db, from: TyId, to: TyId) -> Option<CastRule> {
     by_class(db, from, to)
 }
 
-/// The cast between the classes of `from` and `to`, even when they are one
-/// type: what a cast decided while a literal's type was still open, such
-/// as `IntToInt` for `x as int` with `x` an untyped integer, is once the
-/// type is known. On one type, each such cast changes nothing.
-pub fn by_class(db: &Db, from: TyId, to: TyId) -> Option<CastRule> {
+/// The cast between the classes of `from` and `to`.
+fn by_class(db: &Db, from: TyId, to: TyId) -> Option<CastRule> {
     let (from_classes, to_classes) = (classes(db, from), classes(db, to));
     let &(_, _, cast, needs_unsafe) = CASTS
         .iter()

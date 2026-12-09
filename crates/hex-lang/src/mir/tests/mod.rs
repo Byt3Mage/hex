@@ -13,7 +13,7 @@ mod moves;
 
 use super::{
     Trap,
-    body::{BlockId, Body, LocalKind},
+    body::{Block, BlockId, Body, Local, LocalKind},
     fmt,
     instance::{self, Instance, InstanceId, Item},
     operand::{Const, Operand},
@@ -51,9 +51,32 @@ fn plain(db: &mut Db, package: crate::resolve::PackageId, name: &str) -> Instanc
 }
 
 /// An empty body for `id`, with its signature's locals.
+/// A body for `id` with its signature's locals and an entry block to fill
+/// by hand, ending as unreachable until `finish` gives it a terminator.
 fn body_for(db: &mut Db, id: InstanceId) -> Body {
     let (params, ret) = instance::signature(db, id);
-    Body::new(crate::mir::Lowering::Instance(id), &params, ret)
+    let mut body = Body::new(crate::mir::Lowering::Instance(id), &params, ret);
+    body.blocks.push(Block::bare(Terminator::Unreachable));
+    body
+}
+
+/// A new block of `body`, ending as unreachable until `finish` gives it a
+/// terminator.
+fn add_block(body: &mut Body) -> BlockId {
+    body.blocks.push(Block::bare(Terminator::Unreachable));
+    BlockId::new(body.blocks.len() - 1)
+}
+
+/// Adds `stmt` to `block` of `body`.
+fn push(body: &mut Body, block: BlockId, stmt: Stmt) {
+    let block = &mut body.blocks[block.index()];
+    block.stmts.push(stmt);
+    block.spans.push(Span::default());
+}
+
+/// Ends `block` of `body` with `term`.
+fn finish(body: &mut Body, block: BlockId, term: Terminator) {
+    body.blocks[block.index()].term = term;
 }
 
 /// The first definition named `name`, wherever it is declared.
@@ -76,7 +99,7 @@ fn copy(place: Place) -> Operand {
 }
 
 fn assign(body: &mut Body, block: BlockId, place: Place, value: Rvalue) {
-    body.push(block, Stmt::Assign(place, value), Span::default());
+    push(body, block, Stmt::Assign(place, value));
 }
 
 fn prim(db: &mut Db, prim: Prim) -> TyId {
@@ -88,7 +111,7 @@ fn equal_places_share_one_projection_list() {
     let (mut db, app) = checked("struct P { x: int, y: int } struct Q { a: int, p: P } fn f(q: Q): int { 0 }");
     let id = plain(&mut db, app, "f");
     let mut body = body_for(&mut db, id);
-    let a = Place::local(body.arg(0));
+    let a = Place::local(Local::new(1));
     let inner = body.project(a, Proj::Field(1));
     let first = body.project(inner, Proj::Field(0));
     let again = body.project(a, Proj::Field(1));
@@ -105,7 +128,7 @@ fn checked_addition_prints_and_verifies() {
     let mut body = body_for(&mut db, id);
     let bool_ty = prim(&mut db, Prim::Bool);
     let flag = body.add_local(bool_ty, LocalKind::Temp, false);
-    let (a, b) = (Place::local(body.arg(0)), Place::local(body.arg(1)));
+    let (a, b) = (Place::local(Local::new(1)), Place::local(Local::new(2)));
     let entry = BlockId::ENTRY;
     assign(
         &mut body,
@@ -118,14 +141,14 @@ fn checked_addition_prints_and_verifies() {
         expected: false,
         trap: Trap::Overflow,
     };
-    body.push(entry, check, Span::default());
+    push(&mut body, entry, check);
     assign(
         &mut body,
         entry,
         Place::local(super::Local::RETURN),
         Rvalue::Binary(BinOp::Add, copy(a), copy(b)),
     );
-    body.finish(entry, Terminator::Return, Span::default());
+    finish(&mut body, entry, Terminator::Return);
 
     assert_eq!(verify(&mut db, &body), Vec::<String>::new());
     assert_eq!(
@@ -155,14 +178,14 @@ fn switches_payloads_and_calls_print_and_verify() {
     let f = plain(&mut db, app, "f");
     let g = plain(&mut db, app, "g");
     let mut body = body_for(&mut db, f);
-    let (u, xs) = (Place::local(body.arg(0)), Place::local(body.arg(1)));
+    let (u, xs) = (Place::local(Local::new(1)), Place::local(Local::new(2)));
     let [u32_ty, int_ty, bool_ty] = [Prim::U32, Prim::I64, Prim::Bool].map(|p| prim(&mut db, p));
-    let union_ty = body.local(body.arg(0)).ty;
+    let union_ty = body.local(Local::new(1)).ty;
     let variant = body.add_local(u32_ty, LocalKind::Temp, false);
     let len = body.add_local(int_ty, LocalKind::Temp, false);
     let payload = body.add_local(int_ty, LocalKind::Temp, false);
     let other = body.add_local(union_ty, LocalKind::Temp, true);
-    let (on_a, on_b) = (body.add_block(), body.add_block());
+    let (on_a, on_b) = (add_block(&mut body), add_block(&mut body));
 
     let entry = BlockId::ENTRY;
     assign(&mut body, entry, Place::local(variant), Rvalue::VariantIndex(u));
@@ -171,14 +194,14 @@ fn switches_payloads_and_calls_print_and_verify() {
         cases: Box::new([(0, on_a)]),
         otherwise: on_b,
     };
-    body.finish(entry, switch, Span::default());
+    finish(&mut body, entry, switch);
 
     assign(&mut body, on_a, Place::local(len), Rvalue::Len(xs));
     let inside = body.project(u, Proj::Payload(0));
     assign(&mut body, on_a, Place::local(payload), Rvalue::Use(copy(inside)));
     let call = Rvalue::Call(Callee::Fn(g), Box::new([copy(Place::local(payload))]));
     assign(&mut body, on_a, Place::local(super::Local::RETURN), call);
-    body.finish(on_a, Terminator::Return, Span::default());
+    finish(&mut body, on_a, Terminator::Return);
 
     let yes = Operand::Const(Const::Scalar { ty: bool_ty, bits: 1 });
     assign(
@@ -189,7 +212,7 @@ fn switches_payloads_and_calls_print_and_verify() {
     );
     let zero = int(&mut db, 0);
     assign(&mut body, on_b, Place::local(super::Local::RETURN), Rvalue::Use(zero));
-    body.finish(on_b, Terminator::Return, Span::default());
+    finish(&mut body, on_b, Terminator::Return);
 
     assert_eq!(verify(&mut db, &body), Vec::<String>::new());
     assert_eq!(
@@ -232,7 +255,7 @@ fn verify_reports_each_broken_invariant() {
     );
     let id = plain(&mut db, app, "f");
     let mut body = body_for(&mut db, id);
-    let (p, u) = (Place::local(body.arg(0)), Place::local(body.arg(1)));
+    let (p, u) = (Place::local(Local::new(1)), Place::local(Local::new(2)));
     let ret = Place::local(super::Local::RETURN);
     let [int_ty, bool_ty] = [Prim::I64, Prim::Bool].map(|t| prim(&mut db, t));
     let ref_ty = db.types.intern(TyKind::Ref { mutable: false, to: int_ty });
@@ -253,14 +276,13 @@ fn verify_reports_each_broken_invariant() {
         expected: false,
         trap: Trap::Overflow,
     };
-    body.push(entry, check, Span::default());
+    push(&mut body, entry, check);
     let field = body.project(u, Proj::Field(0));
     assign(&mut body, entry, ret, Rvalue::Use(copy(field)));
     let one = int(&mut db, 1);
     let second = body.project(p, Proj::Field(1));
     assign(&mut body, entry, ret, Rvalue::Binary(BinOp::Add, copy(second), one));
-    body.finish(entry, Terminator::Goto(BlockId::new(7)), Span::default());
-    body.add_block();
+    finish(&mut body, entry, Terminator::Goto(BlockId::new(7)));
 
     assert_eq!(
         verify(&mut db, &body),
@@ -273,7 +295,6 @@ fn verify_reports_each_broken_invariant() {
             "bb0[5]: applies Add to `bool` and `i64`",
             "bb0[5]: assigns `bool` to a place of type `i64`",
             "bb0 terminator: jumps to bb7, which does not exist",
-            "bb1 terminator: the block is not finished",
         ]
     );
 }
@@ -323,7 +344,7 @@ fn only_a_generic_body_holds_what_only_an_instance_knows() {
     let id = plain(&mut db, app, "f");
     let mut body = body_for(&mut db, id);
     let ret = Place::local(super::Local::RETURN);
-    let x = copy(Place::local(body.arg(0)));
+    let x = copy(Place::local(Local::new(1)));
     assign(&mut body, BlockId::ENTRY, ret, Rvalue::Abstract(Box::new([x])));
     assign(
         &mut body,
@@ -331,7 +352,7 @@ fn only_a_generic_body_holds_what_only_an_instance_knows() {
         ret,
         Rvalue::Use(copy(Place::abstract_const(int_ty))),
     );
-    body.finish(BlockId::ENTRY, Terminator::Return, Span::default());
+    finish(&mut body, BlockId::ENTRY, Terminator::Return);
     assert_eq!(
         verify(&mut db, &body),
         [
@@ -352,6 +373,42 @@ fn only_a_generic_body_holds_what_only_an_instance_knows() {
 }
 
 #[test]
+fn an_instances_scalar_constant_is_a_scalar() {
+    let (mut db, app) = checked("struct P { a: int, b: int } fn f(p: P): P { p }");
+    let id = plain(&mut db, app, "f");
+    let mut body = body_for(&mut db, id);
+    let p_ty = body.locals[1].ty;
+    let ret = Place::local(super::Local::RETURN);
+    let bits = Operand::Const(Const::Scalar { ty: p_ty, bits: 3 });
+    assign(&mut body, BlockId::ENTRY, ret, Rvalue::Use(bits));
+    finish(&mut body, BlockId::ENTRY, Terminator::Return);
+    assert_eq!(
+        verify(&mut db, &body),
+        ["bb0[0]: a scalar constant of `P`, which is no primitive scalar or enum"]
+    );
+}
+
+#[test]
+fn an_operand_has_a_size() {
+    let (mut db, app) = checked("fn f(s: &[u8]): int { s.len() }");
+    let id = plain(&mut db, app, "f");
+    let mut body = body_for(&mut db, id);
+    let ret = Place::local(super::Local::RETURN);
+    let elements = body.project(Place::local(Local::new(1)), Proj::Deref);
+    let int = int(&mut db, 0);
+    assign(&mut body, BlockId::ENTRY, ret, Rvalue::Repeat(copy(elements), 1));
+    assign(&mut body, BlockId::ENTRY, ret, Rvalue::Use(int));
+    finish(&mut body, BlockId::ENTRY, Terminator::Return);
+    let refused = verify(&mut db, &body);
+    assert!(
+        refused
+            .iter()
+            .any(|error| error == "bb0[0]: reads a value of the unsized type `[u8]`"),
+        "{refused:?}"
+    );
+}
+
+#[test]
 fn verify_checks_what_running_a_body_relies_on() {
     use crate::{
         mir::vtable::Route,
@@ -366,7 +423,7 @@ fn verify_checks_what_running_a_body_relies_on() {
     );
     let id = plain(&mut db, app, "f");
     let mut body = body_for(&mut db, id);
-    let (x, a) = (Place::local(body.arg(0)), Place::local(body.arg(1)));
+    let (x, a) = (Place::local(Local::new(1)), Place::local(Local::new(2)));
     let ret = Place::local(super::Local::RETURN);
     let [int_ty, bool_ty] = [Prim::I64, Prim::Bool].map(|t| prim(&mut db, t));
     let ref_int = db.types.intern(TyKind::Ref { mutable: false, to: int_ty });
@@ -404,7 +461,7 @@ fn verify_checks_what_running_a_body_relies_on() {
         Box::new([]),
     );
     assign(&mut body, entry, ret, call);
-    body.finish(entry, Terminator::Return, Span::default());
+    finish(&mut body, entry, Terminator::Return);
     let _ = unsized_local;
 
     let found = verify(&mut db, &body);
@@ -418,5 +475,94 @@ fn verify_checks_what_running_a_body_relies_on() {
             "bb0[3]: keeps the intrinsic WrappingAdd, which lowers to an operation",
             "bb0[4]: calls slot 7 by Route { part: 0, loads: [] }, which is no method of `any(Show)`",
         ],
+    );
+}
+
+// The builder lays blocks out in the order they are placed, drops code
+// after a jump, and finishes every block it makes.
+#[test]
+fn the_builder_finishes_every_block() {
+    use crate::mir::builder::{Builder, LeavingTerm, Structured};
+    let (mut db, app) = checked("fn pick(c: bool): int { 0 }");
+    let id = plain(&mut db, app, "pick");
+    let (params, ret) = instance::signature(&mut db, id);
+    let mut b = Builder::new(Body::new(crate::mir::Lowering::Instance(id), &params, ret));
+    let ret_place = Place::local(super::Local::RETURN);
+    let cond = copy(Place::local(Local::new(1)));
+    let (one, two) = (int(&mut db, 1), int(&mut db, 2));
+    b.either(
+        |b, otherwise| {
+            b.require(cond, true, otherwise);
+            b.assign(ret_place, Rvalue::Use(one));
+        },
+        |b| b.assign(ret_place, Rvalue::Use(two)),
+    );
+    b.end(LeavingTerm::Return);
+    // Nothing is open after the return: this is never run, and dropped.
+    let three = int(&mut db, 3);
+    b.assign(ret_place, Rvalue::Use(three));
+    let body = b.finish(LeavingTerm::Unreachable).expect("every block is finished");
+    assert_eq!(verify(&mut db, &body), Vec::<String>::new());
+    assert_eq!(
+        fmt::body(&mut db, &body),
+        "fn pick(_1: bool): i64 {
+    let _0: i64;
+
+    bb0: {
+        if copy _1 then bb1 else bb2;
+    }
+
+    bb1: {
+        _0 = const 1_i64;
+        goto bb3;
+    }
+
+    bb2: {
+        _0 = const 2_i64;
+        goto bb3;
+    }
+
+    bb3: {
+        return;
+    }
+}
+"
+    );
+}
+
+// Every operand of every rvalue is walked, a union payload, a repeated
+// element and a callee's included, so a function or description named
+// there is collected.
+#[test]
+fn every_operand_is_walked() {
+    let (mut db, app) = checked("union U { f: fn(): int } fn g(): int { 1 } fn h(): int { 0 }");
+    let g = plain(&mut db, app, "g");
+    let h = plain(&mut db, app, "h");
+    let u = def_named(&db, "U");
+    let union_ty = db
+        .types
+        .intern(crate::sema::ty::TyKind::Named { def: u, args: crate::sema::ty::List::EMPTY });
+    let variant = Rvalue::Variant {
+        ty: union_ty,
+        index: 0,
+        payload: Operand::Const(Const::Fn(g)),
+    };
+    assert_eq!(super::types::rvalue_instances(&variant), [g]);
+    let repeat = Rvalue::Repeat(Operand::Const(Const::Fn(h)), 2);
+    assert_eq!(super::types::rvalue_instances(&repeat), [h]);
+    let call = Rvalue::Call(Callee::Value(Operand::Const(Const::Fn(g))), Box::new([]));
+    assert_eq!(super::types::rvalue_instances(&call), [g]);
+    let info = Const::TypeInfo {
+        ty: union_ty,
+        viewer: crate::reflect::Viewer::Everywhere,
+    };
+    let wrapped = Rvalue::Variant {
+        ty: union_ty,
+        index: 0,
+        payload: Operand::Const(info),
+    };
+    assert_eq!(
+        super::types::reflected_in(&wrapped),
+        [(union_ty, crate::reflect::Viewer::Everywhere)]
     );
 }

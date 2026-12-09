@@ -21,7 +21,7 @@ use hex_vm::{
 };
 
 use super::shapes::LibraryTypes;
-use crate::types::{HexType, invalid, word_at};
+use crate::types::{Bytes, BytesMut, HexType, Words, WordsMut, invalid};
 
 /// A resource's payload: plain data, holding no heap address, of the
 /// resource whose Hexlang type is at `PATH`, such as `fs::File`. The payload
@@ -62,6 +62,11 @@ impl<P> ResourceRef<P> {
         NonZeroU64::new(addr).map(|addr| ResourceRef { addr, of: PhantomData })
     }
 
+    /// The reference to the cell at the non-zero address `addr`.
+    pub fn from_nonzero(addr: NonZeroU64) -> Self {
+        ResourceRef { addr, of: PhantomData }
+    }
+
     /// The address of the cell.
     pub fn addr(self) -> u64 {
         self.addr.get()
@@ -74,20 +79,20 @@ impl<P: Resource> HexType for ResourceRef<P> {
     const TY: &'static Ty<'static> = &Ty::Addr(&Ty::Named(P::PATH, &abi::VOID));
     const NULLABLE: bool = true;
 
-    fn load(regs: &[word]) -> Result<Self, Trap> {
-        Self::from_addr(regs[0]).ok_or_else(invalid)
+    fn load(regs: Words<'_>) -> Result<Self, Trap> {
+        Self::from_addr(regs.word(0)?).ok_or_else(invalid)
     }
 
-    fn store(&self, regs: &mut [word]) {
-        regs[0] = self.addr.get();
+    fn store(&self, mut regs: WordsMut<'_>) -> Result<(), Trap> {
+        regs.set(0, self.addr.get())
     }
 
-    fn read(bytes: &[u8]) -> Result<Self, Trap> {
-        Self::load(&[word_at(bytes)])
+    fn read(bytes: Bytes<'_>) -> Result<Self, Trap> {
+        Self::from_addr(bytes.word(0)?).ok_or_else(invalid)
     }
 
-    fn write(&self, bytes: &mut [u8]) {
-        bytes[..8].copy_from_slice(&self.addr.get().to_le_bytes());
+    fn write(&self, bytes: BytesMut<'_>) -> Result<(), Trap> {
+        self.addr.get().write(bytes)
     }
 
     fn addrs(&self, each: &mut impl FnMut(word)) {

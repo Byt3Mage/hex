@@ -25,7 +25,8 @@
 //! - `operand`: operands and constants.
 //! - `stmt`: statements, rvalues and terminators.
 //! - `types`: the type of a place, an operand or a projection.
-//! - `builder`: the cursor bodies are written through.
+//! - `builder`: bodies written through structured control flow.
+//! - `builtins`: what the trait methods the compiler implements lower to.
 //! - `simplify`: the graph of a finished body, without jumps to jumps or
 //!   blocks nothing reaches.
 //! - `lower`: building a body from a checked one (the `mir_body` query).
@@ -46,7 +47,8 @@
 //! - `visit`: every place a statement or terminator names, to rewrite.
 //! - `escape`: where each local lives: registers, shadow stack or heap.
 //! - `errors`: the errors MIR passes report.
-//! - `verify`: the invariants every body keeps, checked in tests.
+//! - `verify`: the invariants every body keeps, checked of every instance
+//!   body before it runs, and again once it is inlined and optimized.
 //! - `fmt`: bodies as text, for tests and debugging.
 //! - `tables`: language facts kept as rows (trap codes, intrinsics that
 //!   are MIR operations, intrinsics that keep their arguments).
@@ -54,6 +56,7 @@
 pub mod bitcast;
 pub mod body;
 pub mod builder;
+pub mod builtins;
 pub mod compare;
 pub mod errors;
 pub mod escape;

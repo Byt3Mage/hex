@@ -23,7 +23,7 @@ fn examples() -> PathBuf {
 
 /// Where bugs are saved.
 fn out_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fuzz")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fuzz-bugs")
 }
 
 /// How a case ended.
@@ -63,7 +63,8 @@ pub fn fuzz(cases: u64, seed: u64) -> usize {
                 mutate::mutate(&mut rng, &base, &dictionary, &lines)
             }
         };
-        if let Outcome::Bug { kind, key, output } = run_case(&source, valid)
+        let args: &[&str] = if valid { &[case::VALID] } else { &[] };
+        if let Outcome::Bug { kind, key, output } = run_case(&source, args)
             && seen.insert(key.clone())
         {
             let path = save(seen.len(), kind, &source, &output);
@@ -74,6 +75,36 @@ pub fn fuzz(cases: u64, seed: u64) -> usize {
         }
     }
     println!("done: {cases} cases from seed {seed}, {} bugs", seen.len());
+    seen.len()
+}
+
+/// Runs `cases` cases of broken bodies and host calls from `seed`, giving
+/// the number of distinct bugs. Each case is a generated program; even
+/// cases change its bodies (`case::run_body`), odd ones call the host
+/// under it (`case::run_host`). A saved bug's output starts with the
+/// command that runs its case again.
+pub fn fuzz_deep(cases: u64, seed: u64) -> usize {
+    let mut rng = Rng::new(seed);
+    let mut seen: HashSet<String> = HashSet::new();
+    for n in 0..cases {
+        let source = generate::program(&mut rng);
+        let mode = match n % 2 {
+            0 => case::BODY,
+            _ => case::HOST,
+        };
+        let case_seed = rng.next().to_string();
+        if let Outcome::Bug { kind, key, output } = run_case(&source, &[mode, &case_seed])
+            && seen.insert(key.clone())
+        {
+            let replay = format!("hex-fuzz {} {mode} {case_seed} < this case's .hxl\n", case::FLAG);
+            let path = save(seen.len(), kind, &source, &(replay + &output));
+            println!("case {n}: {kind}: {key}\n  saved as {}", path.display());
+        }
+        if (n + 1) % 100 == 0 {
+            println!("{} cases, {} bugs", n + 1, seen.len());
+        }
+    }
+    println!("done: {cases} deep cases from seed {seed}, {} bugs", seen.len());
     seen.len()
 }
 
@@ -92,14 +123,12 @@ fn corpus() -> Vec<String> {
         .collect()
 }
 
-/// Runs one case in a child process and classifies how it ended.
-fn run_case(source: &str, valid: bool) -> Outcome {
+/// Runs one case in a child process, `args` following `case::FLAG`, and
+/// classifies how it ended.
+fn run_case(source: &str, args: &[&str]) -> Outcome {
     let exe = std::env::current_exe().expect("the running program has a path");
     let mut command = Command::new(exe);
-    command.arg(case::FLAG);
-    if valid {
-        command.arg(case::VALID);
-    }
+    command.arg(case::FLAG).args(args);
     let child = command
         .env("RUST_BACKTRACE", "0")
         .stdin(Stdio::piped())
@@ -116,6 +145,15 @@ fn run_case(source: &str, valid: bool) -> Outcome {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(source.as_bytes());
     }
+    // Read while the child runs: one that prints more than a pipe holds
+    // would otherwise wait for room forever.
+    let stderr = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut output = String::new();
+            let _ = stderr.read_to_string(&mut output);
+            output
+        })
+    });
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -129,10 +167,7 @@ fn run_case(source: &str, valid: bool) -> Outcome {
             Err(_) => break None,
         }
     };
-    let mut output = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut output);
-    }
+    let output = stderr.and_then(|reader| reader.join().ok()).unwrap_or_default();
     let Some(status) = status else {
         return Outcome::Bug { kind: "hang", key: "hang".to_string(), output };
     };
@@ -146,6 +181,11 @@ fn run_case(source: &str, valid: bool) -> Outcome {
         Some(code) if code == i32::from(case::WRONG_LENGTH) => Outcome::Bug {
             kind: "length",
             key: format!("length: {}", first_line(&output)),
+            output,
+        },
+        Some(code) if code == i32::from(case::UNVERIFIED) => Outcome::Bug {
+            kind: "unverified",
+            key: format!("unverified: {}", output.lines().last().unwrap_or("no output")),
             output,
         },
         Some(code) if code == i32::from(case::REJECTED) => Outcome::Bug {

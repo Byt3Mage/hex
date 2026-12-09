@@ -10,3 +10,24 @@ pub fn main() {
 //# expect: output
 //> 0.1 1000000000000000000000 0.0000001 3.4028235e38
 pub fn main() { let f: f32 = 3.4028235e38; @println("{0.1} {1e21} {1e-7} {f:e}"); }
+
+//# case: a float takes any precision, every digit past its own a zero
+//# expect: output
+//> 70002 70004 0 0.1000000000000000055511151 inf
+pub fn main() {
+    let spec = |kind: FormatKind| FormatSpec {
+        fill: ' ', align: Align::Default, width: 0, precision: 70000, plus: false, alternate: false, zero: false, kind,
+    };
+    var plain = @formatter(false);
+    plain.value(&1.5, spec(FormatKind::Display));
+    let p: String = plain.finish();
+    var exp = @formatter(false);
+    exp.exponent(&1.5, spec(FormatKind::Exponent));
+    let e: String = exp.finish();
+    let pl = p.len();
+    let el = e.len();
+    let last = p.as_bytes()[69999] - 48;
+    let x: f64 = 0.1;
+    let inf: f64 = 1.0 / 0.0;
+    @println("{pl} {el} {last} {x:.25} {inf:.70000}");
+}

@@ -189,7 +189,7 @@ impl Checker<'_> {
             .types
             .collect(instance.parent.iter().chain(instance.own.iter()).copied());
         let callee = match (sig.attrs.intrinsic, instance.self_var) {
-            (Some(which), _) => Callee::Intrinsic { which, args: all_args },
+            (Some(which), _) => Callee::Intrinsic { which, def: Some(def), args: all_args },
             (None, Some(self_var)) => Callee::Trait {
                 method: def,
                 self_ty: self_var,

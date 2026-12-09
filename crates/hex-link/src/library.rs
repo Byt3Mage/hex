@@ -20,7 +20,7 @@
 use alloc::{string::String, vec::Vec};
 
 use crate::{
-    codec::{self, DecodeError, Reader, Writer},
+    codec::{self, DecodeError, EncodeError, Reader, Writer},
     unit::Unit,
 };
 
@@ -51,8 +51,9 @@ pub struct LibraryFile {
 }
 
 impl LibraryFile {
-    /// The file as bytes.
-    pub fn encode(&self) -> Vec<u8> {
+    /// The file as bytes, or `EncodeError::TooLong` when a list or string
+    /// is too long for the format.
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut w = Writer::default();
         w.bytes.extend_from_slice(MAGIC);
         w.u16(VERSION);
@@ -70,7 +71,7 @@ impl LibraryFile {
         });
         w.u16(codec::VERSION);
         w.unit(&self.unit);
-        w.bytes
+        w.finish()
     }
 
     /// The library file `bytes` encode.

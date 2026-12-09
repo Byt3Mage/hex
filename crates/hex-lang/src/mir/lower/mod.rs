@@ -56,14 +56,14 @@ use crate::fx::HashMap;
 use std::rc::Rc;
 
 use super::{
-    body::{BlockId, Body, Local, LocalKind, Lowering},
-    builder::Builder,
+    body::{Body, Local, LocalKind, Lowering},
+    builder::{Builder, LeavingTerm, Structured, Target, Unfinished},
     glue,
     instance::{self, ComptimeExpr, Instance, InstanceId, Item},
     operand::Operand,
     place::{Place, Proj},
     resolve::Unresolved,
-    stmt::{Rvalue, Terminator},
+    stmt::Rvalue,
 };
 use crate::{
     comptime::statics::StaticId,
@@ -74,27 +74,37 @@ use crate::{
         subst::Subst,
         thir::{BindMode, ClosureIndex, LoopId, TExprId, TLocal, TPatId, TPatKind, Thir},
         traits,
-        ty::{Arg, ClosureId, List, Prim, TyId, TyKind},
+        ty::{Arg, ClosureId, List, Prim, TyId},
     },
 };
 
-/// The MIR body of an instance.
+/// The MIR body of an instance. A body whose tree has an error is not
+/// lowered (`tree_errors`): such a tree may break what lowering relies on,
+/// as a struct literal with a field missing does, and its body never runs.
 pub fn mir_body(db: &mut Db, id: InstanceId) -> Body {
     let instance = db.instances.get(id);
-    match instance.item {
-        Item::Glue(which, ty) => glue::body(db, id, which, ty),
+    let (owner, part) = match instance.item {
+        Item::Glue(which, ty) => return glue::body(db, id, which, ty),
         Item::Def(def) => match crate::mir::vtable::dispatch_body(db, id, def) {
-            Some(body) => body,
-            None => Lowerer::of_instance(db, id).item(def),
+            Some(body) => return body,
+            None => (def, Part::Item(def)),
         },
-        Item::Closure(closure) => Lowerer::of_instance(db, id).closure_body(ClosureIndex::new(closure.index as usize)),
-        Item::Comptime(_) => Lowerer::of_instance(db, id).comptime_body(),
+        Item::Closure(closure) => (closure.owner, Part::Closure(ClosureIndex::new(closure.index as usize))),
+        Item::Comptime(key) => (key.owner, Part::Comptime),
+    };
+    let thir = instance::typed(db, id);
+    if let Some(reported) = tree_errors(db, owner, &thir) {
+        return Body::broken(db, id, reported);
     }
+    let signature = instance::signature(db, id);
+    let subst = instance::subst(db, &instance);
+    Lowerer::new(db, Lowering::Instance(id), signature, (thir, subst, owner)).part(part)
 }
 
 /// The body of the generic function or constant `def`, lowered with its
 /// own parameters for the move check. `None` for a constant whose type
-/// has an error of its own, reported where it is.
+/// has an error of its own, or a tree with an error (`tree_errors`), each
+/// reported where it is.
 pub fn generic_body(db: &mut Db, def: DefId) -> Option<Body> {
     let signature = match db.def(def).kind {
         crate::resolve::DefKind::Fn => {
@@ -103,30 +113,72 @@ pub fn generic_body(db: &mut Db, def: DefId) -> Option<Body> {
         }
         _ => (Box::new([]) as Box<[TyId]>, db.const_type(def)?),
     };
-    Some(Lowerer::new(db, Lowering::GenericBody(def), signature).item(def))
+    let thir = db.typed_body(def);
+    if tree_errors(db, def, &thir).is_some() {
+        return None;
+    }
+    let tree = (thir, Subst::new(), def);
+    Some(Lowerer::new(db, Lowering::GenericBody(def), signature, tree).item(def))
 }
 
 /// The body of closure `closure` of a generic function, lowered with the
-/// function's own parameters for the move check.
-pub fn generic_closure(db: &mut Db, closure: ClosureId) -> Body {
+/// function's own parameters for the move check. `None` for a tree with
+/// an error (`tree_errors`), reported where it is, or a closure without a
+/// closure type, which the checker never makes, kept as an internal error.
+pub fn generic_closure(db: &mut Db, closure: ClosureId) -> Option<Body> {
     let thir = db.typed_body(closure.owner);
+    if tree_errors(db, closure.owner, &thir).is_some() {
+        return None;
+    }
     let index = ClosureIndex::new(closure.index as usize);
-    let declared = thir[index].ty;
-    let TyKind::Closure { params, ret, .. } = db.types.kind(declared) else {
-        unreachable!("a closure expression has a closure type")
+    let declared = thir.closures.get(index.index())?.ty;
+    let signature = match instance::closure_signature(db, declared) {
+        Some(signature) => signature,
+        None => {
+            let at = Some((db.def(closure.owner).file, thir[index].span));
+            let what = "a closure expression has no closure type";
+            let _ = db.internal_error(Diagnostic::internal(at, what));
+            return None;
+        }
     };
-    let env = db.types.intern(TyKind::Ref { mutable: false, to: declared });
-    let params = std::iter::once(env)
-        .chain(db.types.list(params).iter().copied())
-        .collect();
-    Lowerer::new(db, Lowering::GenericClosure(closure), (params, ret)).closure_body(index)
+    let tree = (thir, Subst::new(), closure.owner);
+    Some(Lowerer::new(db, Lowering::GenericClosure(closure), signature, tree).closure_body(index))
+}
+
+/// The proof that the tree `thir` of `owner` has an error, and so is not
+/// lowered: an error of resolving `owner`'s names, of its signature, or of
+/// the tree itself (`Db::body_errors`). Lowering reads only trees without
+/// one, so every node is as the checker builds it for code it accepts.
+fn tree_errors(db: &mut Db, owner: DefId, thir: &Thir) -> Option<Reported> {
+    let resolved = db.resolve_def(owner);
+    if let Some(reported) = db.reported_in(&resolved.diagnostics) {
+        return Some(reported);
+    }
+    if db.def(owner).kind == crate::resolve::DefKind::Fn {
+        let sig = db.fn_sig(owner);
+        if let Some(reported) = db.reported_in(&sig.diagnostics) {
+            return Some(reported);
+        }
+    }
+    db.body_errors(thir)
+}
+
+/// What of a tree an instance lowers.
+#[derive(Clone, Copy)]
+enum Part {
+    /// The body of the function or constant.
+    Item(DefId),
+    /// A closure's body.
+    Closure(ClosureIndex),
+    /// An expression computed at compile time on its own.
+    Comptime,
 }
 
 /// Where `break` and `continue` of a loop go.
 #[derive(Clone, Copy)]
 struct LoopScope {
-    break_to: BlockId,
-    continue_to: BlockId,
+    break_to: Target,
+    continue_to: Target,
     /// Where the loop's value goes: what `break value` writes, and `void`
     /// for a plain `break` out of a loop whose value is `void`.
     value: Place,
@@ -158,28 +210,24 @@ pub(super) struct Lowerer<'a> {
     chained: Vec<Place>,
 }
 
-impl<'a> Lowerer<'a> {
-    /// A lowerer for the instance `id`, which is not glue.
-    fn of_instance(db: &'a mut Db, id: InstanceId) -> Lowerer<'a> {
-        let signature = instance::signature(db, id);
-        Lowerer::new(db, Lowering::Instance(id), signature)
+impl Structured for Lowerer<'_> {
+    fn builder(&mut self) -> &mut Builder {
+        &mut self.b
     }
+}
 
+impl<'a> Lowerer<'a> {
     /// A lowerer for `source`, whose body takes `params` and returns
-    /// `ret`. Glue is not lowered from a tree, so `source` is not glue.
-    fn new(db: &'a mut Db, source: Lowering, (params, ret): (Box<[TyId]>, TyId)) -> Lowerer<'a> {
-        let (thir, subst, owner) = match source {
-            Lowering::Instance(id) => {
-                let instance = db.instances.get(id);
-                let owner = instance.owner().expect("glue is not lowered from a tree");
-                (instance::typed(db, id), instance::subst(db, &instance), owner)
-            }
-            // A generic body reads the tree checked once, with its comptime
-            // regions over parameters left deferred, and its parameters
-            // stay parameters.
-            Lowering::GenericBody(def) => (db.typed_body(def), Subst::new(), def),
-            Lowering::GenericClosure(closure) => (db.typed_body(closure.owner), Subst::new(), closure.owner),
-        };
+    /// `ret`, reading the tree `thir` of `owner` with the arguments `subst`:
+    /// an instance's, or none for a generic body, which reads the tree
+    /// checked once, with its comptime regions over parameters left
+    /// deferred, and whose parameters stay parameters.
+    fn new(
+        db: &'a mut Db,
+        source: Lowering,
+        (params, ret): (Box<[TyId]>, TyId),
+        (thir, subst, owner): (Rc<Thir>, Subst, DefId),
+    ) -> Lowerer<'a> {
         // A body whose parameters or result have an error in their type,
         // reported where it was written, has no layout to run with.
         let broken = params
@@ -210,36 +258,76 @@ impl<'a> Lowerer<'a> {
             // A function without a body in the source.
             None => self.supplied_body(def),
             Some(body) => {
-                for (index, &param) in thir.list(thir.params).iter().enumerate() {
-                    let arg = self.b.body.arg(index);
-                    self.bind_param(param, arg);
-                }
+                let params = thir.list(thir.params);
+                self.bind_params(params, self.b.body.args().collect());
                 self.b.span = thir[body].span;
                 self.expr_into(&Place::local(Local::RETURN), body);
             }
         }
-        self.b.terminate(Terminator::Return);
-        self.b.finish()
+        self.done()
+    }
+
+    /// The body written, ending with a return. The builder finishes every
+    /// block (`mir::builder`); a body it could not finish is kept from
+    /// running with an internal error.
+    fn done(self) -> Body {
+        match self.b.finish(LeavingTerm::Return) {
+            Ok(body) => body,
+            Err(Unfinished(body)) => {
+                let mut body = *body;
+                let file = self.db.def(self.owner).file;
+                let what = "a lowered body left a block unfinished";
+                let error = Diagnostic::internal(Some((file, Default::default())), what);
+                body.broken = Some(self.db.internal_error(error));
+                body
+            }
+        }
+    }
+
+    /// The body of `part` of the tree.
+    fn part(self, part: Part) -> Body {
+        match part {
+            Part::Item(def) => self.item(def),
+            Part::Closure(index) => self.closure_body(index),
+            Part::Comptime => self.comptime_body(),
+        }
     }
 
     /// The body of an expression computed at compile time on its own: it
-    /// takes nothing and returns the expression's value.
+    /// takes nothing and returns the expression's value, which the checker
+    /// always has as the tree's body.
     fn comptime_body(mut self) -> Body {
-        let body = self.thir.body.expect("an expression checked on its own is the body");
-        self.b.span = self.thir[body].span;
-        self.expr_into(&Place::local(Local::RETURN), body);
-        self.b.terminate(Terminator::Return);
-        self.b.finish()
+        match self.thir.body {
+            Some(body) => {
+                self.b.span = self.thir[body].span;
+                self.expr_into(&Place::local(Local::RETURN), body);
+            }
+            None => {
+                self.malformed("an expression computed on its own has no body");
+            }
+        }
+        self.done()
     }
 
     /// The body of closure `index`: it takes a reference to the closure's
     /// environment, then the parameters, and reads each captured local as
     /// a field of the environment, in capture order.
+    /// The closure is one of the tree's: an instance's closure is one of
+    /// the tree of the function that holds it, made for the same
+    /// arguments, and a generic body's is one of the generic tree's.
     fn closure_body(mut self, index: ClosureIndex) -> Body {
         let thir = self.thir.clone();
-        let closure = thir[index];
-        let env = Place::local(self.b.body.arg(0));
-        let env = self.project(env, Proj::Deref);
+        let Some(&closure) = thir.closures.get(index.index()) else {
+            self.malformed("a closure is not one of its tree's");
+            return self.done();
+        };
+        let mut args = self.b.body.args();
+        // A closure's body takes its environment first (`instance::signature`).
+        let Some(env) = args.next() else {
+            self.malformed("a closure's body takes no environment");
+            return self.done();
+        };
+        let env = self.project(Place::local(env), Proj::Deref);
         for (field, &capture) in thir.list(closure.captures).iter().enumerate() {
             // The item of an unrolled `comptime for` is static data, read
             // where it is named.
@@ -248,14 +336,23 @@ impl<'a> Lowerer<'a> {
                 self.locals.insert(local, place);
             }
         }
-        for (position, &param) in thir.list(closure.params).iter().enumerate() {
-            let arg = self.b.body.arg(position + 1);
-            self.bind_param(param, arg);
-        }
+        self.bind_params(thir.list(closure.params), args.collect());
         self.b.span = thir[closure.body].span;
         self.expr_into(&Place::local(Local::RETURN), closure.body);
-        self.b.terminate(Terminator::Return);
-        self.b.finish()
+        self.done()
+    }
+
+    /// Binds each parameter pattern of `params` to its argument local in
+    /// `args`. The signature a body is lowered with has one argument per
+    /// parameter the checker gave the tree.
+    fn bind_params(&mut self, params: &[TPatId], args: Vec<Local>) {
+        if params.len() != args.len() {
+            self.malformed("a body's parameters are not its signature's");
+            return;
+        }
+        for (&param, arg) in params.iter().zip(args) {
+            self.bind_param(param, arg);
+        }
     }
 
     /// The body of a function without one in the source: an intrinsic, or
@@ -264,8 +361,7 @@ impl<'a> Lowerer<'a> {
     /// does inline; the body exists so the function can be used as a value.
     fn supplied_body(&mut self, def: DefId) {
         let mut operands = Vec::with_capacity(self.b.body.arg_count);
-        for index in 0..self.b.body.arg_count {
-            let arg = self.b.body.arg(index);
+        for arg in self.b.body.args() {
             let ty = self.b.body.local(arg).ty;
             operands.push(self.read(Place::local(arg), ty));
         }
@@ -308,6 +404,18 @@ impl<'a> Lowerer<'a> {
     /// without errors, so reaching one keeps the body from running.
     fn reached_error(&mut self, reported: Reported) {
         self.b.body.broken = Some(reported);
+    }
+
+    /// Notes that the tree breaks what lowering relies on, `what` naming
+    /// it: kept with the database as an internal error, at the code being
+    /// lowered, so the body never runs. Gives the error type, carrying that
+    /// error, for lowering to go on with.
+    fn malformed(&mut self, what: &'static str) -> TyId {
+        let file = self.db.def(self.owner).file;
+        let error = Diagnostic::internal(Some((file, self.b.span)), what);
+        let reported = self.db.internal_error(error);
+        self.b.body.broken = Some(reported);
+        self.db.types.error(reported)
     }
 
     fn unknown(&mut self, what: &'static str) {

@@ -13,5 +13,9 @@ hex-vm = { workspace = true }
 hex-link = { path = "../hex-link" }
 hex-runtime = { path = "../hex-runtime" }
 
+[features]
+# `codegen::probe`: code generation of one body, for `hex-fuzz`.
+fuzz = []
+
 [lints.clippy]
 type_complexity = "allow"

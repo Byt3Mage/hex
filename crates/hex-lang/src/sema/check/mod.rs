@@ -206,6 +206,17 @@ enum Decision {
     },
     /// Whether the number literal `node`, `lit`, fits its type.
     Literal { node: TExprId, lit: Lit },
+    /// The operation of the cast `node` of `value` from `from` to `to`,
+    /// decided while `from` was a number literal's type not yet known. Such
+    /// a type becomes a type of the same class, so the cast stays allowed,
+    /// but once it is known it may be `to` itself, and the cast is then the
+    /// identity.
+    Cast {
+        node: TExprId,
+        value: TExprId,
+        from: TyId,
+        to: TyId,
+    },
     /// Whether the pattern of a `let`, a parameter, a `for` or a `catch`
     /// binding matches every value. `in_let` marks a `let`'s, whose error
     /// can point to `let ... else`.
@@ -944,14 +955,27 @@ impl<'db> Checker<'db> {
     /// of the parameters' bounds; any other type value is checked once it
     /// is computed (`comptime::type_value`).
     fn type_to_constraint(&mut self, node: TExprId, bounds: List<TraitRefId>) -> TExprId {
+        let span = self.out[node].span;
         if let TExprKind::Type(ty) = self.out[node].kind {
-            let span = self.out[node].span;
             for i in 0..bounds.len() {
                 let bound = self.db.types.trait_ref(self.db.types.at(bounds, i));
                 self.require(bound, ty, span);
             }
         }
-        node
+        let expected = self.intern(TyKind::Type(bounds));
+        self.type_value_as(node, expected)
+    }
+
+    /// The type value `node` as a value of the type `type(...)` `expected`:
+    /// itself when its type is that already, and a `Bounds` coercion of it
+    /// otherwise, so every value has the type of the place it goes to.
+    pub(super) fn type_value_as(&mut self, node: TExprId, expected: TyId) -> TExprId {
+        if self.resolved(self.out[node].ty) == expected {
+            return node;
+        }
+        let span = self.out[node].span;
+        let kind = TExprKind::Coerce { value: node, coercion: Coercion::Bounds };
+        self.node(kind, expected, span)
     }
 
     /// Makes two types equal, reporting a mismatch at `span` if they cannot

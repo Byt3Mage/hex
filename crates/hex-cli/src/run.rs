@@ -14,8 +14,8 @@ use hex_lang::{
 };
 use hex_link::{Image, LinkError, Unit};
 use hex_runtime::{
-    Config, Output, Runtime,
-    library::{Builder, Libraries},
+    Config, Runtime, State,
+    library::{Builder, Libraries, LibraryError},
     vm,
 };
 
@@ -45,6 +45,9 @@ pub enum Failure {
     Compile(Vec<String>),
     #[error(transparent)]
     Link(#[from] LinkError),
+    /// `hex`'s own libraries could not be installed.
+    #[error("installing `hex`'s libraries: {0}")]
+    Libraries(String),
     #[error("`{package}` has no `pub fn main()` returning `void` or `int`")]
     NoMain { package: String },
     #[error(transparent)]
@@ -58,19 +61,23 @@ pub enum Failure {
 }
 
 /// The libraries `hex` installs for every program: `time`.
-fn libraries<S: Output + 'static>() -> Libraries<S> {
+fn libraries<S: State + 'static>() -> Result<Libraries<S>, Failure> {
     Builder::new()
         .with::<Time>()
         .build()
-        .expect("`hex`'s libraries have names of their own")
+        .map_err(|error: LibraryError| Failure::Libraries(error.to_string()))
 }
 
 /// Compiles the package named by `path`, its root file or its manifest,
 /// with its dependencies, links it with `hex`'s libraries (`libraries`),
 /// and runs its `main`, giving the result when `main` returns an `int`.
 /// What it prints goes to `output` as it runs.
-pub fn program<S: Output + 'static>(path: &Path, output: &mut S, cache: Cache) -> Result<Option<i64>, Failure> {
-    let libraries = libraries::<S>();
+pub fn program<S: State<Suspend = !> + 'static>(
+    path: &Path,
+    output: &mut S,
+    cache: Cache,
+) -> Result<Option<i64>, Failure> {
+    let libraries = libraries::<S>()?;
     let Compiled { name, units, .. } = compile(path, &libraries, cache)?;
     let image = Image::new(units)?;
     let program = image.program();
@@ -78,11 +85,11 @@ pub fn program<S: Output + 'static>(path: &Path, output: &mut S, cache: Cache) -
     let mut runtime = Runtime::new(modules.view(), Config::default(), image.shapes(), &libraries)?;
     // `main` returns an `int` or nothing.
     if let Ok(main) = runtime.function::<(), i64>(&name, "main") {
-        return Ok(Some(runtime.call(output, main, ())?));
+        return Ok(Some(runtime.call(output, main, ())?.value()));
     }
     match runtime.function::<(), ()>(&name, "main") {
         Ok(main) => {
-            runtime.call(output, main, ())?;
+            runtime.call(output, main, ())?.value();
             Ok(None)
         }
         Err(_) => Err(Failure::NoMain { package: name }),
@@ -96,8 +103,8 @@ const COMPTIME_STEPS: u64 = 1_000_000_000;
 /// `program`, with `main` run by the compiler's compile-time interpreter
 /// in place of the VM. The two must agree; tests compare them. What it
 /// prints goes to `output` once it stops.
-pub fn at_compile_time<S: Output + 'static>(path: &Path, output: &mut S, cache: Cache) -> Result<Option<i64>, Failure> {
-    let Compiled { mut db, package, .. } = compile(path, &libraries::<S>(), cache)?;
+pub fn at_compile_time<S: State + 'static>(path: &Path, output: &mut S, cache: Cache) -> Result<Option<i64>, Failure> {
+    let Compiled { mut db, package, .. } = compile(path, &libraries::<S>()?, cache)?;
     match evaluate::at_compile_time(&mut db, package, "main", &[], COMPTIME_STEPS) {
         Ok(finished) => {
             output.write(&finished.output);
@@ -131,7 +138,7 @@ impl From<hex_runtime::Error> for Failure {
 /// and writes its library file beside the root file (spec 12.2.5), giving
 /// the file's path.
 pub fn library(path: &Path, cache: Cache) -> Result<PathBuf, Failure> {
-    let Compiled { mut db, package, units, packages, .. } = compile(path, &libraries::<()>(), cache)?;
+    let Compiled { mut db, package, units, packages, .. } = compile(path, &libraries::<()>()?, cache)?;
     let unit = packages
         .iter()
         .zip(units)
@@ -139,8 +146,9 @@ pub fn library(path: &Path, cache: Cache) -> Result<PathBuf, Failure> {
         .expect("the root package is compiled");
     let file = driver::library::library_file(&mut db, package, unit);
     let out = db.package(package).root.with_extension(driver::library::EXTENSION);
-    std::fs::write(&out, file.encode())
-        .map_err(|error| Failure::LibraryFile { path: out.clone(), reason: error.to_string() })?;
+    let failed = |reason: String| Failure::LibraryFile { path: out.clone(), reason };
+    let bytes = file.encode().map_err(|error| failed(error.to_string()))?;
+    std::fs::write(&out, bytes).map_err(|error| failed(error.to_string()))?;
     Ok(out)
 }
 
@@ -161,7 +169,7 @@ struct Compiled {
 /// fits is linked from it; with `cache` on, so is any package whose unit
 /// the cache keeps and still fits, and every package compiled is kept
 /// there (spec 12.2.6 to 12.2.8).
-fn compile<S>(path: &Path, libraries: &Libraries<S>, cache: Cache) -> Result<Compiled, Failure> {
+fn compile<S: State>(path: &Path, libraries: &Libraries<S>, cache: Cache) -> Result<Compiled, Failure> {
     let root = match path.extension().and_then(|e| e.to_str()) {
         Some("toml") => path.with_extension("hxl"),
         _ => path.to_path_buf(),
@@ -179,7 +187,7 @@ fn compile<S>(path: &Path, libraries: &Libraries<S>, cache: Cache) -> Result<Com
     // package of that name (`load`).
     for library in libraries.packages() {
         db.add_library(library.name, library.files)
-            .expect("`hex`'s libraries have names of their own");
+            .map_err(|error| Failure::Libraries(error.to_string()))?;
     }
     let loaded = load::package(&mut db, &root)?;
     let package = loaded.package;

@@ -143,6 +143,7 @@ pub fn const_ty(db: &mut Db, constant: &Const) -> TyId {
     }
 }
 
+/// The type of `operand` in `body`; `None` for a place without one.
 pub fn operand_ty(db: &mut Db, body: &Body, operand: &Operand) -> Option<TyId> {
     match operand {
         Operand::Copy(place) | Operand::Move(place) => place_ty(db, body, place),
@@ -150,40 +151,33 @@ pub fn operand_ty(db: &mut Db, body: &Body, operand: &Operand) -> Option<TyId> {
     }
 }
 
-/// The instances an rvalue calls directly or names as function values.
+/// The instances an rvalue uses: the function it calls, and every function
+/// value among its operands.
 pub fn rvalue_instances(rvalue: &super::stmt::Rvalue) -> Vec<super::InstanceId> {
     use super::stmt::{Callee, Rvalue};
     let mut out = Vec::new();
     if let Rvalue::Call(Callee::Fn(id), _) = rvalue {
         out.push(*id);
     }
-    for operand in rvalue_operands(rvalue) {
+    rvalue.for_each_operand(|operand| {
         if let Operand::Const(Const::Fn(id)) = operand {
             out.push(*id);
         }
-    }
+    });
     out
 }
 
-/// Every instance a body calls directly or names as a function value, in
-/// order of first appearance.
+/// Every instance `body` calls or uses as a function value, each once, in
+/// the order first met.
 pub fn callees(body: &super::Body) -> Vec<super::InstanceId> {
-    use super::stmt::{Callee, Rvalue, Stmt};
+    use super::stmt::Stmt;
     let mut out = Vec::new();
-    let mut add = |id| {
-        if !out.contains(&id) {
-            out.push(id);
-        }
-    };
     for block in &body.blocks {
         for stmt in &block.stmts {
             let Stmt::Assign(_, rvalue) = stmt else { continue };
-            if let Rvalue::Call(Callee::Fn(id), _) = rvalue {
-                add(*id);
-            }
-            for operand in rvalue_operands(rvalue) {
-                if let Operand::Const(Const::Fn(id)) = operand {
-                    add(*id);
+            for id in rvalue_instances(rvalue) {
+                if !out.contains(&id) {
+                    out.push(id);
                 }
             }
         }
@@ -191,24 +185,13 @@ pub fn callees(body: &super::Body) -> Vec<super::InstanceId> {
     out
 }
 
-/// Every type `rvalue` takes the `TypeInfo` of, with its viewer.
+/// The types whose descriptions an rvalue reads, with who sees them.
 pub fn reflected_in(rvalue: &super::stmt::Rvalue) -> Vec<(TyId, crate::reflect::Viewer)> {
-    rvalue_operands(rvalue)
-        .into_iter()
-        .filter_map(|operand| match operand {
-            Operand::Const(Const::TypeInfo { ty, viewer }) => Some((*ty, *viewer)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The operands an rvalue reads.
-fn rvalue_operands(rvalue: &super::stmt::Rvalue) -> Vec<&Operand> {
-    use super::stmt::Rvalue;
-    match rvalue {
-        Rvalue::Use(o) | Rvalue::Unary(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Coerce(_, o, _) => vec![o],
-        Rvalue::Binary(_, a, b) | Rvalue::Overflows(_, a, b) => vec![a, b],
-        Rvalue::Aggregate(_, os) | Rvalue::Call(_, os) | Rvalue::Intrinsic(_, os) => os.iter().collect(),
-        _ => Vec::new(),
-    }
+    let mut out = Vec::new();
+    rvalue.for_each_operand(|operand| {
+        if let Operand::Const(Const::TypeInfo { ty, viewer }) = operand {
+            out.push((*ty, *viewer));
+        }
+    });
+    out
 }

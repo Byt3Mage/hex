@@ -112,7 +112,7 @@ fn a_frame_past_4_gib_is_an_error() {
 #[test]
 fn a_missing_library_function_fails_to_link_by_its_path() {
     const IO: &[(&str, &str)] = &[("io.hxl", "#[syscall] pub fn log(x: int);\n#[native] pub fn now(): int;")];
-    let libraries = hex_runtime::library::Libraries::<()>::default();
+    let libraries = hex_runtime::library::Libraries::<()>::runtime().expect("the runtime's own functions install");
     for (src, kind, path) in [
         ("pub fn main(): int { io::log(1); 0 }", "syscall", "io::log"),
         ("pub fn main(): int { io::now() }", "native", "io::now"),

@@ -116,7 +116,7 @@ pub(super) fn any_cast(machine: &mut Machine, call: Call) -> Out {
 /// its vtable, is not.
 pub(super) fn same_place(machine: &mut Machine, call: Call) -> Out {
     let ty = machine.arg_ty(&call, 0)?;
-    let words = match same_words(machine.db, ty) {
+    let words = match machine.verified(same_words(machine.db, ty))? {
         2 => 16,
         _ => 8,
     };
@@ -153,7 +153,9 @@ pub(super) fn float_text(machine: &mut Machine, call: Call) -> Out {
     let mut text = vec![0; machine.verified(len)?];
     let needed = hex_runtime::text::float(bits, flags, precision, &mut text);
     machine.write(out, &text)?;
-    Ok((needed as u64).to_le_bytes().to_vec())
+    // Saturated as the runtime's native does (`builtins::float_text`).
+    let needed = i64::try_from(needed).unwrap_or(i64::MAX);
+    Ok(needed.to_le_bytes().to_vec())
 }
 
 /// `@copy(dst, src)`: the bytes of every element, read whole first, so the

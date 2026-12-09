@@ -13,7 +13,7 @@
 //! module:      [name: str] [instructions: u32*] [functions] [imports] [exports] [syscalls]
 //!              [data: u8*] [relocations]
 //! function:    [kind: u8 = 0 bytecode, 1 import] [entry_pc: u64 | import: u16]
-//!              [narg: u8] [nret: u8] [nreg: u8] [handlers start: u32] [end: u32]
+//!              [narg: u8] [nret: u8] [nreg: u8]
 //! import:      [module: str] [name: str] [sig: u64]
 //! export:      [name: str] [function: u16] [sig: u64]
 //! syscall:     [name: str] [sig: u64] [narg: u8] [nret: u8]
@@ -26,10 +26,10 @@
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 
-use hex_vm::{FnType, Function, HandlerSpan, RelocTarget, Relocation};
+use hex_vm::{RelocTarget, Relocation};
 
 use crate::{
-    module::{ExportBuf, ImportBuf, ModuleBuf, SyscallBuf},
+    module::{ExportBuf, FnKind, FunctionBuf, ImportBuf, ModuleBuf, SyscallBuf},
     shape::{ArrayShape, Shape, ShapeId, UnionShape},
     unit::Unit,
 };
@@ -38,7 +38,7 @@ use crate::{
 const MAGIC: &[u8; 4] = b"HXUN";
 
 /// The version of the encoding, which changes whenever its layout does.
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 /// Why bytes are not an encoded unit or library file.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -61,17 +61,22 @@ pub enum DecodeError {
     Address,
 }
 
+/// Why a unit cannot be written as bytes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EncodeError {
+    #[error("a list or string holds 2^32 items or more, more than the format records")]
+    TooLong,
+}
+
 impl Unit {
-    /// The unit as bytes.
-    ///
-    /// Panics if a function is a native: natives belong to a host's
-    /// bindings, never to a unit.
-    pub fn encode(&self) -> Vec<u8> {
+    /// The unit as bytes, or `EncodeError::TooLong` when a list or string
+    /// is too long for the format.
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut w = Writer::default();
         w.bytes.extend_from_slice(MAGIC);
         w.u16(VERSION);
         w.unit(self);
-        w.bytes
+        w.finish()
     }
 
     /// The unit `bytes` encode.
@@ -89,6 +94,9 @@ impl Unit {
 #[derive(Default)]
 pub(crate) struct Writer {
     pub(crate) bytes: Vec<u8>,
+    /// Whether a length did not fit its `u32`; the bytes are then not
+    /// given out.
+    too_long: bool,
 }
 
 impl Writer {
@@ -110,7 +118,19 @@ impl Writer {
 
     /// A length, which every list and string of a unit fits in 32 bits.
     fn len(&mut self, len: usize) {
-        self.u32(u32::try_from(len).expect("a unit's lists and strings are shorter than 2^32"));
+        let len = u32::try_from(len).unwrap_or_else(|_| {
+            self.too_long = true;
+            0
+        });
+        self.u32(len);
+    }
+
+    /// The bytes written, unless a length did not fit.
+    pub(crate) fn finish(self) -> Result<Vec<u8>, EncodeError> {
+        match self.too_long {
+            true => Err(EncodeError::TooLong),
+            false => Ok(self.bytes),
+        }
     }
 
     pub(crate) fn str(&mut self, text: &str) {
@@ -176,23 +196,20 @@ impl Writer {
         });
     }
 
-    fn function(&mut self, function: &Function) {
-        match function.ty {
-            FnType::Hxvm { entry_pc } => {
+    fn function(&mut self, function: &FunctionBuf) {
+        match function.kind {
+            FnKind::Bytecode { entry_pc } => {
                 self.u8(0);
                 self.u64(entry_pc as u64);
             }
-            FnType::Extern { import } => {
+            FnKind::Import { import } => {
                 self.u8(1);
                 self.u16(import);
             }
-            FnType::Native { .. } => panic!("a unit holds no native function"),
         }
         self.u8(function.narg);
         self.u8(function.nret);
         self.u8(function.nreg);
-        self.u32(function.handlers.start);
-        self.u32(function.handlers.end);
     }
 
     fn shape(&mut self, shape: &Shape) {
@@ -354,20 +371,19 @@ impl<'b> Reader<'b> {
         })
     }
 
-    fn function(&mut self) -> Result<Function, DecodeError> {
-        let ty = match self.u8()? {
-            0 => FnType::Hxvm {
+    fn function(&mut self) -> Result<FunctionBuf, DecodeError> {
+        let kind = match self.u8()? {
+            0 => FnKind::Bytecode {
                 entry_pc: usize::try_from(self.u64()?).map_err(|_| DecodeError::Address)?,
             },
-            1 => FnType::Extern { import: self.u16()? },
+            1 => FnKind::Import { import: self.u16()? },
             kind => return Err(DecodeError::Kind { what: "function", kind }),
         };
-        Ok(Function {
-            ty,
+        Ok(FunctionBuf {
+            kind,
             narg: self.u8()?,
             nret: self.u8()?,
             nreg: self.u8()?,
-            handlers: HandlerSpan { start: self.u32()?, end: self.u32()? },
         })
     }
 

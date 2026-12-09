@@ -42,15 +42,13 @@ fn thread_jumps(body: &mut Body) {
         block
     };
     for block in &mut body.blocks {
-        if let Some(term) = &mut block.term {
-            term.retarget(destination);
-        }
+        block.term.retarget(destination);
     }
 }
 
 /// Joins each block that ends in `goto b` with `b`, when it is the only
 /// way into `b`: `b`'s statements and terminator move to its end, and `b`
-/// is left empty, for `remove_unreachable`. The entry is never joined
+/// is left empty and unreachable, for `remove_unreachable`. The entry is never joined
 /// onto another block.
 fn merge_chains(body: &mut Body) {
     let mut entries = vec![0u32; body.blocks.len()];
@@ -65,14 +63,12 @@ fn merge_chains(body: &mut Body) {
             && (target.index() != index)
             && (entries[target.index()] == 1)
         {
-            let next = std::mem::take(&mut body.blocks[target.index()]);
+            let next = std::mem::replace(&mut body.blocks[target.index()], Block::bare(Terminator::Unreachable));
             let block = &mut body.blocks[index];
             block.stmts.extend(next.stmts);
             block.spans.extend(next.spans);
             block.term = next.term;
             block.term_span = next.term_span;
-            // The joined block is unreachable now, but still finished.
-            body.blocks[target.index()].term = Some(Terminator::Unreachable);
         }
     }
 }
@@ -104,8 +100,6 @@ fn remove_unreachable(body: &mut Body) {
         .collect();
     body.blocks = blocks;
     for block in &mut body.blocks {
-        if let Some(term) = &mut block.term {
-            term.retarget(|target| position[target.index()]);
-        }
+        block.term.retarget(|target| position[target.index()]);
     }
 }

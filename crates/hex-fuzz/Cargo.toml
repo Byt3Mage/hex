@@ -8,6 +8,6 @@ name = "hex-fuzz"
 path = "src/main.rs"
 
 [dependencies]
-hex-lang = { path = "../hex-lang" }
+hex-lang = { path = "../hex-lang", features = ["fuzz"] }
 hex-link = { path = "../hex-link" }
-hex-runtime = { path = "../hex-runtime" }
+hex-runtime = { path = "../hex-runtime", features = ["fuzz"] }

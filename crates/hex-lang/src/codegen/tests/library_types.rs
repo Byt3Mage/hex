@@ -142,7 +142,7 @@ fn signature_tags_agree() {
     let ret = db.types.prim(crate::sema::ty::Prim::I64);
     let compiled = hash::signature_tag(&db, &params, ret);
     let described = signature(&TYS.map(|ty| *ty), i64::TY);
-    assert_eq!(compiled, described);
+    assert_eq!(compiled, Ok(described));
 }
 
 // rule: 12.4.2
@@ -153,7 +153,11 @@ fn types_the_vm_cannot_tell_apart_share_tags() {
                         i: String, j: List(u8), k: &str, l: &[u8], m: List(i64)) {}";
     let (mut db, _, params) = probe(src);
     let void = db.types.prim(crate::sema::ty::Prim::Void);
-    let tags: Vec<u64> = params.iter().map(|&ty| hash::signature_tag(&db, &[ty], void)).collect();
+    let tags: Vec<u64> = params
+        .iter()
+        .map(|&ty| hash::signature_tag(&db, &[ty], void))
+        .collect::<Result<_, _>>()
+        .expect("monomorphic types");
     // `bool` with `u8`, `char` with `u32`, and the references with each
     // other, by structure.
     assert_eq!(tags[0], tags[1]);
@@ -176,10 +180,10 @@ fn type_ids_hash_the_abi_name() {
     let named = |name: &str| hex_vm::abi::Tag::new().named(name).value();
     // A named type by its full path and its arguments; core's by name
     // alone.
-    assert_eq!(hash::type_id(&db, params[0]), named("app::Box(i32, &app::P)"));
-    assert_eq!(hash::type_id(&db, params[1]), named("List(i32)"));
-    assert_eq!(hash::type_id(&db, params[2]), named("String"));
-    assert_eq!(hash::type_id(&db, params[3]), named("app::P"));
+    assert_eq!(hash::type_id(&db, params[0]), Ok(named("app::Box(i32, &app::P)")));
+    assert_eq!(hash::type_id(&db, params[1]), Ok(named("List(i32)")));
+    assert_eq!(hash::type_id(&db, params[2]), Ok(named("String")));
+    assert_eq!(hash::type_id(&db, params[3]), Ok(named("app::P")));
 }
 
 // rule: 12.4.3, 12.4.4

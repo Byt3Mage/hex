@@ -366,7 +366,7 @@ impl Checker<'_> {
         let reference = self.intern(TyKind::Ref { mutable: false, to: receiver_ty });
         let borrow = self.node(TExprKind::Borrow { place: chained, mutable: false }, reference, span);
         let args = self.db.types.intern_list(&[Arg::Ty(receiver_ty)]);
-        let callee = Callee::Intrinsic { which: Intrinsic::Read, args };
+        let callee = Callee::Intrinsic { which: Intrinsic::Read, def: None, args };
         let operands = self.list(&[borrow]);
         (
             self.node(TExprKind::Call { callee, args: operands }, receiver_ty, span),

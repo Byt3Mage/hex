@@ -18,7 +18,7 @@ const EXACT: u64 = 1 << 53;
 /// Writes the helper and gives its register count. The integer arrives in
 /// r0; the `f32` bits leave in r0.
 pub fn int_to_f32(asm: &mut Asm, signed: bool) -> u8 {
-    let (wide, positive) = (asm.label(), asm.label());
+    let ((wide, wide_at), (positive, positive_at)) = (asm.label(), asm.label());
     // r1: bound, r2: 0, r3: whether negative, r4..r6: scratch.
     asm.ops(&loadw(1, EXACT));
     asm.op(loadi(2, 0));
@@ -29,11 +29,11 @@ pub fn int_to_f32(asm: &mut Asm, signed: bool) -> u8 {
         asm.op(loadi(3, 1));
         asm.op(ineg(0, 0));
     }
-    asm.bind(positive);
+    asm.bind(positive_at);
     asm.branch(Opcode::JUGT, 0, 1, wide);
     asm.op(utof(0, 0));
     sign_and_round(asm);
-    asm.bind(wide);
+    asm.bind(wide_at);
     asm.op(loadi(4, 11));
     asm.op(lshr(5, 0, 4));
     asm.op(loadi(4, 0x7FF));
@@ -50,10 +50,10 @@ pub fn int_to_f32(asm: &mut Asm, signed: bool) -> u8 {
 /// Negates the `f64` in r0 when r3 says the integer was negative, rounds
 /// it to `f32` and returns.
 fn sign_and_round(asm: &mut Asm) {
-    let skip = asm.label();
+    let (skip, skip_at) = asm.label();
     asm.branch(Opcode::JEQ, 3, 2, skip);
     asm.op(fneg(0, 0));
-    asm.bind(skip);
+    asm.bind(skip_at);
     asm.op(f64tof32(0, 0));
     asm.op(ret());
 }

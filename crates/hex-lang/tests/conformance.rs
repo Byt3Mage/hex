@@ -23,8 +23,8 @@
 //! - `trap <code>`: the program compiles and stops with that language trap
 //!   (spec 12.1), after printing the `//>` lines.
 //! - `vm-trap <name>`: the same for a VM trap: `division-by-zero`,
-//!   `memory-out-of-bounds`, `stack-overflow`, `unreachable`, `abort-2` or
-//!   `abort-3`.
+//!   `memory-out-of-bounds`, `stack-overflow`, `unreachable`, `host-2` or
+//!   `host-3`.
 //!
 //! A case whose program uses what compile time lacks (spec 7.6.3), such
 //! as a raw pointer, says so with `//# comptime: unavailable`; it runs on
@@ -263,14 +263,14 @@ fn vm_trap_name(trap: vm::Trap) -> String {
         vm::Trap::MemoryOOB => "memory-out-of-bounds".to_string(),
         vm::Trap::StackOverflow => "stack-overflow".to_string(),
         vm::Trap::Unreachable => "unreachable".to_string(),
-        vm::Trap::Abort(code) => format!("abort-{code}"),
+        vm::Trap::Host(code) => format!("host-{code}"),
         vm::Trap::UncaughtThrow(code) => format!("throw-{code}"),
     }
 }
 
 /// Links the program's units and runs the package's `main` on the VM.
 fn on_vm(units: Vec<Unit>) -> Run {
-    let libraries = Libraries::<Vec<u8>>::default();
+    let libraries = Libraries::<Vec<u8>>::runtime().expect("the runtime's own functions install");
     let image = match Image::new(units) {
         Ok(image) => image,
         Err(error) => {
@@ -301,9 +301,12 @@ fn on_vm(units: Vec<Unit>) -> Run {
         }
     };
     let result = match runtime.function::<(), i64>(PACKAGE, "main") {
-        Ok(main) => runtime.call(&mut printed, main, ()).map(Some),
+        Ok(main) => runtime.call(&mut printed, main, ()).map(|run| Some(run.value())),
         Err(_) => match runtime.function::<(), ()>(PACKAGE, "main") {
-            Ok(main) => runtime.call(&mut printed, main, ()).map(|()| None),
+            Ok(main) => runtime.call(&mut printed, main, ()).map(|run| {
+                run.value();
+                None
+            }),
             Err(error) => Err(error),
         },
     };

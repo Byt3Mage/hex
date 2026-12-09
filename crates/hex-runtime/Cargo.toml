@@ -9,3 +9,7 @@ hex-vm = { workspace = true }
 hex-link = { path = "../hex-link" }
 hex-derive = { path = "../hex-derive" }
 thiserror = "2.0.18"
+
+[features]
+# `probe`: the host's side of calls, reached without the VM, for `hex-fuzz`.
+fuzz = []

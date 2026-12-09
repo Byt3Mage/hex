@@ -21,7 +21,7 @@ mod verify;
 mod tests;
 
 pub use error::*;
-pub use host::{Ctx, Flow, Host, NativeFn, SyscallInfo, Syscalls, Syscode};
+pub use host::{Ctx, Flow, Host, NativeFn, Parts, SyscallInfo, Syscalls, Syscode};
 pub use instruction::*;
 pub use program::*;
 pub use value::{AsWord, word};
@@ -503,7 +503,11 @@ pub fn run<B: Budget, H: Host>(
                         }
                     }
                     FnType::Native { ptr } => {
-                        match ptr(Ctx::new(vm.registers, memory, callee_base, func.narg, func.nret)) {
+                        // The window fits: checked with the frame above.
+                        let Some(ctx) = Ctx::new(vm.registers, memory, callee_base, func.narg, func.nret) else {
+                            trap!(Trap::StackOverflow)
+                        };
+                        match ptr(ctx) {
                             Flow::Continue => {}
                             Flow::Trap(f) => trap!(f),
                         }
@@ -534,10 +538,16 @@ pub fn run<B: Budget, H: Host>(
                             sync_module!();
                         }
                     }
-                    FnType::Native { ptr } => match ptr(Ctx::new(vm.registers, memory, base, func.narg, func.nret)) {
-                        Flow::Continue => pop_frame!(RunOutcome::Completed),
-                        Flow::Trap(f) => trap!(f),
-                    },
+                    FnType::Native { ptr } => {
+                        // The window fits: checked above.
+                        let Some(ctx) = Ctx::new(vm.registers, memory, base, func.narg, func.nret) else {
+                            trap!(Trap::StackOverflow)
+                        };
+                        match ptr(ctx) {
+                            Flow::Continue => pop_frame!(RunOutcome::Completed),
+                            Flow::Trap(f) => trap!(f),
+                        }
+                    }
                     FnType::Extern { .. } => {
                         return Err(Error::ExternTarget { module: callee_mod, function: callee_id });
                     }
@@ -954,10 +964,10 @@ pub fn run<B: Budget, H: Host>(
                 pc += 1;
                 let (narg, nret) = (inst::b(i), inst::c(i));
                 let window = base + (inst::a(i) as usize);
-                if (window + (narg.max(nret) as usize)) > vm.registers.len() {
-                    trap!(Trap::StackOverflow);
-                }
-                match host.syscall(syscodes[index], Ctx::new(vm.registers, memory, window, narg, nret))? {
+                let Some(ctx) = Ctx::new(vm.registers, memory, window, narg, nret) else {
+                    trap!(Trap::StackOverflow)
+                };
+                match host.syscall(syscodes[index], ctx)? {
                     Flow::Continue => {}
                     Flow::Suspend(v) => {
                         save!();
@@ -998,7 +1008,7 @@ fn fault_to_word(f: Trap) -> word {
         Trap::MemoryOOB => 2,
         Trap::StackOverflow => 3,
         Trap::Unreachable => 4,
-        Trap::Abort(c) => 0x100 | (c as u64),
+        Trap::Host(c) => 0x100 | (c as u64),
         Trap::UncaughtThrow(thrown) => thrown,
     }
     .into_word()

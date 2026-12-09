@@ -8,15 +8,16 @@
 //! whether a store into it needs a write barrier: only memory that may be
 //! a heap object does.
 
-use std::rc::Rc;
-
 use hex_vm::{daddr, load};
 
-use super::FnGen;
+use super::{Emit, FnGen, Malformed};
 use crate::{
-    codegen::{frame::Slot, repr::Repr},
+    codegen::{
+        frame::Slot,
+        repr::{Form, Repr},
+    },
     layout::{LayoutKind, OptionalRepr},
-    mir::{Base, Local, Place, Proj, types},
+    mir::{Base, Local, Place, Proj},
     sema::ty::TyId,
 };
 
@@ -42,6 +43,22 @@ pub enum At {
         offset: u64,
         area: Area,
     },
+}
+
+/// Where a value with bytes is: `At` without `Zero`, for code that reads or
+/// writes a value's words.
+#[derive(Clone, Copy, Debug)]
+pub enum Stored {
+    Regs(u8),
+    Mem { base: u8, offset: u64, area: Area },
+}
+
+/// A place in memory: a register's address plus an offset.
+#[derive(Clone, Copy, Debug)]
+pub struct Mem {
+    pub base: u8,
+    pub offset: u64,
+    pub area: Area,
 }
 
 /// What memory a location is in.
@@ -71,27 +88,53 @@ impl Loc {
         Loc { ty, at: At::Mem { base, offset, area }, meta: None }
     }
 
+    /// A value of type `ty` at `mem`.
+    pub fn at_mem(ty: TyId, mem: Mem) -> Loc {
+        Loc::mem(ty, mem.base, mem.offset, mem.area)
+    }
+
+    /// Where the value's bytes are; `None` for a value with none.
+    pub fn stored(&self) -> Option<Stored> {
+        match self.at {
+            At::Zero => None,
+            At::Regs(first) => Some(Stored::Regs(first)),
+            At::Mem { base, offset, area } => Some(Stored::Mem { base, offset, area }),
+        }
+    }
+
     /// The same storage seen as a value of type `ty` further in by
-    /// `offset` bytes, or `reg` registers.
-    fn part(&self, ty: TyId, reg: u8, offset: u64, repr: &Repr) -> Loc {
-        let at = match (self.at, repr) {
-            (_, Repr::Zero) | (At::Zero, _) => At::Zero,
-            (At::Regs(first), _) => At::Regs(first + reg),
-            (At::Mem { base, offset: at, area }, _) => At::Mem { base, offset: at + offset, area },
+    /// `offset` bytes, or `reg` registers, held as `form`.
+    fn part(&self, ty: TyId, reg: u8, offset: u64, form: &Form) -> Loc {
+        let at = match self.at {
+            _ if form.is_zero() => At::Zero,
+            At::Zero => At::Zero,
+            At::Regs(first) => At::Regs(first.wrapping_add(reg)),
+            At::Mem { base, offset: at, area } => At::Mem { base, offset: at + offset, area },
         };
         Loc { ty, at, meta: None }
     }
 }
 
 impl FnGen<'_, '_> {
-    pub fn repr(&mut self, ty: TyId) -> Rc<Repr> {
-        self.g.reprs.of(self.g.db, ty)
+    /// Where the value of a reference, whose type `layout` lays out in one
+    /// word or more, is: a reference always has bytes.
+    pub fn reference_words(&self, loc: &Loc) -> Emit<Stored> {
+        loc.stored().ok_or(Malformed("a reference has no bytes"))
+    }
+
+    /// The type of `local` and where it lives: every local a place names
+    /// exists (`mir::verify`), and `Frame::plan` gives each one a slot.
+    pub fn local_slot(&self, local: Local) -> Emit<(TyId, Slot)> {
+        let missing = Malformed("a place names a local that does not exist");
+        let ty = self.body.locals.get(local.index()).ok_or(missing)?.ty;
+        let slot = self.frame.slots.get(local.index()).ok_or(missing)?.clone();
+        Ok((ty, slot))
     }
 
     /// Where local `local` lives.
-    pub fn local_loc(&mut self, local: Local) -> Loc {
-        let ty = self.body.local(local).ty;
-        match self.frame.slot(local).clone() {
+    pub fn local_loc(&mut self, local: Local) -> Emit<Loc> {
+        let (ty, slot) = self.local_slot(local)?;
+        Ok(match slot {
             Slot::Zero => Loc::zero(ty),
             Slot::Regs { first, .. } => Loc::regs(ty, first),
             Slot::Stack { offset } => {
@@ -99,15 +142,15 @@ impl FnGen<'_, '_> {
                 Loc::mem(ty, self.frame.sp, u64::from(offset), Area::Stack)
             }
             Slot::Heap { ptr } | Slot::Indirect { ptr } => Loc::mem(ty, ptr, 0, Area::Any),
-        }
+        })
     }
 
     /// The location of a place.
-    pub fn place(&mut self, place: &Place) -> Loc {
+    pub fn place(&mut self, place: &Place) -> Emit<Loc> {
         let mut loc = match place.base {
-            Base::Local(local) => self.local_loc(local),
+            Base::Local(local) => self.local_loc(local)?,
             Base::Const(id) => {
-                let ty = types::base_ty(self.g.db, &self.body, place.base).expect("lowered places are valid");
+                let ty = self.base_ty(place.base)?;
                 match self.g.const_value(id) {
                     Some(offset) => {
                         let reg = self.reg();
@@ -118,28 +161,25 @@ impl FnGen<'_, '_> {
                     None => Loc::mem(ty, self.frame.zero, 0, Area::Static),
                 }
             }
-            // Only a broken body holds one, and `function` writes none.
-            Base::AbstractConst(ty) => {
-                self.g
-                    .internal_error("compiled code reads a constant only an instance knows");
-                Loc::mem(ty, self.frame.zero, 0, Area::Static)
-            }
+            // `mir::verify`: only a generic body lowered for the move check
+            // holds one, and only instances are compiled.
+            Base::AbstractConst(_) => return Err(Malformed("compiled code reads a constant only an instance knows")),
         };
         let body = self.body.clone();
         for &proj in body.projs(*place) {
-            loc = self.project(loc, proj);
+            loc = self.project(loc, proj)?;
         }
-        loc
+        Ok(loc)
     }
 
     /// `loc` narrowed by one projection.
-    pub fn project(&mut self, loc: Loc, proj: Proj) -> Loc {
-        let ty = types::project(self.g.db, loc.ty, proj).expect("lowered places are valid");
+    pub fn project(&mut self, loc: Loc, proj: Proj) -> Emit<Loc> {
+        let ty = self.project_ty(loc.ty, proj)?;
         match proj {
             Proj::Field(index) => self.field(&loc, index as usize, ty),
             Proj::Payload(index) => self.payload(&loc, index as usize, ty),
             Proj::Present => match self.g.db.layout(loc.ty).kind.clone() {
-                LayoutKind::Optional(OptionalRepr::Null) => Loc { ty, ..loc },
+                LayoutKind::Optional(OptionalRepr::Null) => Ok(Loc { ty, ..loc }),
                 _ => self.payload(&loc, 1, ty),
             },
             Proj::Deref => self.deref(&loc, ty),
@@ -148,56 +188,69 @@ impl FnGen<'_, '_> {
     }
 
     /// Field `index` of a struct, tuple or closure, or word `index` of a fat
-    /// reference.
-    pub fn field(&mut self, loc: &Loc, index: usize, ty: TyId) -> Loc {
-        let repr = self.repr(loc.ty);
-        let layout = self.g.db.layout(loc.ty);
-        let offset = match &layout.kind {
-            LayoutKind::Fields(offsets) => offsets[index],
+    /// reference. The field exists: `project_ty` found its type.
+    pub fn field(&mut self, loc: &Loc, index: usize, ty: TyId) -> Emit<Loc> {
+        let missing = Malformed("a field past its type's fields");
+        let offset = match &self.g.db.layout(loc.ty).kind {
+            LayoutKind::Fields(offsets) => *offsets.get(index).ok_or(missing)?,
             _ => 0,
         };
-        let (reg, part) = match repr.as_ref() {
-            Repr::Parts { parts, .. } => (parts[index].reg, parts[index].repr.clone()),
-            _ => (0, self.repr(ty)),
+        let whole = self.form(loc.ty);
+        let (reg, part) = match &whole {
+            Form::Regs(repr) => match repr.as_ref() {
+                Repr::Parts { parts, .. } => {
+                    let part = parts.get(index).ok_or(missing)?;
+                    (part.reg, Form::Regs(part.repr.clone()))
+                }
+                _ => (0, self.form(ty)),
+            },
+            Form::Memory => (0, self.form(ty)),
         };
-        loc.part(ty, reg, offset, &part)
+        Ok(loc.part(ty, reg, offset, &part))
     }
 
-    /// Element `index` of an array, known at compile time.
+    /// Element `index` of an array, known at compile time. An array held
+    /// in registers holds every element in them, `index * width` below its
+    /// width, which is at most 255.
     pub fn element(&mut self, loc: &Loc, index: u64, elem: TyId) -> Loc {
-        let repr = self.repr(elem);
+        let form = self.form(elem);
         let stride = self.g.db.layout(elem).size;
-        let width = if repr.is_memory() { 0 } else { repr.width() };
-        loc.part(elem, (index as u8).wrapping_mul(width), index * stride, &repr)
+        loc.part(elem, (index as u8).wrapping_mul(form.width()), index * stride, &form)
     }
 
     /// The payload of variant `index` of a union or tagged optional.
-    pub fn payload(&mut self, loc: &Loc, index: usize, ty: TyId) -> Loc {
-        let repr = self.repr(loc.ty);
-        let payload_at = match self.g.db.layout(loc.ty).kind.clone() {
-            LayoutKind::Union(at) | LayoutKind::Optional(OptionalRepr::Tagged(at)) => at.payload,
-            _ => unreachable!("a payload belongs to a union or tagged optional"),
+    pub fn payload(&mut self, loc: &Loc, index: usize, ty: TyId) -> Emit<Loc> {
+        let payload_at = self.union_at(loc.ty)?.payload;
+        let variant = match self.form(loc.ty) {
+            Form::Regs(repr) => match repr.as_ref() {
+                Repr::Union { variants, .. } => {
+                    let variant = variants
+                        .get(index)
+                        .ok_or(Malformed("a variant past its union's variants"))?;
+                    Form::Regs(variant.clone())
+                }
+                _ => self.form(ty),
+            },
+            Form::Memory => self.form(ty),
         };
-        let variant = match repr.as_ref() {
-            Repr::Union { variants, .. } => variants[index].clone(),
-            _ => self.repr(ty),
-        };
-        loc.part(ty, 1, payload_at, &variant)
+        Ok(loc.part(ty, 1, payload_at, &variant))
     }
 
     /// What the reference or raw pointer at `loc` points at.
-    fn deref(&mut self, loc: &Loc, ty: TyId) -> Loc {
-        let (address, meta) = match loc.at {
-            At::Regs(first) => (first, Some(first + 1)),
-            At::Mem { base, offset, .. } => {
+    fn deref(&mut self, loc: &Loc, ty: TyId) -> Emit<Loc> {
+        let unsized_ = crate::layout::is_unsized(self.g.db, ty);
+        let (address, meta) = match self.reference_words(loc)? {
+            Stored::Regs(first) => (first, unsized_.then(|| first.wrapping_add(1))),
+            Stored::Mem { base, offset, .. } => {
                 let reg = self.reg();
                 self.load_word(reg, base, offset);
-                let meta = match crate::layout::is_unsized(self.g.db, ty) {
+                let meta = match unsized_ {
                     true => {
                         let words = crate::layout::meta_words(self.g.db, ty);
-                        let meta = self.regs(words as u32);
-                        for word in 0..words {
-                            self.load_word(meta + (word as u8), base, offset + 8 + (8 * word as u64));
+                        let count = self.count_regs(words);
+                        let meta = self.regs(count);
+                        for word in 0..count {
+                            self.load_word(meta + word, base, offset + 8 + (8 * u64::from(word)));
                         }
                         Some(meta)
                     }
@@ -205,23 +258,18 @@ impl FnGen<'_, '_> {
                 };
                 (reg, meta)
             }
-            At::Zero => unreachable!("a reference has bytes"),
         };
-        let meta = match crate::layout::is_unsized(self.g.db, ty) {
-            true => meta,
-            false => None,
-        };
-        Loc {
+        Ok(Loc {
             ty,
             at: At::Mem { base: address, offset: 0, area: Area::Any },
             meta,
-        }
+        })
     }
 
     /// The element of an array or slice at the index local `index` holds.
-    fn index(&mut self, loc: &Loc, index: Local, elem: TyId) -> Loc {
+    fn index(&mut self, loc: &Loc, index: Local, elem: TyId) -> Emit<Loc> {
         let stride = self.g.db.layout(elem).size;
-        let index = self.read_word(index);
+        let index = self.read_word(index)?;
         let scaled = self.reg();
         // One-byte elements are found at the index itself.
         let offset_reg = match stride {
@@ -234,13 +282,16 @@ impl FnGen<'_, '_> {
         match loc.at {
             At::Mem { base, offset, area } => {
                 self.add_regs(scaled, offset_reg, base);
-                Loc::mem(elem, scaled, offset, area)
+                Ok(Loc::mem(elem, scaled, offset, area))
             }
             // An array with no elements has no bytes, and no index fits it:
             // the bounds check in front traps, so the element is never
             // reached, and any location stands for it.
-            At::Zero => Loc::mem(elem, offset_reg, 0, Area::Any),
-            At::Regs(_) => unreachable!("an array indexed at run time lives in memory"),
+            At::Zero => Ok(Loc::mem(elem, offset_reg, 0, Area::Any)),
+            // `Frame::plan` keeps every local indexed at run time on the
+            // stack, and a slice is reached through a reference, so an
+            // indexed place is in memory.
+            At::Regs(_) => Err(Malformed("an array indexed at run time is held in registers")),
         }
     }
 
@@ -274,27 +325,26 @@ impl FnGen<'_, '_> {
 
     /// A register holding the one-word value of `local`: its own register,
     /// or a scratch one it is loaded into.
-    pub fn read_word(&mut self, local: Local) -> u8 {
-        let loc = self.local_loc(local);
+    pub fn read_word(&mut self, local: Local) -> Emit<u8> {
+        let loc = self.local_loc(local)?;
         match loc.at {
-            At::Regs(reg) => reg,
+            At::Regs(reg) => Ok(reg),
             _ => {
                 let reg = self.reg();
-                self.move_to(&loc, &Loc::regs(loc.ty, reg));
-                reg
+                self.move_to(&loc, &Loc::regs(loc.ty, reg))?;
+                Ok(reg)
             }
         }
     }
 
     /// Fresh storage for a value of `ty`: scratch registers, or temporary
-    /// shadow stack for a `Memory` value.
+    /// shadow stack for a value held in memory.
     pub fn value_loc(&mut self, ty: TyId) -> Loc {
-        let repr = self.repr(ty);
-        match repr.as_ref() {
-            Repr::Zero => Loc::zero(ty),
-            Repr::Memory => self.temp(ty),
-            repr => {
-                let first = self.regs(u32::from(repr.width()));
+        match self.form(ty) {
+            Form::Memory => self.temp(ty),
+            form if form.is_zero() => Loc::zero(ty),
+            form => {
+                let first = self.regs(form.width());
                 Loc::regs(ty, first)
             }
         }

@@ -6,12 +6,11 @@
 use super::Lowerer;
 use crate::{
     mir::{
-        body::BlockId,
+        builder::{LeavingTerm, Structured},
         operand::{Const, Operand},
         place::Place,
-        stmt::{Rvalue, Terminator},
+        stmt::Rvalue,
     },
-    resolve::DefKind,
     sema::{
         items::AdtKind,
         tables::casts::Cast,
@@ -54,56 +53,44 @@ impl Lowerer<'_> {
                 let value = self.read(place, ty);
                 let mut cases = Vec::with_capacity(names.len());
                 for (index, name) in names.into_iter().enumerate() {
-                    let Const::Scalar { bits, .. } = self.variant_constant(ty, index as u32) else {
-                        unreachable!("an enum variant is a scalar")
+                    let bits = match self.variant_constant(ty, index as u32) {
+                        Const::Scalar { bits, .. } => bits,
+                        _ => 0,
                     };
                     cases.push((bits, name));
                 }
                 (value, cases)
             }
         };
-        let join = self.b.body.add_block();
-        let blocks: Vec<BlockId> = cases.iter().map(|_| self.b.body.add_block()).collect();
-        let otherwise = self.b.body.add_block();
-        let switch = cases
-            .iter()
-            .zip(&blocks)
-            .map(|(&(bits, _), &block)| (bits, block))
-            .collect();
-        self.b
-            .terminate(Terminator::Switch { value: operand, cases: switch, otherwise });
-        for ((_, name), block) in cases.into_iter().zip(blocks) {
-            self.b.switch_to(block);
-            let text = self.db.interner.intern(&name);
-            self.b.assign(*dest, Rvalue::Use(Operand::Const(Const::Str(text))));
-            self.b.goto(join);
-        }
-        // A tagged value is always one of its variants.
-        self.b.switch_to(otherwise);
-        self.b.terminate(Terminator::Unreachable);
-        self.b.switch_to(join);
+        let bits: Vec<u64> = cases.iter().map(|&(bits, _)| bits).collect();
+        self.switch(operand, &bits, |this, case| match case {
+            Some(case) => {
+                let text = this.db.interner.intern(&cases[case].1);
+                this.b.assign(*dest, Rvalue::Use(Operand::Const(Const::Str(text))));
+            }
+            // A tagged value is always one of its variants.
+            None => this.b.end(LeavingTerm::Unreachable),
+        });
     }
 
     /// The variant names of the union or plain enum type `ty`, in order.
+    /// The checker allows `@tag` and `@tagname` only on those; any other
+    /// type keeps the body from running, and has no variants.
     fn variant_names(&mut self, ty: TyId) -> Tagged {
         let field_name = |db: &crate::db::Db, field: &Field| match field {
             Field::Named(name) => db.name(*name).to_string(),
             Field::Index(index) => index.to_string(),
         };
+        let names = |db: &crate::db::Db, names: &mut dyn Iterator<Item = crate::syntax::symbol::Symbol>| {
+            names.map(|name| db.name(name).to_string()).collect()
+        };
         match self.db.types.kind(ty) {
-            TyKind::Named { def, .. } if self.db.def(def).kind == DefKind::Enum => {
-                match self.db.adt(def).kind.clone() {
-                    AdtKind::Enum { variants, .. } => {
-                        Tagged::Enum(variants.iter().map(|(n, _)| self.db.name(*n).to_string()).collect())
-                    }
-                    _ => unreachable!("an enum definition has variants"),
-                }
-            }
             TyKind::Named { def, .. } => match self.db.adt(def).kind.clone() {
+                AdtKind::Enum { variants, .. } => Tagged::Enum(names(self.db, &mut variants.iter().map(|&(n, _)| n))),
                 AdtKind::Union(fields) => Tagged::Union(fields.iter().map(|(f, _)| field_name(self.db, f)).collect()),
-                _ => unreachable!("the checker allows only unions and enums"),
+                AdtKind::Struct(_) => self.untagged(),
             },
-            TyKind::Record { fields, .. } => Tagged::Union(
+            TyKind::Record { union: true, fields } => Tagged::Union(
                 self.db
                     .types
                     .list(fields)
@@ -111,16 +98,19 @@ impl Lowerer<'_> {
                     .map(|(f, _)| field_name(self.db, f))
                     .collect(),
             ),
-            TyKind::Enum { variants, .. } => Tagged::Enum(
-                self.db
-                    .types
-                    .list(variants)
-                    .iter()
-                    .map(|(n, _)| self.db.name(*n).to_string())
-                    .collect(),
-            ),
-            _ => unreachable!("the checker allows only unions and enums"),
+            TyKind::Enum { variants, .. } => {
+                let list = self.db.types.list(variants).to_vec();
+                Tagged::Enum(names(self.db, &mut list.iter().map(|&(n, _)| n)))
+            }
+            _ => self.untagged(),
         }
+    }
+
+    /// The variants of a type that has none, which keeps the body from
+    /// running.
+    fn untagged(&mut self) -> Tagged {
+        self.malformed("`@tag` or `@tagname` reads a type that is neither a union nor an enum");
+        Tagged::Union(Vec::new())
     }
 }
 

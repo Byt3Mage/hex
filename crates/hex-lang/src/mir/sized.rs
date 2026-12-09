@@ -75,6 +75,7 @@ pub fn failures(db: &mut Db, instance: &Instance, typed: &Thir) -> Vec<Diagnosti
         let Callee::Intrinsic {
             which: Intrinsic::SizeOf | Intrinsic::AlignOf,
             args,
+            ..
         } = callee
         else {
             continue;

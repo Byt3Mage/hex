@@ -9,20 +9,20 @@
 //! arm. The test checks that exactly the intrinsics MIR keeps have one.
 
 use crate::{
-    codegen::emit::{FnGen, intrinsic as e, loc::Loc},
+    codegen::emit::{self, FnGen, intrinsic as e, loc::Loc},
     mir::Operand,
     sema::tables::intrinsics::Intrinsic,
 };
 
 /// Writes an intrinsic call: its operands, and the fresh storage for its
 /// result.
-pub type Emit = fn(&mut FnGen, &[Operand], &Loc);
+pub type Write = fn(&mut FnGen, &[Operand], &Loc) -> emit::Emit;
 
 /// The function that writes `which`, or `None` for an intrinsic MIR
 /// lowers to an operation or a constant. The match names every intrinsic,
 /// so a new one does not compile until this stage says how to write it.
-pub fn emit(which: Intrinsic) -> Option<Emit> {
-    let emit: Emit = match which {
+pub fn emit(which: Intrinsic) -> Option<Write> {
+    let emit: Write = match which {
         Intrinsic::Alloc => e::alloc,
         Intrinsic::Copy => e::copy_elements,
         Intrinsic::AnyTypeInfo => e::any_type_info,

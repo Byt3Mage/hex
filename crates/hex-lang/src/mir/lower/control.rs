@@ -1,9 +1,10 @@
 //! Control flow: `if`, `match`, loops, `break`, `continue`, `return`,
 //! `try` and `catch`.
 //!
-//! Branches write their value to the same destination and meet in a join
-//! block. A jump that leaves (`break`, `continue`, `return`) finishes the
-//! current block; anything after it lands in a block nothing reaches.
+//! Branches write their value to the same destination and meet after the
+//! branch (`Structured`). A jump that leaves (`break`, `continue`,
+//! `return`) ends the open block; nothing after it runs, and nothing after
+//! it is written.
 //!
 //! Every loop is a `Loop` node: its body, then its `next` part, and again,
 //! until a `break`. The checker desugared `while`, `for` and `comptime for`
@@ -17,17 +18,17 @@
 use super::{LoopScope, Lowerer};
 use crate::{
     mir::{
-        body::{BlockId, Local},
-        builder::Builder,
+        body::Local,
+        builder::{Builder, LeavingTerm, Structured, Target},
         instance,
         operand::Operand,
         place::{Place, Proj},
         resolve::{self, Resolved},
-        stmt::{BinOp, Callee, Rvalue, Terminator},
+        stmt::{BinOp, Callee, Rvalue},
     },
     sema::{
         thir::{LoopId, TArm, TExprId, TExprKind, TPatId},
-        ty::{Arg, Field, List, Prim, TyId},
+        ty::{Arg, List, Prim, TyId},
     },
 };
 
@@ -38,7 +39,7 @@ impl Lowerer<'_> {
     /// Tests an `if` condition, continuing where it holds and jumping to
     /// `fail` where it does not. `let pattern = value` binds the pattern's
     /// names on the way.
-    pub(super) fn condition(&mut self, cond: TExprId, fail: BlockId) {
+    pub(super) fn condition(&mut self, cond: TExprId, fail: Target) {
         match self.thir[cond].kind {
             TExprKind::LetCond { pat, value } => {
                 let place = self.matched_place(value);
@@ -47,43 +48,41 @@ impl Lowerer<'_> {
             }
             _ => {
                 let value = self.operand(cond);
-                self.branch_or_fail(value, fail);
+                self.require(value, true, fail);
             }
         }
     }
 
     pub(super) fn if_into(&mut self, dest: &Place, cond: TExprId, then: TExprId, otherwise: Option<TExprId>) {
-        let (fail, join) = (self.b.body.add_block(), self.b.body.add_block());
-        self.condition(cond, fail);
-        self.expr_into(dest, then);
-        self.b.goto(join);
-        self.b.switch_to(fail);
-        match otherwise {
-            Some(otherwise) => self.expr_into(dest, otherwise),
-            None => self.assign_void(dest),
-        }
-        self.b.goto(join);
+        self.either(
+            |this, fail| {
+                this.condition(cond, fail);
+                this.expr_into(dest, then);
+            },
+            |this| match otherwise {
+                Some(otherwise) => this.expr_into(dest, otherwise),
+                None => this.assign_void(dest),
+            },
+        );
     }
 
     pub(super) fn match_into(&mut self, dest: &Place, scrutinee: TExprId, arms: &[TArm]) {
         let place = self.matched_place(scrutinee);
-        let join = self.b.body.add_block();
-        for arm in arms {
-            let next = self.b.body.add_block();
-            self.b.span = arm.span;
-            self.test(arm.pat, place, next);
-            self.bind(arm.pat, place);
-            if let Some(guard) = arm.guard {
-                let holds = self.operand(guard);
-                self.branch_or_fail(holds, next);
-            }
-            self.expr_into(dest, arm.body);
-            self.b.goto(join);
-            self.b.switch_to(next);
-        }
-        // The checker proved the arms exhaustive.
-        self.b.terminate(Terminator::Unreachable);
-        self.b.switch_to(join);
+        self.alternatives(
+            arms,
+            |this, arm, next| {
+                this.b.span = arm.span;
+                this.test(arm.pat, place, next);
+                this.bind(arm.pat, place);
+                if let Some(guard) = arm.guard {
+                    let holds = this.operand(guard);
+                    this.require(holds, true, next);
+                }
+                this.expr_into(dest, arm.body);
+            },
+            // The checker proved the arms exhaustive.
+            |this| this.b.end(LeavingTerm::Unreachable),
+        );
     }
 
     // ---------------------------------------------------------------------
@@ -92,37 +91,52 @@ impl Lowerer<'_> {
     /// Loop `id`: `body`, then `next`, and again, until a `break`, which
     /// writes the loop's value to `dest`. `continue` goes to `next`.
     pub(super) fn loop_into(&mut self, dest: &Place, id: LoopId, body: TExprId, next: Option<TExprId>) {
-        let (head, exit) = (self.b.body.add_block(), self.b.body.add_block());
-        let step = match next {
-            Some(_) => self.b.body.add_block(),
-            None => head,
-        };
         let defers = self.defers.len();
-        self.loops.insert(
-            id,
-            LoopScope {
-                break_to: exit,
-                continue_to: step,
-                value: *dest,
-                defers,
-            },
-        );
-        self.b.goto(head);
-        self.effect(body);
-        if let Some(next) = next {
-            self.b.goto(step);
-            self.effect(next);
-        }
-        self.b.goto(head);
+        self.forward(|this, exit| {
+            this.repeat(|this, head| match next {
+                Some(next) => {
+                    this.forward(|this, step| {
+                        let scope = LoopScope {
+                            break_to: exit,
+                            continue_to: step,
+                            value: *dest,
+                            defers,
+                        };
+                        this.loops.insert(id, scope);
+                        this.effect(body);
+                    });
+                    this.effect(next);
+                }
+                None => {
+                    let scope = LoopScope {
+                        break_to: exit,
+                        continue_to: head,
+                        value: *dest,
+                        defers,
+                    };
+                    this.loops.insert(id, scope);
+                    this.effect(body);
+                }
+            });
+        });
         self.loops.remove(&id);
-        self.b.switch_to(exit);
     }
 
     // ---------------------------------------------------------------------
     // Jumps
 
+    /// The scope of loop `id`, which the checker lets `break` and
+    /// `continue` name only from inside it, in the same body.
+    fn loop_scope(&mut self, id: LoopId) -> Option<LoopScope> {
+        let scope = self.loops.get(&id).copied();
+        if scope.is_none() {
+            self.malformed("a jump names a loop it is not inside");
+        }
+        scope
+    }
+
     pub(super) fn break_into(&mut self, id: LoopId, value: Option<TExprId>) {
-        let scope = self.loops[&id];
+        let Some(scope) = self.loop_scope(id) else { return };
         match value {
             Some(value) => self.expr_into(&scope.value, value),
             // A plain `break` gives `void`, when that is the loop's value.
@@ -134,13 +148,13 @@ impl Lowerer<'_> {
             }
         }
         self.run_defers(scope.defers);
-        self.b.terminate(Terminator::Goto(scope.break_to));
+        self.b.jump(scope.break_to);
     }
 
     pub(super) fn continue_into(&mut self, id: LoopId) {
-        let scope = self.loops[&id];
+        let Some(scope) = self.loop_scope(id) else { return };
         self.run_defers(scope.defers);
-        self.b.terminate(Terminator::Goto(scope.continue_to));
+        self.b.jump(scope.continue_to);
     }
 
     pub(super) fn return_into(&mut self, value: Option<TExprId>) {
@@ -150,7 +164,7 @@ impl Lowerer<'_> {
             None => self.assign_void(&ret),
         }
         self.run_defers(0);
-        self.b.terminate(Terminator::Return);
+        self.b.end(LeavingTerm::Return);
     }
 
     /// Lowers the pending `defer`s after the first `keep`, last first, for
@@ -171,11 +185,10 @@ impl Lowerer<'_> {
     // ---------------------------------------------------------------------
     // `try` and `catch`
 
-    /// Calls `Try::branch` on the value of `node` and tests the result:
-    /// continues where it proceeds, and gives where it exits. Only an
-    /// instance knows which `Try` implementation runs; without it, whether
-    /// the value proceeds is a value only an instance knows too, so both
-    /// ways stay in the graph.
+    /// Calls `Try::branch` on the value of `node`, giving the `ControlFlow`
+    /// and whether it proceeds. Only an instance knows which `Try`
+    /// implementation runs; without it, whether the value proceeds is a
+    /// value only an instance knows too, so both ways stay in the graph.
     fn branch(&mut self, node: TExprId) -> Branch {
         let (u32_ty, bool_ty) = (self.prim(Prim::U32), self.prim(Prim::Bool));
         let ty = self.ty(node);
@@ -194,20 +207,16 @@ impl Lowerer<'_> {
         let flow = self
             .b
             .temp_of(flow_ty, Rvalue::Call(Callee::Fn(branch), Box::new([value])));
-        let names = self.field_names(flow_ty);
-        let proceed = self.db.interner.intern("proceed");
-        let Some(proceed) = names.iter().position(|n| *n == Field::Named(proceed)) else {
-            self.unknown("`ControlFlow` has no `proceed` variant");
-            return self.unknown_branch(vec![Operand::Copy(flow)]);
-        };
-        // `ControlFlow` has two variants, `proceed` and `exit`.
-        let proceed = proceed as u32;
-        let exit = 1 - proceed;
+        // `ControlFlow` has the two variants `proceed` and `exit`, checked
+        // when the database is made (`lang`).
+        let (proceed, exit) = (self.db.lang.control_flow.proceed, self.db.lang.control_flow.exit);
         let active = Operand::Copy(self.b.temp_of(u32_ty, Rvalue::VariantIndex(flow)));
         let wanted = Builder::scalar(self.db, Prim::U32, u64::from(proceed));
         let proceeds = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Binary(BinOp::Eq, active, wanted)));
-        let (_, exits) = self.b.branch(proceeds);
-        Branch::Known { flow, proceed, exit, exits }
+        Branch {
+            proceeds,
+            flow: Some(Flow { place: flow, proceed, exit }),
+        }
     }
 
     /// A branch whose `Try` implementation only an instance knows: whether
@@ -215,8 +224,7 @@ impl Lowerer<'_> {
     fn unknown_branch(&mut self, operands: Vec<Operand>) -> Branch {
         let bool_ty = self.prim(Prim::Bool);
         let proceeds = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::Abstract(operands.into())));
-        let (_, exits) = self.b.branch(proceeds);
-        Branch::Unknown { exits }
+        Branch { proceeds, flow: None }
     }
 
     /// Reads payload `index` of the `ControlFlow` at `flow`.
@@ -226,96 +234,92 @@ impl Lowerer<'_> {
         (self.read(place, ty), ty)
     }
 
-    /// `try e`.
-    pub(super) fn try_into(&mut self, dest: &Place, value: TExprId) {
-        let branch = self.branch(value);
-        let proceeds = self.b.block;
-        self.b.switch_to(branch.exits());
-        let ret = Place::local(Local::RETURN);
-        match branch {
-            Branch::Known { flow, exit, .. } => {
-                let (residual, residual_ty) = self.payload(&flow, exit);
-                let ret_ty = self.b.body.local(Local::RETURN).ty;
-                let method = self.db.lang.from_residual.method;
-                let trait_args = self.db.types.intern_list(&[Arg::Ty(residual_ty)]);
-                let resolved = resolve::trait_method(self.db, method, ret_ty, trait_args, List::EMPTY);
-                match self.known(resolved) {
-                    Some(Resolved::Fn(from_residual)) => {
-                        let call = Rvalue::Call(Callee::Fn(from_residual), Box::new([residual]));
-                        self.b.assign(ret, call);
-                    }
-                    Some(_) => {
-                        self.unknown("`FromResidual::from_residual` is not written in Hexlang");
-                        self.abstract_into(&ret, vec![residual]);
-                    }
-                    None => self.abstract_into(&ret, vec![residual]),
-                }
-            }
-            Branch::Unknown { .. } => self.abstract_into(&ret, Vec::new()),
-        }
-        self.run_defers(0);
-        self.b.terminate(Terminator::Return);
-        self.b.switch_to(proceeds);
-        match branch {
-            Branch::Known { flow, proceed, .. } => {
-                let (value, _) = self.payload(&flow, proceed);
+    /// Writes the value a `ControlFlow` that proceeds holds to `dest`.
+    fn proceed_into(&mut self, dest: &Place, flow: Option<Flow>) {
+        match flow {
+            Some(flow) => {
+                let (value, _) = self.payload(&flow.place, flow.proceed);
                 self.b.assign(*dest, Rvalue::Use(value));
             }
-            Branch::Unknown { .. } => self.abstract_into(dest, Vec::new()),
+            None => self.abstract_into(dest, Vec::new()),
         }
+    }
+
+    /// `try e`.
+    pub(super) fn try_into(&mut self, dest: &Place, value: TExprId) {
+        let Branch { proceeds, flow } = self.branch(value);
+        self.either(
+            |this, exits| {
+                this.require(proceeds, true, exits);
+                this.proceed_into(dest, flow);
+            },
+            |this| {
+                let ret = Place::local(Local::RETURN);
+                match flow {
+                    Some(flow) => {
+                        let (residual, residual_ty) = this.payload(&flow.place, flow.exit);
+                        let ret_ty = this.b.body.local(Local::RETURN).ty;
+                        let method = this.db.lang.from_residual.method;
+                        let trait_args = this.db.types.intern_list(&[Arg::Ty(residual_ty)]);
+                        let resolved = resolve::trait_method(this.db, method, ret_ty, trait_args, List::EMPTY);
+                        match this.known(resolved) {
+                            Some(Resolved::Fn(from_residual)) => {
+                                let call = Rvalue::Call(Callee::Fn(from_residual), Box::new([residual]));
+                                this.b.assign(ret, call);
+                            }
+                            Some(_) => {
+                                this.unknown("`FromResidual::from_residual` is not written in Hexlang");
+                                this.abstract_into(&ret, vec![residual]);
+                            }
+                            None => this.abstract_into(&ret, vec![residual]),
+                        }
+                    }
+                    None => this.abstract_into(&ret, Vec::new()),
+                }
+                this.run_defers(0);
+                this.b.end(LeavingTerm::Return);
+            },
+        );
     }
 
     /// `lhs catch |binding| handler`.
     pub(super) fn catch_into(&mut self, dest: &Place, lhs: TExprId, binding: Option<TPatId>, handler: TExprId) {
-        let branch = self.branch(lhs);
-        let join = self.b.body.add_block();
-        match branch {
-            Branch::Known { flow, proceed, .. } => {
-                let (value, _) = self.payload(&flow, proceed);
-                self.b.assign(*dest, Rvalue::Use(value));
-            }
-            Branch::Unknown { .. } => self.abstract_into(dest, Vec::new()),
-        }
-        self.b.goto(join);
-        self.b.switch_to(branch.exits());
-        if let Some(binding) = binding {
-            let place = match branch {
-                Branch::Known { flow, exit, .. } => self.project(flow, Proj::Payload(exit)),
-                Branch::Unknown { .. } => {
-                    let ty = self.pat_ty(binding);
-                    self.b.temp_of(ty, Rvalue::Abstract(Box::new([])))
+        let Branch { proceeds, flow } = self.branch(lhs);
+        self.either(
+            |this, exits| {
+                this.require(proceeds, true, exits);
+                this.proceed_into(dest, flow);
+            },
+            |this| {
+                if let Some(binding) = binding {
+                    let place = match flow {
+                        Some(flow) => this.project(flow.place, Proj::Payload(flow.exit)),
+                        None => {
+                            let ty = this.pat_ty(binding);
+                            this.b.temp_of(ty, Rvalue::Abstract(Box::new([])))
+                        }
+                    };
+                    this.bind(binding, place);
                 }
-            };
-            self.bind(binding, place);
-        }
-        self.expr_into(dest, handler);
-        self.b.goto(join);
+                this.expr_into(dest, handler);
+            },
+        );
     }
 }
 
-/// How `try` and `catch` test a value (see `Lowerer::branch`). The code
-/// continues in the block where the value proceeds.
+/// How `try` and `catch` test a value (see `Lowerer::branch`): whether it
+/// proceeds, and the `ControlFlow` `Try::branch` gave, when this body knows
+/// which `Try` implementation runs.
+struct Branch {
+    proceeds: Operand,
+    flow: Option<Flow>,
+}
+
+/// The `ControlFlow` at `place`, whose variants `proceed` and `exit` hold
+/// the value and the residual.
 #[derive(Clone, Copy)]
-enum Branch {
-    /// `Try::branch` gave the `ControlFlow` at `flow`, whose variants
-    /// `proceed` and `exit` hold the value and the residual; `exits` is
-    /// the block taken where it exits.
-    Known {
-        flow: Place,
-        proceed: u32,
-        exit: u32,
-        exits: BlockId,
-    },
-    /// Only an instance knows the `Try` implementation; `exits` is the
-    /// block taken where the value does not proceed.
-    Unknown { exits: BlockId },
-}
-
-impl Branch {
-    /// The block taken where the value exits.
-    fn exits(self) -> BlockId {
-        match self {
-            Branch::Known { exits, .. } | Branch::Unknown { exits } => exits,
-        }
-    }
+struct Flow {
+    place: Place,
+    proceed: u32,
+    exit: u32,
 }

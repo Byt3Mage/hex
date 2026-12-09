@@ -45,10 +45,14 @@ pub fn run(db: &mut Db, body: &mut Body) -> bool {
                 removed |= unread;
             }
             let block = &mut body.blocks[index];
-            let mut flags = keep.iter();
-            block.stmts.retain(|_| *flags.next().expect("one flag per statement"));
-            let mut flags = keep.iter();
-            block.spans.retain(|_| *flags.next().expect("one flag per span"));
+            let stmts = std::mem::take(&mut block.stmts);
+            let spans = std::mem::take(&mut block.spans);
+            (block.stmts, block.spans) = stmts
+                .into_iter()
+                .zip(spans)
+                .zip(&keep)
+                .filter_map(|(pair, &kept)| kept.then_some(pair))
+                .unzip();
         }
         if !removed {
             return changed;
@@ -85,9 +89,7 @@ fn read_locals(body: &mut Body) -> Bits {
                 Stmt::Check { cond, .. } => visit::operand(cond, &mut mark),
             }
         }
-        if let Some(term) = &mut block.term {
-            visit::term(term, &mut mark);
-        }
+        visit::term(&mut block.term, &mut mark);
     }
     read
 }
@@ -102,7 +104,26 @@ fn pure(db: &mut Db, body: &Body, value: &Rvalue) -> bool {
         Rvalue::Binary(BinOp::Div | BinOp::Rem, _, b) => {
             !matches!(b, Operand::Const(Const::Scalar { bits, .. }) if *bits != 0)
         }
-        _ => false,
+        // Every other operation gives its value and nothing else: the
+        // overflow and bounds checks the language asks for are statements of
+        // their own, which stay. Every variant is named, so a new one does
+        // not compile until it says whether it has an effect.
+        Rvalue::Binary(..)
+        | Rvalue::Use(_)
+        | Rvalue::Overflows(..)
+        | Rvalue::Unary(..)
+        | Rvalue::Cast(..)
+        | Rvalue::Coerce(..)
+        | Rvalue::Ref { .. }
+        | Rvalue::SubSlice { .. }
+        | Rvalue::Aggregate(..)
+        | Rvalue::Variant { .. }
+        | Rvalue::Repeat(..)
+        | Rvalue::Null(_)
+        | Rvalue::IsPresent(_)
+        | Rvalue::VariantIndex(_)
+        | Rvalue::Len(_)
+        | Rvalue::Abstract(_) => false,
     };
     if effect {
         return false;

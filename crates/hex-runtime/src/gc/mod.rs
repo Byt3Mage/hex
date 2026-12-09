@@ -67,8 +67,8 @@
 //!   back zeroed. A null result means the heap is full: call the `GC_COLLECT` syscall and
 //!   retry once; null again means out of memory.
 //! - Before storing a pointer into heap memory, check the marking flag at
-//!   address 8 and, if it is nonzero, call `gc_barrier(slot_address)`. Bulk overwrites of
-//!   pointer memory call `gc_barrier_range(address, len)` first. Stores to registers and to
+//!   address 8 and, if it is nonzero, call `gc_barrier_range(address, len)` for the words
+//!   about to be overwritten. Stores to registers and to
 //!   the shadow stack need no barrier.
 //! - The shadow stack grows down. The word at address 24 is the stack pointer, and live
 //!   data is `[sp, base)`, with the base at address 48. It is scanned conservatively at the
@@ -82,11 +82,11 @@ pub mod shape;
 #[cfg(test)]
 mod tests;
 
-use hex_vm::{Ctx, Flow, Trap, word};
+use hex_vm::{Trap, word};
 
 use self::{
     class::{MAX_SMALL, NUM_CLASSES, PAGE_SIZE},
-    mem::{Mem, R, addr},
+    mem::{Mem, R, addr, offset},
 };
 
 use crate::OUT_OF_MEMORY;
@@ -151,8 +151,8 @@ const RELEASING: u64 = 2;
 /// Collector tuning.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// Entries in the gray stack. When it overflows, marking falls back to rescanning the heap
-    /// for gray objects, which is slower but never loses one.
+    /// Entries in the gray stack, one at least. When it overflows, marking falls back to
+    /// rescanning the heap for gray objects, which is slower but never loses one.
     pub gray_capacity: usize,
     /// The next cycle starts when the heap reaches this percentage of the bytes that survived
     /// the previous one.
@@ -214,6 +214,10 @@ pub struct Gc<'a> {
     heap: usize,
     npages: usize,
     table: usize,
+    /// The gray stack and the entries it holds at most, which lie inside
+    /// memory.
+    gray: usize,
+    gray_cap: usize,
 }
 
 impl<'a> Gc<'a> {
@@ -234,6 +238,10 @@ impl<'a> Gc<'a> {
         let mut cursor = start;
         let cb = carve(&mut cursor, len, CB_SIZE, 8).ok_or(oom)?;
         let shape_addr = carve(&mut cursor, len, shapes.len().max(8), 8).ok_or(oom)?;
+        // A gray stack holding nothing would leave marking rescanning forever (`drain`).
+        if config.gray_capacity == 0 {
+            return Err(Trap::MemoryOOB);
+        }
         let gray_bytes = config.gray_capacity.checked_mul(GRAY_ENTRY).ok_or(oom)?;
         let gray = carve(&mut cursor, len, gray_bytes, 8).ok_or(oom)?;
 
@@ -255,13 +263,14 @@ impl<'a> Gc<'a> {
         m.copy_in(shape_addr, shapes)?;
 
         let capacity = (npages * PAGE_SIZE) as u64;
-        let mut gc = Gc { m, cb, heap, npages, table };
+        let gray_cap = config.gray_capacity;
+        let mut gc = Gc { m, cb, heap, npages, table, gray, gray_cap };
         gc.set(F_HEAP, heap as u64)?;
         gc.set(F_NPAGES, npages as u64)?;
         gc.set(F_TABLE, table as u64)?;
         gc.set(F_SHAPES, shape_addr as u64)?;
         gc.set(F_GRAY, gray as u64)?;
-        gc.set(F_GRAY_CAP, config.gray_capacity as u64)?;
+        gc.set(F_GRAY_CAP, gray_cap as u64)?;
         gc.set(F_EXT_LIMIT, config.external_threshold)?;
         gc.set(F_EXT_MIN, config.external_threshold)?;
         gc.set(F_THRESHOLD, capacity / 4)?;
@@ -272,17 +281,31 @@ impl<'a> Gc<'a> {
         Ok(gc)
     }
 
-    /// The collector previously laid out in `memory` by [`Gc::init`].
+    /// The collector previously laid out in `memory` by [`Gc::init`]. Its layout words are
+    /// in memory the program can reach with unsafe code, so they are checked: the control
+    /// block, the page table, the heap and the gray stack lie inside memory, and the gray
+    /// stack holds one entry at least. Every address the collector
+    /// computes from them is then below the end of memory, which is far below `usize::MAX`.
     pub fn open(memory: &'a mut [u8]) -> R<Self> {
         let m = Mem(memory);
+        let len = m.0.len();
         let cb = addr(m.r64(ADDR_CONTROL)?)?;
-        if cb == 0 {
+        if (cb == 0) || (offset(cb, CB_SIZE)? > len) {
             return Err(Trap::MemoryOOB);
         }
         let heap = addr(m.r64(cb + F_HEAP)?)?;
         let npages = addr(m.r64(cb + F_NPAGES)?)?;
         let table = addr(m.r64(cb + F_TABLE)?)?;
-        Ok(Gc { m, cb, heap, npages, table })
+        let gray = addr(m.r64(cb + F_GRAY)?)?;
+        let gray_cap = addr(m.r64(cb + F_GRAY_CAP)?)?;
+        let heap_end = offset(heap, npages.checked_mul(PAGE_SIZE).ok_or(Trap::MemoryOOB)?)?;
+        let table_end = offset(table, npages.checked_mul(4).ok_or(Trap::MemoryOOB)?)?;
+        let gray_end = offset(gray, gray_cap.checked_mul(GRAY_ENTRY).ok_or(Trap::MemoryOOB)?)?;
+        // Marking ends only with room for one gray object at least (`drain`).
+        if (heap_end > len) || (table_end > len) || (gray_end > len) || (gray_cap == 0) {
+            return Err(Trap::MemoryOOB);
+        }
+        Ok(Gc { m, cb, heap, npages, table, gray, gray_cap })
     }
 
     #[inline(always)]
@@ -317,8 +340,8 @@ impl<'a> Gc<'a> {
         }
         let at = addr(cell)?;
         self.mark_final(at)?;
-        self.m.w64(at + RES_STATE, OPEN)?;
-        self.m.w64(at + RES_COST, cost)?;
+        self.m.w64(offset(at, RES_STATE)?, OPEN)?;
+        self.m.w64(offset(at, RES_COST)?, cost)?;
         self.add_external(cost)?;
         Ok(cell)
     }
@@ -327,10 +350,10 @@ impl<'a> Gc<'a> {
     /// counting.
     pub fn close_resource(&mut self, cell: word) -> R<bool> {
         let at = addr(cell)?;
-        match self.m.r64(at + RES_STATE)? {
+        match self.m.r64(offset(at, RES_STATE)?)? {
             OPEN => {
-                self.m.w64(at + RES_STATE, CLOSED)?;
-                let cost = self.m.r64(at + RES_COST)?;
+                self.m.w64(offset(at, RES_STATE)?, CLOSED)?;
+                let cost = self.m.r64(offset(at, RES_COST)?)?;
                 self.sub_external(cost)?;
                 Ok(true)
             }
@@ -347,13 +370,13 @@ impl<'a> Gc<'a> {
             return Ok(None);
         }
         let at = addr(cell)?;
-        if self.m.r64(at + RES_STATE)? != RELEASING {
+        if self.m.r64(offset(at, RES_STATE)?)? != RELEASING {
             return Err(Trap::MemoryOOB);
         }
-        let next = self.m.r64(at + RES_LINK)?;
+        let next = self.m.r64(offset(at, RES_LINK)?)?;
         self.m.w64(ADDR_RELEASED, next)?;
-        self.m.w64(at + RES_LINK, 0)?;
-        self.m.w64(at + RES_STATE, CLOSED)?;
+        self.m.w64(offset(at, RES_LINK)?, 0)?;
+        self.m.w64(offset(at, RES_STATE)?, CLOSED)?;
         Ok(Some((cell, self.finalizer_of(at)?)))
     }
 
@@ -423,8 +446,8 @@ impl<'a> Gc<'a> {
 
     /// [`Gc::mark_root`] for every aligned word in `[start, end)`.
     pub fn mark_range(&mut self, start: usize, end: usize) -> R<()> {
-        let mut at = start.next_multiple_of(8);
-        while (at + 8) <= end {
+        let mut at = start.checked_next_multiple_of(8).ok_or(Trap::MemoryOOB)?;
+        while offset(at, 8)? <= end {
             let w = self.m.r64(at)?;
             self.color(w)?;
             at += 8;
@@ -440,6 +463,7 @@ impl<'a> Gc<'a> {
     pub fn mark_stack(&mut self) -> R<()> {
         let stack = self.stack()?;
         let sp = self.stack_pointer()?;
+        // `stack` gives `lo` at most `hi`, which `clamp` needs.
         self.mark_range(sp.clamp(stack.lo, stack.hi), stack.hi)
     }
 
@@ -496,11 +520,15 @@ impl<'a> Gc<'a> {
     }
 
     /// The shadow stack's extent.
+    /// The shadow stack, as memory holds it: a range, `lo` at most `hi`,
+    /// or a trap when memory holds anything else.
     pub fn stack(&self) -> R<Stack> {
-        Ok(Stack {
-            lo: addr(self.m.r64(ADDR_STACK_LIMIT)?)?,
-            hi: addr(self.m.r64(ADDR_STACK_BASE)?)?,
-        })
+        let lo = addr(self.m.r64(ADDR_STACK_LIMIT)?)?;
+        let hi = addr(self.m.r64(ADDR_STACK_BASE)?)?;
+        if lo > hi {
+            return Err(Trap::MemoryOOB);
+        }
+        Ok(Stack { lo, hi })
     }
 
     /// The shadow-stack pointer as compiled code last left it.
@@ -565,60 +593,9 @@ pub fn release_pending(memory: &[u8]) -> R<bool> {
 /// opening the collector.
 #[inline(always)]
 pub fn resource_open(memory: &[u8], cell: word) -> R<bool> {
-    match mem::read64(memory, addr(cell)? + RES_STATE)? {
+    match mem::read64(memory, offset(addr(cell)?, RES_STATE)?)? {
         OPEN => Ok(true),
         CLOSED => Ok(false),
         _ => Err(Trap::MemoryOOB),
     }
-}
-
-/// `gc_alloc(size, shape) -> ptr`
-pub fn gc_alloc(ctx: Ctx) -> Flow {
-    native(ctx, |gc, w| {
-        let obj = gc.alloc(arg(w, 0)?, arg(w, 1)?)?;
-        ret(w, obj)
-    })
-}
-
-/// `gc_alloc_array(shape, count) -> ptr`
-pub fn gc_alloc_array(ctx: Ctx) -> Flow {
-    native(ctx, |gc, w| {
-        let obj = gc.alloc_array(arg(w, 0)?, arg(w, 1)?)?;
-        ret(w, obj)
-    })
-}
-
-/// `gc_barrier(slot)`
-pub fn gc_barrier(ctx: Ctx) -> Flow {
-    native(ctx, |gc, w| gc.barrier(arg(w, 0)?))
-}
-
-/// `gc_barrier_range(start, len)`
-pub fn gc_barrier_range(ctx: Ctx) -> Flow {
-    native(ctx, |gc, w| gc.barrier_range(arg(w, 0)?, arg(w, 1)?))
-}
-
-/// Runs `f` on the collector and the call's window: its arguments, then its result.
-#[inline(always)]
-fn native(ctx: Ctx, f: impl FnOnce(&mut Gc, &mut [word]) -> R<()>) -> Flow {
-    let (base, len) = (ctx.arg_base(), usize::from(ctx.nargs().max(ctx.nrets())));
-    let Ctx { regs, mem, .. } = ctx;
-    let window = regs.get_mut(base..(base + len)).ok_or(Trap::Unreachable);
-    match window.and_then(|window| Gc::open(mem).and_then(|mut gc| f(&mut gc, window))) {
-        Ok(()) => Flow::Continue,
-        Err(trap) => Flow::Trap(trap),
-    }
-}
-
-/// A native's argument. The window is sized by the function's declared signature, so a
-/// missing slot means the module declared the native with the wrong arity.
-#[inline(always)]
-fn arg(window: &[word], i: usize) -> R<word> {
-    window.get(i).copied().ok_or(Trap::Unreachable)
-}
-
-#[inline(always)]
-fn ret(window: &mut [word], v: word) -> R<()> {
-    *window.first_mut().ok_or(Trap::Unreachable)? = v;
-    Ok(())
 }

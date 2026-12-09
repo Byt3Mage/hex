@@ -46,6 +46,8 @@ pub mod frame;
 pub mod hash;
 pub mod helpers;
 pub mod liveness;
+#[cfg(feature = "fuzz")]
+pub mod probe;
 pub mod repr;
 pub mod tables;
 
@@ -54,12 +56,20 @@ mod tests;
 
 use std::collections::VecDeque;
 
-use crate::fx::HashMap;
+use crate::fx::{HashMap, HashSet};
 
-use hex_link::{ExportBuf, ImportBuf, ModuleBuf, NATIVE, SyscallBuf, Unit};
-use hex_vm::{FnType, Function, FunctionId, HandlerSpan, ImportId, SyscallId};
+use hex_link::{ExportBuf, FnKind, FunctionBuf, ImportBuf, ModuleBuf, NATIVE, SyscallBuf, Unit};
+use hex_vm::{FunctionId, SyscallId};
 
-use self::{abi::Abi, asm::Asm, data::StaticKey, errors::CodegenErrorKind, helpers::Helper, repr::Reprs};
+use self::{
+    abi::{Abi, TooManyWords},
+    asm::{Asm, AsmError},
+    data::StaticKey,
+    emit::Malformed,
+    errors::{CodegenErrorKind, Limit},
+    helpers::Helper,
+    repr::Reprs,
+};
 use crate::{
     db::Db,
     diagnostics::Diagnostic,
@@ -103,7 +113,7 @@ pub fn compile(db: &mut Db, package: PackageId) -> Result<Unit, Vec<Diagnostic>>
         let root = g.db.instances.intern(Instance::plain(def));
         let function = g.function(root);
         let (params, ret) = instance::signature(g.db, root);
-        let sig = hash::signature_tag(g.db, &params, ret);
+        let sig = g.signature_tag(&params, ret);
         g.module.exports.push(ExportBuf { name, function, sig });
     }
     g.drain();
@@ -157,6 +167,8 @@ pub struct Gen<'a> {
     /// The entry of the module's syscall table for each `#[syscall]`
     /// function called.
     syscalls: HashMap<DefId, SyscallId>,
+    /// Instances whose signature passes the call window, reported once.
+    too_many_words: HashSet<InstanceId>,
     /// The export names of each other package whose exports were asked for.
     exports: HashMap<PackageId, HashMap<DefId, String>>,
     /// Functions given an id and still to be written.
@@ -180,6 +192,7 @@ impl<'a> Gen<'a> {
             functions: HashMap::default(),
             imports: HashMap::default(),
             syscalls: HashMap::default(),
+            too_many_words: HashSet::default(),
             exports: HashMap::default(),
             queue: VecDeque::new(),
             placed: HashMap::default(),
@@ -200,10 +213,24 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// How a call of the instance passes its arguments and result.
-    pub fn abi(&mut self, id: InstanceId) -> Abi {
+    /// How a call of the instance passes its arguments and result, or
+    /// `None` when they take more registers than a call window passes,
+    /// which is reported once, at the instance's definition.
+    pub fn abi(&mut self, id: InstanceId) -> Option<Abi> {
         let (params, ret) = instance::signature(self.db, id);
-        Abi::new(self.db, &mut self.reprs, &params, ret)
+        match Abi::new(self.db, &mut self.reprs, &params, ret) {
+            Ok(abi) => Some(abi),
+            Err(TooManyWords) => {
+                if self.too_many_words.insert(id) {
+                    let instance = self.db.instances.get(id);
+                    let at = self.place_of(&instance);
+                    let function = instance::show(self.db, id);
+                    self.diagnostics
+                        .push(Diagnostic::codegen(at, CodegenErrorKind::TooManyWords { function }));
+                }
+                None
+            }
+        }
     }
 
     /// The function that runs instance `id`: an import for a `#[native]`
@@ -215,22 +242,16 @@ impl<'a> Gen<'a> {
             return function;
         }
         let abi = self.abi(id);
-        if self.syscall_of(id).is_some() {
-            let function = self.add(Callable::Syscall(id), &abi);
-            self.functions.insert(Callable::Body(id), function);
-            return function;
-        }
-        let instance = self.db.instances.get(id);
-        let function = match self.import_of(&instance) {
-            Some(import) => self.import(import, &abi),
-            None => self.add(Callable::Body(id), &abi),
+        let function = match self.syscall_of(id) {
+            Some(_) => self.add(Callable::Syscall(id), abi.as_ref()),
+            None => {
+                let instance = self.db.instances.get(id);
+                match self.import_of(&instance) {
+                    Some(import) => self.import(import, abi.as_ref()),
+                    None => self.add(Callable::Body(id), abi.as_ref()),
+                }
+            }
         };
-        if !abi.fits() {
-            let at = self.place_of(&instance);
-            let function = instance::show(self.db, id);
-            self.diagnostics
-                .push(Diagnostic::codegen(at, CodegenErrorKind::TooManyWords { function }));
-        }
         self.functions.insert(Callable::Body(id), function);
         function
     }
@@ -240,15 +261,9 @@ impl<'a> Gen<'a> {
         if let Some(&function) = self.functions.get(&Callable::Thunk(closure)) {
             return function;
         }
-        let abi = self.abi(closure);
         // The thunk takes everything after the environment.
-        let thunk_abi = Abi {
-            params: abi.params[1..].to_vec(),
-            ret: abi.ret,
-            narg: abi.narg - 1,
-            nret: abi.nret,
-        };
-        let function = self.add(Callable::Thunk(closure), &thunk_abi);
+        let thunk_abi = self.abi(closure).and_then(|abi| self.thunk_abi(&abi));
+        let function = self.add(Callable::Thunk(closure), thunk_abi.as_ref());
         self.functions.insert(Callable::Thunk(closure), function);
         function
     }
@@ -265,7 +280,7 @@ impl<'a> Gen<'a> {
             narg,
             nret,
         };
-        let function = self.add(Callable::Helper(helper), &abi);
+        let function = self.add(Callable::Helper(helper), Some(&abi));
         self.functions.insert(Callable::Helper(helper), function);
         function
     }
@@ -288,41 +303,91 @@ impl<'a> Gen<'a> {
             return Some(entry);
         }
         let (params, ret) = instance::signature(self.db, id);
-        let sig = hash::signature_tag(self.db, &params, ret);
-        let abi = self.abi(id);
-        let entry = SyscallId::try_from(self.module.syscalls.len()).expect("a module's syscalls fit a `SyscallId`");
-        self.module.syscalls.push(SyscallBuf {
-            name: items::path(self.db, def),
-            sig,
-            narg: abi.narg.min(255) as u8,
-            nret: abi.nret.min(255) as u8,
-        });
+        let sig = self.signature_tag(&params, ret);
+        // Past the limit the module is reported and discarded, and entry 0
+        // stands in for the rest.
+        let entry = self.count(Limit::Syscalls, self.module.syscalls.len()).unwrap_or(0);
+        // A signature past the window is reported by `abi`, and the module
+        // discarded.
+        let (narg, nret) = self.abi(id).map_or((0, 0), |abi| (abi.narg, abi.nret));
+        self.module
+            .syscalls
+            .push(SyscallBuf { name: items::path(self.db, def), sig, narg, nret });
         self.syscalls.insert(def, entry);
         Some(entry)
     }
 
-    /// Fills in a function's table entry once its code is written.
     /// The type id of `ty`, noted with its ABI name for the unit's table.
+    /// A type id is made for the types of instance bodies, which are
+    /// monomorphic (`hash`); one that is not is kept as an internal error,
+    /// which stops the compile, and 0 stands in.
     pub fn type_id(&mut self, ty: TyId) -> u64 {
         if let Some(&(id, _)) = self.type_ids.get(&ty) {
             return id;
         }
-        let id = hash::type_id(self.db, ty);
-        self.type_ids.insert(ty, (id, hash::abi_name(self.db, ty)));
-        id
+        match hash::type_id(self.db, ty).and_then(|id| Ok((id, hash::abi_name(self.db, ty)?))) {
+            Ok((id, name)) => {
+                self.type_ids.insert(ty, (id, name));
+                id
+            }
+            Err(Malformed(what)) => {
+                self.internal_error(what);
+                0
+            }
+        }
     }
 
-    /// Adds a finished function's code to the module's.
+    /// The signature tag of a function taking `params` and giving `ret`:
+    /// an instance's or a non-generic function's signature, which is
+    /// monomorphic (`hash`). One that is not is kept as an internal error,
+    /// which stops the compile, and 0 stands in.
+    pub fn signature_tag(&mut self, params: &[TyId], ret: TyId) -> u64 {
+        hash::signature_tag(self.db, params, ret).unwrap_or_else(|Malformed(what)| {
+            self.internal_error(what);
+            0
+        })
+    }
+
+    /// The module address the next function's code starts at. Code past
+    /// the module's limit is never added (`append`), so it fits.
+    pub fn code_end(&self) -> u32 {
+        u32::try_from(self.module.instructions.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Adds a finished function's code to the module's. Code past the
+    /// module's limit is reported once and dropped, and so is code with an
+    /// unbound label, an internal error: each label's `Pending` is bound
+    /// by the code that made it, and every block's, trap's and the exit's
+    /// by `emit::function`.
     pub fn append(&mut self, asm: Asm) {
-        let assembled = asm.finish();
-        self.module.instructions.extend(assembled.code);
-        self.shape_sites.extend(assembled.shape_sites);
+        match asm.finish() {
+            Ok(assembled) => {
+                self.module.instructions.extend(assembled.code);
+                self.shape_sites.extend(assembled.shape_sites);
+            }
+            Err(AsmError::TooLarge) => self.module_too_large(Limit::Code),
+            Err(AsmError::Unbound) => self.internal_error("generated code jumps to a label it never binds"),
+        }
     }
 
-    pub fn define(&mut self, id: FunctionId, entry_pc: usize, nreg: u8) {
-        let function = &mut self.module.functions[usize::from(id)];
-        function.ty = FnType::Hxvm { entry_pc };
-        function.nreg = nreg;
+    /// Writes function `id` as one instruction that stops, for a function
+    /// whose code is not written because of an error already reported,
+    /// which discards the module.
+    pub fn placeholder(&mut self, id: FunctionId) {
+        let start = self.code_end();
+        let mut asm = Asm::new(start);
+        asm.op(hex_vm::unreachable());
+        self.append(asm);
+        self.define(id, start, 0);
+    }
+
+    /// Fills in function `id`'s table entry once its code, from module
+    /// address `entry_pc`, is written.
+    pub fn define(&mut self, id: FunctionId, entry_pc: u32, nreg: u8) {
+        if let Some(function) = self.module.functions.get_mut(usize::from(id)) {
+            function.kind = FnKind::Bytecode { entry_pc: entry_pc as usize };
+            function.nreg = nreg;
+        }
     }
 
     /// Where an instance is declared, for its diagnostics.
@@ -332,42 +397,69 @@ impl<'a> Gen<'a> {
         Some((data.file, data.name_span))
     }
 
-    /// Gives a new function an id and queues it to be written.
-    fn add(&mut self, callable: Callable, abi: &Abi) -> FunctionId {
-        let id = self.push_function(Function {
-            ty: FnType::Hxvm { entry_pc: 0 },
-            narg: abi.narg.min(255) as u8,
-            nret: abi.nret.min(255) as u8,
-            nreg: abi.narg.max(abi.nret).min(255) as u8,
-            handlers: HandlerSpan::default(),
-        });
+    /// Gives a new function an id and queues it to be written. Without an
+    /// ABI, one past the call window that is reported already, its table
+    /// entry takes no registers; the module is discarded.
+    fn add(&mut self, callable: Callable, abi: Option<&Abi>) -> FunctionId {
+        let id = self.push_function(entry(FnKind::Bytecode { entry_pc: 0 }, abi));
         self.queue.push_back((id, callable));
         id
     }
 
     /// The function standing for `import`, added on first use.
-    fn import(&mut self, import: ImportBuf, abi: &Abi) -> FunctionId {
+    fn import(&mut self, import: ImportBuf, abi: Option<&Abi>) -> FunctionId {
         let key = (import.module.clone(), import.name.clone());
         if let Some(&function) = self.imports.get(&key) {
             return function;
         }
-        let index = ImportId::try_from(self.module.imports.len()).expect("a module has at most 65536 imports");
+        // Past the limit the module is reported and discarded, and import 0
+        // stands in for the rest.
+        let index = self.count(Limit::Imports, self.module.imports.len()).unwrap_or(0);
         self.module.imports.push(import);
-        let function = self.push_function(Function {
-            ty: FnType::Extern { import: index },
-            narg: abi.narg.min(255) as u8,
-            nret: abi.nret.min(255) as u8,
-            nreg: abi.narg.max(abi.nret).min(255) as u8,
-            handlers: HandlerSpan::default(),
-        });
+        let function = self.push_function(entry(FnKind::Import { import: index }, abi));
         self.imports.insert(key, function);
         function
     }
 
-    fn push_function(&mut self, function: Function) -> FunctionId {
-        let id = FunctionId::try_from(self.module.functions.len()).expect("a module has at most 65536 functions");
+    /// Adds `function` to the module's table. Past the limit the module is
+    /// reported and discarded, and function 0 stands in for the rest.
+    fn push_function(&mut self, function: FunctionBuf) -> FunctionId {
+        let id = self.count(Limit::Functions, self.module.functions.len()).unwrap_or(0);
         self.module.functions.push(function);
         id
+    }
+
+    /// The id the next item of a table limited by `limit` takes, its
+    /// current length, or `None`, reported once, when the table is full.
+    fn count<Id: TryFrom<usize>>(&mut self, limit: Limit, len: usize) -> Option<Id> {
+        match Id::try_from(len) {
+            Ok(id) => Some(id),
+            Err(_) => {
+                self.module_too_large(limit);
+                None
+            }
+        }
+    }
+
+    /// Reports, once, that the module passes `limit`.
+    pub fn module_too_large(&mut self, limit: Limit) {
+        let error = Diagnostic::codegen(None, CodegenErrorKind::ModuleTooLarge { limit });
+        if !self.diagnostics.contains(&error) {
+            self.diagnostics.push(error);
+        }
+    }
+
+    /// The thunk's ABI: the closure's without the environment, which the
+    /// thunk passes itself.
+    fn thunk_abi(&mut self, closure: &Abi) -> Option<Abi> {
+        let abi = closure.without_environment();
+        if abi.is_none() {
+            // A closure body's first parameter is a reference to the
+            // closure (`instance::closure_signature`), and a reference to
+            // a sized type is one register.
+            self.internal_error("a closure body's first parameter is not one register");
+        }
+        abi
     }
 
     /// The import that runs `instance`, if it is not compiled here.
@@ -379,7 +471,7 @@ impl<'a> Gen<'a> {
         if let Some(kind) = self.db.fn_sig(def).attrs.foreign {
             debug_assert_eq!(kind, ForeignKind::Native, "a syscall is not imported");
             let (params, ret) = (self.db.fn_sig(def).params.clone(), self.db.fn_sig(def).ret);
-            let sig = hash::signature_tag(self.db, &params, ret);
+            let sig = self.signature_tag(&params, ret);
             return Some(ImportBuf {
                 module: NATIVE.to_string(),
                 name: items::path(self.db, def),
@@ -394,7 +486,7 @@ impl<'a> Gen<'a> {
         let name = self.export_name(package, def)?;
         let module = self.db.name(self.db.package(package).name).to_string();
         let (params, ret) = (self.db.fn_sig(def).params.clone(), self.db.fn_sig(def).ret);
-        let sig = hash::signature_tag(self.db, &params, ret);
+        let sig = self.signature_tag(&params, ret);
         Some(ImportBuf { module, name, sig })
     }
 
@@ -444,10 +536,32 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Reports that the function being written needs more registers than
-    /// the VM has.
-    pub fn too_many_registers(&mut self, at: Option<(FileId, Span)>, function: String) {
+    /// Reports that `instance` needs more registers than the VM has.
+    pub fn too_many_registers(&mut self, instance: InstanceId) {
+        let data = self.db.instances.get(instance);
+        let at = self.place_of(&data);
+        let function = instance::show(self.db, instance);
         self.diagnostics
             .push(Diagnostic::codegen(at, CodegenErrorKind::TooManyRegisters { function }));
     }
+
+    /// Reports that `instance` calls a function value whose signature
+    /// passes the call window.
+    pub fn calls_too_many_words(&mut self, instance: InstanceId) {
+        let data = self.db.instances.get(instance);
+        let at = self.place_of(&data);
+        let function = instance::show(self.db, instance);
+        let error = Diagnostic::codegen(at, CodegenErrorKind::CallsTooManyWords { function });
+        if !self.diagnostics.contains(&error) {
+            self.diagnostics.push(error);
+        }
+    }
+}
+
+/// A function's table entry before its code is written: what it runs, and
+/// registers for its window, which `Gen::define` widens to its frame.
+/// Without an ABI, one already reported, it takes no registers.
+fn entry(kind: FnKind, abi: Option<&Abi>) -> FunctionBuf {
+    let (narg, nret) = abi.map_or((0, 0), |abi| (abi.narg, abi.nret));
+    FunctionBuf { kind, narg, nret, nreg: narg.max(nret) }
 }

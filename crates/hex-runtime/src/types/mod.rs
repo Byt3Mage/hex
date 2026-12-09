@@ -10,7 +10,7 @@
 //! A value coming from the VM is checked as it becomes a Rust value: a
 //! `bool` is 0 or 1, a `char` is a Unicode scalar value, an enum holds one
 //! of its values, a union's tag names a variant, and a reference is not
-//! null. A failed check traps with `ABORT_INVALID`.
+//! null. A failed check traps with `HOST_INVALID`.
 //!
 //! References are handles, not Rust references: [`Ref`], [`RefMut`],
 //! [`Str`], [`Slice`] and [`SliceMut`] hold the address (and length) of a
@@ -24,6 +24,7 @@
 mod impls;
 #[cfg(test)]
 mod tests;
+mod view;
 
 pub use hex_derive::HexType;
 use hex_vm::{
@@ -33,14 +34,18 @@ use hex_vm::{
 };
 
 pub(crate) use self::impls::EMPTY_BUFFER;
-pub use self::impls::{HexList, HexString, Ref, RefMut, Slice, SliceMut, Str};
-use crate::{ABORT_INVALID, library::shapes::LibraryTypes};
+pub use self::{
+    impls::{HexList, HexString, Ref, RefMut, Slice, SliceMut, Str},
+    view::{Bytes, BytesMut, Words, WordsMut},
+};
+use crate::{HOST_INVALID, library::shapes::LibraryTypes};
 
 /// A Rust type whose values are values of the ABI type `TY`.
 ///
-/// `load` and `store` see exactly the value's `FORM.words` registers, and
-/// `read` and `write` exactly its `FORM.layout.size` bytes. A value passed
-/// in memory is never loaded or stored.
+/// `load` and `store` see the value's `FORM.words` registers, and `read`
+/// and `write` its `FORM.layout.size` bytes, through views that check every
+/// access (`view`): a part outside them traps. A value passed in memory is
+/// never loaded or stored.
 pub trait HexType: Copy + 'static {
     const TY: &'static Ty<'static>;
     /// The pointee of an address of this type: `TY`, or for a named type
@@ -53,11 +58,11 @@ pub trait HexType: Copy + 'static {
     const NULLABLE: bool = false;
 
     /// The value in its register form, checked.
-    fn load(regs: &[word]) -> Result<Self, Trap>;
-    fn store(&self, regs: &mut [word]);
+    fn load(regs: Words<'_>) -> Result<Self, Trap>;
+    fn store(&self, regs: WordsMut<'_>) -> Result<(), Trap>;
     /// The value in its bytes, checked.
-    fn read(bytes: &[u8]) -> Result<Self, Trap>;
-    fn write(&self, bytes: &mut [u8]);
+    fn read(bytes: Bytes<'_>) -> Result<Self, Trap>;
+    fn write(&self, bytes: BytesMut<'_>) -> Result<(), Trap>;
     /// Every heap address the value holds, for keeping objects alive.
     fn addrs(&self, _each: &mut impl FnMut(word)) {}
     /// Adds this type, and every type a syscall handler or native may allocate through
@@ -154,13 +159,7 @@ pub const fn traced(ty: &Ty) -> bool {
 /// The trap for a value from the VM that is not valid for its type.
 #[doc(hidden)]
 pub fn invalid() -> Trap {
-    Trap::Abort(ABORT_INVALID)
-}
-
-/// The first eight bytes of `bytes`, little-endian.
-#[doc(hidden)]
-pub fn word_at(bytes: &[u8]) -> word {
-    u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"))
+    Trap::Host(HOST_INVALID)
 }
 
 /// The `size` bytes at `addr` in `memory`.

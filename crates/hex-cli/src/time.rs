@@ -12,7 +12,7 @@
 //!
 //! # How to add a function
 //!
-//! Write it as `fn name<S>(cx: &mut Context<S>, ...) -> Result<R, Trap>` with
+//! Write it as `fn name<S: State>(cx: &mut Context<S>, ...) -> Outcome<R, S::Suspend>` with
 //! Rust types that are Hexlang types, declare it in `FILES` as
 //! `#[syscall] pub fn name(...)` with the same types, and add it in
 //! `bind` under its path, `time::name`, as `name::<S>`. Its functions
@@ -21,10 +21,9 @@
 use std::{thread, time::Duration};
 
 use hex_runtime::{
-    Output,
-    library::{Binder, Context, Library, Source},
+    State,
+    library::{Binder, Context, Library, Outcome, Source},
     syscall_fn,
-    vm::Trap,
 };
 
 /// The library `time`.
@@ -38,7 +37,7 @@ const FILES: &[(&str, &str)] = &[(
 ",
 )];
 
-impl<S: Output + 'static> Library<S> for Time {
+impl<S: State> Library<S> for Time {
     const PACKAGE: Source = Source { name: "time", files: FILES };
 
     fn bind(b: &mut Binder<S>) {
@@ -47,7 +46,7 @@ impl<S: Output + 'static> Library<S> for Time {
 }
 
 /// `time::sleep(ms: int)`: waits `ms` milliseconds; a negative wait is none.
-fn sleep<S>(_: &mut Context<S>, ms: i64) -> Result<(), Trap> {
+fn sleep<S: State>(_: &mut Context<S>, ms: i64) -> Outcome<(), S::Suspend> {
     thread::sleep(Duration::from_millis(ms.max(0) as u64));
-    Ok(())
+    Outcome::Continue(())
 }

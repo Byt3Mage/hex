@@ -74,7 +74,10 @@ pub fn inlined_body(db: &mut Db, id: InstanceId) -> Body {
                 at += 1;
                 continue;
             };
-            let Some(leaf) = leaf(db, id, callee) else {
+            // A call that passes another number of arguments than the
+            // callee takes, which the verifier refuses of every body, is
+            // kept as it is.
+            let Some(leaf) = leaf(db, id, callee).filter(|leaf| leaf.arg_count == args.len()) else {
                 at += 1;
                 continue;
             };
@@ -91,7 +94,22 @@ pub fn inlined_body(db: &mut Db, id: InstanceId) -> Body {
     }
     forward(&mut body);
     super::optimize::run(db, &mut body);
-    body
+    // Inlining, forwarding and optimizing each keep every invariant of MIR;
+    // a body that breaks one after them is a compiler bug, and is never
+    // compiled.
+    match super::verify::check(db, &body) {
+        Ok(()) => body,
+        Err(unverified) => {
+            let problem = match unverified {
+                super::verify::Unverified::Malformed(problem) => problem,
+                super::verify::Unverified::Erroneous(_) => "a checked body holds an error after inlining".to_string(),
+            };
+            let at = instance::item_at(db, db.instances.get(id).item);
+            let what = "an inlined and optimized body breaks an invariant of MIR";
+            let reported = db.internal_error(Diagnostic::internal_detail(at, what, problem));
+            Body::broken(db, id, reported)
+        }
+    }
 }
 
 /// The inlined body of `callee` when a call of it from `caller` is
@@ -186,12 +204,14 @@ fn rebase(body: &mut Body, callee: &Body, first: usize, place: &mut Place) {
     *place = body.place(base, projs);
 }
 
-/// The statements that pass `args` to the callee's argument locals.
+/// The statements that pass `args` to the callee's argument locals, one
+/// each: a call is inlined only when it passes as many as the callee takes
+/// (`inlined_body`).
 fn pass(callee: &Body, first: usize, args: &[Operand]) -> Vec<Stmt> {
-    let to = |index: usize| Place::local(moved(first, callee.arg(index)));
-    args.iter()
-        .enumerate()
-        .map(|(index, arg)| Stmt::Assign(to(index), Rvalue::Use(arg.clone())))
+    callee
+        .args()
+        .zip(args)
+        .map(|(to, arg)| Stmt::Assign(Place::local(moved(first, to)), Rvalue::Use(arg.clone())))
         .collect()
 }
 
@@ -243,9 +263,7 @@ fn split(body: &mut Body, index: usize, at: usize, callee: &Body, dest: Place, a
         false => target,
     };
     for block in &mut body.blocks {
-        if let Some(term) = &mut block.term {
-            term.retarget(shift);
-        }
+        block.term.retarget(shift);
     }
     let entry = BlockId::new(index + 1);
     let after = BlockId::new(index + added);
@@ -257,7 +275,7 @@ fn split(body: &mut Body, index: usize, at: usize, callee: &Body, dest: Place, a
     let rest_spans = block.spans.split_off(at + 1);
     block.stmts.pop();
     block.spans.pop();
-    let term = block.term.replace(Terminator::Goto(entry));
+    let term = std::mem::replace(&mut block.term, Terminator::Goto(entry));
     let term_span = std::mem::replace(&mut block.term_span, span);
     let passed = pass(callee, first, args);
     block.spans.extend(std::iter::repeat_n(span, passed.len()));
@@ -274,7 +292,7 @@ fn split(body: &mut Body, index: usize, at: usize, callee: &Body, dest: Place, a
             term = Terminator::Goto(after);
         }
         let spans = vec![span; stmts.len()];
-        blocks.push(Block { stmts, spans, term: Some(term), term_span: span });
+        blocks.push(Block { stmts, spans, term, term_span: span });
     }
 
     // The block after: the result, then the rest of the split block.
@@ -361,9 +379,7 @@ fn forward(body: &mut Body) {
         for stmt in &mut block.stmts {
             visit::stmt(stmt, &mut rewrite);
         }
-        if let Some(term) = &mut block.term {
-            visit::term(term, &mut rewrite);
-        }
+        visit::term(&mut block.term, &mut rewrite);
     }
     body.blocks = blocks;
 
@@ -448,9 +464,7 @@ fn reads(body: &mut Body, dead: &[bool]) -> Vec<u32> {
                 Stmt::Check { .. } => visit::stmt(stmt, &mut count),
             }
         }
-        if let Some(term) = &mut block.term {
-            visit::term(term, &mut count);
-        }
+        visit::term(&mut block.term, &mut count);
     }
     body.blocks = blocks;
     reads

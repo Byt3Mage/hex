@@ -60,11 +60,11 @@ mod tests;
 use hex_vm::{RawModule, Syscalls, word};
 
 pub use self::{
-    codec::DecodeError,
+    codec::{DecodeError, EncodeError},
     error::LinkError,
     image::{Image, Program},
     library::{LibraryFile, source_hash},
-    module::{ExportBuf, ImportBuf, ModuleBuf, SyscallBuf, Table},
+    module::{ExportBuf, FnKind, FunctionBuf, ImportBuf, ModuleBuf, SyscallBuf, Table},
     shape::{ArrayShape, Shape, ShapeId, UnionShape},
     unit::{Unit, load_shape},
 };

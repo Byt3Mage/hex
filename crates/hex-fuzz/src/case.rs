@@ -24,7 +24,12 @@ use hex_lang::{
 };
 use hex_link::Image;
 
-use crate::lengths::MISMATCH;
+use crate::{bodies, host, lengths::MISMATCH, mutate::Rng};
+use hex_lang::{
+    codegen::probe,
+    diagnostics::DiagnosticKind,
+    mir::{instance, mono, verify},
+};
 use hex_runtime::{Error as RunError, library::Libraries, vm::Trap as VmTrap};
 
 /// The argument that makes `hex-fuzz` run one case.
@@ -32,6 +37,14 @@ pub const FLAG: &str = "--case";
 
 /// The argument after `FLAG` for a generated case, which must be valid.
 pub const VALID: &str = "--valid";
+
+/// The argument after `FLAG` for a case of broken MIR bodies (`bodies`),
+/// followed by the seed of the changes.
+pub const BODY: &str = "--body";
+
+/// The argument after `FLAG` for a case of host calls (`host`), followed
+/// by the seed of the calls.
+pub const HOST: &str = "--host";
 
 /// The code a case exits with when compile time and the VM disagree.
 pub const DISAGREE: u8 = 2;
@@ -44,6 +57,15 @@ pub const REJECTED: u8 = 3;
 /// `lengths::MISMATCH`: an array of a computed length that is not the
 /// length its type says.
 pub const WRONG_LENGTH: u8 = 4;
+
+/// The code a body case exits with when a changed body passes the
+/// verifier and code generation still reports an internal error: the
+/// verifier misses a rule code generation relies on.
+pub const UNVERIFIED: u8 = 5;
+
+/// Instances whose bodies a body case changes, and changes made to each.
+const BODIES: usize = 24;
+const CHANGES: usize = 8;
 
 /// The steps `main` may take at compile time. A program that needs more is
 /// not run on the VM either, since it may never end.
@@ -89,7 +111,13 @@ pub fn run(valid: bool) -> ExitCode {
     // The fuzzer installs no library, so a program that calls a native or
     // syscall other than the runtime's does not link, cannot run on the VM,
     // and has nothing to be compared with.
-    let libraries = Libraries::<Vec<u8>>::default();
+    let libraries = match Libraries::<Vec<u8>>::runtime() {
+        Ok(libraries) => libraries,
+        Err(error) => {
+            eprintln!("installing the runtime's functions: {error}");
+            return ExitCode::from(REJECTED);
+        }
+    };
     let image = match Image::new(compiled) {
         Ok(image) => image,
         Err(error) => {
@@ -164,5 +192,73 @@ pub fn run(valid: bool) -> ExitCode {
         eprintln!("{line}");
         return ExitCode::from(WRONG_LENGTH);
     }
+    ExitCode::SUCCESS
+}
+
+/// The generated program on standard input, compiled: the database, its
+/// package and the linked image. `None` when it does not compile or link,
+/// which only a plain generated case (`run`) counts as a bug.
+fn compiled_input() -> Option<(Db, hex_lang::resolve::PackageId, Image)> {
+    let mut source = String::new();
+    std::io::stdin().read_to_string(&mut source).ok()?;
+    let mut fs = MemoryFileSystem::new();
+    fs.insert("fuzz.hxl", &source);
+    let mut db = Db::new(Box::new(fs)).ok()?;
+    let package = db.add_file("fuzz", "fuzz.hxl");
+    let compiled = driver::compile(&mut db).ok()?;
+    let image = Image::new(compiled).ok()?;
+    Some((db, package, image))
+}
+
+/// A body case: bodies of the program on standard input, each changed in
+/// one place (`bodies::mutate`), checked by the verifier and written as
+/// code. Either may refuse a change; neither may panic, and code generation
+/// may report an internal error only for a body the verifier refuses.
+pub fn run_body(seed: u64) -> ExitCode {
+    let Some((mut db, package, _)) = compiled_input() else { return ExitCode::SUCCESS };
+    let roots = mono::roots(&mut db, package);
+    let instances = mono::collect(&mut db, &roots).instances;
+    if instances.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    let mut rng = Rng::new(seed);
+    for _ in 0..BODIES {
+        let instance = *rng.pick(&instances);
+        let body = db.inlined_body(instance);
+        if body.broken.is_some() {
+            continue;
+        }
+        let name = instance::show(&mut db, instance);
+        for _ in 0..CHANGES {
+            let mut changed = (*body).clone();
+            let Some(change) = bodies::mutate(&mut rng, &mut db, &mut changed) else { continue };
+            eprintln!("{name}: {change}");
+            let refused = verify::verify(&mut db, &changed);
+            let reported = probe::write_body(&mut db, package, instance, changed);
+            let internal = reported.iter().find_map(|diagnostic| match diagnostic.kind {
+                DiagnosticKind::Internal { what, .. } => Some(what),
+                _ => None,
+            });
+            if let (true, Some(what)) = (refused.is_empty(), internal) {
+                eprintln!("the verifier passes it, and code generation reports: {what}");
+                return ExitCode::from(UNVERIFIED);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// A host case: the program on standard input runs its `main`, then the
+/// host is called with arguments and memory no compiled program gives it
+/// (`host::fuzz`). Nothing it does may panic.
+pub fn run_host(seed: u64) -> ExitCode {
+    let Some((_, _, image)) = compiled_input() else { return ExitCode::SUCCESS };
+    let Ok(libraries) = Libraries::<host::State>::runtime() else { return ExitCode::SUCCESS };
+    let program = image.program();
+    let Ok(modules) = program.link(&libraries) else { return ExitCode::SUCCESS };
+    let Some(mut runtime) = host::runtime(&modules, &image, &libraries, "fuzz") else {
+        return ExitCode::SUCCESS;
+    };
+    host::fuzz(&mut Rng::new(seed), &mut runtime, &libraries);
     ExitCode::SUCCESS
 }

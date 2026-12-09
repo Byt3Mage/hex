@@ -1,78 +1,65 @@
 //! The runtime's own functions: the natives and syscalls `core` declares in
 //! `core/runtime.hxl` (spec 12.3), which every runtime that runs Hexlang
-//! provides. Each is added with the Hexlang types `core` declares it with,
-//! as ABI types, so its signature tag is the one the compiler gives the
-//! declaration, and under its path in `core`.
+//! provides, each under its path in `core`.
 //!
 //! The natives are the collector's allocation and write barrier, and a
 //! float's text. The syscalls are a full collection and output; they are
-//! added first, so they have the first syscodes.
-
-use hex_vm::{
-    Ctx, Trap,
-    abi::{Int, Ty},
-    word,
-};
+//! added first, so they have the first syscodes. Each is an ordinary
+//! handler, made into glue as a library's are, so its signature tag comes
+//! from its Rust types as theirs does.
 
 use crate::{
-    Output,
-    gc::{Gc, gc_alloc, gc_alloc_array, gc_barrier_range},
-    library::Builder,
-    text::{self, float_text},
-    types::signature,
+    State,
+    library::{Builder, Context, Memory, Outcome},
+    native_fn, syscall_fn,
+    text::float,
+    types::{Slice, SliceMut},
 };
 
-const U8: Ty<'static> = Ty::Int(Int::U8);
-const U64: Ty<'static> = Ty::Int(Int::U64);
-const I64: Ty<'static> = Ty::Int(Int::I64);
-const VOID: Ty<'static> = Ty::Struct(&[]);
-/// `&[u8]` and `&mut [u8]`: the elements' address, then their count.
-const BYTES: Ty<'static> = Ty::Struct(&[Ty::Addr(&Ty::Unsized(&U8)), U64]);
-
-const NO_PARAMS: &[Ty<'static>] = &[];
-const COLLECT_TAG: u64 = signature(NO_PARAMS, &VOID);
-const WRITE_PARAMS: &[Ty<'static>] = &[BYTES];
-const WRITE_TAG: u64 = signature(WRITE_PARAMS, &VOID);
-
-/// Adds the runtime's own syscalls and natives to `b`.
-#[rustfmt::skip]
-pub(crate) fn install<S: Output>(b: &mut Builder<S>) {
-    // `fn gc_collect()`: a full collection runs before the caller goes on.
-    b.push_syscall("core::runtime::gc_collect", NO_PARAMS, &VOID, COLLECT_TAG, collect::<S>);
-    // `fn write(b: &[u8])`: the bytes go to the program's output.
-    b.push_syscall("core::runtime::write", WRITE_PARAMS, &VOID, WRITE_TAG, write::<S>);
-
-    const ALLOC: &[Ty<'static>] = &[U64, U64];
-    const FLOAT_TEXT: &[Ty<'static>] = &[U64, U64, I64, BYTES];
-    // `fn gc_alloc(size: u64, shape: u64): u64`: the object's address, or 0 when the heap is full.
-    b.push_native("core::runtime::gc_alloc", gc_alloc, ALLOC, &U64, signature(ALLOC, &U64));
-    // `fn gc_alloc_array(shape: u64, count: u64): u64`: the array's address, or 0.
-    b.push_native("core::runtime::gc_alloc_array", gc_alloc_array, ALLOC, &U64, signature(ALLOC, &U64));
-    // `fn gc_barrier_range(start: u64, len: u64)`: the write barrier for `len` bytes from `start`.
-    b.push_native("core::runtime::gc_barrier_range", gc_barrier_range, ALLOC, &VOID, signature(ALLOC, &VOID));
-    // `fn float_text(bits: u64, flags: u64, precision: int, out: &mut [u8]): int`.
-    b.push_native("core::runtime::float_text", float_text, FLOAT_TEXT, &I64, signature(FLOAT_TEXT, &I64));
+pub(crate) fn install<S: State>(b: &mut Builder<S>) {
+    b.push_syscall_glue("core::runtime::gc_collect", syscall_fn!(gc_collect::<S>));
+    b.push_syscall_glue("core::runtime::write", syscall_fn!(write::<S>));
+    b.push_native_glue("core::runtime::gc_alloc", native_fn!(gc_alloc));
+    b.push_native_glue("core::runtime::gc_alloc_array", native_fn!(gc_alloc_array));
+    b.push_native_glue("core::runtime::gc_barrier_range", native_fn!(gc_barrier_range));
+    b.push_native_glue("core::runtime::float_text", native_fn!(float_text));
 }
 
-/// `gc_collect()`: finishes the running cycle, then runs a complete one, so
-/// every object unreachable now is freed.
-fn collect<S>(_: &mut S, ctx: Ctx<'_>) -> Result<Option<u64>, Trap> {
-    let registers: &[word] = ctx.regs;
-    let mut gc = Gc::open(ctx.mem)?;
-    gc.finish()?;
-    gc.begin_cycle()?;
-    gc.mark_registers(registers)?;
-    gc.mark_stack()?;
-    gc.finish()?;
-    Ok(None)
+/// `fn gc_collect()`: a full collection runs before the caller goes on.
+fn gc_collect<S: State>(cx: &mut Context<S>) -> Outcome<(), S::Suspend> {
+    cx.collect().into()
 }
 
-/// `write(b: &[u8])`: gives the bytes `b` names to the state's output.
-fn write<S: Output>(state: &mut S, ctx: Ctx<'_>) -> Result<Option<u64>, Trap> {
-    let &[ptr, len] = ctx.args() else { return Err(Trap::Unreachable) };
-    let bytes = text::range(ptr, len)
-        .and_then(|range| ctx.mem.get(range))
-        .ok_or(Trap::MemoryOOB)?;
+/// `fn write(b: &[u8])`: the bytes go to the program's output.
+fn write<S: State>(cx: &mut Context<S>, bytes: Slice<u8>) -> Outcome<(), S::Suspend> {
+    let Context { state, memory } = cx;
+    let bytes = crate::hex_try!(memory.bytes(bytes));
     state.write(bytes);
-    Ok(None)
+    Outcome::Continue(())
+}
+
+/// `fn gc_alloc(size: u64, shape: u64): u64`: the object's address, or 0 when the heap is
+/// full.
+pub(crate) fn gc_alloc(memory: &mut Memory, size: u64, shape: u64) -> Outcome<u64> {
+    memory.gc().and_then(|mut gc| gc.alloc(size, shape)).into()
+}
+
+/// `fn gc_alloc_array(shape: u64, count: u64): u64`: the array's address, or 0.
+fn gc_alloc_array(memory: &mut Memory, shape: u64, count: u64) -> Outcome<u64> {
+    memory.gc().and_then(|mut gc| gc.alloc_array(shape, count)).into()
+}
+
+/// `fn gc_barrier_range(start: u64, len: u64)`: the write barrier for `len` bytes from
+/// `start`.
+fn gc_barrier_range(memory: &mut Memory, start: u64, len: u64) -> Outcome<()> {
+    memory.gc().and_then(|mut gc| gc.barrier_range(start, len)).into()
+}
+
+/// `fn float_text(bits: u64, flags: u64, precision: int, out: &mut [u8]): int`: the float's
+/// text (`text::float`), as much as fits in `out`, and its whole length.
+fn float_text(memory: &mut Memory, bits: u64, flags: u64, precision: i64, out: SliceMut<u8>) -> Outcome<i64> {
+    let out = crate::hex_try!(memory.bytes_mut(out));
+    // A length past `int` is one no buffer holds, so the caller's
+    // allocation of it fails as `int::MAX`'s does.
+    Outcome::Continue(i64::try_from(float(bits, flags, precision, out)).unwrap_or(i64::MAX))
 }

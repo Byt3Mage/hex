@@ -8,8 +8,9 @@
 //! Every representation also records where each part lives in memory, by
 //! the type's layout, so a value moves between registers and memory one
 //! scalar at a time. A value the ABI passes in memory (`Layout::words` is
-//! `None`) is `Memory`: it is never held in registers and is passed by
-//! address.
+//! `None`) has no representation: its form is `Form::Memory`, and it is
+//! never held in registers and is passed by address. Every `Repr` is a
+//! register form, so each has a width.
 
 use std::rc::Rc;
 
@@ -49,8 +50,15 @@ pub enum Repr {
         width: u8,
         traced: bool,
     },
-    /// Never held in registers.
+}
+
+/// How a value of a type is held: in registers, laid out by its
+/// representation, or only in memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// Never held in registers; passed by address.
     Memory,
+    Regs(Rc<Repr>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,12 +92,7 @@ impl Repr {
             Repr::Zero => 0,
             Repr::Scalar { .. } => 1,
             Repr::Parts { width, .. } | Repr::Union { width, .. } => *width,
-            Repr::Memory => unreachable!("a `Memory` value has no registers"),
         }
-    }
-
-    pub fn is_memory(&self) -> bool {
-        matches!(self, Repr::Memory)
     }
 
     /// Whether the value holds a heap address anywhere, a union's
@@ -99,74 +102,109 @@ impl Repr {
             Repr::Zero => false,
             Repr::Scalar { traced, .. } => *traced,
             Repr::Parts { traced, .. } | Repr::Union { traced, .. } => *traced,
-            Repr::Memory => true,
         }
     }
 }
 
-/// The representation of every type asked for, each computed once.
+impl Form {
+    /// The registers the value occupies; none for a value in memory.
+    pub fn width(&self) -> u8 {
+        match self {
+            Form::Memory => 0,
+            Form::Regs(repr) => repr.width(),
+        }
+    }
+
+    /// Whether the value may hold a heap address: a value in memory is
+    /// taken to, since its bytes are moved whole.
+    pub fn traced(&self) -> bool {
+        match self {
+            Form::Memory => true,
+            Form::Regs(repr) => repr.traced(),
+        }
+    }
+
+    /// Whether the value has no bytes.
+    pub fn is_zero(&self) -> bool {
+        matches!(self, Form::Regs(repr) if **repr == Repr::Zero)
+    }
+}
+
+/// The form of every type asked for, each computed once.
 #[derive(Default)]
 pub struct Reprs {
-    map: IdMap<TyId, Rc<Repr>>,
+    map: IdMap<TyId, Form>,
 }
 
 impl Reprs {
-    /// The representation of a value of the sized, monomorphic type `ty`.
-    pub fn of(&mut self, db: &mut Db, ty: TyId) -> Rc<Repr> {
-        if let Some(repr) = self.map.get(&ty) {
-            return repr.clone();
+    /// The form of a value of the sized, monomorphic type `ty`.
+    pub fn of(&mut self, db: &mut Db, ty: TyId) -> Form {
+        if let Some(form) = self.map.get(&ty) {
+            return form.clone();
         }
         // A representation is built from its parts' and nests as deep as
         // its type.
-        let repr = Rc::new(crate::stack::deep(|| self.compute(db, ty)));
-        self.map.insert(ty, repr.clone());
-        repr
+        let form = crate::stack::deep(|| self.compute(db, ty));
+        self.map.insert(ty, form.clone());
+        form
     }
 
-    fn compute(&mut self, db: &mut Db, ty: TyId) -> Repr {
+    fn compute(&mut self, db: &mut Db, ty: TyId) -> Form {
         let layout = db.layout(ty);
-        match layout.words {
-            None => return Repr::Memory,
-            Some(0) => return Repr::Zero,
-            Some(_) => {}
-        }
-        // The ABI passes the whole in registers, so every part fits too.
-        match &layout.kind {
-            LayoutKind::Zero => Repr::Zero,
-            LayoutKind::Scalar(scalar) => Repr::Scalar { scalar: *scalar, traced: !layout.trace.is_empty() },
-            LayoutKind::Optional(OptionalRepr::Null) => {
-                let TyKind::Optional(inner) = db.types.kind(ty) else {
-                    unreachable!("an optional layout belongs to an optional type")
-                };
-                Rc::unwrap_or_clone(self.of(db, inner))
-            }
-            LayoutKind::Optional(OptionalRepr::Tagged(at)) | LayoutKind::Union(at) => {
-                let variants = at.variants.iter().map(|&variant| self.of(db, variant)).collect();
-                Repr::union(at.tag, at.payload, variants)
-            }
-            LayoutKind::Array { elem, stride, count } => {
-                let elem_repr = self.of(db, *elem);
-                let width = elem_repr.width();
-                let parts = (0..*count).map(|index| Part {
-                    reg: (index as u8) * width,
-                    offset: index * stride,
-                    repr: elem_repr.clone(),
-                });
-                Repr::parts(parts.collect())
-            }
-            LayoutKind::Fields(offsets) => {
-                let mut reg = 0;
-                let parts = self
-                    .field_reprs(db, ty)
-                    .into_iter()
-                    .zip(offsets.iter())
-                    .map(|(repr, &offset)| {
-                        let part = Part { reg, offset, repr };
-                        reg += part.repr.width();
-                        part
+        let repr = match layout.words {
+            None => return Form::Memory,
+            Some(0) => Repr::Zero,
+            Some(_) => match &layout.kind {
+                LayoutKind::Zero => Repr::Zero,
+                LayoutKind::Scalar(scalar) => Repr::Scalar { scalar: *scalar, traced: !layout.trace.is_empty() },
+                LayoutKind::Optional(OptionalRepr::Null) => match db.types.kind(ty) {
+                    TyKind::Optional(inner) => Rc::unwrap_or_clone(self.part(db, inner)),
+                    _ => refused(db, "an optional layout belongs to a type that is not optional"),
+                },
+                LayoutKind::Optional(OptionalRepr::Tagged(at)) | LayoutKind::Union(at) => {
+                    let variants = at.variants.iter().map(|&variant| self.part(db, variant)).collect();
+                    Repr::union(at.tag, at.payload, variants)
+                }
+                LayoutKind::Array { elem, stride, count } => {
+                    let elem_repr = self.part(db, *elem);
+                    let width = elem_repr.width();
+                    // The array is held in registers, so its `count *
+                    // width` registers number at most 255.
+                    let parts = (0..*count).map(|index| Part {
+                        reg: (index as u8).wrapping_mul(width),
+                        offset: index * stride,
+                        repr: elem_repr.clone(),
                     });
-                Repr::parts(parts.collect())
-            }
+                    Repr::parts(parts.collect())
+                }
+                LayoutKind::Fields(offsets) => {
+                    let mut reg = 0u8;
+                    let parts = self
+                        .field_reprs(db, ty)
+                        .into_iter()
+                        .zip(offsets.iter())
+                        .map(|(repr, &offset)| {
+                            let part = Part { reg, offset, repr };
+                            reg = reg.wrapping_add(part.repr.width());
+                            part
+                        });
+                    Repr::parts(parts.collect())
+                }
+            },
+        };
+        Form::Regs(Rc::new(repr))
+    }
+
+    /// The representation of a part, a field, element or variant, of a
+    /// value held in registers. The ABI holds a struct, union or array in
+    /// registers only when each of its parts is (`hex_vm::abi::Fields`,
+    /// `Variants` and `Form::array`, which give `None` once any part's
+    /// words are `None`), and every layout is made by those rules
+    /// (`layout`), so a part in memory is a layout that broke them.
+    fn part(&mut self, db: &mut Db, ty: TyId) -> Rc<Repr> {
+        match self.of(db, ty) {
+            Form::Regs(repr) => repr,
+            Form::Memory => Rc::new(refused(db, "a part of a value held in registers is held in memory")),
         }
     }
 
@@ -195,10 +233,24 @@ impl Reprs {
                 }
                 words
             }
-            _ => {
-                let (fields, _) = types::fields(db, ty).expect("a `Fields` layout belongs to a type with fields");
-                fields.into_iter().map(|field| self.of(db, field)).collect()
-            }
+            _ => match types::fields(db, ty) {
+                Some((fields, _)) => fields.into_iter().map(|field| self.part(db, field)).collect(),
+                // `layout` gives a `Fields` layout only to a reference to an
+                // unsized type and to a type with fields.
+                None => vec![Rc::new(refused(
+                    db,
+                    "a `Fields` layout belongs to a type with no fields",
+                ))],
+            },
         }
     }
+}
+
+/// The representation given for a layout that breaks the rules it is made
+/// by: the break is kept as an internal error, which stops the compile, and
+/// the representation with no registers stands in for the code that
+/// follows, which is never written (as `layout::refused` does).
+fn refused(db: &mut Db, what: &'static str) -> Repr {
+    let _ = db.internal_error(crate::diagnostics::Diagnostic::internal(None, what));
+    Repr::Zero
 }

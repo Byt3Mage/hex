@@ -29,7 +29,7 @@ pub enum Helper {
 }
 
 /// The words a helper takes and returns.
-pub fn words(helper: Helper) -> (u32, u32) {
+pub fn words(helper: Helper) -> (u8, u8) {
     match helper {
         Helper::Alloc | Helper::AllocArray => (2, 1),
         Helper::IntToF32 { .. } => (1, 1),
@@ -38,7 +38,7 @@ pub fn words(helper: Helper) -> (u32, u32) {
 
 /// Writes `helper` as function `id`.
 pub fn generate(g: &mut Gen, id: FunctionId, helper: Helper) {
-    let start = g.module.instructions.len();
+    let start = g.code_end();
     let mut asm = Asm::new(start);
     let nreg = match helper {
         Helper::Alloc => alloc::alloc(g, &mut asm, false),
@@ -52,28 +52,32 @@ pub fn generate(g: &mut Gen, id: FunctionId, helper: Helper) {
 /// Writes the thunk of a closure without captures: it passes a null
 /// environment before the arguments it was called with, then tail-calls
 /// the closure's body.
+///
+/// The arguments arrive in r0 on, after the result's address when there
+/// is one, and the body takes the same registers with the environment
+/// inserted after that address. The thunk moves each argument up by one,
+/// the last first, puts the environment in the freed register and calls
+/// the body from r0, so it needs no more registers than the body's window.
 pub fn thunk(g: &mut Gen, id: FunctionId, closure: InstanceId) {
     let body = g.function(closure);
-    let abi = g.abi(closure);
-    let start = g.module.instructions.len();
+    // A closure whose signature passes the call window is reported, and
+    // the module discarded.
+    let Some(abi) = g.abi(closure) else {
+        return g.placeholder(id);
+    };
+    let start = g.code_end();
     let mut asm = Asm::new(start);
-    // Incoming: [result address?] then the arguments after the
-    // environment. Outgoing window from `narg - 1`: [result address?],
-    // the environment, then the same arguments.
-    let incoming = (abi.narg - 1) as u8;
-    let window = incoming;
     let hidden = u8::from(abi.ret == Pass::Address);
-    if hidden == 1 {
-        asm.op(copy(window, 0));
+    // `narg` counts the environment, so the thunk's arguments end one
+    // register below it.
+    let incoming = abi.narg.saturating_sub(1);
+    for reg in (hidden..incoming).rev() {
+        asm.op(copy(reg + 1, reg));
     }
-    asm.op(loadi(window + hidden, 0));
-    for reg in hidden..incoming {
-        asm.op(copy(window + reg + 1, reg));
-    }
-    asm.op(tcall(window, u32::from(body)));
-    let nreg = u32::from(window) + abi.narg.max(abi.nret);
+    asm.op(loadi(hidden, 0));
+    asm.op(tcall(0, u32::from(body)));
     g.append(asm);
-    g.define(id, start, nreg.min(255) as u8);
+    g.define(id, start, abi.window());
 }
 
 /// Writes the function standing for the `#[syscall]` function `instance`
@@ -81,13 +85,21 @@ pub fn thunk(g: &mut Gen, id: FunctionId, closure: InstanceId) {
 /// syscall reads them, and its results are written back from r0, where
 /// the function returns them.
 pub fn syscall(g: &mut Gen, id: FunctionId, instance: InstanceId) {
-    let index = g.syscall_of(instance).expect("a syscall function");
-    let abi = g.abi(instance);
-    let (narg, nret) = (abi.narg.min(255) as u8, abi.nret.min(255) as u8);
-    let start = g.module.instructions.len();
+    // `Gen::function` queues this function only for an instance that
+    // `syscall_of` gives an entry, which it keeps.
+    let Some(index) = g.syscall_of(instance) else {
+        g.internal_error("a syscall's function value has no syscall table entry");
+        return g.placeholder(id);
+    };
+    // A signature past the call window is reported, and the module
+    // discarded.
+    let Some(abi) = g.abi(instance) else {
+        return g.placeholder(id);
+    };
+    let start = g.code_end();
     let mut asm = Asm::new(start);
-    asm.ops(&make_syscall(0, narg, nret, index));
+    asm.ops(&make_syscall(0, abi.narg, abi.nret, index));
     asm.op(ret());
     g.append(asm);
-    g.define(id, start, narg.max(nret));
+    g.define(id, start, abi.window());
 }

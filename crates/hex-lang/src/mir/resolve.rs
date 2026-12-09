@@ -96,8 +96,11 @@ pub fn trait_method(
     trait_args: List<Arg>,
     own: List<Arg>,
 ) -> Result<Resolved, Unresolved> {
-    let trait_def = db.def(method).parent.expect("a trait method belongs to its trait");
-    debug_assert_eq!(db.def(trait_def).kind, DefKind::Trait);
+    // The checker names a trait method only as a method its trait
+    // declares, by its name.
+    let Some(trait_def) = trait_of(db, method) else {
+        return Err(Unresolved::Unknown("a trait method is called that belongs to no trait"));
+    };
     if matches!(db.types.kind(self_ty), TyKind::Any(_)) {
         let args = db.types.join(trait_args, Some(Arg::Ty(self_ty)), own);
         return Ok(Resolved::Fn(intern(db, Item::Def(method), args)?));
@@ -113,7 +116,9 @@ pub fn trait_method(
             None => Ok(Resolved::Builtin),
         },
         Source::Impl { def: impl_def, subst } => {
-            let name = db.def(method).name.expect("trait methods are named");
+            let Some(name) = db.def(method).name else {
+                return Err(Unresolved::Unknown("a trait method has no name"));
+            };
             match items::child_named(db, impl_def, name, DefKind::Fn) {
                 Some(impl_method) => {
                     let impl_args = impl_args(db, impl_def, &subst)?;
@@ -138,7 +143,9 @@ pub fn trait_method(
 /// constant of that name with the impl's arguments, or the trait's default
 /// with the trait's arguments and `Self`. Every type must be concrete.
 pub fn trait_const(db: &mut Db, item: DefId, self_ty: TyId, trait_args: List<Arg>) -> Result<InstanceId, Unresolved> {
-    let trait_def = db.def(item).parent.expect("a trait constant belongs to its trait");
+    let Some(trait_def) = trait_of(db, item) else {
+        return Err(Unresolved::Unknown("a trait constant is read that belongs to no trait"));
+    };
     let found = implementation(db, trait_def, trait_args, self_ty)?;
     let Source::Impl { def: impl_def, subst } = found.source else {
         // The compiler's own implementations, and the `any(..)` that
@@ -148,7 +155,9 @@ pub fn trait_const(db: &mut Db, item: DefId, self_ty: TyId, trait_args: List<Arg
             "an associated constant has no impl to take it from",
         ));
     };
-    let name = db.def(item).name.expect("trait constants are named");
+    let Some(name) = db.def(item).name else {
+        return Err(Unresolved::Unknown("a trait constant has no name"));
+    };
     match items::child_named(db, impl_def, name, DefKind::Const) {
         Some(given) => {
             let args = impl_args(db, impl_def, &subst)?;
@@ -160,6 +169,13 @@ pub fn trait_const(db: &mut Db, item: DefId, self_ty: TyId, trait_args: List<Arg
             intern(db, Item::Def(item), args)
         }
     }
+}
+
+/// The trait that declares `item`, when a trait does.
+fn trait_of(db: &Db, item: DefId) -> Option<DefId> {
+    db.def(item)
+        .parent
+        .filter(|&parent| db.def(parent).kind == DefKind::Trait)
 }
 
 /// The one implementation of `trait_def` with `trait_args` for the
@@ -193,16 +209,6 @@ fn impl_args(db: &mut Db, impl_def: DefId, subst: &Subst) -> Result<List<Arg>, U
 fn intern(db: &mut Db, item: Item, args: List<Arg>) -> Result<InstanceId, Unresolved> {
     let instance = Instance::new(db, item, args)?;
     Ok(db.instances.intern(instance))
-}
-
-/// The function in `core` marked `#[intrinsic]` with `which`; each
-/// intrinsic names exactly one.
-pub fn intrinsic_fn(db: &mut Db, which: Intrinsic) -> DefId {
-    let core = db.core_package();
-    let defs = db.package_items(core).defs.clone();
-    defs.into_iter()
-        .find(|&def| (db.def(def).kind == DefKind::Fn) && (db.fn_sig(def).attrs.intrinsic == Some(which)))
-        .expect("every intrinsic function is declared in core")
 }
 
 /// The function in `core` that implements `trait_def` for the types the

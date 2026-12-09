@@ -14,8 +14,10 @@ pub enum Trap {
     #[error("unreachable code reached")]
     Unreachable,
 
-    #[error("aborted with code {0}")]
-    Abort(u8),
+    /// Raised by host code, the runtime, a native or a syscall, with a
+    /// code of its own; what it means is the host's to say.
+    #[error("host trap with code {0}")]
+    Host(u8),
 
     #[error("uncaught throw of {0}")]
     UncaughtThrow(word),

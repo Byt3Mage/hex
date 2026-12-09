@@ -27,6 +27,9 @@ const FIELD_C: Instruction = FIELD_B + REG_BITS;
 const BX_BITS: Instruction = INST_BITS - FIELD_B;
 const BX_MASK: Instruction = (1 << BX_BITS) - 1;
 
+/// The most cases a `JTABLE` holds: its count sits in the `bx` field.
+pub const JTABLE_MAX: usize = BX_MASK as usize;
+
 // Remaining bits after opcode (for Ax format)
 const AX_BITS: Instruction = INST_BITS - CODE_BITS;
 const AX_MASK: Instruction = (1 << AX_BITS) - 1;
@@ -132,6 +135,13 @@ impl Imm8 {
     #[inline(always)]
     pub const fn from_int(word: i64) -> Option<Self> {
         if (word >= -128) && (word <= 127) { Some(Self((word + IMM8_BIAS) as u8)) } else { None }
+    }
+
+    /// Construct from a signed byte, which always fits.
+    #[inline(always)]
+    pub const fn from_i8(byte: i8) -> Self {
+        // -128..=127 biased by 128 is 0..=255.
+        Self(((byte as i16) + (IMM8_BIAS as i16)) as u8)
     }
 
     /// Try to fit an unsigned constant. Only 0..=127 succeed

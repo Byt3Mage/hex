@@ -4,8 +4,8 @@
 
 use hex_link::{Image, LinkError};
 use hex_runtime::{
-    Config, Error, HexFn, Output, Runtime, finalizer_fn,
-    library::{Binder, Builder, Context, Libraries, Library, Memory, Owned, Reply, Resource, ResourceRef, Source},
+    Config, Error, HexFn, Run, Runtime, State, finalizer_fn, hex_try,
+    library::{Binder, Builder, Context, Libraries, Library, Memory, Outcome, Owned, Resource, ResourceRef, Source},
     native_fn, syscall_fn,
     types::{HexList, HexString, HexType, Ref, RefMut, Slice, Str},
 };
@@ -83,83 +83,85 @@ struct World {
     log: Vec<String>,
 }
 
-impl Output for World {}
+impl State for World {
+    type Suspend = !;
+}
 
-fn spawn(cx: &mut Context<World>, at: Vec2) -> Result<i64, Trap> {
+fn spawn(cx: &mut Context<World>, at: Vec2) -> Outcome<i64> {
     cx.state.spawned.push(at);
-    Ok(cx.state.spawned.len() as i64)
+    Outcome::Continue(cx.state.spawned.len() as i64)
 }
 
-fn log(cx: &mut Context<World>, msg: Str) -> Result<(), Trap> {
-    let text = cx.str(msg)?.to_string();
+fn log(cx: &mut Context<World>, msg: Str) -> Outcome<()> {
+    let text = hex_try!(cx.str(msg)).to_string();
     cx.state.log.push(text);
-    Ok(())
+    Outcome::Continue(())
 }
 
-fn named(cx: &mut Context<World>, n: i64) -> Result<HexString, Trap> {
-    cx.new_string(&format!("enemy {n} {}", "x".repeat(200)), ())
+fn named(cx: &mut Context<World>, n: i64) -> Outcome<HexString> {
+    cx.new_string(&format!("enemy {n} {}", "x".repeat(200)), ()).into()
 }
 
-fn grow(_: &mut Context<World>, b: Big) -> Result<Big, Trap> {
-    Ok(Big { a: b.a.map(|v| v * 2) })
+fn grow(_: &mut Context<World>, b: Big) -> Outcome<Big> {
+    Outcome::Continue(Big { a: b.a.map(|v| v * 2) })
 }
 
-fn hurt(cx: &mut Context<World>, p: RefMut<Player>, by: i64) -> Result<(), Trap> {
-    let mut player = cx.read(p)?;
+fn hurt(cx: &mut Context<World>, p: RefMut<Player>, by: i64) -> Outcome<()> {
+    let mut player = hex_try!(cx.read(p));
     player.hp -= by;
-    let name = format!("{}!", cx.text(player.name)?);
-    player.name = cx.new_string(&name, p)?;
-    cx.write(p, player)
+    let name = format!("{}!", hex_try!(cx.text(player.name)));
+    player.name = hex_try!(cx.new_string(&name, p));
+    cx.write(p, player).into()
 }
 
-fn numbers(cx: &mut Context<World>, n: i64) -> Result<HexList<i64>, Trap> {
+fn numbers(cx: &mut Context<World>, n: i64) -> Outcome<HexList<i64>> {
     let items: Vec<i64> = (1..=n).collect();
-    cx.new_list(&items, ())
+    cx.new_list(&items, ()).into()
 }
 
 /// Allocates a string, then enough garbage to fill the heap several times
 /// over, keeping only the first string.
-fn kept(cx: &mut Context<World>, n: i64) -> Result<HexString, Trap> {
-    let first = cx.new_string("keep me", ())?;
+fn kept(cx: &mut Context<World>, n: i64) -> Outcome<HexString> {
+    let first = hex_try!(cx.new_string("keep me", ()));
     for _ in 0..n {
-        cx.new_string(&"y".repeat(1000), first)?;
+        hex_try!(cx.new_string(&"y".repeat(1000), first));
     }
-    Ok(first)
+    Outcome::Continue(first)
 }
 
 /// The sum of `xs`, read in order, and the last element of `v`, read by
 /// index.
-fn total(cx: &mut Context<World>, xs: Slice<i64>, v: Ref<HexList<i64>>) -> Result<i64, Trap> {
+fn total(cx: &mut Context<World>, xs: Slice<i64>, v: Ref<HexList<i64>>) -> Outcome<i64> {
     let mut sum = 0;
-    for x in cx.iter(xs)? {
-        sum += x?;
+    for x in hex_try!(cx.iter(xs)) {
+        sum += hex_try!(x);
     }
-    let v = cx.read(v)?;
-    Ok(sum + cx.get(v, v.len() - 1)?)
+    let v = hex_try!(cx.read(v));
+    Outcome::Continue(sum + hex_try!(cx.get(v, v.len() - 1)))
 }
 
 /// `kept` as a native, which collects the same way.
-fn held(mem: &mut Memory, n: i64) -> Result<HexString, Trap> {
-    let first = mem.new_string("keep me", ())?;
+fn held(mem: &mut Memory, n: i64) -> Outcome<HexString> {
+    let first = hex_try!(mem.new_string("keep me", ()));
     for _ in 0..n {
-        mem.new_string(&"y".repeat(1000), first)?;
+        hex_try!(mem.new_string(&"y".repeat(1000), first));
     }
-    Ok(first)
+    Outcome::Continue(first)
 }
 
-fn length(_: &mut Memory, v: Vec2) -> Result<f32, Trap> {
-    Ok(((v.x * v.x) + (v.y * v.y)).sqrt())
+fn length(_: &mut Memory, v: Vec2) -> Outcome<f32> {
+    Outcome::Continue(((v.x * v.x) + (v.y * v.y)).sqrt())
 }
 
 /// The eight arguments, as the digits of one number.
 #[allow(clippy::too_many_arguments)]
-fn eight(_: &mut Memory, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> Result<i64, Trap> {
-    Ok([a, b, c, d, e, f, g, h].iter().fold(0, |n, digit| (n * 10) + digit))
+fn eight(_: &mut Memory, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> Outcome<i64> {
+    Outcome::Continue([a, b, c, d, e, f, g, h].iter().fold(0, |n, digit| (n * 10) + digit))
 }
 
 /// Ends the run with the language trap `code`.
-fn fail(_: &mut Context<World>, code: i64) -> Result<i64, Trap> {
-    Err(Trap::UncaughtThrow(code as u64))
+fn fail(_: &mut Context<World>, code: i64) -> Outcome<i64> {
+    Outcome::Trap(Trap::UncaughtThrow(code as u64))
 }
 
 /// A type that no function of the library takes or gives, so the library
@@ -171,14 +173,14 @@ struct Stray {
 }
 
 /// Allocates a `Stray`, which the runtime cannot describe.
-fn stray(mem: &mut Memory) -> Result<i64, Trap> {
-    mem.alloc(Stray { x: 1 }, ())?;
-    Ok(0)
+fn stray(mem: &mut Memory) -> Outcome<i64> {
+    hex_try!(mem.alloc(Stray { x: 1 }, ()));
+    Outcome::Continue(0)
 }
 
 /// A string larger than the whole 1 MiB heap.
-fn huge(mem: &mut Memory) -> Result<HexString, Trap> {
-    mem.new_string(&"z".repeat(2 << 20), ())
+fn huge(mem: &mut Memory) -> Outcome<HexString> {
+    mem.new_string(&"z".repeat(2 << 20), ()).into()
 }
 
 /// The library `game`: the package `GAME`, and the syscalls and natives it
@@ -211,7 +213,7 @@ impl Library<World> for Game {
 
 /// Compiles the packages `files` with the packages of `libraries` added,
 /// or panics with the diagnostics.
-fn compiled<S>(files: &[(&str, &str)], libraries: &Libraries<S>) -> Image {
+fn compiled<S: State>(files: &[(&str, &str)], libraries: &Libraries<S>) -> Image {
     let mut db = database(files);
     for package in libraries.packages() {
         db.add_library(package.name, package.files)
@@ -249,21 +251,26 @@ fn hexlang_calls_rust_and_rust_calls_hexlang() {
         let step: HexFn<(Vec2, f32), Vec2> = rt.function("game", "step").expect("`step` takes a Vec2 and an f32");
         let p = rt
             .call(&mut world, step, (Vec2 { x: 1.0, y: 2.0 }, 0.5))
-            .expect("`step` runs");
+            .expect("`step` runs")
+            .value();
         assert_eq!(p, Vec2 { x: 1.5, y: 3.0 });
         assert_eq!(world.spawned, vec![Vec2 { x: 1.0, y: 2.0 }]);
         assert_eq!(world.log, vec!["step".to_string()]);
 
         let len: HexFn<Vec2, f32> = rt.function("game", "len").expect("`len` takes a Vec2");
         assert_eq!(
-            rt.call(&mut world, len, Vec2 { x: 3.0, y: 4.0 }).expect("`len` runs"),
+            rt.call(&mut world, len, Vec2 { x: 3.0, y: 4.0 })
+                .expect("`len` runs")
+                .value(),
             5.0
         );
 
         // A syscall as a function value makes the same syscall.
         let by_value: HexFn<(), i64> = rt.function("game", "spawned_by_value").expect("`spawned_by_value`");
         assert_eq!(
-            rt.call(&mut world, by_value, ()).expect("`spawned_by_value` runs"),
+            rt.call(&mut world, by_value, ())
+                .expect("`spawned_by_value` runs")
+                .value(),
             2 + 3
         );
     });
@@ -275,7 +282,10 @@ fn natives_take_eight_arguments_and_may_end_the_run() {
     with_runtime(|rt| {
         let mut world = World::default();
         let eights: HexFn<(), i64> = rt.function("game", "eights").expect("`eights`");
-        assert_eq!(rt.call(&mut world, eights, ()).expect("`eights` runs"), 12345678);
+        assert_eq!(
+            rt.call(&mut world, eights, ()).expect("`eights` runs").value(),
+            12345678
+        );
         // A trap a handler returns ends the run with it, a language code
         // included.
         let fails: HexFn<i64, i64> = rt.function("game", "fails").expect("`fails`");
@@ -291,11 +301,11 @@ fn natives_take_eight_arguments_and_may_end_the_run() {
 fn natives_that_cannot_allocate_trap() {
     with_runtime(|rt| {
         let mut world = World::default();
-        // A type no library describes is abort 3.
+        // A type no library describes is host trap 3.
         let strays: HexFn<(), i64> = rt.function("game", "strays").expect("`strays`");
         assert!(matches!(
             rt.call(&mut world, strays, ()),
-            Err(Error::Trapped(Trap::Abort(3)))
+            Err(Error::Trapped(Trap::Host(3)))
         ));
         // A heap still full after collecting is code 5, as in compiled
         // code.
@@ -312,10 +322,13 @@ fn values_wider_than_registers_pass_in_memory() {
     with_runtime(|rt| {
         let mut world = World::default();
         let bigs: HexFn<i64, i64> = rt.function("game", "bigs").expect("`bigs`");
-        assert_eq!(rt.call(&mut world, bigs, 21).expect("`bigs` runs"), 42);
+        assert_eq!(rt.call(&mut world, bigs, 21).expect("`bigs` runs").value(), 42);
 
         let wide: HexFn<Big, Big> = rt.function("game", "wide").expect("`wide`");
-        let b = rt.call(&mut world, wide, Big { a: [7; 10] }).expect("`wide` runs");
+        let b = rt
+            .call(&mut world, wide, Big { a: [7; 10] })
+            .expect("`wide` runs")
+            .value();
         assert_eq!(b, Big { a: [8; 10] });
     });
 }
@@ -326,18 +339,21 @@ fn syscalls_read_write_and_allocate() {
     with_runtime(|rt| {
         let mut world = World::default();
         let fight: HexFn<(), i64> = rt.function("game", "fight").expect("`fight`");
-        assert_eq!(rt.call(&mut world, fight, ()).expect("`fight` runs"), 7);
+        assert_eq!(rt.call(&mut world, fight, ()).expect("`fight` runs").value(), 7);
 
         let sum: HexFn<i64, i64> = rt.function("game", "sum").expect("`sum`");
-        assert_eq!(rt.call(&mut world, sum, 100).expect("`sum` runs"), 5050);
+        assert_eq!(rt.call(&mut world, sum, 100).expect("`sum` runs").value(), 5050);
 
         let totals: HexFn<(), i64> = rt.function("game", "totals").expect("`totals`");
-        assert_eq!(rt.call(&mut world, totals, ()).expect("`totals` runs"), 26);
+        assert_eq!(rt.call(&mut world, totals, ()).expect("`totals` runs").value(), 26);
 
         // 5000 strings of over 200 bytes are far more than 1 MiB holds.
         let names: HexFn<i64, i64> = rt.function("game", "names").expect("`names`");
         let expected: i64 = (0..5000).map(|n| format!("enemy {n} ").len() as i64 + 200).sum();
-        assert_eq!(rt.call(&mut world, names, 5000).expect("`names` runs"), expected);
+        assert_eq!(
+            rt.call(&mut world, names, 5000).expect("`names` runs").value(),
+            expected
+        );
     });
 }
 
@@ -350,9 +366,9 @@ fn allocation_keeps_what_it_is_told_to() {
         // times inside one syscall, and then one native call, so each
         // collects there.
         let keeps: HexFn<i64, bool> = rt.function("game", "keeps").expect("`keeps`");
-        assert!(rt.call(&mut world, keeps, 3000).expect("`keeps` runs"));
+        assert!(rt.call(&mut world, keeps, 3000).expect("`keeps` runs").value());
         let holds: HexFn<i64, bool> = rt.function("game", "holds").expect("`holds`");
-        assert!(rt.call(&mut world, holds, 3000).expect("`holds` runs"));
+        assert!(rt.call(&mut world, holds, 3000).expect("`holds` runs").value());
     });
 }
 
@@ -369,11 +385,11 @@ fn types_are_checked_at_both_ends() {
     // `game::spawn` is declared in Hexlang as taking a `Vec2`, and supplied
     // here taking an int; `game::length` is declared returning an `f32`, and
     // supplied returning an int. Every other function matches.
-    fn bad_spawn(_: &mut Context<World>, _: i64) -> Result<i64, Trap> {
-        Ok(0)
+    fn bad_spawn(_: &mut Context<World>, _: i64) -> Outcome<i64> {
+        Outcome::Continue(0)
     }
-    fn bad_length(_: &mut Memory, _: Vec2) -> Result<i64, Trap> {
-        Ok(0)
+    fn bad_length(_: &mut Memory, _: Vec2) -> Outcome<i64> {
+        Outcome::Continue(0)
     }
     /// `Game`'s bindings, with `game::spawn` or `game::length` swapped for a
     /// bad one.
@@ -443,7 +459,7 @@ fn types_are_checked_at_both_ends() {
     );
     // Without the library, its natives and syscalls are not found.
     assert!(matches!(
-        program.link(&Libraries::<World>::default()),
+        program.link(&Libraries::<World>::runtime().expect("the runtime's own functions install")),
         Err(LinkError::NotProvided { .. })
     ));
 }
@@ -465,7 +481,9 @@ struct Counter;
 /// The counter library's state: the count.
 struct Count(i64);
 
-impl Output for Count {}
+impl State for Count {
+    type Suspend = u64;
+}
 
 impl Library<Count> for Counter {
     const PACKAGE: Source = Source { name: "counter", files: COUNTER_FILES };
@@ -476,13 +494,13 @@ impl Library<Count> for Counter {
     }
 }
 
-fn add_to(cx: &mut Context<Count>, n: i64) -> Result<i64, Trap> {
+fn add_to(cx: &mut Context<Count>, n: i64) -> Outcome<i64, u64> {
     cx.state.0 += n;
-    Ok(cx.state.0)
+    Outcome::Continue(cx.state.0)
 }
 
-fn wait(cx: &mut Context<Count>) -> Result<Reply<i64>, Trap> {
-    Ok(Reply::Suspend(cx.state.0 as u64))
+fn wait(cx: &mut Context<Count>) -> Outcome<i64, u64> {
+    Outcome::Suspend(cx.state.0 as u64)
 }
 
 // rule: 12.3.9
@@ -493,7 +511,8 @@ fn a_librarys_package_is_named_by_every_package() {
         .build()
         .expect("the paths are the library's");
     let app = "use counter::{add, twice, wait};
-        pub fn run(): int { let a = twice(5); let b = wait(); a + b + add(1) }";
+        pub fn run(): int { let a = twice(5); let b = wait(); a + b + add(1) }
+        pub fn other(): int { 0 }";
     let image = compiled(&[("app", app)], &libraries);
     let program = image.program();
     let set = program.link(&libraries).expect("the program links");
@@ -504,9 +523,16 @@ fn a_librarys_package_is_named_by_every_package() {
     // `twice(5)` leaves the count at 10, then `wait` suspends with it, and
     // the run goes on with 100 for it: 10 + 100 + 11.
     let mut count = Count(0);
-    assert!(matches!(runtime.call(&mut count, run, ()), Err(Error::Suspended(10))));
-    runtime.resume(&mut count, 100i64).expect("the run resumes");
-    assert_eq!(runtime.result(run).expect("the run finished"), 121);
+    assert!(matches!(runtime.call(&mut count, run, ()), Ok(Run::Suspended(10))));
+    // Only the suspended call resumes, and only with its syscall's type.
+    let other: HexFn<(), i64> = runtime.function("app", "other").expect("`other`");
+    assert!(matches!(
+        runtime.resume(&mut count, other, 100i64),
+        Err(Error::NotSuspended)
+    ));
+    assert!(matches!(runtime.resume(&mut count, run, true), Err(Error::ResumeType)));
+    let finished = runtime.resume(&mut count, run, 100i64).expect("the run resumes");
+    assert!(matches!(finished, Run::Finished(121)));
     assert_eq!(count.0, 11);
 }
 
@@ -591,7 +617,9 @@ struct Files {
     finalized: usize,
 }
 
-impl Output for Files {}
+impl State for Files {
+    type Suspend = !;
+}
 
 impl Files {
     /// Releases the handle `fd` owns, which must be open.
@@ -602,22 +630,22 @@ impl Files {
     }
 }
 
-fn open(cx: &mut Context<Files>, id: i64, cost: i64) -> Result<ResourceRef<Fd>, Trap> {
+fn open(cx: &mut Context<Files>, id: i64, cost: i64) -> Outcome<ResourceRef<Fd>> {
     cx.state.open.insert(id);
-    cx.alloc_resource(Fd { id }, cost as u64, ())
+    cx.alloc_resource(Fd { id }, cost as u64, ()).into()
 }
 
-fn id(mem: &mut Memory, h: ResourceRef<Fd>) -> Result<Option<i64>, Trap> {
-    Ok(mem.resource(h)?.map(|fd| fd.id))
+fn id(mem: &mut Memory, h: ResourceRef<Fd>) -> Outcome<Option<i64>> {
+    Outcome::Continue(hex_try!(mem.resource(h)).map(|fd| fd.id))
 }
 
-fn close(cx: &mut Context<Files>, h: ResourceRef<Fd>) -> Result<bool, Trap> {
-    match cx.take_resource(h)? {
+fn close(cx: &mut Context<Files>, h: ResourceRef<Fd>) -> Outcome<bool> {
+    match hex_try!(cx.take_resource(h)) {
         Some(fd) => {
             cx.state.release(fd);
-            Ok(true)
+            Outcome::Continue(true)
         }
-        None => Ok(false),
+        None => Outcome::Continue(false),
     }
 }
 
@@ -662,18 +690,19 @@ fn resources_are_released_once() {
 
     // A closed handle reads as closed through every reference.
     let ids: HexFn<(), i64> = runtime.function("files", "ids").expect("`ids`");
-    runtime.call(&mut files, ids, ()).expect("`ids` runs");
-    assert_eq!(runtime.result(ids).expect("`ids` finished"), -71);
+    assert_eq!(runtime.call(&mut files, ids, ()).expect("`ids` runs").value(), -71);
     let shown: HexFn<(), bool> = runtime.function("files", "shown").expect("`shown`");
-    runtime.call(&mut files, shown, ()).expect("`shown` runs");
-    assert!(runtime.result(shown).expect("`shown` finished"));
+    assert!(runtime.call(&mut files, shown, ()).expect("`shown` runs").value());
 
     let churn: HexFn<i64, i64> = runtime.function("files", "churn").expect("`churn`");
     let n = 20_000;
-    runtime.call(&mut files, churn, n).expect("`churn` runs");
+    runtime.call(&mut files, churn, n).expect("`churn` runs").value();
     let garbage: HexFn<i64, i64> = runtime.function("files", "garbage").expect("`garbage`");
     for _ in 0..5 {
-        runtime.call(&mut files, garbage, 50_000).expect("`garbage` runs");
+        runtime
+            .call(&mut files, garbage, 50_000)
+            .expect("`garbage` runs")
+            .value();
     }
     // Every even handle was released by `close`, once, though closed twice.
     for id in (0..n).step_by(2) {
@@ -723,13 +752,17 @@ fn resource_cost_paces_collection() {
 
     // Cheap handles leave the heap far below its threshold: none is found
     // dead.
-    runtime.call(&mut files, quiet, (0, 5_000, 1)).expect("`quiet` runs");
+    runtime
+        .call(&mut files, quiet, (0, 5_000, 1))
+        .expect("`quiet` runs")
+        .value();
     assert_eq!(files.finalized, 0);
     // Costly ones ask for cycles that find most of them dead, and the cheap
     // ones with them.
     runtime
         .call(&mut files, quiet, (5_000, 5_000, 1 << 16))
-        .expect("`quiet` runs");
+        .expect("`quiet` runs")
+        .value();
     let costly = (5_000..10_000).filter(|id| !files.open.contains(id)).count();
     assert!(costly > 3_500, "only {costly} costly handles were finalized");
 }
@@ -865,7 +898,9 @@ struct Gpu {
     released: Vec<i64>,
 }
 
-impl Output for Gpu {}
+impl State for Gpu {
+    type Suspend = !;
+}
 
 impl Gpu {
     /// Releases the device `id`, which must hold no texture.
@@ -879,22 +914,22 @@ impl Gpu {
     }
 }
 
-fn device(cx: &mut Context<Gpu>, id: i64) -> Result<ResourceRef<DeviceId>, Trap> {
+fn device(cx: &mut Context<Gpu>, id: i64) -> Outcome<ResourceRef<DeviceId>> {
     cx.state.devices.insert(id, 0);
-    cx.alloc_resource(DeviceId { id }, 1, ())
+    cx.alloc_resource(DeviceId { id }, 1, ()).into()
 }
 
-fn texture(cx: &mut Context<Gpu>, d: ResourceRef<DeviceId>, id: i64) -> Result<ResourceRef<TextureId>, Trap> {
-    let device = cx.resource(d)?.expect("the device is open").id;
+fn texture(cx: &mut Context<Gpu>, d: ResourceRef<DeviceId>, id: i64) -> Outcome<ResourceRef<TextureId>> {
+    let device = hex_try!(cx.resource(d)).expect("the device is open").id;
     *cx.state.devices.get_mut(&device).expect("the device is on the host") += 1;
     cx.state.textures.insert(id);
-    cx.alloc_resource(TextureId { id, device }, 1, ())
+    cx.alloc_resource(TextureId { id, device }, 1, ()).into()
 }
 
-fn upload(cx: &mut Context<Gpu>, t: ResourceRef<TextureId>) -> Result<i64, Trap> {
-    let texture = cx.resource(t)?.expect("the texture is open").id;
+fn upload(cx: &mut Context<Gpu>, t: ResourceRef<TextureId>) -> Outcome<i64> {
+    let texture = hex_try!(cx.resource(t)).expect("the texture is open").id;
     cx.state.pending.insert(texture);
-    Ok(1)
+    Outcome::Continue(1)
 }
 
 /// A texture's finalizer: it cancels the texture's upload, if one is in
@@ -961,14 +996,18 @@ fn finalizers_cancel_pending_work_and_keep_host_dependencies() {
     let mut gpu = Gpu::default();
     let scene: HexFn<(i64, i64), i64> = runtime.function("gpu", "scene").expect("`scene`");
     let (devices, each) = (40, 25);
-    let started = runtime.call(&mut gpu, scene, (devices, each)).expect("`scene` runs");
+    let started = runtime
+        .call(&mut gpu, scene, (devices, each))
+        .expect("`scene` runs")
+        .value();
     assert_eq!(started, devices * each);
     // Devices found dead while their textures live are released by their
     // last texture's finalizer.
     let outlive: HexFn<(i64, i64), i64> = runtime.function("gpu", "outlive").expect("`outlive`");
     runtime
         .call(&mut gpu, outlive, (devices, each))
-        .expect("`outlive` runs");
+        .expect("`outlive` runs")
+        .value();
     assert!(gpu.finalized_first > 0, "no device was found dead before its textures");
     // Collecting during the run finalizes devices and textures in either
     // order; shutting down finalizes the rest.

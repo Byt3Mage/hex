@@ -51,13 +51,15 @@ pub enum IntrinsicOp {
 /// How many words of a reference of type `ty` `@same` compares, which the
 /// interpreter and the back ends agree on (spec 7.7.17): two for a slice or
 /// `str`, its address and its length, and one otherwise, the address alone
-/// even for a trait object, whose second word is its vtable.
-pub fn same_words(db: &Db, ty: TyId) -> usize {
-    let TyKind::Ref { to, .. } = db.types.kind(ty) else { unreachable!("`@same` takes references") };
-    match db.types.kind(to) {
+/// even for a trait object, whose second word is its vtable. `None` for a
+/// type that is no reference, which `@same` never takes: the verifier
+/// checks its arguments of every body (`mir::verify`).
+pub fn same_words(db: &Db, ty: TyId) -> Option<usize> {
+    let TyKind::Ref { to, .. } = db.types.kind(ty) else { return None };
+    Some(match db.types.kind(to) {
         TyKind::Slice(_) | TyKind::Prim(Prim::Str) => 2,
         _ => 1,
-    }
+    })
 }
 
 /// What a call of `which` lowers to. The match names every intrinsic, so

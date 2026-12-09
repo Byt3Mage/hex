@@ -79,7 +79,8 @@ fn a_library_file_links_as_built() {
     );
     assert_eq!(file.files, [("util.hxl".to_string(), UTIL.to_string())]);
     // Written and read back, it is the same file.
-    let file = LibraryFile::decode(&file.encode()).expect("the file reads back");
+    let bytes = file.encode().expect("the file encodes");
+    let file = LibraryFile::decode(&bytes).expect("the file reads back");
 
     let (mut db, util) = with_library(MATH, &file);
     assert!(library::fits(&mut db, util, &file));

@@ -314,6 +314,12 @@ impl Db {
             let what = "core's reflection types disagree with the compiler's tables";
             return Err(vec![Diagnostic::internal_detail(None, what, problem)]);
         }
+        // Lowering writes the methods of the traits the compiler implements
+        // by these tables; `core` must declare no other.
+        if let Err(problem) = crate::mir::builtins::validate(&mut db) {
+            let what = "core's built-in traits disagree with the compiler's tables";
+            return Err(vec![Diagnostic::internal_detail(None, what, problem)]);
+        }
         Ok(db)
     }
 

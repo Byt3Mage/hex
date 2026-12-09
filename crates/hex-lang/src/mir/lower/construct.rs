@@ -15,26 +15,44 @@ use crate::{
         operand::{Const, Operand},
         place::Place,
         stmt::Rvalue,
+        types,
     },
     sema::{
-        items::AdtKind,
         thir::{ClosureIndex, FieldInit, TExprId},
-        ty::{Field, TyId, TyKind},
+        ty::{TyId, TyKind},
     },
 };
 
 impl Lowerer<'_> {
     /// A struct or tuple of type `ty` from its fields, given in source
     /// order.
+    /// The checker gives every field of a struct literal exactly once, by
+    /// its position, or reports the literal (which then is not lowered,
+    /// `lower::mir_body`); a literal that does not keeps the body from
+    /// running.
     pub(super) fn struct_into(&mut self, dest: &Place, ty: TyId, fields: &[FieldInit]) {
-        let mut values: Vec<Option<Operand>> = vec![None; fields.len()];
+        let count = match types::fields(self.db, ty) {
+            Some((declared, false)) => declared.len(),
+            _ => 0,
+        };
+        let mut values: Vec<Option<Operand>> = vec![None; count];
+        let mut given = Vec::with_capacity(fields.len());
+        let mut fits = true;
         for field in fields {
-            values[field.index as usize] = Some(self.fresh_operand(field.value));
+            let value = self.fresh_operand(field.value);
+            given.push(value.clone());
+            match values.get_mut(field.index as usize) {
+                Some(slot @ None) => *slot = Some(value),
+                _ => fits = false,
+            }
         }
-        let values = values
-            .into_iter()
-            .map(|value| value.expect("a struct literal gives every field"));
-        self.b.assign(*dest, Rvalue::Aggregate(ty, values.collect()));
+        match values.into_iter().collect::<Option<Box<[Operand]>>>() {
+            Some(values) if fits => self.b.assign(*dest, Rvalue::Aggregate(ty, values)),
+            _ => {
+                self.malformed("a struct literal does not give each field once");
+                self.abstract_into(dest, given);
+            }
+        }
     }
 
     /// Variant `index` of the union type `ty`, with its payload, or `void`.
@@ -58,18 +76,6 @@ impl Lowerer<'_> {
         self.read(temp, ty)
     }
 
-    /// The fields of a struct or union type, by name or position.
-    pub(super) fn field_names(&mut self, ty: TyId) -> Vec<Field> {
-        match self.db.types.kind(ty) {
-            TyKind::Named { def, .. } => match &self.db.adt(def).kind {
-                AdtKind::Struct(fields) | AdtKind::Union(fields) => fields.iter().map(|&(name, _)| name).collect(),
-                AdtKind::Enum { .. } => Vec::new(),
-            },
-            TyKind::Record { fields, .. } => self.db.types.list(fields).iter().map(|&(name, _)| name).collect(),
-            _ => Vec::new(),
-        }
-    }
-
     /// `[a, b, c]`, of type `ty`.
     pub(super) fn array_into(&mut self, dest: &Place, ty: TyId, elems: &[TExprId]) {
         let values: Vec<Operand> = elems.iter().map(|&elem| self.fresh_operand(elem)).collect();
@@ -78,8 +84,12 @@ impl Lowerer<'_> {
 
     /// `[value; n]`, of type `ty`. Only an instance knows `n` as a number.
     pub(super) fn repeat_into(&mut self, dest: &Place, ty: TyId, elem: TExprId) {
-        let TyKind::Array(_, len) = self.db.types.kind(ty) else { unreachable!("`[x; n]` is an array") };
         let value = self.operand(elem);
+        // The checker gives `[x; n]` an array type.
+        let TyKind::Array(_, len) = self.db.types.kind(ty) else {
+            self.malformed("`[x; n]` is not an array");
+            return self.abstract_into(dest, vec![value]);
+        };
         match self.length(len) {
             Some(count) => self.b.assign(*dest, Rvalue::Repeat(value, count)),
             None => self.abstract_into(dest, vec![value]),

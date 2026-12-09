@@ -43,9 +43,8 @@ use crate::fx::{HashMap, HashSet};
 
 use super::{
     instance::{self, Instance, InstanceId, Item},
-    operand::Operand,
     place::Base,
-    stmt::{Callee, Rvalue, Stmt},
+    stmt::{Rvalue, Stmt},
     types,
     vtable::{self, Vtable, Word},
 };
@@ -108,9 +107,11 @@ pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
         // is not collected: it never runs. One that holds an error is walked
         // for its uses alone, so a use that made a broken instance is shown;
         // the error stops the compile before code is generated.
-        let body = match db.checked_body(id) {
-            Ok(body) => body,
-            Err(Unchecked { erroneous: Some(body), .. }) => body,
+        // Vtables are made only for a body that passed its checks: one that
+        // holds an error never runs, and its types may not fit together.
+        let (body, verified) = match db.checked_body(id) {
+            Ok(body) => (body, true),
+            Err(Unchecked { erroneous: Some(body), .. }) => (body, false),
             Err(unchecked) => {
                 for error in unchecked.errors.iter() {
                     if !program.diagnostics.contains(error) {
@@ -121,7 +122,7 @@ pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
             }
         };
         let file = db.instances.get(id).owner().map(|def| db.def(def).file);
-        let generic = !db.instances.get(id).args.is_empty();
+        let generic = db.instances.get(id).is_generic();
         let start = if generic { starts.get(&id).copied() } else { None };
         let origin = start.and_then(|start| start.at);
         let mut found: Vec<(InstanceId, Span)> = Vec::new();
@@ -157,13 +158,19 @@ pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
                         found.push((id, span));
                     }
                 }
-                if let Rvalue::Coerce(Coercion::Ref { pointee: Pointee::ToAny, .. }, operand, any_ref) = value {
-                    let from = types::operand_ty(db, &body, operand).expect("lowered operands are valid");
-                    let (ty, any) = (pointee(db, from), pointee(db, *any_ref));
+                let Rvalue::Coerce(Coercion::Ref { pointee: Pointee::ToAny, .. }, operand, any_ref) = value else {
+                    continue;
+                };
+                // The verifier checked that this converts a reference to a
+                // reference to an `any(..)`.
+                let from = types::operand_ty(db, &body, operand);
+                if let (true, Some((ty, any))) = (verified, from.and_then(|from| pointees(db, from, *any_ref))) {
                     let mut pending = vtable::parts(db, any);
                     while let Some(part) = pending.pop() {
                         let Entry::Vacant(slot) = vtables.entry((ty, part)) else { continue };
-                        let table = vtable::vtable(db, ty, part);
+                        // `parts` and supertrait words give only what
+                        // `vtable::vtable` serves.
+                        let Some(table) = vtable::vtable(db, ty, part) else { continue };
                         for word in table.words.iter() {
                             match *word {
                                 Word::Method(method) => found.push((method, span)),
@@ -232,13 +239,15 @@ fn grows_past_limits(
     parents: &IdMap<InstanceId, InstanceId>,
     program: &mut Program,
 ) -> bool {
-    let owner = db.instances.get(id).owner();
+    // Glue has no name of its own to report; the instances it uses carry
+    // its chain on, and are measured themselves.
+    let Some(owner) = db.instances.get(id).owner() else { return false };
     let deeper = arg_depth(db, id) > (start.depth + DEPTH_LIMIT);
     if !deeper {
         let mut nested = 0;
         let mut at = id;
         while let Some(&parent) = parents.get(&at) {
-            if (owner.is_some()) && (db.instances.get(parent).owner() == owner) {
+            if db.instances.get(parent).owner() == Some(owner) {
                 nested += 1;
             }
             at = parent;
@@ -247,13 +256,13 @@ fn grows_past_limits(
             return false;
         }
     }
-    let name = owner
-        .map(|def| crate::sema::display::def_name(db, def))
-        .unwrap_or_default();
+    let name = crate::sema::display::def_name(db, owner);
     let kind = match deeper {
         true => SemaErrorKind::EndlessInstances { name, limit: DEPTH_LIMIT },
         false => SemaErrorKind::EndlessInstanceChain { name, limit: CHAIN_LIMIT },
     };
+    // A chain starts at a use in an instance that is not generic, which is
+    // never glue, so it has a file.
     let diagnostic = match start.at {
         Some((file, span)) => Diagnostic::sema(file, span, kind),
         None => Diagnostic::internal(None, "a chain of generic instances starts at no use"),
@@ -317,9 +326,13 @@ pub fn roots(db: &mut Db, package: PackageId) -> Vec<InstanceId> {
 }
 
 /// How deeply the types among the instance's arguments nest: 1 for `int`,
-/// 2 for `&int`.
+/// 2 for `&int`. Glue's argument is its type.
 fn arg_depth(db: &mut Db, id: InstanceId) -> usize {
-    let args = db.instances.get(id).args;
+    let instance = db.instances.get(id);
+    if let Item::Glue(_, ty) = instance.item {
+        return db.types.nesting(ty);
+    }
+    let args = instance.args;
     (0..args.len())
         .filter_map(|i| match db.types.at(args, i) {
             Arg::Ty(ty) => Some(db.types.nesting(ty)),
@@ -329,39 +342,23 @@ fn arg_depth(db: &mut Db, id: InstanceId) -> usize {
         .unwrap_or(0)
 }
 
-/// What a reference type points at.
-fn pointee(db: &Db, ty: TyId) -> TyId {
-    match db.types.kind(ty) {
-        TyKind::Ref { to, .. } => to,
-        _ => unreachable!("only references are converted to `&any`"),
+/// What the two reference types `from` and `to` point at, when both are
+/// references.
+fn pointees(db: &Db, from: TyId, to: TyId) -> Option<(TyId, TyId)> {
+    match (db.types.kind(from), db.types.kind(to)) {
+        (TyKind::Ref { to: from, .. }, TyKind::Ref { to, .. }) => Some((from, to)),
+        _ => None,
     }
 }
 
 /// The bases of the places an rvalue reads or borrows.
 fn operand_bases(value: &Rvalue) -> Vec<Base> {
-    let mut operands: Vec<&Operand> = Vec::new();
-    let mut bases: Vec<Base> = Vec::new();
-    match value {
-        Rvalue::Use(o) | Rvalue::Unary(_, o) | Rvalue::Cast(_, o, _) | Rvalue::Coerce(_, o, _) => operands.push(o),
-        Rvalue::Repeat(o, _) | Rvalue::Variant { payload: o, .. } => operands.push(o),
-        Rvalue::Binary(_, a, b) | Rvalue::Overflows(_, a, b) => operands.extend([a, b]),
-        Rvalue::Aggregate(_, os) | Rvalue::Intrinsic(_, os) | Rvalue::Abstract(os) => operands.extend(os.iter()),
-        Rvalue::Call(callee, os) => {
-            if let Callee::Value(o) | Callee::Dynamic { object: o, .. } = callee {
-                operands.push(o);
-            }
-            operands.extend(os.iter());
-        }
-        Rvalue::SubSlice { place, start, end, .. } => {
-            operands.extend([start, end]);
+    let mut bases: Vec<Base> = value.named_place().map(|place| place.base).into_iter().collect();
+    value.for_each_operand(|operand| {
+        if let Some(place) = operand.place() {
             bases.push(place.base);
         }
-        Rvalue::Ref { place, .. } | Rvalue::IsPresent(place) | Rvalue::VariantIndex(place) | Rvalue::Len(place) => {
-            bases.push(place.base)
-        }
-        Rvalue::Null(_) => {}
-    }
-    bases.extend(operands.into_iter().filter_map(Operand::place).map(|place| place.base));
+    });
     bases
 }
 

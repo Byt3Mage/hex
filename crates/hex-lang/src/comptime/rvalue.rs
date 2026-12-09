@@ -74,13 +74,11 @@ impl Machine<'_> {
                 let at = self.place(frame, place)?;
                 let (data, len, stride) = self.elements(at.addr, at.ty, at.meta)?;
                 let (start, end) = (word(&self.operand(frame, start)?), word(&self.operand(frame, end)?));
+                // Lowering checks the range first, as the language asks;
+                // it is checked here too, so no slice reaches past its
+                // elements. A `str` is never sliced here (`mir::verify`).
                 if (start > end) || (end > len) {
                     return self.fail(ComptimeErrorKind::Trap(Trap::OutOfBounds));
-                }
-                if matches!(self.db.types.kind(at.ty), TyKind::Prim(Prim::Str))
-                    && !(self.char_boundary(data, len, start)? && self.char_boundary(data, len, end)?)
-                {
-                    return self.fail(ComptimeErrorKind::Trap(Trap::CharBoundary));
                 }
                 Ok(self.fat(data.plus(start * stride), end - start))
             }
@@ -185,6 +183,7 @@ impl Machine<'_> {
         match coercion {
             Coercion::Never => self.fail(ComptimeErrorKind::Unreachable),
             Coercion::WrapOptional => self.optional(to, Some(&value)),
+            Coercion::Bounds => Ok(value),
             Coercion::ClosureToFn => {
                 let TyKind::Closure { id, args, .. } = self.db.types.kind(from) else { return self.verified(None) };
                 let Ok(instance) = Instance::new(self.db, Item::Closure(id), args) else {
@@ -203,7 +202,8 @@ impl Machine<'_> {
                     Pointee::Same => Ok(value),
                     Pointee::Upcast => {
                         let mut bytes = value[..8].to_vec();
-                        for route in vtable::upcast_routes(self.db, from, target) {
+                        let routes = vtable::upcast_routes(self.db, from, target);
+                        for route in self.verified(routes)? {
                             let at = self.route(&value, &route)?;
                             bytes.extend_from_slice(&at.0.to_le_bytes());
                         }
@@ -346,17 +346,6 @@ impl Machine<'_> {
         }
     }
 
-    /// Whether byte `at` of the `len` bytes of a `str` at `data` starts a
-    /// character: it is the start or the end, or not a UTF-8 continuation
-    /// byte.
-    fn char_boundary(&mut self, data: Address, len: u64, at: u64) -> Result<bool, ComptimeError> {
-        if (at == 0) || (at == len) {
-            return Ok(true);
-        }
-        let byte = self.read_word(data.plus(at), 1)?;
-        Ok((byte & 0xC0) != 0x80)
-    }
-
     /// A reference to `len` elements at `addr`: two words.
     pub(super) fn fat(&self, addr: Address, len: u64) -> Vec<u8> {
         let mut bytes = addr.0.to_le_bytes().to_vec();
@@ -382,7 +371,10 @@ impl Machine<'_> {
         if let Some(&addr) = self.vtables.get(&(ty, any)) {
             return Ok(addr);
         }
+        // `any` is a part of an `any(..)` (`vtable::parts`) or a vtable's
+        // supertrait word, which `vtable::vtable` serves.
         let table = vtable::vtable(self.db, ty, any);
+        let table = self.verified(table)?;
         let kind = ObjectKind::Vtable { ty, any, words: table.words };
         let object = self.alloc(0, kind, ObjectTy::Bytes)?;
         let addr = Address::new(object, 0);

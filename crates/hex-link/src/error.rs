@@ -14,6 +14,9 @@ pub enum LinkError {
     /// `load_shape` of one of its shapes.
     #[error("module `{module}` names a shape at {at}, where no shape is loaded")]
     MalformedSite { module: String, at: u32 },
+    /// A unit lists one shape load twice among the places linking rewrites.
+    #[error("module `{module}` lists the shape load at {at} twice")]
+    RepeatedSite { module: String, at: u32 },
     /// The units' shapes, merged, take more ids than a shape id holds.
     #[error("the program's modules need more than 65536 shapes")]
     TooManyShapes,

@@ -122,6 +122,23 @@ const BODIES: &[(&str, fn(&LangItems) -> DefId)] = &[
     ("Hash", |lang| lang.hash_builtin),
 ];
 
+/// The core traits the compiler implements for some type, by name, each
+/// once: those whose methods MIR lowering writes itself, and those that
+/// run a function of `core` (`body`).
+pub fn traits() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for name in PRIMS
+        .iter()
+        .map(|&(name, _, _)| name)
+        .chain(SHAPES.iter().map(|&(name, _)| name))
+    {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// How `prim` implements the core trait `name`, or `None` if it does not.
 pub fn prim_impl(name: &str, prim: Prim) -> Option<Rhs> {
     PRIMS

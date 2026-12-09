@@ -18,8 +18,14 @@ pub fn alloc(g: &mut Gen, asm: &mut Asm, array: bool) -> u8 {
     };
     let alloc = g.function(alloc);
     let collect = g.core_fn(g.db.lang.gc_collect);
-    let collect = g.syscall_of(collect).expect("`gc_collect` is a syscall");
-    let done = asm.label();
+    // `gc_collect` is declared `#[syscall]` in `core` (`lang`); were it
+    // not, that is kept as an internal error, which stops the compile, and
+    // entry 0 stands in.
+    let collect = g.syscall_of(collect).unwrap_or_else(|| {
+        g.internal_error("`gc_collect` is not a syscall");
+        0
+    });
+    let (done, done_at) = asm.label();
     // r2..r4: the runtime call's window; r4 also holds 0 for comparisons.
     asm.op(copy(2, 0));
     asm.op(copy(3, 1));
@@ -33,7 +39,7 @@ pub fn alloc(g: &mut Gen, asm: &mut Asm, array: bool) -> u8 {
     asm.branch(Opcode::JNE, 2, 4, done);
     asm.op(loadi(4, i64::from(Trap::OutOfMemory.code())));
     asm.op(throw(4));
-    asm.bind(done);
+    asm.bind(done_at);
     asm.op(copy(0, 2));
     asm.op(ret());
     6

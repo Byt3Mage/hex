@@ -13,10 +13,10 @@
 //! with its position as its syscode, and the resources.
 //!
 //! ```text
-//! fn read(cx: &mut Context<S>, fd: i64, buf: SliceMut<u8>) -> Result<i64, Trap>   // syscall
-//! fn length(mem: &mut Memory, v: Vec2) -> Result<f32, Trap>                         // native
+//! fn read<S: State>(cx: &mut Context<S>, fd: i64, buf: SliceMut<u8>) -> Outcome<i64, S::Suspend>  // syscall
+//! fn length(mem: &mut Memory, v: Vec2) -> Outcome<f32>                                            // native
 //!
-//! impl<S: AsMut<Files>> Library<S> for Io {
+//! impl<S: State + AsMut<Files>> Library<S> for Io {
 //!     const PACKAGE: Source = Source { name: "io", files: IO_FILES };   // io.hxl declares both
 //!     fn bind(b: &mut Binder<S>) {
 //!         b.syscall("io::read", syscall_fn!(read))        // #[syscall] pub fn read(...)
@@ -28,9 +28,18 @@
 //!
 //! A syscall's handler gets a `Context`: the embedder's state, lent for the
 //! call, and VM memory. It runs through `SYSCALL` and the runtime's
-//! dispatch, and may stop the run by returning [`Reply::Suspend`]. A native
-//! gets VM memory only, is called directly by the VM, and never suspends.
-//! Both can allocate, and collect when the heap is full.
+//! dispatch. A native gets VM memory only, is called directly by the VM,
+//! and never suspends. Both can allocate, and collect when the heap is
+//! full.
+//!
+//! Both give back an [`Outcome`], as a Hexlang function would: the value
+//! the call returns, a trap, which the program cannot recover from, or, for
+//! a syscall, a suspension with a value of the state's `Suspend` type,
+//! which stops the run until [`crate::Runtime::resume`] gives the call its
+//! result. A failure the program should handle is part of the value, as an
+//! optional or a union is in Hexlang. `hex_try!` takes the value of a step
+//! that gives a `Result<T, Trap>` or an `Outcome`, and otherwise returns
+//! its trap or suspension.
 //!
 //! Neither touches registers. The VM gives both the same `Ctx`: the
 //! register file, memory and the call window. The glue around each
@@ -63,7 +72,7 @@ pub mod shapes;
 
 use hex_link::NATIVE;
 use hex_vm::{
-    Ctx, Export, FnType, Function, HandlerSpan, NativeFn, RawModule, SyscallInfo, Syscalls, Syscode, Trap,
+    Ctx, Export, Flow, FnType, Function, HandlerSpan, NativeFn, Parts, RawModule, SyscallInfo, Syscalls, Syscode, Trap,
     abi::{self, Ty},
     word,
 };
@@ -74,83 +83,165 @@ pub use self::{
     shapes::LibraryTypes,
 };
 use crate::{
-    Output, builtins, gc,
-    types::{HexType, signature, span, span_mut},
+    State, builtins, gc,
+    types::{Bytes, BytesMut, HexType, Words, WordsMut, signature, span, span_mut},
 };
 
 /// The glue a syscall's handler is called through, with the embedder's
-/// state and the call: `Ok(Some(value))` when it suspends the run with
-/// `value`.
-pub(crate) type Handler<S> = fn(&mut S, Ctx<'_>) -> Result<Option<u64>, Trap>;
+/// state and the call.
+pub(crate) type Handler<S> = fn(&mut S, Ctx<'_>) -> Flow<<S as State>::Suspend>;
 
-/// What a syscall's handler gives back: its result, or a request to stop
-/// the run, which [`crate::Runtime::resume`] later continues with the
-/// result.
-pub enum Reply<R> {
-    Done(R),
-    Suspend(u64),
+/// What a native or a syscall gives back, as a Hexlang function would:
+/// the value the call returns, a request to stop the run, which
+/// [`crate::Runtime::resume`] later continues with the call's result, or a
+/// trap, an error the program cannot recover from. A failure the program
+/// should handle is a value, such as an optional or a union, as in
+/// Hexlang. A native never suspends: its `X` is `!`.
+#[must_use = "an outcome is what the call gives the program"]
+#[derive(Clone, Copy, Debug)]
+pub enum Outcome<T, X = !> {
+    Continue(T),
+    Suspend(X),
+    Trap(Trap),
 }
 
-/// The result of a syscall's handler: a plain value, which finishes the
-/// call, or a [`Reply`], which may suspend it. `Result` is the type the
-/// syscall gives the program either way.
-pub trait Answer {
-    type Result: HexType;
-
-    /// The value to give the program now, or the value to suspend with.
-    fn split(self) -> Result<Self::Result, u64>;
-}
-
-impl<R: HexType> Answer for R {
-    type Result = R;
-
-    fn split(self) -> Result<R, u64> {
-        Ok(self)
-    }
-}
-
-impl<R: HexType> Answer for Reply<R> {
-    type Result = R;
-
-    fn split(self) -> Result<R, u64> {
-        match self {
-            Reply::Done(result) => Ok(result),
-            Reply::Suspend(value) => Err(value),
+impl<T, X> From<Result<T, Trap>> for Outcome<T, X> {
+    fn from(result: Result<T, Trap>) -> Self {
+        match result {
+            Ok(value) => Outcome::Continue(value),
+            Err(trap) => Outcome::Trap(trap),
         }
     }
 }
 
+impl<T, X> From<Trap> for Outcome<T, X> {
+    fn from(trap: Trap) -> Self {
+        Outcome::Trap(trap)
+    }
+}
+
+/// How a call stops short of its value: a suspension or a trap, which an
+/// [`Outcome`] of any value type can carry on (`hex_try!`).
+pub enum Stop<X> {
+    Suspend(X),
+    Trap(Trap),
+}
+
+impl<T, X> From<Stop<X>> for Outcome<T, X> {
+    fn from(stop: Stop<X>) -> Self {
+        match stop {
+            Stop::Suspend(value) => Outcome::Suspend(value),
+            Stop::Trap(trap) => Outcome::Trap(trap),
+        }
+    }
+}
+
+/// A step of a handler that gives a value or stops the call: a
+/// `Result<T, Trap>`, such as `Memory`'s, or an [`Outcome`].
+pub trait Step<T, X> {
+    fn step(self) -> Result<T, Stop<X>>;
+}
+
+impl<T, X> Step<T, X> for Result<T, Trap> {
+    fn step(self) -> Result<T, Stop<X>> {
+        self.map_err(Stop::Trap)
+    }
+}
+
+impl<T, X> Step<T, X> for Outcome<T, X> {
+    fn step(self) -> Result<T, Stop<X>> {
+        match self {
+            Outcome::Continue(value) => Ok(value),
+            Outcome::Suspend(value) => Err(Stop::Suspend(value)),
+            Outcome::Trap(trap) => Err(Stop::Trap(trap)),
+        }
+    }
+}
+
+/// The value of a step of a handler returning an [`Outcome`], a
+/// `Result<T, Trap>` or an `Outcome`; when the step stops, the handler
+/// returns at once with the same suspension or trap, as `?` would.
+#[macro_export]
+macro_rules! hex_try {
+    ($step:expr) => {
+        match $crate::library::Step::step($step) {
+            Ok(value) => value,
+            Err(stop) => return $crate::library::Outcome::from(stop),
+        }
+    };
+}
+
+/// The registers a handler's window takes, counted from its types: its
+/// arguments, after the result's address when the result is passed in
+/// memory, and its result. Only ever evaluated as a constant
+/// (`SyscallHandler::WINDOW`, `NativeHandler::WINDOW`), so a window past
+/// 255 registers fails to compile; eight arguments of at most eight words
+/// each, and the result's address, come nowhere near.
+const fn window(params: &[Ty], result: &Ty) -> (u8, u8) {
+    let result = abi::words(result);
+    let mut narg: u32 = if result.is_none() { 1 } else { 0 };
+    let mut index = 0;
+    while index < params.len() {
+        narg += match abi::words(&params[index]) {
+            Some(words) => words as u32,
+            None => 1,
+        };
+        index += 1;
+    }
+    assert!(narg <= 255, "a handler's arguments take at most 255 registers");
+    let nret = match result {
+        Some(words) => words,
+        None => 0,
+    };
+    (narg as u8, nret)
+}
+
 /// A Rust function a syscall's handler can be made of: `fn(&mut
-/// Context<S>, A, B, ...) -> Result<O, Trap>`, where `O` is a value or a
-/// [`Reply`], for up to eight arguments. `Args` tells the shapes apart; it
-/// is the tuple of the argument types.
-pub trait SyscallHandler<S, Args> {
+/// Context<S>, A, B, ...) -> Outcome<R, S::Suspend>`, for up to eight
+/// arguments. `Args` tells the shapes apart; it is the tuple of the
+/// argument types.
+pub trait SyscallHandler<S: State, Args> {
     const PARAMS: &'static [Ty<'static>];
     const RESULT: &'static Ty<'static>;
     const SIG: u64 = signature(Self::PARAMS, Self::RESULT);
+    /// The registers the call's window takes for arguments and result.
+    const WINDOW: (u8, u8) = window(Self::PARAMS, Self::RESULT);
 
     /// Adds the argument and result types, and everything reachable from
     /// them, to `types`.
     fn reach(types: &mut LibraryTypes);
 
-    /// Runs the handler on the call's window: `Ok(Some(value))` when it
-    /// suspends the run with `value`, leaving the result to be given later.
-    fn invoke(self, state: &mut S, ctx: Ctx<'_>) -> Result<Option<u64>, Trap>;
+    /// Runs the handler on the call's window, writing its result there
+    /// when it continues.
+    fn invoke(self, state: &mut S, ctx: Ctx<'_>) -> Flow<S::Suspend>;
 }
 
 /// A Rust function a native can be made of: `fn(&mut Memory, A, B, ...) ->
-/// Result<R, Trap>`, for up to eight arguments.
+/// Outcome<R>`, for up to eight arguments.
 pub trait NativeHandler<Args>: Copy + 'static {
     const PARAMS: &'static [Ty<'static>];
     const RESULT: &'static Ty<'static>;
     const SIG: u64 = signature(Self::PARAMS, Self::RESULT);
+    /// The registers the call's window takes for arguments and result.
+    const WINDOW: (u8, u8) = window(Self::PARAMS, Self::RESULT);
 
     /// Adds the argument and result types, and everything reachable from
     /// them, to `types`.
     fn reach(types: &mut LibraryTypes);
 
-    fn invoke(self, ctx: Ctx<'_>) -> Result<(), Trap>;
+    fn invoke(self, ctx: Ctx<'_>) -> Flow;
 }
+
+// The glue reads a call's arguments from, and writes its result to, the
+// call's window without checking that each lies inside it: the window holds
+// exactly the registers `WINDOW` counts from the handler's own types. A
+// native's `Function` entry and a syscall's table entry carry those counts
+// (`Builder::push_native`, `Builder::push_syscall`); linking matches them,
+// with the signature tag, against the program's declarations, the VM's
+// verifier matches each `SYSCALL`'s counts with its table entry, and the VM
+// makes the call's `Ctx` only for a window inside the register file. A
+// value passed in memory is another matter: its address comes from the
+// program, so reading or writing it checks the address.
 
 /// Where the arguments start: after the result's address when the result
 /// is passed in memory.
@@ -160,17 +251,17 @@ fn first_arg<R: HexType>(base: usize) -> usize {
 
 /// The next argument, from register `at` on.
 fn take<T: HexType>(registers: &[word], at: &mut usize, memory: &[u8]) -> Result<T, Trap> {
+    let registers = Words::new(registers);
+    let start = *at;
     match T::FORM.words {
         Some(count) => {
-            let count = usize::from(count);
-            let words = registers.get(*at..(*at + count)).ok_or(Trap::MemoryOOB)?;
-            *at += count;
-            T::load(words)
+            *at += usize::from(count);
+            registers.load(start)
         }
         None => {
-            let addr = *registers.get(*at).ok_or(Trap::MemoryOOB)?;
             *at += 1;
-            T::read(span(memory, addr, T::FORM.layout.size)?)
+            let addr = registers.word(start)?;
+            T::read(Bytes::new(span(memory, addr, T::FORM.layout.size)?))
         }
     }
 }
@@ -180,61 +271,30 @@ fn take<T: HexType>(registers: &[word], at: &mut usize, memory: &[u8]) -> Result
 /// first.
 pub(crate) fn give<R: HexType>(result: &R, registers: &mut [word], base: usize, memory: &mut [u8]) -> Result<(), Trap> {
     match R::FORM.words {
-        Some(count) => {
-            let window = registers
-                .get_mut(base..(base + usize::from(count)))
-                .ok_or(Trap::MemoryOOB)?;
-            result.store(window);
-        }
+        Some(_) => WordsMut::new(registers).store(base, result),
         None => {
-            let addr = *registers.get(base).ok_or(Trap::MemoryOOB)?;
-            result.write(span_mut(memory, addr, R::FORM.layout.size)?);
+            let addr = Words::new(registers).word(base)?;
+            result.write(BytesMut::new(span_mut(memory, addr, R::FORM.layout.size)?))
         }
     }
-    Ok(())
+}
+
+/// Checks, in debug builds, that the call's window is the one a handler's
+/// types count (see above).
+fn debug_window(ctx: &Ctx<'_>, window: (u8, u8)) {
+    debug_assert_eq!(
+        (ctx.nargs(), ctx.nrets()),
+        window,
+        "the call's window matches its handler's types"
+    );
 }
 
 macro_rules! glue {
     ($($ty:ident),*) => {
-        impl<S, O, F, $($ty),*> SyscallHandler<S, ($($ty,)*)> for F
+        impl<S, R, F, $($ty),*> SyscallHandler<S, ($($ty,)*)> for F
         where
-            F: Fn(&mut Context<S>, $($ty),*) -> Result<O, Trap> + Copy + 'static,
-            O: Answer,
-            $($ty: HexType),*
-        {
-            const PARAMS: &'static [Ty<'static>] = &[$(*$ty::TY),*];
-            const RESULT: &'static Ty<'static> = O::Result::TY;
-
-            fn reach(types: &mut LibraryTypes) {
-                $($ty::reach(types);)*
-                O::Result::reach(types);
-            }
-
-            #[allow(unused_mut, unused_variables)]
-            fn invoke(self, state: &mut S, ctx: Ctx<'_>) -> Result<Option<u64>, Trap> {
-                let base = ctx.arg_base();
-                let Ctx { regs, mem, .. } = ctx;
-                let mut at = first_arg::<O::Result>(base);
-
-                $(
-                #[allow(non_snake_case)]
-                let $ty: $ty = take(regs, &mut at, mem)?;
-                )*
-
-                let answer = {
-                    let mut cx = Context { state, memory: Memory::new(mem, regs) };
-                    self(&mut cx, $($ty),*)?
-                };
-                match answer.split() {
-                    Ok(result) => give(&result, regs, base, mem).map(|()| None),
-                    Err(value) => Ok(Some(value)),
-                }
-            }
-        }
-
-        impl<R, F, $($ty),*> NativeHandler<($($ty,)*)> for F
-        where
-            F: Fn(&mut Memory, $($ty),*) -> Result<R, Trap> + Copy + 'static,
+            S: State,
+            F: Fn(&mut Context<S>, $($ty),*) -> Outcome<R, S::Suspend> + Copy,
             R: HexType,
             $($ty: HexType),*
         {
@@ -247,18 +307,70 @@ macro_rules! glue {
             }
 
             #[allow(unused_mut, unused_variables)]
-            fn invoke(self, ctx: Ctx<'_>) -> Result<(), Trap> {
-                let base = ctx.arg_base();
-                let Ctx { regs, mem, .. } = ctx;
-                let mut at = first_arg::<R>(base);
+            fn invoke(self, state: &mut S, ctx: Ctx<'_>) -> Flow<S::Suspend> {
+                debug_window(&ctx, Self::WINDOW);
+                let Parts { regs, window, mem } = ctx.into_parts();
+                let mut at = first_arg::<R>(window.start);
 
                 $(
                 #[allow(non_snake_case)]
-                let $ty: $ty = take(regs, &mut at, mem)?;
+                let $ty: $ty = match take(regs, &mut at, mem) {
+                    Ok(value) => value,
+                    Err(trap) => return Flow::Trap(trap),
+                };
                 )*
 
-                let result = self(&mut Memory::new(mem, regs), $($ty),*)?;
-                give(&result, regs, base, mem)
+                let outcome = {
+                    let mut cx = Context { state, memory: Memory::new(mem, regs) };
+                    self(&mut cx, $($ty),*)
+                };
+                match outcome {
+                    Outcome::Continue(result) => match give(&result, regs, window.start, mem) {
+                        Ok(()) => Flow::Continue,
+                        Err(trap) => Flow::Trap(trap),
+                    },
+                    Outcome::Suspend(value) => Flow::Suspend(value),
+                    Outcome::Trap(trap) => Flow::Trap(trap),
+                }
+            }
+        }
+
+        impl<R, F, $($ty),*> NativeHandler<($($ty,)*)> for F
+        where
+            F: Fn(&mut Memory, $($ty),*) -> Outcome<R> + Copy + 'static,
+            R: HexType,
+            $($ty: HexType),*
+        {
+            const PARAMS: &'static [Ty<'static>] = &[$(*$ty::TY),*];
+            const RESULT: &'static Ty<'static> = R::TY;
+
+            fn reach(types: &mut LibraryTypes) {
+                $($ty::reach(types);)*
+                R::reach(types);
+            }
+
+            #[allow(unused_mut, unused_variables)]
+            fn invoke(self, ctx: Ctx<'_>) -> Flow {
+                debug_window(&ctx, Self::WINDOW);
+                let Parts { regs, window, mem } = ctx.into_parts();
+                let mut at = first_arg::<R>(window.start);
+
+                $(
+                #[allow(non_snake_case)]
+                let $ty: $ty = match take(regs, &mut at, mem) {
+                    Ok(value) => value,
+                    Err(trap) => return Flow::Trap(trap),
+                };
+                )*
+
+                match self(&mut Memory::new(mem, regs), $($ty),*) {
+                    Outcome::Continue(result) => match give(&result, regs, window.start, mem) {
+                        Ok(()) => Flow::Continue,
+                        Err(trap) => Flow::Trap(trap),
+                    },
+                    Outcome::Suspend(never) => never,
+                    Outcome::Trap(trap) => Flow::Trap(trap),
+                }
             }
         }
     };
@@ -277,44 +389,43 @@ glue!(A, B, C, D, E, G, H, I);
 /// Runs the handler `f` on a syscall's context. `syscall_fn!` calls this
 /// from the plain function it makes.
 #[doc(hidden)]
-pub fn run_syscall<S, A, F: SyscallHandler<S, A>>(f: F, state: &mut S, ctx: Ctx<'_>) -> Result<Option<u64>, Trap> {
+pub fn run_syscall<S: State, A, F: SyscallHandler<S, A>>(f: F, state: &mut S, ctx: Ctx<'_>) -> Flow<S::Suspend> {
     f.invoke(state, ctx)
 }
 
 /// Runs the native `f` on the VM's native call. `native_fn!` calls this
 /// from the plain function it makes.
 #[doc(hidden)]
-pub fn run_native<A, F: NativeHandler<A>>(f: F, ctx: Ctx<'_>) -> hex_vm::Flow {
-    match f.invoke(ctx) {
-        Ok(()) => hex_vm::Flow::Continue,
-        Err(trap) => hex_vm::Flow::Trap(trap),
-    }
+pub fn run_native<A, F: NativeHandler<A>>(f: F, ctx: Ctx<'_>) -> Flow {
+    f.invoke(ctx)
 }
 
-/// A function's parameter and result types, its signature tag, and what
-/// adds the types it may allocate.
+/// A function's result type, its signature tag, the registers of its
+/// window, and what adds the types it may allocate.
 struct Sig {
-    params: &'static [Ty<'static>],
     result: &'static Ty<'static>,
     tag: u64,
+    narg: u8,
+    nret: u8,
     reach: fn(&mut LibraryTypes),
 }
 
 /// A syscall's handler ready to add: the glue the runtime calls and the
 /// handler's signature. Made by `syscall_fn!`.
-pub struct SyscallGlue<S> {
+pub struct SyscallGlue<S: State> {
     handler: Handler<S>,
     sig: Sig,
 }
 
-impl<S> SyscallGlue<S> {
+impl<S: State> SyscallGlue<S> {
     /// The glue `handler`, which calls `f`.
     #[doc(hidden)]
     pub fn new<A, F: SyscallHandler<S, A>>(_: F, handler: Handler<S>) -> Self {
         let sig = Sig {
-            params: F::PARAMS,
             result: F::RESULT,
             tag: F::SIG,
+            narg: F::WINDOW.0,
+            nret: F::WINDOW.1,
             reach: F::reach,
         };
         SyscallGlue { handler, sig }
@@ -329,13 +440,20 @@ pub struct NativeGlue {
 }
 
 impl NativeGlue {
+    /// The plain function the VM calls.
+    #[cfg(test)]
+    pub(crate) fn ptr(&self) -> NativeFn {
+        self.ptr
+    }
+
     /// The plain function `ptr`, which calls `f`.
     #[doc(hidden)]
     pub fn new<A, F: NativeHandler<A>>(_: F, ptr: NativeFn) -> Self {
         let sig = Sig {
-            params: F::PARAMS,
             result: F::RESULT,
             tag: F::SIG,
+            narg: F::WINDOW.0,
+            nret: F::WINDOW.1,
             reach: F::reach,
         };
         NativeGlue { ptr, sig }
@@ -383,7 +501,7 @@ pub(crate) type Finalize<S> = fn(&mut S, &[u8]) -> Result<(), Trap>;
 /// `finalizer_fn!` calls this from the plain function it makes.
 #[doc(hidden)]
 pub fn run_finalizer<S, P: Resource, F: FinalizerHandler<S, P>>(f: F, state: &mut S, bytes: &[u8]) -> Result<(), Trap> {
-    let payload = P::read(bytes)?;
+    let payload = Bytes::new(bytes).read::<P>(0)?;
     f.invoke(state, Owned::new(payload));
     Ok(())
 }
@@ -434,7 +552,7 @@ pub(crate) struct FinalizerEntry<S> {
 
 /// A library: a Hexlang package, and the syscalls, natives and resources
 /// its declarations name.
-pub trait Library<S> {
+pub trait Library<S: State> {
     /// The library's Hexlang package.
     const PACKAGE: Source;
 
@@ -465,22 +583,28 @@ pub enum LibraryError {
     DuplicatePath(&'static str),
     #[error("the payload of the resource `{0}` holds heap addresses")]
     ResourceHoldsAddresses(&'static str),
+    #[error("the libraries declare more than 65,536 syscalls")]
+    TooManySyscalls,
+    #[error("the libraries declare more than 65,536 natives")]
+    TooManyNatives,
+    #[error("the libraries declare more than 2^32 resources")]
+    TooManyResources,
 }
 
 /// One syscall the runtime dispatches: its path, signature tag, register
 /// counts and handler, and the type of its result, which resuming it must
 /// give. Its syscode is its position among them.
-pub(crate) struct SyscallEntry<S> {
-    path: &'static str,
+pub(crate) struct SyscallEntry<S: State> {
+    pub(crate) path: &'static str,
     tag: u64,
-    narg: u8,
-    nret: u8,
+    pub(crate) narg: u8,
+    pub(crate) nret: u8,
     pub(crate) handler: Handler<S>,
     pub(crate) result: &'static Ty<'static>,
 }
 
 /// Collects what libraries install. [`Builder::build`] checks it.
-pub struct Builder<S> {
+pub struct Builder<S: State> {
     packages: Vec<Source>,
     syscalls: Vec<SyscallEntry<S>>,
     finalizers: Vec<FinalizerEntry<S>>,
@@ -492,13 +616,13 @@ pub struct Builder<S> {
     error: Option<LibraryError>,
 }
 
-impl<S: Output> Default for Builder<S> {
+impl<S: State> Default for Builder<S> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<S: Output> Builder<S> {
+impl<S: State> Builder<S> {
     /// A builder holding the runtime's own syscalls and natives, which
     /// `core` declares (`builtins`), and no library. The runtime's `write`
     /// gives the program's output to the state, so the state must take it.
@@ -517,7 +641,7 @@ impl<S: Output> Builder<S> {
     }
 }
 
-impl<S> Builder<S> {
+impl<S: State> Builder<S> {
     /// Installs the library `L`: its package, then what it binds to the
     /// package's declarations.
     pub fn with<L: Library<S>>(mut self) -> Self {
@@ -538,10 +662,6 @@ impl<S> Builder<S> {
         if let Some(error) = self.error {
             return Err(error);
         }
-        assert!(
-            self.syscalls.len() <= (usize::from(Syscode::MAX) + 1),
-            "the libraries declare more syscalls than there are syscodes"
-        );
         let fingerprint = fingerprint(&self.syscalls);
         Ok(Libraries {
             packages: self.packages,
@@ -554,34 +674,48 @@ impl<S> Builder<S> {
         })
     }
 
+    /// Adds the runtime's own syscall `path`, made of `glue`.
+    pub(crate) fn push_syscall_glue(&mut self, path: &'static str, glue: SyscallGlue<S>) {
+        (glue.sig.reach)(&mut self.types);
+        self.push_syscall(path, &glue.sig, glue.handler);
+    }
+
+    /// Adds the runtime's own native `path`, made of `glue`.
+    pub(crate) fn push_native_glue(&mut self, path: &'static str, glue: NativeGlue) {
+        (glue.sig.reach)(&mut self.types);
+        self.push_native(path, glue.ptr, &glue.sig);
+    }
+
     /// Adds the syscall `path`, whose syscode is the next one.
-    pub(crate) fn push_syscall(
-        &mut self,
-        path: &'static str,
-        params: &'static [Ty<'static>],
-        result: &'static Ty<'static>,
-        tag: u64,
-        handler: Handler<S>,
-    ) {
+    fn push_syscall(&mut self, path: &'static str, sig: &Sig, handler: Handler<S>) {
         self.claim(path);
-        let (narg, nret) = window(path, params, result);
-        self.syscalls
-            .push(SyscallEntry { path, tag, narg, nret, handler, result });
+        if self.syscalls.len() > usize::from(Syscode::MAX) {
+            return self.fail(LibraryError::TooManySyscalls);
+        }
+        self.syscalls.push(SyscallEntry {
+            path,
+            tag: sig.tag,
+            narg: sig.narg,
+            nret: sig.nret,
+            handler,
+            result: sig.result,
+        });
     }
 
     /// Adds the native `path` to the module of natives.
-    pub(crate) fn push_native(&mut self, path: &'static str, ptr: NativeFn, params: &[Ty], result: &Ty, tag: u64) {
+    fn push_native(&mut self, path: &'static str, ptr: NativeFn, sig: &Sig) {
         self.claim(path);
-        let (narg, nret) = window(path, params, result);
-        let function = u16::try_from(self.functions.len()).expect("fewer than 65536 natives");
+        let Ok(function) = u16::try_from(self.functions.len()) else {
+            return self.fail(LibraryError::TooManyNatives);
+        };
         self.functions.push(Function {
             ty: FnType::Native { ptr },
-            narg,
-            nret,
-            nreg: narg.max(nret),
+            narg: sig.narg,
+            nret: sig.nret,
+            nreg: sig.narg.max(sig.nret),
             handlers: HandlerSpan::default(),
         });
-        self.exports.push(Export { name: path, func: function, sig: tag });
+        self.exports.push(Export { name: path, func: function, sig: sig.tag });
     }
 
     /// Fails when `path` is already a syscall's, a native's or a resource's.
@@ -605,18 +739,17 @@ impl<S> Builder<S> {
 /// Adds a library's syscalls, natives and resources, each by its path in
 /// the library's package, such as `time::sleep`: the path its declaration
 /// `#[syscall] fn sleep(ms: int);` in `time.hxl` has.
-pub struct Binder<'b, S> {
+pub struct Binder<'b, S: State> {
     builder: &'b mut Builder<S>,
     package: &'static str,
 }
 
-impl<S> Binder<'_, S> {
+impl<S: State> Binder<'_, S> {
     /// Adds the syscall `path`, answered by `glue`.
     pub fn syscall(&mut self, path: &'static str, glue: SyscallGlue<S>) -> &mut Self {
         if self.check(path) {
             (glue.sig.reach)(&mut self.builder.types);
-            self.builder
-                .push_syscall(path, glue.sig.params, glue.sig.result, glue.sig.tag, glue.handler);
+            self.builder.push_syscall(path, &glue.sig, glue.handler);
         }
         self
     }
@@ -625,8 +758,7 @@ impl<S> Binder<'_, S> {
     pub fn native(&mut self, path: &'static str, glue: NativeGlue) -> &mut Self {
         if self.check(path) {
             (glue.sig.reach)(&mut self.builder.types);
-            self.builder
-                .push_native(path, glue.ptr, glue.sig.params, glue.sig.result, glue.sig.tag);
+            self.builder.push_native(path, glue.ptr, &glue.sig);
         }
         self
     }
@@ -650,7 +782,10 @@ impl<S> Binder<'_, S> {
             return self;
         }
         self.builder.claim(path);
-        let index = u32::try_from(self.builder.finalizers.len()).expect("fewer than 2^32 resources");
+        let Ok(index) = u32::try_from(self.builder.finalizers.len()) else {
+            self.builder.fail(LibraryError::TooManyResources);
+            return self;
+        };
         (glue.register)(&mut self.builder.types, index);
         self.builder
             .finalizers
@@ -672,23 +807,9 @@ impl<S> Binder<'_, S> {
     }
 }
 
-/// The registers a call of a function with these types takes and gives. A
-/// value passed in memory takes one register, its address, and a result
-/// in memory is passed as an address before the arguments.
-fn window(name: &str, params: &[Ty], result: &Ty) -> (u8, u8) {
-    let result = abi::words(result);
-    let narg = u32::from(result.is_none())
-        + params
-            .iter()
-            .map(|param| u32::from(abi::words(param).unwrap_or(1)))
-            .sum::<u32>();
-    let narg = u8::try_from(narg).unwrap_or_else(|_| panic!("`{name}` takes more than 255 registers"));
-    (narg, result.unwrap_or(0))
-}
-
 /// The FNV-1a hash of every syscall's path, tag and counts, in syscode
 /// order: equal for two builds that give every syscode the same meaning.
-fn fingerprint<S>(syscalls: &[SyscallEntry<S>]) -> u64 {
+fn fingerprint<S: State>(syscalls: &[SyscallEntry<S>]) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
@@ -707,27 +828,27 @@ fn fingerprint<S>(syscalls: &[SyscallEntry<S>]) -> u64 {
 /// The installed libraries, checked: their packages, the module of
 /// natives, the syscalls the runtime dispatches, the runtime's own first,
 /// and the resources.
-pub struct Libraries<S> {
+pub struct Libraries<S: State> {
     packages: Vec<Source>,
     pub(crate) syscalls: Vec<SyscallEntry<S>>,
     /// The resources' finalizers, by the index their `FINAL` shapes name.
     pub(crate) finalizers: Vec<FinalizerEntry<S>>,
-    functions: Vec<Function>,
-    exports: Vec<Export<'static>>,
+    pub(crate) functions: Vec<Function>,
+    pub(crate) exports: Vec<Export<'static>>,
     /// Every type the handlers' and natives' signatures reach, and every
     /// type named by `allocates`, for their shapes.
     pub(crate) types: LibraryTypes,
     fingerprint: u64,
 }
 
-impl<S: Output> Default for Libraries<S> {
+impl<S: State> Libraries<S> {
     /// The runtime's own functions, with no library.
-    fn default() -> Self {
-        Builder::new().build().expect("the runtime's own paths are its own")
+    pub fn runtime() -> Result<Self, LibraryError> {
+        Builder::new().build()
     }
 }
 
-impl<S> Libraries<S> {
+impl<S: State> Libraries<S> {
     /// The libraries' Hexlang packages, which the compiler makes visible to
     /// every package of the program.
     pub fn packages(&self) -> &[Source] {
@@ -749,7 +870,7 @@ impl<S> Libraries<S> {
 
 /// What a program is linked against: the natives, the resources, and the
 /// memory the runtime keeps below the program's static data.
-impl<S> hex_link::Bindings for Libraries<S> {
+impl<S: State> hex_link::Bindings for Libraries<S> {
     fn natives(&self) -> RawModule<'_> {
         RawModule {
             name: NATIVE,
@@ -774,12 +895,12 @@ impl<S> hex_link::Bindings for Libraries<S> {
 }
 
 /// Syscalls by path, each with its position as its syscode.
-impl<S> Syscalls for Libraries<S> {
+impl<S: State> Syscalls for Libraries<S> {
     fn find(&self, name: &str) -> Option<SyscallInfo> {
         let code = self.syscalls.iter().position(|entry| entry.path == name)?;
         let entry = &self.syscalls[code];
         Some(SyscallInfo {
-            // Below `Syscode::MAX + 1` entries: checked by `build`.
+            // Below `Syscode::MAX + 1` entries: checked by `push_syscall`.
             code: code as Syscode,
             sig: entry.tag,
             narg: entry.narg,

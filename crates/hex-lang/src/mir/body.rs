@@ -4,13 +4,14 @@
 //! to `_n` are the `n` arguments in order, and every later local is a
 //! binding or a temporary that lowering added. Block `bb0` is the entry.
 //!
-//! A block is filled in two steps: statements are pushed one at a time,
-//! then `finish` sets its terminator. A block that was never finished is
-//! a lowering bug, which `verify` reports.
+//! Every block has its terminator: a body is written through a `Builder`
+//! (`mir::builder`), whose structured operations finish every block, or
+//! put together from finished blocks by a pass.
 
 use super::place::{Base, Place, Proj};
 use super::{
     instance::InstanceId,
+    operand::Operand,
     stmt::{Stmt, Terminator},
 };
 use crate::{
@@ -83,22 +84,41 @@ pub struct LocalDecl {
     pub once: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Block {
     pub stmts: Vec<Stmt>,
     /// The source span of each statement: `spans[i]` belongs to
     /// `stmts[i]`. Kept apart so passes that only read statements walk a
     /// smaller array.
     pub spans: Vec<Span>,
-    /// `None` until the block is finished.
-    pub term: Option<Terminator>,
+    pub term: Terminator,
     pub term_span: Span,
 }
 
 impl Block {
-    /// The terminator of a finished block.
+    /// A block with no statements that ends with `term`.
+    pub fn bare(term: Terminator) -> Block {
+        Block {
+            stmts: Vec::new(),
+            spans: Vec::new(),
+            term,
+            term_span: Span::default(),
+        }
+    }
+
     pub fn terminator(&self) -> &Terminator {
-        self.term.as_ref().expect("every block of a lowered body is finished")
+        &self.term
+    }
+
+    /// Runs `each` on every place the block names, in its statements and
+    /// its terminator.
+    pub fn for_each_place<'a>(&'a self, mut each: impl FnMut(&'a Place)) {
+        for stmt in &self.stmts {
+            stmt.for_each_place(&mut each);
+        }
+        if let Some(place) = self.term.operand().and_then(Operand::place) {
+            each(place);
+        }
     }
 }
 
@@ -153,19 +173,19 @@ pub struct Body {
 }
 
 impl Body {
-    /// A body with its return place, its arguments, and an empty entry
-    /// block.
     /// The body of instance `id` that must never run, made when its own
     /// could not be had: its signature's locals, and one block that ends
     /// as unreachable.
     pub fn broken(db: &mut Db, id: InstanceId, reported: Reported) -> Body {
         let (params, ret) = super::instance::signature(db, id);
         let mut body = Body::new(Lowering::Instance(id), &params, ret);
-        body.finish(BlockId::ENTRY, Terminator::Unreachable, Span::default());
+        body.blocks.push(Block::bare(Terminator::Unreachable));
         body.broken = Some(reported);
         body
     }
 
+    /// A body with its return place and its arguments, and no blocks yet:
+    /// they are written through a `Builder`, or added whole.
     pub fn new(source: Lowering, params: &[TyId], ret: TyId) -> Body {
         let ret = LocalDecl {
             ty: ret,
@@ -183,7 +203,7 @@ impl Body {
             source,
             locals: std::iter::once(ret).chain(args).collect(),
             arg_count: params.len(),
-            blocks: vec![Block::default()],
+            blocks: Vec::new(),
             projs: Lists::default(),
             broken: None,
         }
@@ -253,10 +273,9 @@ impl Body {
         self.projs(place).iter().any(|proj| matches!(proj, Proj::Payload(_)))
     }
 
-    /// The `index`th argument, counting from 0.
-    pub fn arg(&self, index: usize) -> Local {
-        assert!(index < self.arg_count, "argument {index} of {}", self.arg_count);
-        Local::new(index + 1)
+    /// The argument locals, in order: `_1` to `_n`.
+    pub fn args(&self) -> impl Iterator<Item = Local> + use<> {
+        (1..=self.arg_count).map(Local::new)
     }
 
     pub fn local(&self, local: Local) -> &LocalDecl {
@@ -269,29 +288,7 @@ impl Body {
         Local::new(self.locals.len() - 1)
     }
 
-    /// Adds an empty, unfinished block.
-    pub fn add_block(&mut self) -> BlockId {
-        self.blocks.push(Block::default());
-        BlockId::new(self.blocks.len() - 1)
-    }
-
     pub fn block(&self, block: BlockId) -> &Block {
         &self.blocks[block.index()]
-    }
-
-    /// Appends a statement to an unfinished block.
-    pub fn push(&mut self, block: BlockId, stmt: Stmt, span: Span) {
-        let block = &mut self.blocks[block.index()];
-        assert!(block.term.is_none(), "statements are only added to unfinished blocks");
-        block.stmts.push(stmt);
-        block.spans.push(span);
-    }
-
-    /// Sets the terminator of an unfinished block.
-    pub fn finish(&mut self, block: BlockId, term: Terminator, span: Span) {
-        let block = &mut self.blocks[block.index()];
-        assert!(block.term.is_none(), "a block is finished once");
-        block.term = Some(term);
-        block.term_span = span;
     }
 }

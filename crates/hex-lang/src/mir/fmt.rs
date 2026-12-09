@@ -71,10 +71,7 @@ pub fn body(db: &mut Db, body: &Body) -> String {
         for stmt in &block.stmts {
             writeln!(out, "        {};", self::stmt(db, body, stmt)).unwrap();
         }
-        let term = match &block.term {
-            Some(term) => terminator(db, body, term),
-            None => "unfinished".to_string(),
-        };
+        let term = terminator(db, body, &block.term);
         writeln!(out, "        {term};\n    }}").unwrap();
     }
     out.push_str("}\n");

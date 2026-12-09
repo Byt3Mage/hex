@@ -28,7 +28,7 @@ pub fn failures(db: &mut Db, instance: &Instance, typed: &Thir) -> Vec<Diagnosti
     let mut out = Vec::new();
     for node in &typed.exprs {
         let TExprKind::Call {
-            callee: Callee::Intrinsic { which: Intrinsic::Bitcast, args },
+            callee: Callee::Intrinsic { which: Intrinsic::Bitcast, args, .. },
             ..
         } = node.kind
         else {
@@ -49,10 +49,14 @@ pub fn failures(db: &mut Db, instance: &Instance, typed: &Thir) -> Vec<Diagnosti
 
 /// Whether `a` and `b` have the same layout: the same size, and the same
 /// scalars at the same offsets, with no union or tagged optional in
-/// either.
+/// either, and the collector's addresses in the same words, so a value
+/// cast either way is traced as it was made.
 pub fn same_layout(db: &mut Db, a: TyId, b: TyId) -> bool {
     match (scalars(db, a), scalars(db, b)) {
-        (Some(x), Some(y)) => (x == y) && (db.layout(a).size == db.layout(b).size),
+        (Some(x), Some(y)) => {
+            let (a, b) = (db.layout(a), db.layout(b));
+            (x == y) && (a.size == b.size) && (a.trace == b.trace)
+        }
         _ => false,
     }
 }
@@ -77,9 +81,11 @@ fn add(db: &mut Db, ty: TyId, at: u64, out: &mut Vec<(u64, u64)>) -> bool {
                 true
             }
             // A reference's own bytes, with 0 for `null`.
+            // Only an optional has an optional layout (`layout`); anything
+            // else has no scalars to match.
             LayoutKind::Optional(OptionalRepr::Null) => match db.types.kind(ty) {
                 TyKind::Optional(inner) => add(db, inner, at, out),
-                _ => unreachable!("only an optional has an optional layout"),
+                _ => false,
             },
             LayoutKind::Array { elem, stride, count } => {
                 let (elem, stride) = (*elem, *stride);

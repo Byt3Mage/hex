@@ -14,6 +14,8 @@
 use super::{Lowerer, ops::Op};
 use crate::{
     mir::{
+        builder::LeavingTerm,
+        builtins::{self, BuiltinOp},
         compare,
         instance::Item,
         operand::{Const, Operand},
@@ -21,14 +23,15 @@ use crate::{
         resolve::{self, Resolved},
         stmt::{Callee, Rvalue},
         tables::intrinsic_ops::{self, IntrinsicOp},
+        types,
     },
     reflect::Viewer,
+    resolve::DefId,
     sema::{
         tables::intrinsics::Intrinsic,
         thir::{Callee as ThirCallee, TExprId},
-        ty::{Arg, List, TyId, TyKind},
+        ty::{Arg, List, TyKind},
     },
-    syntax::ast::BinOp,
 };
 
 impl Lowerer<'_> {
@@ -36,14 +39,20 @@ impl Lowerer<'_> {
     pub(super) fn call_into(&mut self, dest: &Place, callee: &ThirCallee, args: &[TExprId]) {
         let mut operands = self.arguments(args);
         match *callee {
-            ThirCallee::Dynamic { method } => {
+            ThirCallee::Dynamic { method } if !operands.is_empty() => {
                 let object = operands.remove(0);
-                let object_ty =
-                    crate::mir::types::operand_ty(self.db, &self.b.body, &object).expect("operands are valid");
-                let TyKind::Ref { to, .. } = self.db.types.kind(object_ty) else {
-                    unreachable!("a dynamic call is made through a reference")
+                // The checker makes a dynamic call only through a reference
+                // to an `any(..)`, of a dynamic method of its traits.
+                let object_ty = self.operand_ty(&object);
+                let found = match self.db.types.kind(object_ty) {
+                    TyKind::Ref { to, .. } => crate::mir::vtable::method_route(self.db, to, method),
+                    _ => None,
                 };
-                let (route, slot) = crate::mir::vtable::method_route(self.db, to, method);
+                let Some((route, slot)) = found else {
+                    self.malformed("a dynamic call has no slot to call");
+                    operands.insert(0, object);
+                    return self.abstract_into(dest, operands);
+                };
                 let callee = Callee::Dynamic { route, slot, object };
                 self.b.assign(*dest, Rvalue::Call(callee, operands.into()));
             }
@@ -56,16 +65,17 @@ impl Lowerer<'_> {
         args.iter().map(|&arg| self.operand(arg)).collect()
     }
 
-    /// Calls the value `callee`, of function or closure type.
+    /// Calls the value `callee`, of function or closure type, which the
+    /// checker calls as a value only when its type is one of the two.
     pub(super) fn value_call_into(&mut self, dest: &Place, callee: TExprId, args: &[TExprId]) {
         let ty = self.ty(callee);
         match self.db.types.kind(ty) {
-            TyKind::Closure { .. } => {
+            TyKind::Closure { id, args: closure_args, .. } => {
                 let place = self.place(callee);
                 let env = compare::borrow(&mut self.b, self.db, place, ty);
                 let mut operands = vec![env];
                 operands.extend(self.arguments(args));
-                match self.closure_instance(ty) {
+                match self.instance(Item::Closure(id), closure_args) {
                     Some(body) => self.b.assign(*dest, Rvalue::Call(Callee::Fn(body), operands.into())),
                     None => self.abstract_into(dest, operands),
                 }
@@ -82,18 +92,12 @@ impl Lowerer<'_> {
                 self.b
                     .assign(*dest, Rvalue::Call(Callee::Value(function), operands.into()));
             }
-            other => unreachable!("only functions and closures are called as values, not {other:?}"),
+            _ => {
+                self.malformed("a value of neither function nor closure type is called");
+                let operands = self.arguments(args);
+                self.abstract_into(dest, operands);
+            }
         }
-    }
-
-    /// The body instance of a closure of type `ty`, with the generic
-    /// arguments of the function that holds it, which only an instance
-    /// knows.
-    pub(super) fn closure_instance(&mut self, ty: TyId) -> Option<crate::mir::InstanceId> {
-        let TyKind::Closure { id, args, .. } = self.db.types.kind(ty) else {
-            unreachable!("a closure body belongs to a closure type")
-        };
-        self.instance(Item::Closure(id), args)
     }
 
     /// Writes the result of calling `how` with `operands` to `dest`. Only
@@ -112,12 +116,14 @@ impl Lowerer<'_> {
                     *method,
                 )
             }
-            ThirCallee::Intrinsic { which, args } => {
+            ThirCallee::Intrinsic { which, args, .. } => {
                 let args = self.mono_args(*args);
                 return self.intrinsic_into(dest, *which, args, operands);
             }
+            // A dynamic call without an object is never made: the object
+            // is the method's receiver.
             ThirCallee::Primitive | ThirCallee::Dynamic { .. } => {
-                self.unknown("a primitive or dynamic call reached the general call");
+                self.malformed("a primitive or dynamic call reached the general call");
                 return self.abstract_into(dest, operands);
             }
         };
@@ -128,13 +134,7 @@ impl Lowerer<'_> {
     }
 
     /// Writes the result of a resolved call of `method` to `dest`.
-    fn resolved_into(
-        &mut self,
-        dest: &Place,
-        resolved: Resolved,
-        operands: Vec<Operand>,
-        method: crate::resolve::DefId,
-    ) {
+    fn resolved_into(&mut self, dest: &Place, resolved: Resolved, operands: Vec<Operand>, method: DefId) {
         match resolved {
             Resolved::Fn(id) => self.b.assign(*dest, Rvalue::Call(Callee::Fn(id), operands.into())),
             Resolved::Intrinsic(which, id) => {
@@ -145,21 +145,28 @@ impl Lowerer<'_> {
         }
     }
 
-    /// A trait method the compiler implements, called with `operands`:
-    /// an operator on primitives, a comparison, or `Call::call` on a
-    /// function or closure with its arguments in a tuple.
-    pub(super) fn builtin_method_into(&mut self, dest: &Place, method: crate::resolve::DefId, operands: Vec<Operand>) {
-        let trait_def = self.db.def(method).parent.expect("a trait method belongs to its trait");
-        let trait_name = self.db.core_name(trait_def).map(str::to_string);
-        let first_ty = crate::mir::types::operand_ty(self.db, &self.b.body, &operands[0]).expect("operands are valid");
-        match trait_name.as_deref() {
-            Some("Eq") | Some("Ord") => {
-                let TyKind::Ref { to, .. } = self.db.types.kind(first_ty) else {
-                    unreachable!("`Eq` and `Ord` take references")
+    /// A trait method the compiler implements, called with `operands`: an
+    /// operator on primitives, a comparison, or `Call::call` on a function
+    /// or closure with its arguments in a tuple (`mir::builtins`, whose
+    /// table is checked against `core` when the database is made). The
+    /// operands are those the method declares: two references for `eq` and
+    /// `cmp`, the callee's reference and a tuple for `call`, and one or two
+    /// primitives for an operator.
+    pub(super) fn builtin_method_into(&mut self, dest: &Place, method: DefId, operands: Vec<Operand>) {
+        let Some(op) = builtins::op(self.db, method) else {
+            self.malformed("a built-in implementation is of a method the compiler does not write");
+            return self.abstract_into(dest, operands);
+        };
+        match (op, operands.as_slice()) {
+            (BuiltinOp::Equal | BuiltinOp::Order, [a, b]) => {
+                let (a, b) = (a.clone(), b.clone());
+                let a_ty = self.operand_ty(&a);
+                let TyKind::Ref { to, .. } = self.db.types.kind(a_ty) else {
+                    self.malformed("`eq` or `cmp` is given something other than a reference");
+                    return self.abstract_into(dest, vec![a, b]);
                 };
-                let [a, b]: [Operand; 2] = operands.try_into().expect("`eq` and `cmp` take two operands");
-                let value = match trait_name.as_deref() {
-                    Some("Eq") => compare::equal(&mut self.b, self.db, to, a.clone(), b.clone()),
+                let value = match op {
+                    BuiltinOp::Equal => compare::equal(&mut self.b, self.db, to, a.clone(), b.clone()),
                     _ => compare::order(&mut self.b, self.db, to, a.clone(), b.clone()),
                 };
                 match self.known(value) {
@@ -167,75 +174,73 @@ impl Lowerer<'_> {
                     None => self.abstract_into(dest, vec![a, b]),
                 }
             }
-            Some("Call") => {
-                let [function, tuple]: [Operand; 2] = operands.try_into().expect("`call` takes the callee and a tuple");
-                let tuple_ty =
-                    crate::mir::types::operand_ty(self.db, &self.b.body, &tuple).expect("operands are valid");
-                let tuple = self.b.temp_of(tuple_ty, Rvalue::Use(tuple));
-                let (fields, _) = crate::mir::types::fields(self.db, tuple_ty).expect("call arguments are a tuple");
-                let mut args = Vec::new();
-                for (index, field) in fields.into_iter().enumerate() {
-                    let place = self.project(tuple, Proj::Field(index as u32));
-                    args.push(self.read(place, field));
-                }
-                let TyKind::Ref { to, .. } = self.db.types.kind(first_ty) else {
-                    unreachable!("`call` takes its callee by reference")
-                };
-                match self.db.types.kind(to) {
-                    TyKind::Closure { .. } => {
-                        args.insert(0, function);
-                        match self.closure_instance(to) {
-                            Some(body) => self.b.assign(*dest, Rvalue::Call(Callee::Fn(body), args.into())),
-                            None => self.abstract_into(dest, args),
-                        }
-                    }
-                    _ => {
-                        let place = *function.place().expect("a reference operand reads a place");
-                        let function = Operand::Copy(self.project(place, Proj::Deref));
-                        self.b.assign(*dest, Rvalue::Call(Callee::Value(function), args.into()));
-                    }
-                }
+            (BuiltinOp::Call, [function, tuple]) => {
+                let (function, tuple) = (function.clone(), tuple.clone());
+                self.builtin_call_into(dest, function, tuple);
             }
-            Some(_) => {
-                let op = self.builtin_op(method);
-                self.primitive_into(dest, op, first_ty, operands);
+            (BuiltinOp::Binary(op), [_, _]) => {
+                let ty = self.operand_ty(&operands[0]);
+                self.primitive_into(dest, Some(Op::Binary(op)), ty, operands);
             }
-            None => {
-                self.unknown("a built-in implementation is not of a core trait");
+            (BuiltinOp::Unary(op), [_]) => {
+                let ty = self.operand_ty(&operands[0]);
+                self.primitive_into(dest, Some(Op::Unary(op)), ty, operands);
+            }
+            _ => {
+                self.malformed("a built-in method is given other operands than it declares");
                 self.abstract_into(dest, operands);
             }
         }
     }
 
-    /// The primitive operation of a core operator trait's method.
-    fn builtin_op(&mut self, method: crate::resolve::DefId) -> Op {
-        let name = self
-            .db
-            .def(method)
-            .name
-            .map(|n| self.db.name(n).to_string())
-            .unwrap_or_default();
-        let op = match name.as_str() {
-            "add" => BinOp::Add,
-            "sub" => BinOp::Sub,
-            "mul" => BinOp::Mul,
-            "div" => BinOp::Div,
-            "rem" => BinOp::Rem,
-            "bit_and" => BinOp::BitAnd,
-            "bit_or" => BinOp::BitOr,
-            "bit_xor" => BinOp::BitXor,
-            "shl" => BinOp::Shl,
-            "shr" => BinOp::Shr,
-            "neg" => return Op::Unary(crate::mir::stmt::UnOp::Neg),
-            "bit_not" => return Op::Unary(crate::mir::stmt::UnOp::BitNot),
-            other => unreachable!("`{other}` is not an operator method"),
+    /// `Call::call(function, tuple)` on a function or closure, implemented
+    /// by the compiler: the callee called with the tuple's fields.
+    fn builtin_call_into(&mut self, dest: &Place, function: Operand, tuple: Operand) {
+        let tuple_ty = self.operand_ty(&tuple);
+        let tuple = self.b.temp_of(tuple_ty, Rvalue::Use(tuple));
+        let function_ty = self.operand_ty(&function);
+        // `Call` takes its callee by reference and its arguments as a
+        // tuple, and the compiler implements it only for functions and
+        // closures.
+        let (Some((fields, false)), TyKind::Ref { to, .. }) =
+            (types::fields(self.db, tuple_ty), self.db.types.kind(function_ty))
+        else {
+            self.malformed("`call` is given other than a callee's reference and a tuple");
+            return self.abstract_into(dest, vec![function, Operand::Copy(tuple)]);
         };
-        super::ops::op_binary(op)
+        let mut args = Vec::with_capacity(fields.len() + 1);
+        for (index, field) in fields.into_iter().enumerate() {
+            let place = self.project(tuple, Proj::Field(index as u32));
+            args.push(self.read(place, field));
+        }
+        match self.db.types.kind(to) {
+            TyKind::Closure { id, args: closure_args, .. } => {
+                args.insert(0, function);
+                match self.instance(Item::Closure(id), closure_args) {
+                    Some(body) => self.b.assign(*dest, Rvalue::Call(Callee::Fn(body), args.into())),
+                    None => self.abstract_into(dest, args),
+                }
+            }
+            TyKind::Fn { .. } => {
+                // The reference is held in a place of its own, whatever
+                // the operand was, so the function can be read through it.
+                let reference = self.b.temp_of(function_ty, Rvalue::Use(function));
+                let function = Operand::Copy(self.project(reference, Proj::Deref));
+                self.b.assign(*dest, Rvalue::Call(Callee::Value(function), args.into()));
+            }
+            _ => {
+                self.malformed("`call` is built in for neither a function nor a closure");
+                args.insert(0, function);
+                self.abstract_into(dest, args);
+            }
+        }
     }
 
     /// Writes the result of the intrinsic `which` on `operands` to `dest`.
     /// `args` are the call's generic arguments, which `@typeinfo`,
-    /// `@typename`, `@sizeof` and `@alignof` describe.
+    /// `@typename`, `@sizeof` and `@alignof` describe. `core` declares each
+    /// intrinsic with the operands and generic arguments its operation
+    /// takes; a call that gives others keeps the body from running.
     pub(super) fn intrinsic_into(&mut self, dest: &Place, which: Intrinsic, args: List<Arg>, operands: Vec<Operand>) {
         // The one type argument of the intrinsics that describe a type.
         let ty_arg = match self.db.types.list(args) {
@@ -261,16 +266,13 @@ impl Lowerer<'_> {
             }
             (IntrinsicOp::SizeOf, [], Some(ty)) => {
                 // A size past the limit is refused before a body is lowered
-                // (`mir::sized`).
+                // (`mir::sized`), and the limit is below `i64::MAX`.
                 let size = self.db.layout(ty).size;
                 match i64::try_from(size) {
                     Ok(size) => Rvalue::Use(crate::mir::builder::Builder::int(self.db, size)),
                     Err(_) => {
-                        let what = "a size past the limit is lowered";
-                        let reported = self
-                            .db
-                            .internal_error(crate::diagnostics::Diagnostic::internal(None, what));
-                        return self.reached_error(reported);
+                        self.malformed("a size past the limit is lowered");
+                        return self.abstract_into(dest, Vec::new());
                     }
                 }
             }
@@ -278,23 +280,40 @@ impl Lowerer<'_> {
                 let align = self.db.layout(ty).align;
                 Rvalue::Use(crate::mir::builder::Builder::int(self.db, align as i64))
             }
-            (IntrinsicOp::Len, [Operand::Copy(reference) | Operand::Move(reference)], _) => {
-                Rvalue::Len(self.project(*reference, crate::mir::Proj::Deref))
+            (IntrinsicOp::Len, [reference], _) => {
+                let reference = self.held(reference.clone());
+                Rvalue::Len(self.project(reference, crate::mir::Proj::Deref))
             }
-            (IntrinsicOp::Element { mutable }, [Operand::Copy(slice) | Operand::Move(slice), index], _) => {
-                let items = self.project(*slice, crate::mir::Proj::Deref);
+            (IntrinsicOp::Element { mutable }, [slice, index], _) => {
+                let slice = self.held(slice.clone());
+                let items = self.project(slice, crate::mir::Proj::Deref);
                 let at = self.b.index_local(self.db, index.clone());
                 let place = self.project(items, crate::mir::Proj::Index(at));
                 Rvalue::Ref { mutable, place }
             }
             (IntrinsicOp::Trap(trap), [], _) => {
-                self.b.terminate(crate::mir::stmt::Terminator::Trap(trap));
+                self.b.end(LeavingTerm::Trap(trap));
                 return;
             }
             (IntrinsicOp::Runtime, _, _) => Rvalue::Intrinsic(which, operands.into()),
-            (op, _, _) => unreachable!("{which:?} lowers to {op:?}, which takes other arguments"),
+            _ => {
+                self.malformed("an intrinsic is given other operands than its operation takes");
+                return self.abstract_into(dest, operands);
+            }
         };
         self.b.assign(*dest, value);
+    }
+
+    /// A place holding `operand`: the place it reads, or a new temporary
+    /// holding a constant.
+    fn held(&mut self, operand: Operand) -> Place {
+        match operand {
+            Operand::Copy(place) | Operand::Move(place) => place,
+            Operand::Const(_) => {
+                let ty = self.operand_ty(&operand);
+                self.b.temp_of(ty, Rvalue::Use(operand))
+            }
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -311,10 +330,9 @@ impl Lowerer<'_> {
                 let args = self.mono_args(*args);
                 self.instance(Item::Def(*def), args)
             }
-            ThirCallee::Intrinsic { which, args } => {
-                let def = resolve::intrinsic_fn(self.db, *which);
+            ThirCallee::Intrinsic { def: Some(def), args, .. } => {
                 let args = self.mono_args(*args);
-                self.instance(Item::Def(def), args)
+                self.instance(Item::Def(*def), args)
             }
             ThirCallee::Trait { method, self_ty, trait_args, args } => {
                 let self_ty = self.mono(*self_ty);
@@ -329,8 +347,10 @@ impl Lowerer<'_> {
                     }
                 }
             }
-            ThirCallee::Primitive | ThirCallee::Dynamic { .. } => {
-                self.unknown("a primitive or dynamic callee is used as a value");
+            // An intrinsic the checker calls itself is only ever called,
+            // and a primitive or dynamic callee is never a value.
+            ThirCallee::Intrinsic { def: None, .. } | ThirCallee::Primitive | ThirCallee::Dynamic { .. } => {
+                self.malformed("a callee that is never a value is used as one");
                 None
             }
         }?;

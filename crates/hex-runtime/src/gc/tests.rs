@@ -1,4 +1,4 @@
-use hex_vm::word;
+use hex_vm::{Trap, word};
 
 use super::{Config, Gc, Phase, ShapeId, ShapeTable, Stack, UnionShape, class::PAGE_SIZE};
 
@@ -456,4 +456,85 @@ fn shapes_past_32_bit_offsets_are_refused() {
         },
     ];
     assert_eq!(ShapeTable::of(&shapes).err(), Some(super::ShapeError::Malformed));
+}
+
+#[test]
+fn layout_words_the_program_overwrote_trap() {
+    // The collector's own words are in memory unsafe code can write. Whatever they hold,
+    // opening the collector or using it traps, and never overflows an address.
+    let mut memory = vec![0u8; 1 << 20];
+    setup(&mut memory, &Config::default());
+    let control = super::mem::read64(&memory, super::ADDR_CONTROL).unwrap() as usize;
+    for (at, value) in [
+        (super::ADDR_CONTROL, u64::MAX),
+        (super::ADDR_CONTROL, u64::MAX - 7),
+        (control + super::F_HEAP, u64::MAX - 100),
+        (control + super::F_NPAGES, u64::MAX / 2),
+        (control + super::F_TABLE, u64::MAX - 3),
+        (control + super::F_GRAY, u64::MAX - 15),
+        (control + super::F_GRAY_CAP, u64::MAX / 16),
+        // No room for a gray object, which would leave marking rescanning forever.
+        (control + super::F_GRAY_CAP, 0),
+    ] {
+        let mut broken = memory.clone();
+        broken[at..(at + 8)].copy_from_slice(&value.to_le_bytes());
+        assert!(
+            matches!(Gc::open(&mut broken), Err(Trap::MemoryOOB)),
+            "word {at} = {value}"
+        );
+    }
+    // A shape table moved to the end of the addresses, and a barrier over a range that
+    // wraps around them.
+    let mut broken = memory.clone();
+    let shapes = control + super::F_SHAPES;
+    broken[shapes..(shapes + 8)].copy_from_slice(&(u64::MAX - 4).to_le_bytes());
+    let mut gc = Gc::open(&mut broken).unwrap();
+    assert!(gc.shape_record(0).is_err());
+    assert!(matches!(
+        gc.mark_range(usize::MAX - 3, usize::MAX),
+        Err(Trap::MemoryOOB)
+    ));
+}
+
+#[test]
+fn a_shadow_stack_ending_before_it_starts_traps() {
+    // The stack's bounds are words unsafe code can write too: a limit above the base is
+    // refused when the stack is read, before marking clamps the pointer between them.
+    let mut memory = vec![0u8; 1 << 20];
+    setup(&mut memory, &Config::default());
+    Gc::open(&mut memory)
+        .unwrap()
+        .set_stack(Stack { lo: 4096, hi: 8192 }, 8192)
+        .unwrap();
+    write(&mut memory, super::ADDR_STACK_LIMIT as word, 1 << 40);
+    let mut gc = Gc::open(&mut memory).unwrap();
+    assert!(matches!(gc.stack(), Err(Trap::MemoryOOB)));
+    assert!(matches!(gc.mark_stack(), Err(Trap::MemoryOOB)));
+}
+
+#[test]
+fn a_gray_stack_holds_one_entry_at_least() {
+    let mut memory = vec![0u8; 1 << 20];
+    let config = Config { gray_capacity: 0, ..Config::default() };
+    assert!(matches!(
+        Gc::init(&mut memory, super::RESERVED, &shapes().table.encode(), &config),
+        Err(Trap::MemoryOOB)
+    ));
+}
+
+#[test]
+fn a_gray_stack_longer_than_its_capacity_traps() {
+    // Marking pops at most the stack's capacity: a length written past it is refused
+    // rather than read as entries beyond the stack.
+    let mut memory = vec![0u8; 1 << 20];
+    setup(&mut memory, &Config::default());
+    let a = alloc(&mut memory, 16, shapes().node);
+    {
+        let mut gc = Gc::open(&mut memory).unwrap();
+        gc.begin_cycle().unwrap();
+        gc.mark_registers(&[a]).unwrap();
+    }
+    let control = super::mem::read64(&memory, super::ADDR_CONTROL).unwrap();
+    write(&mut memory, control + (super::F_GRAY_LEN as word), 1 << 40);
+    assert!(matches!(Gc::open(&mut memory).unwrap().finish(), Err(Trap::MemoryOOB)));
 }

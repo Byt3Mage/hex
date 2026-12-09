@@ -6,16 +6,17 @@ use hex_vm::{
 use hex_link::Shape;
 
 use crate::{
-    Config, Error, Output, Runtime, gc,
-    library::{Binder, Builder, Context, Libraries, Library, Reply, Source},
+    Config, Error, Run, Runtime, State, gc,
+    library::{Binder, Builder, Context, Libraries, Library, Outcome, Source},
     syscall_fn,
     types::signature,
-    vm::Trap,
 };
 
 /// The tests' state is a counter their syscalls add to; their programs
 /// print nothing, so output is discarded.
-impl Output for i64 {}
+impl State for i64 {
+    type Suspend = u64;
+}
 
 const ALLOC: Instruction = 1;
 
@@ -134,7 +135,9 @@ fn functions() -> [Function; 2] {
             handlers: HandlerSpan::default(),
         },
         Function {
-            ty: FnType::Native { ptr: gc::gc_alloc },
+            ty: FnType::Native {
+                ptr: crate::native_fn!(crate::builtins::gc_alloc).ptr(),
+            },
             narg: 2,
             nret: 1,
             nreg: 2,
@@ -177,15 +180,15 @@ fn collections_reclaim_memory_under_churn() {
         relocations: &[],
     };
     let module = Module::verify_alloc(raw).unwrap();
-    let libraries = Libraries::default();
+    let libraries = Libraries::runtime().unwrap();
     let set = ModuleSetBuf::link(vec![module], &libraries, gc::RESERVED as word).unwrap();
 
     let config = Config { memory_size: 1 << 20, ..Config::default() };
     let mut runtime = Runtime::new(set.view(), config, &shapes, &libraries).unwrap();
-    runtime.execute(&mut (), 0, 0, &[]).unwrap();
+    runtime.execute(&mut (), 0, 0, &[]).unwrap().value();
 
     // The last chain holds the nodes created with remaining = 64..=1.
-    assert_eq!(runtime.results(1), &[(1..=64).sum::<u64>()]);
+    assert_eq!(runtime.results(1), Some(&[(1..=64).sum::<u64>()][..]));
     let stats = runtime.gc().unwrap().stats().unwrap();
     assert!(stats.used < (200_000 * 16), "used {} bytes", stats.used);
 }
@@ -208,14 +211,14 @@ fn shadow_stack_keeps_objects_alive() {
         relocations: &[],
     };
     let module = Module::verify_alloc(raw).unwrap();
-    let libraries = Libraries::default();
+    let libraries = Libraries::runtime().unwrap();
     let set = ModuleSetBuf::link(vec![module], &libraries, gc::RESERVED as word).unwrap();
 
     let config = Config { memory_size: 1 << 20, ..Config::default() };
     let mut runtime = Runtime::new(set.view(), config, &shapes, &libraries).unwrap();
-    runtime.execute(&mut (), 0, 0, &[]).unwrap();
+    runtime.execute(&mut (), 0, 0, &[]).unwrap().value();
 
-    assert_eq!(runtime.results(1), &[42]);
+    assert_eq!(runtime.results(1), Some(&[42][..]));
     let gc = runtime.gc().unwrap();
     assert_eq!(gc.stack_pointer().unwrap(), gc.stack().unwrap().hi);
 }
@@ -234,13 +237,13 @@ impl Library<i64> for Counter {
     }
 }
 
-fn add_to(cx: &mut Context<i64>, n: i64) -> Result<i64, Trap> {
+fn add_to(cx: &mut Context<i64>, n: i64) -> Outcome<i64, u64> {
     *cx.state += n;
-    Ok(*cx.state)
+    Outcome::Continue(*cx.state)
 }
 
-fn wait(cx: &mut Context<i64>) -> Result<Reply<i64>, Trap> {
-    Ok(Reply::Suspend(*cx.state as u64))
+fn wait(cx: &mut Context<i64>) -> Outcome<i64, u64> {
+    Outcome::Suspend(*cx.state as u64)
 }
 
 // rule: 10.1.4, 10.8.1, 12.3.9
@@ -292,14 +295,20 @@ fn library_syscalls_run_suspend_and_resume() {
     let mut runtime = Runtime::new(set.view(), config, &[], &libraries).unwrap();
 
     let mut count = 10;
+    assert!(matches!(runtime.execute(&mut count, 0, 0, &[]), Ok(Run::Suspended(15))));
     assert!(matches!(
-        runtime.execute(&mut count, 0, 0, &[]),
-        Err(Error::Suspended(15))
+        runtime.resume_execute(&mut count, true),
+        Err(Error::ResumeType)
     ));
-    assert!(matches!(runtime.resume(&mut count, true), Err(Error::ResumeType)));
-    runtime.resume(&mut count, 100i64).unwrap();
-    assert_eq!(runtime.results(1), &[115]);
-    assert!(matches!(runtime.resume(&mut count, 1i64), Err(Error::NotSuspended)));
+    assert!(matches!(
+        runtime.resume_execute(&mut count, 100i64),
+        Ok(Run::Finished(()))
+    ));
+    assert_eq!(runtime.results(1), Some(&[115][..]));
+    assert!(matches!(
+        runtime.resume_execute(&mut count, 1i64),
+        Err(Error::NotSuspended)
+    ));
 }
 
 // rule: 12.3.10, 12.4.1
@@ -370,7 +379,10 @@ fn library_paths_are_their_own() {
     assert_eq!(code("core::runtime::gc_collect"), Some(0));
     assert_eq!(code("core::runtime::write"), Some(1));
     assert_eq!(code("test::wait"), Some(3));
-    assert_ne!(libraries.fingerprint(), Libraries::<i64>::default().fingerprint());
+    assert_ne!(
+        libraries.fingerprint(),
+        Libraries::<i64>::runtime().unwrap().fingerprint()
+    );
 }
 
 // rule: 12.4.1
@@ -399,7 +411,7 @@ fn a_set_runs_only_under_the_libraries_it_was_linked_against() {
     let module = Module::verify_alloc(raw).unwrap();
     let set = ModuleSetBuf::link(vec![module], &libraries, gc::RESERVED as word).unwrap();
     let config = Config { memory_size: 1 << 20, ..Config::default() };
-    let other = Libraries::<i64>::default();
+    let other = Libraries::<i64>::runtime().unwrap();
     assert!(matches!(
         Runtime::new(set.view(), config.clone(), &[], &other),
         Err(Error::LibrariesMismatch)
@@ -493,4 +505,40 @@ fn resources_are_plain_and_their_own() {
         error(Builder::new().with::<Twice>().build()),
         Some(LibraryError::DuplicatePath("res::Handle"))
     );
+}
+
+#[test]
+fn memory_handles_from_the_program_never_overflow() {
+    // A slice the program hands a handler may hold any address and length.
+    let mut memory = vec![0u8; 4096];
+    let registers = [0u64; 8];
+    let mut m = crate::library::Memory::new(&mut memory, &registers);
+    let far = crate::types::SliceMut::<i64>::from_parts(u64::MAX - 8, 4).unwrap();
+    assert!(matches!(m.set(far, 3, 1), Err(hex_vm::Trap::MemoryOOB)));
+    let wide = crate::types::Slice::<u8>::from_parts(16, u64::MAX).unwrap();
+    assert!(matches!(m.bytes(wide), Err(hex_vm::Trap::MemoryOOB)));
+    let fine = crate::types::SliceMut::<u8>::from_parts(16, 4).unwrap();
+    assert!(matches!(m.bytes_mut(fine).map(|bytes| bytes.len()), Ok(4)));
+}
+
+#[test]
+fn outcomes_carry_a_steps_stop_on() {
+    fn halves(n: i64) -> crate::library::Outcome<i64, u64> {
+        match n {
+            0 => crate::library::Outcome::Suspend(7),
+            n if n < 0 => crate::library::Outcome::Trap(hex_vm::Trap::Host(9)),
+            n => crate::library::Outcome::Continue(n / 2),
+        }
+    }
+    fn quarters(n: i64) -> crate::library::Outcome<i64, u64> {
+        let half = crate::hex_try!(halves(n));
+        let checked: Result<i64, hex_vm::Trap> = Ok(half);
+        crate::library::Outcome::Continue(crate::hex_try!(checked) / 2)
+    }
+    assert!(matches!(quarters(8), crate::library::Outcome::Continue(2)));
+    assert!(matches!(quarters(0), crate::library::Outcome::Suspend(7)));
+    assert!(matches!(
+        quarters(-1),
+        crate::library::Outcome::Trap(hex_vm::Trap::Host(9))
+    ));
 }

@@ -19,7 +19,9 @@
 //! A reference to a struct or union names its name alone (`POINTEE`), so a
 //! type may refer to itself. Each field is moved at an offset and a register
 //! fixed at compile time (`hex_vm::abi::field`), so the Rust type needs no
-//! particular layout. Generic types are refused: a generic Rust type cannot
+//! particular layout, and through views that check the field lies inside
+//! the value (`hex_runtime::types::Words` and the rest), so no layout the
+//! types describe can make a move panic. Generic types are refused: a generic Rust type cannot
 //! build its Hexlang name at compile time.
 
 use proc_macro::TokenStream;
@@ -58,7 +60,10 @@ fn expand(input: &DeriveInput) -> Result<Tokens, Error> {
         const _: () = {
             use ::hex_runtime::{
                 library::LibraryTypes as __LibraryTypes,
-                types::{HexType as __Hex, invalid as __invalid},
+                types::{
+                    Bytes as __Bytes, BytesMut as __BytesMut, HexType as __Hex, Words as __Words,
+                    WordsMut as __WordsMut, invalid as __invalid,
+                },
                 vm::{Trap as __Trap, abi as __abi, word as __word},
             };
             #body
@@ -91,8 +96,8 @@ fn tys(fields: &[Field]) -> Vec<Tokens> {
         .collect()
 }
 
-/// The value built of `fields`, each from `part(index, field)`: `S { a: ..
-/// }`, `S(..)` or `S`, for the struct or variant at `path`.
+/// The value built of `parts`, one for each of `fields`: `S { a: .. }`,
+/// `S(..)` or `S`, for the struct or variant at `path`.
 fn build(path: &Tokens, fields: &Fields, parts: Vec<Tokens>) -> Tokens {
     match fields {
         Fields::Named(_) => {
@@ -116,8 +121,9 @@ struct Moves {
 }
 
 /// The moves of `fields`, laid out as the ABI struct `layout`, from
-/// register `reg` and byte `byte` on. `value(index)` is a reference to each
-/// field's value when storing.
+/// register `reg` and byte `byte` on, through the views `regs` and `bytes`,
+/// which check that each field lies inside them. `value(index)` is a
+/// reference to each field's value when storing.
 fn moves(fields: &[Field], layout: &Tokens, reg: &Tokens, byte: &Tokens, value: impl Fn(usize) -> Tokens) -> Moves {
     let mut out = Moves {
         load: Vec::new(),
@@ -132,12 +138,10 @@ fn moves(fields: &[Field], layout: &Tokens, reg: &Tokens, byte: &Tokens, value: 
         let at_reg = quote!(const { (#reg) + (__abi::field(&#layout, #index).1 as usize) });
         let at_byte = quote!(const { (#byte) + (__abi::field(&#layout, #index).0 as usize) });
         let value = value(index);
-        out.load.push(quote!(<#ty as __Hex>::load(&regs[#at_reg..])?));
-        out.read.push(quote!(<#ty as __Hex>::read(&bytes[#at_byte..])?));
-        out.store
-            .push(quote!(<#ty as __Hex>::store(#value, &mut regs[#at_reg..]);));
-        out.write
-            .push(quote!(<#ty as __Hex>::write(#value, &mut bytes[#at_byte..]);));
+        out.load.push(quote!(regs.load::<#ty>(#at_reg)?));
+        out.read.push(quote!(bytes.read::<#ty>(#at_byte)?));
+        out.store.push(quote!(regs.store::<#ty>(#at_reg, #value)?;));
+        out.write.push(quote!(bytes.write::<#ty>(#at_byte, #value)?;));
         out.addrs.push(quote!(<#ty as __Hex>::addrs(#value, each);));
         out.reach.push(quote!(<#ty as __Hex>::reach(types);));
     }
@@ -161,20 +165,26 @@ fn structure(ident: &Ident, name: &LitStr, fields: &Fields) -> Tokens {
             const TY: &'static __abi::Ty<'static> = &__abi::Ty::Named(#name, &__abi::Ty::Struct(&[#(#tys),*]));
             const POINTEE: &'static __abi::Ty<'static> = &__abi::Ty::Named(#name, &__abi::VOID);
 
-            fn load(regs: &[__word]) -> ::core::result::Result<Self, __Trap> {
+            #[allow(unused_variables)]
+            fn load(regs: __Words<'_>) -> ::core::result::Result<Self, __Trap> {
                 ::core::result::Result::Ok(#loaded)
             }
 
-            fn store(&self, regs: &mut [__word]) {
+            #[allow(unused_mut, unused_variables)]
+            fn store(&self, mut regs: __WordsMut<'_>) -> ::core::result::Result<(), __Trap> {
                 #(#store)*
+                ::core::result::Result::Ok(())
             }
 
-            fn read(bytes: &[u8]) -> ::core::result::Result<Self, __Trap> {
+            #[allow(unused_variables)]
+            fn read(bytes: __Bytes<'_>) -> ::core::result::Result<Self, __Trap> {
                 ::core::result::Result::Ok(#read)
             }
 
-            fn write(&self, bytes: &mut [u8]) {
+            #[allow(unused_mut, unused_variables)]
+            fn write(&self, mut bytes: __BytesMut<'_>) -> ::core::result::Result<(), __Trap> {
                 #(#write)*
+                ::core::result::Result::Ok(())
             }
 
             fn addrs(&self, each: &mut impl FnMut(__word)) {
@@ -213,20 +223,20 @@ fn plain_enum(input: &DeriveInput, name: &LitStr, data: &DataEnum) -> Result<Tok
         impl __Hex for #ident {
             const TY: &'static __abi::Ty<'static> = &__abi::Ty::Named(#name, <#backing as __Hex>::TY);
 
-            fn load(regs: &[__word]) -> ::core::result::Result<Self, __Trap> {
+            fn load(regs: __Words<'_>) -> ::core::result::Result<Self, __Trap> {
                 __variant(<#backing as __Hex>::load(regs)?)
             }
 
-            fn store(&self, regs: &mut [__word]) {
-                <#backing as __Hex>::store(&(*self as #backing), regs);
+            fn store(&self, regs: __WordsMut<'_>) -> ::core::result::Result<(), __Trap> {
+                <#backing as __Hex>::store(&(*self as #backing), regs)
             }
 
-            fn read(bytes: &[u8]) -> ::core::result::Result<Self, __Trap> {
+            fn read(bytes: __Bytes<'_>) -> ::core::result::Result<Self, __Trap> {
                 __variant(<#backing as __Hex>::read(bytes)?)
             }
 
-            fn write(&self, bytes: &mut [u8]) {
-                <#backing as __Hex>::write(&(*self as #backing), bytes);
+            fn write(&self, bytes: __BytesMut<'_>) -> ::core::result::Result<(), __Trap> {
+                <#backing as __Hex>::write(&(*self as #backing), bytes)
             }
         }
     })
@@ -282,14 +292,14 @@ fn union(ident: &Ident, name: &LitStr, data: &DataEnum) -> Tokens {
         store.push(quote! {
             #[allow(unused_variables)]
             #pattern => {
-                regs[0] = #tag64;
+                regs.set(0, #tag64)?;
                 #(#moved_store)*
             }
         });
         write.push(quote! {
             #[allow(unused_variables)]
             #pattern => {
-                bytes[..4].copy_from_slice(&#tag32.to_le_bytes());
+                bytes.write::<u32>(0, &#tag32)?;
                 #(#moved_write)*
             }
         });
@@ -308,31 +318,32 @@ fn union(ident: &Ident, name: &LitStr, data: &DataEnum) -> Tokens {
             const TY: &'static __abi::Ty<'static> = &__abi::Ty::Named(#name, &__abi::Ty::Union(&[#(#payloads),*]));
             const POINTEE: &'static __abi::Ty<'static> = &__abi::Ty::Named(#name, &__abi::VOID);
 
-            fn load(regs: &[__word]) -> ::core::result::Result<Self, __Trap> {
-                ::core::result::Result::Ok(match regs[0] {
+            fn load(regs: __Words<'_>) -> ::core::result::Result<Self, __Trap> {
+                ::core::result::Result::Ok(match regs.word(0)? {
                     #(#load)*
                     _ => return ::core::result::Result::Err(__invalid()),
                 })
             }
 
-            fn store(&self, regs: &mut [__word]) {
+            fn store(&self, mut regs: __WordsMut<'_>) -> ::core::result::Result<(), __Trap> {
                 match *self {
                     #(#store)*
                 }
+                ::core::result::Result::Ok(())
             }
 
-            fn read(bytes: &[u8]) -> ::core::result::Result<Self, __Trap> {
-                let tag = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                ::core::result::Result::Ok(match tag {
+            fn read(bytes: __Bytes<'_>) -> ::core::result::Result<Self, __Trap> {
+                ::core::result::Result::Ok(match bytes.read::<u32>(0)? {
                     #(#read)*
                     _ => return ::core::result::Result::Err(__invalid()),
                 })
             }
 
-            fn write(&self, bytes: &mut [u8]) {
+            fn write(&self, mut bytes: __BytesMut<'_>) -> ::core::result::Result<(), __Trap> {
                 match *self {
                     #(#write)*
                 }
+                ::core::result::Result::Ok(())
             }
 
             fn addrs(&self, each: &mut impl FnMut(__word)) {

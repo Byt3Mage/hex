@@ -104,8 +104,8 @@ pub enum Rvalue {
         mutable: bool,
         place: Place,
     },
-    /// `&place[start..end]` or its `&mut` form, on an array, a slice or a
-    /// `str`. Lowering checks the range first.
+    /// `&place[start..end]` or its `&mut` form, on an array or a slice.
+    /// Lowering checks the range first.
     SubSlice {
         mutable: bool,
         place: Place,
@@ -185,7 +185,100 @@ pub enum Terminator {
     Unreachable,
 }
 
+impl Rvalue {
+    /// Calls `each` on every operand the rvalue reads, the callee's included:
+    /// the function value of a `Callee::Value` and the object of a
+    /// `Callee::Dynamic`. Every variant is named, so a new one does not
+    /// compile until it says what it reads.
+    pub fn for_each_operand<'a>(&'a self, mut each: impl FnMut(&'a Operand)) {
+        match self {
+            Rvalue::Use(o)
+            | Rvalue::Unary(_, o)
+            | Rvalue::Cast(_, o, _)
+            | Rvalue::Coerce(_, o, _)
+            | Rvalue::Repeat(o, _)
+            | Rvalue::Variant { payload: o, .. } => each(o),
+            Rvalue::Binary(_, a, b) | Rvalue::Overflows(_, a, b) => {
+                each(a);
+                each(b);
+            }
+            Rvalue::Aggregate(_, os) | Rvalue::Intrinsic(_, os) | Rvalue::Abstract(os) => os.iter().for_each(each),
+            Rvalue::Call(callee, os) => {
+                match callee {
+                    Callee::Value(o) | Callee::Dynamic { object: o, .. } => each(o),
+                    Callee::Fn(_) => {}
+                }
+                os.iter().for_each(each);
+            }
+            Rvalue::SubSlice { start, end, .. } => {
+                each(start);
+                each(end);
+            }
+            Rvalue::Ref { .. } | Rvalue::IsPresent(_) | Rvalue::VariantIndex(_) | Rvalue::Len(_) | Rvalue::Null(_) => {}
+        }
+    }
+
+    /// The place the rvalue names directly rather than through an
+    /// operand: the place borrowed, sliced, tested or measured.
+    pub fn named_place(&self) -> Option<&Place> {
+        match self {
+            Rvalue::Ref { place, .. }
+            | Rvalue::SubSlice { place, .. }
+            | Rvalue::IsPresent(place)
+            | Rvalue::VariantIndex(place)
+            | Rvalue::Len(place) => Some(place),
+            Rvalue::Use(_)
+            | Rvalue::Unary(..)
+            | Rvalue::Cast(..)
+            | Rvalue::Coerce(..)
+            | Rvalue::Repeat(..)
+            | Rvalue::Variant { .. }
+            | Rvalue::Binary(..)
+            | Rvalue::Overflows(..)
+            | Rvalue::Aggregate(..)
+            | Rvalue::Intrinsic(..)
+            | Rvalue::Abstract(_)
+            | Rvalue::Call(..)
+            | Rvalue::Null(_) => None,
+        }
+    }
+}
+
+impl Stmt {
+    /// Runs `each` on every place the statement names: its destination,
+    /// the places its operands read, and the place its rvalue names
+    /// directly.
+    pub fn for_each_place<'a>(&'a self, mut each: impl FnMut(&'a Place)) {
+        match self {
+            Stmt::Assign(dest, value) => {
+                each(dest);
+                value.for_each_operand(|operand| {
+                    if let Some(place) = operand.place() {
+                        each(place);
+                    }
+                });
+                if let Some(place) = value.named_place() {
+                    each(place);
+                }
+            }
+            Stmt::Check { cond, .. } => {
+                if let Some(place) = cond.place() {
+                    each(place);
+                }
+            }
+        }
+    }
+}
+
 impl Terminator {
+    /// The operand the terminator reads, if any.
+    pub fn operand(&self) -> Option<&Operand> {
+        match self {
+            Terminator::If { cond: operand, .. } | Terminator::Switch { value: operand, .. } => Some(operand),
+            Terminator::Goto(_) | Terminator::Return | Terminator::Trap(_) | Terminator::Unreachable => None,
+        }
+    }
+
     /// The blocks control can go to next, in order: `then` before
     /// `otherwise`, and a switch's cases before its default.
     pub fn successors(&self) -> impl Iterator<Item = BlockId> + '_ {

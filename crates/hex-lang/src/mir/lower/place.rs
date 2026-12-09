@@ -15,7 +15,7 @@ use crate::{
     mir::{
         Trap,
         body::Lowering,
-        builder::Builder,
+        builder::{Builder, Structured},
         instance::{self, Instance, Item},
         operand::Operand,
         place::{Place, Proj},
@@ -74,7 +74,15 @@ impl Lowerer<'_> {
                 let optional = self.place(optional);
                 self.project(optional, Proj::Present)
             }
-            TExprKind::Chained => *self.chained.last().expect("`Chained` is inside a `?.` chain"),
+            // The checker writes `Chained` only inside the `then` of a `?.`
+            // chain, which `opt_chain_into` lowers with its place pushed.
+            TExprKind::Chained => match self.chained.last() {
+                Some(&place) => place,
+                None => {
+                    let ty = self.malformed("`Chained` is outside a `?.` chain");
+                    self.b.temp_of(ty, Rvalue::Abstract(Box::new([])))
+                }
+            },
             _ => {
                 let ty = self.ty(node);
                 let temp = self.b.temp(ty);
@@ -156,20 +164,22 @@ impl Lowerer<'_> {
     /// `dest` as an optional, or `null` when another variant is active.
     pub(super) fn payload_into(&mut self, dest: &Place, union: Place, index: u32) {
         let optional = self.place_ty(dest);
+        // The checker gives a union field read the type `?T` of its payload.
         let TyKind::Optional(payload_ty) = self.db.types.kind(optional) else {
-            unreachable!("a union field reads as an optional")
+            self.malformed("a union field does not read as an optional");
+            return self.abstract_into(dest, Vec::new());
         };
         let is_it = self.is_variant(union, index);
-        let join = self.b.body.add_block();
-        let (_, other) = self.b.branch(is_it);
-        let payload = self.project(union, Proj::Payload(index));
-        let payload = self.read(payload, payload_ty);
-        self.b
-            .assign(*dest, Rvalue::Coerce(Coercion::WrapOptional, payload, optional));
-        self.b.goto(join);
-        self.b.switch_to(other);
-        self.b.assign(*dest, Rvalue::Null(optional));
-        self.b.goto(join);
+        self.either(
+            |this, other| {
+                this.require(is_it, true, other);
+                let payload = this.project(union, Proj::Payload(index));
+                let payload = this.read(payload, payload_ty);
+                this.b
+                    .assign(*dest, Rvalue::Coerce(Coercion::WrapOptional, payload, optional));
+            },
+            |this| this.b.assign(*dest, Rvalue::Null(optional)),
+        );
     }
 
     /// `base?.rest`: `then`, with `Chained` naming the value inside the
@@ -183,41 +193,41 @@ impl Lowerer<'_> {
         let optional = self.matched_place(base);
         let result_ty = self.place_ty(dest);
         let present = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::IsPresent(optional)));
-        let join = self.b.body.add_block();
-        let (_, absent) = self.b.branch(present);
-        let inner = self.project(optional, Proj::Present);
         let optional_ty = self.place_ty(&optional);
-        let taken = take.then(|| {
-            let inner_ty = self.place_ty(&inner);
-            let reference_ty = self.db.types.intern(TyKind::Ref { mutable: false, to: inner_ty });
-            let reference = self
-                .b
-                .temp_of(reference_ty, Rvalue::Ref { mutable: false, place: inner });
-            let read = Rvalue::Intrinsic(Intrinsic::Read, Box::new([Operand::Copy(reference)]));
-            let local = self.b.temp_of(inner_ty, read);
-            self.b.assign(optional, Rvalue::Null(optional_ty));
-            local
-        });
-        self.chained.push(taken.unwrap_or(inner));
-        match flatten {
-            true => self.expr_into(dest, then),
-            false => {
-                let value = self.operand(then);
-                self.b
-                    .assign(*dest, Rvalue::Coerce(Coercion::WrapOptional, value, result_ty));
-            }
-        }
-        if let Some(local) = taken {
-            let local_ty = self.place_ty(&local);
-            let value = self.read(local, local_ty);
-            self.b
-                .assign(optional, Rvalue::Coerce(Coercion::WrapOptional, value, optional_ty));
-        }
-        self.chained.pop();
-        self.b.goto(join);
-        self.b.switch_to(absent);
-        self.b.assign(*dest, Rvalue::Null(result_ty));
-        self.b.goto(join);
+        self.either(
+            |this, absent| {
+                this.require(present, true, absent);
+                let inner = this.project(optional, Proj::Present);
+                let taken = take.then(|| {
+                    let inner_ty = this.place_ty(&inner);
+                    let reference_ty = this.db.types.intern(TyKind::Ref { mutable: false, to: inner_ty });
+                    let reference = this
+                        .b
+                        .temp_of(reference_ty, Rvalue::Ref { mutable: false, place: inner });
+                    let read = Rvalue::Intrinsic(Intrinsic::Read, Box::new([Operand::Copy(reference)]));
+                    let local = this.b.temp_of(inner_ty, read);
+                    this.b.assign(optional, Rvalue::Null(optional_ty));
+                    local
+                });
+                this.chained.push(taken.unwrap_or(inner));
+                match flatten {
+                    true => this.expr_into(dest, then),
+                    false => {
+                        let value = this.operand(then);
+                        this.b
+                            .assign(*dest, Rvalue::Coerce(Coercion::WrapOptional, value, result_ty));
+                    }
+                }
+                if let Some(local) = taken {
+                    let local_ty = this.place_ty(&local);
+                    let value = this.read(local, local_ty);
+                    this.b
+                        .assign(optional, Rvalue::Coerce(Coercion::WrapOptional, value, optional_ty));
+                }
+                this.chained.pop();
+            },
+            |this| this.b.assign(*dest, Rvalue::Null(result_ty)),
+        );
     }
 
     /// `opt or value`: the optional's value, or `value` when it is `null`.
@@ -225,16 +235,16 @@ impl Lowerer<'_> {
         let bool_ty = self.prim(Prim::Bool);
         let optional = self.matched_place(lhs);
         let present = Operand::Copy(self.b.temp_of(bool_ty, Rvalue::IsPresent(optional)));
-        let join = self.b.body.add_block();
-        let (_, absent) = self.b.branch(present);
-        let inner = self.project(optional, Proj::Present);
-        let ty = self.place_ty(&inner);
-        let value = self.read(inner, ty);
-        self.b.assign(*dest, Rvalue::Use(value));
-        self.b.goto(join);
-        self.b.switch_to(absent);
-        self.expr_into(dest, rhs);
-        self.b.goto(join);
+        self.either(
+            |this, absent| {
+                this.require(present, true, absent);
+                let inner = this.project(optional, Proj::Present);
+                let ty = this.place_ty(&inner);
+                let value = this.read(inner, ty);
+                this.b.assign(*dest, Rvalue::Use(value));
+            },
+            |this| this.expr_into(dest, rhs),
+        );
     }
 
     /// `base!`: the optional's value, or a `null_unwrap` trap.

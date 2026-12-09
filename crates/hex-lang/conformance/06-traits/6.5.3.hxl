@@ -36,6 +36,18 @@ pub fn main() {
     @println("{p == q} {p == r}");
 }
 
+//# case: raw pointers to unsized values are equal when every word is
+//# expect: output
+//> true false true false
+//# comptime: unavailable
+pub fn main() {
+    let s: &str = "abcdef";
+    let p = unsafe { s as *raw str };
+    let q = unsafe { &s[0..3] as *raw str };
+    let r = unsafe { s as *raw str };
+    @println("{p == r} {p == q} {[p, q] == [r, q]} {[p, q] == [q, q]}");
+}
+
 //# case: contents without Eq give no Eq
 //# expect: error 2:25 `[P; 1]` does not implement `Eq`
 struct P {}

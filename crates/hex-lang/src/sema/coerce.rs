@@ -48,6 +48,11 @@ pub enum Coercion {
     ClosureToFn,
     /// A reference that becomes shared, has its pointee converted, or both.
     Ref { to_shared: bool, pointee: Pointee },
+    /// A type value of `type(Xs)` used as one of `type(Ys)`: the same type,
+    /// held the same way. The checker writes it where a type value meets a
+    /// constraint or is compared with one of other bounds; whether the type
+    /// satisfies the constraint is checked there (spec 7.6.10).
+    Bounds,
 }
 
 /// What happens to the pointee of a coerced reference.

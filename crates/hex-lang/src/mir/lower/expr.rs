@@ -12,12 +12,12 @@ use super::Lowerer;
 use crate::{
     mir::{
         body::Lowering,
+        builder::{Builder, LeavingTerm, Structured},
         operand::{Const, Operand},
         place::Place,
-        stmt::{Rvalue, Terminator},
+        stmt::Rvalue,
         types,
     },
-    resolve::DefKind,
     sema::{
         coerce::Coercion,
         items::AdtKind,
@@ -67,9 +67,25 @@ impl Lowerer<'_> {
         self.expr_into(&temp, node);
     }
 
-    /// The type of a place of the body being built.
+    /// The type of a place of the body being built. Lowering builds each
+    /// place from nodes the checker typed, one projection per node, as the
+    /// node's type allows (a field of a struct, the pointee of a reference),
+    /// so every place has a type; the verifier checks every place again. A
+    /// place without one keeps the body from running, with an internal
+    /// error, and has the error type.
     pub(super) fn place_ty(&mut self, place: &Place) -> TyId {
-        types::place_ty(self.db, &self.b.body, place).expect("lowering builds valid places")
+        match types::place_ty(self.db, &self.b.body, place) {
+            Some(ty) => ty,
+            None => self.malformed("a lowered place has no type"),
+        }
+    }
+
+    /// The type of an operand of the body being built (see `place_ty`).
+    pub(super) fn operand_ty(&mut self, operand: &Operand) -> TyId {
+        match types::operand_ty(self.db, &self.b.body, operand) {
+            Some(ty) => ty,
+            None => self.malformed("a lowered operand has no type"),
+        }
     }
 
     /// Writes `value` to `dest`.
@@ -88,13 +104,11 @@ impl Lowerer<'_> {
         let ty = self.ty(node);
         match thir[node].kind {
             // ---- Values and names
-            TExprKind::Lit { lit: Lit::Null, .. } => self.b.assign(*dest, Rvalue::Null(ty)),
-            TExprKind::Lit { lit, negative } => {
-                let constant = self
-                    .literal(lit, negative, ty)
-                    .expect("every literal but `null` is a constant");
-                self.assign_operand(dest, Operand::Const(constant));
-            }
+            TExprKind::Lit { lit, negative } => match self.literal(lit, negative, ty) {
+                Some(constant) => self.assign_operand(dest, Operand::Const(constant)),
+                // `null`, an rvalue of its own.
+                None => self.b.assign(*dest, Rvalue::Null(ty)),
+            },
             TExprKind::Fn(callee) => match self.function_value(&callee) {
                 Some(value) => self.assign_operand(dest, value),
                 None => self.abstract_into(dest, Vec::new()),
@@ -206,15 +220,17 @@ impl Lowerer<'_> {
             TExprKind::LetCond { .. } => {
                 // Outside an `if`, which tests it directly, the test is a
                 // `bool`.
-                let (fail, join) = (self.b.body.add_block(), self.b.body.add_block());
-                self.condition(node, fail);
-                let yes = crate::mir::builder::Builder::bool(self.db, true);
-                self.assign_operand(dest, yes);
-                self.b.goto(join);
-                self.b.switch_to(fail);
-                let no = crate::mir::builder::Builder::bool(self.db, false);
-                self.assign_operand(dest, no);
-                self.b.goto(join);
+                self.either(
+                    |this, fail| {
+                        this.condition(node, fail);
+                        let yes = Builder::bool(this.db, true);
+                        this.assign_operand(dest, yes);
+                    },
+                    |this| {
+                        let no = Builder::bool(this.db, false);
+                        this.assign_operand(dest, no);
+                    },
+                );
             }
             TExprKind::Match { scrutinee, arms } => self.match_into(dest, scrutinee, thir.list(arms)),
             TExprKind::Loop { id, body, next } => self.loop_into(dest, id, body, next),
@@ -223,7 +239,7 @@ impl Lowerer<'_> {
             TExprKind::Return(value) => self.return_into(value),
             TExprKind::Try(value) => self.try_into(dest, value),
             TExprKind::Catch { lhs, binding, handler } => self.catch_into(dest, lhs, binding, handler),
-            TExprKind::Trap(trap) => self.b.terminate(Terminator::Trap(trap)),
+            TExprKind::Trap(trap) => self.b.end(LeavingTerm::Trap(trap)),
             // Code that exists only per instance: in a generic body, a
             // region that may do anything to the locals it names.
             TExprKind::Deferred(named) => match self.b.body.source {
@@ -300,15 +316,29 @@ impl Lowerer<'_> {
         }))
     }
 
-    /// Variant `index` of the enum type `ty`, as its backing value.
+    /// Variant `index` of the enum type `ty`, as its backing value. The
+    /// checker names a variant only of an enum, by its position; a variant
+    /// that is not one keeps the body from running, and stands as 0.
     pub(super) fn variant_constant(&mut self, ty: TyId, index: u32) -> Const {
         let value = match self.db.types.kind(ty) {
-            TyKind::Enum { variants, .. } => self.db.types.at(variants, index as usize).1,
-            TyKind::Named { def, .. } if self.db.def(def).kind == DefKind::Enum => match &self.db.adt(def).kind {
-                AdtKind::Enum { variants, .. } => variants[index as usize].1,
-                _ => unreachable!("an enum definition has enum variants"),
+            TyKind::Enum { variants, .. } => self
+                .db
+                .types
+                .list(variants)
+                .get(index as usize)
+                .map(|&(_, value)| value),
+            TyKind::Named { def, .. } => match &self.db.adt(def).kind {
+                AdtKind::Enum { variants, .. } => variants.get(index as usize).map(|&(_, value)| value),
+                _ => None,
             },
-            _ => unreachable!("variants belong to enums"),
+            _ => None,
+        };
+        let value = match value {
+            Some(value) => value,
+            None => {
+                self.malformed("a variant is named of a type without it");
+                0
+            }
         };
         Const::Scalar { ty, bits: truncate(self, value as u64, ty) }
     }
@@ -354,18 +384,19 @@ impl Lowerer<'_> {
         let Some(value) = value else { return };
         self.b.span = self.thir[pat].span;
         if let Some(otherwise) = otherwise {
-            let fail = self.b.body.add_block();
             let place = self.matched_place(value);
-            self.test(pat, place, fail);
-            self.bind(pat, place);
-            let join = self.b.body.add_block();
-            self.b.goto(join);
-            self.b.switch_to(fail);
-            self.b.span = self.thir[otherwise].span;
-            self.effect(otherwise);
-            // The checker proved `otherwise` leaves.
-            self.b.terminate(Terminator::Unreachable);
-            self.b.switch_to(join);
+            self.either(
+                |this, fail| {
+                    this.test(pat, place, fail);
+                    this.bind(pat, place);
+                },
+                |this| {
+                    this.b.span = this.thir[otherwise].span;
+                    this.effect(otherwise);
+                    // The checker proved `otherwise` leaves.
+                    this.b.end(LeavingTerm::Unreachable);
+                },
+            );
             return;
         }
         if let TPatKind::Bind { local, mode: crate::sema::thir::BindMode::Value } = self.thir[pat].kind {

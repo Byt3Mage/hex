@@ -40,13 +40,18 @@ fn lowered(src: &str, name: &str) -> String {
 }
 
 /// Lowers and verifies `root` and every instance and vtable method it
-/// reaches.
+/// reaches, as lowered and once inlined and optimized.
 fn verify_reachable(db: &mut Db, root: InstanceId) {
     let program = super::super::mono::collect(db, &[root]);
     for id in program.instances {
         let body = db.checked_body(id).expect("the instance passes its checks");
         let errors = verify(db, &body);
         let text = fmt::body(db, &body);
+        assert_eq!(errors, Vec::<String>::new(), "{text}");
+        let inlined = db.inlined_body(id);
+        assert_eq!(inlined.broken, None, "{text}");
+        let errors = verify(db, &inlined);
+        let text = fmt::body(db, &inlined);
         assert_eq!(errors, Vec::<String>::new(), "{text}");
     }
 }
@@ -150,21 +155,21 @@ fn branches_join() {
     let _0: i64;
 
     bb0: {
-        if copy _1 then bb3 else bb1;
+        if copy _1 then bb1 else bb2;
     }
 
     bb1: {
-        _0 = const 2_i64;
-        goto bb2;
+        _0 = const 1_i64;
+        goto bb3;
     }
 
     bb2: {
-        return;
+        _0 = const 2_i64;
+        goto bb3;
     }
 
     bb3: {
-        _0 = const 1_i64;
-        goto bb2;
+        return;
     }
 }
 "
@@ -193,39 +198,40 @@ fn union_match_tests_then_binds() {
     bb0: {
         _2 = variant_index _1;
         _3 = Eq copy _2, const 0_u32;
-        if copy _3 then bb3 else bb2;
+        if copy _3 then bb1 else bb2;
     }
 
     bb1: {
-        return;
+        _4 = copy _1.payload(0);
+        _0 = copy _4;
+        goto bb8;
     }
 
     bb2: {
         _5 = variant_index _1;
         _6 = Eq copy _5, const 1_u32;
-        if copy _6 then bb5 else bb4;
+        if copy _6 then bb3 else bb5;
     }
 
     bb3: {
-        _4 = copy _1.payload(0);
-        _0 = copy _4;
-        goto bb1;
+        _7 = Eq copy _1.payload(1), const true;
+        if copy _7 then bb4 else bb5;
     }
 
     bb4: {
-        _8 = variant_index _1;
-        _9 = Eq copy _8, const 1_u32;
-        if copy _9 then bb8 else bb7;
+        _0 = const 1_i64;
+        goto bb8;
     }
 
     bb5: {
-        _7 = Eq copy _1.payload(1), const true;
-        if copy _7 then bb6 else bb4;
+        _8 = variant_index _1;
+        _9 = Eq copy _8, const 1_u32;
+        if copy _9 then bb6 else bb7;
     }
 
     bb6: {
-        _0 = const 1_i64;
-        goto bb1;
+        _0 = const 0_i64;
+        goto bb8;
     }
 
     bb7: {
@@ -233,8 +239,7 @@ fn union_match_tests_then_binds() {
     }
 
     bb8: {
-        _0 = const 0_i64;
-        goto bb1;
+        return;
     }
 }
 "
@@ -277,16 +282,10 @@ fn ranges_count_up() {
         _9 = &mut _4;
         _8 = call RangeIter(i64)::next(copy _9);
         _10 = is_present _8;
-        if copy _10 then bb3 else bb2;
+        if copy _10 then bb2 else bb3;
     }
 
     bb2: {
-        _3 = const void;
-        _0 = copy _2;
-        return;
-    }
-
-    bb3: {
         _11 = copy _8.present;
         _13 = overflows Add copy _2, copy _11;
         check copy _13 == false else trap overflow;
@@ -294,6 +293,12 @@ fn ranges_count_up() {
         _12 = const void;
         _7 = const void;
         goto bb1;
+    }
+
+    bb3: {
+        _3 = const void;
+        _0 = copy _2;
+        return;
     }
 }
 "
@@ -436,4 +441,100 @@ fn an_endless_loop_jumps_to_itself() {
 }
 "
     );
+}
+
+// A cast decided while a literal's type was open is decided again once it
+// is known: `5 as int` is the identity, not a conversion of `int` to
+// itself, and the verifier takes only the cast the table gives.
+#[test]
+fn casts_of_literals_are_decided_once_their_type_is_known() {
+    let text = lowered("fn f(): int { 5 as int }", "f");
+    assert!(text.contains("cast Identity"), "{text}");
+    let text = lowered("fn f(): f32 { 5 as f32 }", "f");
+    assert!(text.contains("cast IntToFloat"), "{text}");
+    let text = lowered("fn f(x: i8): int { x as int }", "f");
+    assert!(text.contains("cast IntToInt"), "{text}");
+}
+
+// A `type` value given where a `type(Copy)` is wanted is converted
+// explicitly, so every value has the type of the place it goes to.
+#[test]
+fn type_values_change_bounds_explicitly() {
+    let (mut db, package) = checked("const Wide(T: type): type(Copy) = if @sizeof(T) > 4 { int } else { i32 };");
+    let def = item(&mut db, package, "Wide");
+    let i64_ty = db.types.prim(crate::sema::ty::Prim::I64);
+    let args = db.types.intern_list(&[crate::sema::ty::Arg::Ty(i64_ty)]);
+    let instance = Instance::new(&mut db, crate::mir::Item::Def(def), args).expect("the arguments are concrete");
+    let id = db.instances.intern(instance);
+    let body = db.checked_body(id).expect("the instance passes its checks");
+    let text = fmt::body(&mut db, &body);
+    assert!(text.contains("coerce Bounds"), "{text}");
+    assert_eq!(verify(&mut db, &body), Vec::<String>::new(), "{text}");
+}
+
+// A tree with an error is not lowered: a struct literal missing a field
+// still has its type, but nothing builds it, and the body never runs.
+#[test]
+fn trees_with_errors_are_not_lowered() {
+    let (mut db, package) = app("struct P { x: int, y: int } fn f(): P { P { y: 1 } }");
+    let def = item(&mut db, package, "f");
+    let id = instance(&mut db, def);
+    match db.checked_body(id) {
+        Ok(_) => panic!("a body whose tree has an error passed its checks"),
+        Err(unchecked) => assert!(unchecked.erroneous.is_none()),
+    }
+    let body = crate::mir::lower::mir_body(&mut db, id);
+    assert!(body.broken.is_some());
+    assert_eq!(body.blocks.len(), 1);
+}
+
+// An instance has one argument per generic parameter of its definition;
+// one made with another number is refused, with an internal error.
+#[test]
+fn instances_take_one_argument_per_parameter() {
+    let (mut db, package) = checked("fn id<T>(x: T): T { x }");
+    let def = item(&mut db, package, "id");
+    let i64_ty = db.types.prim(crate::sema::ty::Prim::I64);
+    let two = db
+        .types
+        .intern_list(&[crate::sema::ty::Arg::Ty(i64_ty), crate::sema::ty::Arg::Ty(i64_ty)]);
+    let refused = Instance::new(&mut db, crate::mir::Item::Def(def), two);
+    assert!(matches!(refused, Err(crate::sema::ty::NotConcrete::Erroneous(_))));
+    let none = crate::sema::ty::List::EMPTY;
+    let refused = Instance::new(&mut db, crate::mir::Item::Def(def), none);
+    assert!(matches!(refused, Err(crate::sema::ty::NotConcrete::Erroneous(_))));
+    let one = db.types.intern_list(&[crate::sema::ty::Arg::Ty(i64_ty)]);
+    assert!(Instance::new(&mut db, crate::mir::Item::Def(def), one).is_ok());
+}
+
+// The methods of the traits the compiler implements are known by their
+// definitions: each operator method, `eq`, `cmp` and `call` has its
+// operation, and `core` declares no other on those traits.
+#[test]
+fn built_in_methods_are_known_by_definition() {
+    use crate::{
+        lang::OpTrait,
+        mir::{
+            builtins::{self, BuiltinOp},
+            stmt::{BinOp, UnOp},
+        },
+    };
+    let (mut db, package) = checked("fn f(): int { 0 }");
+    assert_eq!(builtins::validate(&mut db), Ok(()));
+    let method = |db: &Db, op: OpTrait| db.lang.operator(op).method;
+    assert_eq!(builtins::op(&db, method(&db, OpTrait::Eq)), Some(BuiltinOp::Equal));
+    assert_eq!(builtins::op(&db, method(&db, OpTrait::Ord)), Some(BuiltinOp::Order));
+    assert_eq!(
+        builtins::op(&db, method(&db, OpTrait::Shl)),
+        Some(BuiltinOp::Binary(BinOp::Shl))
+    );
+    assert_eq!(
+        builtins::op(&db, method(&db, OpTrait::Neg)),
+        Some(BuiltinOp::Unary(UnOp::Neg))
+    );
+    assert_eq!(builtins::op(&db, db.lang.call.method), Some(BuiltinOp::Call));
+    let f = item(&mut db, package, "f");
+    assert_eq!(builtins::op(&db, f), None);
+    let flow = db.lang.control_flow;
+    assert_ne!(flow.proceed, flow.exit);
 }

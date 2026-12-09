@@ -883,9 +883,12 @@ pub enum Callee {
         trait_args: List<super::ty::Arg>,
         args: List<super::ty::Arg>,
     },
-    /// A function marked `#[intrinsic]`, which the compiler supplies.
+    /// A function marked `#[intrinsic]`, which the compiler supplies: the
+    /// declared function `def`, or, with `None`, an intrinsic the checker
+    /// calls itself, which is only ever called, never used as a value.
     Intrinsic {
         which: Intrinsic,
+        def: Option<DefId>,
         args: List<super::ty::Arg>,
     },
     /// An operator on primitives, which is one instruction.

@@ -9,8 +9,10 @@
 //! VM and the interpreter against each other as well as its own answer.
 //!
 //! - `library_types`: the runtime's Rust types against the same Hexlang types.
+//! - `malformed`: a body that breaks an invariant of a verified one.
 
 mod library_types;
+mod malformed;
 
 use hex_runtime::Error;
 use hex_vm::{Trap, word};
@@ -460,4 +462,68 @@ fn deeply_nested_types_compile() {
     );
     assert_eq!(call(&src, "run", &[1]), 9);
     assert_eq!(call(&src, "run_optional", &[1]), 1);
+}
+
+#[test]
+fn branches_on_array_elements_held_in_registers() {
+    // The array is indexed only by a branch's condition and a match's
+    // value, which are terminators, and still moves to the stack.
+    let src = "fn pick(i: int): int {
+                   let a: [int; 3] = [i, 2, 3];
+                   let b: [bool; 2] = [true, i == 1];
+                   let r = match a[i] { 1 => 10, 2 => 20, _ => 30 };
+                   if b[i] { r + 1 } else { r }
+               }
+               pub fn run(v: int): int { (pick(v) * 100) + pick(0) }";
+    assert_eq!(call(src, "run", &[1]), 2131);
+}
+
+#[test]
+fn references_wider_than_registers_are_taken_in_memory() {
+    // `&*o` makes a reference of nine words, which goes to memory.
+    let mut src = String::from("struct S { v: int }\n");
+    for k in 1..=8 {
+        src += &format!(
+            "trait T{k} {{ fn m{k}(s: &Self): int; }} impl T{k} for S {{ fn m{k}(s: &Self): int {{ s.v + {k} }} }}\n"
+        );
+    }
+    src += "fn again(o: &any(T1, T2, T3, T4, T5, T6, T7, T8)): &any(T1, T2, T3, T4, T5, T6, T7, T8) { &*o }
+            fn wide(o: &any(T1, T2, T3, T4, T5, T6, T7, T8)): int { var i = 0; while i < 2 { i += 1; } again(o).m8() }
+            pub fn run(v: int): int { let s = S { v: v }; wide(&s) }";
+    assert_eq!(call(&src, "run", &[10]), 18);
+}
+
+#[test]
+fn closures_with_many_words_become_function_values() {
+    // The thunk moves 139 arguments up by one in place, so it needs no
+    // more registers than the closure's own window.
+    let n = 140;
+    let params = (0..n).map(|i| format!("p{i}: int")).collect::<Vec<_>>().join(", ");
+    let types = vec!["int"; n].join(", ");
+    let args = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    let src = format!(
+        "fn apply(f: fn({types}): int): int {{ f({args}) }}
+         pub fn run(v: int): int {{ apply(|{params}| (p1 * 1000) + p{last}) + v }}",
+        last = n - 1
+    );
+    assert_eq!(call_on_vm(&src, "run", &[1]), 1140);
+}
+
+#[test]
+fn raw_pointers_to_unsized_values_compare_every_word() {
+    let src = r#"pub fn run(v: int): int {
+                     let s: &str = "abcdef";
+                     unsafe {
+                         let p = s as *raw str;
+                         let q = &s[0..3] as *raw str;
+                         let r = s as *raw str;
+                         var n = v;
+                         if p == r { n += 1; }
+                         if p != q { n += 10; }
+                         if [p, q] == [r, q] { n += 100; }
+                         if [p, q] != [q, q] { n += 1000; }
+                         n
+                     }
+                 }"#;
+    assert_eq!(call_on_vm(src, "run", &[0]), 1111);
 }

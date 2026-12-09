@@ -219,6 +219,12 @@ impl Checker<'_> {
             let expected = self.intern(TyKind::Type(List::EMPTY));
             let _ = self.mismatch(span, expected, right_ty);
         }
+        // Both sides are compared as plain `type` values.
+        let plain = self.intern(TyKind::Type(List::EMPTY));
+        let (left, right) = match matches!(self.kind(right_ty), TyKind::Type(_)) {
+            true => (self.type_value_as(left, plain), self.type_value_as(right, plain)),
+            false => (left, right),
+        };
         let bool_ty = self.prim(Prim::Bool);
         self.node_at(expr, TExprKind::Compare { op, lhs: left, rhs: right }, bool_ty)
     }
@@ -417,7 +423,12 @@ impl Checker<'_> {
                         SemaErrorKind::NeedsUnsafe { what: "a cast involving a raw pointer" },
                     );
                 }
-                self.node(TExprKind::Cast { value: node, cast: rule.cast }, to, span)
+                let cast = self.node(TExprKind::Cast { value: node, cast: rule.cast }, to, span);
+                if let TyKind::Var(..) = self.kind(from) {
+                    self.decisions
+                        .push(Decision::Cast { node: cast, value: node, from, to });
+                }
+                cast
             }
             None => {
                 let (from, to) = (self.show(from), self.show(to));

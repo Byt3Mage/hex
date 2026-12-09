@@ -23,7 +23,7 @@
 //! call, syscall or native, finds shapes the same way: `[count][(key, shape) *
 //! count]`, sorted by key.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use hex_vm::{
     Trap,
@@ -33,7 +33,7 @@ use hex_vm::{
 
 use super::resource::{self, Resource};
 use crate::{
-    ABORT_NO_SHAPE,
+    HOST_NO_SHAPE,
     gc::{ArrayShape, ShapeId, ShapeTable, UnionShape},
     types::HexType,
 };
@@ -49,7 +49,8 @@ pub(crate) const RESOURCE: u64 = 1 << 32;
 /// their paths, with the index of each one's finalizer.
 #[derive(Default)]
 pub struct LibraryTypes {
-    allocs: HashMap<u64, Alloc>,
+    /// By key, so shapes are numbered in the same order on every run.
+    allocs: BTreeMap<u64, Alloc>,
     resources: Vec<(u64, u32)>,
 }
 
@@ -206,14 +207,24 @@ pub(crate) fn encode(entries: &[(u64, u64)]) -> Vec<u8> {
 /// the type is a resource.
 pub(crate) fn find(memory: &[u8], key: u64) -> Result<word, Trap> {
     let read = |at: usize| -> Result<u64, Trap> {
-        let bytes = memory.get(at..(at + 8)).ok_or(Trap::MemoryOOB)?;
-        Ok(u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
+        let bytes = memory.get(at..).and_then(|rest| rest.first_chunk::<8>());
+        bytes.map(|bytes| u64::from_le_bytes(*bytes)).ok_or(Trap::MemoryOOB)
     };
-    let table = read(ADDR_LIBRARY_SHAPES)? as usize;
+    let table = usize::try_from(read(ADDR_LIBRARY_SHAPES)?).map_err(|_| Trap::MemoryOOB)?;
     if table == 0 {
-        return Err(Trap::Abort(ABORT_NO_SHAPE));
+        return Err(Trap::Host(HOST_NO_SHAPE));
     }
-    let (mut lo, mut hi) = (0, read(table)? as usize);
+    // The table's place and count are in memory unsafe code can write, so
+    // its entries are checked to lie inside memory: every address and sum
+    // below is then less than memory's length.
+    let count = usize::try_from(read(table)?).map_err(|_| Trap::MemoryOOB)?;
+    let end = count
+        .checked_mul(16)
+        .and_then(|entries| table.checked_add(8)?.checked_add(entries));
+    if end.is_none_or(|end| end > memory.len()) {
+        return Err(Trap::MemoryOOB);
+    }
+    let (mut lo, mut hi) = (0, count);
     while lo < hi {
         let mid = (lo + hi) / 2;
         let entry = table + 8 + (mid * 16);
@@ -223,5 +234,5 @@ pub(crate) fn find(memory: &[u8], key: u64) -> Result<word, Trap> {
             core::cmp::Ordering::Greater => hi = mid,
         }
     }
-    Err(Trap::Abort(ABORT_NO_SHAPE))
+    Err(Trap::Host(HOST_NO_SHAPE))
 }

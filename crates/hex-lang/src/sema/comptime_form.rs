@@ -280,7 +280,7 @@ impl Writer<'_> {
                 self.args(trait_args);
                 self.args(args);
             }
-            Callee::Intrinsic { which, args } => {
+            Callee::Intrinsic { which, args, .. } => {
                 let _ = write!(self.out, " {which:?}");
                 self.args(args);
             }

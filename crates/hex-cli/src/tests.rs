@@ -318,7 +318,7 @@ fn the_build_cache_keeps_units_that_still_fit() {
     )
     .expect("the file reads back");
     let planted = LibraryFile { unit: other.unit, ..file.clone() };
-    std::fs::write(&kept, planted.encode()).expect("temp is writable");
+    std::fs::write(&kept, planted.encode().expect("the file encodes")).expect("temp is writable");
     assert_eq!(program(&game, &mut (), Cache::Beside).ok().flatten(), Some(2));
 
     // Once `util` changes, its kept unit no longer fits and it is compiled.

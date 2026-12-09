@@ -13,6 +13,7 @@
 //! literal node of its own, never an operation here.
 
 use super::Lowerer;
+use crate::mir::builder::Structured;
 use crate::{
     lang::Order,
     mir::{
@@ -53,15 +54,11 @@ impl Lowerer<'_> {
     /// `a and b` or `a or b` on `bool`, evaluating `b` only when needed.
     pub(super) fn logic_into(&mut self, dest: &Place, lhs: TExprId, rhs: TExprId, and: bool) {
         self.expr_into(dest, lhs);
-        let join = self.b.body.add_block();
-        let (then, otherwise) = self.b.branch(Operand::Copy(*dest));
         // `and` needs `b` when `a` is true; `or` when it is false.
-        let (needs_rhs, settled) = if and { (then, otherwise) } else { (otherwise, then) };
-        self.b.switch_to(settled);
-        self.b.goto(join);
-        self.b.switch_to(needs_rhs);
-        self.expr_into(dest, rhs);
-        self.b.goto(join);
+        self.forward(|this, settled| {
+            this.require(Operand::Copy(*dest), and, settled);
+            this.expr_into(dest, rhs);
+        });
     }
 
     /// `a ++ b`: one array of `a`'s elements followed by `b`'s. Only an
@@ -80,8 +77,11 @@ impl Lowerer<'_> {
         // Each array's element type and length.
         let mut parts = Vec::with_capacity(arrays.len());
         for &(array, array_ty) in &arrays {
+            // The checker allows `++` only on arrays.
             let TyKind::Array(elem, len) = self.db.types.kind(array_ty) else {
-                unreachable!("`++` joins arrays")
+                self.malformed("`++` joins something other than arrays");
+                let whole = arrays.iter().map(|&(array, ty)| self.read(array, ty)).collect();
+                return self.abstract_into(dest, whole);
             };
             match self.length(len) {
                 Some(len) => parts.push((array, elem, len)),
@@ -110,7 +110,11 @@ impl Lowerer<'_> {
         let bool_ty = self.prim(Prim::Bool);
         let ty = self.ty(lhs);
         if compare::is_scalar(self.db, ty) {
-            let Op::Binary(op) = op_binary(op) else { unreachable!("comparisons are binary") };
+            // A comparison node's operator is a comparison.
+            let Some(Op::Binary(op)) = op_binary(op) else {
+                let bool_ty = self.malformed("a comparison is no comparison");
+                return self.b.abstract_value(bool_ty);
+            };
             // Comparing never moves an operand, even one whose type is
             // a move-only generic parameter: a place is read as a
             // copy of its bytes.
@@ -198,7 +202,7 @@ impl Lowerer<'_> {
         callee: &ThirCallee,
         ty: TyId,
         operands: Vec<Operand>,
-        op: Op,
+        op: Option<Op>,
     ) {
         let resolved = match callee {
             ThirCallee::Primitive => Ok(Resolved::Builtin),
@@ -227,11 +231,16 @@ impl Lowerer<'_> {
     /// A primitive operation on operands of type `ty`, with the overflow
     /// check integer arithmetic needs. The check copies the operands, so
     /// an operand that is moved, in generic code, is moved once.
-    pub(super) fn primitive_into(&mut self, dest: &Place, op: Op, ty: TyId, operands: Vec<Operand>) {
+    /// `op` is `None`, and the operands are not what it takes, only for a
+    /// tree the checker never makes: an operator node is one of the
+    /// operators with a primitive operation, given one operand for `-` and
+    /// `~` and two for the others, and so is a core operator trait's method
+    /// (`mir::builtins`). Such a body is kept from running.
+    pub(super) fn primitive_into(&mut self, dest: &Place, op: Option<Op>, ty: TyId, operands: Vec<Operand>) {
         let is_int = matches!(self.db.types.kind(ty), TyKind::Prim(prim) if prim.is_int());
         let bool_ty = self.prim(Prim::Bool);
         match (op, operands.as_slice()) {
-            (Op::Unary(op), [a]) => {
+            (Some(Op::Unary(op)), [a]) => {
                 if is_int && op == stmt::UnOp::Neg {
                     let zero = Operand::Const(Const::Scalar { ty, bits: 0 });
                     let overflows = Rvalue::Overflows(stmt::BinOp::Sub, zero, a.copied());
@@ -240,7 +249,7 @@ impl Lowerer<'_> {
                 }
                 self.b.assign(*dest, Rvalue::Unary(op, a.clone()));
             }
-            (Op::Binary(op), [a, b]) => {
+            (Some(Op::Binary(op)), [a, b]) => {
                 if is_int && op.can_overflow() {
                     let overflows = Rvalue::Overflows(op, a.copied(), b.copied());
                     let overflows = Operand::Copy(self.b.temp_of(bool_ty, overflows));
@@ -248,7 +257,10 @@ impl Lowerer<'_> {
                 }
                 self.b.assign(*dest, Rvalue::Binary(op, a.clone(), b.clone()));
             }
-            _ => unreachable!("an operator has one or two operands"),
+            _ => {
+                self.malformed("an operator has no primitive operation for its operands");
+                self.abstract_into(dest, operands);
+            }
         }
     }
 
@@ -280,17 +292,20 @@ pub(super) enum Op {
     Binary(stmt::BinOp),
 }
 
-fn op_unary(op: UnOp) -> Op {
+/// The MIR operation of a source unary operator on primitives: `-` and
+/// `~`, the operators a trait overloads.
+fn op_unary(op: UnOp) -> Option<Op> {
     match op {
-        UnOp::Neg => Op::Unary(stmt::UnOp::Neg),
-        UnOp::BitNot => Op::Unary(stmt::UnOp::BitNot),
-        _ => unreachable!("only `-` and `~` are overloadable unary operators"),
+        UnOp::Neg => Some(Op::Unary(stmt::UnOp::Neg)),
+        UnOp::BitNot => Some(Op::Unary(stmt::UnOp::BitNot)),
+        _ => None,
     }
 }
 
-/// The MIR operation of a source binary operator on primitives.
-pub(super) fn op_binary(op: BinOp) -> Op {
-    Op::Binary(match op {
+/// The MIR operation of a source binary operator on primitives; `None` for
+/// `++`, `and` and `or`, which are nodes of their own.
+pub(super) fn op_binary(op: BinOp) -> Option<Op> {
+    Some(Op::Binary(match op {
         BinOp::Add => stmt::BinOp::Add,
         BinOp::Sub => stmt::BinOp::Sub,
         BinOp::Mul => stmt::BinOp::Mul,
@@ -307,6 +322,6 @@ pub(super) fn op_binary(op: BinOp) -> Op {
         BinOp::Le => stmt::BinOp::Le,
         BinOp::Gt => stmt::BinOp::Gt,
         BinOp::Ge => stmt::BinOp::Ge,
-        BinOp::Concat | BinOp::And | BinOp::Or => unreachable!("these operators have no MIR operation"),
-    })
+        BinOp::Concat | BinOp::And | BinOp::Or => return None,
+    }))
 }
