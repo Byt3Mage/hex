@@ -175,30 +175,35 @@ impl Checker<'_> {
                     ((next <= layout.fields.len()).then_some(next - 1), value)
                 }
                 FieldInit::Positional(value) => match ast.ast[value].kind {
-                    // `.{ x }` is `.{ x: x }`, or a void union variant when
-                    // no `x` is in scope.
+                    // `.{ x }` is `.{ x: x }`, or a void union variant: a
+                    // union's `void` field written alone builds its variant
+                    // whatever `x` means here (spec 9.9.2), as `.{ idle }`
+                    // does beside a local `idle` and `.{ bool }` beside the
+                    // type; any other field is one when no `x` is in scope.
                     ExprKind::Name(ident) => {
                         let index = self.field_index(&layout, ident.name, value);
-                        if !self.res.names.contains_key(&value)
-                            && let Some(index) = index
-                        {
-                            let void = self.prim(Prim::Void);
+                        let in_scope = self.res.names.contains_key(&value);
+                        if let Some(index) = index {
                             let field_ty = layout.fields[index].1;
-                            let span = self.span(value);
-                            // Only a `void` field may be written alone; one
-                            // whose type is still unknown becomes `void`.
-                            match self.kind(field_ty) {
-                                TyKind::Prim(Prim::Void) | TyKind::Var(..) | TyKind::Error(_) => {
-                                    self.unify(span, field_ty, void);
+                            let known_void = matches!(self.kind(field_ty), TyKind::Prim(Prim::Void));
+                            if (layout.union && known_void) || !in_scope {
+                                let void = self.prim(Prim::Void);
+                                let span = self.span(value);
+                                // Only a `void` field may be written alone; one
+                                // whose type is still unknown becomes `void`.
+                                match self.kind(field_ty) {
+                                    TyKind::Prim(Prim::Void) | TyKind::Var(..) | TyKind::Error(_) => {
+                                        self.unify(span, field_ty, void);
+                                    }
+                                    _ => {
+                                        let name = self.db.name(ident.name).to_string();
+                                        let _ = self.error(span, SemaErrorKind::ShorthandWithoutVariable { name });
+                                    }
                                 }
-                                _ => {
-                                    let name = self.db.name(ident.name).to_string();
-                                    let _ = self.error(span, SemaErrorKind::ShorthandWithoutVariable { name });
-                                }
+                                self.fill(&mut filled, index, ident.name, value);
+                                void_variant = Some(index as u32);
+                                continue;
                             }
-                            self.fill(&mut filled, index, ident.name, value);
-                            void_variant = Some(index as u32);
-                            continue;
                         }
                         (index, value)
                     }

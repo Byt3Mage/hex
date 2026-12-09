@@ -8,3 +8,18 @@ pub fn main() { let count = 4; let a = U { idle }; let b = U { count }; @println
 //# expect: error 2:29 no variable `count` for the shorthand field `count`; only a `void` field may be written without a value
 union U { idle, count: int }
 pub fn main() { let b = U { count }; }
+
+//# case: a void shorthand builds the variant whatever its name means in scope
+//# expect: output
+//> idle 5 bool run 4
+union S { idle, run: int }
+union U { int, bool }
+pub fn main() {
+    let idle = 5;
+    let s: S = .{ idle };
+    let u: U = .{ bool };
+    let run = 4;
+    let r: S = .{ run };
+    let n = match r { .{ run } => run, .{ idle } => 0 };
+    @println("{@tagname(s)} {idle} {@tagname(u)} {@tagname(r)} {n}");
+}

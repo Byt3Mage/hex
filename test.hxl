@@ -3,25 +3,6 @@ union Result(T: type, E: type) {
     err: E,
 }
 
-enum IoError {
-    Failed,
-    Disconnect,
-}
-
-enum AllError {
-    Failed,
-    Shutdown,
-}
-
-impl From(IoError) for AllError {
-    fn from(x: IoError): Self {
-        match x {
-            .Failed => .Failed,
-            .Disconnect => .Shutdown,
-        }
-    }
-}
-
 impl<T, E> Try for Result(T, E) {
     const Output: type = T;
     const Residual: type = E;
@@ -37,16 +18,20 @@ impl<T, E, U: type(From(E)),> FromResidual(E) for Result(T, U) {
     fn from_residual(r: E): Self { .{ err: From::from(r) } }
 }
 
-fn fallible(): Result(int, &str) { .{ ok: 69 } }
+fn divide(x: int, y: int): ?int {
+    if y == 0 {
+        return null;
+    }
+    x / y
+}
 
-fn test(a: int): Result(int, &str) {
-    let x = try fallible();
-    .{ ok: x + a }
+fn divide_and_sum(a: int, b: int, c: int): ?int {
+    let x = try divide(a, b);
+    let y = try divide(b, c);
+    x + y
 }
 
 pub fn main() {
-    match test(5) {
-        .{ ok } => @println("{ok}"),
-        .{ err } => @println("{err:?}"),
-    }
+    let add = |a, b| comptime { a + b };
+    @println("{result:?}");
 }
