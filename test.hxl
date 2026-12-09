@@ -1,37 +1,32 @@
-union Result(T: type, E: type) {
-    ok: T,
-    err: E,
-}
+struct AnyList { List(&any) }
 
-impl<T, E> Try for Result(T, E) {
-    const Output: type = T;
-    const Residual: type = E;
-    fn branch(x: Self): ControlFlow(Self::Output, Self::Residual) {
-        match x {
-            .{ ok } => .{ proceed: ok },
-            .{ err } => .{ exit: err }
-        }
+impl AnyList {
+    fn new(): Self {
+        Self { List::new() }
     }
-}
 
-impl<T, E, U: type(From(E)),> FromResidual(E) for Result(T, U) {
-    fn from_residual(r: E): Self { .{ err: From::from(r) } }
-}
-
-fn divide(x: int, y: int): ?int {
-    if y == 0 {
-        return null;
+    fn push<V: type(Format)>(self: &mut Self, val: V) {
+        self.0.push(@alloc(val))
     }
-    x / y
-}
-
-fn divide_and_sum(a: int, b: int, c: int): ?int {
-    let x = try divide(a, b);
-    let y = try divide(b, c);
-    x + y
 }
 
 pub fn main() {
-    let add = |a, b| comptime { a + b };
-    @println("{result:?}");
+    var items = AnyList::new();
+    items.push(5);
+    items.push("bob");
+    items.push(true);
+
+    for item in &items.0 {
+        if let i! = item.cast(int) {
+            @println("{i}");
+        } else if let s! = item.cast(&str) {
+            @println("{s}");
+        }
+        else if let b! = item.cast(bool) {
+            @println("{b}");
+        }
+        else {
+            @println("cast failed");
+        }
+    }
 }

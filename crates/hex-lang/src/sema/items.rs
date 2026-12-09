@@ -8,6 +8,7 @@
 use std::rc::Rc;
 
 use super::{
+    alias::Alias,
     errors::SemaErrorKind,
     lower_ty::Lower,
     poly::Poly,
@@ -637,6 +638,22 @@ pub fn param_is_type(db: &mut Db, param: GenericId) -> bool {
                 Some(&Res::Def(def)) if db.def(def).kind == DefKind::Const => {
                     let ty = Lower::new(db, param.owner).ty(kind);
                     matches!(db.types.kind(ty), TyKind::Type(_))
+                }
+                _ => false,
+            }
+        }
+        // So does a transparent constant with parameters whose value is a
+        // constraint, as `T: Summable(T)` with `const Summable(R: type):
+        // type = type(Copy, Add(R));` (spec 7.6.8). Its value is read in
+        // terms of its own parameters, so the arguments, which may name
+        // this very parameter, are not lowered here.
+        ExprKind::Call { callee, inferred: None, .. }
+            if matches!(parsed.ast[*callee].kind, ExprKind::Name(_) | ExprKind::Path { .. }) =>
+        {
+            let res = db.resolve_def(param.owner);
+            match res.names.get(callee) {
+                Some(&Res::Def(def)) if db.def(def).kind == DefKind::Const => {
+                    matches!(db.alias(def), Some(Alias::Transparent(value)) if matches!(db.types.kind(value), TyKind::Type(_)))
                 }
                 _ => false,
             }

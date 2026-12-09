@@ -34,3 +34,19 @@ pub fn main() { let l: List(int) = List::new(); @println("{l.k()}"); }
 const W(T: type): type(Copy) = int;
 fn add<T>(a: W(T), b: W(T)): int { a + b }
 pub fn main() { @println("{add<bool>(1, 2)}"); }
+
+//# case: a constant names a set of bounds, with or without parameters
+//# expect: output
+//> 9 42 3
+const Number: type = type(Copy, Ord, Eq);
+const Summable(R: type): type = type(Copy, Add(R));
+fn biggest<T: Number>(a: T, b: T): T { if a > b { a } else { b } }
+fn twice<T: Summable(T)>(x: T): T::Output { x + x }
+pub fn main() { @println("{biggest(3, 9)} {twice(21)} {twice(1.5)}"); }
+
+//# case: a set of bounds is checked at each use
+//# expect: error 4:25 `S` does not implement `Add(S)`
+const Summable(R: type): type = type(Copy, Add(R));
+fn twice<T: Summable(T)>(x: T): T::Output { x + x }
+struct S {}
+pub fn main() { let s = twice(S {}); }
