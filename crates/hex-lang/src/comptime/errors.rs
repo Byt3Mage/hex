@@ -24,6 +24,10 @@ pub enum ComptimeErrorKind {
     NotAtCompileTime { what: String },
     #[error("this constant's value depends on itself")]
     ConstCycle,
+    /// `@reify` given a description of a type it does not build (spec
+    /// 7.8.14), naming the part.
+    #[error("`@reify` cannot build {what}")]
+    Reify { what: String },
     #[error("a constant's value cannot hold a `&mut`, and a `{ty}` does: constants are never written")]
     MutableInConstant { ty: String },
     #[error("compile-time evaluation reached code that cannot run")]

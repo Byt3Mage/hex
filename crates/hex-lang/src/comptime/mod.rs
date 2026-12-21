@@ -39,6 +39,7 @@ mod exec;
 mod intrinsics;
 pub mod memory;
 mod place;
+mod reify;
 mod rvalue;
 pub mod statics;
 pub mod tables;

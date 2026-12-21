@@ -29,6 +29,7 @@ pub fn stores(which: Intrinsic) -> &'static [usize] {
         | Intrinsic::WrappingMul
         | Intrinsic::WrappingNeg
         | Intrinsic::TypeInfo
+        | Intrinsic::Reify
         | Intrinsic::Layout
         | Intrinsic::TypeId
         | Intrinsic::TypeName

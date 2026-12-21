@@ -212,3 +212,10 @@ pub fn read(f: &mut FnGen, args: &[Operand], dst: &Loc) -> Emit {
     let p = f.operand_reg(arg(args, 0)?)?;
     f.move_to(&Loc::mem(dst.ty, p, 0, Area::Any), dst)
 }
+
+/// `@reify(info)` takes a description, which exists only at compile time,
+/// so a function that calls it runs only then (spec 5.6.5) and none
+/// reaches code generation.
+pub fn reify(_: &mut FnGen, _: &[Operand], _: &Loc) -> Emit {
+    Err(Malformed("`@reify` reaches run-time code"))
+}

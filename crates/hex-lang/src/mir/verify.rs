@@ -607,6 +607,9 @@ impl<'a> Verifier<'a> {
                     && (slice_ref(self.db, dst) == slice_ref(self.db, src))
                     && self.is_prim(dest, Prim::Void)
             }
+            (Intrinsic::Reify, &[info]) => {
+                (info == crate::reflect::type_info_ty(self.db)) && matches!(kind(self.db, dest), TyKind::Type(_))
+            }
             (Intrinsic::AnyTypeId, &[object]) => {
                 any_ref(self.db, object) && (dest == crate::reflect::type_id_ty(self.db))
             }

@@ -43,6 +43,12 @@
 /// gets the fields visible where it is written.
 #[builtin] #[intrinsic(typeinfo)] pub fn typeinfo(T: type): TypeInfo;
 
+/// The type `info` describes: an anonymous struct, tuple, union or plain
+/// enum, or any other type with no declaration. Equal descriptions give
+/// one type, and `@reify(@typeinfo(T))` is `T` for every such `T`. A
+/// named kind, a closure, or hidden fields cannot be built.
+#[builtin] #[intrinsic(reify)] pub fn reify(info: TypeInfo): type;
+
 /// The size, alignment and union tag offset of `T`.
 #[builtin] #[intrinsic(layout)] pub fn layout(T: type): Layout;
 

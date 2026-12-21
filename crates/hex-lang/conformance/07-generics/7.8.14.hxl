@@ -1,0 +1,72 @@
+//# case: reify builds the type a description gives, and that of a type with no declaration builds it again
+//# expect: output
+//> .{ 1, true } .{ x: 3, y: 1.5 } true .{ s: true }
+//> enum(u8) { A = 1, B = 7 } fn(i64, char): f64 true
+const Pair: type = @reify(@typeinfo(struct { int, bool }));
+const Anon: type = @reify(@typeinfo(struct { x: u8, y: f32 }));
+const Opt: type = @reify(@typeinfo(?&[u8]));
+const U: type = @reify(@typeinfo(union { n: int, s: bool }));
+const E: type = @reify(@typeinfo(enum(u8) { A = 1, B = 7 }));
+const F: type = @reify(@typeinfo(fn(int, char): f64));
+const SAME: bool = comptime { @reify(@typeinfo(struct { int })) == struct { int } };
+pub fn main() {
+    let p: Pair = .{ 1, true };
+    let a: Anon = .{ x: 3, y: 1.5 };
+    let o: Opt = null;
+    let u: U = .{ s: true };
+    @println("{p:?} {a:?} {o == null} {u:?}");
+    @println("{@typename(E)} {@typename(F)} {SAME}");
+}
+
+//# case: a description built at compile time gives a new type
+//# expect: output
+//> .{ a: 1, b: null } struct { a: ?i64, b: ?bool }
+struct P { a: int, b: bool }
+fn Optional(T: type): type {
+    var fields: List(Field) = List::new();
+    comptime for f in @typeinfo(T).struct_type!.fields { fields.push(Field::def(f.name, ?f.ty)); }
+    @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: fields.into_slice(), hidden: 0 } })
+}
+pub fn main() {
+    let o: Optional(P) = .{ a: 1, b: null };
+    @println("{o:?} {@typename(Optional(P))}");
+}
+
+//# case: a named type is not built
+//# expect: error 2:17 `@reify` cannot build a named struct
+struct P { a: int }
+const T: type = @reify(@typeinfo(P));
+pub fn main() {}
+
+//# case: a closure is not built
+//# expect: error 1:69 `@reify` cannot build a closure
+pub fn main() { let t = 1; let c = || t; let x = comptime { let k = @reify(@typeinfo(@typeof(c))); 1 }; }
+
+//# case: hidden fields are not built
+//# expect: error 1:17 `@reify` cannot build a struct whose description leaves out fields
+const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: &[], hidden: 1 } });
+pub fn main() {}
+
+//# case: a field is listed once
+//# expect: error 1:17 `@reify` cannot build a struct that lists `a` twice
+const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: &[Field::def("a", int), Field::def("a", bool)], hidden: 0 } });
+pub fn main() {}
+
+//# case: a tuple's fields are named by their positions
+//# expect: error 1:17 `@reify` cannot build a tuple whose field `a` is not named by its position
+const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Tuple, args: &[], fields: &[Field::def("a", int)], hidden: 0 } });
+pub fn main() {}
+
+//# case: a field must have a size
+//# expect: error 1:17 `@reify` cannot build the field `a` of type `[u8]`, which has no size
+const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: &[Field::def("a", [u8])], hidden: 0 } });
+pub fn main() {}
+
+//# case: a variant's value is a value of the backing type
+//# expect: error 1:17 `@reify` cannot build an enum whose variant `A` is 300, which is not a value of `u8`
+const T: type = @reify(TypeInfo { enum_type: EnumInfo { name: "", kind: EnumKind::Anonymous, backing: u8, variants: &[EnumVariant { name: "A", value: 300 }] } });
+pub fn main() {}
+
+//# case: the type is a compile-time value
+//# expect: error 1:25 `@reify(@typeinfo(int))` gives a type, which exists only at compile time
+pub fn main() { let t = @reify(@typeinfo(int)); }

@@ -89,6 +89,8 @@ pub fn op(which: Intrinsic) -> IntrinsicOp {
         Intrinsic::CharBoundary => IntrinsicOp::Trap(Trap::CharBoundary),
         Intrinsic::MissingKey => IntrinsicOp::Trap(Trap::MissingKey),
         // Operations of their own.
+        // Run only at compile time, by the interpreter.
+        Intrinsic::Reify => IntrinsicOp::Runtime,
         Intrinsic::Alloc
         | Intrinsic::Copy
         | Intrinsic::AnyTypeId

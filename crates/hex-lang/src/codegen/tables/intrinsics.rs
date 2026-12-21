@@ -26,6 +26,7 @@ pub fn emit(which: Intrinsic) -> Option<Write> {
         Intrinsic::Alloc => e::alloc,
         Intrinsic::Copy => e::copy_elements,
         Intrinsic::AnyTypeId => e::any_typeid,
+        Intrinsic::Reify => e::reify,
         Intrinsic::AnyRef => e::any_cast,
         Intrinsic::AnyMut => e::any_cast,
         Intrinsic::Same => e::same_place,

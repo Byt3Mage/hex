@@ -44,6 +44,7 @@ pub fn run(which: Intrinsic) -> Option<Run> {
         Intrinsic::AllocN => misc::allocn,
         Intrinsic::Read => misc::read,
         Intrinsic::Bitcast => misc::same,
+        Intrinsic::Reify => super::super::reify::reify,
         Intrinsic::WrappingAdd
         | Intrinsic::WrappingSub
         | Intrinsic::WrappingMul

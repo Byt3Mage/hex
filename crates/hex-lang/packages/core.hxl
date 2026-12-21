@@ -40,8 +40,8 @@ use debug::{
 };
 use builtins::{
     alloc, replace, swap, copy, take, same, wrappingadd, wrappingsub, wrappingmul,
-    wrappingneg, typeinfo, layout, typeid, offsetof, construct, typename, sizeof, alignof,
-    field, typeof, tag, tagname, error,
+    wrappingneg, typeinfo, reify, layout, typeid, offsetof, construct, typename, sizeof,
+    alignof, field, typeof, tag, tagname, error,
 };
 use builtins::{any_ref, any_mut};
 use mem::{
