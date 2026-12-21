@@ -1,0 +1,23 @@
+//# case: a description depends on where it is written
+//# expect: output
+//> 2 1
+mod shapes {
+    pub struct Sq { pub side: int, area: int }
+    pub fn inside(): int { @typeinfo(Sq).struct_type!.fields.len() }
+}
+pub fn main() {
+    let outside = comptime @typeinfo(shapes::Sq).struct_type!.fields.len();
+    @println("{shapes::inside()} {outside}");
+}
+
+//# case: as a compile-time argument it is compared by what it holds
+//# expect: output
+//> 1 1 2
+struct P { a: int }
+fn count(comptime info: TypeInfo): int { info.struct_type!.fields.len() }
+pub fn main() {
+    let a = count(@typeinfo(P));
+    let b = count(@typeinfo(struct { a: int }));
+    let c = count(@typeinfo(struct { int, bool }));
+    @println("{a} {b} {c}");
+}

@@ -1,0 +1,24 @@
+//# case: a TypeId is the same at compile time and run time, and a trait object's is its value type's
+//# expect: output
+//> true true
+trait Show {}
+struct P {}
+impl Show for P {}
+const ID: TypeId = @typeid(P);
+pub fn main() {
+    let o: &any(Show) = &P {};
+    @println("{ID == @typeid(P)} {o.typeid() == ID}");
+}
+
+//# case: TypeId is Copy, Eq, Ord, Hash and Debug, and orders by its bits
+//# expect: output
+//> true true true true
+pub fn main() {
+    let a = @typeid(int);
+    let b = a;
+    let lt = (@typeid(int) < @typeid(bool)) or (@typeid(bool) < @typeid(int));
+    var map: Map(TypeId, int) = Map::new();
+    map.insert(a, 1);
+    let text = @format("{a:?}");
+    @println("{a == b} {lt} {*map.get(&b)! == 1} {text.len() > 7}");
+}

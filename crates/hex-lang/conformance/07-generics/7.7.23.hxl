@@ -1,0 +1,6 @@
+//# case: @decl is exactly what the path to the item would be
+//# expect: output
+//> 3 4
+mod m { pub fn three(): int { 3 } pub const FOUR: int = 4; }
+const D: &[Decl] = @decls(m);
+pub fn main() { @println("{@decl(m, D[0])()} {@decl(m, D[1])}"); }

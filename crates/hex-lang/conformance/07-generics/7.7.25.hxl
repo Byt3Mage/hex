@@ -1,0 +1,9 @@
+//# case: @construct builds a value from the tuple of values, matched in order to the Fields
+//# expect: output
+//> 2 1
+struct P { a: int, b: int }
+const F: &[Field] = @typeinfo(P).struct_type!.fields;
+pub fn main() {
+    let p: P = @construct(P, &[F[1], F[0]], .{ 1, 2 });
+    @println("{p.a} {p.b}");
+}

@@ -1,0 +1,9 @@
+//# case: @reify gives the type a description describes
+//# expect: output
+//> true 2
+const T: type = @reify(@typeinfo(struct { int, bool }));
+pub fn main() {
+    let same = comptime (T == struct { int, bool });
+    let t: T = .{ 2, true };
+    @println("{same} {t.0}");
+}

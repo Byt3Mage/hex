@@ -1,0 +1,32 @@
+//# case: a type with a comptime-only part is comptime-only, and its values are computed at compile time
+//# expect: output
+//> true false true
+struct Pair { a: type, b: type }
+fn same(p: Pair): bool { p.a == p.b }
+fn present(m: ?module): bool { match m { x! => true, null => false } }
+pub fn main() {
+    let s = comptime same(Pair { a: int, b: i64 });
+    let d = comptime same(Pair { a: int, b: bool });
+    let m = comptime present(package);
+    @println("{s} {d} {m}");
+}
+
+//# case: run-time code cannot hold a struct holding a type
+//# expect: error 3:13 a value of `Pair` exists only at compile time
+struct Pair { a: type, b: type }
+pub fn main() {
+    let p = comptime Pair { a: int, b: bool };
+}
+
+//# case: a function type with a comptime-only parameter is comptime-only
+//# expect: error 3:13 a value of `fn(module): i64` exists only at compile time
+fn f(m: module): int { 1 }
+pub fn main() {
+    let g = f;
+}
+
+//# case: a struct with no comptime-only part is not
+//# expect: output
+//> 1 2
+struct Pair { a: int, b: int }
+pub fn main() { let p = Pair { a: 1, b: 2 }; @println("{p.a} {p.b}"); }

@@ -1,0 +1,10 @@
+//# case: @typeid gives the TypeId of a type
+//# expect: output
+//> true false true
+struct P {}
+pub fn main() {
+    let a = @typeid(P) == @typeid(P);
+    let b = @typeid(P) == @typeid(int);
+    let c = (comptime @typeid(List(int))) == @typeid(List(int));
+    @println("{a} {b} {c}");
+}

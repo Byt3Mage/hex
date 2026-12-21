@@ -1,0 +1,13 @@
+//# case: @decls gives the declarations of a module, a named type or a single-trait constraint
+//# expect: output
+//> 2 1 1
+mod m { pub fn a() {} pub const B: int = 1; }
+struct S {}
+impl S { fn f() {} }
+trait T { fn g(x: &Self); }
+pub fn main() {
+    let n = comptime @decls(m).len();
+    let s = comptime @decls(S).len();
+    let t = comptime @decls(type(T)).len();
+    @println("{n} {s} {t}");
+}
