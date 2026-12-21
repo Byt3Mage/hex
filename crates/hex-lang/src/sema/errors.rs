@@ -143,6 +143,10 @@ pub enum SemaErrorKind {
         "`{what}` gives a type, which exists only at compile time; use it in a type, a constant or a function that returns `type`"
     )]
     TypeAtRunTime { what: String },
+    #[error(
+        "`{what}` is a type computed from generic parameters, known only for each instance; write it inside a `comptime if`, `comptime for` or `comptime match` over them"
+    )]
+    GenericComputedType { what: String },
     #[error("`{what}` is known only at run time, but this is computed at compile time")]
     RunTimeInComptime { what: String },
     #[error("`{ty}` has no size, so it cannot be held by value; put it behind a reference, as `&{ty}`")]

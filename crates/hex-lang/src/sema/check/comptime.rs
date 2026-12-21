@@ -202,7 +202,7 @@ impl Checker<'_> {
 
     /// The type of `typed`, an expression checked on its own, which always
     /// has a value: anything else is an internal error at `span`.
-    fn computed_ty(&mut self, typed: &Thir, span: crate::syntax::span::Span) -> TyId {
+    pub(super) fn computed_ty(&mut self, typed: &Thir, span: crate::syntax::span::Span) -> TyId {
         match typed.value_ty {
             Some(ty) => ty,
             None => {

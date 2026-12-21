@@ -3,13 +3,13 @@
 
 use super::Checker;
 use crate::{
-    resolve::{DefId, DefKind},
+    resolve::{DefId, DefKind, Res},
     sema::{
         errors::SemaErrorKind,
         items::AdtKind,
         tables::builtins::Special,
         thir::{TExprId, TExprKind},
-        ty::{Prim, TyKind},
+        ty::{Prim, TyId, TyKind},
     },
     syntax::{
         ast::*,
@@ -177,6 +177,12 @@ impl Checker<'_> {
             self.typeofs.insert(ty, found);
             return;
         }
+        if self.computes_type(ty) {
+            if let Some(found) = self.type_value(ty) {
+                self.type_values.insert(ty, found);
+            }
+            return;
+        }
         let ast = self.ast();
         let mut children = Vec::new();
         for_each_child(&ast.ast, ty, |child| {
@@ -186,6 +192,82 @@ impl Checker<'_> {
         });
         for child in children {
             self.type_operands(child);
+        }
+    }
+
+    /// Whether the part `expr` of a written type reads a compile-time
+    /// value instead of spelling a type, and so is computed at compile
+    /// time: a name bound to a `comptime for` or `comptime match` item, a
+    /// field, element or unwrapped optional (`f.ty`, `types[0]`), a call
+    /// of a method or of a computed function, a builtin other than
+    /// `@typeof`, a dereference, `comptime e`, or a block, `if` or `match`.
+    /// A name or path applied to arguments is a type constructor or type
+    /// function, which `Lower` reads.
+    fn computes_type(&self, expr: ExprId) -> bool {
+        let ast = &self.parsed.ast;
+        match &ast[expr].kind {
+            ExprKind::Name(_) => match self.res.names.get(&expr) {
+                Some(Res::Local(local)) => self.item_of(*local).is_some(),
+                _ => false,
+            },
+            ExprKind::Call { callee, inferred: None, .. } => matches!(
+                ast[*callee].kind,
+                ExprKind::Field { .. }
+                    | ExprKind::Index { .. }
+                    | ExprKind::Unwrap(_)
+                    | ExprKind::Paren(_)
+                    | ExprKind::Call { .. }
+                    | ExprKind::Builtin { .. }
+            ),
+            ExprKind::Unary { op, .. } => matches!(op, UnOp::Deref | UnOp::Comptime),
+            ExprKind::Builtin { .. } => !self.is_typeof(expr),
+            ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Unwrap(_)
+            | ExprKind::Block(_)
+            | ExprKind::If { .. }
+            | ExprKind::Match { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The type that `expr`, a part of a written type, computes at compile
+    /// time; `None` when it computes a value of another type, which is a
+    /// value in the type, such as an array length, and is left to `Lower`.
+    /// One that depends on generic parameters outside a region checked per
+    /// instance is an error, since nothing knows it until an instance does.
+    fn type_value(&mut self, expr: ExprId) -> Option<TyId> {
+        let span = self.span(expr);
+        let key = match self.comptime_key(expr, None) {
+            Ok(key) => key,
+            Err(reported) => return Some(self.error_ty(reported)),
+        };
+        let typed = match self.comptime_typed(key) {
+            Ok(typed) => typed,
+            Err(reported) => return Some(self.error_ty(reported)),
+        };
+        let computed = self.computed_ty(&typed, span);
+        if !self.is_type(computed) {
+            return None;
+        }
+        if self.depends(key) {
+            let what = self.text(expr);
+            let reported = self.reject(expr, SemaErrorKind::GenericComputedType { what });
+            return Some(self.error_ty(reported));
+        }
+        let value = match self.compute(key) {
+            Ok(value) => value,
+            Err(reported) => return Some(self.error_ty(reported)),
+        };
+        // A `type` value holds the index of the type it names (see
+        // `comptime::type_value`).
+        let bits = self.db.statics.get(value).bits();
+        match u32::try_from(bits).ok().and_then(|index| self.db.types.ty_at(index)) {
+            Some(ty) => Some(ty),
+            None => {
+                let reported = self.internal(span, "a computed `type` value names no type");
+                Some(self.error_ty(reported))
+            }
         }
     }
 }

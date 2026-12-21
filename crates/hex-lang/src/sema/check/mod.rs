@@ -348,6 +348,10 @@ pub struct Checker<'db> {
     region: Option<Span>,
     /// The type each `@typeof(e)` gives, for the type being lowered.
     typeofs: HashMap<ExprId, TyId>,
+    /// The type each part of the type being lowered computes at compile
+    /// time, such as a `comptime for` item `T` or a field's `f.ty`
+    /// (`special::type_value`).
+    type_values: HashMap<ExprId, TyId>,
     /// Each `a[i]` that calls `Index::index`, and each place through
     /// `Deref::deref`, by its `Deref` node, so a use that needs the place
     /// mutable can make it call `index_mut` or `deref_mut`
@@ -410,6 +414,7 @@ impl<'db> Checker<'db> {
             items: HashMap::default(),
             region: None,
             typeofs: HashMap::default(),
+            type_values: HashMap::default(),
             trait_sites: HashMap::default(),
             later: Vec::new(),
             in_defer: false,
@@ -850,15 +855,18 @@ impl<'db> Checker<'db> {
     }
 
     /// A type written in the body, such as a `let` annotation.
-    /// Every `@typeof(e)` inside it is given the type of `e` first (see
-    /// `special`), and for a per-instance check the instance's arguments
-    /// are filled in.
+    /// Every `@typeof(e)` inside it is given the type of `e` first, and
+    /// every part that computes a type at compile time its type (see
+    /// `special`); for a per-instance check the instance's arguments are
+    /// filled in.
     fn lower_ty(&mut self, expr: ExprId) -> TyId {
         self.type_operands(expr);
         let mut lower = Lower::new(self.db, self.owner);
         lower.typeofs = std::mem::take(&mut self.typeofs);
+        lower.type_values = std::mem::take(&mut self.type_values);
         let ty = lower.ty(expr);
         self.typeofs = std::mem::take(&mut lower.typeofs);
+        self.type_values = std::mem::take(&mut lower.type_values);
         let diagnostics = lower.diagnostics;
         self.take_lowered(diagnostics);
         self.sub(ty)

@@ -54,6 +54,11 @@ pub struct Lower<'db> {
     /// by the body checker, which alone can type `e`. Outside a body it is
     /// empty, and `@typeof` is an error.
     pub typeofs: HashMap<ExprId, TyId>,
+    /// The type each part of the type being lowered computes at compile
+    /// time, such as a `comptime for` item `T` or a field's `f.ty`, filled
+    /// in by the body checker, which alone knows the items around it.
+    /// Outside a body it is empty.
+    pub type_values: HashMap<ExprId, TyId>,
     /// While `items::generics` lowers the owner's generic parameters, the
     /// bounds of those lowered so far, so a bound can name an earlier
     /// parameter's associated type, as `F` names `I::Item` in
@@ -75,6 +80,7 @@ impl<'db> Lower<'db> {
             diagnostics: Vec::new(),
             in_impl_header: false,
             typeofs: HashMap::default(),
+            type_values: HashMap::default(),
             earlier: None,
         }
     }
@@ -171,6 +177,9 @@ impl<'db> Lower<'db> {
     }
 
     fn ty_kind(&mut self, expr: ExprId) -> TyId {
+        if let Some(&ty) = self.type_values.get(&expr) {
+            return ty;
+        }
         let parsed = self.ast();
         match &parsed.ast[expr].kind {
             ExprKind::Paren(inner) => self.ty(*inner),

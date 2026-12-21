@@ -181,6 +181,42 @@ fn comptime_for_unrolls_its_body_per_item() {
 }
 
 #[test]
+fn types_computed_at_compile_time_are_written_as_types() {
+    // A `comptime for` item that holds a type is a type in the body.
+    assert_eq!(
+        int(
+            "fn probe(): int { var n = 0; comptime for T in [i8, i64] { let v: [T; 2] = [2 as T, 3 as T]; n += @sizeof(T) * (v[1] as int); } n }"
+        ),
+        27
+    );
+    // So is any expression computed at compile time that gives a type.
+    assert_eq!(
+        int("const TS: [type; 2] = [i8, i64];
+             fn probe(): int { let v: ?TS[1] = 7; v! }"),
+        7
+    );
+    // In a region checked per instance, a type may depend on the generic
+    // parameters.
+    assert_eq!(
+        int("fn h<T>(): int { var n = 0; comptime for U in [T, i8] { let u: [U; 2] = [1 as U, 2 as U]; n += @sizeof(@typeof(u)); } n }
+             fn probe(): int { h<i32>() }"),
+        10
+    );
+    // Outside one, nothing knows it until an instance does.
+    assert_eq!(
+        errors("fn bad<T>(): int { let y: [T, int][0] = 0; 0 }"),
+        [
+            "`[T, int][0]` is a type computed from generic parameters, known only for each instance; write it inside a `comptime if`, `comptime for` or `comptime match` over them"
+        ]
+    );
+    // It is computed at compile time, so it cannot use run-time values.
+    assert_eq!(
+        errors("fn probe(): int { let t = 1; let y: [int, i8][t] = 0; 0 }"),
+        ["`t` is known only at run time, but this is computed at compile time"]
+    );
+}
+
+#[test]
 fn is_tests_constraints_at_compile_time() {
     assert_eq!(
         int("const Num: type = type(Eq, Ord);
