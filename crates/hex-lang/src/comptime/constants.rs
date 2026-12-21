@@ -79,12 +79,23 @@ impl Machine<'_> {
                 self.loaded.insert(id, addr);
                 Ok(addr)
             }
-            Err(ConstError::Cycle) => self.fail(ComptimeErrorKind::ConstCycle),
-            Err(ConstError::Reported(reported)) => self.fail(ComptimeErrorKind::Broken(*reported)),
-            // The constant reports its own problem; it is kept with the
-            // database too, in case nothing checks the constant itself.
-            Err(ConstError::Error(diagnostic)) => {
-                let reported = self.db.late_diagnostic(diagnostic.clone());
+            Err(error) => {
+                let error = error.clone();
+                self.failed_value(error)
+            }
+        }
+    }
+
+    /// The error of using a value computed on its own that could not be
+    /// computed: a constant, or a user attribute.
+    fn failed_value<T>(&mut self, error: ConstError) -> Result<T, ComptimeError> {
+        match error {
+            ConstError::Cycle => self.fail(ComptimeErrorKind::ConstCycle),
+            ConstError::Reported(reported) => self.fail(ComptimeErrorKind::Broken(reported)),
+            // The value reports its own problem; it is kept with the
+            // database too, in case nothing checks the value itself.
+            ConstError::Error(diagnostic) => {
+                let reported = self.db.late_diagnostic(diagnostic);
                 self.fail(ComptimeErrorKind::Broken(reported))
             }
         }
@@ -149,7 +160,10 @@ impl Machine<'_> {
         }
         let value = match crate::reflect::describe(self.db, ty, module) {
             Ok(value) => value,
-            Err(mismatch) => return self.internal(mismatch.what()),
+            Err(crate::reflect::DescribeError::Mismatch(mismatch)) => return self.internal(mismatch.what()),
+            // An attribute computed for this instance failed: its error is
+            // the program's (spec 4.6.12).
+            Err(crate::reflect::DescribeError::Attr(error)) => return self.failed_value(error),
         };
         let info_ty = crate::reflect::type_info_ty(self.db);
         let bytes = self.reflected(&value, info_ty)?;
@@ -176,6 +190,18 @@ impl Machine<'_> {
                 Ok(self.fat(addr, len))
             }
             Value::Type(of) => Ok(u64::from(of.index()).to_le_bytes().to_vec()),
+            Value::AnyRef { of, value } => {
+                let value = self.db.statics.get(*value).clone();
+                let addr = self.load(&value)?;
+                let any = self
+                    .db
+                    .types
+                    .intern(crate::sema::ty::TyKind::Any(crate::sema::ty::List::EMPTY));
+                let vtable = self.vtable(*of, any)?;
+                let mut bytes = addr.0.to_le_bytes().to_vec();
+                bytes.extend_from_slice(&vtable.0.to_le_bytes());
+                Ok(bytes)
+            }
             Value::Optional { ty, value } => {
                 let inner = match value {
                     Some(value) => {

@@ -1,0 +1,19 @@
+//# case: a value whose type does not implement Attribute is an error
+//# expect: error 2:3 `NotAttr` does not implement `Attribute`, so its values cannot be user attributes
+struct NotAttr {}
+[[NotAttr {}]] struct P {}
+pub fn main() {}
+
+//# case: a value that holds a &mut is an error
+//# expect: error 3:3 a user attribute cannot hold a `&mut`, and a `R` does
+struct R { p: &mut int }
+impl Attribute for R {}
+[[R { p: &mut 1 }]] struct P {}
+pub fn main() {}
+
+//# case: the value is computed at compile time, where it is written
+//# expect: error 3:10 division by zero at compile time
+struct A { n: int }
+impl Attribute for A {}
+[[A { n: 1 / 0 }]] struct P {}
+pub fn main() {}

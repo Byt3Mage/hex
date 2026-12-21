@@ -512,12 +512,14 @@ impl Collector<'_> {
         });
         self.defs.push(def);
         let ctx = Ctx { file, owner: def, module, scope };
+        self.walk_all(ast, ctx, ast.list(item.user_attrs));
         match &item.kind {
             ItemKind::Fn(decl) => {
                 for generic in ast.list(decl.generics) {
                     self.walk_opt(ast, ctx, generic.kind);
                 }
                 for param in ast.list(decl.params) {
+                    self.walk_all(ast, ctx, ast.list(param.user_attrs));
                     self.walk_opt(ast, ctx, param.ty);
                 }
                 self.walk_opt(ast, ctx, decl.ret);
@@ -600,12 +602,14 @@ impl Collector<'_> {
 
     fn walk_fields(&mut self, ast: &Ast, ctx: Ctx, fields: &[FieldDecl]) {
         for field in fields {
+            self.walk_all(ast, ctx, ast.list(field.user_attrs));
             self.walk_opt(ast, ctx, field.ty);
         }
     }
 
     fn walk_variants(&mut self, ast: &Ast, ctx: Ctx, variants: &[Variant]) {
         for variant in variants {
+            self.walk_all(ast, ctx, ast.list(variant.user_attrs));
             self.walk_opt(ast, ctx, variant.value);
         }
     }

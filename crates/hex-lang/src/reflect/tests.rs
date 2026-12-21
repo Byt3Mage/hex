@@ -20,8 +20,9 @@ fn root(db: &mut Db, package: PackageId) -> DefId {
 }
 
 /// A reflected value written out: a union as `variant: payload`, a struct
-/// as `{ field: value, .. }`, a type by its name. A `Field`'s owner and
-/// position are left out (see `show_all`).
+/// as `{ field: value, .. }`, a type by its name, an attribute's value
+/// by its type after `&`. A `Field`'s owner and position, and every empty
+/// `attrs`, are left out (see `show_all`).
 fn show(db: &mut Db, value: &Value) -> String {
     show_with(db, value, false)
 }
@@ -58,6 +59,9 @@ fn show_with(db: &mut Db, value: &Value, all: bool) -> String {
                 .iter()
                 .zip(fields.iter())
                 .filter(|((name, _), _)| all || !is_field || !matches!(name.as_str(), "owner" | "index"))
+                .filter(|((name, _), field)| {
+                    all || (name != "attrs") || !matches!(field, Value::Slice { items, .. } if items.is_empty())
+                })
                 .map(|((name, _), field)| format!("{name}: {}", show_with(db, field, all)))
                 .collect();
             format!("{{ {} }}", parts.join(", "))
@@ -70,6 +74,7 @@ fn show_with(db: &mut Db, value: &Value, all: bool) -> String {
             Some(value) => show_with(db, value, all),
             None => "null".to_string(),
         },
+        Value::AnyRef { of, .. } => format!("&{}", display::show(db, *of)),
         Value::Void => "void".to_string(),
     }
 }
@@ -115,7 +120,9 @@ fn every_variant_and_field_of_core_has_a_row() {
     while let Some(ty) = pending.pop() {
         match db.types.kind(ty) {
             TyKind::Ref { to, .. } | TyKind::Slice(to) | TyKind::Optional(to) => pending.push(to),
-            TyKind::Named { def, .. } if db.def(def).kind == DefKind::Struct => {
+            // `Attr` is written whole for each attribute (`reflect::check_attr`),
+            // not filled by rows.
+            TyKind::Named { def, .. } if (db.def(def).kind == DefKind::Struct) && (def != db.lang.attr) => {
                 let name = db.name(db.def(def).name.expect("structs are named")).to_string();
                 if !structs.iter().any(|(seen, _)| *seen == name) {
                     pending.extend(declared_fields(&mut db, ty).into_iter().map(|(_, field)| field));
@@ -295,7 +302,28 @@ fn fields_record_their_owner_and_position() {
     assert_eq!(
         show_all(&mut db, &value),
         "struct_type: { name: \"app::m::S\", kind: Named, args: [], fields: [\
-         { name: \"b\", ty: bool, owner: S, index: 1 }], hidden: 1 }"
+         { name: \"b\", ty: bool, attrs: [], owner: S, index: 1 }], hidden: 1, attrs: [] }"
+    );
+}
+
+// rule: 7.8.16
+#[test]
+fn descriptions_list_user_attributes_in_source_order() {
+    let src = "struct Tag { n: int } impl Attribute for Tag {}
+               struct Max(N: int) {} impl<N: int> Attribute for Max(N) {}
+               [[Tag { n: 1 }]] [[Tag { n: 2 }, Max(3) {}]]
+               struct P(N: int) { [[Max(N) {}]] pub a: int }
+               enum E { [[Tag { n: 4 }]] A, B }
+               fn probe(p: P(7), e: E) {}";
+    assert_eq!(
+        described(src),
+        [
+            "struct_type: { name: \"app::P\", kind: Named, args: [value: 7], fields: [\
+             { name: \"a\", ty: i64, attrs: [{ ty: Max(7), value: &Max(7) }] }], hidden: 0, \
+             attrs: [{ ty: Tag, value: &Tag }, { ty: Tag, value: &Tag }, { ty: Max(3), value: &Max(3) }] }",
+            "enum_type: { name: \"app::E\", kind: Named, backing: i64, variants: [\
+             { name: \"A\", value: 0, attrs: [{ ty: Tag, value: &Tag }] }, { name: \"B\", value: 1 }] }",
+        ]
     );
 }
 

@@ -38,6 +38,7 @@
 
 pub mod alias;
 pub mod assoc_ty;
+pub mod attrs;
 pub mod check;
 pub mod coerce;
 pub mod comptime_form;

@@ -15,8 +15,8 @@
 //!    `Seen` for an integer that depends on where the description is
 //!    written, `OptInt` for an optional integer, `Bool`, `Str` for `&str`,
 //!    `Type` for `type`, `OptType` for `?type`, `Variant` for a plain enum, `Types` and `Strs`
-//!    for slices of those, `Args` for a slice of `TypeArg`, `Records` for
-//!    a slice of a core struct.
+//!    for slices of those, `Args` for a slice of `TypeArg`, `Attrs` for a
+//!    slice of `Attr`, `Records` for a slice of a core struct.
 //!
 //! A renamed field needs its row renamed; a removed field needs its row
 //! removed. `reflect::validate` refuses a field without a row and a row
@@ -27,13 +27,15 @@
 //! the kind of the type, and each row of the record reads only that kind.
 
 use crate::{
+    comptime::ConstError,
     db::Db,
     layout::LayoutKind,
     reflect::Subject,
     resolve::{DefId, DefKind},
     sema::{
+        attrs::{self, AttrValue, Target},
         items::{self, AdtKind},
-        ty::{Arg, Field, TyId, TyKind},
+        ty::{Arg, Field, List, TyId, TyKind},
     },
     syntax::symbol::Symbol,
 };
@@ -80,6 +82,10 @@ pub enum Fill {
     Strs(fn(&mut Db, Subject) -> Option<Vec<String>>),
     /// A slice of the core union `TypeArg`, one per argument.
     Args(fn(&mut Db, Subject) -> Option<Vec<Arg>>),
+    /// The user attributes on the subject (`sema::attrs`), a slice of the
+    /// core struct `Attr`: the outer `None` for a subject the reader does
+    /// not describe, an error for an attribute that could not be computed.
+    Attrs(fn(&mut Db, Subject) -> Option<Result<Vec<AttrValue>, ConstError>>),
     /// A slice of the core struct `name`, each describing what `of` says,
     /// as the module the description is written in sees them.
     Records {
@@ -96,21 +102,26 @@ const FACTS: &[(&str, &str, Of, Fill)] = &[
     ("StructInfo",  "args",       Of::Type,    Fill::Args(type_args)),
     ("StructInfo",  "fields",     Of::Type,    FIELDS),
     ("StructInfo",  "hidden",     Of::Type,    Fill::Seen(hidden)),
+    ("StructInfo",  "attrs",      Of::Type,    Fill::Attrs(type_attrs)),
     ("UnionInfo",   "name",       Of::Type,    Fill::Str(type_name)),
     ("UnionInfo",   "kind",       Of::Type,    UNION_KIND),
     ("UnionInfo",   "args",       Of::Type,    Fill::Args(type_args)),
     ("UnionInfo",   "fields",     Of::Type,    FIELDS),
     ("UnionInfo",   "hidden",     Of::Type,    Fill::Seen(hidden)),
+    ("UnionInfo",   "attrs",      Of::Type,    Fill::Attrs(type_attrs)),
     ("Field",       "name",       Of::Field,   Fill::Str(member_name)),
     ("Field",       "ty",         Of::Field,   Fill::Type(member_ty)),
+    ("Field",       "attrs",      Of::Field,   Fill::Attrs(member_attrs)),
     ("Field",       "owner",      Of::Field,   Fill::OptType(member_owner)),
     ("Field",       "index",      Of::Field,   Fill::Int(member_index)),
     ("EnumInfo",    "name",       Of::Type,    Fill::Str(type_name)),
     ("EnumInfo",    "kind",       Of::Type,    ENUM_KIND),
     ("EnumInfo",    "backing",    Of::Type,    Fill::Type(backing)),
     ("EnumInfo",    "variants",   Of::Type,    Fill::Records { name: "EnumVariant", of: Of::Variant, read: variants }),
+    ("EnumInfo",    "attrs",      Of::Type,    Fill::Attrs(type_attrs)),
     ("EnumVariant", "name",       Of::Variant, Fill::Str(variant_name)),
     ("EnumVariant", "value",      Of::Variant, Fill::Int(variant_value)),
+    ("EnumVariant", "attrs",      Of::Variant, Fill::Attrs(variant_attrs)),
     ("ArrayInfo",   "elem",       Of::Type,    Fill::Type(element)),
     ("ArrayInfo",   "len",        Of::Type,    Fill::Int(array_len)),
     ("RefInfo",     "to",         Of::Type,    Fill::Type(pointee)),
@@ -306,6 +317,34 @@ fn member_name(db: &mut Db, subject: Subject) -> Option<String> {
 fn member_ty(db: &mut Db, subject: Subject) -> Option<TyId> {
     let (owner, index) = member(subject)?;
     members(db, owner)?.get(index).map(|&(_, ty)| ty)
+}
+
+/// The user attributes on a named type; an anonymous one carries none.
+fn type_attrs(db: &mut Db, subject: Subject) -> Option<Result<Vec<AttrValue>, ConstError>> {
+    Some(match db.types.kind(whole(subject)?) {
+        TyKind::Named { def, args } => attrs::values(db, def, Target::Item, args),
+        _ => Ok(Vec::new()),
+    })
+}
+
+/// The user attributes on a field of a declared struct or union; those of
+/// an anonymous type, a tuple or a closure carry none.
+fn member_attrs(db: &mut Db, subject: Subject) -> Option<Result<Vec<AttrValue>, ConstError>> {
+    let (owner, index) = member(subject)?;
+    Some(match db.types.kind(owner) {
+        TyKind::Named { def, args } => attrs::values(db, def, Target::Field(index), args),
+        _ => Ok(Vec::new()),
+    })
+}
+
+/// The user attributes on a variant of a declared plain enum, which is
+/// never generic; an anonymous enum's carry none.
+fn variant_attrs(db: &mut Db, subject: Subject) -> Option<Result<Vec<AttrValue>, ConstError>> {
+    let Subject::Variant { owner, index } = subject else { return None };
+    Some(match db.types.kind(owner) {
+        TyKind::Named { def, .. } => attrs::values(db, def, Target::Variant(index), List::EMPTY),
+        _ => Ok(Vec::new()),
+    })
 }
 
 /// The type a field belongs to, which a description's `Field` always

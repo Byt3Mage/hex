@@ -348,6 +348,8 @@ pub struct MatchArm {
 /// A function or closure parameter: `comptime? pattern (: Type)?`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Param {
+    /// The user attributes `[[...]]` before it; a closure's has none.
+    pub user_attrs: List<ExprId>,
     pub comptime: bool,
     pub pat: PatId,
     /// Always present for function parameters; optional for closures.
@@ -360,6 +362,9 @@ pub struct Param {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FieldDecl {
     pub docs: List<Span>,
+    /// The user attributes `[[...]]` before it; an anonymous type's has
+    /// none.
+    pub user_attrs: List<ExprId>,
     pub vis: Visibility,
     pub name: Option<Ident>,
     pub ty: Option<ExprId>,
@@ -369,6 +374,9 @@ pub struct FieldDecl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Variant {
     pub docs: List<Span>,
+    /// The user attributes `[[...]]` before it; an anonymous enum's has
+    /// none.
+    pub user_attrs: List<ExprId>,
     pub name: Ident,
     pub value: Option<ExprId>,
     pub span: Span,
@@ -793,6 +801,9 @@ pub enum ItemKind {
 pub struct Item {
     pub docs: List<Span>,
     pub attrs: List<Attr>,
+    /// The user attributes `[[e1, e2]]` before it, in source order (spec
+    /// 4.6.8): compile-time expressions that only reflection reads.
+    pub user_attrs: List<ExprId>,
     pub vis: Visibility,
     pub kind: ItemKind,
     pub span: Span,

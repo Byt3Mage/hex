@@ -42,7 +42,7 @@ struct P { a: int, b: int }
 pub fn main() { let p = P { a: 1, b: 2 }; let x = @field(p, comptime { var f = @typeinfo(P).struct_type!.fields[0]; f.name = "b"; f }); }
 
 //# case: nothing else makes a Field that belongs to a type
-//# expect: error 2:53 `owner` is private
+//# expect: error 2:65 `owner` is private
 struct P { a: int }
-const F: Field = Field { name: "a", ty: int, owner: null, index: 0 };
+const F: Field = Field { name: "a", ty: int, attrs: &[], owner: null, index: 0 };
 pub fn main() {}

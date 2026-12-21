@@ -9,7 +9,7 @@
 //! interned, so equal descriptions give one type, and the description of
 //! such a type builds that type again. What cannot be built is an error
 //! naming the part: a named kind, a closure, a description with hidden
-//! fields or with arguments, a field or variant named twice, a tuple
+//! fields, arguments or attributes, a field or variant named twice, a tuple
 //! field not named by its position, a part with no size where a value is
 //! held, an enum backing that is not an integer type or a variant value
 //! it cannot hold, and a negative array length. An `any` is built from
@@ -132,11 +132,19 @@ impl Machine<'_> {
         if self.int_part(bytes, ty, "hidden")? != 0 {
             return self.cannot(format!("a {what} whose description leaves out fields"));
         }
+        if !self.slice_part(bytes, ty, "attrs")?.is_empty() {
+            return self.cannot(format!("a {what} with attributes, which only a declaration carries"));
+        }
         let tuple = kind == "Tuple";
         let mut fields: Vec<(Field, TyId)> = Vec::new();
         for (index, (elem, elem_ty)) in self.slice_part(bytes, ty, "fields")?.into_iter().enumerate() {
             let name = self.str_part(&elem, elem_ty, "name")?;
             let field_ty = self.type_part(&elem, elem_ty, "ty")?;
+            if !self.slice_part(&elem, elem_ty, "attrs")?.is_empty() {
+                return self.cannot(format!(
+                    "the field `{name}` with attributes, which only a declaration carries"
+                ));
+            }
             let field = match tuple {
                 true if name == index.to_string() => Field::Index(index as u32),
                 true => return self.cannot(format!("a tuple whose field `{name}` is not named by its position")),
@@ -159,6 +167,9 @@ impl Machine<'_> {
         if self.variant_name(&kind, kind_ty)? == "Named" {
             return self.cannot("a named enum; it builds only types with no declaration".to_string());
         }
+        if !self.slice_part(bytes, ty, "attrs")?.is_empty() {
+            return self.cannot("an enum with attributes, which only a declaration carries".to_string());
+        }
         let backing = self.type_part(bytes, ty, "backing")?;
         if !matches!(self.db.types.kind(backing), TyKind::Prim(prim) if prim.is_int()) {
             let shown = display::show(self.db, backing);
@@ -169,6 +180,11 @@ impl Machine<'_> {
         for (elem, elem_ty) in self.slice_part(bytes, ty, "variants")? {
             let name = self.str_part(&elem, elem_ty, "name")?;
             let value = self.int_part(&elem, elem_ty, "value")?;
+            if !self.slice_part(&elem, elem_ty, "attrs")?.is_empty() {
+                return self.cannot(format!(
+                    "the variant `{name}` with attributes, which only a declaration carries"
+                ));
+            }
             if !is_name(&name) {
                 return self.cannot(format!("an enum with a variant named `{name}`, which is not a name"));
             }

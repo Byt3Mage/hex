@@ -63,9 +63,6 @@ pub(crate) fn resolve_def(db: &mut Db, def: DefId) -> Rc<DefResolution> {
     let Some(item_id) = data.item else {
         return Rc::new(DefResolution::default());
     };
-    if data.kind == DefKind::Module {
-        return Rc::new(DefResolution::default());
-    }
     let file = db.file_ast(data.file);
     let items = db.package_items(data.package);
     let map = db.def_map(data.package);
@@ -308,9 +305,14 @@ impl Resolver<'_> {
     // ---------------------------------------------------------------------
     // Definitions
 
+    /// Resolves the item `item_id`. Its user attributes, and those of its
+    /// fields, variants and parameters, see its generic parameters and
+    /// `Self`, but not its parameters' bindings; which of them may name a
+    /// generic parameter is checked with the attributes (`sema::attrs`).
     fn resolve_item(&mut self, ast: &Ast, item_id: ItemId) {
         self.push_parent_frames(ast);
         let def = self.def;
+        let user_attrs = ast.list(ast[item_id].user_attrs);
         match &ast[item_id].kind {
             ItemKind::Fn(decl) => {
                 // Comptime parameters are generic parameters, numbered after
@@ -328,6 +330,10 @@ impl Resolver<'_> {
                 for generic in ast.list(decl.generics) {
                     self.opt(ast, generic.kind);
                 }
+                self.all(ast, user_attrs);
+                for param in ast.list(decl.params) {
+                    self.all(ast, ast.list(param.user_attrs));
+                }
                 self.frames.push(Frame::Locals(Vec::new()));
                 self.params(ast, ast.list(decl.params), Some(&comptime));
                 self.opt(ast, decl.ret);
@@ -343,11 +349,13 @@ impl Resolver<'_> {
                     self.expr(ast, param.ty);
                 }
                 self.all(ast, ast.list(decl.preds));
+                self.all(ast, user_attrs);
                 self.fields(ast, ast.list(decl.fields));
             }
             ItemKind::Enum(decl) => {
                 self.frames.push(Frame::SelfType(def));
                 self.opt(ast, decl.backing);
+                self.all(ast, user_attrs);
                 self.variants(ast, ast.list(decl.variants));
             }
             ItemKind::Trait(decl) => {
@@ -358,6 +366,7 @@ impl Resolver<'_> {
                 }
                 self.opt(ast, decl.supers);
                 self.all(ast, ast.list(decl.preds));
+                self.all(ast, user_attrs);
             }
             ItemKind::Impl(decl) => {
                 self.push_generics(def, ast.list(decl.generics).iter().map(|g| g.name));
@@ -378,8 +387,10 @@ impl Resolver<'_> {
                 }
                 self.opt(ast, decl.ty);
                 self.opt(ast, decl.value);
+                self.all(ast, user_attrs);
             }
-            ItemKind::Use(_) | ItemKind::Mod(_) => {}
+            ItemKind::Mod(_) => self.all(ast, user_attrs),
+            ItemKind::Use(_) => {}
         }
     }
 
@@ -397,12 +408,14 @@ impl Resolver<'_> {
 
     fn fields(&mut self, ast: &Ast, fields: &[FieldDecl]) {
         for field in fields {
+            self.all(ast, ast.list(field.user_attrs));
             self.opt(ast, field.ty);
         }
     }
 
     fn variants(&mut self, ast: &Ast, variants: &[Variant]) {
         for variant in variants {
+            self.all(ast, ast.list(variant.user_attrs));
             self.opt(ast, variant.value);
         }
     }

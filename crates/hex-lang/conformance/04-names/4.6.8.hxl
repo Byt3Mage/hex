@@ -1,0 +1,31 @@
+//# case: user attributes go before items, fields, variants and parameters, in groups taken in order
+//# expect: output
+//> 1 2 3 4
+//> 5 6
+struct N { n: int }
+impl Attribute for N {}
+fn first(comptime attrs: &[Attr]): int { comptime match find(attrs, N) { a! => a.n, null => 0 } }
+fn count(comptime attrs: &[Attr]): int { attrs.len() }
+/// Docs and `#[...]` may come between the groups.
+[[N { n: 1 }]]
+/// More docs.
+[[N { n: 9 }, N { n: 8 }]]
+struct P { [[N { n: 2 }]] pub a: int }
+enum E { [[N { n: 3 }]] A, B }
+union U { [[N { n: 4 }]] pub x: int, pub y }
+fn f([[N { n: 5 }]] x: int, [[N { n: 6 }]] comptime k: int): int { x + k }
+pub fn main() {
+    let item = comptime first(@typeinfo(P).struct_type!.attrs);
+    let field = comptime first(@typeinfo(P).struct_type!.fields[0].attrs);
+    let variant = comptime first(@typeinfo(E).enum_type!.variants[0].attrs);
+    let payload = comptime first(@typeinfo(U).union_type!.fields[0].attrs);
+    let n = comptime count(@typeinfo(P).struct_type!.attrs);
+    @println("{item} {field} {variant} {payload}");
+    @println("{n + 2} {f(1, 5)}");
+}
+
+//# case: a nested array type is not a group of attributes
+//# expect: output
+//> 6
+struct P { a: [[int; 2]; 3] }
+pub fn main() { let p = P { a: [[1, 2], [3, 4], [5, 6]] }; @println("{p.a[2][1]}"); }

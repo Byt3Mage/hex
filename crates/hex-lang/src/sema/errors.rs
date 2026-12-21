@@ -333,6 +333,14 @@ pub enum SemaErrorKind {
     ConstructValues { fields: usize, values: usize },
     #[error("`@construct` takes its values as a tuple, not `{found}`")]
     ConstructNotTuple { found: String },
+    #[error("`{ty}` does not implement `Attribute`, so its values cannot be user attributes")]
+    AttrNotAttribute { ty: String },
+    #[error("a user attribute cannot hold a `&mut`, and a `{ty}` does")]
+    AttrMutable { ty: String },
+    #[error(
+        "this attribute names generic parameters; only one on a struct or union, or on its fields, may, and it is computed for each instance"
+    )]
+    AttrGeneric,
     /// `@error(msg)`: the message as the program wrote it.
     #[error("{message}")]
     UserError { message: String },

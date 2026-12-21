@@ -37,6 +37,7 @@ pub struct StructInfo {
     pub args: &[TypeArg],
     pub fields: &[Field],
     pub hidden: int,
+    pub attrs: &[Attr],
 }
 
 /// What a `StructInfo` describes: a declared struct, an anonymous struct
@@ -51,18 +52,25 @@ pub struct UnionInfo {
     pub args: &[TypeArg],
     pub fields: &[Field],
     pub hidden: int,
+    pub attrs: &[Attr],
 }
 
 /// What a `UnionInfo` describes: a declared union, or an anonymous one.
 pub enum UnionKind { Named, Anonymous }
 
 /// A plain enum: its backing type and its variants.
-pub struct EnumInfo { pub name: &str, pub kind: EnumKind, pub backing: type, pub variants: &[EnumVariant] }
+pub struct EnumInfo {
+    pub name: &str,
+    pub kind: EnumKind,
+    pub backing: type,
+    pub variants: &[EnumVariant],
+    pub attrs: &[Attr],
+}
 
 /// What an `EnumInfo` describes: a declared enum, or an anonymous one.
 pub enum EnumKind { Named, Anonymous }
 
-pub struct EnumVariant { pub name: &str, pub value: i64 }
+pub struct EnumVariant { pub name: &str, pub value: i64, pub attrs: &[Attr] }
 
 /// One argument of a named type, in parameter order: a type, or the bits
 /// of a value.
@@ -75,12 +83,12 @@ pub union TypeArg { pub ty: type, pub value: i64 }
 /// position there, so `@field`, `@offsetof` and `@construct` reach that
 /// field of that type wherever the `Field` is passed (spec 7.8.7). One
 /// made by `Field::def` belongs to no type and names a field by its name.
-pub struct Field { pub name: &str, pub ty: type, owner: ?type, index: int }
+pub struct Field { pub name: &str, pub ty: type, pub attrs: &[Attr], owner: ?type, index: int }
 
 impl Field {
     /// A `Field` that belongs to no type: used on a value, it names the
     /// field `name`, which must be visible there and have the type `ty`.
-    pub fn def(name: &str, ty: type): Field { Field { name: name, ty: ty, owner: null, index: 0 } }
+    pub fn def(name: &str, ty: type): Field { Field { name: name, ty: ty, attrs: &[], owner: null, index: 0 } }
 }
 
 /// `[T; N]`: `len` values of `elem`.
@@ -111,6 +119,36 @@ impl Ord for TypeId {
 
 impl Hash for TypeId {
     fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { h.write(x.bits) }
+}
+
+/// A type whose values can be user attributes, written `[[e]]` before an
+/// item, a field, a variant or a parameter (spec 4.6.8). Attributes never
+/// change how a program compiles; only reflection reads them.
+pub trait Attribute {}
+
+/// One user attribute, as a description lists it: the type of its value,
+/// and the value, computed at compile time.
+pub struct Attr { pub ty: type, pub value: &any }
+
+/// Whether `attrs` holds an attribute of type `A`.
+pub fn has(attrs: &[Attr], A: type): bool {
+    for a in attrs {
+        if a.ty == A {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first attribute of type `A` in `attrs`, or `null` when there is
+/// none.
+pub fn find(attrs: &[Attr], A: type): ?&A {
+    for a in attrs {
+        if a.ty == A {
+            return a.value.cast(A);
+        }
+    }
+    null
 }
 
 /// `TypeId(0x...)`, the bits in hexadecimal.

@@ -1,0 +1,13 @@
+//# case: attributes change nothing, and one type may appear more than once on one target
+//# expect: output
+//> 3 2
+struct A { n: int }
+impl Attribute for A {}
+[[A { n: 1 }, A { n: 2 }]]
+fn add([[A { n: 3 }]] x: int, y: int): int { x + y }
+pub fn main() {
+    let n = comptime @typeinfo(struct { int }).struct_type!.fields.len();
+    let attrs = comptime @typeinfo(Q).struct_type!.attrs.len();
+    @println("{add(n, 2)} {attrs}");
+}
+[[A { n: 1 }, A { n: 1 }]] struct Q {}

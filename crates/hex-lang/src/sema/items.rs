@@ -1059,53 +1059,9 @@ pub fn path(db: &Db, def: DefId) -> String {
 /// `type(..)`, or a struct, union, tuple, closure, array, slice, optional,
 /// reference or raw pointer with a comptime-only part, or a function type
 /// with a comptime-only parameter or result, whose functions run only at
-/// compile time. A value of one exists only at compile time. Each type
-/// asked about is answered once.
-///
-/// A named type is answered from its declaration (`ComptimeOnly`), so a
-/// type whose fields name ever larger instances of it, such as
-/// `struct S(T: type) { next: ?&S(?T) }`, is answered without visiting
-/// them.
+/// compile time. A value of one exists only at compile time.
 pub fn comptime_only(db: &mut Db, ty: TyId) -> bool {
-    if let Some(&known) = db.comptime_only.get(&ty) {
-        return known;
-    }
-    let answer = match db.types.kind(ty) {
-        TyKind::Type(_) => true,
-        TyKind::Ref { to, .. } | TyKind::Raw(to) | TyKind::Optional(to) | TyKind::Slice(to) | TyKind::Array(to, _) => {
-            comptime_only(db, to)
-        }
-        TyKind::Named { def, args } => {
-            let summary = comptime_only_decl(db, def);
-            let args = db.types.list(args).to_vec();
-            summary.always
-                || args
-                    .into_iter()
-                    .zip(summary.through.iter())
-                    .any(|(arg, &through)| match arg {
-                        Arg::Ty(arg) => through && comptime_only(db, arg),
-                        Arg::Value(_) => false,
-                    })
-        }
-        TyKind::Record { fields, .. } => {
-            let fields: Vec<TyId> = db.types.list(fields).iter().map(|&(_, field)| field).collect();
-            fields.into_iter().any(|field| comptime_only(db, field))
-        }
-        TyKind::Closure { params, ret, captures, .. } => {
-            let mut parts = db.types.list(params).to_vec();
-            parts.extend(db.types.list(captures).iter().copied());
-            parts.push(ret);
-            parts.into_iter().any(|part| comptime_only(db, part))
-        }
-        TyKind::Fn { params, ret } => {
-            let mut parts = db.types.list(params).to_vec();
-            parts.push(ret);
-            parts.into_iter().any(|part| comptime_only(db, part))
-        }
-        _ => false,
-    };
-    db.comptime_only.insert(ty, answer);
-    answer
+    holds(db, ty, Holds::Type)
 }
 
 /// Whether the function `def` runs only at compile time (spec 5.6.5): a
@@ -1118,41 +1074,134 @@ pub fn runs_at_compile_time(db: &mut Db, def: DefId) -> bool {
     parts.into_iter().any(|ty| comptime_only(db, ty))
 }
 
+/// A property a type has when one of its parts has it, such as holding a
+/// `type`. Each kind says which part has it on its own and which parts
+/// it is looked for in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Holds {
+    /// `type` or a constraint `type(..)`, which makes a type comptime-only
+    /// (`comptime_only`). It is looked for in every part, a function
+    /// type's parameters and result included.
+    Type,
+    /// A `&mut`, which a user attribute's value must not hold (spec
+    /// 4.6.9). A function type or a closure's parameters and result hold
+    /// none; what a closure captures is looked in.
+    MutRef,
+}
+
+impl Holds {
+    /// Whether the type of kind `kind` has the property on its own.
+    fn base(self, kind: &TyKind) -> bool {
+        match self {
+            Holds::Type => matches!(kind, TyKind::Type(_)),
+            Holds::MutRef => matches!(kind, TyKind::Ref { mutable: true, .. }),
+        }
+    }
+
+    /// The parts of a closure or function type to look in, besides a
+    /// closure's captures.
+    fn signature(self) -> bool {
+        self == Holds::Type
+    }
+}
+
+/// Whether `ty`, or one of its parts, has the property `what`. Each type
+/// asked about is answered once.
+///
+/// A named type is answered from its declaration (`DeclHolds`), so a type
+/// whose fields name ever larger instances of it, such as
+/// `struct S(T: type) { next: ?&S(?T) }`, is answered without visiting
+/// them.
+pub fn holds(db: &mut Db, ty: TyId, what: Holds) -> bool {
+    if let Some(&known) = db.holds.get(&(what, ty)) {
+        return known;
+    }
+    let kind = db.types.kind(ty);
+    let answer = what.base(&kind)
+        || match kind {
+            TyKind::Ref { to, .. }
+            | TyKind::Raw(to)
+            | TyKind::Optional(to)
+            | TyKind::Slice(to)
+            | TyKind::Array(to, _) => holds(db, to, what),
+            TyKind::Named { def, args } => {
+                let summary = holds_decl(db, def, what);
+                let args = db.types.list(args).to_vec();
+                summary.always
+                    || args
+                        .into_iter()
+                        .zip(summary.through.iter())
+                        .any(|(arg, &through)| match arg {
+                            Arg::Ty(arg) => through && holds(db, arg, what),
+                            Arg::Value(_) => false,
+                        })
+            }
+            TyKind::Record { fields, .. } => {
+                let fields: Vec<TyId> = db.types.list(fields).iter().map(|&(_, field)| field).collect();
+                fields.into_iter().any(|field| holds(db, field, what))
+            }
+            TyKind::Closure { params, ret, captures, .. } => {
+                let mut parts = db.types.list(captures).to_vec();
+                if what.signature() {
+                    parts.extend(db.types.list(params).iter().copied());
+                    parts.push(ret);
+                }
+                parts.into_iter().any(|part| holds(db, part, what))
+            }
+            TyKind::Fn { params, ret } if what.signature() => {
+                let mut parts = db.types.list(params).to_vec();
+                parts.push(ret);
+                parts.into_iter().any(|part| holds(db, part, what))
+            }
+            _ => false,
+        };
+    db.holds.insert((what, ty), answer);
+    answer
+}
+
 /// What the declaration of a struct or union says about whether its
-/// instances are comptime-only: always, or when the argument for one of
-/// the parameters marked in `through` is.
+/// instances have a property (`Holds`): always, or when the argument for
+/// one of the parameters marked in `through` has it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ComptimeOnly {
+pub struct DeclHolds {
     pub always: bool,
     pub through: Vec<bool>,
 }
 
-/// `ComptimeOnly` for the declaration `def`. Declarations that name each
-/// other are answered together: each starts as never comptime-only, and
-/// every declaration reached is walked again until no answer grows. An
-/// answer only ever grows and there are finitely many, so this ends, and
-/// what it ends with holds for each of them, so each is kept.
-pub fn comptime_only_decl(db: &mut Db, def: DefId) -> ComptimeOnly {
-    if let Some(known) = db.comptime_only_decls.get(&def) {
+/// `DeclHolds` for the declaration `def` and the property `what`.
+/// Declarations that name each other are answered together: each starts
+/// as not having it, and every declaration reached is walked again until
+/// no answer grows. An answer only ever grows and there are finitely
+/// many, so this ends, and what it ends with holds for each of them, so
+/// each is kept.
+pub fn holds_decl(db: &mut Db, def: DefId, what: Holds) -> DeclHolds {
+    if let Some(known) = db.holds_decls.get(&(what, def)) {
         return known.clone();
     }
-    let mut found: HashMap<DefId, ComptimeOnly> = HashMap::default();
+    let mut found: HashMap<DefId, DeclHolds> = HashMap::default();
     loop {
-        let mut walk = DeclWalk { found: &mut found, done: Vec::new(), grew: false };
+        let mut walk = DeclWalk {
+            what,
+            found: &mut found,
+            done: Vec::new(),
+            grew: false,
+        };
         walk.decl(db, def);
         if !walk.grew {
             break;
         }
     }
     let answer = found.get(&def).cloned().unwrap_or_default();
-    db.comptime_only_decls.extend(found);
+    db.holds_decls
+        .extend(found.into_iter().map(|(def, held)| ((what, def), held)));
     answer
 }
 
-/// One pass of `comptime_only_decl` over the declarations reached.
+/// One pass of `holds_decl` over the declarations reached.
 struct DeclWalk<'a> {
+    what: Holds,
     /// The answers so far.
-    found: &'a mut HashMap<DefId, ComptimeOnly>,
+    found: &'a mut HashMap<DefId, DeclHolds>,
     /// The declarations this pass has started.
     done: Vec<DefId>,
     /// Whether an answer grew in this pass.
@@ -1163,7 +1212,7 @@ impl DeclWalk<'_> {
     /// The answer for `def` this pass, walking its fields the first time
     /// the pass reaches it. One the pass has started already gives what
     /// is known of it so far.
-    fn decl(&mut self, db: &mut Db, def: DefId) -> ComptimeOnly {
+    fn decl(&mut self, db: &mut Db, def: DefId) -> DeclHolds {
         if self.done.contains(&def) {
             return self.found.get(&def).cloned().unwrap_or_default();
         }
@@ -1173,12 +1222,12 @@ impl DeclWalk<'_> {
             AdtKind::Enum { .. } => Vec::new(),
         };
         let count = db.generics(def).params.len();
-        let mut answer = ComptimeOnly { always: false, through: vec![false; count] };
+        let mut answer = DeclHolds { always: false, through: vec![false; count] };
         for field in fields {
             self.part(db, def, field, &mut answer);
         }
         let before = self.found.get(&def).cloned().unwrap_or_default();
-        let grown = ComptimeOnly {
+        let grown = DeclHolds {
             always: answer.always || before.always,
             through: (0..count)
                 .map(|index| answer.through[index] || before.through.get(index).copied().unwrap_or(false))
@@ -1192,54 +1241,61 @@ impl DeclWalk<'_> {
     }
 
     /// Adds to `answer` what the type `ty`, written in the declaration of
-    /// `owner` in terms of its parameters, makes comptime-only.
-    fn part(&mut self, db: &mut Db, owner: DefId, ty: TyId, answer: &mut ComptimeOnly) {
-        crate::stack::deep(|| match db.types.kind(ty) {
-            TyKind::Type(_) => answer.always = true,
-            TyKind::Param(GenericId { owner: of, index }) => {
-                if of == owner
-                    && let Some(through) = answer.through.get_mut(index as usize)
-                {
-                    *through = true;
-                }
+    /// `owner` in terms of its parameters, gives the property.
+    fn part(&mut self, db: &mut Db, owner: DefId, ty: TyId, answer: &mut DeclHolds) {
+        crate::stack::deep(|| {
+            let kind = db.types.kind(ty);
+            if self.what.base(&kind) {
+                answer.always = true;
             }
-            TyKind::Ref { to, .. }
-            | TyKind::Raw(to)
-            | TyKind::Optional(to)
-            | TyKind::Slice(to)
-            | TyKind::Array(to, _) => self.part(db, owner, to, answer),
-            TyKind::Named { def, args } => {
-                let inner = self.decl(db, def);
-                answer.always |= inner.always;
-                let args = db.types.list(args).to_vec();
-                for (arg, through) in args.into_iter().zip(inner.through) {
-                    if let (Arg::Ty(arg), true) = (arg, through) {
-                        self.part(db, owner, arg, answer);
+            match kind {
+                TyKind::Param(GenericId { owner: of, index }) => {
+                    if of == owner
+                        && let Some(through) = answer.through.get_mut(index as usize)
+                    {
+                        *through = true;
                     }
                 }
-            }
-            TyKind::Record { fields, .. } => {
-                let fields: Vec<TyId> = db.types.list(fields).iter().map(|&(_, field)| field).collect();
-                for field in fields {
-                    self.part(db, owner, field, answer);
+                TyKind::Ref { to, .. }
+                | TyKind::Raw(to)
+                | TyKind::Optional(to)
+                | TyKind::Slice(to)
+                | TyKind::Array(to, _) => self.part(db, owner, to, answer),
+                TyKind::Named { def, args } => {
+                    let inner = self.decl(db, def);
+                    answer.always |= inner.always;
+                    let args = db.types.list(args).to_vec();
+                    for (arg, through) in args.into_iter().zip(inner.through) {
+                        if let (Arg::Ty(arg), true) = (arg, through) {
+                            self.part(db, owner, arg, answer);
+                        }
+                    }
                 }
-            }
-            TyKind::Closure { params, ret, captures, .. } => {
-                let mut parts = db.types.list(params).to_vec();
-                parts.extend(db.types.list(captures).iter().copied());
-                parts.push(ret);
-                for part in parts {
-                    self.part(db, owner, part, answer);
+                TyKind::Record { fields, .. } => {
+                    let fields: Vec<TyId> = db.types.list(fields).iter().map(|&(_, field)| field).collect();
+                    for field in fields {
+                        self.part(db, owner, field, answer);
+                    }
                 }
-            }
-            TyKind::Fn { params, ret } => {
-                let mut parts = db.types.list(params).to_vec();
-                parts.push(ret);
-                for part in parts {
-                    self.part(db, owner, part, answer);
+                TyKind::Closure { params, ret, captures, .. } => {
+                    let mut parts = db.types.list(captures).to_vec();
+                    if self.what.signature() {
+                        parts.extend(db.types.list(params).iter().copied());
+                        parts.push(ret);
+                    }
+                    for part in parts {
+                        self.part(db, owner, part, answer);
+                    }
                 }
+                TyKind::Fn { params, ret } if self.what.signature() => {
+                    let mut parts = db.types.list(params).to_vec();
+                    parts.push(ret);
+                    for part in parts {
+                        self.part(db, owner, part, answer);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         })
     }
 }

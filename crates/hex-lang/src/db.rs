@@ -238,12 +238,11 @@ pub struct Db {
     /// those with no inference variables, answered with no named type
     /// assumed `Copy` partway through.
     pub(crate) copies: crate::fx::HashMap<TyId, bool>,
-    /// Whether each type asked about is comptime-only (see
-    /// `items::comptime_only`).
-    pub(crate) comptime_only: crate::fx::HashMap<TyId, bool>,
-    /// What each struct and union declaration says about whether its
-    /// instances are comptime-only (see `items::comptime_only_decl`).
-    pub(crate) comptime_only_decls: crate::fx::HashMap<DefId, crate::sema::items::ComptimeOnly>,
+    /// Whether each type asked about has each property asked about (see
+    /// `items::holds`), and what each struct and union declaration says
+    /// about it (see `items::holds_decl`).
+    pub(crate) holds: crate::fx::HashMap<(crate::sema::items::Holds, TyId), bool>,
+    pub(crate) holds_decls: crate::fx::HashMap<(crate::sema::items::Holds, DefId), crate::sema::items::DeclHolds>,
     layout: Memo<TyId, Rc<Layout>>,
 }
 
@@ -303,8 +302,8 @@ impl Db {
             escaping_params: Memo::default(),
             held: crate::fx::HashMap::default(),
             copies: crate::fx::HashMap::default(),
-            comptime_only: crate::fx::HashMap::default(),
-            comptime_only_decls: crate::fx::HashMap::default(),
+            holds: crate::fx::HashMap::default(),
+            holds_decls: crate::fx::HashMap::default(),
             layout: Memo::default(),
         };
         for (path, text) in CORE_FILES {
@@ -1096,7 +1095,7 @@ impl Db {
 
     /// The signature diagnostics of one definition.
     fn signature_diagnostics(&mut self, def: DefId) -> Vec<Diagnostic> {
-        let mut out = Vec::new();
+        let mut out = crate::sema::attrs::diagnostics(self, def);
         let kind = self.def(def).kind;
         match kind {
             DefKind::Fn => {

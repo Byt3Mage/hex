@@ -94,6 +94,12 @@ pub enum Value {
         ty: TyId,
         value: Option<Box<Value>>,
     },
+    /// A `&any` to `value`, a value of type `of` computed at compile time:
+    /// a user attribute's.
+    AnyRef {
+        of: TyId,
+        value: crate::comptime::statics::StaticId,
+    },
     Void,
 }
 
@@ -111,7 +117,7 @@ pub enum Subject {
 
 /// The description of `ty`, a monomorphic type, as `@typeinfo` written in
 /// `module` gives it: the core `TypeInfo` union value.
-pub fn describe(db: &mut Db, ty: TyId, module: DefId) -> Result<Value, Mismatch> {
+pub fn describe(db: &mut Db, ty: TyId, module: DefId) -> Result<Value, DescribeError> {
     let info_ty = type_info_ty(db);
     let kind = tables::variants::variant_of(db, ty).ok_or(Mismatch::NOT_MONOMORPHIC)?;
     let (tag, payload_ty) = declared_fields(db, info_ty)
@@ -138,12 +144,17 @@ pub fn describe(db: &mut Db, ty: TyId, module: DefId) -> Result<Value, Mismatch>
 pub fn layout(db: &mut Db, ty: TyId) -> Result<Value, Mismatch> {
     let layout_ty = layout_ty(db);
     let module = db.def(db.lang.layout).module;
-    record(db, "Layout", Subject::Type(ty), layout_ty, module)
+    match record(db, "Layout", Subject::Type(ty), layout_ty, module) {
+        Ok(value) => Ok(value),
+        Err(DescribeError::Mismatch(mismatch)) => Err(mismatch),
+        // A layout lists no attributes.
+        Err(DescribeError::Attr(_)) => Err(Mismatch::READER),
+    }
 }
 
 /// The core struct `name`, of type `ty`, describing `subject` as seen from
 /// `module`: each field filled by its row.
-fn record(db: &mut Db, name: &str, subject: Subject, ty: TyId, module: DefId) -> Result<Value, Mismatch> {
+fn record(db: &mut Db, name: &str, subject: Subject, ty: TyId, module: DefId) -> Result<Value, DescribeError> {
     let mut fields = Vec::new();
     for (field, field_ty) in declared_fields(db, ty) {
         let (_, fill) = tables::facts::row(name, &field).ok_or(Mismatch::TABLES)?;
@@ -154,7 +165,7 @@ fn record(db: &mut Db, name: &str, subject: Subject, ty: TyId, module: DefId) ->
 
 /// The value `fill` reads from `subject`, for a field of declared type
 /// `ty`.
-fn fill_value(db: &mut Db, fill: Fill, subject: Subject, ty: TyId, module: DefId) -> Result<Value, Mismatch> {
+fn fill_value(db: &mut Db, fill: Fill, subject: Subject, ty: TyId, module: DefId) -> Result<Value, DescribeError> {
     Ok(match fill {
         Fill::Int(read) => {
             let value = read(db, subject).ok_or(Mismatch::READER)?;
@@ -165,7 +176,7 @@ fn fill_value(db: &mut Db, fill: Fill, subject: Subject, ty: TyId, module: DefId
             int_value(db, ty, value)?
         }
         Fill::OptInt(read) => {
-            let TyKind::Optional(inner) = db.types.kind(ty) else { return Err(Mismatch::TABLES) };
+            let TyKind::Optional(inner) = db.types.kind(ty) else { return Err(Mismatch::TABLES.into()) };
             let value = match read(db, subject).ok_or(Mismatch::READER)? {
                 Some(value) => Some(Box::new(int_value(db, inner, value)?)),
                 None => None,
@@ -227,6 +238,20 @@ fn fill_value(db: &mut Db, fill: Fill, subject: Subject, ty: TyId, module: DefId
             }
             Value::Slice { elem, items: items.into() }
         }
+        Fill::Attrs(read) => {
+            let elem = slice_elem(db, ty)?;
+            let attrs = read(db, subject)
+                .ok_or(Mismatch::READER)?
+                .map_err(DescribeError::Attr)?;
+            let items = attrs
+                .into_iter()
+                .map(|attr| Value::Struct {
+                    ty: elem,
+                    fields: [Value::Type(attr.ty), Value::AnyRef { of: attr.ty, value: attr.value }].into(),
+                })
+                .collect();
+            Value::Slice { elem, items }
+        }
     })
 }
 
@@ -261,6 +286,21 @@ fn type_arg(db: &mut Db, ty: TyId, arg: Arg) -> Result<Value, Mismatch> {
         .position(|(name, _)| name == variant)
         .ok_or(Mismatch::TABLES)?;
     Ok(Value::Union { ty, tag: tag as u32, payload: Box::new(payload) })
+}
+
+/// Why a description could not be built: a state `validate` rules out, or
+/// a user attribute that could not be computed, whose error is the
+/// program's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DescribeError {
+    Mismatch(Mismatch),
+    Attr(crate::comptime::ConstError),
+}
+
+impl From<Mismatch> for DescribeError {
+    fn from(mismatch: Mismatch) -> DescribeError {
+        DescribeError::Mismatch(mismatch)
+    }
 }
 
 /// Why a value could not be built: a state `validate`, run when the
@@ -438,6 +478,10 @@ fn check_struct(db: &mut Db, name: &str, ty: TyId, of: Of, checked: &mut Vec<(St
                 Ok(elem) => check_type_arg(db, elem)?,
                 Err(_) => fits(db, "a slice of `TypeArg`", false)?,
             },
+            Fill::Attrs(_) => match slice_elem(db, field_ty) {
+                Ok(elem) => check_attr(db, elem)?,
+                Err(_) => fits(db, "a slice of `Attr`", false)?,
+            },
             Fill::Records { name: record, of: inner, .. } => match slice_elem(db, field_ty) {
                 Ok(elem) => check_struct(db, record, elem, inner, checked)?,
                 Err(_) => fits(db, "a slice of records", false)?,
@@ -466,6 +510,32 @@ fn check_type_arg(db: &mut Db, ty: TyId) -> Result<(), String> {
     match ty_ok && value_ok && (declared.len() == 2) {
         true => Ok(()),
         false => Err("core's `TypeArg` is not a union of `ty: type` and an integer `value`".to_string()),
+    }
+}
+
+/// Checks that `ty` is core's struct `Attr`: a `ty: type` and then a
+/// `value: &any`, the order `fill_value` writes them in.
+fn check_attr(db: &mut Db, ty: TyId) -> Result<(), String> {
+    if !is_core_adt(db, ty, "Attr", DefKind::Struct) {
+        return Err(format!(
+            "a description holds a `{}` where core's `Attr` is expected",
+            crate::sema::display::show(db, ty)
+        ));
+    }
+    let declared = declared_fields(db, ty);
+    let shape_ok = match declared.as_slice() {
+        [(ty_name, ty_field), (value_name, value_field)] => {
+            let any_ref = matches!(
+                db.types.kind(*value_field),
+                TyKind::Ref { mutable: false, to } if db.types.kind(to) == TyKind::Any(List::EMPTY)
+            );
+            (ty_name == "ty") && is_type_ty(db, *ty_field) && (value_name == "value") && any_ref
+        }
+        _ => false,
+    };
+    match shape_ok {
+        true => Ok(()),
+        false => Err("core's `Attr` is not a struct of `ty: type` and then `value: &any`".to_string()),
     }
 }
 

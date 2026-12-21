@@ -1,0 +1,21 @@
+//# case: an attribute of a struct or its fields may name its parameters, computed for each instance
+//# expect: output
+//> Max(3) true false Max(5)
+struct Max(N: int) {}
+impl<N: int> Attribute for Max(N) {}
+[[Max(N + 2) {}]]
+struct Grid(N: int) { [[Max(N) {}]] cells: [int; N] }
+pub fn main() {
+    let f = comptime @typename(@typeinfo(Grid(3)).struct_type!.fields[0].attrs[0].ty);
+    let three = comptime has(@typeinfo(Grid(3)).struct_type!.fields[0].attrs, Max(3));
+    let four = comptime has(@typeinfo(Grid(3)).struct_type!.fields[0].attrs, Max(4));
+    let item = comptime @typename(@typeinfo(Grid(3)).struct_type!.attrs[0].ty);
+    @println("{f} {three} {four} {item}");
+}
+
+//# case: any other attribute must not name generic parameters
+//# expect: error 3:3 this attribute names generic parameters
+struct M(N: int) {}
+impl<N: int> Attribute for M(N) {}
+[[M(N) {}]] fn f<N: int>() {}
+pub fn main() {}

@@ -99,6 +99,8 @@ pub enum ParseErrorKind {
     MixedFields,
     #[error("union fields must be named")]
     UnnamedUnionField,
+    #[error("{what} carry no user attributes")]
+    UserAttrsHere { what: &'static str },
     #[error("a closure with a return type needs a block body")]
     ClosureReturnNeedsBlock,
     #[error("a comptime parameter cannot contain a `var` binding")]

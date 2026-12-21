@@ -1,0 +1,18 @@
+//# case: an impl carries no attributes
+//# expect: error 3:1 impls carry no user attributes
+struct A {}
+impl Attribute for A {}
+[[A {}]] impl A {}
+pub fn main() {}
+
+//# case: a field of an anonymous type carries none
+//# expect: error 3:33 fields of anonymous types carry no user attributes
+struct A {}
+impl Attribute for A {}
+pub fn main() { let t: struct { [[A {}]] x: int } = .{ x: 1 }; }
+
+//# case: a closure's parameter carries none
+//# expect: error 3:26 closure parameters carry no user attributes
+struct A {}
+impl Attribute for A {}
+pub fn main() { let c = |[[A {}]] y: int| y; }

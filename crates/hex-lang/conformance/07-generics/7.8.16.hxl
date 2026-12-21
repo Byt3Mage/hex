@@ -1,0 +1,30 @@
+//# case: has and find read the attributes a description lists, in source order
+//# expect: output
+//> hp cache name
+//> true false first
+struct Rename { name: &str }
+impl Attribute for Rename {}
+struct Skip {}
+impl Attribute for Skip {}
+struct Player {
+    [[Rename { name: "hp" }]] health: int,
+    [[Skip {}]] cache: int,
+    name: &str,
+}
+fn shown(comptime f: Field): &str { comptime match find(f.attrs, Rename) { r! => r.name, null => f.name } }
+[[Rename { name: "first" }, Rename { name: "second" }]] struct Q {}
+pub fn main() {
+    var first = true;
+    comptime for f in @typeinfo(Player).struct_type!.fields {
+        if not first {
+            @print(" ");
+        }
+        first = false;
+        @print("{shown(f)}");
+    }
+    @println("");
+    let skip = comptime has(@typeinfo(Player).struct_type!.fields[1].attrs, Skip);
+    let none = comptime has(@typeinfo(Player).struct_type!.fields[0].attrs, Skip);
+    let name = comptime find(@typeinfo(Q).struct_type!.attrs, Rename)!.name;
+    @println("{skip} {none} {name}");
+}

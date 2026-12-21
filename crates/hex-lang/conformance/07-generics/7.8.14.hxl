@@ -25,7 +25,7 @@ struct P { a: int, b: bool }
 fn Optional(T: type): type {
     var fields: List(Field) = List::new();
     comptime for f in @typeinfo(T).struct_type!.fields { fields.push(Field::def(f.name, ?f.ty)); }
-    @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: fields.into_slice(), hidden: 0 } })
+    @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: fields.into_slice(), hidden: 0, attrs: &[] } })
 }
 pub fn main() {
     let o: Optional(P) = .{ a: 1, b: null };
@@ -44,29 +44,37 @@ pub fn main() { let t = 1; let c = || t; let x = comptime { let k = @reify(@type
 
 //# case: hidden fields are not built
 //# expect: error 1:17 `@reify` cannot build a struct whose description leaves out fields
-const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: &[], hidden: 1 } });
+const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: &[], hidden: 1, attrs: &[] } });
 pub fn main() {}
 
 //# case: a field is listed once
 //# expect: error 1:17 `@reify` cannot build a struct that lists `a` twice
-const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: &[Field::def("a", int), Field::def("a", bool)], hidden: 0 } });
+const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: &[Field::def("a", int), Field::def("a", bool)], hidden: 0, attrs: &[] } });
 pub fn main() {}
 
 //# case: a tuple's fields are named by their positions
 //# expect: error 1:17 `@reify` cannot build a tuple whose field `a` is not named by its position
-const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Tuple, args: &[], fields: &[Field::def("a", int)], hidden: 0 } });
+const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Tuple, args: &[], fields: &[Field::def("a", int)], hidden: 0, attrs: &[] } });
 pub fn main() {}
 
 //# case: a field must have a size
 //# expect: error 1:17 `@reify` cannot build the field `a` of type `[u8]`, which has no size
-const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: &[Field::def("a", [u8])], hidden: 0 } });
+const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: &[Field::def("a", [u8])], hidden: 0, attrs: &[] } });
 pub fn main() {}
 
 //# case: a variant's value is a value of the backing type
 //# expect: error 1:17 `@reify` cannot build an enum whose variant `A` is 300, which is not a value of `u8`
-const T: type = @reify(TypeInfo { enum_type: EnumInfo { name: "", kind: EnumKind::Anonymous, backing: u8, variants: &[EnumVariant { name: "A", value: 300 }] } });
+const T: type = @reify(TypeInfo { enum_type: EnumInfo { name: "", kind: EnumKind::Anonymous, backing: u8, variants: &[EnumVariant { name: "A", value: 300, attrs: &[] }], attrs: &[] } });
 pub fn main() {}
 
 //# case: the type is a compile-time value
 //# expect: error 1:25 `@reify(@typeinfo(int))` gives a type, which exists only at compile time
 pub fn main() { let t = @reify(@typeinfo(int)); }
+
+//# case: attributes are not built
+//# expect: error 3:17 `@reify` cannot build a struct with attributes
+struct A {}
+impl Attribute for A {}
+const T: type = @reify(TypeInfo { struct_type: StructInfo { name: "", kind: StructKind::Anonymous, args: &[], fields: &[], hidden: 0, attrs: @typeinfo(Q).struct_type!.attrs } });
+[[A {}]] struct Q {}
+pub fn main() {}

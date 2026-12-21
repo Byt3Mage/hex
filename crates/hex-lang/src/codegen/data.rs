@@ -297,8 +297,9 @@ impl Gen<'_> {
                 }
             }
             // A `type` exists only at compile time, and the values written
-            // here, `Layout`s, hold none.
+            // here, `Layout`s, hold none, nor any attribute.
             Value::Type(_) => self.refuse("a `type` reaches static data"),
+            Value::AnyRef { .. } => self.refuse("a user attribute reaches static data"),
             Value::Slice { elem, items } => {
                 if items.is_empty() {
                     let empty = self.empty();

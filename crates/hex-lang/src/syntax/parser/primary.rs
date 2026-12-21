@@ -470,7 +470,7 @@ impl Parser<'_> {
     fn struct_type(&mut self, _: Restrictions) -> ExprId {
         let start = self.start();
         self.advance();
-        let fields = self.field_decls(false);
+        let fields = self.field_decls(false, true);
         self.new_expr(ExprKind::StructType { fields }, self.span_from(start))
     }
 
@@ -478,7 +478,7 @@ impl Parser<'_> {
     fn union_type(&mut self, _: Restrictions) -> ExprId {
         let start = self.start();
         self.advance();
-        let fields = self.field_decls(true);
+        let fields = self.field_decls(true, true);
         self.new_expr(ExprKind::UnionType { fields }, self.span_from(start))
     }
 
@@ -487,7 +487,7 @@ impl Parser<'_> {
         let start = self.start();
         self.advance();
         let backing = self.enum_backing();
-        let variants = self.variants();
+        let variants = self.variants(true);
         self.new_expr(ExprKind::EnumType { backing, variants }, self.span_from(start))
     }
 
