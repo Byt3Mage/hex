@@ -196,11 +196,15 @@ fn comptime_only_locals(
     origin: Option<(FileId, Span)>,
     program: &mut Program,
 ) {
-    // A constant and an expression computed on its own run only at compile
-    // time.
+    // A constant, an expression computed on its own, and a function with a
+    // parameter or result of comptime-only type (spec 5.6.5) run only at
+    // compile time; run-time code that names such a function holds a value
+    // of comptime-only function type, which is reported where it does.
     let at_compile_time = match db.instances.get(id).item {
         super::Item::Comptime(_) => true,
-        super::Item::Def(def) => db.def(def).kind == crate::resolve::DefKind::Const,
+        super::Item::Def(def) => {
+            (db.def(def).kind == crate::resolve::DefKind::Const) || items::runs_at_compile_time(db, def)
+        }
         super::Item::Closure(_) | super::Item::Glue(..) => false,
     };
     if at_compile_time {
