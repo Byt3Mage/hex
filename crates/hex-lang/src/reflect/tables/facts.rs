@@ -14,9 +14,11 @@
 //!    of `Fill` fits the field's declared type: `Int` for an integer,
 //!    `Seen` for an integer that depends on where the description is
 //!    written, `OptInt` for an optional integer, `Bool`, `Str` for `&str`,
-//!    `Type` for `type`, `OptType` for `?type`, `Variant` for a plain enum, `Types` and `Strs`
-//!    for slices of those, `Args` for a slice of `TypeArg`, `Attrs` for a
-//!    slice of `Attr`, `Records` for a slice of a core struct.
+//!    `Type` for `type`, `OptType` for `?type`, `Variant` for a plain enum,
+//!    `Choice` for a core union whose variants hold records, types or
+//!    modules, `Types` and `Strs` for slices of those, `Args` for a slice
+//!    of `TypeArg`, `Attrs` for a slice of `Attr`, `Records` for a slice of
+//!    a core struct.
 //!
 //! A renamed field needs its row renamed; a removed field needs its row
 //! removed. `reflect::validate` refuses a field without a row and a row
@@ -30,14 +32,20 @@ use crate::{
     comptime::ConstError,
     db::Db,
     layout::LayoutKind,
-    reflect::Subject,
+    reflect::{Source, Subject},
     resolve::{DefId, DefKind},
     sema::{
         attrs::{self, AttrValue, Target},
+        impls,
         items::{self, AdtKind},
-        ty::{Arg, Field, List, TyId, TyKind},
+        subst::Subst,
+        traits,
+        ty::{Arg, Field, List, TraitRef, TyId, TyKind},
     },
-    syntax::symbol::Symbol,
+    syntax::{
+        ast::{ItemKind, PatKind},
+        symbol::Symbol,
+    },
 };
 
 /// What a core struct describes.
@@ -49,6 +57,35 @@ pub enum Of {
     Field,
     /// A variant of a plain enum (`Subject::Variant`).
     Variant,
+    /// A declaration (`Subject::Decl`).
+    Decl,
+    /// A parameter of a function declaration (`Subject::Param`).
+    Param,
+    /// A trait of a constraint (`Subject::Trait`).
+    Trait,
+}
+
+/// What a variant of a core union filled by `Fill::Choice` holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carries {
+    /// The core struct of this name, describing what `Of` says.
+    Record(&'static str, Of),
+    /// A `?type`.
+    OptType,
+    /// A `type`.
+    Type,
+    /// A `module`.
+    Module,
+}
+
+/// The value a `Fill::Choice` reader gives its chosen variant, of the kind
+/// that variant `Carries`.
+#[derive(Clone, Copy, Debug)]
+pub enum Choice {
+    Record(Subject),
+    OptType(Option<TyId>),
+    Type(TyId),
+    Module(DefId),
 }
 
 /// How a field is filled: the kind of fact, and the function that reads
@@ -86,6 +123,14 @@ pub enum Fill {
     /// core struct `Attr`: the outer `None` for a subject the reader does
     /// not describe, an error for an attribute that could not be computed.
     Attrs(fn(&mut Db, Subject) -> Option<Result<Vec<AttrValue>, ConstError>>),
+    /// A variant of the core union `union_name`: the reader gives the
+    /// position of the variant in `variants`, which says what each holds,
+    /// and its value.
+    Choice {
+        union_name: &'static str,
+        variants: &'static [(&'static str, Carries)],
+        read: fn(&mut Db, Subject) -> Option<(usize, Choice)>,
+    },
     /// A slice of the core struct `name`, each describing what `of` says,
     /// as the module the description is written in sees them.
     Records {
@@ -128,7 +173,25 @@ const FACTS: &[(&str, &str, Of, Fill)] = &[
     ("RefInfo",     "mutable",    Of::Type,    Fill::Bool(mutable)),
     ("FnInfo",      "params",     Of::Type,    Fill::Types(params)),
     ("FnInfo",      "ret",        Of::Type,    Fill::Type(ret)),
-    ("AnyInfo",     "traits",     Of::Type,    Fill::Strs(traits)),
+    ("ConstraintInfo", "traits",  Of::Type,    Fill::Records { name: "TraitInfo", of: Of::Trait, read: constraint_traits }),
+    ("TraitInfo",   "name",       Of::Trait,   Fill::Str(trait_name)),
+    ("TraitInfo",   "args",       Of::Trait,   Fill::Args(trait_args)),
+    ("TraitInfo",   "supers",     Of::Trait,   Fill::Types(trait_supers)),
+    ("TraitInfo",   "decls",      Of::Trait,   Fill::Records { name: "Decl", of: Of::Decl, read: trait_decls }),
+    ("TraitInfo",   "attrs",      Of::Trait,   Fill::Attrs(trait_attrs)),
+    ("TraitInfo",   "of",         Of::Trait,   Fill::Type(trait_constraint)),
+    ("Decl",        "name",       Of::Decl,    Fill::Str(decl_name)),
+    ("Decl",        "kind",       Of::Decl,    DECL_KIND),
+    ("Decl",        "attrs",      Of::Decl,    Fill::Attrs(decl_attrs)),
+    ("Decl",        "from",       Of::Decl,    DECL_FROM),
+    ("Decl",        "item",       Of::Decl,    Fill::Int(decl_item)),
+    ("FnDecl",      "generic",    Of::Decl,    Fill::Bool(fn_generic)),
+    ("FnDecl",      "params",     Of::Decl,    Fill::Records { name: "Param", of: Of::Param, read: fn_params }),
+    ("FnDecl",      "ret",        Of::Decl,    Fill::OptType(fn_ret)),
+    ("Param",       "name",       Of::Param,   Fill::Str(param_name)),
+    ("Param",       "is_comptime", Of::Param,  Fill::Bool(param_comptime)),
+    ("Param",       "ty",         Of::Param,   Fill::OptType(param_ty)),
+    ("Param",       "attrs",      Of::Param,   Fill::Attrs(param_attrs)),
     ("Layout",      "size",       Of::Type,    Fill::Int(size)),
     ("Layout",      "align",      Of::Type,    Fill::Int(align)),
     ("Layout",      "tag_offset", Of::Type,    Fill::OptInt(tag_offset)),
@@ -153,6 +216,26 @@ const ENUM_KIND: Fill = Fill::Variant {
     enum_name: "EnumKind",
     names: &["Named", "Anonymous"],
     read: enum_kind,
+};
+
+/// A `Decl`'s `kind`: what kind of item it declares.
+const DECL_KIND: Fill = Fill::Choice {
+    union_name: "DeclKind",
+    variants: &[
+        ("func", Carries::Record("FnDecl", Of::Decl)),
+        ("constant", Carries::OptType),
+        ("type_decl", Carries::OptType),
+        ("module_decl", Carries::Module),
+        ("trait_decl", Carries::OptType),
+    ],
+    read: decl_kind,
+};
+
+/// A `Decl`'s `from`: what it was listed from.
+const DECL_FROM: Fill = Fill::Choice {
+    union_name: "DeclFrom",
+    variants: &[("module_decls", Carries::Module), ("type_decls", Carries::Type)],
+    read: decl_from,
 };
 
 /// The row for `field` of the core struct `name`: what the struct
@@ -442,14 +525,331 @@ fn ret(db: &mut Db, subject: Subject) -> Option<TyId> {
     Some(ret)
 }
 
-/// Each trait of an `any(..)`, written as in source, such as `Add(int)`.
-fn traits(db: &mut Db, subject: Subject) -> Option<Vec<String>> {
-    let TyKind::Any(traits) = db.types.kind(whole(subject)?) else { return None };
-    let traits: Vec<_> = db.types.trait_refs(traits).collect();
+// -------------------------------------------------------------------------
+// Constraints and traits
+
+/// The traits of a `type(..)` or an `any(..)`, in canonical order (spec
+/// 8.1.3): sorted by path, as an `any(..)` keeps them.
+fn constraint_traits(db: &mut Db, subject: Subject, _: DefId) -> Option<Vec<Subject>> {
+    let listed = match db.types.kind(whole(subject)?) {
+        TyKind::Type(listed) | TyKind::Any(listed) => listed,
+        _ => return None,
+    };
+    let refs: Vec<TraitRef> = db.types.trait_refs(listed).collect();
+    let canonical = traits::object_traits(db, refs);
     Some(
-        traits
-            .into_iter()
-            .map(|trait_ref| crate::sema::display::show_trait(db, trait_ref))
+        (0..canonical.len())
+            .map(|i| Subject::Trait(db.types.at(canonical, i)))
             .collect(),
     )
+}
+
+/// The trait reference a `Subject::Trait` describes.
+fn trait_of(db: &Db, subject: Subject) -> Option<TraitRef> {
+    match subject {
+        Subject::Trait(id) => Some(db.types.trait_ref(id)),
+        _ => None,
+    }
+}
+
+/// A trait's canonical path, as ABI names write it.
+fn trait_name(db: &mut Db, subject: Subject) -> Option<String> {
+    let trait_ref = trait_of(db, subject)?;
+    let mut out = String::new();
+    let _ = crate::sema::display::write_path(db, trait_ref.def, &mut out);
+    Some(out)
+}
+
+fn trait_args(db: &mut Db, subject: Subject) -> Option<Vec<Arg>> {
+    let trait_ref = trait_of(db, subject)?;
+    Some(db.types.list(trait_ref.args).to_vec())
+}
+
+/// A trait's direct supertraits, each as the constraint `type(S)` with the
+/// trait's arguments in place of its parameters.
+fn trait_supers(db: &mut Db, subject: Subject) -> Option<Vec<TyId>> {
+    let trait_ref = trait_of(db, subject)?;
+    let self_ty = db.types.intern(TyKind::Param(crate::sema::ty::GenericId {
+        owner: trait_ref.def,
+        index: crate::sema::ty::GenericId::SELF,
+    }));
+    let supers = traits::supertraits(db, trait_ref, self_ty);
+    Some(supers.into_iter().map(|sup| constraint(db, sup)).collect())
+}
+
+/// A trait's items the module sees, listed from the constraint `type(K)`.
+fn trait_decls(db: &mut Db, subject: Subject, module: DefId) -> Option<Vec<Subject>> {
+    let trait_ref = trait_of(db, subject)?;
+    let from = Source::Type(constraint(db, trait_ref));
+    decl_subjects(db, from, module)
+}
+
+/// The user attributes on a trait, which never name its parameters.
+fn trait_attrs(db: &mut Db, subject: Subject) -> Option<Result<Vec<AttrValue>, ConstError>> {
+    let trait_ref = trait_of(db, subject)?;
+    Some(attrs::values(db, trait_ref.def, Target::Item, List::EMPTY))
+}
+
+/// The constraint `type(K(args))` of one trait, which `@reify` builds
+/// from.
+fn trait_constraint(db: &mut Db, subject: Subject) -> Option<TyId> {
+    let trait_ref = trait_of(db, subject)?;
+    Some(constraint(db, trait_ref))
+}
+
+/// The constraint `type(K)` of the one trait `trait_ref`.
+pub fn constraint(db: &mut Db, trait_ref: TraitRef) -> TyId {
+    let id = db.types.intern_trait_ref(trait_ref);
+    let list = db.types.intern_list(&[id]);
+    db.types.intern(TyKind::Type(list))
+}
+
+// -------------------------------------------------------------------------
+// Declarations
+
+/// The declarations `from` lists that `module` sees, in declaration order
+/// (spec 7.8.10); `None` for a type that lists none, which is neither a
+/// named type nor a constraint with exactly one trait.
+pub fn decl_subjects(db: &mut Db, from: Source, module: DefId) -> Option<Vec<Subject>> {
+    let mut items = Vec::new();
+    match from {
+        Source::Module(of) => {
+            for &item in items::children(db, of).iter() {
+                let data = db.def(item);
+                if (data.kind != DefKind::Impl) && data.name.is_some() {
+                    items.push(item);
+                }
+            }
+        }
+        Source::Type(ty) => match db.types.kind(ty) {
+            TyKind::Named { .. } => {
+                let head = impls::head_of(&mut db.types, ty)?;
+                let table = db.impl_table();
+                for &impl_def in table.inherent(head) {
+                    let Some(subst) = impls::match_head(db, impl_def, ty) else { continue };
+                    if traits::bounds_hold(db, impl_def, &subst) != Some(true) {
+                        continue;
+                    }
+                    for &item in items::children(db, impl_def).iter() {
+                        if matches!(db.def(item).kind, DefKind::Fn | DefKind::Const) {
+                            items.push(item);
+                        }
+                    }
+                }
+            }
+            TyKind::Type(listed) if listed.len() == 1 => {
+                let trait_ref = db.types.trait_ref(db.types.at(listed, 0));
+                items.extend(items::children(db, trait_ref.def).iter().copied());
+            }
+            _ => return None,
+        },
+    }
+    Some(
+        items
+            .into_iter()
+            .filter(|&item| item_visible(db, item, module))
+            .map(|item| Subject::Decl { from, item })
+            .collect(),
+    )
+}
+
+/// Whether `module` can name `item`. A module is declared in its parent,
+/// and a trait's items are visible wherever the trait is.
+fn item_visible(db: &Db, item: DefId, module: DefId) -> bool {
+    let mut item = item;
+    if let Some(parent) = db.def(item).parent
+        && db.def(parent).kind == DefKind::Trait
+    {
+        item = parent;
+    }
+    let data = db.def(item);
+    let owner = match data.kind {
+        DefKind::Module => data.parent.map_or(item, |parent| db.def(parent).module),
+        _ => data.module,
+    };
+    crate::resolve::visible(db, data.vis, owner, module)
+}
+
+/// What a `Subject::Decl` or `Subject::Param` was listed from, and its
+/// item.
+fn decl_of(subject: Subject) -> Option<(Source, DefId)> {
+    match subject {
+        Subject::Decl { from, item } | Subject::Param { from, item, .. } => Some((from, item)),
+        _ => None,
+    }
+}
+
+/// The substitution that gives the parameters of the impl `item` is in
+/// their values for the type it was listed from; empty for anything else.
+fn listed_subst(db: &mut Db, from: Source, item: DefId) -> Subst {
+    let parent = db.def(item).parent;
+    match (from, parent) {
+        (Source::Type(ty), Some(parent)) if db.def(parent).kind == DefKind::Impl => {
+            impls::match_head(db, parent, ty).unwrap_or_default()
+        }
+        _ => Subst::new(),
+    }
+}
+
+/// `ty` with the parameters of the impl `item` is in given their values,
+/// or `None` while it still names a generic parameter.
+fn listed_ty(db: &mut Db, from: Source, item: DefId, ty: TyId) -> Option<TyId> {
+    let subst = listed_subst(db, from, item);
+    let ty = subst.ty(db, ty);
+    (!db.types.mentions_params(ty)).then_some(ty)
+}
+
+fn decl_name(db: &mut Db, subject: Subject) -> Option<String> {
+    let (_, item) = decl_of(subject)?;
+    let name = db.def(item).name?;
+    Some(db.name(name).to_string())
+}
+
+/// What kind of item a declaration is, by its position in `DECL_KIND`'s
+/// variants.
+fn decl_kind(db: &mut Db, subject: Subject) -> Option<(usize, Choice)> {
+    let (from, item) = decl_of(subject)?;
+    let takes_params = !db.generics(item).params.is_empty();
+    Some(match db.def(item).kind {
+        DefKind::Fn => (0, Choice::Record(subject)),
+        DefKind::Const => {
+            let ty = match takes_params {
+                true => None,
+                false => db.const_type(item).and_then(|ty| listed_ty(db, from, item, ty)),
+            };
+            (1, Choice::OptType(ty))
+        }
+        DefKind::Struct | DefKind::Union | DefKind::Enum => {
+            let ty = (!takes_params).then(|| db.types.intern(TyKind::Named { def: item, args: List::EMPTY }));
+            (2, Choice::OptType(ty))
+        }
+        DefKind::Module => (3, Choice::Module(item)),
+        DefKind::Trait => {
+            let ty =
+                (!takes_params).then(|| constraint(db, TraitRef { def: item, args: List::EMPTY, assoc: List::EMPTY }));
+            (4, Choice::OptType(ty))
+        }
+        DefKind::Impl => return None,
+    })
+}
+
+/// The user attributes on a declaration. A type constructor's may name
+/// its parameters, so its `Decl` carries none: each instance's
+/// description lists them.
+fn decl_attrs(db: &mut Db, subject: Subject) -> Option<Result<Vec<AttrValue>, ConstError>> {
+    let (_, item) = decl_of(subject)?;
+    let constructor =
+        matches!(db.def(item).kind, DefKind::Struct | DefKind::Union) && !db.generics(item).params.is_empty();
+    Some(match constructor {
+        true => Ok(Vec::new()),
+        false => attrs::values(db, item, Target::Item, List::EMPTY),
+    })
+}
+
+/// What a declaration was listed from, by its position in `DECL_FROM`'s
+/// variants.
+fn decl_from(_: &mut Db, subject: Subject) -> Option<(usize, Choice)> {
+    let (from, _) = decl_of(subject)?;
+    Some(match from {
+        Source::Module(of) => (0, Choice::Module(of)),
+        Source::Type(ty) => (1, Choice::Type(ty)),
+    })
+}
+
+/// The number of a declaration's item, which `@decl` reads back.
+fn decl_item(_: &mut Db, subject: Subject) -> Option<i128> {
+    let (_, item) = decl_of(subject)?;
+    Some(item.index() as i128)
+}
+
+/// Whether a function is generic (spec 7.8.12): it has `<...>` or comptime
+/// parameters, or it is a trait's method, described with `Self` unknown.
+fn is_generic_fn(db: &mut Db, item: DefId) -> bool {
+    let in_trait = db
+        .def(item)
+        .parent
+        .is_some_and(|parent| db.def(parent).kind == DefKind::Trait);
+    in_trait || !db.generics(item).params.is_empty()
+}
+
+fn fn_generic(db: &mut Db, subject: Subject) -> Option<bool> {
+    let (_, item) = decl_of(subject)?;
+    Some(is_generic_fn(db, item))
+}
+
+/// A function's parameters, each a `Param` record, comptime parameters
+/// counted.
+fn fn_params(db: &mut Db, subject: Subject, _: DefId) -> Option<Vec<Subject>> {
+    let (from, item) = decl_of(subject)?;
+    let count = fn_param_decls(db, item)?.len();
+    Some((0..count).map(|index| Subject::Param { from, item, index }).collect())
+}
+
+/// A function's result type; `null` for a generic one.
+fn fn_ret(db: &mut Db, subject: Subject) -> Option<Option<TyId>> {
+    let (from, item) = decl_of(subject)?;
+    if is_generic_fn(db, item) {
+        return Some(None);
+    }
+    let ret = db.fn_sig(item).ret;
+    Some(listed_ty(db, from, item, ret))
+}
+
+/// The declared parameters of the function `item`: whether each is
+/// `comptime`, and its name, `""` for a pattern that is not a single name.
+fn fn_param_decls(db: &mut Db, item: DefId) -> Option<Vec<(bool, String)>> {
+    let declared = db.def(item).item?;
+    let parsed = db.file_ast(db.def(item).decl_file);
+    let ast = &parsed.ast;
+    let ItemKind::Fn(decl) = &ast[declared].kind else { return None };
+    Some(
+        ast.list(decl.params)
+            .iter()
+            .map(|param| {
+                let name = match ast[param.pat].kind {
+                    PatKind::Bind { name, .. } => db.name(name.name).to_string(),
+                    _ => String::new(),
+                };
+                (param.comptime, name)
+            })
+            .collect(),
+    )
+}
+
+/// The function and position of a `Subject::Param`.
+fn param_of(subject: Subject) -> Option<(Source, DefId, usize)> {
+    match subject {
+        Subject::Param { from, item, index } => Some((from, item, index)),
+        _ => None,
+    }
+}
+
+fn param_name(db: &mut Db, subject: Subject) -> Option<String> {
+    let (_, item, index) = param_of(subject)?;
+    fn_param_decls(db, item)?.into_iter().nth(index).map(|(_, name)| name)
+}
+
+fn param_comptime(db: &mut Db, subject: Subject) -> Option<bool> {
+    let (_, item, index) = param_of(subject)?;
+    fn_param_decls(db, item)?
+        .into_iter()
+        .nth(index)
+        .map(|(comptime, _)| comptime)
+}
+
+/// A parameter's type; `null` for a parameter of a generic function.
+fn param_ty(db: &mut Db, subject: Subject) -> Option<Option<TyId>> {
+    let (from, item, index) = param_of(subject)?;
+    if is_generic_fn(db, item) {
+        return Some(None);
+    }
+    let ty = *db.fn_sig(item).params.get(index)?;
+    Some(listed_ty(db, from, item, ty))
+}
+
+/// The user attributes on a parameter, which never name a generic
+/// parameter.
+fn param_attrs(db: &mut Db, subject: Subject) -> Option<Result<Vec<AttrValue>, ConstError>> {
+    let (_, item, index) = param_of(subject)?;
+    Some(attrs::values(db, item, Target::Param(index), List::EMPTY))
 }

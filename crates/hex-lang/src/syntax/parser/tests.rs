@@ -218,6 +218,7 @@ impl Printer<'_> {
                 format!("({} {} {})", op, self.opt(*start), self.opt(*end))
             }
             ExprKind::Paren(e) => format!("(paren {})", self.expr(*e)),
+            ExprKind::Spread(e) => format!("(... {})", self.expr(*e)),
             ExprKind::Block(block) => self.block(block),
             ExprKind::Unsafe(block) => format!("(unsafe {})", self.block(block)),
             ExprKind::If { cond, then, otherwise } => match otherwise {
@@ -629,6 +630,18 @@ fn struct_literals() {
     assert_eq!(
         expr(".{ outer: loop { break 1; } }"),
         "(lit . {outer: (loop {(break 1);})})"
+    );
+}
+
+// rule: 2.4.6
+#[test]
+fn spreads_in_arguments_and_positional_fields() {
+    assert_eq!(expr("f(a, ...t, b)"), "(call f a (... t) b)");
+    assert_eq!(expr("x.f(...g())"), "(call (. x f) (... (call g)))");
+    assert_eq!(expr(".{ 1, ...t[1..] }"), "(lit . {1, (... (index t (.. 1 _)))})");
+    assert_eq!(
+        expr_errors("...t"),
+        [ParseErrorKind::Expected { expected: "expression", found: tt![...] }]
     );
 }
 

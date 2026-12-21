@@ -1037,6 +1037,7 @@ fn builtin_prim(builtin: Builtin) -> Option<Prim> {
         Builtin::F32 => Prim::F32,
         Builtin::F64 | Builtin::Float => Prim::F64,
         Builtin::Str => Prim::Str,
+        Builtin::Module => Prim::Module,
         Builtin::Any => return None,
     })
 }

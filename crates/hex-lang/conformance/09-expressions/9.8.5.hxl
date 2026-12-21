@@ -1,0 +1,69 @@
+//# case: ...t in an argument list stands for the tuple's elements, in order
+//# expect: output
+//> 6 10
+fn add3(a: int, b: int, c: int): int { a + b + c }
+fn add4(a: int, b: int, c: int, d: int): int { a + b + c + d }
+pub fn main() {
+    let t = .{ 1, 2, 3 };
+    let u = .{ 2, 3 };
+    @println("{add3(...t)} {add4(1, ...u, 4)}");
+}
+
+//# case: the tuple is evaluated once, where it is written
+//# expect: output
+//> one
+//> pair
+//> two
+//> 1 2 3 4
+fn pair(): struct { int, int } { @println("pair"); .{ 2, 3 } }
+fn one(): int { @println("one"); 1 }
+fn two(): int { @println("two"); 4 }
+fn show(a: int, b: int, c: int, d: int) { @println("{a} {b} {c} {d}"); }
+pub fn main() { show(one(), ...pair(), two()); }
+
+//# case: each element is read as t.i reads it, so moving one out of a local leaves the others
+//# expect: output
+//> a 5
+fn take(s: String, n: int): String { s }
+pub fn main() {
+    let t = .{ String::from("a"), 5 };
+    let s = take(...t);
+    @println("{s} {t.1}");
+}
+
+//# case: a method call and a function value take spreads too
+//# expect: output
+//> 7 12
+struct C { n: int }
+impl C { fn add(c: &Self, a: int, b: int): int { c.n + a + b } }
+pub fn main() {
+    let c = C { n: 1 };
+    let f = |a: int, b: int| a * b;
+    let t = .{ 3, 4 };
+    @println("{c.add(...t[0..1], 3)} {f(...t)}");
+}
+
+//# case: a spread whose tuple type depends on generic parameters is checked for each instance
+//# expect: output
+//> 42 7
+fn apply<F: type(fn(int, int): int), T>(f: F, args: T): int { f(...args) }
+pub fn main() { @println("{apply(|a: int, b: int| a * b, .{ 6, 7 })} {apply(|a: int, b: int| a + b, .{ 3, 4 })}"); }
+
+//# case: only a tuple is spread
+//# expect: error 2:38 `...` spreads a tuple, not `i64`
+fn f(a: int) {}
+pub fn main() { let n: int = 1; f(...n); }
+
+//# case: the elements count as arguments
+//# expect: error 2:36 this call takes 2 argument(s) but 3 were given
+fn f(a: int, b: int) {}
+pub fn main() { let t = .{ 1, 2 }; f(...t, 3); }
+
+//# case: an element of a spread cannot be a comptime argument
+//# expect: error 2:38 an element of a spread cannot be a comptime argument
+fn f(comptime n: int, m: int): int { n + m }
+pub fn main() { let t = .{ 1, 2 }; f(...t); }
+
+//# case: a builtin's arguments take no spread
+//# expect: error 1:49 `...` spreads a tuple only into a call's arguments or a literal's positional fields
+pub fn main() { let t = .{ 1 }; let n = @sizeof(...t); }

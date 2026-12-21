@@ -1,0 +1,45 @@
+//# case: a Decl gives its name, its kind and its attributes
+//# expect: output
+//> kinds: func constant constant type_decl type_decl module_decl trait_decl
+//> i64 true true true true type(Tr) true
+struct Mark {}
+impl Attribute for Mark {}
+mod m {
+    [[super::Mark {}]] pub fn f() {}
+    pub const K: int = 3;
+    pub const P(N: int): int = N;
+    pub struct S {}
+    pub struct G(T: type) { pub v: T }
+    pub mod inner {}
+    pub trait Tr {}
+}
+const DS: &[Decl] = @decls(m);
+pub fn main() {
+    @print("kinds:");
+    comptime for d in DS {
+        @print(" {@tagname(d.kind)}");
+    }
+    @println("");
+    let k = comptime @typename(DS[1].kind.constant!!);
+    let p = comptime match DS[2].kind.constant! { x! => false, null => true };
+    let s = comptime (DS[3].kind.type_decl!! == m::S);
+    let g = comptime match DS[4].kind.type_decl! { x! => false, null => true };
+    let i = comptime (DS[5].kind.module_decl! == m::inner);
+    let t = comptime @typename(DS[6].kind.trait_decl!!);
+    let a = comptime has(DS[0].attrs, Mark);
+    @println("{k} {p} {s} {g} {i} {t} {a}");
+}
+
+//# case: a type constructor's Decl carries no attributes; each instance's description lists them
+//# expect: output
+//> t::G 0 1
+struct Max(N: int) {}
+impl<N: int> Attribute for Max(N) {}
+[[Max(N) {}]]
+struct G(N: int) {}
+const D: Decl = @decls(package)[1];
+pub fn main() {
+    let decl = comptime D.attrs.len();
+    let described = comptime @typeinfo(G(3)).struct_type!.attrs.len();
+    @println("t::{D.name} {decl} {described}");
+}

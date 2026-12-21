@@ -212,14 +212,16 @@ pub struct LangItems {
     pub ranges: Ranges,
     /// The reflection types: what `@typeinfo` describes a type with, a
     /// `Field` of a description, which `@offsetof` takes, what `@layout`
-    /// gives, what `@typeid` gives, and the trait a user attribute's
-    /// value implements, with what a description lists each one as.
+    /// gives, what `@typeid` gives, the trait a user attribute's value
+    /// implements, with what a description lists each one as, and what
+    /// `@decls` lists.
     pub type_info: DefId,
     pub reflect_field: DefId,
     pub layout: DefId,
     pub type_id: DefId,
     pub attribute: DefId,
     pub attr: DefId,
+    pub decl: DefId,
     /// The runtime functions compiled code calls.
     pub gc_alloc: DefId,
     pub gc_alloc_array: DefId,
@@ -275,6 +277,7 @@ impl LangItems {
             type_id: root,
             attribute: root,
             attr: root,
+            decl: root,
             gc_alloc: root,
             gc_alloc_array: root,
             gc_collect: root,
@@ -358,6 +361,7 @@ impl LangItems {
             type_id: find.root("TypeId"),
             attribute: find.root("Attribute"),
             attr: find.root("Attr"),
+            decl: find.root("Decl"),
             gc_alloc: find.root("gc_alloc"),
             gc_alloc_array: find.root("gc_alloc_array"),
             gc_collect: find.root("gc_collect"),

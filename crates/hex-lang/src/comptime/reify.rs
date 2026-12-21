@@ -12,8 +12,9 @@
 //! fields, arguments or attributes, a field or variant named twice, a tuple
 //! field not named by its position, a part with no size where a value is
 //! held, an enum backing that is not an integer type or a variant value
-//! it cannot hold, and a negative array length. An `any` is built from
-//! its traits' names only when it has none.
+//! it cannot hold, and a negative array length. An `any(..)` or a
+//! `type(..)` is built from the constraint each `TraitInfo` records, so a
+//! `TraitInfo` whose name or arguments were changed is refused too.
 
 use super::{
     Machine,
@@ -28,7 +29,8 @@ use crate::{
         display,
         items::AdtKind,
         sized::unsized_part,
-        ty::{Field, List, Prim, TyId, TyKind},
+        traits,
+        ty::{Arg, Field, List, Prim, TraitRef, TraitRefId, TyId, TyKind},
         values,
     },
     syntax::symbol::Symbol,
@@ -98,15 +100,10 @@ impl Machine<'_> {
                     let params = self.db.types.intern_list(&params);
                     TyKind::Fn { params, ret }
                 }
-                "any_type" => {
-                    let traits = self.slice_part(&payload, payload_ty, "traits")?;
-                    if !traits.is_empty() {
-                        return self.cannot("an `any` with traits from their names".to_string());
-                    }
-                    TyKind::Any(List::EMPTY)
-                }
+                "any_type" => TyKind::Any(self.constraint(&payload, payload_ty)?),
                 "str_type" => TyKind::Prim(Prim::Str),
-                "type_type" => TyKind::Type(List::EMPTY),
+                "type_type" => TyKind::Type(self.constraint(&payload, payload_ty)?),
+                "module_type" => TyKind::Prim(Prim::Module),
                 _ => return self.internal(SHAPE),
             };
             Ok(self.db.types.intern(kind))
@@ -205,6 +202,48 @@ impl Machine<'_> {
         }
         let variants = self.db.types.intern_list(&variants);
         Ok(self.db.types.intern(TyKind::Enum { backing, variants }))
+    }
+
+    /// The traits a `ConstraintInfo` lists, in canonical order. Each
+    /// `TraitInfo` came from a description, which records the constraint
+    /// `type(K(args))` it describes; one whose name or arguments were
+    /// changed no longer describes it, and is refused.
+    fn constraint(&mut self, bytes: &[u8], ty: TyId) -> Result<List<TraitRefId>, ComptimeError> {
+        let mut traits: Vec<TraitRef> = Vec::new();
+        for (elem, elem_ty) in self.slice_part(bytes, ty, "traits")? {
+            let of = self.type_part(&elem, elem_ty, "of")?;
+            let trait_ref = match self.db.types.kind(of) {
+                TyKind::Type(listed) if listed.len() == 1 => self.db.types.trait_ref(self.db.types.at(listed, 0)),
+                _ => return self.internal(SHAPE),
+            };
+            let name = self.str_part(&elem, elem_ty, "name")?;
+            let mut path = String::new();
+            let _ = display::write_path(self.db, trait_ref.def, &mut path);
+            let args = self.slice_part(&elem, elem_ty, "args")?;
+            let expected: Vec<Arg> = self.db.types.list(trait_ref.args).to_vec();
+            let mut same = (name == path) && (args.len() == expected.len());
+            for ((arg, arg_ty), expected) in args.iter().zip(&expected) {
+                if !same {
+                    break;
+                }
+                let (variant, payload, _) = self.active(arg, *arg_ty)?;
+                same = match (variant.as_str(), expected) {
+                    ("ty", Arg::Ty(want)) => self.type_at(&payload, 0)? == *want,
+                    ("value", Arg::Value(want)) => {
+                        let bits = word(&payload) as i64;
+                        self.db.types.poly(*want).as_constant() == Some(i128::from(bits))
+                    }
+                    _ => false,
+                };
+            }
+            if !same {
+                return self.cannot(format!(
+                    "the trait `{name}` from a description whose name or arguments were changed; take it from a description of the constraint"
+                ));
+            }
+            traits.push(trait_ref);
+        }
+        Ok(traits::object_traits(self.db, traits))
     }
 
     /// Refuses `ty` as `part` of the type built when a value of it cannot

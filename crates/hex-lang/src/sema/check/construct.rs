@@ -2,7 +2,7 @@
 //! (`P { x: 1 }`, `.{ x }`), enum variants (`.Red`), arrays (`[a, b]`,
 //! `[0; 4]`), and ranges (`a..b`), which are structs of `core`.
 
-use super::Checker;
+use super::{Checker, spread::Item};
 use crate::{
     diagnostics::Reported,
     lang::OpTrait,
@@ -162,6 +162,9 @@ impl Checker<'_> {
             }
         };
         let positional = layout.fields.iter().any(|(f, _)| matches!(f, Field::Index(_)));
+        if self.has_spread(inits) {
+            return self.spread_lit(expr, target, &layout, positional, inits);
+        }
         let mut filled = vec![false; layout.fields.len()];
         let mut values: Vec<TFieldInit> = Vec::with_capacity(inits.len());
         let mut void_variant = None;
@@ -249,6 +252,92 @@ impl Checker<'_> {
         self.node(kind, target, span)
     }
 
+    /// Whether a value of `inits` is a spread.
+    fn has_spread(&self, inits: &[FieldInit]) -> bool {
+        let ast = self.ast();
+        inits.iter().any(
+            |init| matches!(init, FieldInit::Positional(value) if matches!(ast.ast[*value].kind, ExprKind::Spread(_))),
+        )
+    }
+
+    /// A literal of type `target`, with fields `layout`, whose positional
+    /// values include spreads (spec 9.9.4): each spread fills as many
+    /// fields as its tuple has elements. Only a struct with positional
+    /// fields takes them.
+    fn spread_lit(
+        &mut self,
+        expr: ExprId,
+        target: TyId,
+        layout: &Layout,
+        positional: bool,
+        inits: &[FieldInit],
+    ) -> TExprId {
+        let span = self.span(expr);
+        let mut values = Vec::with_capacity(inits.len());
+        let mut mixed = None;
+        for init in inits {
+            match *init {
+                FieldInit::Positional(value) => values.push(value),
+                FieldInit::Named { value, .. } => {
+                    self.expr(value, None);
+                    mixed = Some(self.reject(value, SemaErrorKind::MixedFields));
+                }
+            }
+        }
+        if !positional || layout.union {
+            self.check_args_loosely(&values);
+            let ast = self.ast();
+            let mut found = mixed;
+            for &value in &values {
+                if matches!(ast.ast[value].kind, ExprKind::Spread(_)) {
+                    found = Some(self.reject(value, SemaErrorKind::SpreadHere));
+                }
+            }
+            let reported = found.unwrap_or_else(|| self.internal(span, "a literal with a spread has none"));
+            return self.error_node(span, reported);
+        }
+        let items = match self.expand(&values) {
+            Ok(Some(items)) => items,
+            Ok(None) => return self.deferred(expr, target),
+            Err(reported) => {
+                self.check_args_loosely(&values);
+                return self.error_node(span, reported);
+            }
+        };
+        if let Some(reported) = mixed {
+            self.items_loosely(&items);
+            return self.error_node(span, reported);
+        }
+        if items.items.len() != layout.fields.len() {
+            let (expected, found) = (layout.fields.len(), items.items.len());
+            self.items_loosely(&items);
+            return self.fail(expr, SemaErrorKind::WrongFieldCount { expected, found });
+        }
+        if let Some(owner) = layout.owner {
+            for (index, item) in items.items.iter().enumerate() {
+                if self.field_visible(owner, index) {
+                    continue;
+                }
+                let at = match *item {
+                    Item::Written(value) => value,
+                    Item::Element { spread, .. } => items.spreads[spread].expr,
+                };
+                let name = index.to_string();
+                self.fail(at, SemaErrorKind::Private { name });
+            }
+        }
+        let params: Vec<TyId> = layout.fields.iter().map(|&(_, ty)| ty).collect();
+        let (nodes, prelude) = self.check_items(&params, &items);
+        let values: Vec<TFieldInit> = nodes
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| TFieldInit { index: index as u32, value })
+            .collect();
+        let values = self.list(&values);
+        let node = self.node(TExprKind::Struct { fields: values }, target, span);
+        self.with_prelude(prelude, node)
+    }
+
     /// Whether a literal with no type to fill can be a tuple: it gives at
     /// least one value, and every value by position.
     fn is_tuple(inits: &[FieldInit]) -> bool {
@@ -258,6 +347,9 @@ impl Checker<'_> {
     /// `.{ a, b }` with no type to fill: a tuple whose fields have the
     /// types of `a` and `b`.
     fn tuple_lit(&mut self, expr: ExprId, inits: &[FieldInit]) -> TExprId {
+        if self.has_spread(inits) {
+            return self.spread_tuple(expr, inits);
+        }
         let mut values = Vec::with_capacity(inits.len());
         let mut fields = Vec::with_capacity(inits.len());
         for (index, init) in inits.iter().enumerate() {
@@ -281,6 +373,50 @@ impl Checker<'_> {
         let ty = self.intern(TyKind::Record { union: false, fields });
         let values = self.list(&values);
         self.node_at(expr, TExprKind::Struct { fields: values }, ty)
+    }
+
+    /// `tuple_lit` with spreads among the values: a tuple of each written
+    /// value's type and each spread element's.
+    fn spread_tuple(&mut self, expr: ExprId, inits: &[FieldInit]) -> TExprId {
+        let span = self.span(expr);
+        let values: Vec<ExprId> = inits
+            .iter()
+            .filter_map(|init| match *init {
+                FieldInit::Positional(value) => Some(value),
+                FieldInit::Named { .. } => None,
+            })
+            .collect();
+        let ast = self.ast();
+        for &value in &values {
+            if matches!(ast.ast[value].kind, ExprKind::Name(_)) && !self.res.names.contains_key(&value) {
+                let name = self.text(value);
+                self.fail(value, SemaErrorKind::UnknownName { name });
+            }
+        }
+        let items = match self.expand(&values) {
+            Ok(Some(items)) => items,
+            Ok(None) => {
+                let ty = self.fresh();
+                return self.deferred(expr, ty);
+            }
+            Err(reported) => {
+                self.check_args_loosely(&values);
+                return self.error_node(span, reported);
+            }
+        };
+        let params: Vec<TyId> = items.items.iter().map(|_| self.fresh()).collect();
+        let (nodes, prelude) = self.check_items(&params, &items);
+        let mut fields = Vec::with_capacity(nodes.len());
+        let mut inits = Vec::with_capacity(nodes.len());
+        for (index, value) in nodes.into_iter().enumerate() {
+            fields.push((Field::Index(index as u32), self.ty_of(value)));
+            inits.push(TFieldInit { index: index as u32, value });
+        }
+        let fields = self.db.types.intern_list(&fields);
+        let ty = self.intern(TyKind::Record { union: false, fields });
+        let inits = self.list(&inits);
+        let node = self.node_at(expr, TExprKind::Struct { fields: inits }, ty);
+        self.with_prelude(prelude, node)
     }
 
     /// The position of the field `name`, reporting it at `at` when there is
@@ -355,7 +491,7 @@ impl Checker<'_> {
     pub(super) fn check_loosely(&mut self, inits: &[FieldInit]) {
         for init in inits {
             let (FieldInit::Named { value, .. } | FieldInit::Positional(value)) = *init;
-            self.expr(value, None);
+            self.check_args_loosely(&[value]);
         }
     }
 

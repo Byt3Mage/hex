@@ -39,6 +39,15 @@ pub enum Const {
     /// The type `ty` as a value of type `type`, which exists only at compile
     /// time.
     Type(TyId),
+    /// A module as a value of type `module`, which exists only at compile
+    /// time.
+    Module(DefId),
+    /// The `&[Decl]` `@decls` written in `module` gives for `from` (see
+    /// `reflect::decls`), which exists only at compile time.
+    Decls {
+        from: crate::reflect::Source,
+        module: DefId,
+    },
     /// A value computed at compile time, as static data: a comptime
     /// argument that is not a number or a type.
     Static(StaticId),

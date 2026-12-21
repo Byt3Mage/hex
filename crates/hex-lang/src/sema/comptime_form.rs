@@ -194,6 +194,21 @@ impl Writer<'_> {
                 self.out.push_str(" type");
                 self.ty(ty);
             }
+            K::Module(def) => {
+                let _ = write!(self.out, " module {}", def.index());
+            }
+            K::Decls { from, module } => {
+                let _ = write!(self.out, " decls in {}", module.index());
+                match from {
+                    crate::reflect::Source::Module(def) => {
+                        let _ = write!(self.out, " module {}", def.index());
+                    }
+                    crate::reflect::Source::Type(ty) => {
+                        self.out.push_str(" type");
+                        self.ty(ty);
+                    }
+                }
+            }
             K::Comptime(key) => {
                 self.out.push_str(" comptime(");
                 write_form(self.db, key, self.args, self.out);

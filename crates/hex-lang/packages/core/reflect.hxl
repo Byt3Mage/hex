@@ -1,6 +1,7 @@
 // Reflection
 //
-// What `@typeinfo` and `@layout` return, and the `TypeId` of `@typeid`.
+// What `@typeinfo` and `@layout` return, the `TypeId` of `@typeid`, and
+// the `Decl`s `@decls` lists.
 // The compiler fills each field by its name, from the table in
 // `reflect/tables/facts.rs`; a field added here needs a row there, and a
 // variant of `TypeInfo` needs a row in `reflect/tables/variants.rs`.
@@ -21,9 +22,10 @@ pub union TypeInfo {
     pub ref_type: RefInfo,
     pub raw_type: type,
     pub fn_type: FnInfo,
-    pub any_type: AnyInfo,
+    pub any_type: ConstraintInfo,
     pub str_type: void,
-    pub type_type: void,
+    pub type_type: ConstraintInfo,
+    pub module_type: void,
 }
 
 /// The primitive types other than `str`.
@@ -98,8 +100,55 @@ pub struct RefInfo { pub to: type, pub mutable: bool }
 
 pub struct FnInfo { pub params: &[type], pub ret: type }
 
-/// `any(..)`: the names of its traits.
-pub struct AnyInfo { pub traits: &[&str] }
+/// `type(..)` or `any(..)`: one `TraitInfo` per trait, in canonical
+/// order (spec 7.8.8). A plain `type` and a bare `any` list none.
+pub struct ConstraintInfo { pub traits: &[TraitInfo] }
+
+/// A trait as a constraint names it: its canonical name, its arguments,
+/// its supertraits as constraints `type(S)`, its items visible where the
+/// description is written, and its user attributes (spec 7.8.9).
+///
+/// `of` is the constraint `type(K(args))` the trait was described from,
+/// which `@reify` builds an `any(..)` or a `type(..)` from.
+pub struct TraitInfo {
+    pub name: &str,
+    pub args: &[TypeArg],
+    pub supers: &[type],
+    pub decls: &[Decl],
+    pub attrs: &[Attr],
+    of: type,
+}
+
+/// A declaration `@decls` lists (spec 7.8.11).
+///
+/// `from` is what it was listed from and `item` names the item, so
+/// `@decl` reaches that item wherever the `Decl` is passed (spec 7.8.13).
+pub struct Decl { pub name: &str, pub kind: DeclKind, pub attrs: &[Attr], from: DeclFrom, item: int }
+
+/// What a `Decl` declares. `constant` holds the constant's type, and
+/// `type_decl` and `trait_decl` the type or the constraint `type(K)`;
+/// each is `null` for an item that takes parameters.
+pub union DeclKind {
+    pub func: FnDecl,
+    pub constant: ?type,
+    pub type_decl: ?type,
+    pub module_decl: module,
+    pub trait_decl: ?type,
+}
+
+/// A function's signature. A generic one, which has `<...>` or comptime
+/// parameters or is a trait method described through its trait, gives
+/// its parameters' names and comptime markers only, with every `ty` and
+/// `ret` `null` (spec 7.8.12).
+pub struct FnDecl { pub generic: bool, pub params: &[Param], pub ret: ?type }
+
+/// One parameter of a function: its name (`""` for a pattern that is not
+/// a single name), whether it is `comptime`, its type, and its user
+/// attributes.
+pub struct Param { pub name: &str, pub is_comptime: bool, pub ty: ?type, pub attrs: &[Attr] }
+
+/// What a `Decl` was listed from: a module, or a type or constraint.
+pub(package) union DeclFrom { module_decls: module, type_decls: type }
 
 /// What `@layout` returns: a type's size and alignment in bytes, and where
 /// a union keeps its tag.

@@ -341,6 +341,26 @@ pub enum SemaErrorKind {
         "this attribute names generic parameters; only one on a struct or union, or on its fields, may, and it is computed for each instance"
     )]
     AttrGeneric,
+    #[error("`...` spreads a tuple only into a call's arguments or a literal's positional fields")]
+    SpreadHere,
+    #[error("`...` spreads a tuple, not `{found}`")]
+    SpreadNotTuple { found: String },
+    #[error("an element of a spread cannot be a comptime argument; write the argument itself")]
+    SpreadToComptime,
+    #[error(
+        "`{what}` has a type computed from generic parameters, known only for each instance; spread it, or write it inside a `comptime if`, `comptime for` or `comptime match` over them"
+    )]
+    TupleSliceGeneric { what: String },
+    #[error("`{start}..{end}` is not a range of this tuple's {len} elements")]
+    TupleSliceBounds { start: i128, end: i128, len: usize },
+    #[error("`@decls` lists the declarations of a module, a named type or a constraint with one trait, not `{what}`")]
+    DeclsOf { what: String },
+    #[error("the `Decl` `{name}` was listed from `{from}`, not `{of}`")]
+    DeclOfOther { name: String, from: String, of: String },
+    #[error(
+        "this `Decl` was changed after it was listed from `{from}`, so it no longer names its item; find the `Decl` named `{name}` in `@decls` instead"
+    )]
+    ChangedDecl { name: String, from: String },
     /// `@error(msg)`: the message as the program wrote it.
     #[error("{message}")]
     UserError { message: String },

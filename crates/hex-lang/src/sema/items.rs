@@ -718,7 +718,7 @@ pub fn comptime_positions(db: &mut Db, def: DefId) -> Vec<(usize, usize)> {
 /// argument not at the position of a comptime parameter. Argument `i` is
 /// for parameter `i + first`: a method call's arguments start after its
 /// receiver, at 1.
-pub fn runtime_args(db: &mut Db, def: DefId, args: &[ExprId], first: usize) -> Vec<ExprId> {
+pub fn runtime_args<A: Copy>(db: &mut Db, def: DefId, args: &[A], first: usize) -> Vec<A> {
     let comptime = comptime_positions(db, def);
     args.iter()
         .enumerate()
@@ -1093,7 +1093,7 @@ impl Holds {
     /// Whether the type of kind `kind` has the property on its own.
     fn base(self, kind: &TyKind) -> bool {
         match self {
-            Holds::Type => matches!(kind, TyKind::Type(_)),
+            Holds::Type => matches!(kind, TyKind::Type(_) | TyKind::Prim(Prim::Module)),
             Holds::MutRef => matches!(kind, TyKind::Ref { mutable: true, .. }),
         }
     }

@@ -1,0 +1,17 @@
+//# case: a path that names a module is a value of type module, equal to another when both name the same module
+//# expect: output
+//> true false true true
+mod game { pub mod systems { pub fn up(): module { super } } }
+fn same(comptime a: module, comptime b: module): bool { a == b }
+pub fn main() {
+    let a = same(game, package::game);
+    let b = same(game, game::systems);
+    let c = comptime (game::systems::up() == game);
+    let d = comptime { let m: module = package; m == package };
+    @println("{a} {b} {c} {d}");
+}
+
+//# case: run-time code cannot hold a module
+//# expect: error 2:25 exists only at compile time
+mod m {}
+pub fn main() { let x = m; }

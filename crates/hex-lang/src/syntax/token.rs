@@ -70,6 +70,9 @@ macro_rules! tt {
     (..=) => {
         $crate::syntax::token::TokenKind::DotDotEq
     };
+    (...) => {
+        $crate::syntax::token::TokenKind::DotDotDot
+    };
     (..+) => {
         $crate::syntax::token::TokenKind::DotDotPlus
     };
@@ -412,6 +415,8 @@ pub enum TokenKind {
     Dot,
     DotDot,
     DotDotEq,
+    /// `...`, the spread operator.
+    DotDotDot,
     DotDotPlus,
     DotDotPlusEq,
     Arrow,
@@ -587,6 +592,7 @@ impl TokenKind {
             tt![.] => "`.`",
             tt![..] => "`..`",
             tt![..=] => "`..=`",
+            tt![...] => "`...`",
             tt![..+] => "`..+`",
             tt![..+=] => "`..+=`",
             tt![->] => "`->`",
@@ -795,6 +801,7 @@ mod tests {
     fn tt_macro_maps_syntax_to_kinds() {
         assert_eq!(tt![::], TokenKind::ColonColon);
         assert_eq!(tt![..=], TokenKind::DotDotEq);
+        assert_eq!(tt![...], TokenKind::DotDotDot);
         assert_eq!(tt![..+], TokenKind::DotDotPlus);
         assert_eq!(tt![..+=], TokenKind::DotDotPlusEq);
         assert_eq!(tt![>>=], TokenKind::ShrEq);

@@ -1,0 +1,21 @@
+//# case: a FnDecl gives each parameter's name, comptime marker, type and attributes, and its result
+//# expect: output
+//> a false i64 true b false &str bool false
+//> x true true t true true
+struct Mark {}
+impl Attribute for Mark {}
+fn plain([[Mark {}]] a: int, b: &str): bool { true }
+fn gen<T>(comptime x: int, t: T) {}
+trait Tr { fn m(s: &Self): int; }
+const P: FnDecl = @decls(package)[1].kind.func!;
+const G: FnDecl = @decls(package)[2].kind.func!;
+const M: FnDecl = @decls(type(Tr))[0].kind.func!;
+pub fn main() {
+    let a = comptime @typename(P.params[0].ty!);
+    let marked = comptime has(P.params[0].attrs, Mark);
+    let b = comptime @typename(P.params[1].ty!);
+    let ret = comptime @typename(P.ret!);
+    @println("{P.params[0].name} {P.params[0].is_comptime} {a} {marked} {P.params[1].name} {P.params[1].is_comptime} {b} {ret} {P.generic}");
+    let untyped = comptime match G.params[1].ty { x! => false, null => true };
+    @println("{G.params[0].name} {G.params[0].is_comptime} {untyped} {G.params[1].name} {G.generic} {M.generic}");
+}

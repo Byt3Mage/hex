@@ -178,6 +178,13 @@ fn prim_form(prim: Prim, tag: &mut Tag) {
             tag.put(Prim::Str.name());
             tag.end_name()
         }
+        // `module` values exist only at compile time; the type is named
+        // like `str`, so it never passes for an integer.
+        Prim::Module => {
+            tag.begin_name();
+            tag.put(Prim::Module.name());
+            tag.end_name()
+        }
     };
 }
 

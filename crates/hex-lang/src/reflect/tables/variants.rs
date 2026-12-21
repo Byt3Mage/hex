@@ -40,10 +40,11 @@ pub enum Kind {
     Any,
     Str,
     Type,
+    Module,
 }
 
 /// Every kind, in the order `TypeInfo` declares its variants.
-pub const KINDS: [Kind; 13] = [
+pub const KINDS: [Kind; 14] = [
     Kind::Primitive,
     Kind::Struct,
     Kind::Union,
@@ -57,6 +58,7 @@ pub const KINDS: [Kind; 13] = [
     Kind::Any,
     Kind::Str,
     Kind::Type,
+    Kind::Module,
 ];
 
 /// What fills a variant's payload.
@@ -91,6 +93,7 @@ impl Kind {
             Kind::Any => "any_type",
             Kind::Str => "str_type",
             Kind::Type => "type_type",
+            Kind::Module => "module_type",
         }
     }
 
@@ -104,8 +107,8 @@ impl Kind {
             Kind::Slice | Kind::Optional | Kind::Raw => Payload::Type,
             Kind::Ref => Payload::Record("RefInfo"),
             Kind::Fn => Payload::Record("FnInfo"),
-            Kind::Any => Payload::Record("AnyInfo"),
-            Kind::Str | Kind::Type => Payload::Void,
+            Kind::Any | Kind::Type => Payload::Record("ConstraintInfo"),
+            Kind::Str | Kind::Module => Payload::Void,
         }
     }
 }
@@ -124,6 +127,7 @@ pub const PRIMITIVES: &[(Prim, &str)] = &[
 pub fn variant_of(db: &mut Db, ty: TyId) -> Option<Kind> {
     Some(match db.types.kind(ty) {
         TyKind::Prim(Prim::Str) => Kind::Str,
+        TyKind::Prim(Prim::Module) => Kind::Module,
         TyKind::Prim(_) => Kind::Primitive,
         TyKind::Ref { .. } => Kind::Ref,
         TyKind::Raw(_) => Kind::Raw,

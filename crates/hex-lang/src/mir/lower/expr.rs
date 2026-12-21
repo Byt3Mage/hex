@@ -128,6 +128,17 @@ impl Lowerer<'_> {
                     false => self.abstract_into(dest, Vec::new()),
                 }
             }
+            TExprKind::Module(def) => self.assign_operand(dest, Operand::Const(Const::Module(def))),
+            TExprKind::Decls { from, module } => {
+                let from = match from {
+                    crate::reflect::Source::Type(of) => crate::reflect::Source::Type(self.mono(of)),
+                    from => from,
+                };
+                match from {
+                    crate::reflect::Source::Type(of) if !self.concrete(of) => self.abstract_into(dest, Vec::new()),
+                    from => self.assign_operand(dest, Operand::Const(Const::Decls { from, module })),
+                }
+            }
             TExprKind::Static(id) => self.assign_operand(dest, Operand::Const(Const::Static(id))),
             TExprKind::Comptime(key) => match self.computed(key) {
                 Some(value) => self.assign_operand(dest, Operand::Const(Const::Static(value))),

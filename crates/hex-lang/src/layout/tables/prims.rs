@@ -29,6 +29,7 @@ const PRIMS: &[(Prim, Form, Option<Scalar>)] = &[
     (Prim::F64,   Form::float(Float::F64), Some(Scalar::Float { bytes: 8 })),
     (Prim::Void,  Form::VOID,              None),
     (Prim::Never, Form::VOID,              None),
+    (Prim::Module, Form::int(Int::U64),    Some(Scalar::Module)),
 ];
 
 /// The ABI form and kind of `prim`, or `None` for a primitive that is

@@ -1,0 +1,27 @@
+//# case: ...t in a tuple literal stands for the tuple's elements
+//# expect: output
+//> 0 1 2 3
+//> 5 true
+pub fn main() {
+    let t = .{ 1, 2 };
+    let u = .{ 0, ...t, 3 };
+    @println("{u.0} {u.1} {u.2} {u.3}");
+    let v: struct { int, bool } = .{ ...(.{ 5, true }) };
+    @println("{v.0} {v.1}");
+}
+
+//# case: a struct with positional fields takes spreads too
+//# expect: output
+//> 1 2 3
+struct P { int, int, int }
+pub fn main() {
+    let p = P { 1, ...(.{ 2, 3 }) };
+    @println("{p.0} {p.1} {p.2}");
+}
+
+//# case: a struct with named fields takes no spread
+//# expect: error 3:17 `...` spreads a tuple only into a call's arguments or a literal's positional fields
+struct P { x: int, y: int }
+pub fn main() {
+    let p = P { ...(.{ 1, 2 }) };
+}

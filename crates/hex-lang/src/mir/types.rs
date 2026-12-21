@@ -135,6 +135,8 @@ pub fn const_ty(db: &mut Db, constant: &Const) -> TyId {
             db.types.intern(TyKind::Fn { params, ret })
         }
         Const::Type(_) => db.types.intern(TyKind::Type(List::EMPTY)),
+        Const::Module(_) => db.types.prim(crate::sema::ty::Prim::Module),
+        Const::Decls { .. } => crate::reflect::decls_ty(db),
         Const::Static(id) => db.statics.get(*id).ty,
         Const::TypeInfo { .. } => crate::reflect::type_info_ty(db),
         Const::Layout(_) => crate::reflect::layout_ty(db),

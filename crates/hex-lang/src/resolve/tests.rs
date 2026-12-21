@@ -259,7 +259,6 @@ fn path_roots() {
             "app.hxl: the root module has no parent for `super` to name `super`",
             "app.hxl: `package` only starts a path `package`",
             "app.hxl: `pub(super)` in the root module: it has no parent `g`",
-            "app.hxl: `package` must be followed by `::` and a name `package`",
             "app.hxl: the root module has no parent for `super` to name `super`",
             "app.hxl: `super` only starts a path `super`",
         ]

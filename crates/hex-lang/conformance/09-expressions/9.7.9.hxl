@@ -1,0 +1,48 @@
+//# case: a range of a tuple with compile-time bounds is a new tuple of those elements
+//# expect: output
+//> 2 3 | 1 2 | 2 | 3 4 | 4
+const K: int = 3;
+pub fn main() {
+    let t = .{ 1, 2, 3, 4 };
+    let a = t[1..3];
+    let b = t[..2];
+    let c = t[1..=1];
+    let d = t[2..+2];
+    let e = t[K..];
+    @println("{a.0} {a.1} | {b.0} {b.1} | {c.0} | {d.0} {d.1} | {e.0}");
+}
+
+//# case: each element is read as t.i reads it, so moving one out of a local leaves the others
+//# expect: output
+//> a 5
+pub fn main() {
+    let t = .{ String::from("a"), 5 };
+    let s = t[..1];
+    @println("{s.0} {t.1}");
+}
+
+//# case: through a reference, an element that is not Copy cannot be moved out
+//# expect: error 3:14 cannot move out of a value behind a reference
+pub fn main() {
+    let t = .{ String::new(), 1 };
+    let s = (&t)[0..1];
+}
+
+//# case: a bound out of range is a compile error
+//# expect: error 1:47 `1..5` is not a range of this tuple's 3 elements
+pub fn main() { let t = .{ 1, 2, 3 }; let s = t[1..5]; }
+
+//# case: a range of a tuple whose type depends on generic parameters is checked for each instance
+//# expect: output
+//> 6 9
+fn sum<T>(t: T): int {
+    comptime if @typeinfo(T).struct_type!.fields.len() == 0 { 0 } else { t.0 + sum(t[1..]) }
+}
+fn add(a: int, b: int): int { a + b }
+fn rest<T>(t: T): int { add(...t[1..]) }
+pub fn main() { @println("{sum(.{ 1, 2, 3 })} {rest(.{ 7, 4, 5 })}"); }
+
+//# case: anywhere else its type would be needed in the generic body
+//# expect: error 1:33 `t[1..]` has a type computed from generic parameters
+fn rest<T>(t: T): int { let r = t[1..]; 0 }
+pub fn main() {}

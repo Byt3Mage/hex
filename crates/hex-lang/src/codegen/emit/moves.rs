@@ -243,6 +243,6 @@ pub fn scalar_bytes(scalar: Scalar) -> u8 {
         Scalar::Int { bytes, .. } | Scalar::Float { bytes } => bytes,
         Scalar::Bool => 1,
         Scalar::Char => 4,
-        Scalar::Address | Scalar::Function | Scalar::Type => 8,
+        Scalar::Address | Scalar::Function | Scalar::Type | Scalar::Module => 8,
     }
 }

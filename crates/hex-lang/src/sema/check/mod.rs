@@ -34,6 +34,9 @@
 //! - `comptime`: `comptime` expressions, `comptime if`, `comptime for`,
 //!   `is`, and comptime arguments.
 //! - `special`: the builtins the checker types itself, such as `@field`.
+//! - `decls`: `@decls` and `@decl`.
+//! - `spread`: `...t` among arguments and positional fields, and ranges
+//!   of tuples.
 //! - `pat`: patterns.
 //! - `require`: trait requirements, decided now or later.
 //! - `values`: values in types computed from types still being inferred.
@@ -45,6 +48,7 @@ mod closure;
 mod comptime;
 mod construct;
 mod control;
+mod decls;
 mod expr;
 mod finish;
 mod later;
@@ -54,6 +58,7 @@ mod pat;
 mod place;
 mod require;
 mod special;
+mod spread;
 mod values;
 
 use crate::fx::{HashMap, HashSet};
@@ -311,6 +316,10 @@ pub struct Checker<'db> {
     /// The slice node made for the borrowed expression, which is already
     /// the reference the borrow gives.
     sliced: Option<TExprId>,
+    /// The tuple of the spread being expanded, while it is checked. A range
+    /// of a tuple of generic type there needs no type in the generic
+    /// check, as the list it is spread into is checked for each instance.
+    spread_operand: Option<ExprId>,
     /// Whether the body runs only at compile time, so it may hold `type`
     /// values: a function with a parameter or result of comptime-only type
     /// (spec 5.6.5), such as one that returns `type`, a constant, or an
@@ -406,6 +415,7 @@ impl<'db> Checker<'db> {
             as_callee: false,
             borrowed: None,
             sliced: None,
+            spread_operand: None,
             comptime: false,
             value_failure: None,
             unknown_stand_in: None,

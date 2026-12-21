@@ -54,18 +54,28 @@ impl Checker<'_> {
             return Some(self.type_as_value(expr));
         }
         let parent = self.db.container(def);
-        let args = self.fresh_args(parent);
-        let args = self.db.types.intern_list(&args);
         if self.db.def(parent).kind == DefKind::Trait {
+            let args = self.fresh_args(parent);
+            let args = self.db.types.intern_list(&args);
             return Some(self.trait_const(expr, def, ty, args));
         }
+        Some(self.impl_const(expr, def, ty))
+    }
+
+    /// The constant `def` of an inherent impl, read through `ty`, as the
+    /// value of `expr`: the impl's arguments are found by matching its
+    /// `Self` with `ty`.
+    pub(super) fn impl_const(&mut self, expr: ExprId, def: DefId, ty: TyId) -> TExprId {
+        let parent = self.db.container(def);
+        let args = self.fresh_args(parent);
+        let args = self.db.types.intern_list(&args);
         let span = self.span(expr);
         let subst = self.parent_subst(parent, args);
         let impl_ty = self.db.impl_header(parent).self_ty;
         let impl_ty = subst.ty(self.db, impl_ty);
         self.unify(span, impl_ty, ty);
         self.require_bounds(parent, &subst, span);
-        Some(self.const_node(expr, ConstRef::Item { def, args }, &subst))
+        self.const_node(expr, ConstRef::Item { def, args }, &subst)
     }
 
     /// `(of as Trait(args))::name` used as a value, where `of` and the trait
@@ -128,6 +138,10 @@ impl Checker<'_> {
     /// type's are, and must satisfy the parameters' bounds. A constant
     /// whose value is a type is a value only at compile time.
     pub(super) fn const_application(&mut self, expr: ExprId, callee: ExprId, def: DefId, args: &[ExprId]) -> TExprId {
+        if let Some(reported) = self.refuse_spreads(args) {
+            let span = self.span(expr);
+            return self.error_node(span, reported);
+        }
         let expected = self.db.generics(def).params.len();
         if args.len() != expected {
             let name = self.text(callee);

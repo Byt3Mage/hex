@@ -190,6 +190,12 @@ impl Checker<'_> {
                 if equality && matches!(self.kind(left_ty), TyKind::Type(_)) {
                     return self.type_equality(expr, op, left, rhs);
                 }
+                // Two modules are equal when they name the same module
+                // (spec 5.6.6).
+                if equality && (self.kind(left_ty) == TyKind::Prim(Prim::Module)) {
+                    let right = self.check_expr(rhs, left_ty);
+                    return self.node_at(expr, TExprKind::Compare { op, lhs: left, rhs: right }, bool_ty);
+                }
                 match operator.form {
                     Form::Compare => {
                         let right = self.check_expr(rhs, left_ty);

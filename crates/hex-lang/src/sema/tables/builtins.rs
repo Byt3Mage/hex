@@ -50,6 +50,12 @@ pub enum Special {
     Construct,
     /// `@error(msg)`: a compile error with the comptime `&str` `msg`.
     Error,
+    /// `@decls(x)`: the declarations of the comptime module, named type
+    /// or single-trait constraint `x`, as a `&[Decl]`.
+    Decls,
+    /// `@decl(x, d)`: exactly what the path `x::name` would be, for the
+    /// comptime `Decl` `d` listed from `x`.
+    Decl,
 }
 
 pub const SPECIALS: &[(&str, Special)] = &[
@@ -60,6 +66,8 @@ pub const SPECIALS: &[(&str, Special)] = &[
     ("offsetof", Special::OffsetOf),
     ("construct", Special::Construct),
     ("error", Special::Error),
+    ("decls", Special::Decls),
+    ("decl", Special::Decl),
 ];
 
 /// The special builtin named `name` in a `#[special(name)]` attribute.

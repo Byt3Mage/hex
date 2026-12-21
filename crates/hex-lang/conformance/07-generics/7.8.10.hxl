@@ -1,0 +1,70 @@
+//# case: @decls lists a module's items, a type's inherent items whose impls apply, and a trait's items
+//# expect: output
+//> module: Sq make
+//> types: area get copied get area
+mod shapes {
+    use super::helper;
+    pub struct Sq { pub s: int }
+    impl Sq { pub fn area(x: &Self): int { x.s * x.s } fn hidden() {} }
+    pub fn make(): Sq { Sq { s: 2 } }
+    fn private() {}
+}
+fn helper() {}
+pub struct Box(T: type) { pub v: T }
+impl<T> Box(T) { pub fn get(b: &Self): &T { &b.v } }
+impl<T: type(Copy)> Box(T) { pub fn copied(b: &Self): T { b.v } }
+trait Shape { fn area(x: &Self): int; }
+pub fn main() {
+    @print("module:");
+    comptime for d in @decls(shapes) {
+        @print(" {d.name}");
+    }
+    @println("");
+    @print("types:");
+    comptime for d in @decls(shapes::Sq) {
+        @print(" {d.name}");
+    }
+    comptime for d in @decls(Box(int)) {
+        @print(" {d.name}");
+    }
+    comptime for d in @decls(Box(String)) {
+        @print(" {d.name}");
+    }
+    comptime for d in @decls(type(Shape)) {
+        @print(" {d.name}");
+    }
+    @println("");
+}
+
+//# case: what is listed depends on where @decls is written
+//# expect: output
+//> 2 1
+mod shapes {
+    pub struct Sq { pub s: int }
+    impl Sq { pub fn area(x: &Self): int { 1 } fn hidden(): int { 2 } }
+    pub fn inside(): int { @decls(Sq).len() }
+}
+pub fn main() {
+    let outside = comptime @decls(shapes::Sq).len();
+    @println("{shapes::inside()} {outside}");
+}
+
+//# case: one that depends on generic parameters is computed for each instance
+//# expect: output
+//> 2 1
+mod a { pub fn x() {} pub fn y() {} }
+struct S {}
+impl S { fn one() {} }
+fn count(comptime m: module): int { @decls(m).len() }
+fn count_ty<T>(): int { @decls(T).len() }
+pub fn main() { @println("{count(a)} {count_ty<S>()}"); }
+
+//# case: other types list no declarations
+//# expect: error 1:41 `@decls` lists the declarations of a module, a named type or a constraint with one trait, not `i64`
+pub fn main() { let n = comptime @decls(int).len(); }
+
+//# case: nor does a constraint with more than one trait
+//# expect: error 3:41 not `type(A, B)`
+trait A {}
+trait B {}
+pub fn main() { let n = comptime @decls(type(A, B)).len(); }

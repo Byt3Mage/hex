@@ -47,7 +47,9 @@ pub fn int_range(prim: Prim) -> Option<(i128, i128)> {
         Prim::U16 => (0, i128::from(u16::MAX)),
         Prim::U32 => (0, i128::from(u32::MAX)),
         Prim::U64 => (0, i128::from(u64::MAX)),
-        Prim::Bool | Prim::Char | Prim::Void | Prim::Never | Prim::F32 | Prim::F64 | Prim::Str => return None,
+        Prim::Bool | Prim::Char | Prim::Void | Prim::Never | Prim::F32 | Prim::F64 | Prim::Str | Prim::Module => {
+            return None;
+        }
     })
 }
 

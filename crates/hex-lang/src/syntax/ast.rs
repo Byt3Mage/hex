@@ -438,6 +438,10 @@ pub enum ExprKind {
     },
     /// `.Name`
     EnumLit(Ident),
+    /// `...t`: the elements of the tuple `t`, in order. The parser makes
+    /// one only as an argument of a call and as a positional field of a
+    /// literal (spec 9.8.5, 9.9.4).
+    Spread(ExprId),
     /// `[a, b, c]`, which is also the slice type `[T]` with one element.
     Array(List<ExprId>),
     /// `[elem; len]`, which is also the array type `[T; N]`.

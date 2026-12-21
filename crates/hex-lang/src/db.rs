@@ -519,6 +519,13 @@ impl Db {
         &self.defs[id.index()]
     }
 
+    /// The definition numbered `index` (`DefId::index`), if there is one:
+    /// how a `module` value or a `Decl` computed at compile time names it.
+    pub fn def_at(&self, index: u64) -> Option<DefId> {
+        let index = usize::try_from(index).ok()?;
+        (index < self.defs.len()).then(|| DefId::new(index))
+    }
+
     pub(crate) fn alloc_def(&mut self, data: DefData) -> DefId {
         let id = DefId::new(self.defs.len());
         self.defs.push(data);

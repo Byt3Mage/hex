@@ -56,6 +56,8 @@ impl Machine<'_> {
             }
             Const::TypeId(ty) => self.type_id(*ty)?.to_le_bytes().to_vec(),
             Const::Type(ty) => u64::from(ty.index()).to_le_bytes().to_vec(),
+            Const::Module(def) => (def.index() as u64).to_le_bytes().to_vec(),
+            Const::Decls { from, module } => self.decls(*from, *module)?,
             Const::Static(id) => {
                 let value = self.db.statics.get(*id).clone();
                 let addr = self.load(&value)?;
@@ -171,6 +173,23 @@ impl Machine<'_> {
         Ok(bytes)
     }
 
+    /// The bytes of the `&[Decl]` that `@decls` written in `module` gives
+    /// for `from`.
+    pub(super) fn decls(&mut self, from: crate::reflect::Source, module: DefId) -> Result<Vec<u8>, ComptimeError> {
+        if let Some(bytes) = self.decl_lists.get(&(from, module)) {
+            return Ok(bytes.clone());
+        }
+        let value = match crate::reflect::decls(self.db, from, module) {
+            Ok(value) => value,
+            Err(crate::reflect::DescribeError::Mismatch(mismatch)) => return self.internal(mismatch.what()),
+            Err(crate::reflect::DescribeError::Attr(error)) => return self.failed_value(error),
+        };
+        let ty = crate::reflect::decls_ty(self.db);
+        let bytes = self.reflected(&value, ty)?;
+        self.decl_lists.insert((from, module), bytes.clone());
+        Ok(bytes)
+    }
+
     /// The `TypeId` of `ty`: the hash of its name, as its vtables carry.
     pub(super) fn type_id(&mut self, ty: TyId) -> Result<u64, ComptimeError> {
         match crate::codegen::hash::type_id(self.db, ty) {
@@ -190,6 +209,7 @@ impl Machine<'_> {
                 Ok(self.fat(addr, len))
             }
             Value::Type(of) => Ok(u64::from(of.index()).to_le_bytes().to_vec()),
+            Value::Module(of) => Ok((of.index() as u64).to_le_bytes().to_vec()),
             Value::AnyRef { of, value } => {
                 let value = self.db.statics.get(*value).clone();
                 let addr = self.load(&value)?;

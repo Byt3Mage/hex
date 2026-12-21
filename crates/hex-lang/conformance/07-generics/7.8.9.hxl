@@ -1,0 +1,15 @@
+//# case: a TraitInfo gives the trait's name, arguments, supertraits, items and attributes
+//# expect: output
+//> t::Conv u8 type(Base) 2 conv N true
+struct Mark {}
+impl Attribute for Mark {}
+trait Base {}
+[[Mark {}]]
+trait Conv(T: type) is Base { fn conv(x: &Self): T; const N: int; }
+const C: TraitInfo = @typeinfo(type(Conv(u8))).type_type!.traits[0];
+pub fn main() {
+    let arg = comptime @typename(C.args[0].ty!);
+    let sup = comptime @typename(C.supers[0]);
+    let marked = comptime has(C.attrs, Mark);
+    @println("{C.name} {arg} {sup} {C.decls.len()} {C.decls[0].name} {C.decls[1].name} {marked}");
+}

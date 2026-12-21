@@ -153,6 +153,9 @@ pub enum Scalar {
     /// A `type` value, which exists only at compile time: the type's
     /// number (`TyId::index`) in 8 bytes.
     Type,
+    /// A `module` value, which exists only at compile time: the module's
+    /// number (`DefId::index`) in 8 bytes.
+    Module,
 }
 
 /// How an optional tells `null` from a value.

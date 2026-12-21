@@ -172,6 +172,7 @@ builtins! {
     Float => "float",
     Str => "str",
     Any => "any",
+    Module => "module",
 }
 
 /// What a name in an expression, type or pattern refers to.
@@ -218,8 +219,6 @@ pub enum ResolveErrorKind {
     BadModuleName { name: String },
     #[error("`{name}` only starts a path")]
     PathRootInside { name: &'static str },
-    #[error("`{name}` must be followed by `::` and a name")]
-    PathRootAlone { name: &'static str },
     #[error("the root module has no parent for `super` to name")]
     SuperAtRoot,
     #[error("`pub(super)` in the root module: it has no parent")]

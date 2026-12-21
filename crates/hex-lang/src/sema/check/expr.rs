@@ -76,6 +76,13 @@ impl Checker<'_> {
                 ExprKind::Unwrap(base) => self.unwrap(expr, *base),
                 ExprKind::StructLit { ty, fields } => self.struct_lit(expr, *ty, ast.ast.list(*fields), hint),
                 ExprKind::EnumLit(name) => self.enum_lit(expr, *name, hint),
+                ExprKind::Spread(_) => {
+                    let span = self.span(expr);
+                    let reported = self
+                        .refuse_spreads(&[expr])
+                        .unwrap_or_else(|| self.internal(span, "a spread is not a spread"));
+                    self.error_node(span, reported)
+                }
                 ExprKind::Array(elems) => self.array(expr, ast.ast.list(*elems), hint),
                 ExprKind::ArrayRepeat { elem, len } => self.array_repeat(expr, *elem, *len, hint),
                 ExprKind::Range { start, end, is_count, inclusive } => {
@@ -129,7 +136,8 @@ impl Checker<'_> {
     /// for it: a call with an argument or a result of comptime-only type
     /// (spec 5.6.5), and a part of a compile-time value of comptime-only
     /// type whose own type is not (5.6.4), such as `f.name` of a
-    /// `comptime for` item, or its tag. What is left of comptime-only type in run-time
+    /// `comptime for` item, or its tag, and a comparison of two such
+    /// values. What is left of comptime-only type in run-time
     /// code is refused once the body is lowered (`mir::mono`).
     fn at_compile_time(&mut self, expr: ExprId, node: TExprId, hint: Option<TyId>) -> TExprId {
         if self.comptime || (self.unevaluated > 0) {
@@ -152,6 +160,11 @@ impl Checker<'_> {
             | TExprKind::IsVariant { value: base, .. } => {
                 !self.comptime_only(ty) && self.comptime_only(self.out[base].ty) && self.compile_time_root(base)
             }
+            // Two compile-time values of comptime-only type compared, as
+            // two `module`s are.
+            TExprKind::Compare { lhs, rhs, .. } => [lhs, rhs]
+                .into_iter()
+                .all(|side| self.comptime_only(self.out[side].ty) && self.compile_time_root(side)),
             _ => false,
         };
         match computed {
@@ -167,8 +180,8 @@ impl Checker<'_> {
     }
 
     /// Whether `node` is a compile-time value, or a part of one: a
-    /// `comptime for` item, a value computed on its own, a type, a comptime
-    /// parameter, or a constant.
+    /// `comptime for` item, a value computed on its own, a type, a module,
+    /// a list of declarations, a comptime parameter, or a constant.
     fn compile_time_root(&self, mut node: TExprId) -> bool {
         loop {
             match self.out[node].kind {
@@ -181,6 +194,8 @@ impl Checker<'_> {
                 TExprKind::Static(_)
                 | TExprKind::Comptime(_)
                 | TExprKind::Type(_)
+                | TExprKind::Module(_)
+                | TExprKind::Decls { .. }
                 | TExprKind::ConstParam(_)
                 | TExprKind::Const(_)
                 | TExprKind::AssocConst(_) => return true,
@@ -344,8 +359,18 @@ impl Checker<'_> {
                     self.fail(expr, SemaErrorKind::CyclicConstant { name })
                 }
             },
+            DefKind::Module => self.module_value(expr, def),
             _ => self.type_as_value(expr),
         }
+    }
+
+    /// A path naming the module `def`, as a value of type `module` (spec
+    /// 5.6.6). Like any value of comptime-only type, it is computed at
+    /// compile time where run-time code passes it to a call, and refused
+    /// where run-time code would hold it.
+    pub(super) fn module_value(&mut self, expr: ExprId, def: crate::resolve::DefId) -> TExprId {
+        let ty = self.prim(Prim::Module);
+        self.node_at(expr, TExprKind::Module(def), ty)
     }
 
     /// A function used as a value, with its type.
@@ -743,12 +768,42 @@ impl Checker<'_> {
         // A type with no `Index` of its own is indexed through its `Deref`
         // target, as a `List(T)` is through `[T]`, as many times as needed.
         let mut derefs_left = MAX_DEREFS;
+        let ast = self.ast();
+        let range = match ast.ast[index].kind {
+            ExprKind::Range { start, end, is_count, inclusive } => Some((start, end, is_count, inclusive)),
+            _ => None,
+        };
         let ty = loop {
             let base_ty = self.ty_of(base_node);
             let (ty, derefs) = self.strip_refs(base_ty);
             if let TyKind::Array(..) | TyKind::Slice(_) = self.known_kind(ty) {
                 base_node = self.derefs(base_node, derefs);
                 break ty;
+            }
+            // A range of a tuple is a tuple of its elements (spec 9.7.9);
+            // one of a tuple whose type depends on generic parameters is
+            // checked for each instance.
+            if let Some((start, end, is_count, inclusive)) = range {
+                if let Some(elems) = self.tuple_elems(ty) {
+                    let base_node = self.derefs(base_node, derefs);
+                    return self.tuple_slice(expr, base_node, &elems, (start, end), is_count, inclusive);
+                }
+                if self.inst.is_none()
+                    && matches!(
+                        self.known_kind(ty),
+                        TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. }
+                    )
+                {
+                    // Spread, it makes its list one checked for each
+                    // instance, which reads no type of it; anywhere else
+                    // its type would be needed now.
+                    if self.spread_operand != Some(expr) {
+                        let what = self.text(expr);
+                        return self.fail(expr, SemaErrorKind::TupleSliceGeneric { what });
+                    }
+                    let void = self.prim(Prim::Void);
+                    return self.deferred(expr, void);
+                }
             }
             let open = matches!(self.kind(ty), TyKind::Var(..) | TyKind::Error(_));
             if !open
@@ -782,7 +837,6 @@ impl Checker<'_> {
         };
         // Lengths and indices are `int`; a range of them takes a slice.
         let int = self.prim(Prim::I64);
-        let ast = self.ast();
         if let ExprKind::Range { start, end, is_count, inclusive } = ast.ast[index].kind {
             let start = start.map(|start| self.check_expr(start, int));
             let end = end.map(|end| self.check_expr(end, int));

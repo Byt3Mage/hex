@@ -204,6 +204,8 @@ impl FnGen<'_, '_> {
             Const::Type(ty) => self.asm.konst(regs, u64::from(ty.index())),
             // `mir::mono` refuses a comptime-only value in run-time code.
             Const::TypeInfo { .. } => return Err(Malformed("a `TypeInfo` reaches run-time code")),
+            Const::Module(_) => return Err(Malformed("a `module` value reaches run-time code")),
+            Const::Decls { .. } => return Err(Malformed("a `&[Decl]` reaches run-time code")),
             // Read from static data above.
             Const::Static(_) | Const::Layout(_) => {
                 return Err(Malformed("a constant in static data is built in registers"));

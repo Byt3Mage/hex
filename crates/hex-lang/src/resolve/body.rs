@@ -743,8 +743,12 @@ impl Resolver<'_> {
             let span = ast[expr].span;
             match &ast[expr].kind {
                 ExprKind::Lit(_) | ExprKind::EnumLit(_) | ExprKind::Error => {}
+                // `package` and `super` alone name their modules, as module
+                // values (spec 5.6.6).
                 ExprKind::Name(ident) => match self.roots.of(ident.name) {
-                    Some(root) => self.error(span, ResolveErrorKind::PathRootAlone { name: root.text() }),
+                    Some(_) => {
+                        self.path(ast, expr);
+                    }
                     None => {
                         self.name(expr, *ident, false);
                     }
@@ -762,6 +766,7 @@ impl Resolver<'_> {
                 | ExprKind::OptField { base, .. }
                 | ExprKind::Unwrap(base)
                 | ExprKind::Paren(base)
+                | ExprKind::Spread(base)
                 | ExprKind::Unary { operand: base, .. } => self.expr(ast, *base),
                 ExprKind::Instantiate { base, inferred } => {
                     self.expr(ast, *base);

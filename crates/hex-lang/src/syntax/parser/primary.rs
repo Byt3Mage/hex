@@ -107,11 +107,23 @@ impl Parser<'_> {
 
     /// ```text
     /// '(' args ')'
-    /// args = [ expr { ',' expr } ] .
+    /// args = [ arg { ',' arg } ] .
+    /// arg  = [ '...' ] expr .
     /// ```
     pub(super) fn args(&mut self) -> List<ExprId> {
         self.expect(tt!['(']);
-        self.comma_list(tt![')'], |p| p.expr())
+        self.comma_list(tt![')'], |p| p.spread_or_expr())
+    }
+
+    /// `[ '...' ] expr`: an expression, or the spread of a tuple.
+    fn spread_or_expr(&mut self) -> ExprId {
+        if !self.at(tt![...]) {
+            return self.expr();
+        }
+        let start = self.start();
+        self.advance();
+        let operand = self.expr();
+        self.new_expr(ExprKind::Spread(operand), self.span_from(start))
     }
 
     /// ```text
@@ -217,7 +229,7 @@ impl Parser<'_> {
 
     /// ```text
     /// lit_body   = '{' [ field_init { ',' field_init } ] '}' .
-    /// field_init = IDENT ':' expr | expr .
+    /// field_init = IDENT ':' expr | [ '...' ] expr .
     /// ```
     pub(super) fn lit_body(&mut self) -> List<FieldInit> {
         self.advance();
@@ -228,7 +240,7 @@ impl Parser<'_> {
                 let value = p.expr();
                 FieldInit::Named { name, value }
             } else {
-                FieldInit::Positional(p.expr())
+                FieldInit::Positional(p.spread_or_expr())
             }
         })
     }

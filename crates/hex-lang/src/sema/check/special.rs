@@ -1,6 +1,6 @@
 //! The builtins the checker types itself (see `tables::builtins`):
 //! `@field`, `@typeof`, `@tag`, `@tagname`, `@offsetof`, `@construct` and
-//! `@error`.
+//! `@error`; `@decls` and `@decl` are in `decls`.
 
 use super::Checker;
 use crate::{
@@ -40,6 +40,8 @@ impl Checker<'_> {
             Special::OffsetOf => self.offsetof(expr, def, args),
             Special::Construct => self.construct(expr, args),
             Special::Error => self.error_builtin(expr, def, args),
+            Special::Decls => self.decls_builtin(expr, def, args),
+            Special::Decl => self.decl_builtin(expr, args, hint),
         }
     }
 

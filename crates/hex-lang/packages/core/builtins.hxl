@@ -69,6 +69,18 @@
 /// be visible here.
 #[builtin] #[special(construct)] pub fn construct<V>(T: type, comptime fields: &[Field], values: V): T;
 
+/// The declarations of `x`, a module, a named type or a constraint with
+/// one trait, that are visible where the call is written, in declaration
+/// order: a module's items, the items of a type's inherent impls whose
+/// `where` facts hold for its arguments, or the trait's items.
+#[builtin] #[special(decls)] pub fn decls<X>(comptime x: X): &[Decl];
+
+/// Exactly what the path `x::name` would be, for the item the `Decl` `d`
+/// names, which must be listed from `x`. A `Decl` reaches its item
+/// whatever its visibility, wherever it is passed. It has no result type
+/// of its own to declare: the item gives it.
+#[builtin] #[special(decl)] pub fn decl<X>(comptime x: X, comptime d: Decl);
+
 /// A compile error with the message `msg`, where the call is written, when
 /// the call is checked: inside a `comptime if` or `comptime for` that
 /// depends on generic parameters, for each instance that checks it, with a

@@ -166,10 +166,14 @@ impl Thir {
 
 impl Thir {
     /// Whether anything in the tree depends on a generic parameter: a
-    /// type, a callee's or an associated constant's generic arguments, a
-    /// value parameter, or a type tested with `is`. An expression checked on its own that does is
-    /// computed per instance.
+    /// region checked per instance, a type, a callee's or an associated
+    /// constant's generic arguments, a value parameter, or a type tested
+    /// with `is`. An expression checked on its own that does is computed
+    /// per instance.
     pub fn mentions_params(&self, types: &Types) -> bool {
+        if self.per_instance {
+            return true;
+        }
         let arg = |arg: &Arg| match *arg {
             Arg::Ty(ty) => types.mentions_params(ty),
             Arg::Value(value) => types.poly(value).mentions(&|_| true),
@@ -190,7 +194,9 @@ impl Thir {
                     | TExprKind::Unary { callee: c, .. }
                     | TExprKind::Binary { callee: c, .. }
                     | TExprKind::CompoundAssign { callee: c, .. } => callee(c),
-                    TExprKind::Type(ty) => types.mentions_params(*ty),
+                    TExprKind::Type(ty) | TExprKind::Decls { from: crate::reflect::Source::Type(ty), .. } => {
+                        types.mentions_params(*ty)
+                    }
                     TExprKind::AssocConst(ConstRef::Item { args, .. }) => list(*args),
                     TExprKind::AssocConst(ConstRef::Trait { self_ty, trait_args, .. }) => {
                         types.mentions_params(*self_ty) || list(*trait_args)
@@ -230,6 +236,8 @@ impl Thir {
             | K::ConstParam(_)
             | K::EnumVariant(_)
             | K::Type(_)
+            | K::Module(_)
+            | K::Decls { .. }
             | K::Static(_)
             | K::Comptime(_)
             | K::Void
@@ -542,6 +550,15 @@ pub enum TExprKind {
     /// A type written as a value of type `type`, in code that runs at
     /// compile time.
     Type(TyId),
+    /// A path naming a module, as a value of type `module`, in code that
+    /// runs at compile time (spec 5.6.6).
+    Module(DefId),
+    /// `@decls(x)`: the declarations `from` lists that `module`, where the
+    /// call is written, sees (spec 7.8.10).
+    Decls {
+        from: crate::reflect::Source,
+        module: DefId,
+    },
     /// A value computed at compile time, read as static data: the item of
     /// an unrolled `comptime for`.
     Static(StaticId),

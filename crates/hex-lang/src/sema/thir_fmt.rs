@@ -227,6 +227,21 @@ impl Printer<'_> {
                 self.ty(of);
                 self.out.push(')');
             }
+            TExprKind::Module(def) => {
+                let name = crate::sema::display::def_name(self.db, def);
+                let _ = write!(self.out, "(module {name})");
+            }
+            TExprKind::Decls { from, .. } => {
+                self.out.push_str("(decls ");
+                match from {
+                    crate::reflect::Source::Module(def) => {
+                        let name = crate::sema::display::def_name(self.db, def);
+                        let _ = write!(self.out, "module {name}");
+                    }
+                    crate::reflect::Source::Type(of) => self.ty(of),
+                }
+                self.out.push(')');
+            }
             TExprKind::Static(_) => self.out.push_str("static"),
             TExprKind::Comptime(_) => self.out.push_str("(comptime)"),
             TExprKind::Void => self.out.push_str("void"),

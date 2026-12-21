@@ -666,7 +666,13 @@ impl<'src> Lexer<'src> {
             }
             b'.' => {
                 if self.consume(b'.') {
-                    if self.consume(b'+') { self.with_eq(tt![..+], tt![..+=]) } else { self.with_eq(tt![..], tt![..=]) }
+                    if self.consume(b'.') {
+                        tt![...]
+                    } else if self.consume(b'+') {
+                        self.with_eq(tt![..+], tt![..+=])
+                    } else {
+                        self.with_eq(tt![..], tt![..=])
+                    }
                 } else {
                     tt![.]
                 }

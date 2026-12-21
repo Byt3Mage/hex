@@ -68,10 +68,13 @@ pub enum Prim {
     F64,
     /// The unsized string slice, only ever behind a reference as `&str`.
     Str,
+    /// The type of module values (spec 5.6.6), which exist only at compile
+    /// time.
+    Module,
 }
 
 /// Every primitive.
-pub const ALL_PRIMS: [Prim; 15] = [
+pub const ALL_PRIMS: [Prim; 16] = [
     Prim::Bool,
     Prim::Char,
     Prim::Void,
@@ -87,6 +90,7 @@ pub const ALL_PRIMS: [Prim; 15] = [
     Prim::F32,
     Prim::F64,
     Prim::Str,
+    Prim::Module,
 ];
 
 impl Prim {
@@ -108,6 +112,7 @@ impl Prim {
             Prim::F32 => "f32",
             Prim::F64 => "f64",
             Prim::Str => "str",
+            Prim::Module => "module",
         }
     }
 

@@ -133,6 +133,9 @@ pub struct Machine<'db> {
     /// The bytes of each `TypeInfo` built so far, by type and the module
     /// that asked: the objects its slices point at are built once.
     infos: HashMap<(TyId, DefId), Vec<u8>>,
+    /// The bytes of each `&[Decl]` built so far, by what it lists from and
+    /// the module that asked.
+    decl_lists: HashMap<(crate::reflect::Source, DefId), Vec<u8>>,
     /// The address of `Memory::EMPTY`, which empty slices and strings use.
     empty: Address,
     steps: u64,
@@ -165,6 +168,7 @@ impl<'db> Machine<'db> {
             plans: HashMap::default(),
             vtables: HashMap::default(),
             infos: HashMap::default(),
+            decl_lists: HashMap::default(),
             empty: Address::new(Memory::EMPTY, 0),
             steps: 0,
             depth: 0,

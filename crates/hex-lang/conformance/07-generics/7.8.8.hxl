@@ -1,0 +1,15 @@
+//# case: a constraint lists one TraitInfo per trait in canonical order; a plain type and a bare any list none
+//# expect: output
+//> t::Alpha t::Beta t::Alpha t::Beta 0
+trait Beta {}
+trait Alpha {}
+pub fn main() {
+    comptime for t in @typeinfo(type(Beta, Alpha)).type_type!.traits {
+        @print("{t.name} ");
+    }
+    comptime for t in @typeinfo(any(Beta, Alpha)).any_type!.traits {
+        @print("{t.name} ");
+    }
+    let n = comptime (@typeinfo(type).type_type!.traits.len() + @typeinfo(any).any_type!.traits.len());
+    @println("{n}");
+}

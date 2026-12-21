@@ -243,23 +243,34 @@ impl Checker<'_> {
         // arguments start after the receiver. A trait method's own
         // arguments are listed on their own. A method called through a
         // vtable has no comptime parameters (spec 8.3.2).
+        let written = match self.expand(args) {
+            Ok(Some(items)) => items,
+            Ok(None) => {
+                let ty = hint.unwrap_or_else(|| self.fresh());
+                return self.deferred(expr, ty);
+            }
+            Err(reported) => {
+                self.check_args_loosely(args);
+                return self.error_node(span, reported);
+            }
+        };
         let args = match callee {
             Callee::Fn { def, args: generic_args } => {
-                self.bind_comptime_args(expr, def, generic_args, args, Receiver::Runtime)
+                self.bind_comptime_args(expr, def, generic_args, written, Receiver::Runtime)
             }
             Callee::Trait { method, args: own, .. } => {
-                self.bind_comptime_args(expr, method, own, args, Receiver::Runtime)
+                self.bind_comptime_args(expr, method, own, written, Receiver::Runtime)
             }
             Callee::Dynamic { method } if !items::comptime_positions(self.db, method).is_empty() => {
                 Err(self.internal(span, "a method with comptime parameters is called through a vtable"))
             }
-            _ => Ok(args.to_vec()),
+            _ => Ok(written),
         };
         let args = match args {
             Ok(args) => args,
             Err(reported) => return self.error_node(span, reported),
         };
-        let rest = match self.check_args(expr, rest, &args, ret, if optional { None } else { hint }) {
+        let (rest, prelude) = match self.check_args(expr, rest, &args, ret, if optional { None } else { hint }) {
             Ok(value) => value,
             Err(reported) => return self.error_node(span, reported),
         };
@@ -268,6 +279,7 @@ impl Checker<'_> {
         all.extend_from_slice(self.out.list(rest));
         let args = self.list(&all);
         let call = self.node(TExprKind::Call { callee, args }, ret, span);
+        let call = self.with_prelude(prelude, call);
         match optional {
             true => {
                 let ty = self.intern(TyKind::Optional(ret));

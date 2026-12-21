@@ -143,6 +143,13 @@ fn constant(db: &mut Db, constant: &Const) -> String {
         Const::Str(text) => format!("{:?}", db.name(*text)),
         Const::Fn(id) => format!("fn {}", instance::show(db, *id)),
         Const::Type(ty) => format!("type {}", crate::sema::display::show(db, *ty)),
+        Const::Module(def) => format!("module {}", crate::sema::display::def_name(db, *def)),
+        Const::Decls { from: crate::reflect::Source::Module(def), .. } => {
+            format!("decls module {}", crate::sema::display::def_name(db, *def))
+        }
+        Const::Decls { from: crate::reflect::Source::Type(ty), .. } => {
+            format!("decls {}", crate::sema::display::show(db, *ty))
+        }
         Const::Static(id) => {
             let value = crate::sema::poly::Poly::static_value(*id);
             crate::sema::display::show_poly(db, &value)

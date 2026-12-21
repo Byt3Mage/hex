@@ -1,0 +1,29 @@
+//# case: @decl is what the path would be, and a listed Decl reaches its item wherever it is passed
+//# expect: output
+//> 42 9 7 Health
+mod game {
+    pub struct Health { pub hp: int }
+    impl Health { fn secret(): int { 42 } const HIDDEN: int = 9; }
+    pub fn health(): &[Decl] { @decls(Health) }
+    fn private_fn(): int { 7 }
+    pub fn items(): &[Decl] { @decls(super::game) }
+}
+const SECRET: Decl = game::health()[0];
+const HIDDEN: Decl = game::health()[1];
+const PRIVATE: Decl = game::items()[2];
+const HEALTH: Decl = game::items()[0];
+pub fn main() {
+    let name = comptime @typename(@decl(game, HEALTH));
+    @println("{@decl(game::Health, SECRET)()} {@decl(game::Health, HIDDEN)} {@decl(game, PRIVATE)()} {name}");
+}
+
+//# case: the Decl must be listed from what it is used on
+//# expect: error 3:26 the `Decl` `f` was listed from `t::m`, not `t::n`
+mod m { pub fn f() {} }
+mod n { pub fn f() {} }
+pub fn main() { @decl(n, comptime @decls(m)[0])(); }
+
+//# case: a Decl that was changed no longer names its item
+//# expect: error 2:26 this `Decl` was changed after it was listed from `t::m`
+mod m { pub fn f() {} }
+pub fn main() { @decl(m, comptime { var d = @decls(m)[0]; d.name = "g"; d })(); }

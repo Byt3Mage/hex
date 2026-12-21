@@ -1,5 +1,7 @@
-//! Reflection: the `TypeInfo` values `@typeinfo` returns and the `Layout`
-//! values `@layout` returns, built from the type system and from layouts.
+//! Reflection: the `TypeInfo` values `@typeinfo` returns, the `Layout`
+//! values `@layout` returns, and the `Decl`s `@decls` lists, built from the
+//! type system, from layouts, and from the items a module, a type or a
+//! trait declares.
 //!
 //! `core/reflect.hxl` alone decides what these hold: the variants of
 //! `TypeInfo`, the structs they carry, and those structs' fields. The
@@ -51,12 +53,12 @@ use crate::{
     resolve::{DefId, DefKind},
     sema::{
         items::AdtKind,
-        ty::{Arg, List, Prim, TyId, TyKind},
+        ty::{Arg, List, Prim, TraitRefId, TyId, TyKind},
     },
     syntax::symbol::Symbol,
 };
 use tables::{
-    facts::{Fill, Of},
+    facts::{Carries, Choice, Fill, Of},
     variants::Payload,
 };
 
@@ -100,6 +102,8 @@ pub enum Value {
         of: TyId,
         value: crate::comptime::statics::StaticId,
     },
+    /// A `module` value: the module itself.
+    Module(DefId),
     Void,
 }
 
@@ -113,6 +117,21 @@ pub enum Subject {
     Field { owner: TyId, index: usize },
     /// Variant `index` of a plain enum.
     Variant { owner: TyId, index: usize },
+    /// The declaration of `item`, as listed from `from` (spec 7.8.11).
+    Decl { from: Source, item: DefId },
+    /// Parameter `index` of the function `item`, comptime parameters
+    /// counted, as listed from `from`.
+    Param { from: Source, item: DefId, index: usize },
+    /// One trait of a constraint.
+    Trait(TraitRefId),
+}
+
+/// What `@decls` lists declarations from: a module, or a type, which lists
+/// them only when it is named or a constraint with exactly one trait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    Module(DefId),
+    Type(TyId),
 }
 
 /// The description of `ty`, a monomorphic type, as `@typeinfo` written in
@@ -149,6 +168,32 @@ pub fn layout(db: &mut Db, ty: TyId) -> Result<Value, Mismatch> {
         Err(DescribeError::Mismatch(mismatch)) => Err(mismatch),
         // A layout lists no attributes.
         Err(DescribeError::Attr(_)) => Err(Mismatch::READER),
+    }
+}
+
+/// The declarations `from` lists, as `@decls` written in `module` gives
+/// them: a `&[Decl]` (spec 7.8.10). `from` must list declarations
+/// (`lists_decls`).
+pub fn decls(db: &mut Db, from: Source, module: DefId) -> Result<Value, DescribeError> {
+    let elem = decl_ty(db);
+    let subjects = tables::facts::decl_subjects(db, from, module).ok_or(Mismatch::READER)?;
+    let mut items = Vec::with_capacity(subjects.len());
+    for subject in subjects {
+        items.push(record(db, "Decl", subject, elem, module)?);
+    }
+    Ok(Value::Slice { elem, items: items.into() })
+}
+
+/// Whether `@decls` lists declarations from `from`: a module, a named type,
+/// or a constraint with exactly one trait.
+pub fn lists_decls(db: &Db, from: Source) -> bool {
+    match from {
+        Source::Module(_) => true,
+        Source::Type(ty) => match db.types.kind(ty) {
+            TyKind::Named { .. } => true,
+            TyKind::Type(listed) => listed.len() == 1,
+            _ => false,
+        },
     }
 }
 
@@ -229,6 +274,32 @@ fn fill_value(db: &mut Db, fill: Fill, subject: Subject, ty: TyId, module: DefId
                 items.push(type_arg(db, elem, arg)?);
             }
             Value::Slice { elem, items: items.into() }
+        }
+        Fill::Choice { variants, read, .. } => {
+            let (index, choice) = read(db, subject).ok_or(Mismatch::READER)?;
+            let &(variant, _) = variants.get(index).ok_or(Mismatch::READER)?;
+            let declared = declared_fields(db, ty);
+            let (tag, payload_ty) = declared
+                .iter()
+                .enumerate()
+                .find(|(_, (name, _))| name == variant)
+                .map(|(tag, &(_, payload_ty))| (tag as u32, payload_ty))
+                .ok_or(Mismatch::TABLES)?;
+            let payload = match choice {
+                Choice::Record(of) => {
+                    let Some(&(_, Carries::Record(name, _))) = variants.get(index) else {
+                        return Err(Mismatch::READER.into());
+                    };
+                    record(db, name, of, payload_ty, module)?
+                }
+                Choice::OptType(value) => Value::Optional {
+                    ty: payload_ty,
+                    value: value.map(|of| Box::new(Value::Type(of))),
+                },
+                Choice::Type(of) => Value::Type(of),
+                Choice::Module(of) => Value::Module(of),
+            };
+            Value::Union { ty, tag, payload: Box::new(payload) }
         }
         Fill::Records { name, read, .. } => {
             let elem = slice_elem(db, ty)?;
@@ -398,6 +469,8 @@ pub fn validate(db: &mut Db) -> Result<(), String> {
     }
     let layout_ty = layout_ty(db);
     check_struct(db, "Layout", layout_ty, Of::Type, &mut checked)?;
+    let decl_ty = decl_ty(db);
+    check_struct(db, "Decl", decl_ty, Of::Decl, &mut checked)?;
     // Every row belongs to a struct that was checked.
     for (record, field) in tables::facts::rows() {
         if !checked.iter().any(|(name, _)| name == record) {
@@ -482,10 +555,55 @@ fn check_struct(db: &mut Db, name: &str, ty: TyId, of: Of, checked: &mut Vec<(St
                 Ok(elem) => check_attr(db, elem)?,
                 Err(_) => fits(db, "a slice of `Attr`", false)?,
             },
+            Fill::Choice { union_name, variants, .. } => check_choice(db, union_name, variants, field_ty, checked)?,
             Fill::Records { name: record, of: inner, .. } => match slice_elem(db, field_ty) {
                 Ok(elem) => check_struct(db, record, elem, inner, checked)?,
                 Err(_) => fits(db, "a slice of records", false)?,
             },
+        }
+    }
+    Ok(())
+}
+
+/// Checks that `ty` is core's union `name` with exactly the variants
+/// `variants`, in any order, each holding what it `Carries`.
+fn check_choice(
+    db: &mut Db,
+    name: &str,
+    variants: &[(&str, Carries)],
+    ty: TyId,
+    checked: &mut Vec<(String, Of)>,
+) -> Result<(), String> {
+    if !is_core_adt(db, ty, name, DefKind::Union) {
+        return Err(format!(
+            "a description holds a `{}` where core's union `{name}` is expected",
+            crate::sema::display::show(db, ty)
+        ));
+    }
+    let declared = declared_fields(db, ty);
+    if declared.len() != variants.len() {
+        return Err(format!(
+            "core's `{name}` does not have the variants `reflect::tables::facts` lists"
+        ));
+    }
+    for &(variant, carries) in variants {
+        let Some(&(_, payload)) = declared.iter().find(|(declared, _)| declared == variant) else {
+            return Err(format!("core's `{name}` has no variant `{variant}`"));
+        };
+        let fits = match carries {
+            Carries::Record(record, of) => {
+                check_struct(db, record, payload, of, checked)?;
+                true
+            }
+            Carries::OptType => matches!(db.types.kind(payload), TyKind::Optional(inner) if is_type_ty(db, inner)),
+            Carries::Type => is_type_ty(db, payload),
+            Carries::Module => db.types.kind(payload) == TyKind::Prim(Prim::Module),
+        };
+        if !fits {
+            let shown = crate::sema::display::show(db, payload);
+            return Err(format!(
+                "core's `{name}.{variant}` is `{shown}`, which cannot hold what it lists"
+            ));
         }
     }
     Ok(())
@@ -611,6 +729,19 @@ pub fn field_ty(db: &mut Db) -> TyId {
     db.types.intern(TyKind::Named { def, args: List::EMPTY })
 }
 
+/// The core `Decl` struct, which `@decls` lists.
+pub fn decl_ty(db: &mut Db) -> TyId {
+    let def = db.lang.decl;
+    db.types.intern(TyKind::Named { def, args: List::EMPTY })
+}
+
+/// The `&[Decl]` `@decls` gives.
+pub fn decls_ty(db: &mut Db) -> TyId {
+    let decl = decl_ty(db);
+    let slice = db.types.intern(TyKind::Slice(decl));
+    db.types.intern(TyKind::Ref { mutable: false, to: slice })
+}
+
 /// The core `Layout` struct, which `@layout` gives.
 pub fn layout_ty(db: &mut Db) -> TyId {
     let def = db.lang.layout;
@@ -702,6 +833,44 @@ fn read_field(db: &mut Db, value: &Static, object: usize, at: u64) -> Option<Fie
     };
     let index = value.word_in(object, offset_of("index")?, 8)? as i64;
     Some(FieldValue { name, ty, owner, index })
+}
+
+/// A `Decl` value computed at compile time: its name, what it was listed
+/// from, and its item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclValue {
+    pub name: String,
+    pub from: Source,
+    pub item: DefId,
+}
+
+/// The `Decl` `value` holds; `None` for a value that is not a `Decl`.
+pub fn decl_value(db: &mut Db, value: &Static) -> Option<DeclValue> {
+    let decl_ty = decl_ty(db);
+    if value.ty != decl_ty {
+        return None;
+    }
+    let names = declared_fields(db, decl_ty);
+    let layout = db.layout(decl_ty);
+    let LayoutKind::Fields(offsets) = &layout.kind else { return None };
+    let offset_of = |name: &str| -> Option<u64> {
+        let index = names.iter().position(|(field, _)| field == name)?;
+        offsets.get(index).copied()
+    };
+    let name = value.str_in(0, offset_of("name")?)?;
+    let item = db.def_at(value.word_in(0, offset_of("item")?, 8)?)?;
+    let from_at = offset_of("from")?;
+    let from_ty = names.iter().find(|(field, _)| field == "from")?.1;
+    let variants = declared_fields(db, from_ty);
+    let LayoutKind::Union(union) = db.layout(from_ty).kind.clone() else { return None };
+    let tag = value.word_in(0, from_at.checked_add(union.tag)?, 4)? as usize;
+    let word = value.word_in(0, from_at.checked_add(union.payload)?, 8)?;
+    let from = match variants.get(tag)?.0.as_str() {
+        "module_decls" => Source::Module(db.def_at(word)?),
+        "type_decls" => Source::Type(db.types.ty_at(u32::try_from(word).ok()?)?),
+        _ => return None,
+    };
+    Some(DeclValue { name, from, item })
 }
 
 /// The `type` value at byte `at` of object `object` of `value`: the index

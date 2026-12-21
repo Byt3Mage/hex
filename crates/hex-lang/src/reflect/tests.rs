@@ -21,13 +21,13 @@ fn root(db: &mut Db, package: PackageId) -> DefId {
 
 /// A reflected value written out: a union as `variant: payload`, a struct
 /// as `{ field: value, .. }`, a type by its name, an attribute's value
-/// by its type after `&`. A `Field`'s owner and position, and every empty
-/// `attrs`, are left out (see `show_all`).
+/// by its type after `&`. The private fields of a `Field`, a `Decl` and a
+/// `TraitInfo`, and every empty `attrs`, are left out (see `show_all`).
 fn show(db: &mut Db, value: &Value) -> String {
     show_with(db, value, false)
 }
 
-/// `show`, with a `Field`'s owner and position too.
+/// `show`, with the private fields too.
 fn show_all(db: &mut Db, value: &Value) -> String {
     show_with(db, value, true)
 }
@@ -54,11 +54,19 @@ fn show_with(db: &mut Db, value: &Value, all: bool) -> String {
         }
         Value::Struct { ty, fields } => {
             let names = declared_fields(db, *ty);
-            let is_field = *ty == super::field_ty(db);
+            let private: &[&str] = match db.types.kind(*ty) {
+                TyKind::Named { def, .. } => match db.def(def).name.map(|name| db.name(name).to_string()).as_deref() {
+                    Some("Field") => &["owner", "index"],
+                    Some("Decl") => &["from", "item"],
+                    Some("TraitInfo") => &["of"],
+                    _ => &[],
+                },
+                _ => &[],
+            };
             let parts: Vec<String> = names
                 .iter()
                 .zip(fields.iter())
-                .filter(|((name, _), _)| all || !is_field || !matches!(name.as_str(), "owner" | "index"))
+                .filter(|((name, _), _)| all || !private.contains(&name.as_str()))
                 .filter(|((name, _), field)| {
                     all || (name != "attrs") || !matches!(field, Value::Slice { items, .. } if items.is_empty())
                 })
@@ -75,6 +83,7 @@ fn show_with(db: &mut Db, value: &Value, all: bool) -> String {
             None => "null".to_string(),
         },
         Value::AnyRef { of, .. } => format!("&{}", display::show(db, *of)),
+        Value::Module(of) => format!("module {}", display::def_name(db, *of)),
         Value::Void => "void".to_string(),
     }
 }
@@ -116,9 +125,15 @@ fn every_variant_and_field_of_core_has_a_row() {
     // payloads.
     let mut pending: Vec<TyId> = variants.iter().map(|&(_, ty)| ty).collect();
     pending.push(super::layout_ty(&mut db));
+    pending.push(super::decl_ty(&mut db));
     let mut structs: Vec<(String, TyId)> = Vec::new();
+    let mut unions: Vec<TyId> = vec![info];
     while let Some(ty) = pending.pop() {
         match db.types.kind(ty) {
+            TyKind::Named { def, .. } if (db.def(def).kind == DefKind::Union) && !unions.contains(&ty) => {
+                unions.push(ty);
+                pending.extend(declared_fields(&mut db, ty).into_iter().map(|(_, field)| field));
+            }
             TyKind::Ref { to, .. } | TyKind::Slice(to) | TyKind::Optional(to) => pending.push(to),
             // `Attr` is written whole for each attribute (`reflect::check_attr`),
             // not filled by rows.
@@ -251,8 +266,9 @@ fn unsized_types_and_type_are_described() {
         [
             "slice_type: u8",
             "str_type: void",
-            "any_type: { traits: [\"Show\"] }",
-            "type_type: void"
+            "any_type: { traits: [{ name: \"app::Show\", args: [], supers: [], decls: [{ name: \"show\", kind: func: \
+             { generic: true, params: [{ name: \"s\", is_comptime: false, ty: null }], ret: null } }] }] }",
+            "type_type: { traits: [] }"
         ]
     );
 }
@@ -445,5 +461,33 @@ fn only_core_implements_any() {
     assert_eq!(
         crate::sema::test_support::errors("impl any { fn f(x: &Self): int { 1 } }"),
         [orphan]
+    );
+}
+
+// rule: 7.8.10, 7.8.11, 7.8.12
+#[test]
+fn decls_describe_each_kind_of_item() {
+    let src = "mod m {
+                   pub fn f(a: int, comptime n: int): bool { true }
+                   pub fn g(b: &str): ?int { null }
+                   pub const K: int = 1;
+                   pub struct S {}
+                   pub mod inner {}
+                   pub trait Tr {}
+                   fn hidden() {}
+               }";
+    let (mut db, package) = app(src);
+    let module = root(&mut db, package);
+    let m = item(&mut db, package, "m");
+    let value = super::decls(&mut db, super::Source::Module(m), module).expect("reflection's tables are valid");
+    assert_eq!(
+        show(&mut db, &value),
+        "[{ name: \"f\", kind: func: { generic: true, params: [\
+         { name: \"a\", is_comptime: false, ty: null }, { name: \"n\", is_comptime: true, ty: null }], ret: null } }, \
+         { name: \"g\", kind: func: { generic: false, params: [{ name: \"b\", is_comptime: false, ty: &str }], ret: ?i64 } }, \
+         { name: \"K\", kind: constant: i64 }, \
+         { name: \"S\", kind: type_decl: S }, \
+         { name: \"inner\", kind: module_decl: module inner }, \
+         { name: \"Tr\", kind: trait_decl: type(Tr) }]"
     );
 }
