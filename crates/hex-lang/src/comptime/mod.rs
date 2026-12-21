@@ -12,7 +12,8 @@
 //! - `rvalue` computes each kind of rvalue, with `arith` for the
 //!   operations on numbers;
 //! - `constants` gives constants their bytes: literals, strings,
-//!   function values, `TypeInfo` descriptions, and the values of
+//!   function values, `TypeInfo` descriptions, `Layout`s, `TypeId`s, and
+//!   the values of
 //!   `const` items;
 //! - `statics` turns a computed value into static data: the value and
 //!   every object it reaches, with the words that hold addresses listed;
@@ -62,7 +63,6 @@ use crate::{
         instance::{self, InstanceId, Item},
         vtable::Word,
     },
-    reflect::{InfoId, Reflection},
     resolve::{DefId, DefKind},
     sema::{
         display,
@@ -129,8 +129,9 @@ pub struct Machine<'db> {
     /// do not change, so neither does that check's answer.
     plans: HashMap<InstanceId, std::rc::Rc<exec::Plan>>,
     vtables: HashMap<(TyId, TyId), Address>,
-    reflection: Reflection,
-    infos: HashMap<InfoId, Address>,
+    /// The bytes of each `TypeInfo` built so far, by type and the module
+    /// that asked: the objects its slices point at are built once.
+    infos: HashMap<(TyId, DefId), Vec<u8>>,
     /// The address of `Memory::EMPTY`, which empty slices and strings use.
     empty: Address,
     steps: u64,
@@ -162,7 +163,6 @@ impl<'db> Machine<'db> {
             loaded: HashMap::default(),
             plans: HashMap::default(),
             vtables: HashMap::default(),
-            reflection: Reflection::default(),
             infos: HashMap::default(),
             empty: Address::new(Memory::EMPTY, 0),
             steps: 0,

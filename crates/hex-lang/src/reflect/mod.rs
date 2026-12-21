@@ -1,56 +1,57 @@
-//! Reflection: the `TypeInfo` values `@typeinfo` returns, built from the
-//! type system and from layouts.
+//! Reflection: the `TypeInfo` values `@typeinfo` returns and the `Layout`
+//! values `@layout` returns, built from the type system and from layouts.
 //!
-//! `core/reflect.hxl` alone decides what a `TypeInfo` holds: its variants, the
-//! structs they carry, and those structs' fields. The compiler never lists
-//! them itself. It reads the declarations and fills each part by its name
-//! from two tables:
+//! `core/reflect.hxl` alone decides what these hold: the variants of
+//! `TypeInfo`, the structs they carry, and those structs' fields. The
+//! compiler never lists them itself. It reads the declarations and fills
+//! each part by its name from two tables:
 //!
 //! - `tables::variants` says which variant describes each kind of type and
 //!   what its payload is;
 //! - `tables::facts` says what fills each field of each core struct.
 //!
 //! A row's `Fill` says what kind of fact it gives, such as an integer, a
-//! name or another type, and reads it. `Reflection` turns facts into
+//! name or a type, and reads it. `describe` and `layout` turn facts into
 //! `Value`s shaped by the declared field types: a struct is built field by
-//! field, a list becomes a slice, and another type becomes a reference to
-//! that type's own `TypeInfo`.
+//! field, a list becomes a slice, and a type becomes a `type` value.
+//!
+//! A description covers one type alone (spec 7.8.2): every type it
+//! mentions is a `type` value, never another description, so building one
+//! never recurses into the types it names.
 //!
 //! `validate` checks the tables against the declarations when the database
 //! is made (`Db::new`): a declared field with no row, a row with no field,
 //! or a row whose kind of fact does not fit its field stops the compiler
 //! before it compiles anything, naming the struct and field. Building a
-//! description relies on that check, and a step it rules out gives a
-//! `Mismatch`, which its callers report as an internal error.
+//! value relies on that check, and a step it rules out gives a `Mismatch`,
+//! which its callers report as an internal error.
 //!
-//! Which fields a description lists depends on where it is used (see
-//! `Viewer`), so a description is stored per type and viewer.
+//! Which fields a description lists depends on the module it is written
+//! in (spec 7.8.3), so `describe` takes that module.
 //!
-//! The comptime interpreter reads the values directly. The hex back end
-//! lays them out as static data with the layouts of the core types, each
-//! `Value::Info` becoming the address of that description.
+//! The comptime interpreter reads the values directly. A `TypeInfo` exists
+//! only at compile time; a `Layout` holds only numbers, and the hex back
+//! end lays it out as static data with the layout of the core type.
 //!
-//! # How to change what `TypeInfo` holds
+//! # How to change what `TypeInfo` or `Layout` holds
 //!
-//! Edit the declarations in `core/reflect.hxl`, then the rows: a new or renamed
-//! field needs its row in `tables::facts`, and a new variant needs its row
-//! in `tables::variants` and a case in `tables::variants::variant_of`.
+//! Edit the declarations in `core/reflect.hxl`, then the rows: a new or
+//! renamed field needs its row in `tables::facts`, and a new variant needs
+//! its row in `tables::variants` and a case in `tables::variants::variant_of`.
 
 pub mod tables;
 
 #[cfg(test)]
 mod tests;
 
-use crate::fx::HashMap;
-
 use crate::{
+    comptime::statics::Static,
     db::Db,
-    layout::{is_unsized, tables::prims},
+    layout::{LayoutKind, tables::prims},
     resolve::{DefId, DefKind},
     sema::{
-        errors::SemaErrorKind,
         items::AdtKind,
-        ty::{List, Prim, TyId, TyKind},
+        ty::{Arg, List, Prim, TyId, TyKind},
     },
     syntax::symbol::Symbol,
 };
@@ -58,22 +59,6 @@ use tables::{
     facts::{Fill, Of},
     variants::Payload,
 };
-
-/// Where a description is used, which decides the fields it lists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Viewer {
-    /// `@typeinfo` written in this module: it lists the fields that can be
-    /// named there.
-    Module(DefId),
-    /// The run-time description behind a vtable, which any code can reach:
-    /// it lists the fields visible wherever the type itself is, so a field
-    /// is left out when it is private and its type is `pub`.
-    Everywhere,
-}
-
-/// An interned description; its position in `Reflection::list`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct InfoId(pub u32);
 
 /// A value of a core reflection type.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,8 +71,8 @@ pub enum Value {
     },
     /// A `&str`.
     Str(Symbol),
-    /// A `&TypeInfo`: the address of another description.
-    Info(InfoId),
+    /// A `type` value: the type itself.
+    Type(TyId),
     /// A `&[elem]` over these items, which live in static data.
     Slice {
         elem: TyId,
@@ -104,6 +89,11 @@ pub enum Value {
         tag: u32,
         payload: Box<Value>,
     },
+    /// A `?T` of type `ty`: `null`, or a value.
+    Optional {
+        ty: TyId,
+        value: Option<Box<Value>>,
+    },
     Void,
 }
 
@@ -119,236 +109,161 @@ pub enum Subject {
     Variant { owner: TyId, index: usize },
 }
 
-/// One description: the type, who sees it, and the `TypeInfo` value.
-#[derive(Clone, Debug)]
-pub struct Info {
-    pub ty: TyId,
-    pub viewer: Viewer,
-    pub value: Value,
+/// The description of `ty`, a monomorphic type, as `@typeinfo` written in
+/// `module` gives it: the core `TypeInfo` union value.
+pub fn describe(db: &mut Db, ty: TyId, module: DefId) -> Result<Value, Mismatch> {
+    let info_ty = type_info_ty(db);
+    let kind = tables::variants::variant_of(db, ty).ok_or(Mismatch::NOT_MONOMORPHIC)?;
+    let (tag, payload_ty) = declared_fields(db, info_ty)
+        .into_iter()
+        .enumerate()
+        .find(|(_, (name, _))| name == kind.name())
+        .map(|(tag, (_, field_ty))| (tag as u32, field_ty))
+        .ok_or(Mismatch::TABLES)?;
+    let payload = match kind.payload() {
+        Payload::Void => Value::Void,
+        Payload::Primitive => {
+            let name = tables::variants::primitive(db, ty).ok_or(Mismatch::READER)?;
+            enum_value(db, payload_ty, name)?
+        }
+        Payload::Type => Value::Type(tables::variants::inner(db, ty).ok_or(Mismatch::READER)?),
+        Payload::Record(name) => record(db, name, Subject::Type(ty), payload_ty, module)?,
+    };
+    Ok(Value::Union { ty: info_ty, tag, payload: Box::new(payload) })
 }
 
-/// How much deeper than the described type the types a description
-/// reaches may nest (spec 12.8).
-pub const DEPTH_LIMIT: usize = 64;
-
-/// How many descriptions long a chain of descriptions, each pointing at
-/// the next, may be (spec 12.8).
-pub const PATH_LIMIT: usize = 512;
-
-/// Why a description goes past the limits (spec 12.8). A type of a
-/// generic family that grows with each step, as `P(T)` whose field points
-/// at a `P([T; 2])` does, has a description with no end, which one of the
-/// first two stops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PastLimit {
-    /// It reaches a type nested more than `DEPTH_LIMIT` levels deeper.
-    Deeper,
-    /// It reaches a chain more than `PATH_LIMIT` descriptions long.
-    Longer,
-    /// It reaches this type, whose size is past `layout::MAX_SIZE`.
-    Larger(TyId),
+/// The layout of `ty`, a monomorphic type of known size, as `@layout`
+/// gives it: the core `Layout` struct value. Its facts do not depend on
+/// where it is asked for, so the module is the type's own.
+pub fn layout(db: &mut Db, ty: TyId) -> Result<Value, Mismatch> {
+    let layout_ty = layout_ty(db);
+    let module = db.def(db.lang.layout).module;
+    record(db, "Layout", Subject::Type(ty), layout_ty, module)
 }
 
-impl PastLimit {
-    /// The error for the description of `ty` going past this limit.
-    pub fn error(self, db: &mut Db, ty: TyId) -> SemaErrorKind {
-        let ty = crate::sema::display::show(db, ty);
-        match self {
-            PastLimit::Deeper => SemaErrorKind::DescriptionTooDeep { ty, limit: DEPTH_LIMIT },
-            PastLimit::Longer => SemaErrorKind::DescriptionTooLong { ty, limit: PATH_LIMIT },
-            PastLimit::Larger(part) => {
-                let part = crate::sema::display::show(db, part);
-                SemaErrorKind::DescriptionTooLarge { ty, part }
-            }
-        }
+/// The core struct `name`, of type `ty`, describing `subject` as seen from
+/// `module`: each field filled by its row.
+fn record(db: &mut Db, name: &str, subject: Subject, ty: TyId, module: DefId) -> Result<Value, Mismatch> {
+    let mut fields = Vec::new();
+    for (field, field_ty) in declared_fields(db, ty) {
+        let (_, fill) = tables::facts::row(name, &field).ok_or(Mismatch::TABLES)?;
+        fields.push(fill_value(db, fill, subject, field_ty, module)?);
     }
+    Ok(Value::Struct { ty, fields: fields.into() })
 }
 
-/// Whether the description of `ty` that `viewer` sees goes past the
-/// limits, worked out once for each.
-pub fn past_limit(db: &mut Db, ty: TyId, viewer: Viewer) -> Option<PastLimit> {
-    if let Some(&known) = db.past_limits.get(&(ty, viewer)) {
-        return known;
-    }
-    let mut scratch = Reflection { bounded: true, ..Reflection::default() };
-    scratch.deepest = db.types.nesting(ty) + DEPTH_LIMIT;
-    // A description that cannot be built reports that when it is built for
-    // use; here only the limits are asked about.
-    if scratch.describe(db, ty, viewer).is_err() {
-        return None;
-    }
-    let answer = scratch.broken;
-    db.past_limits.insert((ty, viewer), answer);
-    answer
-}
-
-/// Every description a program needs, each built once.
-#[derive(Default)]
-pub struct Reflection {
-    list: Vec<Info>,
-    ids: HashMap<(TyId, Viewer), InfoId>,
-    /// Whether the limits are checked, as `endless` does on a scratch
-    /// `Reflection`, and then while a description is built: how deeply the
-    /// types it reaches may nest, how long the chain of descriptions being
-    /// built is, and the limit it went past, if any.
-    bounded: bool,
-    deepest: usize,
-    path: usize,
-    broken: Option<PastLimit>,
-}
-
-impl Reflection {
-    /// The descriptions in id order.
-    pub fn list(&self) -> &[Info] {
-        &self.list
-    }
-
-    /// The description of `ty` as `viewer` sees it, and of every type it
-    /// mentions. A type that mentions itself, through a reference in a
-    /// field, refers to its own description. Only a description within the
-    /// limits has an end, so `past_limit` is asked first; `Ok(None)` when it
-    /// goes past them.
-    pub fn info(&mut self, db: &mut Db, ty: TyId, viewer: Viewer) -> Result<Option<InfoId>, Mismatch> {
-        match past_limit(db, ty, viewer) {
-            Some(_) => Ok(None),
-            None => self.describe(db, ty, viewer).map(Some),
+/// The value `fill` reads from `subject`, for a field of declared type
+/// `ty`.
+fn fill_value(db: &mut Db, fill: Fill, subject: Subject, ty: TyId, module: DefId) -> Result<Value, Mismatch> {
+    Ok(match fill {
+        Fill::Int(read) => {
+            let value = read(db, subject).ok_or(Mismatch::READER)?;
+            int_value(db, ty, value)?
         }
-    }
-
-    /// `info`, for each description built for the one asked for. On a
-    /// bounded scratch, nothing more is built past the limits, and the id
-    /// given is a stand-in, since the scratch is dropped.
-    fn describe(&mut self, db: &mut Db, ty: TyId, viewer: Viewer) -> Result<InfoId, Mismatch> {
-        if let Some(&id) = self.ids.get(&(ty, viewer)) {
-            return Ok(id);
+        Fill::Seen(read) => {
+            let value = read(db, subject, module).ok_or(Mismatch::READER)?;
+            int_value(db, ty, value)?
         }
-        if self.bounded && self.broken.is_none() {
-            if self.path >= PATH_LIMIT {
-                self.broken = Some(PastLimit::Longer);
-            } else if db.types.nesting(ty) > self.deepest {
-                self.broken = Some(PastLimit::Deeper);
-            } else if db.types.is_concrete(ty) && !is_unsized(db, ty) && (db.layout(ty).size > crate::layout::MAX_SIZE)
-            {
-                self.broken = Some(PastLimit::Larger(ty));
-            }
+        Fill::OptInt(read) => {
+            let TyKind::Optional(inner) = db.types.kind(ty) else { return Err(Mismatch::TABLES) };
+            let value = match read(db, subject).ok_or(Mismatch::READER)? {
+                Some(value) => Some(Box::new(int_value(db, inner, value)?)),
+                None => None,
+            };
+            Value::Optional { ty, value }
         }
-        if self.broken.is_some() {
-            return Ok(InfoId(0));
+        Fill::Bool(read) => Value::Scalar {
+            ty,
+            bits: u64::from(read(db, subject).ok_or(Mismatch::READER)?),
+        },
+        Fill::Str(read) => {
+            let text = read(db, subject).ok_or(Mismatch::READER)?;
+            Value::Str(db.interner.intern(&text))
         }
-        // The id is reserved before the value is built, so a description
-        // that reaches its own type finds this id instead of recursing.
-        // There are fewer descriptions than types, which number fewer than
-        // 2^32.
-        let id = InfoId(self.list.len() as u32);
-        self.ids.insert((ty, viewer), id);
-        self.list.push(Info { ty, viewer, value: Value::Void });
-        self.path += 1;
-        let value = self.type_info(db, ty, viewer);
-        self.path -= 1;
-        self.list[id.0 as usize].value = value?;
-        Ok(id)
-    }
-
-    /// The `TypeInfo` union value for `ty`.
-    fn type_info(&mut self, db: &mut Db, ty: TyId, viewer: Viewer) -> Result<Value, Mismatch> {
-        let info_ty = type_info_ty(db);
-        let kind = tables::variants::variant_of(db, ty).ok_or(Mismatch::NOT_MONOMORPHIC)?;
-        let (tag, payload_ty) = declared_fields(db, info_ty)
-            .into_iter()
-            .enumerate()
-            .find(|(_, (name, _))| name == kind.name())
-            .map(|(tag, (_, field_ty))| (tag as u32, field_ty))
-            .ok_or(Mismatch::TABLES)?;
-        let payload = match kind.payload() {
-            Payload::Void => Value::Void,
-            Payload::Primitive => {
-                let name = tables::variants::primitive(db, ty).ok_or(Mismatch::READER)?;
-                enum_value(db, payload_ty, name)?
-            }
-            Payload::Record(name) => self.record(db, name, Subject::Type(ty), payload_ty, viewer)?,
-        };
-        Ok(Value::Union { ty: info_ty, tag, payload: Box::new(payload) })
-    }
-
-    /// The core struct `name`, of type `ty`, describing `subject`: each
-    /// field filled by its row.
-    fn record(
-        &mut self,
-        db: &mut Db,
-        name: &str,
-        subject: Subject,
-        ty: TyId,
-        viewer: Viewer,
-    ) -> Result<Value, Mismatch> {
-        crate::stack::deep(|| {
-            let mut fields = Vec::new();
-            for (field, field_ty) in declared_fields(db, ty) {
-                let (_, fill) = tables::facts::row(name, &field).ok_or(Mismatch::TABLES)?;
-                fields.push(self.fill(db, fill, subject, field_ty, viewer)?);
-            }
-            Ok(Value::Struct { ty, fields: fields.into() })
-        })
-    }
-
-    /// The value `fill` reads from `subject`, for a field of declared type
-    /// `ty`.
-    fn fill(&mut self, db: &mut Db, fill: Fill, subject: Subject, ty: TyId, viewer: Viewer) -> Result<Value, Mismatch> {
-        Ok(match fill {
-            Fill::Int(read) => {
-                let value = read(db, subject).ok_or(Mismatch::READER)?;
-                let TyKind::Prim(prim) = db.types.kind(ty) else { return Err(Mismatch::TABLES) };
-                Value::Scalar {
-                    ty,
-                    bits: truncate(value, prim).ok_or(Mismatch::TABLES)?,
-                }
-            }
-            Fill::Bool(read) => Value::Scalar {
+        Fill::Type(read) => Value::Type(read(db, subject).ok_or(Mismatch::READER)?),
+        Fill::OptType(read) => {
+            let value = read(db, subject).ok_or(Mismatch::READER)?;
+            Value::Optional {
                 ty,
-                bits: u64::from(read(db, subject).ok_or(Mismatch::READER)?),
-            },
-            Fill::Str(read) => {
-                let text = read(db, subject).ok_or(Mismatch::READER)?;
-                Value::Str(db.interner.intern(&text))
+                value: value.map(|of| Box::new(Value::Type(of))),
             }
-            Fill::Info(read) => {
-                let of = read(db, subject).ok_or(Mismatch::READER)?;
-                Value::Info(self.describe(db, of, viewer)?)
+        }
+        Fill::Variant { names, read, .. } => {
+            let index = read(db, subject).ok_or(Mismatch::READER)?;
+            let name = names.get(index).ok_or(Mismatch::READER)?;
+            enum_value(db, ty, name)?
+        }
+        Fill::Types(read) => {
+            let elem = slice_elem(db, ty)?;
+            let items = read(db, subject).ok_or(Mismatch::READER)?;
+            Value::Slice {
+                elem,
+                items: items.into_iter().map(Value::Type).collect(),
             }
-            Fill::Variant { names, read, .. } => {
-                let index = read(db, subject).ok_or(Mismatch::READER)?;
-                let name = names.get(index).ok_or(Mismatch::READER)?;
-                enum_value(db, ty, name)?
+        }
+        Fill::Strs(read) => {
+            let elem = slice_elem(db, ty)?;
+            let items = read(db, subject).ok_or(Mismatch::READER)?;
+            let items = items
+                .into_iter()
+                .map(|text| Value::Str(db.interner.intern(&text)))
+                .collect();
+            Value::Slice { elem, items }
+        }
+        Fill::Args(read) => {
+            let elem = slice_elem(db, ty)?;
+            let args = read(db, subject).ok_or(Mismatch::READER)?;
+            let mut items = Vec::with_capacity(args.len());
+            for arg in args {
+                items.push(type_arg(db, elem, arg)?);
             }
-            Fill::Infos(read) => {
-                let elem = slice_elem(db, ty)?;
-                let mut items = Vec::new();
-                for of in read(db, subject).ok_or(Mismatch::READER)? {
-                    items.push(Value::Info(self.describe(db, of, viewer)?));
-                }
-                Value::Slice { elem, items: items.into() }
+            Value::Slice { elem, items: items.into() }
+        }
+        Fill::Records { name, read, .. } => {
+            let elem = slice_elem(db, ty)?;
+            let mut items = Vec::new();
+            for item in read(db, subject, module).ok_or(Mismatch::READER)? {
+                items.push(record(db, name, item, elem, module)?);
             }
-            Fill::Strs(read) => {
-                let elem = slice_elem(db, ty)?;
-                let items = read(db, subject).ok_or(Mismatch::READER)?;
-                let items = items
-                    .into_iter()
-                    .map(|text| Value::Str(db.interner.intern(&text)))
-                    .collect();
-                Value::Slice { elem, items }
-            }
-            Fill::Records { name, read, .. } => {
-                let elem = slice_elem(db, ty)?;
-                let mut items = Vec::new();
-                for item in read(db, subject, viewer).ok_or(Mismatch::READER)? {
-                    items.push(self.record(db, name, item, elem, viewer)?);
-                }
-                Value::Slice { elem, items: items.into() }
-            }
-        })
-    }
+            Value::Slice { elem, items: items.into() }
+        }
+    })
 }
 
-/// Why a description could not be built: a state `validate`, run when the
+/// The integer `value` as a field of the integer type `ty`.
+fn int_value(db: &mut Db, ty: TyId, value: i128) -> Result<Value, Mismatch> {
+    let TyKind::Prim(prim) = db.types.kind(ty) else { return Err(Mismatch::TABLES) };
+    Ok(Value::Scalar {
+        ty,
+        bits: truncate(value, prim).ok_or(Mismatch::TABLES)?,
+    })
+}
+
+/// One argument of a named type as a value of the core union `TypeArg`,
+/// of type `ty`: a type as its `ty` variant, and any other argument as the
+/// bits of its value in its `value` variant.
+fn type_arg(db: &mut Db, ty: TyId, arg: Arg) -> Result<Value, Mismatch> {
+    let declared = declared_fields(db, ty);
+    let (variant, payload) = match arg {
+        Arg::Ty(of) => ("ty", Value::Type(of)),
+        Arg::Value(value) => {
+            let bits = db.types.poly(value).as_constant().ok_or(Mismatch::NOT_MONOMORPHIC)?;
+            let value_ty = declared
+                .iter()
+                .find(|(name, _)| name == "value")
+                .map(|&(_, ty)| ty)
+                .ok_or(Mismatch::TABLES)?;
+            ("value", int_value(db, value_ty, bits)?)
+        }
+    };
+    let tag = declared
+        .iter()
+        .position(|(name, _)| name == variant)
+        .ok_or(Mismatch::TABLES)?;
+    Ok(Value::Union { ty, tag: tag as u32, payload: Box::new(payload) })
+}
+
+/// Why a value could not be built: a state `validate`, run when the
 /// database is made, rules out, reported as an internal error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mismatch(&'static str);
@@ -400,10 +315,11 @@ fn slice_elem(db: &mut Db, ty: TyId) -> Result<TyId, Mismatch> {
 /// Checks the reflection tables against core's declarations, once, when
 /// the database is made: every `TypeInfo` variant has a kind and every
 /// kind a variant, with the payload it names; every field of every core
-/// struct a description can hold has a row and every row a field; each
-/// row fills its struct for what the struct describes; and each row's kind
-/// of fact fits its field's declared type. Passing this is what makes each
-/// `Mismatch::TABLES` above unreachable. The error names what disagrees.
+/// struct a description or a layout can hold has a row and every row a
+/// field; each row fills its struct for what the struct describes; and
+/// each row's kind of fact fits its field's declared type. Passing this is
+/// what makes each `Mismatch::TABLES` above unreachable. The error names
+/// what disagrees.
 pub fn validate(db: &mut Db) -> Result<(), String> {
     let info_ty = type_info_ty(db);
     let declared = declared_fields(db, info_ty);
@@ -428,6 +344,11 @@ pub fn validate(db: &mut Db) -> Result<(), String> {
                     return Err(format!("`TypeInfo.{name}` is not `void`"));
                 }
             }
+            Payload::Type => {
+                if !is_type_ty(db, *payload_ty) {
+                    return Err(format!("`TypeInfo.{name}` is not `type`"));
+                }
+            }
             Payload::Primitive => {
                 let names: Vec<&str> = tables::variants::PRIMITIVES.iter().map(|(_, name)| *name).collect();
                 check_enum(db, *payload_ty, "Primitive", &names)?;
@@ -435,6 +356,8 @@ pub fn validate(db: &mut Db) -> Result<(), String> {
             Payload::Record(record) => check_struct(db, record, *payload_ty, Of::Type, &mut checked)?,
         }
     }
+    let layout_ty = layout_ty(db);
+    check_struct(db, "Layout", layout_ty, Of::Type, &mut checked)?;
     // Every row belongs to a struct that was checked.
     for (record, field) in tables::facts::rows() {
         if !checked.iter().any(|(name, _)| name == record) {
@@ -454,15 +377,7 @@ fn check_struct(db: &mut Db, name: &str, ty: TyId, of: Of, checked: &mut Vec<(St
         Some(_) => return Err(format!("core's `{name}` describes two kinds of subject")),
         None => {}
     }
-    let is_named = match db.types.kind(ty) {
-        TyKind::Named { def, args } => {
-            args.is_empty()
-                && (db.def(def).kind == DefKind::Struct)
-                && db.def(def).name.is_some_and(|symbol| db.name(symbol) == name)
-        }
-        _ => false,
-    };
-    if !is_named {
+    if !is_core_adt(db, ty, name, DefKind::Struct) {
         return Err(format!(
             "a description holds a `{}` where core's `{name}` is expected",
             crate::sema::display::show(db, ty)
@@ -498,31 +413,31 @@ fn check_struct(db: &mut Db, name: &str, ty: TyId, of: Of, checked: &mut Vec<(St
             }
         };
         match fill {
-            Fill::Int(_) => {
-                let ok = matches!(db.types.kind(field_ty), TyKind::Prim(prim) if prim.is_int());
-                fits(db, "an integer", ok)?;
+            Fill::Int(_) | Fill::Seen(_) => fits(db, "an integer", is_int(db, field_ty))?,
+            Fill::OptInt(_) => {
+                let ok = matches!(db.types.kind(field_ty), TyKind::Optional(inner) if is_int(db, inner));
+                fits(db, "an optional integer", ok)?;
             }
             Fill::Bool(_) => fits(db, "a `bool`", db.types.kind(field_ty) == TyKind::Prim(Prim::Bool))?,
-            Fill::Str(_) => {
-                let ok = is_ref_to(db, field_ty, |db, to| db.types.kind(to) == TyKind::Prim(Prim::Str));
-                fits(db, "a `&str`", ok)?;
-            }
-            Fill::Info(_) => {
-                let info = type_info_ty(db);
-                let ok = is_ref_to(db, field_ty, |_, to| to == info);
-                fits(db, "a `&TypeInfo`", ok)?;
+            Fill::Str(_) => fits(db, "a `&str`", is_str_ref(db, field_ty))?,
+            Fill::Type(_) => fits(db, "a `type`", is_type_ty(db, field_ty))?,
+            Fill::OptType(_) => {
+                let ok = matches!(db.types.kind(field_ty), TyKind::Optional(inner) if is_type_ty(db, inner));
+                fits(db, "an optional `type`", ok)?;
             }
             Fill::Variant { enum_name, names, .. } => check_enum(db, field_ty, enum_name, names)?,
-            Fill::Infos(_) => {
-                let info = type_info_ty(db);
-                let ok = slice_elem(db, field_ty).is_ok_and(|elem| is_ref_to(db, elem, |_, to| to == info));
-                fits(db, "a `&[&TypeInfo]`", ok)?;
+            Fill::Types(_) => {
+                let ok = slice_elem(db, field_ty).is_ok_and(|elem| is_type_ty(db, elem));
+                fits(db, "a `&[type]`", ok)?;
             }
             Fill::Strs(_) => {
-                let ok = slice_elem(db, field_ty)
-                    .is_ok_and(|elem| is_ref_to(db, elem, |db, to| db.types.kind(to) == TyKind::Prim(Prim::Str)));
+                let ok = slice_elem(db, field_ty).is_ok_and(|elem| is_str_ref(db, elem));
                 fits(db, "a `&[&str]`", ok)?;
             }
+            Fill::Args(_) => match slice_elem(db, field_ty) {
+                Ok(elem) => check_type_arg(db, elem)?,
+                Err(_) => fits(db, "a slice of `TypeArg`", false)?,
+            },
             Fill::Records { name: record, of: inner, .. } => match slice_elem(db, field_ty) {
                 Ok(elem) => check_struct(db, record, elem, inner, checked)?,
                 Err(_) => fits(db, "a slice of records", false)?,
@@ -530,6 +445,28 @@ fn check_struct(db: &mut Db, name: &str, ty: TyId, of: Of, checked: &mut Vec<(St
         }
     }
     Ok(())
+}
+
+/// Checks that `ty` is core's union `TypeArg`, with a `ty` variant of type
+/// `type` and a `value` variant of an integer type.
+fn check_type_arg(db: &mut Db, ty: TyId) -> Result<(), String> {
+    if !is_core_adt(db, ty, "TypeArg", DefKind::Union) {
+        return Err(format!(
+            "a description holds a `{}` where core's `TypeArg` is expected",
+            crate::sema::display::show(db, ty)
+        ));
+    }
+    let declared = declared_fields(db, ty);
+    let ty_ok = declared
+        .iter()
+        .any(|&(ref name, field_ty)| (name == "ty") && is_type_ty(db, field_ty));
+    let value_ok = declared
+        .iter()
+        .any(|&(ref name, field_ty)| (name == "value") && is_int(db, field_ty));
+    match ty_ok && value_ok && (declared.len() == 2) {
+        true => Ok(()),
+        false => Err("core's `TypeArg` is not a union of `ty: type` and an integer `value`".to_string()),
+    }
 }
 
 /// Checks that `ty` is core's plain enum `name` with a variant named each
@@ -545,7 +482,7 @@ fn check_enum(db: &mut Db, ty: TyId, name: &str, names: &[&str]) -> Result<(), S
     let AdtKind::Enum { backing, variants } = db.adt(def).kind.clone() else {
         return Err(format!("core's `{name}` is not a plain enum"));
     };
-    if !named || !matches!(db.types.kind(backing), TyKind::Prim(prim) if prim.is_int()) {
+    if !named || !is_int(db, backing) {
         return Err(format!("core's `{name}` is not a plain enum backed by an integer"));
     }
     for wanted in names {
@@ -556,9 +493,31 @@ fn check_enum(db: &mut Db, ty: TyId, name: &str, names: &[&str]) -> Result<(), S
     Ok(())
 }
 
-fn is_ref_to(db: &mut Db, ty: TyId, test: impl FnOnce(&mut Db, TyId) -> bool) -> bool {
+/// Whether `ty` is the struct or union of `kind` that core declares as
+/// `name`, taking no arguments.
+fn is_core_adt(db: &mut Db, ty: TyId, name: &str, kind: DefKind) -> bool {
     match db.types.kind(ty) {
-        TyKind::Ref { to, .. } => test(db, to),
+        TyKind::Named { def, args } => {
+            args.is_empty()
+                && (db.def(def).kind == kind)
+                && db.def(def).name.is_some_and(|symbol| db.name(symbol) == name)
+        }
+        _ => false,
+    }
+}
+
+fn is_int(db: &Db, ty: TyId) -> bool {
+    matches!(db.types.kind(ty), TyKind::Prim(prim) if prim.is_int())
+}
+
+/// Whether `ty` is `type`, without bounds.
+fn is_type_ty(db: &Db, ty: TyId) -> bool {
+    matches!(db.types.kind(ty), TyKind::Type(bounds) if bounds.is_empty())
+}
+
+fn is_str_ref(db: &Db, ty: TyId) -> bool {
+    match db.types.kind(ty) {
+        TyKind::Ref { to, .. } => db.types.kind(to) == TyKind::Prim(Prim::Str),
         _ => false,
     }
 }
@@ -576,6 +535,24 @@ pub fn type_info_ty(db: &mut Db) -> TyId {
     db.types.intern(TyKind::Named { def, args: List::EMPTY })
 }
 
+/// The core `Field` struct, which `@offsetof` takes.
+pub fn field_ty(db: &mut Db) -> TyId {
+    let def = db.lang.reflect_field;
+    db.types.intern(TyKind::Named { def, args: List::EMPTY })
+}
+
+/// The core `Layout` struct, which `@layout` gives.
+pub fn layout_ty(db: &mut Db) -> TyId {
+    let def = db.lang.layout;
+    db.types.intern(TyKind::Named { def, args: List::EMPTY })
+}
+
+/// The core `TypeId` struct, which `@typeid` gives.
+pub fn type_id_ty(db: &mut Db) -> TyId {
+    let def = db.lang.type_id;
+    db.types.intern(TyKind::Named { def, args: List::EMPTY })
+}
+
 /// The names and types of the fields of a core struct or union, which
 /// take no arguments, in declaration order; none for any other type.
 pub fn declared_fields(db: &mut Db, ty: TyId) -> Vec<(String, TyId)> {
@@ -588,6 +565,80 @@ pub fn declared_fields(db: &mut Db, ty: TyId) -> Vec<(String, TyId)> {
         .into_iter()
         .map(|(field, field_ty)| (tables::facts::field_name(db, field), field_ty))
         .collect()
+}
+
+/// A `Field` value computed at compile time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldValue {
+    pub name: String,
+    pub ty: TyId,
+    /// The type it belongs to; `None` for one `Field::def` made.
+    pub owner: Option<TyId>,
+    /// Its position in `owner`, counting every field.
+    pub index: i64,
+}
+
+/// The `Field` `value` holds; `None` for a value that is not a `Field`.
+pub fn field_value(db: &mut Db, value: &Static) -> Option<FieldValue> {
+    let field_ty = field_ty(db);
+    if value.ty != field_ty {
+        return None;
+    }
+    read_field(db, value, 0, 0)
+}
+
+/// The `Field`s a `&[Field]` value holds, in order; `None` for a value of
+/// any other type.
+pub fn field_values(db: &mut Db, value: &Static) -> Option<Vec<FieldValue>> {
+    let field_ty = field_ty(db);
+    let TyKind::Ref { to, .. } = db.types.kind(value.ty) else { return None };
+    if db.types.kind(to) != TyKind::Slice(field_ty) {
+        return None;
+    }
+    let len = value.word_in(0, 8, 8)?;
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let (object, start) = value.target_in(0, 0)?;
+    let stride = db.layout(field_ty).size;
+    (0..len)
+        .map(|index| read_field(db, value, object, start.checked_add(index.checked_mul(stride)?)?))
+        .collect()
+}
+
+/// The `Field` at byte `at` of object `object` of `value`, read with the
+/// layout of core's `Field`.
+fn read_field(db: &mut Db, value: &Static, object: usize, at: u64) -> Option<FieldValue> {
+    let field_ty = field_ty(db);
+    let names = declared_fields(db, field_ty);
+    let layout = db.layout(field_ty);
+    let LayoutKind::Fields(offsets) = &layout.kind else { return None };
+    let offset_of = |name: &str| -> Option<u64> {
+        let index = names.iter().position(|(field, _)| field == name)?;
+        at.checked_add(*offsets.get(index)?)
+    };
+    let name = value.str_in(object, offset_of("name")?)?;
+    let ty = type_at(db, value, object, offset_of("ty")?)?;
+    let owner_at = offset_of("owner")?;
+    let owner_ty = names.iter().find(|(field, _)| field == "owner")?.1;
+    let owner = match &db.layout(owner_ty).kind {
+        LayoutKind::Optional(crate::layout::OptionalRepr::Tagged(union)) => {
+            match value.word_in(object, owner_at.checked_add(union.tag)?, 4)? {
+                0 => None,
+                _ => Some(type_at(db, value, object, owner_at.checked_add(union.payload)?)?),
+            }
+        }
+        _ => return None,
+    };
+    let index = value.word_in(object, offset_of("index")?, 8)? as i64;
+    Some(FieldValue { name, ty, owner, index })
+}
+
+/// The `type` value at byte `at` of object `object` of `value`: the index
+/// of the type it names (see `comptime::type_value`).
+fn type_at(db: &Db, value: &Static, object: usize, at: u64) -> Option<TyId> {
+    let index = u32::try_from(value.word_in(object, at, 8)?).ok()?;
+    db.types.ty_at(index)
 }
 
 /// `value` as the bits of an integer of type `prim`: two's complement cut

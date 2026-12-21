@@ -171,7 +171,7 @@ fn trait_objects_with_several_traits_and_upcasts() {
                    let a: &any(A) = o;
                    (ce.c() * 10000) + (ce.e() * 100) + a.a()
                }
-               fn bare(o: &any(B, E)): int { let x: &any = o; match x.type_info().struct_type { null => 0, _ => 1 } }
+               fn bare(o: &any(B, E)): int { let x: &any = o; if x.typeid() == @typeid(S) { 1 } else { 0 } }
                fn many(s: &S, t: &S): int {
                    let xs: [&any(B, E); 2] = [s, t];
                    var total = 0;

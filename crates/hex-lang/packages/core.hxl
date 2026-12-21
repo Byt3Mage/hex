@@ -40,8 +40,8 @@ use debug::{
 };
 use builtins::{
     alloc, replace, swap, copy, take, same, wrappingadd, wrappingsub, wrappingmul,
-    wrappingneg, typeinfo, typename, sizeof, alignof, field, typeof, tag,
-    tagname,
+    wrappingneg, typeinfo, layout, typeid, offsetof, construct, typename, sizeof, alignof,
+    field, typeof, tag, tagname,
 };
 use builtins::{any_ref, any_mut};
 use mem::{
@@ -52,6 +52,6 @@ use runtime::{
     gc_alloc, gc_alloc_array, gc_barrier_range, gc_collect, write, float_text,
 };
 pub use reflect::{
-    TypeInfo, Primitive, StructInfo, StructKind, UnionInfo, UnionKind, Field, EnumInfo, EnumVariant,
-    ArrayInfo, ElemInfo, RefInfo, FnInfo, AnyInfo,
+    TypeInfo, Primitive, StructInfo, StructKind, UnionInfo, UnionKind, EnumInfo, EnumKind,
+    EnumVariant, TypeArg, Field, ArrayInfo, RefInfo, FnInfo, AnyInfo, Layout, TypeId,
 };

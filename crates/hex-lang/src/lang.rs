@@ -210,7 +210,13 @@ pub struct LangItems {
     pub control_flow: ControlFlow,
     pub ordering: Ordering,
     pub ranges: Ranges,
+    /// The reflection types: what `@typeinfo` describes a type with, a
+    /// `Field` of a description, which `@offsetof` takes, what `@layout`
+    /// gives, and what `@typeid` gives.
     pub type_info: DefId,
+    pub reflect_field: DefId,
+    pub layout: DefId,
+    pub type_id: DefId,
     /// The runtime functions compiled code calls.
     pub gc_alloc: DefId,
     pub gc_alloc_array: DefId,
@@ -261,6 +267,9 @@ impl LangItems {
                 full: root,
             },
             type_info: root,
+            reflect_field: root,
+            layout: root,
+            type_id: root,
             gc_alloc: root,
             gc_alloc_array: root,
             gc_collect: root,
@@ -339,6 +348,9 @@ impl LangItems {
                 full: find.root("RangeFull"),
             },
             type_info: find.root("TypeInfo"),
+            reflect_field: find.root("Field"),
+            layout: find.root("Layout"),
+            type_id: find.root("TypeId"),
             gc_alloc: find.root("gc_alloc"),
             gc_alloc_array: find.root("gc_alloc_array"),
             gc_collect: find.root("gc_collect"),

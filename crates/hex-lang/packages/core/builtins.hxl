@@ -39,15 +39,34 @@
 #[builtin] #[intrinsic(wrapping_mul)] pub fn wrappingmul<T: type(Int)>(a: T, b: T): T;
 #[builtin] #[intrinsic(wrapping_neg)] pub fn wrappingneg<T: type(Int)>(a: T): T;
 
-/// The description of `T`, at compile time and at run time. Each call
+/// The description of `T`, which exists only at compile time. Each call
 /// gets the fields visible where it is written.
-#[builtin] #[intrinsic(typeinfo)] pub fn typeinfo(T: type): &TypeInfo;
+#[builtin] #[intrinsic(typeinfo)] pub fn typeinfo(T: type): TypeInfo;
+
+/// The size, alignment and union tag offset of `T`.
+#[builtin] #[intrinsic(layout)] pub fn layout(T: type): Layout;
+
+/// The `TypeId` of `T`: the hash of its canonical name, the same at
+/// compile time and at run time.
+#[builtin] #[intrinsic(typeid)] pub fn typeid(T: type): TypeId;
+
+/// The byte offset in `T` of the field `f` describes; for a union
+/// variant, the payload's offset. A `Field` from a description of `T`
+/// reaches its field whatever its visibility; one from `Field::def` must
+/// be visible here.
+#[builtin] #[special(offsetof)] pub fn offsetof(T: type, comptime f: Field): int;
+
+/// A `T` built field by field: `fields` names every field of a struct
+/// once, in any order, or one variant of a union, and `values` gives the
+/// value of each, in the same order. A `Field` from a description of `T`
+/// reaches its field whatever its visibility; one from `Field::def` must
+/// be visible here.
+#[builtin] #[special(construct)] pub fn construct<V>(T: type, comptime fields: &[Field], values: V): T;
 
 /// Every trait object, whatever its traits.
 impl any {
-    /// The description of the value's type, from its vtable. It lists the
-    /// fields visible wherever that type is.
-    #[intrinsic(any_type_info)] pub fn type_info(x: &Self): &TypeInfo;
+    /// The `TypeId` of the value's type, from its vtable.
+    #[intrinsic(any_typeid)] pub fn typeid(x: &Self): TypeId;
 
     /// The value as a `&T`, or `null` when its type is not `T`. On a
     /// `&mut any(..)`, `x.cast(T)` calls `cast_mut` instead.
@@ -78,11 +97,13 @@ impl any {
 /// The alignment of a `T` in bytes.
 #[builtin] #[intrinsic(alignof)] pub fn alignof(T: type): int;
 
-/// The field of `val` named by `name`, read exactly as `val.name` would
+/// The field of `val` that `f` names, read exactly as `val.name` would
 /// be: through any number of references, as a place, and as an optional
-/// for a union field. It has no result type of its own to declare: the
+/// for a union field. A `Field` from a description of the value's type
+/// reaches its field whatever its visibility; one from `Field::def` must
+/// be visible here. It has no result type of its own to declare: the
 /// field gives it.
-#[builtin] #[special(field)] pub fn field<T>(val: T, comptime name: &str);
+#[builtin] #[special(field)] pub fn field<T>(val: T, comptime f: Field);
 
 /// The type of `val`, which is never evaluated: nothing runs and nothing
 /// moves. Usable wherever a body writes a type or a comptime value.

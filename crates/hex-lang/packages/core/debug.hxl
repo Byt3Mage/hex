@@ -8,9 +8,12 @@ pub(package) const DEBUG_DEPTH: int = 16;
 /// its reflection. A struct is `Name { a: 1 }`, an anonymous one
 /// `.{ a: 1 }`, a tuple `.{ 1, true }` and a closure `<closure>`; a union
 /// is written as a struct with its one active field, a `void` one without
-/// its value.
+/// its value. Only the fields `core` may name are shown, and `..` stands
+/// for the rest, as in `Health { max: 10.0, .. }`; a union whose active
+/// field is hidden is `Name { .. }`. A type shows the rest with a `Debug`
+/// impl that calls `Formatter::debug_fields`.
 pub(package) fn debug_value<T>(out: &mut Formatter, x: &T) {
-    comptime match *@typeinfo(T) {
+    comptime match @typeinfo(T) {
         _ if T is type(Debug) => Debug::debug(x, out),
         TypeInfo { primitive: p } => comptime match p {
             Primitive::Char => {
@@ -23,61 +26,9 @@ pub(package) fn debug_value<T>(out: &mut Formatter, x: &T) {
             _ => Format::fmt(x, out, &plain()),
         },
         TypeInfo { str_type } => quoted(out, x),
-        TypeInfo { struct_type: s } => comptime match s.kind {
-            StructKind::Closure => out.write_str("<closure>"),
-            kind => {
-                comptime match kind {
-                    StructKind::Named => {
-                        out.write_str(s.name);
-                        out.write_str(" {");
-                    }
-                    _ => out.write_str(".{"),
-                }
-                var first = true;
-                comptime for field in s.fields {
-                    out.write_str(if first { " " } else { ", " });
-                    first = false;
-                    // Positional fields, of a tuple or a declared struct,
-                    // are named by their positions and shown without them.
-                    comptime if not is_digit(field.name.as_bytes()[0]) {
-                        out.write_str(field.name);
-                        out.write_str(": ");
-                    }
-                    debug_value(out, &@field(x, field.name));
-                }
-                out.write_str(if first { "}" } else { " }" });
-            }
-        },
-        TypeInfo { union_type: u } => {
-            comptime match u.kind {
-                UnionKind::Named => {
-                    out.write_str(u.name);
-                    out.write_str(" { ");
-                }
-                UnionKind::Anonymous => out.write_str(".{ "),
-            }
-            out.write_str(@tagname(x));
-            comptime for field in u.fields {
-                if @tagname(x) == field.name {
-                    comptime match *field.ty {
-                        TypeInfo { primitive: Primitive::Void } => {}
-                        _ => {
-                            // A payload is never borrowed (section 10.6), so
-                            // it is taken from a copy of the union, held by
-                            // value. The copy is only read, and nothing runs
-                            // when it goes, so a `Move` payload is shown too.
-                            let copy = read(x);
-                            let payload = @field(copy, field.name)!;
-                            out.write_str(": ");
-                            debug_value(out, &payload);
-                        }
-                    }
-                }
-            }
-            out.write_str(" }");
-        }
-        TypeInfo { enum_type: e } => {
-            out.write_str(e.name);
+        TypeInfo { struct_type: _ } | TypeInfo { union_type: _ } => out.debug_fields(x, @typeinfo(T)),
+        TypeInfo { enum_type: _ } => {
+            out.write_str(@typename(T));
             out.write_str("::");
             out.write_str(@tagname(x));
         }
@@ -178,5 +129,93 @@ pub(package) fn escape(out: &mut Formatter, c: u32, quote: u32) {
         out.write_char('}');
     } else {
         out.write_char(char::from_u32(c)!);
+    }
+}
+
+impl Formatter {
+    /// The debug output of the struct or union `x`, written from `info`, a
+    /// description of `T`, as `debug_value` writes it from the description
+    /// `core` sees. A type shows the fields only it can name by passing its
+    /// own description, which reaches every field wherever it is passed:
+    ///
+    /// ```
+    /// impl Debug for Health {
+    ///     fn debug(x: &Self, out: &mut Formatter) { out.debug_fields(x, @typeinfo(Self)); }
+    /// }
+    /// ```
+    ///
+    /// A plain enum is written by its variant's name.
+    pub fn debug_fields<T>(out: &mut Self, x: &T, comptime info: TypeInfo) {
+        comptime match info {
+            TypeInfo { struct_type: s } => comptime match s.kind {
+                StructKind::Closure => out.write_str("<closure>"),
+                kind => {
+                    comptime match kind {
+                        StructKind::Named => {
+                            out.write_str(@typename(T));
+                            out.write_str(" {");
+                        }
+                        _ => out.write_str(".{"),
+                    }
+                    var first = true;
+                    comptime for field in s.fields {
+                        out.write_str(if first { " " } else { ", " });
+                        first = false;
+                        // Positional fields, of a tuple or a declared struct,
+                        // are named by their positions and shown without them.
+                        comptime if not is_digit(field.name.as_bytes()[0]) {
+                            out.write_str(field.name);
+                            out.write_str(": ");
+                        }
+                        debug_value(out, &@field(x, field));
+                    }
+                    comptime if s.hidden > 0 {
+                        out.write_str(if first { " .." } else { ", .." });
+                        first = false;
+                    }
+                    out.write_str(if first { "}" } else { " }" });
+                }
+            },
+            TypeInfo { union_type: u } => {
+                comptime match u.kind {
+                    UnionKind::Named => {
+                        out.write_str(@typename(T));
+                        out.write_str(" { ");
+                    }
+                    UnionKind::Anonymous => out.write_str(".{ "),
+                }
+                var shown = false;
+                comptime for field in u.fields {
+                    if @tagname(x) == field.name {
+                        shown = true;
+                        out.write_str(field.name);
+                        comptime match @typeinfo(field.ty) {
+                            TypeInfo { primitive: Primitive::Void } => {}
+                            _ => {
+                                // A payload is never borrowed (section 10.6),
+                                // so it is taken from a copy of the union, held
+                                // by value. The copy is only read, and nothing
+                                // runs when it goes, so a `Move` payload is
+                                // shown too.
+                                let copy = read(x);
+                                let payload = @field(copy, field)!;
+                                out.write_str(": ");
+                                debug_value(out, &payload);
+                            }
+                        }
+                    }
+                }
+                if not shown {
+                    out.write_str("..");
+                }
+                out.write_str(" }");
+            }
+            TypeInfo { enum_type: _ } => {
+                out.write_str(@typename(T));
+                out.write_str("::");
+                out.write_str(@tagname(x));
+            }
+            _ => debug_value(out, x),
+        }
     }
 }

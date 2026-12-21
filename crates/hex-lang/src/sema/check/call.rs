@@ -239,7 +239,7 @@ impl Checker<'_> {
     /// Gives the value argument `var`, still a variable, the value of
     /// `written`, an argument of a comptime parameter of type `ty`. A
     /// number is lowered as a value in a type is (`scalar_arg`); any other
-    /// value, such as a `&str` or a `&TypeInfo`, is computed on its own
+    /// value, such as a `&str` or a `TypeInfo`, is computed on its own
     /// (`comptime_arg`), for each instance when it depends on generic
     /// parameters.
     fn bind_comptime(&mut self, var: PolyId, written: ExprId, ty: TyId) {
@@ -669,7 +669,7 @@ impl Checker<'_> {
             return self.fail(expr, SemaErrorKind::UnknownBuiltin { name: text });
         };
         if let Some(which) = self.db.fn_sig(def).attrs.special {
-            return self.special(expr, def, which, args);
+            return self.special(expr, def, which, args, hint);
         }
         let span = self.span(expr);
         let (ty, callee) = self.instantiate_fn(def, span, None, &[]);

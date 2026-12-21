@@ -1,0 +1,14 @@
+//# case: typeid gives the id of the concrete type
+//# expect: output
+//> true true false
+struct P { a: int, b: int }
+trait K { fn k(x: &Self); }
+impl K for P { fn k(x: &Self) {} }
+impl K for int { fn k(x: &Self) {} }
+pub fn main() {
+    let p = P { a: 1, b: 2 };
+    var n = 3;
+    let o: &any(K) = &p;
+    let m: &mut any(K) = &mut n;
+    @println("{o.typeid() == @typeid(P)} {m.typeid() == @typeid(int)} {o.typeid() == @typeid(int)}");
+}

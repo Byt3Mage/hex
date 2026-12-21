@@ -552,17 +552,4 @@ fn every_operand_is_walked() {
     assert_eq!(super::types::rvalue_instances(&repeat), [h]);
     let call = Rvalue::Call(Callee::Value(Operand::Const(Const::Fn(g))), Box::new([]));
     assert_eq!(super::types::rvalue_instances(&call), [g]);
-    let info = Const::TypeInfo {
-        ty: union_ty,
-        viewer: crate::reflect::Viewer::Everywhere,
-    };
-    let wrapped = Rvalue::Variant {
-        ty: union_ty,
-        index: 0,
-        payload: Operand::Const(info),
-    };
-    assert_eq!(
-        super::types::reflected_in(&wrapped),
-        [(union_ty, crate::reflect::Viewer::Everywhere)]
-    );
 }

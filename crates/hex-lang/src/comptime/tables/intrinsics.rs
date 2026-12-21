@@ -37,7 +37,7 @@ pub fn run(which: Intrinsic) -> Option<Run> {
     let run: Run = match which {
         Intrinsic::Alloc => misc::alloc,
         Intrinsic::Copy => misc::copy,
-        Intrinsic::AnyTypeInfo => misc::any_type_info,
+        Intrinsic::AnyTypeId => misc::any_typeid,
         Intrinsic::AnyRef => misc::any_cast,
         Intrinsic::AnyMut => misc::any_cast,
         Intrinsic::Same => misc::same_place,
@@ -49,6 +49,8 @@ pub fn run(which: Intrinsic) -> Option<Run> {
         | Intrinsic::WrappingMul
         | Intrinsic::WrappingNeg
         | Intrinsic::TypeInfo
+        | Intrinsic::Layout
+        | Intrinsic::TypeId
         | Intrinsic::TypeName
         | Intrinsic::SizeOf
         | Intrinsic::AlignOf

@@ -32,9 +32,13 @@ fn f(a: [str; 1]) {}
 pub fn main() {}
 
 //# case: @sizeof of an unsized type is an error
-//# expect: error 1:25 `str` has no size; `@sizeof` and `@alignof` take a type that can be held by value
+//# expect: error 1:25 `str` has no size; `@sizeof`, `@alignof` and `@layout` take a type that can be held by value
 pub fn main() { let n = @sizeof(str); }
 
 //# case: @alignof of an unsized type is an error
-//# expect: error 1:25 `[i64]` has no size; `@sizeof` and `@alignof`
+//# expect: error 1:25 `[i64]` has no size; `@sizeof`, `@alignof` and `@layout`
 pub fn main() { let n = @alignof([int]); }
+
+//# case: @layout of an unsized type is an error
+//# expect: error 1:25 `[u8]` has no size; `@sizeof`, `@alignof` and `@layout`
+pub fn main() { let l = @layout([u8]); }

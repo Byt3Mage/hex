@@ -1,15 +1,19 @@
 //! The builtins the checker types itself (see `tables::builtins`):
-//! `@field`, `@typeof`, `@tag` and `@tagname`.
+//! `@field`, `@typeof`, `@tag`, `@tagname`, `@offsetof` and `@construct`.
 
 use super::Checker;
 use crate::{
+    comptime::statics::StaticId,
+    diagnostics::Reported,
+    layout::LayoutKind,
+    reflect::FieldValue,
     resolve::{DefId, DefKind, Res},
     sema::{
         errors::SemaErrorKind,
         items::AdtKind,
         tables::builtins::Special,
-        thir::{TExprId, TExprKind},
-        ty::{Prim, TyId, TyKind},
+        thir::{FieldInit as TFieldInit, TExprId, TExprKind, TStmt},
+        ty::{Field, TyId, TyKind},
     },
     syntax::{
         ast::*,
@@ -19,70 +23,415 @@ use crate::{
 
 impl Checker<'_> {
     /// `@name(args)` for the special builtin `which`, declared in `core`
-    /// as `def`.
-    pub(super) fn special(&mut self, expr: ExprId, def: DefId, which: Special, args: &[ExprId]) -> TExprId {
+    /// as `def`, where a value of type `hint` is expected.
+    pub(super) fn special(
+        &mut self,
+        expr: ExprId,
+        def: DefId,
+        which: Special,
+        args: &[ExprId],
+        hint: Option<TyId>,
+    ) -> TExprId {
         match which {
-            Special::Field => self.field_builtin(expr, args),
+            Special::Field => self.field_builtin(expr, args, hint),
             Special::TypeOf => self.typeof_value(expr, args),
             Special::Tag | Special::TagName => self.tag(expr, def, which, args),
+            Special::OffsetOf => self.offsetof(expr, def, args),
+            Special::Construct => self.construct(expr, args),
         }
     }
 
-    /// `@field(x, name)`: the field of `x` named by `name`, a `&str`
-    /// computed at compile time, read as `x.name` reads it.
-    fn field_builtin(&mut self, expr: ExprId, args: &[ExprId]) -> TExprId {
-        let &[base, name] = args else {
+    /// `@offsetof(T, f)`: the byte offset of the field `f` of the struct or
+    /// union `T` names, where `f` is a `Field` computed at compile time
+    /// (`described_field`). A union's variants all start at its payload.
+    /// One that depends on generic parameters is checked again for each
+    /// instance, once `T` and `f` are known.
+    fn offsetof(&mut self, expr: ExprId, def: DefId, args: &[ExprId]) -> TExprId {
+        let ret = self.db.fn_sig(def).ret;
+        let &[ty_arg, field] = args else {
             self.check_args_loosely(args);
             return self.fail(
                 expr,
-                SemaErrorKind::SpecialArgs {
-                    name: "field",
-                    expected: "a value and a field name",
-                },
+                SemaErrorKind::SpecialArgs { name: "offsetof", expected: "a type and a `Field`" },
             );
         };
-        let base = self.expr(base, None);
-        let base_ty = self.ty_of(base);
         let span = self.span(expr);
-        let str_ty = self.prim(Prim::Str);
-        let str_ref = self.intern(TyKind::Ref { mutable: false, to: str_ty });
-        let key = match self.comptime_key(name, Some(str_ref)) {
+        let ty = self.lower_ty(ty_arg);
+        let field_ty = crate::reflect::field_ty(self.db);
+        let key = match self.comptime_key(field, Some(field_ty)) {
             Ok(value) => value,
             Err(reported) => return self.error_node(span, reported),
         };
-        let _typed = match self.comptime_typed(key) {
-            Ok(value) => value,
-            Err(reported) => return self.error_node(span, reported),
-        };
-        if self.depends(key) {
-            return self.fail(name, SemaErrorKind::GenericFieldName);
+        if let Err(reported) = self.comptime_typed(key) {
+            return self.error_node(span, reported);
+        }
+        if self.depends(key) || (self.inst.is_none() && self.db.types.mentions_params(ty)) {
+            return self.deferred(expr, ret);
+        }
+        if let TyKind::Error(reported) = self.kind(ty) {
+            return self.error_node(span, reported);
         }
         let value = match self.compute(key) {
             Ok(value) => value,
             Err(reported) => return self.error_node(span, reported),
         };
-        // The name is checked as a `&str`, whose value holds text.
-        let Some(text) = self.db.statics.get(value).clone().text(self.db) else {
-            let reported = self.internal(span, "a `&str` computed at compile time holds no text");
+        let (index, _, _) = match self.described_field(expr, field, ty, value) {
+            Ok(found) => found,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        let layout = self.db.layout(ty);
+        let offset = match &layout.kind {
+            LayoutKind::Fields(offsets) => offsets.get(index as usize).copied(),
+            LayoutKind::Union(union) => Some(union.payload),
+            LayoutKind::Zero => Some(0),
+            _ => None,
+        };
+        let Some(offset) = offset else {
+            let reported = self.internal(span, "a field of a struct or union is not in its layout");
             return self.error_node(span, reported);
         };
-        // A tuple's fields are named by their positions, as reflection names
-        // them.
-        let span_of_name = self.span(name);
-        let field = match text.parse::<u32>() {
-            Ok(index) => FieldName::Index { index, span: span_of_name },
-            Err(_) => FieldName::Named(Ident {
-                name: self.db.interner.intern(&text),
-                span: span_of_name,
-            }),
+        self.int_node(offset, ret, span)
+    }
+
+    /// `@field(x, f)`: the field of `x` that the `Field` `f`, computed at
+    /// compile time, names (`described_field`), read as `x.name` reads it:
+    /// through references, as a place, and as an optional for a union
+    /// field. One whose `Field` depends on generic parameters, or that
+    /// uses a `Field` from a description on a value whose type does, is
+    /// checked again for each instance, once both are known. Meanwhile it
+    /// has the field's type when the `Field` is known, and otherwise the
+    /// type expected here, which inference may still decide.
+    fn field_builtin(&mut self, expr: ExprId, args: &[ExprId], hint: Option<TyId>) -> TExprId {
+        let &[base, field] = args else {
+            self.check_args_loosely(args);
+            return self.fail(
+                expr,
+                SemaErrorKind::SpecialArgs { name: "field", expected: "a value and a `Field`" },
+            );
+        };
+        let base = self.expr(base, None);
+        let base_ty = self.ty_of(base);
+        let span = self.span(expr);
+        let field_ty = crate::reflect::field_ty(self.db);
+        let key = match self.comptime_key(field, Some(field_ty)) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        if let Err(reported) = self.comptime_typed(key) {
+            return self.error_node(span, reported);
+        }
+        if self.depends(key) {
+            let ty = hint.unwrap_or_else(|| self.fresh());
+            return self.deferred(expr, ty);
+        }
+        let value = match self.compute(key) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
         };
         let (ty, derefs) = self.strip_refs(base_ty);
-        let (index, field_ty, union) = match self.field_of(expr, ty, field) {
+        let resolved = self.resolved(ty);
+        if self.inst.is_none() && self.db.types.mentions_params(resolved) {
+            let listed = self.db.statics.get(value).clone();
+            let owned = crate::reflect::field_value(self.db, &listed)
+                .and_then(|field| Some((field.owner?, usize::try_from(field.index).ok()?)));
+            if let Some((owner, index)) = owned {
+                let found = match self.layout(span, owner) {
+                    Ok(layout) => layout.fields.get(index).map(|&(_, field_ty)| match layout.union {
+                        true => self.intern(TyKind::Optional(field_ty)),
+                        false => field_ty,
+                    }),
+                    Err(reported) => return self.error_node(span, reported),
+                };
+                if let Some(found) = found {
+                    return self.deferred(expr, found);
+                }
+            }
+        }
+        let (index, field_ty, union) = match self.described_field(expr, field, ty, value) {
             Ok(found) => found,
             Err(reported) => return self.error_node(span, reported),
         };
         let base = self.derefs(base, derefs);
         self.field_node(expr, base, index, field_ty, union, derefs)
+    }
+
+    /// `@construct(T, fields, values)`: a value of the struct or union `T`
+    /// built field by field. `fields`, a `&[Field]` computed at compile
+    /// time, names each field of a struct exactly once, in any order, or
+    /// one variant of a union (`described_field`); `values`, a tuple, gives
+    /// the value of the field at the same position, converted to its type.
+    /// Written as a tuple literal, its elements are checked against those
+    /// types and run in order, as a struct literal's fields do; any other
+    /// tuple is computed once into a local, and its elements read from
+    /// there. One that depends on generic parameters is checked again for
+    /// each instance.
+    fn construct(&mut self, expr: ExprId, args: &[ExprId]) -> TExprId {
+        let &[ty_arg, fields, values] = args else {
+            self.check_args_loosely(args);
+            return self.fail(
+                expr,
+                SemaErrorKind::SpecialArgs {
+                    name: "construct",
+                    expected: "a type, a `&[Field]` and a tuple of values",
+                },
+            );
+        };
+        let span = self.span(expr);
+        let ty = self.lower_ty(ty_arg);
+        let field_ty = crate::reflect::field_ty(self.db);
+        let slice = self.intern(TyKind::Slice(field_ty));
+        let fields_ty = self.intern(TyKind::Ref { mutable: false, to: slice });
+        let key = match self.comptime_key(fields, Some(fields_ty)) {
+            Ok(value) => value,
+            Err(reported) => {
+                self.check_args_loosely(&[values]);
+                return self.error_node(span, reported);
+            }
+        };
+        if let Err(reported) = self.comptime_typed(key) {
+            self.check_args_loosely(&[values]);
+            return self.error_node(span, reported);
+        }
+        if self.depends(key) || (self.inst.is_none() && self.db.types.mentions_params(ty)) {
+            return self.deferred(expr, ty);
+        }
+        let resolved = self.resolved(ty);
+        if let TyKind::Error(reported) = self.kind(resolved) {
+            self.check_args_loosely(&[values]);
+            return self.error_node(span, reported);
+        }
+        // Only a library's Rust code makes a resource (spec 12.3).
+        if crate::sema::items::is_resource(self.db, resolved) {
+            self.check_args_loosely(&[values]);
+            let name = self.show(resolved);
+            return self.fail(expr, SemaErrorKind::ResourceLiteral { name });
+        }
+        let layout = match self.layout(span, resolved) {
+            Ok(layout) => layout,
+            Err(reported) => {
+                self.check_args_loosely(&[values]);
+                return self.error_node(span, reported);
+            }
+        };
+        let value = match self.compute(key) {
+            Ok(value) => value,
+            Err(reported) => {
+                self.check_args_loosely(&[values]);
+                return self.error_node(span, reported);
+            }
+        };
+        let listed = self.db.statics.get(value).clone();
+        let Some(listed) = crate::reflect::field_values(self.db, &listed) else {
+            self.check_args_loosely(&[values]);
+            let reported = self.internal(span, "a `&[Field]` computed at compile time holds no fields");
+            return self.error_node(span, reported);
+        };
+        // Each listed field, found in `T`, in the order listed.
+        let mut targets: Vec<(u32, TyId)> = Vec::with_capacity(listed.len());
+        let mut failed = None;
+        for field in listed {
+            match self.listed_field(expr, fields, resolved, field) {
+                Ok((index, field_ty, _)) => {
+                    if targets.iter().any(|&(seen, _)| seen == index) {
+                        let name = self.show_field(&layout, index);
+                        failed = Some(self.reject(fields, SemaErrorKind::Duplicate { name }));
+                    }
+                    targets.push((index, field_ty));
+                }
+                Err(reported) => failed = Some(reported),
+            }
+        }
+        let expected = match layout.union {
+            true => 1,
+            false => layout.fields.len(),
+        };
+        if failed.is_none() && targets.len() != expected {
+            let kind = match layout.union {
+                true => SemaErrorKind::UnionNeedsOneField,
+                false => {
+                    let missing: Vec<String> = (0..layout.fields.len() as u32)
+                        .filter(|index| !targets.iter().any(|&(seen, _)| seen == *index))
+                        .map(|index| self.show_field(&layout, index))
+                        .collect();
+                    SemaErrorKind::ConstructMissing { missing: missing.join("`, `") }
+                }
+            };
+            failed = Some(self.reject(fields, kind));
+        }
+        if let Some(reported) = failed {
+            self.check_args_loosely(&[values]);
+            return self.error_node(span, reported);
+        }
+        let (stmts, inits) = match self.construct_values(values, &targets) {
+            Ok(found) => found,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        let kind = match layout.union {
+            true => TExprKind::UnionVariant {
+                index: inits[0].index,
+                payload: Some(inits[0].value),
+            },
+            false => TExprKind::Struct { fields: self.list(&inits) },
+        };
+        let built = self.node_at(expr, kind, resolved);
+        match stmts.is_empty() {
+            true => built,
+            false => self.block_node(&stmts, built),
+        }
+    }
+
+    /// The values of `@construct`, one for each of `targets` (a field's
+    /// position and type), with the statements that run first: none for a
+    /// tuple literal, whose elements are checked in place, and the `let`
+    /// of a local holding any other tuple.
+    fn construct_values(
+        &mut self,
+        values: ExprId,
+        targets: &[(u32, TyId)],
+    ) -> Result<(Vec<TStmt>, Vec<TFieldInit>), Reported> {
+        let ast = self.ast();
+        if let ExprKind::StructLit { ty: None, fields } = &ast.ast[values].kind {
+            let inits = ast.ast.list(*fields);
+            if inits.iter().all(|init| matches!(init, FieldInit::Positional(_))) {
+                if inits.len() != targets.len() {
+                    self.check_args_loosely(&[values]);
+                    let kind = SemaErrorKind::ConstructValues { fields: targets.len(), values: inits.len() };
+                    return Err(self.reject(values, kind));
+                }
+                let mut out = Vec::with_capacity(inits.len());
+                for (init, &(index, field_ty)) in inits.iter().zip(targets) {
+                    let FieldInit::Positional(value) = *init else { continue };
+                    let value = self.check_expr(value, field_ty);
+                    out.push(TFieldInit { index, value });
+                }
+                return Ok((Vec::new(), out));
+            }
+        }
+        let node = self.expr(values, None);
+        let node_ty = self.ty_of(node);
+        let elems: Option<Vec<TyId>> = match self.known_kind(node_ty) {
+            TyKind::Record { union: false, fields } => {
+                let fields = self.db.types.list(fields).to_vec();
+                fields
+                    .iter()
+                    .enumerate()
+                    .all(|(index, (field, _))| *field == Field::Index(index as u32))
+                    .then(|| fields.iter().map(|&(_, ty)| ty).collect())
+            }
+            TyKind::Error(reported) => return Err(reported),
+            _ => None,
+        };
+        let Some(elems) = elems else {
+            let found = self.show(node_ty);
+            return Err(self.reject(values, SemaErrorKind::ConstructNotTuple { found }));
+        };
+        if elems.len() != targets.len() {
+            let kind = SemaErrorKind::ConstructValues { fields: targets.len(), values: elems.len() };
+            return Err(self.reject(values, kind));
+        }
+        let span = self.span(values);
+        let (stmt, local) = self.bind_temp(node);
+        let mut out = Vec::with_capacity(elems.len());
+        for (position, (&elem, &(index, field_ty))) in elems.iter().zip(targets).enumerate() {
+            let read = self.local_node(local, span);
+            let part = self.node(TExprKind::Field { base: read, index: position as u32 }, elem, span);
+            let value = self.coerce_to(part, field_ty);
+            out.push(TFieldInit { index, value });
+        }
+        Ok((vec![stmt], out))
+    }
+
+    /// The name field `index` of a struct or union literal's `layout` is
+    /// shown by.
+    fn show_field(&mut self, layout: &super::construct::Layout, index: u32) -> String {
+        match layout.fields.get(index as usize) {
+            Some((Field::Named(name), _)) => self.db.name(*name).to_string(),
+            _ => index.to_string(),
+        }
+    }
+
+    /// The field of `ty`, which has no references in front, that the
+    /// `Field` computed as `value` for the argument `at` names: its
+    /// position and type, and whether `ty` is a union (spec 7.8.7).
+    fn described_field(
+        &mut self,
+        expr: ExprId,
+        at: ExprId,
+        ty: TyId,
+        value: StaticId,
+    ) -> Result<(u32, TyId, bool), Reported> {
+        let span = self.span(at);
+        let value = self.db.statics.get(value).clone();
+        match crate::reflect::field_value(self.db, &value) {
+            Some(field) => self.listed_field(expr, at, ty, field),
+            None => Err(self.internal(span, "a `Field` computed at compile time holds no field")),
+        }
+    }
+
+    /// `described_field` for a `Field` already read. One taken from a
+    /// description reaches the field it was taken from, whatever its
+    /// visibility, but only on the type it belongs to, and only while its
+    /// name and type are still that field's. One made by `Field::def`
+    /// names a field as `x.name` does, visibility included, and must give
+    /// that field's type.
+    fn listed_field(
+        &mut self,
+        expr: ExprId,
+        at: ExprId,
+        ty: TyId,
+        field: FieldValue,
+    ) -> Result<(u32, TyId, bool), Reported> {
+        let span = self.span(at);
+        let ty = self.resolved(ty);
+        if let TyKind::Error(reported) = self.kind(ty) {
+            return Err(reported);
+        }
+        let Some(owner) = field.owner else {
+            let name = match field.name.parse::<u32>() {
+                Ok(index) => FieldName::Index { index, span },
+                Err(_) => FieldName::Named(Ident { name: self.db.interner.intern(&field.name), span }),
+            };
+            let (index, found, union) = self.field_of(expr, ty, name)?;
+            let found = self.resolved(found);
+            if found != field.ty {
+                let kind = SemaErrorKind::FieldTypeMismatch {
+                    name: field.name,
+                    given: self.show(field.ty),
+                    found: self.show(found),
+                };
+                return Err(self.reject(at, kind));
+            }
+            return Ok((index, found, union));
+        };
+        if owner != ty {
+            let kind = SemaErrorKind::FieldOfOtherType {
+                name: field.name,
+                owner: self.show(owner),
+                ty: self.show(ty),
+            };
+            return Err(self.reject(at, kind));
+        }
+        let layout = self.layout(span, ty)?;
+        let declared = usize::try_from(field.index).ok().and_then(|index| {
+            layout
+                .fields
+                .get(index)
+                .map(|&(name, field_ty)| (index, name, field_ty))
+        });
+        let unchanged = declared.filter(|&(_, name, field_ty)| {
+            let name = match name {
+                Field::Named(name) => self.db.name(name).to_string(),
+                Field::Index(index) => index.to_string(),
+            };
+            (name == field.name) && (field_ty == field.ty)
+        });
+        match unchanged {
+            Some((index, _, field_ty)) => Ok((index as u32, field_ty, layout.union)),
+            None => {
+                let kind = SemaErrorKind::ChangedField { name: field.name, ty: self.show(ty) };
+                Err(self.reject(at, kind))
+            }
+        }
     }
 
     /// `@typeof(e)` used as a value: a type, which only code that runs at

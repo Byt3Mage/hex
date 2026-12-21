@@ -17,7 +17,6 @@ use super::{
 };
 use crate::{
     mir::tables::intrinsic_ops::same_words,
-    reflect::Viewer,
     sema::tables::traps::Trap,
     sema::{
         tables::intrinsics::{self, Intrinsic},
@@ -82,11 +81,11 @@ pub(super) fn alloc(machine: &mut Machine, call: Call) -> Out {
     Ok(at.0.to_le_bytes().to_vec())
 }
 
-/// `x.type_info()` on an `&any`: the description its vtable points at.
-pub(super) fn any_type_info(machine: &mut Machine, call: Call) -> Out {
+/// `x.typeid()` on an `&any`: the `TypeId` of the type its vtable is for.
+pub(super) fn any_typeid(machine: &mut Machine, call: Call) -> Out {
     let vtable = Address(machine.arg_word(&call, 0, 8)?);
     let (ty, _, _) = machine.vtable_at(vtable)?;
-    Ok(machine.type_info(ty, Viewer::Everywhere)?.0.to_le_bytes().to_vec())
+    Ok(machine.type_id(ty)?.to_le_bytes().to_vec())
 }
 
 /// `any_ref<T>(x)` and `any_mut<T>(x)`: the data address when the value's

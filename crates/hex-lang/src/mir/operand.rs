@@ -6,7 +6,7 @@
 //! after it was moved.
 
 use super::{instance::InstanceId, place::Place};
-use crate::{comptime::statics::StaticId, reflect::Viewer, sema::ty::TyId, syntax::symbol::Symbol};
+use crate::{comptime::statics::StaticId, resolve::DefId, sema::ty::TyId, syntax::symbol::Symbol};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Operand {
@@ -28,9 +28,14 @@ pub enum Const {
     Str(Symbol),
     /// A function as a value of `fn` type.
     Fn(InstanceId),
-    /// A `&TypeInfo` to the description of `ty` that `viewer` sees, in
-    /// static data (see `reflect`).
-    TypeInfo { ty: TyId, viewer: Viewer },
+    /// The `TypeInfo` describing `ty` as `@typeinfo` written in `module`
+    /// gives it (see `reflect`), which exists only at compile time.
+    TypeInfo { ty: TyId, module: DefId },
+    /// The `Layout` of `ty` (see `reflect::layout`).
+    Layout(TyId),
+    /// The `TypeId` of `ty`: the hash of its canonical name
+    /// (`codegen::hash::type_id`).
+    TypeId(TyId),
     /// The type `ty` as a value of type `type`, which exists only at compile
     /// time.
     Type(TyId),

@@ -56,15 +56,6 @@ pub enum SemaErrorKind {
         "`{name}` uses itself with ever larger arguments from here: it is nested in itself more than {limit} times, past hex's limit"
     )]
     EndlessInstanceChain { name: String, limit: usize },
-    #[error("the description of `{ty}` reaches types nested more than {limit} levels deeper than it, past hex's limit")]
-    DescriptionTooDeep { ty: String, limit: usize },
-    #[error("the description of `{ty}` reaches a chain of more than {limit} types, past hex's limit")]
-    DescriptionTooLong { ty: String, limit: usize },
-    /// Past `layout::MAX_SIZE`, which is 2^63 - 1.
-    #[error(
-        "the description of `{ty}` reaches `{part}`, a value of which takes more than 2^63 - 1 bytes, past hex's limit"
-    )]
-    DescriptionTooLarge { ty: String, part: String },
 
     // Attributes and bodies.
     #[error("unknown attribute `{name}` on {what}")]
@@ -147,13 +138,17 @@ pub enum SemaErrorKind {
         "`{what}` is a type computed from generic parameters, known only for each instance; write it inside a `comptime if`, `comptime for` or `comptime match` over them"
     )]
     GenericComputedType { what: String },
+    #[error(
+        "a value of `{ty}` exists only at compile time, so run-time code cannot hold one; read the parts it needs inside `comptime` code"
+    )]
+    ComptimeOnlyAtRunTime { ty: String },
     #[error("`{what}` is known only at run time, but this is computed at compile time")]
     RunTimeInComptime { what: String },
     #[error("`{ty}` has no size, so it cannot be held by value; put it behind a reference, as `&{ty}`")]
     Unsized { ty: String },
     #[error("`{ty}` holds `{part}` by value, which has no size; put it behind a reference")]
     HoldsUnsized { ty: String, part: String },
-    #[error("`{ty}` has no size; `@sizeof` and `@alignof` take a type that can be held by value")]
+    #[error("`{ty}` has no size; `@sizeof`, `@alignof` and `@layout` take a type that can be held by value")]
     NoSize { ty: String },
     /// Past `layout::MAX_SIZE`, which is 2^63 - 1.
     #[error("a value of `{ty}` takes more than 2^63 - 1 bytes, past hex's limit")]
@@ -324,10 +319,20 @@ pub enum SemaErrorKind {
     ComptimeMatchVar,
     #[error("`comptime for` iterates arrays, slices and integer ranges, not `{ty}`")]
     ComptimeNotIterable { ty: String },
+    #[error("the `Field` `{name}` belongs to `{owner}`, not `{ty}`")]
+    FieldOfOtherType { name: String, owner: String, ty: String },
     #[error(
-        "this field name depends on generic parameters, so it is not known here; use it inside a `comptime for` or `comptime if` that depends on them"
+        "this `Field` was changed after it was taken from a description of `{ty}`, so it no longer names a field there; make one with `Field::def` to name a field by name"
     )]
-    GenericFieldName,
+    ChangedField { name: String, ty: String },
+    #[error("this `Field` gives `{name}` the type `{given}`, but that field is `{found}`")]
+    FieldTypeMismatch { name: String, given: String, found: String },
+    #[error("`@construct` needs every field of a struct once, but `{missing}` is not listed")]
+    ConstructMissing { missing: String },
+    #[error("`@construct` lists {fields} fields but is given {values} values")]
+    ConstructValues { fields: usize, values: usize },
+    #[error("`@construct` takes its values as a tuple, not `{found}`")]
+    ConstructNotTuple { found: String },
     #[error("`@typeof` can only be used inside a body")]
     TypeOfOutsideBody,
     #[error("`@{name}` takes {expected}")]

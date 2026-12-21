@@ -88,6 +88,8 @@ impl Checker<'_> {
                 }
                 TExprKind::UnionField { .. } => Place::Payload,
                 TExprKind::Const(_) | TExprKind::AssocConst(_) | TExprKind::Static(_) => Place::Static,
+                // Checked again for each instance, where what it is decides.
+                TExprKind::Deferred(_) => Place::Mutable,
                 _ => Place::Temporary,
             }
         })

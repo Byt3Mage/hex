@@ -252,7 +252,7 @@ fn methods_and_generics() {
         ),
         (
             "fn f(): int { @sizeof(any) }",
-            "`any` has no size; `@sizeof` and `@alignof` take a type that can be held by value".to_string(),
+            "`any` has no size; `@sizeof`, `@alignof` and `@layout` take a type that can be held by value".to_string(),
         ),
     ] {
         assert_eq!(errors(src), [expected], "{src}");
@@ -260,7 +260,7 @@ fn methods_and_generics() {
     assert_eq!(
         errors("fn g<T>(): int { @sizeof(T) } fn f(): int { g<str>() }"),
         [
-            "`str` has no size; `@sizeof` and `@alignof` take a type that can be held by value",
+            "`str` has no size; `@sizeof`, `@alignof` and `@layout` take a type that can be held by value",
             "`g<str>` is used here; the errors in it are reported where they are"
         ]
     );

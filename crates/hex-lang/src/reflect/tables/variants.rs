@@ -6,7 +6,8 @@
 //! 1. Add it to `TypeInfo` in `core/reflect.hxl`, with its payload type.
 //! 2. Add a case to `Kind`, to `KINDS`, and to `Kind::name` and
 //!    `Kind::payload`: `Payload::Record` names the core struct filled from
-//!    `facts`, `Payload::Void` is `void`.
+//!    `facts`, `Payload::Type` is the one type inside (`inner`), and
+//!    `Payload::Void` is `void`.
 //! 3. Return it from `variant_of` for the types it describes.
 //!
 //! `reflect::validate` compares all of this with the declarations when the
@@ -66,6 +67,9 @@ pub enum Payload {
     /// The core struct of this name, filled from `facts` for the whole
     /// type.
     Record(&'static str),
+    /// The one type inside a slice, an optional or a raw pointer, as a
+    /// `type` value (`inner`).
+    Type,
     /// `void`.
     Void,
 }
@@ -97,7 +101,7 @@ impl Kind {
             Kind::Union => Payload::Record("UnionInfo"),
             Kind::Enum => Payload::Record("EnumInfo"),
             Kind::Array => Payload::Record("ArrayInfo"),
-            Kind::Slice | Kind::Optional | Kind::Raw => Payload::Record("ElemInfo"),
+            Kind::Slice | Kind::Optional | Kind::Raw => Payload::Type,
             Kind::Ref => Payload::Record("RefInfo"),
             Kind::Fn => Payload::Record("FnInfo"),
             Kind::Any => Payload::Record("AnyInfo"),
@@ -148,4 +152,13 @@ pub fn variant_of(db: &mut Db, ty: TyId) -> Option<Kind> {
 pub fn primitive(db: &mut Db, ty: TyId) -> Option<&'static str> {
     let TyKind::Prim(prim) = db.types.kind(ty) else { return None };
     PRIMITIVES.iter().find(|(p, _)| *p == prim).map(|(_, name)| *name)
+}
+
+/// The one type inside a slice, an optional or a raw pointer, which
+/// `Payload::Type` gives; `None` for any other type.
+pub fn inner(db: &mut Db, ty: TyId) -> Option<TyId> {
+    match db.types.kind(ty) {
+        TyKind::Slice(elem) | TyKind::Optional(elem) | TyKind::Raw(elem) => Some(elem),
+        _ => None,
+    }
 }

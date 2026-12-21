@@ -38,10 +38,10 @@
 //! `any(..)` exist behind references. Every caller asks only for such a
 //! type: MIR, the interpreter and the back ends take their types from
 //! bodies `mir::verify` passed, which checks that each local's type is
-//! concrete and sized; sema's `@sizeof` and `@alignof` refuse an unsized
-//! type first; reflection asks only of concrete, sized types. A request
-//! for any other type is a compiler bug, kept as an internal error that
-//! stops the compile (`refused`).
+//! concrete and sized; sema's `@sizeof`, `@alignof` and `@layout`
+//! refuse an unsized type first; reflection asks only of concrete, sized
+//! types. A request for any other type is a compiler bug, kept as an
+//! internal error that stops the compile (`refused`).
 //!
 //! `shape` turns layouts into the collector's object shapes.
 

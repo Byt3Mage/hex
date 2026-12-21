@@ -98,12 +98,13 @@ pub fn alloc(f: &mut FnGen, args: &[Operand], dst: &Loc) -> Emit {
     f.operand_to(arg(args, 0)?, &Loc::mem(ty, ptr, 0, Area::Fresh))
 }
 
-pub fn any_type_info(f: &mut FnGen, args: &[Operand], dst: &Loc) -> Emit {
-    // The bare `any` carries one vtable, and every vtable starts with the
-    // header.
+/// `x.typeid()` on an `&any`: the type id in the first word of its vtable's
+/// header. The bare `any` carries one vtable, and every vtable starts with
+/// the header.
+pub fn any_typeid(f: &mut FnGen, args: &[Operand], dst: &Loc) -> Emit {
     let object = f.value_regs(args, 0)?;
     let reg = f.dst_reg(dst)?;
-    f.load_word(reg, object + 1, crate::mir::vtable::INFO_OFFSET);
+    f.load_word(reg, object + 1, 0);
     Ok(())
 }
 

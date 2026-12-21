@@ -38,7 +38,7 @@ impl Checker<'_> {
                 return self.type_as_value(expr);
             }
             let ast = self.ast();
-            match &ast.ast[expr].kind {
+            let node = match &ast.ast[expr].kind {
                 ExprKind::Lit(lit) => self.literal(expr, *lit, hint),
                 ExprKind::Name(_) => {
                     let node = self.name_value(expr, &[]);
@@ -119,8 +119,74 @@ impl Checker<'_> {
                     let reported = self.parse_error(expr);
                     self.error_node(span, reported)
                 }
-            }
+            };
+            self.at_compile_time(expr, node, hint)
         })
+    }
+
+    /// `node`, checked for `expr` in code that runs at run time, or `expr`
+    /// computed at compile time when the rules for comptime-only types ask
+    /// for it: a call with an argument or a result of comptime-only type
+    /// (spec 5.6.5), and a part of a compile-time value of comptime-only
+    /// type whose own type is not (5.6.4), such as `f.name` of a
+    /// `comptime for` item, or its tag. What is left of comptime-only type in run-time
+    /// code is refused once the body is lowered (`mir::mono`).
+    fn at_compile_time(&mut self, expr: ExprId, node: TExprId, hint: Option<TyId>) -> TExprId {
+        if self.comptime || (self.unevaluated > 0) {
+            return node;
+        }
+        let ty = self.resolved(self.out[node].ty);
+        let computed = match self.out[node].kind {
+            TExprKind::Call { args, .. } => {
+                let args = self.out.list(args).to_vec();
+                self.comptime_only(ty) || args.into_iter().any(|arg| self.comptime_only(self.out[arg].ty))
+            }
+            TExprKind::Field { base, .. }
+            | TExprKind::UnionField { base, .. }
+            | TExprKind::Index { base, .. }
+            | TExprKind::Unwrap(base)
+            | TExprKind::Present(base)
+            | TExprKind::Deref(base)
+            | TExprKind::Tag(base)
+            | TExprKind::TagName(base)
+            | TExprKind::IsVariant { value: base, .. } => {
+                !self.comptime_only(ty) && self.comptime_only(self.out[base].ty) && self.compile_time_root(base)
+            }
+            _ => false,
+        };
+        match computed {
+            true => self.comptime_value(expr, expr, hint),
+            false => node,
+        }
+    }
+
+    /// Whether `ty`, as far as inference knows it, is comptime-only.
+    fn comptime_only(&mut self, ty: TyId) -> bool {
+        let ty = self.resolved(ty);
+        crate::sema::items::comptime_only(self.db, ty)
+    }
+
+    /// Whether `node` is a compile-time value, or a part of one: a
+    /// `comptime for` item, a value computed on its own, a type, a comptime
+    /// parameter, or a constant.
+    fn compile_time_root(&self, mut node: TExprId) -> bool {
+        loop {
+            match self.out[node].kind {
+                TExprKind::Field { base, .. }
+                | TExprKind::UnionField { base, .. }
+                | TExprKind::Index { base, .. }
+                | TExprKind::Unwrap(base)
+                | TExprKind::Present(base)
+                | TExprKind::Deref(base) => node = base,
+                TExprKind::Static(_)
+                | TExprKind::Comptime(_)
+                | TExprKind::Type(_)
+                | TExprKind::ConstParam(_)
+                | TExprKind::Const(_)
+                | TExprKind::AssocConst(_) => return true,
+                _ => return false,
+            }
+        }
     }
 
     /// A type written where a value is needed: a value of type `type` in

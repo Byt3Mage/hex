@@ -3,7 +3,7 @@
 //> Bo has 70% health
 //>       3.142 0xff State { Idle }
 //> 5 items
-union State { Idle, Busy: int }
+union State { pub Idle, pub Busy: int }
 pub fn main() {
     let name = "Bo"; let hp = 7; let max = 10;
     @println("{name} has {(hp * 100) / max}% health");

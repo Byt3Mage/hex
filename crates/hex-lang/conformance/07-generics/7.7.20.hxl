@@ -1,0 +1,27 @@
+//# case: offsetof gives a field's offset, in generic code too
+//# expect: output
+//> 0 16 16 8
+struct S { a: u8, b: int, c: u16 }
+union U { x: int, y: bool }
+fn last<T>(): int {
+    var at = 0;
+    comptime for f in @typeinfo(T).struct_type!.fields { at = @offsetof(T, f); }
+    at
+}
+pub fn main() {
+    let a = @offsetof(S, @typeinfo(S).struct_type!.fields[0]);
+    let c = @offsetof(S, @typeinfo(S).struct_type!.fields[2]);
+    let y = @offsetof(U, @typeinfo(U).union_type!.fields[1]);
+    @println("{a} {c} {last<S>()} {y}");
+}
+
+//# case: a private field is reached through its owner's Field
+//# expect: output
+//> 8
+mod m { pub struct S { pub a: u8, b: int } pub fn hidden(): Field { comptime @typeinfo(S).struct_type!.fields[1] } }
+pub fn main() { @println("{@offsetof(m::S, m::hidden())}"); }
+
+//# case: a private field named by Field::def is refused
+//# expect: error 2:25 `b` is private
+mod m { pub struct S { pub a: u8, b: int } }
+pub fn main() { let n = @offsetof(m::S, Field::def("b", int)); }

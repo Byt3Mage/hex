@@ -133,18 +133,25 @@ impl Checker<'_> {
         }
     }
 
-    /// `ty`, the type of the name `at`, with an integer or float literal's
-    /// type not decided yet given its default, `int` or `float`, now: an
-    /// expression computed on its own needs the type at once.
+    /// `ty`, the type of the name `at`, with every integer or float
+    /// literal's type in it not decided yet given its default, `int` or
+    /// `float`, now: an expression computed on its own needs the type at
+    /// once. A literal's type may sit inside another, as a closure's
+    /// result does in `let n = 1; let c = || n;`.
     fn default_literal(&mut self, at: ExprId, ty: TyId) -> TyId {
-        let default = match self.kind(ty) {
-            TyKind::Var(_, VarKind::Int) => self.prim(Prim::I64),
-            TyKind::Var(_, VarKind::Float) => self.prim(Prim::F64),
-            _ => return ty,
-        };
+        let ty = self.resolved(ty);
+        let mut search = LiteralVars { types: &mut self.db.types, found: Vec::new() };
+        search.fold_ty(ty);
+        let found = search.found;
         let span = self.span(at);
-        self.unify(span, ty, default);
-        default
+        for (var, kind) in found {
+            let default = match kind {
+                VarKind::Float => self.prim(Prim::F64),
+                _ => self.prim(Prim::I64),
+            };
+            self.unify(span, var, default);
+        }
+        self.resolved(ty)
     }
 
     /// `ty` resolved, when inference knows all of it.
@@ -255,7 +262,7 @@ impl Checker<'_> {
 
     /// `comptime e` in code that runs at run time: `e` computed on its own,
     /// read like a constant.
-    fn comptime_value(&mut self, expr: ExprId, operand: ExprId, hint: Option<TyId>) -> TExprId {
+    pub(super) fn comptime_value(&mut self, expr: ExprId, operand: ExprId, hint: Option<TyId>) -> TExprId {
         let span = self.span(expr);
         let declared = hint.and_then(|hint| self.known(hint));
         let key = match self.comptime_key(operand, declared) {
@@ -286,7 +293,7 @@ impl Checker<'_> {
     /// parameters: checked again for each instance, with type `ty`. The
     /// node keeps the locals in scope that the region names, each once,
     /// for the move check of the generic body.
-    fn deferred(&mut self, expr: ExprId, ty: TyId) -> TExprId {
+    pub(super) fn deferred(&mut self, expr: ExprId, ty: TyId) -> TExprId {
         self.out.per_instance = true;
         let mut names = Vec::new();
         self.env_names(expr, false, &mut names);
@@ -643,5 +650,37 @@ impl Checker<'_> {
             }
         };
         self.node_at(expr, TExprKind::Is { ty, bounds }, bool_ty)
+    }
+}
+
+/// The types of integer and float literals not decided yet inside a
+/// resolved type, for `Checker::default_literal`.
+struct LiteralVars<'a> {
+    types: &'a mut crate::sema::ty::Types,
+    found: Vec<(TyId, VarKind)>,
+}
+
+impl Fold for LiteralVars<'_> {
+    fn types(&mut self) -> &mut crate::sema::ty::Types {
+        self.types
+    }
+
+    fn fold_ty(&mut self, ty: TyId) -> TyId {
+        if !self.types.has_vars(ty) {
+            return ty;
+        }
+        match self.types.kind(ty) {
+            TyKind::Var(_, kind @ (VarKind::Int | VarKind::Float)) => {
+                if !self.found.iter().any(|&(seen, _)| seen == ty) {
+                    self.found.push((ty, kind));
+                }
+                ty
+            }
+            TyKind::Var(..) => ty,
+            kind => {
+                let folded = crate::sema::ty::fold_kind(kind, self);
+                self.types.intern(folded)
+            }
+        }
     }
 }

@@ -1,0 +1,63 @@
+//# case: construct builds a struct from Fields and a tuple, in any order
+//# expect: output
+//> 3 true 9 false
+//> U { y: true }
+struct P { a: int, b: bool }
+union U { pub x: int, pub y: bool }
+pub fn main() {
+    let p = @construct(P, comptime @typeinfo(P).struct_type!.fields, .{ 3, true });
+    let vals = .{ false, 9 };
+    let q = @construct(P, &[Field::def("b", bool), Field::def("a", int)], vals);
+    let u = @construct(U, &[Field::def("y", bool)], .{ true });
+    @println("{p.a} {p.b} {q.a} {q.b}");
+    @println("{u:?}");
+}
+
+//# case: values run in order, as a struct literal's fields do
+//# expect: output
+//> ba
+//> 2 1
+struct P { a: int, b: int }
+fn note(s: &str, n: int): int { @print("{s}"); n }
+pub fn main() {
+    let p = @construct(P, &[Field::def("b", int), Field::def("a", int)], .{ note("b", 1), note("a", 2) });
+    @println("");
+    @println("{p.a} {p.b}");
+}
+
+//# case: private fields are reached through their owner's Fields
+//# expect: output
+//> 1 2
+mod m {
+    pub struct S { pub a: int, b: int }
+    pub fn fields(): &[Field] { comptime @typeinfo(S).struct_type!.fields }
+    pub fn b(s: &S): int { s.b }
+}
+pub fn main() { let s = @construct(m::S, comptime m::fields(), .{ 1, 2 }); @println("{s.a} {m::b(&s)}"); }
+
+//# case: in generic code it is checked for each instance
+//# expect: output
+//> 4 5
+struct P { a: int, b: int }
+fn make<T>(): T { @construct(T, comptime @typeinfo(T).struct_type!.fields, .{ 4, 5 }) }
+pub fn main() { let p = make<P>(); @println("{p.a} {p.b}"); }
+
+//# case: every field of a struct is listed
+//# expect: error 2:39 `@construct` needs every field of a struct once, but `b` is not listed
+struct P { a: int, b: int }
+pub fn main() { let p = @construct(P, &[Field::def("a", int)], .{ 1 }); }
+
+//# case: a field is listed once
+//# expect: error 2:39 `a` is declared more than once
+struct P { a: int, b: int }
+pub fn main() { let p = @construct(P, &[Field::def("a", int), Field::def("a", int)], .{ 1, 2 }); }
+
+//# case: one value per field
+//# expect: error 2:82 `@construct` lists 2 fields but is given 1 values
+struct P { a: int, b: int }
+pub fn main() { let p = @construct(P, comptime @typeinfo(P).struct_type!.fields, .{ 1 }); }
+
+//# case: a union takes one variant
+//# expect: error 2:39 names exactly one field
+union U { x: int, y: bool }
+pub fn main() { let u = @construct(U, &[Field::def("x", int), Field::def("y", bool)], .{ 1, true }); }

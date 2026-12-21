@@ -8,11 +8,10 @@
 //! are written; a local whose type was inferred, as `let x = *s;` gives,
 //! is found here too.
 //!
-//! Every value a body holds or computes, and every type given to `@sizeof`
-//! or `@alignof`, must also be smaller than `layout::MAX_SIZE` bytes (spec
-//! 12.8). Each type past it is reported once, where the body first meets
-//! it. A type only reached through a description is checked when the
-//! description is (`reflect::past_limit`).
+//! Every value a body holds or computes, and every type given to `@sizeof`,
+//! `@alignof` or `@layout`, must also be smaller than `layout::MAX_SIZE`
+//! bytes (spec 12.8). Each type past it is reported once, where the body
+//! first meets it.
 
 use super::instance::{self, Instance, Item};
 use crate::{
@@ -73,7 +72,7 @@ pub fn failures(db: &mut Db, instance: &Instance, typed: &Thir) -> Vec<Diagnosti
             _ => continue,
         };
         let Callee::Intrinsic {
-            which: Intrinsic::SizeOf | Intrinsic::AlignOf,
+            which: Intrinsic::SizeOf | Intrinsic::AlignOf | Intrinsic::Layout,
             args,
             ..
         } = callee

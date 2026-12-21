@@ -29,17 +29,13 @@
 //! at the use that gave it its arguments: the use in code without generic
 //! arguments that the chain of generic instances leading to it starts at.
 //!
-//! A program also needs the `TypeInfo` of every type a body names with
-//! `@typeinfo`, as that body's module sees it, and of every type behind a
-//! vtable, as any code sees it (`Viewer::Everywhere`), since the vtable
-//! points at it. The descriptions of the types these mention are found
-//! when they are built (`reflect::Reflection`); a description that would
-//! reach past the limits of `reflect::past_limit` is reported at the use that
-//! needs it, or at the use that started its body's chain.
+//! Every body collected runs at run time, so none may hold a value of a
+//! comptime-only type (spec 5.6.4), such as a `TypeInfo`: a local of one
+//! is reported where it is first assigned, or at its item's name.
 
 use std::collections::hash_map::Entry;
 
-use crate::fx::{HashMap, HashSet};
+use crate::fx::HashMap;
 
 use super::{
     instance::{self, Instance, InstanceId, Item},
@@ -52,7 +48,6 @@ use crate::{
     db::{Db, Unchecked},
     diagnostics::Diagnostic,
     index::IdMap,
-    reflect::Viewer,
     resolve::{DefId, DefKind, PackageId},
     sema::{
         coerce::{Coercion, Pointee},
@@ -73,9 +68,6 @@ pub struct Program {
     /// `instance::check`) is left out, with its problems in `diagnostics`.
     pub instances: Vec<InstanceId>,
     pub vtables: Vec<Vtable>,
-    /// Every type whose `TypeInfo` is used, with who sees it, in the order
-    /// they were found.
-    pub infos: Vec<(TyId, Viewer)>,
     /// The problems of instances that cannot be lowered: a `where`
     /// predicate that fails at the use that makes the instance, and the
     /// errors of an instance checked for its own arguments, each where it
@@ -83,13 +75,11 @@ pub struct Program {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Every instance, vtable and `TypeInfo` reachable from `roots`.
+/// Every instance and vtable reachable from `roots`.
 pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
     let mut program = Program::default();
     let mut seen: IdMap<InstanceId, ()> = IdMap::new();
     let mut vtables: HashMap<(TyId, TyId), usize> = HashMap::default();
-    // The members of `program.infos`, for finding them without a search.
-    let mut infos: HashSet<(TyId, Viewer)> = HashSet::default();
     // The chain each generic instance belongs to, and the generic instance
     // that first used it, if any.
     let mut starts: IdMap<InstanceId, Start> = IdMap::new();
@@ -126,30 +116,12 @@ pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
         let start = if generic { starts.get(&id).copied() } else { None };
         let origin = start.and_then(|start| start.at);
         let mut found: Vec<(InstanceId, Span)> = Vec::new();
-        // A description is reported where its body's chain starts, or, in
-        // code without generic arguments, where it is asked for.
-        let mut describe = |db: &mut Db, info: (TyId, Viewer), span: Span, program: &mut Program| {
-            if !infos.insert(info) {
-                return;
-            }
-            program.infos.push(info);
-            if let Some(past) = crate::reflect::past_limit(db, info.0, info.1) {
-                let kind = past.error(db, info.0);
-                let diagnostic = match origin.or(file.map(|file| (file, span))) {
-                    Some((file, span)) => Diagnostic::sema(file, span, kind),
-                    None => Diagnostic::internal(None, "a description is needed by no use"),
-                };
-                if !program.diagnostics.contains(&diagnostic) {
-                    program.diagnostics.push(diagnostic);
-                }
-            }
-        };
+        if verified {
+            comptime_only_locals(db, id, &body, origin, &mut program);
+        }
         for block in &body.blocks {
             for (stmt, &span) in block.stmts.iter().zip(&block.spans) {
                 let Stmt::Assign(place, value) = stmt else { continue };
-                for info in types::reflected_in(value) {
-                    describe(db, info, span, &mut program);
-                }
                 for used in types::rvalue_instances(value) {
                     found.push((used, span));
                 }
@@ -180,7 +152,6 @@ pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
                                 Word::Unresolved => {}
                             }
                         }
-                        describe(db, (ty, Viewer::Everywhere), span, &mut program);
                         slot.insert(program.vtables.len());
                         program.vtables.push(table);
                     }
@@ -210,6 +181,64 @@ pub fn collect(db: &mut Db, roots: &[InstanceId]) -> Program {
         }
     }
     program
+}
+
+/// Reports the first local of `body`, the body of instance `id` that runs
+/// at run time, whose type is comptime-only (spec 5.6.4): at `origin`, the use that started a
+/// generic instance's chain, or where the local is first assigned, or at
+/// the item's name. One such value usually brings others with it, such as
+/// the iterator of a loop over a description's fields, so only the first
+/// is reported.
+fn comptime_only_locals(
+    db: &mut Db,
+    id: InstanceId,
+    body: &super::Body,
+    origin: Option<(FileId, Span)>,
+    program: &mut Program,
+) {
+    // A constant and an expression computed on its own run only at compile
+    // time.
+    let at_compile_time = match db.instances.get(id).item {
+        super::Item::Comptime(_) => true,
+        super::Item::Def(def) => db.def(def).kind == crate::resolve::DefKind::Const,
+        super::Item::Closure(_) | super::Item::Glue(..) => false,
+    };
+    if at_compile_time {
+        return;
+    }
+    for (index, local) in body.locals.iter().enumerate() {
+        if !items::comptime_only(db, local.ty) {
+            continue;
+        }
+        let assigned = body.blocks.iter().find_map(|block| {
+            block
+                .stmts
+                .iter()
+                .zip(&block.spans)
+                .find_map(|(stmt, &span)| match stmt {
+                    Stmt::Assign(place, _) if place.base == Base::Local(super::Local::new(index)) => Some(span),
+                    _ => None,
+                })
+        });
+        let owner = db.instances.get(id).owner();
+        let at = match (origin, owner) {
+            (Some(at), _) => Some(at),
+            (None, Some(owner)) => {
+                let file = db.def(owner).file;
+                Some((file, assigned.unwrap_or(db.def(owner).name_span)))
+            }
+            (None, None) => None,
+        };
+        let ty = crate::sema::display::show(db, local.ty);
+        let diagnostic = match at {
+            Some((file, span)) => Diagnostic::sema(file, span, SemaErrorKind::ComptimeOnlyAtRunTime { ty }),
+            None => Diagnostic::internal(None, "a comptime-only value is held by a body of no item"),
+        };
+        if !program.diagnostics.contains(&diagnostic) {
+            program.diagnostics.push(diagnostic);
+        }
+        return;
+    }
 }
 
 /// How much deeper than those of its chain's first instance the types of
@@ -311,13 +340,17 @@ fn accept(
 }
 
 /// The roots of a package: every function with a body and no generic
-/// parameters, its own, its impl's, or a trait's `Self`.
+/// parameters, its own, its impl's, or a trait's `Self`, that runs at run
+/// time (`items::runs_at_compile_time`).
 pub fn roots(db: &mut Db, package: PackageId) -> Vec<InstanceId> {
     let defs = db.package_items(package).defs.clone();
     let mut roots = Vec::new();
     for def in defs {
         let kind = db.def(def).kind;
-        let is_root = (kind == DefKind::Fn) && has_body(db, def) && items::identity_args(db, def).is_empty();
+        let is_root = (kind == DefKind::Fn)
+            && has_body(db, def)
+            && items::identity_args(db, def).is_empty()
+            && !items::runs_at_compile_time(db, def);
         if is_root {
             roots.push(db.instances.intern(Instance::plain(def)));
         }

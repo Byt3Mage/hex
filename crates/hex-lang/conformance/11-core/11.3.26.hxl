@@ -1,11 +1,13 @@
 //# case: functions, trait objects, and private fields
 //# expect: output
-//> <fn> <any> Hidden { x: 1, y: 2 }
+//> <fn> <any> Hidden { x: 1, .. } Closed { .. } Choice { .. }
 struct Hidden { pub x: int, y: int }
+struct Closed { a: int }
+union Choice { pub shown: int, hidden: bool }
 trait T {}
 impl T for Hidden {}
 fn f(): int { 1 }
-pub fn main() { let h = Hidden { x: 1, y: 2 }; let g = f; let o: &any(T) = &h; @println("{g:?} {o:?} {h:?}"); }
+pub fn main() { let h = Hidden { x: 1, y: 2 }; let g = f; let o: &any(T) = &h; let c = Closed { a: 1 }; let u = Choice { hidden: true }; @println("{g:?} {o:?} {h:?} {c:?} {u:?}"); }
 
 //# case: a raw pointer
 //# comptime: unavailable

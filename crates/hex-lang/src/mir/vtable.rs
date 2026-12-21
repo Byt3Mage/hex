@@ -7,8 +7,8 @@
 //! vtable belongs to one concrete type seen as `any(X)` for a single trait
 //! `X`, or as `any`, and is laid out as:
 //!
-//! - a header of three words: the type id, the size, and the address of
-//!   the type's `TypeInfo`, so every vtable also serves as one for `any`;
+//! - a header of two words: the type id and the size, so every vtable
+//!   also serves as one for `any`;
 //! - the words of the vtable for `X`'s first supertrait, inline, so a
 //!   vtable for `X` also serves for that trait, and for its first
 //!   supertrait in turn;
@@ -47,10 +47,8 @@ use crate::{
     },
 };
 
-/// The words of a vtable's header: type id, size and `&TypeInfo`.
-pub const HEADER_WORDS: u32 = 3;
-/// Where a vtable's `&TypeInfo` is.
-pub const INFO_OFFSET: u64 = 16;
+/// The words of a vtable's header: type id and size.
+pub const HEADER_WORDS: u32 = 2;
 
 /// A word of a vtable after its header, the same for every type.
 #[derive(Clone, Debug, PartialEq, Eq)]

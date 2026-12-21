@@ -23,7 +23,7 @@ fn parse<T>(vals: &List(int)): ?T {
     var i = 0;
     comptime for f in @typeinfo(T).struct_type!.fields {
         if i >= vals.len() { return null; }
-        @field(obj, f.name) = vals[i];
+        @field(obj, f) = vals[i];
         i += 1;
     }
     obj
@@ -78,7 +78,7 @@ pub fn main() {}
 struct P { a: int, b: int }
 fn half<T>(n: int): T {
     var obj: T;
-    comptime for f in @typeinfo(T).struct_type!.fields { if f.name == "a" { @field(obj, f.name) = n; } }
+    comptime for f in @typeinfo(T).struct_type!.fields { if f.name == "a" { @field(obj, f) = n; } }
     obj
 }
 pub fn main() { let q: P = half(2); }

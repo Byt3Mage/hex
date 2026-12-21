@@ -4,7 +4,7 @@
 //> int
 //> other
 fn kind<T>(): &str {
-    comptime match *@typeinfo(T) {
+    comptime match @typeinfo(T) {
         TypeInfo { struct_type: s } if s.fields.len() == 2 => "struct 2",
         TypeInfo { primitive: Primitive::I64 } => "int",
         _ => "other",
@@ -18,7 +18,7 @@ pub fn main() { @println("{kind<P>()}"); @println("{kind<int>()}"); @println("{k
 //> a b 
 struct P { a: int, b: int }
 pub fn main() {
-    comptime match *@typeinfo(P) {
+    comptime match @typeinfo(P) {
         TypeInfo { struct_type: s } => { comptime for f in s.fields { @print("{f.name} "); } }
         _ => {}
     }

@@ -137,7 +137,7 @@ fn comptime_for_unrolls_its_body_per_item() {
                  let q = Q { n: 1, flag: true };
                  var total = 0;
                  comptime for f in @typeinfo(Q).struct_type!.fields {
-                     let v = @field(q, f.name);
+                     let v = @field(q, f);
                      total += @typename(@typeof(v)).len();
                  }
                  total
@@ -163,7 +163,7 @@ fn comptime_for_unrolls_its_body_per_item() {
             "{POINT}
              fn sum<T>(x: &T): int {{
                  var total = 0;
-                 comptime for f in @typeinfo(T).struct_type!.fields {{ total += @field(x, f.name); }}
+                 comptime for f in @typeinfo(T).struct_type!.fields {{ total += @field(x, f); }}
                  total
              }}
              fn probe(): int {{ sum(&P {{ a: 1, b: 20, c: 300 }}) }}"
@@ -236,34 +236,42 @@ fn is_tests_constraints_at_compile_time() {
 }
 
 #[test]
-fn field_reads_a_field_by_a_name_computed_at_compile_time() {
+fn field_reads_the_field_a_field_value_names() {
     assert_eq!(
         int(&format!(
-            "{POINT} fn probe(): int {{ let p = P {{ a: 1, b: 2, c: 3 }}; @field(p, \"b\") }}"
+            "{POINT} fn probe(): int {{ let p = P {{ a: 1, b: 2, c: 3 }}; @field(p, Field::def(\"b\", int)) }}"
         )),
         2
     );
     // Through references, and as a place.
     assert_eq!(
         int(&format!(
-            "{POINT} fn probe(): int {{ var p = P {{ a: 1, b: 2, c: 3 }}; let r = &mut p; @field(r, \"c\") = 9; p.c }}"
+            "{POINT} fn probe(): int {{ var p = P {{ a: 1, b: 2, c: 3 }}; let r = &mut p; @field(r, Field::def(\"c\", int)) = 9; p.c }}"
         )),
         9
     );
     // A union field reads as an optional, as `u.a` does.
     assert_eq!(
-        int("union U { a: int, b } fn probe(): int { let u: U = .{ a: 4 }; @field(u, \"a\")! }"),
+        int("union U { a: int, b } fn probe(): int { let u: U = .{ a: 4 }; @field(u, Field::def(\"a\", int))! }"),
         4
     );
     assert_eq!(
-        errors(&format!("{POINT} fn f(p: P): int {{ @field(p, \"d\") }}")),
+        errors(&format!(
+            "{POINT} fn f(p: P): int {{ @field(p, Field::def(\"d\", int)) }}"
+        )),
         ["no field `d` on `P`"]
     );
     assert_eq!(
         errors("fn f<T>(x: &T): int { @field(x, @typename(T)) }"),
-        [
-            "this field name depends on generic parameters, so it is not known here; use it inside a `comptime for` or `comptime if` that depends on them"
-        ]
+        ["expected `Field`, found `&str`"]
+    );
+    // A `Field` that depends on generic parameters is found per instance.
+    assert_eq!(
+        int(&format!(
+            "{POINT} fn get<T>(x: &T, comptime f: Field): int {{ @field(x, f) }}
+             fn probe(): int {{ let p = P {{ a: 1, b: 2, c: 3 }}; get(&p, Field::def(\"c\", int)) }}"
+        )),
+        3
     );
 }
 
@@ -336,8 +344,7 @@ fn tag_and_tagname_read_the_active_variant() {
 
 #[test]
 fn comptime_arguments_can_depend_on_generic_parameters() {
-    let count =
-        "fn count(comptime info: &TypeInfo): int { var n = 0; for f in info.struct_type!.fields { n += 1; } n }";
+    let count = "fn count(comptime info: TypeInfo): int { var n = 0; comptime for f in info.struct_type!.fields { n += 1; } n }";
     assert_eq!(
         int(&format!(
             "{POINT} {count} fn fields<T>(): int {{ count(@typeinfo(T)) }} fn probe(): int {{ fields<P>() }}"

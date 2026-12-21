@@ -60,18 +60,22 @@ fn error(src: &str) -> ComptimeErrorKind {
 fn constants_and_reflection() {
     assert_eq!(int("const N: int = 6 * 7; fn probe(): int { N }"), 42);
     assert_eq!(
-        int("struct P { a: u8, b: &int, c: u16 } fn probe(): int { @typeinfo(P).struct_type!.size }"),
+        int("struct P { a: u8, b: &int, c: u16 } fn probe(): int { @layout(P).size }"),
         24
     );
     assert_eq!(
         int("struct P { a: u8, b: &int, c: u16 }
-             fn probe(): int { let f = @typeinfo(P).struct_type!.fields; var n = 0; for _ in f { n += 1; } f[2].offset * 10 + n }"),
+             fn probe(): int {
+                 var n = 0;
+                 comptime for _ in @typeinfo(P).struct_type!.fields { n += 1; }
+                 @offsetof(P, @typeinfo(P).struct_type!.fields[2]) * 10 + n
+             }"),
         163
     );
     assert_eq!(
         int("trait Show { fn show(s: &Self): int; }
              impl Show for i16 { fn show(s: &Self): int { 0 } }
-             fn probe(): int { let x: i16 = 1; let a: &any(Show) = &x; match a.type_info().primitive { null => 0, _ => 1 } }"),
+             fn probe(): int { let x: i16 = 1; let a: &any(Show) = &x; if a.typeid() == @typeid(i16) { 1 } else { 0 } }"),
         1
     );
     assert_eq!(int("fn probe(): int { @typename(List(int)).len() }"), 9);
@@ -109,9 +113,7 @@ fn comptime_parameters_are_generic_arguments() {
         5
     );
     assert_eq!(
-        int(
-            "struct P { a: u8, b: u64 } fn size(T: type): int { @typeinfo(T).struct_type!.size } fn probe(): int { size(P) }"
-        ),
+        int("struct P { a: u8, b: u64 } fn size(T: type): int { @layout(T).size } fn probe(): int { size(P) }"),
         16
     );
 }
@@ -150,7 +152,7 @@ fn comptime_arguments_of_any_type() {
     );
     assert_eq!(
         int("struct P { a: int, b: int, c: u8 }
-             fn count(comptime info: &TypeInfo): int { var n = 0; for _ in info.struct_type!.fields { n += 1; } n }
+             fn count(comptime info: TypeInfo): int { var n = 0; comptime for _ in info.struct_type!.fields { n += 1; } n }
              fn probe(): int { count(@typeinfo(P)) }"),
         3
     );
@@ -307,7 +309,7 @@ fn trait_objects_with_several_traits_and_upcasts() {
                    let a: &any(A) = o;
                    (ce.c() * 10000) + (ce.e() * 100) + a.a()
                }
-               fn bare(o: &any(B, E)): int { let x: &any = o; match x.type_info().struct_type { null => 0, _ => 1 } }
+               fn bare(o: &any(B, E)): int { let x: &any = o; if x.typeid() == @typeid(S) { 1 } else { 0 } }
                fn many(s: &S, t: &S): int {
                    let xs: [&any(B, E); 2] = [s, t];
                    var total = 0;

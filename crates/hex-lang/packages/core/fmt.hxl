@@ -69,7 +69,7 @@ pub struct Formatter {
     count: int,
     /// How many references deep the debug output being written is, so a
     /// cycle ends after `DEBUG_DEPTH`.
-    depth: int,
+    pub(package) depth: int,
 }
 
 /// A `Formatter` that writes to the output, or that builds a string when

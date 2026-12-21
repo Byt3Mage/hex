@@ -97,7 +97,7 @@ impl Hash for String {
 /// order; a slice as its length, then each element; a plain enum as its
 /// backing value.
 pub(package) fn hash_builtin<T, H: type(Hasher)>(x: &T, h: &mut H) {
-    comptime match *@typeinfo(T) {
+    comptime match @typeinfo(T) {
         TypeInfo { primitive: Primitive::F32 } => {
             let v = if *x == 0.0 { 0.0 } else { *x };
             h.write(v.to_bits() as u64);
@@ -135,7 +135,7 @@ pub(package) fn hash_builtin<T, H: type(Hasher)>(x: &T, h: &mut H) {
         }
         TypeInfo { struct_type: s } => {
             comptime for field in s.fields {
-                Hash::hash(&@field(x, field.name), h);
+                Hash::hash(&@field(x, field), h);
             }
         }
         _ => {}

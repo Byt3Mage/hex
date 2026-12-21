@@ -29,10 +29,12 @@ pub fn stores(which: Intrinsic) -> &'static [usize] {
         | Intrinsic::WrappingMul
         | Intrinsic::WrappingNeg
         | Intrinsic::TypeInfo
+        | Intrinsic::Layout
+        | Intrinsic::TypeId
         | Intrinsic::TypeName
         | Intrinsic::SizeOf
         | Intrinsic::AlignOf
-        | Intrinsic::AnyTypeInfo
+        | Intrinsic::AnyTypeId
         | Intrinsic::AnyRef
         | Intrinsic::AnyMut
         | Intrinsic::Same

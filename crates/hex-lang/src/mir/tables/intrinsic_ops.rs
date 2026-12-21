@@ -29,8 +29,13 @@ pub enum IntrinsicOp {
     Binary(BinOp),
     /// The operation on the one argument, with no overflow check.
     Unary(UnOp),
-    /// The `&TypeInfo` of the type argument, a constant.
+    /// The `TypeInfo` of the type argument, a constant that exists only at
+    /// compile time.
     TypeInfo,
+    /// The `Layout` of the type argument, a constant.
+    Layout,
+    /// The `TypeId` of the type argument, a constant.
+    TypeId,
     /// The name of the type argument, a constant `&str`.
     TypeName,
     /// The size in bytes of the type argument, a constant `int`.
@@ -71,6 +76,8 @@ pub fn op(which: Intrinsic) -> IntrinsicOp {
         Intrinsic::WrappingMul => IntrinsicOp::Binary(BinOp::Mul),
         Intrinsic::WrappingNeg => IntrinsicOp::Unary(UnOp::Neg),
         Intrinsic::TypeInfo => IntrinsicOp::TypeInfo,
+        Intrinsic::Layout => IntrinsicOp::Layout,
+        Intrinsic::TypeId => IntrinsicOp::TypeId,
         Intrinsic::TypeName => IntrinsicOp::TypeName,
         Intrinsic::SizeOf => IntrinsicOp::SizeOf,
         Intrinsic::AlignOf => IntrinsicOp::AlignOf,
@@ -84,7 +91,7 @@ pub fn op(which: Intrinsic) -> IntrinsicOp {
         // Operations of their own.
         Intrinsic::Alloc
         | Intrinsic::Copy
-        | Intrinsic::AnyTypeInfo
+        | Intrinsic::AnyTypeId
         | Intrinsic::AnyRef
         | Intrinsic::AnyMut
         | Intrinsic::Same

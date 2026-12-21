@@ -25,7 +25,6 @@ use crate::{
         tables::intrinsic_ops::{self, IntrinsicOp},
         types,
     },
-    reflect::Viewer,
     resolve::DefId,
     sema::{
         tables::intrinsics::Intrinsic,
@@ -281,7 +280,8 @@ impl Lowerer<'_> {
 
     /// Writes the result of the intrinsic `which` on `operands` to `dest`.
     /// `args` are the call's generic arguments, which `@typeinfo`,
-    /// `@typename`, `@sizeof` and `@alignof` describe. `core` declares each
+    /// `@layout`, `@typeid`, `@typename`, `@sizeof` and `@alignof`
+    /// describe. `core` declares each
     /// intrinsic with the operands and generic arguments its operation
     /// takes; a call that gives others keeps the body from running.
     pub(super) fn intrinsic_into(&mut self, dest: &Place, which: Intrinsic, args: List<Arg>, operands: Vec<Operand>) {
@@ -295,14 +295,21 @@ impl Lowerer<'_> {
             (IntrinsicOp::Unary(op), [a], _) => Rvalue::Unary(op, a.clone()),
             // What describes a type is known only for a concrete type.
             (
-                IntrinsicOp::TypeInfo | IntrinsicOp::TypeName | IntrinsicOp::SizeOf | IntrinsicOp::AlignOf,
+                IntrinsicOp::TypeInfo
+                | IntrinsicOp::Layout
+                | IntrinsicOp::TypeId
+                | IntrinsicOp::TypeName
+                | IntrinsicOp::SizeOf
+                | IntrinsicOp::AlignOf,
                 [],
                 Some(ty),
             ) if !self.concrete(ty) => Rvalue::Abstract(Box::new([])),
             (IntrinsicOp::TypeInfo, [], Some(ty)) => {
-                let viewer = Viewer::Module(self.db.def(self.owner).module);
-                Rvalue::Use(Operand::Const(Const::TypeInfo { ty, viewer }))
+                let module = self.db.def(self.owner).module;
+                Rvalue::Use(Operand::Const(Const::TypeInfo { ty, module }))
             }
+            (IntrinsicOp::Layout, [], Some(ty)) => Rvalue::Use(Operand::Const(Const::Layout(ty))),
+            (IntrinsicOp::TypeId, [], Some(ty)) => Rvalue::Use(Operand::Const(Const::TypeId(ty))),
             (IntrinsicOp::TypeName, [], Some(ty)) => {
                 let name = crate::sema::display::show(self.db, ty);
                 Rvalue::Use(Operand::Const(Const::Str(self.db.interner.intern(&name))))

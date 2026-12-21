@@ -137,26 +137,35 @@ fn sizes_are_limited() {
 
 // rule: 12.8.8
 #[test]
-fn descriptions_are_limited() {
-    // Each step doubles the array, so the size limit stops it first.
+fn generic_growth_is_stopped() {
     assert_eq!(
-        messages("struct P(T: type) { x: T, next: ?&P([T; 2]) } fn g(): int { let i = @typeinfo(P(int)); 0 }").len(),
-        1
+        messages("fn f<T>(x: T): int { f(&x) } fn g(): int { f(1) }"),
+        [
+            "`f` uses itself with ever larger types from here: its types nest more than 64 levels deeper than at this use, past hex's limit"
+        ]
     );
     assert_eq!(
-        messages("struct Q(N: int) { x: int, next: ?&Q(N + 1) } fn g(): int { let i = @typeinfo(Q(0)); 0 }"),
-        ["the description of `Q(0)` reaches a chain of more than 512 types, past hex's limit"]
+        messages("fn f<N: int>(): int { f<N + 1>() } fn g(): int { f<0>() }"),
+        [
+            "`f` uses itself with ever larger arguments from here: it is nested in itself more than 512 times, past hex's limit"
+        ]
     );
-    // At compile time too.
+}
+
+#[test]
+fn descriptions_are_one_level_deep_so_any_type_has_one() {
+    // A description names the types it mentions without describing them,
+    // so a type that reaches ever larger types has one like any other.
     assert_eq!(
         messages(
             "struct Q(N: int) { x: int, next: ?&Q(N + 1) } const K: int = comptime { let i = @typeinfo(Q(0)); 1 };"
         ),
-        ["the description of `Q(0)` reaches a chain of more than 512 types, past hex's limit"]
+        Vec::<String>::new()
     );
-    // A description that ends is built as before.
     assert_eq!(
-        messages("struct N { x: int, next: ?&N } fn g(): int { let i = @typeinfo(N); 0 }"),
+        messages(
+            "struct P(T: type) { x: T, next: ?&P([T; 2]) } const K: int = comptime { let i = @typeinfo(P(int)); 1 };"
+        ),
         Vec::<String>::new()
     );
 }

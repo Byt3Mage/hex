@@ -147,13 +147,9 @@ fn constant(db: &mut Db, constant: &Const) -> String {
             let value = crate::sema::poly::Poly::static_value(*id);
             crate::sema::display::show_poly(db, &value)
         }
-        Const::TypeInfo { ty, viewer } => {
-            let ty = crate::sema::display::show(db, *ty);
-            match viewer {
-                crate::reflect::Viewer::Module(_) => format!("typeinfo {ty}"),
-                crate::reflect::Viewer::Everywhere => format!("typeinfo {ty} (everywhere)"),
-            }
-        }
+        Const::TypeInfo { ty, .. } => format!("typeinfo {}", crate::sema::display::show(db, *ty)),
+        Const::Layout(ty) => format!("layout {}", crate::sema::display::show(db, *ty)),
+        Const::TypeId(ty) => format!("typeid {}", crate::sema::display::show(db, *ty)),
     }
 }
 

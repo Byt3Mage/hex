@@ -1,9 +1,11 @@
 //! The builtins the checker types itself, because they act like syntax
-//! rather than functions: `@field` reads the field a comptime string
+//! rather than functions: `@field` reads the field a comptime `Field`
 //! names as a place, `@typeof` gives the type of an expression it never
-//! evaluates, and `@tag` and `@tagname` read the active variant of a union
+//! evaluates, `@tag` and `@tagname` read the active variant of a union
 //! (`@tagname` also names a plain enum's variant) through any number of
-//! references.
+//! references, `@offsetof` gives the offset of the field a comptime
+//! `Field` names, and `@construct` builds a struct or union from comptime
+//! `Field`s and a tuple of values, as a literal would.
 //!
 //! Each is declared in `core/builtins.hxl` with
 //! `#[builtin] #[special(name)]`, so every builtin is listed in one place. The checker handles each row in
@@ -29,7 +31,7 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Special {
-    /// `@field(x, name)`: the field of `x` that the comptime `&str` `name`
+    /// `@field(x, f)`: the field of `x` that the comptime `Field` `f`
     /// names, exactly as `x.name` would read it.
     Field,
     /// `@typeof(e)`: the type of `e`, which is never evaluated.
@@ -39,6 +41,12 @@ pub enum Special {
     /// `@tagname(x)`: the name of a union's active variant or of a plain
     /// enum's variant, as a `&str`.
     TagName,
+    /// `@offsetof(T, f)`: the byte offset in `T` of the field the comptime
+    /// `Field` `f` names, as an `int`.
+    OffsetOf,
+    /// `@construct(T, fields, values)`: a `T` whose listed fields take the
+    /// tuple's values.
+    Construct,
 }
 
 pub const SPECIALS: &[(&str, Special)] = &[
@@ -46,6 +54,8 @@ pub const SPECIALS: &[(&str, Special)] = &[
     ("typeof", Special::TypeOf),
     ("tag", Special::Tag),
     ("tagname", Special::TagName),
+    ("offsetof", Special::OffsetOf),
+    ("construct", Special::Construct),
 ];
 
 /// The special builtin named `name` in a `#[special(name)]` attribute.

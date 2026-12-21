@@ -200,7 +200,7 @@ pub fn program(rng: &mut Rng) -> String {
         "fn size_of<T>(): int { comptime if T is type(Shape) { @sizeof(T) + 1000 } else { @sizeof(T) } }\n",
         "fn total<T>(x: &T): int {\n",
         "    var t = 0;\n",
-        "    comptime for f in @typeinfo(T).struct_type!.fields { t += @field(x, f.name); }\n",
+        "    comptime for f in @typeinfo(T).struct_type!.fields { t += @field(x, f); }\n",
         "    t\n",
         "}\n",
     ));

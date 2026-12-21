@@ -8,6 +8,6 @@ pub fn main() {
 }
 
 //# case: an instance whose body holds one by value is an error
-//# expect: error 1:21 `str` has no size; `@sizeof` and `@alignof`
+//# expect: error 1:21 `str` has no size; `@sizeof`, `@alignof` and `@layout`
 fn size<T>(): int { @sizeof(T) }
 pub fn main() { let n = size<str>(); }

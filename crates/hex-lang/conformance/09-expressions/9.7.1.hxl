@@ -15,7 +15,7 @@ pub fn main() {
     let r = &mut y;
     *r = 5;
     var q = P { a: 0 };
-    @field(q, "a") = 6;
+    @field(q, Field::def("a", int)) = 6;
     @println("{x} {p.a} {t.1} {arr[0]} {y} {q.a}");
 }
 

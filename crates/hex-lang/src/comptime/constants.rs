@@ -5,10 +5,13 @@
 //! - a string literal is a reference to a static object holding its
 //!   bytes, built once per literal;
 //! - a function is its function value (`Machine::function`);
-//! - a `TypeInfo` is the address of a static object holding the
-//!   description, built from `reflect` and written with the layouts of the
-//!   core reflection types. Descriptions point at each other, so each gets
-//!   its object before its value is written;
+//! - a `TypeInfo` is the description `reflect::describe` builds, written
+//!   with the layouts of the core reflection types; the objects its slices
+//!   and strings point at are built once per type and module. A `type` in
+//!   it is the type's index, as `Const::Type` is;
+//! - a `Layout` is `reflect::layout`'s value, written the same way;
+//! - a `TypeId` is the hash of the type's name (`codegen::hash::type_id`),
+//!   the id its vtables carry;
 //! - a `const` item's value comes from the `const_eval` query, as static
 //!   data, and is loaded into memory the first time it is read.
 
@@ -22,7 +25,8 @@ use super::{
 use crate::{
     layout::LayoutKind,
     mir::{Const, InstanceId},
-    reflect::{InfoId, Value, Viewer},
+    reflect::Value,
+    resolve::DefId,
     sema::ty::TyId,
     syntax::symbol::Symbol,
 };
@@ -40,7 +44,17 @@ impl Machine<'_> {
                 .function(Function { instance: *instance, closure: false })
                 .to_le_bytes()
                 .to_vec(),
-            Const::TypeInfo { ty, viewer } => self.type_info(*ty, *viewer)?.0.to_le_bytes().to_vec(),
+            Const::TypeInfo { ty, module } => self.type_info(*ty, *module)?,
+            Const::Layout(ty) => {
+                let value = crate::reflect::layout(self.db, *ty);
+                let value = match value {
+                    Ok(value) => value,
+                    Err(mismatch) => return self.internal(mismatch.what()),
+                };
+                let layout_ty = crate::reflect::layout_ty(self.db);
+                self.reflected(&value, layout_ty)?
+            }
+            Const::TypeId(ty) => self.type_id(*ty)?.to_le_bytes().to_vec(),
             Const::Type(ty) => u64::from(ty.index()).to_le_bytes().to_vec(),
             Const::Static(id) => {
                 let value = self.db.statics.get(*id).clone();
@@ -128,34 +142,27 @@ impl Machine<'_> {
         Ok((addr, len))
     }
 
-    /// The address of the description of `ty` that `viewer` sees.
-    pub(super) fn type_info(&mut self, ty: TyId, viewer: Viewer) -> Result<Address, ComptimeError> {
-        if let Some(past) = crate::reflect::past_limit(self.db, ty, viewer) {
-            let error = past.error(self.db, ty);
-            return self.fail(ComptimeErrorKind::PastLimit(Box::new(error)));
+    /// The bytes of the `TypeInfo` of `ty` that code in `module` sees.
+    pub(super) fn type_info(&mut self, ty: TyId, module: DefId) -> Result<Vec<u8>, ComptimeError> {
+        if let Some(bytes) = self.infos.get(&(ty, module)) {
+            return Ok(bytes.clone());
         }
-        match self.reflection.info(self.db, ty, viewer) {
-            Ok(Some(id)) => self.info_address(id),
-            Ok(None) => self.internal("a description within the limits went past them"),
-            Err(mismatch) => self.internal(mismatch.what()),
-        }
+        let value = match crate::reflect::describe(self.db, ty, module) {
+            Ok(value) => value,
+            Err(mismatch) => return self.internal(mismatch.what()),
+        };
+        let info_ty = crate::reflect::type_info_ty(self.db);
+        let bytes = self.reflected(&value, info_ty)?;
+        self.infos.insert((ty, module), bytes.clone());
+        Ok(bytes)
     }
 
-    fn info_address(&mut self, id: InfoId) -> Result<Address, ComptimeError> {
-        if let Some(&addr) = self.infos.get(&id) {
-            return Ok(addr);
+    /// The `TypeId` of `ty`: the hash of its name, as its vtables carry.
+    pub(super) fn type_id(&mut self, ty: TyId) -> Result<u64, ComptimeError> {
+        match crate::codegen::hash::type_id(self.db, ty) {
+            Ok(id) => Ok(id),
+            Err(malformed) => self.internal(malformed.0),
         }
-        let info_ty = crate::reflect::type_info_ty(self.db);
-        let size = self.size(info_ty);
-        let addr = Address::new(self.alloc(size, ObjectKind::Static, ObjectTy::Value(info_ty))?, 0);
-        self.infos.insert(id, addr);
-        let value = self.reflection.list().get(id.0 as usize).map(|info| info.value.clone());
-        let Some(value) = value else {
-            return self.internal("a description is not in the list it came from");
-        };
-        let bytes = self.reflected(&value, info_ty)?;
-        self.write(addr, &bytes)?;
-        Ok(addr)
     }
 
     /// The bytes of a reflected value of type `ty`. Its shape is the core
@@ -168,7 +175,20 @@ impl Machine<'_> {
                 let (addr, len) = self.string(*text)?;
                 Ok(self.fat(addr, len))
             }
-            Value::Info(id) => Ok(self.info_address(*id)?.0.to_le_bytes().to_vec()),
+            Value::Type(of) => Ok(u64::from(of.index()).to_le_bytes().to_vec()),
+            Value::Optional { ty, value } => {
+                let inner = match value {
+                    Some(value) => {
+                        let LayoutKind::Optional(_) = self.db.layout(*ty).kind else { return self.internal(SHAPE) };
+                        let crate::sema::ty::TyKind::Optional(inner_ty) = self.db.types.kind(*ty) else {
+                            return self.internal(SHAPE);
+                        };
+                        Some(self.reflected(value, inner_ty)?)
+                    }
+                    None => None,
+                };
+                self.optional(*ty, inner.as_deref())
+            }
             Value::Slice { elem, items } => {
                 if items.is_empty() {
                     return Ok(self.fat(self.empty, 0));

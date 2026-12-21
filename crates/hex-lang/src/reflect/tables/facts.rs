@@ -12,9 +12,11 @@
 //! 1. Declare the field in its struct in `core/reflect.hxl`.
 //! 2. Add a row `("Struct", "field", Of::…, Fill::…(reader))` here. The case
 //!    of `Fill` fits the field's declared type: `Int` for an integer,
-//!    `Bool`, `Str` for `&str`, `Info` for `&TypeInfo`, `Variant` for a
-//!    plain enum, `Infos` and `Strs` for slices of those, `Records` for a
-//!    slice of a core struct.
+//!    `Seen` for an integer that depends on where the description is
+//!    written, `OptInt` for an optional integer, `Bool`, `Str` for `&str`,
+//!    `Type` for `type`, `OptType` for `?type`, `Variant` for a plain enum, `Types` and `Strs`
+//!    for slices of those, `Args` for a slice of `TypeArg`, `Records` for
+//!    a slice of a core struct.
 //!
 //! A renamed field needs its row renamed; a removed field needs its row
 //! removed. `reflect::validate` refuses a field without a row and a row
@@ -27,14 +29,13 @@
 use crate::{
     db::Db,
     layout::LayoutKind,
-    reflect::{Subject, Viewer},
-    resolve::DefKind,
+    reflect::Subject,
+    resolve::{DefId, DefKind},
     sema::{
-        display,
         items::{self, AdtKind},
-        ty::{Field, TyId, TyKind},
+        ty::{Arg, Field, TyId, TyKind},
     },
-    syntax::{ast::Visibility, symbol::Symbol},
+    syntax::symbol::Symbol,
 };
 
 /// What a core struct describes.
@@ -49,14 +50,23 @@ pub enum Of {
 }
 
 /// How a field is filled: the kind of fact, and the function that reads
-/// it from the subject as the viewer sees it.
+/// it from the subject.
 #[derive(Clone, Copy)]
 pub enum Fill {
     Int(fn(&mut Db, Subject) -> Option<i128>),
+    /// An integer that depends on the module the description is written
+    /// in, such as how many fields it leaves out.
+    Seen(fn(&mut Db, Subject, DefId) -> Option<i128>),
+    /// An optional integer: the outer `None` for a subject the reader does
+    /// not describe, the inner one for `null`.
+    OptInt(fn(&mut Db, Subject) -> Option<Option<i128>>),
     Bool(fn(&mut Db, Subject) -> Option<bool>),
     Str(fn(&mut Db, Subject) -> Option<String>),
-    /// A `&TypeInfo`: the description of the type read.
-    Info(fn(&mut Db, Subject) -> Option<TyId>),
+    /// A `type` value.
+    Type(fn(&mut Db, Subject) -> Option<TyId>),
+    /// An optional `type` value: the outer `None` for a subject the reader
+    /// does not describe, the inner one for `null`.
+    OptType(fn(&mut Db, Subject) -> Option<Option<TyId>>),
     /// A variant of the core enum `enum`, given by its position in
     /// `names`, the variants the reader can give.
     Variant {
@@ -64,52 +74,56 @@ pub enum Fill {
         names: &'static [&'static str],
         read: fn(&mut Db, Subject) -> Option<usize>,
     },
-    /// A slice of `&TypeInfo`.
-    Infos(fn(&mut Db, Subject) -> Option<Vec<TyId>>),
+    /// A slice of `type` values.
+    Types(fn(&mut Db, Subject) -> Option<Vec<TyId>>),
     /// A slice of `&str`.
     Strs(fn(&mut Db, Subject) -> Option<Vec<String>>),
-    /// A slice of the core struct `name`, each describing what `of` says.
+    /// A slice of the core union `TypeArg`, one per argument.
+    Args(fn(&mut Db, Subject) -> Option<Vec<Arg>>),
+    /// A slice of the core struct `name`, each describing what `of` says,
+    /// as the module the description is written in sees them.
     Records {
         name: &'static str,
         of: Of,
-        read: fn(&mut Db, Subject, Viewer) -> Option<Vec<Subject>>,
+        read: fn(&mut Db, Subject, DefId) -> Option<Vec<Subject>>,
     },
 }
 
 #[rustfmt::skip]
 const FACTS: &[(&str, &str, Of, Fill)] = &[
-    ("StructInfo",  "name",           Of::Type,    Fill::Str(type_name)),
-    ("StructInfo",  "kind",           Of::Type,    STRUCT_KIND),
-    ("StructInfo",  "size",           Of::Type,    Fill::Int(size)),
-    ("StructInfo",  "align",          Of::Type,    Fill::Int(align)),
-    ("StructInfo",  "fields",         Of::Type,    FIELDS),
-    ("UnionInfo",   "name",           Of::Type,    Fill::Str(type_name)),
-    ("UnionInfo",   "kind",           Of::Type,    UNION_KIND),
-    ("UnionInfo",   "size",           Of::Type,    Fill::Int(size)),
-    ("UnionInfo",   "align",          Of::Type,    Fill::Int(align)),
-    ("UnionInfo",   "tag_offset",     Of::Type,    Fill::Int(tag_offset)),
-    ("UnionInfo",   "payload_offset", Of::Type,    Fill::Int(payload_offset)),
-    ("UnionInfo",   "fields",         Of::Type,    FIELDS),
-    ("Field",       "name",           Of::Field,   Fill::Str(member_name)),
-    ("Field",       "ty",             Of::Field,   Fill::Info(member_ty)),
-    ("Field",       "offset",         Of::Field,   Fill::Int(member_offset)),
-    ("EnumInfo",    "name",           Of::Type,    Fill::Str(type_name)),
-    ("EnumInfo",    "backing",        Of::Type,    Fill::Info(backing)),
-    ("EnumInfo",    "variants",       Of::Type,    Fill::Records { name: "EnumVariant", of: Of::Variant, read: variants }),
-    ("EnumVariant", "name",           Of::Variant, Fill::Str(variant_name)),
-    ("EnumVariant", "value",          Of::Variant, Fill::Int(variant_value)),
-    ("ArrayInfo",   "elem",           Of::Type,    Fill::Info(inner)),
-    ("ArrayInfo",   "len",            Of::Type,    Fill::Int(array_len)),
-    ("ArrayInfo",   "stride",         Of::Type,    Fill::Int(stride)),
-    ("ElemInfo",    "elem",           Of::Type,    Fill::Info(inner)),
-    ("RefInfo",     "to",             Of::Type,    Fill::Info(inner)),
-    ("RefInfo",     "mutable",        Of::Type,    Fill::Bool(mutable)),
-    ("FnInfo",      "params",         Of::Type,    Fill::Infos(params)),
-    ("FnInfo",      "ret",            Of::Type,    Fill::Info(ret)),
-    ("AnyInfo",     "traits",         Of::Type,    Fill::Strs(traits)),
+    ("StructInfo",  "name",       Of::Type,    Fill::Str(type_name)),
+    ("StructInfo",  "kind",       Of::Type,    STRUCT_KIND),
+    ("StructInfo",  "args",       Of::Type,    Fill::Args(type_args)),
+    ("StructInfo",  "fields",     Of::Type,    FIELDS),
+    ("StructInfo",  "hidden",     Of::Type,    Fill::Seen(hidden)),
+    ("UnionInfo",   "name",       Of::Type,    Fill::Str(type_name)),
+    ("UnionInfo",   "kind",       Of::Type,    UNION_KIND),
+    ("UnionInfo",   "args",       Of::Type,    Fill::Args(type_args)),
+    ("UnionInfo",   "fields",     Of::Type,    FIELDS),
+    ("UnionInfo",   "hidden",     Of::Type,    Fill::Seen(hidden)),
+    ("Field",       "name",       Of::Field,   Fill::Str(member_name)),
+    ("Field",       "ty",         Of::Field,   Fill::Type(member_ty)),
+    ("Field",       "owner",      Of::Field,   Fill::OptType(member_owner)),
+    ("Field",       "index",      Of::Field,   Fill::Int(member_index)),
+    ("EnumInfo",    "name",       Of::Type,    Fill::Str(type_name)),
+    ("EnumInfo",    "kind",       Of::Type,    ENUM_KIND),
+    ("EnumInfo",    "backing",    Of::Type,    Fill::Type(backing)),
+    ("EnumInfo",    "variants",   Of::Type,    Fill::Records { name: "EnumVariant", of: Of::Variant, read: variants }),
+    ("EnumVariant", "name",       Of::Variant, Fill::Str(variant_name)),
+    ("EnumVariant", "value",      Of::Variant, Fill::Int(variant_value)),
+    ("ArrayInfo",   "elem",       Of::Type,    Fill::Type(element)),
+    ("ArrayInfo",   "len",        Of::Type,    Fill::Int(array_len)),
+    ("RefInfo",     "to",         Of::Type,    Fill::Type(pointee)),
+    ("RefInfo",     "mutable",    Of::Type,    Fill::Bool(mutable)),
+    ("FnInfo",      "params",     Of::Type,    Fill::Types(params)),
+    ("FnInfo",      "ret",        Of::Type,    Fill::Type(ret)),
+    ("AnyInfo",     "traits",     Of::Type,    Fill::Strs(traits)),
+    ("Layout",      "size",       Of::Type,    Fill::Int(size)),
+    ("Layout",      "align",      Of::Type,    Fill::Int(align)),
+    ("Layout",      "tag_offset", Of::Type,    Fill::OptInt(tag_offset)),
 ];
 
-/// A struct's `fields`: a `Field` for each field the viewer sees.
+/// A struct's `fields`: a `Field` for each field the module sees.
 const FIELDS: Fill = Fill::Records { name: "Field", of: Of::Field, read: fields };
 
 const STRUCT_KIND: Fill = Fill::Variant {
@@ -122,6 +136,12 @@ const UNION_KIND: Fill = Fill::Variant {
     enum_name: "UnionKind",
     names: &["Named", "Anonymous"],
     read: union_kind,
+};
+
+const ENUM_KIND: Fill = Fill::Variant {
+    enum_name: "EnumKind",
+    names: &["Named", "Anonymous"],
+    read: enum_kind,
 };
 
 /// The row for `field` of the core struct `name`: what the struct
@@ -195,16 +215,11 @@ fn members(db: &mut Db, ty: TyId) -> Option<Vec<(String, TyId)>> {
     Some(names.into_iter().zip(types).collect())
 }
 
-/// Whether the viewer sees field `index` of `ty`. Only declared structs
+/// Whether `module` can name field `index` of `ty`. Only declared structs
 /// and unions have private fields.
-fn listed(db: &mut Db, ty: TyId, index: usize, viewer: Viewer) -> bool {
+fn listed(db: &mut Db, ty: TyId, index: usize, module: DefId) -> bool {
     let TyKind::Named { def, .. } = db.types.kind(ty) else { return true };
-    match viewer {
-        Viewer::Module(module) => items::field_visible(db, def, index, module),
-        Viewer::Everywhere => {
-            (items::field_vis(db, def, index) == Visibility::Pub) || (db.def(def).vis != Visibility::Pub)
-        }
-    }
+    items::field_visible(db, def, index, module)
 }
 
 /// The backing type and the variants of a plain enum.
@@ -222,9 +237,23 @@ fn enum_parts(db: &mut Db, ty: TyId) -> Option<(TyId, Vec<(Symbol, i128)>)> {
 // -------------------------------------------------------------------------
 // Readers
 
-/// The type's name as written in source.
+/// A named type's canonical path, without its arguments, as ABI names
+/// write it: `List`, `game::Health`. Anonymous types, tuples and closures
+/// have none, and give `""`.
 fn type_name(db: &mut Db, subject: Subject) -> Option<String> {
-    Some(display::show(db, whole(subject)?))
+    let mut out = String::new();
+    if let TyKind::Named { def, .. } = db.types.kind(whole(subject)?) {
+        let _ = crate::sema::display::write_path(db, def, &mut out);
+    }
+    Some(out)
+}
+
+/// A named type's arguments, in parameter order; none for any other type.
+fn type_args(db: &mut Db, subject: Subject) -> Option<Vec<Arg>> {
+    Some(match db.types.kind(whole(subject)?) {
+        TyKind::Named { args, .. } => db.types.list(args).to_vec(),
+        _ => Vec::new(),
+    })
 }
 
 fn size(db: &mut Db, subject: Subject) -> Option<i128> {
@@ -235,31 +264,38 @@ fn align(db: &mut Db, subject: Subject) -> Option<i128> {
     Some(db.layout(whole(subject)?).align as i128)
 }
 
-/// The fields the viewer sees, each a `Field` record.
-fn fields(db: &mut Db, subject: Subject, viewer: Viewer) -> Option<Vec<Subject>> {
+/// The fields the module sees, each a `Field` record.
+fn fields(db: &mut Db, subject: Subject, module: DefId) -> Option<Vec<Subject>> {
     let owner = whole(subject)?;
     let count = members(db, owner)?.len();
     let mut out = Vec::new();
     for index in 0..count {
-        if listed(db, owner, index, viewer) {
+        if listed(db, owner, index, module) {
             out.push(Subject::Field { owner, index });
         }
     }
     Some(out)
 }
 
-fn tag_offset(db: &mut Db, subject: Subject) -> Option<i128> {
-    match &db.layout(whole(subject)?).kind {
-        LayoutKind::Union(at) => Some(i128::from(at.tag)),
-        _ => None,
+/// How many fields the module does not see.
+fn hidden(db: &mut Db, subject: Subject, module: DefId) -> Option<i128> {
+    let owner = whole(subject)?;
+    let count = members(db, owner)?.len();
+    let mut out = 0;
+    for index in 0..count {
+        if !listed(db, owner, index, module) {
+            out += 1;
+        }
     }
+    Some(out)
 }
 
-fn payload_offset(db: &mut Db, subject: Subject) -> Option<i128> {
-    match &db.layout(whole(subject)?).kind {
-        LayoutKind::Union(at) => Some(i128::from(at.payload)),
+/// Where a union keeps its tag; `null` for any other type.
+fn tag_offset(db: &mut Db, subject: Subject) -> Option<Option<i128>> {
+    Some(match &db.layout(whole(subject)?).kind {
+        LayoutKind::Union(at) => Some(i128::from(at.tag)),
         _ => None,
-    }
+    })
 }
 
 fn member_name(db: &mut Db, subject: Subject) -> Option<String> {
@@ -272,17 +308,17 @@ fn member_ty(db: &mut Db, subject: Subject) -> Option<TyId> {
     members(db, owner)?.get(index).map(|&(_, ty)| ty)
 }
 
-/// A struct field's own offset; every union variant is at the payload.
-/// A struct with no bytes has every field at 0.
-fn member_offset(db: &mut Db, subject: Subject) -> Option<i128> {
-    let (owner, index) = member(subject)?;
-    let offset = match &db.layout(owner).kind {
-        LayoutKind::Fields(offsets) => *offsets.get(index)?,
-        LayoutKind::Union(at) => at.payload,
-        LayoutKind::Zero => 0,
-        _ => return None,
-    };
-    Some(offset as i128)
+/// The type a field belongs to, which a description's `Field` always
+/// records.
+fn member_owner(_: &mut Db, subject: Subject) -> Option<Option<TyId>> {
+    let (owner, _) = member(subject)?;
+    Some(Some(owner))
+}
+
+/// A field's position in its type, counting every field.
+fn member_index(_: &mut Db, subject: Subject) -> Option<i128> {
+    let (_, index) = member(subject)?;
+    Some(index as i128)
 }
 
 /// A struct's variant of `StructKind`, by its position in `STRUCT_KIND`'s
@@ -308,11 +344,19 @@ fn union_kind(db: &mut Db, subject: Subject) -> Option<usize> {
     })
 }
 
+/// An enum's variant of `EnumKind`, by its position in `ENUM_KIND`'s names.
+fn enum_kind(db: &mut Db, subject: Subject) -> Option<usize> {
+    Some(match db.types.kind(whole(subject)?) {
+        TyKind::Enum { .. } => 1,
+        _ => 0,
+    })
+}
+
 fn backing(db: &mut Db, subject: Subject) -> Option<TyId> {
     Some(enum_parts(db, whole(subject)?)?.0)
 }
 
-fn variants(db: &mut Db, subject: Subject, _: Viewer) -> Option<Vec<Subject>> {
+fn variants(db: &mut Db, subject: Subject, _: DefId) -> Option<Vec<Subject>> {
     let owner = whole(subject)?;
     let count = enum_parts(db, owner)?.1.len();
     Some((0..count).map(|index| Subject::Variant { owner, index }).collect())
@@ -329,14 +373,9 @@ fn variant_value(db: &mut Db, subject: Subject) -> Option<i128> {
     Some(enum_parts(db, owner)?.1.get(index)?.1)
 }
 
-/// The one type inside an array, a slice, an optional, a reference or a raw
-/// pointer.
-fn inner(db: &mut Db, subject: Subject) -> Option<TyId> {
-    let ty = whole(subject)?;
-    match db.types.kind(ty) {
-        TyKind::Optional(to) | TyKind::Raw(to) | TyKind::Ref { to, .. } => Some(to),
-        _ => db.element(ty),
-    }
+fn element(db: &mut Db, subject: Subject) -> Option<TyId> {
+    let TyKind::Array(elem, _) = db.types.kind(whole(subject)?) else { return None };
+    Some(elem)
 }
 
 fn array_len(db: &mut Db, subject: Subject) -> Option<i128> {
@@ -344,10 +383,9 @@ fn array_len(db: &mut Db, subject: Subject) -> Option<i128> {
     db.types.poly(len).as_constant()
 }
 
-/// The distance between elements: the element's size.
-fn stride(db: &mut Db, subject: Subject) -> Option<i128> {
-    let TyKind::Array(elem, _) = db.types.kind(whole(subject)?) else { return None };
-    Some(db.layout(elem).size as i128)
+fn pointee(db: &mut Db, subject: Subject) -> Option<TyId> {
+    let TyKind::Ref { to, .. } = db.types.kind(whole(subject)?) else { return None };
+    Some(to)
 }
 
 fn mutable(db: &mut Db, subject: Subject) -> Option<bool> {
@@ -372,7 +410,7 @@ fn traits(db: &mut Db, subject: Subject) -> Option<Vec<String>> {
     Some(
         traits
             .into_iter()
-            .map(|trait_ref| display::show_trait(db, trait_ref))
+            .map(|trait_ref| crate::sema::display::show_trait(db, trait_ref))
             .collect(),
     )
 }

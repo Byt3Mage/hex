@@ -96,13 +96,48 @@ impl Static {
         if db.types.kind(to) != TyKind::Prim(Prim::Str) {
             return None;
         }
-        let value = self.value();
-        let len = usize::try_from(word(value.bytes.get(8..16)?)).ok()?;
-        let relocation = value.relocations.iter().find(|r| r.offset == 0)?;
-        let Target::Object { index, offset } = relocation.target else { return None };
-        let bytes = &self.objects.get(usize::try_from(index).ok()?)?.bytes;
+        self.str_at(0)
+    }
+
+    /// The text of the `&str` at byte `at` of the value, such as a field of
+    /// a struct: its address, relocated to the object holding the bytes,
+    /// and its length in the word after it. `None` when the bytes there are
+    /// not a `&str`'s.
+    pub fn str_at(&self, at: u64) -> Option<String> {
+        self.str_in(0, at)
+    }
+
+    /// The text of the `&str` at byte `at` of object `object`, as
+    /// `str_at` reads one in the value.
+    pub fn str_in(&self, object: usize, at: u64) -> Option<String> {
+        let len = usize::try_from(self.word_in(object, at.checked_add(8)?, 8)?).ok()?;
+        if len == 0 {
+            return Some(String::new());
+        }
+        let (target, offset) = self.target_in(object, at)?;
+        let bytes = &self.objects.get(target)?.bytes;
         let start = usize::try_from(offset).ok()?;
         String::from_utf8(bytes.get(start..start.checked_add(len)?)?.to_vec()).ok()
+    }
+
+    /// The `size` bytes at byte `at` of object `object`, as a word
+    /// zero-extended to 64; `None` when they are not all in the object.
+    pub fn word_in(&self, object: usize, at: u64, size: u64) -> Option<u64> {
+        let bytes = &self.objects.get(object)?.bytes;
+        let start = usize::try_from(at).ok()?;
+        let end = start.checked_add(usize::try_from(size).ok()?)?;
+        Some(word(bytes.get(start..end)?))
+    }
+
+    /// Where the address at byte `at` of object `object` points: another
+    /// object of this value, and the offset in it. `None` for a word that
+    /// holds no such address.
+    pub fn target_in(&self, object: usize, at: u64) -> Option<(usize, u64)> {
+        let relocation = self.objects.get(object)?.relocations.iter().find(|r| r.offset == at)?;
+        match relocation.target {
+            Target::Object { index, offset } => Some((usize::try_from(index).ok()?, offset)),
+            _ => None,
+        }
     }
 
     /// The value of a `bool`; `None` for a value of any other type, or one

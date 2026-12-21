@@ -28,9 +28,6 @@ pub enum ComptimeErrorKind {
     MutableInConstant { ty: String },
     #[error("compile-time evaluation reached code that cannot run")]
     Unreachable,
-    /// A description past the limits of spec 12.8, with its error.
-    #[error("{0}")]
-    PastLimit(Box<crate::sema::errors::SemaErrorKind>),
     /// A generic function called at compile time whose instance cannot be
     /// used: a `where` predicate fails, or checking it for its arguments
     /// found an error.

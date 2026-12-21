@@ -3,9 +3,9 @@
 //> 1 2
 mod m {
     pub struct S { pub a: int, b: int }
-    pub fn count(): int { match *@typeinfo(S) { TypeInfo { struct_type: s } => s.fields.len(), _ => 0 } }
+    pub fn count(): int { comptime match @typeinfo(S) { TypeInfo { struct_type: s } => s.fields.len(), _ => 0 } }
 }
 pub fn main() {
-    let outside = match *@typeinfo(m::S) { TypeInfo { struct_type: s } => s.fields.len(), _ => 0 };
+    let outside = comptime match @typeinfo(m::S) { TypeInfo { struct_type: s } => s.fields.len(), _ => 0 };
     @println("{outside} {m::count()}");
 }

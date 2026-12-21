@@ -1,0 +1,48 @@
+//# case: a Field from a description reaches its field wherever it is passed
+//# expect: output
+//> Health { max: 10, current: 7.5 } 17.5 7.5
+mod game {
+    pub struct Health { pub max: float, current: float }
+    impl Debug for Health {
+        fn debug(x: &Self, out: &mut Formatter) { out.debug_fields(x, @typeinfo(Self)); }
+    }
+    pub fn make(): Health { Health { max: 10.0, current: 7.5 } }
+    pub fn fields(): &[Field] { comptime @typeinfo(Health).struct_type!.fields }
+}
+fn sum<T>(x: &T, comptime fields: &[Field]): float {
+    var total = 0.0;
+    comptime for f in fields { total += @field(x, f); }
+    total
+}
+pub fn main() {
+    let h = game::make();
+    let current = @field(h, comptime game::fields()[1]);
+    @println("{h:?} {sum(&h, comptime game::fields())} {current}");
+}
+
+//# case: a Field made by Field::def follows the rules of x.name
+//# expect: error 2:47 `current` is private
+mod game { pub struct Health { pub max: float, current: float } pub fn make(): Health { Health { max: 1.0, current: 1.0 } } }
+pub fn main() { let h = game::make(); let c = @field(h, Field::def("current", float)); }
+
+//# case: a Field made by Field::def gives the field's type
+//# expect: error 2:55 this `Field` gives `a` the type `bool`, but that field is `i64`
+struct P { a: int }
+pub fn main() { let p = P { a: 1 }; let x = @field(p, Field::def("a", bool)); }
+
+//# case: a Field reaches only the type it belongs to
+//# expect: error 3:55 the `Field` `a` belongs to `P`, not `Q`
+struct P { a: int }
+struct Q { a: int }
+pub fn main() { let q = Q { a: 1 }; let x = @field(q, comptime @typeinfo(P).struct_type!.fields[0]); }
+
+//# case: a Field changed after it was taken no longer names a field
+//# expect: error 2:61 this `Field` was changed after it was taken from a description of `P`
+struct P { a: int, b: int }
+pub fn main() { let p = P { a: 1, b: 2 }; let x = @field(p, comptime { var f = @typeinfo(P).struct_type!.fields[0]; f.name = "b"; f }); }
+
+//# case: nothing else makes a Field that belongs to a type
+//# expect: error 2:53 `owner` is private
+struct P { a: int }
+const F: Field = Field { name: "a", ty: int, owner: null, index: 0 };
+pub fn main() {}

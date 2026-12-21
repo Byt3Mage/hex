@@ -5,7 +5,7 @@
 // the move still reads a valid `T`. Only this file reads past `len`, and
 // only after writing there.
 
-pub struct List(T: type) { buf: &mut [T], len: int }
+pub struct List(T: type) { pub(package) buf: &mut [T], pub(package) len: int }
 
 impl<T> Move for List(T) {}
 

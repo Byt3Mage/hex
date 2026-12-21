@@ -112,12 +112,12 @@ fn generic_instances_assign_field_by_field() {
     let src = "struct P { a: int, b: int }
         fn fill<T>(n: int): T {
             var obj: T;
-            comptime for f in @typeinfo(T).struct_type!.fields { @field(obj, f.name) = n; }
+            comptime for f in @typeinfo(T).struct_type!.fields { @field(obj, f) = n; }
             obj
         }
         fn half<T>(n: int): T {
             var obj: T;
-            comptime for f in @typeinfo(T).struct_type!.fields { if f.name == \"a\" { @field(obj, f.name) = n; } }
+            comptime for f in @typeinfo(T).struct_type!.fields { if f.name == \"a\" { @field(obj, f) = n; } }
             obj
         }
         pub fn main() { let p: P = fill(1); let q: P = half(2); }";

@@ -25,7 +25,7 @@ pub fn emit(which: Intrinsic) -> Option<Write> {
     let emit: Write = match which {
         Intrinsic::Alloc => e::alloc,
         Intrinsic::Copy => e::copy_elements,
-        Intrinsic::AnyTypeInfo => e::any_type_info,
+        Intrinsic::AnyTypeId => e::any_typeid,
         Intrinsic::AnyRef => e::any_cast,
         Intrinsic::AnyMut => e::any_cast,
         Intrinsic::Same => e::same_place,
@@ -37,6 +37,8 @@ pub fn emit(which: Intrinsic) -> Option<Write> {
         | Intrinsic::WrappingMul
         | Intrinsic::WrappingNeg
         | Intrinsic::TypeInfo
+        | Intrinsic::Layout
+        | Intrinsic::TypeId
         | Intrinsic::TypeName
         | Intrinsic::SizeOf
         | Intrinsic::AlignOf

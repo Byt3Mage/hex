@@ -312,7 +312,8 @@ pub struct Checker<'db> {
     /// the reference the borrow gives.
     sliced: Option<TExprId>,
     /// Whether the body runs only at compile time, so it may hold `type`
-    /// values: a function that returns `type`, a constant, or an
+    /// values: a function with a parameter or result of comptime-only type
+    /// (spec 5.6.5), such as one that returns `type`, a constant, or an
     /// expression computed on its own (`typed_comptime`).
     comptime: bool,
     /// The first value `finalize` found unresolved because an opaque term
@@ -484,7 +485,10 @@ impl<'db> Checker<'db> {
         let sig = self.db.fn_sig(self.owner);
         let ret = self.sub(sig.ret);
         self.ret = Some(ret);
-        self.comptime = self.is_type(ret);
+        let params: Vec<TyId> = sig.params.iter().map(|&ty| self.sub(ty)).collect();
+        self.comptime = std::iter::once(ret)
+            .chain(params)
+            .any(|ty| crate::sema::items::comptime_only(self.db, ty));
         self.out.value_ty = Some(ret);
         let parsed = self.parsed.clone();
         let at = self.begin::<TPatId>();

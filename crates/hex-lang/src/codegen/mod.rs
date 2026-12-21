@@ -79,7 +79,6 @@ use crate::{
         instance::{self, Instance},
         mono,
     },
-    reflect::Reflection,
     resolve::{DefId, DefKind, PackageId},
     sema::{items, tables::attributes::ForeignKind, ty::TyId},
     source::FileId,
@@ -160,7 +159,6 @@ pub struct Gen<'a> {
     shape_sites: Vec<u32>,
     /// The type id of each type the code names one for, with its ABI name.
     type_ids: HashMap<TyId, (u64, String)>,
-    pub reflection: Reflection,
     package: PackageId,
     functions: HashMap<Callable, FunctionId>,
     imports: HashMap<(String, String), FunctionId>,
@@ -187,7 +185,6 @@ impl<'a> Gen<'a> {
             module: ModuleBuf { name, ..ModuleBuf::default() },
             shape_sites: Vec::new(),
             type_ids: HashMap::default(),
-            reflection: Reflection::default(),
             package,
             functions: HashMap::default(),
             imports: HashMap::default(),

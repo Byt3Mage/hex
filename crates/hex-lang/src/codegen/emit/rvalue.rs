@@ -158,19 +158,24 @@ impl FnGen<'_, '_> {
         if matches!(dst.at, At::Zero) {
             return Ok(());
         }
+        // A value placed in static data is read from there.
+        let placed = match constant {
+            Const::Static(id) => Some(self.g.static_value(*id)),
+            Const::Layout(ty) => Some(self.g.layout_value(*ty)),
+            _ => None,
+        };
+        if let Some(offset) = placed {
+            let base = self.reg();
+            self.asm.ops(&daddr(base, offset));
+            return self.move_to(&Loc::mem(dst.ty, base, 0, Area::Static), dst);
+        }
         // Built in registers, then stored when `dst` is in memory.
         let regs = match dst.at {
             At::Regs(first) => first,
             _ => {
-                if let Const::Static(id) = constant {
-                    let offset = self.g.static_value(*id);
-                    let base = self.reg();
-                    self.asm.ops(&daddr(base, offset));
-                    return self.move_to(&Loc::mem(dst.ty, base, 0, Area::Static), dst);
-                }
                 // Every other constant is a scalar, a string reference, a
-                // function or `TypeInfo` reference, a type or `void`
-                // (`mir::Const`), each held in registers.
+                // function, a type id, a type or `void` (`mir::Const`),
+                // each held in registers.
                 let width = self
                     .regs_repr(dst.ty, "a constant other than a static is held in memory")?
                     .width();
@@ -192,16 +197,16 @@ impl FnGen<'_, '_> {
                 let function = self.g.function(*instance);
                 self.asm.op(fref(regs, function));
             }
-            Const::TypeInfo { ty, viewer } => {
-                let offset = self.g.type_info(*ty, *viewer);
-                self.asm.ops(&daddr(regs, offset));
+            Const::TypeId(ty) => {
+                let id = self.g.type_id(*ty);
+                self.asm.konst(regs, id);
             }
             Const::Type(ty) => self.asm.konst(regs, u64::from(ty.index())),
-            Const::Static(id) => {
-                let offset = self.g.static_value(*id);
-                let base = self.reg();
-                self.asm.ops(&daddr(base, offset));
-                self.move_to(&Loc::mem(dst.ty, base, 0, Area::Static), &Loc::regs(dst.ty, regs))?;
+            // `mir::mono` refuses a comptime-only value in run-time code.
+            Const::TypeInfo { .. } => return Err(Malformed("a `TypeInfo` reaches run-time code")),
+            // Read from static data above.
+            Const::Static(_) | Const::Layout(_) => {
+                return Err(Malformed("a constant in static data is built in registers"));
             }
         }
         if !matches!(dst.at, At::Regs(_)) {

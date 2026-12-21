@@ -238,9 +238,12 @@ pub struct Db {
     /// those with no inference variables, answered with no named type
     /// assumed `Copy` partway through.
     pub(crate) copies: crate::fx::HashMap<TyId, bool>,
-    /// Whether each description goes past the limits (see
-    /// `reflect::past_limit`).
-    pub(crate) past_limits: crate::fx::HashMap<(TyId, crate::reflect::Viewer), Option<crate::reflect::PastLimit>>,
+    /// Whether each type asked about is comptime-only (see
+    /// `items::comptime_only`).
+    pub(crate) comptime_only: crate::fx::HashMap<TyId, bool>,
+    /// What each struct and union declaration says about whether its
+    /// instances are comptime-only (see `items::comptime_only_decl`).
+    pub(crate) comptime_only_decls: crate::fx::HashMap<DefId, crate::sema::items::ComptimeOnly>,
     layout: Memo<TyId, Rc<Layout>>,
 }
 
@@ -300,7 +303,8 @@ impl Db {
             escaping_params: Memo::default(),
             held: crate::fx::HashMap::default(),
             copies: crate::fx::HashMap::default(),
-            past_limits: crate::fx::HashMap::default(),
+            comptime_only: crate::fx::HashMap::default(),
+            comptime_only_decls: crate::fx::HashMap::default(),
             layout: Memo::default(),
         };
         for (path, text) in CORE_FILES {

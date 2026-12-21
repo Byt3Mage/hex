@@ -1,0 +1,12 @@
+//# case: a description counts the fields it leaves out
+//# expect: output
+//> 1 2 0
+mod m {
+    pub struct S { pub a: int, b: int, c: bool }
+    pub fn hidden(): int { comptime match @typeinfo(S) { TypeInfo { struct_type: s } => s.hidden, _ => 0 } }
+}
+pub fn main() {
+    let shown = comptime match @typeinfo(m::S) { TypeInfo { struct_type: s } => s.fields.len(), _ => 0 };
+    let hidden = comptime match @typeinfo(m::S) { TypeInfo { struct_type: s } => s.hidden, _ => 0 };
+    @println("{shown} {hidden} {m::hidden()}");
+}

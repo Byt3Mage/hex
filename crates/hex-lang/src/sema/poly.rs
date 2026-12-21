@@ -47,7 +47,7 @@ pub enum Atom {
     /// An operation on polynomials kept as it is written.
     Op(Rc<OpTerm>),
     /// A value computed at compile time that is not a number, such as a
-    /// `&str` or a `&TypeInfo` passed to a comptime parameter. It is only
+    /// `&str` or a `TypeInfo` passed to a comptime parameter. It is only
     /// ever a whole argument, never part of arithmetic.
     Static(StaticId),
     /// A comptime argument that depends on generic parameters, not

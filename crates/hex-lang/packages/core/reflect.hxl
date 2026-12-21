@@ -1,8 +1,12 @@
 // Reflection
 //
-// What `@typeinfo` returns. The compiler fills each field by its name, from
-// the table in `reflect/tables/facts.rs`; a field added here needs a row
-// there, and a variant needs a row in `reflect/tables/variants.rs`.
+// What `@typeinfo` and `@layout` return, and the `TypeId` of `@typeid`.
+// The compiler fills each field by its name, from the table in
+// `reflect/tables/facts.rs`; a field added here needs a row there, and a
+// variant of `TypeInfo` needs a row in `reflect/tables/variants.rs`.
+//
+// Every type a description mentions is a type value, so `TypeInfo` and the
+// structs it holds exist only at compile time (spec 5.6.3).
 
 /// One description per kind of type. A struct, tuple or closure is a
 /// `struct_type`, `List(T)` and `String` included.
@@ -12,10 +16,10 @@ pub union TypeInfo {
     pub union_type: UnionInfo,
     pub enum_type: EnumInfo,
     pub array_type: ArrayInfo,
-    pub slice_type: ElemInfo,
-    pub optional_type: ElemInfo,
+    pub slice_type: type,
+    pub optional_type: type,
     pub ref_type: RefInfo,
-    pub raw_type: ElemInfo,
+    pub raw_type: type,
     pub fn_type: FnInfo,
     pub any_type: AnyInfo,
     pub str_type: void,
@@ -25,46 +29,98 @@ pub union TypeInfo {
 /// The primitive types other than `str`.
 pub enum Primitive { Bool, Char, Void, Never, I8, I16, I32, I64, U8, U16, U32, U64, F32, F64 }
 
-/// A struct, tuple or closure: its fields in declaration order.
-pub struct StructInfo { pub name: &str, pub kind: StructKind, pub size: int, pub align: int, pub fields: &[Field] }
+/// A struct, tuple or closure: the fields visible where it was described,
+/// in declaration order, and how many it leaves out.
+pub struct StructInfo {
+    pub name: &str,
+    pub kind: StructKind,
+    pub args: &[TypeArg],
+    pub fields: &[Field],
+    pub hidden: int,
+}
 
 /// What a `StructInfo` describes: a declared struct, an anonymous struct
 /// with named fields, a tuple, or a closure, whose fields are what it
 /// captures.
 pub enum StructKind { Named, Anonymous, Tuple, Closure }
 
-/// A union: each variant is a field, all at the payload's offset.
+/// A union: each variant is a field.
 pub struct UnionInfo {
     pub name: &str,
     pub kind: UnionKind,
-    pub size: int,
-    pub align: int,
-    pub tag_offset: int,
-    pub payload_offset: int,
+    pub args: &[TypeArg],
     pub fields: &[Field],
+    pub hidden: int,
 }
 
 /// What a `UnionInfo` describes: a declared union, or an anonymous one.
 pub enum UnionKind { Named, Anonymous }
 
-/// A field of a struct or a variant of a union. A tuple's fields are named
-/// by their positions.
-pub struct Field { pub name: &str, pub ty: &TypeInfo, pub offset: int }
-
 /// A plain enum: its backing type and its variants.
-pub struct EnumInfo { pub name: &str, pub backing: &TypeInfo, pub variants: &[EnumVariant] }
+pub struct EnumInfo { pub name: &str, pub kind: EnumKind, pub backing: type, pub variants: &[EnumVariant] }
+
+/// What an `EnumInfo` describes: a declared enum, or an anonymous one.
+pub enum EnumKind { Named, Anonymous }
 
 pub struct EnumVariant { pub name: &str, pub value: i64 }
 
-/// `[T; N]`: `len` values of `elem`, `stride` bytes apart.
-pub struct ArrayInfo { pub elem: &TypeInfo, pub len: int, pub stride: int }
+/// One argument of a named type, in parameter order: a type, or the bits
+/// of a value.
+pub union TypeArg { pub ty: type, pub value: i64 }
 
-/// The one type inside a slice, an optional or a raw pointer.
-pub struct ElemInfo { pub elem: &TypeInfo }
+/// A field of a struct or a variant of a union. A tuple's fields are named
+/// by their positions.
+///
+/// A `Field` from a description records the type it belongs to and its
+/// position there, so `@field`, `@offsetof` and `@construct` reach that
+/// field of that type wherever the `Field` is passed (spec 7.8.7). One
+/// made by `Field::def` belongs to no type and names a field by its name.
+pub struct Field { pub name: &str, pub ty: type, owner: ?type, index: int }
 
-pub struct RefInfo { pub to: &TypeInfo, pub mutable: bool }
+impl Field {
+    /// A `Field` that belongs to no type: used on a value, it names the
+    /// field `name`, which must be visible there and have the type `ty`.
+    pub fn def(name: &str, ty: type): Field { Field { name: name, ty: ty, owner: null, index: 0 } }
+}
 
-pub struct FnInfo { pub params: &[&TypeInfo], pub ret: &TypeInfo }
+/// `[T; N]`: `len` values of `elem`.
+pub struct ArrayInfo { pub elem: type, pub len: int }
+
+pub struct RefInfo { pub to: type, pub mutable: bool }
+
+pub struct FnInfo { pub params: &[type], pub ret: type }
 
 /// `any(..)`: the names of its traits.
 pub struct AnyInfo { pub traits: &[&str] }
+
+/// What `@layout` returns: a type's size and alignment in bytes, and where
+/// a union keeps its tag.
+pub struct Layout { pub size: int, pub align: int, pub tag_offset: ?int }
+
+/// The hash of a type's canonical name (spec 7.8.15): the same at compile
+/// time and at run time, and ordered by its bits.
+pub struct TypeId { bits: u64 }
+
+impl Eq for TypeId {
+    fn eq(a: &Self, b: &Self): bool { a.bits == b.bits }
+}
+
+impl Ord for TypeId {
+    fn cmp(a: &Self, b: &Self): Ordering { Ord::cmp(&a.bits, &b.bits) }
+}
+
+impl Hash for TypeId {
+    fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { h.write(x.bits) }
+}
+
+/// `TypeId(0x...)`, the bits in hexadecimal.
+impl Debug for TypeId {
+    fn debug(x: &Self, out: &mut Formatter) {
+        var spec = plain();
+        spec.kind = FormatKind::LowerHex;
+        spec.alternate = true;
+        out.write_str("TypeId(");
+        out.radix(&x.bits, spec);
+        out.write_char(')');
+    }
+}

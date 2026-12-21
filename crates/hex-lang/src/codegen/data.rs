@@ -5,15 +5,14 @@
 //! - a value computed at compile time (`Const::Static`, a `const` item, a
 //!   comptime argument) is the objects of its `comptime::statics::Static`,
 //!   one after another, with their relocations;
-//! - a vtable is `[type id][size][&TypeInfo]`, then its slots
+//! - a vtable is `[type id][size]`, then its slots
 //!   (`mir::vtable`): a function reference per method and the address of
 //!   the same type's vtable per supertrait reached by address. Vtables of
 //!   traits that require each other point at each other, so each is
 //!   placed before it is written;
-//! - a `TypeInfo` description is written with the layouts of the core
-//!   reflection types, as the comptime interpreter lays it out in memory.
-//!   Descriptions point at each other, so each is placed before it is
-//!   written;
+//! - a `Layout` is written with the layout of the core `Layout` type, as
+//!   the comptime interpreter lays it out in memory. A `TypeInfo` exists
+//!   only at compile time, so none reaches static data;
 //! - `empty` is eight zero bytes whose address an empty slice or `str`
 //!   uses, since a reference is never 0.
 //!
@@ -32,7 +31,7 @@ use crate::{
         InstanceId,
         vtable::{self, Word},
     },
-    reflect::{InfoId, Value, Viewer, declared_fields},
+    reflect::{Value, declared_fields},
     sema::ty::TyId,
     syntax::symbol::Symbol,
 };
@@ -47,7 +46,7 @@ pub enum StaticKey {
     Static(StaticId),
     Const(InstanceId),
     Vtable(TyId, TyId),
-    Info(InfoId),
+    Layout(TyId),
     Empty,
 }
 
@@ -216,8 +215,6 @@ impl Gen<'_> {
             self.write_word(at, id);
             let size = self.db.layout(ty).size;
             self.write_word(at + 8, size);
-            let info = self.type_info(ty, Viewer::Everywhere);
-            self.point(at + (vtable::INFO_OFFSET as u32), info);
             for (slot, word) in table.words.iter().enumerate() {
                 let offset = at + (VTABLE_SLOTS as u32) + (8 * slot as u32);
                 match *word {
@@ -240,38 +237,19 @@ impl Gen<'_> {
         })
     }
 
-    /// The offset of the description of `ty` that `viewer` sees.
-    pub fn type_info(&mut self, ty: TyId, viewer: Viewer) -> u32 {
-        match self.reflection.info(self.db, ty, viewer) {
-            Ok(Some(id)) => self.info_object(id),
-            // Collection reports a description past the limits and stops the
-            // compile before code is generated.
-            Ok(None) => {
-                let what = "a description past the limits reached code generation";
-                let _ = self
-                    .db
-                    .internal_error(crate::diagnostics::Diagnostic::internal(None, what));
-                0
-            }
-            Err(mismatch) => {
-                let _ = self
-                    .db
-                    .internal_error(crate::diagnostics::Diagnostic::internal(None, mismatch.what()));
-                0
-            }
-        }
-    }
-
-    fn info_object(&mut self, id: InfoId) -> u32 {
-        if let Some(&at) = self.placed.get(&StaticKey::Info(id)) {
+    /// The offset of the `Layout` of `ty`, placed once per type.
+    pub fn layout_value(&mut self, ty: TyId) -> u32 {
+        if let Some(&at) = self.placed.get(&StaticKey::Layout(ty)) {
             return at;
         }
-        let info_ty = crate::reflect::type_info_ty(self.db);
-        let layout = self.db.layout(info_ty);
+        let layout_ty = crate::reflect::layout_ty(self.db);
+        let layout = self.db.layout(layout_ty);
         let at = self.reserve(layout.size, layout.align);
-        self.placed.insert(StaticKey::Info(id), at);
-        let value = self.reflection.list()[id.0 as usize].value.clone();
-        self.write_value(&value, info_ty, at);
+        self.placed.insert(StaticKey::Layout(ty), at);
+        match crate::reflect::layout(self.db, ty) {
+            Ok(value) => self.write_value(&value, layout_ty, at),
+            Err(mismatch) => self.refuse(mismatch.what()),
+        }
         at
     }
 
@@ -302,10 +280,25 @@ impl Gen<'_> {
                 self.point(at, bytes);
                 self.write_word(at + 8, len);
             }
-            Value::Info(id) => {
-                let target = self.info_object(*id);
-                self.point(at, target);
+            Value::Optional { ty, value } => {
+                let Some(value) = value else { return };
+                let LayoutKind::Optional(repr) = self.db.layout(*ty).kind.clone() else {
+                    return self.refuse("an optional of static data is not laid out as an optional");
+                };
+                let crate::sema::ty::TyKind::Optional(inner) = self.db.types.kind(*ty) else {
+                    return self.refuse("an optional of static data is not of an optional type");
+                };
+                match repr {
+                    crate::layout::OptionalRepr::Null => self.write_value(value, inner, at),
+                    crate::layout::OptionalRepr::Tagged(union) => {
+                        self.write(at + (union.tag as u32), &1u32.to_le_bytes());
+                        self.write_value(value, inner, at + (union.payload as u32));
+                    }
+                }
             }
+            // A `type` exists only at compile time, and the values written
+            // here, `Layout`s, hold none.
+            Value::Type(_) => self.refuse("a `type` reaches static data"),
             Value::Slice { elem, items } => {
                 if items.is_empty() {
                     let empty = self.empty();

@@ -1,7 +1,8 @@
 //# case: the reflection types are named without imports
 //# expect: output
-//> ok
+//> ok 8
+const SIZE: int = comptime { let t: TypeInfo = @typeinfo(int); let l: Layout = @layout(int); l.size };
 pub fn main() {
-    let t: &TypeInfo = @typeinfo(int);
-    @println("ok");
+    let id: TypeId = @typeid(int);
+    @println("ok {SIZE}");
 }

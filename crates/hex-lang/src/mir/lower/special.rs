@@ -1,7 +1,8 @@
 //! `@tag(x)` reads a union's active variant index, and `@tagname(x)`
 //! switches on that index, or on a plain enum's value, to pick the
-//! variant's name. The checker lowers `@field` to a field node, and
-//! `@typeof` is a type, never a value.
+//! variant's name. The checker lowers `@field` to a field node,
+//! `@offsetof` to an integer, and `@construct` to a struct or union
+//! literal, and `@typeof` is a type, never a value.
 
 use super::Lowerer;
 use crate::{

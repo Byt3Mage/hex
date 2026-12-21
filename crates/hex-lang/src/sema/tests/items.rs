@@ -280,7 +280,7 @@ fn resources_follow_their_rules() {
         ),
         (
             "fn f(): int { @sizeof(File) }",
-            "`File` has no size; `@sizeof` and `@alignof` take a type that can be held by value",
+            "`File` has no size; `@sizeof`, `@alignof` and `@layout` take a type that can be held by value",
         ),
     ];
     for (body, expected) in cases {

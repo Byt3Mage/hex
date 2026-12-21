@@ -19,7 +19,7 @@ fn parse<T>(comptime vals: &[int]): ?T {
     var i = 0;
     comptime for f in @typeinfo(T).struct_type!.fields {
         if i >= vals.len() { return null; }
-        @field(obj, f.name) = vals[i];
+        @field(obj, f) = vals[i];
         i += 1;
     }
     obj

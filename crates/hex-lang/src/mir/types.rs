@@ -136,10 +136,9 @@ pub fn const_ty(db: &mut Db, constant: &Const) -> TyId {
         }
         Const::Type(_) => db.types.intern(TyKind::Type(List::EMPTY)),
         Const::Static(id) => db.statics.get(*id).ty,
-        Const::TypeInfo { .. } => {
-            let info = crate::reflect::type_info_ty(db);
-            db.types.intern(TyKind::Ref { mutable: false, to: info })
-        }
+        Const::TypeInfo { .. } => crate::reflect::type_info_ty(db),
+        Const::Layout(_) => crate::reflect::layout_ty(db),
+        Const::TypeId(_) => crate::reflect::type_id_ty(db),
     }
 }
 
@@ -182,16 +181,5 @@ pub fn callees(body: &super::Body) -> Vec<super::InstanceId> {
             }
         }
     }
-    out
-}
-
-/// The types whose descriptions an rvalue reads, with who sees them.
-pub fn reflected_in(rvalue: &super::stmt::Rvalue) -> Vec<(TyId, crate::reflect::Viewer)> {
-    let mut out = Vec::new();
-    rvalue.for_each_operand(|operand| {
-        if let Operand::Const(Const::TypeInfo { ty, viewer }) = operand {
-            out.push((*ty, *viewer));
-        }
-    });
     out
 }

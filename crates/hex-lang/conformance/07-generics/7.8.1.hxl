@@ -6,7 +6,7 @@
 union U { a: int }
 enum E { A }
 struct S { a: int }
-fn kind(i: &TypeInfo): &str { @tagname(i) }
+fn kind(comptime i: TypeInfo): &str { @tagname(i) }
 pub fn main() {
     let t = 1;
     let c = || t;

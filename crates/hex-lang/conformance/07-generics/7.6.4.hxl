@@ -1,8 +1,8 @@
 //# case: comptime arguments may depend on generic parameters
 //# expect: output
 //> 2 0
-fn count(comptime info: &TypeInfo): int {
-    comptime match *info { TypeInfo { struct_type: s } => s.fields.len(), _ => 0 }
+fn count(comptime info: TypeInfo): int {
+    comptime match info { TypeInfo { struct_type: s } => s.fields.len(), _ => 0 }
 }
 fn fields<T>(): int { count(@typeinfo(T)) }
 struct P { a: int, b: int }

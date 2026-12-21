@@ -1,8 +1,8 @@
 //! A package's exports: the functions another package can reach and call
 //! through the package's module (section 12.2 of the language
 //! definition). A function is exported when it is not generic, has a body,
-//! and can be named from outside through `pub` names starting at the
-//! package's root, re-exports included. It is exported under the path it
+//! runs at run time (spec 5.6.5), and can be named from outside through
+//! `pub` names starting at the package's root, re-exports included. It is exported under the path it
 //! is reached by, such as `step` or `physics::step`: the shortest path,
 //! and the first in alphabetical order among equally short ones.
 
@@ -63,5 +63,5 @@ pub fn exports(db: &mut Db, package: PackageId) -> Vec<(DefId, String)> {
 /// generic parameters, its own or its parent's.
 fn callable(db: &mut Db, def: DefId) -> bool {
     let sig = db.fn_sig(def);
-    !sig.attrs.body_supplied && items::identity_args(db, def).is_empty()
+    !sig.attrs.body_supplied && items::identity_args(db, def).is_empty() && !items::runs_at_compile_time(db, def)
 }
