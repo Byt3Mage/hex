@@ -215,7 +215,7 @@ impl Formatter {
                 out.write_str("::");
                 out.write_str(@tagname(x));
             }
-            _ => debug_value(out, x),
+            _ => @error("`debug_fields` takes a description of a struct, union or plain enum"),
         }
     }
 }

@@ -63,6 +63,12 @@
 /// be visible here.
 #[builtin] #[special(construct)] pub fn construct<V>(T: type, comptime fields: &[Field], values: V): T;
 
+/// A compile error with the message `msg`, where the call is written, when
+/// the call is checked: inside a `comptime if` or `comptime for` that
+/// depends on generic parameters, for each instance that checks it, with a
+/// note at the use that made the instance. It never returns.
+#[builtin] #[special(error)] pub fn error(comptime msg: &str): never;
+
 /// Every trait object, whatever its traits.
 impl any {
     /// The `TypeId` of the value's type, from its vtable.

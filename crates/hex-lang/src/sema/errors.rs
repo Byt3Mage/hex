@@ -333,6 +333,9 @@ pub enum SemaErrorKind {
     ConstructValues { fields: usize, values: usize },
     #[error("`@construct` takes its values as a tuple, not `{found}`")]
     ConstructNotTuple { found: String },
+    /// `@error(msg)`: the message as the program wrote it.
+    #[error("{message}")]
+    UserError { message: String },
     #[error("`@typeof` can only be used inside a body")]
     TypeOfOutsideBody,
     #[error("`@{name}` takes {expected}")]

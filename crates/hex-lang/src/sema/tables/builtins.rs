@@ -4,8 +4,9 @@
 //! evaluates, `@tag` and `@tagname` read the active variant of a union
 //! (`@tagname` also names a plain enum's variant) through any number of
 //! references, `@offsetof` gives the offset of the field a comptime
-//! `Field` names, and `@construct` builds a struct or union from comptime
-//! `Field`s and a tuple of values, as a literal would.
+//! `Field` names, `@construct` builds a struct or union from comptime
+//! `Field`s and a tuple of values, as a literal would, and `@error` is a
+//! compile error wherever the checker meets it.
 //!
 //! Each is declared in `core/builtins.hxl` with
 //! `#[builtin] #[special(name)]`, so every builtin is listed in one place. The checker handles each row in
@@ -47,6 +48,8 @@ pub enum Special {
     /// `@construct(T, fields, values)`: a `T` whose listed fields take the
     /// tuple's values.
     Construct,
+    /// `@error(msg)`: a compile error with the comptime `&str` `msg`.
+    Error,
 }
 
 pub const SPECIALS: &[(&str, Special)] = &[
@@ -56,6 +59,7 @@ pub const SPECIALS: &[(&str, Special)] = &[
     ("tagname", Special::TagName),
     ("offsetof", Special::OffsetOf),
     ("construct", Special::Construct),
+    ("error", Special::Error),
 ];
 
 /// The special builtin named `name` in a `#[special(name)]` attribute.

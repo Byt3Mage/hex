@@ -1,0 +1,24 @@
+//# case: an @error in a branch that is never checked is no error
+//# expect: output
+//> 3
+fn copy_of<T>(x: &T): T { comptime if T is type(Copy) { *x } else { @error("copy_of needs a Copy type") } }
+pub fn main() { let a = copy_of(&3); @println("{a}"); }
+
+//# case: an @error is reported for each instance that checks it
+//# expect: error 1:69 copy_of needs a Copy type
+fn copy_of<T>(x: &T): T { comptime if T is type(Copy) { *x } else { @error("copy_of needs a Copy type") } }
+pub fn main() { let s = String::new(); let a = copy_of(&s); }
+
+//# case: a message that depends on generic parameters is computed for each instance
+//# expect: error 1:63 String
+fn named<T>(): int { comptime if T is type(Copy) { 1 } else { @error(@typename(T)) } }
+pub fn main() { let n = named<String>(); }
+
+//# case: outside generic code it is reported where it is written
+//# expect: error 1:15 not yet
+fn f(): int { @error("not yet") }
+pub fn main() {}
+
+//# case: the message is known at compile time
+//# expect: error 1:37 `m` is known only at run time, but this is computed at compile time
+pub fn main() { let m = "x"; @error(m); }

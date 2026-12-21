@@ -1,5 +1,6 @@
 //! The builtins the checker types itself (see `tables::builtins`):
-//! `@field`, `@typeof`, `@tag`, `@tagname`, `@offsetof` and `@construct`.
+//! `@field`, `@typeof`, `@tag`, `@tagname`, `@offsetof`, `@construct` and
+//! `@error`.
 
 use super::Checker;
 use crate::{
@@ -38,6 +39,7 @@ impl Checker<'_> {
             Special::Tag | Special::TagName => self.tag(expr, def, which, args),
             Special::OffsetOf => self.offsetof(expr, def, args),
             Special::Construct => self.construct(expr, args),
+            Special::Error => self.error_builtin(expr, def, args),
         }
     }
 
@@ -432,6 +434,45 @@ impl Checker<'_> {
                 Err(self.reject(at, kind))
             }
         }
+    }
+
+    /// `@error(msg)`: a compile error with the message `msg`, a `&str`
+    /// computed at compile time, reported here when this code is checked.
+    /// One whose message depends on generic parameters is checked, and so
+    /// reported, for each instance; an instance's errors get a note at the
+    /// use that made it (`mir::mono`). It never gives a value.
+    fn error_builtin(&mut self, expr: ExprId, def: DefId, args: &[ExprId]) -> TExprId {
+        let &[msg] = args else {
+            self.check_args_loosely(args);
+            return self.fail(
+                expr,
+                SemaErrorKind::SpecialArgs { name: "error", expected: "a message" },
+            );
+        };
+        let span = self.span(expr);
+        let str_ty = self.prim(crate::sema::ty::Prim::Str);
+        let str_ref = self.intern(TyKind::Ref { mutable: false, to: str_ty });
+        let key = match self.comptime_key(msg, Some(str_ref)) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        if let Err(reported) = self.comptime_typed(key) {
+            return self.error_node(span, reported);
+        }
+        if self.depends(key) {
+            let never = self.db.fn_sig(def).ret;
+            return self.deferred(expr, never);
+        }
+        let value = match self.compute(key) {
+            Ok(value) => value,
+            Err(reported) => return self.error_node(span, reported),
+        };
+        let Some(message) = self.db.statics.get(value).clone().text(self.db) else {
+            let reported = self.internal(span, "a `&str` computed at compile time holds no text");
+            return self.error_node(span, reported);
+        };
+        let reported = self.error(span, SemaErrorKind::UserError { message });
+        self.error_node(span, reported)
     }
 
     /// `@typeof(e)` used as a value: a type, which only code that runs at
