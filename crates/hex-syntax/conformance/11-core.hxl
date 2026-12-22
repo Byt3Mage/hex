@@ -8,7 +8,7 @@ s: String = @format("{a + b} items");
 //# as: items
 pub trait Format { fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec); }
 pub struct FormatSpec {
-    pub fill: char, pub align: Align, pub width: int, pub precision: ?int,
+    pub fill: char, pub align: Align, pub width: usize, pub precision: ?usize,
     pub plus: bool, pub alternate: bool, pub zero: bool, pub kind: FormatKind,
 }
 pub enum Align { Default, Left, Center, Right }

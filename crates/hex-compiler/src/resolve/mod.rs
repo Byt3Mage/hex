@@ -1,0 +1,389 @@
+//! Name resolution, in three steps:
+//!
+//! 1. `collect` finds every definition of a package, those in blocks
+//!    included, and binds each in the scope it is declared in.
+//! 2. `imports` resolves the `use` items and binds what they name.
+//! 3. `body` resolves the names inside one definition.
+//!
+//! The first two make a package's `PackageItems`, which the third reads.
+//! The rules are chapter 4 of the language definition.
+//!
+//! # How to add a name built into the compiler
+//!
+//! Add a row to the `builtins!` table below. The name is then found after
+//! the prelude, as `Res::Builtin`, and the type checker gives it a meaning.
+
+mod body;
+mod collect;
+mod imports;
+#[cfg(test)]
+mod tests;
+
+use hex_syntax::{
+    ast::{AsmItem, AsmMem, AsmOperand, Ast, ExprId, Ident, ItemId, List, PatId},
+    fx::HashMap,
+    index::IdMap,
+    span::Span,
+    symbol::Symbol,
+};
+use thiserror::Error;
+
+pub(crate) use body::resolution;
+pub(crate) use collect::package_items;
+
+use crate::{diagnostics::Diagnostic, source::FileId};
+
+macro_rules! index_id {
+    ($($(#[$meta:meta])* $id:ident,)*) => {
+        $(
+            $(#[$meta])*
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+            pub struct $id(u32);
+
+            impl $id {
+                pub const fn new(index: usize) -> $id {
+                    $id(index as u32)
+                }
+
+                pub const fn index(self) -> usize {
+                    self.0 as usize
+                }
+            }
+
+            hex_syntax::idx!($id);
+        )*
+    };
+}
+
+index_id! {
+    /// A package of the program.
+    PackageId,
+    /// A module or an item, of any package.
+    DefId,
+    /// The names of a module, or of the items of a block.
+    ScopeId,
+    /// A local binding of one definition.
+    LocalId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DefKind {
+    Module,
+    Fn,
+    Struct,
+    Union,
+    Enum,
+    Trait,
+    Impl,
+    Const,
+    Static,
+}
+
+/// A module or an item.
+#[derive(Clone, Copy, Debug)]
+pub struct Def {
+    pub kind: DefKind,
+    /// `None` only for an impl.
+    pub name: Option<Ident>,
+    /// The file it is declared in. A module that is a file is declared by
+    /// that file, and one that is a directory by its parent's.
+    pub file: FileId,
+    /// `None` for a module that is a file or a directory.
+    pub item: Option<ItemId>,
+    /// The module, trait, impl, or function it is declared in; `None` for
+    /// the root module of a package.
+    pub parent: Option<DefId>,
+    /// The nearest module around it, which is itself for a module.
+    pub module: DefId,
+    pub package: PackageId,
+    pub vis: Vis,
+    /// The scope its own names are looked up in, after its parameters: the
+    /// block or module it is declared in, or, for a module, its own.
+    pub scope: ScopeId,
+}
+
+/// Where a name can be used (spec 4.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vis {
+    /// Wherever the module it is in can be.
+    Pub,
+    /// In this module and those nested in it: the declaring module for a
+    /// private name, its parent for a `pub(super)` one, and the root of the
+    /// package for a `pub(package)` one.
+    In(DefId),
+}
+
+/// The names of a module's items and imports, or of a block's items.
+#[derive(Clone, Debug, Default)]
+pub struct Scope {
+    /// The scope around a block; `None` for a module.
+    pub parent: Option<ScopeId>,
+    pub names: HashMap<Symbol, Binding>,
+    /// The traits among `names`, for method lookup.
+    pub traits: Vec<DefId>,
+}
+
+/// What a name in a scope is bound to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub def: DefId,
+    /// The visibility of the name, which for an import is the `use`'s.
+    pub vis: Vis,
+}
+
+/// Every definition of one package.
+#[derive(Debug)]
+pub struct PackageItems {
+    /// The root module.
+    pub root: DefId,
+    /// Every definition, modules included, in source order within a file.
+    pub defs: Vec<DefId>,
+    /// Every file, the root first.
+    pub files: Vec<FileId>,
+    /// The scope of each block that declares items, by the first of them.
+    pub block_scopes: HashMap<(FileId, ItemId), ScopeId>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// What a name in an expression, a type, or a pattern refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Res {
+    Def(DefId),
+    Local(LocalId),
+    /// The `index`th parameter of `owner` known at compile time: those in
+    /// its `<...>` or its type parameters, origins counted, then the
+    /// comptime parameters of a function.
+    Generic {
+        owner: DefId,
+        index: u32,
+    },
+    /// `Self` in the struct, union, enum, trait, or impl `owner`.
+    SelfType(DefId),
+    Builtin(Builtin),
+}
+
+/// What a single name in a pattern does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PatRes {
+    Binding(LocalId),
+    /// It compares with this constant.
+    Const(DefId),
+}
+
+/// What an origin name, or the name an origin place starts with, refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OriginRes {
+    Static,
+    /// An origin parameter, numbered as in `Res::Generic`.
+    Generic {
+        owner: DefId,
+        index: u32,
+    },
+    /// A parameter of the function or of a closure in it.
+    Param(LocalId),
+    /// The `index`th parameter of the function type `ty`.
+    FnTypeParam {
+        ty: ExprId,
+        index: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Local {
+    pub name: Ident,
+    pub mutable: bool,
+    /// The pattern that binds it.
+    pub pat: PatId,
+    /// The innermost closure around the binding. A use of the local in any
+    /// other closure captures it.
+    pub closure: Option<ExprId>,
+    /// Whether it is a parameter declared by a plain name, which an origin
+    /// may start with (spec 10.8.2).
+    pub is_param: bool,
+}
+
+/// The names inside one definition. The tables are keyed by the nodes of the
+/// definition's file.
+#[derive(Clone, Debug, Default)]
+pub struct Resolution {
+    /// Every name, and every path that names an item through modules. A path
+    /// that goes on from a type, such as `T::Output`, has only the part up
+    /// to the type here, and the type checker resolves the rest. Every
+    /// `@name(...)` is here too.
+    ///
+    /// Two kinds of name may be missing with no error, because only a later
+    /// stage can tell what they are: a bare field of a struct literal, which
+    /// may name a `void` variant, and an operand in assembly, which may name
+    /// a register or a label. A stage that needs the value of one reports it.
+    pub names: IdMap<ExprId, Res>,
+    /// Every single name in a pattern, and the name after a `..`.
+    pub pats: IdMap<PatId, PatRes>,
+    /// Every origin name and origin place, by where its name starts.
+    pub origins: HashMap<u32, OriginRes>,
+    pub locals: Vec<Local>,
+    /// The loop that each `break` and `continue` refers to.
+    pub jumps: HashMap<ExprId, ExprId>,
+    /// For the callee `x.f` of a method call, the free function `f` in scope
+    /// there, which is called when no method fits (spec 9.8.2).
+    pub method_fns: HashMap<ExprId, DefId>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Declares `Builtin` with its names.
+macro_rules! builtins {
+    ($($variant:ident => $name:literal,)*) => {
+        /// A name with no declaration in `core`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Builtin {
+            $($variant,)*
+            /// `iN` or `uN`, with `bits` from 1 to 64 (spec 5.1.11).
+            Int { signed: bool, bits: u8 },
+        }
+
+        impl Builtin {
+            pub fn from_name(name: &str) -> Option<Builtin> {
+                match name {
+                    $($name => Some(Builtin::$variant),)*
+                    _ => Builtin::int(name),
+                }
+            }
+        }
+    };
+}
+
+builtins! {
+    Bool   => "bool",
+    Char   => "char",
+    Void   => "void",
+    Never  => "never",
+    Isize  => "isize",
+    Usize  => "usize",
+    F32    => "f32",
+    F64    => "f64",
+    Str    => "str",
+    Any    => "any",
+    Some   => "some",
+    Simd   => "simd",
+    Module => "module",
+}
+
+impl Builtin {
+    /// The integer type `iN` or `uN`. `N` is written without leading zeros.
+    fn int(name: &str) -> Option<Builtin> {
+        let (signed, digits) = match name.split_at_checked(1)? {
+            ("i", digits) => (true, digits),
+            ("u", digits) => (false, digits),
+            _ => return None,
+        };
+        let plain = digits.bytes().all(|b| b.is_ascii_digit()) && !digits.starts_with('0');
+        let bits: u8 = digits.parse().ok().filter(|bits| plain && (1..=64).contains(bits))?;
+        Some(Builtin::Int { signed, bits })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ResolveErrorKind {
+    // Modules and items.
+    #[error("the root file of package `{package}` cannot be read from `{path}`")]
+    PackageRootNotFound { package: String, path: String },
+    #[error("the module file `{path}` cannot be read as UTF-8 text")]
+    UnreadableModule { path: String },
+    #[error("`{name}` cannot name a module: a module's name is an identifier that is not a keyword")]
+    BadModuleName { name: String },
+    #[error("`{name}` is defined more than once in this scope")]
+    Duplicate { name: String },
+    #[error("`{name}` is the name of a dependency, so no item or import of this package may have it")]
+    DependencyName { name: String },
+    #[error("`{what}` is only allowed at module level")]
+    ModuleLevelOnly { what: &'static str },
+    #[error("`pub(super)` in the root module, which has no parent")]
+    PubSuperAtRoot,
+    #[error("{what} takes no `pub`")]
+    VisibilityHere { what: &'static str },
+
+    // Paths.
+    #[error("cannot find `{name}` in this scope")]
+    UnresolvedName { name: String },
+    #[error("there is no builtin `@{name}`")]
+    UnresolvedBuiltin { name: String },
+    #[error("cannot find `{name}` in module `{module}`")]
+    NotInModule { name: String, module: String },
+    #[error("`{name}` is private")]
+    Private { name: String },
+    #[error("`{name}` is not a module, and `use` goes through modules only")]
+    NotAModule { name: String },
+    #[error("`{name}` only starts a path")]
+    PathRootInside { name: String },
+    #[error("the root module has no parent for `super` to name")]
+    SuperAtRoot,
+    #[error("a `use` of `{name}` alone needs a name: write `use {name} as name;`")]
+    UseNeedsAlias { name: String },
+
+    // Inside a definition.
+    #[error("`{name}` is bound more than once in the same pattern or parameter list")]
+    DuplicateBinding { name: String },
+    #[error("`{name}` is not bound in every alternative of this pattern")]
+    OrPatternMismatch { name: String },
+    #[error("a comptime parameter must be a plain name")]
+    ComptimeParamPattern,
+    #[error("`Self` is only available inside a type, trait, or impl")]
+    SelfOutsideType,
+    #[error("`'static` is the origin of static data, and cannot be declared")]
+    StaticOriginDeclared,
+    #[error("cannot find the origin `{name}` in this scope")]
+    UnresolvedOrigin { name: String },
+    #[error("an origin starts with a parameter declared by a plain name, and `{name}` is not one")]
+    OriginNotParam { name: String },
+    #[error("there is no loop named `{name}` around this")]
+    UnresolvedLabel { name: String },
+    #[error("`{jump}` outside of a loop")]
+    JumpOutsideLoop { jump: &'static str },
+    #[error("`{jump}` cannot leave {what}")]
+    JumpOutOf { jump: &'static str, what: &'static str },
+}
+
+/// A keyword that starts a path. The parser gives it as an identifier
+/// spelled like the keyword.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathRoot {
+    Package,
+    Super,
+}
+
+impl PathRoot {
+    fn from_text(text: &str) -> Option<PathRoot> {
+        match text {
+            "package" => Some(PathRoot::Package),
+            "super" => Some(PathRoot::Super),
+            _ => None,
+        }
+    }
+}
+
+/// Calls `f` with every expression among the operands of an assembly block.
+fn for_each_asm_operand(ast: &Ast, items: List<AsmItem>, mut f: impl FnMut(ExprId)) {
+    for item in ast.list(items) {
+        let AsmItem::Inst { operands, .. } = item else { continue };
+        for operand in ast.list(*operands) {
+            match *operand {
+                AsmOperand::Expr(expr)
+                | AsmOperand::Modified { amount: expr, .. }
+                | AsmOperand::Masked { reg: expr, .. } => f(expr),
+                AsmOperand::Mem(AsmMem { address, width, .. }) => {
+                    f(address);
+                    width.into_iter().for_each(&mut f);
+                }
+                AsmOperand::RegList { regs, lane, .. } => {
+                    ast.list(regs).iter().copied().for_each(&mut f);
+                    lane.into_iter().for_each(&mut f);
+                }
+                AsmOperand::Rounding(_) => {}
+            }
+        }
+    }
+}
+
+/// A resolution error in `file`.
+fn error(file: FileId, span: Span, kind: ResolveErrorKind) -> Diagnostic {
+    Diagnostic::resolve(file, span, kind)
+}

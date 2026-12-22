@@ -11,6 +11,6 @@ handlers.push(&on_event);                       // closures of different types, 
 
 //# case: 8.7 Opaque result types
 //# as: items
-fn evens(xs: &[int]): some(Iterator(Item = &int)) {
-    return xs.iter().filter(|x: &&int| ((**x % 2) == 0));
+fn evens(xs: &[i32]): some(Iterator(Item = &i32)) {
+    return xs.iter().filter(|x: &&i32| ((**x % 2) == 0));
 }

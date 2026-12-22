@@ -1,0 +1,11 @@
+[package]
+name = "hex-compiler"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+doctest = false
+
+[dependencies]
+hex-syntax = { path = "../hex-syntax" }
+thiserror = "2.0.18"

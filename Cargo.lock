@@ -66,6 +66,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hex-compiler"
+version = "0.1.0"
+dependencies = [
+ "hex-syntax",
+ "thiserror",
+]
+
+[[package]]
 name = "hex-derive"
 version = "0.1.0"
 dependencies = [

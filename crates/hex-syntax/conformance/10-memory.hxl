@@ -70,7 +70,7 @@ fn iter(xs: &[T]): Iter(T) {
 
 //# case: 10.11 The borrow checker
 //# as: items
-fn get_or_insert<V: type(Empty)>(m: &mut Map(int, V), k: int): &{m} V {
+fn get_or_insert<V: type(Empty)>(m: &mut Map(u32, V), k: u32): &{m} V {
     if v! := m.get(&k) {
         return v;
     }
