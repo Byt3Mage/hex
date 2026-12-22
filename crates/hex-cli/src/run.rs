@@ -30,6 +30,22 @@ use crate::{
 pub enum Failure {
     #[error("no root file at `{}`", path.display())]
     NoRoot { path: PathBuf },
+    #[error("`{}` is not a root file, a manifest or a directory", path.display())]
+    NotAPackage { path: PathBuf },
+    #[error("no package found from `{}`: {reason}", start.display())]
+    NoPackage { start: PathBuf, reason: String },
+    #[error("`{}` holds two packages, `{}` and `{}`; name the one to use", dir.display(), first.display(), second.display())]
+    TwoPackages {
+        dir: PathBuf,
+        first: PathBuf,
+        second: PathBuf,
+    },
+    #[error("`{name}` cannot name a package: a package's name is an identifier that is not a keyword")]
+    BadPackageName { name: String },
+    #[error("`{}` already exists", path.display())]
+    Exists { path: PathBuf },
+    #[error("writing `{}`: {reason}", path.display())]
+    Write { path: PathBuf, reason: String },
     #[error("`{}` cannot be a package: a root file is named `name.hxl`, where `name` is an identifier that is not a keyword", path.display())]
     BadName { path: PathBuf },
     #[error("`{}` is a second package named `{name}`", path.display())]
@@ -94,6 +110,26 @@ pub fn program<S: State<Suspend = !> + 'static>(
         }
         Err(_) => Err(Failure::NoMain { package: name }),
     }
+}
+
+/// Compiles the package named by `path`, its root file or its manifest,
+/// with its dependencies, giving its name. Every error is reported,
+/// including those found only once the instances of generic code are
+/// made, so the code of each package is generated too, and kept in the
+/// cache with `cache` on.
+pub fn check(path: &Path, cache: Cache) -> Result<String, Failure> {
+    let Compiled { name, .. } = compile(path, &libraries::<()>()?, cache)?;
+    Ok(name)
+}
+
+/// `check`, then links the program with `hex`'s libraries, as `program`
+/// does before running it, giving the package's name.
+pub fn build(path: &Path, cache: Cache) -> Result<String, Failure> {
+    let libraries = libraries::<()>()?;
+    let Compiled { name, units, .. } = compile(path, &libraries, cache)?;
+    let image = Image::new(units)?;
+    image.program().link(&libraries)?;
+    Ok(name)
 }
 
 /// The steps the compile-time interpreter may take running `main`, enough

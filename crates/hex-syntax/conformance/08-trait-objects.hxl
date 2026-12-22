@@ -1,0 +1,16 @@
+//# case: 8 Trait objects
+//# as: statements
+mut circle := Circle { r: 1.0 };
+mut shapes: List(&mut any(Draw)) = List::new();
+shapes.push(&mut circle);                       // &mut Circle coerces to &mut any(Draw)
+for s in &shapes { s.draw(); }                  // dynamic call
+
+on_event := |e: &Event| log(e);
+mut handlers: List(&any(fn(&Event): void)) = List::new();
+handlers.push(&on_event);                       // closures of different types, one List
+
+//# case: 8.7 Opaque result types
+//# as: items
+fn evens(xs: &[int]): some(Iterator(Item = &int)) {
+    return xs.iter().filter(|x: &&int| ((**x % 2) == 0));
+}

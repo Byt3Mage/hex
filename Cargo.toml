@@ -5,6 +5,7 @@ members = [
     "crates/hex-vm",
     "crates/hex-link",
     "crates/hex-lang",
+    "crates/hex-syntax",
     "crates/hex-derive",
     "crates/hex-cli",
     "crates/hex-fuzz",

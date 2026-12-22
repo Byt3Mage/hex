@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use hex_link::LibraryFile;
 
 use crate::{
+    args::{self, Command, Misuse, Topic},
     cache::Cache,
-    run::{Failure, at_compile_time, library, program},
+    discover, new,
+    run::{Failure, at_compile_time, build, check, library, program},
 };
 
 /// A fresh directory holding `files`, each a path and its text.
@@ -328,4 +330,240 @@ fn the_build_cache_keeps_units_that_still_fit() {
     std::fs::remove_dir_all(dir.join(".hex")).expect("the cache can be deleted");
     assert_eq!(program(&game, &mut (), Cache::Off).ok().flatten(), Some(3));
     assert!(!dir.join(".hex").exists(), "nothing is kept without the cache");
+}
+
+// -------------------------------------------------------------------------
+// The command line
+
+/// The command `line`, split at spaces, asks for.
+fn parsed(line: &str) -> Result<Command, Misuse> {
+    let args: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+    args::parse(&args)
+}
+
+#[test]
+fn commands_are_read_from_the_arguments() {
+    let path = |text: &str| Some(PathBuf::from(text));
+    assert_eq!(
+        parsed("new tools/game"),
+        Ok(Command::New { path: PathBuf::from("tools/game") })
+    );
+    assert_eq!(
+        parsed("run"),
+        Ok(Command::Run { path: None, comptime: false, cache: Cache::Beside })
+    );
+    assert_eq!(
+        parsed("run --comptime game --no-cache"),
+        Ok(Command::Run {
+            path: path("game"),
+            comptime: true,
+            cache: Cache::Off
+        })
+    );
+    assert_eq!(
+        parsed("check src"),
+        Ok(Command::Check { path: path("src"), cache: Cache::Beside })
+    );
+    assert_eq!(
+        parsed("build --lib"),
+        Ok(Command::Build { path: None, lib: true, cache: Cache::Beside })
+    );
+    // A file alone is `hex run`, with its flags before or after it.
+    assert_eq!(
+        parsed("--comptime game.hxl"),
+        Ok(Command::Run {
+            path: path("game.hxl"),
+            comptime: true,
+            cache: Cache::Beside
+        })
+    );
+    assert_eq!(
+        parsed("game.toml --no-cache"),
+        Ok(Command::Run {
+            path: path("game.toml"),
+            comptime: false,
+            cache: Cache::Off
+        })
+    );
+    // `--no-cache` may come before the command.
+    assert_eq!(
+        parsed("--no-cache build --lib game.hxl"),
+        Ok(Command::Build {
+            path: path("game.hxl"),
+            lib: true,
+            cache: Cache::Off
+        })
+    );
+    assert_eq!(parsed("help"), Ok(Command::Help { topic: None }));
+    assert_eq!(parsed("--help"), Ok(Command::Help { topic: None }));
+    assert_eq!(parsed("help check"), Ok(Command::Help { topic: Some(Topic::Check) }));
+    assert_eq!(
+        parsed("build game --help"),
+        Ok(Command::Help { topic: Some(Topic::Build) })
+    );
+    assert_eq!(parsed("--version"), Ok(Command::Version));
+}
+
+#[test]
+fn arguments_hex_cannot_act_on_are_refused() {
+    let refused = |line: &str| match parsed(line) {
+        Ok(command) => panic!("`{line}` was read as {command:?}"),
+        Err(Misuse(message)) => message,
+    };
+    assert_eq!(refused(""), "no command given");
+    assert_eq!(refused("frob"), "there is no command `frob`");
+    assert_eq!(refused("help frob"), "there is no command `frob`");
+    assert_eq!(refused("run --lib"), "`run` takes no flag `--lib`");
+    assert_eq!(refused("check --comptime"), "`check` takes no flag `--comptime`");
+    assert_eq!(refused("new game --no-cache"), "`new` takes no flag `--no-cache`");
+    assert_eq!(refused("new"), "`new` needs the path of the package to make");
+    assert_eq!(refused("run a b"), "`run` takes at most one path, and `b` is a second");
+    assert_eq!(
+        refused("--verbose run"),
+        "`hex` takes no flag `--verbose` before a command"
+    );
+    assert_eq!(
+        refused("--version run"),
+        "`--version` takes nothing after it, not `run`"
+    );
+}
+
+#[test]
+fn a_package_is_found_from_its_directory_or_one_below_it() {
+    let dir = project(
+        "discover",
+        &[
+            ("game/game.hxl", "pub fn main(): int { 5 }"),
+            ("game/game.toml", "dependencies = []"),
+            ("game/game/physics.hxl", "pub fn step() {}"),
+            ("game/notes.txt", ""),
+            ("game/game/deep/x.txt", ""),
+        ],
+    );
+    let root = std::fs::canonicalize(dir.join("game/game.hxl")).expect("the root file exists");
+    assert_eq!(discover::root(Some(&dir.join("game"))).ok(), Some(root.clone()));
+    assert_eq!(
+        discover::root(Some(&dir.join("game/game/deep"))).ok(),
+        Some(root.clone())
+    );
+    // A root file or a manifest names its package directly.
+    assert_eq!(
+        discover::root(Some(&dir.join("game/game.toml"))).ok(),
+        Some(dir.join("game/game.hxl"))
+    );
+    assert_eq!(
+        program(
+            &discover::root(Some(&dir.join("game/game"))).expect("found"),
+            &mut (),
+            Cache::Off
+        )
+        .ok()
+        .flatten(),
+        Some(5)
+    );
+}
+
+#[test]
+fn what_names_no_package_is_reported() {
+    let dir = project(
+        "discover-fail",
+        &[
+            ("two/a.hxl", ""),
+            ("two/a.toml", ""),
+            ("two/b.hxl", ""),
+            ("two/b.toml", ""),
+            ("loose/script.hxl", "pub fn main() {}"),
+            ("loose/notes.txt", ""),
+        ],
+    );
+    assert!(matches!(
+        discover::root(Some(&dir.join("two"))),
+        Err(Failure::TwoPackages { first, second, .. })
+            if first.ends_with("a.hxl") && second.ends_with("b.hxl")
+    ));
+    // A root file with no manifest is found only when named.
+    assert!(matches!(
+        discover::root(Some(&dir.join("loose"))),
+        Err(Failure::NoPackage { .. })
+    ));
+    assert_eq!(
+        discover::root(Some(&dir.join("loose/script.hxl"))).ok(),
+        Some(dir.join("loose/script.hxl"))
+    );
+    assert!(matches!(
+        discover::root(Some(&dir.join("loose/absent.toml"))),
+        Err(Failure::Manifest { reason, .. }) if reason == "not found"
+    ));
+    assert!(matches!(
+        discover::root(Some(&dir.join("loose/notes.txt"))),
+        Err(Failure::NotAPackage { .. })
+    ));
+    assert!(matches!(
+        discover::root(Some(&dir.join("absent"))),
+        Err(Failure::NoRoot { .. })
+    ));
+}
+
+#[test]
+fn new_makes_a_package_that_runs() {
+    let dir = project("new", &[]);
+    std::fs::create_dir_all(&dir).expect("temp is writable");
+    let root = new::package(&dir.join("tools/game")).expect("the package is made");
+    assert_eq!(root, dir.join("tools/game/game.hxl"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tools/game/game.toml")).expect("the manifest is written"),
+        "dependencies = []\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("tools/game/.gitignore")).expect("the ignore file is written"),
+        ".hex/\n"
+    );
+    let mut printed = Vec::new();
+    assert_eq!(program(&root, &mut printed, Cache::Off).ok(), Some(None));
+    assert_eq!(String::from_utf8_lossy(&printed), "Hello from game!\n");
+    // Nothing is ever overwritten, and the name must be one a package can have.
+    assert!(matches!(
+        new::package(&dir.join("tools/game")),
+        Err(Failure::Exists { .. })
+    ));
+    assert!(matches!(
+        new::package(&dir.join("fn")),
+        Err(Failure::BadPackageName { name }) if name == "fn"
+    ));
+    assert!(
+        !dir.join("fn").exists(),
+        "nothing is made for a name that cannot be a package's"
+    );
+}
+
+#[test]
+fn check_and_build_report_what_does_not_compile() {
+    let dir = project(
+        "check",
+        &[
+            ("good.hxl", "pub fn main(): int { 1 }"),
+            ("bad.hxl", "pub fn main(): int { true }"),
+            ("late.hxl", "pub fn main() { let t = @typeinfo(int); }"),
+            ("lib.hxl", "pub fn twice(x: int): int { x * 2 }"),
+        ],
+    );
+    assert_eq!(check(&dir.join("good.hxl"), Cache::Off).ok(), Some("good".to_string()));
+    assert_eq!(build(&dir.join("good.hxl"), Cache::Off).ok(), Some("good".to_string()));
+    assert!(matches!(
+        check(&dir.join("bad.hxl"), Cache::Off),
+        Err(Failure::Compile(_))
+    ));
+    assert!(matches!(
+        build(&dir.join("bad.hxl"), Cache::Off),
+        Err(Failure::Compile(_))
+    ));
+    // An error found only once instances are made is reported by `check`
+    // too.
+    assert!(matches!(
+        check(&dir.join("late.hxl"), Cache::Off),
+        Err(Failure::Compile(messages)) if messages[0].contains("exists only at compile time")
+    ));
+    // A package with no `main` checks and builds: only running needs one.
+    assert_eq!(check(&dir.join("lib.hxl"), Cache::Off).ok(), Some("lib".to_string()));
+    assert_eq!(build(&dir.join("lib.hxl"), Cache::Off).ok(), Some("lib".to_string()));
 }

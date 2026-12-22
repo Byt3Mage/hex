@@ -121,7 +121,7 @@ impl Loader<'_> {
 
 /// The package name of the root file `root`: its name without `.hxl`,
 /// which must be an identifier and not a keyword.
-fn package_name(root: &Path) -> Result<String, Failure> {
+pub fn package_name(root: &Path) -> Result<String, Failure> {
     let bad = || Failure::BadName { path: root.to_path_buf() };
     if root.extension().and_then(|e| e.to_str()) != Some("hxl") {
         return Err(bad());

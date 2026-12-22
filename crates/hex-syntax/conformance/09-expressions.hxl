@@ -1,0 +1,30 @@
+//# case: 9.9 Literals and construction
+//# as: statements
+Vec2 { x: 1.0, y };                // named struct literal; `y` is shorthand for `y: y`
+p: Vec2 = .{ x: 1.0, y: 2.0 };     // type from context
+c: Color = .Red;                   // enum variant from context
+s: State = .{ idle };              // union: exactly one field
+t := .{ 1, true };                 // tuple
+[1, 2, 3];                         // array
+[0; 16];                           // array of 16 zeros
+
+//# case: 9.11 Control flow
+//# as: statements
+{
+    mut it := iterator;
+    loop {
+        p := match Iterator::next(&mut it) { x! => x, null => break };
+        body
+    }
+}
+
+//# case: 9.13 Errors: try and catch
+//# as: statements
+union Load { ok: List(u8), not_found, denied: int }
+bytes := try load(path);                      // on failure, returns from the function
+bytes := load(path) catch |e| fallback(e);    // on failure, evaluates the handler
+
+//# case: 9.14 Closures
+//# as: statements
+f := |x: f32| x * scale;              // scale is copied in
+g := |a: int, b: int|: int { a + b };

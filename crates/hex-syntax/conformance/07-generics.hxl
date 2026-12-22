@@ -1,0 +1,22 @@
+//# case: 7.1 Parameters
+//# as: items
+fn max<T: type(Ord)>(a: T, b: T): T {}     // <T> inferred from the arguments
+fn zeros(comptime N: int): [f32; N] {}     // explicit comptime parameter
+struct Matrix(R: int, C: int) { data: [f32; R * C] }
+fn mul<R: int, K: int, C: int>(a: &Matrix(R, K), b: &Matrix(K, C)): Matrix(R, C) {}
+
+//# case: 7.2 Checking and inference
+//# as: statements
+double := |x| x * 2;          // checked once `x` is known
+n: int = double(21);          // fixes `x` and the result as `int`
+mut p := .{ x: 1, y: 2 };      // checked once `p`'s type is known
+draw(p);                      // draw(p: Point) makes it a `Point`
+
+//# case: 7.8 Reflection
+//# as: items
+fn write_fields<T>(out: &mut Writer, x: &T) {
+    comptime for f in @typeinfo(T).struct_type!.fields {
+        out.write(f.name);
+        out.write(@field(x, f));
+    }
+}

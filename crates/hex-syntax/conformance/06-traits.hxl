@@ -1,0 +1,6 @@
+//# case: 6.1 Traits
+//# as: items
+trait Ord is type(Eq) {
+    fn cmp(a: &Self, b: &Self): Ordering;
+}
+trait Add(Rhs: type(?Discard)) { const Output: type(?Discard); fn add(a: Self, b: Rhs): Self::Output; }

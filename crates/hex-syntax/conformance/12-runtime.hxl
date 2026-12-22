@@ -1,0 +1,13 @@
+//# case: 12.3 Host functions and libraries (1)
+//# as: items
+// io.hxl, the package of the library `io`
+pub extern "hex" fn length(v: Vec2): f32;
+pub extern "hex" fn read(fd: int, buf: &mut [u8]): int;
+
+//# case: 12.3 Host functions and libraries (2)
+//# as: items
+pub linear struct File { handle: u64 }
+
+pub extern "hex" fn open(path: &str): Result(File, IoError);
+pub extern "hex" fn read(f: &mut File, buf: &mut List(u8)): Result(int, IoError);
+pub extern "hex" fn close(f: File): Result(void, IoError);

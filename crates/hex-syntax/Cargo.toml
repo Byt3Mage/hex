@@ -1,0 +1,11 @@
+[package]
+name = "hex-syntax"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+doctest = false
+
+[dependencies]
+thiserror = "2.0.18"
+stacker = "0.1"

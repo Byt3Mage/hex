@@ -1,0 +1,162 @@
+//# case: 10.3 Kinds of type
+//# as: items
+struct Socket { fd: RawFd }
+// error: `Socket` holds `RawFd`, which has no way to be discarded;
+//        implement `Drop` for `Socket` or declare it `linear`
+
+//# case: 10.5 Drop
+//# as: items
+impl Drop for Socket {
+    fn drop(x: Socket) {
+        Socket { fd } := x;
+        sys::close_ignoring_errors(fd);
+    }
+}
+
+//# case: 10.6 Linear types and consumption
+//# as: items
+pub linear struct Transaction {
+    conn: Connection,
+    ops: List(Op),
+}
+
+pub fn commit(tx: Transaction): Result(Connection, DbError) {
+    Transaction { conn, ops } := tx;
+    mut conn := conn;
+    try conn.apply(&ops);
+    return .{ ok: conn };
+}
+
+pub fn rollback(tx: Transaction): Connection {
+    Transaction { conn, ops } := tx;
+    return conn;
+}
+
+//# case: 10.7 `defer` and `errdefer`
+//# as: items
+fn transfer(db: &mut Db, from: Account, to: Account, amount: u64): Result(Receipt, DbError) {
+    mut tx := try db.begin();
+    errdefer tx.rollback();
+    try tx.debit(from, amount);
+    try tx.credit(to, amount);
+    return tx.commit();
+}
+
+//# case: 10.8 References and origins (1)
+//# as: signatures
+fn first(xs: &[T]): ?&T
+fn longer(a: &str, b: &str): &{a, b} str
+fn items_mut(w: &mut World): &mut {w.items} List(Item)
+
+//# case: 10.8 References and origins (2)
+//# as: signatures
+pub fn split(w: &mut World): struct { &mut {w} List(Player), &mut {w} Hud }
+
+//# case: 10.9 Origin parameters, bounds, and well-formedness (1)
+//# as: items
+fn push_ref<'o>(v: &mut List(&'o str), s: &'o str) {
+    v.push(s);
+}
+
+//# case: 10.9 Origin parameters, bounds, and well-formedness (2)
+//# as: items
+struct Iter(T: type, 'o) {
+    rest: &'o [T],
+}
+
+fn iter(xs: &[T]): Iter(T) {
+    return Iter { rest: xs };
+}
+
+//# case: 10.11 The borrow checker
+//# as: items
+fn get_or_insert<V: type(Empty)>(m: &mut Map(int, V), k: int): &{m} V {
+    if v! := m.get(&k) {
+        return v;
+    }
+    m.insert(k, V::empty());
+    return m.get(&k)!;
+}
+
+//# case: 10.12 Field-restricted borrows
+//# as: items
+fn step(w: &mut World::{players, colliders}, dt: f32) {
+    for p in w.players.iter_mut() {
+        p.pos += (p.vel * dt);
+        resolve(&w.colliders, p);
+    }
+}
+
+fn tick(world: &mut World, dt: f32) {
+    hud := &world.hud;
+    step(world, dt);
+    draw(hud);
+}
+
+//# case: 10.13 Traits and trait objects (1)
+//# as: items
+impl<T: type, 'o> Iterator for Iter(T, 'o) {
+    const Item: type = &'o T;
+
+    fn next(it: &mut Self): ?Self::Item {
+        if it.rest.len() == 0 {
+            return null;
+        }
+        first := &it.rest[0];
+        it.rest = it.rest[1..];
+        return first;
+    }
+}
+
+//# case: 10.13 Traits and trait objects (2)
+//# as: items
+trait LendingIterator {
+    const Item('o): type;
+    fn next(it: &mut Self): ?Self::Item({it});
+}
+
+//# case: 10.14 Closures and function types (1)
+//# as: statements
+world.entities.iter().for_each(|e| world.score += e.points);
+
+//# case: 10.14 Closures and function types (2)
+//# as: items
+fn apply(f: fn(x: &Node): &{x} Value, n: &Node): &{n} Value {
+    return f(n);
+}
+
+//# case: 10.17 Unions, optionals, raw unions, and `Bits` (1)
+//# as: items
+union(u8) Token {
+    number: f64,
+    ident: u32,
+    eof,
+}
+
+//# case: 10.17 Unions, optionals, raw unions, and `Bits` (2)
+//# as: statements
+raw union Word {
+    bits: u32,
+    float: f32,
+    bytes: [u8; 4],
+}
+
+w := Word { float: 1.5 };
+b := w.bits;
+
+//# case: 10.20 Allocation
+//# as: items
+pub unsafe trait Allocator {
+    notrap fn alloc(a: &Self, layout: Layout): Result(RawAlloc, AllocError);
+    unsafe notrap fn free(a: &Self, mem: RawAlloc);
+    unsafe notrap fn resize(a: &Self, mem: RawAlloc, to: Layout): Result(RawAlloc, RawAlloc);
+}
+
+//# case: 10.24 Threads and coroutines
+//# as: items
+fn save<I: type(Io)>(io: &I, path: &str, data: &[u8]): Result(void, IoError) {
+    mut file := try io.create(path);
+    errdefer io.remove(path);
+    try io.write_all(&mut file, data);
+    return io.close(file);
+}

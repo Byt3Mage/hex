@@ -113,6 +113,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hex-syntax"
+version = "0.1.0"
+dependencies = [
+ "stacker",
+ "thiserror",
+]
+
+[[package]]
 name = "hex-vm"
 version = "0.1.0"
 dependencies = [
