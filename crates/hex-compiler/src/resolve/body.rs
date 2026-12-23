@@ -814,7 +814,18 @@ impl<'a> Resolver<'a> {
                 }
                 self.expr(callee);
                 self.exprs(ast.list_or_empty(inferred));
-                self.exprs(ast.list(args));
+                let is_trait = matches!(self.out.names.get(&callee), Some(Res::Def(def))
+                    if self.db.def(*def).kind == DefKind::Trait);
+                for &arg in ast.list(args) {
+                    match ast[arg].kind {
+                        // `Iterator(Item = i32)` fixes the trait's constant
+                        // `Item`, which is no name in scope (spec 6.1.6).
+                        ExprKind::Assign { lhs, rhs } if is_trait && matches!(ast[lhs].kind, ExprKind::Name(_)) => {
+                            self.expr(rhs);
+                        }
+                        _ => self.expr(arg),
+                    }
+                }
             }
             ExprKind::Array(elems) => self.exprs(ast.list(elems)),
             ExprKind::ArrayRepeat { elem, len } => {

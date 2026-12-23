@@ -1,0 +1,1572 @@
+//! Turns types as they are written into `TyId`s. A type is an expression, so
+//! this walks one, with name resolution telling what each name is. It also
+//! lowers what types hold: trait references and bounds, origins, and the
+//! values of lengths and arguments.
+//!
+//! A type with a mistake becomes the error type, made from the proof that the
+//! mistake is reported, so each is reported once.
+
+use std::rc::Rc;
+
+use hex_syntax::{ast::*, fx::HashSet, list::List, span::Span, stack, symbol::Symbol};
+
+use super::{
+    TypeErrorKind,
+    items::{self, ConstKind, Fact, Generics, Notes, ParamKind, Written},
+    subst::Subst,
+    traits::{self, Env, Lookup},
+    ty::{Arg, Bounds, Field, FnMarks, GenericId, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind, ValueId},
+    value::{Op, Place, Value},
+    values::{self, Kind},
+};
+use crate::{
+    db::{Db, ParsedFile},
+    diagnostics::{Diagnostic, DiagnosticKind, Reported},
+    resolve::{Builtin, DefId, DefKind, OriginRes, Res, Resolution, Vis},
+    source::FileId,
+};
+
+/// What an origin that is left out means where the type is (spec 10.8.5).
+#[derive(Clone, Copy, Debug)]
+pub enum Unwritten {
+    /// It must be written.
+    Error,
+    Static,
+    /// One of its own, in the type of `param`.
+    Fresh {
+        param: u32,
+        next: u32,
+    },
+    /// The origins of the one parameter that has any.
+    Result,
+}
+
+/// The signature of the function, or of a function type, around the type.
+struct Binder {
+    /// `None` for the function itself.
+    ty: Option<ExprId>,
+    slots: Vec<Slot>,
+}
+
+/// A run-time parameter of a signature.
+#[derive(Clone, Copy)]
+struct Slot {
+    /// Its pattern, for a function's.
+    pat: Option<PatId>,
+    ty: Option<ExprId>,
+    state: SlotState,
+}
+
+/// An origin may name a parameter after it, whose type is then lowered first.
+#[derive(Clone, Copy)]
+enum SlotState {
+    Waiting,
+    Busy,
+    Done(TyId),
+}
+
+pub struct Lower<'a> {
+    pub db: &'a mut Db,
+    /// The declaration the type is in.
+    def: DefId,
+    file: FileId,
+    parsed: Rc<ParsedFile>,
+    res: Rc<Resolution>,
+    pub unwritten: Unwritten,
+    /// Innermost last.
+    binders: Vec<Binder>,
+    /// The `some(...)`s so far, where one may be written.
+    pub opaques: Option<Vec<Bounds>>,
+    pub notes: Notes,
+    /// `Self` of an impl is kept as a parameter, as it is in a trait.
+    keep_self: bool,
+    /// The parameters whose shapes are being told.
+    shaping: Vec<GenericId>,
+}
+
+pub fn marks(quals: FnQuals) -> FnMarks {
+    FnMarks {
+        is_unsafe: quals.is_unsafe,
+        notrap: quals.notrap,
+        abi: quals.abi.map(|abi| abi.name),
+    }
+}
+
+/// The operations a value in a type may have.
+fn op_of(op: BinOp) -> Option<Op> {
+    Some(match op {
+        BinOp::Add => Op::Add,
+        BinOp::Sub => Op::Sub,
+        BinOp::Mul => Op::Mul,
+        BinOp::Div => Op::Div,
+        BinOp::Rem => Op::Rem,
+        BinOp::Shl => Op::Shl,
+        BinOp::Shr => Op::Shr,
+        BinOp::BitAnd => Op::BitAnd,
+        BinOp::BitOr => Op::BitOr,
+        BinOp::BitXor => Op::BitXor,
+        _ => return None,
+    })
+}
+
+impl<'a> Lower<'a> {
+    pub fn new(db: &'a mut Db, def: DefId, unwritten: Unwritten) -> Lower<'a> {
+        let file = db.def(def).file;
+        Lower {
+            parsed: db.file_ast(file),
+            res: db.resolution(def),
+            db,
+            def,
+            file,
+            unwritten,
+            binders: Vec::new(),
+            opaques: None,
+            notes: Notes::default(),
+            keep_self: false,
+            shaping: Vec::new(),
+        }
+    }
+
+    fn env(&self) -> Env {
+        Some(self.def)
+    }
+
+    fn error(&mut self, span: Span, kind: TypeErrorKind) -> Reported {
+        Reported::report(&mut self.notes.diagnostics, Diagnostic::ty(self.file, span, kind))
+    }
+
+    fn span(&self, expr: ExprId) -> Span {
+        self.parsed.ast[expr].span
+    }
+
+    /// The source text of `expr`.
+    fn source(&self, expr: ExprId) -> String {
+        self.db.sources.get(self.file).text[self.span(expr).range()].to_string()
+    }
+
+    /// Reports `kind` at `expr`, and gives the error type.
+    fn fail(&mut self, expr: ExprId, kind: TypeErrorKind) -> TyId {
+        let reported = self.error(self.span(expr), kind);
+        self.db.types.error(reported)
+    }
+
+    /// The error type for something parsing or name resolution reported.
+    fn failed_earlier(&mut self, expr: ExprId) -> TyId {
+        let reported = Reported::earlier(&self.res.diagnostics).or_else(|| Reported::earlier(&self.parsed.diagnostics));
+        match reported {
+            Some(reported) => self.db.types.error(reported),
+            None => self.not_a_type(expr),
+        }
+    }
+
+    /// Whether `expr` calls something that name resolution did not find.
+    fn is_unresolved(&self, expr: ExprId) -> bool {
+        let ast = &self.parsed.ast;
+        match ast[expr].kind {
+            ExprKind::Builtin { .. } => !self.res.names.contains_key(&expr),
+            ExprKind::Call { callee, .. } => {
+                matches!(ast[callee].kind, ExprKind::Name(_)) && !self.res.names.contains_key(&callee)
+            }
+            _ => false,
+        }
+    }
+
+    fn not_a_type(&mut self, expr: ExprId) -> TyId {
+        let what = self.source(expr);
+        self.fail(expr, TypeErrorKind::NotAType { what })
+    }
+
+    fn intern(&mut self, kind: TyKind) -> TyId {
+        self.db.types.intern(kind)
+    }
+
+    /// Keeps a type to be checked against its declaration.
+    fn written(&mut self, expr: ExprId, what: Written) {
+        self.notes.written.push((self.span(expr), what));
+    }
+
+    // ---------------------------------------------------------------------
+    // Signatures
+
+    /// Puts the run-time parameters of `decl` around what is lowered next.
+    pub fn enter_signature(&mut self, decl: &FnDecl) {
+        let ast = &self.parsed.ast;
+        let slots = decl.runtime_params(ast).map(|param| Slot {
+            pat: Some(param.pat),
+            ty: param.ty,
+            state: SlotState::Waiting,
+        });
+        let slots = slots.collect();
+        self.binders.push(Binder { ty: None, slots });
+    }
+
+    pub fn signature_params(&mut self) -> Vec<TyId> {
+        let last = self.binders.len() - 1;
+        (0..self.binders[last].slots.len())
+            .map(|index| self.slot(last, index))
+            .collect()
+    }
+
+    /// The type of a parameter of the signature `binder`, as seen in it.
+    fn slot(&mut self, binder: usize, index: usize) -> TyId {
+        let Slot { ty, state, .. } = self.binders[binder].slots[index];
+        match (state, ty) {
+            (SlotState::Done(ty), _) => ty,
+            (SlotState::Busy, Some(expr)) => {
+                let ty = self.fail(expr, TypeErrorKind::OriginCycle);
+                self.binders[binder].slots[index].state = SlotState::Done(ty);
+                ty
+            }
+            (_, None) => {
+                // The parser reports a parameter without a type.
+                let reported = Reported::earlier(&self.parsed.diagnostics);
+                let ty = match reported {
+                    Some(reported) => self.db.types.error(reported),
+                    None => self.intern(TyKind::Void),
+                };
+                self.binders[binder].slots[index].state = SlotState::Done(ty);
+                ty
+            }
+            (SlotState::Waiting, Some(expr)) => {
+                self.binders[binder].slots[index].state = SlotState::Busy;
+                let inner = self.binders.split_off(binder + 1);
+                let fresh = Unwritten::Fresh { param: index as u32, next: 0 };
+                let unwritten = std::mem::replace(&mut self.unwritten, fresh);
+                let opaques = self.opaques.take();
+                let ty = self.value_ty(expr);
+                self.opaques = opaques;
+                self.unwritten = unwritten;
+                self.binders.extend(inner);
+                match self.binders[binder].slots[index].state {
+                    // It was found to depend on itself.
+                    SlotState::Done(ty) => ty,
+                    _ => {
+                        self.binders[binder].slots[index].state = SlotState::Done(ty);
+                        ty
+                    }
+                }
+            }
+        }
+    }
+
+    /// The result type of a function; `void` when it is not written.
+    pub fn result(&mut self, ret: Option<ExprId>) -> TyId {
+        match ret {
+            Some(ret) => self.value_ty(ret),
+            None => self.intern(TyKind::Void),
+        }
+    }
+
+    fn fn_type(&mut self, expr: ExprId, quals: FnQuals, params: List<FnTypeParam>, ret: Option<ExprId>) -> TyKind {
+        let parsed = self.parsed.clone();
+        let slots = parsed.ast.list(params).iter().map(|param| Slot {
+            pat: None,
+            ty: Some(param.ty),
+            state: SlotState::Waiting,
+        });
+        self.binders.push(Binder { ty: Some(expr), slots: slots.collect() });
+        let params = self.signature_params();
+        let params = self.db.types.list_of(&params);
+        let unwritten = std::mem::replace(&mut self.unwritten, Unwritten::Result);
+        let opaques = self.opaques.take();
+        let ret = self.result(ret);
+        self.opaques = opaques;
+        self.unwritten = unwritten;
+        self.binders.pop();
+        TyKind::Fn { marks: marks(quals), params, ret }
+    }
+
+    // ---------------------------------------------------------------------
+    // Origins
+
+    /// The origin left out at `span`.
+    fn unwritten_origin(&mut self, span: Span) -> Origin {
+        match &mut self.unwritten {
+            Unwritten::Static => self.db.types.statics,
+            Unwritten::Fresh { param, next } => {
+                let part = OriginPart::Fresh { depth: 0, param: *param, index: *next };
+                *next += 1;
+                self.db.types.list_of(&[part])
+            }
+            Unwritten::Error => {
+                self.error(span, TypeErrorKind::OriginNeeded);
+                self.db.types.erased
+            }
+            Unwritten::Result => match self.elided() {
+                Ok(origin) => origin,
+                Err(carriers) => {
+                    self.error(span, TypeErrorKind::OriginNotElided { carriers });
+                    self.db.types.erased
+                }
+            },
+        }
+    }
+
+    /// The type of a parameter of the innermost signature, for the origins it
+    /// carries. What `Self` holds in an impl is part of `Self`, as it is in a
+    /// trait, so an impl's method elides what the trait's does.
+    fn carrier(&mut self, index: usize) -> TyId {
+        let last = self.binders.len() - 1;
+        let in_impl = self
+            .db
+            .impl_or_trait(self.def)
+            .is_some_and(|parent| self.db.def(parent).kind == DefKind::Impl);
+        let ty = self.slot(last, index);
+        let holds_self = in_impl && !self.keep_self;
+        let Some(expr) = self.binders[last].slots[index].ty.filter(|_| holds_self) else { return ty };
+        let notes = self.notes.clone();
+        let fresh = Unwritten::Fresh { param: index as u32, next: 0 };
+        let unwritten = std::mem::replace(&mut self.unwritten, fresh);
+        let opaques = self.opaques.take();
+        let kept = std::mem::replace(&mut self.keep_self, true);
+        let ty = self.ty(expr);
+        self.keep_self = kept;
+        self.opaques = opaques;
+        self.unwritten = unwritten;
+        self.notes = notes;
+        ty
+    }
+
+    /// The origins of the one parameter that has any, for the result of the
+    /// innermost signature, or how many have. `'static` alone counts only
+    /// when no parameter has another.
+    fn elided(&mut self) -> Result<Origin, usize> {
+        let mut carried: Vec<Vec<OriginPart>> = Vec::new();
+        let count = self.binders.last().map_or(0, |binder| binder.slots.len());
+        for index in 0..count {
+            let ty = self.carrier(index);
+            let mut parts = Vec::new();
+            origins_in(&self.db.types, ty, &mut parts);
+            if !parts.is_empty() {
+                carried.push(parts);
+            }
+        }
+        let borrows = |parts: &Vec<OriginPart>| parts.iter().any(|part| *part != OriginPart::Static);
+        match carried.iter().filter(|parts| borrows(parts)).count() {
+            0 if !carried.is_empty() => Ok(self.db.types.statics),
+            1 => {
+                let parts = carried.into_iter().find(borrows).unwrap_or_default();
+                Ok(self.db.types.origin(parts))
+            }
+            count => Err(count),
+        }
+    }
+
+    pub fn origin(&mut self, origin: hex_syntax::ast::Origin) -> Origin {
+        let parsed = self.parsed.clone();
+        let mut parts = Vec::new();
+        for item in parsed.ast.list(origin.items) {
+            match *item {
+                OriginItem::Name(name) => match self.origin_name(name) {
+                    Some(part) => parts.push(part),
+                    None => return self.db.types.erased,
+                },
+                OriginItem::Place { deref, root, path, span } => match self.place(deref, root, path, span) {
+                    Some(place) => parts.extend(place),
+                    None => return self.db.types.erased,
+                },
+            }
+        }
+        self.db.types.origin(parts)
+    }
+
+    /// `'o` or `'static`. `None` for a name that is not found, which is
+    /// reported.
+    fn origin_name(&self, name: Ident) -> Option<OriginPart> {
+        match *self.res.origins.get(&name.span.start)? {
+            OriginRes::Static => Some(OriginPart::Static),
+            OriginRes::Generic { owner, index } => Some(OriginPart::Generic(GenericId { owner, index })),
+            OriginRes::Param(_) | OriginRes::FnTypeParam { .. } => None,
+        }
+    }
+
+    /// The parts of an origin that a place gives (spec 10.8.2). `None` when
+    /// something is wrong with it, which is reported.
+    fn place(&mut self, deref: bool, root: Ident, path: List<FieldName>, span: Span) -> Option<Vec<OriginPart>> {
+        let (binder, index) = match *self.res.origins.get(&root.span.start)? {
+            OriginRes::Param(local) => {
+                let pat = self.res.locals[local.index()].pat;
+                let index = self
+                    .binders
+                    .first()?
+                    .slots
+                    .iter()
+                    .position(|slot| slot.pat == Some(pat))?;
+                (0, index)
+            }
+            OriginRes::FnTypeParam { ty, index } => {
+                let binder = self.binders.iter().position(|binder| binder.ty == Some(ty))?;
+                (binder, index as usize)
+            }
+            OriginRes::Static | OriginRes::Generic { .. } => return None,
+        };
+        let ty = self.slot(binder, index);
+        if self.db.types.has_error(Arg::Ty(ty)) {
+            return None;
+        }
+        let depth = (self.binders.len() - 1 - binder) as u32;
+        let mut base = ty;
+        if deref {
+            match self.db.types.kind(ty) {
+                TyKind::Ref { to, .. } => base = to,
+                _ => {
+                    let name = self.db.text(root.name).to_string();
+                    self.error(span, TypeErrorKind::NotAReference { name });
+                    return None;
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        outer_origins(&self.db.types, base, &mut parts);
+        if parts.is_empty() && !(deref && !path.is_empty()) {
+            let name = self.source_of(span);
+            self.error(span, TypeErrorKind::NoOriginIn { name });
+            return None;
+        }
+        if path.is_empty() {
+            let origin = self.db.types.origin(parts);
+            let origin = self.db.types.shift_origin(origin, depth);
+            return Some(self.db.types.list(origin).to_vec());
+        }
+        let path = self.field_path(base, path, true)?;
+        Some(vec![OriginPart::Place { depth, param: index as u32, deref, path }])
+    }
+
+    fn source_of(&self, span: Span) -> String {
+        self.db.sources.get(self.file).text[span.range()].to_string()
+    }
+
+    /// The names of a path of fields from a value of the type `ty`. With
+    /// `in_signature`, each must be visible wherever the declaration is (spec
+    /// 10.8.4).
+    fn field_path(&mut self, ty: TyId, path: List<FieldName>, in_signature: bool) -> Option<List<Field>> {
+        let parsed = self.parsed.clone();
+        let mut names = Vec::new();
+        let mut ty = ty;
+        for field in parsed.ast.list(path) {
+            let (name, span) = match *field {
+                FieldName::Named(name) => (Field::Named(name.name), name.span),
+                FieldName::Index { index, span } => (Field::Index(index), span),
+            };
+            let Some((next, vis)) = traits::field(self.db, self.env(), ty, name) else {
+                if !self.db.types.has_error(Arg::Ty(ty)) {
+                    let (name, ty) = (self.db.show_field(name), self.db.show(ty));
+                    self.error(span, TypeErrorKind::NoField { name, ty });
+                }
+                return None;
+            };
+            let own = self.db.def(self.def).vis;
+            let shown = match (vis, own) {
+                (Vis::Pub, _) => true,
+                (Vis::In(_), Vis::Pub) => false,
+                (Vis::In(field), Vis::In(own)) => self.db.is_within(own, field),
+            };
+            if in_signature && !shown {
+                let name = self.db.show_field(name);
+                self.error(span, TypeErrorKind::HiddenField { name });
+                return None;
+            }
+            names.push(name);
+            ty = next;
+        }
+        Some(self.db.types.list_of(&names))
+    }
+
+    // ---------------------------------------------------------------------
+    // Types
+
+    /// A type whose values are held here, so it must have a size (spec
+    /// 5.2.15).
+    pub fn value_ty(&mut self, expr: ExprId) -> TyId {
+        let ty = self.ty(expr);
+        if matches!(
+            self.db.types.kind(ty),
+            TyKind::Str | TyKind::Slice(_) | TyKind::Any { .. }
+        ) {
+            let ty = self.db.show(ty);
+            return self.fail(expr, TypeErrorKind::Unsized { ty });
+        }
+        if matches!(self.db.types.kind(ty), TyKind::View { .. }) {
+            return self.fail(expr, TypeErrorKind::ViewByValue);
+        }
+        ty
+    }
+
+    pub fn ty(&mut self, expr: ExprId) -> TyId {
+        stack::deep(|| self.ty_kind(expr))
+    }
+
+    fn ty_kind(&mut self, expr: ExprId) -> TyId {
+        let parsed = self.parsed.clone();
+        let ast = &parsed.ast;
+        let kind = match ast[expr].kind {
+            ExprKind::Paren(inner) => return self.ty(inner),
+            ExprKind::Name(_) | ExprKind::SelfType | ExprKind::Path { .. } => return self.named(expr, expr, None),
+            ExprKind::Call { callee, inferred: None, args } => return self.named(expr, callee, Some(ast.list(args))),
+            ExprKind::View { base, fields } => {
+                let of = self.ty(base);
+                if self.db.types.has_error(Arg::Ty(of)) {
+                    return of;
+                }
+                let is_struct = matches!(self.db.types.kind(of), TyKind::Named { def, .. }
+                    if self.db.def(def).kind == DefKind::Struct);
+                if !is_struct {
+                    let ty = self.db.show(of);
+                    return self.fail(base, TypeErrorKind::ViewOfNoStruct { ty });
+                }
+                let mut paths = Vec::new();
+                for path in ast.list(fields) {
+                    paths.extend(self.field_path(of, path.names, true));
+                }
+                TyKind::View { of, fields: self.db.types.list_of(&paths) }
+            }
+            ExprKind::Ref { mutable, origin, operand } => {
+                let origin = match origin {
+                    Some(origin) => self.origin(origin),
+                    None => self.unwritten_origin(ast[expr].span),
+                };
+                TyKind::Ref { mutable, origin, to: self.ty(operand) }
+            }
+            ExprKind::Unary { op: UnOp::Deref, operand } => TyKind::Raw { mutable: false, to: self.ty(operand) },
+            ExprKind::Unary { op: UnOp::RawMut, operand } => TyKind::Raw { mutable: true, to: self.ty(operand) },
+            ExprKind::Unary { op: UnOp::Optional, operand } => TyKind::Optional(self.value_ty(operand)),
+            ExprKind::Array(elems) if elems.len() == 1 => TyKind::Slice(self.value_ty(ast.list(elems)[0])),
+            ExprKind::ArrayRepeat { elem, len } => {
+                let elem = self.value_ty(elem);
+                let usize_ty = self.intern(TyKind::Size { signed: false });
+                match self.value_of(len, usize_ty) {
+                    Ok(len) => TyKind::Array(elem, len),
+                    Err(reported) => return self.db.types.error(reported),
+                }
+            }
+            ExprKind::FnType { quals, params, ret } => self.fn_type(expr, quals, params, ret),
+            ExprKind::StructType { fields } | ExprKind::UnionType { fields } => {
+                let tys = self.field_tys(fields);
+                TyKind::Record {
+                    union: matches!(ast[expr].kind, ExprKind::UnionType { .. }),
+                    fields: self.db.types.list_of(&tys),
+                }
+            }
+            ExprKind::EnumType { backing, variants } => {
+                let (backing, variants) = self.enum_parts(backing, variants);
+                TyKind::Enum {
+                    backing,
+                    variants: self.db.types.list_of(&variants),
+                }
+            }
+            ExprKind::TypeType { .. } => match self.constraint(expr) {
+                Some(bounds) => TyKind::Type(bounds),
+                None => return self.failed_here(),
+            },
+            ExprKind::Error => return self.failed_earlier(expr),
+            _ if self.is_unresolved(expr) => return self.failed_earlier(expr),
+            ExprKind::Builtin { .. }
+            | ExprKind::Field { .. }
+            | ExprKind::Index { .. }
+            | ExprKind::Block(_)
+            | ExprKind::If { .. }
+            | ExprKind::Match { .. }
+            | ExprKind::Unary { op: UnOp::Comptime, .. } => {
+                let what = self.source(expr);
+                return self.fail(expr, TypeErrorKind::NotYet { what });
+            }
+            _ => return self.not_a_type(expr),
+        };
+        self.intern(kind)
+    }
+
+    /// The error type for a mistake reported just before in this lowering.
+    fn failed_here(&mut self) -> TyId {
+        let here = Reported::earlier(&self.notes.diagnostics);
+        match here.or_else(|| Reported::earlier(&self.res.diagnostics)) {
+            Some(reported) => self.db.types.error(reported),
+            None => self.intern(TyKind::Void),
+        }
+    }
+
+    /// The fields of a struct or union, whose names must differ (spec 5.3.6).
+    pub fn field_tys(&mut self, fields: List<FieldDecl>) -> Vec<(Field, TyId)> {
+        let parsed = self.parsed.clone();
+        let mut seen: HashSet<Symbol> = HashSet::default();
+        let mut out = Vec::new();
+        for (index, field) in parsed.ast.list(fields).iter().enumerate() {
+            let name = match field.name {
+                Some(name) => {
+                    if !seen.insert(name.name) {
+                        let text = self.db.text(name.name).to_string();
+                        self.error(name.span, TypeErrorKind::DuplicateField { name: text });
+                    }
+                    Field::Named(name.name)
+                }
+                None => Field::Index(index as u32),
+            };
+            out.push((name, self.result(field.ty)));
+        }
+        out
+    }
+
+    /// The type before the name of a packed struct, or of a union with
+    /// `variants` variants (spec 5.8.1, 10.17.1).
+    pub fn backing(&mut self, expr: ExprId, variants: Option<usize>) -> Option<TyId> {
+        let ty = self.ty(expr);
+        let most = match (self.db.types.kind(ty), values::kind_of(self.db, ty)) {
+            (TyKind::Error(_), _) => return None,
+            (TyKind::Int { signed: false, .. } | TyKind::Size { signed: false }, Some(Kind::Int { most, .. })) => most,
+            _ => {
+                let ty = self.db.show(ty);
+                self.error(self.span(expr), TypeErrorKind::BackingNotUnsigned { ty });
+                return None;
+            }
+        };
+        if let Some(variants) = variants
+            && (variants as i128) > (most + 1)
+        {
+            let ty = self.db.show(ty);
+            self.error(self.span(expr), TypeErrorKind::TagTooNarrow { ty, variants });
+        }
+        Some(ty)
+    }
+
+    /// The backing type and the variants of an enum (spec 5.3.2, 5.3.6).
+    pub fn enum_parts(&mut self, backing: Option<ExprId>, variants: List<Variant>) -> (TyId, Vec<(Symbol, i128)>) {
+        let parsed = self.parsed.clone();
+        let mut ty = self.intern(TyKind::Int { signed: true, bits: 32 });
+        if let Some(expr) = backing {
+            ty = self.ty(expr);
+            let is_int = matches!(values::kind_of(self.db, ty), Some(Kind::Int { .. }));
+            if !is_int && !self.db.types.has_error(Arg::Ty(ty)) {
+                let shown = self.db.show(ty);
+                ty = self.fail(expr, TypeErrorKind::EnumBacking { ty: shown });
+            }
+        }
+        let mut out: Vec<(Symbol, i128)> = Vec::new();
+        let mut next = Some(0);
+        for variant in parsed.ast.list(variants) {
+            let name = self.db.text(variant.name.name).to_string();
+            let written = variant.value.map(|expr| (expr, self.value_of(expr, ty)));
+            let value = match written {
+                Some((_, Err(_))) => None,
+                Some((expr, Ok(id))) => {
+                    let value = self.db.types.value(id).as_constant();
+                    if value.is_none() {
+                        let what = self.source(expr);
+                        self.error(self.span(expr), TypeErrorKind::NotYet { what });
+                    }
+                    value
+                }
+                None => next,
+            };
+            next = None;
+            let Some(value) = value else { continue };
+            next = Some(value + 1);
+            if written.is_none() && !values::fits(self.db, value, ty) {
+                let ty = self.db.show(ty);
+                let kind = TypeErrorKind::NotAValueOf { value: value.to_string(), ty };
+                self.error(variant.name.span, kind);
+            }
+            if out.iter().any(|&(other, _)| other == variant.name.name) {
+                self.error(variant.name.span, TypeErrorKind::DuplicateField { name });
+            } else if let Some(&(other, _)) = out.iter().find(|&&(_, other)| other == value) {
+                let other = self.db.text(other).to_string();
+                self.error(
+                    variant.name.span,
+                    TypeErrorKind::DuplicateVariantValue { name, other, value },
+                );
+            }
+            out.push((variant.name.name, value));
+        }
+        (ty, out)
+    }
+
+    /// A name or path as a type, applied to `args` when there are any. `whole`
+    /// is the type with its arguments.
+    fn named(&mut self, whole: ExprId, name: ExprId, args: Option<&[ExprId]>) -> TyId {
+        let parsed = self.parsed.clone();
+        let Some(&res) = self.res.names.get(&name) else {
+            return match parsed.ast[name].kind {
+                ExprKind::Path { base, name: item } => self.member_ty(whole, base, item, args),
+                ExprKind::Name(_) | ExprKind::SelfType => self.failed_earlier(name),
+                _ => self.not_a_type(whole),
+            };
+        };
+        let applied = args.unwrap_or_default();
+        let ty = match res {
+            Res::Builtin(builtin) => return self.builtin(whole, builtin, args),
+            Res::Def(def) => return self.def_ty(whole, def, args),
+            Res::Local(_) => return self.not_a_type(whole),
+            Res::Generic { owner, index } => {
+                let id = GenericId { owner, index };
+                match self.param(id) {
+                    ParamKind::Type(_) => self.intern(TyKind::Param(id)),
+                    _ => return self.not_a_type(whole),
+                }
+            }
+            Res::SelfType(owner) => match self.db.def(owner).kind {
+                DefKind::Trait => self.intern(TyKind::Param(GenericId::self_of(owner))),
+                DefKind::Impl if self.keep_self => self.intern(TyKind::Param(GenericId::self_of(owner))),
+                DefKind::Impl => self.db.impl_header(owner).self_ty,
+                _ => {
+                    let args = self.db.identity_args(owner);
+                    self.intern(TyKind::Named { def: owner, args })
+                }
+            },
+        };
+        match applied.is_empty() {
+            true => ty,
+            false => self.not_a_type(whole),
+        }
+    }
+
+    /// What the parameter `id` is. One used before its turn, as in the bound of
+    /// one before it, has only its shape.
+    fn param(&mut self, id: GenericId) -> ParamKind {
+        let is_own = id.owner == self.def;
+        let known = match is_own && !self.db.generics.is_started(id.owner) {
+            true => None,
+            false => self.db.generic_param(id),
+        };
+        known.map_or_else(|| self.shape(id), |param| param.kind)
+    }
+
+    /// What the parameter `id` of this declaration is, without its bounds, by
+    /// what is written for it.
+    pub fn shape(&mut self, id: GenericId) -> ParamKind {
+        let Some(written) = self.written_param(id) else {
+            return ParamKind::Origin { outlives: List::EMPTY };
+        };
+        let Some(expr) = written else { return ParamKind::Type(Bounds::default()) };
+        if matches!(self.parsed.ast[expr].kind, ExprKind::TypeType { .. }) {
+            return ParamKind::Type(Bounds::default());
+        }
+        if self.shaping.contains(&id) {
+            let name = format!("`{}`", self.source(expr));
+            return ParamKind::Value(self.fail(expr, TypeErrorKind::Cycle { name }));
+        }
+        self.shaping.push(id);
+        let kind = match self.param_kind(written) {
+            ParamKind::Type(_) => ParamKind::Type(Bounds::default()),
+            kind => kind,
+        };
+        self.shaping.pop();
+        kind
+    }
+
+    /// What is written after the name of the parameter `id`. `None` for an
+    /// origin.
+    fn written_param(&self, id: GenericId) -> Option<Option<ExprId>> {
+        let ast = &self.parsed.ast;
+        let item = self.db.def(id.owner).item?;
+        let params = items::declared_params(&ast[item].kind).0;
+        let params = ast.list(params);
+        match params.get(id.index as usize) {
+            Some(param) => match param.kind {
+                GenericKind::Value(ty) => Some(ty),
+                GenericKind::Origin { .. } => None,
+            },
+            None => {
+                let ItemKind::Fn(decl) = &ast[item].kind else { return None };
+                let index = (id.index as usize) - params.len();
+                Some(decl.comptime_generics(ast).nth(index)?.1.ty)
+            }
+        }
+    }
+
+    fn builtin(&mut self, whole: ExprId, builtin: Builtin, args: Option<&[ExprId]>) -> TyId {
+        let kind = match builtin {
+            Builtin::Any => {
+                let bounds = self.bounds(args.unwrap_or_default(), Bounding::Object);
+                let origin = match bounds.outlives.is_empty() {
+                    true => self.db.types.statics,
+                    false => bounds.outlives,
+                };
+                TyKind::Any { traits: self.sorted_traits(bounds.traits), origin }
+            }
+            Builtin::Some => {
+                let Some(args) = args else { return self.not_a_type(whole) };
+                if self.opaques.is_none() {
+                    return self.fail(whole, TypeErrorKind::OpaqueHere);
+                }
+                let mut bounds = self.bounds(args, Bounding::Declared);
+                if bounds.outlives.is_empty() {
+                    bounds.outlives = match self.elided() {
+                        Ok(origin) => origin,
+                        Err(0) => self.db.types.statics,
+                        Err(carriers) => {
+                            let kind = TypeErrorKind::OriginNotElided { carriers };
+                            return self.fail(whole, kind);
+                        }
+                    };
+                }
+                let args = self.db.member_args(self.def);
+                let opaques = self.opaques.get_or_insert_default();
+                opaques.push(bounds);
+                let index = (opaques.len() - 1) as u32;
+                TyKind::Opaque { def: self.def, index, args }
+            }
+            Builtin::Simd => {
+                let Some(&[elem, lanes]) = args else {
+                    let found = args.map_or(0, <[ExprId]>::len);
+                    let kind = TypeErrorKind::ArgCount { name: "simd".to_string(), expected: 2, found };
+                    return self.fail(whole, kind);
+                };
+                let elem_ty = self.ty(elem);
+                let usize_ty = self.intern(TyKind::Size { signed: false });
+                let lanes = match self.value_of(lanes, usize_ty) {
+                    Ok(lanes) => lanes,
+                    Err(reported) => return self.db.types.error(reported),
+                };
+                let ty = self.intern(TyKind::Simd(elem_ty, lanes));
+                self.written(elem, Written::Lane(elem_ty));
+                return match values::misplaced(self.db, ty) {
+                    Some(kind) => self.fail(whole, kind),
+                    None => ty,
+                };
+            }
+            _ if args.is_some() => return self.not_a_type(whole),
+            Builtin::Bool => TyKind::Bool,
+            Builtin::Char => TyKind::Char,
+            Builtin::Void => TyKind::Void,
+            Builtin::Never => TyKind::Never,
+            Builtin::Isize => TyKind::Size { signed: true },
+            Builtin::Usize => TyKind::Size { signed: false },
+            Builtin::F32 => TyKind::Float { bits: 32 },
+            Builtin::F64 => TyKind::Float { bits: 64 },
+            Builtin::Str => TyKind::Str,
+            Builtin::Module => TyKind::Module,
+            Builtin::Int { signed, bits } => TyKind::Int { signed, bits },
+        };
+        self.intern(kind)
+    }
+
+    /// The declaration `def` as a type.
+    fn def_ty(&mut self, whole: ExprId, def: DefId, args: Option<&[ExprId]>) -> TyId {
+        let applied = args.unwrap_or_default();
+        let kind = self.db.def(def).kind;
+        match kind {
+            DefKind::Struct | DefKind::Union | DefKind::Enum => {
+                let args = match self.args(whole, def, applied) {
+                    Ok(args) => args,
+                    Err(reported) => return self.db.types.error(reported),
+                };
+                let ty = self.intern(TyKind::Named { def, args });
+                self.written(whole, Written::Args { def, args });
+                match values::misplaced(self.db, ty) {
+                    Some(kind) => self.fail(whole, kind),
+                    None => ty,
+                }
+            }
+            DefKind::Const => match self.db.const_item(def).kind {
+                ConstKind::Type { value, computed, .. } => {
+                    let args = match self.args(whole, def, applied) {
+                        Ok(args) => args,
+                        Err(reported) => return self.db.types.error(reported),
+                    };
+                    self.written(whole, Written::Args { def, args });
+                    match value {
+                        Some(ty) => Subst::of(def, args).ty(self.db, self.env(), ty),
+                        None if computed => self.call(whole, def, args),
+                        None => self.not_a_type(whole),
+                    }
+                }
+                ConstKind::Failed(reported) => self.db.types.error(reported),
+                _ => self.not_a_type(whole),
+            },
+            DefKind::Fn if args.is_some() && self.is_type_function(def) => match self.args(whole, def, applied) {
+                Ok(args) => {
+                    self.written(whole, Written::Args { def, args });
+                    self.call(whole, def, args)
+                }
+                Err(reported) => self.db.types.error(reported),
+            },
+            _ => self.not_a_type(whole),
+        }
+    }
+
+    /// Whether `def` gives a type and takes only comptime parameters (spec
+    /// 5.5.1).
+    fn is_type_function(&mut self, def: DefId) -> bool {
+        let signature = self.db.signature(def);
+        signature.params.is_empty() && matches!(self.db.types.kind(signature.ret), TyKind::Type(_))
+    }
+
+    /// A type that code computes. It is kept as written while an argument is
+    /// a parameter (spec 5.5.3).
+    fn call(&mut self, whole: ExprId, def: DefId, args: List<Arg>) -> TyId {
+        let ty = self.intern(TyKind::Call { def, args });
+        if self.db.types.has_params(Arg::Ty(ty)) {
+            return ty;
+        }
+        let what = self.source(whole);
+        self.fail(whole, TypeErrorKind::NotYet { what })
+    }
+
+    /// The arguments `written` for the parameters of `def`. Origins may be
+    /// left out, all of them together (spec 7.1.1).
+    fn args(&mut self, whole: ExprId, def: DefId, written: &[ExprId]) -> Result<List<Arg>, Reported> {
+        let parsed = self.parsed.clone();
+        let shapes = self.db.param_shapes(def);
+        let is_origin = |expr: ExprId| matches!(parsed.ast[expr].kind, ExprKind::Origin(_));
+        let origins = shapes
+            .iter()
+            .filter(|shape| matches!(shape, ParamKind::Origin { .. }))
+            .count();
+        let given = written.iter().filter(|&&expr| is_origin(expr)).count();
+        let name = self
+            .db
+            .def(def)
+            .name
+            .map_or(String::new(), |name| self.db.text(name.name).to_string());
+        let span = self.span(whole);
+        if (given != 0) && (given != origins) {
+            let kind = TypeErrorKind::OriginCount { name, expected: origins, found: given };
+            return Err(self.error(span, kind));
+        }
+        let (expected, found) = (shapes.len() - origins, written.len() - given);
+        if expected != found {
+            return Err(self.error(span, TypeErrorKind::ArgCount { name, expected, found }));
+        }
+        let mut written = written.iter().copied();
+        let mut args: Vec<Arg> = Vec::with_capacity(shapes.len());
+        for &shape in shapes.iter() {
+            let arg = match shape {
+                ParamKind::Origin { .. } if given == 0 => Arg::Origin(self.unwritten_origin(span)),
+                kind => {
+                    let Some(expr) = written.next() else { break };
+                    // The type of a value parameter may name the ones before.
+                    let before = self.db.types.list_of(&args);
+                    self.arg(expr, kind, &Subst::of(def, before))?
+                }
+            };
+            args.push(arg);
+        }
+        Ok(self.db.types.list_of(&args))
+    }
+
+    fn arg(&mut self, expr: ExprId, kind: ParamKind, before: &Subst) -> Result<Arg, Reported> {
+        let parsed = self.parsed.clone();
+        let written = parsed.ast[expr].kind;
+        match (kind, written) {
+            (ParamKind::Origin { .. }, ExprKind::Origin(origin)) => Ok(Arg::Origin(self.origin(origin))),
+            (ParamKind::Origin { .. }, _) => Err(self.error(self.span(expr), TypeErrorKind::WantedOrigin)),
+            (_, ExprKind::Origin(_)) => Err(self.error(self.span(expr), TypeErrorKind::UnwantedOrigin)),
+            (ParamKind::Type(_), _) => {
+                let ty = self.ty(expr);
+                match self.db.types.error_in(ty) {
+                    Some(reported) => Err(reported),
+                    None => Ok(Arg::Ty(ty)),
+                }
+            }
+            (ParamKind::Value(ty), _) => {
+                let ty = before.ty(self.db, self.env(), ty);
+                self.value_of(expr, ty).map(Arg::Value)
+            }
+        }
+    }
+
+    /// `base::item` as a type: an associated type (spec 6.1.2).
+    fn member_ty(&mut self, whole: ExprId, base: ExprId, item: Ident, args: Option<&[ExprId]>) -> TyId {
+        let parsed = self.parsed.clone();
+        // `(S as Trait(args))::item` reads it from that trait alone.
+        let mut from = None;
+        let mut base = base;
+        if let ExprKind::Paren(inner) = parsed.ast[base].kind
+            && let ExprKind::Cast { expr, ty } = parsed.ast[inner].kind
+        {
+            base = expr;
+            match self.trait_ref(ty) {
+                Some(trait_ref) => from = Some(trait_ref),
+                None => return self.failed_here(),
+            }
+        }
+        let of = self.ty(base);
+        if self.db.types.has_error(Arg::Ty(of)) {
+            return of;
+        }
+        // An associated type of a `Self` that is kept carries no more than it.
+        if self.keep_self && matches!(self.db.types.kind(of), TyKind::Param(param) if param.index == GenericId::SELF) {
+            return of;
+        }
+        let found = traits::assoc_named(self.db, self.env(), of, from, item.name);
+        let (trait_args, item_def) = match found {
+            Lookup::Trait { args, item } => (args, item),
+            Lookup::Inherent(ty) if args.is_none() => return ty,
+            Lookup::Many => {
+                let (ty, name) = (self.db.show(of), self.db.text(item.name).to_string());
+                return self.fail(whole, TypeErrorKind::AmbiguousAssoc { ty, name });
+            }
+            Lookup::Busy => {
+                let (ty, name) = (self.db.show(of), self.db.text(item.name).to_string());
+                return self.fail(whole, TypeErrorKind::AssocInHeader { ty, name });
+            }
+            Lookup::Inherent(_) | Lookup::None => {
+                let (ty, name) = (self.db.show(of), self.db.text(item.name).to_string());
+                return self.fail(whole, TypeErrorKind::NoAssocType { ty, name });
+            }
+        };
+        let args = match self.args(whole, item_def, args.unwrap_or_default()) {
+            Ok(args) => args,
+            Err(reported) => return self.db.types.error(reported),
+        };
+        match traits::project(self.db, self.env(), of, trait_args, item_def, args) {
+            Some(ty) => ty,
+            None => self.intern(TyKind::Assoc { of, trait_args, item: item_def, args }),
+        }
+    }
+
+    /// Whether `expr` is a type expression, whose value is read off without
+    /// running code (spec 7.6.8).
+    pub fn is_type_expr(&mut self, expr: ExprId) -> bool {
+        let parsed = self.parsed.clone();
+        match parsed.ast[expr].kind {
+            ExprKind::Paren(inner) => self.is_type_expr(inner),
+            ExprKind::SelfType
+            | ExprKind::FnType { .. }
+            | ExprKind::StructType { .. }
+            | ExprKind::UnionType { .. }
+            | ExprKind::EnumType { .. }
+            | ExprKind::TypeType { .. }
+            | ExprKind::View { .. } => true,
+            ExprKind::Unary {
+                op: UnOp::Optional | UnOp::Deref | UnOp::RawMut,
+                operand,
+            }
+            | ExprKind::Ref { operand, .. } => self.is_type_expr(operand),
+            ExprKind::Array(elems) => (elems.len() == 1) && self.is_type_expr(parsed.ast.list(elems)[0]),
+            ExprKind::ArrayRepeat { elem, .. } => self.is_type_expr(elem),
+            ExprKind::Call { callee, inferred: None, .. } => self.names_type(callee),
+            ExprKind::Name(_) | ExprKind::Path { .. } => self.names_type(expr),
+            _ => false,
+        }
+    }
+
+    fn names_type(&mut self, name: ExprId) -> bool {
+        let parsed = self.parsed.clone();
+        match self.res.names.get(&name).copied() {
+            Some(Res::Builtin(_) | Res::SelfType(_)) => true,
+            Some(Res::Generic { owner, index }) => {
+                matches!(self.param(GenericId { owner, index }), ParamKind::Type(_))
+            }
+            Some(Res::Def(def)) => match self.db.def(def).kind {
+                DefKind::Struct | DefKind::Union | DefKind::Enum => true,
+                DefKind::Const => {
+                    let kind = self.db.const_item(def).kind;
+                    matches!(kind, ConstKind::Type { computed: false, .. } | ConstKind::Failed(_))
+                }
+                _ => false,
+            },
+            Some(Res::Local(_)) => false,
+            None => match parsed.ast[name].kind {
+                ExprKind::Path { base, name: item } => self.names_assoc_type(base, item.name),
+                _ => false,
+            },
+        }
+    }
+
+    /// Whether `base::item` is an associated type rather than a value or a
+    /// function.
+    fn names_assoc_type(&mut self, base: ExprId, item: Symbol) -> bool {
+        let parsed = self.parsed.clone();
+        let mut base = base;
+        if let ExprKind::Paren(inner) = parsed.ast[base].kind
+            && let ExprKind::Cast { expr, .. } = parsed.ast[inner].kind
+        {
+            base = expr;
+        }
+        if !self.is_type_expr(base) {
+            return false;
+        }
+        let notes = self.notes.clone();
+        let of = self.ty(base);
+        self.notes = notes;
+        let found = traits::assoc_named(self.db, self.env(), of, None, item);
+        !matches!(found, Lookup::None)
+    }
+
+    // ---------------------------------------------------------------------
+    // Bounds
+
+    /// The kind of a parameter or constant declared with the type `ty`.
+    pub fn param_kind(&mut self, ty: Option<ExprId>) -> ParamKind {
+        let Some(expr) = ty else { return ParamKind::Type(Bounds::default()) };
+        let parsed = self.parsed.clone();
+        if let ExprKind::TypeType { bounds } = parsed.ast[expr].kind {
+            let bounds = self.bounds(parsed.ast.list_or_empty(bounds), Bounding::Declared);
+            return ParamKind::Type(bounds);
+        }
+        let ty = self.value_ty(expr);
+        match self.db.types.kind(ty) {
+            // A constant names the constraint, which leaves `Discard` implied.
+            TyKind::Type(bounds) => ParamKind::Type(Bounds { linear: false, ..bounds }),
+            _ => ParamKind::Value(ty),
+        }
+    }
+
+    /// Reports a parameter of a type whose values cannot be type arguments
+    /// (spec 5.4.1).
+    pub fn check_arg_kind(&mut self, expr: ExprId, ty: TyId) {
+        if values::kind_of(self.db, ty).is_none() && !self.db.types.has_error(Arg::Ty(ty)) {
+            let ty = self.db.show(ty);
+            self.error(self.span(expr), TypeErrorKind::ParamOfType { ty });
+        }
+    }
+
+    /// The traits of `type(...)`, or of a constant that is one.
+    pub fn constraint(&mut self, expr: ExprId) -> Option<Bounds> {
+        let parsed = self.parsed.clone();
+        if let ExprKind::TypeType { bounds } = parsed.ast[expr].kind {
+            let mut bounds = self.bounds(parsed.ast.list_or_empty(bounds), Bounding::Value);
+            bounds.traits = self.sorted_traits(bounds.traits);
+            bounds.linear = true;
+            return Some(bounds);
+        }
+        let ty = self.ty(expr);
+        match self.db.types.kind(ty) {
+            TyKind::Type(bounds) => Some(bounds),
+            TyKind::Error(_) => None,
+            _ => {
+                let what = self.source(expr);
+                self.error(self.span(expr), TypeErrorKind::NotAConstraint { what });
+                None
+            }
+        }
+    }
+
+    /// `traits` in their one order, each once (spec 8.1.3).
+    fn sorted_traits(&mut self, traits: List<TraitRefId>) -> List<TraitRefId> {
+        let mut keyed: Vec<(String, TraitRefId)> = Vec::new();
+        for &id in self.db.types.list(traits) {
+            let def = self.db.types.trait_ref(id).def;
+            if !keyed.iter().any(|&(_, other)| other == id) {
+                keyed.push((self.db.path(def), id));
+            }
+        }
+        keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let ids: Vec<TraitRefId> = keyed.into_iter().map(|(_, id)| id).collect();
+        self.db.types.list_of(&ids)
+    }
+
+    /// What is listed in `type(...)`, `any(...)`, or `some(...)`.
+    fn bounds(&mut self, exprs: &[ExprId], bounding: Bounding) -> Bounds {
+        let parsed = self.parsed.clone();
+        let mut traits: Vec<TraitRefId> = Vec::new();
+        let mut linear = false;
+        let mut outlives: Vec<OriginPart> = Vec::new();
+        for &expr in exprs {
+            match parsed.ast[expr].kind {
+                ExprKind::Origin(origin) => {
+                    let origin = self.origin(origin);
+                    match bounding {
+                        Bounding::Value => {
+                            self.error(self.span(expr), TypeErrorKind::DeclaredBoundOnly);
+                        }
+                        _ => outlives.extend_from_slice(self.db.types.list(origin)),
+                    }
+                }
+                ExprKind::Unary { op: UnOp::Optional, operand } => {
+                    let names_discard = match self.res.names.get(&operand) {
+                        Some(&Res::Def(def)) => self.db.core_name(def) == Some("Discard"),
+                        _ => false,
+                    };
+                    match (names_discard, bounding) {
+                        (true, Bounding::Declared) => linear = true,
+                        (true, _) => {
+                            self.error(self.span(expr), TypeErrorKind::DeclaredBoundOnly);
+                        }
+                        (false, _) => self.not_a_trait(expr),
+                    }
+                }
+                // `fn(A): R` is `Call(struct { A }, Output = R)`.
+                ExprKind::FnType { quals, params, ret } => {
+                    let kind = self.fn_type(expr, quals, params, ret);
+                    if let TyKind::Fn { marks, params, ret } = kind
+                        && let Some(trait_ref) = traits::call_ref(self.db, marks.notrap, params, ret)
+                    {
+                        traits.push(self.db.types.intern_trait_ref(trait_ref));
+                    }
+                }
+                _ => match self.constraint_const(expr) {
+                    Some(bounds) => traits.extend_from_slice(self.db.types.list(bounds.traits)),
+                    None => {
+                        if let Some(trait_ref) = self.trait_ref(expr) {
+                            traits.push(self.db.types.intern_trait_ref(trait_ref));
+                        }
+                    }
+                },
+            }
+        }
+        Bounds {
+            traits: self.db.types.list_of(&traits),
+            linear,
+            outlives: match outlives.is_empty() {
+                true => List::EMPTY,
+                false => self.db.types.origin(outlives),
+            },
+        }
+    }
+
+    /// The constraint that `expr` names through a constant, whose traits then
+    /// stand for it (spec 7.6.8).
+    fn constraint_const(&mut self, expr: ExprId) -> Option<Bounds> {
+        let parsed = self.parsed.clone();
+        let name = match parsed.ast[expr].kind {
+            ExprKind::Call { callee, .. } => callee,
+            _ => expr,
+        };
+        let &Res::Def(def) = self.res.names.get(&name)? else { return None };
+        if self.db.def(def).kind != DefKind::Const {
+            return None;
+        }
+        let ty = self.ty(expr);
+        match self.db.types.kind(ty) {
+            TyKind::Type(bounds) => Some(bounds),
+            TyKind::Error(_) => Some(Bounds::default()),
+            _ => {
+                self.not_a_trait(expr);
+                Some(Bounds::default())
+            }
+        }
+    }
+
+    fn not_a_trait(&mut self, expr: ExprId) {
+        let what = self.source(expr);
+        self.error(self.span(expr), TypeErrorKind::NotATrait { what });
+    }
+
+    /// A trait with its arguments. `None` for a mistake, which is reported.
+    pub fn trait_ref(&mut self, expr: ExprId) -> Option<TraitRef> {
+        let parsed = self.parsed.clone();
+        let (name, args) = match parsed.ast[expr].kind {
+            ExprKind::Paren(inner) => return self.trait_ref(inner),
+            ExprKind::Call { callee, inferred: None, args } => (callee, parsed.ast.list(args)),
+            _ => (expr, &[][..]),
+        };
+        let def = match self.res.names.get(&name) {
+            Some(&Res::Def(def)) if self.db.def(def).kind == DefKind::Trait => def,
+            None if matches!(parsed.ast[name].kind, ExprKind::Name(_)) => return None,
+            _ => {
+                self.not_a_trait(expr);
+                return None;
+            }
+        };
+        let assigns = |expr: &ExprId| matches!(parsed.ast[*expr].kind, ExprKind::Assign { .. });
+        let split = args.iter().position(assigns).unwrap_or(args.len());
+        let (positional, fixed) = args.split_at(split);
+        let args = self.args(expr, def, positional).ok()?;
+        let mut trait_ref = TraitRef { def, args, fixed: List::EMPTY, notrap: false };
+        let mut pairs: Vec<(DefId, Arg)> = Vec::new();
+        for &expr in fixed {
+            let ExprKind::Assign { lhs, rhs } = parsed.ast[expr].kind else {
+                self.error(self.span(expr), TypeErrorKind::PositionalAfterFixed);
+                continue;
+            };
+            let item = match parsed.ast[lhs].kind {
+                ExprKind::Name(name) => self.db.member(def, name.name, DefKind::Const),
+                _ => None,
+            };
+            let Some(item) = item else {
+                let (name, trait_name) = (self.source(lhs), self.db.path(def));
+                self.error(self.span(lhs), TypeErrorKind::NoConstInTrait { name, trait_name });
+                continue;
+            };
+            let arg = match self.db.const_item(item).kind {
+                ConstKind::Type { .. } => Arg::Ty(self.ty(rhs)),
+                ConstKind::Value { ty, .. } => match self.value_of(rhs, ty) {
+                    Ok(value) => Arg::Value(value),
+                    Err(_) => continue,
+                },
+                ConstKind::Inferred | ConstKind::Failed(_) => continue,
+            };
+            pairs.push((item, arg));
+        }
+        trait_ref.fixed = self.db.types.list_of(&pairs);
+        let id = self.db.types.intern_trait_ref(trait_ref);
+        self.written(expr, Written::Trait(id));
+        Some(trait_ref)
+    }
+
+    /// One predicate of a `where` (spec 7.4).
+    pub fn pred(&mut self, pred: WherePred, out: &mut Generics) {
+        let parsed = self.parsed.clone();
+        match pred {
+            WherePred::Bound { subject, bound } => {
+                let assoc = self.ty(subject);
+                let ParamKind::Type(bounds) = self.param_kind(Some(bound)) else {
+                    let what = self.source(bound);
+                    self.error(self.span(bound), TypeErrorKind::NotAConstraint { what });
+                    return;
+                };
+                match self.db.types.kind(assoc) {
+                    TyKind::Assoc { .. } => out.facts.push(Fact::Bound { assoc, bounds }),
+                    TyKind::Error(_) => {}
+                    _ => {
+                        let what = self.source(subject);
+                        self.error(self.span(subject), TypeErrorKind::FactSubject { what });
+                    }
+                }
+            }
+            WherePred::Outlives { origin, bound } => {
+                let origin = match self.origin_name(origin) {
+                    Some(part) => self.db.types.list_of(&[part]),
+                    None => self.db.types.erased,
+                };
+                let outlived = self.origin(bound);
+                out.facts.push(Fact::Outlives { origin, outlived });
+            }
+            WherePred::Expr(expr) => {
+                if let ExprKind::Binary { op: BinOp::Eq, lhs, rhs } = parsed.ast[expr].kind
+                    && self.is_type_expr(lhs)
+                    && self.is_type_expr(rhs)
+                {
+                    let (a, b) = (self.ty(lhs), self.ty(rhs));
+                    let is_assoc = |types: &super::ty::Types, ty| matches!(types.kind(ty), TyKind::Assoc { .. });
+                    if is_assoc(&self.db.types, a) {
+                        out.facts.push(Fact::Equal { assoc: a, to: b });
+                        return;
+                    }
+                    if is_assoc(&self.db.types, b) {
+                        out.facts.push(Fact::Equal { assoc: b, to: a });
+                        return;
+                    }
+                }
+                out.preds.push(expr);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Values
+
+    /// The value `expr` of the type `ty`, checked to be one of it.
+    pub fn value_of(&mut self, expr: ExprId, ty: TyId) -> Result<ValueId, Reported> {
+        if let Some(reported) = self.db.types.error_in(ty) {
+            return Err(reported);
+        }
+        let (value, found) = self.value(expr, ty)?;
+        if let Some(reported) = self.db.types.error_in(found) {
+            return Err(reported);
+        }
+        let same = match (values::kind_of(self.db, ty), values::kind_of(self.db, found)) {
+            (Some(Kind::Int { .. }), Some(Kind::Int { .. })) => true,
+            (Some(_), Some(_)) => self.db.types.erase(ty) == self.db.types.erase(found),
+            _ => false,
+        };
+        let known = value.as_constant();
+        if !same || known.is_some_and(|value| !values::fits(self.db, value, ty)) {
+            let value = match known {
+                Some(value) if same => value.to_string(),
+                _ => self.source(expr),
+            };
+            let ty = self.db.show(ty);
+            return Err(self.error(self.span(expr), TypeErrorKind::NotAValueOf { value, ty }));
+        }
+        Ok(self.db.types.intern_value(value))
+    }
+
+    /// The value of a constant. `None` when code computes it, or when it is
+    /// not a kind that types hold.
+    pub fn known_value(&mut self, expr: ExprId, ty: TyId) -> Result<Option<ValueId>, Reported> {
+        if values::kind_of(self.db, ty).is_none() {
+            return Ok(None);
+        }
+        let before = self.notes.diagnostics.len();
+        match self.value_of(expr, ty) {
+            Ok(value) => Ok(Some(value)),
+            Err(reported) => {
+                let not_yet =
+                    |error: &Diagnostic| matches!(error.kind, DiagnosticKind::Type(TypeErrorKind::NotYet { .. }));
+                let computed = self.notes.diagnostics[before..].iter().any(not_yet);
+                if computed {
+                    self.notes.diagnostics.truncate(before);
+                }
+                if computed { Ok(None) } else { Err(reported) }
+            }
+        }
+    }
+
+    /// The value `expr`, with its type. `wanted` tells the enum of a variant
+    /// written `.Name`, and the type of a number.
+    fn value(&mut self, expr: ExprId, wanted: TyId) -> Result<(Value, TyId), Reported> {
+        stack::deep(|| self.value_kind(expr, wanted))
+    }
+
+    fn value_kind(&mut self, expr: ExprId, wanted: TyId) -> Result<(Value, TyId), Reported> {
+        let parsed = self.parsed.clone();
+        let number = match values::kind_of(self.db, wanted) {
+            Some(Kind::Int { .. }) => wanted,
+            _ => self.intern(TyKind::Size { signed: false }),
+        };
+        let at = Place(self.file, self.span(expr));
+        match parsed.ast[expr].kind {
+            ExprKind::Paren(inner) | ExprKind::Unary { op: UnOp::Comptime, operand: inner } => {
+                self.value(inner, wanted)
+            }
+            ExprKind::Lit(Lit::Int(value)) => Ok((Value::constant(value.into()), number)),
+            ExprKind::Lit(Lit::Bool(value)) => Ok((Value::constant(value.into()), self.intern(TyKind::Bool))),
+            ExprKind::Lit(Lit::Char(value)) => Ok((Value::constant((value as u32).into()), self.intern(TyKind::Char))),
+            ExprKind::Unary { op: UnOp::Neg, operand } => {
+                let (value, ty) = self.number(operand, number)?;
+                Ok((self.op(Op::Sub, &Value::constant(0), &value, at)?, ty))
+            }
+            ExprKind::Binary { op, lhs, rhs } if let Some(op) = op_of(op) => {
+                let (a, ty) = self.number(lhs, number)?;
+                let (b, _) = self.number(rhs, number)?;
+                Ok((self.op(op, &a, &b, at)?, ty))
+            }
+            ExprKind::EnumLit(name) => match self.variant(wanted, name.name) {
+                Some(value) => Ok((value, wanted)),
+                None => Err(self.not_a_value(expr)),
+            },
+            ExprKind::Name(_) | ExprKind::Path { .. } => self.named_value(expr),
+            ExprKind::Error => Err(self.earlier(expr)),
+            _ if self.is_unresolved(expr) => Err(self.earlier(expr)),
+            ExprKind::Lit(_)
+            | ExprKind::Array(_)
+            | ExprKind::StructLit { .. }
+            | ExprKind::Closure { .. }
+            | ExprKind::FnType { .. }
+            | ExprKind::TypeType { .. } => Err(self.not_a_value(expr)),
+            _ => {
+                let what = self.source(expr);
+                Err(self.error(self.span(expr), TypeErrorKind::NotYet { what }))
+            }
+        }
+    }
+
+    fn earlier(&mut self, expr: ExprId) -> Reported {
+        match Reported::earlier(&self.res.diagnostics).or_else(|| Reported::earlier(&self.parsed.diagnostics)) {
+            Some(reported) => reported,
+            None => self.not_a_value(expr),
+        }
+    }
+
+    fn not_a_value(&mut self, expr: ExprId) -> Reported {
+        let what = self.source(expr);
+        self.error(self.span(expr), TypeErrorKind::NotAValue { what })
+    }
+
+    /// An operand of an arithmetic operator.
+    fn number(&mut self, expr: ExprId, wanted: TyId) -> Result<(Value, TyId), Reported> {
+        let (value, ty) = self.value(expr, wanted)?;
+        match values::kind_of(self.db, ty) {
+            Some(Kind::Int { .. }) => Ok((value, ty)),
+            _ => {
+                let (value, ty) = (self.source(expr), self.db.show(wanted));
+                Err(self.error(self.span(expr), TypeErrorKind::NotAValueOf { value, ty }))
+            }
+        }
+    }
+
+    fn op(&mut self, op: Op, lhs: &Value, rhs: &Value, at: Place) -> Result<Value, Reported> {
+        Value::op(op, lhs, rhs, at).map_err(|failed| {
+            let kind = TypeErrorKind::ValueFailed {
+                op: failed.op.symbol(),
+                lhs: values::show(self.db, &failed.lhs),
+                rhs: values::show(self.db, &failed.rhs),
+            };
+            self.error(failed.at.1, kind)
+        })
+    }
+
+    fn variant(&mut self, ty: TyId, name: Symbol) -> Option<Value> {
+        let variants = match self.db.types.kind(ty) {
+            TyKind::Named { def, .. } if self.db.def(def).kind == DefKind::Enum => self.db.fields(def).variants.clone(),
+            TyKind::Enum { variants, .. } => self.db.types.list(variants).to_vec(),
+            _ => return None,
+        };
+        let found = variants.into_iter().find(|&(variant, _)| variant == name);
+        found.map(|(_, value)| Value::constant(value))
+    }
+
+    fn named_value(&mut self, expr: ExprId) -> Result<(Value, TyId), Reported> {
+        let parsed = self.parsed.clone();
+        match self.res.names.get(&expr).copied() {
+            Some(Res::Generic { owner, index }) => {
+                let id = GenericId { owner, index };
+                match self.param(id) {
+                    ParamKind::Value(ty) => Ok((Value::param(id), ty)),
+                    _ => Err(self.not_a_value(expr)),
+                }
+            }
+            Some(Res::Def(def)) if self.db.def(def).kind == DefKind::Const => match items::const_value(self.db, def) {
+                Some(found) => Ok(found),
+                None => {
+                    match self.db.const_item(def).kind {
+                        ConstKind::Type { .. } => return Err(self.not_a_value(expr)),
+                        ConstKind::Failed(reported) => return Err(reported),
+                        _ => {}
+                    }
+                    let what = self.source(expr);
+                    Err(self.error(self.span(expr), TypeErrorKind::NotYet { what }))
+                }
+            },
+            Some(_) => Err(self.not_a_value(expr)),
+            None => {
+                let ExprKind::Path { base, name } = parsed.ast[expr].kind else {
+                    return Err(self.earlier(expr));
+                };
+                if !self.is_type_expr(base) {
+                    return Err(self.not_a_value(expr));
+                }
+                let ty = self.ty(base);
+                if let Some(reported) = self.db.types.error_in(ty) {
+                    return Err(reported);
+                }
+                match self.variant(ty, name.name) {
+                    Some(value) => Ok((value, ty)),
+                    // An associated constant, whose value is computed.
+                    None => {
+                        let what = self.source(expr);
+                        Err(self.error(self.span(expr), TypeErrorKind::NotYet { what }))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Where traits are listed, which decides what else may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bounding {
+    /// A declared bound: `?Discard` and origins too (spec 5.6.9).
+    Declared,
+    /// A constraint as a value: traits only.
+    Value,
+    /// `any(...)`: an origin too.
+    Object,
+}
+
+/// Every origin in `ty`, but for those a function type inside it has as its
+/// own. What a type parameter holds is no part of it (spec 10.8.5).
+fn origins_in(types: &super::ty::Types, ty: TyId, out: &mut Vec<OriginPart>) {
+    let kind = types.kind(ty);
+    if matches!(kind, TyKind::Fn { .. }) {
+        return;
+    }
+    types.each_part(kind, &mut |part| match part {
+        Arg::Ty(part) => origins_in(types, part, out),
+        Arg::Origin(origin) => out.extend_from_slice(types.list(origin)),
+        Arg::Value(_) => {}
+    });
+}
+
+/// What a value of the type `ty` borrows from itself, and not through what it
+/// points at: `{p}` for a parameter `p` (spec 10.8.2).
+fn outer_origins(types: &super::ty::Types, ty: TyId, out: &mut Vec<OriginPart>) {
+    let kind = types.kind(ty);
+    match kind {
+        TyKind::Ref { origin, .. } => out.extend_from_slice(types.list(origin)),
+        TyKind::Fn { .. } | TyKind::Raw { .. } => {}
+        TyKind::Named { args, .. } | TyKind::Opaque { args, .. } => {
+            for arg in types.list(args) {
+                if let Arg::Origin(origin) = arg {
+                    out.extend_from_slice(types.list(*origin));
+                }
+            }
+        }
+        _ => types.each_part(kind, &mut |part| match part {
+            Arg::Ty(part) => outer_origins(types, part, out),
+            Arg::Origin(origin) => out.extend_from_slice(types.list(origin)),
+            Arg::Value(_) => {}
+        }),
+    }
+}

@@ -4,9 +4,11 @@
 //! - `db`: everything the compiler knows about a program, and the results of
 //!   each stage, computed when first asked for.
 //! - `resolve`: what every name refers to.
+//! - `types`: what every declaration says in types, and whether it is valid.
 //! - `diagnostics`: the one type every stage reports errors through.
 
 pub mod db;
 pub mod diagnostics;
 pub mod resolve;
 pub mod source;
+pub mod types;

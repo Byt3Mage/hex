@@ -41,6 +41,7 @@ pub(crate) fn package_items(db: &mut Db, package: PackageId) -> PackageItems {
         defs: Vec::new(),
         files: Vec::new(),
         block_scopes: HashMap::default(),
+        member_defs: HashMap::default(),
         imports: Vec::new(),
         diagnostics: Vec::new(),
     };
@@ -49,6 +50,7 @@ pub(crate) fn package_items(db: &mut Db, package: PackageId) -> PackageItems {
         defs,
         files,
         block_scopes,
+        member_defs,
         imports,
         mut diagnostics,
         ..
@@ -58,7 +60,14 @@ pub(crate) fn package_items(db: &mut Db, package: PackageId) -> PackageItems {
         .map(|dep| (db.package(dep).name, db.package_items(dep).root))
         .collect();
     imports::resolve(db, root, deps, imports, &mut diagnostics);
-    PackageItems { root, defs, files, block_scopes, diagnostics }
+    PackageItems {
+        root,
+        defs,
+        files,
+        block_scopes,
+        members: member_defs,
+        diagnostics,
+    }
 }
 
 struct Collector<'db> {
@@ -70,6 +79,7 @@ struct Collector<'db> {
     defs: Vec<DefId>,
     files: Vec<FileId>,
     block_scopes: HashMap<(FileId, ItemId), ScopeId>,
+    member_defs: HashMap<DefId, Vec<DefId>>,
     /// Every `use`, one entry for each name it binds.
     imports: Vec<Import>,
     diagnostics: Vec<Diagnostic>,
@@ -187,7 +197,7 @@ impl Collector<'_> {
                 span: Span::default(),
             };
             // It has no declaration to carry a visibility (spec 4.3.6).
-            let vis = self.vis(Visibility::PubPackage, parent);
+            let vis = self.db.vis_in(Visibility::PubPackage, parent);
             let child = self.module(name, own_file.unwrap_or(file), None, Some(parent), vis);
             self.bind(self.db.module_scopes[&parent], child);
             let child_dir = dir.join(stem);
@@ -265,30 +275,13 @@ impl Collector<'_> {
         self.db.bind(scope, name.name, Binding { def, vis });
     }
 
-    /// What `vis` means on something declared in `module`.
-    fn vis(&self, vis: Visibility, module: DefId) -> Vis {
-        match vis {
-            Visibility::Private => Vis::In(module),
-            Visibility::PubSuper => Vis::In(self.db.def(module).parent.unwrap_or(module)),
-            Visibility::PubPackage => Vis::In(self.root_of(module)),
-            Visibility::Pub => Vis::Pub,
-        }
-    }
-
     /// `vis`, for a mark written at `span`, where `pub(super)` needs a
     /// parent to name (spec 4.3.8).
     fn marked_vis(&mut self, place: Place, vis: Visibility, span: Span) -> Vis {
         if (vis == Visibility::PubSuper) && self.db.def(place.module).parent.is_none() {
             self.error(place.file, span, ResolveErrorKind::PubSuperAtRoot);
         }
-        self.vis(vis, place.module)
-    }
-
-    /// The root module of the package.
-    fn root_of(&self, module: DefId) -> DefId {
-        std::iter::successors(Some(module), |&module| self.db.def(module).parent)
-            .last()
-            .unwrap_or(module)
+        self.db.vis_in(vis, place.module)
     }
 
     // ---------------------------------------------------------------------
@@ -429,6 +422,7 @@ impl Collector<'_> {
         let mut names: HashSet<Symbol> = HashSet::default();
         for &id in ast.list(members) {
             let Some(def) = self.item(ast, place, id, marks) else { continue };
+            self.member_defs.entry(place.parent).or_default().push(def);
             let Some(name) = self.db.def(def).name else { continue };
             if !names.insert(name.name) {
                 let name_text = self.text(name.name);

@@ -1,0 +1,567 @@
+//! What each declaration says, in types: its parameters, its signature, its
+//! fields. Each is worked out once, when first asked for (`Db`), by lowering
+//! what is written (`lower`), and holds the errors found on the way.
+
+use std::rc::Rc;
+
+use hex_syntax::{ast::*, list::List, span::Span, symbol::Symbol};
+
+use super::{
+    TypeErrorKind,
+    lower::{Lower, Unwritten},
+    subst::Subst,
+    ty::{Arg, Bounds, Field, FnMarks, GenericId, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind},
+    value::Value,
+};
+use crate::{
+    db::Db,
+    diagnostics::{Diagnostic, Reported},
+    resolve::{DefId, DefKind, Vis},
+};
+
+/// Something written with arguments, to be checked against what is asked of
+/// them.
+#[derive(Clone, Copy, Debug)]
+pub enum Written {
+    /// A declaration other than a trait.
+    Args {
+        def: DefId,
+        args: List<Arg>,
+    },
+    Trait(TraitRefId),
+    /// The type of the lanes of a vector.
+    Lane(TyId),
+}
+
+/// What lowering part of a declaration found.
+#[derive(Clone, Debug, Default)]
+pub struct Notes {
+    pub diagnostics: Vec<Diagnostic>,
+    pub written: Vec<(Span, Written)>,
+}
+
+/// A parameter known at compile time.
+#[derive(Clone, Copy, Debug)]
+pub struct GenericParam {
+    pub name: Ident,
+    pub kind: ParamKind,
+    /// For a comptime parameter of a function, its position among the
+    /// function's `(...)` parameters.
+    pub position: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamKind {
+    Type(Bounds),
+    /// A value of this type.
+    Value(TyId),
+    /// `outlives` is empty when nothing is said.
+    Origin {
+        outlives: Origin,
+    },
+}
+
+/// What a `where` states, which holds inside the item (spec 7.4.6).
+#[derive(Clone, Copy, Debug)]
+pub enum Fact {
+    /// `P: K`
+    Bound { assoc: TyId, bounds: Bounds },
+    /// `A == B`, with `assoc` an associated type.
+    Equal { assoc: TyId, to: TyId },
+    /// `'a: 'b`
+    Outlives { origin: Origin, outlived: Origin },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Generics {
+    pub params: Vec<GenericParam>,
+    pub facts: Vec<Fact>,
+    /// The other predicates of the `where`, which are computed for each set
+    /// of arguments.
+    pub preds: Vec<ExprId>,
+    pub notes: Notes,
+}
+
+/// The parameters of a declaration that are known so far.
+#[derive(Debug)]
+pub struct PartialGenerics {
+    owner: DefId,
+    params: Vec<GenericParam>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Signature {
+    pub marks: FnMarks,
+    /// The types of the run-time parameters.
+    pub params: Vec<TyId>,
+    pub ret: TyId,
+    /// What each `some(...)` in the result says, by index.
+    pub opaques: Vec<Bounds>,
+    pub notes: Notes,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FieldTy {
+    pub name: Field,
+    pub ty: TyId,
+    pub vis: Vis,
+    pub span: Span,
+}
+
+/// The inside of a struct, union, or enum.
+#[derive(Clone, Debug, Default)]
+pub struct Fields {
+    pub fields: Vec<FieldTy>,
+    /// The variants of an enum, with their values.
+    pub variants: Vec<(Symbol, i128)>,
+    /// The type before the name: a packed struct's, a tagged union's tag, or
+    /// an enum's, which is `i32` when it is not written.
+    pub backing: Option<TyId>,
+    pub linear: bool,
+    pub raw: bool,
+    pub notes: Notes,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TraitItem {
+    pub supers: List<TraitRefId>,
+    pub is_unsafe: bool,
+    pub notes: Notes,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImplHeader {
+    pub self_ty: TyId,
+    /// `None` for an inherent impl, and for a trait with an error.
+    pub trait_ref: Option<TraitRef>,
+    pub inherent: bool,
+    pub is_unsafe: bool,
+    pub notes: Notes,
+}
+
+/// A constant or a static.
+#[derive(Clone, Debug, Default)]
+pub struct ConstItem {
+    pub kind: ConstKind,
+    pub notes: Notes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ConstKind {
+    /// A type, with the bounds declared for it. `value` is `None` when it is
+    /// abstract, in a trait, or `computed` by code.
+    Type {
+        bounds: Bounds,
+        value: Option<TyId>,
+        computed: bool,
+    },
+    /// A value of the type `ty`.
+    Value {
+        ty: TyId,
+        value: Option<super::ty::ValueId>,
+    },
+    /// A value whose type only the value tells.
+    #[default]
+    Inferred,
+    /// It has an error that is reported.
+    Failed(Reported),
+}
+
+impl Signature {
+    /// Stands in for a signature with an error.
+    pub(crate) fn failed(db: &mut Db, reported: Reported) -> Signature {
+        Signature {
+            marks: FnMarks::default(),
+            params: Vec::new(),
+            ret: db.types.error(reported),
+            opaques: Vec::new(),
+            notes: Notes::default(),
+        }
+    }
+}
+
+impl ImplHeader {
+    /// Stands in for a header with an error.
+    pub(crate) fn failed(db: &mut Db, reported: Reported) -> ImplHeader {
+        ImplHeader {
+            self_ty: db.types.error(reported),
+            trait_ref: None,
+            inherent: false,
+            is_unsafe: false,
+            notes: Notes::default(),
+        }
+    }
+}
+
+impl Db {
+    /// The declaration of `def`, with the tree it is in.
+    pub(crate) fn decl(&mut self, def: DefId) -> Option<(Rc<crate::db::ParsedFile>, ItemKind)> {
+        let data = *self.def(def);
+        let parsed = self.file_ast(data.file);
+        let kind = parsed.ast[data.item?].kind;
+        Some((parsed, kind))
+    }
+
+    /// The parameter `param`, unless its declaration is still being worked
+    /// out and has not got that far.
+    pub fn generic_param(&mut self, param: GenericId) -> Option<GenericParam> {
+        let index = param.index as usize;
+        if let Some(partial) = self.partial_generics(param.owner) {
+            return partial.params.get(index).copied();
+        }
+        self.generics(param.owner).params.get(index).copied()
+    }
+
+    /// The type of the value parameter of `owner` at `index`, when it is one.
+    pub fn value_param_ty(&mut self, owner: DefId, index: usize) -> Option<TyId> {
+        match self.generic_param(GenericId { owner, index: index as u32 })?.kind {
+            ParamKind::Value(ty) => Some(ty),
+            _ => None,
+        }
+    }
+
+    pub fn param_name(&self, param: GenericId) -> String {
+        if param.index == GenericId::SELF {
+            return "Self".to_string();
+        }
+        let known = self.generics.done(param.owner).map(|generics| &generics.params);
+        let params = known.or_else(|| Some(&self.partial_generics(param.owner)?.params));
+        match params.and_then(|params| params.get(param.index as usize)) {
+            Some(param) => self.text(param.name.name).to_string(),
+            None => format!("#{}", param.index),
+        }
+    }
+
+    fn partial_generics(&self, owner: DefId) -> Option<&PartialGenerics> {
+        self.partial_generics
+            .iter()
+            .rev()
+            .find(|partial| partial.owner == owner)
+    }
+
+    /// The parameters a member of a trait or impl has in all, each as an
+    /// argument for itself: `Self` in a trait, those of the trait or impl,
+    /// and its own.
+    pub fn member_args(&mut self, member: DefId) -> List<Arg> {
+        let mut args = Vec::new();
+        if let Some(parent) = self.impl_or_trait(member) {
+            if self.def(parent).kind == DefKind::Trait {
+                args.push(Arg::Ty(self.types.intern(TyKind::Param(GenericId::self_of(parent)))));
+            }
+            let own = self.identity_args(parent);
+            args.extend_from_slice(self.types.list(own));
+        }
+        let own = self.identity_args(member);
+        args.extend_from_slice(self.types.list(own));
+        self.types.list_of(&args)
+    }
+
+    /// Puts `args`, in the order of `member_args`, in place of the parameters.
+    pub fn member_subst(&mut self, member: DefId, args: List<Arg>) -> Subst {
+        let args = self.types.list(args).to_vec();
+        let mut rest = &args[..];
+        let mut subst = Subst::default();
+        if let Some(parent) = self.impl_or_trait(member) {
+            let mut self_ty = None;
+            if let (DefKind::Trait, Some((&Arg::Ty(ty), more))) = (self.def(parent).kind, rest.split_first()) {
+                self_ty = Some(ty);
+                rest = more;
+            }
+            let count = self.param_shapes(parent).len().min(rest.len());
+            let (own, more) = rest.split_at(count);
+            rest = more;
+            let own = self.types.list_of(own);
+            subst = match self_ty {
+                Some(ty) => Subst::of_trait(parent, own, ty),
+                None => Subst::of(parent, own),
+            };
+        }
+        let own = self.types.list_of(rest);
+        subst.and(member, own)
+    }
+
+    /// The trait or impl that `def` is a member of.
+    pub fn impl_or_trait(&self, def: DefId) -> Option<DefId> {
+        let parent = self.def(def).parent?;
+        matches!(self.def(parent).kind, DefKind::Trait | DefKind::Impl).then_some(parent)
+    }
+
+    /// The parameters of `owner`, each as an argument for itself.
+    pub fn identity_args(&mut self, owner: DefId) -> List<Arg> {
+        let shapes = self.param_shapes(owner);
+        let mut args = Vec::with_capacity(shapes.len());
+        for (index, shape) in shapes.iter().enumerate() {
+            let id = GenericId { owner, index: index as u32 };
+            args.push(match shape {
+                ParamKind::Type(_) => Arg::Ty(self.types.intern(TyKind::Param(id))),
+                ParamKind::Value(_) => Arg::Value(super::subst::param_value(&mut self.types, id)),
+                ParamKind::Origin { .. } => Arg::Origin(self.types.list_of(&[OriginPart::Generic(id)])),
+            });
+        }
+        self.types.list_of(&args)
+    }
+
+    /// The members of the trait or impl `parent`.
+    pub fn members(&mut self, parent: DefId) -> Vec<DefId> {
+        let items = self.package_items(self.def(parent).package);
+        items.members.get(&parent).cloned().unwrap_or_default()
+    }
+
+    /// The member of `parent` with this name and kind.
+    pub fn member(&mut self, parent: DefId, name: Symbol, kind: DefKind) -> Option<DefId> {
+        let members = self.members(parent);
+        members.into_iter().find(|&member| {
+            let def = self.def(member);
+            (def.kind == kind) && def.name.is_some_and(|own| own.name == name)
+        })
+    }
+
+    /// Whether a member of a trait gives something its impls may leave out: a
+    /// body or a value.
+    pub fn has_default(&mut self, member: DefId) -> bool {
+        match self.decl(member) {
+            Some((_, ItemKind::Fn(decl))) => decl.body.is_some(),
+            Some((_, ItemKind::Const(decl))) => decl.value.is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// The parameters an item declares in its `<...>`, or in the `(...)` of a
+/// type, trait, or constant, and its `where`.
+pub fn declared_params(kind: &ItemKind) -> (List<hex_syntax::ast::GenericParam>, List<WherePred>) {
+    match kind {
+        ItemKind::Fn(decl) => (decl.generics, decl.preds),
+        ItemKind::Struct(decl) | ItemKind::Union(decl) => (decl.params, decl.preds),
+        ItemKind::Trait(decl) => (decl.params, decl.preds),
+        ItemKind::Impl(decl) => (decl.generics, decl.preds),
+        ItemKind::Const(decl) => (decl.params, List::EMPTY),
+        ItemKind::Enum(_) | ItemKind::Static(_) | ItemKind::Use(_) | ItemKind::Mod(_) => (List::EMPTY, List::EMPTY),
+    }
+}
+
+/// What each parameter is, without its bounds, which may be written with the
+/// declaration itself.
+pub(crate) fn param_shapes(db: &mut Db, def: DefId) -> Vec<ParamKind> {
+    let Some((parsed, kind)) = db.decl(def) else { return Vec::new() };
+    let comptime = match &kind {
+        ItemKind::Fn(decl) => decl.comptime_generics(&parsed.ast).count(),
+        _ => 0,
+    };
+    let count = declared_params(&kind).0.len() + comptime;
+    let mut lower = Lower::new(db, def, Unwritten::Error);
+    (0..count)
+        .map(|index| lower.shape(GenericId { owner: def, index: index as u32 }))
+        .collect()
+}
+
+pub(crate) fn generics(db: &mut Db, def: DefId) -> Generics {
+    let Some((parsed, kind)) = db.decl(def) else { return Generics::default() };
+    let ast = &parsed.ast;
+    let (params, preds) = declared_params(&kind);
+    let decl_fn = match kind {
+        ItemKind::Fn(decl) => Some(decl),
+        _ => None,
+    };
+    let mut comptime: Vec<(u32, Ident, Option<ExprId>)> = Vec::new();
+    if let Some(decl) = &decl_fn {
+        for (position, param, name) in decl.comptime_generics(ast) {
+            comptime.push((position as u32, name, param.ty));
+        }
+    }
+
+    // A bound may name what the parameters before it have, so each is put
+    // where `generic_param` finds it as soon as it is known.
+    db.partial_generics
+        .push(PartialGenerics { owner: def, params: Vec::new() });
+    let mut lower = Lower::new(db, def, Unwritten::Error);
+    if let Some(decl) = &decl_fn {
+        lower.enter_signature(decl);
+    }
+    let known = |lower: &mut Lower, param: GenericParam| {
+        if let Some(partial) = lower.db.partial_generics.last_mut() {
+            partial.params.push(param);
+        }
+    };
+    for param in ast.list(params) {
+        let kind = match param.kind {
+            GenericKind::Value(ty) => lower.param_kind(ty),
+            GenericKind::Origin { .. } => ParamKind::Origin { outlives: List::EMPTY },
+        };
+        if let (ParamKind::Value(ty), None, GenericKind::Value(Some(expr))) = (kind, &decl_fn, param.kind) {
+            lower.check_arg_kind(expr, ty);
+        }
+        known(&mut lower, GenericParam { name: param.name, kind, position: None });
+    }
+    for (position, name, ty) in comptime {
+        let kind = lower.param_kind(ty);
+        known(&mut lower, GenericParam { name, kind, position: Some(position) });
+    }
+    // The origin after `'a:` may be that of a parameter of the function, whose
+    // type may name any of these.
+    for (index, param) in ast.list(params).iter().enumerate() {
+        if let GenericKind::Origin { outlives: Some(origin) } = param.kind {
+            let outlives = lower.origin(origin);
+            if let Some(partial) = lower.db.partial_generics.last_mut() {
+                partial.params[index].kind = ParamKind::Origin { outlives };
+            }
+        }
+    }
+    let mut out = Generics::default();
+    for pred in ast.list(preds) {
+        lower.pred(*pred, &mut out);
+    }
+    out.notes = lower.notes;
+    out.params = db.partial_generics.pop().map_or(Vec::new(), |partial| partial.params);
+    out
+}
+
+pub(crate) fn signature(db: &mut Db, def: DefId) -> Signature {
+    let decl = match db.decl(def) {
+        Some((_, ItemKind::Fn(decl))) => decl,
+        _ => unreachable!("only a function has a signature"),
+    };
+    let mut lower = Lower::new(db, def, Unwritten::Error);
+    lower.enter_signature(&decl);
+    let params = lower.signature_params();
+    // An opaque type is chosen by a body, or by each impl of a trait.
+    let parent = lower.db.impl_or_trait(def);
+    let in_trait = parent.is_some_and(|parent| lower.db.def(parent).kind == DefKind::Trait);
+    if decl.body.is_some() || in_trait {
+        lower.opaques = Some(Vec::new());
+    }
+    lower.unwritten = Unwritten::Result;
+    let ret = lower.result(decl.ret);
+    Signature {
+        marks: super::lower::marks(decl.quals),
+        params,
+        ret,
+        opaques: lower.opaques.take().unwrap_or_default(),
+        notes: lower.notes,
+    }
+}
+
+pub(crate) fn fields(db: &mut Db, def: DefId) -> Fields {
+    let Some((parsed, kind)) = db.decl(def) else { return Fields::default() };
+    let ast = &parsed.ast;
+    let module = db.def(def).module;
+    let mut lower = Lower::new(db, def, Unwritten::Error);
+    let mut out = Fields::default();
+    match kind {
+        ItemKind::Struct(decl) | ItemKind::Union(decl) => {
+            let is_struct = matches!(kind, ItemKind::Struct(_));
+            out.linear = decl.linear;
+            out.raw = decl.raw;
+            for (field, (name, ty)) in ast.list(decl.fields).iter().zip(lower.field_tys(decl.fields)) {
+                out.fields.push(FieldTy {
+                    name,
+                    ty,
+                    vis: lower.db.vis_in(field.vis, module),
+                    span: field.name.map_or(field.span, |name| name.span),
+                });
+            }
+            if let Some(expr) = decl.backing {
+                let variants = (!is_struct).then_some(out.fields.len());
+                out.backing = lower.backing(expr, variants);
+            }
+        }
+        ItemKind::Enum(decl) => {
+            let (backing, variants) = lower.enum_parts(decl.backing, decl.variants);
+            out.backing = Some(backing);
+            out.variants = variants;
+        }
+        _ => {}
+    }
+    out.notes = lower.notes;
+    out
+}
+
+pub(crate) fn trait_item(db: &mut Db, def: DefId) -> TraitItem {
+    let Some((_, ItemKind::Trait(decl))) = db.decl(def) else { return TraitItem::default() };
+    let mut lower = Lower::new(db, def, Unwritten::Error);
+    let supers = match decl.supers {
+        Some(expr) => lower.constraint(expr).map_or(List::EMPTY, |bounds| bounds.traits),
+        None => List::EMPTY,
+    };
+    TraitItem {
+        supers,
+        is_unsafe: decl.is_unsafe,
+        notes: lower.notes,
+    }
+}
+
+pub(crate) fn impl_header(db: &mut Db, def: DefId) -> ImplHeader {
+    let decl = match db.decl(def) {
+        Some((_, ItemKind::Impl(decl))) => decl,
+        _ => unreachable!("only an impl has a header"),
+    };
+    let mut lower = Lower::new(db, def, Unwritten::Fresh { param: OriginPart::HEADER, next: 0 });
+    let self_ty = lower.ty(decl.self_ty);
+    let trait_ref = decl.trait_ref.and_then(|expr| lower.trait_ref(expr));
+    ImplHeader {
+        self_ty,
+        trait_ref,
+        inherent: decl.trait_ref.is_none(),
+        is_unsafe: decl.is_unsafe,
+        notes: lower.notes,
+    }
+}
+
+pub(crate) fn const_item(db: &mut Db, def: DefId) -> ConstItem {
+    let parent = db.impl_or_trait(def);
+    let in_trait = parent.is_some_and(|parent| db.def(parent).kind == DefKind::Trait);
+    let (ty, value) = match db.decl(def) {
+        Some((_, ItemKind::Const(decl))) => (decl.ty, decl.value),
+        Some((_, ItemKind::Static(decl))) => (Some(decl.ty), None),
+        _ => return ConstItem::default(),
+    };
+    let unwritten = if parent.is_some() { Unwritten::Error } else { Unwritten::Static };
+    let mut lower = Lower::new(db, def, unwritten);
+    let declared = ty.map(|ty| lower.param_kind(Some(ty)));
+    let kind = match declared {
+        Some(ParamKind::Type(bounds)) => {
+            // Only a trait's constant has the bound that types get by default
+            // (spec 5.6.10).
+            let bounds = Bounds { linear: bounds.linear || !in_trait, ..bounds };
+            let is_expr = value.filter(|&value| lower.is_type_expr(value));
+            ConstKind::Type {
+                bounds,
+                value: is_expr.map(|value| lower.ty(value)),
+                computed: value.is_some() && is_expr.is_none(),
+            }
+        }
+        Some(ParamKind::Value(ty)) => match value.map(|value| lower.known_value(value, ty)) {
+            Some(Ok(value)) => ConstKind::Value { ty, value },
+            Some(Err(reported)) => ConstKind::Failed(reported),
+            None => ConstKind::Value { ty, value: None },
+        },
+        Some(ParamKind::Origin { .. }) => ConstKind::Inferred,
+        None => match value {
+            Some(value) if lower.is_type_expr(value) => ConstKind::Type {
+                bounds: Bounds { linear: true, ..Bounds::default() },
+                value: Some(lower.ty(value)),
+                computed: false,
+            },
+            _ => ConstKind::Inferred,
+        },
+    };
+    ConstItem { kind, notes: lower.notes }
+}
+
+/// The error for a declaration that depends on itself.
+pub(crate) fn cycle(db: &mut Db, def: DefId) -> Reported {
+    let data = *db.def(def);
+    let name = data
+        .name
+        .map_or("this impl".to_string(), |name| format!("`{}`", db.text(name.name)));
+    let span = db.def_span(def);
+    db.late(Diagnostic::ty(data.file, span, TypeErrorKind::Cycle { name }))
+}
+
+/// The value of a constant, when it is known.
+pub(crate) fn const_value(db: &mut Db, def: DefId) -> Option<(Value, TyId)> {
+    match db.const_item(def).kind {
+        ConstKind::Value { ty, value: Some(value) } => Some((db.types.value(value).clone(), ty)),
+        _ => None,
+    }
+}

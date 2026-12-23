@@ -1,0 +1,44 @@
+//! Type checking of declarations: what each one says in types, and whether
+//! that is valid. The rules are chapters 5 to 8 of the language definition,
+//! and sections 10.3, 10.5, 10.8, 10.13, and 10.17.
+//!
+//! What is computed, each part once and when first asked for:
+//!
+//! - `items`: the parameters, signature, fields, or header of a declaration.
+//! - `impls`: the table of every impl, by trait and type constructor.
+//! - `check`: whether one declaration follows the rules.
+//!
+//! What they are made of:
+//!
+//! - `ty`: types, stored once each and named by a `TyId`.
+//! - `value`, `values`: the lengths and arguments in types.
+//! - `lower`: from the expression that writes a type to the type.
+//! - `subst`: putting arguments in place of parameters, and matching.
+//! - `traits`: whether a type implements a trait, with the compiler's own
+//!   implementations in `kinds` and `table`.
+//! - `display`: types as they are written, for messages.
+//!
+//! # Not here
+//!
+//! Whether an origin outlives another is the borrow checker's to tell. What
+//! needs code to run, such as a `where` predicate or a type function, waits
+//! for the interpreter, and is an error until then (`TypeErrorKind::NotYet`).
+
+pub mod check;
+mod display;
+mod errors;
+pub mod impls;
+mod intern;
+pub mod items;
+mod kinds;
+mod lower;
+pub mod subst;
+mod table;
+#[cfg(test)]
+mod tests;
+pub mod traits;
+pub mod ty;
+pub mod value;
+pub mod values;
+
+pub use errors::TypeErrorKind;

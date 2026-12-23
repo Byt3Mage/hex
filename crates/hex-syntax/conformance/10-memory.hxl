@@ -103,7 +103,7 @@ impl<T: type, 'o> Iterator for Iter(T, 'o) {
             return null;
         }
         first := &it.rest[0];
-        it.rest = it.rest[1..];
+        it.rest = &it.rest[1..];
         return first;
     }
 }

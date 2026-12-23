@@ -8,6 +8,7 @@ use hex_syntax::ast::ExprKind;
 use super::*;
 use crate::{
     db::{Db, PackageError},
+    diagnostics::DiagnosticKind,
     source::MemoryFileSystem,
 };
 
@@ -47,13 +48,14 @@ fn file(text: &str) -> Program {
 }
 
 impl Program {
-    /// Every error, as `file: message (source text)`.
+    /// Every error up to name resolution, as `file: message (source text)`.
     fn errors(&mut self) -> Vec<String> {
         self.errors_in(self.app)
     }
 
     fn errors_in(&mut self, package: PackageId) -> Vec<String> {
-        let found = self.db.diagnostics(package);
+        let mut found = self.db.diagnostics(package);
+        found.retain(|error| !matches!(error.kind, DiagnosticKind::Type(_)));
         let show = |error: Diagnostic| {
             let source = self.db.sources.get(error.file);
             let path = source.path.display().to_string().replace('\\', "/");
@@ -392,6 +394,19 @@ fn prelude_and_builtins() {
         "app.hxl: cannot find `i08` in this scope (i08)",
         "app.hxl: `hidden` is private (hidden)",
     ]);
+}
+
+// rule: 6.1.6
+#[test]
+fn constants_a_trait_fixes() {
+    let mut p = file(
+        "trait Conv(T: type) { const Out: type; }\nfn f(Out: u8, x: any(Conv(u8, Out = bool)), y: any(Conv(z = u8))) {}",
+    );
+    p.check(&[]);
+    assert_eq!(
+        p.names("app::f")[3..5],
+        ["u8 -> Int { signed: false, bits: 8 }", "bool -> Bool"]
+    );
 }
 
 // rule: 4.4.10

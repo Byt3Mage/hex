@@ -14,11 +14,11 @@ fn dot(a: &[f32], b: &[f32]): f32 {
     mut acc: simd(f32, 8) = @splat(0.0);
     mut i := 0;
     while (i + 8) <= len(a) {
-        x := simd(f32, 8)::load(a[i..(i + 8)]);
-        y := simd(f32, 8)::load(b[i..(i + 8)]);
+        x := simd(f32, 8)::load(&a[i..(i + 8)]);
+        y := simd(f32, 8)::load(&b[i..(i + 8)]);
         acc = x.mul_add(y, acc);
         i += 8;
     }
-    tail := simd(f32, 8)::load_partial(a[i..]) * simd(f32, 8)::load_partial(b[i..]);
+    tail := simd(f32, 8)::load_partial(&a[i..]) * simd(f32, 8)::load_partial(&b[i..]);
     return @reduce(.add, (acc + tail));
 }

@@ -7,6 +7,9 @@
 //!   resolved. It asks for the package's dependencies first; dependencies
 //!   form no cycle, so this ends.
 //! - `resolution`: what the names inside one definition refer to.
+//! - `generics`, `signature`, `fields`, `trait_item`, `impl_header`, and
+//!   `const_item`: what a declaration says, in types.
+//! - `impl_table`: every impl of every package.
 
 use std::{
     path::{Path, PathBuf},
@@ -14,20 +17,31 @@ use std::{
 };
 
 use hex_syntax::{
-    ast::Ast,
-    fx::HashMap,
+    ast::{Ast, ItemKind, Visibility},
+    fx::{HashMap, HashSet},
     index::IdMap,
     lexer::tokenize,
     parser::parse,
     span::Span,
+    stack,
     symbol::{Interner, Symbol},
 };
 use thiserror::Error;
 
 use crate::{
-    diagnostics::{Diagnostic, DiagnosticKind},
+    diagnostics::{Diagnostic, DiagnosticKind, Reported},
     resolve::{self, Binding, Def, DefId, DefKind, PackageId, PackageItems, Resolution, Scope, ScopeId, Vis},
     source::{DirEntry, FileId, FileSystem, MemoryFileSystem, SourceMap},
+    types::{
+        TypeErrorKind, check,
+        impls::{self, ImplTable},
+        items::{
+            self, ConstItem, ConstKind, Fields, Generics, ImplHeader, ParamKind, PartialGenerics, Signature, TraitItem,
+        },
+        traits::Solver,
+        ty::Types,
+        value::Place,
+    },
 };
 
 pub struct Package {
@@ -79,6 +93,100 @@ pub struct Db {
     asts: IdMap<FileId, Rc<ParsedFile>>,
     items: IdMap<PackageId, Rc<PackageItems>>,
     resolutions: IdMap<DefId, Rc<Resolution>>,
+
+    pub types: Types,
+    pub(crate) shapes: Query<Vec<ParamKind>>,
+    pub(crate) generics: Query<Generics>,
+    pub(crate) signatures: Query<Signature>,
+    pub(crate) fields: Query<Fields>,
+    pub(crate) trait_items: Query<TraitItem>,
+    pub(crate) impl_headers: Query<ImplHeader>,
+    pub(crate) const_items: Query<ConstItem>,
+    /// The parameters of the declarations whose `generics` are being worked
+    /// out, innermost last.
+    pub(crate) partial_generics: Vec<PartialGenerics>,
+    pub(crate) impls: Option<Rc<ImplTable>>,
+    /// Set while `impls` is being made.
+    pub(crate) impls_running: bool,
+    pub(crate) solver: Solver,
+    /// Errors found while something else was asked, each in its own file.
+    late: Vec<Diagnostic>,
+}
+
+/// The results of one question about definitions, each computed once.
+pub(crate) struct Query<T> {
+    done: IdMap<DefId, Rc<T>>,
+    running: Vec<DefId>,
+}
+
+impl<T> Default for Query<T> {
+    fn default() -> Query<T> {
+        Query { done: IdMap::new(), running: Vec::new() }
+    }
+}
+
+impl<T> Query<T> {
+    /// The result for `def`, when it is known.
+    pub fn done(&self, def: DefId) -> Option<&Rc<T>> {
+        self.done.get(&def)
+    }
+
+    /// Whether the result for `def` is known or being computed.
+    pub fn is_started(&self, def: DefId) -> bool {
+        self.running(def) || self.done(def).is_some()
+    }
+
+    /// Whether the result for `def` is being computed.
+    pub fn running(&self, def: DefId) -> bool {
+        self.running.contains(&def)
+    }
+}
+
+/// Declares the questions of `Db` that are answered by a `Query`. When one
+/// needs its own answer, that is an error, and `cycle` gives what stands in.
+macro_rules! queries {
+    ($($(#[$meta:meta])* $name:ident in $field:ident: $ty:ty = $compute:path, cycle $cycle:expr;)*) => {
+        impl Db {
+            $(
+                $(#[$meta])*
+                pub fn $name(&mut self, def: DefId) -> Rc<$ty> {
+                    if let Some(result) = self.$field.done(def) {
+                        return result.clone();
+                    }
+                    if self.$field.running(def) {
+                        let reported = items::cycle(self, def);
+                        let cycle: fn(&mut Db, Reported) -> $ty = $cycle;
+                        return Rc::new(cycle(self, reported));
+                    }
+                    self.$field.running.push(def);
+                    let result = Rc::new(stack::deep(|| $compute(self, def)));
+                    self.$field.running.pop();
+                    self.$field.done.insert(def, result.clone());
+                    result
+                }
+            )*
+        }
+    };
+}
+
+queries! {
+    /// What each parameter of `def` known at compile time is, without its bounds.
+    param_shapes in shapes: Vec<ParamKind> = items::param_shapes, cycle |_, _| Vec::new();
+    /// The parameters of `def` known at compile time, and its `where`.
+    generics in generics: Generics = items::generics, cycle |_, _| Generics::default();
+    /// The signature of the function `def`.
+    signature in signatures: Signature = items::signature, cycle |db, reported| Signature::failed(db, reported);
+    /// The fields or variants of the struct, union, or enum `def`.
+    fields in fields: Fields = items::fields, cycle |_, _| Fields::default();
+    /// What the trait `def` requires.
+    trait_item in trait_items: TraitItem = items::trait_item, cycle |_, _| TraitItem::default();
+    /// The type and the trait of the impl `def`.
+    impl_header in impl_headers: ImplHeader = items::impl_header, cycle |db, reported| ImplHeader::failed(db, reported);
+    /// The type and the value of the constant or static `def`.
+    const_item in const_items: ConstItem = items::const_item, cycle |_, reported| ConstItem {
+        kind: ConstKind::Failed(reported),
+        ..ConstItem::default()
+    };
 }
 
 impl Db {
@@ -104,6 +212,19 @@ impl Db {
             asts: IdMap::new(),
             items: IdMap::new(),
             resolutions: IdMap::new(),
+            types: Types::default(),
+            shapes: Query::default(),
+            generics: Query::default(),
+            signatures: Query::default(),
+            fields: Query::default(),
+            trait_items: Query::default(),
+            impl_headers: Query::default(),
+            const_items: Query::default(),
+            partial_generics: Vec::new(),
+            impls: None,
+            impls_running: false,
+            solver: Solver::default(),
+            late: Vec::new(),
         };
         let root = db.give_files("core", core);
         let name = db.interner.intern("core");
@@ -337,6 +458,17 @@ impl Db {
         }
     }
 
+    /// What the mark `vis` on something declared in `module` means.
+    pub(crate) fn vis_in(&self, vis: Visibility, module: DefId) -> Vis {
+        let outermost = std::iter::successors(Some(module), |&module| self.def(module).parent).last();
+        match vis {
+            Visibility::Private => Vis::In(module),
+            Visibility::PubSuper => Vis::In(self.def(module).parent.unwrap_or(module)),
+            Visibility::PubPackage => Vis::In(outermost.unwrap_or(module)),
+            Visibility::Pub => Vis::Pub,
+        }
+    }
+
     /// Whether the module `inner` is `outer` or nested in it.
     pub(crate) fn is_within(&self, inner: DefId, outer: DefId) -> bool {
         std::iter::successors(Some(inner), |&module| self.def(module).parent).any(|module| module == outer)
@@ -349,6 +481,81 @@ impl Db {
         std::iter::successors(Some(scope), |&scope| self.scope(scope).parent)
             .chain([Self::PRELUDE])
             .flat_map(|scope| self.scope(scope).traits.iter().copied())
+    }
+
+    // ---------------------------------------------------------------------
+    // Types
+
+    /// Every impl of every package, by what it is for.
+    pub fn impl_table(&mut self) -> Rc<ImplTable> {
+        if let Some(table) = &self.impls {
+            return table.clone();
+        }
+        if self.impls_running {
+            return Rc::default();
+        }
+        self.impls_running = true;
+        let mut all = Vec::new();
+        for index in 0..self.packages.len() {
+            let items = self.package_items(PackageId::new(index));
+            all.extend(
+                items
+                    .defs
+                    .iter()
+                    .copied()
+                    .filter(|&def| self.def(def).kind == DefKind::Impl),
+            );
+        }
+        all.sort();
+        let table = Rc::new(impls::table(self, &all));
+        self.impls_running = false;
+        self.impls = Some(table.clone());
+        table
+    }
+
+    /// The trait `name` of `core`'s prelude, if it has one.
+    pub(crate) fn core_def(&mut self, name: &str) -> Option<DefId> {
+        self.package_items(Self::CORE);
+        let name = self.interner.intern(name);
+        let def = self.scope(Self::PRELUDE).names.get(&name)?.def;
+        (self.def(def).package == Self::CORE).then_some(def)
+    }
+
+    /// The name of the trait `def`, when it is in `core`'s prelude.
+    pub(crate) fn core_name(&self, def: DefId) -> Option<&str> {
+        let name = self.def(def).name?.name;
+        let binding = self.scope(Self::PRELUDE).names.get(&name)?;
+        let is_core = (binding.def == def) && (self.def(def).package == Self::CORE);
+        is_core.then(|| self.text(name))
+    }
+
+    /// Where `def` is declared, for an error about it: its name, or the type
+    /// an impl is for.
+    pub(crate) fn def_span(&mut self, def: DefId) -> Span {
+        if let Some(name) = self.def(def).name {
+            return name.span;
+        }
+        match self.decl(def) {
+            Some((parsed, ItemKind::Impl(decl))) => parsed.ast[decl.self_ty].span,
+            _ => Span::default(),
+        }
+    }
+
+    /// Keeps an error that is not about what is being computed.
+    pub(crate) fn late(&mut self, diagnostic: Diagnostic) -> Reported {
+        Reported::report(&mut self.late, diagnostic)
+    }
+
+    /// Reports `kind` at the declaration `env`.
+    pub(crate) fn late_error(&mut self, env: Option<DefId>, kind: TypeErrorKind) -> Reported {
+        let Place(file, span) = self.place_of(env);
+        self.late(Diagnostic::ty(file, span, kind))
+    }
+
+    /// Where the declaration `env` is.
+    pub(crate) fn place_of(&mut self, env: Option<DefId>) -> Place {
+        let def = env.unwrap_or_else(|| self.package_items(Self::CORE).root);
+        Place(self.def(def).file, self.def_span(def))
     }
 
     // ---------------------------------------------------------------------
@@ -365,6 +572,14 @@ impl Db {
         for &def in &items.defs {
             all.extend_from_slice(&self.resolution(def).diagnostics);
         }
+        for &def in &items.defs {
+            all.extend(check::check(self, def));
+        }
+        let late = self.late.iter().filter(|error| items.files.contains(&error.file));
+        all.extend(late.cloned());
+        // Two parts of a declaration may both lower one type in it.
+        let mut seen: HashSet<(FileId, Span, String)> = HashSet::default();
+        all.retain(|error| seen.insert((error.file, error.span, error.kind.to_string())));
         all
     }
 }

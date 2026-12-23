@@ -142,6 +142,8 @@ pub struct PackageItems {
     pub files: Vec<FileId>,
     /// The scope of each block that declares items, by the first of them.
     pub block_scopes: HashMap<(FileId, ItemId), ScopeId>,
+    /// The members of each trait and impl that has any, in source order.
+    pub members: HashMap<DefId, Vec<DefId>>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
