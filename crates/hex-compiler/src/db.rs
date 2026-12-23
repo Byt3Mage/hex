@@ -9,6 +9,7 @@
 //! - `resolution`: what the names inside one definition refer to.
 //! - `generics`, `signature`, `fields`, `trait_item`, `impl_header`, and
 //!   `const_item`: what a declaration says, in types.
+//! - `body`: the typed tree of a function, or of the value of a constant.
 //! - `impl_table`: every impl of every package.
 
 use std::{
@@ -29,11 +30,13 @@ use hex_syntax::{
 use thiserror::Error;
 
 use crate::{
+    bodies::{self, tree::Body},
     diagnostics::{Diagnostic, DiagnosticKind, Reported},
-    resolve::{self, Binding, Def, DefId, DefKind, PackageId, PackageItems, Resolution, Scope, ScopeId, Vis},
+    resolve::{self, Binding, Def, DefId, DefKind, Derived, PackageId, PackageItems, Resolution, Scope, ScopeId, Vis},
     source::{DirEntry, FileId, FileSystem, MemoryFileSystem, SourceMap},
     types::{
         TypeErrorKind, check,
+        closures::Closure,
         impls::{self, ImplTable},
         items::{
             self, ConstItem, ConstKind, Fields, Generics, ImplHeader, ParamKind, PartialGenerics, Signature, TraitItem,
@@ -87,6 +90,8 @@ pub struct Db {
     pub(crate) scopes: Vec<Scope>,
     /// The scope of each module's items and imports.
     pub(crate) module_scopes: IdMap<DefId, ScopeId>,
+    /// The impls that `#[derive(...)]`s ask for.
+    pub(crate) derived: HashMap<DefId, Derived>,
     /// The functions called as `@name(...)`, which are in no scope.
     pub(crate) builtins: HashMap<Symbol, DefId>,
 
@@ -102,12 +107,15 @@ pub struct Db {
     pub(crate) trait_items: Query<TraitItem>,
     pub(crate) impl_headers: Query<ImplHeader>,
     pub(crate) const_items: Query<ConstItem>,
+    pub(crate) bodies: Query<Body>,
     /// The parameters of the declarations whose `generics` are being worked
     /// out, innermost last.
     pub(crate) partial_generics: Vec<PartialGenerics>,
     pub(crate) impls: Option<Rc<ImplTable>>,
     /// Set while `impls` is being made.
     pub(crate) impls_running: bool,
+    /// Every closure of the bodies checked so far, by id.
+    pub closures: Vec<Closure>,
     pub(crate) solver: Solver,
     /// Errors found while something else was asked, each in its own file.
     late: Vec<Diagnostic>,
@@ -176,12 +184,14 @@ queries! {
     generics in generics: Generics = items::generics, cycle |_, _| Generics::default();
     /// The signature of the function `def`.
     signature in signatures: Signature = items::signature, cycle |db, reported| Signature::failed(db, reported);
-    /// The fields or variants of the struct, union, or enum `def`.
+    /// The fields or variants of the struct or union `def`.
     fields in fields: Fields = items::fields, cycle |_, _| Fields::default();
     /// What the trait `def` requires.
     trait_item in trait_items: TraitItem = items::trait_item, cycle |_, _| TraitItem::default();
     /// The type and the trait of the impl `def`.
     impl_header in impl_headers: ImplHeader = items::impl_header, cycle |db, reported| ImplHeader::failed(db, reported);
+    /// The body of the function, constant, or static `def`, with its types.
+    body in bodies: Body = bodies::body, cycle bodies::failed;
     /// The type and the value of the constant or static `def`.
     const_item in const_items: ConstItem = items::const_item, cycle |_, reported| ConstItem {
         kind: ConstKind::Failed(reported),
@@ -208,6 +218,7 @@ impl Db {
             defs: Vec::new(),
             scopes: vec![Scope::default()],
             module_scopes: IdMap::new(),
+            derived: HashMap::default(),
             builtins: HashMap::default(),
             asts: IdMap::new(),
             items: IdMap::new(),
@@ -220,9 +231,11 @@ impl Db {
             trait_items: Query::default(),
             impl_headers: Query::default(),
             const_items: Query::default(),
+            bodies: Query::default(),
             partial_generics: Vec::new(),
             impls: None,
             impls_running: false,
+            closures: Vec::new(),
             solver: Solver::default(),
             late: Vec::new(),
         };
@@ -535,6 +548,10 @@ impl Db {
         if let Some(name) = self.def(def).name {
             return name.span;
         }
+        if let Some(derived) = self.derived.get(&def).copied() {
+            let file = self.def(def).file;
+            return self.file_ast(file).ast[derived.path].span;
+        }
         match self.decl(def) {
             Some((parsed, ItemKind::Impl(decl))) => parsed.ast[decl.self_ty].span,
             _ => Span::default(),
@@ -561,7 +578,7 @@ impl Db {
     // ---------------------------------------------------------------------
     // Diagnostics
 
-    /// Every error in the files of `package`, stage by stage.
+    /// Every error and warning in the files of `package`, stage by stage.
     pub fn diagnostics(&mut self, package: PackageId) -> Vec<Diagnostic> {
         let items = self.package_items(package);
         let mut all = Vec::new();
@@ -574,6 +591,9 @@ impl Db {
         }
         for &def in &items.defs {
             all.extend(check::check(self, def));
+        }
+        for &def in &items.defs {
+            all.extend_from_slice(&self.body(def).diagnostics);
         }
         let late = self.late.iter().filter(|error| items.files.contains(&error.file));
         all.extend(late.cloned());

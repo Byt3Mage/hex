@@ -2,11 +2,14 @@
 //# as: statements
 Vec2 { x: 1.0, y };                // named struct literal; `y` is shorthand for `y: y`
 p: Vec2 = .{ x: 1.0, y: 2.0 };     // type from context
-c: Color = .Red;                   // enum variant from context
-s: State = .{ idle };              // union: exactly one field
+c: Color = .red;                   // void variant from context
+s: State = .{ running: r };        // union: exactly one field
 t := .{ 1, true };                 // tuple
 [1, 2, 3];                         // array
-[0; 16];                           // array of 16 zeros
+[0 ** 16];                         // array of 16 zeros
+b: [u8; 2] = .{ 1, 2 };            // array from context
+Config { size: 4, ... };           // the other fields from Default
+Config { size: 4, ...old };        // the other fields from `old`
 
 //# case: 9.11 Control flow
 //# as: statements
@@ -15,6 +18,16 @@ t := .{ 1, true };                 // tuple
     loop {
         p := match Iterator::next(&mut it) { x! => x, null => break };
         body
+    }
+}
+
+//# case: 9.12 Patterns
+//# as: statements
+match s {
+    .empty => out.write("nothing"),
+    .{ comptime t: x } => {
+        out.write(@tagname(t));
+        out.write(x);
     }
 }
 

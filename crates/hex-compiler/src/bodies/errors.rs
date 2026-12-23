@@ -1,0 +1,201 @@
+//! The errors and warnings in bodies, with their messages.
+
+use thiserror::Error;
+
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum BodyErrorKind {
+    // Types.
+    #[error("expected `{expected}`, and this is `{found}`")]
+    Mismatch { expected: String, found: String },
+    #[error("this does not become a `{to}`: its variant `{name}` holds a `{found}`, and not a `{expected}`")]
+    WidenPayload {
+        name: String,
+        to: String,
+        expected: String,
+        found: String,
+    },
+    #[error("cannot infer a type here; write it")]
+    CannotInfer,
+    #[error("the type of this must be known here; write it where the value is declared")]
+    TypeNeeded,
+    #[error("`{ty}` does not implement `{bound}`")]
+    NotImplemented { ty: String, bound: String },
+    #[error("which impl of `{bound}` for `{ty}` is meant cannot be told; write the types")]
+    AmbiguousImpl { ty: String, bound: String },
+    #[error("`{what}` is not supported yet")]
+    NotYet { what: String },
+    #[error("`core` has no `{name}`, which this needs")]
+    MissingCore { name: String },
+    #[error("`{ty}` has no fixed size, so it cannot be a value; borrow it")]
+    UnsizedValue { ty: String },
+    #[error("{what}")]
+    Misplaced { what: String },
+    #[error("the sizes `{left}` and `{right}` are not equal")]
+    ValuesDiffer { left: String, right: String },
+
+    // Names and literals.
+    #[error("`{name}` is not a value")]
+    NotAValue { name: String },
+    #[error("`[{elem}; {len}]` is a type; an array of `{len}` copies is `[{elem} ** {len}]`")]
+    ArrayTypeValue { elem: String, len: String },
+    #[error("cannot find `{name}` in this scope")]
+    UnresolvedName { name: String },
+    #[error("`{value}` does not fit `{ty}`")]
+    LiteralRange { value: String, ty: String },
+    #[error("`{ty}` has no variant `{name}`")]
+    NoVariant { ty: String, name: String },
+    #[error("`.{name}` needs a union as the expected type")]
+    VariantNeedsType { name: String },
+    #[error("`{ty}` cannot be written as a literal with fields")]
+    NotAStruct { ty: String },
+    #[error("`{ty}` has no field `{name}`")]
+    NoField { ty: String, name: String },
+    #[error("the field `{name}` of `{ty}` is private")]
+    PrivateField { ty: String, name: String },
+    #[error("the field `{name}` is given twice")]
+    FieldTwice { name: String },
+    #[error("missing in this `{ty}`: `{names}`")]
+    MissingFields { ty: String, names: String },
+    #[error("`{ty}` has {expected} elements, and {found} are given")]
+    TupleLength { ty: String, expected: usize, found: usize },
+    #[error("a union literal names exactly one variant")]
+    OneVariant,
+    #[error("the variant `{name}` of `{ty}` is private")]
+    PrivateVariant { ty: String, name: String },
+    #[error("the variant `{name}` holds a `{ty}`, so it is written `.{{ {name}: value }}`")]
+    PayloadNeeded { name: String, ty: String },
+    #[error("a vector of {expected} lanes, and {found} values are given")]
+    LaneCount { expected: String, found: usize },
+    #[error("`...` needs a tuple, and this is `{ty}`")]
+    SpreadNeedsTuple { ty: String },
+    #[error("`...` gives the fields that a literal of a struct with named fields leaves out, and this is `{ty}`")]
+    RestNeedsStruct { ty: String },
+    #[error("`...` with a value comes last in the literal, once")]
+    RestNotLast,
+    #[error("`{ty}` has {expected} elements, and {found} are given")]
+    ArrayLength { ty: String, expected: String, found: usize },
+
+    // Operators.
+    #[error("there is no `{op}` for `{lhs}` and `{rhs}`")]
+    NoOperator { op: &'static str, lhs: String, rhs: String },
+    #[error("the amount of `<<|` has an unsigned type, and this is `{ty}`")]
+    SignedAmount { ty: String },
+    #[error("there is no `{op}` for `{ty}`")]
+    NoUnary { op: &'static str, ty: String },
+    #[error("`{from}` cannot be converted to `{to}` with `as`")]
+    BadCast { from: String, to: String },
+    #[error("`{ty}` is not an optional")]
+    NotOptional { ty: String },
+    #[error("`{ty}` cannot be dereferenced")]
+    NotAPointer { ty: String },
+    #[error("`{ty}` cannot be indexed")]
+    NotIndexable { ty: String },
+    #[error("the bounds must be numbers from 0 to {len}, in order")]
+    TupleBounds { len: usize },
+    #[error("types are compared only in code that runs at compile time")]
+    TypeAtRunTime,
+    #[error("a counted range needs a start; write `..n`")]
+    CountWithoutStart,
+
+    // Places.
+    #[error("this is not a place, so it cannot be assigned")]
+    NotAPlace,
+    #[error(
+        "this does not say whether the variant changes: write `= .{{ {name}: value }}` for the whole union to change it, or `{place}! =` to write the payload of the active one"
+    )]
+    AssignVariant { name: String, place: String },
+    #[error("`{name}` is not declared `mut`")]
+    NotMutable { name: String },
+    #[error("this is behind a `&`, so it cannot be changed")]
+    BehindShared,
+    #[error("{what} cannot be changed")]
+    Constant { what: &'static str },
+    #[error("{what} is not a place of its own, so it cannot be borrowed")]
+    PartBorrow { what: &'static str },
+
+    // Calls.
+    #[error("this takes {expected} arguments, and {found} are given")]
+    ArgCount { expected: usize, found: usize },
+    #[error("`{name}` takes {expected} explicit arguments, and {found} are given")]
+    InferredCount {
+        name: String,
+        expected: usize,
+        found: usize,
+    },
+    #[error("`{ty}` cannot be called")]
+    NotCallable { ty: String },
+    #[error("`{ty}` has no method `{name}`")]
+    NoMethod { ty: String, name: String },
+    #[error("`{name}` is private")]
+    PrivateMethod { name: String },
+    #[error("several traits give `{ty}` a method `{name}`: `{traits}`")]
+    AmbiguousMethod { ty: String, name: String, traits: String },
+    #[error("`{ty}` has no associated item `{name}`")]
+    NoAssocItem { ty: String, name: String },
+    #[error("`{name}` cannot be called on a trait object: {why}")]
+    NotDynamic { name: String, why: &'static str },
+    #[error("`@{name}` needs a union, and this is `{ty}`")]
+    NoTag { name: String, ty: String },
+    #[error("only the compiler calls `drop`; use `core::discard`")]
+    DropCall,
+    #[error("a function with comptime parameters can only be called")]
+    ComptimeFnValue,
+    #[error("a builtin can only be called")]
+    BuiltinValue,
+    #[error("this calls the closure as `{needed}`, which it is not: it {why}")]
+    ClosureKind { needed: &'static str, why: &'static str },
+    #[error("only a closure with no captures is a function value")]
+    CapturesInFn,
+
+    // Unsafe code.
+    #[error("{what} needs an `unsafe` block")]
+    NeedsUnsafe { what: &'static str },
+
+    // Control flow.
+    #[error("`break` with a value is only allowed in a `loop`")]
+    BreakValue,
+    #[error("the block after `else` must leave: with `return`, `break`, `continue`, or a trap")]
+    ElseFinishes,
+    #[error("`return` outside of a function")]
+    ReturnOutside,
+    #[error("`try` outside of a function")]
+    TryOutside,
+    #[error("`{what}` cannot leave a deferred statement")]
+    LeavesDefer { what: &'static str },
+    #[error("`errdefer` needs a function whose result implements `Try`, and `{ty}` does not")]
+    ErrdeferNeedsTry { ty: String },
+    #[error("`{ty}` cannot be iterated")]
+    NotIterable { ty: String },
+
+    // Patterns.
+    #[error("this pattern cannot match a `{ty}`")]
+    PatternType { ty: String },
+    #[error("the pattern does not match every value: `{missing}` is missing")]
+    Refutable { missing: String },
+    #[error("the `match` does not cover `{missing}`")]
+    NotExhaustive { missing: String },
+    #[error("missing in this pattern: `{names}`; write `..` to leave fields out")]
+    PatternFields { names: String },
+    #[error("a pattern for a union names exactly one variant")]
+    PatternVariant,
+    #[error(
+        "`{name}` is a constant, so this would compare with it; write `{name}: {name}` to compare, or another name to bind"
+    )]
+    ShorthandConstant { name: String },
+    #[error("a `comptime` pattern needs a `bool` or a union, and this is `{ty}`{hint}")]
+    ComptimePatternType { ty: String, hint: &'static str },
+    #[error("matching through a reference binds a reference, so `mut` has nothing to apply to")]
+    MutBehindRef,
+    #[error("the array has {expected} elements, and the pattern lists {found}")]
+    PatternLength { expected: String, found: usize },
+    #[error("the range is empty")]
+    EmptyRange,
+    #[error("a counted range is not a pattern")]
+    CountedPattern,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum BodyWarningKind {
+    #[error("this always matches, so the body always runs{hint}")]
+    AlwaysMatches { hint: String },
+}

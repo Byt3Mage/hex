@@ -1,0 +1,400 @@
+//! Whether patterns cover every value (spec 9.2.3, 9.11.2), by Maranget's
+//! algorithm: the patterns are rows of a matrix, and for each constructor of
+//! the first column's type, those that accept it are taken apart. A value that
+//! no row accepts is the one the message names.
+
+use hex_syntax::stack;
+
+use super::{
+    BodyErrorKind, BodyWarningKind, Checker,
+    lookup::Shape,
+    tree::{Kind, Node, PatKind, PatNode},
+};
+use crate::{
+    diagnostics::Diagnostic,
+    types::{
+        ty::{Arg, Field, TyId, TyKind},
+        values,
+    },
+};
+
+/// A pattern as it is compared: what it binds plays no part.
+#[derive(Clone, Copy)]
+enum Cell {
+    Any,
+    Pat(PatNode),
+}
+
+type Row = Vec<Cell>;
+
+/// How many steps one `match` may take. More are needed only by patterns made
+/// to need them, since each step splits the cases of one column.
+const MOST_STEPS: usize = 1 << 18;
+
+/// A constructor of a type, with the values it is applied to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ctor {
+    /// From the first to the second, both included.
+    Values(i128, i128),
+    Struct,
+    Variant(u32),
+    Null,
+    Present,
+    /// A slice, or an array, of `front + back` elements, or of at least as
+    /// many when `more`.
+    Slice {
+        front: usize,
+        back: usize,
+        more: bool,
+    },
+}
+
+impl Checker<'_> {
+    /// Reports each `match` that does not cover every value, and each pattern
+    /// that must match every value and does not.
+    pub fn check_matches(&mut self) {
+        for pat in std::mem::take(&mut self.after.irrefutable) {
+            let rows = vec![vec![Cell::Pat(pat)]];
+            let (ty, span) = (self.body[pat].ty, self.body[pat].span);
+            if let Some(missing) = self.missing(rows, ty) {
+                self.error(span, BodyErrorKind::Refutable { missing });
+            }
+        }
+        for (pat, value) in std::mem::take(&mut self.after.conditions) {
+            self.check_condition(pat, value);
+        }
+        for node in std::mem::take(&mut self.after.matches) {
+            let Kind::Match { scrutinee, ref arms } = self.body[node].kind else { continue };
+            // An arm with a guard may not run.
+            let sure = arms.iter().filter(|arm| arm.guard.is_none());
+            let rows: Vec<Row> = sure.map(|arm| vec![Cell::Pat(arm.pat)]).collect();
+            let ty = self.body[scrutinee].ty;
+            if let Some(missing) = self.missing(rows, ty) {
+                let span = self.body[scrutinee].span;
+                self.error(span, BodyErrorKind::NotExhaustive { missing });
+            }
+        }
+    }
+
+    /// Warns of a condition that is one binding which always matches (spec
+    /// 9.11.11).
+    fn check_condition(&mut self, pat: PatNode, value: Node) {
+        let (ty, span) = (self.body[pat].ty, self.body[pat].span);
+        let is_inside = |error: &Diagnostic| (error.span.start >= span.start) && (error.span.end <= span.end);
+        let failed = self.db.types.has_error(Arg::Ty(ty)) || self.body.diagnostics.iter().any(is_inside);
+        if failed || self.missing(vec![vec![Cell::Pat(pat)]], ty).is_some() {
+            return;
+        }
+        let mut matched = self.body[value].ty;
+        while let TyKind::Ref { to, .. } = self.db.types.kind(matched) {
+            matched = to;
+        }
+        let hint = match (self.db.types.kind(matched), &self.body[pat].kind) {
+            (TyKind::Optional(_), PatKind::Bind { local, .. }) => {
+                let name = self.body.locals[local.index()].name.name;
+                format!("; write `{}!` to test for a value", self.db.text(name))
+            }
+            _ => String::new(),
+        };
+        let warning = Diagnostic::body_warning(self.file, span, BodyWarningKind::AlwaysMatches { hint });
+        self.body.diagnostics.push(warning);
+    }
+
+    /// A value of the type `ty` that none of `rows` matches, as a pattern.
+    fn missing(&mut self, rows: Vec<Row>, ty: TyId) -> Option<String> {
+        let mut steps = MOST_STEPS;
+        let found = self.uncovered(rows, &[ty], &mut steps)?;
+        Some(found.into_iter().next().unwrap_or_else(|| "_".to_string()))
+    }
+
+    /// Values of the types `tys` that no row matches together.
+    fn uncovered(&mut self, rows: Vec<Row>, tys: &[TyId], steps: &mut usize) -> Option<Vec<String>> {
+        stack::deep(|| self.uncovered_in(rows, tys, steps))
+    }
+
+    fn uncovered_in(&mut self, rows: Vec<Row>, tys: &[TyId], steps: &mut usize) -> Option<Vec<String>> {
+        let Some((&ty, rest)) = tys.split_first() else {
+            return rows.is_empty().then(Vec::new);
+        };
+        if *steps == 0 {
+            return Some(vec!["_".to_string(); tys.len()]);
+        }
+        *steps -= 1;
+        // Alternatives are rows of their own, and references are looked
+        // through.
+        let mut flat: Vec<Row> = Vec::with_capacity(rows.len());
+        for row in rows {
+            self.flatten(row, &mut flat);
+        }
+        let mut ty = ty;
+        while let TyKind::Ref { to, .. } = self.db.types.kind(ty) {
+            ty = to;
+        }
+        let all_any = flat.iter().all(|row| matches!(row[0], Cell::Any));
+        if all_any && (self.db.types.kind(ty) != TyKind::Never) {
+            let rows = flat.into_iter().map(|row| row[1..].to_vec()).collect();
+            let mut found = self.uncovered(rows, rest, steps)?;
+            found.insert(0, "_".to_string());
+            return Some(found);
+        }
+        let Some(ctors) = self.constructors(ty, &flat) else {
+            // Only a pattern that matches anything covers these.
+            let rows = flat.iter().filter(|row| matches!(row[0], Cell::Any));
+            let rows = rows.map(|row| row[1..].to_vec()).collect();
+            let mut found = self.uncovered(rows, rest, steps)?;
+            found.insert(0, "_".to_string());
+            return Some(found);
+        };
+        for ctor in ctors {
+            let parts = self.parts_of(ty, ctor);
+            let mut rows = Vec::new();
+            for row in &flat {
+                if let Some(mut taken) = self.take_apart(row[0], ctor, parts.len()) {
+                    taken.extend_from_slice(&row[1..]);
+                    rows.push(taken);
+                }
+            }
+            let count = parts.len();
+            let mut tys = parts;
+            tys.extend_from_slice(rest);
+            if let Some(mut found) = self.uncovered(rows, &tys, steps) {
+                let rest = found.split_off(count);
+                let mut out = vec![self.show_ctor(ty, ctor, &found)];
+                out.extend(rest);
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    /// Adds `row` to `out`, once for each alternative of its first pattern.
+    fn flatten(&self, row: Row, out: &mut Vec<Row>) {
+        stack::deep(|| self.flatten_in(row, out));
+    }
+
+    fn flatten_in(&self, row: Row, out: &mut Vec<Row>) {
+        let Cell::Pat(pat) = row[0] else {
+            out.push(row);
+            return;
+        };
+        let with = |cell: Cell| {
+            let mut row = row.clone();
+            row[0] = cell;
+            row
+        };
+        match &self.body[pat].kind {
+            PatKind::Or(alternatives) => {
+                for &alternative in alternatives {
+                    self.flatten(with(Cell::Pat(alternative)), out);
+                }
+            }
+            PatKind::Deref(inner) => self.flatten(with(Cell::Pat(*inner)), out),
+            // One with an error is not to blame for what is missing.
+            PatKind::Wild | PatKind::Bind { .. } | PatKind::Error => out.push(with(Cell::Any)),
+            _ => out.push(row),
+        }
+    }
+
+    /// The constructors that every value of `ty` has one of, split as far as
+    /// the rows tell them apart. `None` when there are too many to list.
+    fn constructors(&mut self, ty: TyId, rows: &[Row]) -> Option<Vec<Ctor>> {
+        match self.db.types.kind(ty) {
+            TyKind::Never => return Some(Vec::new()),
+            TyKind::Optional(_) => return Some(vec![Ctor::Null, Ctor::Present]),
+            TyKind::Array(_, len) => {
+                let len = self.db.types.value(len).as_constant();
+                let (front, back) = self.widest(rows);
+                // What is between the elements that some row lists needs no
+                // look.
+                return Some(vec![match len {
+                    Some(len) if (len as usize) <= (front + back) => {
+                        Ctor::Slice { front: len as usize, back: 0, more: false }
+                    }
+                    _ => Ctor::Slice { front, back, more: true },
+                }]);
+            }
+            TyKind::Slice(_) => {
+                let (front, back) = self.widest(rows);
+                let mut ctors: Vec<Ctor> = (0..(front + back))
+                    .map(|len| Ctor::Slice { front: len, back: 0, more: false })
+                    .collect();
+                ctors.push(Ctor::Slice { front, back, more: true });
+                return Some(ctors);
+            }
+            _ => {}
+        }
+        let whole = match values::kind_of(self.db, ty) {
+            Some(values::Kind::Int { least, most }) => vec![(least, most)],
+            Some(values::Kind::Bool) => vec![(0, 0), (1, 1)],
+            Some(values::Kind::Char) => vec![(0, 0xD7FF), (0xE000, 0x10FFFF)],
+            _ => Vec::new(),
+        };
+        if !whole.is_empty() {
+            return Some(self.split(whole, rows));
+        }
+        let parts = self.parts(ty)?;
+        Some(match parts.shape {
+            Shape::Struct | Shape::Packed => vec![Ctor::Struct],
+            Shape::Union => (0..parts.fields.len())
+                .map(|index| Ctor::Variant(index as u32))
+                .collect(),
+            Shape::Raw => return None,
+        })
+    }
+
+    /// The most elements that a row lists before and after its `..`.
+    fn widest(&self, rows: &[Row]) -> (usize, usize) {
+        let mut widest = (0, 0);
+        for row in rows {
+            if let Cell::Pat(pat) = row[0]
+                && let PatKind::Slice { front, rest, back, .. } = &self.body[pat].kind
+            {
+                // One with no `..` tells its own length from those above it.
+                let front = front.len() + usize::from(!rest);
+                widest = (widest.0.max(front), widest.1.max(back.len()));
+            }
+        }
+        widest
+    }
+
+    /// The ranges `whole`, split wherever a row's begins or ends.
+    fn split(&self, whole: Vec<(i128, i128)>, rows: &[Row]) -> Vec<Ctor> {
+        let mut starts: Vec<i128> = Vec::new();
+        for row in rows {
+            let Cell::Pat(pat) = row[0] else { continue };
+            match self.body[pat].kind {
+                PatKind::Value(value) => starts.extend([value, value + 1]),
+                PatKind::Range(low, high) => starts.extend([low, high + 1]),
+                _ => {}
+            }
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        let mut out = Vec::new();
+        for (least, most) in whole {
+            let mut low = least;
+            for &start in &starts {
+                if (start > low) && (start <= most) {
+                    out.push(Ctor::Values(low, start - 1));
+                    low = start;
+                }
+            }
+            out.push(Ctor::Values(low, most));
+        }
+        out
+    }
+
+    /// The types of what `ctor` holds.
+    fn parts_of(&mut self, ty: TyId, ctor: Ctor) -> Vec<TyId> {
+        match (ctor, self.db.types.kind(ty)) {
+            (Ctor::Values(..) | Ctor::Null, _) => Vec::new(),
+            (Ctor::Present, TyKind::Optional(inner)) => vec![inner],
+            (Ctor::Slice { front, back, .. }, TyKind::Array(elem, _) | TyKind::Slice(elem)) => {
+                vec![elem; front + back]
+            }
+            (Ctor::Struct, _) => match self.parts(ty) {
+                Some(parts) => parts.fields.iter().map(|part| part.ty).collect(),
+                None => Vec::new(),
+            },
+            (Ctor::Variant(index), _) => match self.parts(ty) {
+                Some(parts) => vec![parts.fields[index as usize].ty],
+                None => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// The patterns that `cell` has for the `count` parts of `ctor`. `None`
+    /// when it does not match it.
+    fn take_apart(&self, cell: Cell, ctor: Ctor, count: usize) -> Option<Row> {
+        let Cell::Pat(pat) = cell else { return Some(vec![Cell::Any; count]) };
+        match (&self.body[pat].kind, ctor) {
+            (PatKind::Value(value), Ctor::Values(low, high)) => ((*value == low) && (low == high)).then(Vec::new),
+            (PatKind::Range(from, to), Ctor::Values(low, high)) => ((*from <= low) && (high <= *to)).then(Vec::new),
+            (PatKind::Null, Ctor::Null) => Some(Vec::new()),
+            (PatKind::Present(inner), Ctor::Present) => Some(vec![Cell::Pat(*inner)]),
+            (PatKind::Struct(fields), Ctor::Struct) => {
+                let mut row = vec![Cell::Any; count];
+                for &(index, pat) in fields {
+                    row[index as usize] = Cell::Pat(pat);
+                }
+                Some(row)
+            }
+            (PatKind::Union { variant, payload }, Ctor::Variant(index)) if *variant == index => {
+                Some(vec![payload.map_or(Cell::Any, Cell::Pat)])
+            }
+            (PatKind::Slice { front, rest, back, .. }, Ctor::Slice { more, .. }) => {
+                let listed = front.len() + back.len();
+                let fits = match rest {
+                    true => listed <= count,
+                    false => (listed == count) && !more,
+                };
+                fits.then(|| {
+                    let mut row = vec![Cell::Any; count];
+                    for (cell, &pat) in row.iter_mut().zip(front) {
+                        *cell = Cell::Pat(pat);
+                    }
+                    for (cell, &pat) in row.iter_mut().rev().zip(back.iter().rev()) {
+                        *cell = Cell::Pat(pat);
+                    }
+                    row
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn show_ctor(&mut self, ty: TyId, ctor: Ctor, parts: &[String]) -> String {
+        match ctor {
+            Ctor::Null => "null".to_string(),
+            Ctor::Present => format!("{}!", parts[0]),
+            Ctor::Slice { front, more, .. } => {
+                let mut parts = parts.to_vec();
+                if more {
+                    parts.insert(front, "..".to_string());
+                }
+                format!("[{}]", parts.join(", "))
+            }
+            Ctor::Variant(index) => {
+                let Some(shape) = self.parts(ty) else { return "_".to_string() };
+                let part = shape.fields[index as usize];
+                let name = self.db.show_field(part.name);
+                match parts[0].as_str() {
+                    "_" => format!(".{name}"),
+                    payload => format!(".{{ {name}: {payload} }}"),
+                }
+            }
+            Ctor::Struct => {
+                let Some(shape) = self.parts(ty) else { return "_".to_string() };
+                let fields = shape.fields.iter().zip(parts).filter(|(_, part)| *part != "_");
+                let mut fields: Vec<String> = fields
+                    .map(|(field, part)| match field.name {
+                        Field::Named(_) => format!("{}: {part}", self.db.show_field(field.name)),
+                        Field::Index(_) => part.clone(),
+                    })
+                    .collect();
+                let is_tuple = shape.fields.iter().any(|field| matches!(field.name, Field::Index(_)));
+                if is_tuple {
+                    fields = parts.to_vec();
+                } else if fields.len() < shape.fields.len() {
+                    fields.push("..".to_string());
+                }
+                format!(".{{ {} }}", fields.join(", "))
+            }
+            Ctor::Values(low, high) => {
+                let one = |value: i128| match self.db.types.kind(ty) {
+                    TyKind::Bool => (value != 0).to_string(),
+                    TyKind::Char => match u32::try_from(value).ok().and_then(char::from_u32) {
+                        Some(value) => format!("{value:?}"),
+                        None => value.to_string(),
+                    },
+                    _ => value.to_string(),
+                };
+                match low == high {
+                    true => one(low),
+                    false => format!("{}..={}", one(low), one(high)),
+                }
+            }
+        }
+    }
+}

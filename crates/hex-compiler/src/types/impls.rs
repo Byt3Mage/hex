@@ -22,13 +22,13 @@ use super::{
 use crate::{
     db::Db,
     diagnostics::Diagnostic,
-    resolve::{DefId, DefKind},
+    resolve::{DefId, DefKind, Derived},
 };
 
 /// A type constructor (spec 6.2.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Head {
-    /// A type with no parts, an anonymous enum among them.
+    /// A type with no parts.
     Whole(TyId),
     Ref {
         mutable: bool,
@@ -59,8 +59,7 @@ pub fn head_of(types: &mut Types, ty: TyId) -> Option<Head> {
         | TyKind::Str
         | TyKind::Int { .. }
         | TyKind::Size { .. }
-        | TyKind::Float { .. }
-        | TyKind::Enum { .. } => Head::Whole(ty),
+        | TyKind::Float { .. } => Head::Whole(ty),
         TyKind::Ref { mutable, .. } => Head::Ref { mutable },
         TyKind::Raw { mutable, .. } => Head::Raw { mutable },
         TyKind::Optional(_) => Head::Optional,
@@ -81,6 +80,8 @@ pub fn head_of(types: &mut Types, ty: TyId) -> Option<Head> {
         | TyKind::Assoc { .. }
         | TyKind::Opaque { .. }
         | TyKind::Call { .. }
+        | TyKind::Closure { .. }
+        | TyKind::Var { .. }
         | TyKind::Error(_) => return None,
     })
 }
@@ -169,6 +170,9 @@ pub fn matched_any(db: &mut Db, env: Env, def: DefId, ty: TyId) -> Option<Option
 
 /// Every error about the impl `def`, but for those of lowering its parts.
 pub(crate) fn check(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
+    if let Some(&derived) = db.derived.get(&def) {
+        return check_derived(db, def, derived);
+    }
     let Some((parsed, ItemKind::Impl(decl))) = db.decl(def) else { return Vec::new() };
     let header = db.impl_header(def);
     if db.types.has_error(Arg::Ty(header.self_ty)) {
@@ -191,6 +195,76 @@ pub(crate) fn check(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
         None if header.inherent => check.inherent(head, header.is_unsafe),
         None => {}
     }
+    check.out
+}
+
+/// Every error about the impl `def` that `#[derive(...)]` asks for (spec
+/// 6.7.2). What its members are was checked with the trait.
+fn check_derived(db: &mut Db, def: DefId, derived: Derived) -> Vec<Diagnostic> {
+    let header = db.impl_header(def);
+    let span = db.def_span(def);
+    let mut check = Check {
+        def,
+        self_ty: header.self_ty,
+        ty_span: span,
+        trait_span: span,
+        out: Vec::new(),
+        db,
+    };
+    // Name resolution or lowering reported a trait that is none.
+    let Some(trait_ref) = header.trait_ref else { return check.out };
+    let trait_name = check.db.name_of(trait_ref.def);
+    let has_block = match check.db.decl(trait_ref.def) {
+        Some((_, ItemKind::Trait(decl))) => decl.derive.is_some(),
+        _ => false,
+    };
+    if !has_block {
+        check.error(span, TypeErrorKind::NoDerive { trait_name });
+        return check.out;
+    }
+    let head = Head::Named(derived.of);
+    // It changes nothing for a type that has the trait already.
+    if check.compiler_implements(trait_ref, head) || check.conflicts(trait_ref, head) {
+        return check.out;
+    }
+    check.trait_where(trait_ref);
+    check.supertraits(trait_ref);
+    if check.db.core_name(trait_ref.def) == Some("Copy") {
+        check.copy(head);
+    }
+    check.out
+}
+
+/// Every error about the derive block `def` of a trait: what it holds must be
+/// what an impl of the trait would (spec 6.7.1, 6.7.4).
+pub(crate) fn check_derive_block(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
+    let Some(trait_def) = db.def(def).parent else { return Vec::new() };
+    let Some((_, ItemKind::Trait(decl))) = db.decl(trait_def) else { return Vec::new() };
+    let args = db.identity_args(trait_def);
+    let self_ty = db.types.intern(TyKind::Param(GenericId::self_of(trait_def)));
+    let span = db.def_span(trait_def);
+    let mut check = Check {
+        def,
+        self_ty,
+        ty_span: span,
+        trait_span: span,
+        out: Vec::new(),
+        db,
+    };
+    if decl.is_unsafe {
+        check.error(span, TypeErrorKind::DeriveOfUnsafe);
+    }
+    if !decl.params.is_empty() {
+        check.error(span, TypeErrorKind::DeriveOfParams);
+        return check.out;
+    }
+    let trait_ref = TraitRef {
+        def: trait_def,
+        args,
+        fixed: List::EMPTY,
+        notrap: false,
+    };
+    check.members(trait_ref);
     check.out
 }
 
@@ -233,7 +307,7 @@ impl Check<'_> {
         }
         let def = self.def;
         let types = &self.db.types;
-        if !is_any && !matches!(kind, TyKind::Enum { .. }) {
+        if !is_any {
             types.each_part(kind, &mut |part| match as_param(types, part) {
                 Some(param) if (param.owner == def) && !used.contains(&param) => used.push(param),
                 _ => match part {
@@ -347,6 +421,16 @@ impl Check<'_> {
         }
         self.members(trait_ref);
         self.trait_where(trait_ref);
+        self.supertraits(trait_ref);
+        match self.db.core_name(trait_ref.def) {
+            Some("Copy") => self.copy(head),
+            Some("Drop") => self.drop(head),
+            _ => {}
+        }
+    }
+
+    /// The type implements what the trait requires of it.
+    fn supertraits(&mut self, trait_ref: TraitRef) {
         let env = self.env();
         for sup in traits::supertraits(self.db, env, trait_ref, self.self_ty) {
             if traits::satisfies(self.db, env, sup, self.self_ty) == Some(false) {
@@ -357,11 +441,6 @@ impl Check<'_> {
                 };
                 self.error(self.trait_span, kind);
             }
-        }
-        match self.db.core_name(trait_ref.def) {
-            Some("Copy") => self.copy(head),
-            Some("Drop") => self.drop(head),
-            _ => {}
         }
     }
 
@@ -398,6 +477,7 @@ impl Check<'_> {
             let (def, args) = (trait_ref.def, trait_ref.args);
             return traits::undispatched(self.db, None, traits, def, args, self.self_ty).is_none();
         }
+        traits::know_fields(self.db, kind);
         let Some(name) = self.db.core_name(trait_ref.def) else { return false };
         if table::row(name, self.db, kind).is_some() {
             return true;

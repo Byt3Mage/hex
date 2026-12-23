@@ -1,5 +1,5 @@
 //! Item parsing: module and member item lists, attributes, functions,
-//! type, enum, trait, and impl declarations, constants, statics, `use`, and
+//! type, trait, and impl declarations, constants, statics, `use`, and
 //! `mod`. Each item becomes one `Item` in the AST arena. The item lists of
 //! modules, traits, and impls hold their `ItemId`s in source order.
 
@@ -164,7 +164,8 @@ impl Parser<'_> {
         let start = self.start();
         let name = self.ident();
         let args = if self.advance_if(tt!['(']) {
-            self.comma_list(tt![')'], |p| p.attr_arg())
+            let paths = self.text(name.span) == "derive";
+            self.comma_list(tt![')'], |p| p.attr_arg(paths))
         } else {
             List::default()
         };
@@ -172,10 +173,16 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// attr_arg = IDENT [ '(' expr ')' ] | literal .
+    /// attr_arg = path [ '(' expr ')' ] | literal .
     /// ```
-    pub(super) fn attr_arg(&mut self) -> AttrArg {
+    /// The arguments of `derive` and paths of several segments are looked up
+    /// where the attribute is, so they are kept as expressions; any other
+    /// single name belongs to the attribute. With `paths`, every name is one
+    /// to look up.
+    pub(super) fn attr_arg(&mut self, paths: bool) -> AttrArg {
         match self.peek() {
+            tt![package] | tt![super] => AttrArg::Path(self.path()),
+            tt![ident] if paths || (self.nth(1) == tt![::]) => AttrArg::Path(self.path()),
             tt![ident] => {
                 let name = self.ident();
                 let arg = self.advance_if(tt!['(']).then(|| {
@@ -188,7 +195,7 @@ impl Parser<'_> {
             tt![int_lit] | tt![float_lit] | tt![str_lit] | tt![char_lit] | tt![true] | tt![false] | tt![null] => {
                 let start = self.start();
                 match self.literal_value() {
-                    Some((lit, span)) => AttrArg::Lit { lit, span },
+                    Some((lit, _, span)) => AttrArg::Lit { lit, span },
                     // An internal error is reported; the argument stands
                     // for it.
                     None => self.missing_attr_arg(start),
@@ -209,7 +216,7 @@ impl Parser<'_> {
 
     /// ```text
     /// item      = { DOC } { attrs | user_attrs } [ vis ] item_body .
-    /// item_body = fn_decl | const_decl | struct_decl | union_decl | enum_decl
+    /// item_body = fn_decl | const_decl | struct_decl | union_decl
     ///           | trait_decl | impl_decl | use_decl | mod_decl | static_decl .
     /// member    = { DOC } { attrs | user_attrs } [ vis ] ( fn_decl | const_decl ) .
     /// ```
@@ -227,6 +234,7 @@ impl Parser<'_> {
         let member = matches!(ctx, ItemContext::Trait | ItemContext::Impl);
         let decl_start = self.start();
         let kind = match dispatch::rule(&ITEMS, self.peek()) {
+            _ if self.at_raw_union(0) && !member => self.type_decl(),
             Some(rule) if rule.member || !member => (rule.parse)(self),
             _ if member => {
                 self.error_expected("`fn` or `const`");
@@ -307,11 +315,20 @@ impl Parser<'_> {
         }
         match self.nth(n) {
             tt![#] | tt![pub] => true,
+            _ if self.at_raw_union(n) => true,
             token => match dispatch::rule(&ITEMS, token) {
                 Some(rule) => self.declares(rule.starts, n),
                 None => false,
             },
         }
+    }
+
+    /// Whether `raw union` stands `n` tokens after the cursor. `raw` is a
+    /// keyword only there (spec 2.2.2).
+    fn at_raw_union(&self, n: usize) -> bool {
+        (self.nth(n) == tt![ident])
+            && (self.nth(n + 1) == tt![union])
+            && (self.text(self.tokens[self.pos + n].span) == "raw")
     }
 
     /// Whether the keyword `n` tokens after the cursor declares an item, where
@@ -321,7 +338,7 @@ impl Parser<'_> {
             Starts::Always => true,
             Starts::Named => {
                 // A backing type may come before the name, as in
-                // `enum(u8) Name`.
+                // `union(u8) Name`.
                 let name = if self.nth(n + 1) == tt!['('] { self.past_group(n + 1) } else { Some(n + 1) };
                 name.is_some_and(|n| self.nth(n) == tt![ident])
             }
@@ -369,7 +386,7 @@ impl Parser<'_> {
     fn abi(&mut self) -> Ident {
         let start = self.start();
         if self.at(tt![str_lit]) {
-            if let Some((Lit::Str(name), span)) = self.literal_value() {
+            if let Some((Lit::Str(name), _, span)) = self.literal_value() {
                 return Ident { name, span };
             }
         } else {
@@ -588,13 +605,21 @@ impl Parser<'_> {
     /// union_decl  = [ 'linear' ] ( 'union' [ '(' type ')' ] | 'raw' 'union' ) IDENT
     ///               [ type_params ] [ where_clause ] field_decls .
     /// ```
-    /// From the first of the keywords on.
+    /// From the first of the keywords on. An `enum` is reported, and read as
+    /// the union it would be.
     fn type_decl(&mut self) -> Option<ItemKind> {
         let linear = self.advance_if(tt![linear]);
-        let raw = self.advance_if(tt![raw]);
-        let is_union = self.at(tt![union]);
-        if !is_union && (raw || !self.at(tt![struct])) {
-            self.error_expected(if raw { "`union`" } else { "`struct` or `union`" });
+        let raw = self.at_raw_union(0);
+        if raw {
+            self.advance();
+        }
+        if self.at(tt![enum]) {
+            let span = self.token().span;
+            self.error(ParseErrorKind::NoEnum, span);
+        }
+        let is_union = self.at(tt![union]) || self.at(tt![enum]);
+        if !is_union && !self.at(tt![struct]) {
+            self.error_expected("`struct` or `union`");
             self.recover_item();
             return None;
         }
@@ -609,18 +634,24 @@ impl Parser<'_> {
         let name = self.ident();
         let params = self.type_params();
         let preds = self.where_clause();
-        let fields = self.field_decls(is_union, false);
+        let kind = match (is_union, raw) {
+            (false, _) => Fields::Struct,
+            (true, false) => Fields::Union,
+            (true, true) => Fields::RawUnion,
+        };
+        let fields = self.field_decls(kind, false);
         let decl = TypeDecl { linear, raw, backing, name, params, preds, fields };
         Some(if is_union { ItemKind::Union(decl) } else { ItemKind::Struct(decl) })
     }
 
     /// ```text
     /// field_decls = '{' [ field_decl { ',' field_decl } ] '}' .
-    /// field_decl  = { DOC } { user_attrs } [ vis ] ( IDENT ':' type | IDENT | type ) .
+    /// field_decl  = { DOC } { user_attrs } [ vis ] ( IDENT ':' type | IDENT [ '=' expr ] | type ) .
     /// ```
     ///
     /// `{ fields }` of a struct or union, named or anonymous.
-    pub(super) fn field_decls(&mut self, is_union: bool, anonymous: bool) -> List<FieldDecl> {
+    pub(super) fn field_decls(&mut self, kind: Fields, anonymous: bool) -> List<FieldDecl> {
+        let is_union = kind != Fields::Struct;
         let body_start = self.start();
         if !self.expect(tt!['{']) {
             return List::default();
@@ -644,7 +675,7 @@ impl Parser<'_> {
                 self.advance();
                 named = true;
                 (Some(Ident { name: self.missing, span }), Some(self.ty()))
-            } else if is_union && self.at(tt![ident]) && matches!(self.nth(1), tt![,] | tt!['}']) {
+            } else if is_union && self.at(tt![ident]) && matches!(self.nth(1), tt![,] | tt!['}'] | tt![=]) {
                 named = true;
                 (Some(self.ident()), None)
             } else {
@@ -656,8 +687,22 @@ impl Parser<'_> {
                 }
                 (None, Some(self.ty()))
             };
+            let value_start = self.start();
+            let mut value = None;
+            if is_union && self.advance_if(tt![=]) {
+                let given = self.expr();
+                let span = self.span_from(value_start);
+                if ty.is_some() {
+                    self.error(ParseErrorKind::PayloadVariantValue, span);
+                } else if anonymous || (kind == Fields::RawUnion) {
+                    self.error(ParseErrorKind::VariantValue, span);
+                } else {
+                    value = Some(given);
+                }
+            }
             let span = self.span_from(start);
-            self.ast.push(FieldDecl { docs, user_attrs, vis, name, ty, span });
+            self.ast
+                .push(FieldDecl { docs, user_attrs, vis, name, ty, value, span });
             if !self.advance_if(tt![,]) {
                 break;
             }
@@ -673,7 +718,7 @@ impl Parser<'_> {
     /// ```text
     /// [ '(' type ')' ]
     /// ```
-    /// The integer type an enum, a packed struct, or a union's tag is held in.
+    /// The integer type a packed struct or a union's tag is held in.
     pub(super) fn backing(&mut self) -> Option<ExprId> {
         if !self.advance_if(tt!['(']) {
             return None;
@@ -684,51 +729,41 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// enum_decl = 'enum' [ '(' type ')' ] IDENT variants .
-    /// ```
-    pub(super) fn enum_decl(&mut self) -> EnumDecl {
-        self.advance();
-        let backing = self.backing();
-        let name = self.ident();
-        let variants = self.variants(false);
-        EnumDecl { name, backing, variants }
-    }
-
-    /// ```text
-    /// variants = '{' [ variant { ',' variant } ] '}' .
-    /// variant  = { DOC } { user_attrs } IDENT [ '=' expr ] .
-    /// ```
-    pub(super) fn variants(&mut self, anonymous: bool) -> List<Variant> {
-        if !self.expect(tt!['{']) {
-            return List::default();
-        }
-        self.comma_list(tt!['}'], |p| {
-            let start = p.start();
-            let docs = p.take_docs();
-            let refused = anonymous.then_some("variants of anonymous enums");
-            let user_attrs = p.user_attrs(|token| token == tt![ident], refused);
-            let name = p.ident();
-            let value = if p.advance_if(tt![=]) { Some(p.expr()) } else { None };
-            Variant {
-                docs,
-                user_attrs,
-                name,
-                value,
-                span: p.span_from(start),
-            }
-        })
-    }
-
-    /// ```text
     /// members = '{' { member | ';' } '}' .
     /// ```
     pub(super) fn members(&mut self, ctx: ItemContext) -> List<ItemId> {
+        self.members_and_derive(ctx, None)
+    }
+
+    /// `members`, where, with `derive`, a `derive_block` may stand among
+    /// them; what it holds is put there.
+    ///
+    /// ```text
+    /// '{' { member | derive_block | ';' } '}'
+    /// derive_block = 'derive' members .
+    /// ```
+    fn members_and_derive(&mut self, ctx: ItemContext, mut derive: Option<&mut Option<List<ItemId>>>) -> List<ItemId> {
         if !self.expect(tt!['{']) {
             return List::default();
         }
         let at = self.ast.begin::<ItemId>();
         while !self.at(tt!['}']) && !self.at(tt![eof]) {
             if self.advance_if(tt![;]) {
+                continue;
+            }
+            // `derive` is a word only here, before a `{` (spec 6.7.1).
+            if let Some(block) = derive.as_deref_mut()
+                && self.at(tt![ident])
+                && (self.nth(1) == tt!['{'])
+                && (self.text(self.token().span) == "derive")
+            {
+                let word = self.advance().span;
+                let items = self.members(ItemContext::Impl);
+                if block.is_some() {
+                    self.error(ParseErrorKind::SecondDerive, word);
+                } else {
+                    *block = Some(items);
+                }
                 continue;
             }
             let before = self.pos;
@@ -745,7 +780,7 @@ impl Parser<'_> {
 
     /// ```text
     /// trait_decl = [ 'unsafe' ] 'trait' IDENT [ type_params ] [ 'is' prefix_expr_ns ]
-    ///              [ where_clause ] members .
+    ///              [ where_clause ] '{' { member | derive_block | ';' } '}' .
     /// ```
     /// The caller has read the `unsafe`.
     pub(super) fn trait_decl(&mut self, is_unsafe: bool) -> TraitDecl {
@@ -754,8 +789,17 @@ impl Parser<'_> {
         let params = self.type_params();
         let supers = if self.advance_if(tt![is]) { Some(self.prefix_expr(Restrictions::NO_STRUCT)) } else { None };
         let preds = self.where_clause();
-        let items = self.members(ItemContext::Trait);
-        TraitDecl { is_unsafe, name, params, supers, preds, items }
+        let mut derive = None;
+        let items = self.members_and_derive(ItemContext::Trait, Some(&mut derive));
+        TraitDecl {
+            is_unsafe,
+            name,
+            params,
+            supers,
+            preds,
+            items,
+            derive,
+        }
     }
 
     /// ```text
@@ -892,6 +936,14 @@ impl Parser<'_> {
     }
 }
 
+/// What a list of fields belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fields {
+    Struct,
+    Union,
+    RawUnion,
+}
+
 /// Whether `token` can start a field after its user attributes: a
 /// visibility, a name, or a type.
 fn starts_field(token: TokenKind) -> bool {
@@ -909,13 +961,13 @@ fn starts_field(token: TokenKind) -> bool {
             | tt![&&]
             | tt![?]
             | tt![*]
+            | tt![**]
             | tt![unsafe]
             | tt![notrap]
             | tt![extern]
             | tt![fn]
             | tt![struct]
             | tt![union]
-            | tt![enum]
             | tt![type]
     )
 }
@@ -926,7 +978,7 @@ fn starts_field(token: TokenKind) -> bool {
 pub(super) enum Starts {
     Always,
     /// Before a name, possibly after a type in parentheses: `struct Name` and
-    /// `enum(u8) Name`, but not `struct { ... }`.
+    /// `union(u8) Name`, but not `struct { ... }`.
     Named,
     /// Before `fn` and a name, `trait`, or `impl`, after any qualifiers:
     /// `notrap fn f()`, but not the type `notrap fn()` or `unsafe { ... }`.
@@ -957,8 +1009,7 @@ pub(super) const ITEMS: Table<ItemRule> = dispatch::table(&[
     (tt![struct], ItemRule { member: false, starts: Starts::Named,     parse: |p| p.type_decl() }),
     (tt![union],  ItemRule { member: false, starts: Starts::Named,     parse: |p| p.type_decl() }),
     (tt![linear], ItemRule { member: false, starts: Starts::Always,    parse: |p| p.type_decl() }),
-    (tt![raw],    ItemRule { member: false, starts: Starts::Always,    parse: |p| p.type_decl() }),
-    (tt![enum],   ItemRule { member: false, starts: Starts::Named,     parse: |p| Some(ItemKind::Enum(p.enum_decl())) }),
+    (tt![enum],   ItemRule { member: false, starts: Starts::Named,     parse: |p| p.type_decl() }),
     (tt![trait],  ItemRule { member: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Trait(p.trait_decl(false))) }),
     (tt![impl],   ItemRule { member: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Impl(p.impl_decl(false))) }),
     (tt![use],    ItemRule { member: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Use(p.use_decl())) }),

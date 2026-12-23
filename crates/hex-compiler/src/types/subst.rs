@@ -10,7 +10,7 @@ use super::{
     TypeErrorKind,
     traits::{self, Env},
     ty::{Arg, Bounds, Field, Fold, GenericId, Origin, OriginPart, TraitRef, TyId, TyKind, Types, ValueId, fold_kind},
-    value::{Failed, Place, Value},
+    value::{Atom, Failed, Place, Value},
     values,
 };
 use crate::{db::Db, diagnostics::Diagnostic, resolve::DefId};
@@ -130,8 +130,11 @@ impl Fold for Apply<'_> {
         let value = self.db.types.value(id).clone();
         let at = self.db.place_of(self.env);
         let types = &self.db.types;
-        let result = value.map(at, &mut |param| match self.subst.get(types, param) {
-            Some(Arg::Value(arg)) => Some(types.value(arg).clone()),
+        let result = value.map(at, &mut |atom| match atom {
+            Atom::Param(param) => match self.subst.get(types, *param) {
+                Some(Arg::Value(arg)) => Some(types.value(arg).clone()),
+                _ => None,
+            },
             _ => None,
         });
         match result {
@@ -279,7 +282,7 @@ impl<'t> Match<'t> {
         if self.types.erase(pattern) == self.types.erase(ty) && !self.has_binder(pattern) {
             return Fit::Yes;
         }
-        let unknown = |kind| matches!(kind, TyKind::Assoc { .. } | TyKind::Call { .. });
+        let unknown = |kind| matches!(kind, TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Var { .. });
         if unknown(a) || unknown(b) {
             return Fit::Maybe;
         }
@@ -313,6 +316,7 @@ impl<'t> Match<'t> {
         }
         let mut open = false;
         for id in [pattern, value] {
+            open |= self.types.value(id).has_var();
             self.types
                 .value(id)
                 .each_param(&mut |param| open |= self.is_wild(param) || (Some(param.owner) == self.binder));
@@ -461,7 +465,7 @@ pub fn mentions(types: &Types, arg: Arg, test: &dyn Fn(GenericId) -> bool) -> bo
 
 /// Whether two types differ only in their parts, so that matching them is
 /// matching the parts in order.
-fn same_constructor(types: &Types, a: TyKind, b: TyKind) -> bool {
+pub fn same_constructor(types: &Types, a: TyKind, b: TyKind) -> bool {
     let names = |fields: List<(Field, TyId)>| types.list(fields).iter().map(|&(name, _)| name);
     let traits = |ids| types.list(ids).iter().map(|&id| types.trait_ref(id));
     let same_traits = |x, y| {
@@ -484,10 +488,10 @@ fn same_constructor(types: &Types, a: TyKind, b: TyKind) -> bool {
         (TyKind::Record { union: u, fields: x }, TyKind::Record { union: v, fields: y }) => {
             (u == v) && names(x).eq(names(y))
         }
-        (TyKind::Enum { variants: x, .. }, TyKind::Enum { variants: y, .. }) => x == y,
         (TyKind::Any { traits: x, .. }, TyKind::Any { traits: y, .. }) => same_traits(x, y),
         (TyKind::Type(x), TyKind::Type(y)) => (x.linear == y.linear) && same_traits(x.traits, y.traits),
         (TyKind::Opaque { def: x, index: i, .. }, TyKind::Opaque { def: y, index: j, .. }) => (x, i) == (y, j),
+        (TyKind::Closure { id: x, .. }, TyKind::Closure { id: y, .. }) => x == y,
         _ => false,
     }
 }

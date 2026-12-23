@@ -31,6 +31,8 @@ use crate::{
 pub enum Unwritten {
     /// It must be written.
     Error,
+    /// The borrow checker finds it, in a body.
+    Erased,
     Static,
     /// One of its own, in the type of `param`.
     Fresh {
@@ -82,6 +84,8 @@ pub struct Lower<'a> {
     keep_self: bool,
     /// The parameters whose shapes are being told.
     shaping: Vec<GenericId>,
+    /// Whether a trait among the bounds lowered last has an error.
+    bad_bound: bool,
 }
 
 pub fn marks(quals: FnQuals) -> FnMarks {
@@ -124,6 +128,7 @@ impl<'a> Lower<'a> {
             notes: Notes::default(),
             keep_self: false,
             shaping: Vec::new(),
+            bad_bound: false,
         }
     }
 
@@ -283,6 +288,7 @@ impl<'a> Lower<'a> {
     fn unwritten_origin(&mut self, span: Span) -> Origin {
         match &mut self.unwritten {
             Unwritten::Static => self.db.types.statics,
+            Unwritten::Erased => self.db.types.erased,
             Unwritten::Fresh { param, next } => {
                 let part = OriginPart::Fresh { depth: 0, param: *param, index: *next };
                 *next += 1;
@@ -531,7 +537,7 @@ impl<'a> Lower<'a> {
             ExprKind::Unary { op: UnOp::RawMut, operand } => TyKind::Raw { mutable: true, to: self.ty(operand) },
             ExprKind::Unary { op: UnOp::Optional, operand } => TyKind::Optional(self.value_ty(operand)),
             ExprKind::Array(elems) if elems.len() == 1 => TyKind::Slice(self.value_ty(ast.list(elems)[0])),
-            ExprKind::ArrayRepeat { elem, len } => {
+            ExprKind::ArrayType { elem, len } => {
                 let elem = self.value_ty(elem);
                 let usize_ty = self.intern(TyKind::Size { signed: false });
                 match self.value_of(len, usize_ty) {
@@ -545,13 +551,6 @@ impl<'a> Lower<'a> {
                 TyKind::Record {
                     union: matches!(ast[expr].kind, ExprKind::UnionType { .. }),
                     fields: self.db.types.list_of(&tys),
-                }
-            }
-            ExprKind::EnumType { backing, variants } => {
-                let (backing, variants) = self.enum_parts(backing, variants);
-                TyKind::Enum {
-                    backing,
-                    variants: self.db.types.list_of(&variants),
                 }
             }
             ExprKind::TypeType { .. } => match self.constraint(expr) {
@@ -605,77 +604,72 @@ impl<'a> Lower<'a> {
         out
     }
 
-    /// The type before the name of a packed struct, or of a union with
-    /// `variants` variants (spec 5.8.1, 10.17.1).
-    pub fn backing(&mut self, expr: ExprId, variants: Option<usize>) -> Option<TyId> {
+    /// The type before the name of a packed struct, or of a union, whose tag
+    /// may be negative (spec 5.3.2, 5.8.1).
+    pub fn backing(&mut self, expr: ExprId, is_struct: bool) -> Option<TyId> {
         let ty = self.ty(expr);
-        let most = match (self.db.types.kind(ty), values::kind_of(self.db, ty)) {
+        let kind = match (self.db.types.kind(ty), values::kind_of(self.db, ty)) {
             (TyKind::Error(_), _) => return None,
-            (TyKind::Int { signed: false, .. } | TyKind::Size { signed: false }, Some(Kind::Int { most, .. })) => most,
-            _ => {
-                let ty = self.db.show(ty);
-                self.error(self.span(expr), TypeErrorKind::BackingNotUnsigned { ty });
-                return None;
-            }
+            (TyKind::Int { signed: false, .. } | TyKind::Size { signed: false }, _) => return Some(ty),
+            (_, Some(Kind::Int { .. })) if !is_struct => return Some(ty),
+            _ if is_struct => TypeErrorKind::BackingNotUnsigned { ty: self.db.show(ty) },
+            _ => TypeErrorKind::TagNotInteger { ty: self.db.show(ty) },
         };
-        if let Some(variants) = variants
-            && (variants as i128) > (most + 1)
-        {
-            let ty = self.db.show(ty);
-            self.error(self.span(expr), TypeErrorKind::TagTooNarrow { ty, variants });
-        }
-        Some(ty)
+        self.error(self.span(expr), kind);
+        None
     }
 
-    /// The backing type and the variants of an enum (spec 5.3.2, 5.3.6).
-    pub fn enum_parts(&mut self, backing: Option<ExprId>, variants: List<Variant>) -> (TyId, Vec<(Symbol, i128)>) {
+    /// The value of the tag of each variant: the one written, or one more than
+    /// the variant before it, from 0 (spec 5.3.2, 5.3.6). `backing` is the
+    /// type written for the tag.
+    pub fn tags(&mut self, fields: List<FieldDecl>, backing: Option<TyId>) -> Vec<i128> {
         let parsed = self.parsed.clone();
-        let mut ty = self.intern(TyKind::Int { signed: true, bits: 32 });
-        if let Some(expr) = backing {
-            ty = self.ty(expr);
-            let is_int = matches!(values::kind_of(self.db, ty), Some(Kind::Int { .. }));
-            if !is_int && !self.db.types.has_error(Arg::Ty(ty)) {
-                let shown = self.db.show(ty);
-                ty = self.fail(expr, TypeErrorKind::EnumBacking { ty: shown });
-            }
-        }
+        let default = TyKind::Int { signed: false, bits: values::TAG_BITS as u8 };
+        let ty = backing.unwrap_or_else(|| self.intern(default));
         let mut out: Vec<(Symbol, i128)> = Vec::new();
-        let mut next = Some(0);
-        for variant in parsed.ast.list(variants) {
-            let name = self.db.text(variant.name.name).to_string();
-            let written = variant.value.map(|expr| (expr, self.value_of(expr, ty)));
-            let value = match written {
-                Some((_, Err(_))) => None,
-                Some((expr, Ok(id))) => {
-                    let value = self.db.types.value(id).as_constant();
-                    if value.is_none() {
-                        let what = self.source(expr);
-                        self.error(self.span(expr), TypeErrorKind::NotYet { what });
-                    }
-                    value
-                }
-                None => next,
+        // Nothing is said of a value counted on from one with an error.
+        let mut sound = true;
+        let mut next = 0;
+        for field in parsed.ast.list(fields) {
+            // The parser reports a variant without a name.
+            let Some(name) = field.name else {
+                out.push((self.db.interner.intern(""), next));
+                next += 1;
+                continue;
             };
-            next = None;
-            let Some(value) = value else { continue };
-            next = Some(value + 1);
-            if written.is_none() && !values::fits(self.db, value, ty) {
+            let mut value = next;
+            if let Some(expr) = field.value {
+                sound = false;
+                if let Ok(id) = self.value_of(expr, ty) {
+                    match self.db.types.value(id).as_constant() {
+                        Some(written) => (value, sound) = (written, true),
+                        None => {
+                            let what = self.source(expr);
+                            self.error(self.span(expr), TypeErrorKind::NotYet { what });
+                        }
+                    }
+                }
+            } else if sound && !values::fits(self.db, value, ty) {
                 let ty = self.db.show(ty);
                 let kind = TypeErrorKind::NotAValueOf { value: value.to_string(), ty };
-                self.error(variant.name.span, kind);
+                self.error(name.span, kind);
+                sound = false;
             }
-            if out.iter().any(|&(other, _)| other == variant.name.name) {
-                self.error(variant.name.span, TypeErrorKind::DuplicateField { name });
-            } else if let Some(&(other, _)) = out.iter().find(|&&(_, other)| other == value) {
-                let other = self.db.text(other).to_string();
-                self.error(
-                    variant.name.span,
-                    TypeErrorKind::DuplicateVariantValue { name, other, value },
-                );
+            let same = out
+                .iter()
+                .find(|&&(other, taken)| (taken == value) && (other != name.name));
+            if sound && let Some(&(other, _)) = same {
+                let kind = TypeErrorKind::DuplicateVariantValue {
+                    name: self.db.text(name.name).to_string(),
+                    other: self.db.text(other).to_string(),
+                    value,
+                };
+                self.error(name.span, kind);
             }
-            out.push((variant.name.name, value));
+            out.push((name.name, value));
+            next = value + 1;
         }
-        (ty, out)
+        out.into_iter().map(|(_, value)| value).collect()
     }
 
     /// A name or path as a type, applied to `args` when there are any. `whole`
@@ -774,7 +768,12 @@ impl<'a> Lower<'a> {
     fn builtin(&mut self, whole: ExprId, builtin: Builtin, args: Option<&[ExprId]>) -> TyId {
         let kind = match builtin {
             Builtin::Any => {
+                self.bad_bound = false;
                 let bounds = self.bounds(args.unwrap_or_default(), Bounding::Object);
+                // Without one of its traits it would be another type.
+                if self.bad_bound {
+                    return self.failed_here();
+                }
                 let origin = match bounds.outlives.is_empty() {
                     true => self.db.types.statics,
                     false => bounds.outlives,
@@ -843,7 +842,7 @@ impl<'a> Lower<'a> {
         let applied = args.unwrap_or_default();
         let kind = self.db.def(def).kind;
         match kind {
-            DefKind::Struct | DefKind::Union | DefKind::Enum => {
+            DefKind::Struct | DefKind::Union => {
                 let args = match self.args(whole, def, applied) {
                     Ok(args) => args,
                     Err(reported) => return self.db.types.error(reported),
@@ -898,6 +897,14 @@ impl<'a> Lower<'a> {
         }
         let what = self.source(whole);
         self.fail(whole, TypeErrorKind::NotYet { what })
+    }
+
+    /// The arguments `written` after `name` for the parameters of `def`, which
+    /// is not a type.
+    pub fn applied(&mut self, name: ExprId, def: DefId, written: &[ExprId]) -> Result<List<Arg>, Reported> {
+        let args = self.args(name, def, written)?;
+        self.written(name, Written::Args { def, args });
+        Ok(args)
     }
 
     /// The arguments `written` for the parameters of `def`. Origins may be
@@ -1016,6 +1023,10 @@ impl<'a> Lower<'a> {
     /// Whether `expr` is a type expression, whose value is read off without
     /// running code (spec 7.6.8).
     pub fn is_type_expr(&mut self, expr: ExprId) -> bool {
+        stack::deep(|| self.is_type_kind(expr))
+    }
+
+    fn is_type_kind(&mut self, expr: ExprId) -> bool {
         let parsed = self.parsed.clone();
         match parsed.ast[expr].kind {
             ExprKind::Paren(inner) => self.is_type_expr(inner),
@@ -1023,7 +1034,6 @@ impl<'a> Lower<'a> {
             | ExprKind::FnType { .. }
             | ExprKind::StructType { .. }
             | ExprKind::UnionType { .. }
-            | ExprKind::EnumType { .. }
             | ExprKind::TypeType { .. }
             | ExprKind::View { .. } => true,
             ExprKind::Unary {
@@ -1032,7 +1042,7 @@ impl<'a> Lower<'a> {
             }
             | ExprKind::Ref { operand, .. } => self.is_type_expr(operand),
             ExprKind::Array(elems) => (elems.len() == 1) && self.is_type_expr(parsed.ast.list(elems)[0]),
-            ExprKind::ArrayRepeat { elem, .. } => self.is_type_expr(elem),
+            ExprKind::ArrayType { .. } => true,
             ExprKind::Call { callee, inferred: None, .. } => self.names_type(callee),
             ExprKind::Name(_) | ExprKind::Path { .. } => self.names_type(expr),
             _ => false,
@@ -1047,7 +1057,7 @@ impl<'a> Lower<'a> {
                 matches!(self.param(GenericId { owner, index }), ParamKind::Type(_))
             }
             Some(Res::Def(def)) => match self.db.def(def).kind {
-                DefKind::Struct | DefKind::Union | DefKind::Enum => true,
+                DefKind::Struct | DefKind::Union => true,
                 DefKind::Const => {
                     let kind = self.db.const_item(def).kind;
                     matches!(kind, ConstKind::Type { computed: false, .. } | ConstKind::Failed(_))
@@ -1186,11 +1196,10 @@ impl<'a> Lower<'a> {
                 }
                 _ => match self.constraint_const(expr) {
                     Some(bounds) => traits.extend_from_slice(self.db.types.list(bounds.traits)),
-                    None => {
-                        if let Some(trait_ref) = self.trait_ref(expr) {
-                            traits.push(self.db.types.intern_trait_ref(trait_ref));
-                        }
-                    }
+                    None => match self.trait_ref(expr) {
+                        Some(trait_ref) => traits.push(self.db.types.intern_trait_ref(trait_ref)),
+                        None => self.bad_bound = true,
+                    },
                 },
             }
         }
@@ -1383,8 +1392,8 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The value `expr`, with its type. `wanted` tells the enum of a variant
-    /// written `.Name`, and the type of a number.
+    /// The value `expr`, with its type. `wanted` tells the union of a variant
+    /// written `.name`, and the type of a number.
     fn value(&mut self, expr: ExprId, wanted: TyId) -> Result<(Value, TyId), Reported> {
         stack::deep(|| self.value_kind(expr, wanted))
     }
@@ -1412,7 +1421,20 @@ impl<'a> Lower<'a> {
                 let (b, _) = self.number(rhs, number)?;
                 Ok((self.op(op, &a, &b, at)?, ty))
             }
-            ExprKind::EnumLit(name) => match self.variant(wanted, name.name) {
+            ExprKind::Suffixed { lit, ty } => {
+                let ty = self.number_ty(ty);
+                match lit {
+                    Lit::Int(value) if values::fits(self.db, value.into(), ty) => {
+                        Ok((Value::constant(value.into()), ty))
+                    }
+                    Lit::Int(value) => {
+                        let kind = TypeErrorKind::NotAValueOf { value: value.to_string(), ty: self.db.show(ty) };
+                        Err(self.error(self.span(expr), kind))
+                    }
+                    _ => Err(self.not_a_value(expr)),
+                }
+            }
+            ExprKind::Variant(name) => match self.variant(wanted, name)? {
                 Some(value) => Ok((value, wanted)),
                 None => Err(self.not_a_value(expr)),
             },
@@ -1421,6 +1443,7 @@ impl<'a> Lower<'a> {
             _ if self.is_unresolved(expr) => Err(self.earlier(expr)),
             ExprKind::Lit(_)
             | ExprKind::Array(_)
+            | ExprKind::ArrayRepeat { .. }
             | ExprKind::StructLit { .. }
             | ExprKind::Closure { .. }
             | ExprKind::FnType { .. }
@@ -1467,14 +1490,26 @@ impl<'a> Lower<'a> {
         })
     }
 
-    fn variant(&mut self, ty: TyId, name: Symbol) -> Option<Value> {
-        let variants = match self.db.types.kind(ty) {
-            TyKind::Named { def, .. } if self.db.def(def).kind == DefKind::Enum => self.db.fields(def).variants.clone(),
-            TyKind::Enum { variants, .. } => self.db.types.list(variants).to_vec(),
-            _ => return None,
-        };
-        let found = variants.into_iter().find(|&(variant, _)| variant == name);
-        found.map(|(_, value)| Value::constant(value))
+    /// The type a number's suffix names.
+    pub fn number_ty(&mut self, ty: NumberType) -> TyId {
+        self.intern(match ty {
+            NumberType::Int { signed, bits } => TyKind::Int { signed, bits },
+            NumberType::Size { signed } => TyKind::Size { signed },
+            NumberType::F32 => TyKind::Float { bits: 32 },
+            NumberType::F64 => TyKind::Float { bits: 64 },
+        })
+    }
+
+    /// The variant `name` of the all-void union `ty`, when it is one and has
+    /// it.
+    fn variant(&mut self, ty: TyId, name: Ident) -> Result<Option<Value>, Reported> {
+        let tags = values::tags(self.db, ty).unwrap_or_default();
+        let Some(tag) = tags.into_iter().find(|tag| tag.name == name.name) else { return Ok(None) };
+        if !self.db.visible(tag.vis, self.db.def(self.def).module) {
+            let (ty, name_text) = (self.db.show(ty), self.db.text(name.name).to_string());
+            return Err(self.error(name.span, TypeErrorKind::PrivateVariant { ty, name: name_text }));
+        }
+        Ok(Some(Value::constant(tag.value)))
     }
 
     fn named_value(&mut self, expr: ExprId) -> Result<(Value, TyId), Reported> {
@@ -1511,7 +1546,7 @@ impl<'a> Lower<'a> {
                 if let Some(reported) = self.db.types.error_in(ty) {
                     return Err(reported);
                 }
-                match self.variant(ty, name.name) {
+                match self.variant(ty, name)? {
                     Some(value) => Ok((value, ty)),
                     // An associated constant, whose value is computed.
                     None => {

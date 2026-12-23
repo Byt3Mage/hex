@@ -94,8 +94,13 @@ impl Printer<'_> {
         format!("{{{}}}", parts.join(" "))
     }
 
-    fn cond(&self, cond: Cond) -> String {
-        match cond {
+    fn cond(&self, cond: List<Cond>) -> String {
+        let parts: Vec<String> = self.ast.list(cond).iter().map(|&part| self.cond_part(part)).collect();
+        parts.join(", ")
+    }
+
+    fn cond_part(&self, part: Cond) -> String {
+        match part {
             Cond::Expr(e) => self.expr(e),
             Cond::Bind { mutable, pat, value } => {
                 format!("({}{} := {})", mutability(mutable), self.pat(pat), self.expr(value))
@@ -246,7 +251,10 @@ impl Printer<'_> {
                 let vis = if field.vis == Visibility::Pub { "pub " } else { "" };
                 match (field.name, field.ty) {
                     (Some(name), Some(ty)) => format!("{vis}{}: {}", self.name(name), self.expr(ty)),
-                    (Some(name), None) => format!("{vis}{}", self.name(name)),
+                    (Some(name), None) => match field.value {
+                        Some(value) => format!("{vis}{} = {}", self.name(name), self.expr(value)),
+                        None => format!("{vis}{}", self.name(name)),
+                    },
                     (None, Some(ty)) => format!("{vis}{}", self.expr(ty)),
                     (None, None) => "?".to_string(),
                 }
@@ -255,20 +263,10 @@ impl Printer<'_> {
             .join(", ")
     }
 
-    fn variants(&self, variants: &[Variant]) -> String {
-        variants
-            .iter()
-            .map(|v| match v.value {
-                Some(value) => format!("{} = {}", self.name(v.name), self.expr(value)),
-                None => self.name(v.name),
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
     fn expr(&self, id: ExprId) -> String {
         match &self.ast[id].kind {
             ExprKind::Lit(lit) => self.lit(*lit),
+            ExprKind::Suffixed { lit, ty } => format!("{}{ty}", self.lit(*lit)),
             ExprKind::Name(ident) => self.name(*ident),
             ExprKind::SelfType => "Self".to_string(),
             ExprKind::Path { base, name } => format!("(:: {} {})", self.expr(*base), self.name(*name)),
@@ -322,13 +320,15 @@ impl Printer<'_> {
                     .map(|f| match f {
                         FieldInit::Named { name, value } => format!("{}: {}", self.name(*name), self.expr(*value)),
                         FieldInit::Positional(value) => self.expr(*value),
+                        FieldInit::Default(_) => "...".to_string(),
                     })
                     .collect();
                 format!("(lit {} {{{}}})", ty, fields.join(", "))
             }
-            ExprKind::EnumLit(name) => format!(".{}", self.name(*name)),
+            ExprKind::Variant(name) => format!(".{}", self.name(*name)),
             ExprKind::Array(elems) => format!("[{}]", self.list(self.ast.list(*elems))),
-            ExprKind::ArrayRepeat { elem, len } => format!("[{}; {}]", self.expr(*elem), self.expr(*len)),
+            ExprKind::ArrayType { elem, len } => format!("[{}; {}]", self.expr(*elem), self.expr(*len)),
+            ExprKind::ArrayRepeat { elem, len } => format!("[{} ** {}]", self.expr(*elem), self.expr(*len)),
             ExprKind::Origin(origin) => self.origin(*origin),
             ExprKind::Ref { mutable, origin, operand } => {
                 let origin = origin.map_or_else(String::new, |o| format!("{} ", self.origin(o)));
@@ -442,13 +442,6 @@ impl Printer<'_> {
             }
             ExprKind::StructType { fields } => format!("(struct {{{}}})", self.fields(self.ast.list(*fields))),
             ExprKind::UnionType { fields } => format!("(union {{{}}})", self.fields(self.ast.list(*fields))),
-            ExprKind::EnumType { backing, variants } => {
-                format!(
-                    "(enum {} {{{}}})",
-                    self.opt(*backing),
-                    self.variants(self.ast.list(*variants))
-                )
-            }
             ExprKind::TypeType { bounds } => match bounds {
                 Some(bounds) => format!("(type {})", self.list(self.ast.list(*bounds))),
                 None => "type".to_string(),
@@ -481,6 +474,7 @@ impl Printer<'_> {
                     .map(|f| match f {
                         FieldPat::Named { name, pat } => format!("{}: {}", self.name(*name), self.pat(*pat)),
                         FieldPat::Positional(pat) => self.pat(*pat),
+                        FieldPat::Comptime { tag, pat } => format!("{}: {}", self.pat(*tag), self.pat(*pat)),
                     })
                     .collect();
                 if *rest {
@@ -488,7 +482,8 @@ impl Printer<'_> {
                 }
                 format!("(pat {} {{{}}})", ty, parts.join(", "))
             }
-            PatKind::EnumVariant(name) => format!(".{}", self.name(*name)),
+            PatKind::Variant(name) => format!(".{}", self.name(*name)),
+            PatKind::Comptime(name) => format!("comptime {}", self.name(*name)),
             PatKind::Slice(elems) => {
                 let elems: Vec<String> = self.ast.list(*elems).iter().map(|&e| self.pat(e)).collect();
                 format!("[{}]", elems.join(" "))
@@ -554,7 +549,6 @@ impl Printer<'_> {
             ItemKind::Fn(decl) => format!("fn {}", self.name(decl.name)),
             ItemKind::Struct(decl) => format!("struct {}", self.name(decl.name)),
             ItemKind::Union(decl) => format!("union {}", self.name(decl.name)),
-            ItemKind::Enum(decl) => format!("enum {}", self.name(decl.name)),
             ItemKind::Trait(decl) => format!("trait {}", self.name(decl.name)),
             ItemKind::Impl(_) => "impl".to_string(),
             ItemKind::Const(decl) => format!("const {}", self.name(decl.name)),
@@ -842,7 +836,9 @@ fn struct_literal_restriction_in_conditions() {
 fn arrays_and_types_as_expressions() {
     assert_eq!(expr("[1, 2, 3]"), "[1 2 3]");
     assert_eq!(expr("[]"), "[]");
-    assert_eq!(expr("[0; 16]"), "[0; 16]");
+    assert_eq!(expr("[u8; 16]"), "[u8; 16]");
+    assert_eq!(expr("[0 ** 16]"), "[0 ** 16]");
+    assert_eq!(expr("[a or b ** N + 1]"), "[(or a b) ** (+ N 1)]");
     assert_eq!(expr("[T; N + M]"), "[T; (+ N M)]");
     assert_eq!(expr("[T]"), "[T]");
     assert_eq!(expr("fn(A, B): R"), "(fn (A B) R)");
@@ -855,8 +851,7 @@ fn arrays_and_types_as_expressions() {
         expr("union { running: struct { timer: float }, idle }"),
         "(union {running: (struct {timer: float}), idle})"
     );
-    assert_eq!(expr("enum(u8) { X, Y = 3 }"), "(enum u8 {X, Y = 3})");
-    assert_eq!(expr("enum { X }"), "(enum _ {X})");
+    assert_eq!(expr("union { x, y }"), "(union {x, y})");
     assert_eq!(expr("type"), "type");
     assert_eq!(expr("type(Eq, Hash)"), "(type Eq Hash)");
     assert_eq!(expr("List(*any(Draw))"), "(call List (* (call any Draw)))");
@@ -1032,7 +1027,7 @@ fn statements() {
     );
     assert_eq!(body("const N = 3; N"), "{(item const N) N}");
     assert_eq!(body("struct { a: int }"), "{(struct {a: int})}");
-    assert_eq!(body("enum(u8) E { A } enum(u8) { B }"), "{(item enum E) (enum u8 {B})}");
+    assert_eq!(body("union(u8) E { a } union { b }"), "{(item union E) (union {b})}");
     assert_eq!(body("comptime { 1 } 2"), "{(comptime {1}) 2}");
     assert_eq!(body("comptime for f in fs {} - 1"), "{(comptime (for f fs {})) (- 1)}");
     assert_eq!(
@@ -1119,13 +1114,13 @@ fn generic_params_split_closing_angles() {
 }
 
 #[test]
-fn structs_unions_and_enums() {
+fn structs_and_unions() {
     let parsed = parse_ok(
         "/// A grid.\nstruct Grid(T: type, W: int, H: int) where T is type(Copy) {\n    /// Cells.\n    pub cells: [T; W * H],\n}\n\
          struct P { int, int }\n\
          union State { running: struct { timer: float }, idle }\n\
-         enum(u8) Key { Up = 1, Down, /// Left.\n Left }\n\
-         enum Color { Red, Green, Blue }",
+         union(u8) Key { Up = 1, Down, /// Left.\n Left }\n\
+         union Color { Red, Green, Blue }",
     );
     let p = parsed.printer();
     let grid = parsed.item(0);
@@ -1142,11 +1137,11 @@ fn structs_unions_and_enums() {
         p.fields(parsed.out.ast.list(state.fields)),
         "running: (struct {timer: float}), idle"
     );
-    let ItemKind::Enum(key) = &parsed.item(3).kind else { panic!() };
+    let ItemKind::Union(key) = &parsed.item(3).kind else { panic!() };
     assert_eq!(p.opt(key.backing), "u8");
-    assert_eq!(p.variants(parsed.out.ast.list(key.variants)), "Up = 1, Down, Left");
-    assert_eq!(parsed.out.ast.list(key.variants)[2].docs.len(), 1);
-    let ItemKind::Enum(color) = &parsed.item(4).kind else { panic!() };
+    assert_eq!(p.fields(parsed.out.ast.list(key.fields)), "Up = 1, Down, Left");
+    assert_eq!(parsed.out.ast.list(key.fields)[2].docs.len(), 1);
+    let ItemKind::Union(color) = &parsed.item(4).kind else { panic!() };
     assert_eq!(color.backing, None);
 
     assert_eq!(errors("struct S { a: int, int }"), vec![ParseErrorKind::MixedFields]);
@@ -1355,8 +1350,8 @@ union State {
     idle,
 }
 
-enum Color { Red, Green, Blue }
-enum(u8) Key { Up = 1, Down, Left, Right }
+union Color { Red, Green, Blue }
+union(u8) Key { Up = 1, Down, Left, Right }
 
 trait Ord is type(Eq) {
     fn cmp(a: &Self, b: &Self): Ordering;
@@ -1378,7 +1373,7 @@ union Load { ok: List(u8), not_found, denied: int }
 fn load(path: &str): Load { .{ not_found } }
 
 fn max<T: type(Ord)>(a: T, b: T): T { if a.cmp(&b) == .Less { b } else { a } }
-fn zeros(comptime N: int): [f32; N] { [0.0; N] }
+fn zeros(comptime N: int): [f32; N] { [0.0 ** N] }
 struct Matrix(R: int, C: int) { data: [f32; R * C] }
 fn mul<R: int, K: int, C: int>(a: &Matrix(R, K), b: &Matrix(K, C)): Matrix(R, C) { make() }
 fn Pair(T: type): type { struct { a: T, b: T } }
@@ -1394,7 +1389,7 @@ fn close(f: File): ?Error { null }
 
 fn main() {
     header: [u8; 4] = [0x7F, 'E' as u8, 'L' as u8, 'F' as u8];
-    packet := header ++ payload ++ [0; 2];
+    packet := header ++ payload ++ [0 ** 2];
     max(3, 4);
     max<f32>(1.0, 2.0);
     zeros(8);
@@ -1464,7 +1459,7 @@ fn every_prefix_of_a_program_terminates() {
     let src = "#[intrinsic(s, 1)] pub struct S(T: type) where T is type { a: [T; 3], }\n\
                fn f<T: type(Ord)>(x: T, |y: int|: int { y }): T { match x { .{ a, .. }! | v! if a < b => { x?.y!.0 } _ => @alloc(S { a }) catch |e| try g<int>(e) } }\n\
                impl<T> Ord for List(T) { const N: int = 1; } use a::{b, c as d}; trait Q is type(Eq) { fn q(a: &Self): Self; }\n\
-               fn h() { outer: for i in 0..=n { while v! := q.pop() { break :outer v; } } .{ x, y } := p; mut z := |a| a ++ [1; 2]; }";
+               fn h() { outer: for i in 0..=n { while v! := q.pop() { break :outer v; } } .{ x, y } := p; mut z := |a| a ++ [1 ** 2]; }";
     for end in 0..=src.len() {
         if !src.is_char_boundary(end) {
             continue;
@@ -1857,10 +1852,7 @@ fn structs_and_unions_with_qualifiers() {
     assert_eq!(shape("raw union W { a: u32 }"), "union false true _");
     assert_eq!(shape("linear raw union W { a: F }"), "union true true _");
     assert_eq!(errors("raw union(u8) W { a: u32 }"), vec![ParseErrorKind::RawUnionTag]);
-    assert_eq!(
-        errors("linear enum E { A }"),
-        vec![ParseErrorKind::Expected { expected: "`struct` or `union`", found: tt![enum] }]
-    );
+    assert_eq!(errors("linear enum E { A }"), vec![ParseErrorKind::NoEnum]);
     assert_eq!(
         body("struct(u8) P { a: u8 } linear struct F {} raw union W { a: u8 } x"),
         "{(item struct P) (item struct F) (item union W) x}"
@@ -2030,11 +2022,15 @@ fn comptime_loops_of_every_kind_are_block_like() {
 
 // rule: 2.3.8
 #[test]
-fn numbers_with_a_suffix_are_reported() {
+fn number_suffixes() {
+    assert_eq!(expr("5u3 + 2.0f32"), "(+ 5u3 2.0f32)");
+    assert_eq!(expr("-1i8"), "(- 1i8)");
+    let matched = "{(match x (1u8 => {}) (((.. 2u8 4u8)) => {}))}".replace("((.. 2u8 4u8))", "(.. 2u8 4u8)");
+    assert_eq!(body("match x { 1u8 => {} 2u8..4u8 => {} }"), matched);
     assert_eq!(expr_errors("12px"), vec![ParseErrorKind::NumberSuffix]);
     assert_eq!(expr_errors("v0.4s"), vec![ParseErrorKind::NumberSuffix]);
     assert_eq!(
-        errors("fn f() { match x { 1u8 => {} } }"),
+        errors("fn f() { match x { 1xy => {} } }"),
         vec![ParseErrorKind::NumberSuffix]
     );
 }
@@ -2197,5 +2193,190 @@ fn arms_that_need_no_comma() {
     assert_eq!(
         expr_errors("match v { a => @print(\"x\") b => 2 }"),
         vec![ParseErrorKind::Expected { expected: "`,`", found: tt![ident] }]
+    );
+}
+
+// rule: 2.4.8, 9.9.5
+#[test]
+fn array_repeat_and_double_dereference() {
+    assert_eq!(expr("[**p ** N]"), "[(* (* p)) ** N]");
+    assert_eq!(expr("**mut T"), "(* (*mut T))");
+    assert_eq!(expr("&**p"), "(& (* (* p)))");
+    assert_eq!(expr("a * *b"), "(* a (* b))");
+    assert_eq!(expr_errors("a ** b"), vec![ParseErrorKind::RepeatOutsideArray]);
+    assert_eq!(expr_errors("[(a ** b)]"), vec![ParseErrorKind::RepeatOutsideArray]);
+}
+
+// rule: 2.2.2
+#[test]
+fn raw_is_a_word_only_before_union() {
+    assert_eq!(body("raw := 1; raw + 1"), "{(decl raw = 1) (+ raw 1)}");
+    assert_eq!(body("raw union W { a: u8 } raw"), "{(item union W) raw}");
+    assert!(errors("#[builtin] pub fn raw<T>(p: T): *T;").is_empty());
+}
+
+// rule: 2.2.2, 5.3.2
+#[test]
+fn enum_is_reported_and_read_as_a_union() {
+    assert_eq!(errors("enum(u8) E { a = 1, b }"), vec![ParseErrorKind::NoEnum]);
+    assert_eq!(errors("const T = enum(u8) { a, b };"), vec![ParseErrorKind::NoEnum]);
+}
+
+// rule: 3.1.1, 5.3.2
+#[test]
+fn tag_values() {
+    assert!(errors("union(u8) U { a = 1, b: f32, pub c = (A + 1) }").is_empty());
+    assert_eq!(
+        errors("union U { a: f32 = 1 }"),
+        vec![ParseErrorKind::PayloadVariantValue]
+    );
+    assert_eq!(errors("raw union U { a = 1 }"), vec![ParseErrorKind::VariantValue]);
+    assert_eq!(errors("const T = union { a = 1 };"), vec![ParseErrorKind::VariantValue]);
+}
+
+// rule: 9.9.6
+#[test]
+fn the_rest_of_a_struct_literal() {
+    assert_eq!(expr("Config { size: 4, ... }"), "(lit Config {size: 4, ...})");
+    assert_eq!(expr("Config { size: 4, ...old, }"), "(lit Config {size: 4, (... old)})");
+    assert_eq!(expr(".{ ... }"), "(lit . {...})");
+    assert_eq!(expr(".{ ..., }"), "(lit . {...})");
+    assert_eq!(expr_errors(".{ ..., a: 1 }"), vec![ParseErrorKind::DefaultNotLast]);
+}
+
+// rule: 9.11.10
+#[test]
+fn conditions_with_several_parts() {
+    assert_eq!(
+        body("if a! := o, b := (a + 1), mut c! := find(b), c > 2 { a }"),
+        "{(if ((! a) := o), (b := (paren (+ a 1))), (mut (! c) := (call find b)), (> c 2) {a})}"
+    );
+    assert_eq!(body("while x, y { }"), "{(while x, y {})}");
+    assert_eq!(body("if x := a and b { }"), "{(if (x := (and a b)) {})}");
+}
+
+// rule: 9.12.16, 9.12.17
+#[test]
+fn comptime_patterns() {
+    assert_eq!(body("match x { comptime t => t }"), "{(match x (comptime t => t))}");
+    assert_eq!(
+        body("match s { .empty => 0, .{ comptime t: x } if g => x, U { comptime t: _ } => 1 }"),
+        "{(match s (.empty => 0) ((pat . {comptime t: x}) if g => x) ((pat U {comptime t: _}) => 1))}"
+    );
+    for src in [
+        "match x { comptime a | .b => 0 }",
+        "match x { comptime a! => 0 }",
+        "match x { .{ comptime a: x }! => 0 }",
+        "match x { (comptime a) => 0 }",
+        "match x { .{ f: .{ comptime a: x } } => 0 }",
+        "match x { .a | comptime b => 0 }",
+        "for comptime a in xs {}",
+    ] {
+        assert_eq!(
+            errors(&format!("fn f() {{ {src} }}")),
+            vec![ParseErrorKind::ComptimePattern],
+            "{src}"
+        );
+    }
+}
+
+// rule: 4.6.24, 6.7.1
+#[test]
+fn derives() {
+    let parsed = parse_ok(
+        "pub trait Show { fn show(a: &Self); derive { fn show(a: &Self) {} } const N: usize = 1; }\n\
+         trait Copy { derive {} }\n\
+         trait Odd { fn derive(); }\n\
+         #[derive(Eq, core::Hash)] struct S {}",
+    );
+    let ItemKind::Trait(show) = &parsed.item(0).kind else { panic!() };
+    assert_eq!(show.items.len(), 2);
+    assert_eq!(show.derive.map(|items| items.len()), Some(1));
+    let ItemKind::Trait(copy) = &parsed.item(1).kind else { panic!() };
+    assert_eq!(copy.derive.map(|items| items.len()), Some(0));
+    let ItemKind::Trait(odd) = &parsed.item(2).kind else { panic!() };
+    assert_eq!(odd.derive, None);
+    let attr = parsed.out.ast.list(parsed.item(3).attrs)[0];
+    let args: Vec<String> = parsed
+        .out
+        .ast
+        .list(attr.args)
+        .iter()
+        .map(|arg| match *arg {
+            AttrArg::Path(path) => parsed.printer().expr(path),
+            _ => panic!("not a path"),
+        })
+        .collect();
+    assert_eq!(args, ["Eq", "(:: core Hash)"]);
+    assert_eq!(
+        errors("trait T { derive {} derive {} }"),
+        vec![ParseErrorKind::SecondDerive]
+    );
+}
+
+/// The examples of sections 6.7, 9.9, and 9.12 of the language definition.
+#[test]
+fn examples_of_the_language_definition() {
+    parse_ok(
+        r#"
+pub trait Eq {
+    fn eq(a: &Self, b: &Self): bool;
+
+    derive {
+        fn eq(a: &Self, b: &Self): bool {
+            comptime match @typeinfo(Self) {
+                TypeInfo { struct_type: s } => {
+                    comptime for f in s.fields {
+                        if @field(a, f) != @field(b, f) { return false; }
+                    }
+                    true
+                }
+                TypeInfo { union_type: _ } => match a {
+                    .{ comptime t: x } => if y! := &@field(b, t) { *x == *y } else { false },
+                },
+                _ => @error("only a struct or a union can derive Eq"),
+            }
+        }
+    }
+}
+
+#[derive(Eq)]
+struct Extent { width: u32, height: u32 }
+
+#[derive(Default)]
+struct Window {
+    [[default(String::from("untitled"))]]
+    title: String,
+    [[default(1.0)]]
+    scale: f32,
+    layer: i32,
+}
+
+#[derive(Default)]
+union Filter { [[default]] nearest, bilinear, cubic: f32 }
+
+union(u8) Color { red = 1, green, blue }
+
+fn literals(y: f32, r: Run, old: Config) {
+    Vec2 { x: 1.0, y };
+    p: Vec2 = .{ x: 1.0, y: 2.0 };
+    c: Color = .red;
+    s: State = .{ running: r };
+    t := .{ 1, true };
+    [1, 2, 3];
+    [0 ** 16];
+    b: [u8; 2] = .{ 1, 2 };
+    Config { size: 4, ... };
+    Config { size: 4, ...old };
+    match s {
+        .empty => out.write("nothing"),
+        .{ comptime t: x } => {
+            out.write(@tagname(t));
+            out.write(x);
+        }
+    }
+    if a! := o, b := (a + 1), c! := find(b), c > 2 { use_it(c); }
+}
+"#,
     );
 }

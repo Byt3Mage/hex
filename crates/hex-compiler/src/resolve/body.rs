@@ -18,7 +18,10 @@ use crate::db::Db;
 pub(crate) fn resolution(db: &mut Db, def: DefId) -> Resolution {
     let data = *db.def(def);
     let items = db.package_items(data.package);
-    let Some(item) = data.item else { return Resolution::default() };
+    // A derive block names nothing but in its members.
+    let Some(item) = data.item.filter(|_| data.kind != DefKind::Derive) else {
+        return Resolution::default();
+    };
     let deps = db
         .visible_packages(data.package)
         .into_iter()
@@ -177,12 +180,6 @@ impl<'a> Resolver<'a> {
                 self.preds(decl.preds);
                 self.fields(decl.fields);
             }
-            ItemKind::Enum(decl) => {
-                self.frames.push(Frame::SelfType(self.def));
-                self.attrs(item);
-                self.exprs(decl.backing.as_slice());
-                self.variants(decl.variants);
-            }
             ItemKind::Trait(decl) => {
                 self.push_generics(self.def, ast.list(decl.params).iter().map(|param| param.name));
                 self.frames.push(Frame::SelfType(self.def));
@@ -220,6 +217,11 @@ impl<'a> Resolver<'a> {
     /// parameters and `Self`. An item in a function sees nothing of it.
     fn member_of(&mut self, parent: DefId) {
         let ast = self.ast;
+        // What a derive block holds sees what the trait's members do.
+        let parent = match self.db.def(parent).kind {
+            DefKind::Derive => self.db.def(parent).parent.unwrap_or(parent),
+            _ => parent,
+        };
         let Some(item) = self.db.def(parent).item else { return };
         let params = match &ast[item].kind {
             ItemKind::Trait(decl) => decl.params,
@@ -236,7 +238,7 @@ impl<'a> Resolver<'a> {
         let ast = self.ast;
         for attr in ast.list(item.attrs) {
             for arg in ast.list(attr.args) {
-                if let AttrArg::Name { arg: Some(arg), .. } = arg {
+                if let AttrArg::Name { arg: Some(arg), .. } | AttrArg::Path(arg) = arg {
                     self.expr(*arg);
                 }
             }
@@ -304,13 +306,7 @@ impl<'a> Resolver<'a> {
         for field in self.ast.list(fields) {
             self.exprs(self.ast.list(field.user_attrs));
             self.exprs(field.ty.as_slice());
-        }
-    }
-
-    fn variants(&mut self, variants: List<Variant>) {
-        for variant in self.ast.list(variants) {
-            self.exprs(self.ast.list(variant.user_attrs));
-            self.exprs(variant.value.as_slice());
+            self.exprs(field.value.as_slice());
         }
     }
 
@@ -543,7 +539,7 @@ impl<'a> Resolver<'a> {
     ) {
         let ast = self.ast;
         stack::deep(|| match ast[pat].kind {
-            PatKind::Wild | PatKind::Lit(_) | PatKind::EnumVariant(_) | PatKind::Error => {}
+            PatKind::Wild | PatKind::Lit(_) | PatKind::Variant(_) | PatKind::Error => {}
             PatKind::Bind { name, mutable: own } => {
                 let mutable = mutable || own;
                 match self.lookup_def(name.name, DefKind::Const) {
@@ -553,6 +549,7 @@ impl<'a> Resolver<'a> {
                     _ => self.binding(pat, name, mutable, bound, shared),
                 }
             }
+            PatKind::Comptime(name) => self.binding(pat, name, false, bound, shared),
             PatKind::Rest { name, mutable: own } => {
                 if let Some(name) = name {
                     self.binding(pat, name, mutable || own, bound, shared);
@@ -563,7 +560,13 @@ impl<'a> Resolver<'a> {
             PatKind::Struct { ty, fields, .. } => {
                 self.exprs(ty.as_slice());
                 for field in ast.list(fields) {
-                    let (FieldPat::Named { pat, .. } | FieldPat::Positional(pat)) = *field;
+                    let pat = match *field {
+                        FieldPat::Named { pat, .. } | FieldPat::Positional(pat) => pat,
+                        FieldPat::Comptime { tag, pat } => {
+                            self.pattern(tag, mutable, bound, shared);
+                            pat
+                        }
+                    };
                     self.pattern(pat, mutable, bound, shared);
                 }
             }
@@ -746,7 +749,7 @@ impl<'a> Resolver<'a> {
     fn expr_kind(&mut self, expr: ExprId) {
         let ast = self.ast;
         match ast[expr].kind {
-            ExprKind::Lit(_) | ExprKind::EnumLit(_) | ExprKind::Error => {}
+            ExprKind::Lit(_) | ExprKind::Suffixed { .. } | ExprKind::Variant(_) | ExprKind::Error => {}
             ExprKind::Name(_) | ExprKind::Path { .. } => {
                 self.path(expr);
             }
@@ -828,7 +831,7 @@ impl<'a> Resolver<'a> {
                 }
             }
             ExprKind::Array(elems) => self.exprs(ast.list(elems)),
-            ExprKind::ArrayRepeat { elem, len } => {
+            ExprKind::ArrayType { elem, len } | ExprKind::ArrayRepeat { elem, len } => {
                 self.expr(elem);
                 self.comptime(len);
             }
@@ -846,8 +849,8 @@ impl<'a> Resolver<'a> {
                 self.exprs(ty.as_slice());
                 for field in ast.list(fields) {
                     match *field {
-                        FieldInit::Named { value, .. } => self.expr(value),
-                        FieldInit::Positional(value) => self.positional(value),
+                        FieldInit::Named { value, .. } | FieldInit::Positional(value) => self.expr(value),
+                        FieldInit::Default(_) => {}
                     }
                 }
             }
@@ -917,10 +920,6 @@ impl<'a> Resolver<'a> {
             }
             ExprKind::FnType { quals: _, params, ret } => self.scoped(|this| this.fn_type(expr, params, ret)),
             ExprKind::StructType { fields } | ExprKind::UnionType { fields } => self.fields(fields),
-            ExprKind::EnumType { backing, variants } => {
-                self.exprs(backing.as_slice());
-                self.variants(variants);
-            }
             ExprKind::TypeType { bounds } => self.exprs(ast.list_or_empty(bounds)),
         }
     }
@@ -931,28 +930,17 @@ impl<'a> Resolver<'a> {
         self.inside(Exit::Barrier { what }, |this| this.expr(expr));
     }
 
-    /// Resolves a field of a struct literal written without its name. A bare
-    /// name that is not found may be a `void` variant, which only the type
-    /// tells (spec 9.9.2).
-    fn positional(&mut self, value: ExprId) {
-        match self.ast[value].kind {
-            ExprKind::Name(name) if PathRoot::from_text(self.db.text(name.name)).is_none() => {
-                if let Some(res) = self.lookup(name.name) {
-                    self.out.names.insert(value, res);
+    /// Resolves a condition, and puts what it binds in scope: each part sees
+    /// the bindings of those before it.
+    fn cond(&mut self, cond: List<Cond>) {
+        for &part in self.ast.list(cond) {
+            match part {
+                Cond::Expr(expr) => self.expr(expr),
+                Cond::Bind { mutable, pat, value } => {
+                    self.expr(value);
+                    let bound = self.bindings(pat, mutable);
+                    self.frames.push(Frame::Locals(bound));
                 }
-            }
-            _ => self.expr(value),
-        }
-    }
-
-    /// Resolves a condition, and puts what it binds in scope.
-    fn cond(&mut self, cond: Cond) {
-        match cond {
-            Cond::Expr(expr) => self.expr(expr),
-            Cond::Bind { mutable, pat, value } => {
-                self.expr(value);
-                let bound = self.bindings(pat, mutable);
-                self.frames.push(Frame::Locals(bound));
             }
         }
     }

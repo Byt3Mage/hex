@@ -16,7 +16,7 @@ use super::{
 use crate::{
     db::Db,
     diagnostics::{Diagnostic, Reported},
-    resolve::{DefId, DefKind, Vis},
+    resolve::{DefId, DefKind, Derived, Res, Vis},
 };
 
 /// Something written with arguments, to be checked against what is asked of
@@ -108,14 +108,14 @@ pub struct FieldTy {
     pub span: Span,
 }
 
-/// The inside of a struct, union, or enum.
+/// The inside of a struct or union.
 #[derive(Clone, Debug, Default)]
 pub struct Fields {
     pub fields: Vec<FieldTy>,
-    /// The variants of an enum, with their values.
-    pub variants: Vec<(Symbol, i128)>,
-    /// The type before the name: a packed struct's, a tagged union's tag, or
-    /// an enum's, which is `i32` when it is not written.
+    /// The value of each variant's tag, for a union with one.
+    pub tags: Vec<i128>,
+    /// The type before the name: a packed struct's, or a union's tag, which
+    /// is `u32` when it is not written.
     pub backing: Option<TyId>,
     pub linear: bool,
     pub raw: bool,
@@ -280,10 +280,15 @@ impl Db {
         subst.and(member, own)
     }
 
-    /// The trait or impl that `def` is a member of.
+    /// The trait or impl that `def` is a member of. What a derive block holds
+    /// is seen as members of its trait, whose `Self` is the type deriving it.
     pub fn impl_or_trait(&self, def: DefId) -> Option<DefId> {
         let parent = self.def(def).parent?;
-        matches!(self.def(parent).kind, DefKind::Trait | DefKind::Impl).then_some(parent)
+        match self.def(parent).kind {
+            DefKind::Trait | DefKind::Impl => Some(parent),
+            DefKind::Derive => self.def(parent).parent,
+            _ => None,
+        }
     }
 
     /// The parameters of `owner`, each as an argument for itself.
@@ -301,8 +306,16 @@ impl Db {
         self.types.list_of(&args)
     }
 
-    /// The members of the trait or impl `parent`.
+    /// The members of the trait, impl, or derive block `parent`. Those of a
+    /// derived impl are what its trait's derive block holds.
     pub fn members(&mut self, parent: DefId) -> Vec<DefId> {
+        let mut parent = parent;
+        if self.derived.contains_key(&parent) {
+            let Some(trait_ref) = self.impl_header(parent).trait_ref else { return Vec::new() };
+            let items = self.package_items(self.def(trait_ref.def).package);
+            let Some(&block) = items.derives.get(&trait_ref.def) else { return Vec::new() };
+            parent = block;
+        }
         let items = self.package_items(self.def(parent).package);
         items.members.get(&parent).cloned().unwrap_or_default()
     }
@@ -336,7 +349,7 @@ pub fn declared_params(kind: &ItemKind) -> (List<hex_syntax::ast::GenericParam>,
         ItemKind::Trait(decl) => (decl.params, decl.preds),
         ItemKind::Impl(decl) => (decl.generics, decl.preds),
         ItemKind::Const(decl) => (decl.params, List::EMPTY),
-        ItemKind::Enum(_) | ItemKind::Static(_) | ItemKind::Use(_) | ItemKind::Mod(_) => (List::EMPTY, List::EMPTY),
+        ItemKind::Static(_) | ItemKind::Use(_) | ItemKind::Mod(_) => (List::EMPTY, List::EMPTY),
     }
 }
 
@@ -394,7 +407,10 @@ pub(crate) fn generics(db: &mut Db, def: DefId) -> Generics {
         known(&mut lower, GenericParam { name: param.name, kind, position: None });
     }
     for (position, name, ty) in comptime {
+        // Its value is static data (spec 10.18.5).
+        lower.unwritten = Unwritten::Static;
         let kind = lower.param_kind(ty);
+        lower.unwritten = Unwritten::Error;
         known(&mut lower, GenericParam { name, kind, position: Some(position) });
     }
     // The origin after `'a:` may be that of a parameter of the function, whose
@@ -404,6 +420,26 @@ pub(crate) fn generics(db: &mut Db, def: DefId) -> Generics {
             let outlives = lower.origin(origin);
             if let Some(partial) = lower.db.partial_generics.last_mut() {
                 partial.params[index].kind = ParamKind::Origin { outlives };
+            }
+        }
+    }
+    // Each type a derived impl's type holds must have the trait too.
+    if let Some(derived) = lower.db.derived.get(&def).copied()
+        && let Some(trait_def) = derived_trait(lower.db, def, derived)
+    {
+        let own = TraitRef {
+            def: trait_def,
+            args: List::EMPTY,
+            fixed: List::EMPTY,
+            notrap: false,
+        };
+        let own = lower.db.types.intern_trait_ref(own);
+        for index in 0..ast.list(params).len() {
+            let Some(partial) = lower.db.partial_generics.last_mut() else { break };
+            if let ParamKind::Type(bounds) = &mut partial.params[index].kind {
+                let mut traits = lower.db.types.list(bounds.traits).to_vec();
+                traits.push(own);
+                bounds.traits = lower.db.types.list_of(&traits);
             }
         }
     }
@@ -460,15 +496,10 @@ pub(crate) fn fields(db: &mut Db, def: DefId) -> Fields {
                     span: field.name.map_or(field.span, |name| name.span),
                 });
             }
-            if let Some(expr) = decl.backing {
-                let variants = (!is_struct).then_some(out.fields.len());
-                out.backing = lower.backing(expr, variants);
+            out.backing = decl.backing.and_then(|expr| lower.backing(expr, is_struct));
+            if !is_struct && !decl.raw {
+                out.tags = lower.tags(decl.fields, out.backing);
             }
-        }
-        ItemKind::Enum(decl) => {
-            let (backing, variants) = lower.enum_parts(decl.backing, decl.variants);
-            out.backing = Some(backing);
-            out.variants = variants;
         }
         _ => {}
     }
@@ -490,7 +521,59 @@ pub(crate) fn trait_item(db: &mut Db, def: DefId) -> TraitItem {
     }
 }
 
+/// The trait that the impl `def` is derived for, when it names one.
+fn derived_trait(db: &mut Db, def: DefId, derived: Derived) -> Option<DefId> {
+    match db.resolution(def).names.get(&derived.path) {
+        Some(&Res::Def(trait_def)) if db.def(trait_def).kind == DefKind::Trait => Some(trait_def),
+        _ => None,
+    }
+}
+
+/// The header of an impl that `#[derive(...)]` asks for: its parameters are
+/// the type's (spec 6.7.2).
+fn derived_header(db: &mut Db, def: DefId, derived: Derived) -> ImplHeader {
+    let args = db.identity_args(def);
+    let self_ty = db.types.intern(TyKind::Named { def: derived.of, args });
+    let trait_def = derived_trait(db, def, derived);
+    let mut notes = Notes::default();
+    if trait_def.is_none() && db.resolution(def).names.contains_key(&derived.path) {
+        let file = db.def(def).file;
+        let span = db.def_span(def);
+        let what = db.sources.get(file).text[span.range()].to_string();
+        notes
+            .diagnostics
+            .push(Diagnostic::ty(file, span, TypeErrorKind::NotATrait { what }));
+    }
+    // One with parameters has no derive block to fill it, which is reported
+    // for the trait.
+    let plain = |db: &mut Db, trait_def: &DefId| db.param_shapes(*trait_def).is_empty();
+    let trait_ref = trait_def.filter(|def| plain(db, def)).map(|def| TraitRef {
+        def,
+        args: List::EMPTY,
+        fixed: List::EMPTY,
+        notrap: false,
+    });
+    if let Some(trait_def) = trait_def
+        && trait_ref.is_none()
+    {
+        let file = db.def(def).file;
+        let trait_name = db.name_of(trait_def);
+        let kind = TypeErrorKind::NoDerive { trait_name };
+        notes.diagnostics.push(Diagnostic::ty(file, db.def_span(def), kind));
+    }
+    ImplHeader {
+        self_ty,
+        trait_ref,
+        inherent: false,
+        is_unsafe: false,
+        notes,
+    }
+}
+
 pub(crate) fn impl_header(db: &mut Db, def: DefId) -> ImplHeader {
+    if let Some(&derived) = db.derived.get(&def) {
+        return derived_header(db, def, derived);
+    }
     let decl = match db.decl(def) {
         Some((_, ItemKind::Impl(decl))) => decl,
         _ => unreachable!("only an impl has a header"),

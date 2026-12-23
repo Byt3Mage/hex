@@ -256,6 +256,13 @@ impl Parser<'_> {
             if self.at(tt![&]) || self.at(tt![&&]) {
                 return self.ref_expr(r);
             }
+            // `**p` is two `*`: the first is split off, and the second, with
+            // the `mut` that may follow it, is the operand's own prefix.
+            if self.at(tt![**]) {
+                self.split_star();
+                let operand = self.prefix_expr(r);
+                return self.new_expr(ExprKind::Unary { op: UnOp::Deref, operand }, self.span_from(start));
+            }
             let Some((op, tokens)) = ops::prefix(self.peek(), self.nth(1)) else {
                 return self.postfix_expr(r);
             };

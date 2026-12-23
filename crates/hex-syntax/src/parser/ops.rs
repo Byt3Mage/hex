@@ -172,9 +172,9 @@ pub(super) fn range_op(token: TokenKind) -> Option<(bool, bool)> {
         .map(|r| (r.inclusive, r.count))
 }
 
-/// Whether `token` starts a prefix operator.
+/// Whether `token` starts a prefix operator. `**` is two `*` there.
 pub(super) fn is_prefix(token: TokenKind) -> bool {
-    PREFIX.iter().any(|row| row.token == token)
+    (token == tt![**]) || PREFIX.iter().any(|row| row.token == token)
 }
 
 /// The binary operator `token` builds at `level`, if any. `in_angles` is

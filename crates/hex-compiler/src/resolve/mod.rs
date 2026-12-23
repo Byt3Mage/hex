@@ -72,9 +72,11 @@ pub enum DefKind {
     Fn,
     Struct,
     Union,
-    Enum,
     Trait,
+    /// One that is written, or that a `#[derive(...)]` asks for (`Derived`).
     Impl,
+    /// The `derive` block of the trait it is declared in (spec 6.7.1).
+    Derive,
     Const,
     Static,
 }
@@ -83,12 +85,13 @@ pub enum DefKind {
 #[derive(Clone, Copy, Debug)]
 pub struct Def {
     pub kind: DefKind,
-    /// `None` only for an impl.
+    /// `None` only for an impl and a derive block.
     pub name: Option<Ident>,
     /// The file it is declared in. A module that is a file is declared by
     /// that file, and one that is a directory by its parent's.
     pub file: FileId,
-    /// `None` for a module that is a file or a directory.
+    /// `None` for a module that is a file or a directory. The type's for an
+    /// impl derived for it, and the trait's for a derive block.
     pub item: Option<ItemId>,
     /// The module, trait, impl, or function it is declared in; `None` for
     /// the root module of a package.
@@ -100,6 +103,16 @@ pub struct Def {
     /// The scope its own names are looked up in, after its parameters: the
     /// block or module it is declared in, or, for a module, its own.
     pub scope: ScopeId,
+}
+
+/// An impl that a `#[derive(...)]` asks for (spec 6.7.2). Its parameters are
+/// those of the type it is for, each bounded by the trait too.
+#[derive(Clone, Copy, Debug)]
+pub struct Derived {
+    /// The struct or union it is for.
+    pub of: DefId,
+    /// Where the attribute names the trait.
+    pub path: ExprId,
 }
 
 /// Where a name can be used (spec 4.3).
@@ -142,8 +155,11 @@ pub struct PackageItems {
     pub files: Vec<FileId>,
     /// The scope of each block that declares items, by the first of them.
     pub block_scopes: HashMap<(FileId, ItemId), ScopeId>,
-    /// The members of each trait and impl that has any, in source order.
+    /// The members of each trait, impl, and derive block that has any, in
+    /// source order.
     pub members: HashMap<DefId, Vec<DefId>>,
+    /// The derive block of each trait that has one.
+    pub derives: HashMap<DefId, DefId>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -159,7 +175,7 @@ pub enum Res {
         owner: DefId,
         index: u32,
     },
-    /// `Self` in the struct, union, enum, trait, or impl `owner`.
+    /// `Self` in the struct, union, trait, or impl `owner`.
     SelfType(DefId),
     Builtin(Builtin),
 }
@@ -213,10 +229,9 @@ pub struct Resolution {
     /// to the type here, and the type checker resolves the rest. Every
     /// `@name(...)` is here too.
     ///
-    /// Two kinds of name may be missing with no error, because only a later
-    /// stage can tell what they are: a bare field of a struct literal, which
-    /// may name a `void` variant, and an operand in assembly, which may name
-    /// a register or a label. A stage that needs the value of one reports it.
+    /// An operand in assembly may be missing with no error, because it may
+    /// name a register or a label, which only a later stage can tell. A stage
+    /// that needs the value of one reports it.
     pub names: IdMap<ExprId, Res>,
     /// Every single name in a pattern, and the name after a `..`.
     pub pats: IdMap<PatId, PatRes>,
@@ -302,6 +317,10 @@ pub enum ResolveErrorKind {
     PubSuperAtRoot,
     #[error("{what} takes no `pub`")]
     VisibilityHere { what: &'static str },
+    #[error("only a declared struct or union derives a trait")]
+    DeriveHere,
+    #[error("`derive` lists the names of traits")]
+    DeriveArgument,
 
     // Paths.
     #[error("cannot find `{name}` in this scope")]

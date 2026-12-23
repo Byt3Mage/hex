@@ -38,6 +38,21 @@ type_ids! {
     TraitRefId,
 }
 
+/// A closure of some body. Its signature and what it captures are in
+/// `Db::closures`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ClosureId(pub u32);
+
+/// What is known of a type that inference has not found yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VarClass {
+    Any,
+    /// An integer literal's.
+    Int,
+    /// A float literal's.
+    Float,
+}
+
 /// A parameter known at compile time, numbered as in `Res::Generic`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GenericId {
@@ -171,7 +186,7 @@ pub enum TyKind {
         params: List<TyId>,
         ret: TyId,
     },
-    /// A declared struct, union, or enum.
+    /// A declared struct or union.
     Named {
         def: DefId,
         args: List<Arg>,
@@ -185,11 +200,6 @@ pub enum TyKind {
     Record {
         union: bool,
         fields: List<(Field, TyId)>,
-    },
-    /// An anonymous enum.
-    Enum {
-        backing: TyId,
-        variants: List<(Symbol, i128)>,
     },
     /// `any(...)`, its traits sorted by path, each once.
     Any {
@@ -218,6 +228,18 @@ pub enum TyKind {
     Call {
         def: DefId,
         args: List<Arg>,
+    },
+    /// The type of a closure, with the arguments for the parameters of the
+    /// function around it (`Db::member_args`).
+    Closure {
+        id: ClosureId,
+        args: List<Arg>,
+    },
+    /// A type not known yet, while a body is inferred. No type outside the
+    /// inference of one body holds any.
+    Var {
+        id: u32,
+        class: VarClass,
     },
     /// Stands in for a type with an error, which is reported.
     Error(Reported),
@@ -273,6 +295,8 @@ listed! {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Holds {
     params: bool,
+    vars: bool,
+    closures: bool,
     error: bool,
     /// An origin that is not erased.
     origins: bool,
@@ -316,12 +340,16 @@ impl Types {
         if (id as usize) == self.holds.len() {
             let mut holds = Holds {
                 params: matches!(kind, TyKind::Param(_)),
+                vars: matches!(kind, TyKind::Var { .. }),
+                closures: matches!(kind, TyKind::Closure { .. }),
                 error: matches!(kind, TyKind::Error(_)),
                 origins: false,
             };
             self.each_part(kind, &mut |part| {
                 let part = self.holds_of(part);
                 holds.params |= part.params;
+                holds.vars |= part.vars;
+                holds.closures |= part.closures;
                 holds.error |= part.error;
                 holds.origins |= part.origins;
             });
@@ -335,6 +363,7 @@ impl Types {
             Arg::Ty(ty) => self.holds[ty.0 as usize],
             Arg::Value(value) => Holds {
                 params: self.value(value).as_constant().is_none(),
+                vars: self.value(value).has_var(),
                 ..Holds::default()
             },
             Arg::Origin(origin) => Holds {
@@ -343,7 +372,7 @@ impl Types {
                     .iter()
                     .any(|part| matches!(part, OriginPart::Generic(_))),
                 origins: origin != self.erased,
-                error: false,
+                ..Holds::default()
             },
         }
     }
@@ -381,6 +410,17 @@ impl Types {
     /// Whether a parameter known at compile time is in `arg`.
     pub fn has_params(&self, arg: Arg) -> bool {
         self.holds_of(arg).params
+    }
+
+    /// Whether a type or value not known yet is in `arg`.
+    pub fn has_vars(&self, arg: Arg) -> bool {
+        self.holds_of(arg).vars
+    }
+
+    /// Whether a closure type is in `arg`, whose traits are known only once
+    /// its captures are.
+    pub fn has_closures(&self, arg: Arg) -> bool {
+        self.holds_of(arg).closures
     }
 
     #[inline]
@@ -472,6 +512,7 @@ impl Types {
             | TyKind::Size { .. }
             | TyKind::Float { .. }
             | TyKind::Param(_)
+            | TyKind::Var { .. }
             | TyKind::Error(_) => {}
             TyKind::Ref { mutable: _, origin, to } => {
                 f(Arg::Origin(origin));
@@ -480,8 +521,7 @@ impl Types {
             TyKind::Raw { mutable: _, to: part }
             | TyKind::Optional(part)
             | TyKind::Slice(part)
-            | TyKind::View { of: part, fields: _ }
-            | TyKind::Enum { backing: part, variants: _ } => f(Arg::Ty(part)),
+            | TyKind::View { of: part, fields: _ } => f(Arg::Ty(part)),
             TyKind::Array(elem, len) | TyKind::Simd(elem, len) => {
                 f(Arg::Ty(elem));
                 f(Arg::Value(len));
@@ -490,7 +530,10 @@ impl Types {
                 self.list(params).iter().for_each(|&ty| f(Arg::Ty(ty)));
                 f(Arg::Ty(ret));
             }
-            TyKind::Named { def: _, args } | TyKind::Opaque { args, .. } | TyKind::Call { def: _, args } => {
+            TyKind::Named { def: _, args }
+            | TyKind::Opaque { args, .. }
+            | TyKind::Call { def: _, args }
+            | TyKind::Closure { id: _, args } => {
                 self.list(args).iter().for_each(|&arg| f(arg));
             }
             TyKind::Record { union: _, fields } => self.list(fields).iter().for_each(|&(_, ty)| f(Arg::Ty(ty))),
@@ -598,6 +641,7 @@ pub fn fold_kind(fold: &mut impl Fold, kind: TyKind) -> TyKind {
         | TyKind::Size { .. }
         | TyKind::Float { .. }
         | TyKind::Param(_)
+        | TyKind::Var { .. }
         | TyKind::Error(_) => kind,
         TyKind::Ref { mutable, origin, to } => TyKind::Ref {
             mutable,
@@ -625,7 +669,6 @@ pub fn fold_kind(fold: &mut impl Fold, kind: TyKind) -> TyKind {
             union,
             fields: fold_list(fold, fields, |fold, (field, ty)| (field, fold.fold_ty(ty))),
         },
-        TyKind::Enum { backing, variants } => TyKind::Enum { backing: fold.fold_ty(backing), variants },
         TyKind::Any { traits, origin } => TyKind::Any {
             traits: fold_traits(fold, traits),
             origin: fold.fold_origin(origin),
@@ -640,6 +683,10 @@ pub fn fold_kind(fold: &mut impl Fold, kind: TyKind) -> TyKind {
         TyKind::Opaque { def, index, args } => TyKind::Opaque {
             def,
             index,
+            args: fold_list(fold, args, |fold, arg| fold.fold_arg(arg)),
+        },
+        TyKind::Closure { id, args } => TyKind::Closure {
+            id,
             args: fold_list(fold, args, |fold, arg| fold.fold_arg(arg)),
         },
         TyKind::Call { def, args } => TyKind::Call {

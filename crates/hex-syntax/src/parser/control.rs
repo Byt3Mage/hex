@@ -18,12 +18,27 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// condition = [ 'mut' ] pattern ':=' expr_ns | expr_ns .
+    /// condition = cond_part { ',' cond_part } .
     /// ```
-    /// It is a binding condition when it starts with `mut`, which starts no
+    pub(super) fn condition(&mut self) -> List<Cond> {
+        let at = self.ast.begin::<Cond>();
+        loop {
+            let part = self.cond_part();
+            self.ast.push(part);
+            if !self.advance_if(tt![,]) || self.at(tt!['{']) {
+                break;
+            }
+        }
+        self.ast.finish(at)
+    }
+
+    /// ```text
+    /// cond_part = [ 'mut' ] pattern ':=' expr_ns | expr_ns .
+    /// ```
+    /// It is a binding when it starts with `mut`, which starts no
     /// expression, or when the pattern read from its start is followed by
     /// `:=` (spec 3.5.12).
-    pub(super) fn condition(&mut self) -> Cond {
+    fn cond_part(&mut self) -> Cond {
         let mutable = self.advance_if(tt![mut]);
         let pat = match mutable {
             true => Some(self.mut_pattern()),
@@ -75,7 +90,9 @@ impl Parser<'_> {
             while !self.at(tt!['}']) && !self.at(tt![eof]) {
                 let before = self.pos;
                 let arm_start = self.start();
+                self.arm_pattern = true;
                 let pat = self.pattern();
+                self.arm_pattern = false;
                 let guard = if self.advance_if(tt![if]) { Some(self.expr()) } else { None };
                 self.expect(tt![=>]);
                 // A block-like body ends at its closing brace, as a statement

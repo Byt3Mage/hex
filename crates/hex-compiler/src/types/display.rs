@@ -6,7 +6,7 @@ use std::fmt::Write;
 use hex_syntax::list::List;
 
 use super::{
-    ty::{Arg, Bounds, Field, FnMarks, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind},
+    ty::{Arg, Bounds, Field, FnMarks, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind, ValueId, VarClass},
     values,
 };
 use crate::{
@@ -22,6 +22,10 @@ impl Db {
         let mut out = String::new();
         self.write_ty(&mut out, ty);
         out
+    }
+
+    pub fn show_value(&self, value: ValueId) -> String {
+        values::show(self, self.types.value(value))
     }
 
     pub fn show_trait(&self, trait_ref: TraitRef) -> String {
@@ -133,18 +137,12 @@ impl Db {
                 self.write_all(out, self.types.list(fields), |out, &(name, ty)| {
                     if let Field::Named(name) = name {
                         out.push_str(self.text(name));
+                        if union && (self.types.kind(ty) == TyKind::Void) {
+                            return;
+                        }
                         out.push_str(": ");
                     }
                     self.write_ty(out, ty);
-                });
-                out.push_str(" }");
-            }
-            TyKind::Enum { backing, variants } => {
-                out.push_str("enum(");
-                self.write_ty(out, backing);
-                out.push_str(") { ");
-                self.write_all(out, self.types.list(variants), |out, &(name, value)| {
-                    write_to(out, format_args!("{} = {value}", self.text(name)));
                 });
                 out.push_str(" }");
             }
@@ -169,11 +167,14 @@ impl Db {
                 self.write_args(out, args);
             }
             TyKind::Opaque { def, .. } => {
-                write_to(
-                    out,
-                    format_args!("the `some(...)` that `{}` returns", self.name_of(def)),
-                );
+                write_to(out, format_args!("some(...) from {}", self.name_of(def)));
             }
+            TyKind::Closure { .. } => out.push_str("<closure>"),
+            TyKind::Var { class, .. } => out.push_str(match class {
+                VarClass::Any => "_",
+                VarClass::Int => "<integer>",
+                VarClass::Float => "<float>",
+            }),
             TyKind::Error(_) => out.push_str("<error>"),
         }
     }

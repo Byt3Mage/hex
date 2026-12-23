@@ -149,6 +149,9 @@ macro_rules! tt {
     (*) => {
         $crate::token::TokenKind::Star
     };
+    (**) => {
+        $crate::token::TokenKind::StarStar
+    };
     (/) => {
         $crate::token::TokenKind::Slash
     };
@@ -356,9 +359,6 @@ macro_rules! tt {
     (super) => {
         $crate::token::TokenKind::Super
     };
-    (raw) => {
-        $crate::token::TokenKind::Raw
-    };
     (return) => {
         $crate::token::TokenKind::Return
     };
@@ -464,7 +464,6 @@ pub enum TokenKind {
     Package,
     Super,
     Unsafe,
-    Raw,
     Static,
     Try,
     Catch,
@@ -523,6 +522,7 @@ pub enum TokenKind {
     PlusPlus,
     Minus,
     Star,
+    StarStar,
     Slash,
     Percent,
     Amp,
@@ -611,7 +611,6 @@ impl TokenKind {
                 | tt![package]
                 | tt![super]
                 | tt![unsafe]
-                | tt![raw]
                 | tt![static]
                 | tt![try]
                 | tt![catch]
@@ -673,7 +672,6 @@ impl TokenKind {
             tt![package] => "`package`",
             tt![super] => "`super`",
             tt![unsafe] => "`unsafe`",
-            tt![raw] => "`raw`",
             tt![static] => "`static`",
             tt![try] => "`try`",
             tt![catch] => "`catch`",
@@ -719,6 +717,7 @@ impl TokenKind {
             tt![++] => "`++`",
             tt![-] => "`-`",
             tt![*] => "`*`",
+            tt![**] => "`**`",
             tt![/] => "`/`",
             tt![%] => "`%`",
             tt![&] => "`&`",
@@ -805,7 +804,6 @@ pub fn keyword(text: &str) -> Option<TokenKind> {
         "package" => tt![package],
         "super" => tt![super],
         "unsafe" => tt![unsafe],
-        "raw" => tt![raw],
         "static" => tt![static],
         "try" => tt![try],
         "catch" => tt![catch],
@@ -840,6 +838,21 @@ impl Token {
             span: Span::new(self.span.start, mid),
         };
         let second = Token { kind: tt![&], span: Span::new(mid, self.span.end) };
+        Some((first, second))
+    }
+
+    /// Splits the first `*` off a `**`, which is two of them where an
+    /// expression starts. Returns `None` for any other token.
+    pub fn split_first_star(self) -> Option<(Token, Token)> {
+        if self.kind != tt![**] {
+            return None;
+        }
+        let mid = self.span.start + 1;
+        let first = Token {
+            kind: tt![*],
+            span: Span::new(self.span.start, mid),
+        };
+        let second = Token { kind: tt![*], span: Span::new(mid, self.span.end) };
         Some((first, second))
     }
 
@@ -913,7 +926,6 @@ mod tests {
         ("package", tt![package]),
         ("super", tt![super]),
         ("unsafe", tt![unsafe]),
-        ("raw", tt![raw]),
         ("static", tt![static]),
         ("try", tt![try]),
         ("catch", tt![catch]),

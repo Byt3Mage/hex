@@ -12,6 +12,7 @@
 use hex_syntax::{ast::ItemKind, fx::HashMap, list::List, stack, symbol::Symbol};
 
 use super::{
+    closures,
     impls::{self, Head},
     items::{ConstKind, Fact, ParamKind},
     kinds,
@@ -108,6 +109,46 @@ pub(crate) struct Solver {
     /// Too many questions were open, so every open one is given up.
     gave_up: bool,
     known: HashMap<Goal, Answer>,
+    /// What is found while a body is checked.
+    body: InBody,
+    /// Set when an answer took a closure to be called in the way that was
+    /// asked, since its captures are not known yet.
+    pub guessed: bool,
+}
+
+/// A question of `project`: the type, the arguments of the trait, the item,
+/// and the item's arguments.
+type Projection = (TyId, List<Arg>, DefId, List<Arg>);
+
+/// The answers to questions asked in one body that name its parameters, a
+/// closure in it, or an unknown type. They hold until more is known of a
+/// closure.
+#[derive(Default)]
+struct InBody {
+    env: Env,
+    /// With whether each is `guessed`.
+    answers: HashMap<Goal, (Answer, bool)>,
+    projected: HashMap<Projection, (Option<TyId>, bool)>,
+}
+
+impl Solver {
+    /// Keeps the answers to what is asked in the body of `env` from here on,
+    /// and gives the body it did so for before.
+    pub fn enter_body(&mut self, env: Env) -> Env {
+        let before = self.body.env;
+        self.body = InBody { env, ..InBody::default() };
+        before
+    }
+
+    /// Forgets the answers kept for a body, when more is known of a closure.
+    pub fn forget(&mut self) {
+        self.enter_body(self.body.env);
+    }
+
+    /// Whether the answers to what is asked in `env` are kept.
+    fn keeps(&self, env: Env) -> bool {
+        env.is_some() && (env == self.body.env)
+    }
 }
 
 /// Whether `ty` implements `def` with arguments that fit `args`.
@@ -116,6 +157,12 @@ pub fn solve(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> An
     let erased: Vec<Arg> = erased.into_iter().map(|arg| db.types.erase_arg(arg)).collect();
     let goal = (def, db.types.list_of(&erased), db.types.erase(ty));
     if let Some(&answer) = db.solver.known.get(&goal) {
+        return answer;
+    }
+    if db.solver.keeps(env)
+        && let Some(&(answer, guessed)) = db.solver.body.answers.get(&goal)
+    {
+        db.solver.guessed |= guessed;
         return answer;
     }
     let assume = |db: &mut Db, from: usize| {
@@ -138,15 +185,23 @@ pub fn solve(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> An
         return Answer::Unknown;
     }
     let outer = db.solver.assumed.take();
+    let guessed = std::mem::take(&mut db.solver.guessed);
     db.solver.open.push(goal);
     let answer = stack::deep(|| solve_ways(db, env, def, args, ty));
     db.solver.open.pop();
     // An answer that assumed one still open holds only while that one does.
     db.solver.assumed = db.solver.assumed.filter(|&from| from < index);
-    let concrete = !db.types.has_params(Arg::Ty(ty)) && !erased.iter().any(|&arg| db.types.has_params(arg));
-    if db.solver.assumed.is_none() && concrete && db.impls.is_some() {
-        db.solver.known.insert(goal, answer);
+    let is_open = |arg| db.types.has_params(arg) || db.types.has_vars(arg) || db.types.has_closures(arg);
+    let concrete = !is_open(Arg::Ty(ty)) && !erased.iter().any(|&arg| is_open(arg));
+    if db.solver.assumed.is_none() && db.impls.is_some() {
+        if concrete {
+            db.solver.known.insert(goal, answer);
+        } else if db.solver.keeps(env) {
+            let guessed = db.solver.guessed;
+            db.solver.body.answers.insert(goal, (answer, guessed));
+        }
     }
+    db.solver.guessed |= guessed;
     if let Some(outer) = outer {
         assume(db, outer);
     }
@@ -155,7 +210,9 @@ pub fn solve(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> An
 
 fn solve_ways(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> Answer {
     match db.types.kind(ty) {
-        TyKind::Error(_) => return Answer::Unknown,
+        TyKind::Error(_) | TyKind::Var { .. } => return Answer::Unknown,
+        // The impl that says what it is is not known yet.
+        TyKind::Assoc { of, .. } if !stands_for_itself(&db.types, of) => return Answer::Unknown,
         TyKind::Any { traits, .. } => {
             // One it cannot dispatch may have an impl for every `any(...)`.
             if let Some(found) = from_bounds(db, env, traits, def, args, ty)
@@ -180,6 +237,15 @@ fn solve_ways(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> A
         return answer;
     }
     from_impls(db, env, def, args, ty)
+}
+
+/// Whether only bounds tell of `ty`, and so of its associated types.
+pub fn stands_for_itself(types: &Types, ty: TyId) -> bool {
+    match types.kind(ty) {
+        TyKind::Param(_) | TyKind::Opaque { .. } | TyKind::Call { .. } | TyKind::Any { .. } => true,
+        TyKind::Assoc { of, .. } => stands_for_itself(types, of),
+        _ => false,
+    }
 }
 
 /// Whether `ty` satisfies every one of `bounds`, but for what it outlives,
@@ -225,10 +291,13 @@ pub fn satisfies(db: &mut Db, env: Env, goal: TraitRef, ty: TyId) -> Option<bool
 
 /// Whether the methods of `found`, how `ty` implements the trait of `goal`,
 /// are `notrap` (spec 13.4.2).
-fn calls_notrap(db: &mut Db, env: Env, goal: TraitRef, found: Found, ty: TyId) -> bool {
+pub fn calls_notrap(db: &mut Db, env: Env, goal: TraitRef, found: Found, ty: TyId) -> bool {
     match (found.source, db.types.kind(ty)) {
         (Source::Builtin, TyKind::Fn { marks, .. }) => marks.notrap,
         (Source::Builtin, _) => true,
+        // What a derived function does is worked out for each type (spec
+        // 13.4.7), when its body is.
+        (Source::Impl { def, .. }, _) if db.derived.contains_key(&def) => true,
         (Source::Impl { def, .. }, _) => {
             let members = db.members(def);
             members
@@ -403,8 +472,7 @@ pub fn bounds_of(db: &mut Db, env: Env, ty: TyId) -> Option<Bounds> {
 fn facts(db: &mut Db, env: Env) -> Vec<Fact> {
     let mut out = Vec::new();
     let Some(def) = env else { return out };
-    let parent = db.def(def).parent;
-    let parent = parent.filter(|&parent| matches!(db.def(parent).kind, DefKind::Trait | DefKind::Impl));
+    let parent = db.impl_or_trait(def);
     for def in [Some(def), parent].into_iter().flatten() {
         if !db.generics.running(def) {
             out.extend_from_slice(&db.generics(def).facts);
@@ -477,10 +545,21 @@ fn from_bounds(
 // -------------------------------------------------------------------------
 // The table and the impls
 
+/// Works out the fields of a declared type, which a row of the table may ask
+/// for (`values::is_plain_tag`).
+pub fn know_fields(db: &mut Db, kind: TyKind) {
+    if let TyKind::Named { def, .. } = kind
+        && !db.fields.running(def)
+    {
+        db.fields(def);
+    }
+}
+
 fn from_table(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> Option<Answer> {
-    let name = db.core_name(def)?;
+    db.core_name(def)?;
     let kind = db.types.kind(ty);
-    match table::row(name, db, kind)? {
+    know_fields(db, kind);
+    match table::row(db.core_name(def)?, db, kind)? {
         Row::Plain => Some(Answer::builtin(List::EMPTY)),
         Row::Same => {
             let own = db.types.list_of(&[Arg::Ty(ty)]);
@@ -493,7 +572,7 @@ fn from_table(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> O
             let &[Arg::Ty(amount)] = db.types.list(args) else { return Some(Answer::No) };
             Some(match db.types.kind(amount) {
                 TyKind::Int { .. } | TyKind::Size { .. } => Answer::builtin(args),
-                TyKind::Error(_) => Answer::Unknown,
+                TyKind::Error(_) | TyKind::Var { .. } => Answer::Unknown,
                 _ => Answer::No,
             })
         }
@@ -701,6 +780,30 @@ fn assoc_type_item(db: &mut Db, def: DefId, name: Symbol) -> Option<DefId> {
 /// implementation of its trait with the arguments `trait_args`. `None` while
 /// that is not known.
 pub fn project(db: &mut Db, env: Env, of: TyId, trait_args: List<Arg>, item: DefId, args: List<Arg>) -> Option<TyId> {
+    if !db.solver.keeps(env) {
+        return project_found(db, env, of, trait_args, item, args);
+    }
+    let asked = (of, trait_args, item, args);
+    if let Some(&(found, guessed)) = db.solver.body.projected.get(&asked) {
+        db.solver.guessed |= guessed;
+        return found;
+    }
+    let outer = db.solver.assumed.take();
+    let guessed = std::mem::take(&mut db.solver.guessed);
+    let found = project_found(db, env, of, trait_args, item, args);
+    if db.solver.assumed.is_none() {
+        let guessed = db.solver.guessed;
+        db.solver.body.projected.insert(asked, (found, guessed));
+    }
+    db.solver.guessed |= guessed;
+    db.solver.assumed = match (outer, db.solver.assumed) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    found
+}
+
+fn project_found(db: &mut Db, env: Env, of: TyId, trait_args: List<Arg>, item: DefId, args: List<Arg>) -> Option<TyId> {
     stack::deep(|| {
         let trait_def = db.def(item).parent?;
         // What a `where` says it is, or what a bound fixes it to.
@@ -739,22 +842,41 @@ pub fn project(db: &mut Db, env: Env, of: TyId, trait_args: List<Arg>, item: Def
                 // `Call` has one constant, the result; the operators of a
                 // number give the number's type.
                 TyKind::Fn { ret, .. } => Some(ret),
+                TyKind::Closure { id, args } => Some(closures::signature(db, env, id, args).1),
                 _ => Some(of),
             },
             Source::Impl { def, args: impl_args } => {
-                let name = db.def(item).name?.name;
-                let given = db.member(def, name, DefKind::Const);
-                let kind = db.const_item(given.unwrap_or(item)).kind;
-                let ConstKind::Type { value: Some(value), .. } = kind else { return None };
-                let subst = match given {
-                    Some(given) => Subst::of(def, impl_args).and(given, args),
-                    // The trait's own, written with its `Self`.
-                    None => Subst::of_trait(trait_def, found.args, of).and(item, args),
-                };
+                let (value, subst) = given_type(db, (def, impl_args), (trait_def, found.args), of, (item, args))?;
                 Some(subst.ty(db, env, value))
             }
         }
     })
+}
+
+/// The type that the impl of `trait_ref`'s trait with these arguments gives
+/// for the associated type `item` of the trait, as it is written, and what to
+/// put in place of the parameters in it.
+pub fn given_type(
+    db: &mut Db,
+    (impl_def, impl_args): (DefId, List<Arg>),
+    (trait_def, trait_args): (DefId, List<Arg>),
+    of: TyId,
+    (item, args): (DefId, List<Arg>),
+) -> Option<(TyId, Subst)> {
+    let name = db.def(item).name?.name;
+    let given = db.member(impl_def, name, DefKind::Const);
+    let kind = db.const_item(given.unwrap_or(item)).kind;
+    let ConstKind::Type { value: Some(value), .. } = kind else { return None };
+    let subst = match given {
+        // What a derive block holds is written with the trait's `Self`.
+        Some(given) if db.derived.contains_key(&impl_def) => {
+            Subst::of_trait(trait_def, trait_args, of).and(given, args)
+        }
+        Some(given) => Subst::of(impl_def, impl_args).and(given, args),
+        // So is the trait's own.
+        None => Subst::of_trait(trait_def, trait_args, of).and(item, args),
+    };
+    Some((value, subst))
 }
 
 // -------------------------------------------------------------------------

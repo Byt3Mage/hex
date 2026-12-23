@@ -124,5 +124,5 @@ fn every_sample_of_the_definition_parses() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert_eq!(count, 38, "the definition has 38 samples of Hexlang");
+    assert_eq!(count, 41, "the definition has 41 samples of Hexlang");
 }

@@ -7,7 +7,7 @@ use crate::{db::Db, diagnostics::DiagnosticKind, resolve::PackageId, source::Mem
 
 /// Enough of `core` for the tests, with what the definition gives it.
 const CORE: &str = r#"
-pub trait Copy {}
+pub trait Copy { derive {} }
 pub trait Discard {}
 pub trait Bits {}
 pub trait Int {}
@@ -16,11 +16,11 @@ pub trait Lane {}
 pub unsafe trait Send {}
 pub unsafe trait Sync {}
 pub trait Drop { fn drop(x: Self); }
-pub trait Clone { fn clone(x: &Self): Self; }
-pub trait Empty { fn empty(): Self; }
-pub trait Eq { fn eq(a: &Self, b: &Self): bool; }
-pub enum Ordering { Less, Equal, Greater }
-pub trait Ord is type(Eq) { fn cmp(a: &Self, b: &Self): Ordering; }
+pub trait Clone { fn clone(x: &Self): Self; derive { fn clone(x: &Self): Self { } } }
+pub trait Default { fn default(): Self; derive { fn default(): Self { } } }
+pub trait Eq { fn eq(a: &Self, b: &Self): bool; derive { fn eq(a: &Self, b: &Self): bool { true } } }
+pub union Ordering { pub less, pub equal, pub greater }
+pub trait Ord is type(Eq) { fn cmp(a: &Self, b: &Self): Ordering; derive { fn cmp(a: &Self, b: &Self): Ordering { .equal } } }
 pub trait Hash { fn hash<H: type(Hasher)>(x: &Self, h: &mut H); }
 pub trait Hasher { fn finish(h: &Self): u64; }
 pub trait Add(Rhs: type(?Discard)) { const Output: type(?Discard); fn add(a: Self, b: Rhs): Self::Output; }
@@ -34,9 +34,8 @@ pub trait CallOnce(Args: type(?Discard)) { const Output: type(?Discard); fn call
 pub trait Call(Args: type(?Discard)) { const Output: type(?Discard); fn call(f: &Self, args: Args): Self::Output; }
 
 impl<T: type(Eq)> Eq for &T { fn eq(a: &Self, b: &Self): bool { true } }
-impl<T: type(Ord)> Ord for &T { fn cmp(a: &Self, b: &Self): Ordering { .Equal } }
+impl<T: type(Ord)> Ord for &T { fn cmp(a: &Self, b: &Self): Ordering { .equal } }
 impl Eq for str { fn eq(a: &str, b: &str): bool { true } }
-impl<T> Empty for ?T { fn empty(): ?T { null } }
 
 pub struct List(T: type(?Discard)) { buf: *mut [T], len: usize }
 impl<T> List(T) { pub fn new(): List(T) { } }
@@ -65,13 +64,15 @@ fn file(text: &str) -> Program {
 }
 
 impl Program {
-    /// Every error, as `message (source text)`.
+    /// Every error but those in bodies, which only stand in here, as `message
+    /// (source text)`.
     fn errors(&mut self) -> Vec<String> {
         self.errors_in(self.app)
     }
 
     fn errors_in(&mut self, package: PackageId) -> Vec<String> {
-        let found = self.db.diagnostics(package);
+        let mut found = self.db.diagnostics(package);
+        found.retain(|error| !matches!(error.kind, DiagnosticKind::Body(_)));
         let text = |error: &crate::diagnostics::Diagnostic| {
             let source = self.db.sources.get(error.file);
             format!("{} ({})", error.kind, &source.text[error.span.range()])
@@ -176,30 +177,29 @@ fn unsized_types() {
 
 // rule: 5.3.2, 5.3.6
 #[test]
-fn enums() {
+fn tags() {
     each(
         "const N: u8 = 7;",
         &[
-            ("enum E { A, B = 5, C }", ""),
-            ("enum(u8) E { A = 255, B }", "`256` is not a value of `u8` (B)"),
-            ("enum(i8) E { A = -129 }", "`-129` is not a value of `i8` (-129)"),
-            ("enum E { A = N, B }", ""),
+            ("union E { a, b = 5, c }", ""),
+            ("union(u8) E { a = 255, b }", "`256` is not a value of `u8` (b)"),
+            ("union(i8) E { a = -129 }", "`-129` is not a value of `i8` (-129)"),
+            ("union E { a = N, b }", ""),
+            ("union E { a = 1, b: u8, c }", ""),
+            ("union E { a = -1 }", "`-1` is not a value of `u32` (-1)"),
             (
-                "enum E { A, B, A }",
-                "there is already a field or variant named `A` (A)",
+                "union E { a, b, a }",
+                "there is already a field or variant named `a` (a)",
             ),
             (
-                "enum E { A = 1, B = 0, C }",
-                "`C` has the value 1, which `A` has already (C)",
+                "union E { a = 1, b = 0, c }",
+                "`c` has the value 1, which `a` has already (c)",
             ),
             (
-                "enum(f32) E { A }",
-                "a plain enum is backed by an integer type, and `f32` is not one (f32)",
+                "union(f32) E { a }",
+                "the tag of a union is an integer, and `f32` is not an integer type (f32)",
             ),
-            (
-                "fn f(x: enum(u2) { A, B, C, D, E }) {}",
-                "`4` is not a value of `u2` (E)",
-            ),
+            ("union(u2) E { a, b, c, d, e: u8 }", "`4` is not a value of `u2` (e)"),
         ],
     );
 }
@@ -262,13 +262,13 @@ fn field_names() {
 // rule: 5.4.1, 5.4.2, 5.4.3, 5.4.4, 5.4.5
 #[test]
 fn values_in_types() {
-    let with = "struct S(N: u8) {}\nstruct Grid(T: type, N: usize) {}\nconst SIZE: usize = 4;\nenum E { A, B }\nstruct M(A: E, B: bool, C: char) {}\n\
+    let with = "struct S(N: u8) {}\nstruct Grid(T: type, N: usize) {}\nconst SIZE: usize = 4;\nunion E { a, b }\nstruct M(A: E, B: bool, C: char) {}\n\
                 trait Same(T: type) {}\nstruct Div(N: usize, D: usize) { x: [u8; N / D] }";
     each(
         with,
         &[
             (
-                "fn f(x: S(255), y: [u8; SIZE * 2], z: M(.A, true, 'x'), w: M(E::B, false, 'y')) {}",
+                "fn f(x: S(255), y: [u8; SIZE * 2], z: M(.a, true, 'x'), w: M(E::b, false, 'y')) {}",
                 "",
             ),
             ("fn f(x: S(300)) {}", "`300` is not a value of `u8` (300)"),
@@ -282,7 +282,7 @@ fn values_in_types() {
             ),
             (
                 "struct B(F: f32) {}",
-                "a parameter cannot have the type `f32`: an argument is a type, an integer, a `bool`, a `char`, or a value of a plain enum (f32)",
+                "a parameter cannot have the type `f32`: an argument is a type, an integer, a `bool`, a `char`, or a value of an all-void union (f32)",
             ),
             (
                 "fn f(x: Grid(f32)) {}",
@@ -407,7 +407,7 @@ fn bounds_of_arguments() {
 #[test]
 fn packed_structs_and_tags() {
     each(
-        "enum(u4) Mode { A }\nstruct(u8) Low { a: Mode, b: u4 }",
+        "union(u4) Mode { a }\nstruct(u8) Low { a: Mode, b: u4 }",
         &[
             (
                 "struct(u16) S { low: Low, on: bool, rest: u7 }\nimpl Copy for S {}",
@@ -419,7 +419,7 @@ fn packed_structs_and_tags() {
             ),
             (
                 "struct(u8) S { a: f32 }",
-                "a field of a packed struct is an integer, a `bool`, a plain enum, or a packed struct, and `f32` is none (a)",
+                "a field of a packed struct is an integer, a `bool`, a declared all-void union, or a packed struct, and `f32` is none (a)",
             ),
             (
                 "struct(i8) S { a: i8 }",
@@ -434,10 +434,7 @@ fn packed_structs_and_tags() {
                 "`Drop` cannot be implemented here: `S` is `Copy` (Drop)",
             ),
             ("union(u1) U { a, b }", ""),
-            (
-                "union(u1) U { a, b, c }",
-                "`u1` is too narrow for the tag of a union of 3 variants (u1)",
-            ),
+            ("union(u1) U { a, b, c }", "`2` is not a value of `u1` (c)"),
         ],
     );
 }
@@ -515,7 +512,7 @@ fn impl_heads() {
         "trait X {}\ntrait Y(T: type) {}\nstruct Two(A: type, B: type) {}\nstruct R(T: type, 'o) { x: &'o T }",
         &[
             (
-                "impl X for u8 {} impl X for any {} impl X for enum(u8) { A } {}",
+                "impl X for u8 {} impl X for any {} ",
                 "the compiler already implements `X` for `any` (X)",
             ),
             (
@@ -952,10 +949,10 @@ fn trait_objects_and_opaque_types() {
 // rule: 6.5, 10.17.9, 10.24.1
 #[test]
 fn what_the_compiler_implements() {
-    let with = "struct Pad { a: u8, b: u32 }\nstruct Full { a: u16, b: [u8; 2], c: u32 }\nstruct Ptr { p: *u8 }\nenum E { A }\n\
+    let with = "struct Pad { a: u8, b: u32 }\nstruct Full { a: u16, b: [u8; 2], c: u32 }\nstruct Ptr { p: *u8 }\nunion E { a }\n\
                 struct Tree { kids: List(Tree) }\nstruct Has(T: type(?Discard), K: type) {}\n\
                 struct IsBits(T: type(Bits)) {}\nstruct IsSend(T: type(Send)) {}\nstruct IsAdd(T: type(Add(T, Output = T))) {}\nstruct IsShl(T: type(Shl(u8))) {}\n\
-                struct IsCall(T: type(fn(u8): bool)) {}\nstruct IsSafe(T: type(notrap fn(u8): bool)) {}\nstruct IsFrom(T: type, S: type(From(T))) {}\nstruct IsEmpty(T: type(Empty)) {}";
+                struct IsCall(T: type(fn(u8): bool)) {}\nstruct IsSafe(T: type(notrap fn(u8): bool)) {}\nstruct IsFrom(T: type, S: type(From(T))) {}\nstruct IsDefault(T: type(Default)) {}";
     let no = |ty: &str, bound: &str, of: &str| {
         format!("`{ty}` does not implement `{bound}`, which the parameter `T` of `{of}` asks for ({of}({ty}))")
     };
@@ -1007,10 +1004,10 @@ fn what_the_compiler_implements() {
                 "`union { b: u8, a: u16 }` does not implement `From(union { a: u8 })`, which the parameter `S` of `IsFrom` asks for \
           (IsFrom(union { a: u8 }, union { b: u8, a: u16 }))",
             ),
-            ("fn f(a: IsEmpty(struct { ?u8, ?bool })) {}", ""),
+            ("fn f(a: IsDefault(struct { ?u8, bool })) {}", ""),
             (
-                "fn f(a: IsEmpty(struct { ?u8, bool })) {}",
-                &no("struct { ?u8, bool }", "Empty", "IsEmpty"),
+                "fn f(a: IsDefault(struct { ?u8, *u8 })) {}",
+                &no("struct { ?u8, *u8 }", "Default", "IsDefault"),
             ),
         ],
     );
@@ -1020,7 +1017,7 @@ fn what_the_compiler_implements() {
 #[test]
 fn traits_of_types_with_no_declaration() {
     let with = "struct Eqs(T: type(Eq, Ord, Hash)) {}\nstruct Clones(T: type(Clone)) {}\nstruct Copies(T: type(Copy)) {}\n\
-                struct Empties(T: type(Empty)) {}\nstruct Threads(T: type(Send, Sync)) {}\nstruct Plain {}\n\
+                struct Defaults(T: type(Default)) {}\nstruct Threads(T: type(Send, Sync)) {}\nstruct Plain {}\n\
                 struct Dup { x: List(u8) }\nimpl Clone for Dup { fn clone(d: &Self): Self { } }";
     let no = |ty: &str, bound: &str, of: &str| {
         format!("`{ty}` does not implement `{bound}`, which the parameter `T` of `{of}` asks for ({of}({ty}))")
@@ -1033,7 +1030,7 @@ fn traits_of_types_with_no_declaration() {
         "?struct { u8, ?bool }",
         "[struct { a: u8 }; 4]",
         "union { a: u8, b, c: struct { u8, never } }",
-        "enum(u8) { A, B }",
+        "union { a, b }",
         "void",
         "never",
         "?void",
@@ -1053,20 +1050,26 @@ fn traits_of_types_with_no_declaration() {
     for ty in clones {
         cases.push((format!("fn f(a: Clones({ty})) {{}}"), String::new()));
     }
-    for ty in ["void", "struct { void, ?u8 }", "struct { x: ?u8, y: ?bool }"] {
-        cases.push((format!("fn f(a: Empties({ty})) {{}}"), String::new()));
+    for ty in [
+        "void",
+        "struct { void, ?u8 }",
+        "struct { x: u8, y: ?Plain }",
+        "[f32; 4]",
+        "char",
+    ] {
+        cases.push((format!("fn f(a: Defaults({ty})) {{}}"), String::new()));
     }
     let lacking = [
         ("struct { Plain, u8 }", "Eq", "Eqs"),
-        ("union { a: Plain, b: void }", "Eq", "Eqs"),
-        ("union { a: Plain, b: void }", "Clone", "Clones"),
+        ("union { a: Plain, b }", "Eq", "Eqs"),
+        ("union { a: Plain, b }", "Clone", "Clones"),
         ("&mut 'static u8", "Clone", "Clones"),
         ("struct { &mut 'static u8 }", "Clone", "Clones"),
-        ("union { a: Dup, b: void }", "Copy", "Copies"),
+        ("union { a: Dup, b }", "Copy", "Copies"),
         ("?Dup", "Copy", "Copies"),
-        ("union { a: void }", "Empty", "Empties"),
-        ("enum(u8) { A = 0 }", "Empty", "Empties"),
-        ("never", "Empty", "Empties"),
+        ("union { a, b }", "Default", "Defaults"),
+        ("[Plain; 2]", "Default", "Defaults"),
+        ("never", "Default", "Defaults"),
         ("union { a: *u8 }", "Send", "Threads"),
     ];
     for (ty, bound, of) in lacking {
@@ -1083,6 +1086,78 @@ fn traits_of_types_with_no_declaration() {
     each(with, &cases);
 }
 
+// rule: 5.3.2, 6.7.1, 6.7.2, 6.7.4, 6.7.6
+#[test]
+fn derives() {
+    let with = "struct Clones(T: type(Clone)) {}\nstruct Copies(T: type(Copy)) {}\nstruct Defaults(T: type(Default)) {}\n\
+                struct Eqs(T: type(Eq)) {}\nstruct Plain {}\ntrait Named { fn name(x: &Self): &str; derive { fn name(x: &Self): &str { \"\" } } }\n\
+                trait Bare { fn m(x: &Self); }\ntrait Of(T: type) { fn m(x: &T); }\nunsafe trait Sure {}";
+    each(
+        with,
+        &[
+            (
+                "#[derive(Copy, Clone)] struct P { x: u8 } fn f(a: Copies(P), b: Clones(P)) {}",
+                "",
+            ),
+            ("#[derive(Default)] union U { a, b: u8 } fn f(a: Defaults(U)) {}", ""),
+            ("#[derive(Named)] struct P {} fn f(p: &P): &str { p.name() }", ""),
+            (
+                "#[derive(Clone)] struct W(T: type) { x: T } fn f(a: Clones(W(u8))) {}",
+                "",
+            ),
+            (
+                "#[derive(Clone)] struct W(T: type) { x: T } fn f(a: Clones(W(Plain))) {}",
+                "`W(Plain)` does not implement `Clone`, which the parameter `T` of `Clones` asks for (Clones(W(Plain)))",
+            ),
+            (
+                "#[derive(Clone)] struct W(T: type, N: usize, 'o) { x: &'o T, y: [u8; N] } fn f(a: Clones(W(u8, 2, 'static))) {}",
+                "",
+            ),
+            ("#[derive(Copy, Clone, Eq)] union C { a, b } fn f(a: Eqs(C)) {}", ""),
+            (
+                "#[derive(Ord)] struct P { x: u8 }",
+                "`P` must also implement `Eq`, which `Ord` requires (Ord)",
+            ),
+            (
+                "#[derive(Copy)] struct P { x: Box(u8) }",
+                "`P` cannot be `Copy`: its field `x` is `Box(u8)`, which is not (Copy)",
+            ),
+            (
+                "#[derive(Clone)] struct P { x: u8 }\nimpl Clone for P { fn clone(x: &P): P { } }",
+                "this conflicts with another impl of `Clone` for `P` (Clone)",
+            ),
+            (
+                "#[derive(Bare)] struct P {}",
+                "`Bare` has no `derive` block, so it is implemented by an `impl` (Bare)",
+            ),
+            ("#[derive(Plain)] struct P {}", "`Plain` is not a trait (Plain)"),
+            ("#[derive(Nope)] struct P {}", "cannot find `Nope` in this scope (Nope)"),
+            (
+                "#[derive(Clone)] fn f() {}",
+                "only a declared struct or union derives a trait (derive(Clone))",
+            ),
+            (
+                "#[derive(\"x\")] struct P {}",
+                "`derive` lists the names of traits (derive(\"x\"))",
+            ),
+            (
+                "trait T(A: type) { derive {} }",
+                "a trait with parameters cannot be derived, since `#[derive]` gives no arguments (T)",
+            ),
+            (
+                "unsafe trait T { derive {} }",
+                "an unsafe trait cannot be derived: an impl of it is a promise, written `unsafe impl` (T)",
+            ),
+            ("trait T { fn a(); fn b() {} derive {} }", "`T` also requires `a` (T)"),
+            (
+                "trait T { fn a(x: u8); derive { fn a(x: u16) {} } }",
+                "`a` differs from the one in `T`: parameter 1 is `u16`, and `u8` in the trait (a)",
+            ),
+            ("trait T { derive { fn a() {} } }", "`T` has no function `a` (a)"),
+        ],
+    );
+}
+
 /// What the compiler implements, `core` cannot (spec 6.2.4).
 // rule: 6.2.4, 6.5.11
 #[test]
@@ -1092,6 +1167,7 @@ fn an_impl_of_core_conflicts_with_the_compiler() {
     let found: Vec<String> = db
         .diagnostics(Db::CORE)
         .iter()
+        .filter(|error| !matches!(error.kind, DiagnosticKind::Body(_)))
         .map(|error| error.kind.to_string())
         .collect();
     assert_eq!(found, ["the compiler already implements `Clone` for `?T`"]);

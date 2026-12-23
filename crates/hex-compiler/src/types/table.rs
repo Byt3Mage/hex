@@ -10,17 +10,19 @@
 //! Add the trait's name in `core`, what its argument is, and a test for the
 //! types that have it. An impl written for one of them is then an error.
 
-use super::ty::TyKind;
-use crate::{db::Db, resolve::DefKind};
+use super::{ty::TyKind, values};
+use crate::db::Db;
 
 /// How the types of a row implement its trait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
     /// The trait has no parameters.
     Plain,
-    /// The trait's argument is the type itself, and so is its `Output`.
+    /// The trait's argument is the type itself, and so is its `Output` if it
+    /// has one.
     Same,
-    /// The trait's argument is any integer type. Its `Output` is the type.
+    /// The trait's argument is any integer type. Its `Output`, if it has one,
+    /// is the type.
     AnyInt,
     /// A type implements the trait when each type in it does.
     Parts,
@@ -58,13 +60,14 @@ fn is_lane(db: &Db, kind: TyKind) -> bool {
 fn is_scalar(db: &Db, kind: TyKind) -> bool {
     is_number(db, kind)
         || matches!(kind, TyKind::Bool | TyKind::Char | TyKind::Void | TyKind::Never)
-        || is_enum(db, kind)
+        || is_tag(db, kind)
 }
 
-fn is_enum(db: &Db, kind: TyKind) -> bool {
+/// A declared union that is only its tag, and so is compared, hashed, and
+/// copied as one (spec 5.3.2). An anonymous one has these by its parts.
+fn is_tag(db: &Db, kind: TyKind) -> bool {
     match kind {
-        TyKind::Enum { .. } => true,
-        TyKind::Named { def, .. } => db.def(def).kind == DefKind::Enum,
+        TyKind::Named { def, .. } => values::is_plain_tag(db, def),
         _ => false,
     }
 }
@@ -73,13 +76,13 @@ fn is_raw(_: &Db, kind: TyKind) -> bool {
     matches!(kind, TyKind::Raw { .. })
 }
 
-fn is_void(_: &Db, kind: TyKind) -> bool {
-    kind == TyKind::Void
+/// The types with a default whatever they are made of (spec 6.5.6).
+fn has_plain_default(db: &Db, kind: TyKind) -> bool {
+    is_number(db, kind) || matches!(kind, TyKind::Bool | TyKind::Char | TyKind::Void | TyKind::Optional(_))
 }
 
-/// An anonymous struct, a tuple included.
-fn is_struct(_: &Db, kind: TyKind) -> bool {
-    matches!(kind, TyKind::Record { union: false, .. })
+fn is_defaulted_by_parts(_: &Db, kind: TyKind) -> bool {
+    matches!(kind, TyKind::Array(..) | TyKind::Record { union: false, .. })
 }
 
 fn is_compared_by_parts(db: &Db, kind: TyKind) -> bool {
@@ -113,13 +116,23 @@ const ROWS: &[(&str, Row, Test)] = &[
     ("Hash",   Row::Parts,  is_compared_by_parts),
     ("Clone",  Row::Plain,  is_cloned_whole),
     ("Clone",  Row::Parts,  is_cloned_by_parts),
-    ("Empty",  Row::Plain,  is_void),
-    ("Empty",  Row::Parts,  is_struct),
+    ("Default", Row::Plain, has_plain_default),
+    ("Default", Row::Parts, is_defaulted_by_parts),
     ("Add",    Row::Same,   is_number),
     ("Sub",    Row::Same,   is_number),
     ("Mul",    Row::Same,   is_number),
     ("Div",    Row::Same,   is_number),
     ("Rem",    Row::Same,   is_number),
+    ("AddAssign",    Row::Same,   is_number),
+    ("SubAssign",    Row::Same,   is_number),
+    ("MulAssign",    Row::Same,   is_number),
+    ("DivAssign",    Row::Same,   is_number),
+    ("RemAssign",    Row::Same,   is_number),
+    ("BitAndAssign", Row::Same,   is_int_or_bool),
+    ("BitOrAssign",  Row::Same,   is_int_or_bool),
+    ("BitXorAssign", Row::Same,   is_int_or_bool),
+    ("ShlAssign",    Row::AnyInt, is_int),
+    ("ShrAssign",    Row::AnyInt, is_int),
     ("Neg",    Row::Plain,  is_signed),
     ("BitAnd", Row::Same,   is_int_or_bool),
     ("BitOr",  Row::Same,   is_int_or_bool),

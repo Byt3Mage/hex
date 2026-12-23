@@ -6,7 +6,9 @@
 use super::{
     ParseErrorKind, Parser, Restrictions,
     dispatch::{self, Table},
-    format, ops,
+    format,
+    items::Fields,
+    ops,
 };
 use crate::{ast::*, lexer::LitValue, span::Span, tt};
 
@@ -65,7 +67,7 @@ impl Parser<'_> {
     /// Whether the current token can follow a whole expression but never
     /// starts one: what makes `f<args>` before it explicit arguments of a
     /// value. A `.`, `&`, `[`, `-` or literal could start the operand of a
-    /// comparison (`.Red`, `&x`, `[1]`), so none of them is here.
+    /// comparison (`.red`, `&x`, `[1]`), so none of them is here.
     fn ends_value(&self) -> bool {
         matches!(
             self.peek(),
@@ -286,12 +288,19 @@ impl Parser<'_> {
 
     /// ```text
     /// lit_body   = '{' [ field_init { ',' field_init } ] '}' .
-    /// field_init = IDENT ':' expr | [ '...' ] expr .
+    /// field_init = IDENT ':' expr | '...' [ expr ] | expr .
     /// ```
     pub(super) fn lit_body(&mut self) -> List<FieldInit> {
         self.advance();
         self.comma_list(tt!['}'], |p| {
-            if p.at(tt![ident]) && (p.nth(1) == tt![:]) {
+            if p.at(tt![...]) && matches!(p.nth(1), tt!['}'] | tt![,]) {
+                let span = p.advance().span;
+                let last = p.at(tt!['}']) || (p.nth(1) == tt!['}']);
+                if !last {
+                    p.error(ParseErrorKind::DefaultNotLast, span);
+                }
+                FieldInit::Default(span)
+            } else if p.at(tt![ident]) && (p.nth(1) == tt![:]) {
                 let name = p.ident();
                 p.advance();
                 let value = p.expr();
@@ -302,19 +311,26 @@ impl Parser<'_> {
         })
     }
 
-    /// Consumes a literal token and returns its value, which the lexer
-    /// decoded. The cursor must be on an integer, float, string, character,
+    /// Consumes a literal token and returns its value and the type its suffix
+    /// names, which the lexer decoded. The cursor must be on an integer, float, string, character,
     /// `true`, `false` or `null` token. `None` after an internal error: a
     /// number, string or character token without its value.
-    pub(super) fn literal_value(&mut self) -> Option<(Lit, Span)> {
+    pub(super) fn literal_value(&mut self) -> Option<(Lit, Option<NumberType>, Span)> {
         let token = self.advance();
         let decoded = self.literals.get(&token.span.start);
+        let mut suffix = None;
         let lit = match (token.kind, decoded) {
             (tt![true], _) => Lit::Bool(true),
             (tt![false], _) => Lit::Bool(false),
             (tt![null], _) => Lit::Null,
-            (tt![int_lit], Some(&LitValue::Int(value))) => Lit::Int(value),
-            (tt![float_lit], Some(&LitValue::Float(value))) => Lit::float(value),
+            (tt![int_lit], Some(&LitValue::Int(value, ty))) => {
+                suffix = ty;
+                Lit::Int(value)
+            }
+            (tt![float_lit], Some(&LitValue::Float(value, ty))) => {
+                suffix = ty;
+                Lit::float(value)
+            }
             (tt![str_lit], Some(LitValue::Str(value))) => Lit::Str(self.interner.intern(value)),
             (tt![char_lit], Some(&LitValue::Char(value))) => Lit::Char(value),
             _ => {
@@ -323,7 +339,7 @@ impl Parser<'_> {
                 return None;
             }
         };
-        Some((lit, token.span))
+        Some((lit, suffix, token.span))
     }
 
     /// ```text
@@ -332,20 +348,21 @@ impl Parser<'_> {
     pub(super) fn literal(&mut self) -> ExprId {
         let start = self.start();
         match self.literal_value() {
-            Some((lit, span)) => self.new_expr(ExprKind::Lit(lit), span),
+            Some((lit, None, span)) => self.new_expr(ExprKind::Lit(lit), span),
+            Some((lit, Some(ty), span)) => self.new_expr(ExprKind::Suffixed { lit, ty }, span),
             None => self.new_expr(ExprKind::Error, self.span_from(start)),
         }
     }
 
     /// ```text
     /// primary = literal | IDENT | 'Self' | 'package' | 'super' | '(' expr ')' | block | 'unsafe' block
-    ///         | '[' ']' | '[' expr ';' expr ']' | '[' expr { ',' expr } ']'
+    ///         | '[' ']' | '[' expr ';' expr ']' | '[' expr '**' expr ']' | '[' expr { ',' expr } ']'
     ///         | '.' lit_body | '.' IDENT
     ///         | if_expr | match_expr | loop_expr | closure
     ///         | 'return' [ expr ] | 'break' [ ':' IDENT ] [ expr ] | 'continue' [ ':' IDENT ]
     ///         | BUILTIN '(' args ')'
     ///         | fn_quals 'fn' '(' [ fn_type_param { ',' fn_type_param } ] ')' [ ':' prefix_expr ]
-    ///         | 'struct' field_decls | 'union' field_decls | 'enum' [ '(' type ')' ] variants
+    ///         | 'struct' field_decls | 'union' field_decls
     ///         | 'type' [ '(' args ')' ] .
     /// ```
     /// The first token picks the alternative from `PRIMARY`.
@@ -415,7 +432,7 @@ impl Parser<'_> {
         self.new_expr(ExprKind::Paren(inner), self.span_from(start))
     }
 
-    /// `'[' ']' | '[' expr ';' expr ']' | '[' expr { ',' expr } ']'`.
+    /// `'[' ']' | '[' expr ';' expr ']' | '[' expr '**' expr ']' | '[' expr { ',' expr } ']'`.
     fn array(&mut self, _: Restrictions) -> ExprId {
         let start = self.start();
         self.advance();
@@ -424,6 +441,11 @@ impl Parser<'_> {
         }
         let first = self.expr();
         if self.advance_if(tt![;]) {
+            let len = self.expr();
+            self.expect(tt![']']);
+            return self.new_expr(ExprKind::ArrayType { elem: first, len }, self.span_from(start));
+        }
+        if self.advance_if(tt![**]) {
             let len = self.expr();
             self.expect(tt![']']);
             return self.new_expr(ExprKind::ArrayRepeat { elem: first, len }, self.span_from(start));
@@ -461,7 +483,7 @@ impl Parser<'_> {
     }
 
     /// `'.' lit_body | '.' IDENT`: a struct literal whose type is expected,
-    /// or an enum variant.
+    /// or a void variant of the union expected.
     fn dot(&mut self, _: Restrictions) -> ExprId {
         let start = self.start();
         self.advance();
@@ -470,7 +492,7 @@ impl Parser<'_> {
             return self.new_expr(ExprKind::StructLit { ty: None, fields }, self.span_from(start));
         }
         let name = self.ident();
-        self.new_expr(ExprKind::EnumLit(name), self.span_from(start))
+        self.new_expr(ExprKind::Variant(name), self.span_from(start))
     }
 
     /// `loop_expr` without a label.
@@ -548,7 +570,7 @@ impl Parser<'_> {
     fn struct_type(&mut self, _: Restrictions) -> ExprId {
         let start = self.start();
         self.advance();
-        let fields = self.field_decls(false, true);
+        let fields = self.field_decls(Fields::Struct, true);
         self.new_expr(ExprKind::StructType { fields }, self.span_from(start))
     }
 
@@ -556,17 +578,19 @@ impl Parser<'_> {
     fn union_type(&mut self, _: Restrictions) -> ExprId {
         let start = self.start();
         self.advance();
-        let fields = self.field_decls(true, true);
+        let fields = self.field_decls(Fields::Union, true);
         self.new_expr(ExprKind::UnionType { fields }, self.span_from(start))
     }
 
-    /// `'enum' [ '(' type ')' ] variants`.
+    /// `enum`, which Hexlang does not have: reported, and read as the union
+    /// type it would be.
     fn enum_type(&mut self, _: Restrictions) -> ExprId {
         let start = self.start();
-        self.advance();
-        let backing = self.backing();
-        let variants = self.variants(true);
-        self.new_expr(ExprKind::EnumType { backing, variants }, self.span_from(start))
+        let span = self.advance().span;
+        self.error(ParseErrorKind::NoEnum, span);
+        self.backing();
+        let fields = self.field_decls(Fields::Union, true);
+        self.new_expr(ExprKind::UnionType { fields }, self.span_from(start))
     }
 
     /// `'type' [ '(' args ')' ]`.
@@ -577,8 +601,8 @@ impl Parser<'_> {
         self.new_expr(ExprKind::TypeType { bounds }, self.span_from(start))
     }
 
-    /// A number with a suffix, which only an assembly operand may hold, and
-    /// there only as a field name.
+    /// A number followed by what names no type it can have. Only an assembly
+    /// operand may hold one, as a field name.
     fn suffixed_number(&mut self, _: Restrictions) -> ExprId {
         let span = self.advance().span;
         self.error(ParseErrorKind::NumberSuffix, span);

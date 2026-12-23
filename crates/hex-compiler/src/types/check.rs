@@ -28,8 +28,10 @@ pub(crate) fn check(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
         sized: HashSet::default(),
         db,
     };
-    if kind == DefKind::Module {
-        return check.out;
+    match kind {
+        DefKind::Module => return check.out,
+        DefKind::Derive => return impls::check_derive_block(check.db, def),
+        _ => {}
     }
     let generics = check.db.generics(def);
     check.notes(&generics.notes);
@@ -38,7 +40,7 @@ pub(crate) fn check(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
             let signature = check.db.signature(def);
             check.notes(&signature.notes);
         }
-        DefKind::Struct | DefKind::Union | DefKind::Enum => {
+        DefKind::Struct | DefKind::Union => {
             let fields = check.db.fields(def);
             check.notes(&fields.notes);
             check.fields(kind, &fields);
@@ -58,8 +60,25 @@ pub(crate) fn check(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
             check.notes(&item.notes);
             check.constant(kind, item.kind);
         }
-        DefKind::Module => {}
+        DefKind::Module | DefKind::Derive => {}
     }
+    check.out
+}
+
+/// The errors that lowering part of the body of `def` found, and those in how
+/// the types there are written.
+pub(crate) fn written(db: &mut Db, def: DefId, notes: &Notes) -> Vec<Diagnostic> {
+    if notes.diagnostics.is_empty() && notes.written.is_empty() {
+        return Vec::new();
+    }
+    let mut check = Check {
+        file: db.def(def).file,
+        def,
+        out: Vec::new(),
+        sized: HashSet::default(),
+        db,
+    };
+    check.notes(notes);
     check.out
 }
 
@@ -228,7 +247,7 @@ impl Check<'_> {
             && let Some(backing) = fields.backing
         {
             self.packed(fields, backing);
-        } else if kind != DefKind::Enum {
+        } else {
             self.discarded(fields);
         }
     }

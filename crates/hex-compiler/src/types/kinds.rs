@@ -6,11 +6,12 @@
 use hex_syntax::{fx::HashMap, list::List, stack};
 
 use super::{
+    closures::{self, CallKind},
     impls::Head,
     subst::{Fit, Match},
     traits::{self, Answer, Env, all, from_impls, solve},
     ty::{Arg, Bounds, TyId, TyKind},
-    values::POINTER_BYTES,
+    values::{self, POINTER_BYTES},
 };
 use crate::{
     db::Db,
@@ -57,7 +58,23 @@ pub fn solve_by_rule(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyI
         )),
         "Send" => threads(db, env, def, ty, true),
         "Sync" => threads(db, env, def, ty, false),
-        "Call" | "CallMut" | "CallOnce" => match db.types.kind(ty) {
+        "Clone" => match db.types.kind(ty) {
+            TyKind::Closure { .. } => Some(Answer::from_truth(captured(db, env, def, ty))),
+            _ => None,
+        },
+        name @ ("Call" | "CallMut" | "CallOnce") => match db.types.kind(ty) {
+            TyKind::Closure { id, args: own } => {
+                let asked = CallKind::of_trait(name);
+                let kind = db.closures[id.0 as usize].kind;
+                db.solver.guessed |= kind.is_none() && (asked != CallKind::CallOnce);
+                let (params, _) = closures::signature(db, env, id, own);
+                let own = traits::call_args(db, params);
+                Some(match (Match::new(&mut db.types).args(args, own), kind) {
+                    (Fit::No, _) => Answer::No,
+                    (_, Some(kind)) if kind > asked => Answer::No,
+                    _ => Answer::builtin(own),
+                })
+            }
             TyKind::Fn { params, .. } => {
                 let own = traits::call_args(db, params);
                 Some(match Match::new(&mut db.types).args(args, own) {
@@ -79,6 +96,7 @@ pub fn held_by_value(db: &mut Db, env: Env, ty: TyId) -> Vec<TyId> {
         TyKind::Named { def, args } => traits::field_tys(db, env, def, args),
         TyKind::Optional(of) | TyKind::Array(of, _) | TyKind::Slice(of) | TyKind::Simd(of, _) => vec![of],
         TyKind::View { of, .. } => vec![of],
+        TyKind::Closure { .. } => closures::held(db, env, ty).unwrap_or_default(),
         TyKind::Record { fields, .. } => db.types.list(fields).iter().map(|&(_, ty)| ty).collect(),
         _ => Vec::new(),
     }
@@ -91,10 +109,16 @@ pub fn packed_width(db: &mut Db, ty: TyId) -> Option<u32> {
         TyKind::Bool => Some(1),
         TyKind::Int { bits, .. } => Some(bits.into()),
         TyKind::Size { .. } => Some((POINTER_BYTES * 8) as u32),
-        TyKind::Enum { backing, .. } => packed_width(db, backing),
-        TyKind::Named { def, .. } if db.def(def).kind != DefKind::Union => {
-            let backing = db.fields(def).backing?;
-            packed_width(db, backing)
+        TyKind::Named { def, .. } => {
+            let fields = db.fields(def);
+            match (db.def(def).kind, fields.backing) {
+                (DefKind::Struct, backing) => packed_width(db, backing?),
+                (DefKind::Union, backing) if values::is_plain_tag(db, def) => match backing {
+                    Some(backing) => packed_width(db, backing),
+                    None => Some(values::TAG_BITS),
+                },
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -112,9 +136,17 @@ fn all_held(db: &mut Db, env: Env, def: DefId, ty: TyId) -> Option<bool> {
     all(truths)
 }
 
+/// Whether every capture of the closure type `ty` implements `def` (spec
+/// 10.14.5).
+fn captured(db: &mut Db, env: Env, def: DefId, ty: TyId) -> Option<bool> {
+    closures::held(db, env, ty)?;
+    all_held(db, env, def, ty)
+}
+
 /// Spec 10.3.3. A declared struct or tagged union is left to its impl.
 fn copy(db: &mut Db, env: Env, def: DefId, ty: TyId) -> Option<Answer> {
     let truth = match db.types.kind(ty) {
+        TyKind::Closure { .. } => captured(db, env, def, ty),
         TyKind::Bool
         | TyKind::Char
         | TyKind::Void
@@ -126,7 +158,6 @@ fn copy(db: &mut Db, env: Env, def: DefId, ty: TyId) -> Option<Answer> {
         | TyKind::Float { .. }
         | TyKind::Raw { .. }
         | TyKind::Fn { .. }
-        | TyKind::Enum { .. }
         | TyKind::Simd(..) => Some(true),
         TyKind::Ref { mutable, .. } => Some(!mutable),
         TyKind::Str | TyKind::Any { .. } | TyKind::View { .. } => Some(false),
@@ -137,7 +168,7 @@ fn copy(db: &mut Db, env: Env, def: DefId, ty: TyId) -> Option<Answer> {
             let fields = db.fields(named);
             let is_struct = db.def(named).kind == DefKind::Struct;
             match db.def(named).kind {
-                DefKind::Enum => Some(true),
+                _ if values::is_plain_tag(db, named) => Some(true),
                 _ if is_struct && fields.backing.is_some() => Some(true),
                 _ if fields.raw && !fields.linear => all_held(db, env, def, ty),
                 _ => return None,
@@ -174,6 +205,7 @@ fn discard(db: &mut Db, env: Env, def: DefId, ty: TyId) -> Option<bool> {
         TyKind::Optional(_) | TyKind::Array(..) | TyKind::Slice(_) | TyKind::Record { .. } => {
             all_held(db, env, def, ty)
         }
+        TyKind::Closure { .. } => captured(db, env, def, ty),
         TyKind::Error(_) => None,
         _ => Some(true),
     }
@@ -251,7 +283,7 @@ fn layout_of(db: &mut Db, env: Env, def: DefId, ty: TyId, seen: &mut Layouts) ->
             let known = solve(db, env, def, List::EMPTY, ty).truth()?;
             return Some(known.then_some((0, 0)));
         }
-        TyKind::Error(_) => return None,
+        TyKind::Error(_) | TyKind::Var { .. } => return None,
         _ => return Some(None),
     };
     // Fields are laid out in order, so padding shows as a gap between them.
@@ -293,6 +325,7 @@ fn threads(db: &mut Db, env: Env, def: DefId, ty: TyId, moves: bool) -> Option<A
         TyKind::Optional(_) | TyKind::Array(..) | TyKind::Slice(_) | TyKind::Record { .. } | TyKind::View { .. } => {
             all_held(db, env, def, ty)
         }
+        TyKind::Closure { .. } => captured(db, env, def, ty),
         TyKind::Error(_) => None,
         _ => Some(true),
     };

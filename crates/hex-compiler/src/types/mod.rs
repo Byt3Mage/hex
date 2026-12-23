@@ -14,6 +14,7 @@
 //! - `value`, `values`: the lengths and arguments in types.
 //! - `lower`: from the expression that writes a type to the type.
 //! - `subst`: putting arguments in place of parameters, and matching.
+//! - `closures`: what is known of each closure.
 //! - `traits`: whether a type implements a trait, with the compiler's own
 //!   implementations in `kinds` and `table`.
 //! - `display`: types as they are written, for messages.
@@ -25,13 +26,14 @@
 //! for the interpreter, and is an error until then (`TypeErrorKind::NotYet`).
 
 pub mod check;
+pub mod closures;
 mod display;
 mod errors;
 pub mod impls;
 mod intern;
 pub mod items;
 mod kinds;
-mod lower;
+pub(crate) mod lower;
 pub mod subst;
 mod table;
 #[cfg(test)]

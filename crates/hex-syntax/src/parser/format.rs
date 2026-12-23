@@ -448,10 +448,10 @@ impl<'a> Parser<'a> {
         self.new_expr(ExprKind::StructLit { ty: None, fields }, span)
     }
 
-    /// `.name`, an enum variant typed by where it is used.
+    /// `.name`, a void variant typed by where it is used.
     fn variant(&mut self, name: &str, span: Span) -> ExprId {
         let name = Ident { name: self.interner.intern(name), span };
-        self.new_expr(ExprKind::EnumLit(name), span)
+        self.new_expr(ExprKind::Variant(name), span)
     }
 
     /// `receiver.method(args)`.

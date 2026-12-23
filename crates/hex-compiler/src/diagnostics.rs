@@ -1,4 +1,4 @@
-//! The type every stage reports errors through. Each stage has its own error
+//! The type every stage reports errors and warnings through. Each stage has its own error
 //! enum with its messages, and `DiagnosticKind` wraps them, so a caller sees
 //! one list for a package.
 //!
@@ -6,7 +6,8 @@
 //!
 //! Add a variant with its `#[error(...)]` message to the error enum of the
 //! stage that finds the problem, and report it there. A new stage adds one
-//! variant to `DiagnosticKind`.
+//! variant to `DiagnosticKind`. A warning goes in an enum of its own, whose
+//! variant `Diagnostic::severity` tells from the errors.
 //!
 //! # Reported errors
 //!
@@ -17,7 +18,12 @@
 use hex_syntax::{lexer::LexErrorKind, parser::ParseErrorKind, span::Span};
 use thiserror::Error;
 
-use crate::{resolve::ResolveErrorKind, source::FileId, types::TypeErrorKind};
+use crate::{
+    bodies::{BodyErrorKind, BodyWarningKind},
+    resolve::ResolveErrorKind,
+    source::FileId,
+    types::TypeErrorKind,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum DiagnosticKind {
@@ -29,8 +35,21 @@ pub enum DiagnosticKind {
     Resolve(ResolveErrorKind),
     #[error(transparent)]
     Type(TypeErrorKind),
+    #[error(transparent)]
+    Body(BodyErrorKind),
+    #[error(transparent)]
+    BodyWarning(BodyWarningKind),
     #[error("source file is larger than 4 GiB")]
     SourceTooLarge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    /// The program is wrong, and is not built.
+    Error,
+    /// The program means what the language says, which may not be what was
+    /// intended. It is built all the same.
+    Warning,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +67,25 @@ impl Diagnostic {
     pub fn ty(file: FileId, span: Span, kind: TypeErrorKind) -> Diagnostic {
         Diagnostic { file, span, kind: DiagnosticKind::Type(kind) }
     }
+
+    pub fn body(file: FileId, span: Span, kind: BodyErrorKind) -> Diagnostic {
+        Diagnostic { file, span, kind: DiagnosticKind::Body(kind) }
+    }
+
+    pub fn body_warning(file: FileId, span: Span, kind: BodyWarningKind) -> Diagnostic {
+        Diagnostic {
+            file,
+            span,
+            kind: DiagnosticKind::BodyWarning(kind),
+        }
+    }
+
+    pub fn severity(&self) -> Severity {
+        match self.kind {
+            DiagnosticKind::BodyWarning(_) => Severity::Warning,
+            _ => Severity::Error,
+        }
+    }
 }
 
 /// The proof that an error was reported.
@@ -57,12 +95,14 @@ pub struct Reported(());
 impl Reported {
     /// Adds `diagnostic` to `list`.
     pub fn report(list: &mut Vec<Diagnostic>, diagnostic: Diagnostic) -> Reported {
+        debug_assert_eq!(diagnostic.severity(), Severity::Error, "a warning proves no error");
         list.push(diagnostic);
         Reported(())
     }
 
     /// The proof for an error an earlier stage reported in `list`, if it did.
     pub fn earlier(list: &[Diagnostic]) -> Option<Reported> {
-        (!list.is_empty()).then_some(Reported(()))
+        let is_error = |diagnostic: &Diagnostic| diagnostic.severity() == Severity::Error;
+        list.iter().any(is_error).then_some(Reported(()))
     }
 }

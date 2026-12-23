@@ -30,7 +30,8 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         ExprKind::Lit(_)
         | ExprKind::Name(_)
         | ExprKind::SelfType
-        | ExprKind::EnumLit(_)
+        | ExprKind::Variant(_)
+        | ExprKind::Suffixed { .. }
         | ExprKind::Origin(_)
         | ExprKind::Continue { .. }
         | ExprKind::Error => {}
@@ -64,6 +65,7 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
             }
         }
         ExprKind::Index { base: lhs, index: rhs }
+        | ExprKind::ArrayType { elem: lhs, len: rhs }
         | ExprKind::ArrayRepeat { elem: lhs, len: rhs }
         | ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Is { lhs, rhs, .. }
@@ -79,6 +81,7 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
             for field in ast.list(*fields) {
                 match field {
                     FieldInit::Named { value, .. } | FieldInit::Positional(value) => f(Child::Expr(*value)),
+                    FieldInit::Default(_) => {}
                 }
             }
         }
@@ -90,7 +93,9 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
             f(Child::Block(block));
         }
         ExprKind::If { cond, then, otherwise } => {
-            f(Child::Expr(cond_value(*cond)));
+            for &part in ast.list(*cond) {
+                f(Child::Expr(cond_value(part)));
+            }
             f(Child::Block(then));
             opt(&mut f, *otherwise);
         }
@@ -102,7 +107,9 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
             }
         }
         ExprKind::While { cond, body, .. } => {
-            f(Child::Expr(cond_value(*cond)));
+            for &part in ast.list(*cond) {
+                f(Child::Expr(cond_value(part)));
+            }
             f(Child::Block(body));
         }
         ExprKind::For { iter, body, .. } => {
@@ -126,12 +133,7 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         ExprKind::StructType { fields } | ExprKind::UnionType { fields } => {
             for field in ast.list(*fields) {
                 opt(&mut f, field.ty);
-            }
-        }
-        ExprKind::EnumType { backing, variants } => {
-            opt(&mut f, *backing);
-            for variant in ast.list(*variants) {
-                opt(&mut f, variant.value);
+                opt(&mut f, field.value);
             }
         }
         ExprKind::TypeType { bounds } => {
@@ -149,8 +151,8 @@ fn opt<'a>(f: &mut impl FnMut(Child<'a>), expr: Option<ExprId>) {
     }
 }
 
-/// The expression a condition evaluates: the condition itself, or the value
-/// a binding condition matches.
+/// The expression a part of a condition evaluates: the part itself, or the
+/// value a binding matches.
 fn cond_value(cond: Cond) -> ExprId {
     match cond {
         Cond::Expr(expr) | Cond::Bind { value: expr, .. } => expr,
@@ -192,6 +194,8 @@ mod tests {
     fn children_in_source_order() {
         assert_eq!(children("f<T>(a, b)"), vec!["f", "T", "a", "b"]);
         assert_eq!(children("if v! := x { a } else { b }"), vec!["x", "{ a }", "{ b }"]);
+        assert_eq!(children("while a, v! := x { b }"), vec!["a", "x", "{ b }"]);
+        assert_eq!(children("S { a: 1, ... }"), vec!["S", "1"]);
         assert_eq!(children("match x { _ if g => y }"), vec!["x", "g", "y"]);
         assert_eq!(children("|a: int|: int { a }"), vec!["int", "int", "{ a }"]);
         assert_eq!(children("S { a: 1, b }"), vec!["S", "1", "b"]);

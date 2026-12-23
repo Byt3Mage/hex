@@ -10,6 +10,7 @@ use thiserror::Error;
 use crate::fx::HashMap;
 
 use super::{
+    ast::NumberType,
     span::Span,
     token::{Token, TokenKind, keyword},
 };
@@ -86,8 +87,9 @@ pub struct LexOutput {
 /// The value of a literal token, decoded as it is read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LitValue {
-    Int(u64),
-    Float(f64),
+    /// The value, and the type a suffix gives it.
+    Int(u64, Option<NumberType>),
+    Float(f64, Option<NumberType>),
     /// The string with its escapes resolved.
     Str(Box<str>),
     Char(char),
@@ -358,20 +360,28 @@ impl<'src> Lexer<'src> {
             }
         }
 
+        let value_end = self.pos;
+        let mut suffix = None;
         if matches!(self.peek(), Some(byte) if is_ident_continue(byte)) {
             self.consume_ident_tail();
-            return tt![suffixed];
+            suffix = NumberType::parse(&self.src[value_end..self.pos]);
+            let fits = suffix.is_some_and(|ty| ty.is_float() || (kind == tt![int_lit]));
+            if !fits || field_index {
+                return tt![suffixed];
+            }
         }
         match kind {
-            tt![int_lit] => self.int_value(start, start, digits_end, 10),
-            _ => self.float_value(start),
+            tt![int_lit] if suffix.is_none_or(|ty| !ty.is_float()) => {
+                self.int_value(start, start, digits_end, 10, suffix)
+            }
+            _ => self.float_value(start, value_end, suffix),
         }
     }
 
     /// Records the value of the integer literal at `start`, whose digits in
     /// `base` lie between `from` and `to`, underscores among them. One
     /// past `u64::MAX` is reported (spec 2.3.1).
-    fn int_value(&mut self, start: usize, from: usize, to: usize, base: u32) -> TokenKind {
+    fn int_value(&mut self, start: usize, from: usize, to: usize, base: u32, suffix: Option<NumberType>) -> TokenKind {
         let mut value: u64 = 0;
         for &byte in self.bytes[from..to].iter().filter(|&&b| b != b'_') {
             let Some(digit) = char::from(byte).to_digit(base) else {
@@ -390,18 +400,17 @@ impl<'src> Lexer<'src> {
                 }
             }
         }
-        self.literals.insert(start as u32, LitValue::Int(value));
+        self.literals.insert(start as u32, LitValue::Int(value, suffix));
         tt![int_lit]
     }
 
-    /// Records the value of the float literal from `start` to the cursor,
-    /// read to the nearest `f64`. One too large for `f64` fits no float type
+    /// Records the value of the float literal from `start` to `end`, read to the nearest `f64`. One too large for `f64` fits no float type
     /// (spec 9.3.2), so it is reported.
-    fn float_value(&mut self, start: usize) -> TokenKind {
-        let digits: String = self.src[start..self.pos].chars().filter(|&c| c != '_').collect();
+    fn float_value(&mut self, start: usize, end: usize, suffix: Option<NumberType>) -> TokenKind {
+        let digits: String = self.src[start..end].chars().filter(|&c| c != '_').collect();
         match digits.parse::<f64>() {
             Ok(value) if value.is_finite() => {
-                self.literals.insert(start as u32, LitValue::Float(value));
+                self.literals.insert(start as u32, LitValue::Float(value, suffix));
                 tt![float_lit]
             }
             Ok(_) => {
@@ -445,6 +454,9 @@ impl<'src> Lexer<'src> {
         self.pos += 2;
         let mut digits: usize = 0;
         let mut invalid_at: Option<usize> = None;
+        let mut suffix = None;
+        let from = self.pos;
+        let mut to = from;
         while let Some(byte) = self.peek() {
             if byte == b'_' {
                 self.pos += 1;
@@ -456,9 +468,15 @@ impl<'src> Lexer<'src> {
             if char::from(byte).is_digit(base) {
                 digits += 1;
             } else if invalid_at.is_none() {
+                suffix = self.int_suffix();
+                if suffix.is_some() {
+                    self.consume_ident_tail();
+                    break;
+                }
                 invalid_at = Some(self.pos);
             }
             self.pos += 1;
+            to = self.pos;
         }
         if let Some(at) = invalid_at {
             self.error(LexErrorKind::InvalidDigit { base }, at, at + 1);
@@ -468,7 +486,14 @@ impl<'src> Lexer<'src> {
             self.error(LexErrorKind::MissingDigits { base }, start, self.pos);
             return tt![error];
         }
-        self.int_value(start, start + 2, self.pos, base)
+        self.int_value(start, from, to, base, suffix)
+    }
+
+    /// The integer type the identifier characters at the cursor name.
+    fn int_suffix(&self) -> Option<NumberType> {
+        let rest = &self.bytes[self.pos..];
+        let len = rest.iter().take_while(|&&byte| is_ident_continue(byte)).count();
+        NumberType::parse(&self.src[self.pos..(self.pos + len)]).filter(|ty| !ty.is_float())
     }
 
     fn lex_string(&mut self) -> TokenKind {
@@ -758,6 +783,8 @@ impl<'src> Lexer<'src> {
                     self.with_eq(tt![*%], tt![*%=])
                 } else if self.consume(b'|') {
                     self.with_eq(tt![*|], tt![*|=])
+                } else if self.consume(b'*') {
+                    tt![**]
                 } else {
                     self.with_eq(tt![*], tt![*=])
                 }
@@ -849,7 +876,7 @@ mod tests {
         assert_lexes(
             "fn const mut struct union enum trait impl type is comptime where \
              if else match while for in loop break continue return as and or not \
-             true false null Self pub use mod unsafe raw static try catch defer errdefer \
+             true false null Self pub use mod unsafe static try catch defer errdefer \
              linear move extern notrap asm",
             &[
                 tt![fn],
@@ -886,7 +913,6 @@ mod tests {
                 tt![use],
                 tt![mod],
                 tt![unsafe],
-                tt![raw],
                 tt![static],
                 tt![try],
                 tt![catch],
@@ -1348,7 +1374,7 @@ mod tests {
             assert_eq!(error_kinds(src), vec![LexErrorKind::MissingExponentDigits], "{src}");
             assert_eq!(kinds(src), vec![tt![error], tt![eof]], "{src}");
         }
-        assert_lexes("1e5x 1.5e3f32", &[tt![suffixed], tt![suffixed]]);
+        assert_lexes("1e5x 1.5e3f32", &[tt![suffixed], tt![float_lit]]);
         assert_eq!(lex("1e+ y").errors[0].span, Span::new(0, 3));
     }
 
@@ -1357,7 +1383,19 @@ mod tests {
         assert_eq!(error_kinds("0x"), vec![LexErrorKind::MissingDigits { base: 16 }]);
         assert_eq!(error_kinds("0b102"), vec![LexErrorKind::InvalidDigit { base: 2 }]);
         assert_eq!(error_kinds("0o8"), vec![LexErrorKind::InvalidDigit { base: 8 }]);
-        assert_lexes("12px 1.5f32", &[tt![suffixed], tt![suffixed]]);
+        assert_lexes("12px 1.5i32 1u65 1u08 2f16 t.0u8", &{
+            let suffixed = tt![suffixed];
+            [
+                suffixed,
+                suffixed,
+                suffixed,
+                suffixed,
+                suffixed,
+                tt![ident],
+                tt![.],
+                suffixed,
+            ]
+        });
         assert_eq!(lex("0b102").errors[0].span, Span::new(4, 5));
         assert_eq!(error_kinds("18446744073709551616"), vec![LexErrorKind::IntTooLarge]);
         assert_eq!(error_kinds("0x1_0000_0000_0000_0000"), vec![LexErrorKind::IntTooLarge]);
@@ -1368,11 +1406,11 @@ mod tests {
     #[test]
     fn literal_values() {
         let value = |src: &str| lex(src).literals.get(&0).cloned();
-        assert_eq!(value("18446744073709551615"), Some(LitValue::Int(u64::MAX)));
-        assert_eq!(value("0xFF_FF"), Some(LitValue::Int(0xFFFF)));
-        assert_eq!(value("0b1010"), Some(LitValue::Int(10)));
-        assert_eq!(value("1_000.25"), Some(LitValue::Float(1000.25)));
-        assert_eq!(value("1e_1_0"), Some(LitValue::Float(1e10)));
+        assert_eq!(value("18446744073709551615"), Some(LitValue::Int(u64::MAX, None)));
+        assert_eq!(value("0xFF_FF"), Some(LitValue::Int(0xFFFF, None)));
+        assert_eq!(value("0b1010"), Some(LitValue::Int(10, None)));
+        assert_eq!(value("1_000.25"), Some(LitValue::Float(1000.25, None)));
+        assert_eq!(value("1e_1_0"), Some(LitValue::Float(1e10, None)));
         assert_eq!(value(r#""a\n\x41\u{1F600}é""#), Some(LitValue::Str("a\nA😀é".into())));
         assert_eq!(value(r"'\''"), Some(LitValue::Char('\'')));
         assert_eq!(value("'€'"), Some(LitValue::Char('€')));
@@ -1544,6 +1582,38 @@ mod tests {
         assert_lexes("x := 1", &[tt![ident], tt![:=], tt![int_lit]]);
         assert_lexes("x: T = e", &[tt![ident], tt![:], tt![ident], tt![=], tt![ident]]);
         assert_lexes("#![a]", &[tt![#], tt![!], tt!['['], tt![ident], tt![']']]);
+    }
+
+    // rule: 2.3.8
+    #[test]
+    fn number_suffixes() {
+        let value = |src: &str| {
+            let out = lex(src);
+            assert!(out.errors.is_empty(), "{src}: {:?}", out.errors);
+            assert_eq!(out.tokens.len(), 2, "{src}");
+            out.literals.get(&0).cloned().expect("a value")
+        };
+        let int = |signed, bits| Some(NumberType::Int { signed, bits });
+        assert_eq!(value("5u3"), LitValue::Int(5, int(false, 3)));
+        assert_eq!(value("0xFFu8"), LitValue::Int(255, int(false, 8)));
+        assert_eq!(value("0b101i64"), LitValue::Int(5, int(true, 64)));
+        assert_eq!(value("0o17_u16"), LitValue::Int(15, int(false, 16)));
+        assert_eq!(value("1_000i64"), LitValue::Int(1000, int(true, 64)));
+        assert_eq!(
+            value("7usize"),
+            LitValue::Int(7, Some(NumberType::Size { signed: false }))
+        );
+        assert_eq!(value("2.0f32"), LitValue::Float(2.0, Some(NumberType::F32)));
+        assert_eq!(value("2f32"), LitValue::Float(2.0, Some(NumberType::F32)));
+        assert_eq!(value("1e3f64"), LitValue::Float(1000.0, Some(NumberType::F64)));
+        assert_eq!(value("0x1f32"), LitValue::Int(0x1f32, None));
+    }
+
+    // rule: 2.4.8
+    #[test]
+    fn double_star() {
+        assert_lexes("[0 ** 4]", &[tt!['['], tt![int_lit], tt![**], tt![int_lit], tt![']']]);
+        assert_lexes("**p *= 1", &[tt![**], tt![ident], tt![*=], tt![int_lit]]);
     }
 
     #[test]

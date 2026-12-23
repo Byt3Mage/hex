@@ -38,7 +38,7 @@ pub enum TypeErrorKind {
     #[error("no origin is expected here")]
     UnwantedOrigin,
     #[error(
-        "a parameter cannot have the type `{ty}`: an argument is a type, an integer, a `bool`, a `char`, or a value of a plain enum"
+        "a parameter cannot have the type `{ty}`: an argument is a type, an integer, a `bool`, a `char`, or a value of an all-void union"
     )]
     ParamOfType { ty: String },
     #[error("`{ty}` does not implement `{bound}`, which the parameter `{param}` of `{owner}` asks for")]
@@ -80,11 +80,13 @@ pub enum TypeErrorKind {
     DuplicateVariantValue { name: String, other: String, value: i128 },
     #[error("the type before the name must be an unsigned integer type, and `{ty}` is not one")]
     BackingNotUnsigned { ty: String },
-    #[error("a plain enum is backed by an integer type, and `{ty}` is not one")]
-    EnumBacking { ty: String },
-    #[error("`{ty}` is too narrow for the tag of a union of {variants} variants")]
-    TagTooNarrow { ty: String, variants: usize },
-    #[error("a field of a packed struct is an integer, a `bool`, a plain enum, or a packed struct, and `{ty}` is none")]
+    #[error("the tag of a union is an integer, and `{ty}` is not an integer type")]
+    TagNotInteger { ty: String },
+    #[error("the variant `{name}` of `{ty}` is private")]
+    PrivateVariant { ty: String, name: String },
+    #[error(
+        "a field of a packed struct is an integer, a `bool`, a declared all-void union, or a packed struct, and `{ty}` is none"
+    )]
     PackedField { ty: String },
     #[error("the fields take {found} bits, and `{ty}` has {expected}")]
     PackedWidth { ty: String, expected: u32, found: u32 },
@@ -178,6 +180,12 @@ pub enum TypeErrorKind {
         trait_name: String,
         how: String,
     },
+    #[error("`{trait_name}` has no `derive` block, so it is implemented by an `impl`")]
+    NoDerive { trait_name: String },
+    #[error("a trait with parameters cannot be derived, since `#[derive]` gives no arguments")]
+    DeriveOfParams,
+    #[error("an unsafe trait cannot be derived: an impl of it is a promise, written `unsafe impl`")]
+    DeriveOfUnsafe,
     #[error("`{ty}` cannot be `Copy`: {why}")]
     NotCopy { ty: String, why: String },
     #[error("`Drop` cannot be implemented here: {why}")]

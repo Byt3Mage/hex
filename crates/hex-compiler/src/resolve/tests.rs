@@ -55,7 +55,12 @@ impl Program {
 
     fn errors_in(&mut self, package: PackageId) -> Vec<String> {
         let mut found = self.db.diagnostics(package);
-        found.retain(|error| !matches!(error.kind, DiagnosticKind::Type(_)));
+        found.retain(|error| {
+            !matches!(
+                error.kind,
+                DiagnosticKind::Type(_) | DiagnosticKind::Body(_) | DiagnosticKind::BodyWarning(_)
+            )
+        });
         let show = |error: Diagnostic| {
             let source = self.db.sources.get(error.file);
             let path = source.path.display().to_string().replace('\\', "/");
@@ -279,8 +284,8 @@ fn imports_wait_for_each_other() {
 #[test]
 fn import_errors() {
     file(
-        "use nowhere::thing;\nuse m::missing;\nuse Color::Red;\nuse super::x;\nuse package::m::package;\nuse package;\n\
-         use package as root;\nmod m { use super; use super::super; use super as up; }\nenum Color { Red }\n\
+        "use nowhere::thing;\nuse m::missing;\nuse Color::red;\nuse super::x;\nuse package::m::package;\nuse package;\n\
+         use package as root;\nmod m { use super; use super::super; use super as up; }\nunion Color { red }\n\
          fn f() { root::m::up::f(); }",
     )
     .check(&[
@@ -489,7 +494,7 @@ fn parameters() {
     let mut p = file(
         "fn f<T: type(Iterator), N: usize>(comptime K: usize, a: [T; N], b: @sizeof(a)): [T; K] { K; b; }\n\
          impl<T> List(T) { fn m<U>(x: T, y: U): Self { fn n() { T; Self; } } }\n\
-         struct S(T: type, N: usize) { next: Self, data: [T; N] }\nenum E { A = Self::B }\n\
+         struct S(T: type, N: usize) { next: Self, data: [T; N] }\nunion E { a = Self::b }\n\
          trait Tr(R: type) { fn t(a: Self): R; }",
     );
     p.check(&[
@@ -601,6 +606,8 @@ fn a_local_hides_a_constant_from_patterns() {
 // rule: 9.2.6, 9.11.1, 9.13.3, 10.7.13, 10.7.17
 #[test]
 fn where_bindings_reach() {
+    file("fn f(v: u8) { if a := v, a, b := a { a; b; } else { b; } }")
+        .check(&["app.hxl: cannot find `b` in this scope (b)"]);
     file(
         "fn f(v: u8) { if a := v { a; } else { a; } while b := v { b; } b;\n\
          c := v else { c; return; }; c; v catch |e| e; e; errdefer |r| { r; d; }; r; d := 1; for i in i { i; } }",
@@ -664,10 +671,11 @@ fn jumps() {
 #[test]
 fn what_depends_on_types_is_left() {
     let mut p = file(
-        "fn area(x: u8) {}\nconst c: u8 = 1;\nfn f(v: u8) { v.area(); v.c(); v?.area(); .{ idle, v }; .{ x: nope }; .{ nope() };\n\
+        "fn area(x: u8) {}\nconst c: u8 = 1;\nfn f(v: u8) { v.area(); v.c(); v?.area(); .{ idle, v }; .idle; .{ x: nope }; .{ nope() };\n\
          { area := v; v.area(); } }",
     );
     p.check(&[
+        "app.hxl: cannot find `idle` in this scope (idle)",
         "app.hxl: cannot find `nope` in this scope (nope)",
         "app.hxl: cannot find `nope` in this scope (nope)",
     ]);

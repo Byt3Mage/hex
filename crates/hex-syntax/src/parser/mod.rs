@@ -79,8 +79,22 @@ pub enum ParseErrorKind {
     UnderscoreExpr,
     #[error("return types are written `: R`, not `-> R`")]
     ArrowReturnType,
-    #[error("numeric literals cannot have a suffix")]
+    #[error("what follows a number directly must name a number type that fits it, as in `5u8` and `2.0f32`")]
     NumberSuffix,
+    #[error("`**` only repeats an element, as in `[e ** N]`; to multiply by what `b` points at, write `a * (*b)`")]
+    RepeatOutsideArray,
+    #[error("there is no `enum`; write `union`, whose variants may all be without a payload")]
+    NoEnum,
+    #[error("only a variant of a named union with a tag has a value")]
+    VariantValue,
+    #[error("a variant with a payload has no value of its own")]
+    PayloadVariantValue,
+    #[error("`...` comes last: it stands for every field not named")]
+    DefaultNotLast,
+    #[error("a `comptime` pattern is the whole pattern of a match arm, or names the variant of a union there")]
+    ComptimePattern,
+    #[error("a trait has at most one `derive` block")]
+    SecondDerive,
     #[error("the qualifiers of a function are written once each, in the order `unsafe notrap extern`")]
     QualifierOrder,
     #[error("`notrap` and `extern` qualify only functions")]
@@ -247,6 +261,9 @@ struct Parser<'a> {
     /// Inside an `asm` block, where a field name may be a vector arrangement
     /// such as `4s`.
     in_asm: bool,
+    /// The pattern about to be read is a whole match arm's, where `comptime`
+    /// may stand.
+    arm_pattern: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -288,6 +305,7 @@ impl<'a> Parser<'a> {
             split_log: Vec::new(),
             missing,
             in_asm: false,
+            arm_pattern: false,
         }
     }
 
@@ -359,6 +377,14 @@ impl<'a> Parser<'a> {
         if self.advance_if(kind) {
             return true;
         }
+        if self.at(tt![**]) {
+            // Read past what it was meant to multiply by, so what encloses
+            // the expression still closes.
+            self.error_expected(kind.describe());
+            self.advance();
+            self.expr();
+            return self.advance_if(kind);
+        }
         self.error_expected(kind.describe());
         false
     }
@@ -372,6 +398,17 @@ impl<'a> Parser<'a> {
     fn split_amp(&mut self) {
         let token = self.token();
         if let Some((first, rest)) = token.split_first_amp() {
+            self.split_log.push((self.pos, token));
+            self.tokens[self.pos] = rest;
+            self.last_end = first.span.end;
+        }
+    }
+
+    /// Consumes the first `*` of a `**`, leaving the second as the current
+    /// token.
+    fn split_star(&mut self) {
+        let token = self.token();
+        if let Some((first, rest)) = token.split_first_star() {
             self.split_log.push((self.pos, token));
             self.tokens[self.pos] = rest;
             self.last_end = first.span.end;
@@ -433,6 +470,10 @@ impl<'a> Parser<'a> {
         }
         if token.kind == tt![suffixed] {
             self.error(ParseErrorKind::NumberSuffix, token.span);
+            return;
+        }
+        if token.kind == tt![**] {
+            self.error(ParseErrorKind::RepeatOutsideArray, token.span);
             return;
         }
         self.error(ParseErrorKind::Expected { expected, found: token.kind }, token.span);

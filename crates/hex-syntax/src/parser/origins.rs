@@ -64,13 +64,13 @@ impl Parser<'_> {
                         | tt![&&]
                         | tt![?]
                         | tt![*]
+                        | tt![**]
                         | tt![unsafe]
                         | tt![notrap]
                         | tt![extern]
                         | tt![fn]
                         | tt![struct]
                         | tt![union]
-                        | tt![enum]
                         | tt![type]
                 )
             }),

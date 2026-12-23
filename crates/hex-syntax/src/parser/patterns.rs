@@ -1,6 +1,6 @@
 //! Pattern parsing for declarations, `match`, `for`, parameters, and
 //! conditions. Patterns mirror construction syntax: struct and union
-//! patterns, arrays and slices, inferred enum variants, literals and ranges,
+//! patterns, arrays and slices, union variants by their tag, literals and ranges,
 //! or-patterns, and the present-value pattern `p!`. Paths in patterns are
 //! stored as expressions so name resolution treats them like any other path.
 
@@ -52,7 +52,9 @@ impl Parser<'_> {
         crate::stack::deep(|| match &self.ast[pat].kind {
             PatKind::Bind { mutable, .. } | PatKind::Rest { mutable, .. } => *mutable,
             PatKind::Struct { fields, .. } => self.ast.list(*fields).iter().any(|field| match field {
-                FieldPat::Named { pat, .. } | FieldPat::Positional(pat) => self.pat_has_mut(*pat),
+                FieldPat::Named { pat, .. } | FieldPat::Comptime { pat, .. } | FieldPat::Positional(pat) => {
+                    self.pat_has_mut(*pat)
+                }
             }),
             PatKind::Or(pats) | PatKind::Slice(pats) => self.ast.list(*pats).iter().any(|pat| self.pat_has_mut(*pat)),
             PatKind::Present(inner) => self.pat_has_mut(*inner),
@@ -60,7 +62,8 @@ impl Parser<'_> {
             | PatKind::Lit(_)
             | PatKind::Path(_)
             | PatKind::Range { .. }
-            | PatKind::EnumVariant(_)
+            | PatKind::Variant(_)
+            | PatKind::Comptime(_)
             | PatKind::Error => false,
         })
     }
@@ -74,6 +77,7 @@ impl Parser<'_> {
         if !self.at(tt![|]) {
             return first;
         }
+        self.refuse_comptime(first);
         let at = self.ast.begin::<PatId>();
         self.ast.push(first);
         while self.advance_if(tt![|]) {
@@ -94,6 +98,9 @@ impl Parser<'_> {
         crate::stack::deep(|| {
             let start = self.start();
             let mut pat = self.pattern_atom();
+            if self.at(tt![!]) {
+                self.refuse_comptime(pat);
+            }
             while self.advance_if(tt![!]) {
                 let span = self.span_from(start);
                 pat = self.new_pat(PatKind::Present(pat), span);
@@ -102,8 +109,25 @@ impl Parser<'_> {
         })
     }
 
+    /// Reports `pat`, which something is written around, when it is a
+    /// `comptime` pattern (spec 9.12.17).
+    fn refuse_comptime(&mut self, pat: PatId) {
+        let Pat { kind, span } = self.ast[pat];
+        let comptime = match kind {
+            PatKind::Comptime(_) => true,
+            PatKind::Struct { fields, .. } => {
+                let fields = self.ast.list(fields);
+                fields.iter().any(|field| matches!(field, FieldPat::Comptime { .. }))
+            }
+            _ => false,
+        };
+        if comptime {
+            self.error(ParseErrorKind::ComptimePattern, span);
+        }
+    }
+
     /// ```text
-    /// pattern_atom = '_' | 'mut' IDENT | '(' pattern ')'
+    /// pattern_atom = '_' | 'mut' IDENT | 'comptime' IDENT | '(' pattern ')'
     ///              | '.' IDENT | '.' pat_body
     ///              | path [ pat_body | range_tail ]
     ///              | lit_pat [ range_tail ]
@@ -111,7 +135,16 @@ impl Parser<'_> {
     /// ```
     pub(super) fn pattern_atom(&mut self) -> PatId {
         let start = self.start();
+        let whole_arm = std::mem::take(&mut self.arm_pattern);
         match self.peek() {
+            tt![comptime] => {
+                let word = self.advance().span;
+                if !whole_arm {
+                    self.error(ParseErrorKind::ComptimePattern, word);
+                }
+                let name = self.ident();
+                self.new_pat(PatKind::Comptime(name), self.span_from(start))
+            }
             tt![_] => {
                 self.advance();
                 self.new_pat(PatKind::Wild, self.span_from(start))
@@ -130,10 +163,10 @@ impl Parser<'_> {
             tt![.] => {
                 self.advance();
                 if self.at(tt!['{']) {
-                    self.pat_body(start, None)
+                    self.pat_body(start, None, whole_arm)
                 } else {
                     let name = self.ident();
-                    self.new_pat(PatKind::EnumVariant(name), self.span_from(start))
+                    self.new_pat(PatKind::Variant(name), self.span_from(start))
                 }
             }
             tt!['['] => self.slice_pattern(),
@@ -141,16 +174,16 @@ impl Parser<'_> {
                 self.advance();
                 let ty = self.new_expr(ExprKind::SelfType, self.span_from(start));
                 let ty = self.path_tail(start, ty);
-                self.path_pattern(start, ty)
+                self.path_pattern(start, ty, whole_arm)
             }
             tt![package] | tt![super] => {
                 let ty = self.path();
-                self.path_pattern(start, ty)
+                self.path_pattern(start, ty, whole_arm)
             }
             tt![ident] => {
                 if matches!(self.nth(1), tt![::] | tt!['{'] | tt![..] | tt![..=]) {
                     let ty = self.path();
-                    self.path_pattern(start, ty)
+                    self.path_pattern(start, ty, whole_arm)
                 } else {
                     let name = self.ident();
                     self.new_pat(PatKind::Bind { name, mutable: false }, self.span_from(start))
@@ -235,9 +268,9 @@ impl Parser<'_> {
     /// ```text
     /// path [ pat_body | range_tail ]
     /// ```
-    pub(super) fn path_pattern(&mut self, start: u32, path: ExprId) -> PatId {
+    pub(super) fn path_pattern(&mut self, start: u32, path: ExprId, whole_arm: bool) -> PatId {
         if self.at(tt!['{']) {
-            return self.pat_body(start, Some(path));
+            return self.pat_body(start, Some(path), whole_arm);
         }
         if self.at_range_pattern() {
             return self.range_tail(start, path);
@@ -311,9 +344,11 @@ impl Parser<'_> {
 
     /// ```text
     /// pat_body  = '{' [ field_pat { ',' field_pat } ] [ [ ',' ] '..' ] '}' .
-    /// field_pat = IDENT ':' pattern | pattern .
+    /// field_pat = [ 'comptime' ] IDENT ':' pattern | pattern .
     /// ```
-    pub(super) fn pat_body(&mut self, start: u32, ty: Option<ExprId>) -> PatId {
+    /// `whole_arm` is whether it is the whole pattern of a match arm, where
+    /// a field may be `comptime`.
+    pub(super) fn pat_body(&mut self, start: u32, ty: Option<ExprId>, whole_arm: bool) -> PatId {
         self.advance();
         let at = self.ast.begin::<FieldPat>();
         let mut rest = false;
@@ -324,7 +359,18 @@ impl Parser<'_> {
                 break;
             }
             let before = self.pos;
-            if self.at(tt![ident]) && (self.nth(1) == tt![:]) {
+            if self.at(tt![comptime]) {
+                let tag_start = self.start();
+                let word = self.advance().span;
+                if !whole_arm {
+                    self.error(ParseErrorKind::ComptimePattern, word);
+                }
+                let name = self.ident();
+                let tag = self.new_pat(PatKind::Comptime(name), self.span_from(tag_start));
+                self.expect(tt![:]);
+                let pat = self.pattern();
+                self.ast.push(FieldPat::Comptime { tag, pat });
+            } else if self.at(tt![ident]) && (self.nth(1) == tt![:]) {
                 let name = self.ident();
                 self.advance();
                 let pat = self.pattern();

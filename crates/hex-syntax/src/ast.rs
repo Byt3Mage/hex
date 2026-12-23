@@ -159,7 +159,7 @@ ast_lists! {
     Param => params,
     FnTypeParam => fn_type_params,
     FieldDecl => field_decls,
-    Variant => variants,
+    Cond => conds,
     GenericParam => generics,
     WherePred => preds,
     OriginItem => origin_items,
@@ -242,6 +242,60 @@ impl Lit {
         match self {
             Lit::Float(bits) => Some(f64::from_bits(bits)),
             _ => None,
+        }
+    }
+}
+
+/// The type a number's suffix names, as `u8` in `0xFFu8` (spec 2.3.8). It is
+/// that type whatever its name means where the number is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NumberType {
+    Int {
+        signed: bool,
+        bits: u8,
+    },
+    /// `isize` or `usize`.
+    Size {
+        signed: bool,
+    },
+    F32,
+    F64,
+}
+
+impl NumberType {
+    /// The number type `name` names.
+    pub fn parse(name: &str) -> Option<NumberType> {
+        let signed = match name {
+            "f32" => return Some(NumberType::F32),
+            "f64" => return Some(NumberType::F64),
+            _ if name.starts_with('i') => true,
+            _ if name.starts_with('u') => false,
+            _ => return None,
+        };
+        let width = &name[1..];
+        if width == "size" {
+            return Some(NumberType::Size { signed });
+        }
+        if width.starts_with('0') || !width.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let bits = width.parse().ok().filter(|bits| (1..=64).contains(bits))?;
+        Some(NumberType::Int { signed, bits })
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, NumberType::F32 | NumberType::F64)
+    }
+}
+
+impl std::fmt::Display for NumberType {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let letter = |signed: bool| if signed { 'i' } else { 'u' };
+        match *self {
+            NumberType::Int { signed, bits } => write!(out, "{}{bits}", letter(signed)),
+            NumberType::Size { signed } => write!(out, "{}size", letter(signed)),
+            NumberType::F32 => out.write_str("f32"),
+            NumberType::F64 => out.write_str("f64"),
         }
     }
 }
@@ -352,13 +406,22 @@ pub struct FieldPath {
     pub span: Span,
 }
 
-/// One entry of a struct, union or tuple literal. A positional entry that is a
+/// One entry of a struct, union, array, or tuple literal. A positional entry that is a
 /// bare name, as in `.{ x }`, is either shorthand for `x: x` or a tuple element;
 /// the expected type decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FieldInit {
-    Named { name: Ident, value: ExprId },
+    Named {
+        name: Ident,
+        value: ExprId,
+    },
+    /// Also `...e`, a `Spread`: the elements of a tuple, or, last in the
+    /// literal of a struct with named fields, the struct the other fields
+    /// come from (spec 9.9.4, 9.9.6).
     Positional(ExprId),
+    /// `...` alone, the last entry: the other fields come from
+    /// `Default::default()`. The span is its own.
+    Default(Span),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -369,7 +432,8 @@ pub struct Block {
     pub span: Span,
 }
 
-/// The condition of `if` and `while`.
+/// One part of the condition of an `if` or a `while`, which is a list of
+/// them separated by commas and holds when every part does (spec 9.11.10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cond {
     Expr(ExprId),
@@ -402,7 +466,8 @@ pub struct Param {
 }
 
 /// A field of a struct or union declaration or anonymous type. A positional
-/// field has a type and no name; a void union field has a name and no type.
+/// field has a type and no name; a void union field has a name and no type,
+/// and may have the value of its tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FieldDecl {
     pub docs: List<Span>,
@@ -412,16 +477,7 @@ pub struct FieldDecl {
     pub vis: Visibility,
     pub name: Option<Ident>,
     pub ty: Option<ExprId>,
-    pub span: Span,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Variant {
-    pub docs: List<Span>,
-    /// The user attributes `[[...]]` before it; an anonymous enum's has
-    /// none.
-    pub user_attrs: List<ExprId>,
-    pub name: Ident,
+    /// The value after `=` of a void variant of a named tagged union.
     pub value: Option<ExprId>,
     pub span: Span,
 }
@@ -454,6 +510,11 @@ pub struct Expr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExprKind {
     Lit(Lit),
+    /// A number with a suffix, as `5u3`.
+    Suffixed {
+        lit: Lit,
+        ty: NumberType,
+    },
     Name(Ident),
     SelfType,
     /// `base::name`
@@ -504,8 +565,8 @@ pub enum ExprKind {
         ty: Option<ExprId>,
         fields: List<FieldInit>,
     },
-    /// `.Name`
-    EnumLit(Ident),
+    /// `.name`: a void variant of the union expected.
+    Variant(Ident),
     /// `...t`: the elements of the tuple `t`, in order. The parser makes
     /// one only as an argument of a call and as a positional field of a
     /// literal (spec 9.8.5, 9.9.4).
@@ -514,7 +575,12 @@ pub enum ExprKind {
     Origin(Origin),
     /// `[a, b, c]`, which is also the slice type `[T]` with one element.
     Array(List<ExprId>),
-    /// `[elem; len]`, which is also the array type `[T; N]`.
+    /// `[elem; len]`, the array type `[T; N]`.
+    ArrayType {
+        elem: ExprId,
+        len: ExprId,
+    },
+    /// `[elem ** len]`: an array of `len` copies of `elem`.
     ArrayRepeat {
         elem: ExprId,
         len: ExprId,
@@ -572,7 +638,7 @@ pub enum ExprKind {
     Block(Block),
     Unsafe(Block),
     If {
-        cond: Cond,
+        cond: List<Cond>,
         then: Block,
         otherwise: Option<ExprId>,
     },
@@ -582,7 +648,7 @@ pub enum ExprKind {
     },
     While {
         label: Option<Ident>,
-        cond: Cond,
+        cond: List<Cond>,
         body: Block,
     },
     For {
@@ -624,11 +690,6 @@ pub enum ExprKind {
     UnionType {
         fields: List<FieldDecl>,
     },
-    /// `enum(B) { ... }`
-    EnumType {
-        backing: Option<ExprId>,
-        variants: List<Variant>,
-    },
     /// `type`, or `type(A, B)` with bounds.
     TypeType {
         bounds: Option<List<ExprId>>,
@@ -646,6 +707,13 @@ pub enum FieldPat {
     /// A bare name here is either shorthand for `x: x` or a tuple element; the
     /// matched type decides.
     Positional(PatId),
+    /// `comptime t: pat`, only in the pattern of a match arm: every variant
+    /// of a union, with its tag in `t` (spec 9.12.16). `tag` is the pattern
+    /// `comptime t`.
+    Comptime {
+        tag: PatId,
+        pat: PatId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -665,7 +733,7 @@ pub enum PatKind {
     },
     /// A literal, or a negated numeric literal, as an expression.
     Lit(ExprId),
-    /// `a::b`, a constant or enum variant reached through a path.
+    /// `a::b`, a constant or a union's variant reached through a path.
     Path(ExprId),
     /// `start..end` or `start..=end`; each bound is a literal or path expression.
     Range {
@@ -679,8 +747,12 @@ pub enum PatKind {
         fields: List<FieldPat>,
         rest: bool,
     },
-    /// `.Name`
-    EnumVariant(Ident),
+    /// `.name`: a variant of the matched union, by its tag alone.
+    Variant(Ident),
+    /// `comptime name`, only as the whole pattern of a match arm: every
+    /// value of a `bool` or an all-void union (spec 9.12.16); or the tag of a
+    /// `FieldPat::Comptime`.
+    Comptime(Ident),
     /// `[a, b, ..rest]`: an array or slice, element by element.
     Slice(List<PatId>),
     /// `..`, `..rest`, or `..mut rest` among the elements of a `Slice`, and
@@ -830,6 +902,9 @@ pub enum AttrArg {
         name: Ident,
         arg: Option<ExprId>,
     },
+    /// What the arguments of `derive` are, and any path of two segments or
+    /// more: a name or a path expression, looked up where the attribute is.
+    Path(ExprId),
     Lit {
         lit: Lit,
         span: Span,
@@ -930,13 +1005,6 @@ pub struct TypeDecl {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct EnumDecl {
-    pub name: Ident,
-    pub backing: Option<ExprId>,
-    pub variants: List<Variant>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TraitDecl {
     pub is_unsafe: bool,
     pub name: Ident,
@@ -945,6 +1013,9 @@ pub struct TraitDecl {
     pub supers: Option<ExprId>,
     pub preds: List<WherePred>,
     pub items: List<ItemId>,
+    /// The members of its `derive { ... }` block: what an impl derived for a
+    /// type holds (spec 6.7).
+    pub derive: Option<List<ItemId>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1005,7 +1076,6 @@ pub enum ItemKind {
     Fn(FnDecl),
     Struct(TypeDecl),
     Union(TypeDecl),
-    Enum(EnumDecl),
     Trait(TraitDecl),
     Impl(ImplDecl),
     Const(ConstDecl),

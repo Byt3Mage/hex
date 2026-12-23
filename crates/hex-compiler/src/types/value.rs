@@ -26,6 +26,8 @@ use crate::source::FileId;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Atom {
     Param(GenericId),
+    /// A value not known yet, while a body is inferred.
+    Var(u32),
     Op(Rc<OpTerm>),
 }
 
@@ -154,6 +156,34 @@ impl Value {
         }
     }
 
+    /// The unknown value `var`.
+    pub fn var(var: u32) -> Value {
+        Value {
+            terms: Box::from([(Box::from([Atom::Var(var)]) as Product, 1)]),
+        }
+    }
+
+    /// The unknown, when the value is one alone.
+    pub fn as_var(&self) -> Option<u32> {
+        match &*self.terms {
+            [(product, 1)] => match &**product {
+                [Atom::Var(var)] => Some(*var),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether an unknown is in the value.
+    pub fn has_var(&self) -> bool {
+        let mut atoms = self.terms.iter().flat_map(|(product, _)| product);
+        atoms.any(|atom| match atom {
+            Atom::Param(_) => false,
+            Atom::Var(_) => true,
+            Atom::Op(op) => op.lhs.has_var() || op.rhs.has_var(),
+        })
+    }
+
     /// The value, when it names no parameter.
     pub fn as_constant(&self) -> Option<i128> {
         match &*self.terms {
@@ -234,15 +264,16 @@ impl Value {
         Some(Value { terms: out.into() })
     }
 
-    /// The value with each parameter replaced by what `replace` gives for it,
-    /// if anything, worked out again.
-    pub fn map(&self, at: Place, replace: &mut impl FnMut(GenericId) -> Option<Value>) -> Result<Value, Failed> {
+    /// The value with each parameter and unknown replaced by what `replace`
+    /// gives for it, if anything, worked out again.
+    pub fn map(&self, at: Place, replace: &mut impl FnMut(&Atom) -> Option<Value>) -> Result<Value, Failed> {
         let mut total = Value::constant(0);
         for (product, by) in &self.terms {
             let mut term = Value::constant(*by);
             for atom in product {
                 let atom = match atom {
-                    Atom::Param(param) => replace(*param).unwrap_or_else(|| Value::param(*param)),
+                    Atom::Param(param) => replace(atom).unwrap_or_else(|| Value::param(*param)),
+                    Atom::Var(var) => replace(atom).unwrap_or_else(|| Value::var(*var)),
                     Atom::Op(op) => {
                         let (lhs, rhs) = (op.lhs.map(at, replace)?, op.rhs.map(at, replace)?);
                         Value::op(op.op, &lhs, &rhs, op.at)?
@@ -260,6 +291,7 @@ impl Value {
         for atom in self.terms.iter().flat_map(|(product, _)| product) {
             match atom {
                 Atom::Param(param) => f(*param),
+                Atom::Var(_) => {}
                 Atom::Op(op) => {
                     op.lhs.each_param(f);
                     op.rhs.each_param(f);
@@ -306,11 +338,11 @@ mod tests {
         let half = op(Op::Div, &n, &two);
         assert_eq!(half, op(Op::Div, &n, &two));
         assert_ne!(half, op(Op::Div, &op(Op::Mul, &n, &two), &four));
-        let mut eight = |_| Some(Value::constant(8));
+        let mut eight = |_: &Atom| Some(Value::constant(8));
         assert_eq!(half.map(at(), &mut eight).expect("a result").as_constant(), Some(4));
         let by_n = op(Op::Rem, &two, &n);
         let failed = by_n
-            .map(at(), &mut |_| Some(Value::constant(0)))
+            .map(at(), &mut |_: &Atom| Some(Value::constant(0)))
             .expect_err("no result");
         assert_eq!((failed.op, failed.rhs.as_constant()), (Op::Rem, Some(0)));
     }

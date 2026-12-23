@@ -4,3 +4,43 @@ trait Ord is type(Eq) {
     fn cmp(a: &Self, b: &Self): Ordering;
 }
 trait Add(Rhs: type(?Discard)) { const Output: type(?Discard); fn add(a: Self, b: Rhs): Self::Output; }
+
+//# case: 6.7 Derives (1)
+//# as: items
+pub trait Eq {
+    fn eq(a: &Self, b: &Self): bool;
+
+    derive {
+        fn eq(a: &Self, b: &Self): bool {
+            comptime match @typeinfo(Self) {
+                TypeInfo { struct_type: s } => {
+                    comptime for f in s.fields {
+                        if @field(a, f) != @field(b, f) { return false; }
+                    }
+                    true
+                }
+                TypeInfo { union_type: _ } => match a {
+                    .{ comptime t: x } => if y! := &@field(b, t) { *x == *y } else { false },
+                },
+                _ => @error("only a struct or a union can derive Eq"),
+            }
+        }
+    }
+}
+
+#[derive(Eq)]
+struct Extent { width: u32, height: u32 }
+
+//# case: 6.7 Derives (2)
+//# as: items
+#[derive(Default)]
+struct Window {
+    [[default(String::from("untitled"))]]
+    title: String,
+    [[default(1.0)]]
+    scale: f32,
+    layer: i32,
+}
+
+#[derive(Default)]
+union Filter { [[default]] nearest, bilinear, cubic: f32 }
