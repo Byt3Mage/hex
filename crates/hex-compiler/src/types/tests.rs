@@ -1016,6 +1016,87 @@ fn what_the_compiler_implements() {
     );
 }
 
+// rule: 6.3.4, 6.4.22, 6.5.2, 6.5.3, 6.5.6, 6.5.7, 6.5.11, 10.3.3
+#[test]
+fn traits_of_types_with_no_declaration() {
+    let with = "struct Eqs(T: type(Eq, Ord, Hash)) {}\nstruct Clones(T: type(Clone)) {}\nstruct Copies(T: type(Copy)) {}\n\
+                struct Empties(T: type(Empty)) {}\nstruct Threads(T: type(Send, Sync)) {}\nstruct Plain {}\n\
+                struct Dup { x: List(u8) }\nimpl Clone for Dup { fn clone(d: &Self): Self { } }";
+    let no = |ty: &str, bound: &str, of: &str| {
+        format!("`{ty}` does not implement `{bound}`, which the parameter `T` of `{of}` asks for ({of}({ty}))")
+    };
+    let mut cases: Vec<(String, String)> = Vec::new();
+    // Every kind of anonymous type, with parts that have every trait.
+    let all = [
+        "struct { u8, bool, char, i32, u12, f64, u8, u8, u8, u8, u8, u8, u8, u8 }",
+        "struct { x: u8, y: ?u12 }",
+        "?struct { u8, ?bool }",
+        "[struct { a: u8 }; 4]",
+        "union { a: u8, b, c: struct { u8, never } }",
+        "enum(u8) { A, B }",
+        "void",
+        "never",
+        "?void",
+    ];
+    for ty in all {
+        let text = format!("fn f(a: Eqs({ty}), b: Clones({ty}), c: Copies({ty}), d: Threads({ty})) {{}}");
+        cases.push((text, String::new()));
+    }
+    let clones = [
+        "&'static Plain",
+        "*mut Plain",
+        "fn(u8): bool",
+        "simd(f32, 8)",
+        "struct { Dup, u12 }",
+        "union { a: Dup, b }",
+    ];
+    for ty in clones {
+        cases.push((format!("fn f(a: Clones({ty})) {{}}"), String::new()));
+    }
+    for ty in ["void", "struct { void, ?u8 }", "struct { x: ?u8, y: ?bool }"] {
+        cases.push((format!("fn f(a: Empties({ty})) {{}}"), String::new()));
+    }
+    let lacking = [
+        ("struct { Plain, u8 }", "Eq", "Eqs"),
+        ("union { a: Plain, b: void }", "Eq", "Eqs"),
+        ("union { a: Plain, b: void }", "Clone", "Clones"),
+        ("&mut 'static u8", "Clone", "Clones"),
+        ("struct { &mut 'static u8 }", "Clone", "Clones"),
+        ("union { a: Dup, b: void }", "Copy", "Copies"),
+        ("?Dup", "Copy", "Copies"),
+        ("union { a: void }", "Empty", "Empties"),
+        ("enum(u8) { A = 0 }", "Empty", "Empties"),
+        ("never", "Empty", "Empties"),
+        ("union { a: *u8 }", "Send", "Threads"),
+    ];
+    for (ty, bound, of) in lacking {
+        cases.push((format!("fn f(a: {of}({ty})) {{}}"), no(ty, bound, of)));
+    }
+    cases.push((
+        "struct S { x: u8 }\nfn f(a: Clones(S)) {}".to_string(),
+        no("S", "Clone", "Clones"),
+    ));
+    let cases: Vec<(&str, &str)> = cases
+        .iter()
+        .map(|(text, error)| (text.as_str(), error.as_str()))
+        .collect();
+    each(with, &cases);
+}
+
+/// What the compiler implements, `core` cannot (spec 6.2.4).
+// rule: 6.2.4, 6.5.11
+#[test]
+fn an_impl_of_core_conflicts_with_the_compiler() {
+    let core = format!("{CORE}\nimpl<T: type(Clone)> Clone for ?T {{ fn clone(x: &?T): ?T {{ }} }}");
+    let mut db = Db::new(Box::new(MemoryFileSystem::new()), &[("core.hxl", &core)]);
+    let found: Vec<String> = db
+        .diagnostics(Db::CORE)
+        .iter()
+        .map(|error| error.kind.to_string())
+        .collect();
+    assert_eq!(found, ["the compiler already implements `Clone` for `?T`"]);
+}
+
 // rule: 7.6.6, 10.18.2
 #[test]
 fn constants_and_statics() {

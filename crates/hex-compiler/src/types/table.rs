@@ -1,6 +1,6 @@
 //! The core traits that the compiler implements for built-in types, as a table
 //! (spec 6.5). No impl could write these: there are too many integer types,
-//! and tuples have any number of fields.
+//! and anonymous types have any number of parts.
 //!
 //! The traits that depend on what a type is made of, such as `Copy` and
 //! `Send`, are rules instead (`kinds`).
@@ -56,7 +56,9 @@ fn is_lane(db: &Db, kind: TyKind) -> bool {
 }
 
 fn is_scalar(db: &Db, kind: TyKind) -> bool {
-    is_number(db, kind) || matches!(kind, TyKind::Bool | TyKind::Char) || is_enum(db, kind)
+    is_number(db, kind)
+        || matches!(kind, TyKind::Bool | TyKind::Char | TyKind::Void | TyKind::Never)
+        || is_enum(db, kind)
 }
 
 fn is_enum(db: &Db, kind: TyKind) -> bool {
@@ -71,12 +73,30 @@ fn is_raw(_: &Db, kind: TyKind) -> bool {
     matches!(kind, TyKind::Raw { .. })
 }
 
-fn is_tuple(_: &Db, kind: TyKind) -> bool {
+fn is_void(_: &Db, kind: TyKind) -> bool {
+    kind == TyKind::Void
+}
+
+/// An anonymous struct, a tuple included.
+fn is_struct(_: &Db, kind: TyKind) -> bool {
     matches!(kind, TyKind::Record { union: false, .. })
 }
 
 fn is_compared_by_parts(db: &Db, kind: TyKind) -> bool {
-    matches!(kind, TyKind::Optional(_) | TyKind::Array(..) | TyKind::Slice(_)) || is_tuple(db, kind)
+    matches!(kind, TyKind::Slice(_)) || is_cloned_by_parts(db, kind)
+}
+
+/// The types whose clone is a copy, whatever they are made of.
+fn is_cloned_whole(db: &Db, kind: TyKind) -> bool {
+    let is_pointer = matches!(
+        kind,
+        TyKind::Ref { mutable: false, .. } | TyKind::Raw { .. } | TyKind::Fn { .. }
+    );
+    is_scalar(db, kind) || is_pointer || matches!(kind, TyKind::Simd(..))
+}
+
+fn is_cloned_by_parts(_: &Db, kind: TyKind) -> bool {
+    matches!(kind, TyKind::Optional(_) | TyKind::Array(..) | TyKind::Record { .. })
 }
 
 #[rustfmt::skip]
@@ -91,7 +111,10 @@ const ROWS: &[(&str, Row, Test)] = &[
     ("Ord",    Row::Parts,  is_compared_by_parts),
     ("Hash",   Row::Plain,  is_scalar),
     ("Hash",   Row::Parts,  is_compared_by_parts),
-    ("Empty",  Row::Parts,  is_tuple),
+    ("Clone",  Row::Plain,  is_cloned_whole),
+    ("Clone",  Row::Parts,  is_cloned_by_parts),
+    ("Empty",  Row::Plain,  is_void),
+    ("Empty",  Row::Parts,  is_struct),
     ("Add",    Row::Same,   is_number),
     ("Sub",    Row::Same,   is_number),
     ("Mul",    Row::Same,   is_number),
