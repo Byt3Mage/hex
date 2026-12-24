@@ -8,9 +8,11 @@ use super::{
     TypeErrorKind, impls,
     items::{ConstKind, Fields, Notes, ParamKind, Written},
     kinds,
+    layout::NoLayout,
     subst::{Subst, mentions},
     traits::{self, Answer, Env},
     ty::{Arg, Fold, GenericId, Origin, TyId, TyKind, Types, fold_kind},
+    values,
 };
 use crate::{
     db::Db,
@@ -126,6 +128,11 @@ impl Check<'_> {
                 if matches!(self.db.def(def).kind, DefKind::Struct | DefKind::Union) {
                     let ty = self.db.types.intern(TyKind::Named { def, args });
                     self.sized(span, ty);
+                    let ty = self.db.types.erase(ty);
+                    let is_open = args.is_empty() || self.db.types.has_params(Arg::Ty(ty));
+                    if !is_open && self.db.fields(def).repr.align.is_some() {
+                        self.aligned(span, ty);
+                    }
                 }
             }
             Written::Trait(id) => {
@@ -250,6 +257,32 @@ impl Check<'_> {
         } else {
             self.discarded(fields);
         }
+        let Some(span) = fields.repr.span else { return };
+        let fits = match kind {
+            DefKind::Struct => fields.backing.is_none(),
+            _ => values::is_all_void(self.db, self.def),
+        };
+        if !fits {
+            self.error(span, TypeErrorKind::ReprHere);
+        } else if own_args.is_empty() {
+            self.aligned(span, own);
+        }
+    }
+
+    /// `ty`, which has no parameters, can have the alignment it is declared
+    /// with.
+    fn aligned(&mut self, span: Span, ty: TyId) {
+        let kind = match self.db.layout(ty) {
+            Err(NoLayout::NotAPower { ty: of, align }) if of == ty => {
+                TypeErrorKind::AlignNotAPower { align: align.to_string() }
+            }
+            Err(NoLayout::TooSmall { ty: of, align, natural }) if of == ty => {
+                let ty = self.db.show(ty);
+                TypeErrorKind::AlignTooSmall { ty, align, natural }
+            }
+            _ => return,
+        };
+        self.error(span, kind);
     }
 
     /// The way from the declared type to itself by what it holds by value

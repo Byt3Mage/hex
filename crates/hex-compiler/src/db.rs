@@ -11,6 +11,7 @@
 //!   `const_item`: what a declaration says, in types.
 //! - `body`: the typed tree of a function, or of the value of a constant.
 //! - `impl_table`: every impl of every package.
+//! - `layout`: how the values of a type are kept in memory.
 
 use std::{
     path::{Path, PathBuf},
@@ -41,8 +42,9 @@ use crate::{
         items::{
             self, ConstItem, ConstKind, Fields, Generics, ImplHeader, ParamKind, PartialGenerics, Signature, TraitItem,
         },
+        layout::{self, Layout, NoLayout},
         traits::Solver,
-        ty::Types,
+        ty::{TyId, Types},
         value::Place,
     },
 };
@@ -117,8 +119,17 @@ pub struct Db {
     /// Every closure of the bodies checked so far, by id.
     pub closures: Vec<Closure>,
     pub(crate) solver: Solver,
+    pub(crate) layouts: Layouts,
     /// Errors found while something else was asked, each in its own file.
     late: Vec<Diagnostic>,
+}
+
+/// The layouts of types, each worked out once.
+#[derive(Default)]
+pub(crate) struct Layouts {
+    pub done: HashMap<TyId, Result<Rc<Layout>, NoLayout>>,
+    /// Those being worked out, outermost first.
+    pub running: Vec<TyId>,
 }
 
 /// The results of one question about definitions, each computed once.
@@ -237,6 +248,7 @@ impl Db {
             impls_running: false,
             closures: Vec::new(),
             solver: Solver::default(),
+            layouts: Layouts::default(),
             late: Vec::new(),
         };
         let root = db.give_files("core", core);
@@ -524,6 +536,12 @@ impl Db {
         self.impls_running = false;
         self.impls = Some(table.clone());
         table
+    }
+
+    /// How the values of `ty`, which has no parameters left, are kept in
+    /// memory.
+    pub fn layout(&mut self, ty: TyId) -> Result<Rc<Layout>, NoLayout> {
+        layout::layout(self, ty)
     }
 
     /// The trait `name` of `core`'s prelude, if it has one.

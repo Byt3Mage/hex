@@ -10,7 +10,7 @@ use super::{
     TypeErrorKind,
     lower::{Lower, Unwritten},
     subst::Subst,
-    ty::{Arg, Bounds, Field, FnMarks, GenericId, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind},
+    ty::{Arg, Bounds, Field, FnMarks, GenericId, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind, ValueId},
     value::Value,
 };
 use crate::{
@@ -119,7 +119,19 @@ pub struct Fields {
     pub backing: Option<TyId>,
     pub linear: bool,
     pub raw: bool,
+    pub repr: Repr,
     pub notes: Notes,
+}
+
+/// What the `#[repr(...)]`s of a type say (spec 4.6.14).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Repr {
+    /// The first of them.
+    pub span: Option<Span>,
+    /// The layout is C's.
+    pub c: bool,
+    /// A `usize`, which may depend on the parameters of the type.
+    pub align: Option<ValueId>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -488,11 +500,16 @@ pub(crate) fn fields(db: &mut Db, def: DefId) -> Fields {
             let is_struct = matches!(kind, ItemKind::Struct(_));
             out.linear = decl.linear;
             out.raw = decl.raw;
+            if let Some(item) = lower.db.def(def).item {
+                out.repr = lower.repr(ast[item].attrs);
+            }
+            // The variants of a tagged union are visible where it is (spec 4.3.9).
+            let of_variants = (!is_struct && !decl.raw).then_some(lower.db.def(def).vis);
             for (field, (name, ty)) in ast.list(decl.fields).iter().zip(lower.field_tys(decl.fields)) {
                 out.fields.push(FieldTy {
                     name,
                     ty,
-                    vis: lower.db.vis_in(field.vis, module),
+                    vis: of_variants.unwrap_or_else(|| lower.db.vis_in(field.vis, module)),
                     span: field.name.map_or(field.span, |name| name.span),
                 });
             }

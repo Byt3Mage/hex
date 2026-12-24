@@ -345,9 +345,12 @@ impl Collector<'_> {
         };
         if !matches!(kind, DefKind::Struct | DefKind::Union) {
             for attr in ast.list(item.attrs) {
-                if self.db.text(attr.name.name) == "derive" {
-                    self.error(place.file, attr.span, ResolveErrorKind::DeriveHere);
-                }
+                let kind = match self.db.text(attr.name.name) {
+                    "derive" => ResolveErrorKind::DeriveHere,
+                    "repr" => ResolveErrorKind::ReprHere,
+                    _ => continue,
+                };
+                self.error(place.file, attr.span, kind);
             }
         }
         let def = self.db.add_def(Def {

@@ -82,7 +82,7 @@ pub enum TypeErrorKind {
     BackingNotUnsigned { ty: String },
     #[error("the tag of a union is an integer, and `{ty}` is not an integer type")]
     TagNotInteger { ty: String },
-    #[error("the variant `{name}` of `{ty}` is private")]
+    #[error("`{ty}` is private, so its variant `{name}` cannot be used here")]
     PrivateVariant { ty: String, name: String },
     #[error(
         "a field of a packed struct is an integer, a `bool`, a declared all-void union, or a packed struct, and `{ty}` is none"
@@ -90,6 +90,14 @@ pub enum TypeErrorKind {
     PackedField { ty: String },
     #[error("the fields take {found} bits, and `{ty}` has {expected}")]
     PackedWidth { ty: String, expected: u32, found: u32 },
+    #[error("`repr` is for a struct that is not packed, and for a union with no payloads")]
+    ReprHere,
+    #[error("`repr` takes `C` and `align(N)`, each at most once")]
+    ReprArgument,
+    #[error("an alignment is a power of two, and `{align}` is not one")]
+    AlignNotAPower { align: String },
+    #[error("`{ty}` is aligned to {natural} bytes by what it holds, which `align({align})` cannot lower")]
+    AlignTooSmall { ty: String, align: u64, natural: u64 },
     #[error("a packed struct is `Copy`, so it cannot be `linear`")]
     PackedLinear,
     #[error("`{name}` holds itself by value, so it has no finite size: {path}")]

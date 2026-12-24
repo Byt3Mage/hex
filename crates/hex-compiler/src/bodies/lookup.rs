@@ -591,7 +591,11 @@ impl Checker<'_> {
         };
         let part = parts.fields[index];
         if !part.visible {
-            let kind = BodyErrorKind::PrivateField { ty: self.show(ty), name: self.db.show_field(name) };
+            let (ty, name) = (self.show(ty), self.db.show_field(name));
+            let kind = match parts.shape {
+                Shape::Union => BodyErrorKind::PrivateVariant { ty, name },
+                _ => BodyErrorKind::PrivateField { ty, name },
+            };
             return self.fail(at, kind);
         }
         let index = index as u32;

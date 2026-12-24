@@ -12,7 +12,7 @@ use hex_syntax::{ast::*, fx::HashSet, list::List, span::Span, stack, symbol::Sym
 
 use super::{
     TypeErrorKind,
-    items::{self, ConstKind, Fact, Generics, Notes, ParamKind, Written},
+    items::{self, ConstKind, Fact, Generics, Notes, ParamKind, Repr, Written},
     subst::Subst,
     traits::{self, Env, Lookup},
     ty::{Arg, Bounds, Field, FnMarks, GenericId, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind, ValueId},
@@ -1488,6 +1488,46 @@ impl<'a> Lower<'a> {
             };
             self.error(failed.at.1, kind)
         })
+    }
+
+    /// The `#[repr(...)]`s among `attrs` (spec 4.6.14).
+    pub fn repr(&mut self, attrs: List<Attr>) -> Repr {
+        let parsed = self.parsed.clone();
+        let ast = &parsed.ast;
+        let mut out = Repr::default();
+        for attr in ast.list(attrs) {
+            if self.db.text(attr.name.name) != "repr" {
+                continue;
+            }
+            out.span.get_or_insert(attr.span);
+            let args = ast.list(attr.args);
+            let mut is_right = !args.is_empty();
+            for arg in args {
+                let (name, arg) = match *arg {
+                    AttrArg::Name { name, arg } => (self.db.text(name.name), arg),
+                    AttrArg::Path(_) | AttrArg::Lit { .. } => ("", None),
+                };
+                match (name, arg) {
+                    ("C", None) if !out.c => out.c = true,
+                    ("align", Some(arg)) if out.align.is_none() => {
+                        let usize = self.intern(TyKind::Size { signed: false });
+                        let Ok(align) = self.value_of(arg, usize) else { continue };
+                        let known = self.db.types.value(align).as_constant();
+                        if let Some(align) = known.filter(|align| align.count_ones() != 1) {
+                            let align = align.to_string();
+                            self.error(self.span(arg), TypeErrorKind::AlignNotAPower { align });
+                            continue;
+                        }
+                        out.align = Some(align);
+                    }
+                    _ => is_right = false,
+                }
+            }
+            if !is_right {
+                self.error(attr.span, TypeErrorKind::ReprArgument);
+            }
+        }
+        out
     }
 
     /// The type a number's suffix names.

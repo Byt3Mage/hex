@@ -60,7 +60,7 @@ pub enum BodyErrorKind {
     TupleLength { ty: String, expected: usize, found: usize },
     #[error("a union literal names exactly one variant")]
     OneVariant,
-    #[error("the variant `{name}` of `{ty}` is private")]
+    #[error("`{ty}` is private, so its variant `{name}` cannot be used here")]
     PrivateVariant { ty: String, name: String },
     #[error("the variant `{name}` holds a `{ty}`, so it is written `.{{ {name}: value }}`")]
     PayloadNeeded { name: String, ty: String },

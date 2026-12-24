@@ -47,7 +47,7 @@ pub trait Attribute(T: type(?Discard)) {}
 pub struct DefaultMark {}
 pub const default: DefaultMark = DefaultMark {};
 impl Attribute(void) for DefaultMark {}
-pub union Ordering { pub less, pub equal, pub greater }
+pub union Ordering { less, equal, greater }
 pub trait Ord is type(Eq) {
     fn cmp(a: &Self, b: &Self): Ordering;
     fn max(a: Self, b: Self): Self { if a < b { b } else { a } }
@@ -139,7 +139,7 @@ impl<T: type(Ord)> Ord for &T { fn cmp(a: &Self, b: &Self): Ordering { T::cmp(*a
 impl Eq for str { fn eq(a: &str, b: &str): bool { a.len() == b.len() } }
 impl str { #[builtin] pub fn len(s: &str): usize; }
 
-pub union ControlFlow(C: type(?Discard), B: type(?Discard)) { pub proceed: C, pub exit: B }
+pub union ControlFlow(C: type(?Discard), B: type(?Discard)) { proceed: C, exit: B }
 pub trait Try {
     const Output: type(?Discard);
     const Residual: type(?Discard);
@@ -156,7 +156,7 @@ impl<T> Try for ?T {
     fn failed(x: &?T): bool { match x { _! => false, null => true } }
 }
 impl<T> FromResidual(?never) for ?T { fn from_residual(r: ?never): ?T { null } }
-pub union Result(T: type, E: type) { pub ok: T, pub err: E }
+pub union Result(T: type, E: type) { ok: T, err: E }
 impl<T, E> Try for Result(T, E) {
     const Output: type = T;
     const Residual: type = E;
@@ -1148,13 +1148,15 @@ fn unions() {
                 &["there is no `==` for `L` and `L` (x == y)"],
             ),
             (
-                "mod m { pub union V { pub a, b, c: i32 } } fn f(v: m::V) { x: m::V = .a; y: m::V = .b; z := m::V::b; w: m::V = .{ c: 1 }; match v { .a => {}, .b => {}, _ => {} } if .{ c } := v {} }",
+                "mod m { pub union V { a, b: i32 } } fn f(v: m::V) { x: m::V = .a; y := m::V::a; z: m::V = .{ b: 1 }; match v { .a => {}, .{ b } => { b; } } if .{ b } := &v {} &v.b; }",
+                &[],
+            ),
+            (
+                "mod m { union V { a, b: i32 } pub fn v(): V { .a } } fn f() { v := m::v(); match v { .a => {}, .{ b } => {} } w := v.b; }",
                 &[
-                    "the variant `b` of `V` is private (b)",
-                    "the variant `b` of `V` is private (b)",
-                    "the variant `c` of `V` is private (c)",
-                    "the variant `b` of `V` is private (b)",
-                    "the variant `c` of `V` is private (c)",
+                    "`V` is private, so its variant `a` cannot be used here (a)",
+                    "`V` is private, so its variant `b` cannot be used here (b)",
+                    "`V` is private, so its variant `b` cannot be used here (b)",
                 ],
             ),
         ],

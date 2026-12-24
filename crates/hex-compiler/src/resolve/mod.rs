@@ -319,6 +319,8 @@ pub enum ResolveErrorKind {
     VisibilityHere { what: &'static str },
     #[error("only a declared struct or union derives a trait")]
     DeriveHere,
+    #[error("only a struct or a union has a layout for `repr` to set")]
+    ReprHere,
     #[error("`derive` lists the names of traits")]
     DeriveArgument,
 

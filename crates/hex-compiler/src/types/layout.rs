@@ -1,0 +1,414 @@
+//! Where a value of each type is kept in memory: its size, its alignment, the
+//! offset of each part, and how the variant of a union is told (spec 5.3.7,
+//! 5.7.3, 10.17.1, and 12.8.5). There is one answer for a type, which code run
+//! at compile time and generated code both follow.
+//!
+//! Only a type with no parameters left has a layout.
+
+use std::{cmp::Reverse, rc::Rc};
+
+use hex_syntax::{list::List, stack};
+
+use super::{
+    closures,
+    items::Repr,
+    subst::Subst,
+    traits,
+    ty::{Arg, TyId, TyKind, ValueId},
+    values::{POINTER_BYTES, TAG_BITS},
+};
+use crate::{
+    db::Db,
+    resolve::{DefId, DefKind},
+};
+
+/// The most bytes a type may take (spec 12.8.9).
+pub const MOST_BYTES: u64 = i64::MAX as u64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub size: u64,
+    /// A power of two that divides `size`.
+    pub align: u64,
+    /// The offset of each part, in declaration order: a field, a capture, or
+    /// the payload of a variant. An optional has one, for its value. The
+    /// elements of an array and the bits of a packed struct are not listed.
+    pub offsets: Vec<u64>,
+    /// `None` for what is neither a tagged union nor an optional.
+    pub tag: Option<Tag>,
+    /// Values that no value of the type is stored as.
+    pub unused: Option<Unused>,
+}
+
+/// How the variant that a value holds is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tag {
+    /// An integer of `bytes` bytes at offset 0. `values` has the one for each
+    /// variant, as it is stored. For an optional they are those of `null` and
+    /// of a value.
+    Stored { bytes: u64, values: Vec<u64> },
+    /// An optional is `null` when the integer of `bytes` bytes at `offset` is
+    /// `null`, which its type never stores there.
+    Unused { offset: u64, bytes: u64, null: u64 },
+}
+
+/// The `count` values from `first` on, of the integer of `bytes` bytes at
+/// `offset`. They wrap around after the largest one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unused {
+    pub offset: u64,
+    pub bytes: u64,
+    pub first: u64,
+    pub count: u64,
+}
+
+/// Why a type has no layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoLayout {
+    /// It holds a type of no fixed size, which is this one.
+    Unsized(TyId),
+    /// It depends on this type, which is not known yet.
+    Open(TyId),
+    /// This type takes more than `MOST_BYTES`.
+    TooLarge(TyId),
+    /// This type is declared with an alignment that is not a power of two.
+    NotAPower { ty: TyId, align: u64 },
+    /// This type is declared with less than its natural alignment.
+    TooSmall { ty: TyId, align: u64, natural: u64 },
+    /// It has an error, which is reported where it is declared.
+    Failed,
+}
+
+/// How deeply types may hold one another by value. Only one with no end, which
+/// is an error where it is declared, goes past this.
+const DEEPEST: usize = 4096;
+
+impl Layout {
+    fn scalar(bytes: u64) -> Layout {
+        Layout {
+            size: bytes,
+            align: bytes.max(1),
+            offsets: Vec::new(),
+            tag: None,
+            unused: None,
+        }
+    }
+
+    /// An integer or another scalar of `bytes` bytes, of which `count` values
+    /// from `first` on are never stored.
+    fn with_unused(bytes: u64, first: u64, count: u64) -> Layout {
+        let unused = Unused { offset: 0, bytes, first, count };
+        Layout {
+            unused: (count > 0).then_some(unused),
+            ..Layout::scalar(bytes)
+        }
+    }
+}
+
+impl Unused {
+    fn at(self, offset: u64) -> Unused {
+        Unused { offset: self.offset + offset, ..self }
+    }
+}
+
+/// The largest value of `bytes` bytes.
+fn most(bytes: u64) -> u64 {
+    u64::MAX >> (64 - (bytes * 8))
+}
+
+fn padded(size: u64, align: u64) -> Option<u64> {
+    size.checked_next_multiple_of(align)
+}
+
+/// The smallest of 1, 2, 4, or 8 bytes that hold `bits` bits (spec 5.1.11).
+fn bytes_for(bits: u32) -> u64 {
+    u64::from(bits.div_ceil(8).next_power_of_two())
+}
+
+/// The longest run of values of `bytes` bytes that are not among `used`, which
+/// may go past the largest value and on from 0.
+fn free_run(bytes: u64, used: &[u64]) -> Option<Unused> {
+    let most = most(bytes);
+    let mut used = used.to_vec();
+    used.sort_unstable();
+    used.dedup();
+    let (&least, _) = used.split_first()?;
+    let next = used.iter().copied().skip(1).chain([least]);
+    let run = |(used, next): (u64, u64)| Unused {
+        offset: 0,
+        bytes,
+        first: used.wrapping_add(1) & most,
+        // One value alone leaves every other, which this wraps around to.
+        count: next.wrapping_sub(used).wrapping_sub(1) & most,
+    };
+    let longest = used.iter().copied().zip(next).map(run).max_by_key(|run| run.count)?;
+    (longest.count > 0).then_some(longest)
+}
+
+/// The layout of `ty`, which has no parameters.
+pub(crate) fn layout(db: &mut Db, ty: TyId) -> Result<Rc<Layout>, NoLayout> {
+    let ty = db.types.erase(ty);
+    if let Some(known) = db.layouts.done.get(&ty) {
+        return known.clone();
+    }
+    if db.layouts.running.contains(&ty) || (db.layouts.running.len() > DEEPEST) {
+        return Err(NoLayout::Failed);
+    }
+    db.layouts.running.push(ty);
+    let found = stack::deep(|| find(db, ty));
+    db.layouts.running.pop();
+    let found = match found {
+        Ok(layout) if layout.size > MOST_BYTES => Err(NoLayout::TooLarge(ty)),
+        found => found.map(Rc::new),
+    };
+    // An answer found while a type around it was being laid out may only stand
+    // for that type holding itself.
+    if (found != Err(NoLayout::Failed)) || db.layouts.running.is_empty() {
+        db.layouts.done.insert(ty, found.clone());
+    }
+    found
+}
+
+fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
+    Ok(match db.types.kind(ty) {
+        // What a `u8` holds besides 0 and 1.
+        TyKind::Bool => Layout::with_unused(1, 2, 254),
+        TyKind::Char => {
+            let first = u64::from(u32::from(char::MAX)) + 1;
+            Layout::with_unused(4, first, (most(4) - first) + 1)
+        }
+        TyKind::Void | TyKind::Never => Layout::scalar(0),
+        TyKind::Int { signed, bits } => {
+            let bits = u32::from(bits);
+            let bytes = bytes_for(bits);
+            let stored = (bytes * 8) as u32;
+            if bits == stored {
+                Layout::scalar(bytes)
+            } else {
+                // The bits past the type's copy its sign, so the unused values
+                // are between the largest and the smallest one.
+                let first = 1u64 << (if signed { bits - 1 } else { bits });
+                let count = (most(bytes) - (most(bytes) >> (stored - bits))).max(1);
+                Layout::with_unused(bytes, first, count)
+            }
+        }
+        TyKind::Size { .. } => Layout::scalar(POINTER_BYTES),
+        // No function is at address 0.
+        TyKind::Fn { .. } => Layout::with_unused(POINTER_BYTES, 0, 1),
+        TyKind::Float { bits } => Layout::scalar(u64::from(bits) / 8),
+        TyKind::Ref { to, .. } | TyKind::Raw { to, .. } => pointer(db, to)?,
+        TyKind::Optional(of) => optional(db, ty, of)?,
+        TyKind::Array(elem, len) => {
+            let len = constant(db, ty, len)?;
+            let elem = layout(db, elem)?;
+            let size = elem.size.checked_mul(len).ok_or(NoLayout::TooLarge(ty))?;
+            Layout { size, align: elem.align, ..Layout::scalar(0) }
+        }
+        TyKind::Simd(elem, lanes) => {
+            let lanes = constant(db, ty, lanes)?;
+            let size = match db.types.kind(elem) {
+                // A mask has a bit for each lane.
+                TyKind::Bool => bytes_for(lanes as u32),
+                _ => layout(db, elem)?.size * lanes,
+            };
+            Layout {
+                align: size.clamp(1, 64),
+                ..Layout::scalar(size)
+            }
+        }
+        TyKind::Named { def, args } => named(db, ty, def, args)?,
+        TyKind::View { of, .. } => Layout::clone(&*layout(db, of)?),
+        TyKind::Record { union, fields } => {
+            let parts: Vec<TyId> = db.types.list(fields).iter().map(|&(_, ty)| ty).collect();
+            let parts = all(db, &parts)?;
+            match union {
+                true => {
+                    let tags: Vec<i128> = (0..parts.len() as i128).collect();
+                    tagged(ty, u64::from(TAG_BITS / 8), &tags, &parts)?
+                }
+                false => sequence(ty, &parts, false)?,
+            }
+        }
+        TyKind::Closure { .. } => {
+            let captures = closures::held(db, None, ty).ok_or(NoLayout::Failed)?;
+            let captures = all(db, &captures)?;
+            sequence(ty, &captures, false)?
+        }
+        TyKind::Opaque { def, index, args } => {
+            let chosen = db.body(def).opaques.get(index as usize).copied();
+            let chosen = chosen.ok_or(NoLayout::Failed)?;
+            let chosen = db.member_subst(def, args).ty(db, None, chosen);
+            Layout::clone(&*layout(db, chosen)?)
+        }
+        TyKind::Str | TyKind::Slice(_) | TyKind::Any { .. } => return Err(NoLayout::Unsized(ty)),
+        TyKind::Param(_)
+        | TyKind::Assoc { .. }
+        | TyKind::Call { .. }
+        | TyKind::Var { .. }
+        // Neither exists at run time.
+        | TyKind::Module
+        | TyKind::Type(_) => return Err(NoLayout::Open(ty)),
+        TyKind::Error(_) => return Err(NoLayout::Failed),
+    })
+}
+
+fn all(db: &mut Db, tys: &[TyId]) -> Result<Vec<Rc<Layout>>, NoLayout> {
+    tys.iter().map(|&ty| layout(db, ty)).collect()
+}
+
+/// The value of a length in `ty`.
+fn constant(db: &Db, ty: TyId, value: ValueId) -> Result<u64, NoLayout> {
+    let value = db.types.value(value).as_constant().ok_or(NoLayout::Open(ty))?;
+    u64::try_from(value).map_err(|_| NoLayout::Failed)
+}
+
+/// A reference or a raw pointer to a `to`: its address, then the length of a
+/// slice, or a vtable for each trait of a trait object. No address is 0.
+fn pointer(db: &mut Db, to: TyId) -> Result<Layout, NoLayout> {
+    let words = match db.types.kind(to) {
+        TyKind::Str | TyKind::Slice(_) => 2,
+        TyKind::Any { traits, .. } => 1 + (traits.len() as u64).max(1),
+        TyKind::Error(_) => return Err(NoLayout::Failed),
+        TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Var { .. } => {
+            return Err(NoLayout::Open(to));
+        }
+        _ => 1,
+    };
+    Ok(Layout {
+        size: POINTER_BYTES * words,
+        ..Layout::with_unused(POINTER_BYTES, 0, 1)
+    })
+}
+
+/// `ty`, which is `?of` (spec 5.7.3).
+fn optional(db: &mut Db, ty: TyId, of: TyId) -> Result<Layout, NoLayout> {
+    let value = layout(db, of)?;
+    let Some(unused) = value.unused else {
+        let null = Rc::new(Layout::scalar(0));
+        let mut whole = tagged(ty, 1, &[0, 1], &[null, value])?;
+        whole.offsets.remove(0);
+        return Ok(whole);
+    };
+    let Unused { offset, bytes, first, count } = unused;
+    let left = Unused {
+        first: first.wrapping_add(1) & most(bytes),
+        count: count - 1,
+        ..unused
+    };
+    Ok(Layout {
+        size: value.size,
+        align: value.align,
+        offsets: vec![0],
+        tag: Some(Tag::Unused { offset, bytes, null: first }),
+        unused: (left.count > 0).then_some(left),
+    })
+}
+
+/// A declared struct or union.
+fn named(db: &mut Db, ty: TyId, def: DefId, args: List<Arg>) -> Result<Layout, NoLayout> {
+    let fields = db.fields(def);
+    let is_struct = db.def(def).kind == DefKind::Struct;
+    if is_struct && let Some(backing) = fields.backing {
+        return Ok(Layout::clone(&*layout(db, backing)?));
+    }
+    let parts = traits::field_tys(db, None, def, args);
+    let parts = all(db, &parts)?;
+    let mut found = if is_struct {
+        sequence(ty, &parts, fields.repr.c)?
+    } else if fields.raw {
+        let align = parts.iter().map(|part| part.align).max().unwrap_or(1);
+        let size = parts.iter().map(|part| part.size).max().unwrap_or(0);
+        Layout {
+            size: padded(size, align).ok_or(NoLayout::TooLarge(ty))?,
+            align,
+            offsets: vec![0; parts.len()],
+            tag: None,
+            unused: None,
+        }
+    } else {
+        let bytes = match fields.backing {
+            Some(backing) => layout(db, backing)?.size,
+            None => u64::from(TAG_BITS / 8),
+        };
+        tagged(ty, bytes, &fields.tags, &parts)?
+    };
+    if let Some(align) = declared_align(db, ty, def, args, fields.repr)? {
+        if align < found.align {
+            return Err(NoLayout::TooSmall { ty, align, natural: found.align });
+        }
+        found.align = align;
+        found.size = padded(found.size, align).ok_or(NoLayout::TooLarge(ty))?;
+    }
+    if is_cell(db, def) {
+        found.unused = None;
+    }
+    Ok(found)
+}
+
+/// The alignment that `#[repr(align(N))]` gives `ty`.
+fn declared_align(db: &mut Db, ty: TyId, def: DefId, args: List<Arg>, repr: Repr) -> Result<Option<u64>, NoLayout> {
+    let Some(align) = repr.align else { return Ok(None) };
+    let Arg::Value(align) = Subst::of(def, args).arg(db, None, Arg::Value(align)) else {
+        return Err(NoLayout::Failed);
+    };
+    let align = constant(db, ty, align)?;
+    if !align.is_power_of_two() {
+        return Err(NoLayout::NotAPower { ty, align });
+    }
+    Ok(Some(align))
+}
+
+/// Whether `def` is a type of `core` whose bytes may be anything, or may
+/// change behind a shared reference, so that nothing can be told from them.
+fn is_cell(db: &Db, def: DefId) -> bool {
+    let data = db.def(def);
+    let is_name = |name| matches!(name, "UnsafeCell" | "Uninit");
+    (data.package == Db::CORE) && data.name.is_some_and(|name| is_name(db.text(name.name)))
+}
+
+/// The fields of a struct, `parts` in declaration order. They are stored in
+/// that order when `declared`, and otherwise by falling alignment. The size of
+/// a type is a multiple of its alignment, so that leaves no padding between
+/// them (spec 5.3.7).
+fn sequence(ty: TyId, parts: &[Rc<Layout>], declared: bool) -> Result<Layout, NoLayout> {
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    if !declared {
+        order.sort_by_key(|&index| Reverse(parts[index].align));
+    }
+    let mut out = Layout { offsets: vec![0; parts.len()], ..Layout::scalar(0) };
+    for index in order {
+        let part = &parts[index];
+        let offset = padded(out.size, part.align).ok_or(NoLayout::TooLarge(ty))?;
+        out.offsets[index] = offset;
+        out.size = offset.checked_add(part.size).ok_or(NoLayout::TooLarge(ty))?;
+        out.align = out.align.max(part.align);
+        if let Some(unused) = part.unused
+            && out.unused.is_none_or(|best| unused.count > best.count)
+        {
+            out.unused = Some(unused.at(offset));
+        }
+    }
+    out.size = padded(out.size, out.align).ok_or(NoLayout::TooLarge(ty))?;
+    Ok(out)
+}
+
+/// A tagged union with a tag of `bytes` bytes, whose value for each variant is
+/// in `tags` (spec 10.17.1).
+fn tagged(ty: TyId, bytes: u64, tags: &[i128], payloads: &[Rc<Layout>]) -> Result<Layout, NoLayout> {
+    let values: Vec<u64> = tags.iter().map(|&tag| (tag as u64) & most(bytes)).collect();
+    if values.len() != payloads.len() {
+        return Err(NoLayout::Failed);
+    }
+    let mut out = Layout::scalar(bytes);
+    for payload in payloads {
+        let offset = bytes.next_multiple_of(payload.align);
+        let end = offset.checked_add(payload.size).ok_or(NoLayout::TooLarge(ty))?;
+        out.offsets.push(offset);
+        out.size = out.size.max(end);
+        out.align = out.align.max(payload.align);
+    }
+    out.size = padded(out.size, out.align).ok_or(NoLayout::TooLarge(ty))?;
+    out.unused = free_run(bytes, &values);
+    out.tag = Some(Tag::Stored { bytes, values });
+    Ok(out)
+}

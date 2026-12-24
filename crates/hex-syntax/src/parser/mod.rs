@@ -89,6 +89,8 @@ pub enum ParseErrorKind {
     VariantValue,
     #[error("a variant with a payload has no value of its own")]
     PayloadVariantValue,
+    #[error("a variant is visible wherever its union is, so it takes no `pub`")]
+    VariantVisibility,
     #[error("`...` comes last: it stands for every field not named")]
     DefaultNotLast,
     #[error("a `comptime` pattern is the whole pattern of a match arm, or names the variant of a union there")]

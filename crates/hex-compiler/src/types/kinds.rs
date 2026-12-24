@@ -8,9 +8,10 @@ use hex_syntax::{fx::HashMap, list::List, stack};
 use super::{
     closures::{self, CallKind},
     impls::Head,
-    subst::{Fit, Match},
+    items::Repr,
+    subst::{Fit, Match, Subst},
     traits::{self, Answer, Env, all, from_impls, solve},
-    ty::{Arg, Bounds, TyId, TyKind},
+    ty::{Arg, Bounds, TyId, TyKind, ValueId},
     values::{self, POINTER_BYTES},
 };
 use crate::{
@@ -54,7 +55,7 @@ pub fn solve_by_rule(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyI
         "Copy" => copy(db, env, def, ty),
         "Discard" => Some(Answer::from_truth(discard(db, env, def, ty))),
         "Bits" => Some(Answer::from_truth(
-            bits(db, env, def, ty, &mut HashMap::default()).map(|layout| layout.is_some()),
+            bits(db, env, def, ty, &mut HashMap::default()).map(|extent| extent.is_some()),
         )),
         "Send" => threads(db, env, def, ty, true),
         "Sync" => threads(db, env, def, ty, false),
@@ -211,60 +212,78 @@ fn discard(db: &mut Db, env: Env, def: DefId, ty: TyId) -> Option<bool> {
     }
 }
 
-/// The size and the alignment of a type in bytes.
-type Layout = (u64, u64);
+/// What `Bits` needs to know of the types that make up another.
+#[derive(Clone, Copy)]
+struct Extent {
+    /// In bytes. When it is not `exact`, the size is some multiple of `align`.
+    size: u64,
+    /// `None` when it follows an argument.
+    align: Option<u64>,
+    exact: bool,
+}
+
+impl Extent {
+    fn of(size: u64, align: u64) -> Extent {
+        Extent { size, align: Some(align), exact: true }
+    }
+
+    const UNKNOWN: Extent = Extent { size: 0, align: None, exact: false };
+}
 
 /// Spec 10.17.9 and 5.8.5: whether every pattern of a type's bytes is a value
-/// of it. `Some(None)` when not. The layout is for the types around it, and
-/// is `(0, 0)` for a parameter, whose size is not known.
-fn bits(db: &mut Db, env: Env, def: DefId, ty: TyId, seen: &mut Layouts) -> Option<Option<Layout>> {
+/// of it. `Some(None)` when not, or when an argument may decide that. This
+/// asks less than `layout`, which has no answer for a type with parameters.
+fn bits(db: &mut Db, env: Env, def: DefId, ty: TyId, seen: &mut Extents) -> Option<Option<Extent>> {
     if let Some(&known) = seen.get(&ty) {
         return known;
     }
-    // A type that holds itself has no layout, which is an error where it is
+    // A type that holds itself has no size, which is an error where it is
     // declared.
     seen.insert(ty, None);
-    if seen.len() > DEEPEST_LAYOUT {
+    if seen.len() > MOST_PARTS {
         return None;
     }
-    let layout = stack::deep(|| layout_of(db, env, def, ty, seen));
-    seen.insert(ty, layout);
-    layout
+    let extent = stack::deep(|| extent_of(db, env, def, ty, seen));
+    seen.insert(ty, extent);
+    extent
 }
 
 /// How many types may make up one before it is taken to have no end.
-const DEEPEST_LAYOUT: usize = 4096;
+const MOST_PARTS: usize = 4096;
 
-/// The layouts found so far, `None` for one being worked out.
-type Layouts = HashMap<TyId, Option<Option<Layout>>>;
+/// The answers of `bits` so far, `None` for one being worked out.
+type Extents = HashMap<TyId, Option<Option<Extent>>>;
 
-fn layout_of(db: &mut Db, env: Env, def: DefId, ty: TyId, seen: &mut Layouts) -> Option<Option<Layout>> {
-    let whole = |bytes: u64| Some(Some((bytes, bytes)));
+fn extent_of(db: &mut Db, env: Env, def: DefId, ty: TyId, seen: &mut Extents) -> Option<Option<Extent>> {
+    let whole = |bytes: u64| Some(Some(Extent::of(bytes, bytes)));
+    let known = |db: &Db, value: ValueId| {
+        let value = db.types.value(value).as_constant();
+        value.and_then(|value| u64::try_from(value).ok())
+    };
     let kind = db.types.kind(ty);
+    let mut repr = Repr::default();
     let parts = match kind {
         TyKind::Int { bits, .. } if matches!(bits, 8 | 16 | 32 | 64) => return whole(u64::from(bits) / 8),
         TyKind::Size { .. } => return whole(POINTER_BYTES),
         TyKind::Float { bits } => return whole(u64::from(bits) / 8),
         TyKind::Array(elem, len) => {
-            let Some((size, align)) = bits(db, env, def, elem, seen)? else { return Some(None) };
-            let len = db
-                .types
-                .value(len)
-                .as_constant()
-                .and_then(|len| u64::try_from(len).ok());
-            return Some(Some((len.map_or(0, |len| size.saturating_mul(len)), align)));
+            let Some(elem) = bits(db, env, def, elem, seen)? else { return Some(None) };
+            return Some(Some(match known(db, len) {
+                Some(len) => Extent { size: elem.size.saturating_mul(len), ..elem },
+                None => Extent { size: 0, exact: false, ..elem },
+            }));
         }
         TyKind::Simd(elem, lanes) => {
-            let Some((size, _)) = bits(db, env, def, elem, seen)? else { return Some(None) };
-            let lanes = db
-                .types
-                .value(lanes)
-                .as_constant()
-                .and_then(|lanes| u64::try_from(lanes).ok());
-            let size = lanes.map_or(0, |lanes| size.saturating_mul(lanes));
-            return Some(Some((size, size.min(64))));
+            let Some(elem) = bits(db, env, def, elem, seen)? else { return Some(None) };
+            return Some(Some(match known(db, lanes) {
+                Some(lanes) if elem.exact => {
+                    let size = elem.size.saturating_mul(lanes);
+                    Extent::of(size, size.clamp(1, 64))
+                }
+                _ => Extent::UNKNOWN,
+            }));
         }
-        TyKind::Named { def: named, .. } if db.def(named).kind == DefKind::Struct => {
+        TyKind::Named { def: named, args } if db.def(named).kind == DefKind::Struct => {
             let fields = db.fields(named);
             if let Some(backing) = fields.backing {
                 // A bit field may have any width, but must be an integer.
@@ -276,31 +295,56 @@ fn layout_of(db: &mut Db, env: Env, def: DefId, ty: TyId, seen: &mut Layouts) ->
                 }
                 return bits(db, env, def, backing, seen);
             }
+            repr = fields.repr;
+            if let Some(align) = repr.align
+                && let Arg::Value(align) = Subst::of(named, args).arg(db, env, Arg::Value(align))
+            {
+                repr.align = Some(align);
+            }
             held_by_value(db, env, ty)
         }
         TyKind::Record { union: false, .. } => held_by_value(db, env, ty),
         TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Opaque { .. } | TyKind::Call { .. } => {
             let known = solve(db, env, def, List::EMPTY, ty).truth()?;
-            return Some(known.then_some((0, 0)));
+            return Some(known.then_some(Extent::UNKNOWN));
         }
         TyKind::Error(_) | TyKind::Var { .. } => return None,
         _ => return Some(None),
     };
-    // Fields are laid out in order, so padding shows as a gap between them.
-    let (mut size, mut align) = (0u64, 1u64);
-    let alone = parts.len() == 1;
+    let mut held = Vec::with_capacity(parts.len());
     for part in parts {
-        let Some((part_size, part_align)) = bits(db, env, def, part, seen)? else { return Some(None) };
-        if (part_align == 0) && !alone {
+        let Some(part) = bits(db, env, def, part, seen)? else { return Some(None) };
+        held.push(part);
+    }
+    let raised = match repr.align {
+        Some(align) => match known(db, align) {
+            Some(align) => align,
+            None => return Some(None),
+        },
+        None => 1,
+    };
+    // One field alone has no padding, whatever it is.
+    if let (&[part], 1) = (held.as_slice(), raised) {
+        return Some(Some(part));
+    }
+    let (mut size, mut align) = (0u64, raised);
+    for part in &held {
+        let Some(part_align) = part.align else { return Some(None) };
+        // Only in C's order can there be a gap before a field.
+        if repr.c && !size.is_multiple_of(part_align) {
             return Some(None);
         }
-        if (part_align != 0) && !size.is_multiple_of(part_align) {
-            return Some(None);
-        }
-        size = size.saturating_add(part_size);
+        size = size.saturating_add(part.size);
         align = align.max(part_align);
     }
-    Some(size.is_multiple_of(align).then_some((size, align)))
+    // A size that is not known is still a multiple of the field's alignment.
+    let fills = |part: &Extent| part.exact || part.align.is_some_and(|own| own >= align);
+    let is_full = held.iter().all(fills) && size.is_multiple_of(align);
+    Some(is_full.then_some(Extent {
+        size,
+        align: Some(align),
+        exact: held.iter().all(|part| part.exact),
+    }))
 }
 
 /// `Send`, or `Sync` when `moves` is false (spec 10.24.1). An `unsafe impl`

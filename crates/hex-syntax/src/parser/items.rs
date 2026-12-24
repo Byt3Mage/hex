@@ -663,7 +663,13 @@ impl Parser<'_> {
             let start = self.start();
             let docs = self.take_docs();
             let user_attrs = self.user_attrs(starts_field, anonymous.then_some("fields of anonymous types"));
-            let vis = self.visibility();
+            let vis_start = self.start();
+            let mut vis = self.visibility();
+            if (kind == Fields::Union) && (vis != Visibility::Private) {
+                let span = self.span_from(vis_start);
+                self.error(ParseErrorKind::VariantVisibility, span);
+                vis = Visibility::Private;
+            }
             let (name, ty) = if self.at(tt![ident]) && (self.nth(1) == tt![:]) {
                 let name = self.ident();
                 self.advance();

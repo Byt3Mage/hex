@@ -15,6 +15,7 @@
 //! - `lower`: from the expression that writes a type to the type.
 //! - `subst`: putting arguments in place of parameters, and matching.
 //! - `closures`: what is known of each closure.
+//! - `layout`: the size, the alignment, and the offsets of a type.
 //! - `traits`: whether a type implements a trait, with the compiler's own
 //!   implementations in `kinds` and `table`.
 //! - `display`: types as they are written, for messages.
@@ -33,6 +34,7 @@ pub mod impls;
 mod intern;
 pub mod items;
 mod kinds;
+pub mod layout;
 pub(crate) mod lower;
 pub mod subst;
 mod table;

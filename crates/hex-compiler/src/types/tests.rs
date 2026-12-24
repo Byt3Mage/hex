@@ -3,6 +3,10 @@
 
 use std::path::Path;
 
+use super::{
+    layout::{Layout, NoLayout, Tag, Unused},
+    ty::TyId,
+};
 use crate::{db::Db, diagnostics::DiagnosticKind, resolve::PackageId, source::MemoryFileSystem};
 
 /// Enough of `core` for the tests, with what the definition gives it.
@@ -19,7 +23,7 @@ pub trait Drop { fn drop(x: Self); }
 pub trait Clone { fn clone(x: &Self): Self; derive { fn clone(x: &Self): Self { } } }
 pub trait Default { fn default(): Self; derive { fn default(): Self { } } }
 pub trait Eq { fn eq(a: &Self, b: &Self): bool; derive { fn eq(a: &Self, b: &Self): bool { true } } }
-pub union Ordering { pub less, pub equal, pub greater }
+pub union Ordering { less, equal, greater }
 pub trait Ord is type(Eq) { fn cmp(a: &Self, b: &Self): Ordering; derive { fn cmp(a: &Self, b: &Self): Ordering { .equal } } }
 pub trait Hash { fn hash<H: type(Hasher)>(x: &Self, h: &mut H); }
 pub trait Hasher { fn finish(h: &Self): u64; }
@@ -43,6 +47,7 @@ impl<T> Drop for List(T) { fn drop(x: List(T)) { } }
 unsafe impl<T: type(Send)> Send for List(T) {}
 pub struct Box(T: type(?Discard)) { ptr: *mut T }
 impl<T> Drop for Box(T) { fn drop(x: Box(T)) { } }
+pub struct UnsafeCell(T: type(?Discard)) { value: T }
 pub struct ListIter(T: type, 'o) { rest: &'o [T] }
 impl<T, 'o> Iterator for ListIter(T, 'o) {
     const Item: type = &'o T;
@@ -401,6 +406,258 @@ fn bounds_of_arguments() {
             ),
         ],
     );
+}
+
+/// Every type in `cases`, declared after `with`, has the layout given beside
+/// it: `size/align`, the offsets of its parts, how a variant is told, and the
+/// values it leaves unused.
+#[track_caller]
+fn layouts(with: &str, cases: &[(&str, &str)]) {
+    let mut wrong = String::new();
+    for (ty, expected) in cases {
+        let mut p = file(&format!("{with}\nfn f(x: {ty}) {{}}"));
+        let errors = p.errors();
+        assert!(errors.is_empty(), "{ty}: {errors:?}");
+        let name = p.db.interner.intern("f");
+        let root = p.db.package_items(p.app).root;
+        let def = p.db.module_scope(root).names[&name].def;
+        let ty_id = p.db.signature(def).params[0];
+        let found = match p.db.layout(ty_id) {
+            Ok(layout) => show_layout(&layout),
+            Err(why) => format!("{why:?}"),
+        };
+        if found != *expected {
+            wrong.push_str(&format!("{ty}\n  is  {found}\n  not {expected}\n"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+fn show_layout(layout: &Layout) -> String {
+    let mut out = format!("{}/{}", layout.size, layout.align);
+    if !layout.offsets.is_empty() {
+        out.push_str(&format!(" {:?}", layout.offsets));
+    }
+    match &layout.tag {
+        Some(Tag::Stored { bytes, values }) => out.push_str(&format!(" tag {bytes}: {values:?}")),
+        Some(Tag::Unused { offset, bytes, null }) => out.push_str(&format!(" null {offset}+{bytes}: {null}")),
+        None => {}
+    }
+    if let Some(Unused { offset, bytes, first, count }) = layout.unused {
+        out.push_str(&format!(" free {offset}+{bytes}: {first} x{count}"));
+    }
+    out
+}
+
+// rule: 4.6.14, 5.3.7, 5.8.1
+#[test]
+fn layouts_of_structs() {
+    layouts(
+        "struct A { a: u8, b: u32, c: u8 }\n#[repr(C)] struct B { a: u8, b: u32, c: u8 }\n#[repr(C)] struct Hold { a: u8, b: B, c: [u16; 3] }\n\
+         #[repr(align(16))] struct Up { a: u8, b: u32 }\n#[repr(C, align(64))] struct Line { a: u8, b: u32 }\n\
+         #[repr(C)] #[repr(align(8))] struct Two { a: u8 }\n#[repr(align(N))] struct By(T: type, N: usize) { x: T }\n\
+         struct G(T: type) { a: u8, b: T, c: u8 }\nstruct(u16) P { a: bool, b: u15 }\nraw union R { a: [u8; 5], b: u32 }\nstruct E {}",
+        &[
+            ("A", "8/4 [4, 0, 5]"),
+            ("B", "12/4 [0, 4, 8]"),
+            ("Hold", "24/4 [0, 4, 16]"),
+            ("Up", "16/16 [4, 0]"),
+            ("Line", "64/64 [0, 4]"),
+            ("Two", "8/8 [0]"),
+            ("By(u8, 4)", "4/4 [0]"),
+            ("By(u64, 8)", "8/8 [0]"),
+            ("G(u64)", "16/8 [8, 0, 9]"),
+            ("G([u16; 3])", "8/2 [6, 0, 7]"),
+            ("P", "2/2"),
+            ("R", "8/4 [0, 0]"),
+            ("E", "0/1"),
+            ("struct { u8, u64, u16, u32, u8 }", "16/8 [14, 0, 12, 8, 15]"),
+            ("struct { x: void, y: u8 }", "1/1 [0, 0]"),
+            ("[A; 3]", "24/4"),
+            ("[A; 0]", "0/4"),
+            ("simd(f32, 4)", "16/16"),
+            ("simd(f64, 16)", "128/64"),
+            ("simd(bool, 16)", "2/2"),
+            ("fn(u8): u8", "8/8 free 0+8: 0 x1"),
+        ],
+    );
+}
+
+// rule: 5.3.2, 10.17.1
+#[test]
+fn layouts_of_unions() {
+    layouts(
+        "union Color { red, green }\nunion(u8) Token { number: f64, ident: u32, eof }\nunion(i8) Far { a = -128, b = 127, c = 0 }\n\
+         union(u8) One { a = 7 }\nunion Shape { circle: f32, rect: struct { f32, f32 }, none }\n#[repr(C, align(8))] union Wide { a, b }",
+        &[
+            ("Color", "4/4 [4, 4] tag 4: [0, 1] free 0+4: 2 x4294967294"),
+            ("Token", "16/8 [8, 4, 1] tag 1: [0, 1, 2] free 0+1: 3 x253"),
+            ("Far", "1/1 [1, 1, 1] tag 1: [128, 127, 0] free 0+1: 129 x127"),
+            ("One", "1/1 [1] tag 1: [7] free 0+1: 8 x255"),
+            ("Shape", "12/4 [4, 4, 4] tag 4: [0, 1, 2] free 0+4: 3 x4294967293"),
+            ("Wide", "8/8 [4, 4] tag 4: [0, 1] free 0+4: 2 x4294967294"),
+            ("union { a: u8, b }", "8/4 [4, 4] tag 4: [0, 1] free 0+4: 2 x4294967294"),
+        ],
+    );
+}
+
+// rule: 5.7.2, 5.7.3, 10.17.2
+#[test]
+fn layouts_of_optionals() {
+    layouts(
+        "trait X {}\ntrait Y {}\nunion(u8) Full { a: u32, b }\nunion C { red, green }\nraw union R { a: bool }\nstruct(u8) P { a: bool, b: u7 }\n\
+         struct Node { value: i32, next: ?Box(Node) }",
+        &[
+            ("bool", "1/1 free 0+1: 2 x254"),
+            ("char", "4/4 free 0+4: 1114112 x4293853184"),
+            ("u3", "1/1 free 0+1: 8 x248"),
+            ("i3", "1/1 free 0+1: 4 x248"),
+            ("u63", "8/8 free 0+8: 9223372036854775808 x9223372036854775808"),
+            ("i12", "2/2 free 0+2: 2048 x61440"),
+            ("?bool", "1/1 [0] null 0+1: 2 free 0+1: 3 x253"),
+            ("??bool", "1/1 [0] null 0+1: 3 free 0+1: 4 x252"),
+            ("?char", "4/4 [0] null 0+4: 1114112 free 0+4: 1114113 x4293853183"),
+            ("?u8", "2/1 [1] tag 1: [0, 1] free 0+1: 2 x254"),
+            ("??u8", "2/1 [0] null 0+1: 2 free 0+1: 3 x253"),
+            ("?i32", "8/4 [4] tag 1: [0, 1] free 0+1: 2 x254"),
+            ("?void", "1/1 [1] tag 1: [0, 1] free 0+1: 2 x254"),
+            ("?&'static u8", "8/8 [0] null 0+8: 0"),
+            ("??&'static u8", "16/8 [8] tag 1: [0, 1] free 0+1: 2 x254"),
+            ("?*mut u8", "8/8 [0] null 0+8: 0"),
+            ("?&'static str", "16/8 [0] null 0+8: 0"),
+            ("?&'static [u8]", "16/8 [0] null 0+8: 0"),
+            ("&'static any(X, Y)", "24/8 free 0+8: 0 x1"),
+            ("&'static any", "16/8 free 0+8: 0 x1"),
+            ("?Box(u8)", "8/8 [0] null 0+8: 0"),
+            ("Node", "16/8 [8, 0]"),
+            ("?C", "4/4 [0] null 0+4: 2 free 0+4: 3 x4294967293"),
+            ("?Full", "8/4 [0] null 0+1: 2 free 0+1: 3 x253"),
+            (
+                "?struct { u32, bool, &'static u8 }",
+                "16/8 [0] null 12+1: 2 free 12+1: 3 x253",
+            ),
+            ("?R", "2/1 [1] tag 1: [0, 1] free 0+1: 2 x254"),
+            ("?P", "2/1 [1] tag 1: [0, 1] free 0+1: 2 x254"),
+            ("?[bool; 2]", "3/1 [1] tag 1: [0, 1] free 0+1: 2 x254"),
+            ("?fn(): void", "8/8 [0] null 0+8: 0"),
+            ("?extern \"C\" fn(): void", "8/8 [0] null 0+8: 0"),
+            ("??fn(): void", "16/8 [8] tag 1: [0, 1] free 0+1: 2 x254"),
+            ("?UnsafeCell(bool)", "2/1 [1] tag 1: [0, 1] free 0+1: 2 x254"),
+        ],
+    );
+}
+
+// rule: 5.6.2, 9.14.3, 12.8.9
+#[test]
+fn layouts_of_what_a_body_chooses() {
+    let mut p = file(
+        "trait X {} impl X for u16 {}\nfn a(): some(X) { 1u16 }\nfn b(x: u8, y: u64): some(Call(struct {})) { move || { x; y; } }\n\
+         fn c(x: [[u8; 1 << 40]; 1 << 40]) {}\nfn d<T>(x: &[T], y: struct { u8, T }) {}",
+    );
+    assert_eq!(p.errors(), [""; 0]);
+    let root = p.db.package_items(p.app).root;
+    let mut signature = |name: &str| {
+        let name = p.db.interner.intern(name);
+        let def = p.db.module_scope(root).names[&name].def;
+        p.db.signature(def)
+    };
+    let (a, b, c, d) = (signature("a"), signature("b"), signature("c"), signature("d"));
+    let mut show = |ty: TyId| p.db.layout(ty).map(|layout| show_layout(&layout));
+    assert_eq!(show(a.ret), Ok("2/2".to_string()));
+    assert_eq!(show(b.ret), Ok("16/8 [8, 0]".to_string()));
+    assert_eq!(show(c.params[0]), Err(NoLayout::TooLarge(c.params[0])));
+    assert_eq!(show(d.params[0]), Ok("16/8 free 0+8: 0 x1".to_string()));
+    assert!(matches!(show(d.params[1]), Err(NoLayout::Open(_))));
+}
+
+// rule: 4.6.14, 5.8.1
+#[test]
+fn repr_errors() {
+    each(
+        "#[repr(align(N))] struct By(T: type, N: usize) { x: T }",
+        &[
+            ("#[repr(C)] struct S { a: u8 }", ""),
+            ("#[repr(C, align(2 * 8))] struct S { a: u8 }", ""),
+            (
+                "#[repr(align(12))] struct S { a: u8 }",
+                "an alignment is a power of two, and `12` is not one (12)",
+            ),
+            (
+                "#[repr(align(0))] struct S { a: u8 }",
+                "an alignment is a power of two, and `0` is not one (0)",
+            ),
+            (
+                "#[repr(align(2))] struct S { a: u32 }",
+                "`S` is aligned to 4 bytes by what it holds, which `align(2)` cannot lower (repr(align(2)))",
+            ),
+            (
+                "fn f(x: By(u64, 4)) {}",
+                "`By(u64, 4)` is aligned to 8 bytes by what it holds, which `align(4)` cannot lower (By(u64, 4))",
+            ),
+            (
+                "fn f(x: By(u8, 3)) {}",
+                "an alignment is a power of two, and `3` is not one (By(u8, 3))",
+            ),
+            (
+                "#[repr(C, C)] struct S {}",
+                "`repr` takes `C` and `align(N)`, each at most once (repr(C, C))",
+            ),
+            (
+                "#[repr(packed)] struct S {}",
+                "`repr` takes `C` and `align(N)`, each at most once (repr(packed))",
+            ),
+            (
+                "#[repr] struct S {}",
+                "`repr` takes `C` and `align(N)`, each at most once (repr)",
+            ),
+            (
+                "#[repr(C)] struct(u8) S { a: u8 }",
+                "`repr` is for a struct that is not packed, and for a union with no payloads (repr(C))",
+            ),
+            (
+                "#[repr(C)] union U { a: u8 }",
+                "`repr` is for a struct that is not packed, and for a union with no payloads (repr(C))",
+            ),
+            (
+                "#[repr(C)] raw union U { a: u8 }",
+                "`repr` is for a struct that is not packed, and for a union with no payloads (repr(C))",
+            ),
+            (
+                "#[repr(C)] fn f() {}",
+                "only a struct or a union has a layout for `repr` to set (repr(C))",
+            ),
+        ],
+    );
+}
+
+// rule: 5.3.7, 10.17.9
+#[test]
+fn bits_and_padding() {
+    let no = |ty: &str| format!("`{ty}` does not implement `Bits`, which the parameter `T` of `B` asks for (B({ty}))");
+    let with = "struct B(T: type(Bits)) {}\n#[repr(C)] struct Gap { a: u8, b: u32, c: u8, d: u16 }\nstruct Set { a: u8, b: u32, c: u8, d: u16 }\n\
+                #[repr(align(8))] struct Up { a: u32 }\n#[repr(align(4))] struct Same { a: u32 }\nstruct Len(N: usize) { a: [u8; N], b: u32 }\n\
+                struct Wrap(T: type) { x: T }";
+    let bad = |ty: &str| (format!("fn f(a: B({ty})) {{}}"), no(ty));
+    let good = |text: &str| (text.to_string(), String::new());
+    let cases = [
+        good("fn f(a: B(Set), b: B(Same), c: B(Len(4)), d: B(struct { u8, u32, u8, u16 })) {}"),
+        good("fn f<T: type(Bits)>(a: B(Wrap(T)), b: B([T; 3])) {}"),
+        good("fn f<N: usize>(a: B([u32; N]), b: B(struct { [u32; N], u32, u8, u8, u16 })) {}"),
+        bad("Gap"),
+        bad("Up"),
+        bad("Len(3)"),
+        bad("struct { u8, u32 }"),
+        ("fn f<N: usize>(a: B(Len(N))) {}".to_string(), no("Len(N)")),
+        (
+            "fn f<T: type(Bits)>(a: B(struct { T, u8 })) {}".to_string(),
+            no("struct { T, u8 }"),
+        ),
+    ];
+    let cases: Vec<(&str, &str)> = cases
+        .iter()
+        .map(|(text, error)| (text.as_str(), error.as_str()))
+        .collect();
+    each(with, &cases);
 }
 
 // rule: 5.8.1, 5.8.2, 5.8.4, 10.17.1

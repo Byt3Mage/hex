@@ -2225,12 +2225,18 @@ fn enum_is_reported_and_read_as_a_union() {
 // rule: 3.1.1, 5.3.2
 #[test]
 fn tag_values() {
-    assert!(errors("union(u8) U { a = 1, b: f32, pub c = (A + 1) }").is_empty());
+    assert!(errors("union(u8) U { a = 1, b: f32, c = (A + 1) }").is_empty());
     assert_eq!(
         errors("union U { a: f32 = 1 }"),
         vec![ParseErrorKind::PayloadVariantValue]
     );
     assert_eq!(errors("raw union U { a = 1 }"), vec![ParseErrorKind::VariantValue]);
+    // A variant is visible where its union is (spec 4.3.9).
+    assert_eq!(
+        errors("union U { pub a, pub(super) b: i32 } fn f(x: union { pub c }) {}"),
+        vec![ParseErrorKind::VariantVisibility; 3]
+    );
+    assert_eq!(errors("raw union U { pub a: i32, b: f32 }"), vec![]);
     assert_eq!(errors("const T = union { a = 1 };"), vec![ParseErrorKind::VariantValue]);
 }
 
