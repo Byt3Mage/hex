@@ -1,9 +1,0 @@
-//# case: 13.2 `notrap` functions
-//# as: items
-pub notrap fn checksum(data: &[u8]): u8 {
-    mut sum: u8 = 0;
-    for b in data {
-        sum = (sum +% *b);
-    }
-    return sum;
-}

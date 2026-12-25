@@ -7,8 +7,8 @@
 //! `list`, `index`, `fx`, and `stack` are the containers and helpers the
 //! tree is built from, shared with the stages that read it.
 //!
-//! The grammar is chapter 3 of the language definition. The conformance
-//! cases in `conformance/` are its code samples, each of which must parse.
+//! The grammar is chapter 3 of the language definition. `conformance/` holds
+//! the definition itself, and a test parses every code sample in it.
 
 pub mod ast;
 pub mod fx;

@@ -3,15 +3,16 @@
 //! once per compilation.
 
 use crate::fx::HashMap;
-use std::rc::Rc;
+use std::{num::NonZeroU32, rc::Rc};
 
-/// Interned string handle. Equality is identity of the interned text.
+/// Interned string handle. Equality is identity of the interned text. It is one
+/// more than the text's index, so an `Option` of it is no larger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Symbol(u32);
+pub struct Symbol(NonZeroU32);
 
 impl Symbol {
     pub fn index(self) -> usize {
-        self.0 as usize
+        (self.0.get() - 1) as usize
     }
 }
 
@@ -30,7 +31,7 @@ impl Interner {
         if let Some(&symbol) = self.map.get(text) {
             return symbol;
         }
-        let symbol = Symbol(self.strings.len() as u32);
+        let symbol = Symbol(NonZeroU32::MIN.saturating_add(self.strings.len() as u32));
         let string: Rc<str> = text.into();
         self.strings.push(string.clone());
         self.map.insert(string, symbol);

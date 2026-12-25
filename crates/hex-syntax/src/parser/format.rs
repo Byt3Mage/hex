@@ -1,24 +1,24 @@
-//! `@print`, `@println` and `@format`: format strings, expanded here into
-//! ordinary calls (section 11.3 of the language definition).
+//! `@fmt`: format strings, expanded here into an ordinary call (section 11.3
+//! of the language definition).
 //!
 //! ```text
-//! @println("{a + b:>5} items")
+//! @fmt("{a + b:>5} items")
 //! ```
 //!
-//! becomes a block that makes a `Formatter` and calls it once per run of
-//! text and once per piece, each piece's expression parsed from the
-//! literal's own source text, so its errors point inside the string:
+//! becomes a call of `core::fmt::args` with a tuple of what the pieces
+//! borrow, each parsed from the literal's own source text, so its errors
+//! point inside the string, and a closure that shows them in order:
 //!
 //! ```text
-//! {
-//!     mut fmt# := @formatter(true);
-//!     fmt#.value(&(a + b), .{ fill: ' ', align: .Right, width: 5, ... });
-//!     fmt#.write_str(" items\n");
-//! }
+//! core#::fmt::args(.{ &(a + b) }, |values#, out#| {
+//!     try out#.value(values#.0, .{ fill: ' ', align: .right, width: 5, ... });
+//!     out#.write_str(" items")
+//! })
 //! ```
 //!
-//! `fmt#` is a name no program can write, so a piece's expression never
-//! sees it. `@format` ends with `fmt#.finish()`, its `String`.
+//! A name that ends in `#` is one no program can write, so a piece's
+//! expression never sees it, and `core#` is `core` whatever that name means
+//! where the string is written.
 //!
 //! The literal is read from its source text, not its value: a piece is the
 //! text between `{` and its matching `}`, which may not hold `"` or `\`, so
@@ -34,42 +34,23 @@ use crate::{
     tt,
 };
 
-/// The builtins that take a format string.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Form {
-    /// `@print`: writes to the output.
-    Print,
-    /// `@println`: writes to the output, then a newline.
-    Println,
-    /// `@format`: gives a `String`.
-    Format,
-}
-
-const FORMS: &[(&str, Form)] = &[
-    ("print", Form::Print),
-    ("println", Form::Println),
-    ("format", Form::Format),
-];
-
-/// The form a builtin named `name` takes, if it takes a format string.
-pub(super) fn form(name: &str) -> Option<Form> {
-    FORMS.iter().find(|(n, _)| *n == name).map(|&(_, form)| form)
-}
+/// The name of the package `core` in what a format string expands to.
+pub const CORE: &str = "core#";
 
 /// The characters that choose an alignment in a spec, and the variant of
 /// `Align` each names.
-const ALIGNS: &[(char, &str)] = &[('<', "Left"), ('^', "Center"), ('>', "Right")];
+const ALIGNS: &[(char, &str)] = &[('<', "left"), ('^', "center"), ('>', "right")];
 
 /// The letters that end a spec: the variant of `FormatKind` each names, and
 /// the `Formatter` method that shows a value in that form, which says what
 /// the value's type must implement.
 const KINDS: &[(char, &str, &str)] = &[
-    ('?', "Debug", "debug"),
-    ('x', "LowerHex", "radix"),
-    ('X', "UpperHex", "radix"),
-    ('b', "Binary", "radix"),
-    ('o', "Octal", "radix"),
-    ('e', "Exponent", "exponent"),
+    ('?', "debug", "debug"),
+    ('x', "lower_hex", "radix"),
+    ('X', "upper_hex", "radix"),
+    ('b', "binary", "radix"),
+    ('o', "octal", "radix"),
+    ('e', "exponent", "exponent"),
 ];
 
 /// A spec read from the text after a piece's `:`.
@@ -91,13 +72,13 @@ impl Default for Spec {
     fn default() -> Self {
         Spec {
             fill: ' ',
-            align: "Default",
+            align: "default",
             width: 0,
             precision: None,
             plus: false,
             alternate: false,
             zero: false,
-            kind: "Display",
+            kind: "display",
             method: "value",
         }
     }
@@ -164,10 +145,24 @@ struct Piece {
     quoted: bool,
 }
 
-impl<'a> Parser<'a> {
-    /// `@print(...)`, `@println(...)` or `@format(...)`, whose name token
-    /// has been consumed: `'(' STRING ')'`, expanded into a block.
-    pub(super) fn format_call(&mut self, start: u32, form: Form) -> ExprId {
+/// What a format string becomes, while it is read. The tuple's elements and
+/// the closure's statements are the lists the parser is building.
+struct Expansion {
+    span: Span,
+    /// The closure's parameters: the tuple, and the `Formatter`.
+    values: Ident,
+    out: Ident,
+    /// How many elements the tuple has.
+    pieces: u32,
+    /// The last call made: the closure's value, unless another follows it.
+    last: Option<ExprId>,
+    /// The text since the last piece, which still holds its escapes.
+    text: String,
+}
+
+impl Parser<'_> {
+    /// `@fmt(...)`, whose name token has been consumed: `'(' STRING ')'`.
+    pub(super) fn fmt_call(&mut self, start: u32) -> ExprId {
         self.expect(tt!['(']);
         let literal = self.token();
         if literal.kind != tt![str_lit] {
@@ -179,46 +174,70 @@ impl<'a> Parser<'a> {
         // The argument list may end with a comma, as every list may.
         self.advance_if(tt![,]);
         self.expect(tt![')']);
+
         let span = self.span_from(start);
-
-        let fmt = Ident { name: self.interner.intern("fmt#"), span };
-        let mut stmts = Vec::new();
-        // `mut fmt# := @formatter(output);`
-        let output = self.new_expr(ExprKind::Lit(Lit::Bool(form != Form::Format)), span);
-        let args = self.ast.alloc_list(&[output]);
-        let make = Ident { name: self.interner.intern("formatter"), span };
-        let value = self.new_expr(ExprKind::Builtin { name: make, args }, span);
-        let pat = self.new_pat(PatKind::Bind { name: fmt, mutable: false }, span);
-        let kind = StmtKind::Decl {
-            mutable: true,
-            pat,
-            ty: None,
-            value: Some(value),
-            otherwise: None,
+        let mut fmt = Expansion {
+            span,
+            values: self.hidden("values#", span),
+            out: self.hidden("out#", span),
+            pieces: 0,
+            last: None,
+            text: String::new(),
         };
-        stmts.push(self.new_stmt(kind, span));
+        let values = self.ast.begin::<FieldInit>();
+        let stmts = self.ast.begin::<StmtId>();
+        self.pieces(literal.span, &mut fmt);
+        if fmt.last.is_none() {
+            fmt.last = Some(self.write_text(&fmt, ""));
+        }
+        let stmts = self.ast.finish(stmts);
+        let fields = self.ast.finish(values);
 
+        let values = self.new_expr(ExprKind::StructLit { ty: None, fields }, span);
+        let body = Block { stmts, tail: fmt.last, span };
+        let body = self.new_expr(ExprKind::Block(body), span);
+        let params = [fmt.values, fmt.out].map(|name| Param {
+            user_attrs: List::default(),
+            comptime: false,
+            pat: self.new_pat(PatKind::Bind { name, mutable: false }, span),
+            ty: None,
+            fields: List::default(),
+            span,
+        });
+        let params = self.ast.alloc_list(&params);
+        let show = ExprKind::Closure { moves: false, params, ret: None, body };
+        let show = self.new_expr(show, span);
+
+        let mut callee = self.hidden(CORE, span);
+        let mut path = self.new_expr(ExprKind::Name(callee), span);
+        for name in ["fmt", "args"] {
+            callee = self.hidden(name, span);
+            path = self.new_expr(ExprKind::Path { base: path, name: callee }, span);
+        }
+        let args = self.ast.alloc_list(&[values, show]);
+        self.new_expr(ExprKind::Call { callee: path, inferred: None, args }, span)
+    }
+
+    /// Reads the string literal at `literal`, adding what it shows to `fmt`.
+    fn pieces(&mut self, literal: Span, fmt: &mut Expansion) {
         // The literal's body, between its quotes, and where it starts.
-        let literal_text = self.text(literal.span);
-        let body = &literal_text[1..(literal_text.len() - 1)];
-        let base = literal.span.start + 1;
-        let mut text = String::new();
-        let mut at = 0;
+        let text = self.text(literal);
+        let body = &text[1..(text.len() - 1)];
+        let base = literal.start + 1;
         let bytes = body.as_bytes();
+        let mut at = 0;
         while at < bytes.len() {
             match (bytes[at], bytes.get(at + 1)) {
                 (b'{', Some(b'{')) | (b'}', Some(b'}')) => {
-                    text.push(bytes[at] as char);
+                    fmt.text.push(bytes[at] as char);
                     at += 2;
                 }
                 (b'{', _) => {
-                    self.flush_text(&mut text, fmt, span, &mut stmts);
+                    self.flush_text(fmt);
                     match self.piece(body, base, at) {
                         Some(piece) => {
                             at = (piece.span.end - base) as usize;
-                            if let Some(call) = self.piece_call(fmt, &piece) {
-                                stmts.push(call);
-                            }
+                            self.show_piece(fmt, &piece);
                         }
                         // Never closed: the rest of the literal is in it.
                         None => at = bytes.len(),
@@ -238,49 +257,49 @@ impl<'a> Parser<'a> {
                         _ => 2,
                     };
                     let end = (at + len).min(bytes.len());
-                    text.push_str(&body[at..end]);
+                    fmt.text.push_str(&body[at..end]);
                     at = end;
                 }
                 _ => {
-                    let c = body[at..].chars().next().expect("inside the body");
-                    text.push(c);
-                    at += c.len_utf8();
+                    // Plain text, up to what may mean something.
+                    let len = body[at..].find(['{', '}', '\\']).unwrap_or(bytes.len() - at);
+                    fmt.text.push_str(&body[at..(at + len)]);
+                    at += len;
                 }
             }
         }
-        if form == Form::Println {
-            text.push_str("\\n");
-        }
-        self.flush_text(&mut text, fmt, span, &mut stmts);
-
-        // `@format` gives `fmt#.finish()`.
-        let tail = (form == Form::Format).then(|| {
-            let receiver = self.new_expr(ExprKind::Name(fmt), span);
-            self.method_call(receiver, "finish", &[], span)
-        });
-        let stmts = self.ast.alloc_list(&stmts);
-        self.new_expr(ExprKind::Block(Block { stmts, tail, span }), span)
+        self.flush_text(fmt);
     }
 
-    /// `fmt#.write_str("text")` for the text gathered so far, which still
-    /// holds its escapes, then empties it.
-    fn flush_text(&mut self, text: &mut String, fmt: Ident, span: Span, stmts: &mut Vec<StmtId>) {
-        if text.is_empty() {
-            return;
+    /// Adds `call` to the closure. The one before it is now a statement,
+    /// `try call;`.
+    fn show(&mut self, fmt: &mut Expansion, call: ExprId) {
+        if let Some(operand) = fmt.last.replace(call) {
+            let expr = self.new_expr(ExprKind::Unary { op: UnOp::Try, operand }, fmt.span);
+            let stmt = self.new_stmt(StmtKind::Expr { expr, semi: true }, fmt.span);
+            self.ast.push(stmt);
         }
+    }
+
+    /// Shows the text gathered so far, then empties it.
+    fn flush_text(&mut self, fmt: &mut Expansion) {
+        if !fmt.text.is_empty() {
+            let call = self.write_text(fmt, &fmt.text);
+            fmt.text.clear();
+            self.show(fmt, call);
+        }
+    }
+
+    /// `out#.write_str("text")`, for text with its escapes.
+    fn write_text(&mut self, fmt: &Expansion, text: &str) -> ExprId {
         // The text is part of a literal the lexer accepted.
-        let Some(value) = lexer::unescape(text) else {
+        let Some(value) = lexer::unescape(text, self.interner) else {
             let what = "a run of a format string holds an escape its literal did not";
-            self.error(ParseErrorKind::Internal { what }, span);
-            text.clear();
-            return;
+            self.error(ParseErrorKind::Internal { what }, fmt.span);
+            return self.new_expr(ExprKind::Error, fmt.span);
         };
-        text.clear();
-        let value = self.interner.intern(&value);
-        let lit = self.new_expr(ExprKind::Lit(Lit::Str(value)), span);
-        let receiver = self.new_expr(ExprKind::Name(fmt), span);
-        let call = self.method_call(receiver, "write_str", &[lit], span);
-        stmts.push(self.new_stmt(StmtKind::Expr { expr: call, semi: true }, span));
+        let value = self.new_expr(ExprKind::Lit(Lit::Str(value)), fmt.span);
+        self.out_call(fmt, "write_str", &[value], fmt.span)
     }
 
     /// The piece starting at the `{` at `open` in `body`, whose first byte
@@ -332,35 +351,40 @@ impl<'a> Parser<'a> {
         None
     }
 
-    /// The statement that shows one piece: `fmt#.method(&(expr), spec)`.
-    /// `None` when the piece's expression or spec is missing or invalid,
-    /// which is reported.
-    fn piece_call(&mut self, fmt: Ident, piece: &Piece) -> Option<StmtId> {
+    /// Adds the borrow of a piece's expression to the tuple, and the call that
+    /// shows it, `out#.method(values#.N, spec)`. A piece whose expression or
+    /// spec is missing or invalid is reported and left out.
+    fn show_piece(&mut self, fmt: &mut Expansion, piece: &Piece) {
         if piece.quoted {
-            return None;
+            return;
         }
-        let spec = match piece.spec {
-            Some(span) => match parse_spec(self.text(span)) {
-                Some(spec) => spec,
-                None => {
-                    self.error(ParseErrorKind::InvalidFormatSpec, span);
-                    return None;
-                }
-            },
+        let spec = match piece.spec.map(|span| (span, parse_spec(self.text(span)))) {
+            Some((span, None)) => {
+                self.error(ParseErrorKind::InvalidFormatSpec, span);
+                return;
+            }
+            Some((_, Some(spec))) => spec,
             None => Spec::default(),
         };
         if self.text(piece.expr).trim().is_empty() {
             self.error(ParseErrorKind::EmptyFormatPiece, piece.span);
-            return None;
+            return;
         }
-        let expr = self.piece_expr(piece.expr)?;
         let span = piece.span;
-        let paren = self.new_expr(ExprKind::Paren(expr), span);
-        let borrowed = self.new_expr(ExprKind::Ref { mutable: false, origin: None, operand: paren }, span);
-        let literal = self.spec_literal(&spec, span);
-        let receiver = self.new_expr(ExprKind::Name(fmt), span);
-        let call = self.method_call(receiver, spec.method, &[borrowed, literal], span);
-        Some(self.new_stmt(StmtKind::Expr { expr: call, semi: true }, span))
+        let Some(operand) = self.piece_expr(piece.expr) else {
+            return;
+        };
+        let kind = ExprKind::Ref { mutable: false, origin: None, operand };
+        let borrowed = self.new_expr(kind, span);
+        self.ast.push(FieldInit::Positional(borrowed));
+
+        let base = self.new_expr(ExprKind::Name(fmt.values), span);
+        let name = FieldName::Index { index: fmt.pieces, span };
+        fmt.pieces += 1;
+        let value = self.new_expr(ExprKind::Field { base, name }, span);
+        let spec_lit = self.spec_literal(&spec, span);
+        let call = self.out_call(fmt, spec.method, &[value, spec_lit], span);
+        self.show(fmt, call);
     }
 
     /// Parses the expression at `span`, part of a string literal, as if it
@@ -369,7 +393,7 @@ impl<'a> Parser<'a> {
     /// with it, and a rewind of the file's tokens never touches them.
     fn piece_expr(&mut self, span: Span) -> Option<ExprId> {
         // Part of a file the lexer accepted, so never too large.
-        let Ok(lexed) = lexer::tokenize(self.text(span)) else {
+        let Ok(mut lexed) = lexer::tokenize(self.text(span), self.interner) else {
             let what = "a format piece is larger than the file holding it";
             self.error(ParseErrorKind::Internal { what }, span);
             return None;
@@ -382,83 +406,67 @@ impl<'a> Parser<'a> {
             };
             self.error(kind, shift(error.span));
         }
-        let tokens: Vec<Token> = lexed
-            .tokens
-            .iter()
-            .filter(|token| token.kind != tt![doc_comment])
-            .map(|token| Token { kind: token.kind, span: shift(token.span) })
-            .collect();
-        let literals = lexed
-            .literals
-            .into_iter()
-            .map(|(start, value)| (start + span.start, value))
-            .collect();
-        let saved_tokens = std::mem::replace(&mut self.tokens, tokens);
-        let saved_literals = std::mem::replace(&mut self.literals, literals);
-        let saved_docs = std::mem::take(&mut self.doc_at);
-        let (saved_pos, saved_end, saved_splits) = (self.pos, self.last_end, self.split_log.len());
+        for Token { span, .. } in &mut lexed.tokens {
+            *span = shift(*span);
+        }
+        for literal in &mut lexed.literals {
+            literal.start += span.start;
+        }
+        let tokens = std::mem::replace(&mut self.tokens, lexed.tokens);
+        let literals = std::mem::replace(&mut self.literals, lexed.literals);
+        let docs = std::mem::take(&mut self.docs);
+        let (pos, last_end, splits) = (self.pos, self.last_end, self.split_log.len());
         self.pos = 0;
         let expr = self.expr();
         if !self.at(tt![eof]) {
             self.error_expected("`:` or `}`");
         }
-        self.tokens = saved_tokens;
-        self.literals = saved_literals;
-        self.doc_at = saved_docs;
-        self.pos = saved_pos;
-        self.last_end = saved_end;
-        self.split_log.truncate(saved_splits);
+        self.tokens = tokens;
+        self.literals = literals;
+        self.docs = docs;
+        self.pos = pos;
+        self.last_end = last_end;
+        self.split_log.truncate(splits);
         Some(expr)
     }
 
-    /// The `FormatSpec` literal for `spec`: `.{ fill: ' ', align: .Right, ... }`,
+    /// The `FormatSpec` literal for `spec`: `.{ fill: ' ', align: .right, ... }`,
     /// typed by the method it is passed to.
     fn spec_literal(&mut self, spec: &Spec, span: Span) -> ExprId {
-        let int = |p: &mut Self, value: u64| p.new_expr(ExprKind::Lit(Lit::Int(value)), span);
-        let fill = self.new_expr(ExprKind::Lit(Lit::Char(spec.fill)), span);
-        let align = self.variant(spec.align, span);
-        let width = int(self, spec.width);
-        let precision = match spec.precision {
-            Some(digits) => int(self, digits),
-            None => self.new_expr(ExprKind::Lit(Lit::Null), span),
-        };
-        let flag = |p: &mut Self, set: bool| p.new_expr(ExprKind::Lit(Lit::Bool(set)), span);
-        let plus = flag(self, spec.plus);
-        let alternate = flag(self, spec.alternate);
-        let zero = flag(self, spec.zero);
-        let kind = self.variant(spec.kind, span);
+        let int = |value| ExprKind::Lit(Lit::Int(value));
+        let flag = |set| ExprKind::Lit(Lit::Bool(set));
+        let align = self.hidden(spec.align, span);
+        let kind = self.hidden(spec.kind, span);
+        let none = self.hidden("none", span);
         let fields = [
-            ("fill", fill),
-            ("align", align),
-            ("width", width),
-            ("precision", precision),
-            ("plus", plus),
-            ("alternate", alternate),
-            ("zero", zero),
-            ("kind", kind),
-        ];
-        let inits: Vec<FieldInit> = fields
-            .into_iter()
-            .map(|(name, value)| FieldInit::Named {
-                name: Ident { name: self.interner.intern(name), span },
-                value,
-            })
-            .collect();
-        let fields = self.ast.alloc_list(&inits);
+            ("fill", ExprKind::Lit(Lit::Char(spec.fill))),
+            ("align", ExprKind::Variant(align)),
+            ("width", int(spec.width)),
+            ("precision", spec.precision.map_or(ExprKind::Variant(none), int)),
+            ("plus", flag(spec.plus)),
+            ("alternate", flag(spec.alternate)),
+            ("zero", flag(spec.zero)),
+            ("kind", ExprKind::Variant(kind)),
+        ]
+        .map(|(name, value)| FieldInit::Named {
+            name: self.hidden(name, span),
+            value: self.new_expr(value, span),
+        });
+        let fields = self.ast.alloc_list(&fields);
         self.new_expr(ExprKind::StructLit { ty: None, fields }, span)
     }
 
-    /// `.name`, a void variant typed by where it is used.
-    fn variant(&mut self, name: &str, span: Span) -> ExprId {
-        let name = Ident { name: self.interner.intern(name), span };
-        self.new_expr(ExprKind::Variant(name), span)
-    }
-
-    /// `receiver.method(args)`.
-    fn method_call(&mut self, receiver: ExprId, method: &str, args: &[ExprId], span: Span) -> ExprId {
-        let name = Ident { name: self.interner.intern(method), span };
-        let callee = self.new_expr(ExprKind::Field { base: receiver, name: FieldName::Named(name) }, span);
+    /// `out#.method(args)`.
+    fn out_call(&mut self, fmt: &Expansion, method: &str, args: &[ExprId], span: Span) -> ExprId {
+        let base = self.new_expr(ExprKind::Name(fmt.out), span);
+        let name = FieldName::Named(self.hidden(method, span));
+        let callee = self.new_expr(ExprKind::Field { base, name }, span);
         let args = self.ast.alloc_list(args);
         self.new_expr(ExprKind::Call { callee, inferred: None, args }, span)
+    }
+
+    /// `name`, which the program does not write, at `span`.
+    fn hidden(&mut self, name: &str, span: Span) -> Ident {
+        Ident { name: self.interner.intern(name), span }
     }
 }

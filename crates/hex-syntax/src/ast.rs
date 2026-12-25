@@ -2,18 +2,25 @@
 //! statements and items each live in an arena on `Ast` and refer to each
 //! other by id (`ExprId`, `PatId`, `StmtId`, `ItemId`). Types are ordinary
 //! expressions, so there is no separate type tree; what only a type can hold,
-//! an origin, is an `Origin` on the reference it belongs to. Names are
+//! an origin, is an `Origin` on the reference it belongs to, and what only a
+//! parameter can, a field list, is on its `Param`. Names are
 //! interned `Symbol`s and every node carries the `Span` it was parsed from.
 //!
 //! The parser builds this tree; name resolution and semantic analysis read
 //! it through the arena indices and attach their results in side tables
 //! keyed by the same ids.
 
-use std::ops::{Index, IndexMut};
+use std::{
+    num::NonZeroU32,
+    ops::{Index, IndexMut},
+};
 
 use super::{span::Span, symbol::Symbol};
 pub use crate::list::List;
-use crate::list::{ArenaMark, ListArena};
+use crate::{
+    index::Idx,
+    list::{ArenaMark, ListArena},
+};
 
 /// Flat storage for one parsed source file. Nodes refer to each other by ID;
 /// node counts are bounded by the token count, which the lexer bounds by the
@@ -162,7 +169,6 @@ ast_lists! {
     Cond => conds,
     GenericParam => generics,
     WherePred => preds,
-    OriginItem => origin_items,
     FieldName => field_names,
     FieldPath => field_paths,
     AsmBind => asm_binds,
@@ -175,16 +181,28 @@ ast_lists! {
 
 macro_rules! arena_id {
     ($id:ident, $node:ty, $field:ident, $alloc:ident) => {
+        /// One more than the index, so an `Option` of it is no larger.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub struct $id(u32);
+        pub struct $id(NonZeroU32);
 
         impl $id {
+            #[inline]
             pub fn index(self) -> usize {
-                self.0 as usize
+                (self.0.get() - 1) as usize
             }
         }
 
-        $crate::idx!($id);
+        impl Idx for $id {
+            #[inline]
+            fn index(self) -> usize {
+                $id::index(self)
+            }
+
+            #[inline]
+            fn from_index(index: usize) -> Self {
+                $id(NonZeroU32::MIN.saturating_add(index as u32))
+            }
+        }
 
         impl Index<$id> for Ast {
             type Output = $node;
@@ -202,7 +220,7 @@ macro_rules! arena_id {
 
         impl Ast {
             pub fn $alloc(&mut self, node: $node) -> $id {
-                let id = $id(self.$field.len() as u32);
+                let id = $id::from_index(self.$field.len());
                 self.$field.push(node);
                 id
             }
@@ -228,9 +246,10 @@ pub enum Lit {
     Float(u64),
     /// The string's value with escapes resolved.
     Str(Symbol),
+    /// `c"text"`, without the zero byte that ends it.
+    CStr(Symbol),
     Char(char),
     Bool(bool),
-    Null,
 }
 
 impl Lit {
@@ -325,6 +344,8 @@ pub enum UnOp {
     Deref,
     /// `*mut T`
     RawMut,
+    /// `*own T`
+    RawOwn,
     /// `?T`
     Optional,
     /// `try x`
@@ -363,7 +384,6 @@ pub enum BinOp {
     Gt,
     Ge,
     And,
-    /// `or`: logical or on `bool`, the optional default on `?T`.
     Or,
 }
 
@@ -377,29 +397,17 @@ pub enum FieldName {
     },
 }
 
-/// An origin: `'o`, or `{xs, *p, w.items, 'o}`. `{'o}` and `'o` are one origin
-/// (spec 10.8.1), so both are a single item.
+/// An origin: `'o`, `'static`, or `'w.players`, the origin of a field behind
+/// the parameter `w` (spec 10.8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Origin {
-    pub items: List<OriginItem>,
+    /// Spelled with its `'`.
+    pub name: Ident,
+    pub path: List<FieldName>,
     pub span: Span,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum OriginItem {
-    /// `'o` or `'static`; the name holds its `'`.
-    Name(Ident),
-    /// `x`, `w.items`, or, with `deref`, `*x`: a place reached through a
-    /// parameter.
-    Place {
-        deref: bool,
-        root: Ident,
-        path: List<FieldName>,
-        span: Span,
-    },
-}
-
-/// `f` or `f.g`: one entry of a view `T::{f, g.h}`.
+/// `f` or `f.g`: one entry of a field list `T::{f, g.h}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FieldPath {
     pub names: List<FieldName>,
@@ -462,6 +470,10 @@ pub struct Param {
     pub pat: PatId,
     /// Always present for function parameters; optional for closures.
     pub ty: Option<ExprId>,
+    /// The `{f, g.h}` of a function's parameter `x: &mut T::{f, g.h}`: the only
+    /// fields it uses. It is no part of the type, and empty when all may be
+    /// used (spec 10.12).
+    pub fields: List<FieldPath>,
     pub span: Span,
 }
 
@@ -492,13 +504,25 @@ pub struct FnTypeParam {
 }
 
 /// What comes before `fn` in a declaration or a function type:
-/// `unsafe notrap extern "C"`, each optional.
+/// `unsafe extern "C"`, each optional.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FnQuals {
     pub is_unsafe: bool,
-    pub notrap: bool,
     /// The string after `extern`, such as `C`, without its quotes.
     pub abi: Option<Ident>,
+}
+
+/// How a call goes through a function value, which picks the call trait that a
+/// function type stands for among the bounds of `type` and `any` (spec 6.5.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CallBy {
+    /// `fn(A): R`: `Call`. Every other function type is this.
+    #[default]
+    Shared,
+    /// `mut fn(A): R`: `CallMut`.
+    Mut,
+    /// `move fn(A): R`: `CallOnce`.
+    Move,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -521,11 +545,6 @@ pub enum ExprKind {
     Path {
         base: ExprId,
         name: Ident,
-    },
-    /// `base::{f, g.h}`: a view of the struct type `base`.
-    View {
-        base: ExprId,
-        fields: List<FieldPath>,
     },
     /// `base.name` or `base.0`
     Field {
@@ -589,8 +608,7 @@ pub enum ExprKind {
         op: UnOp,
         operand: ExprId,
     },
-    /// `&x`, `&mut x`, `&T`, or `&mut T`, and with an origin `&'o T` or
-    /// `&{x} T`.
+    /// `&x`, `&mut x`, `&T`, or `&mut T`, and with an origin `&'o T`.
     Ref {
         mutable: bool,
         origin: Option<Origin>,
@@ -605,6 +623,11 @@ pub enum ExprKind {
     Is {
         lhs: ExprId,
         rhs: ExprId,
+    },
+    /// `ok?error`: the result type.
+    Result {
+        ok: ExprId,
+        error: ExprId,
     },
     /// `expr as ty`
     Cast {
@@ -678,6 +701,7 @@ pub enum ExprKind {
     },
     /// `fn(A, b: B): R`, after its qualifiers.
     FnType {
+        call: CallBy,
         quals: FnQuals,
         params: List<FnTypeParam>,
         ret: Option<ExprId>,
@@ -812,11 +836,22 @@ pub struct AsmBlock {
     pub span: Span,
 }
 
-/// `rax: ret`: an operand put in a particular register.
+/// One entry of the list before an `asm` block: what a register holds, or that
+/// the block changes it (spec 14.8.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AsmBind {
     pub reg: Ident,
-    pub value: ExprId,
+    pub value: AsmValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AsmValue {
+    /// `rdi: e`: holds the value of `e` when the block starts.
+    In(ExprId),
+    /// `rax: mut p`: also stored in the place `p` afterwards.
+    Out(ExprId),
+    /// `rcx: _`: only changed.
+    Changed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -889,6 +924,8 @@ pub struct AsmMask {
 /// `intrinsic(vec_push)`, or `repr(C, align(64))`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Attr {
+    /// Written inside `unsafe(...)`.
+    pub is_unsafe: bool,
     pub name: Ident,
     pub args: List<AttrArg>,
     pub span: Span,
@@ -902,8 +939,7 @@ pub enum AttrArg {
         name: Ident,
         arg: Option<ExprId>,
     },
-    /// What the arguments of `derive` are, and any path of two segments or
-    /// more: a name or a path expression, looked up where the attribute is.
+    /// A path of two segments or more, looked up where the attribute is.
     Path(ExprId),
     Lit {
         lit: Lit,
@@ -936,7 +972,7 @@ pub enum WherePred {
     /// `P: K`: the associated type `P` has the type `K` (spec 7.4.4).
     Bound { subject: ExprId, bound: ExprId },
     /// `'a: 'b`
-    Outlives { origin: Ident, bound: Origin },
+    Outlives { origin: Origin, bound: Origin },
 }
 
 impl Param {
@@ -983,6 +1019,8 @@ pub struct FnDecl {
     pub name: Ident,
     pub generics: List<GenericParam>,
     pub params: List<Param>,
+    /// Its parameters end in `...`; only a function of a foreign block may.
+    pub variadic: bool,
     pub ret: Option<ExprId>,
     pub preds: List<WherePred>,
     /// `None` for a signature ending in `;`.
@@ -992,8 +1030,6 @@ pub struct FnDecl {
 /// A named struct or union.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TypeDecl {
-    /// Declared `linear`.
-    pub linear: bool,
     /// Declared `raw union`; never set on a struct.
     pub raw: bool,
     /// The `B` of a packed `struct(B)`, or of a `union(B)` with that tag type.
@@ -1002,6 +1038,9 @@ pub struct TypeDecl {
     pub params: List<GenericParam>,
     pub preds: List<WherePred>,
     pub fields: List<FieldDecl>,
+    /// A union whose last entry is `_`: it may hold values not listed (spec
+    /// 5.3.8).
+    pub open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1013,9 +1052,6 @@ pub struct TraitDecl {
     pub supers: Option<ExprId>,
     pub preds: List<WherePred>,
     pub items: List<ItemId>,
-    /// The members of its `derive { ... }` block: what an impl derived for a
-    /// type holds (spec 6.7).
-    pub derive: Option<List<ItemId>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1040,12 +1076,21 @@ pub struct ConstDecl {
     pub value: Option<ExprId>,
 }
 
-/// `static NAME: T = value;`
+/// `static NAME: T = value;`. The value is absent in a foreign block, and only
+/// there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StaticDecl {
     pub name: Ident,
     pub ty: ExprId,
-    pub value: ExprId,
+    pub value: Option<ExprId>,
+}
+
+/// `extern "C" { ... }`: functions without bodies and statics without values,
+/// which other code defines (spec 10.22.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ForeignBlock {
+    pub abi: Ident,
+    pub items: List<ItemId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1082,6 +1127,9 @@ pub enum ItemKind {
     Static(StaticDecl),
     Use(UseTree),
     Mod(ModDecl),
+    /// `extern struct Name;`: a type whose layout only other code knows.
+    ForeignType(Ident),
+    Foreign(ForeignBlock),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1094,4 +1142,20 @@ pub struct Item {
     pub vis: Visibility,
     pub kind: ItemKind,
     pub span: Span,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every pass reads every node, so a node's size is a cost of all of them.
+    #[test]
+    fn nodes_stay_small() {
+        assert_eq!(size_of::<Expr>(), 56);
+        assert_eq!(size_of::<Pat>(), 24);
+        assert_eq!(size_of::<Stmt>(), 48);
+        assert_eq!(size_of::<Item>(), 120);
+        assert_eq!(size_of::<Option<ExprId>>(), 4);
+        assert_eq!(size_of::<Option<Ident>>(), 12);
+    }
 }

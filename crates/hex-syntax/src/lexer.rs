@@ -1,17 +1,17 @@
 //! Source text to tokens. The whole file is tokenized up front into a
 //! `Vec<Token>` ending in exactly one `Eof`; each token is a kind and a byte
 //! span. A literal's value is decoded in the same pass that checks it, so
-//! its rules live here alone, and kept in `LexOutput::literals`.
+//! its rules live here alone, and kept in `LexOutput::literals`. Doc comments
+//! are kept apart, in `LexOutput::docs`, so the parser never steps over one.
 //! Lexing never stops: an invalid character, literal or comment becomes an
 //! `Error` token plus a `LexError`.
 
 use thiserror::Error;
 
-use crate::fx::HashMap;
-
 use super::{
-    ast::NumberType,
+    ast::{Lit, NumberType},
     span::Span,
+    symbol::{Interner, Symbol},
     token::{Token, TokenKind, keyword},
 };
 use crate::tt;
@@ -54,6 +54,8 @@ pub enum LexErrorKind {
     IntTooLarge,
     #[error("float literal is too large for any float type")]
     FloatTooLarge,
+    #[error("a C string cannot hold a zero byte, since one ends it")]
+    ZeroInCString,
     /// A state the lexer believes cannot happen (see `diagnostics`).
     #[error("internal compiler error: {what}")]
     Internal { what: &'static str },
@@ -78,76 +80,78 @@ pub struct SourceTooLarge {
 #[derive(Clone, Debug, Default)]
 pub struct LexOutput {
     pub tokens: Vec<Token>,
-    /// The value of every integer, float, string and character token, by
-    /// the offset its token starts at.
-    pub literals: HashMap<u32, LitValue>,
+    /// The doc comments, in source order.
+    pub docs: Vec<DocComment>,
+    /// The value of every number, string, and character token, in source
+    /// order.
+    pub literals: Vec<Literal>,
     pub errors: Vec<LexError>,
 }
 
-/// The value of a literal token, decoded as it is read.
-#[derive(Clone, Debug, PartialEq)]
-pub enum LitValue {
-    /// The value, and the type a suffix gives it.
-    Int(u64, Option<NumberType>),
-    Float(f64, Option<NumberType>),
-    /// The string with its escapes resolved.
-    Str(Box<str>),
-    Char(char),
+/// `/// text`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DocComment {
+    pub span: Span,
+    /// The index of the token after it.
+    pub token: u32,
 }
 
-pub fn tokenize(src: &str) -> Result<LexOutput, SourceTooLarge> {
+/// The value of a literal token, decoded as it is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Literal {
+    /// Where its token starts.
+    pub start: u32,
+    pub lit: Lit,
+    /// The type its suffix gives a number.
+    pub suffix: Option<NumberType>,
+}
+
+pub fn tokenize(src: &str, interner: &mut Interner) -> Result<LexOutput, SourceTooLarge> {
     if src.len() > (u32::MAX as usize) {
         return Err(SourceTooLarge { len: src.len() });
     }
     let start = if src.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
-    let mut lexer = Lexer {
-        src,
-        bytes: src.as_bytes(),
-        pos: start,
-        tokens: Vec::with_capacity((src.len() / 4) + 1),
-        literals: HashMap::default(),
-        errors: Vec::new(),
-    };
+    let mut lexer = Lexer::new(src, interner);
+    lexer.pos = start;
+    lexer.out.tokens.reserve((src.len() / 4) + 1);
     lexer.run();
-    Ok(LexOutput {
-        tokens: lexer.tokens,
-        literals: lexer.literals,
-        errors: lexer.errors,
-    })
+    Ok(lexer.out)
 }
 
 /// `text` with its escapes resolved, by the rules of a string literal's
 /// body, or `None` when it holds an invalid escape. For text taken from a
 /// literal already lexed, such as the runs of a format string.
-pub fn unescape(text: &str) -> Option<String> {
-    let mut lexer = Lexer {
-        src: text,
-        bytes: text.as_bytes(),
-        pos: 0,
-        tokens: Vec::new(),
-        literals: HashMap::default(),
-        errors: Vec::new(),
-    };
-    let mut out = String::with_capacity(text.len());
+pub fn unescape(text: &str, interner: &mut Interner) -> Option<Symbol> {
+    let mut lexer = Lexer::new(text, interner);
     while let Some(byte) = lexer.peek() {
-        match byte {
-            b'\\' => out.push(lexer.lex_escape()?),
-            _ => out.extend(lexer.bump_char()),
-        }
+        let c = if byte == b'\\' { lexer.lex_escape()? } else { lexer.bump_char()? };
+        lexer.text.push(c);
     }
-    lexer.errors.is_empty().then_some(out)
+    Some(lexer.interner.intern(&lexer.text))
 }
 
 struct Lexer<'src> {
     src: &'src str,
     bytes: &'src [u8],
     pos: usize,
-    tokens: Vec<Token>,
-    literals: HashMap<u32, LitValue>,
-    errors: Vec<LexError>,
+    /// The text of the literal being read, kept to be used again.
+    text: String,
+    interner: &'src mut Interner,
+    out: LexOutput,
 }
 
 impl<'src> Lexer<'src> {
+    fn new(src: &'src str, interner: &'src mut Interner) -> Self {
+        Lexer {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            text: String::new(),
+            interner,
+            out: LexOutput::default(),
+        }
+    }
+
     fn run(&mut self) {
         loop {
             self.skip_trivia();
@@ -191,11 +195,17 @@ impl<'src> Lexer<'src> {
     }
 
     fn token(&mut self, kind: TokenKind, start: usize) {
-        self.tokens.push(Token { kind, span: span(start, self.pos) });
+        self.out.tokens.push(Token { kind, span: span(start, self.pos) });
     }
 
     fn error(&mut self, kind: LexErrorKind, start: usize, end: usize) {
-        self.errors.push(LexError { kind, span: span(start, end) });
+        self.out.errors.push(LexError { kind, span: span(start, end) });
+    }
+
+    /// Records the value of the literal token at `start`.
+    fn literal(&mut self, start: usize, lit: Lit, suffix: Option<NumberType>) {
+        let start = start as u32;
+        self.out.literals.push(Literal { start, lit, suffix });
     }
 
     /// Exactly three slashes start a doc comment; four or more are a plain comment.
@@ -210,7 +220,15 @@ impl<'src> Lexer<'src> {
         loop {
             match (self.peek(), self.peek_at(1)) {
                 (Some(b' ' | b'\t' | b'\n' | b'\r'), _) => self.pos += 1,
-                (Some(b'/'), Some(b'/')) if !self.at_doc_comment() => self.skip_line_comment(),
+                (Some(b'/'), Some(b'/')) => {
+                    let doc = self.at_doc_comment();
+                    let start = self.pos;
+                    self.skip_line_comment();
+                    if doc {
+                        let token = self.out.tokens.len() as u32;
+                        self.out.docs.push(DocComment { span: span(start, self.pos), token });
+                    }
+                }
                 (Some(b'/'), Some(b'*')) => self.skip_block_comment(),
                 _ => return,
             }
@@ -248,13 +266,16 @@ impl<'src> Lexer<'src> {
 
     fn lex_token(&mut self, byte: u8) -> TokenKind {
         match byte {
+            b'c' if self.peek_at(1) == Some(b'"') => {
+                self.pos += 1;
+                self.lex_string(self.pos - 1, true)
+            }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident(),
             b'0'..=b'9' => self.lex_number(),
-            b'"' => self.lex_string(),
+            b'"' => self.lex_string(self.pos, false),
             b'\'' if self.at_origin() => self.lex_origin(),
             b'\'' => self.lex_char(),
             b'@' => self.lex_builtin(),
-            b'/' if self.at_doc_comment() => self.lex_doc_comment(),
             0x80..=0xFF => self.lex_unexpected_char(),
             _ => self.lex_punct(byte),
         }
@@ -324,7 +345,8 @@ impl<'src> Lexer<'src> {
     /// True when the previous token is `.` or `?.` ending exactly at `start`,
     /// as in `t.0` or `t?.0`, so the digits are a tuple field index.
     fn follows_dot(&self, start: usize) -> bool {
-        self.tokens
+        self.out
+            .tokens
             .last()
             .is_some_and(|t| matches!(t.kind, tt![.] | tt![?.]) && ((t.span.end as usize) == start))
     }
@@ -400,17 +422,19 @@ impl<'src> Lexer<'src> {
                 }
             }
         }
-        self.literals.insert(start as u32, LitValue::Int(value, suffix));
+        self.literal(start, Lit::Int(value), suffix);
         tt![int_lit]
     }
 
-    /// Records the value of the float literal from `start` to `end`, read to the nearest `f64`. One too large for `f64` fits no float type
-    /// (spec 9.3.2), so it is reported.
+    /// Records the value of the float literal from `start` to `end`, read to
+    /// the nearest `f64`. One too large for `f64` fits no float type (spec
+    /// 9.3.2), so it is reported.
     fn float_value(&mut self, start: usize, end: usize, suffix: Option<NumberType>) -> TokenKind {
-        let digits: String = self.src[start..end].chars().filter(|&c| c != '_').collect();
-        match digits.parse::<f64>() {
+        self.text.clear();
+        self.text.extend(self.src[start..end].chars().filter(|&c| c != '_'));
+        match self.text.parse::<f64>() {
             Ok(value) if value.is_finite() => {
-                self.literals.insert(start as u32, LitValue::Float(value, suffix));
+                self.literal(start, Lit::float(value), suffix);
                 tt![float_lit]
             }
             Ok(_) => {
@@ -496,10 +520,11 @@ impl<'src> Lexer<'src> {
         NumberType::parse(&self.src[self.pos..(self.pos + len)]).filter(|ty| !ty.is_float())
     }
 
-    fn lex_string(&mut self) -> TokenKind {
-        let start = self.pos;
+    /// A string literal, from its opening quote at the cursor, whose token
+    /// starts at `start`. A C string's `c` comes before the quote.
+    fn lex_string(&mut self, start: usize, is_c: bool) -> TokenKind {
         self.pos += 1;
-        let mut value = String::new();
+        self.text.clear();
         let mut ok = true;
         loop {
             match self.peek() {
@@ -512,17 +537,29 @@ impl<'src> Lexer<'src> {
                     break;
                 }
                 Some(b'\\') => match self.lex_escape() {
-                    Some(c) => value.push(c),
+                    Some(c) => self.text.push(c),
                     None => ok = false,
                 },
-                Some(_) => value.extend(self.bump_char()),
+                Some(_) => {
+                    let c = self.bump_char();
+                    self.text.extend(c);
+                }
             }
         }
         if !ok {
             return tt![error];
         }
-        self.literals.insert(start as u32, LitValue::Str(value.into()));
-        tt![str_lit]
+        let value = self.interner.intern(&self.text);
+        if !is_c {
+            self.literal(start, Lit::Str(value), None);
+            return tt![str_lit];
+        }
+        if self.text.contains('\0') {
+            self.error(LexErrorKind::ZeroInCString, start, self.pos);
+            return tt![error];
+        }
+        self.literal(start, Lit::CStr(value), None);
+        tt![c_str_lit]
     }
 
     fn lex_char(&mut self) -> TokenKind {
@@ -564,7 +601,7 @@ impl<'src> Lexer<'src> {
         }
         match (ok, value) {
             (true, Some(c)) => {
-                self.literals.insert(start as u32, LitValue::Char(c));
+                self.literal(start, Lit::Char(c), None);
                 tt![char_lit]
             }
             _ => tt![error],
@@ -662,12 +699,6 @@ impl<'src> Lexer<'src> {
             self.error(LexErrorKind::UnicodeEscapeNotScalar, start, self.pos);
         }
         value
-    }
-
-    fn lex_doc_comment(&mut self) -> TokenKind {
-        self.pos += 3;
-        self.skip_line_comment();
-        tt![doc_comment]
     }
 
     fn lex_unexpected_char(&mut self) -> TokenKind {
@@ -834,7 +865,7 @@ mod tests {
     use super::*;
 
     fn lex(src: &str) -> LexOutput {
-        tokenize(src).expect("test sources are small")
+        tokenize(src, &mut Interner::new()).expect("test sources are small")
     }
 
     fn kinds(src: &str) -> Vec<TokenKind> {
@@ -876,8 +907,8 @@ mod tests {
         assert_lexes(
             "fn const mut struct union enum trait impl type is comptime where \
              if else match while for in loop break continue return as and or not \
-             true false null Self pub use mod unsafe static try catch defer errdefer \
-             linear move extern notrap asm",
+             true false Self pub use mod unsafe static try catch defer errdefer \
+             move extern asm own",
             &[
                 tt![fn],
                 tt![const],
@@ -907,7 +938,6 @@ mod tests {
                 tt![not],
                 tt![true],
                 tt![false],
-                tt![null],
                 tt![Self],
                 tt![pub],
                 tt![use],
@@ -918,11 +948,10 @@ mod tests {
                 tt![catch],
                 tt![defer],
                 tt![errdefer],
-                tt![linear],
                 tt![move],
                 tt![extern],
-                tt![notrap],
                 tt![asm],
+                tt![own],
             ],
         );
     }
@@ -1127,9 +1156,6 @@ mod tests {
         );
         let output = lex(src);
         assert_eq!(output.tokens[0].span.text(src), "@alloc");
-        assert_eq!(output.tokens[0].builtin_name(src), Some("alloc"));
-        assert_eq!(output.tokens[9].builtin_name(src), Some("take"));
-        assert_eq!(output.tokens[13].builtin_name(src), Some("type"));
     }
 
     #[test]
@@ -1403,19 +1429,52 @@ mod tests {
         assert_eq!(kinds("1e400"), vec![tt![error], tt![eof]]);
     }
 
+    /// The value of the one literal `src` is, and its suffix, with a string
+    /// shown as its text.
+    fn value(src: &str) -> String {
+        let mut interner = Interner::new();
+        let out = tokenize(src, &mut interner).expect("test sources are small");
+        assert!(out.errors.is_empty(), "{src}: {:?}", out.errors);
+        assert_eq!(out.tokens.len(), 2, "{src}");
+        let Literal { start, lit, suffix } = out.literals[0];
+        assert_eq!(start, 0);
+        let lit = match lit {
+            Lit::Int(value) => value.to_string(),
+            Lit::Float(_) => format!("{:?}", lit.float_value().expect("a float")),
+            Lit::Str(text) | Lit::CStr(text) => interner.resolve(text).to_string(),
+            Lit::Char(c) => c.to_string(),
+            Lit::Bool(_) => unreachable!("the parser reads these"),
+        };
+        suffix.map_or(lit.clone(), |ty| format!("{lit} {ty}"))
+    }
+
     #[test]
     fn literal_values() {
-        let value = |src: &str| lex(src).literals.get(&0).cloned();
-        assert_eq!(value("18446744073709551615"), Some(LitValue::Int(u64::MAX, None)));
-        assert_eq!(value("0xFF_FF"), Some(LitValue::Int(0xFFFF, None)));
-        assert_eq!(value("0b1010"), Some(LitValue::Int(10, None)));
-        assert_eq!(value("1_000.25"), Some(LitValue::Float(1000.25, None)));
-        assert_eq!(value("1e_1_0"), Some(LitValue::Float(1e10, None)));
-        assert_eq!(value(r#""a\n\x41\u{1F600}é""#), Some(LitValue::Str("a\nA😀é".into())));
-        assert_eq!(value(r"'\''"), Some(LitValue::Char('\'')));
-        assert_eq!(value("'€'"), Some(LitValue::Char('€')));
-        assert_eq!(unescape(r"a\tb\u{41}"), Some("a\tbA".to_string()));
-        assert_eq!(unescape(r"\q"), None);
+        assert_eq!(value("18446744073709551615"), u64::MAX.to_string());
+        assert_eq!(value("0xFF_FF"), "65535");
+        assert_eq!(value("0b1010"), "10");
+        assert_eq!(value("1_000.25"), "1000.25");
+        assert_eq!(value("1e_1_0"), "10000000000.0");
+        assert_eq!(value(r#""a\n\x41\u{1F600}é""#), "a\nA😀é");
+        assert_eq!(value(r"'\''"), "'");
+        assert_eq!(value("'€'"), "€");
+        let mut interner = Interner::new();
+        let text = unescape(r"a\tb\u{41}", &mut interner).expect("valid escapes");
+        assert_eq!(interner.resolve(text), "a\tbA");
+        assert_eq!(unescape(r"\q", &mut interner), None);
+    }
+
+    // rule: 2.3.11
+    #[test]
+    fn c_strings() {
+        assert_lexes(
+            r#"c"main" c "x" abc"#,
+            &[tt![c_str_lit], tt![ident], tt![str_lit], tt![ident]],
+        );
+        assert_eq!(texts(r#"c"main""#)[0], r#"c"main""#);
+        assert_eq!(value(r#"c"a\x41""#), "aA");
+        assert_eq!(error_kinds(r#"c"a\0b""#), [LexErrorKind::ZeroInCString]);
+        assert_eq!(error_kinds(r#"c"open"#), [LexErrorKind::UnterminatedString]);
     }
 
     #[test]
@@ -1468,7 +1527,7 @@ mod tests {
     fn comments() {
         assert_lexes(
             "a /* x /* y */ z */ b // c\n/// doc\n//// plain\nd",
-            &[tt![ident], tt![ident], tt![doc_comment], tt![ident]],
+            &[tt![ident], tt![ident], tt![ident]],
         );
         assert_eq!(
             error_kinds("a /* never closed"),
@@ -1478,8 +1537,13 @@ mod tests {
             error_kinds("a /* outer /* inner */"),
             vec![LexErrorKind::UnterminatedBlockComment]
         );
-        let src = "/// Doc for x.\nfn x() {}";
-        assert_eq!(texts(src)[0], "/// Doc for x.");
+        let src = "a /// One.\n/// Two.\nfn x() {} ///";
+        let docs: Vec<(&str, u32)> = lex(src)
+            .docs
+            .iter()
+            .map(|doc| (doc.span.text(src), doc.token))
+            .collect();
+        assert_eq!(docs, [("/// One.", 1), ("/// Two.", 1), ("///", 7)]);
         assert_lexes("a / b /= c", &[tt![ident], tt![/], tt![ident], tt![/=], tt![ident]]);
     }
 
@@ -1513,17 +1577,6 @@ mod tests {
     #[test]
     fn leading_bom_is_skipped() {
         assert_lexes("\u{FEFF}fn", &[tt![fn]]);
-    }
-
-    #[test]
-    fn split_closing_angles() {
-        let token = lex(">>=").tokens[0];
-        let (first, rest) = token.split_first_gt().expect("`>>=` splits");
-        assert_eq!(first.kind, tt![>]);
-        assert_eq!(first.span, Span::new(0, 1));
-        assert_eq!(rest.kind, tt![>=]);
-        assert_eq!(rest.span, Span::new(1, 3));
-        assert!(lex("+").tokens[0].split_first_gt().is_none());
     }
 
     // rule: 2.2.3
@@ -1587,26 +1640,16 @@ mod tests {
     // rule: 2.3.8
     #[test]
     fn number_suffixes() {
-        let value = |src: &str| {
-            let out = lex(src);
-            assert!(out.errors.is_empty(), "{src}: {:?}", out.errors);
-            assert_eq!(out.tokens.len(), 2, "{src}");
-            out.literals.get(&0).cloned().expect("a value")
-        };
-        let int = |signed, bits| Some(NumberType::Int { signed, bits });
-        assert_eq!(value("5u3"), LitValue::Int(5, int(false, 3)));
-        assert_eq!(value("0xFFu8"), LitValue::Int(255, int(false, 8)));
-        assert_eq!(value("0b101i64"), LitValue::Int(5, int(true, 64)));
-        assert_eq!(value("0o17_u16"), LitValue::Int(15, int(false, 16)));
-        assert_eq!(value("1_000i64"), LitValue::Int(1000, int(true, 64)));
-        assert_eq!(
-            value("7usize"),
-            LitValue::Int(7, Some(NumberType::Size { signed: false }))
-        );
-        assert_eq!(value("2.0f32"), LitValue::Float(2.0, Some(NumberType::F32)));
-        assert_eq!(value("2f32"), LitValue::Float(2.0, Some(NumberType::F32)));
-        assert_eq!(value("1e3f64"), LitValue::Float(1000.0, Some(NumberType::F64)));
-        assert_eq!(value("0x1f32"), LitValue::Int(0x1f32, None));
+        assert_eq!(value("5u3"), "5 u3");
+        assert_eq!(value("0xFFu8"), "255 u8");
+        assert_eq!(value("0b101i64"), "5 i64");
+        assert_eq!(value("0o17_u16"), "15 u16");
+        assert_eq!(value("1_000i64"), "1000 i64");
+        assert_eq!(value("7usize"), "7 usize");
+        assert_eq!(value("2.0f32"), "2.0 f32");
+        assert_eq!(value("2f32"), "2.0 f32");
+        assert_eq!(value("1e3f64"), "1000.0 f64");
+        assert_eq!(value("0x1f32"), "7986");
     }
 
     // rule: 2.4.8

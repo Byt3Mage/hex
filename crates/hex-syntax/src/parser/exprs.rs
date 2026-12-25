@@ -1,10 +1,12 @@
-//! Operator expressions, from assignment (loosest) down to prefix operators.
-//! Each precedence level is one method; the binary levels between the
-//! comparisons and `as` are driven by the tables in `ops`, so adding a
-//! binary operator is a table row rather than new parsing code.
+//! Operator expressions, from assignment (loosest) down to prefix operators,
+//! and the origins a reference type may hold. Each precedence level is one
+//! method, but for the binary levels between the comparisons and `as`, which
+//! `binary_expr` climbs with the levels in `ops`, so adding a binary operator
+//! is a table row rather than new parsing code.
 
 use super::{
     ParseErrorKind, Parser, Restrictions,
+    dispatch::{self, Table},
     ops::{self, Comparison},
 };
 use crate::{ast::*, span::Span, tt};
@@ -26,9 +28,13 @@ impl Parser<'_> {
         self.range_expr(Restrictions::NONE)
     }
 
-    /// The compound-assignment operator at the cursor, from `ops::COMPOUND`.
-    pub(super) fn compound_op(&self, r: Restrictions) -> Option<BinOp> {
-        ops::compound(self.peek(), r.no_gt)
+    /// The operator `table` has for the token at the cursor. Inside `<...>` a
+    /// token that starts with `>` is none, since it may end the list.
+    fn operator<T: Copy>(&self, table: &Table<T>, r: Restrictions) -> Option<T> {
+        if r.no_gt && self.at_gt() {
+            return None;
+        }
+        dispatch::rule(table, self.peek())
     }
 
     /// ```text
@@ -42,7 +48,7 @@ impl Parser<'_> {
                 let rhs = self.expr_r(r);
                 return self.new_expr(ExprKind::Assign { lhs, rhs }, self.span_from(start));
             }
-            if let Some(op) = self.compound_op(r) {
+            if let Some(op) = self.operator(&ops::COMPOUND, r) {
                 self.advance();
                 let rhs = self.expr_r(r);
                 return self.new_expr(ExprKind::CompoundAssign { op, lhs, rhs }, self.span_from(start));
@@ -52,51 +58,38 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// [ or_expr ]
-    /// ```
-    pub(super) fn range_end(&mut self, r: Restrictions, inclusive: bool, op_span: Span) -> Option<ExprId> {
-        if self.can_start_expr(r) {
-            return Some(self.or_expr(r));
-        }
-        if inclusive {
-            self.error(ParseErrorKind::InclusiveRangeWithoutEnd, op_span);
-        }
-        None
-    }
-
-    /// ```text
     /// range_expr = ( '..' | '..=' ) [ or_expr ]
     ///        | or_expr [ ( '..' | '..=' ) [ or_expr ] | ( '..+' | '..+=' ) or_expr ] .
     /// ```
     pub(super) fn range_expr(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
-
-        // Parse range as prefix (.., ..=)
-        if let Some((inclusive, is_count)) = ops::range_op(self.peek()) {
-            let op = self.advance();
-            if is_count {
-                self.error(ParseErrorKind::CountWithoutStart(op.kind), op.span);
-            }
-            let end = self.range_end(r, inclusive, op.span);
-            return self.new_expr(
-                ExprKind::Range { start: None, end, is_count, inclusive },
-                self.span_from(start),
-            );
+        if let Some(range) = dispatch::rule(&ops::RANGE, self.peek()) {
+            return self.range(start, None, range, r);
         }
-
-        // Parse range as infix
         let lhs = self.or_expr(r);
-
-        if let Some((inclusive, is_count)) = ops::range_op(self.peek()) {
-            let op = self.advance();
-            let end = if is_count { Some(self.or_expr(r)) } else { self.range_end(r, inclusive, op.span) };
-            return self.new_expr(
-                ExprKind::Range { start: Some(lhs), end, is_count, inclusive },
-                self.span_from(start),
-            );
+        match dispatch::rule(&ops::RANGE, self.peek()) {
+            Some(range) => self.range(start, Some(lhs), range, r),
+            None => lhs,
         }
+    }
 
-        lhs
+    /// The range that starts with `lhs`, from its operator on.
+    fn range(&mut self, start: u32, lhs: Option<ExprId>, range: ops::Range, r: Restrictions) -> ExprId {
+        let ops::Range { inclusive, is_count } = range;
+        let op = self.advance();
+        if is_count && lhs.is_none() {
+            self.error(ParseErrorKind::CountWithoutStart(op.kind), op.span);
+        }
+        let end = if is_count || self.can_start_expr(r) {
+            Some(self.or_expr(r))
+        } else {
+            if inclusive {
+                self.error(ParseErrorKind::InclusiveRangeWithoutEnd, op.span);
+            }
+            None
+        };
+        let kind = ExprKind::Range { start: lhs, end, is_count, inclusive };
+        self.new_expr(kind, self.span_from(start))
     }
 
     /// ```text
@@ -154,11 +147,6 @@ impl Parser<'_> {
         })
     }
 
-    /// The comparison operator at the cursor, from `ops::COMPARISON`.
-    pub(super) fn cmp_op(&self, r: Restrictions) -> Option<Comparison> {
-        ops::comparison(self.peek(), r.no_gt)
-    }
-
     pub(super) fn comparison(&mut self, op: Comparison, lhs: ExprId, rhs: ExprId, start: u32) -> ExprId {
         let kind = match op {
             Comparison::Bin(op) => ExprKind::Binary { op, lhs, rhs },
@@ -172,28 +160,21 @@ impl Parser<'_> {
     /// ```
     pub(super) fn cmp_expr(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
-        let lhs = self.binary_expr(r, ops::FIRST_BINARY_LEVEL);
-        let Some(op) = self.cmp_op(r) else {
+        let lhs = self.binary_expr(r, ops::LOOSEST);
+        let Some(op) = self.operator(&ops::COMPARISON, r) else {
             return lhs;
         };
         self.advance();
-        let rhs = self.binary_expr(r, ops::FIRST_BINARY_LEVEL);
+        let rhs = self.binary_expr(r, ops::LOOSEST);
         let mut expr = self.comparison(op, lhs, rhs, start);
-        while let Some(op) = self.cmp_op(r) {
+        while let Some(op) = self.operator(&ops::COMPARISON, r) {
             let span = self.token().span;
             self.error(ParseErrorKind::ChainedComparison, span);
             self.advance();
-            let rhs = self.binary_expr(r, ops::FIRST_BINARY_LEVEL);
+            let rhs = self.binary_expr(r, ops::LOOSEST);
             expr = self.comparison(op, expr, rhs, start);
         }
         expr
-    }
-
-    /// The binary operator at the cursor for `level`, from
-    /// `ops::FIRST_BINARY_LEVEL` (`|`, loosest) to `ops::LAST_BINARY_LEVEL`
-    /// (`* / %`, tightest).
-    pub(super) fn bin_op(&self, level: u8, r: Restrictions) -> Option<BinOp> {
-        ops::binary(self.peek(), level, r.no_gt)
     }
 
     /// ```text
@@ -204,40 +185,66 @@ impl Parser<'_> {
     /// add_expr    = mul_expr { ( '+' | '-' | '++' | '+%' | '-%' | '+|' | '-|' ) mul_expr } .
     /// mul_expr    = cast_expr { ( '*' | '/' | '%' | '*%' | '*|' ) cast_expr } .
     /// ```
-    pub(super) fn binary_expr(&mut self, r: Restrictions, level: u8) -> ExprId {
-        if level > ops::LAST_BINARY_LEVEL {
-            return self.cast_expr(r);
-        }
+    /// The operators of `level` and every tighter one: the right side of each
+    /// takes only what is tighter than it, so equal levels group to the left.
+    fn binary_expr(&mut self, r: Restrictions, level: u8) -> ExprId {
         let start = self.start();
-        let mut lhs = self.binary_expr(r, level + 1);
-        while let Some(op) = self.bin_op(level, r) {
+        let mut lhs = self.cast_expr(r);
+        while let Some((found, op)) = self.operator(&ops::BINARY, r)
+            && (found >= level)
+        {
             let token = self.advance();
             // `a ++= b` is `++` then `=`: reported, and read as `a ++ b`.
             if (op == BinOp::Concat) && self.at(tt![=]) {
                 let eq = self.advance();
                 self.error(ParseErrorKind::ConcatAssign, token.span.to(eq.span));
             }
-            let rhs = self.binary_expr(r, level + 1);
+            let rhs = self.binary_expr(r, found + 1);
             lhs = self.new_expr(ExprKind::Binary { op, lhs, rhs }, self.span_from(start));
         }
         lhs
     }
 
     /// ```text
-    /// cast_expr = prefix_expr { 'as' prefix_expr } .
+    /// cast_expr = result_expr { 'as' result_expr } .
     /// ```
-    pub(super) fn cast_expr(&mut self, r: Restrictions) -> ExprId {
+    fn cast_expr(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
-        let mut expr = self.prefix_expr(r);
+        let mut expr = self.result_expr(r);
         while self.advance_if(tt![as]) {
-            let ty = self.prefix_expr(r);
+            let ty = self.result_expr(r);
             expr = self.new_expr(ExprKind::Cast { expr, ty }, self.span_from(start));
         }
         expr
     }
 
     /// ```text
-    /// prefix_expr = ( '-' | '~' | '?' | '*' | '*' 'mut' | ( '&' | '&&' ) [ 'mut' ] [ origin ]
+    /// result_expr = prefix_expr [ '?' prefix_expr ] .
+    /// ```
+    /// A `?` with no type after it is the postfix operator Hexlang does not
+    /// have: reported, and the expression kept as it is.
+    pub(super) fn result_expr(&mut self, r: Restrictions) -> ExprId {
+        let start = self.start();
+        let mut ok = self.prefix_expr(r);
+        let mut results = 0;
+        while self.at(tt![?]) {
+            let mark = self.advance().span;
+            if !self.can_start_expr(r) {
+                self.error(ParseErrorKind::PostfixQuestion, mark);
+                break;
+            }
+            let error = self.prefix_expr(r);
+            results += 1;
+            if results > 1 {
+                self.error(ParseErrorKind::ChainedResult, mark);
+            }
+            ok = self.new_expr(ExprKind::Result { ok, error }, self.span_from(start));
+        }
+        ok
+    }
+
+    /// ```text
+    /// prefix_expr = ( '-' | '~' | '?' | '*' [ 'mut' | 'own' ] | ( '&' | '&&' ) [ 'mut' ] [ origin ]
     ///               | 'try' | 'comptime' ) prefix_expr
     ///             | postfix_expr .
     /// ```
@@ -247,28 +254,29 @@ impl Parser<'_> {
             let start = self.start();
             // `!x` is reported and read as `not x`, so the rest still checks.
             if self.at(tt![!]) {
-                let span = self.token().span;
+                let span = self.advance().span;
                 self.error(ParseErrorKind::BangNot, span);
-                self.advance();
                 let operand = self.prefix_expr(r);
                 return self.new_expr(ExprKind::Unary { op: UnOp::Not, operand }, self.span_from(start));
             }
             if self.at(tt![&]) || self.at(tt![&&]) {
                 return self.ref_expr(r);
             }
-            // `**p` is two `*`: the first is split off, and the second, with
-            // the `mut` that may follow it, is the operand's own prefix.
-            if self.at(tt![**]) {
-                self.split_star();
-                let operand = self.prefix_expr(r);
-                return self.new_expr(ExprKind::Unary { op: UnOp::Deref, operand }, self.span_from(start));
-            }
-            let Some((op, tokens)) = ops::prefix(self.peek(), self.nth(1)) else {
-                return self.postfix_expr(r);
-            };
-            for _ in 0..tokens {
+            // `**p` is two `*`: the first is split off, and the second is the
+            // operand's own prefix.
+            let op = if self.advance_split(tt![*]) {
+                UnOp::Deref
+            } else {
+                let Some(op) = dispatch::rule(&ops::PREFIX, self.peek()) else {
+                    return self.postfix_expr(r);
+                };
                 self.advance();
-            }
+                match op {
+                    UnOp::Deref if self.advance_if(tt![mut]) => UnOp::RawMut,
+                    UnOp::Deref if self.advance_if(tt![own]) => UnOp::RawOwn,
+                    op => op,
+                }
+            };
             let operand = self.prefix_expr(r);
             self.new_expr(ExprKind::Unary { op, operand }, self.span_from(start))
         })
@@ -282,16 +290,32 @@ impl Parser<'_> {
     /// operand's own prefix.
     fn ref_expr(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
-        if self.at(tt![&&]) {
-            self.split_amp();
-            let operand = self.prefix_expr(r);
-            let kind = ExprKind::Ref { mutable: false, origin: None, operand };
-            return self.new_expr(kind, self.span_from(start));
+        let (mut mutable, mut origin) = (false, None);
+        if !self.advance_split(tt![&]) {
+            self.advance();
+            mutable = self.advance_if(tt![mut]);
+            origin = self.at(tt![origin]).then(|| self.origin());
         }
-        self.advance();
-        let mutable = self.advance_if(tt![mut]);
-        let origin = self.at_ref_origin().then(|| self.origin());
         let operand = self.prefix_expr(r);
         self.new_expr(ExprKind::Ref { mutable, origin, operand }, self.span_from(start))
+    }
+
+    /// ```text
+    /// origin = ORIGIN { '.' field_name } .
+    /// ```
+    /// No type starts with `.` and a name, so after `&'w` the fields are the
+    /// origin's (spec 3.5.10).
+    pub(super) fn origin(&mut self) -> Origin {
+        let start = self.start();
+        if !self.at(tt![origin]) {
+            self.error_expected("origin");
+            let name = Ident { name: self.missing, span: Span::new(start, start) };
+            return Origin { name, path: List::default(), span: name.span };
+        }
+        let name = self.advance_name();
+        let at = self.ast.begin::<FieldName>();
+        self.push_field_names();
+        let path = self.ast.finish(at);
+        Origin { name, path, span: self.span_from(start) }
     }
 }

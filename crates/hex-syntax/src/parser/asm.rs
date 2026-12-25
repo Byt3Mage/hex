@@ -82,12 +82,19 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// asm_bind = IDENT ':' expr .
+    /// asm_bind = IDENT ':' ( '_' | [ 'mut' ] expr ) .
     /// ```
     fn asm_bind(&mut self) -> AsmBind {
         let reg = self.ident();
         self.expect(tt![:]);
-        AsmBind { reg, value: self.expr() }
+        let value = if self.advance_if(tt![_]) {
+            AsmValue::Changed
+        } else if self.advance_if(tt![mut]) {
+            AsmValue::Out(self.expr())
+        } else {
+            AsmValue::In(self.expr())
+        };
+        AsmBind { reg, value }
     }
 
     /// `'{' { asm_item } '}'`.
@@ -331,7 +338,7 @@ impl Parser<'_> {
     fn asm_expr(&mut self) -> ExprId {
         let token = self.peek();
         let whole = matches!(self.nth(1), tt![,] | tt![;]);
-        let value = matches!(token, tt![true] | tt![false] | tt![null] | tt![Self]);
+        let value = matches!(token, tt![true] | tt![false] | tt![Self]);
         if token.is_keyword() && whole && !value {
             let name = self.advance_name();
             return self.new_expr(ExprKind::Name(name), name.span);

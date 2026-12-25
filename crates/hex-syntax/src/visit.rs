@@ -36,7 +36,6 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         | ExprKind::Continue { .. }
         | ExprKind::Error => {}
         ExprKind::Path { base, .. }
-        | ExprKind::View { base, .. }
         | ExprKind::Field { base, .. }
         | ExprKind::OptField { base, .. }
         | ExprKind::Unwrap(base)
@@ -69,6 +68,7 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         | ExprKind::ArrayRepeat { elem: lhs, len: rhs }
         | ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Is { lhs, rhs, .. }
+        | ExprKind::Result { ok: lhs, error: rhs }
         | ExprKind::Cast { expr: lhs, ty: rhs }
         | ExprKind::Catch { lhs, handler: rhs, .. }
         | ExprKind::Assign { lhs, rhs }
@@ -124,7 +124,7 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
             opt(&mut f, *ret);
             f(Child::Expr(*body));
         }
-        ExprKind::FnType { quals: _, params, ret } => {
+        ExprKind::FnType { call: _, quals: _, params, ret } => {
             for param in ast.list(*params) {
                 f(Child::Expr(param.ty));
             }
@@ -168,7 +168,7 @@ mod tests {
     fn children(body: &str) -> Vec<String> {
         let src = format!("fn f() {{ {body} }}");
         let mut interner = Interner::new();
-        let lexed = tokenize(&src).expect("small source");
+        let lexed = tokenize(&src, &mut interner).expect("small source");
         let out = parse(&src, lexed, &mut interner);
         assert!(out.errors.is_empty(), "{:?}", out.errors);
         let ItemKind::Fn(decl) = &out.ast[out.ast.list(out.ast.root)[0]].kind else {

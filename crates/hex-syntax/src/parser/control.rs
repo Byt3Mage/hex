@@ -156,7 +156,7 @@ impl Parser<'_> {
 
     /// ```text
     /// closure = [ 'move' ] ( '||' | '|' [ closure_param { ',' closure_param } ] '|' )
-    ///           ( ':' prefix_expr_ns block | expr ) .
+    ///           ( ':' result_expr_ns block | expr ) .
     /// ```
     pub(super) fn closure(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();

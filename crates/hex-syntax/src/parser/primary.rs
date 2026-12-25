@@ -4,13 +4,12 @@
 //! blocks, arrays, builtins, closures and type expressions.
 
 use super::{
-    ParseErrorKind, Parser, Restrictions,
+    Literal, ParseErrorKind, Parser, Restrictions,
     dispatch::{self, Table},
-    format,
     items::Fields,
     ops,
 };
-use crate::{ast::*, lexer::LitValue, span::Span, tt};
+use crate::{ast::*, span::Span, token::TokenKind, tt};
 
 impl Parser<'_> {
     pub(super) fn can_take_inferred(&self, expr: ExprId) -> bool {
@@ -110,23 +109,31 @@ impl Parser<'_> {
     /// '(' args ')'
     /// args = [ arg { ',' arg } ] .
     /// ```
-    /// `origins` is `arg`'s.
-    pub(super) fn args(&mut self, origins: bool) -> List<ExprId> {
+    /// `bounds` is `arg`'s.
+    pub(super) fn args(&mut self, bounds: bool) -> List<ExprId> {
         self.expect(tt!['(']);
-        self.comma_list(tt![')'], |p| p.arg(Restrictions::NONE, origins))
+        self.comma_list(tt![')'], |p| p.arg(Restrictions::NONE, bounds))
     }
 
     /// ```text
     /// arg = [ '...' ] expr | origin .
     /// ```
-    /// Braces are an origin when they are the whole argument and hold only
-    /// origin items (`at_origin_arg`), and otherwise a block. With `origins`,
-    /// in the arguments of `type`, `any`, and `some`, a `{` always starts an
-    /// origin (spec 3.5.10).
-    fn arg(&mut self, r: Restrictions, origins: bool) -> ExprId {
-        if self.at(tt![origin]) || (origins && self.at(tt!['{'])) || self.at_origin_arg() {
+    /// With `bounds`, in the arguments of `type` and `any`, a function type may
+    /// start with `mut` or `move`, which pick its call trait (spec 6.5.5).
+    fn arg(&mut self, r: Restrictions, bounds: bool) -> ExprId {
+        if self.at(tt![origin]) {
             let origin = self.origin();
             return self.new_expr(ExprKind::Origin(origin), origin.span);
+        }
+        if bounds && matches!(self.nth(1), tt![fn] | tt![unsafe] | tt![extern]) {
+            let call = match self.peek() {
+                tt![mut] => CallBy::Mut,
+                tt![move] => CallBy::Move,
+                _ => return self.spread_or_expr(r),
+            };
+            let start = self.start();
+            self.advance();
+            return self.fn_type(start, call, r);
         }
         self.spread_or_expr(r)
     }
@@ -147,7 +154,7 @@ impl Parser<'_> {
     /// postfix      = '(' args ')' | '<' args '>' '(' args ')' | '<' args '>'
     ///              | '[' expr ']'
     ///              | '.' field_name | '?.' field_name | '!'
-    ///              | '::' ( IDENT | 'super' ) | '::' view_fields | lit_body .
+    ///              | '::' ( IDENT | 'super' ) | lit_body .
     /// ```
     /// Each `postfix` is a row of `POSTFIX`; the loop ends at a token with no
     /// row, or when the row's rule does not apply to what precedes it.
@@ -163,28 +170,16 @@ impl Parser<'_> {
         expr
     }
 
-    /// `'?'` after an expression, which Hexlang does not have: reported,
-    /// and the expression kept as it is.
-    fn postfix_question(&mut self, at: Postfix) -> Option<ExprId> {
-        let span = self.advance().span;
-        self.error(ParseErrorKind::PostfixQuestion, span);
-        Some(at.base)
-    }
-
     /// `'(' args ')'`: a call.
     fn call(&mut self, at: Postfix) -> Option<ExprId> {
-        let args = self.args(self.lists_traits(at.base));
+        let args = self.args(self.is_any(at.base));
         let kind = ExprKind::Call { callee: at.base, inferred: None, args };
         Some(self.new_expr(kind, self.span_from(at.start)))
     }
 
-    /// Whether `callee` is the name `any` or `some`, whose arguments are
-    /// traits and an origin.
-    fn lists_traits(&self, callee: ExprId) -> bool {
-        match self.ast[callee].kind {
-            ExprKind::Name(name) => matches!(self.text(name.span), "any" | "some"),
-            _ => false,
-        }
+    /// Whether `callee` is the name `any`, whose arguments are bounds.
+    fn is_any(&self, callee: ExprId) -> bool {
+        matches!(self.ast[callee].kind, ExprKind::Name(name) if self.text(name.span) == "any")
     }
 
     /// `'<' args '>' '(' args ')'`: a call with explicit inference
@@ -235,23 +230,24 @@ impl Parser<'_> {
         Some(self.new_expr(ExprKind::Unwrap(at.base), self.span_from(at.start)))
     }
 
-    /// `'::' ( IDENT | 'super' )`: one step of a path; or `'::' view_fields`,
-    /// a view.
+    /// `'::' ( IDENT | 'super' )`: one step of a path. A `::{` is none: it
+    /// starts the field list of a parameter, which `param` reads.
     fn path_step(&mut self, at: Postfix) -> Option<ExprId> {
-        self.advance();
-        if self.at(tt!['{']) {
-            let fields = self.view_fields();
-            return Some(self.new_expr(ExprKind::View { base: at.base, fields }, self.span_from(at.start)));
+        if self.at_field_list() {
+            return None;
         }
+        self.advance();
         let name = self.path_ident();
         Some(self.new_expr(ExprKind::Path { base: at.base, name }, self.span_from(at.start)))
     }
 
     /// ```text
-    /// view_fields = '{' field_path { ',' field_path } '}' .
-    /// field_path  = field_name { '.' field_name } .
+    /// '::' field_list
+    /// field_list = '{' field_path { ',' field_path } '}' .
+    /// field_path = field_name { '.' field_name } .
     /// ```
-    fn view_fields(&mut self) -> List<FieldPath> {
+    pub(super) fn field_list(&mut self) -> List<FieldPath> {
+        self.advance();
         self.advance();
         if self.at(tt!['}']) {
             self.error_expected("field name");
@@ -311,39 +307,34 @@ impl Parser<'_> {
         })
     }
 
-    /// Consumes a literal token and returns its value and the type its suffix
-    /// names, which the lexer decoded. The cursor must be on an integer, float, string, character,
-    /// `true`, `false` or `null` token. `None` after an internal error: a
-    /// number, string or character token without its value.
+    /// Consumes a literal token (`is_literal`) and returns its value and the
+    /// type its suffix names, which the lexer decoded. `None` after an internal
+    /// error: a token without its value.
     pub(super) fn literal_value(&mut self) -> Option<(Lit, Option<NumberType>, Span)> {
         let token = self.advance();
-        let decoded = self.literals.get(&token.span.start);
-        let mut suffix = None;
-        let lit = match (token.kind, decoded) {
-            (tt![true], _) => Lit::Bool(true),
-            (tt![false], _) => Lit::Bool(false),
-            (tt![null], _) => Lit::Null,
-            (tt![int_lit], Some(&LitValue::Int(value, ty))) => {
-                suffix = ty;
-                Lit::Int(value)
+        match token.kind {
+            tt![true] => return Some((Lit::Bool(true), None, token.span)),
+            tt![false] => return Some((Lit::Bool(false), None, token.span)),
+            _ => {}
+        }
+        match self
+            .literals
+            .binary_search_by_key(&token.span.start, |literal| literal.start)
+        {
+            Ok(at) => {
+                let Literal { lit, suffix, .. } = self.literals[at];
+                Some((lit, suffix, token.span))
             }
-            (tt![float_lit], Some(&LitValue::Float(value, ty))) => {
-                suffix = ty;
-                Lit::float(value)
-            }
-            (tt![str_lit], Some(LitValue::Str(value))) => Lit::Str(self.interner.intern(value)),
-            (tt![char_lit], Some(&LitValue::Char(value))) => Lit::Char(value),
-            _ => {
+            Err(_) => {
                 let what = "a literal token has no value from the lexer";
                 self.error(ParseErrorKind::Internal { what }, token.span);
-                return None;
+                None
             }
-        };
-        Some((lit, suffix, token.span))
+        }
     }
 
     /// ```text
-    /// literal = INT | FLOAT | STRING | CHAR | 'true' | 'false' | 'null' .
+    /// literal = INT | FLOAT | STRING | C_STRING | CHAR | 'true' | 'false' .
     /// ```
     pub(super) fn literal(&mut self) -> ExprId {
         let start = self.start();
@@ -361,7 +352,8 @@ impl Parser<'_> {
     ///         | if_expr | match_expr | loop_expr | closure
     ///         | 'return' [ expr ] | 'break' [ ':' IDENT ] [ expr ] | 'continue' [ ':' IDENT ]
     ///         | BUILTIN '(' args ')'
-    ///         | fn_quals 'fn' '(' [ fn_type_param { ',' fn_type_param } ] ')' [ ':' prefix_expr ]
+    ///         | [ 'mut' | 'move' ] fn_quals 'fn' '(' [ fn_type_param { ',' fn_type_param } ] ')'
+    ///           [ ':' result_expr ]
     ///         | 'struct' field_decls | 'union' field_decls
     ///         | 'type' [ '(' args ')' ] .
     /// ```
@@ -388,8 +380,8 @@ impl Parser<'_> {
         let token = self.peek();
         match token {
             tt!['{'] => !r.no_struct,
-            tt![not] | tt![&] | tt![&&] | tt![!] => true,
-            _ => ops::is_prefix(token) || dispatch::rule(&PRIMARY, token).is_some(),
+            tt![not] | tt![&] | tt![&&] | tt![!] | tt![**] => true,
+            _ => dispatch::rule(&ops::PREFIX, token).is_some() || dispatch::rule(&PRIMARY, token).is_some(),
         }
     }
 
@@ -473,8 +465,8 @@ impl Parser<'_> {
 
     /// `'unsafe' block`, or a function type that starts with `unsafe`.
     fn unsafe_block(&mut self, r: Restrictions) -> ExprId {
-        if matches!(self.nth(1), tt![fn] | tt![notrap] | tt![extern]) {
-            return self.fn_type(r);
+        if matches!(self.nth(1), tt![fn] | tt![extern]) {
+            return self.fn_type(self.start(), CallBy::Shared, r);
         }
         let start = self.start();
         self.advance();
@@ -531,8 +523,8 @@ impl Parser<'_> {
         let start = self.start();
         let token = self.advance();
         let text = self.text(token.span);
-        if let Some(form) = format::form(&text[1..]) {
-            return self.format_call(start, form);
+        if text == "@fmt" {
+            return self.fmt_call(start);
         }
         let name = Ident {
             name: self.interner.intern(&text[1..]),
@@ -543,11 +535,11 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// fn_quals 'fn' '(' [ fn_type_param { ',' fn_type_param } ] ')' [ ':' prefix_expr ]
+    /// fn_quals 'fn' '(' [ fn_type_param { ',' fn_type_param } ] ')' [ ':' result_expr ]
     /// fn_type_param = [ IDENT ':' ] type .
     /// ```
-    fn fn_type(&mut self, r: Restrictions) -> ExprId {
-        let start = self.start();
+    /// What it starts with at `start`, if anything, is `call`.
+    fn fn_type(&mut self, start: u32, call: CallBy, r: Restrictions) -> ExprId {
         let quals = self.fn_quals();
         self.expect(tt![fn]);
         self.expect(tt!['(']);
@@ -563,14 +555,15 @@ impl Parser<'_> {
             FnTypeParam { name, ty, span: p.span_from(start) }
         });
         let ret = self.ret_type(r);
-        self.new_expr(ExprKind::FnType { quals, params, ret }, self.span_from(start))
+        let kind = ExprKind::FnType { call, quals, params, ret };
+        self.new_expr(kind, self.span_from(start))
     }
 
     /// `'struct' field_decls`.
     fn struct_type(&mut self, _: Restrictions) -> ExprId {
         let start = self.start();
         self.advance();
-        let fields = self.field_decls(Fields::Struct, true);
+        let (fields, _) = self.field_decls(Fields::Struct, true);
         self.new_expr(ExprKind::StructType { fields }, self.span_from(start))
     }
 
@@ -578,7 +571,7 @@ impl Parser<'_> {
     fn union_type(&mut self, _: Restrictions) -> ExprId {
         let start = self.start();
         self.advance();
-        let fields = self.field_decls(Fields::Union, true);
+        let (fields, _) = self.field_decls(Fields::Union, true);
         self.new_expr(ExprKind::UnionType { fields }, self.span_from(start))
     }
 
@@ -589,7 +582,7 @@ impl Parser<'_> {
         let span = self.advance().span;
         self.error(ParseErrorKind::NoEnum, span);
         self.backing();
-        let fields = self.field_decls(Fields::Union, true);
+        let (fields, _) = self.field_decls(Fields::Union, true);
         self.new_expr(ExprKind::UnionType { fields }, self.span_from(start))
     }
 
@@ -616,6 +609,14 @@ impl Parser<'_> {
     }
 }
 
+/// Whether `token` is a literal.
+pub(super) fn is_literal(token: TokenKind) -> bool {
+    matches!(
+        token,
+        tt![int_lit] | tt![float_lit] | tt![str_lit] | tt![c_str_lit] | tt![char_lit] | tt![true] | tt![false]
+    )
+}
+
 /// What a postfix rule extends: the expression so far, where it started,
 /// and the restrictions in force.
 #[derive(Clone, Copy)]
@@ -638,10 +639,10 @@ const PRIMARY: Table<PrimaryRule> = dispatch::table(&[
     (tt![int_lit],   |p, _| p.literal()),
     (tt![float_lit], |p, _| p.literal()),
     (tt![str_lit],   |p, _| p.literal()),
+    (tt![c_str_lit], |p, _| p.literal()),
     (tt![char_lit],  |p, _| p.literal()),
     (tt![true],      |p, _| p.literal()),
     (tt![false],     |p, _| p.literal()),
-    (tt![null],      |p, _| p.literal()),
     (tt![ident],     |p, r| p.name(r)),
     (tt![Self],      |p, r| p.self_type(r)),
     (tt![package],   |p, r| p.path_root(r)),
@@ -663,9 +664,8 @@ const PRIMARY: Table<PrimaryRule> = dispatch::table(&[
     (tt![break],     |p, r| p.break_expr(r)),
     (tt![continue],  |p, r| p.continue_expr(r)),
     (tt![builtin],   |p, r| p.builtin(r)),
-    (tt![fn],        |p, r| p.fn_type(r)),
-    (tt![notrap],    |p, r| p.fn_type(r)),
-    (tt![extern],    |p, r| p.fn_type(r)),
+    (tt![fn],        |p, r| p.fn_type(p.start(), CallBy::Shared, r)),
+    (tt![extern],    |p, r| p.fn_type(p.start(), CallBy::Shared, r)),
     (tt![struct],    |p, r| p.struct_type(r)),
     (tt![union],     |p, r| p.union_type(r)),
     (tt![enum],      |p, r| p.enum_type(r)),
@@ -684,7 +684,6 @@ const POSTFIX: Table<PostfixRule> = dispatch::table(&[
     (tt![.],   |p, at| p.field(at)),
     (tt![?.],  |p, at| p.opt_field(at)),
     (tt![!],   |p, at| p.unwrap(at)),
-    (tt![?],   |p, at| p.postfix_question(at)),
     (tt![::],  |p, at| p.path_step(at)),
     (tt!['{'], |p, at| p.struct_lit(at)),
 ]);

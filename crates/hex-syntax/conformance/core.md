@@ -1,0 +1,299 @@
+[11.0.1] `core` is written in Hexlang and comes with the compiler. This is the reference for what it holds beyond the traits and builtins that the Hexlang Language Definition describes. The two share one numbering: the sections here are 11.1 to 11.10, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
+
+### 11.1 List(T)
+
+[11.1.1] `List(T)` is `ListIn(T, Global)` (10.20.5), a growable array: a struct whose fields only `core` can see, holding its buffer `buf`, whose length is the capacity, its length `len`, of which the first `len` elements are in use, and its allocator, which takes no space for `Global`. Dropping it drops the elements and frees the buffer.
+
+[11.1.2] `List(T)` implements `Deref` and `DerefMut` with target `[T]`, the elements in use (9.7.10). So indexing, slicing, and the methods of slices, `iter` and `iter_mut` among them, work on a list through its slice, and `&List(T)` coerces to `&[T]` (sections 9.6 to 9.11). Its debug output comes from its `Debug` impl, as `[1, 2, 3]`.
+
+[11.1.3] `xs.iter()` and `xs.iter_mut()` borrow the elements in order, and `xs.into_iter()` takes the list and moves them out (section 11.7).
+
+| Function | Meaning |
+| --- | --- |
+| [11.1.4] `List::new(): List(T)` | An empty list, which allocates nothing. |
+| [11.1.5] `List::with_capacity(n: usize): List(T)` | Room for exactly `n` elements. |
+| [11.1.6] `List::from<N: usize>(a: [T; N]): List(T)` | The elements of an array, with room for exactly them. |
+| [11.1.7] `List::filled(n: usize, x: T): List(T)`, where `T: type(Copy)` | `n` copies of `x`, with room for exactly them. |
+| [11.1.8] `len(v: &Self): usize`, `capacity(v: &Self): usize`, `is_empty(v: &Self): bool` | The length, the capacity, and whether the length is 0. |
+| [11.1.9] `push(v: &mut Self, x: T)`, `pop(v: &mut Self): ?T` | Add at the end; remove from the end, `.none` when empty. |
+| [11.1.10] `insert(v: &mut Self, i: usize, x: T)` | Insert at `i`, shifting the rest up. |
+| [11.1.11] `remove(v: &mut Self, i: usize): T` | Remove at `i`, shifting the rest down. |
+| [11.1.12] `swap_remove(v: &mut Self, i: usize): T` | Remove at `i`, moving the last element into its place. |
+| [11.1.13] `truncate(v: &mut Self, n: usize)`, `clear(v: &mut Self)` | Keep the first `n` elements; keep none. |
+| [11.1.14] `append(v: &mut Self, other: &mut Self)` | Move every element of `other` to the end, leaving `other` empty. |
+| [11.1.15] `extend(v: &mut Self, other: Self)` | Move every element of `other` to the end, consuming it. |
+| [11.1.16] `reserve(v: &mut Self, n: usize)` | Make room for `len + n` elements. |
+| [11.1.17] `shrink_to_fit(v: &mut Self)` | Make the capacity the length. |
+| [11.1.18] `leak(v: Self): &mut 'static [T]`, where `T: type('static)` | The elements in use as a slice, consuming the list and copying nothing. The buffer is never freed (10.6.1). |
+| [11.1.26] `freeze(v: Self): &'static [T]`, where `T: type(Sync, 'static)` | The elements in use as a slice, never to be changed or freed. At compile time it keeps the buffer for a constant or a static (10.18.7), which `leak` does not. |
+| [11.1.25] `try_push(v: &mut Self, x: T): void?T`, `try_reserve(v: &mut Self, n: usize): void?AllocError` | `push` and `reserve` that fail instead of trapping when there is no memory (10.20.6). |
+
+- [11.1.19] **Bounds:** `insert` with `i` outside `0..=len`, and `remove` and `swap_remove` with `i` outside `0..len`, trap with code 3. `truncate(n)` does nothing when `n >= len`.
+- [11.1.20] **Growth:** when a list needs room, its new capacity is the largest of twice the old capacity, the length needed, and 4. Growing allocates a new buffer and moves the elements into it.
+- [11.1.21] **Empty buffers** are at a non-null address and allocate nothing, so a slice made from one has a valid address, and every index into it is out of bounds.
+- [11.1.22] **Element references.** `&v[i]` and `&v[a..b]` point into the current buffer. They borrow `v`, so the list cannot grow, shrink, or move while they live (10.11.6).
+- [11.1.23] **Removed elements** are moved out of their slots. No reference into the list can be live across a removal, since removing borrows the list mutably.
+- [11.1.24] **Pools** with stable handles are library code built on `List`, not part of `core`.
+
+### 11.2 String and str
+
+[11.2.1] `String` and `str` are UTF-8 text. `String` is a struct holding a `List(u8)` whose fields only `core` can see, and `&str` has the representation of `&[u8]`, but each is a distinct nominal type, so the UTF-8 invariant cannot be broken from outside. `String` implements `Deref` with target `str`, and no `DerefMut`.
+
+| Function | Meaning |
+| --- | --- |
+| [11.2.2] `String::new(): String`, `String::with_capacity(n: usize): String`, `String::from(s: &str): String` | An empty string; an empty string with room for `n` bytes; a copy of `s`. |
+| [11.2.3] `String::from_utf8(b: List(u8)): ?String` | The bytes as a string, or `.none` when they are not valid UTF-8. |
+| [11.2.4] `len(s: &Self): usize` | The length in bytes. |
+| [11.2.5] `as_str(s: &Self): &str`, `as_bytes(s: &Self): &[u8]` | Views; `&String` also coerces to `&str`. |
+| [11.2.6] `into_bytes(s: Self): List(u8)` | The bytes, consuming the string. |
+| [11.2.7] `push(s: &mut Self, c: char)`, `push_str(s: &mut Self, t: &str)` | Append, encoding as UTF-8. |
+| [11.2.8] `clear(s: &mut Self)`, `truncate(s: &mut Self, n: usize)` | Keep no bytes; keep the first `n` bytes. |
+| [11.2.17] `freeze(s: Self): &'static str` | The text, never to be changed or freed, as `List::freeze` gives it. |
+| [11.2.9] `str::len(s: &Self): usize`, `str::as_bytes(s: &Self): &[u8]` | The length in bytes; the bytes. |
+| [11.2.10] `str::from_utf8(b: &[u8]): ?&str` | The bytes as text, or `.none` when they are not valid UTF-8. |
+| [11.2.11] `str::chars(s: &Self): Chars` | An iterator over the characters, in order (section 11.7). |
+
+- [11.2.12] **Valid UTF-8** has no overlong forms, no surrogates and nothing past U+10FFFF.
+- [11.2.13] **Converting to bytes is free;** converting from bytes validates. Safe code can never obtain a `&mut [u8]` over a string's bytes.
+- [11.2.14] `String::truncate` traps with code 4 when `n` is not on a character boundary; slicing a `&str` off a character boundary traps with code 4.
+- [11.2.15] A `&str` taken from a `String` borrows it, so the string cannot change while the `&str` lives.
+- [11.2.16] String literals are `&str` in static data.
+
+### 11.3 Formatting
+
+[11.3.1] `@fmt` takes a **format string**: a string literal, written directly as its only argument, whose braces hold expressions. It writes nothing itself. It gives a value that implements `Format` and shows the text.
+
+```
+print(@fmt("{p.name} has {(hp * 100) / max}% health\n"));
+try write(&mut uart, @fmt("{x:>8.3} {id:#x} {state:?}\n"));
+s: String = format(@fmt("{a + b} items"));
+```
+
+- [11.3.2] **Pieces.** A format string is text and pieces, `{expr}` or `{expr:spec}`, where `expr` is any expression. `{{` and `}}` stand for one brace; any other `}` outside a piece is an error. A piece cannot contain `"` or `\`; a value that needs them is computed in a variable first. The spec starts at the first `:` that is not inside parentheses, brackets or braces and not half of `::`.
+- [11.3.3] **Checking and evaluation.** The format string is checked when compiling, and errors point inside it. Each piece's expression is evaluated once, left to right, where the `@fmt` is written, and borrowed as `&expr`. So a temporary among them ends with the statement (10.2.6).
+- [11.3.4] **Using it.** `write` and `format` (11.3.28) and `print` (11.3.27) are ordinary functions that take any value whose type implements `Format`, so plain text needs no `@fmt`: `print("ready\n")`.
+
+A spec is `[[fill]align][+][#][0][width][.precision][kind]`, with `width` and `precision` written in decimal:
+
+| Part | Meaning |
+| --- | --- |
+| [11.3.5] `fill` | The character that pads to `width`, a space when not given. It needs an `align` after it. |
+| [11.3.6] `align` | `<` left, `^` centre, `>` right. Numbers default to right and everything else to left. |
+| [11.3.7] `+` | Numbers show a sign when not negative too. |
+| [11.3.8] `#` | `0x`, `0b` and `0o` before `x` and `X`, `b` and `o`. |
+| [11.3.9] `0` | Numbers pad with zeros after the sign and prefix; `fill` and `align` are ignored. |
+| [11.3.10] `width` | The fewest characters (Unicode scalar values) the piece takes. |
+| [11.3.11] `precision` | Digits after the decimal point of a float. Other built-in types ignore it. |
+| [11.3.12] `kind` | None: the value's `Format`. `?`: its `Debug`. `x`, `X`, `b`, `o`: lower and upper hexadecimal, binary and octal, for types implementing `Int`. `e`: exponent form, for types implementing `Float`. |
+
+[11.3.13] A negative integer in `x`, `X`, `b` or `o` shows its two's complement at its type's width, so `{(-1 as i8):x}` is `ff`.
+
+[11.3.14] **The `Format` trait.** A type implements `Format` to choose how `{x}` shows it.
+
+```
+pub trait Format { fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError; }
+pub struct FormatSpec {
+    pub fill: char, pub align: Align, pub width: usize, pub precision: ?usize,
+    pub plus: bool, pub alternate: bool, pub zero: bool, pub kind: FormatKind,
+}
+pub union Align { default, left, center, right }
+pub union FormatKind { display, debug, lower_hex, upper_hex, binary, octal, exponent }
+```
+
+- [11.3.15] **Built-in implementations:** every integer type; `f32` and `f64`, as the shortest text that reads back as the same value (`1.5`, `2`, `-0`, `inf`, `NaN`), or with `precision` digits after the point; `bool` (`true` or `false`), `char`, `str` and `String` (the text itself); and `&T` and `&mut T` as what they refer to.
+- [11.3.16] **`Int` and `Float`** are core traits the compiler implements for the integer and the float primitives. Neither can be implemented.
+- [11.3.17] **`Formatter`** is what `fmt` and `debug` write to. It holds the writer, as a `&mut any(Write)`, so no impl depends on which writer it is, and how deep the debug output is (11.3.25). Each of its methods returns a `void?WriteError`. `write_str(f: &mut Self, s: &str)` and `write_char(f: &mut Self, c: char)` add text. `value(f: &mut Self, x: &T, spec: FormatSpec)` with `T: type(Format)` shows a value with the spec applied; `radix` does the same for `x`, `X`, `b` and `o` with `T: type(Int, Format)`, `exponent` for `e` with `T: type(Float, Format)`, and `debug` for `?` with `T: type(Debug)`.
+- [11.3.18] **Padding.** The numbers apply the whole spec in their own `fmt`. For every other type, `value` and `debug` first write to a writer that only counts characters, and then pad to `width`, so an implementation never handles `fill`, `align` or `width` itself.
+- [11.3.19] **Expansion.** The parser turns `@fmt("…")` into a call of the ordinary function `fmt::args`. It is given a tuple of the `&expr` of each piece, and a closure with no captures that makes one call for each run of text and each piece, in order. The names in the closure are ones no program can write. Nothing else in the language knows of formatting.
+
+```
+fmt::args(.{ &p.name, &((hp * 100) / max) }, |v, out| {
+    try out.value(v.0, FormatSpec { ... });
+    try out.write_str(" has ");
+    try out.value(v.1, FormatSpec { ... });
+    out.write_str("% health\n")
+})
+```
+
+`fmt::args` gives an `Args(T)`, a struct that holds the tuple and the function, and implements `Format` by calling it.
+
+[11.3.28] **Writers.** A type that text can be written to implements `Write`:
+
+```
+pub trait Write { fn write_str(w: &mut Self, s: &str): void?WriteError; }
+pub struct WriteError {}
+
+pub fn write<A: type(Format)>(w: &mut any(Write), value: A): void?WriteError { … }
+pub fn format<A: type(Format)>(value: A): String { … }
+```
+
+`write` shows a value on a writer. `format` shows it on a new `String`, and traps with code 5 when there is no memory. `String` implements `Write`, so `write(&mut text, value)` appends to one and gives the error back instead. A `WriteError` says only that writing failed, since every writer behind an `any(Write)` has the same error type; a writer that knows more, such as the error code of a file, keeps it.
+
+[11.3.20] **The `Debug` trait.** `{x:?}` calls the `Debug` impl of the type of `x`, and is an error when it has none. An impl writes its parts with `Formatter::debug_part(f: &mut Self, x: &T)`, for `T: type(Debug)`, which keeps the depth count that ends a cycle. A named type’s impl is usually one call:
+
+```
+struct User { name: String, age: u32 }
+
+impl Debug for User {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+}
+```
+
+`core` implements `Debug` for its own types and the built-in ones, and the compiler supplies it for the types no impl can name (6.5.12). They, and `fields::debug`, show:
+
+- [11.3.21] integers, floats and `bool` as with `Format`; a `char` quoted as `'c'` and a `str` or `String` as `"text"`, with `\n`, `\r`, `\t`, `\\`, the quote that encloses it (`\'` in a `char`, `\"` in a `str`; the other quote is written as it is), and `\u{…}` for other control characters (U+0000 to U+001F and U+007F to U+009F);
+- [11.3.22] a struct as `Name { a: 1, b: 2 }`, a tuple as `.{ 1, true }`, a closure as `<closure>`;
+- [11.3.23] a union as written in source, with its one active field: `Name { variant: payload }`, or `Name::variant` for a `void` variant, and `.{ variant: payload }` or `.variant` for an anonymous union. A value an open union does not list (5.3.8) is `Name(number)`. The payload is shown through a reference to it;
+- [11.3.24] an array, slice or `List` as `[1, 2, 3]`, and an optional as `.none` or its value;
+- [11.3.25] a reference as what it refers to, with `...` past 16 references deep, so a cycle ends;
+- [11.3.26] a raw pointer as `<raw>`, and a function value as `<fn>`. A trait object that lists `Debug` shows the value it holds.
+
+[11.3.27] **Printing.** `core` has no output of its own. `print(value)` is a function of `std` that writes to the standard output, and traps if that fails. When the compiler runs `main` itself, as `hex run --comptime` does, it supplies the output that `print` writes to. Other compile-time code shows text with `@note` (7.7.43), whose notes the compiler keeps with the result, so that a build that reuses the result shows them again.
+
+### 11.4 Other functions
+
+| Function | Meaning |
+| --- | --- |
+| [11.4.1] `len(s: &[T]): usize` | The length of a slice. |
+| [11.4.6] `as_ptr(s: &[T]): *T`, `as_mut_ptr(s: &mut [T]): *mut T` | The address of the first element, or an aligned, dangling pointer for an empty slice. |
+| [11.4.7] `copy_from(dst: &mut [T], src: &[T])`, where `T: type(Copy)` | Copies the elements of `src` over those of `dst`. Lengths that differ trap with code 3. |
+| [11.4.8] `copy_within(s: &mut [T], from: Range(usize), to: usize)`, where `T: type(Copy)` | Copies the elements of `s[from]` over those that start at `to`, as one copy, so the two may overlap. Either range out of bounds traps with code 3. |
+| [11.4.2] `char::from_u32(c: u32): ?char` | The character, or `.none` above `0x10FFFF` or for a surrogate. |
+| [11.4.3] `f32::to_bits(x: f32): u32`, `f64::to_bits(x: f64): u64` | The IEEE 754 bits. |
+| [11.4.4] `Range(T) { start, end }`, `RangeInclusive(T)`, `RangeFrom(T) { start }`, `RangeTo(T) { end }`, `RangeToInclusive(T)`, `RangeFull` | The values of `a..b`, `a..=b`, `a..`, `..b`, `..=b` and `..`, with `pub` fields. `a..+n` is a `Range(T)` and `a..+=n` a `RangeInclusive(T)`. |
+| [11.4.5] `Aligned(T, N)` | A T stored with alignment N: #[repr(align(N))] pub struct Aligned(T: type, N: usize) { pub value: T }, implementing Deref and DerefMut to T. It aligns locals, fields, statics, and elements, as in mut buf: Aligned([u8; 4096], 64) = .{ value: [0 ** 4096] };. A local aligned beyond the target’s stack alignment makes its function realign its frame. |
+
+### 11.5 How core is built
+
+[11.5.1] **Modules.** `core` is a package like any other (section 4.1): `core.hxl` and one module per area beside it in `core/`, such as `cmp`, `hash`, `ops`, `list`, `text`, `map`, `fmt` and `mem`. The root binds its modules and the names of the prelude (section 4.5), and nothing else. Every other public item is reached by its path, such as `core::ptr::read`, so two modules may use one name, as `core::target::has` and the prelude's `has` do. A module of `core` sees the prelude as other packages do, and names the rest of `core` with `use`. In diagnostics and canonical names (12.3.1), an item of the prelude is written by its name alone, and any other item of `core` by its path.
+
+The containers are written in Hexlang over their allocator (section 10.20), `unsafe` code (section 10.21), and a few primitives:
+
+- [11.5.2] buffers are raw memory from the container’s allocator, holding `Uninit(T)` elements (10.21.11), and an empty buffer allocates nothing;
+- [11.5.3] `core::ptr::read` and `write` (10.21.6) move values out of and into buffer slots, `ptr::copy` shifts elements within a buffer, `ptr::copy_nonoverlapping` moves them to another, and `get_unchecked(s, i)` and `get_unchecked_mut(s, i)` give `&s[i]` and `&mut s[i]` without the bounds check, for an index the caller has already checked;
+- [11.5.5] `@bitcast` (10.17.15) reinterprets bytes, inside `unsafe` where the two types are not both `Bits`, such as `&str` and `&[u8]` or `char` and `u32`;
+- [11.5.6] `out_of_bounds()`, `char_boundary()`, `out_of_memory()`, and `overflow()` trap with codes 3, 4, 5, and 1, for the parts of the language’s own checks that `core` makes. Only `core` can call them.
+
+[11.5.7] Everything else is Hexlang: lengths and capacities are field reads, `str::as_bytes` and `f32::to_bits` are bitcasts, `char::from_u32` is a range check and then a bitcast, and `@replace` and `@swap` are reads and writes. They are small enough for a back end to inline.
+
+### 11.6 Maps and hashing
+
+[11.6.1] `Map(K, V)` is `MapIn(K, V, DefaultHasher, Global)` (10.20.5). A `MapIn(K, V, S, A)` maps keys to values, hashing keys with the hashers its builder `S` makes, in memory from its allocator `A`. It implements `Default` (an empty map) and `Debug` (`{key: value, ...}`), and its methods need `K: type(Eq, Hash)` and `S: type(BuildHasher)`.
+
+| Function | Meaning |
+| --- | --- |
+| [11.6.2] `Map::new(): Self`, `MapIn::with_hasher_in(builder: S, a: A): Self` | An empty map, which allocates nothing; one whose hashers `builder` makes and whose memory comes from `a`. |
+| [11.6.3] `with_capacity(n: usize): Self` | Room for `n` entries before it grows. |
+| [11.6.4] `len(m: &Self): usize`, `is_empty(m: &Self): bool` | The number of entries, and whether it is 0. |
+| [11.6.5] `insert(m: &mut Self, key: K, value: V): ?V` | Puts `value` under `key`, giving the value replaced, or `.none` for a new key. A key already present stays; the new one is dropped. |
+| [11.6.6] `get(m: &Self, key: &K): ?&'m V`, `get_mut(m: &mut Self, key: &K): ?&mut 'm V` | The value under `key`, or `.none`. |
+| [11.6.7] `contains(m: &Self, key: &K): bool` | Whether `key` has a value. |
+| [11.6.8] `remove(m: &mut Self, key: &K): ?V` | Takes the entry out, giving its value, or `.none`. |
+| [11.6.9] `clear(m: &mut Self)` | Removes every entry, keeping the room. |
+| [11.6.18] `freeze(m: Self): &'static Self`, where `Self: type(Sync, 'static)` | The map, never to be changed or freed, as `List::freeze` gives it. |
+| [11.6.10] `iter(m: &Self)`, `iter_mut(m: &mut Self)` | Iterators over the entries, in no particular order, giving `struct { &K, &V }` and `struct { &K, &mut V }`, so a loop is `for .{ k, x } in m.iter()` (section 11.7). |
+| [11.6.11] `keys(m: &Self), values(m: &Self)` | Iterators over the keys and over the values, as `iter` walks the entries, giving `&K` and `&V` (`MapKeys(K, V)` and `MapValues(K, V)`). |
+
+- [11.6.12] **Indexing:** `m[&key]` is the value under `key`, a place (section 9.7), and panics when there is none. It never inserts; `insert` does.
+- [11.6.13] **Lookups take `&K`.** For text keys, `Map(String, V)` owns its keys, and `Map(&str, V)` borrows them for as long as the map lives.
+- [11.6.14] **Representation:** open addressing with linear probing over three buffers, of hashes, keys and values, whose length is a power of two, or 0 before the first insert. At most three quarters of the slots are used, and growing doubles them (8 at first). Removal shifts later entries back, so no slot is marked deleted.
+- [11.6.15] **References into a map** behave as references into a `List` (section 11.1): they borrow the map, so it cannot change while they live.
+- [11.6.16] **Order** is unspecified, but the same on every run and at compile time, since `DefaultHasher` has no seed.
+
+[11.6.17] **Hashing.** `Hasher` has `write(h: &mut Self, x: u64)`, `finish(h: &Self): u64`, and `write_bytes(h: &mut Self, b: &[u8])`, which writes the length, then the bytes eight at a time, little endian. `BuildHasher` has `const Hasher: type(Hasher)`, `new(): Self` and `build(b: &Self): Self::Hasher`. A builder with a seed keeps it as a field. `DefaultHasher` builds `FxHasher`s: FxHash's rotate, xor and multiply per word, then murmur3's 64-bit finishing mix. A type that implements `Eq` itself must write in its `Hash` only what its `Eq` compares, so equal keys hash alike.
+
+### 11.7 Iteration
+
+```
+pub trait Iterator { const Item: type; fn next(it: &mut Self): ?Self::Item; }
+```
+
+[11.7.1] An iterator is an ordinary value that holds its position. `next` gives the next item, or `.none` once there are no more. core's iterators keep giving `.none` after that; for a user's iterator, what comes after the first `.none` is up to it. Any type may implement `Iterator`, and `for` (9.11.5) treats it as it treats core's.
+
+| Where it comes from | Iterator | Items |
+| --- | --- | --- |
+| [11.7.2] a range of an integer type or `char` | `Range(T)`, `RangeInclusive(T)`, and `RangeFrom(T)` themselves | `T`, counting up |
+| [11.7.3] `into_iter()` on a `[T; N]` | `ArrayIter(T, N)` | `T`, moved out in order |
+| [11.7.4] `into_iter()` on a `ListIn(T, A)` | `ListIterIn(T, A)`, which is `ListIter(T)` for `Global` | `T`, moved out in order |
+| [11.7.5] `iter()` and `iter_mut()` on a `[T]`, and so on arrays and lists | `SliceIter(T)`, `SliceIterMut(T)` | `&T` and `&mut T`, in order |
+| [11.7.6] `iter()` and `iter_mut()` on a map | `MapIter(K, V)`, `MapIterMut(K, V)` | `struct { &K, &V }` and `struct { &K, &mut V }`, in the map's order |
+| [11.7.7] `chars()` on a `str` | `Chars` | `char`, in order |
+
+[11.7.8] `core` implements `Iterator` for a `&mut` to any iterator, which advances the iterator it refers to. `String` has no iteration of its own: `s.chars()` and `s.as_bytes().iter()` iterate its characters and its bytes.
+
+[11.7.9] **Ranges.** A range counts up from its start. `Range` stops before its end and is empty when `start >= end`. `RangeInclusive` stops at its end without stepping past it, so a range ending at a type's largest value works, and is empty when `start > end`. `RangeFrom` has no end: it gives the type's last value, and asking for one more traps with code 1. A `char` range skips the surrogates U+D800 to U+DFFF, and the last `char` is U+10FFFF. Ranges are `Copy`, so looping over one held in a variable leaves the variable as it was. The counting comes from `Step`, a trait private to `core`, implemented in `core` for the integer types and `char`, so ranges of other types are not iterators.
+
+[11.7.10] **Borrowed iteration.** The iterators over slices and maps borrow what they walk, so a loop over `v.iter()` or `v.iter_mut()` cannot push to `v`, remove from it, or change a map’s entries while it runs (10.11.6).
+
+[11.7.11] **Moving out.** `ArrayIter` and `ListIter` move each element out as they give it (`read`, section 11.5). A loop that breaks early leaves the rest in the iterator, which drops them when it is dropped.
+
+[11.7.12] **Cost.** Every `next` above except `MapIter`'s, `MapIterMut`'s and `Chars`'s, which loop or decode, is small enough for a back end to inline. The slice iterators read with `get_unchecked` after their own length test. So `for` over a range or a slice compiles to a counter, a test and a step, as the same loop written with `while` does.
+
+**Adapters.** `Iterator` has default methods that build one iterator from another. Each takes the iterator by value and gives a struct of `core` that holds it, plus the closure where there is one, and implements `Iterator`:
+
+| Method | Gives | Items |
+| --- | --- | --- |
+| [11.7.13] `map(f)` | `Mapped(I, F)` | `f(x)` for each item `x` |
+| [11.7.14] `filter(keep)` | `Filtered(I, P)` | the items for which `keep(&x)` is true |
+| [11.7.15] `filter_map(f)` | `FilterMapped(I, F, B)` | the success values of `f(x)`, for an `f` that gives a `?B` |
+| [11.7.16] `enumerate()` | `Enumerated(I)` | `struct { usize, I::Item }`, counting from 0 |
+| [11.7.17] `zip(other)` | `Zipped(I, J)` | `struct { I::Item, J::Item }`, until either ends |
+| [11.7.25] `chain(other)` | `Chained(I, J)` | the items, then `other`'s, which must be of the same type (`where J::Item == Self::Item`) |
+| [11.7.18] `take(n)` | `Taken(I)` | the first `n` items |
+| [11.7.19] `skip(n)` | `Skipped(I)` | the items after the first `n` |
+| [11.7.20] `take_while(keep)` | `TakenWhile(I, P)` | the items before the first for which `keep(&x)` is false |
+| [11.7.21] `skip_while(drop)` | `SkippedWhile(I, P)` | the items from the first for which `drop(&x)` is false |
+
+[11.7.22] An adapter does nothing until it is iterated, and its `next` asks the iterator it holds for as many items as it needs. A test such as `keep` gets each item behind `&`, since the item may be a value that moves; `filter(|x| *x > 2)`.
+
+[11.7.23] **Consumers.** Other default methods run the iterator to the end, or to the first item that decides the answer: `count()`, `last()`, `nth(n)`, `fold(init, f)`, `reduce(f)`, `for_each(f)`, `any(test)`, `all(test)`, `find(test)`, `position(test)`, `min()`, `max()`, `min_by(cmp)`, `max_by(cmp)`, `sum()`, and `collect()`. `min_by` gives the first item that `cmp` orders before or equal to every other, and `max_by` the last that it orders after or equal to every other, so `xs.into_iter().max_by(|a, b| a.cmp(b))` is the largest. `min` and `max` do the same with the items' own order, and need `where Self::Item: type(Ord)` (section 7.4), so `xs.iter().max()` is the largest element of a slice. `sum` adds the items up through `Sum(T)`, which has a `zero()` and a `plus(total, x)`; every integer and float type implements it for its own values and for references to them, so `total: i32 = xs.iter().sum();` sums a slice, and an integer sum traps on overflow as `+` does. `collect` builds a container through `Collect(T)`, which `List(T)` implements by pushing, `String` for `char` by pushing, and a map for `struct { K, V }` by inserting, so a later value of a key replaces an earlier one. The types of `sum` and `collect` come from where they are used: `v: List(i32) = it.collect();`.
+
+```
+pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
+```
+
+### 11.8 Numeric operations
+
+[11.8.1] These are methods of `core`, and none traps. Each compiles to the processor’s instruction where the target has one, and to a Hexlang implementation elsewhere (14.3); the result is the same either way.
+
+| Method | On | Result |
+| --- | --- | --- |
+| [11.8.2] `count_ones`, `count_zeros`, `leading_zeros`, `trailing_zeros` | every integer type | the count, as `u32`, over the type’s width |
+| [11.8.3] `swap_bytes` | integer types whose width is a whole number of bytes | the bytes in reverse order |
+| [11.8.4] `reverse_bits` | every integer type | the bits in reverse order |
+| [11.8.5] `rotate_left(n: u32)`, `rotate_right(n: u32)` | every integer type | the bits rotated by `n` modulo the width |
+| [11.8.6] `overflowing_add`, `overflowing_sub`, `overflowing_mul` | every integer type | `struct { T, bool }`: the wrapped result, and whether it overflowed |
+| [11.8.7] `widening_mul` | unsigned integer types | `struct { T, T }`: the low and high halves of the full product |
+| [11.8.8] `abs`, `sqrt`, `floor`, `ceil`, `round`, `trunc` | `f32`, `f64` | IEEE 754 results; `sqrt` of a negative number is NaN, and `round` rounds half away from zero |
+| [11.8.9] `min`, `max`, `copysign` | `f32`, `f64` | IEEE 754 `minimumNumber` and `maximumNumber`, and the magnitude of the first with the sign of the second |
+| [11.8.10] `mul_add(a, b)` | `f32`, `f64` | `(x * a) + b` with one rounding |
+
+[11.8.11] Other mathematical functions, such as `sin`, `exp`, and `ln`, are ordinary Hexlang functions in `core::math`.
+
+### 11.9 Vector operations
+
+Vectors are postponed (section 5.9): these operations are checked, but no back end compiles them yet.
+
+[11.9.1] **Lane-wise methods.** Every method of section 11.8 that takes and gives values of its own type is also a method of `simd(T, N)` for the lane types it applies to, applied to each lane: `min`, `max`, `abs`, `sqrt`, `floor`, `ceil`, `round`, `trunc`, `copysign`, `mul_add`, `count_ones`, `leading_zeros`, `trailing_zeros`, `swap_bytes`, `reverse_bits`, `rotate_left`, and `rotate_right`. A rotate or count gives a vector of `u32` lanes with the same `N`.
+
+[11.9.2] **Loads and stores.** `simd(T, N)::load(s: &[T])` reads the first `N` elements of `s` and traps when `s` has fewer; `v.store(s: &mut [T])` writes them likewise. Neither needs the slice to be aligned. `load_partial(s)` reads `min(len(s), N)` elements and fills the remaining lanes with zero, and `store_partial(s)` writes only that many, so loop tails need no scalar loop. Only the length checks of `load` and `store` can trap.
+
+[11.9.3] **Gather and scatter.** `simd(T, N)::gather(base: &[T], idx: simd(usize, N))` reads `base[idx[i]]` into lane `i`; `v.scatter(base: &mut [T], idx: simd(usize, N), m: simd(bool, N))` writes lane `i` to `base[idx[i]]` where `m` is true, lanes in increasing order, so the highest lane wins when two indexes are equal. An index out of range traps.
+
+[11.9.4] **Run-time shuffles.** `v.lookup(idx)`, with `idx` a vector of an unsigned integer type with the same `N`, gives lane `idx[i]` of `v` in lane `i`, and zero where `idx[i]` is not below `N`. It never traps, which matches the table-lookup instructions it compiles to.
+
+[11.9.5] **Lowering.** Each vector type is held in the widest vector register the code’s enabled features provide (14.1.4). A wider vector is split across several registers, so `simd(f32, 16)` built for SSE is four operations; inside a `#[target_feature(avx2)]` function the same type uses AVX2. A mask uses the target’s mask registers where it has them. On a target with no vector unit, vector code compiles to scalar code.
+
+[11.9.7] **Not provided.** Vectors whose length is chosen at run time, as on SVE and RVV, are not part of the language, and automatic vectorization of scalar loops is an optimization, never a guarantee.
+
+### 11.10 Implementing traits from fields
+
+[11.10.1] The functions of `core::fields` do the repetitive part of an impl. Each takes a description of the type, which the impl passes as `@typeinfo(Self)`, so it sees the fields that the impl can see (section 6.7). A description that hides a field is a compile error.
+
+| Function | Meaning |
+| --- | --- |
+| [11.10.2] `fields::eq(a: &T, b: &T, comptime info: TypeInfo): bool` | Whether all fields are equal, or two unions hold the same variant with equal payloads. |
+| [11.10.3] `fields::cmp(a: &T, b: &T, comptime info: TypeInfo): Ordering` | The order of the first fields that differ, in declaration order. Of two variants of a union, the one declared first is less. |
+| [11.10.4] `fields::hash(x: &T, h: &mut H, comptime info: TypeInfo)` | Writes what `fields::eq` compares. |
+| [11.10.5] `fields::clone(x: &T, comptime info: TypeInfo): T` | A clone of each part. |
+| [11.10.6] `fields::debug(x: &T, out: &mut Formatter, comptime info: TypeInfo): void?WriteError` | The debug output of 11.3.22 and 11.3.23. |

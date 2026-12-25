@@ -7,7 +7,7 @@
 //! speculation (snapshots and rewinds), and error recovery. The grammar is
 //! split by concern: `items`, `blocks`, `patterns`, `exprs` (operators),
 //! `primary` (postfix and atoms), `control` (control flow and closures),
-//! `origins`, and `asm`.
+//! `format` (format strings), and `asm`.
 //!
 //! The grammar itself is section 3 of the language definition. Each rule
 //! is parsed by the method of the same name (`fn_decl`, `range_expr`,
@@ -44,22 +44,21 @@ mod exprs;
 mod format;
 mod items;
 mod ops;
-mod origins;
 mod patterns;
 mod primary;
-
-use crate::fx::HashMap;
 
 use thiserror::Error;
 
 use super::{
     ast::*,
-    lexer::{LexOutput, LitValue},
+    lexer::{DocComment, LexOutput, Literal},
     span::Span,
     symbol::{Interner, Symbol},
     token::{Token, TokenKind},
 };
 use crate::tt;
+
+pub use format::CORE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum ParseErrorKind {
@@ -95,12 +94,22 @@ pub enum ParseErrorKind {
     DefaultNotLast,
     #[error("a `comptime` pattern is the whole pattern of a match arm, or names the variant of a union there")]
     ComptimePattern,
-    #[error("a trait has at most one `derive` block")]
-    SecondDerive,
-    #[error("the qualifiers of a function are written once each, in the order `unsafe notrap extern`")]
+    #[error("the qualifiers of a function are written once each, in the order `unsafe extern`")]
     QualifierOrder,
-    #[error("`notrap` and `extern` qualify only functions")]
+    #[error("`extern` qualifies only functions")]
     FnQualifier,
+    #[error("`_` comes last: it stands for every value not listed")]
+    OpenNotLast,
+    #[error("`_` opens only a named union with a tag and no payloads to values not listed")]
+    OpenUnion,
+    #[error("a field list goes after the reference type of a function's parameter, as in `w: &mut World::{{players}}`")]
+    FieldListHere,
+    #[error("only a function declared in an `extern` block takes `...`")]
+    VariadicHere,
+    #[error("what an `extern` block declares is defined elsewhere, so it has no {what} here")]
+    ForeignDefined { what: &'static str },
+    #[error("a static needs a value")]
+    StaticWithoutValue,
     #[error("a raw union has no tag, so it takes no tag type")]
     RawUnionTag,
     #[error("the value of a declaration with an `else` cannot end in `}}`; put it in parentheses")]
@@ -109,8 +118,10 @@ pub enum ParseErrorKind {
     MutTwice,
     #[error("a pattern of an array or slice holds at most one `..`")]
     SecondRest,
-    #[error("there is no postfix `?`; propagate with `try e`")]
+    #[error("there is no postfix `?`; propagate with `try e`, or write an error type after it, as in `T?E`")]
     PostfixQuestion,
+    #[error("a result type does not chain; use parentheses")]
+    ChainedResult,
     #[error("only `while`, `for` and `loop` take labels")]
     LabelNotOnLoop,
     #[error("there is no `++=`; write `a = a ++ b`")]
@@ -188,7 +199,7 @@ pub struct ParseOutput {
 /// Parses one file. `lexed` must come from `lexer::tokenize(src)`; lexer
 /// errors are not repeated here, and `Error` tokens parse as error nodes.
 pub fn parse(src: &str, lexed: LexOutput, interner: &mut Interner) -> ParseOutput {
-    let mut parser = Parser::new(src, &lexed.tokens, lexed.literals, interner);
+    let mut parser = Parser::new(src, lexed, interner);
     parser.ast.attrs = parser.inner_attrs();
     parser.ast.root = parser.items(false);
     parser.report_unused_docs();
@@ -217,12 +228,8 @@ enum ItemContext {
     Block,
     Trait,
     Impl,
-}
-
-#[derive(Debug)]
-struct DocGroup {
-    spans: Vec<Span>,
-    used: bool,
+    /// The braces of `extern "C" { ... }`.
+    Foreign,
 }
 
 #[derive(Clone, Copy)]
@@ -232,21 +239,19 @@ struct Snapshot {
     errors: usize,
     ast: AstMark,
     splits: usize,
-    docs: usize,
+    documented: usize,
     attempts: usize,
 }
 
 struct Parser<'a> {
     src: &'a str,
-    /// The lexer's tokens without doc comments, ending in exactly one `Eof`.
+    /// The lexer's tokens, ending in exactly one `Eof`.
     tokens: Vec<Token>,
-    /// The value of each literal token, by the offset it starts at.
-    literals: HashMap<u32, LitValue>,
-    docs: Vec<DocGroup>,
-    /// Maps a token index to the doc group directly before it.
-    doc_at: HashMap<usize, usize>,
-    /// Doc groups marked used, in order, so a rewind can unmark them.
-    doc_log: Vec<usize>,
+    /// The values of the literal tokens, by where each starts.
+    literals: Vec<Literal>,
+    docs: Vec<DocComment>,
+    /// The tokens whose doc comments something took, in ascending order.
+    documented: Vec<u32>,
     pos: usize,
     /// End offset of the last consumed token, or of the consumed half of a split token.
     last_end: u32,
@@ -269,35 +274,14 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str, raw: &[Token], literals: HashMap<u32, LitValue>, interner: &'a mut Interner) -> Self {
-        let mut tokens = Vec::with_capacity(raw.len() + 1);
-        let mut docs = Vec::new();
-        let mut doc_at = HashMap::default();
-        let mut pending: Vec<Span> = Vec::new();
-        for token in raw {
-            if token.kind == tt![doc_comment] {
-                pending.push(token.span);
-                continue;
-            }
-            if !pending.is_empty() {
-                doc_at.insert(tokens.len(), docs.len());
-                docs.push(DocGroup { spans: std::mem::take(&mut pending), used: false });
-            }
-            if token.kind == tt![eof] {
-                break;
-            }
-            tokens.push(*token);
-        }
-        let end = src.len() as u32;
-        tokens.push(Token { kind: tt![eof], span: Span::new(end, end) });
+    fn new(src: &'a str, lexed: LexOutput, interner: &'a mut Interner) -> Self {
         let missing = interner.intern("");
         Self {
             src,
-            tokens,
-            literals,
-            docs,
-            doc_at,
-            doc_log: Vec::new(),
+            tokens: lexed.tokens,
+            literals: lexed.literals,
+            docs: lexed.docs,
+            documented: Vec::new(),
             pos: 0,
             last_end: 0,
             ast: Ast::default(),
@@ -387,6 +371,11 @@ impl<'a> Parser<'a> {
             self.expr();
             return self.advance_if(kind);
         }
+        if self.at_field_list() {
+            self.error(ParseErrorKind::FieldListHere, self.token().span);
+            self.field_list();
+            return self.advance_if(kind);
+        }
         self.error_expected(kind.describe());
         false
     }
@@ -395,26 +384,17 @@ impl<'a> Parser<'a> {
         matches!(self.peek(), tt![>] | tt![>>] | tt![>=] | tt![>>=])
     }
 
-    /// Consumes the first `&` of a `&&`, leaving the second as the current
-    /// token.
-    fn split_amp(&mut self) {
+    /// Consumes the first character of a token that is several (`Token::split`),
+    /// and leaves the rest as the current token.
+    fn advance_split(&mut self, first: TokenKind) -> bool {
         let token = self.token();
-        if let Some((first, rest)) = token.split_first_amp() {
-            self.split_log.push((self.pos, token));
-            self.tokens[self.pos] = rest;
-            self.last_end = first.span.end;
-        }
-    }
-
-    /// Consumes the first `*` of a `**`, leaving the second as the current
-    /// token.
-    fn split_star(&mut self) {
-        let token = self.token();
-        if let Some((first, rest)) = token.split_first_star() {
-            self.split_log.push((self.pos, token));
-            self.tokens[self.pos] = rest;
-            self.last_end = first.span.end;
-        }
+        let Some((first, rest)) = token.split(first) else {
+            return false;
+        };
+        self.split_log.push((self.pos, token));
+        self.tokens[self.pos] = rest;
+        self.last_end = first.span.end;
+        true
     }
 
     /// Whether the cursor is at the logic word `word`, consuming it. The
@@ -435,19 +415,12 @@ impl<'a> Parser<'a> {
 
     /// Consumes one `>`, splitting it off `>>`, `>=` or `>>=` if needed.
     fn advance_gt(&mut self) -> bool {
-        if self.advance_if(tt![>]) {
-            return true;
-        }
-        let token = self.token();
-        match token.split_first_gt() {
-            Some((first, rest)) => {
-                self.split_log.push((self.pos, token));
-                self.tokens[self.pos] = rest;
-                self.last_end = first.span.end;
-                true
-            }
-            None => false,
-        }
+        self.advance_if(tt![>]) || self.advance_split(tt![>])
+    }
+
+    /// Whether a field list `::{` comes next.
+    fn at_field_list(&self) -> bool {
+        self.at(tt![::]) && (self.nth(1) == tt!['{'])
     }
 
     fn text(&self, span: Span) -> &'a str {
@@ -482,18 +455,17 @@ impl<'a> Parser<'a> {
     }
 
     /// Pushes the doc comments directly before the current token onto the
-    /// `Span` list being built.
+    /// `Span` list being built, unless they were taken before.
     fn push_docs(&mut self) {
-        let Some(&group) = self.doc_at.get(&self.pos) else {
-            return;
-        };
-        if self.docs[group].used {
+        let token = self.pos as u32;
+        let first = self.docs.partition_point(|doc| doc.token < token);
+        let has_docs = self.docs.get(first).is_some_and(|doc| doc.token == token);
+        if !has_docs || (self.documented.last() == Some(&token)) {
             return;
         }
-        self.docs[group].used = true;
-        self.doc_log.push(group);
-        for &span in &self.docs[group].spans {
-            self.ast.push(span);
+        self.documented.push(token);
+        for doc in self.docs[first..].iter().take_while(|doc| doc.token == token) {
+            self.ast.push(doc.span);
         }
     }
 
@@ -504,16 +476,14 @@ impl<'a> Parser<'a> {
         self.ast.finish(at)
     }
 
+    /// Reports the doc comments nothing took, each run of them once.
     fn report_unused_docs(&mut self) {
-        let unused: Vec<Span> = self
-            .docs
-            .iter()
-            .filter(|group| !group.used)
-            .map(|group| group.spans[0].to(group.spans[group.spans.len() - 1]))
-            .collect();
-        for span in unused {
-            self.errors
-                .push(ParseError { kind: ParseErrorKind::MisplacedDocComment, span });
+        for docs in self.docs.chunk_by(|a, b| a.token == b.token) {
+            if self.documented.binary_search(&docs[0].token).is_err() {
+                let span = docs[0].span.to(docs[docs.len() - 1].span);
+                let kind = ParseErrorKind::MisplacedDocComment;
+                self.errors.push(ParseError { kind, span });
+            }
         }
         self.errors.sort_by_key(|error| error.span.start);
     }
@@ -525,7 +495,7 @@ impl<'a> Parser<'a> {
             errors: self.errors.len(),
             ast: self.ast.mark(),
             splits: self.split_log.len(),
-            docs: self.doc_log.len(),
+            documented: self.documented.len(),
             attempts: self.attempts,
         }
     }
@@ -539,10 +509,7 @@ impl<'a> Parser<'a> {
             let (index, token) = self.split_log.pop().expect("length checked");
             self.tokens[index] = token;
         }
-        while self.doc_log.len() > snap.docs {
-            let group = self.doc_log.pop().expect("length checked");
-            self.docs[group].used = false;
-        }
+        self.documented.truncate(snap.documented);
     }
 
     // ---------------------------------------------------------------------

@@ -38,7 +38,7 @@ impl Printer<'_> {
             Lit::Str(symbol) => format!("{:?}", self.interner.resolve(symbol)),
             Lit::Char(c) => format!("{c:?}"),
             Lit::Bool(b) => b.to_string(),
-            Lit::Null => "null".to_string(),
+            Lit::CStr(symbol) => format!("c{:?}", self.interner.resolve(symbol)),
         }
     }
 
@@ -49,6 +49,7 @@ impl Printer<'_> {
             UnOp::Not => "not",
             UnOp::Deref => "*",
             UnOp::RawMut => "*mut",
+            UnOp::RawOwn => "*own",
             UnOp::Optional => "?",
             UnOp::Try => "try",
             UnOp::Comptime => "comptime",
@@ -108,35 +109,20 @@ impl Printer<'_> {
         }
     }
 
+    fn field_path(&self, names: List<FieldName>) -> String {
+        let names: Vec<String> = self.ast.list(names).iter().map(|&n| self.field_name(n)).collect();
+        names.join(".")
+    }
+
     fn origin(&self, origin: Origin) -> String {
-        let items: Vec<String> = self
-            .ast
-            .list(origin.items)
-            .iter()
-            .map(|item| match *item {
-                OriginItem::Name(name) => self.name(name),
-                OriginItem::Place { deref, root, path, .. } => {
-                    let star = if deref { "*" } else { "" };
-                    let path: String = self
-                        .ast
-                        .list(path)
-                        .iter()
-                        .map(|&f| format!(".{}", self.field_name(f)))
-                        .collect();
-                    format!("{star}{}{path}", self.name(root))
-                }
-            })
-            .collect();
-        format!("{{{}}}", items.join(", "))
+        let dot = if origin.path.is_empty() { "" } else { "." };
+        format!("{}{dot}{}", self.name(origin.name), self.field_path(origin.path))
     }
 
     fn quals(&self, quals: FnQuals) -> String {
         let mut out = String::new();
         if quals.is_unsafe {
             out.push_str("unsafe ");
-        }
-        if quals.notrap {
-            out.push_str("notrap ");
         }
         if let Some(abi) = quals.abi {
             out.push_str(&format!("extern {:?} ", self.name(abi)));
@@ -168,7 +154,7 @@ impl Printer<'_> {
             .map(|pred| match *pred {
                 WherePred::Expr(expr) => self.expr(expr),
                 WherePred::Bound { subject, bound } => format!("(: {} {})", self.expr(subject), self.expr(bound)),
-                WherePred::Outlives { origin, bound } => format!("(: {} {})", self.name(origin), self.origin(bound)),
+                WherePred::Outlives { origin, bound } => format!("(: {} {})", self.origin(origin), self.origin(bound)),
             })
             .collect();
         preds.join(" ")
@@ -179,7 +165,14 @@ impl Printer<'_> {
             .ast
             .list(asm.binds)
             .iter()
-            .map(|b| format!("{}: {}", self.name(b.reg), self.expr(b.value)))
+            .map(|b| {
+                let value = match b.value {
+                    AsmValue::In(value) => self.expr(value),
+                    AsmValue::Out(place) => format!("mut {}", self.expr(place)),
+                    AsmValue::Changed => "_".to_string(),
+                };
+                format!("{}: {value}", self.name(b.reg))
+            })
             .collect();
         let items: Vec<String> = self
             .ast
@@ -238,7 +231,16 @@ impl Printer<'_> {
 
     fn param(&self, param: &Param) -> String {
         let comptime = if param.comptime { "comptime " } else { "" };
+        let fields: Vec<String> = self
+            .ast
+            .list(param.fields)
+            .iter()
+            .map(|field| self.field_path(field.names))
+            .collect();
         match param.ty {
+            Some(ty) if !fields.is_empty() => {
+                format!("{}: {} {{{}}}", self.pat(param.pat), self.expr(ty), fields.join(", "))
+            }
             Some(ty) => format!("{comptime}{}: {}", self.pat(param.pat), self.expr(ty)),
             None => format!("{comptime}{}", self.pat(param.pat)),
         }
@@ -270,19 +272,6 @@ impl Printer<'_> {
             ExprKind::Name(ident) => self.name(*ident),
             ExprKind::SelfType => "Self".to_string(),
             ExprKind::Path { base, name } => format!("(:: {} {})", self.expr(*base), self.name(*name)),
-            ExprKind::View { base, fields } => {
-                let fields: Vec<String> = self
-                    .ast
-                    .list(*fields)
-                    .iter()
-                    .map(|path| {
-                        let names: Vec<String> =
-                            self.ast.list(path.names).iter().map(|&n| self.field_name(n)).collect();
-                        names.join(".")
-                    })
-                    .collect();
-                format!("(view {} {{{}}})", self.expr(*base), fields.join(", "))
-            }
             ExprKind::Field { base, name } => format!("(. {} {})", self.expr(*base), self.field_name(*name)),
             ExprKind::OptField { base, name } => format!("(?. {} {})", self.expr(*base), self.field_name(*name)),
             ExprKind::Call { callee, inferred, args } => {
@@ -340,6 +329,7 @@ impl Printer<'_> {
                 format!("({} {} {})", Self::bin_op(*op), self.expr(*lhs), self.expr(*rhs))
             }
             ExprKind::Is { lhs, rhs } => format!("(is {} {})", self.expr(*lhs), self.expr(*rhs)),
+            ExprKind::Result { ok, error } => format!("(?? {} {})", self.expr(*ok), self.expr(*error)),
             ExprKind::Cast { expr, ty } => format!("(as {} {})", self.expr(*expr), self.expr(*ty)),
             ExprKind::Catch { lhs, binding, handler } => match binding {
                 Some(pat) => format!(
@@ -428,7 +418,12 @@ impl Printer<'_> {
                     None => format!("({moves}|{}| {})", params.join(", "), self.expr(*body)),
                 }
             }
-            ExprKind::FnType { quals, params, ret } => {
+            ExprKind::FnType { call, quals, params, ret } => {
+                let call = match call {
+                    CallBy::Shared => "",
+                    CallBy::Mut => "mut ",
+                    CallBy::Move => "move ",
+                };
                 let params: Vec<String> = self
                     .ast
                     .list(*params)
@@ -438,7 +433,12 @@ impl Printer<'_> {
                         None => self.expr(param.ty),
                     })
                     .collect();
-                format!("({}fn ({}) {})", self.quals(*quals), params.join(" "), self.opt(*ret))
+                format!(
+                    "({call}{}fn ({}) {})",
+                    self.quals(*quals),
+                    params.join(" "),
+                    self.opt(*ret)
+                )
             }
             ExprKind::StructType { fields } => format!("(struct {{{}}})", self.fields(self.ast.list(*fields))),
             ExprKind::UnionType { fields } => format!("(union {{{}}})", self.fields(self.ast.list(*fields))),
@@ -555,6 +555,8 @@ impl Printer<'_> {
             ItemKind::Static(decl) => format!("static {}", self.name(decl.name)),
             ItemKind::Use(_) => "use".to_string(),
             ItemKind::Mod(decl) => format!("mod {}", self.name(decl.name)),
+            ItemKind::ForeignType(name) => format!("extern struct {}", self.name(*name)),
+            ItemKind::Foreign(_) => "extern".to_string(),
         }
     }
 }
@@ -588,9 +590,9 @@ impl Parsed {
 }
 
 fn parse_src(src: &str) -> Parsed {
-    let lexed = tokenize(src).expect("test sources are small");
-    assert!(lexed.errors.is_empty(), "lex errors: {:?}", lexed.errors);
     let mut interner = Interner::new();
+    let lexed = tokenize(src, &mut interner).expect("test sources are small");
+    assert!(lexed.errors.is_empty(), "lex errors: {:?}", lexed.errors);
     let out = parse(src, lexed, &mut interner);
     Parsed { out, interner }
 }
@@ -641,7 +643,7 @@ fn literals() {
     assert_eq!(expr(r#""a\n\x41\u{1F600}""#), r#""a\nA😀""#);
     assert_eq!(expr(r"'\''"), r"'\''");
     assert_eq!(expr("true"), "true");
-    assert_eq!(expr("null"), "null");
+    assert_eq!(expr(r#"c"main""#), r#"c"main""#);
 }
 
 #[test]
@@ -1002,7 +1004,7 @@ fn patterns() {
     assert_eq!(pat("a::B { c }"), "(pat (:: a B) {c})");
     assert_eq!(pat("v!"), "(! v)");
     assert_eq!(pat(".{ a, b }!"), "(! (pat . {a, b}))");
-    assert_eq!(pat("null"), "null");
+    assert_eq!(pat(r#"c"x""#), r#"c"x""#);
     assert_eq!(pat("true | false"), "(| true false)");
     assert_eq!(pat("(a | b)!"), "(! (| a b))");
     assert_eq!(pat(".{ running: .{ timer } }"), "(pat . {running: (pat . {timer})})");
@@ -1296,8 +1298,8 @@ fn error_recovery() {
 #[test]
 fn lexer_errors_become_error_nodes() {
     let src = "const X = 0b12;";
-    let lexed = tokenize(src).unwrap();
     let mut interner = Interner::new();
+    let lexed = tokenize(src, &mut interner).unwrap();
     let out = parse(src, lexed, &mut interner);
     assert!(out.errors.is_empty());
     let ItemKind::Const(decl) = &out.ast[out.ast.list(out.ast.root)[0]].kind else { panic!() };
@@ -1383,7 +1385,7 @@ fn concat<T, N: int, M: int>(a: [T; N], b: [T; M]): [T; N + M] { a ++ b }
 
 struct Token { id: int }
 impl Move for Token {}
-fn close(f: File): ?Error { null }
+fn close(f: File): ?Error { .none }
 #[builtin] fn draw(x: f32);
 #[intrinsic(vec_push)] fn push(v: &mut List(T), x: T);
 
@@ -1409,7 +1411,7 @@ fn main() {
     }
     match opt {
         v! => consume(v),
-        null => {},
+        .none => {},
     }
     if v! := find(id) { use_it(v); } else { fail(); }
     while mut item! := queue.pop() { handle(item); }
@@ -1465,8 +1467,8 @@ fn every_prefix_of_a_program_terminates() {
             continue;
         }
         let prefix = &src[..end];
-        let lexed = tokenize(prefix).unwrap();
         let mut interner = Interner::new();
+        let lexed = tokenize(prefix, &mut interner).unwrap();
         let _ = parse(prefix, lexed, &mut interner);
     }
 }
@@ -1522,29 +1524,44 @@ fn visibility_and_path_roots() {
     assert_eq!(errors("mod physics;"), [ParseErrorKind::ModWithoutBody]);
 }
 
+// rule: 11.3.2, 11.3.19
 #[test]
 fn format_strings() {
     let body_errors = |src: &str| errors(&format!("fn f() {{ {src} }}"));
-    // Valid format strings expand without errors.
+    let args = |values: &str, calls: &str| {
+        format!("(call (:: (:: core# fmt) args) (lit . {{{values}}}) (|values#, out#| {{{calls}}}))")
+    };
+    let spec = |rest: &str| format!("(lit . {{fill: ' ', align: .default, {rest}}})");
+    let plain = spec("width: 0, precision: .none, plus: false, alternate: false, zero: false, kind: .display");
+    let text = |text: &str| format!("(call (. out# write_str) {text:?})");
+    assert_eq!(expr(r#"@fmt("")"#), args("", &text("")));
+    assert_eq!(expr(r#"@fmt("a\n{{}}")"#), args("", &text("a\n{}")));
+    assert_eq!(
+        expr(r#"@fmt("{a + 1}, {b}",)"#),
+        args(
+            "(& (+ a 1)), (& b)",
+            &format!(
+                "(try (call (. out# value) (. values# 0) {plain})); (try {}); (call (. out# value) (. values# 1) {plain})",
+                text(", ")
+            )
+        )
+    );
+    let shown = spec("width: 5, precision: 2, plus: true, alternate: true, zero: true, kind: .lower_hex");
+    assert_eq!(
+        expr(r#"@fmt("{x:+#05.2x}")"#),
+        args("(& x)", &format!("(call (. out# radix) (. values# 0) {shown})"))
+    );
     for src in [
-        r#"@print("plain");"#,
-        r#"@println("{x} and {y:>5} {z:?} {{}}");"#,
-        r#"s := @format("{a::b} {f(1, 2):08.3} {'}'} {.{ a: 1 }.a:<4}");"#,
-        r#"@print("{x:*^+#012.3x}");"#,
+        r#"@fmt("{a::b} {f(1, 2):08.3} {'}'} {.{ a: 1 }.a:<4}");"#,
+        r#"@fmt("{x:*^+#012.3x}");"#,
     ] {
         assert_eq!(body_errors(src), [], "{src}");
     }
+    assert_eq!(body_errors(r#"@fmt("a } b");"#), [ParseErrorKind::UnmatchedFormatBrace]);
+    assert_eq!(body_errors(r#"@fmt("a { b");"#), [ParseErrorKind::UnclosedFormatPiece]);
+    assert_eq!(body_errors(r#"@fmt("{}");"#), [ParseErrorKind::EmptyFormatPiece]);
     assert_eq!(
-        body_errors(r#"@print("a } b");"#),
-        [ParseErrorKind::UnmatchedFormatBrace]
-    );
-    assert_eq!(
-        body_errors(r#"@print("a { b");"#),
-        [ParseErrorKind::UnclosedFormatPiece]
-    );
-    assert_eq!(body_errors(r#"@print("{}");"#), [ParseErrorKind::EmptyFormatPiece]);
-    assert_eq!(
-        body_errors(r#"@print("{f(\"a\")}");"#),
+        body_errors(r#"@fmt("{f(\"a\")}");"#),
         [ParseErrorKind::QuoteInFormatPiece]
     );
     for spec in [
@@ -1556,31 +1573,31 @@ fn format_strings() {
         "{x:.99999999999999999999}",
     ] {
         assert_eq!(
-            body_errors(&format!(r#"@print("{spec}");"#)),
+            body_errors(&format!(r#"@fmt("{spec}");"#)),
             [ParseErrorKind::InvalidFormatSpec],
             "{spec}"
         );
     }
     assert_eq!(
-        body_errors(r#"@print("{x y}");"#),
+        body_errors(r#"@fmt("{x y}");"#),
         [ParseErrorKind::Expected { expected: "`:` or `}`", found: tt![ident] }]
     );
     assert_eq!(
-        body_errors(r#"@print(x);"#),
+        body_errors(r#"@fmt(x);"#),
         [ParseErrorKind::Expected {
             expected: "a format string literal",
             found: tt![ident]
         }]
     );
     assert_eq!(
-        body_errors(r#"@print("{x $ y}");"#),
+        body_errors(r#"@fmt("{x $ y}");"#),
         [ParseErrorKind::InFormatPiece(LexErrorKind::UnexpectedChar('$'))]
     );
     // A piece splits its own tokens: the `&&` split in the piece is not
     // put back into the file's tokens when the `<` before the format
     // string turns out to be a comparison.
-    let parsed = body(r#"a < @format("{((((((((((&&x))))))))))}") + 1;"#);
-    assert!(parsed.contains("formatter"), "{parsed}");
+    let parsed = body(r#"a < @fmt("{((((((((((&&x))))))))))}") + 1;"#);
+    assert!(parsed.contains("(& (& x))"), "{parsed}");
 }
 
 #[test]
@@ -1733,54 +1750,87 @@ fn wrapping_and_saturating_arithmetic() {
 // rule: 10.8.1, 3.5.10
 #[test]
 fn origins_of_references() {
-    assert_eq!(expr("&'o T"), "(& {'o} T)");
-    assert_eq!(expr("&mut 'o T"), "(&mut {'o} T)");
-    assert_eq!(expr("&'static str"), "(& {'static} str)");
-    assert_eq!(expr("&{xs, 'o} T"), "(& {xs, 'o} T)");
-    assert_eq!(expr("&mut {w.items.0} List(T)"), "(&mut {w.items.0} (call List T))");
-    assert_eq!(expr("?&{*x} T"), "(? (& {*x} T))");
-    assert_eq!(expr("&&'o T"), "(& (& {'o} T))");
-    assert_eq!(expr("&&mut {x} T"), "(& (&mut {x} T))");
-    assert_eq!(expr("&{x} package::T"), "(& {x} (:: package T))");
-    assert_eq!(expr("&{x} @typeof(e)"), "(& {x} (@typeof e))");
-    assert_eq!(expr("&{x} unsafe fn()"), "(& {x} (unsafe fn () _))");
-    // Not followed by a type, the braces are a block whose value is borrowed.
+    assert_eq!(expr("&'o T"), "(& 'o T)");
+    assert_eq!(expr("&mut 'o T"), "(&mut 'o T)");
+    assert_eq!(expr("&'static str"), "(& 'static str)");
+    assert_eq!(expr("&mut 'w.players Player"), "(&mut 'w.players Player)");
+    assert_eq!(expr("&'w.items.0 [T]"), "(& 'w.items.0 [T])");
+    assert_eq!(expr("&&'o T"), "(& (& 'o T))");
+    assert_eq!(expr("&&mut 'x T"), "(& (&mut 'x T))");
+    assert_eq!(expr("?&'x package::T"), "(? (& 'x (:: package T)))");
+    assert_eq!(expr("&'x unsafe fn()"), "(& 'x (unsafe fn () _))");
+    // Braces after a `&` are a block whose value is borrowed.
     assert_eq!(expr("&{ x }"), "(& {x})");
-    assert_eq!(expr("f(&{ x }, y)"), "(call f (& {x}) y)");
 }
 
-// rule: 3.5.10
+// rule: 3.3.1
 #[test]
 fn origins_as_arguments() {
-    assert_eq!(expr("Iter(T, 'o)"), "(call Iter T {'o})");
-    assert_eq!(expr("Iter(T, {xs})"), "(call Iter T {xs})");
-    assert_eq!(expr("Self::Item({it})"), "(call (:: Self Item) {it})");
-    assert_eq!(expr("f<'a, T>(x)"), "(call f <{'a} T> x)");
-    assert_eq!(expr("f<{a.b}, T>(x)"), "(call f <{a.b} T> x)");
-    assert_eq!(expr("any(Display, {O})"), "(call any Display {O})");
-    assert_eq!(expr("type({A})"), "(type {A})");
-    assert_eq!(expr("type(?Discard, 'static)"), "(type (? Discard) {'static})");
-    // Braces that hold anything else, nothing, or part of an argument are a
-    // block.
-    assert_eq!(expr("f({})"), "(call f {})");
-    assert_eq!(expr("f(({ x }))"), "(call f (paren {x}))");
-    assert_eq!(expr("f({ x } + 1)"), "(call f (+ {x} 1))");
-    assert_eq!(expr("f({ g(x) })"), "(call f {(call g x)})");
-    assert_eq!(expr(".{ ok: { x } }"), "(lit . {ok: {x}})");
+    assert_eq!(expr("Iter(T, 'o)"), "(call Iter T 'o)");
+    assert_eq!(expr("Split('w.a, 'w.b)"), "(call Split 'w.a 'w.b)");
+    assert_eq!(expr("f<'a, T>(x)"), "(call f <'a T> x)");
+    assert_eq!(expr("any(Display, 'o)"), "(call any Display 'o)");
+    assert_eq!(expr("type(Debug, 'static)"), "(type Debug 'static)");
+    assert_eq!(expr("f({ x })"), "(call f {x})");
 }
 
-// rule: 10.12.1
+// rule: 10.12.1, 10.12.2
 #[test]
-fn views() {
+fn field_lists() {
+    let param = |src: &str| {
+        let (parsed, ItemKind::Fn(decl)) = item_kind(&format!("fn f(w: {src}) {{}}")) else { panic!() };
+        parsed.printer().param(&parsed.out.ast.list(decl.params)[0])
+    };
     assert_eq!(
-        expr("&mut World::{players, physics.bodies}"),
-        "(&mut (view World {players, physics.bodies}))"
+        param("&mut World::{players, physics.bodies}"),
+        "w: (&mut World) {players, physics.bodies}"
     );
-    assert_eq!(expr("&{w} a::T::{f, 0}"), "(& {w} (view (:: a T) {f, 0}))");
+    assert_eq!(param("&'o a::T(K)::{f, 0}"), "w: (& 'o (call (:: a T) K)) {f, 0}");
     assert_eq!(
-        expr_errors("T::{}"),
+        errors("fn f(w: &T::{}) {}"),
         vec![ParseErrorKind::Expected { expected: "field name", found: tt!['}'] }]
     );
+    for src in [
+        "fn f(w: T::{a}) {}",
+        "fn f(w: ?&T::{a}) {}",
+        "fn f() { x: &T::{a} = e; }",
+        "struct S { a: &T::{a} }",
+        "const X = |x: &T::{a}| x;",
+        "const X = g(&T::{a});",
+    ] {
+        assert_eq!(errors(src), vec![ParseErrorKind::FieldListHere], "{src}");
+    }
+}
+
+// rule: 5.7.5, 3.5.13
+#[test]
+fn result_types() {
+    assert_eq!(expr("T?E"), "(?? T E)");
+    assert_eq!(expr("&T?E"), "(?? (& T) E)");
+    assert_eq!(expr("?T?&'static str"), "(?? (? T) (& 'static str))");
+    assert_eq!(expr("(A?B)?C"), "(?? (paren (?? A B)) C)");
+    assert_eq!(expr("x as T?E == y"), "(== (as x (?? T E)) y)");
+    assert_eq!(
+        expr("fn(A?B): void?union { x: X }"),
+        "(fn ((?? A B)) (?? void (union {x: X})))"
+    );
+    let (parsed, ItemKind::Fn(decl)) = item_kind("fn f(): void?WriteError { g() }") else { panic!() };
+    assert_eq!(parsed.printer().opt(decl.ret), "(?? void WriteError)");
+    assert_eq!(expr_errors("A?B?C"), vec![ParseErrorKind::ChainedResult]);
+    assert_eq!(expr_errors("f()?"), vec![ParseErrorKind::PostfixQuestion]);
+    assert_eq!(
+        errors("fn f() { g()?.b; h(a?); }"),
+        vec![ParseErrorKind::PostfixQuestion]
+    );
+}
+
+// rule: 10.20.7
+#[test]
+fn pointer_types() {
+    assert_eq!(expr("*own T"), "(*own T)");
+    assert_eq!(expr("?*own [T]"), "(? (*own [T]))");
+    assert_eq!(expr("**own T"), "(* (*own T))");
+    assert_eq!(expr("*mut *own T"), "(*mut (*own T))");
 }
 
 // rule: 6.1.6
@@ -1796,28 +1846,42 @@ fn fixed_associated_constants_are_assignments() {
     );
 }
 
-// rule: 5.2.9, 13.4.1
+// rule: 5.2.9, 6.5.5
 #[test]
 fn function_types_and_their_qualifiers() {
-    assert_eq!(expr("fn(x: &Node): &{x} Value"), "(fn (x: (& Node)) (& {x} Value))");
-    assert_eq!(expr("notrap fn(int): int"), "(notrap fn (int) int)");
+    assert_eq!(expr("fn(x: &Node): &'x Value"), "(fn (x: (& Node)) (& 'x Value))");
     assert_eq!(
-        expr("unsafe notrap extern \"C\" fn(*u8)"),
-        "(unsafe notrap extern \"C\" fn ((* u8)) _)"
+        expr("unsafe extern \"C\" fn(*u8)"),
+        "(unsafe extern \"C\" fn ((* u8)) _)"
     );
-    assert_eq!(expr("type(notrap fn(A, B): R)"), "(type (notrap fn (A B) R))");
-    assert_eq!(expr_errors("notrap unsafe fn()"), vec![ParseErrorKind::QualifierOrder]);
-    assert_eq!(expr_errors("notrap notrap fn()"), vec![ParseErrorKind::QualifierOrder]);
+    assert_eq!(expr("type(mut fn(A, B): R)"), "(type (mut fn (A B) R))");
+    assert_eq!(
+        expr("any(move unsafe fn(), Send)"),
+        "(call any (move unsafe fn () _) Send)"
+    );
+    // Only a bound says how it is called.
+    assert_eq!(
+        expr_errors("f(mut fn())")[0],
+        ParseErrorKind::Expected { expected: "expression", found: tt![mut] }
+    );
+    assert_eq!(
+        expr_errors("move fn()")[0],
+        ParseErrorKind::Expected { expected: "`|`", found: tt![fn] }
+    );
+    assert_eq!(
+        expr_errors("extern \"C\" unsafe fn()"),
+        vec![ParseErrorKind::QualifierOrder]
+    );
 }
 
-// rule: 13.2.1
+// rule: 3.1
 #[test]
 fn qualified_items() {
     for (src, quals) in [
         ("fn f();", ""),
-        ("notrap fn f();", "notrap "),
-        ("unsafe notrap fn f();", "unsafe notrap "),
+        ("unsafe fn f();", "unsafe "),
         ("extern \"C\" fn f() {}", "extern \"C\" "),
+        ("unsafe extern \"C\" fn f() {}", "unsafe extern \"C\" "),
     ] {
         let (parsed, ItemKind::Fn(decl)) = item_kind(src) else { panic!() };
         assert_eq!(parsed.printer().quals(decl.quals), quals, "{src}");
@@ -1826,37 +1890,100 @@ fn qualified_items() {
     assert!(decl.is_unsafe);
     let (_, ItemKind::Impl(decl)) = item_kind("unsafe impl Send for S {}") else { panic!() };
     assert!(decl.is_unsafe);
-    assert_eq!(errors("notrap impl K for S {}"), vec![ParseErrorKind::FnQualifier]);
+    assert_eq!(
+        errors("extern \"C\" impl K for S {}"),
+        vec![ParseErrorKind::FnQualifier]
+    );
     assert_eq!(
         errors("trait T { unsafe impl K for S {} }"),
         vec![ParseErrorKind::Expected { expected: "`fn` or `const`", found: tt![unsafe] }]
     );
     // In a block, a qualifier starts an item only before a named function.
     assert_eq!(
-        body("notrap fn g() {} unsafe { g() } unsafe fn h() {} notrap fn()"),
-        "{(item fn g) (unsafe {(call g)}) (item fn h) (notrap fn () _)}"
+        body("unsafe { g() } unsafe fn h() {} unsafe fn()"),
+        "{(unsafe {(call g)}) (item fn h) (unsafe fn () _)}"
     );
 }
 
-// rule: 5.8.1, 10.3.4, 10.17.11
+// rule: 3.1, 10.22.1
+#[test]
+fn foreign_items() {
+    let (parsed, ItemKind::Foreign(block)) = item_kind(
+        "#[link(\"z\")] extern \"C\" {\n/// Doc.\npub fn printf<'a>(fmt: &'a CStr, ...): c::int; fn f(a: u8,); static N: i32; }",
+    ) else {
+        panic!()
+    };
+    assert_eq!(parsed.name(block.abi), "C");
+    let items: Vec<&Item> = parsed
+        .out
+        .ast
+        .list(block.items)
+        .iter()
+        .map(|&id| &parsed.out.ast[id])
+        .collect();
+    assert_eq!((items[0].docs.len(), items[0].vis), (1, Visibility::Pub));
+    let (ItemKind::Fn(printf), ItemKind::Fn(f)) = (&items[0].kind, &items[1].kind) else { panic!() };
+    assert_eq!((printf.variadic, printf.params.len()), (true, 1));
+    assert_eq!((f.variadic, f.params.len()), (false, 1));
+    assert!(matches!(
+        items[2].kind,
+        ItemKind::Static(StaticDecl { value: None, .. })
+    ));
+    assert_eq!(
+        body("extern struct Window; extern \"C\" { fn f(); } extern \"C\" fn()"),
+        "{(item extern struct Window) (item extern) (extern \"C\" fn () _)}"
+    );
+    assert_eq!(
+        errors("extern \"C\" { fn f() {} static N: i32 = 1; }"),
+        vec![
+            ParseErrorKind::ForeignDefined { what: "body" },
+            ParseErrorKind::ForeignDefined { what: "value" }
+        ]
+    );
+    assert_eq!(
+        errors("extern \"C\" { struct S {} }"),
+        vec![ParseErrorKind::Expected { expected: "`fn` or `static`", found: tt![struct] }]
+    );
+    assert_eq!(errors("fn f(a: u8, ...) {}"), vec![ParseErrorKind::VariadicHere]);
+    assert_eq!(errors("static N: i32;"), vec![ParseErrorKind::StaticWithoutValue]);
+}
+
+// rule: 5.3.2, 5.8.1, 10.17.11
 #[test]
 fn structs_and_unions_with_qualifiers() {
     let shape = |src: &str| match item_kind(src) {
-        (parsed, ItemKind::Struct(d)) => format!("struct {} {} {}", d.linear, d.raw, parsed.printer().opt(d.backing)),
-        (parsed, ItemKind::Union(d)) => format!("union {} {} {}", d.linear, d.raw, parsed.printer().opt(d.backing)),
+        (parsed, ItemKind::Struct(d)) => format!("struct {} {}", d.raw, parsed.printer().opt(d.backing)),
+        (parsed, ItemKind::Union(d)) => format!("union {} {}", d.raw, parsed.printer().opt(d.backing)),
         _ => panic!("not a type"),
     };
-    assert_eq!(shape("struct(u32) C { a: u32 }"), "struct false false u32");
-    assert_eq!(shape("linear struct F { a: u32 }"), "struct true false _");
-    assert_eq!(shape("union(u8) T { a, b }"), "union false false u8");
-    assert_eq!(shape("raw union W { a: u32 }"), "union false true _");
-    assert_eq!(shape("linear raw union W { a: F }"), "union true true _");
+    assert_eq!(shape("struct(u32) C { a: u32 }"), "struct false u32");
+    assert_eq!(shape("union(u8) T { a, b }"), "union false u8");
+    assert_eq!(shape("raw union W { a: u32 }"), "union true _");
     assert_eq!(errors("raw union(u8) W { a: u32 }"), vec![ParseErrorKind::RawUnionTag]);
-    assert_eq!(errors("linear enum E { A }"), vec![ParseErrorKind::NoEnum]);
     assert_eq!(
-        body("struct(u8) P { a: u8 } linear struct F {} raw union W { a: u8 } x"),
-        "{(item struct P) (item struct F) (item union W) x}"
+        body("struct(u8) P { a: u8 } raw union W { a: u8 } x"),
+        "{(item struct P) (item union W) x}"
     );
+}
+
+// rule: 3.1.1, 5.3.8
+#[test]
+fn open_unions() {
+    let open = |src: &str| {
+        let (_, ItemKind::Union(decl)) = item_kind(src) else { panic!() };
+        (decl.open, decl.fields.len())
+    };
+    assert_eq!(open("union(i32) VkResult { success = 0, not_ready = 1, _ }"), (true, 2));
+    assert_eq!(open("union U { a, _, }"), (true, 1));
+    assert_eq!(open("union U { a, b }"), (false, 2));
+    assert_eq!(errors("union U { _, a }"), vec![ParseErrorKind::OpenNotLast]);
+    for src in [
+        "union U { a: f32, _ }",
+        "raw union U { a: f32, _ }",
+        "const T = union { a, _ };",
+    ] {
+        assert_eq!(errors(src), vec![ParseErrorKind::OpenUnion], "{src}");
+    }
 }
 
 // rule: 5.8.2
@@ -1874,19 +2001,19 @@ fn reserved_bits_are_named() {
 #[test]
 fn origin_parameters_and_bounds() {
     let (parsed, ItemKind::Fn(decl)) =
-        item_kind("fn f<'a: 'b, 'b, T: type('a)>() where 'a: {xs}, T::I: type('b), T::I: Num {}")
+        item_kind("fn f<'a: 'b, 'b, T: type('a)>() where 'a: 'w.x, T::I: type('b), T::I: Num {}")
     else {
         panic!()
     };
-    assert_eq!(parsed.printer().generics(decl.generics), "'a: {'b}, 'b, T: (type {'a})");
+    assert_eq!(parsed.printer().generics(decl.generics), "'a: 'b, 'b, T: (type 'a)");
     assert_eq!(
         parsed.printer().preds(decl.preds),
-        "(: 'a {xs}) (: (:: T I) (type {'b})) (: (:: T I) Num)"
+        "(: 'a 'w.x) (: (:: T I) (type 'b)) (: (:: T I) Num)"
     );
     let (parsed, ItemKind::Struct(decl)) = item_kind("struct Iter(T: type('o), 'o) { rest: &'o [T] }") else {
         panic!()
     };
-    assert_eq!(parsed.printer().generics(decl.params), "T: (type {'o}), 'o");
+    assert_eq!(parsed.printer().generics(decl.params), "T: (type 'o), 'o");
 }
 
 // rule: 3.1.2
@@ -1919,18 +2046,18 @@ fn statics() {
         panic!()
     };
     assert_eq!(parsed.printer().expr(decl.ty), "A");
-    assert_eq!(parsed.printer().expr(decl.value), "(lit A {n: 0})");
+    assert_eq!(parsed.printer().opt(decl.value), "(lit A {n: 0})");
     assert_eq!(body("static N: int = 1; N"), "{(item static N) N}");
 }
 
 // rule: 4.6.1
 #[test]
 fn module_attributes() {
-    let parsed = parse_ok("#![require_notrap]\n#![a, b(x)]\n/// Doc.\nmod m { #![require_notrap] fn f() {} }");
+    let parsed = parse_ok("#![a_module_attribute]\n#![a, b(x)]\n/// Doc.\nmod m { #![a_module_attribute] fn f() {} }");
     assert_eq!(parsed.out.ast.attrs.len(), 3);
     assert_eq!(
         parsed.name(parsed.out.ast.list(parsed.out.ast.attrs)[0].name),
-        "require_notrap"
+        "a_module_attribute"
     );
     let ItemKind::Mod(m) = &parsed.item(0).kind else { panic!() };
     assert_eq!((m.attrs.len(), m.items.len()), (1, 1));
@@ -1947,8 +2074,9 @@ fn module_attributes() {
 // rule: 4.6.14
 #[test]
 fn attribute_arguments_are_expressions() {
-    let parsed = parse_ok("#[repr(C, align(N * 2)), link_section(\".text\")] struct S { a: int }");
+    let parsed = parse_ok("#[repr(C, align(N * 2)), unsafe(link_section(\".text\"))] struct S { a: int }");
     let attrs = parsed.out.ast.list(parsed.item(0).attrs);
+    assert_eq!((attrs[0].is_unsafe, attrs[1].is_unsafe), (false, true));
     let args = parsed.out.ast.list(attrs[0].args);
     assert!(matches!(args[0], AttrArg::Name { arg: None, .. }));
     let AttrArg::Name { arg: Some(align), .. } = args[1] else { panic!() };
@@ -2112,8 +2240,8 @@ fn riscv_operands() {
 #[test]
 fn asm_blocks() {
     assert_eq!(
-        body("asm x86_64 [rax: ret, rdi: (fd as i64)] { top: dec rcx; jnz top; }"),
-        "{(asm x86_64 [rax: ret, rdi: (paren (as fd i64))] top: (dec rcx) (jnz top))}"
+        body("asm x86_64 [rax: mut ret, rdi: fd as i64, r11: _] { top: dec rcx; jnz top; }"),
+        "{(asm x86_64 [rax: mut ret, rdi: (as fd i64), r11: _] top: (dec rcx) (jnz top))}"
     );
     assert_eq!(body("asm arm {} x"), "{(asm arm [] ) x}");
     assert_eq!(
@@ -2133,16 +2261,17 @@ fn asm_blocks() {
 
 #[test]
 fn every_prefix_of_the_new_syntax_terminates() {
-    let src = "#![a]\nstatic S: T = 1; linear struct F('o, T: type('o)) where 'o: {x} { a: &'o T }\n\
-               unsafe notrap extern \"C\" fn f<'a: 'b>([[k]] x: &mut {x.y, *z} T::{a, b.c}): some(I(J = K), {x}) {\n\
-               [a, ..mut r] := e else { return; }; errdefer |r| g(move |x| x +% 1); if mut v! := o {}\n\
-               asm x86_64 [rax: b] { l: lock add fs:[rdi + 8]: u32, zmm1{k1}{z}, {rn-sae}; }\n\
+    let src = "#![a]\nstatic S: T = 1; struct F('o, T: type('o)) where 'o.x: 'static { a: &'o T } union E { a, _ }\n\
+               extern struct W; extern \"C\" { fn p(a: *own T, ...); static N: i32; }\n\
+               #[unsafe(a(b))] unsafe fn f<'a: 'b>([[k]] x: &mut 'x.y T::{a, b.c}): some(I(J = K), 'x)?type(mut fn(A)) {\n\
+               [a, ..mut r] := e else { return; }; errdefer |r| g(move |x| x +% 1); if mut v! := o {} @fmt(\"a{b:>4}{{\");\n\
+               asm x86_64 [rax: mut b, rcx: _] { l: lock add fs:[rdi + 8]: u32, zmm1{k1}{z}, {rn-sae}; }\n\
                asm aarch64 { ld1 {v0.4s - v3.4s}[1], [x0 + 8]!; add x0, x1, lsl 2; } }";
     parse_ok(src);
     for end in 0..=src.len() {
         let prefix = &src[..end];
-        let lexed = tokenize(prefix).unwrap();
         let mut interner = Interner::new();
+        let lexed = tokenize(prefix, &mut interner).unwrap();
         let _ = parse(prefix, lexed, &mut interner);
     }
 }
@@ -2191,7 +2320,7 @@ fn arms_that_need_no_comma() {
         "(match v (a => (unsafe {1})) (b => (comptime {2})) (c => (loop :l {})) (d => 3))"
     );
     assert_eq!(
-        expr_errors("match v { a => @print(\"x\") b => 2 }"),
+        expr_errors("match v { a => @fmt(\"x\") b => 2 }"),
         vec![ParseErrorKind::Expected { expected: "`,`", found: tt![ident] }]
     );
 }
@@ -2284,105 +2413,4 @@ fn comptime_patterns() {
             "{src}"
         );
     }
-}
-
-// rule: 4.6.24, 6.7.1
-#[test]
-fn derives() {
-    let parsed = parse_ok(
-        "pub trait Show { fn show(a: &Self); derive { fn show(a: &Self) {} } const N: usize = 1; }\n\
-         trait Copy { derive {} }\n\
-         trait Odd { fn derive(); }\n\
-         #[derive(Eq, core::Hash)] struct S {}",
-    );
-    let ItemKind::Trait(show) = &parsed.item(0).kind else { panic!() };
-    assert_eq!(show.items.len(), 2);
-    assert_eq!(show.derive.map(|items| items.len()), Some(1));
-    let ItemKind::Trait(copy) = &parsed.item(1).kind else { panic!() };
-    assert_eq!(copy.derive.map(|items| items.len()), Some(0));
-    let ItemKind::Trait(odd) = &parsed.item(2).kind else { panic!() };
-    assert_eq!(odd.derive, None);
-    let attr = parsed.out.ast.list(parsed.item(3).attrs)[0];
-    let args: Vec<String> = parsed
-        .out
-        .ast
-        .list(attr.args)
-        .iter()
-        .map(|arg| match *arg {
-            AttrArg::Path(path) => parsed.printer().expr(path),
-            _ => panic!("not a path"),
-        })
-        .collect();
-    assert_eq!(args, ["Eq", "(:: core Hash)"]);
-    assert_eq!(
-        errors("trait T { derive {} derive {} }"),
-        vec![ParseErrorKind::SecondDerive]
-    );
-}
-
-/// The examples of sections 6.7, 9.9, and 9.12 of the language definition.
-#[test]
-fn examples_of_the_language_definition() {
-    parse_ok(
-        r#"
-pub trait Eq {
-    fn eq(a: &Self, b: &Self): bool;
-
-    derive {
-        fn eq(a: &Self, b: &Self): bool {
-            comptime match @typeinfo(Self) {
-                TypeInfo { struct_type: s } => {
-                    comptime for f in s.fields {
-                        if @field(a, f) != @field(b, f) { return false; }
-                    }
-                    true
-                }
-                TypeInfo { union_type: _ } => match a {
-                    .{ comptime t: x } => if y! := &@field(b, t) { *x == *y } else { false },
-                },
-                _ => @error("only a struct or a union can derive Eq"),
-            }
-        }
-    }
-}
-
-#[derive(Eq)]
-struct Extent { width: u32, height: u32 }
-
-#[derive(Default)]
-struct Window {
-    [[default(String::from("untitled"))]]
-    title: String,
-    [[default(1.0)]]
-    scale: f32,
-    layer: i32,
-}
-
-#[derive(Default)]
-union Filter { [[default]] nearest, bilinear, cubic: f32 }
-
-union(u8) Color { red = 1, green, blue }
-
-fn literals(y: f32, r: Run, old: Config) {
-    Vec2 { x: 1.0, y };
-    p: Vec2 = .{ x: 1.0, y: 2.0 };
-    c: Color = .red;
-    s: State = .{ running: r };
-    t := .{ 1, true };
-    [1, 2, 3];
-    [0 ** 16];
-    b: [u8; 2] = .{ 1, 2 };
-    Config { size: 4, ... };
-    Config { size: 4, ...old };
-    match s {
-        .empty => out.write("nothing"),
-        .{ comptime t: x } => {
-            out.write(@tagname(t));
-            out.write(x);
-        }
-    }
-    if a! := o, b := (a + 1), c! := find(b), c > 2 { use_it(c); }
-}
-"#,
-    );
 }

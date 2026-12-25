@@ -7,6 +7,7 @@ use super::{
     ItemContext, ParseErrorKind, Parser, Restrictions,
     dispatch::{self, Table},
     patterns::starts_pattern,
+    primary::is_literal,
 };
 use crate::{ast::*, span::Span, token::TokenKind, tt};
 
@@ -158,31 +159,42 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// attr = IDENT [ '(' [ attr_arg { ',' attr_arg } ] ')' ] .
+    /// attr = IDENT [ '(' [ attr_arg { ',' attr_arg } ] ')' ] | 'unsafe' '(' attr ')' .
     /// ```
-    pub(super) fn attr(&mut self) -> Attr {
+    fn attr(&mut self) -> Attr {
         let start = self.start();
+        if self.advance_if(tt![unsafe]) {
+            self.expect(tt!['(']);
+            let attr = self.attr();
+            self.expect(tt![')']);
+            return Attr {
+                is_unsafe: true,
+                span: self.span_from(start),
+                ..attr
+            };
+        }
         let name = self.ident();
-        let args = if self.advance_if(tt!['(']) {
-            let paths = self.text(name.span) == "derive";
-            self.comma_list(tt![')'], |p| p.attr_arg(paths))
-        } else {
-            List::default()
+        let args = match self.advance_if(tt!['(']) {
+            true => self.comma_list(tt![')'], |p| p.attr_arg()),
+            false => List::default(),
         };
-        Attr { name, args, span: self.span_from(start) }
+        Attr {
+            is_unsafe: false,
+            name,
+            args,
+            span: self.span_from(start),
+        }
     }
 
     /// ```text
     /// attr_arg = path [ '(' expr ')' ] | literal .
     /// ```
-    /// The arguments of `derive` and paths of several segments are looked up
-    /// where the attribute is, so they are kept as expressions; any other
-    /// single name belongs to the attribute. With `paths`, every name is one
-    /// to look up.
-    pub(super) fn attr_arg(&mut self, paths: bool) -> AttrArg {
+    /// A path of several segments is looked up where the attribute is, so it
+    /// is kept as an expression; a single name belongs to the attribute.
+    fn attr_arg(&mut self) -> AttrArg {
         match self.peek() {
             tt![package] | tt![super] => AttrArg::Path(self.path()),
-            tt![ident] if paths || (self.nth(1) == tt![::]) => AttrArg::Path(self.path()),
+            tt![ident] if self.nth(1) == tt![::] => AttrArg::Path(self.path()),
             tt![ident] => {
                 let name = self.ident();
                 let arg = self.advance_if(tt!['(']).then(|| {
@@ -192,7 +204,7 @@ impl Parser<'_> {
                 });
                 AttrArg::Name { name, arg }
             }
-            tt![int_lit] | tt![float_lit] | tt![str_lit] | tt![char_lit] | tt![true] | tt![false] | tt![null] => {
+            token if is_literal(token) => {
                 let start = self.start();
                 match self.literal_value() {
                     Some((lit, _, span)) => AttrArg::Lit { lit, span },
@@ -215,13 +227,15 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// item      = { DOC } { attrs | user_attrs } [ vis ] item_body .
-    /// item_body = fn_decl | const_decl | struct_decl | union_decl
-    ///           | trait_decl | impl_decl | use_decl | mod_decl | static_decl .
-    /// member    = { DOC } { attrs | user_attrs } [ vis ] ( fn_decl | const_decl ) .
+    /// item         = { DOC } { attrs | user_attrs } [ vis ] item_body .
+    /// item_body    = fn_decl | const_decl | struct_decl | union_decl
+    ///              | trait_decl | impl_decl | use_decl | mod_decl | static_decl | foreign_type
+    ///              | foreign_block .
+    /// member       = { DOC } { attrs | user_attrs } [ vis ] ( fn_decl | const_decl ) .
+    /// foreign_item = { DOC } { attrs } [ vis ] ( foreign_fn | 'static' IDENT ':' type ';' ) .
     /// ```
-    /// The keyword picks the declaration from `ITEMS`; in a trait or impl
-    /// (`member`) only the rows marked as members are allowed.
+    /// The keyword picks the declaration from `ITEMS`, whose rows say in which
+    /// braces it may stand.
     pub(super) fn item(&mut self, ctx: ItemContext) -> Option<ItemId> {
         let start = self.start();
         let docs_at = self.ast.begin::<Span>();
@@ -231,16 +245,11 @@ impl Parser<'_> {
         let user_span = self.span_from(user_start);
         let docs = self.ast.finish(docs_at);
         let vis = self.visibility();
-        let member = matches!(ctx, ItemContext::Trait | ItemContext::Impl);
         let decl_start = self.start();
-        let kind = match dispatch::rule(&ITEMS, self.peek()) {
-            _ if self.at_raw_union(0) && !member => self.type_decl(),
-            Some(rule) if rule.member || !member => (rule.parse)(self),
-            _ if member => {
-                self.error_expected("`fn` or `const`");
-                self.recover_item();
-                return None;
-            }
+        let rule = dispatch::rule(&ITEMS, self.peek()).filter(|rule| rule.stands_in(ctx));
+        let kind = match rule {
+            Some(rule) => (rule.parse)(self),
+            _ if matches!(ctx, ItemContext::Module | ItemContext::Block) && self.at_raw_union(0) => self.type_decl(),
             _ if (ctx == ItemContext::Module) && self.at_module_decl() => {
                 let span = self.token().span;
                 self.error(ParseErrorKind::DeclAtModuleLevel, span);
@@ -248,7 +257,11 @@ impl Parser<'_> {
                 return None;
             }
             _ => {
-                self.error_expected("item");
+                self.error_expected(match ctx {
+                    ItemContext::Module | ItemContext::Block => "item",
+                    ItemContext::Trait | ItemContext::Impl => "`fn` or `const`",
+                    ItemContext::Foreign => "`fn` or `static`",
+                });
                 self.recover_item();
                 return None;
             }
@@ -258,6 +271,7 @@ impl Parser<'_> {
         let span = self.span_from(start);
         // Spec 4.6.11; a `use` declares nothing of its own to describe.
         let refused = match kind {
+            _ if ctx == ItemContext::Foreign => Some("the items of an `extern` block"),
             ItemKind::Impl(_) => Some("impls"),
             ItemKind::Use(_) => Some("`use` items"),
             _ => None,
@@ -278,7 +292,7 @@ impl Parser<'_> {
     }
 
     /// The restrictions on where an item stands (spec 3.1.2): which items are
-    /// members, and what a constant may leave out. Parameters that are only
+    /// members, and what each may leave out. Parameters that are only
     /// origins are allowed on every constant. Whether a function may end in
     /// `;` depends on its attributes, so it is checked with them.
     fn check_item(&mut self, ctx: ItemContext, kind: &ItemKind, start: u32) {
@@ -296,8 +310,23 @@ impl Parser<'_> {
                     self.error(ParseErrorKind::ConstWithoutValue, span);
                 }
             }
-            ItemKind::Trait(_) | ItemKind::Impl(_) if member => {
-                let found = tt![unsafe];
+            ItemKind::Fn(decl) if ctx == ItemContext::Foreign => {
+                if let Some(body) = decl.body {
+                    self.error(ParseErrorKind::ForeignDefined { what: "body" }, body.span);
+                }
+            }
+            ItemKind::Fn(decl) if decl.variadic => self.error(ParseErrorKind::VariadicHere, span),
+            ItemKind::Static(StaticDecl { value, .. }) => match (value, ctx) {
+                (Some(value), ItemContext::Foreign) => {
+                    let span = self.ast[*value].span;
+                    self.error(ParseErrorKind::ForeignDefined { what: "value" }, span);
+                }
+                (None, ctx) if ctx != ItemContext::Foreign => self.error(ParseErrorKind::StaticWithoutValue, span),
+                _ => {}
+            },
+            ItemKind::Trait(_) | ItemKind::Impl(_) | ItemKind::ForeignType(_) | ItemKind::Foreign(_) if member => {
+                let found =
+                    if matches!(kind, ItemKind::Trait(_) | ItemKind::Impl(_)) { tt![unsafe] } else { tt![extern] };
                 self.error(ParseErrorKind::Expected { expected: "`fn` or `const`", found }, span);
             }
             _ => {}
@@ -343,11 +372,15 @@ impl Parser<'_> {
                 name.is_some_and(|n| self.nth(n) == tt![ident])
             }
             Starts::Qualified => {
-                while matches!(self.nth(n), tt![unsafe] | tt![notrap] | tt![extern] | tt![str_lit]) {
+                let mut last = tt![eof];
+                while matches!(self.nth(n), tt![unsafe] | tt![extern] | tt![str_lit]) {
+                    last = self.nth(n);
                     n += 1;
                 }
                 match self.nth(n) {
                     tt![fn] => self.nth(n + 1) == tt![ident],
+                    tt![struct] => last == tt![extern],
+                    tt!['{'] => last == tt![str_lit],
                     token => matches!(token, tt![trait] | tt![impl]),
                 }
             }
@@ -355,7 +388,7 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// fn_quals = [ 'unsafe' ] [ 'notrap' ] [ 'extern' STRING ] .
+    /// fn_quals = [ 'unsafe' ] [ 'extern' STRING ] .
     /// ```
     /// A qualifier repeated or out of order is reported once, and counts.
     pub(super) fn fn_quals(&mut self) -> FnQuals {
@@ -364,8 +397,7 @@ impl Parser<'_> {
         loop {
             let token = self.token();
             let late = match token.kind {
-                tt![unsafe] => quals.is_unsafe || quals.notrap || quals.abi.is_some(),
-                tt![notrap] => quals.notrap || quals.abi.is_some(),
+                tt![unsafe] => quals.is_unsafe || quals.abi.is_some(),
                 tt![extern] => quals.abi.is_some(),
                 _ => return quals,
             };
@@ -376,7 +408,6 @@ impl Parser<'_> {
             self.advance();
             match token.kind {
                 tt![unsafe] => quals.is_unsafe = true,
-                tt![notrap] => quals.notrap = true,
                 _ => quals.abi = Some(self.abi()),
             }
         }
@@ -395,10 +426,27 @@ impl Parser<'_> {
         Ident { name: self.missing, span: Span::new(start, start) }
     }
 
-    /// A declaration that starts with a qualifier: a function, or an `unsafe`
-    /// trait or impl.
+    /// ```text
+    /// foreign_type  = 'extern' 'struct' IDENT ';' .
+    /// foreign_block = 'extern' STRING '{' { foreign_item } '}' .
+    /// ```
+    /// One of these, or a declaration that starts with a qualifier: a function,
+    /// or an `unsafe` trait or impl.
     fn qualified_item(&mut self) -> Option<ItemKind> {
         let start = self.start();
+        if self.at(tt![extern]) && (self.nth(1) == tt![struct]) {
+            self.advance();
+            self.advance();
+            let name = self.ident();
+            self.expect(tt![;]);
+            return Some(ItemKind::ForeignType(name));
+        }
+        if self.at(tt![extern]) && (self.nth(2) == tt!['{']) {
+            self.advance();
+            let abi = self.abi();
+            let items = self.members(ItemContext::Foreign);
+            return Some(ItemKind::Foreign(ForeignBlock { abi, items }));
+        }
         let quals = self.fn_quals();
         let span = self.span_from(start);
         let kind = match self.peek() {
@@ -411,23 +459,41 @@ impl Parser<'_> {
                 return None;
             }
         };
-        if quals.notrap || quals.abi.is_some() {
+        if quals.abi.is_some() {
             self.error(ParseErrorKind::FnQualifier, span);
         }
         Some(kind)
     }
 
     /// ```text
-    /// fn_decl = fn_quals 'fn' IDENT [ generic_params ] '(' [ param { ',' param } ] ')'
-    ///           [ ':' prefix_expr_ns ] [ where_clause ] ( block | ';' ) .
+    /// fn_decl        = fn_quals 'fn' IDENT [ generic_params ] '(' [ param { ',' param } ] ')'
+    ///                  [ ':' result_expr_ns ] [ where_clause ] ( block | ';' ) .
+    /// foreign_fn     = 'fn' IDENT [ generic_params ] '(' [ foreign_params ] ')'
+    ///                  [ ':' result_expr_ns ] ';' .
+    /// foreign_params = param { ',' param } [ ',' [ '...' ] ] .
     /// ```
-    /// The caller has read the qualifiers.
-    pub(super) fn fn_decl(&mut self, quals: FnQuals) -> FnDecl {
+    /// The caller has read the qualifiers, and `check_item` keeps what only one
+    /// of the two may have out of the other.
+    fn fn_decl(&mut self, quals: FnQuals) -> FnDecl {
         self.advance();
         let name = self.ident();
         let generics = if self.at(tt![<]) { self.generic_params() } else { List::default() };
         self.expect(tt!['(']);
-        let params = self.comma_list(tt![')'], |p| p.param(false));
+        let at = self.ast.begin::<Param>();
+        let mut variadic = false;
+        while !self.at(tt![')']) && !self.at(tt![eof]) {
+            let param = self.param(false);
+            self.ast.push(param);
+            if !self.advance_if(tt![,]) {
+                break;
+            }
+            variadic = self.advance_if(tt![...]);
+            if variadic {
+                break;
+            }
+        }
+        let params = self.ast.finish(at);
+        self.expect(tt![')']);
         let ret = self.ret_type(Restrictions::NO_STRUCT);
         let preds = self.where_clause();
         let body = if self.at(tt!['{']) {
@@ -436,34 +502,41 @@ impl Parser<'_> {
             self.expect(tt![;]);
             None
         };
-        FnDecl { quals, name, generics, params, ret, preds, body }
+        FnDecl {
+            quals,
+            name,
+            generics,
+            params,
+            variadic,
+            ret,
+            preds,
+            body,
+        }
     }
 
     /// ```text
-    /// [ ':' prefix_expr ]
+    /// [ ':' result_expr ]
     /// ```
     ///
-    /// `: R` after a parameter list, parsed at prefix level so the type ends
-    /// before any operator.
+    /// `: R` after a parameter list, parsed at this level so the type ends
+    /// before any binary operator.
     pub(super) fn ret_type(&mut self, r: Restrictions) -> Option<ExprId> {
-        if self.advance_if(tt![:]) {
-            return Some(self.prefix_expr(r));
-        }
         if self.at(tt![->]) {
-            let span = self.token().span;
+            let span = self.advance().span;
             self.error(ParseErrorKind::ArrowReturnType, span);
-            self.advance();
-            return Some(self.prefix_expr(r));
+        } else if !self.advance_if(tt![:]) {
+            return None;
         }
-        None
+        Some(self.result_expr(r))
     }
 
     /// ```text
     /// param         = { user_attrs } [ 'comptime' ] pattern_single ':' type .
-    /// closure_param = [ 'comptime' ] pattern_single [ ':' prefix_expr ] .
+    /// closure_param = [ 'comptime' ] pattern_single [ ':' result_expr ] .
     /// ```
     ///
-    /// A function's parameter, or a closure's when `closure`.
+    /// A function's parameter, or a closure's when `closure`. Only the
+    /// reference type of a function's may have a field list after it.
     pub(super) fn param(&mut self, closure: bool) -> Param {
         let start = self.start();
         let annotated = |token| (token == tt![comptime]) || starts_pattern(token);
@@ -476,7 +549,7 @@ impl Parser<'_> {
         }
         let ty = if self.advance_if(tt![:]) {
             // A closure parameter's type ends before the closing `|`.
-            Some(if closure { self.prefix_expr(Restrictions::NONE) } else { self.ty() })
+            Some(if closure { self.result_expr(Restrictions::NONE) } else { self.ty() })
         } else {
             if !closure {
                 let span = self.ast[pat].span;
@@ -484,11 +557,17 @@ impl Parser<'_> {
             }
             None
         };
+        let is_ref = ty.is_some_and(|ty| matches!(self.ast[ty].kind, ExprKind::Ref { .. }));
+        let fields = match self.at_field_list() && is_ref && !closure {
+            true => self.field_list(),
+            false => List::default(),
+        };
         Param {
             user_attrs,
             comptime,
             pat,
             ty,
+            fields,
             span: self.span_from(start),
         }
     }
@@ -555,7 +634,7 @@ impl Parser<'_> {
     /// `ORIGIN [ ':' origin ]`: an origin parameter.
     fn origin_param(&mut self) -> GenericParam {
         let start = self.start();
-        let name = self.origin_name();
+        let name = self.advance_name();
         let outlives = if self.advance_if(tt![:]) { Some(self.origin()) } else { None };
         GenericParam {
             name,
@@ -566,7 +645,7 @@ impl Parser<'_> {
 
     /// ```text
     /// where_clause = 'where' where_item { ',' where_item } .
-    /// where_item   = expr_ns [ ':' range_expr_ns ] | ORIGIN ':' origin .
+    /// where_item   = expr_ns [ ':' range_expr_ns ] | origin ':' origin .
     /// ```
     ///
     /// `where A is B, C: D, 'a: 'b` before a `{` or `;`.
@@ -587,7 +666,7 @@ impl Parser<'_> {
 
     fn where_item(&mut self) -> WherePred {
         if self.at(tt![origin]) {
-            let origin = self.origin_name();
+            let origin = self.origin();
             self.expect(tt![:]);
             return WherePred::Outlives { origin, bound: self.origin() };
         }
@@ -600,15 +679,13 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// struct_decl = [ 'linear' ] 'struct' [ '(' type ')' ] IDENT [ type_params ]
+    /// struct_decl = 'struct' [ '(' type ')' ] IDENT [ type_params ] [ where_clause ] field_decls .
+    /// union_decl  = ( 'union' [ '(' type ')' ] | 'raw' 'union' ) IDENT [ type_params ]
     ///               [ where_clause ] field_decls .
-    /// union_decl  = [ 'linear' ] ( 'union' [ '(' type ')' ] | 'raw' 'union' ) IDENT
-    ///               [ type_params ] [ where_clause ] field_decls .
     /// ```
     /// From the first of the keywords on. An `enum` is reported, and read as
     /// the union it would be.
     fn type_decl(&mut self) -> Option<ItemKind> {
-        let linear = self.advance_if(tt![linear]);
         let raw = self.at_raw_union(0);
         if raw {
             self.advance();
@@ -617,13 +694,7 @@ impl Parser<'_> {
             let span = self.token().span;
             self.error(ParseErrorKind::NoEnum, span);
         }
-        let is_union = self.at(tt![union]) || self.at(tt![enum]);
-        if !is_union && !self.at(tt![struct]) {
-            self.error_expected("`struct` or `union`");
-            self.recover_item();
-            return None;
-        }
-        self.advance();
+        let is_union = self.advance().kind != tt![struct];
         let backing_start = self.start();
         let mut backing = self.backing();
         if raw && backing.is_some() {
@@ -639,27 +710,39 @@ impl Parser<'_> {
             (true, false) => Fields::Union,
             (true, true) => Fields::RawUnion,
         };
-        let fields = self.field_decls(kind, false);
-        let decl = TypeDecl { linear, raw, backing, name, params, preds, fields };
+        let (fields, open) = self.field_decls(kind, false);
+        let decl = TypeDecl { raw, backing, name, params, preds, fields, open };
         Some(if is_union { ItemKind::Union(decl) } else { ItemKind::Struct(decl) })
     }
 
     /// ```text
     /// field_decls = '{' [ field_decl { ',' field_decl } ] '}' .
-    /// field_decl  = { DOC } { user_attrs } [ vis ] ( IDENT ':' type | IDENT [ '=' expr ] | type ) .
+    /// field_decl  = { DOC } { user_attrs } [ vis ] ( IDENT ':' type | IDENT [ '=' expr ] | '_' | type ) .
     /// ```
     ///
-    /// `{ fields }` of a struct or union, named or anonymous.
-    pub(super) fn field_decls(&mut self, kind: Fields, anonymous: bool) -> List<FieldDecl> {
+    /// `{ fields }` of a struct or union, named or anonymous, and whether it
+    /// ends in the `_` of an open union.
+    pub(super) fn field_decls(&mut self, kind: Fields, anonymous: bool) -> (List<FieldDecl>, bool) {
         let is_union = kind != Fields::Struct;
         let body_start = self.start();
         if !self.expect(tt!['{']) {
-            return List::default();
+            return (List::default(), false);
         }
         let at = self.ast.begin::<FieldDecl>();
         let mut named = false;
         let mut positional = false;
+        let mut payloads = false;
+        let mut open = None;
         while !self.at(tt!['}']) && !self.at(tt![eof]) {
+            if is_union && self.at(tt![_]) && (self.nth(1) != tt![:]) {
+                let span = self.advance().span;
+                open = Some(span);
+                self.advance_if(tt![,]);
+                if !self.at(tt!['}']) {
+                    self.error(ParseErrorKind::OpenNotLast, span);
+                }
+                continue;
+            }
             let start = self.start();
             let docs = self.take_docs();
             let user_attrs = self.user_attrs(starts_field, anonymous.then_some("fields of anonymous types"));
@@ -706,6 +789,7 @@ impl Parser<'_> {
                     value = Some(given);
                 }
             }
+            payloads |= ty.is_some();
             let span = self.span_from(start);
             self.ast
                 .push(FieldDecl { docs, user_attrs, vis, name, ty, value, span });
@@ -718,7 +802,12 @@ impl Parser<'_> {
             let span = self.span_from(body_start);
             self.error(ParseErrorKind::MixedFields, span);
         }
-        self.ast.finish(at)
+        if let Some(span) = open
+            && (payloads || anonymous || (kind != Fields::Union))
+        {
+            self.error(ParseErrorKind::OpenUnion, span);
+        }
+        (self.ast.finish(at), open.is_some())
     }
 
     /// ```text
@@ -737,39 +826,14 @@ impl Parser<'_> {
     /// ```text
     /// members = '{' { member | ';' } '}' .
     /// ```
-    pub(super) fn members(&mut self, ctx: ItemContext) -> List<ItemId> {
-        self.members_and_derive(ctx, None)
-    }
-
-    /// `members`, where, with `derive`, a `derive_block` may stand among
-    /// them; what it holds is put there.
-    ///
-    /// ```text
-    /// '{' { member | derive_block | ';' } '}'
-    /// derive_block = 'derive' members .
-    /// ```
-    fn members_and_derive(&mut self, ctx: ItemContext, mut derive: Option<&mut Option<List<ItemId>>>) -> List<ItemId> {
+    /// The items inside the braces of a trait, an impl, or an `extern` block.
+    fn members(&mut self, ctx: ItemContext) -> List<ItemId> {
         if !self.expect(tt!['{']) {
             return List::default();
         }
         let at = self.ast.begin::<ItemId>();
         while !self.at(tt!['}']) && !self.at(tt![eof]) {
             if self.advance_if(tt![;]) {
-                continue;
-            }
-            // `derive` is a word only here, before a `{` (spec 6.7.1).
-            if let Some(block) = derive.as_deref_mut()
-                && self.at(tt![ident])
-                && (self.nth(1) == tt!['{'])
-                && (self.text(self.token().span) == "derive")
-            {
-                let word = self.advance().span;
-                let items = self.members(ItemContext::Impl);
-                if block.is_some() {
-                    self.error(ParseErrorKind::SecondDerive, word);
-                } else {
-                    *block = Some(items);
-                }
                 continue;
             }
             let before = self.pos;
@@ -785,8 +849,8 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// trait_decl = [ 'unsafe' ] 'trait' IDENT [ type_params ] [ 'is' prefix_expr_ns ]
-    ///              [ where_clause ] '{' { member | derive_block | ';' } '}' .
+    /// trait_decl = [ 'unsafe' ] 'trait' IDENT [ type_params ] [ 'is' prefix_expr_ns ] [ where_clause ]
+    ///              members .
     /// ```
     /// The caller has read the `unsafe`.
     pub(super) fn trait_decl(&mut self, is_unsafe: bool) -> TraitDecl {
@@ -795,17 +859,8 @@ impl Parser<'_> {
         let params = self.type_params();
         let supers = if self.advance_if(tt![is]) { Some(self.prefix_expr(Restrictions::NO_STRUCT)) } else { None };
         let preds = self.where_clause();
-        let mut derive = None;
-        let items = self.members_and_derive(ItemContext::Trait, Some(&mut derive));
-        TraitDecl {
-            is_unsafe,
-            name,
-            params,
-            supers,
-            preds,
-            items,
-            derive,
-        }
+        let items = self.members(ItemContext::Trait);
+        TraitDecl { is_unsafe, name, params, supers, preds, items }
     }
 
     /// ```text
@@ -852,13 +907,13 @@ impl Parser<'_> {
     /// ```text
     /// static_decl = 'static' IDENT ':' type '=' expr ';' .
     /// ```
+    /// The value is left out in an `extern` block (`check_item`).
     fn static_decl(&mut self) -> StaticDecl {
         self.advance();
         let name = self.ident();
         self.expect(tt![:]);
         let ty = self.ty();
-        self.expect(tt![=]);
-        let value = self.expr();
+        let value = self.advance_if(tt![=]).then(|| self.expr());
         self.expect(tt![;]);
         StaticDecl { name, ty, value }
     }
@@ -969,7 +1024,6 @@ fn starts_field(token: TokenKind) -> bool {
             | tt![*]
             | tt![**]
             | tt![unsafe]
-            | tt![notrap]
             | tt![extern]
             | tt![fn]
             | tt![struct]
@@ -986,8 +1040,9 @@ pub(super) enum Starts {
     /// Before a name, possibly after a type in parentheses: `struct Name` and
     /// `union(u8) Name`, but not `struct { ... }`.
     Named,
-    /// Before `fn` and a name, `trait`, or `impl`, after any qualifiers:
-    /// `notrap fn f()`, but not the type `notrap fn()` or `unsafe { ... }`.
+    /// Before `fn` and a name, `trait`, or `impl`, after any qualifiers, and
+    /// before what only `extern` starts: `unsafe fn f()`, but not the type
+    /// `unsafe fn()` or `unsafe { ... }`.
     Qualified,
 }
 
@@ -996,28 +1051,39 @@ pub(super) enum Starts {
 pub(super) struct ItemRule {
     /// Whether it may start a member of a trait or impl.
     pub member: bool,
+    /// Whether it may start an item of an `extern` block.
+    pub foreign: bool,
     pub starts: Starts,
     /// Parses the declaration from its keyword on. `None` when it is broken
     /// off, which is reported.
     pub parse: fn(&mut Parser<'_>) -> Option<ItemKind>,
 }
 
+impl ItemRule {
+    /// Whether such an item may stand in `ctx`.
+    fn stands_in(&self, ctx: ItemContext) -> bool {
+        match ctx {
+            ItemContext::Module | ItemContext::Block => true,
+            ItemContext::Trait | ItemContext::Impl => self.member,
+            ItemContext::Foreign => self.foreign,
+        }
+    }
+}
+
 /// The declaration each keyword starts. To add a kind of item, add its
 /// `ItemKind` variant, write its rule above, and add a row.
 #[rustfmt::skip]
 pub(super) const ITEMS: Table<ItemRule> = dispatch::table(&[
-    (tt![fn],     ItemRule { member: true,  starts: Starts::Qualified, parse: |p| p.qualified_item() }),
-    (tt![unsafe], ItemRule { member: true,  starts: Starts::Qualified, parse: |p| p.qualified_item() }),
-    (tt![notrap], ItemRule { member: true,  starts: Starts::Qualified, parse: |p| p.qualified_item() }),
-    (tt![extern], ItemRule { member: true,  starts: Starts::Qualified, parse: |p| p.qualified_item() }),
-    (tt![const],  ItemRule { member: true,  starts: Starts::Always,    parse: |p| Some(ItemKind::Const(p.const_decl())) }),
-    (tt![static], ItemRule { member: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Static(p.static_decl())) }),
-    (tt![struct], ItemRule { member: false, starts: Starts::Named,     parse: |p| p.type_decl() }),
-    (tt![union],  ItemRule { member: false, starts: Starts::Named,     parse: |p| p.type_decl() }),
-    (tt![linear], ItemRule { member: false, starts: Starts::Always,    parse: |p| p.type_decl() }),
-    (tt![enum],   ItemRule { member: false, starts: Starts::Named,     parse: |p| p.type_decl() }),
-    (tt![trait],  ItemRule { member: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Trait(p.trait_decl(false))) }),
-    (tt![impl],   ItemRule { member: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Impl(p.impl_decl(false))) }),
-    (tt![use],    ItemRule { member: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Use(p.use_decl())) }),
-    (tt![mod],    ItemRule { member: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Mod(p.mod_decl())) }),
+    (tt![fn],     ItemRule { member: true,  foreign: true,  starts: Starts::Qualified, parse: |p| p.qualified_item() }),
+    (tt![unsafe], ItemRule { member: true,  foreign: false, starts: Starts::Qualified, parse: |p| p.qualified_item() }),
+    (tt![extern], ItemRule { member: true,  foreign: false, starts: Starts::Qualified, parse: |p| p.qualified_item() }),
+    (tt![const],  ItemRule { member: true,  foreign: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Const(p.const_decl())) }),
+    (tt![static], ItemRule { member: false, foreign: true,  starts: Starts::Always,    parse: |p| Some(ItemKind::Static(p.static_decl())) }),
+    (tt![struct], ItemRule { member: false, foreign: false, starts: Starts::Named,     parse: |p| p.type_decl() }),
+    (tt![union],  ItemRule { member: false, foreign: false, starts: Starts::Named,     parse: |p| p.type_decl() }),
+    (tt![enum],   ItemRule { member: false, foreign: false, starts: Starts::Named,     parse: |p| p.type_decl() }),
+    (tt![trait],  ItemRule { member: false, foreign: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Trait(p.trait_decl(false))) }),
+    (tt![impl],   ItemRule { member: false, foreign: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Impl(p.impl_decl(false))) }),
+    (tt![use],    ItemRule { member: false, foreign: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Use(p.use_decl())) }),
+    (tt![mod],    ItemRule { member: false, foreign: false, starts: Starts::Always,    parse: |p| Some(ItemKind::Mod(p.mod_decl())) }),
 ]);

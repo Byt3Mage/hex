@@ -4,7 +4,7 @@
 //! or-patterns, and the present-value pattern `p!`. Paths in patterns are
 //! stored as expressions so name resolution treats them like any other path.
 
-use super::{ParseErrorKind, Parser};
+use super::{ParseErrorKind, Parser, primary::is_literal};
 use crate::{ast::*, span::Span, token::TokenKind, tt};
 
 impl Parser<'_> {
@@ -189,14 +189,7 @@ impl Parser<'_> {
                     self.new_pat(PatKind::Bind { name, mutable: false }, self.span_from(start))
                 }
             }
-            tt![int_lit]
-            | tt![float_lit]
-            | tt![str_lit]
-            | tt![char_lit]
-            | tt![true]
-            | tt![false]
-            | tt![null]
-            | tt![-] => {
+            token if is_literal(token) || (token == tt![-]) => {
                 let lit = self.lit_pat();
                 if self.at_range_pattern() {
                     return self.range_tail(start, lit);
@@ -306,14 +299,7 @@ impl Parser<'_> {
     pub(super) fn range_bound(&mut self) -> ExprId {
         match self.peek() {
             tt![ident] | tt![package] | tt![super] => self.path(),
-            tt![int_lit]
-            | tt![float_lit]
-            | tt![str_lit]
-            | tt![char_lit]
-            | tt![true]
-            | tt![false]
-            | tt![null]
-            | tt![-] => self.lit_pat(),
+            token if is_literal(token) || (token == tt![-]) => self.lit_pat(),
             _ => {
                 self.error_expected("range bound");
                 self.error_expr()
@@ -394,22 +380,6 @@ impl Parser<'_> {
 pub(super) fn starts_pattern(token: TokenKind) -> bool {
     matches!(
         token,
-        tt![_]
-            | tt![mut]
-            | tt!['(']
-            | tt!['[']
-            | tt![.]
-            | tt![ident]
-            | tt![Self]
-            | tt![package]
-            | tt![super]
-            | tt![int_lit]
-            | tt![float_lit]
-            | tt![str_lit]
-            | tt![char_lit]
-            | tt![true]
-            | tt![false]
-            | tt![null]
-            | tt![-]
-    )
+        tt![_] | tt![mut] | tt!['('] | tt!['['] | tt![.] | tt![ident] | tt![Self] | tt![package] | tt![super] | tt![-]
+    ) || is_literal(token)
 }

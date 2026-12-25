@@ -6,12 +6,14 @@ members = [
     "crates/hex-link",
     "crates/hex-lang",
     "crates/hex-syntax",
-    "crates/hex-compiler",
     "crates/hex-derive",
     "crates/hex-cli",
     "crates/hex-fuzz",
     "crates/hex-bench",
 ]
+# It reads the tree of an older `hex-syntax`, and nothing depends on it. It is a
+# member again once its types follow the current definition.
+exclude = ["crates/hex-compiler"]
 resolver = "2"
 
 [workspace.dependencies]

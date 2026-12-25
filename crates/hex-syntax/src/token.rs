@@ -24,8 +24,8 @@ macro_rules! tt {
     (char_lit) => {
         $crate::token::TokenKind::Char
     };
-    (doc_comment) => {
-        $crate::token::TokenKind::DocComment
+    (c_str_lit) => {
+        $crate::token::TokenKind::CStr
     };
     (origin) => {
         $crate::token::TokenKind::Origin
@@ -275,23 +275,20 @@ macro_rules! tt {
     (defer) => {
         $crate::token::TokenKind::Defer
     };
-    (linear) => {
-        $crate::token::TokenKind::Linear
-    };
     (move) => {
         $crate::token::TokenKind::Move
     };
     (extern) => {
         $crate::token::TokenKind::Extern
     };
-    (notrap) => {
-        $crate::token::TokenKind::Notrap
-    };
     (errdefer) => {
         $crate::token::TokenKind::Errdefer
     };
     (asm) => {
         $crate::token::TokenKind::Asm
+    };
+    (own) => {
+        $crate::token::TokenKind::Own
     };
     (comptime) => {
         $crate::token::TokenKind::Comptime
@@ -343,9 +340,6 @@ macro_rules! tt {
     };
     (not) => {
         $crate::token::TokenKind::Not
-    };
-    (null) => {
-        $crate::token::TokenKind::Null
     };
     (or) => {
         $crate::token::TokenKind::Or
@@ -417,7 +411,8 @@ pub enum TokenKind {
     Float,
     Str,
     Char,
-    DocComment,
+    /// `c"text"`; the span covers the `c` and the string.
+    CStr,
     /// `@name`; the span covers the `@` and the name.
     Builtin,
     /// `'o`, an origin name; the span covers the quote and the name.
@@ -456,7 +451,6 @@ pub enum TokenKind {
     Not,
     True,
     False,
-    Null,
     SelfType,
     Pub,
     Use,
@@ -468,12 +462,11 @@ pub enum TokenKind {
     Try,
     Catch,
     Defer,
-    Linear,
     Move,
     Extern,
-    Notrap,
     Errdefer,
     Asm,
+    Own,
     Underscore,
 
     // Delimiters
@@ -603,7 +596,6 @@ impl TokenKind {
                 | tt![not]
                 | tt![true]
                 | tt![false]
-                | tt![null]
                 | tt![Self]
                 | tt![pub]
                 | tt![use]
@@ -615,12 +607,11 @@ impl TokenKind {
                 | tt![try]
                 | tt![catch]
                 | tt![defer]
-                | tt![linear]
                 | tt![move]
                 | tt![extern]
-                | tt![notrap]
                 | tt![errdefer]
                 | tt![asm]
+                | tt![own]
         )
     }
 
@@ -632,7 +623,7 @@ impl TokenKind {
             tt![float_lit] => "float literal",
             tt![str_lit] => "string literal",
             tt![char_lit] => "character literal",
-            tt![doc_comment] => "doc comment",
+            tt![c_str_lit] => "C string literal",
             tt![builtin] => "builtin",
             tt![origin] => "origin name",
             tt![suffixed] => "number with a suffix",
@@ -664,7 +655,6 @@ impl TokenKind {
             tt![not] => "`not`",
             tt![true] => "`true`",
             tt![false] => "`false`",
-            tt![null] => "`null`",
             tt![Self] => "`Self`",
             tt![pub] => "`pub`",
             tt![use] => "`use`",
@@ -676,12 +666,11 @@ impl TokenKind {
             tt![try] => "`try`",
             tt![catch] => "`catch`",
             tt![defer] => "`defer`",
-            tt![linear] => "`linear`",
             tt![move] => "`move`",
             tt![extern] => "`extern`",
-            tt![notrap] => "`notrap`",
             tt![errdefer] => "`errdefer`",
             tt![asm] => "`asm`",
+            tt![own] => "`own`",
             tt![_] => "`_`",
             tt!['('] => "`(`",
             tt![')'] => "`)`",
@@ -796,7 +785,6 @@ pub fn keyword(text: &str) -> Option<TokenKind> {
         "not" => tt![not],
         "true" => tt![true],
         "false" => tt![false],
-        "null" => tt![null],
         "Self" => tt![Self],
         "pub" => tt![pub],
         "use" => tt![use],
@@ -808,12 +796,11 @@ pub fn keyword(text: &str) -> Option<TokenKind> {
         "try" => tt![try],
         "catch" => tt![catch],
         "defer" => tt![defer],
-        "linear" => tt![linear],
         "move" => tt![move],
         "extern" => tt![extern],
-        "notrap" => tt![notrap],
         "errdefer" => tt![errdefer],
         "asm" => tt![asm],
+        "own" => tt![own],
         _ => return None,
     };
     Some(kind)
@@ -826,61 +813,24 @@ pub struct Token {
 }
 
 impl Token {
-    /// `&&` as two `&`, for an operand such as `&&x`, a reference to a
-    /// reference. Returns `None` for any other token kind.
-    pub fn split_first_amp(self) -> Option<(Token, Token)> {
-        if self.kind != tt![&&] {
-            return None;
-        }
-        let mid = self.span.start + 1;
-        let first = Token {
-            kind: tt![&],
-            span: Span::new(self.span.start, mid),
-        };
-        let second = Token { kind: tt![&], span: Span::new(mid, self.span.end) };
-        Some((first, second))
-    }
-
-    /// Splits the first `*` off a `**`, which is two of them where an
-    /// expression starts. Returns `None` for any other token.
-    pub fn split_first_star(self) -> Option<(Token, Token)> {
-        if self.kind != tt![**] {
-            return None;
-        }
-        let mid = self.span.start + 1;
-        let first = Token {
-            kind: tt![*],
-            span: Span::new(self.span.start, mid),
-        };
-        let second = Token { kind: tt![*], span: Span::new(mid, self.span.end) };
-        Some((first, second))
-    }
-
-    /// Splits a leading `>` off `>>`, `>=`, or `>>=` so the parser can close
-    /// an angle-bracket list. Returns `None` for any other token.
-    pub fn split_first_gt(self) -> Option<(Token, Token)> {
-        let rest = match self.kind {
-            tt![>>] => tt![>],
-            tt![>=] => tt![=],
-            tt![>>=] => tt![>=],
+    /// Splits `first`, one character, off the front of a token made of
+    /// several: the `>` of `>>`, `>=`, and `>>=`, which may close an angle
+    /// list, and one half of `&&` and `**`, which are two operators where an
+    /// expression starts. `None` when the token does not start with it, or is
+    /// nothing else.
+    pub fn split(self, first: TokenKind) -> Option<(Token, Token)> {
+        let rest = match (first, self.kind) {
+            (tt![>], tt![>>]) => tt![>],
+            (tt![>], tt![>=]) => tt![=],
+            (tt![>], tt![>>=]) => tt![>=],
+            (tt![&], tt![&&]) => tt![&],
+            (tt![*], tt![**]) => tt![*],
             _ => return None,
         };
         let mid = self.span.start + 1;
-        let first = Token {
-            kind: tt![>],
-            span: Span::new(self.span.start, mid),
-        };
-        let second = Token { kind: rest, span: Span::new(mid, self.span.end) };
-        Some((first, second))
-    }
-
-    /// The builtin's name without the leading `@`. Returns `None` for any
-    /// other token kind.
-    pub fn builtin_name(self, src: &str) -> Option<&str> {
-        if self.kind != tt![builtin] {
-            return None;
-        }
-        Some(&src[((self.span.start as usize) + 1)..(self.span.end as usize)])
+        let first = Token { kind: first, span: Span::new(self.span.start, mid) };
+        let rest = Token { kind: rest, span: Span::new(mid, self.span.end) };
+        Some((first, rest))
     }
 }
 
@@ -918,7 +868,6 @@ mod tests {
         ("not", tt![not]),
         ("true", tt![true]),
         ("false", tt![false]),
-        ("null", tt![null]),
         ("Self", tt![Self]),
         ("pub", tt![pub]),
         ("use", tt![use]),
@@ -930,12 +879,11 @@ mod tests {
         ("try", tt![try]),
         ("catch", tt![catch]),
         ("defer", tt![defer]),
-        ("linear", tt![linear]),
         ("move", tt![move]),
         ("extern", tt![extern]),
-        ("notrap", tt![notrap]),
         ("errdefer", tt![errdefer]),
         ("asm", tt![asm]),
+        ("own", tt![own]),
     ];
 
     #[test]
@@ -974,7 +922,8 @@ mod tests {
     #[test]
     fn non_keywords() {
         for text in [
-            "let", "var", "origin", "self", "rawness", "statics", "any", "int", "void", "never", "selfish", "_x",
+            "let", "var", "null", "linear", "notrap", "raw", "owned", "origin", "self", "rawness", "statics", "any",
+            "int", "void", "never", "selfish", "_x",
         ] {
             assert_eq!(keyword(text), None, "{text}");
         }
@@ -984,11 +933,13 @@ mod tests {
     }
 
     #[test]
-    fn builtin_name_strips_the_at() {
-        let src = "x @alloc";
-        let token = Token { kind: tt![builtin], span: Span::new(2, 8) };
-        assert_eq!(token.builtin_name(src), Some("alloc"));
-        let ident = Token { kind: tt![ident], span: Span::new(0, 1) };
-        assert_eq!(ident.builtin_name(src), None);
+    fn tokens_split_where_they_are_several() {
+        let token = |kind, start, end| Token { kind, span: Span::new(start, end) };
+        let split = token(tt![>>=], 4, 7).split(tt![>]);
+        assert_eq!(split, Some((token(tt![>], 4, 5), token(tt![>=], 5, 7))));
+        let split = token(tt![&&], 0, 2).split(tt![&]);
+        assert_eq!(split, Some((token(tt![&], 0, 1), token(tt![&], 1, 2))));
+        assert_eq!(token(tt![>], 0, 1).split(tt![>]), None);
+        assert_eq!(token(tt![**], 0, 2).split(tt![&]), None);
     }
 }
