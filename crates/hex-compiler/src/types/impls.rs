@@ -13,7 +13,7 @@ use hex_syntax::{
 use super::{
     TypeErrorKind,
     items::{ConstKind, Fact, ImplHeader, ParamKind, Signature},
-    kinds,
+    kinds, sized,
     subst::{Fit, Match, Subst, mentions},
     table,
     traits::{self, Answer, Env},
@@ -761,6 +761,12 @@ impl Check<'_> {
                         name: self.db.name_of(given),
                     };
                     self.error_at(given, kind);
+                } else if sized::lacks(self.db, Some(given), wanted, value) {
+                    let (ty, name) = (self.db.show(value), self.db.name_of(given));
+                    self.error_at(
+                        given,
+                        TypeErrorKind::ValueBound { ty, bound: "Sized".to_string(), name },
+                    );
                 }
             }
             (ConstKind::Type { .. }, ConstKind::Type { .. })

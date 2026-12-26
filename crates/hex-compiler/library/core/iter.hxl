@@ -148,7 +148,8 @@ pub trait Iterator {
         it.reduce(|best, x| if cmp(&x, &best) == .less { best } else { x })
     }
 
-    /// The items added up, from the default of `S`, which is 0 for a number
+    /// The items added up, from the default of `S`, which is 0 for a number. It traps
+    /// where `+` does.
     fn sum<S: type(Default, Add(Self::Item, Output = S))>(it: Self): S {
         mut total := S::default();
         for x in it { total = total + x; }
@@ -213,16 +214,25 @@ impl<T: type(Eq)> Eq for RangeToInclusive(T) { fn eq(a: &Self, b: &Self): bool {
 trait Step is type(Copy, Ord) {
     fn first(): Self;
     fn last(): Self;
-    /// The value after `x`, which the caller promises is not the last.
+    /// The value after `x`
+    ///
+    /// # Safety
+    ///
+    /// `x` is not the last one.
     unsafe fn after(x: Self): Self;
 }
 
 fn int_first<T: type(Int)>(): T { T::MIN }
 fn int_last<T: type(Int)>(): T { T::MAX }
+/// # Safety
+///
+/// `x` is not the last one.
 #[inline(always)]
 unsafe fn int_after<T: type(Int)>(x: T): T {
     // A type of one bit has two values, so the other one is the last.
-    if T::BITS == 1 { T::MAX } else { unsafe { x.unchecked_add(T::ONE) } }
+    if T::BITS == 1 { return T::MAX; }
+    // SAFETY: `x` is less than `T::MAX`, as the caller promises.
+    unsafe { x.unchecked_add(T::ONE) }
 }
 
 impl Step for char {
@@ -231,7 +241,10 @@ impl Step for char {
 
     /// It passes over the surrogates, which are no characters.
     unsafe fn after(x: char): char {
-        if x == '\u{D7FF}' { '\u{E000}' } else { unsafe { @bitcast(char, (x as u32) + 1) } }
+        if x == '\u{D7FF}' { return '\u{E000}'; }
+        // SAFETY: `x` is neither the last character nor the one before the
+        // surrogates, so the number after it is a character too.
+        unsafe { @bitcast(char, (x as u32) + 1) }
     }
 }
 
@@ -242,7 +255,7 @@ impl<T: type(Step)> Iterator for Range(T) {
     fn next(it: &mut Self): ?T {
         x := it.start;
         if x >= it.end { return .none; }
-        // `x` is less than another value, so it is not the last.
+        // SAFETY: `x` is less than another value, so it is not the last.
         it.start = unsafe { T::after(x) };
         x
     }
@@ -257,11 +270,17 @@ impl<T: type(Step)> Iterator for RangeInclusive(T) {
     fn next(it: &mut Self): ?T {
         x := it.start;
         if x < it.end {
+            // SAFETY: `x` is less than another value, so it is not the last.
             it.start = unsafe { T::after(x) };
             return x;
         }
         if x > it.end { return .none; }
-        if x == T::last() { it.end = T::first(); } else { it.start = unsafe { T::after(x) }; }
+        if x == T::last() {
+            it.end = T::first();
+        } else {
+            // SAFETY: it was just compared with the last.
+            it.start = unsafe { T::after(x) };
+        }
         x
     }
 }
@@ -269,10 +288,14 @@ impl<T: type(Step)> Iterator for RangeInclusive(T) {
 impl<T: type(Step)> Iterator for RangeFrom(T) {
     const Item: type = T;
 
+    /// # Traps
+    ///
+    /// With code 1, where the last value of the type is reached.
     #[inline(always)]
     fn next(it: &mut Self): ?T {
         x := it.start;
         if x == T::last() { trap::overflow(); }
+        // SAFETY: it was just compared with the last.
         it.start = unsafe { T::after(x) };
         x
     }
@@ -296,7 +319,8 @@ impl<T, N: usize> Iterator for ArrayIter(T, N) {
         if it.at == N { return .none; }
         at := it.at;
         it.at = at + 1;
-        // Those from `at` on are still there, and nothing reads this one again.
+        // SAFETY: `at` is less than `N`, and the elements from there on are still in
+        // place. `it.at` is past this one, so nothing reads it again.
         unsafe { ptr::read(ptr::offset(it.items.as_ptr() as *T, at as isize)) }
     }
 }
@@ -331,8 +355,9 @@ impl<T, 'o> Iterator for SliceIterMut(T, 'o) {
 
     #[inline(always)]
     fn next(it: &mut Self): ?&mut 'o T {
-        // This reference and the one in `it` are the same, and only one of them
-        // is used: `it.rest` is replaced before anything reads it.
+        // SAFETY: this reference and the one in `it` are the same, and only one of
+        // them is used: `it.rest` is replaced before anything reads it, but where the
+        // slice is empty, and has nothing that two could refer to.
         match unsafe { ptr::read(&it.rest) } {
             [first, ..rest] => { it.rest = rest; first }
             [] => .none,

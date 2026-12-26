@@ -22,7 +22,7 @@ use super::{
     carried, closures,
     impls::{self, Head},
     items::{ConstKind, Fact, ParamKind},
-    kinds,
+    kinds, sized,
     subst::{Fit, Match, Subst},
     table::{self, Row},
     ty::{Arg, Bounds, Field, GenericId, TraitRef, TraitRefId, TyId, TyKind, Types},
@@ -254,6 +254,9 @@ fn implied(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> Opti
 
 /// How `ty` implements `def` without help from another trait.
 fn solve_itself(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> Answer {
+    if db.core_name(def) == Some("Sized") {
+        return sized::answer(db, env, def, ty);
+    }
     match db.types.kind(ty) {
         TyKind::Error(_) | TyKind::Var { .. } => return Answer::Unknown,
         // The impl that says what it is is not known yet.
@@ -543,7 +546,7 @@ pub fn supertraits(db: &mut Db, env: Env, trait_ref: TraitRef, ty: TyId) -> Vec<
 
 /// The answer from what is declared of `ty`. `None` when that does not list
 /// the trait.
-fn from_bounds(
+pub fn from_bounds(
     db: &mut Db,
     env: Env,
     traits: List<TraitRefId>,

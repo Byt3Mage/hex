@@ -645,10 +645,8 @@ impl Writer<'_> {
                 self.computed(code, by_ref, info)?
             }
             ConstKind::Computed { index, by_ref } => {
-                let of = match here.instance.code {
-                    Code::Fn(of) | Code::Computed { of, .. } => of,
-                    Code::Closure { id, args } => FnRef { def: self.db.closures[id.0 as usize].def, args },
-                    Code::Glue(_) => return Err(self.failed("a computed value".to_string())),
+                let Some(of) = self.db.function_of(here.instance.code) else {
+                    return Err(self.failed("a computed value".to_string()));
                 };
                 self.computed(Code::Computed { of, index }, by_ref, info)?
             }
@@ -659,6 +657,7 @@ impl Writer<'_> {
             },
             ConstKind::Closure(ty) => format!("(P){}", self.code(Code::Glue(Glue::Function(ty)))),
             ConstKind::Value(value) => return Err(self.failed(format!("the value `{}`", self.db.show_value(value)))),
+            ConstKind::SameType(..) | ConstKind::Satisfies { .. } => unreachable!("an instance has the answer"),
         })
     }
 

@@ -4,7 +4,6 @@
 
 use hex_syntax::{
     ast::{Ident, ItemKind},
-    fx::HashSet,
     list::List,
     span::Span,
 };
@@ -14,6 +13,7 @@ use super::{
     items::{ConstKind, Fields, Notes, ParamKind, Signature, Written},
     kinds,
     layout::NoLayout,
+    sized,
     subst::{Fit, Match, Subst, mentions},
     traits::{self, Answer, Env},
     ty::{Arg, GenericId, TraitRefId, TyId, TyKind},
@@ -28,13 +28,7 @@ use crate::{
 /// Every type error in the declaration `def`, its body apart.
 pub(crate) fn check(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
     let kind = db.def(def).kind;
-    let mut check = Check {
-        file: db.def(def).file,
-        def,
-        out: Vec::new(),
-        sized: HashSet::default(),
-        db,
-    };
+    let mut check = Check { file: db.def(def).file, def, out: Vec::new(), db };
     let generics = check.db.generics(def);
     check.notes(&generics.notes);
     match kind {
@@ -79,13 +73,7 @@ pub(crate) fn written(db: &mut Db, def: DefId, notes: &Notes) -> Vec<Diagnostic>
     if notes.diagnostics.is_empty() && notes.written.is_empty() {
         return Vec::new();
     }
-    let mut check = Check {
-        file: db.def(def).file,
-        def,
-        out: Vec::new(),
-        sized: HashSet::default(),
-        db,
-    };
+    let mut check = Check { file: db.def(def).file, def, out: Vec::new(), db };
     check.notes(notes);
     check.out
 }
@@ -98,7 +86,6 @@ pub(crate) fn call(db: &mut Db, from: DefId, def: DefId, args: List<Arg>) -> Vec
         file: db.def(from).file,
         def: from,
         out: Vec::new(),
-        sized: HashSet::default(),
         db,
     };
     check.args(span, def, args, &Subst::of(def, args));
@@ -110,8 +97,6 @@ struct Check<'a> {
     def: DefId,
     file: crate::source::FileId,
     out: Vec<Diagnostic>,
-    /// The types known to hold no unsized one, or being looked through.
-    sized: HashSet<TyId>,
 }
 
 /// How many types may hold one another by value before a type that grows each
@@ -129,7 +114,7 @@ impl Check<'_> {
     }
 
     fn env(&self) -> Env {
-        Some(self.def)
+        Some(self.db.env_of(self.def))
     }
 
     fn notes(&mut self, notes: &Notes) {
@@ -263,6 +248,9 @@ impl Check<'_> {
                     name: self.db.name_of(item),
                 };
                 self.error(span, kind);
+            } else if sized::lacks(self.db, env, item, ty) {
+                let (ty, name) = (self.db.show(ty), self.db.name_of(item));
+                self.error(span, TypeErrorKind::ValueBound { ty, bound: "Sized".to_string(), name });
             }
         }
     }
@@ -470,36 +458,19 @@ impl Check<'_> {
         if self.db.sized.contains(&ty) {
             return;
         }
-        let mut left = DEEPEST * DEEPEST;
-        if let Some(part) = self.unsized_part(ty, &mut left) {
-            // The types on the way to it were taken to be sized.
-            self.sized.clear();
+        if let Some(part) = sized::missing(self.db, self.env(), ty, true) {
+            let is_param = !kinds::is_unsized(self.db, part);
             let (ty, part) = (self.db.show(ty), self.db.show(part));
-            self.error(span, TypeErrorKind::HoldsUnsized { ty, part });
+            self.error(
+                span,
+                match is_param {
+                    true => TypeErrorKind::MayHoldUnsized { ty, part },
+                    false => TypeErrorKind::HoldsUnsized { ty, part },
+                },
+            );
         } else if !self.db.types.has_params(Arg::Ty(ty)) {
-            // Every type that one without parameters holds is one too.
             self.db.sized.insert(ty);
         }
-    }
-
-    /// The unsized type that `ty` holds, looking through at most `left` types,
-    /// since a type can hold others without end behind pointers.
-    fn unsized_part(&mut self, ty: TyId, left: &mut usize) -> Option<TyId> {
-        if (*left == 0) || self.db.sized.contains(&ty) || !self.sized.insert(ty) {
-            return None;
-        }
-        *left -= 1;
-        let held = match self.db.types.kind(ty) {
-            _ if kinds::is_unsized(self.db, ty) => return Some(ty),
-            TyKind::Ref { to, .. } | TyKind::Raw { to, .. } | TyKind::Own(to) => match self.db.types.kind(to) {
-                TyKind::Slice(elem) => vec![elem],
-                _ if kinds::is_unsized(self.db, to) => return None,
-                _ => vec![to],
-            },
-            _ => kinds::held_by_value(self.db, Some(self.def), ty),
-        };
-        held.into_iter()
-            .find_map(|ty| hex_syntax::stack::deep(|| self.unsized_part(ty, left)))
     }
 
     // ---------------------------------------------------------------------

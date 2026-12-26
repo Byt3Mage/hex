@@ -2,6 +2,8 @@
 // equal values hash alike. The compiler supplies the impls of integers, and of
 // anonymous structs and unions.
 
+use package::ptr;
+
 /// What takes in the parts of a value and makes one number of them.
 pub trait Hasher {
     fn write(h: &mut Self, x: u64);
@@ -12,8 +14,9 @@ pub trait Hasher {
         h.write(b.len() as u64);
         words := b.len() / 8;
         for i in 0..words {
-            // The eight bytes are within `b`.
-            word := unsafe { package::ptr::read_unaligned(package::ptr::offset(b.as_ptr(), (i * 8) as isize) as *u64) };
+            // SAFETY: `i` is less than the number of whole words, so the eight bytes
+            // are within `b`, and any eight bytes are a `u64`.
+            word := unsafe { ptr::read_unaligned(ptr::offset(b.as_ptr(), (i * 8) as isize) as *u64) };
             h.write(word);
         }
         rest := &b[(words * 8)..];

@@ -13,8 +13,15 @@ impl<T> Uninit(T) {
     pub fn as_ptr(u: &Self): *T { @raw(u.value) }
     pub fn as_mut_ptr(u: &mut Self): *mut T { @raw_mut(u.value) }
 
-    /// The value. The caller promises that there is one.
-    pub unsafe fn assume_init(u: Self): T { unsafe { u.value } }
+    /// The value
+    ///
+    /// # Safety
+    ///
+    /// A whole and valid `T` was written to it.
+    pub unsafe fn assume_init(u: Self): T {
+        // SAFETY: the caller promises that the value is there.
+        unsafe { u.value }
+    }
 }
 
 /// What tells one type from every other of the program.
@@ -30,15 +37,16 @@ impl Hash for TypeId { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { h.write(x
 pub fn discard<T>(x: T) {}
 
 // Types.
-#[builtin] #[intrinsic(sizeof)] fn sizeof(comptime T: type): usize;
-#[builtin] #[intrinsic(alignof)] fn alignof(comptime T: type): usize;
-#[builtin] fn layout(comptime T: type): Layout { package::alloc::of<T>() }
-#[builtin] #[intrinsic(typename)] fn typename(comptime T: type): &'static str;
-#[builtin] #[intrinsic(typeid)] fn typeid(comptime T: type('static)): TypeId;
+#[builtin] #[intrinsic(sizeof)] fn sizeof(comptime T: type(Sized)): usize;
+#[builtin] #[intrinsic(alignof)] fn alignof(comptime T: type(Sized)): usize;
+#[builtin] fn layout(comptime T: type(Sized)): ?Layout { package::alloc::of<T>() }
+#[builtin] #[intrinsic(typename)] fn typename(comptime T: type(Reflect)): &'static str;
+#[builtin] #[intrinsic(typeid)] fn typeid(comptime T: type(Reflect, 'static)): TypeId;
 
 // Places.
 #[builtin] fn replace<T>(p: &mut T, x: T): T {
-    // `p` holds a value again before anything can read it.
+    // SAFETY: both pointers are those of references. The value is read once, and `p`
+    // holds another before anything can read it again.
     unsafe {
         old := ptr::read(p);
         ptr::write(p, x);
@@ -46,7 +54,9 @@ pub fn discard<T>(x: T) {}
     }
 }
 #[builtin] fn take<T: type(Default)>(p: &mut T): T { @replace(p, T::default()) }
-#[builtin] fn swap<T>(a: &mut T, b: &mut T) {
+#[builtin] fn swap<T: type(Sized)>(a: &mut T, b: &mut T) {
+    // SAFETY: two `&mut` never lead to one place. Each value is read once, and after
+    // that each place holds the other.
     unsafe {
         old := ptr::read(a);
         ptr::copy_nonoverlapping(b, a, 1);
@@ -60,8 +70,12 @@ pub fn discard<T>(x: T) {}
 #[builtin] #[intrinsic(same)] fn same<T>(a: &T, b: &T): bool;
 #[builtin] #[intrinsic(leak)] fn leak<T>(x: T);
 #[builtin] #[intrinsic(bitcast)] fn bitcast<U>(comptime T: type, x: U): T;
+/// # Traps
+///
+/// With code 5, when there is no memory. `ptr::try_alloc` gives the value back instead.
 #[builtin] fn alloc<T>(x: T): *own T {
     match package::alloc::room<T>() {
+        // SAFETY: the place is new and has the layout of `T`, and nothing else has it.
         place! => unsafe {
             ptr::write(place, x);
             ptr::from_raw(place)
@@ -75,8 +89,8 @@ pub fn discard<T>(x: T) {}
 #[builtin] fn construct(comptime T: type): T;
 #[builtin] fn field<T>(x: T): T;
 #[builtin] fn typeof<T>(x: T): T;
-#[builtin] fn offsetof(comptime T: type): usize;
-#[builtin] fn tagoffset(comptime T: type): usize;
+#[builtin] fn offsetof(comptime T: type(Sized)): usize;
+#[builtin] fn tagoffset(comptime T: type(Sized)): usize;
 
 // Descriptions.
 #[builtin] fn typeinfo(comptime T: type);
@@ -85,6 +99,9 @@ pub fn discard<T>(x: T) {}
 #[builtin] fn decl();
 
 // The compiler, and the processor.
+/// # Traps
+///
+/// Always, with code 7.
 #[builtin] #[intrinsic(panic)] fn panic(message: &str): never;
 #[builtin] fn error(message: &str): never;
 #[builtin] fn note<T: type(Format)>(value: T) {
@@ -93,7 +110,13 @@ pub fn discard<T>(x: T) {}
     note_end();
 }
 #[builtin] #[intrinsic(expect)] fn expect(cond: bool, comptime value: bool): bool;
+/// # Safety
+///
+/// It is never reached.
 #[builtin] #[intrinsic(unreachable)] unsafe fn unreachable(): never;
+/// # Safety
+///
+/// `cond` is true.
 #[builtin] #[intrinsic(assume)] unsafe fn assume(cond: bool);
 #[builtin] #[intrinsic(prefetch)] fn prefetch<T>(p: *T);
 #[builtin] fn ptr_from_addr<T>(addr: usize): ?*T;
@@ -103,7 +126,7 @@ pub fn discard<T>(x: T) {}
 /// program runs.
 struct Notes {}
 impl Write for Notes {
-    fn write_str(w: &mut Self, s: &str): void?WriteError { note_text(s); .{ ok: {} } }
+    fn write_str(w: &mut Self, s: &str): void?WriteError { note_text(s); }
 }
 #[intrinsic(note_text)] fn note_text(text: &str);
 /// Ends the note that `note_text` has added to.

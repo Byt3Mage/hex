@@ -225,7 +225,7 @@ pub trait Iterator { const Item: type; fn next(it: &mut Self): ?Self::Item; }
 
 [11.7.8] `core` implements `Iterator` for a `&mut` to any iterator, which advances the iterator it refers to. `String` has no iteration of its own: `s.chars()` and `s.as_bytes().iter()` iterate its characters and its bytes.
 
-[11.7.9] **Ranges.** A range counts up from its start. `Range` stops before its end and is empty when `start >= end`. `RangeInclusive` stops at its end without stepping past it, so a range ending at a type's largest value works, and is empty when `start > end`. `RangeFrom` has no end: it gives the type's last value, and asking for one more traps with code 1. A `char` range skips the surrogates U+D800 to U+DFFF, and the last `char` is U+10FFFF. Ranges are `Copy`, so looping over one held in a variable leaves the variable as it was. The counting comes from `Step`, a trait private to `core`, implemented in `core` for the integer types and `char`, so ranges of other types are not iterators.
+[11.7.9] **Ranges.** A range counts up from its start. `Range` stops before its end and is empty when `start >= end`. `RangeInclusive` stops at its end without stepping past it, so a range ending at a type's largest value works, and is empty when `start > end`. `RangeFrom` has no end: it traps with code 1 where it reaches the type's last value. A `char` range skips the surrogates U+D800 to U+DFFF, and the last `char` is U+10FFFF. Ranges are `Copy`, so looping over one held in a variable leaves the variable as it was. The counting comes from `Step`, a trait private to `core`, implemented in `core` for the integer types and `char`, so ranges of other types are not iterators.
 
 [11.7.10] **Borrowed iteration.** The iterators over slices and maps borrow what they walk, so a loop over `v.iter()` or `v.iter_mut()` cannot push to `v`, remove from it, or change a map’s entries while it runs (10.11.6).
 
@@ -250,7 +250,7 @@ pub trait Iterator { const Item: type; fn next(it: &mut Self): ?Self::Item; }
 
 [11.7.22] An adapter does nothing until it is iterated, and its `next` asks the iterator it holds for as many items as it needs. A test such as `keep` gets each item behind `&`, since the item may be a value that moves; `filter(|x| *x > 2)`.
 
-[11.7.23] **Consumers.** Other default methods run the iterator to the end, or to the first item that decides the answer: `count()`, `last()`, `nth(n)`, `fold(init, f)`, `reduce(f)`, `for_each(f)`, `any(test)`, `all(test)`, `find(test)`, `position(test)`, `min()`, `max()`, `min_by(cmp)`, `max_by(cmp)`, `sum()`, and `collect()`. `min_by` gives the first item that `cmp` orders before or equal to every other, and `max_by` the last that it orders after or equal to every other, so `xs.into_iter().max_by(|a, b| a.cmp(b))` is the largest. `min` and `max` do the same with the items' own order, and need `where Self::Item: type(Ord)` (section 7.4), so `xs.iter().max()` is the largest element of a slice. `sum` adds the items up through `Sum(T)`, which has a `zero()` and a `plus(total, x)`; every integer and float type implements it for its own values and for references to them, so `total: i32 = xs.iter().sum();` sums a slice, and an integer sum traps on overflow as `+` does. `collect` builds a container through `Collect(T)`, which `List(T)` implements by pushing, `String` for `char` by pushing, and a map for `struct { K, V }` by inserting, so a later value of a key replaces an earlier one. The types of `sum` and `collect` come from where they are used: `v: List(i32) = it.collect();`.
+[11.7.23] **Consumers.** Other default methods run the iterator to the end, or to the first item that decides the answer: `count()`, `last()`, `nth(n)`, `fold(init, f)`, `reduce(f)`, `for_each(f)`, `any(test)`, `all(test)`, `find(test)`, `position(test)`, `min()`, `max()`, `min_by(cmp)`, `max_by(cmp)`, `sum()`, and `collect()`. `min_by` gives the first item that `cmp` orders before or equal to every other, and `max_by` the last that it orders after or equal to every other, so `xs.into_iter().max_by(|a, b| a.cmp(b))` is the largest. `min` and `max` do the same with the items' own order, and need `where Self::Item: type(Ord)` (section 7.4), so `xs.iter().max()` is the largest element of a slice. `sum` adds the items to `S::default()` with `+`, for an `S: type(Default, Add(Self::Item, Output = S))`, so `total: i32 = xs.iter().map(|x| *x).sum();` sums a slice, a type of your own that has both can be summed too, and an integer sum traps on overflow as `+` does. `collect` builds a container through `Collect(T)`, which `List(T)` implements by pushing, `String` for `char` by pushing, and a map for `struct { K, V }` by inserting, so a later value of a key replaces an earlier one. The types of `sum` and `collect` come from where they are used: `v: List(i32) = it.collect();`.
 
 ```
 pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
@@ -258,10 +258,11 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 
 ### 11.8 Numeric operations
 
-[11.8.1] These are methods of `core`, and none traps. Each compiles to the processor’s instruction where the target has one, and to a Hexlang implementation elsewhere (14.3); the result is the same either way.
+[11.8.1] These are methods of `core`, but for the constants of 11.8.12, and none traps. Each compiles to the processor’s instruction where the target has one, and to a Hexlang implementation elsewhere (14.3); the result is the same either way.
 
 | Method | On | Result |
 | --- | --- | --- |
+| [11.8.12] `BITS`, `MIN`, `MAX`, `ONE` | every integer type | constants: the width, as `u32`, the least and the largest value, and 1 |
 | [11.8.2] `count_ones`, `count_zeros`, `leading_zeros`, `trailing_zeros` | every integer type | the count, as `u32`, over the type’s width |
 | [11.8.3] `swap_bytes` | integer types whose width is a whole number of bytes | the bytes in reverse order |
 | [11.8.4] `reverse_bits` | every integer type | the bits in reverse order |

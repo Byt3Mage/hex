@@ -554,6 +554,7 @@ impl Machine<'_> {
                 Given::One(Pointer::to(self.db.code_base(code)))
             }
             ConstKind::Value(value) => return Err(Why::NotYet(self.db.show_value(value)).into()),
+            ConstKind::SameType(..) | ConstKind::Satisfies { .. } => unreachable!("an instance has the answer"),
         };
         Ok((given, info))
     }

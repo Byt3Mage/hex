@@ -23,6 +23,7 @@ pub mod diagnostics;
 pub mod eval;
 pub mod hooks;
 pub mod library;
+mod made;
 pub mod mir;
 pub mod resolve;
 pub mod source;

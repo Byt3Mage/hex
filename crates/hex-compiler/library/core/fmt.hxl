@@ -142,7 +142,6 @@ impl<'w> Formatter('w) {
 
     fn repeat(f: &mut Self, c: char, n: usize): void?WriteError {
         for _ in 0..n { try f.write_char(c); }
-        .{ ok: {} }
     }
 
     /// Writes what goes before the digits of a number, of which `digits` writes
@@ -170,7 +169,6 @@ impl Write for Counter {
             // Every byte but one that continues a character
             if (*byte & 0xC0) != 0x80 { w.count += 1; }
         }
-        .{ ok: {} }
     }
 }
 
@@ -205,8 +203,11 @@ fn int<T: type(Int)>(x: &T, out: &mut Formatter, spec: &FormatSpec): void?WriteE
     out.number(spec, negative, if spec.alternate { prefix } else { "" }, shown.len(), |out| out.write_str(shown))
 }
 
-/// Digits and signs, as text
-pub(package) fn ascii(bytes: &[u8]): &str { unsafe { str::from_utf8_unchecked(bytes) } }
+/// Digits, as text. Every byte is one that the caller made from a digit.
+pub(package) fn ascii(bytes: &[u8]): &str {
+    // SAFETY: a digit is ASCII, which is valid UTF-8.
+    unsafe { str::from_utf8_unchecked(bytes) }
+}
 
 impl Format for f32 {
     fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError {
@@ -358,7 +359,7 @@ impl<T: type(Debug)> Debug for Option(T) {
 impl<T: type(Debug), E: type(Debug)> Debug for Result(T, E) {
     fn debug(x: &Self, out: &mut Formatter): void?WriteError {
         match x {
-            .{ ok: v } => try part("Result { ok: ", v, out),
+            v! => try part("Result { ok: ", v, out),
             .{ err: e } => try part("Result { err: ", e, out),
         }
         out.write_str(" }")
@@ -383,6 +384,9 @@ impl Debug for Ordering {
 }
 impl Debug for Align {
     fn debug(x: &Self, out: &mut Formatter): void?WriteError { variant("Align", @tagname(x), out) }
+}
+impl Debug for LayoutError {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { variant("LayoutError", @tagname(x), out) }
 }
 impl Debug for FormatKind {
     fn debug(x: &Self, out: &mut Formatter): void?WriteError { variant("FormatKind", @tagname(x), out) }

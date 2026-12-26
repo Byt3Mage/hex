@@ -117,7 +117,7 @@ enum Operand {
 }
 
 impl Checker<'_> {
-    pub fn binary(&mut self, expr: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId, want: Want, span: Span) -> Node {
+    pub fn binary(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, want: Want, span: Span) -> Node {
         match op {
             BinOp::And | BinOp::Or => {
                 let ty = self.bool();
@@ -125,13 +125,10 @@ impl Checker<'_> {
                 let rhs = self.expr(rhs, Want::To(ty));
                 self.node(Kind::Binary { op, lhs, rhs }, ty, span)
             }
-            BinOp::Eq | BinOp::Ne if self.compares_types(lhs) || self.compares_types(rhs) => {
-                let kind = match self.in_comptime {
-                    true => BodyErrorKind::NotYet { what: self.source(self.span(expr)) },
-                    false => BodyErrorKind::TypeAtRunTime,
-                };
-                self.fail(span, kind)
-            }
+            BinOp::Eq | BinOp::Ne if self.compares_types(lhs) || self.compares_types(rhs) => match self.in_comptime {
+                true => self.same_type(lhs, rhs, op == BinOp::Ne, span),
+                false => self.fail(span, BodyErrorKind::TypeAtRunTime),
+            },
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => self.compare(op, lhs, rhs, span),
             BinOp::Concat => self.concat(lhs, rhs, want, span),
             _ => self.arithmetic(op, lhs, rhs, span),

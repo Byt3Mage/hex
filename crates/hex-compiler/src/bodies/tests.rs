@@ -24,7 +24,7 @@ use crate::{
 /// What the tests use beside `core`, as `base` has it. It is added to the root of
 /// `core`, so that every test sees it.
 const MORE: &str = r#"
-pub struct List(T: type) { data: *mut T, room: usize, used: usize }
+pub struct List(T: type(Sized)) { data: *mut T, room: usize, used: usize }
 impl<T> List(T) {
     pub fn new(): List(T) { List { data: ptr::dangling(), room: 0, used: 0 } }
     pub fn push(v: &mut List(T), x: T) {
@@ -56,7 +56,7 @@ impl<T> List(T) {
         v.room = room;
     }
 }
-impl<T> Drop for List(T) {
+impl<T: type(Sized)> Drop for List(T) {
     fn drop(x: &mut List(T)) {
         for i in 0..x.used {
             unsafe { discard(ptr::read(ptr::offset(x.data, i as isize))); }
@@ -402,7 +402,7 @@ fn read(): i32?String { .{ err: String::new() } }
 fn both(): i32?Bad { errdefer |r| { s: &(i32?Bad) = r; } b := read() catch |s| return .{ err: .{ parse: s } }; b + try eval(&.{ num: b }) }
 
 //# sorting and grids
-fn swap<T>(a: &mut T, b: &mut T) { t := @replace(a, @replace(b, loop {})); }
+fn swap<T: type(Sized)>(a: &mut T, b: &mut T) { t := @replace(a, @replace(b, loop {})); }
 fn bubble<T: type(Ord, Copy)>(xs: &mut [T]) {
     mut done := false;
     while not done {
@@ -2210,6 +2210,121 @@ fn generic_bodies() {
     );
 }
 
+// rule: 5.2.15, 5.2.16
+#[test]
+fn which_types_have_a_size() {
+    let held = |part: &str, at: &str| {
+        format!(
+            "a value of `{part}` is held here, and it may have no fixed size; ask for one with `type(Sized)` ({at})"
+        )
+    };
+    let none = |ty: &str, at: &str| format!("`{ty}` does not implement `Sized` ({at})");
+    let needs = |owner: &str, param: &str, ty: &str, at: &str| {
+        format!("`{owner}` needs the size of its `{param}`, and `{ty}` has none ({at})")
+    };
+    let value = |ty: &str, at: &str| format!("`{ty}` has no fixed size, so it cannot be a value; borrow it ({at})");
+    let cases: &[(&str, Vec<String>)] = &[
+        // A value in the signature, a field, or a bound says so.
+        ("fn f<T>(x: T): ?T { y: ?T = x; y }", vec![]),
+        ("fn f<T>(x: &[T]) { y: ?T = .none; }", vec![]),
+        (
+            "struct S(T: type) { p: *T, q: ?T } fn f<T>(x: &S(T)) { y: ?T = .none; }",
+            vec![],
+        ),
+        (
+            "struct S(T: type(Sized)) { p: *T } fn f<T>(x: &S(T)) { @sizeof(T); }",
+            vec![],
+        ),
+        (
+            "struct S(T: type(Sized)) { p: *T } impl<T> S(T) { fn f() { @sizeof(T); } }",
+            vec![],
+        ),
+        (
+            "fn f<A, B, F: type(fn(A): B)>(f: &F) { a: ?A = .none; b: ?B = .none; }",
+            vec![],
+        ),
+        ("fn f<T, I: type(Iterator(Item = T))>(i: &I) { x: ?T = .none; }", vec![]),
+        ("fn f<I: type(Iterator)>(i: &I) { x: ?I::Item = .none; }", vec![]),
+        ("fn f<T: type(Clone)>(x: &T) { y := x.clone(); }", vec![]),
+        (
+            "const Two(T: type): type = struct { T, T }; fn f<T>(x: *Two(T)) { y: ?T = .none; }",
+            vec![],
+        ),
+        (
+            "trait Make { fn make(): Self; } fn f<T: type(Make)>() { x := T::make(); }",
+            vec![],
+        ),
+        // Nothing does.
+        ("fn f<T>(x: &T) { @sizeof(T); }", vec![none("T", "@sizeof(T)")]),
+        ("fn f<T>(x: &T) { y := loop {} as T; }", vec![held("T", "y")]),
+        (
+            "fn f<T>(x: *T) { y := unsafe { core::ptr::read(x) }; }",
+            vec![held("T", "y")],
+        ),
+        (
+            "fn f<T: type(Ord)>(x: &T) { y := core::ptr::slice(x, 1); }",
+            vec![held("T", "y")],
+        ),
+        (
+            "fn f<T: type(Index(i32))>(x: &T) { @sizeof(T::Output); }",
+            vec![none("T::Output", "@sizeof(T::Output)")],
+        ),
+        // What has none is behind a pointer.
+        (
+            "fn f<T>(x: &T): usize { @sizeof(&T) } fn g() { f<str>(\"a\"); f(&[1][..]); }",
+            vec![],
+        ),
+        ("fn f() { @sizeof(str); }", vec![none("str", "@sizeof(str)")]),
+        (
+            "fn f() { _ := Layout::array<[u8]>(1); }",
+            vec![none("[u8]", "Layout::array<[u8]>(1)")],
+        ),
+        (
+            "fn f(p: *str) { unsafe { core::ptr::offset(p, 1); } }",
+            vec![none("str", "core::ptr::offset(p, 1)")],
+        ),
+        (
+            "fn f(p: *str) { x := unsafe { core::ptr::read(p) }; }",
+            vec![
+                value("str", "x"),
+                needs("read", "T", "str", "core::ptr::read(p)"),
+                value("str", "core::ptr::read(p)"),
+            ],
+        ),
+        (
+            "fn f<T>(p: *T): ?T { .none } fn g(p: *str) { f(p); }",
+            vec![value("str", "f(p)")],
+        ),
+        (
+            "fn f<T>(p: *T, q: fn(T): i32) {} fn g(p: *str) { f(p, loop {}); }",
+            vec![value("str", "loop {}")],
+        ),
+        (
+            "struct S(T: type) { p: *T } impl<T> S(T) { fn n(): ?T { .none } } fn g() { x := S(str)::n; }",
+            vec![needs("n", "T", "str", "S(str)::n")],
+        ),
+        (
+            "trait Two { fn two(x: &Self) {} fn both(x: Self) {} } impl Two for str {}
+            fn f(x: &str) { x.two(); y := str::both; }",
+            vec![needs("both", "Self", "str", "str::both")],
+        ),
+    ];
+    let mut wrong = String::new();
+    for (text, errors) in cases {
+        let mut p = file(text);
+        let app = p.app;
+        let found = p.errors(app);
+        if found != *errors {
+            wrong.push_str(&format!(
+                "{text}\n  is\n    {}\n  not\n    {}\n",
+                found.join("\n    "),
+                errors.join("\n    ")
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
 // rule: 8.7.1, 8.7.2, 8.7.3
 #[test]
 fn opaque_results() {
@@ -2315,7 +2430,6 @@ fn constants() {
                 &[
                     "`i32` is not a value (i32)",
                     "`type(Copy)` is not a value (type(Copy))",
-                    "`comptime if` is not supported yet (comptime if true {})",
                     "`return` outside of a function (return)",
                 ],
             ),
@@ -2914,6 +3028,232 @@ fn mistakes_are_reported_once() {
             (
                 "fn f(x: Missing) { x.y; x.z(); x + 1; for a in x {} match x { .red => {} } }",
                 &["cannot find `Missing` in this scope (Missing)"],
+            ),
+        ],
+    );
+}
+
+// rule: 7.2.5, 7.2.7, 7.3.1, 7.5.3, 7.5.6, 7.7.24, 9.4.2
+#[test]
+fn what_is_decided_at_compile_time() {
+    let with = "
+        struct Two { a: i32 }
+        fn same<T: type(Reflect)>(x: &T): bool { comptime (T == i32) }
+    ";
+    each(
+        with,
+        &[
+            // What is not taken is not checked.
+            ("fn f(): i32 { comptime if 1 == 1 { 1 } else { same() } }", &[]),
+            ("fn f(): i32 { comptime if 1 == 2 { same() } else if true { 1 } else { \"a\" } }", &[]),
+            ("fn f() { x: i32 = comptime if 1 == 2 { 1 }; }", &["expected `i32`, and this is `void` (comptime if 1 == 2 { 1 })"]),
+            ("fn f() { comptime if false { x := .none; |y| y; } }", &[]),
+            ("fn f() { comptime if true { x := .none; } }", &["`.none` needs a union as the expected type (.none)"]),
+            (
+                "fn f(): i32 { comptime match 2 { 1 => \"a\", n if n > 1 => n, _ => \"b\" } }",
+                &[],
+            ),
+            ("fn f(): bool { comptime if (Two is type(Copy)) or (Two == i32) { 1 } else { Two != i32 } }", &["types are compared only in code that runs at compile time (Two != i32)"]),
+            // What decides.
+            (
+                "fn f(x: i32) { comptime if x == 1 {} }",
+                &["`x` is a run-time value, and a `comptime` expression is computed before the program runs (x)"],
+            ),
+            ("fn f() { comptime if 1 {} }", &["expected `bool`, and this is `<integer>` (1)"]),
+            (
+                "fn f(x: ?i32) { comptime if v! := x {} }",
+                &["a `comptime if` has one condition, a `bool`, and binds nothing; `comptime match` takes a value apart (comptime if v! := x {})"],
+            ),
+            ("fn f() { comptime if 1 / 0 == 1 {} }", &["division by zero (1 / 0)"]),
+            ("fn f() { comptime match 3 { 1 => {} } }", &["the `match` does not cover `-2147483648..=0` (3)"]),
+            (
+                "fn f() { comptime match 3 { mut x => {} } }",
+                &["a name in a `comptime match` stands for a value computed at compile time, so it cannot be `mut` (x)"],
+            ),
+            ("fn f() { comptime match 3 { x => { x = 4; } } }", &["a constant cannot be changed (x)"]),
+            (
+                "fn f(): i32 { comptime if f() == 1 { 1 } else { 2 } }",
+                &["`f` depends on itself (f)"],
+            ),
+            // What looks at a parameter needs `Reflect`.
+            ("fn f<T>(x: T) { comptime if T == i32 {} }", &["`T` does not implement `Reflect` (T)"]),
+            ("fn f<T>(x: T) { comptime if i32 is type(Add(T)) {} }", &["`T` does not implement `Reflect` (type(Add(T)))"]),
+            ("fn f<T>(x: &T) { comptime if ?&T is type(Copy) {} }", &["`?&T` does not implement `Reflect` (?&T)"]),
+            (
+                "fn f<T: type(Reflect)>(x: T) { comptime if T is type('static) {} }",
+                &["no origin is known at compile time, so nothing can ask for one (type('static))"],
+            ),
+            // Nothing is said of a branch until it is taken, and then of each.
+            ("fn f<T: type(Reflect)>(x: T): i32 { comptime if T == i32 { x } else { 1 } }", &[]),
+            (
+                "fn f<T: type(Reflect)>(x: T): i32 { comptime if T == i32 { x } else { \"a\" } } fn g() { f(1); f(true); f('a'); }",
+                &[
+                    "expected `i32`, and this is `&str` (\"a\")",
+                    "this is for `app::f(bool)`, which is used here (f(true))",
+                ],
+            ),
+            (
+                "fn f<T>(x: T): i32 { y: i32 = \"a\"; comptime if @sizeof(T) == 4 { 1 } else { 2 } } fn g() { f(1); }",
+                &["expected `i32`, and this is `&str` (\"a\")"],
+            ),
+            (
+                "fn f<N: i32>(): i32 { comptime if 1 / N == 1 { 1 } else { 2 } } fn g() { f<0>(); }",
+                &["division by zero (1 / N)", "this is for `app::f(0)`, which is used here (f<0>())"],
+            ),
+            // Its type is what is expected of it.
+            (
+                "fn f<T: type(Reflect)>(x: T) { y := comptime if T == i32 { 1 } else { 'a' }; } fn g() { f(true); }",
+                &[
+                    "this gives a `char` here, and may give another type for other arguments, so its type must be \
+                     known from around it; write the type where the value goes (comptime if T == i32 { 1 } else { 'a' })",
+                    "this is for `app::f(bool)`, which is used here (f(true))",
+                ],
+            ),
+            // `@error`
+            ("fn f() { @error(\"no\"); }", &["no (@error(\"no\"))"]),
+            ("fn f() { comptime if false { @error(\"no\"); } }", &[]),
+            (
+                "fn f<T: type(Reflect)>(x: T) { comptime if T != i32 { @error(@typename(T)); } } fn g() { f(1); f(true); }",
+                &["bool (@error(@typename(T)))", "this is for `app::f(bool)`, which is used here (f(true))"],
+            ),
+            (
+                "fn f<T: type(Reflect)>(x: T) { @error(@typename(T)); }",
+                &["this message depends on a parameter of the declaration it is in, and the call is reached for every \
+                   one; put it in a `comptime if` (@typename(T))"],
+            ),
+            // A closure is what its branch makes it.
+            (
+                "fn call<F: type(fn(): i32)>(f: F): i32 { f() }
+                 fn f<T: type(Reflect)>(x: T): i32 { call(|| { comptime if T == i32 { y := x; 1 } else { y := x; 2 } }) }
+                 fn g() { f(1); f(@alloc(1)); }",
+                &[
+                    "`<closure>` does not implement `Call(struct {  })` (call(|| { comptime if T == i32 { y := x; 1 } \
+                     else { y := x; 2 } }))",
+                    "this is for `app::f(*own i32)`, which is used here (f(@alloc(1)))",
+                ],
+            ),
+            // A method that only a vtable names, a drop, and a function value
+            (
+                "trait Speak { fn speak(x: &Self); }
+                 impl<T: type(Reflect)> Speak for ?T { fn speak(x: &Self) { comptime if T == bool { @error(\"no\"); } } }
+                 fn f(x: ?i32, y: ?bool) { a: &any(Speak) = &x; b: &any(Speak) = &y; }",
+                &[
+                    "no (@error(\"no\"))",
+                    "this is for `<impl Speak for ?T>::speak(bool)`, which is used here (&y)",
+                ],
+            ),
+            (
+                "struct D(T: type(Reflect)) { x: T }
+                 impl<T: type(Reflect)> Drop for D(T) { fn drop(x: &mut Self) { comptime if T == bool { @error(\"no\"); } } }
+                 fn f(x: D(i32), y: D(bool)) {}",
+                &["no (@error(\"no\"))", "this is for `<impl Drop for D(T)>::drop(bool)`, which is used here (})"],
+            ),
+            (
+                "fn f<T: type(Reflect)>() { comptime if T == bool { @error(\"no\"); } } fn g() { x: fn() = f<bool>; }",
+                &["no (@error(\"no\"))", "this is for `app::f(bool)`, which is used here (f<bool>)"],
+            ),
+        ],
+    );
+}
+
+// rule: 10.15.2, 10.15.4
+#[test]
+fn borrows_in_what_is_decided_for_each_argument() {
+    let hidden = "nothing is known here of how long a borrow in a type argument lasts, and this one goes to";
+    let twice = format!("{hidden} where such a borrow is expected (}})");
+    let lasting = format!("{hidden} what must last for the whole program (}})");
+    each(
+        "",
+        &[
+            (
+                "fn f<T: type(Reflect)>(x: T): T { comptime if T == struct { &i32, &i32 } { mut v := x; v.0 = v.1; v } else { x } }
+                 fn g(a: i32, b: i32) { f(.{ &a, &b }); }",
+                &[&twice, "this is for `app::f(struct { &i32, &i32 })`, which is used here (f(.{ &a, &b }))"],
+            ),
+            (
+                "fn f<T: type(Reflect)>(x: T): &'static i32 { comptime if T == &i32 { x } else { &3 } } fn g(a: i32) { f(&a); }",
+                &[&lasting, "this is for `app::f(&i32)`, which is used here (f(&a))"],
+            ),
+            (
+                "fn f<T: type(Reflect, 'static)>(x: T): &'static i32 { comptime if T == &i32 { x } else { &3 } } fn g() { f(&5); }",
+                &[],
+            ),
+            // What is moved depends on what it is.
+            (
+                "fn f<T: type(Reflect)>(x: T): T { y := x; comptime if T == i32 { x } else { x } } fn g() { f(1); f(@alloc(1)); }",
+                &["`x` was moved on line 2 (x)", "this is for `app::f(*own i32)`, which is used here (f(@alloc(1)))"],
+            ),
+        ],
+    );
+}
+
+// rule: 10.15.2
+#[test]
+fn bounds_hold_in_what_is_decided_for_each_argument() {
+    let with = "
+        trait Take(T: type) { fn take(x: &mut Self, v: T); }
+        struct Bag('o) { last: &'o i32 }
+        impl<'o> Take(&'o i32) for Bag('o) { fn take(b: &mut Self, v: &'o i32) { b.last = v; } }
+    ";
+    let leaves = "`n` does not live long enough: this borrow of it goes to what lasts longer (&n)";
+    each(
+        with,
+        &[
+            (
+                "fn f<'a, T: type(Reflect, Take(&'a i32))>(t: &mut T, v: &'a i32) { t.take(v); comptime if T == i32 {} else { t.take(v); } }
+                 fn g(a: i32, b: i32) { mut bag := Bag { last: &a }; f(&mut bag, &b); }",
+                &[],
+            ),
+            (
+                "fn f<'a, T: type(Reflect, Take(&'a i32))>(t: &mut T) { n := 3; t.take(&n); comptime if T == i32 {} }
+                 fn g(a: i32) { mut bag := Bag { last: &a }; f(&mut bag); }",
+                &[leaves, "this is for `app::f(Bag)`, which is used here (f(&mut bag))"],
+            ),
+            (
+                "fn f<'a, F: type(Reflect, mut fn(&'a i32))>(mut f: F, v: &'a i32) { f(v); comptime if F == i32 {} else { f(v); } }
+                 fn g(a: i32, b: i32) { mut kept: &i32 = &a; f(|x| { kept = x; }, &b); }",
+                &[],
+            ),
+            (
+                "fn f<'a, F: type(Reflect, mut fn(&'a i32))>(mut f: F, v: &'a i32) { n := 3; f(&n); comptime if F == i32 {} }
+                 fn g(a: i32, b: i32) { mut kept: &i32 = &a; f(|x| { kept = x; }, &b); }",
+                &[
+                    leaves,
+                    "this is for `app::f(<closure>)`, which is used here (f(|x| { kept = x; }, &b))",
+                ],
+            ),
+            (
+                "fn f<F: type(Reflect, fn(&i32): &i32)>(f: F, v: &i32): &'v i32 { n := 3; f(&n); comptime if F == i32 { v } else { f(v) } }
+                 fn g(a: i32) { f(|x| x, &a); }",
+                &[],
+            ),
+        ],
+    );
+}
+
+// rule: 12.5.6
+#[test]
+fn generic_code_without_an_end() {
+    let endless = |what: &str, at: &str| {
+        format!(
+            "`{what}` leads to itself with ever larger arguments: more than 512 times, or in types more than 64 deeper \
+             than here ({at})"
+        )
+    };
+    each(
+        "",
+        &[
+            (
+                "fn f<T>(x: &T) { f(&x); } fn g() { f(&1); }",
+                &[&endless("app::f(i32)", "f(&1)")],
+            ),
+            (
+                "fn f<N: i32>(): i32 { comptime if N == 1 { 1 } else { f<(N + 1)>() } } fn g() { f<-300>(); f<2>(); }",
+                &[&endless("app::f(2)", "f<2>()")],
+            ),
+            (
+                "fn f<N: i32>(): i32 { comptime if N == 500 { 1 } else { f<(N + 1)>() } } fn g() { f<0>(); }",
+                &[],
             ),
         ],
     );

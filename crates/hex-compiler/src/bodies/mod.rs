@@ -17,22 +17,28 @@
 //!    each closure captures (`captures`), whether each `match` covers every
 //!    value (`matches`), and those of `finish`.
 //!
+//! A value that is needed while a body is checked, as the condition of a `comptime
+//! if` is, goes through all of this by itself, and is then lowered and run
+//! (`comptime`). A body in which such a value depends on the parameters is checked
+//! again for each set of arguments (`instance`).
+//!
 //! # Not here
 //!
 //! Which places are assigned, moved, borrowed, and dropped where, the fields
 //! that a field list leaves out among them (spec 10.12.4), depends on the order
-//! things run in, so it is checked on the lowered form. What runs at compile time waits for the interpreter, and is
-//! an error until then (`BodyErrorKind::NotYet`).
+//! things run in, so it is checked on the lowered form.
 
 mod builtins;
 mod calls;
 mod captures;
 mod coerce;
+mod comptime;
 mod errors;
 mod exprs;
 mod finish;
 mod goals;
 mod infer;
+mod instance;
 mod lookup;
 mod matches;
 mod ops;
@@ -52,6 +58,7 @@ use hex_syntax::{
     span::Span,
 };
 
+pub(crate) use comptime::{branch_of, taken};
 pub use errors::{BodyErrorKind, BodyWarningKind};
 
 use self::{
@@ -168,6 +175,14 @@ struct Checker<'a> {
     in_unsafe: bool,
     /// In a `comptime` expression, whose value may be a type.
     in_comptime: bool,
+    /// The names that stand for values computed at compile time.
+    values: HashMap<LocalId, FnRef>,
+    /// The parts of the source that are not checked, as a branch that is not taken.
+    skipped: Vec<Span>,
+    /// What is checked, when that is not the whole body.
+    only_within: Option<Span>,
+    /// What closures capture for more than their bodies tell, by index.
+    captured: HashMap<usize, Vec<tree::Capture>>,
     /// Whether the last lookup found something it cannot see.
     hidden: bool,
     /// The type that starts a path, when it is written with origins.
@@ -182,6 +197,12 @@ struct Checker<'a> {
 /// What is checked once every type is known.
 #[derive(Default)]
 struct After {
+    /// Types that hold only what has a size, and whether that is so of the type itself.
+    sized: HashSet<(TyId, bool)>,
+    /// The functions whose arguments were looked at for their sizes.
+    sized_calls: HashSet<FnRef>,
+    /// The parameters that were reported to have no size.
+    unsized_params: HashSet<TyId>,
     /// Each literal number, with its value as written.
     numbers: Vec<(Node, Number)>,
     /// The operand's node is in the cast.
@@ -289,6 +310,7 @@ pub(crate) fn empty(db: &mut Db, def: DefId) -> Body {
         pats: Vec::new(),
         root: None,
         closures: Vec::new(),
+        varying: Vec::new(),
         overloaded: HashSet::default(),
         opaques: Vec::new(),
         diagnostics: Vec::new(),
@@ -296,59 +318,13 @@ pub(crate) fn empty(db: &mut Db, def: DefId) -> Body {
 }
 
 pub(crate) fn body(db: &mut Db, def: DefId) -> Body {
-    let data = *db.def(def);
-    let mut empty = empty(db, def);
-    if !has_body(db, def) {
-        return empty;
+    if db.made(def).is_some() {
+        return instance::body(db, def);
     }
-    let parsed = db.file_ast(data.file);
-    let res = db.resolution(def);
-    let outcomes = Outcomes::of(db);
-    let unknown = empty.ret;
-    empty.locals = res
-        .locals
-        .iter()
-        .map(|local| Local {
-            name: local.name,
-            ty: unknown,
-            declared: None,
-            mutable: local.mutable,
-            late: false,
-        })
-        .collect();
-    let mut checker = Checker {
-        db,
-        def,
-        env: Some(def),
-        module: data.module,
-        file: data.file,
-        parsed,
-        res,
-        outcomes,
-        body: empty,
-        table: Table::default(),
-        inside: Inside::default(),
-        goals: Vec::new(),
-        parked: HashMap::default(),
-        guessed: Vec::new(),
-        woken: 0,
-        probing: false,
-        depth: 0,
-        deferred: Vec::new(),
-        around: Vec::new(),
-        loops: HashMap::default(),
-        closure_around: HashMap::default(),
-        in_closure: None,
-        bound: Vec::new(),
-        scopes: Vec::new(),
-        in_unsafe: false,
-        in_comptime: false,
-        hidden: false,
-        written: None,
-        is_value: None,
-        at: Span::default(),
-        after: After::default(),
-    };
+    if !has_body(db, def) {
+        return empty(db, def);
+    }
+    let mut checker = Checker::new(db, def);
     let around = checker.db.solver.enter_body(Some(def));
     for index in 0..checker.body.locals.len() {
         checker.body.locals[index].ty = checker.fresh();
@@ -362,10 +338,70 @@ pub(crate) fn body(db: &mut Db, def: DefId) -> Body {
     checker.finish();
     let Checker { db, body, .. } = checker;
     db.solver.enter_body(around);
+    db.varies |= !body.varying.is_empty();
     body
 }
 
 impl Checker<'_> {
+    /// A checker for the body of `def`, of which nothing is checked yet.
+    fn new(db: &mut Db, def: DefId) -> Checker<'_> {
+        let data = *db.def(def);
+        let parsed = db.file_ast(data.file);
+        let res = db.resolution(def);
+        let outcomes = Outcomes::of(db);
+        let env = Some(db.env_of(def));
+        let mut empty = empty(db, def);
+        let unknown = empty.ret;
+        empty.locals = res
+            .locals
+            .iter()
+            .map(|local| Local {
+                name: local.name,
+                ty: unknown,
+                declared: None,
+                mutable: local.mutable,
+                late: false,
+            })
+            .collect();
+        Checker {
+            db,
+            def,
+            env,
+            values: HashMap::default(),
+            skipped: Vec::new(),
+            only_within: None,
+            captured: HashMap::default(),
+            module: data.module,
+            file: data.file,
+            parsed,
+            res,
+            outcomes,
+            body: empty,
+            table: Table::default(),
+            inside: Inside::default(),
+            goals: Vec::new(),
+            parked: HashMap::default(),
+            guessed: Vec::new(),
+            woken: 0,
+            probing: false,
+            depth: 0,
+            deferred: Vec::new(),
+            around: Vec::new(),
+            loops: HashMap::default(),
+            closure_around: HashMap::default(),
+            in_closure: None,
+            bound: Vec::new(),
+            scopes: Vec::new(),
+            in_unsafe: false,
+            in_comptime: false,
+            hidden: false,
+            written: None,
+            is_value: None,
+            at: Span::default(),
+            after: After::default(),
+        }
+    }
+
     fn function(&mut self, decl: &FnDecl) {
         let signature = self.db.signature(self.def);
         let parsed = self.parsed.clone();

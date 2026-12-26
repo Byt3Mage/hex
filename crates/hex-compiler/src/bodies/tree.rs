@@ -20,7 +20,7 @@ use hex_syntax::{
 
 use crate::{
     diagnostics::Diagnostic,
-    resolve::{DefId, LocalId},
+    resolve::{DefId, LocalId, ScopeId},
     types::{
         closures::CallKind,
         ty::{Arg, ClosureId, GenericId, TyId, ValueId},
@@ -53,6 +53,9 @@ pub struct Body {
     /// body.
     pub root: Option<Node>,
     pub closures: Vec<ClosureBody>,
+    /// What is decided for each set of arguments. A body with any is only the start
+    /// of its instances, and is not lowered itself.
+    pub varying: Vec<Varying>,
     /// The calls of `deref` and `index` that a place stands for, which are made
     /// when the place is found (spec 9.1.2). Each is the pointer of a `Deref`,
     /// and its first argument is a `Borrow`.
@@ -351,6 +354,15 @@ pub enum Kind {
     Closure(u32),
     /// An expression that runs at compile time.
     Comptime(Node),
+    /// The `comptime if` or `comptime match` of this index in `Body::varying`.
+    Varying(u32),
+    /// Whether two types are the same.
+    SameType(TyId, TyId),
+    /// Whether the type implements what is in `bounds`, a `type(...)`.
+    Satisfies {
+        ty: TyId,
+        bounds: TyId,
+    },
     /// The assembly block `stmt`, with the value or the place that each entry
     /// of its list binds, by the index of the entry.
     Asm {
@@ -436,11 +448,45 @@ pub enum PatKind {
 pub struct ClosureBody {
     pub id: ClosureId,
     pub expr: ExprId,
+    /// The closure whose body it is in, if any.
+    pub around: Option<ExprId>,
     pub moves: bool,
     pub params: Vec<PatNode>,
     /// `None` when its body has an error that kept it from being checked.
     pub body: Option<Node>,
     pub captures: Vec<Capture>,
+}
+
+/// A `comptime if` or a `comptime match` whose branch depends on the arguments for
+/// the parameters of the body, with what is around it.
+#[derive(Clone, Debug)]
+pub struct Varying {
+    /// Its node, whose type is that of the branch.
+    pub node: Node,
+    /// The `comptime` expression.
+    pub expr: ExprId,
+    /// Whether a type is expected of it. It is `void` otherwise.
+    pub is_expected: bool,
+    pub deciding: Deciding,
+    /// The names that stand for computed values.
+    pub values: Vec<(LocalId, FnRef)>,
+    pub scopes: Vec<ScopeId>,
+    pub in_unsafe: bool,
+    pub in_closure: Option<ExprId>,
+    /// What a `return` in it gives: `None` where there is nothing to return from,
+    /// and `Some(None)` in a deferred statement.
+    pub around: Option<Option<TyId>>,
+    /// The loops that it may leave.
+    pub loops: Vec<ExprId>,
+}
+
+/// What a `Varying` is decided by.
+#[derive(Clone, Copy, Debug)]
+pub struct Deciding {
+    /// The condition, or the number of the arm that matches.
+    pub by: FnRef,
+    /// The value that is matched.
+    pub matched: Option<FnRef>,
 }
 
 /// A step from a place to one in it.
@@ -548,6 +594,9 @@ impl Kind {
             | Kind::Fn(_)
             | Kind::Continue { .. }
             | Kind::Failure(_)
+            | Kind::Varying(_)
+            | Kind::SameType(..)
+            | Kind::Satisfies { .. }
             | Kind::Closure(_) => {}
             Kind::Struct(fields) | Kind::Asm { binds: fields, .. } => fields.iter().for_each(|&(_, node)| f(node)),
             Kind::Update { fields, rest } => {

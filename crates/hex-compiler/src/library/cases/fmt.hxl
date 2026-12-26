@@ -64,7 +64,7 @@ fn descriptions() {
     same(@fmt("{.{ 1, true }:?} {nothing:?} {0..4:?} {..=4:?} {..:?} {1.cmp(&2):?}"), ".{ 1, true } {} Range { start: 0, end: 4 } RangeToInclusive { end: 4 } RangeFull {} Ordering::less");
     p := @raw(a);
     b := @alloc(5 as u8);
-    same(@fmt("{&&a[0]:?} {p:?} {b:?} [{o:>3?}] {@layout(u32):?}"), "1 <raw> 5 [  4] Layout { size: 4, align: 4 }");
+    same(@fmt("{&&a[0]:?} {p:?} {b:?} [{o:>3?}] {@layout(u32):?} {Layout::new(0, 1):?}"), "1 <raw> 5 [  4] Layout { size: 4, align: 4 } Result { err: LayoutError::empty }");
 }
 
 fn all(): i32 {

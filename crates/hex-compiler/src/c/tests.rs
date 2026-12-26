@@ -309,3 +309,31 @@ fn static_data() {
         ",
     );
 }
+
+// rule: 7.2.5, 7.5.3
+#[test]
+fn instances_of_a_body_that_is_decided_for_each_argument() {
+    is_right(
+        "
+        struct Held(T: type(Reflect)) { x: T, count: *mut i32 }
+        impl<T: type(Reflect)> Drop for Held(T) {
+            fn drop(h: &mut Self) { comptime if T == bool { unsafe { *h.count += 10; } } else { unsafe { *h.count += 1; } } }
+        }
+        trait Size { fn size(x: &Self): usize; }
+        impl<T: type(Reflect)> Size for ?T { fn size(x: &Self): usize { comptime if T == i32 { 100 } else { @sizeof(T) } } }
+        fn sizes(a: &any(Size), b: &any(Size)): usize { a.size() + b.size() }
+        fn pick<T: type(Reflect)>(x: T): fn(i32): i32 { comptime if T == i32 { |n| n + 1 } else { |n| n * 5 } }
+        fn hold<T: type(Reflect)>(x: T): some(fn(): i32) { move || comptime if T == *own i32 { *x } else { 2 } }
+        pub fn main(): i32 {
+            a: ?i32 = 1; b: ?u16 = .none;
+            if sizes(&a, &b) != 102 { return 1; }
+            if (pick(1)(4) != 5) or (pick(true)(4) != 20) { return 2; }
+            mut count: i32 = 0;
+            { x := Held { x: true, count: &mut count }; y := Held { x: @alloc(1), count: &mut count }; z := x; }
+            if count != 11 { return 4; }
+            if (hold(@alloc(7))() != 7) or (hold('a')() != 2) { return 3; }
+            0
+        }
+        ",
+    );
+}

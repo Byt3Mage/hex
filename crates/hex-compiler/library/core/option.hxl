@@ -53,7 +53,7 @@ impl<T: type(Copy), E: type(Copy)> Copy for Result(T, E) {}
 impl<T: type(Clone), E: type(Clone)> Clone for Result(T, E) {
     fn clone(x: &Self): Self {
         match x {
-            .{ ok: v } => .{ ok: T::clone(v) },
+            v! => T::clone(v),
             .{ err: e } => .{ err: E::clone(e) },
         }
     }
@@ -62,7 +62,7 @@ impl<T: type(Clone), E: type(Clone)> Clone for Result(T, E) {
 impl<T: type(Eq), E: type(Eq)> Eq for Result(T, E) {
     fn eq(a: &Self, b: &Self): bool {
         match .{ a, b } {
-            .{ .{ ok: x }, .{ ok: y } } => *x == *y,
+            .{ x!, y! } => *x == *y,
             .{ .{ err: x }, .{ err: y } } => *x == *y,
             _ => false,
         }
@@ -73,9 +73,9 @@ impl<T: type(Eq), E: type(Eq)> Eq for Result(T, E) {
 impl<T: type(Ord), E: type(Ord)> Ord for Result(T, E) {
     fn cmp(a: &Self, b: &Self): Ordering {
         match .{ a, b } {
-            .{ .{ ok: x }, .{ ok: y } } => T::cmp(x, y),
+            .{ x!, y! } => T::cmp(x, y),
             .{ .{ err: x }, .{ err: y } } => E::cmp(x, y),
-            .{ .{ ok: _ }, _ } => .less,
+            .{ _!, _ } => .less,
             _ => .greater,
         }
     }
@@ -84,7 +84,7 @@ impl<T: type(Ord), E: type(Ord)> Ord for Result(T, E) {
 impl<T: type(Hash), E: type(Hash)> Hash for Result(T, E) {
     fn hash<H: type(Hasher)>(x: &Self, h: &mut H) {
         match x {
-            .{ ok: v } => { h.write(0); T::hash(v, h); }
+            v! => { h.write(0); T::hash(v, h); }
             .{ err: e } => { h.write(1); E::hash(e, h); }
         }
     }

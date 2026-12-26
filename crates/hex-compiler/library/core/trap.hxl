@@ -11,13 +11,24 @@ pub struct TrapInfo('i) {
     pub column: u32,
 }
 
-// For a library that finds what a check of the language would.
+// For a library that finds what a check of the language would. Each always traps.
 
-/// Code 1: a number past the range of its type.
+/// # Traps
+///
+/// With code 1: a number is past the range of its type.
 #[intrinsic(overflow)] pub fn overflow(): never;
-/// Code 3: an index or a length out of range.
+
+/// # Traps
+///
+/// With code 3: an index or a length is out of range.
 #[intrinsic(out_of_bounds)] pub fn out_of_bounds(): never;
-/// Code 4: a text cut inside a character.
+
+/// # Traps
+///
+/// With code 4: a text is cut inside a character.
 #[intrinsic(char_boundary)] pub fn char_boundary(): never;
-/// Code 5: no memory left.
+
+/// # Traps
+///
+/// With code 5: there is no memory.
 #[intrinsic(out_of_memory)] pub fn out_of_memory(): never;

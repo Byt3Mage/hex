@@ -15,6 +15,7 @@ use hex_syntax::{
 use super::{
     Around, BodyErrorKind, Checker, Deferred, DeferredKind, Loop, Number, Unsafe, Want, bare_name,
     coerce::Join,
+    comptime::within,
     goals::GoalKind,
     lookup::Item,
     places::{DEREFS, Part, Shape},
@@ -108,14 +109,9 @@ impl Checker<'_> {
                 }
                 self.borrow_written(place, mutable, span)
             }
-            ExprKind::Binary { op, lhs, rhs } => self.binary(expr, op, lhs, rhs, want, span),
-            ExprKind::Is { .. } => {
-                let kind = match self.in_comptime {
-                    true => BodyErrorKind::NotYet { what: self.source(span) },
-                    false => BodyErrorKind::TypeAtRunTime,
-                };
-                self.fail(span, kind)
-            }
+            ExprKind::Binary { op, lhs, rhs } => self.binary(op, lhs, rhs, want, span),
+            ExprKind::Is { lhs, rhs } if self.in_comptime => self.satisfies(lhs, rhs, span),
+            ExprKind::Is { .. } => self.fail(span, BodyErrorKind::TypeAtRunTime),
             ExprKind::Cast { expr: value, ty } => {
                 let (ty, written) = self.written_ty(ty);
                 let is_suffixed = |expr: ExprId| matches!(ast[expr].kind, ExprKind::Suffixed { .. });
@@ -189,9 +185,12 @@ impl Checker<'_> {
                 let join = Join::new(self, to(want));
                 self.loops.insert(expr, Loop { values: Some(join) });
                 let void = self.void();
+                let before = self.body.varying.len();
                 let body = self.block(&body, false, Want::To(void));
                 let join = self.loops.remove(&expr).and_then(|around| around.values);
                 let ty = match join {
+                    // What is not decided here may leave it.
+                    Some(join) if join.is_empty() && self.may_leave(before, expr) => join.finish_open(self),
                     Some(join) => join.finish(self),
                     None => void,
                 };
@@ -1179,18 +1178,26 @@ impl Checker<'_> {
         self.node(Kind::Break { target, value: Some(value) }, never, span)
     }
 
+    /// Whether a `break` in what is not decided here, but for the first `before` of
+    /// those, leaves the loop `target`.
+    fn may_leave(&self, before: usize, target: ExprId) -> bool {
+        let ast = &self.parsed.ast;
+        self.body.varying[before..].iter().any(|varying| {
+            let around = ast[varying.expr].span;
+            self.res.jumps.iter().any(|(&jump, &to)| {
+                (to == target) && matches!(ast[jump].kind, ExprKind::Break { .. }) && within(ast[jump].span, around)
+            })
+        })
+    }
+
     fn comptime(&mut self, expr: ExprId, operand: ExprId, want: Want, span: Span) -> Node {
         let parsed = self.parsed.clone();
-        if matches!(
-            parsed.ast[operand].kind,
-            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::For { .. }
-        ) {
-            let what = match parsed.ast[operand].kind {
-                ExprKind::If { .. } => "comptime if",
-                ExprKind::Match { .. } => "comptime match",
-                _ => "comptime for",
-            };
-            return self.fail(span, BodyErrorKind::NotYet { what: what.to_string() });
+        match parsed.ast[operand].kind {
+            ExprKind::If { .. } | ExprKind::Match { .. } => return self.chosen(expr, operand, want, span),
+            ExprKind::For { .. } => {
+                return self.fail(span, BodyErrorKind::NotYet { what: "comptime for".to_string() });
+            }
+            _ => {}
         }
         if self.lower(|lower| lower.is_type_expr(operand)) {
             return self.fail(span, BodyErrorKind::NotYet { what: self.source(self.span(expr)) });
@@ -1249,6 +1256,7 @@ impl Checker<'_> {
         self.body.closures.push(ClosureBody {
             id,
             expr,
+            around: self.in_closure,
             moves,
             params: Vec::new(),
             body: None,

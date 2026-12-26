@@ -4,13 +4,27 @@ impl str {
     /// The length in bytes.
     #[intrinsic(len)] pub fn len(s: &str): usize;
 
-    pub fn as_bytes(s: &str): &[u8] { unsafe { @bitcast(&[u8], s) } }
+    pub fn as_bytes(s: &str): &[u8] {
+        // SAFETY: a `&str` is a `&[u8]` whose bytes are text.
+        unsafe { @bitcast(&[u8], s) }
+    }
 
     /// `b` as text, or `.none` when it is not valid UTF-8.
-    pub fn from_utf8(b: &[u8]): ?&str { if is_utf8(b) { unsafe { str::from_utf8_unchecked(b) } } else { .none } }
+    pub fn from_utf8(b: &[u8]): ?&str {
+        if not is_utf8(b) { return .none; }
+        // SAFETY: it was just checked.
+        unsafe { str::from_utf8_unchecked(b) }
+    }
 
-    /// `b` as text: the caller promises that it is valid UTF-8.
-    pub unsafe fn from_utf8_unchecked(b: &[u8]): &str { unsafe { @bitcast(&str, b) } }
+    /// `b` as text, without a check
+    ///
+    /// # Safety
+    ///
+    /// It is valid UTF-8.
+    pub unsafe fn from_utf8_unchecked(b: &[u8]): &str {
+        // SAFETY: a `&str` is a `&[u8]` whose bytes are text, as the caller promises.
+        unsafe { @bitcast(&str, b) }
+    }
 
     pub fn chars(s: &str): Chars('s) { .{ rest: s.as_bytes() } }
 }
@@ -19,6 +33,7 @@ impl char {
     /// The character with the number `c`, or `.none` where there is none.
     pub fn from_u32(c: u32): ?char {
         if (c > 0x10FFFF) or ((c >= 0xD800) and (c < 0xE000)) { return .none; }
+        // SAFETY: every other number is a character.
         unsafe { @bitcast(char, c) }
     }
 
@@ -46,6 +61,7 @@ impl char {
             room[3] = more(0);
             4
         };
+        // SAFETY: these are the bytes that UTF-8 has for a character.
         unsafe { str::from_utf8_unchecked(&room[..len]) }
     }
 }
@@ -70,6 +86,7 @@ impl<'s> Iterator for Chars('s) {
         };
         .{ n, rest } := found;
         it.rest = rest;
+        // SAFETY: the bytes are those of a character in valid text.
         unsafe { @bitcast(char, n) }
     }
 }

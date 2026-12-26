@@ -1,64 +1,134 @@
-// Raw pointers. Making, comparing, and casting one is safe, and what reads or
-// writes through one is not (spec 10.21).
+// Raw pointers. Making, comparing, and casting one is safe, and what reads or writes
+// through one is not (spec 10.21).
 
-/// An aligned address for what takes no memory.
-#[intrinsic(dangling)] pub fn dangling<T>(): *mut T;
-/// `p`, moved by `n` elements, or `.none` for the address 0.
-#[intrinsic(wrapping_offset)] pub fn wrapping_offset<T>(p: *T, n: isize): ?*T;
-/// The `n` elements from `p` on.
+/// An aligned address for what takes no memory
+#[intrinsic(dangling)] pub fn dangling<T: type(Sized)>(): *mut T;
+/// `p`, moved by `n` elements, or `.none` for the address 0
+#[intrinsic(wrapping_offset)] pub fn wrapping_offset<T: type(Sized)>(p: *T, n: isize): ?*T;
+/// The `n` elements from `p` on
 #[intrinsic(slice)] pub fn slice<T>(p: *T, n: usize): *[T];
 #[intrinsic(slice_mut)] pub fn slice_mut<T>(p: *mut T, n: usize): *mut [T];
 
-/// `p`, moved by `n` elements, within its allocation or to its end.
-#[intrinsic(offset)] pub unsafe fn offset<T>(p: *T, n: isize): *T;
-#[intrinsic(offset)] pub unsafe fn offset_mut<T>(p: *mut T, n: isize): *mut T;
+/// `p`, moved by `n` elements
+///
+/// # Safety
+///
+/// The result is within the allocation that `p` points into, or at its end.
+#[intrinsic(offset)] pub unsafe fn offset<T: type(Sized)>(p: *T, n: isize): *T;
 
-/// The value at `p`, whose bytes stay. Unless it is `Copy`, only one of the two
-/// may be used after.
+/// `p`, moved by `n` elements
+///
+/// # Safety
+///
+/// As for `offset`.
+#[intrinsic(offset)] pub unsafe fn offset_mut<T: type(Sized)>(p: *mut T, n: isize): *mut T;
+
+/// The value at `p`, whose bytes stay
+///
+/// # Safety
+///
+/// `p` is aligned, and there is a valid `T` that can be read. Unless `T` is `Copy`, only
+/// one of the two is used after.
 #[intrinsic(read)] pub unsafe fn read<T>(p: *T): T;
+
 /// Stores `x` at `p`, and drops nothing that was there.
+///
+/// # Safety
+///
+/// `p` is aligned, and the memory there can be written.
 #[intrinsic(write)] pub unsafe fn write<T>(p: *mut T, x: T);
+
+/// `read`, at any address
+///
+/// # Safety
+///
+/// As for `read`, but `p` need not be aligned.
 #[intrinsic(read_unaligned)] pub unsafe fn read_unaligned<T>(p: *T): T;
+
+/// `write`, at any address
+///
+/// # Safety
+///
+/// As for `write`, but `p` need not be aligned.
 #[intrinsic(write_unaligned)] pub unsafe fn write_unaligned<T>(p: *mut T, x: T);
-/// An access that is made exactly once, and in order with the others like it.
+
+/// `read`, made exactly once, and in order with the other volatile accesses
+///
+/// # Safety
+///
+/// As for `read`, or `p` is the address of a device that the platform documents.
 #[intrinsic(read_volatile)] pub unsafe fn read_volatile<T>(p: *T): T;
+
+/// `write`, made exactly once, and in order with the other volatile accesses
+///
+/// # Safety
+///
+/// As for `write`, or `p` is the address of a device that the platform documents.
 #[intrinsic(write_volatile)] pub unsafe fn write_volatile<T>(p: *mut T, x: T);
 
 /// Copies the bytes of `n` elements. The two ranges may overlap.
-#[intrinsic(copy)] pub unsafe fn copy<T>(from: *T, to: *mut T, n: usize);
-/// Copies the bytes of `n` elements between two ranges that do not overlap.
-#[intrinsic(copy_nonoverlapping)] pub unsafe fn copy_nonoverlapping<T>(from: *T, to: *mut T, n: usize);
+///
+/// # Safety
+///
+/// Both pointers are aligned. The first range can be read, and the second written.
+/// Unless `T` is `Copy`, only one copy of each element is used after.
+#[intrinsic(copy)] pub unsafe fn copy<T: type(Sized)>(from: *T, to: *mut T, n: usize);
+
+/// Copies the bytes of `n` elements between two ranges.
+///
+/// # Safety
+///
+/// As for `copy`, and the ranges do not overlap.
+#[intrinsic(copy_nonoverlapping)] pub unsafe fn copy_nonoverlapping<T: type(Sized)>(from: *T, to: *mut T, n: usize);
 
 // Blocks of their own, as `*own T` has them.
 
-/// `x` in a block of its own, or `x` again when there is no memory.
+/// `x` in a block of its own, or `x` again when there is no memory
 pub fn try_alloc<T>(x: T): *own T?T {
     match package::alloc::room<T>() {
+        // SAFETY: the place is new and has the layout of `T`, and nothing else has it.
         place! => unsafe {
             write(place, x);
-            .{ ok: from_raw(place) }
+            from_raw(place)
         },
         .none => .{ err: x },
     }
 }
 
 /// Gives up `p`, whose block nothing frees until `from_raw` takes it back.
-pub fn into_raw<T>(p: *own T): *mut T { unsafe { @bitcast(*mut T, p) } }
+pub fn into_raw<T>(p: *own T): *mut T {
+    // SAFETY: the two have the same bytes, and an owned pointer is a valid one.
+    unsafe { @bitcast(*mut T, p) }
+}
 
-/// The caller promises that `p` is a live block from `Global` with a `T` in it,
-/// and that nothing else owns it.
-pub unsafe fn from_raw<T>(p: *mut T): *own T { unsafe { @bitcast(*own T, p) } }
+/// The block at `p`, owned
+///
+/// # Safety
+///
+/// `p` is the start of a live block from `Global` with the layout of the `T` in it, or
+/// any aligned address for a `T` that takes no memory. The value is valid, and nothing
+/// else owns the block.
+pub unsafe fn from_raw<T>(p: *mut T): *own T {
+    // SAFETY: the two have the same bytes, and the caller promises the rest.
+    unsafe { @bitcast(*own T, p) }
+}
 
 /// Keeps the block of `p` for good.
 pub fn freeze<T: type(Sync, 'static)>(p: *own T): &'static T {
     raw := into_raw(p);
-    // Nothing owns the block any more, so nothing writes to it or frees it.
+    // SAFETY: `into_raw` gave up the block, and this function gives out only a `&` to it,
+    // so nothing frees or changes it.
     unsafe {
         make_static(raw);
         &*raw
     }
 }
 
-/// Has a block that compile-time code allocated stay in the program, as a
-/// static. It does nothing when the program runs.
+/// Has the block that `p` points into, when compile-time code made it, stay in the
+/// program as a static. It does nothing when the program runs.
+///
+/// # Safety
+///
+/// The block is never freed or resized, and is used only as a static of the type `T`
+/// may be.
 #[intrinsic(make_static)] pub unsafe fn make_static<T>(p: *mut T);

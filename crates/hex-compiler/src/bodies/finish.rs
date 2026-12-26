@@ -13,6 +13,7 @@ use hex_syntax::{
 
 use super::{
     BodyErrorKind, BodyWarningKind, Checker, DeferredKind, Number, Unsafe, Written,
+    comptime::within,
     pats::show_number,
     places::Part,
     tree::{FnRef, Kind, Node},
@@ -21,7 +22,8 @@ use crate::{
     resolve::{DefId, DefKind},
     types::{
         closures::CallKind,
-        ffi, impls, kinds,
+        ffi, impls, kinds, sized,
+        traits::{self, Answer},
         ty::{Arg, Fold, Origin, TyId, TyKind, Types, ValueId, VarClass, fold_kind},
         value::Value,
         values,
@@ -127,6 +129,10 @@ impl Checker<'_> {
     fn put_types_in(&mut self) {
         for index in 0..self.body.locals.len() {
             let local = self.body.locals[index];
+            if self.is_skipped(local.name.span) && self.db.types.has_vars(Arg::Ty(local.ty)) {
+                self.body.locals[index].ty = self.void();
+                continue;
+            }
             // One that nothing binds is in a pattern with an error, or is the
             // name of a variant.
             self.body.locals[index].ty = self.closed(local.ty, local.name.span);
@@ -175,6 +181,16 @@ impl Checker<'_> {
         if self.db.types.has_vars(Arg::Ty(self.body.ret)) {
             self.body.ret = self.closed(self.body.ret, span);
         }
+        for index in 0..self.body.varying.len() {
+            if let Some(Some(ret)) = self.body.varying[index].around {
+                self.body.varying[index].around = Some(Some(self.closed(ret, span)));
+            }
+        }
+    }
+
+    /// Whether what `span` declares is not checked here.
+    fn is_skipped(&self, span: Span) -> bool {
+        self.only_within.is_some_and(|only| !within(span, only)) || self.skipped.iter().any(|&own| within(span, own))
     }
 
     fn close_fn(&mut self, of: &mut FnRef, span: Span) {
@@ -520,10 +536,7 @@ impl Checker<'_> {
     fn check_values(&mut self) {
         for index in 0..self.body.locals.len() {
             let local = self.body.locals[index];
-            if kinds::is_unsized(self.db, local.ty) {
-                let ty = self.db.show(local.ty);
-                self.error(local.name.span, BodyErrorKind::UnsizedValue { ty });
-            }
+            self.has_size(local.ty, true, local.name.span);
         }
         for index in 0..self.body.exprs.len() {
             let mut taken: Vec<Node> = Vec::new();
@@ -542,24 +555,84 @@ impl Checker<'_> {
                 Kind::Coerce { value, .. } => taken.push(*value),
                 _ => {}
             }
+            let before = self.body.diagnostics.len();
             for node in taken {
                 let ty = self.body[node].ty;
-                if kinds::is_unsized(self.db, ty) {
-                    let ty = self.db.show(ty);
-                    self.error(self.body[node].span, BodyErrorKind::UnsizedValue { ty });
-                } else if self.after.raw_fields.contains(&node) && !self.is_copy(ty) {
+                if self.has_size(ty, true, self.body[node].span)
+                    && self.after.raw_fields.contains(&node)
+                    && !self.is_copy(ty)
+                {
                     let what = "moving a value out of a raw union";
                     self.error(self.body[node].span, BodyErrorKind::NeedsUnsafe { what });
                 }
             }
-            let ty = self.body.exprs[index].ty;
+            let (ty, span) = (self.body.exprs[index].ty, self.body.exprs[index].span);
+            if self.has_size(ty, false, span)
+                && (self.body.diagnostics.len() == before)
+                && let Kind::Call { callee, .. } | Kind::Fn(callee) | Kind::Const(callee) = self.body.exprs[index].kind
+            {
+                self.args_have_sizes(callee, span);
+            }
             if matches!(
                 self.db.types.kind(ty),
                 TyKind::Array(..) | TyKind::Simd(..) | TyKind::Named { .. }
             ) && let Some(error) = values::misplaced(self.db, ty)
             {
                 let what = error.to_string();
-                self.error(self.body.exprs[index].span, BodyErrorKind::Misplaced { what });
+                self.error(span, BodyErrorKind::Misplaced { what });
+            }
+        }
+    }
+
+    /// Whether each type that `ty` holds by value has a size, and `ty` itself when
+    /// `is_value`. The first without one is reported.
+    fn has_size(&mut self, ty: TyId, is_value: bool, span: Span) -> bool {
+        if self.after.sized.contains(&(ty, is_value)) || self.db.sized.contains(&ty) {
+            return true;
+        }
+        let Some(part) = sized::missing(self.db, self.env, ty, is_value) else {
+            if is_value && !self.db.types.is_open(Arg::Ty(ty)) {
+                self.db.sized.insert(ty);
+            }
+            self.after.sized.insert((ty, is_value));
+            return true;
+        };
+        let shown = self.db.show(part);
+        if kinds::is_unsized(self.db, part) {
+            self.error(span, BodyErrorKind::UnsizedValue { ty: shown });
+        } else if self.after.unsized_params.insert(part) {
+            self.error(span, BodyErrorKind::MaybeUnsized { part: shown });
+        }
+        false
+    }
+
+    /// The types that `callee` is given have a size where its declaration holds a value
+    /// of them (spec 5.2.16). What a bound asks for is checked with the bounds.
+    fn args_have_sizes(&mut self, callee: FnRef, span: Span) {
+        if !self.after.sized_calls.insert(callee) {
+            return;
+        }
+        let Some(sized) = self.db.core_def("Sized") else { return };
+        let is_reported = |this: &Self| this.body.diagnostics.iter().any(|error| error.span == span);
+        let parent = self.db.impl_or_trait(callee.def).filter(|&parent| parent != callee.def);
+        let mut needs: Vec<TyId> = Vec::new();
+        for def in [Some(callee.def), parent].into_iter().flatten() {
+            needs.extend(sized::declared_in(self.db, def).iter().flat_map(|known| known.iter()));
+        }
+        if needs.is_empty() || is_reported(self) {
+            return;
+        }
+        let subst = self.db.member_subst(callee.def, callee.args);
+        for need in needs {
+            let ty = subst.ty(self.db, self.env, need);
+            if self.after.unsized_params.contains(&ty) {
+                continue;
+            }
+            if traits::solve(self.db, self.env, sized, List::EMPTY, ty) == Answer::No {
+                let (param, ty) = (self.db.show(need), self.db.show(ty));
+                let owner = self.db.name_of(callee.def);
+                self.error(span, BodyErrorKind::ArgUnsized { owner, param, ty });
+                return;
             }
         }
     }
@@ -574,24 +647,35 @@ impl Checker<'_> {
                 continue;
             }
             let around = self.body.exprs[index].span;
-            let mut left = vec![value];
-            while let Some(node) = left.pop() {
-                match self.body[node].kind {
-                    Kind::Local(local) => {
-                        let name = self.body.locals[local.index()].name;
-                        if (name.span.start < around.start) || (name.span.end > around.end) {
-                            let name = self.db.text(name.name).to_string();
-                            self.error(self.body[node].span, BodyErrorKind::RunTimeName { name });
-                        }
+            self.each_name_within(value, around, &mut inside);
+        }
+    }
+
+    /// `root`, which is computed at compile time, names only the locals declared in
+    /// `around`.
+    pub fn names_only_within(&mut self, root: Node, around: Span) {
+        self.each_name_within(root, around, &mut HashSet::default());
+    }
+
+    /// Adds each `comptime` expression in `root` to `inside`.
+    fn each_name_within(&mut self, root: Node, around: Span, inside: &mut HashSet<Node>) {
+        let mut left = vec![root];
+        while let Some(node) = left.pop() {
+            match self.body[node].kind {
+                Kind::Local(local) => {
+                    let name = self.body.locals[local.index()].name;
+                    if !within(name.span, around) {
+                        let name = self.db.text(name.name).to_string();
+                        self.error(self.body[node].span, BodyErrorKind::RunTimeName { name });
                     }
-                    Kind::Closure(index) => left.extend(self.body.closures[index as usize].body),
-                    Kind::Comptime(_) => {
-                        inside.insert(node);
-                    }
-                    _ => {}
                 }
-                self.body[node].kind.each_child(&mut |child| left.push(child));
+                Kind::Closure(index) => left.extend(self.body.closures[index as usize].body),
+                Kind::Comptime(_) => {
+                    inside.insert(node);
+                }
+                _ => {}
             }
+            self.body[node].kind.each_child(&mut |child| left.push(child));
         }
     }
 

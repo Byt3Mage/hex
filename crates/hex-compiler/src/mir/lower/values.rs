@@ -341,6 +341,8 @@ impl Lowering<'_, '_> {
                 self.number(value)
             }
             Kind::Fn(of) => ConstKind::Fn(of),
+            Kind::SameType(a, b) => ConstKind::SameType(a, b),
+            Kind::Satisfies { ty, bounds } => ConstKind::Satisfies { ty, bounds },
             Kind::Comptime(value) if !self.is_comptime => {
                 ConstKind::Computed { index: self.compute(value), by_ref: false }
             }
@@ -643,6 +645,8 @@ impl Lowering<'_, '_> {
             | Kind::Const(_)
             | Kind::Generic(_)
             | Kind::Fn(_)
+            | Kind::SameType(..)
+            | Kind::Satisfies { .. }
             | Kind::Comptime(_) => true,
             Kind::Local(_) | Kind::Static(_) => !inside || self.cx.is_copy(tree[node].ty),
             Kind::Field { base, .. } => {
@@ -743,6 +747,8 @@ impl Lowering<'_, '_> {
             | Kind::Const(_)
             | Kind::Generic(_)
             | Kind::Fn(_)
+            | Kind::SameType(..)
+            | Kind::Satisfies { .. }
             | Kind::Comptime(_) => true,
             Kind::Struct(ref fields) => fields.iter().all(|&(_, node)| self.is_constant(node)),
             Kind::Array(ref elems) => elems.iter().all(|&node| self.is_constant(node)),

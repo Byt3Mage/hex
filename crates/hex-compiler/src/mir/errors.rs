@@ -50,6 +50,17 @@ pub enum MirErrorKind {
     NotOutlived { inner: String, outer: String },
     #[error("what `{inner}` borrows must last for the whole program here, and nothing states that it does")]
     NotStatic { inner: String },
+    #[error("nothing is known here of how long a borrow in a type argument lasts, and this one goes to {to}")]
+    HiddenOutlived { to: String },
+    #[error(
+        "{what} leads to itself with ever larger arguments: more than {longest} times, or in types more than {deepest} \
+         deeper than here"
+    )]
+    Endless {
+        what: String,
+        longest: usize,
+        deepest: usize,
+    },
     #[error("what this gives borrows `{name}`, where a function has to give what is right for every call of it")]
     NotForAnyCall { name: String },
     #[error("this keeps what it is called with, which lasts only as long as the call")]

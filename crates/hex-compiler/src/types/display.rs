@@ -64,6 +64,7 @@ impl Db {
 
     /// The path of `def`, from the name of its package.
     pub fn path(&self, def: DefId) -> String {
+        let def = self.env_of(def);
         let &Def { parent, .. } = self.def(def);
         match parent {
             Some(parent) => format!("{}::{}", self.path(parent), self.name_of(def)),
@@ -350,7 +351,11 @@ impl Db {
             parts.push(match part {
                 OriginPart::Static => "'static".to_string(),
                 OriginPart::Generic(param) => self.param_name(param),
-                OriginPart::Erased | OriginPart::Fresh { .. } | OriginPart::Place { .. } | OriginPart::Region(_) => {
+                OriginPart::Erased
+                | OriginPart::Fresh { .. }
+                | OriginPart::Place { .. }
+                | OriginPart::Hidden(_)
+                | OriginPart::Region(_) => {
                     return None;
                 }
             });

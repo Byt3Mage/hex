@@ -10,7 +10,7 @@
 
 pub use package::{atomic, c, cell, fmt, marker, mem, ptr, target, trap};
 
-pub use package::alloc::{Allocator, Global, Layout};
+pub use package::alloc::{Allocator, Global, Layout, LayoutError};
 pub use package::cmp::{Eq, Ord, Ordering};
 pub use package::fmt::{Align, Debug, Format, FormatKind, FormatSpec, Formatter, Write, WriteError, write};
 pub use package::hash::{Hash, Hasher};
@@ -19,7 +19,7 @@ pub use package::iter::{
     RangeInclusive, RangeTo, RangeToInclusive, Skipped, SkippedWhile, SliceIter, SliceIterMut, Taken, TakenWhile,
     Zipped,
 };
-pub use package::marker::{Bits, Clone, Copy, Default, Drop, Reflect, Send, Sync};
+pub use package::marker::{Bits, Clone, Copy, Default, Drop, Reflect, Send, Sized, Sync};
 pub use package::mem::{TypeId, discard};
 pub use package::num::{Float, Int, Lane};
 pub use package::ops::{

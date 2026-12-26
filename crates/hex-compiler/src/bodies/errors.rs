@@ -28,6 +28,10 @@ pub enum BodyErrorKind {
     MissingCore { name: String },
     #[error("`{ty}` has no fixed size, so it cannot be a value; borrow it")]
     UnsizedValue { ty: String },
+    #[error("a value of `{part}` is held here, and it may have no fixed size; ask for one with `type(Sized)`")]
+    MaybeUnsized { part: String },
+    #[error("`{owner}` needs the size of its `{param}`, and `{ty}` has none")]
+    ArgUnsized { owner: String, param: String, ty: String },
     #[error("{what}")]
     Misplaced { what: String },
     #[error("the sizes `{left}` and `{right}` are not equal")]
@@ -104,6 +108,24 @@ pub enum BodyErrorKind {
     TupleBounds { len: usize },
     #[error("`{name}` is a run-time value, and a `comptime` expression is computed before the program runs")]
     RunTimeName { name: String },
+    #[error("a `comptime if` has one condition, a `bool`, and binds nothing; `comptime match` takes a value apart")]
+    ComptimeCondition,
+    #[error(
+        "this gives a `{found}` here, and may give another type for other arguments, so its type must be known from \
+         around it; write the type where the value goes"
+    )]
+    VaryingType { found: String },
+    #[error("a name in a `comptime match` stands for a value computed at compile time, so it cannot be `mut`")]
+    ComptimeMut,
+    #[error("no origin is known at compile time, so nothing can ask for one")]
+    OriginAsked,
+    #[error("{text}")]
+    Written { text: String },
+    #[error(
+        "this message depends on a parameter of the declaration it is in, and the call is reached for every one; \
+         put it in a `comptime if`"
+    )]
+    ErrorDepends,
     #[error("types are compared only in code that runs at compile time")]
     TypeAtRunTime,
     #[error("a counted range needs a start; write `..n`")]

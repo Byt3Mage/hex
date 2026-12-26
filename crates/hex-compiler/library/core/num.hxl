@@ -47,30 +47,76 @@ pub trait Int is type(
         // Only the least value divided by -1 overflows, and an unsigned type
         // has no -1.
         over := (b == ~zero) and (a == Self::MIN) and is_signed(Self);
-        if (b == zero) or over { .none } else { unsafe { a.unchecked_div(b) } }
+        if (b == zero) or over { return .none; }
+        // SAFETY: these are the only two ways to fail.
+        unsafe { a.unchecked_div(b) }
     }
 
     fn checked_rem(a: Self, b: Self): ?Self {
-        if b == Self::default() { .none } else { unsafe { a.unchecked_rem(b) } }
+        if b == Self::default() { return .none; }
+        // SAFETY: this is the only way to fail.
+        unsafe { a.unchecked_rem(b) }
     }
 
     fn checked_shl<N: type(Int)>(a: Self, n: N): ?Self {
-        if is_amount<N>(n, Self::BITS) { unsafe { a.unchecked_shl(n) } } else { .none }
+        if not is_amount<N>(n, Self::BITS) { return .none; }
+        // SAFETY: the amount was just checked.
+        unsafe { a.unchecked_shl(n) }
     }
 
     fn checked_shr<N: type(Int)>(a: Self, n: N): ?Self {
-        if is_amount<N>(n, Self::BITS) { unsafe { a.unchecked_shr(n) } } else { .none }
+        if not is_amount<N>(n, Self::BITS) { return .none; }
+        // SAFETY: the amount was just checked.
+        unsafe { a.unchecked_shr(n) }
     }
 
-    // The caller promises that the checked operation would not trap.
-
+    /// The sum, without a check
+    ///
+    /// # Safety
+    ///
+    /// `a + b` does not trap.
     #[intrinsic(unchecked_add)] unsafe fn unchecked_add(a: Self, b: Self): Self;
+    /// The difference, without a check
+    ///
+    /// # Safety
+    ///
+    /// `a - b` does not trap.
     #[intrinsic(unchecked_sub)] unsafe fn unchecked_sub(a: Self, b: Self): Self;
+    /// The product, without a check
+    ///
+    /// # Safety
+    ///
+    /// `a * b` does not trap.
     #[intrinsic(unchecked_mul)] unsafe fn unchecked_mul(a: Self, b: Self): Self;
+    /// The negative, without a check
+    ///
+    /// # Safety
+    ///
+    /// `-a` does not trap, so it is 0 for an unsigned type.
     #[intrinsic(unchecked_neg)] unsafe fn unchecked_neg(a: Self): Self;
+    /// The quotient, without a check
+    ///
+    /// # Safety
+    ///
+    /// `a / b` does not trap.
     #[intrinsic(unchecked_div)] unsafe fn unchecked_div(a: Self, b: Self): Self;
+    /// The remainder, without a check
+    ///
+    /// # Safety
+    ///
+    /// `a % b` does not trap.
     #[intrinsic(unchecked_rem)] unsafe fn unchecked_rem(a: Self, b: Self): Self;
+    /// `a << n`, without a check
+    ///
+    /// # Safety
+    ///
+    /// `a << n` does not trap.
     #[intrinsic(unchecked_shl)] unsafe fn unchecked_shl<N: type(Int)>(a: Self, n: N): Self;
+    /// `a >> n`, without a check
+    ///
+    /// # Safety
+    ///
+    /// `a >> n` does not trap.
     #[intrinsic(unchecked_shr)] unsafe fn unchecked_shr<N: type(Int)>(a: Self, n: N): Self;
 }
 

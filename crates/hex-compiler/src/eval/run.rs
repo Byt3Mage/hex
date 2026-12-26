@@ -399,6 +399,11 @@ impl<'a> Machine<'a> {
     }
 
     fn call_code(&mut self, here: &Here, code: Code, first: Option<Given>, args: &[Operand], to: PlaceId) -> Run<()> {
+        if !self.db.eval.ready.contains_key(&code)
+            && let Some((file, span, _)) = self.at()
+        {
+            self.db.use_at(code, (file, span));
+        }
         let ready = info::ready(self.db, code)?;
         let base = self.enter(&ready)?;
         let params = ready.instance.body().params;
@@ -436,11 +441,8 @@ impl<'a> Machine<'a> {
     /// The code of the function that `here` is of, as the place where a
     /// `comptime` expression is.
     pub fn around(&self, here: &Here) -> FnRef {
-        match here.ready.instance.code {
-            Code::Fn(of) | Code::Computed { of, .. } => of,
-            Code::Closure { id, args } => FnRef { def: self.db.closures[id.0 as usize].def, args },
-            Code::Glue(_) => unreachable!("the compiler writes no `comptime`"),
-        }
+        let of = self.db.function_of(here.ready.instance.code);
+        of.expect("the compiler writes no `comptime`")
     }
 
     pub fn static_data(&mut self, def: DefId) -> Run<super::DataId> {

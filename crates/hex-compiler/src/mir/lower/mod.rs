@@ -184,15 +184,19 @@ struct Target {
 pub(crate) fn lower(db: &mut Db, def: DefId) -> Lowered {
     let tree = db.body(def);
     let Some(root) = tree.root else { return Lowered::default() };
+    if !tree.varying.is_empty() {
+        return Lowered::default();
+    }
     if Reported::earlier(&tree.diagnostics).is_some() || has_error(db, &tree) {
         return Lowered::default();
     }
     let parsed = db.file_ast(db.def(def).file);
     let outcomes = Outcomes::of(db);
+    let env = Some(db.env_of(def));
     let mut cx = Context {
         db,
         tree: &tree,
-        env: Some(def),
+        env,
         parsed,
         outcomes,
         copies: HashMap::default(),

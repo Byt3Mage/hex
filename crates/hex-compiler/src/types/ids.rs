@@ -53,7 +53,11 @@ impl Db {
                     let (named, path) = match part {
                         OriginPart::Fresh { param, .. } => (param, List::EMPTY),
                         OriginPart::Place { param, path, .. } => (param, path),
-                        OriginPart::Erased | OriginPart::Static | OriginPart::Generic(_) | OriginPart::Region(_) => {
+                        OriginPart::Erased
+                        | OriginPart::Static
+                        | OriginPart::Generic(_)
+                        | OriginPart::Hidden(_)
+                        | OriginPart::Region(_) => {
                             continue;
                         }
                     };
@@ -126,7 +130,9 @@ impl Db {
                 let closure = &self.closures[id.0 as usize];
                 let same_body = self.closures[..id.0 as usize].iter().rev();
                 let index = same_body.take_while(|other| other.def == closure.def).count();
-                let _ = write!(out, "closure#{index} in {}", self.canonical_path(closure.def));
+                let around = self.declared_as(closure.def);
+                let _ = write!(out, "closure#{index} in {}", self.canonical_path(around.def));
+                self.write_canonical_args(out, around.args, param);
                 self.write_canonical_args(out, args, param);
                 self.write_signature(out, closure.params, closure.ret);
             }

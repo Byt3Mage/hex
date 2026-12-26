@@ -18,6 +18,7 @@ use super::{
     values::{POINTER_BYTES, TAG_BITS},
 };
 use crate::{
+    bodies::tree::FnRef,
     db::Db,
     resolve::{DefId, DefKind},
 };
@@ -233,9 +234,10 @@ fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
         }
         TyKind::FnDef { .. } => sequence(ty, &[], false)?,
         TyKind::Opaque { def, index, args } => {
-            let chosen = db.body(def).opaques.get(index as usize).copied();
+            let of = db.solid(FnRef { def, args });
+            let chosen = db.body(of.def).opaques.get(index as usize).copied();
             let chosen = chosen.ok_or(NoLayout::Failed)?;
-            let chosen = db.member_subst(def, args).ty(db, None, chosen);
+            let chosen = db.member_subst(of.def, of.args).ty(db, None, chosen);
             Layout::clone(&*layout(db, chosen)?)
         }
         TyKind::Str | TyKind::Slice(_) | TyKind::Any { .. } => return Err(NoLayout::Unsized(ty)),

@@ -2,69 +2,66 @@
 
 use package::cell::UnsafeCell;
 
-/// What an operation orders beside itself, as the C++20 memory model says.
-/// Each number is the one that C compilers use.
+// What an operation orders beside itself, as the C++20 memory model says. Each kind
+// of operation takes the orders that it can have. Each number is the one that C
+// compilers use.
+
+/// For an operation that reads and writes.
 pub union(u8) Order {
-    /// Nothing.
+    /// Nothing
     relaxed = 0,
-    /// What another thread did before it released the value is done before what
-    /// comes after this read.
+    /// What another thread did before it released the value is done before what comes
+    /// after this one.
     acquire = 2,
-    /// What comes before this write is done before what another thread does after
-    /// it acquires the value.
+    /// What comes before this one is done before what another thread does after it
+    /// acquires the value.
     release = 3,
     acq_rel = 4,
     /// As `acq_rel`, and every thread sees all such operations in one order.
     seq_cst = 5,
 }
 
+/// For an operation that only reads, with the orders of `Order`.
+pub union(u8) LoadOrder { relaxed = 0, acquire = 2, seq_cst = 5 }
+
+/// For an operation that only writes, with the orders of `Order`.
+pub union(u8) StoreOrder { relaxed = 0, release = 3, seq_cst = 5 }
+
 impl Copy for Order {}
+impl Copy for LoadOrder {}
+impl Copy for StoreOrder {}
 
 /// What an `Atomic` can hold: `bool`, a raw pointer, or an integer type of 8, 16,
 /// 32, or 64 bits. No other type can be made one.
 trait Word is type(Copy) {}
 impl Word for bool {}
-impl<T> Word for *T {}
-impl<T> Word for *mut T {}
+impl<T: type(Sized)> Word for *T {}
+impl<T: type(Sized)> Word for *mut T {}
 
 /// A `T` that threads share.
 pub struct Atomic(T: type) { value: UnsafeCell(T) }
 
+// SAFETY: every access of the value through a `&` is atomic, and a `Word` belongs to
+// no thread.
 unsafe impl<T: type(Word)> Sync for Atomic(T) {}
+// SAFETY: as above.
 unsafe impl<T: type(Word)> Send for Atomic(T) {}
 
 impl<T: type(Word)> Atomic(T) {
     pub fn new(value: T): Self { Atomic { value: UnsafeCell::new(value) } }
 
-    /// With `.relaxed`, `.acquire`, or `.seq_cst`.
-    pub fn load(a: &Self, order: Order): T {
-        match order {
-            .release | .acq_rel => @panic("a load releases nothing"),
-            _ => atomic_load(a.value.get(), order),
-        }
-    }
-
-    /// With `.relaxed`, `.release`, or `.seq_cst`.
-    pub fn store(a: &Self, x: T, order: Order) {
-        match order {
-            .acquire | .acq_rel => @panic("a store acquires nothing"),
-            _ => atomic_store(a.value.get(), x, order),
-        }
-    }
+    pub fn load(a: &Self, order: LoadOrder): T { atomic_load(a.value.get(), order) }
+    pub fn store(a: &Self, x: T, order: StoreOrder) { atomic_store(a.value.get(), x, order) }
 
     /// Stores `x`, and gives the value before.
     pub fn swap(a: &Self, x: T, order: Order): T { atomic_swap(a.value.get(), x, order) }
 
     /// Stores `new` where the value is `old`, and gives the value before: as the
-    /// success when it was stored, and as the error when not. `failed` orders the
-    /// read alone, and is as that of `load`.
-    pub fn compare_exchange(a: &Self, old: T, new: T, order: Order, failed: Order): T?T {
-        match failed {
-            .release | .acq_rel => @panic("a load releases nothing"),
-            _ => {}
-        }
+    /// success when `new` was stored, and as the error when not. `failed` orders the
+    /// read alone, for when it was not.
+    pub fn compare_exchange(a: &Self, old: T, new: T, order: Order, failed: LoadOrder): T?T {
         .{ before, stored } := atomic_compare_exchange(a.value.get(), old, new, order, failed);
-        if stored { .{ ok: before } } else { .{ err: before } }
+        if stored { before } else { .{ err: before } }
     }
 
     /// The value, which nothing shares any more.
@@ -82,15 +79,16 @@ impl<T: type(Word, Int)> Atomic(T) {
 }
 
 /// Orders what this thread does before and after it, as an operation with this
-/// order would, without one.
+/// order would, without one. With `.relaxed` it does nothing.
 #[intrinsic(fence)] pub fn fence(order: Order);
 
-// Each pointer is that of an `Atomic`, which is valid as long as the call runs.
-#[intrinsic(atomic_load)] fn atomic_load<T>(p: *mut T, order: Order): T;
-#[intrinsic(atomic_store)] fn atomic_store<T>(p: *mut T, x: T, order: Order);
+// Each pointer is that of an `Atomic`, which is valid as long as the call runs. They
+// are only called above, so they are not `unsafe`.
+#[intrinsic(atomic_load)] fn atomic_load<T>(p: *mut T, order: LoadOrder): T;
+#[intrinsic(atomic_store)] fn atomic_store<T>(p: *mut T, x: T, order: StoreOrder);
 #[intrinsic(atomic_swap)] fn atomic_swap<T>(p: *mut T, x: T, order: Order): T;
 #[intrinsic(atomic_compare_exchange)]
-fn atomic_compare_exchange<T>(p: *mut T, old: T, new: T, order: Order, failed: Order): struct { T, bool };
+fn atomic_compare_exchange<T>(p: *mut T, old: T, new: T, order: Order, failed: LoadOrder): struct { T, bool };
 #[intrinsic(atomic_add)] fn atomic_add<T>(p: *mut T, x: T, order: Order): T;
 #[intrinsic(atomic_sub)] fn atomic_sub<T>(p: *mut T, x: T, order: Order): T;
 #[intrinsic(atomic_and)] fn atomic_and<T>(p: *mut T, x: T, order: Order): T;

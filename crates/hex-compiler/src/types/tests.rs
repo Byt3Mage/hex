@@ -18,7 +18,8 @@ use crate::{
 /// Enough of `core` for the tests, with what the definition gives it.
 const CORE: &str = r#"
 pub trait Reflect {}
-pub trait Copy {}
+pub trait Sized {}
+pub trait Copy is type(Sized) {}
 pub trait Bits {}
 pub trait Int {}
 pub trait Float {}
@@ -163,6 +164,53 @@ fn the_samples_of_the_definition() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// rule: 5.2.16, 6.1.6
+#[test]
+fn what_a_declaration_needs_the_size_of() {
+    let none = |ty: &str, name: &str, at: &str| {
+        format!("`{ty}` does not implement `Sized`, which `{name}` is declared with ({at})")
+    };
+    let bare =
+        |ty: &str| format!("`{ty}` has no fixed size, so it can only be behind a reference or a raw pointer ({ty})");
+    let holds = |ty: &str| format!("`{ty}` holds `str` by value, which has no fixed size ({ty})");
+    let cases = [
+        ("struct S(T: type) { p: *T } fn f(x: S(str)) {}", String::new()),
+        (
+            "struct S(T: type) { p: *T, x: [T; 2] } fn f(x: *S(str)) {}",
+            holds("S(str)"),
+        ),
+        // Each leads to the other, and one of them holds a value.
+        (
+            "struct A(T: type) { b: *B(T) } struct B(T: type) { a: *A(T), x: ?T } fn f(x: *A(str)) {}",
+            holds("A(str)"),
+        ),
+        (
+            "fn f<T: type(Iterator(Item = str))>(x: &T) {}",
+            none("str", "Item", "Iterator(Item = str)"),
+        ),
+        (
+            "trait Get { const Out: type; fn get(x: &Self): &Self::Out; }
+            impl Get for i32 { const Out: type = str; fn get(x: &Self): &str { } }",
+            String::new(),
+        ),
+        (
+            "trait Get { const Out: type; fn get(x: &Self): &struct { Self::Out }; }
+            impl Get for i32 { const Out: type = str; fn get(x: &Self): &struct { str } { } }",
+            format!("{}\n    {}", none("str", "Out", "Out"), bare("str")),
+        ),
+        (
+            "impl Default for str { fn default(): Self { } }",
+            bare("str").replace("(str)", "(Self)"),
+        ),
+        (
+            "impl Sized for i32 {}",
+            "only the compiler implements `Sized` (Sized)".to_string(),
+        ),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(text, error)| (*text, error.as_str())).collect();
+    each("", &cases);
 }
 
 // rule: 5.2.13, 5.2.14, 5.2.15
@@ -951,7 +999,7 @@ fn impls_match_their_trait() {
                 "",
             ),
             (
-                "struct M(T: type) {}\nimpl<T> Iterator for M(T) { const Item: type = T; fn next(m: &mut Self): ?T { } }",
+                "struct M(T: type) {}\nimpl<T: type(Sized)> Iterator for M(T) { const Item: type = T; fn next(m: &mut Self): ?T { } }",
                 "",
             ),
         ],
@@ -1119,12 +1167,12 @@ fn who_may_write_an_impl() {
             ),
             // `T` is known once the other operand is.
             (
-                "impl<T> Mul(G(T)) for f32 { const Output: type = T; fn mul(a: f32, b: G(T)): T { } }\n\
+                "impl<T: type(Sized)> Mul(G(T)) for f32 { const Output: type = T; fn mul(a: f32, b: G(T)): T { } }\n\
           struct Same(T: type(Mul(G(u8), Output = u8))) {}\nfn f(x: Same(f32)) {}",
                 "",
             ),
             (
-                "impl<T> Mul(G(T)) for f32 { const Output: type = T; fn mul(a: f32, b: G(T)): T { } }\n\
+                "impl<T: type(Sized)> Mul(G(T)) for f32 { const Output: type = T; fn mul(a: f32, b: G(T)): T { } }\n\
           struct Same(T: type(Mul(G(u8), Output = u16))) {}\nfn f(x: Same(f32)) {}",
                 "`f32` does not implement `Mul(G(u8), Output = u16)`, which the parameter `T` of `Same` asks for (Same(f32))",
             ),
@@ -1716,7 +1764,7 @@ fn foreign_code() {
             ),
             (
                 "impl Copy for Window {}",
-                "`Window` cannot be `Copy`: what it holds is not known (Copy)",
+                "`Window` must also implement `Sized`, which `Copy` requires (Copy)\n    `Window` cannot be `Copy`: what it holds is not known (Copy)",
             ),
             (
                 "struct IsSend(T: type(Send)) {}\nfn f(x: IsSend(&mut 'static Window)) {}",
@@ -1800,7 +1848,7 @@ fn cycles_end() {
                 "`u8` does not implement `X(S(u8))`, which the parameter `T` of `S` asks for (S(u8))",
             ),
             ("fn f<N: [u8; N]>() {}", "`[u8; N]` depends on itself ([u8; N])"),
-            ("trait T { const A: type(Iterator(Item = Self::A)); }", ""),
+            ("trait T { const A: type(Sized, Iterator(Item = Self::A)); }", ""),
         ],
     );
 }

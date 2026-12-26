@@ -273,6 +273,7 @@ impl Db {
     /// argument for itself: `Self` in a trait, those of the trait or impl,
     /// and its own.
     pub fn member_args(&mut self, member: DefId) -> List<Arg> {
+        let member = self.env_of(member);
         let mut args = Vec::new();
         if let Some(parent) = self.impl_or_trait(member) {
             if self.def(parent).kind == DefKind::Trait {
@@ -298,6 +299,7 @@ impl Db {
 
     /// Puts `args`, in the order of `member_args`, in place of the parameters.
     pub fn member_subst(&mut self, member: DefId, args: List<Arg>) -> Subst {
+        let member = self.env_of(member);
         let args = self.types.list(args).to_vec();
         let mut rest = &args[..];
         let mut subst = Subst::default();

@@ -9,9 +9,23 @@ impl<T> [T] {
     pub fn as_ptr(s: &[T]): *T { (s as *[T]) as *T }
     pub fn as_mut_ptr(s: &mut [T]): *mut T { (s as *mut [T]) as *mut T }
 
-    /// `&s[i]` without the check: the caller promises that `i` is in range.
-    pub unsafe fn get_unchecked(s: &[T], i: usize): &T { unsafe { &*ptr::offset(s.as_ptr(), i as isize) } }
+    /// `&s[i]`, without the check
+    ///
+    /// # Safety
+    ///
+    /// `i` is less than the length.
+    pub unsafe fn get_unchecked(s: &[T], i: usize): &T {
+        // SAFETY: the element is within the slice, as the caller promises.
+        unsafe { &*ptr::offset(s.as_ptr(), i as isize) }
+    }
+
+    /// `&mut s[i]`, without the check
+    ///
+    /// # Safety
+    ///
+    /// `i` is less than the length.
     pub unsafe fn get_unchecked_mut(s: &mut [T], i: usize): &mut T {
+        // SAFETY: the element is within the slice, as the caller promises.
         unsafe { &mut *ptr::offset_mut(s.as_mut_ptr(), i as isize) }
     }
 
@@ -20,20 +34,29 @@ impl<T> [T] {
 }
 
 impl<T: type(Copy)> [T] {
-    /// Copies the elements of `src`, which must have the same length.
+    /// Copies the elements of `src` over those of `dst`.
+    ///
+    /// # Traps
+    ///
+    /// With code 3, when the lengths differ.
     pub fn copy_from(dst: &mut [T], src: &[T]) {
         if dst.len() != src.len() { trap::out_of_bounds(); }
-        // Nothing else refers to what is behind a `&mut`.
+        // SAFETY: the lengths are equal, and nothing else refers to what is behind a
+        // `&mut`, so the two are apart.
         unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), src.len()); }
     }
 
     /// Copies the elements of `s[from]` to where the index `to` is. The two may
     /// overlap.
+    ///
+    /// # Traps
+    ///
+    /// With code 3, when either range is out of bounds.
     pub fn copy_within(s: &mut [T], from: Range(usize), to: usize) {
         count := s[from.start..from.end].len();
         if (to > s.len()) or (count > (s.len() - to)) { trap::out_of_bounds(); }
         first := s.as_mut_ptr();
-        // Both ranges were in bounds.
+        // SAFETY: both ranges are in bounds, which was just checked.
         unsafe { ptr::copy(ptr::offset(first, from.start as isize), ptr::offset_mut(first, to as isize), count); }
     }
 }
@@ -58,9 +81,10 @@ fn build<T, N: usize, F: type(mut fn(usize): T)>(make: F): [T; N] {
     mut out: mem::Uninit([T; N]) = mem::Uninit::new();
     first := out.as_mut_ptr() as *mut T;
     for i in 0..N {
+        // SAFETY: `i` is less than `N`, so the element is within `out`.
         unsafe { ptr::write(ptr::offset_mut(first, i as isize), make(i)); }
     }
-    // Every element was written.
+    // SAFETY: the loop wrote every element.
     unsafe { out.assume_init() }
 }
 

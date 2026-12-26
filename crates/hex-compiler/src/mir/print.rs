@@ -506,6 +506,12 @@ impl Printer<'_> {
             ConstKind::TypeId(ty) => {
                 put!(self, "typeid({})", self.db.show(ty));
             }
+            ConstKind::SameType(a, b) => {
+                put!(self, "{} == {}", self.db.show(a), self.db.show(b));
+            }
+            ConstKind::Satisfies { ty, bounds } => {
+                put!(self, "{} is {}", self.db.show(ty), self.db.show(bounds));
+            }
             ConstKind::Closure(ty) => {
                 put!(self, "{} as {}", self.db.show(ty), self.db.show(constant.ty));
             }

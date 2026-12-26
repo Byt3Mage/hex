@@ -19,7 +19,7 @@ use crate::{
     types::{
         impls,
         items::{ConstKind, ParamKind},
-        subst::Subst,
+        subst::{Subst, param_value},
         traits::{self, Answer},
         ty::{Arg, Field, GenericId, TyId, TyKind},
         values,
@@ -212,6 +212,7 @@ impl Checker<'_> {
             _ => DefKind::Module,
         };
         let node = match res {
+            Res::Local(local) if let Some(&value) = self.values.get(&local) => self.constant_use(value, span),
             Res::Local(local) => {
                 let ty = self.body.locals[local.index()].ty;
                 self.node(Kind::Local(local), ty, span)
@@ -220,8 +221,14 @@ impl Checker<'_> {
                 let id = GenericId { owner, index };
                 match self.db.generic_param(id).map(|param| param.kind) {
                     Some(ParamKind::Value(ty)) => {
-                        let ty = self.db.types.erase(ty);
-                        self.node(Kind::Generic(id), ty, span)
+                        let given = self.db.given(self.def).unwrap_or_default();
+                        let ty = self.put(&given, ty);
+                        let value = param_value(&mut self.db.types, id);
+                        let known = match given.arg(self.db, self.env, Arg::Value(value)) {
+                            Arg::Value(value) => self.db.types.value(value).as_constant(),
+                            _ => None,
+                        };
+                        self.node(known.map_or(Kind::Generic(id), Kind::Int), ty, span)
                     }
                     _ => self.not_a_value(expr),
                 }

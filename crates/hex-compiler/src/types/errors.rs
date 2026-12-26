@@ -69,6 +69,8 @@ pub enum TypeErrorKind {
     Unsized { ty: String },
     #[error("`{ty}` holds `{part}` by value, which has no fixed size")]
     HoldsUnsized { ty: String, part: String },
+    #[error("`{ty}` needs the size of `{part}`, which may have none; ask for one with `type(Sized)`")]
+    MayHoldUnsized { ty: String, part: String },
     #[error("`{ty}` has no field `{name}`")]
     NoField { name: String, ty: String },
     #[error("the field `{name}` is not visible everywhere this declaration is")]

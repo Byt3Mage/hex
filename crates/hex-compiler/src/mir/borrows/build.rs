@@ -16,6 +16,7 @@ use super::{
 };
 use crate::{
     bodies::tree::{Body as Tree, FnRef},
+    made::Made,
     mir::{
         AsmBind, Body, Callee, ConstKind, ConstSlot, Exit, LocalId, Operand, Owner, Part, PlaceId, Step, Stmt, Value,
     },
@@ -79,6 +80,8 @@ pub struct Builder<'b, 'a> {
     /// The locals that refer to a thread-local static, which only the call that
     /// is given one may use (spec 10.24.7).
     of_thread: HashSet<LocalId>,
+    /// Whether something was mixed (`Builder::mix`).
+    mixed: bool,
     /// The point that is being built.
     now: Point,
 }
@@ -103,6 +106,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             ret: void,
             needs,
             of_thread: HashSet::default(),
+            mixed: false,
             now: 0,
         };
         builder.graph.number(body);
@@ -203,16 +207,34 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// What `def` and the impl or trait around it state of their origins is known
     /// in it.
     fn stated(&mut self, def: DefId) {
+        let given = self.regions.db.given(def).unwrap_or_default();
+        let is_instance = matches!(self.regions.db.made(def), Some(Made::Instance { .. }));
+        let def = self.regions.db.declared_as(def).def;
         for def in std::iter::once(def).chain(self.regions.db.impl_or_trait(def)) {
             let mut facts = Vec::new();
-            self.regions
-                .declared(def, &Subst::default(), &mut |a, b| facts.push((a, b)));
+            self.regions.declared(def, &given, &mut |a, b| facts.push((a, b)));
             self.regions.facts.extend(facts);
+            if is_instance {
+                self.promised(def, &given);
+            }
             if self.regions.db.def(def).kind == DefKind::Impl {
                 let header = self.regions.db.impl_header(def).self_ty;
+                let header = given.ty(self.regions.db, self.regions.env, header);
                 let header = self.regions.settle(header);
                 self.assume(header);
             }
+        }
+    }
+
+    /// What the bounds of `def` say of the origins of the arguments in `given` holds in
+    /// an instance, since every use of it is checked for that.
+    fn promised(&mut self, def: DefId, given: &Subst) {
+        let before = self.graph.constraints.len();
+        self.generics(def, given);
+        let found = self.graph.constraints.split_off(before);
+        // What is only asked for lack of an answer was not promised.
+        if !std::mem::take(&mut self.mixed) {
+            self.regions.facts.extend(found);
         }
     }
 
@@ -268,6 +290,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             );
         }
         if let Owner::Def(def) = self.body.owner {
+            let def = self.regions.db.declared_as(def).def;
             for fact in &self.regions.db.generics(def).facts {
                 if let Fact::Outlives { origin, outlived } = *fact {
                     for origin in [origin, outlived] {
@@ -405,6 +428,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             all.push(own);
         }
         debug_assert!(false, "the borrows of these types have no order: {tys:?}");
+        self.mixed = true;
         for (index, from) in all.iter().enumerate() {
             for to in all.iter().skip(if is_fixed { 0 } else { index }) {
                 for &a in from {
@@ -1418,7 +1442,9 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// lends of itself is not asked for then.
     fn closure_needs(&mut self, id: ClosureId, args: List<Arg>, env: Option<Origin>) {
         let carried = self.regions.db.types.carried(args).unwrap_or(List::EMPTY);
-        let Some(needs) = self.needs.get(&id).cloned() else {
+        let own = self.needs.get(&id).cloned();
+        let is_foreign = own.is_none();
+        let Some(needs) = own.or_else(|| self.regions.db.needs_of(id)) else {
             let own = self.regions.db.types.intern(TyKind::Closure { id, args });
             return self.mix(&[own], true);
         };
@@ -1426,6 +1452,10 @@ impl<'b, 'a> Builder<'b, 'a> {
             if env.is_none() && ((a == Outer::Closure) || (b == Outer::Closure)) {
                 continue;
             }
+            let (a, b) = match is_foreign {
+                true => (needs.seen_outside(id, a), needs.seen_outside(id, b)),
+                false => (a, b),
+            };
             let (a, b) = (self.outer_of(a, carried, env), self.outer_of(b, carried, env));
             self.flow(a, b);
         }
@@ -1442,7 +1472,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             (Outer::Closure, Some(env)) => return env,
             (Outer::Closure, None) => unreachable!("it is asked for in a call alone"),
             (Outer::Static, _) => STATIC,
-            (Outer::Part(_) | Outer::Hidden(_), _) => self.regions.outer(outer),
+            (Outer::Part(_) | Outer::Hidden(_) | Outer::Foreign(..), _) => self.regions.outer(outer),
             (Outer::Either(_), _) => unreachable!("a closure needs each part of it"),
         };
         self.regions.origin(region)

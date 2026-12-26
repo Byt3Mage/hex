@@ -265,7 +265,7 @@ impl Followed {
         for (param, used) in body.param_ids().zip(&used) {
             listed[param.index()] = !used.is_empty();
         }
-        let mut splitter = Splitter::new(db, Some(def), body, listed);
+        let mut splitter = Splitter::new(db, Some(db.env_of(def)), body, listed);
         let is_followed = splitter.followed();
         if !is_followed.contains(&true) {
             return None;

@@ -1,8 +1,15 @@
 // What values can do: be copied, moved between threads, dropped, made from
 // nothing, or cloned.
 
+/// Types whose values have a size that is known while compiling. Every type does but
+/// `str`, `[T]`, `any(...)`, and foreign types, which are only behind a pointer.
+///
+/// A type parameter has it where the signature or a field holds a value of it. A
+/// declaration that needs the size and holds none asks for it.
+pub trait Sized {}
+
 /// Types whose values are copied when used. Any other value moves.
-pub trait Copy {}
+pub trait Copy is type(Sized) {}
 
 /// Types for which every pattern of bits is a value, with no byte that holds
 /// none.
@@ -13,9 +20,19 @@ pub trait Bits {}
 pub trait Reflect {}
 
 /// Types whose values may move to another thread.
+///
+/// # Safety
+///
+/// Nothing in a value depends on the thread that made it, and nothing it leads to is
+/// used by the first thread without what `Sync` promises.
 pub unsafe trait Send {}
 
 /// Types whose values several threads may refer to at once.
+///
+/// # Safety
+///
+/// What can be done through a `&` to a value makes no data race, whichever threads do
+/// it at once.
 pub unsafe trait Sync {}
 
 /// What runs when a value of the type ends, before each part of it is dropped.
@@ -40,6 +57,7 @@ impl NotSend {
     pub fn new(): Self { NotSend { none: [] } }
 }
 
+// SAFETY: it holds nothing. It keeps a type from being `Send`, and no more.
 unsafe impl Sync for NotSend {}
 
 /// In a field, makes a type that no two threads may refer to at once.

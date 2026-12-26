@@ -34,7 +34,7 @@ impl Exit for i32 { fn code(x: Self): i32 { x } }
 impl<T: type(Exit), E: type(Debug)> Exit for Result(T, E) {
     fn code(x: Self): i32 {
         match x {
-            .{ ok: value } => value.code(),
+            value! => value.code(),
             .{ err: error } => {
                 _ := show(2, @fmt("error: {error:?}\n"));
                 1
@@ -43,15 +43,20 @@ impl<T: type(Exit), E: type(Debug)> Exit for Result(T, E) {
     }
 }
 
+// SAFETY: the program has no thread-local statics to set up, or the C library has.
 #[unsafe(start)]
 fn begin<T: type(Exit)>(stack: *usize, main: fn(): T): never { exit(main().code()) }
 
 /// Ends the process now, with this status. Nothing is dropped.
-pub fn exit(status: i32): never { unsafe { system::exit(status) } }
+pub fn exit(status: i32): never {
+    // SAFETY: it may be called at any time.
+    unsafe { system::exit(status) }
+}
 
 #[trap_handler]
 fn trapped(info: &TrapInfo): never {
     _ := show(2, @fmt("{info.file}:{info.line}:{info.column}: {info.message}\n"));
+    // SAFETY: it may be called at any time.
     unsafe { system::abort() }
 }
 
@@ -67,15 +72,22 @@ static HEAP: Heap = Heap {};
 /// `malloc` gives blocks with this alignment, or a multiple of it.
 const ALIGNED: usize = 16;
 
-// A block with a larger alignment is inside one of `malloc`, whose address is in
-// the word before it.
+// A block with a larger alignment is inside one of `malloc`, whose address is in the
+// word before it.
+//
+// SAFETY: each block is one of `malloc`, or a part of one that has the size and the
+// alignment asked for. `malloc` gives no two that overlap, whoever has the allocator.
 unsafe impl Allocator for Heap {
     fn alloc(a: &Self, layout: Layout): ?*mut u8 {
-        if layout.align() <= ALIGNED { return unsafe { system::malloc(layout.size()) }; }
+        if layout.align() <= ALIGNED {
+            // SAFETY: any size may be asked for.
+            return unsafe { system::malloc(layout.size()) };
+        }
         size := try layout.size().checked_add(layout.align());
+        // SAFETY: `whole` is a multiple of 16, and so is the alignment, so `room` is at
+        // least 16. The word before the block is within `whole`, and so is the block.
         unsafe {
             whole := try system::malloc(size);
-            // To the next multiple of the alignment, 16 bytes on at least
             room := layout.align() - ((whole as usize) % layout.align());
             block := ptr::offset_mut(whole, room as isize);
             ptr::write(whole_of(block), whole);
@@ -84,13 +96,20 @@ unsafe impl Allocator for Heap {
     }
 
     unsafe fn free(a: &Self, block: *mut u8, layout: Layout) {
+        // SAFETY: the block is from `alloc`, so it is one of `malloc` or has the address
+        // of one before it, by its alignment.
         unsafe { system::free(if layout.align() <= ALIGNED { block } else { ptr::read(whole_of(block)) }); }
     }
 
     unsafe fn resize(a: &Self, block: *mut u8, from: Layout, to: Layout): ?*mut u8 {
-        if from.align() <= ALIGNED { return unsafe { system::realloc(block, to.size()) }; }
+        if from.align() <= ALIGNED {
+            // SAFETY: a block with this alignment is one of `malloc`.
+            return unsafe { system::realloc(block, to.size()) };
+        }
         made := try a.alloc(to);
         kept := if from.size() < to.size() { from.size() } else { to.size() };
+        // SAFETY: both blocks have at least `kept` bytes, and the new one overlaps no
+        // other. The old one is the caller's to give up.
         unsafe {
             ptr::copy_nonoverlapping(block, made, kept);
             a.free(block, from);
@@ -100,17 +119,25 @@ unsafe impl Allocator for Heap {
 }
 
 /// Where the address of the whole block is that `block` is inside of.
-unsafe fn whole_of(block: *mut u8): *mut *mut u8 { unsafe { ptr::offset_mut(block as *mut *mut u8, -1) } }
+///
+/// # Safety
+///
+/// `block` is from `Heap::alloc`, with an alignment above `ALIGNED`.
+unsafe fn whole_of(block: *mut u8): *mut *mut u8 {
+    // SAFETY: at least 16 bytes of the whole block come before it.
+    unsafe { ptr::offset_mut(block as *mut *mut u8, -1) }
+}
 
 // ---------------------------------------------------------------------------
 // The standard streams
 
-/// Writes `value` to the standard output. It traps when that fails.
+/// Writes `value` to the standard output.
+///
+/// # Traps
+///
+/// With code 7, when it cannot be written.
 pub fn print<A: type(Format)>(value: A) {
-    match show(1, value) {
-        .{ ok: _ } => {}
-        .{ err: _ } => @panic("the standard output cannot be written"),
-    }
+    show(1, value) catch @panic("the standard output cannot be written");
 }
 
 /// Writes `value` to the standard error stream, whether that works or not.
@@ -140,16 +167,15 @@ impl Write for Stream {
         if bytes.len() > w.room.len() { return write_all(w.file, bytes); }
         w.room[w.used..+bytes.len()].copy_from(bytes);
         w.used += bytes.len();
-        .{ ok: {} }
     }
 }
 
 fn write_all(file: c::int, bytes: &[u8]): void?WriteError {
     mut rest := bytes;
     while rest.len() > 0 {
+        // SAFETY: `rest` has as many bytes as it says.
         count := unsafe { system::write(file, rest.as_ptr(), rest.len()) };
         if count <= 0 { return .{ err: WriteError {} }; }
         rest = &rest[(count as usize)..];
     }
-    .{ ok: {} }
 }

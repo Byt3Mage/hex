@@ -38,7 +38,8 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Reported, Severity},
     eval::Eval,
     hooks,
-    mir::{self, Lowered, instance::Instances},
+    made::AllMade,
+    mir::{self, Lowered, borrows::Needs, instance::Instances, reach::Reached},
     resolve::{self, Binding, Def, DefId, DefKind, PackageId, PackageItems, Resolution, Scope, ScopeId, Vis},
     source::{DirEntry, FileId, FileSystem, MemoryFileSystem, SourceMap},
     target::Target,
@@ -52,7 +53,7 @@ use crate::{
         },
         layout::{self, Layout, NoLayout},
         traits::Solver,
-        ty::{TyId, Types},
+        ty::{ClosureId, TyId, Types},
         value::Place,
     },
 };
@@ -116,6 +117,8 @@ pub struct Db {
     pub(crate) const_items: Query<ConstItem>,
     pub(crate) bodies: Query<Body>,
     pub(crate) mirs: Query<Lowered>,
+    /// What each closure of those needs of its origins.
+    pub(crate) closure_needs: HashMap<ClosureId, Rc<Needs>>,
     /// The parameters of the declarations whose `generics` are being worked
     /// out, innermost last.
     pub(crate) partial_generics: Vec<PartialGenerics>,
@@ -131,8 +134,16 @@ pub struct Db {
     pub(crate) layouts: Layouts,
     pub(crate) instances: Instances,
     pub(crate) eval: Eval,
+    pub(crate) made: AllMade,
+    pub(crate) reached: Reached,
+    /// Whether some body is checked for each set of arguments.
+    pub(crate) varies: bool,
     /// The type that each type id is of (spec 12.3.2).
     pub(crate) type_ids: HashMap<u64, TyId>,
+    /// The parameters of each declaration that have a size (`types::sized`).
+    pub(crate) sized_in: HashMap<DefId, Rc<[TyId]>>,
+    /// What `sized::holds` said.
+    pub(crate) trait_holds: HashMap<(DefId, Option<DefId>), bool>,
     /// Types without parameters that are known to hold no unsized one.
     pub(crate) sized: HashSet<TyId>,
     /// Errors found while something else was asked, each in its own file.
@@ -163,6 +174,11 @@ impl<T> Query<T> {
     /// The result for `def`, when it is known.
     pub fn done(&self, def: DefId) -> Option<&Rc<T>> {
         self.done.get(&def)
+    }
+
+    /// Makes `result` the one for `def`, which the compiler made.
+    pub fn set(&mut self, def: DefId, result: T) {
+        self.done.insert(def, Rc::new(result));
     }
 
     /// Whether the result for `def` is known or being computed.
@@ -261,6 +277,7 @@ impl Db {
             const_items: Query::default(),
             bodies: Query::default(),
             mirs: Query::default(),
+            closure_needs: HashMap::default(),
             partial_generics: Vec::new(),
             impls: None,
             impls_running: false,
@@ -271,7 +288,12 @@ impl Db {
             layouts: Layouts::default(),
             instances: Instances::default(),
             eval: Eval::default(),
+            made: AllMade::default(),
+            reached: Reached::default(),
+            varies: false,
             type_ids: HashMap::default(),
+            sized_in: HashMap::default(),
+            trait_holds: HashMap::default(),
             sized: HashSet::default(),
             late: Vec::new(),
         };
@@ -454,6 +476,11 @@ impl Db {
         resolution
     }
 
+    /// Makes `resolution` that of `def`, which the compiler made.
+    pub(crate) fn set_resolution(&mut self, def: DefId, resolution: Rc<Resolution>) {
+        self.resolutions.insert(def, resolution);
+    }
+
     pub fn def(&self, id: DefId) -> &Def {
         &self.defs[id.index()]
     }
@@ -624,6 +651,31 @@ impl Db {
         Reported::report(&mut self.late, diagnostic)
     }
 
+    /// Keeps `diagnostic`, whatever it is.
+    pub(crate) fn late_any(&mut self, diagnostic: Diagnostic) {
+        self.late.push(diagnostic);
+    }
+
+    /// Whether `diagnostic` was kept already.
+    pub(crate) fn is_late(&self, diagnostic: &Diagnostic) -> bool {
+        self.late.contains(diagnostic)
+    }
+
+    /// How many were kept so far.
+    pub(crate) fn late_count(&self) -> usize {
+        self.late.len()
+    }
+
+    /// Whether an error was kept after the first `count`.
+    pub(crate) fn late_error_since(&self, count: usize) -> bool {
+        Reported::earlier(&self.late[count..]).is_some()
+    }
+
+    /// The proof of an error that was kept, if any was.
+    pub(crate) fn late_reported(&self) -> Option<Reported> {
+        Reported::earlier(&self.late)
+    }
+
     /// Keeps a note that code shows while it runs at compile time.
     pub(crate) fn note(&mut self, file: FileId, span: Span, text: String) {
         let kind = DiagnosticKind::Note(text);
@@ -657,6 +709,7 @@ impl Db {
 
     fn found_in(&mut self, package: PackageId, with_bodies: bool) -> Vec<Diagnostic> {
         let items = self.package_items(package);
+        let before = self.late.len();
         let mut all = Vec::new();
         for &file in &items.files {
             all.extend_from_slice(&self.file_ast(file).diagnostics);
@@ -674,8 +727,13 @@ impl Db {
             all.extend_from_slice(&self.mir(def).diagnostics);
             self.compute_all(def);
         }
-        let late = self.late.iter().filter(|error| items.files.contains(&error.file));
-        all.extend(late.cloned());
+        if with_bodies {
+            self.reach(&items.defs);
+        }
+        // What this package uses may show an error in the files of another.
+        let late = self.late.iter().enumerate();
+        let late = late.filter(|(index, error)| (*index >= before) || items.files.contains(&error.file));
+        all.extend(late.map(|(_, error)| error.clone()));
         // Two parts of a declaration may both lower one type in it.
         let mut seen: HashSet<(FileId, Span, String)> = HashSet::default();
         // A loop may show the same note each time around.

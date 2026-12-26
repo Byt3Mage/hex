@@ -1,11 +1,13 @@
 // What C calls things (spec 10.22).
 
-use package::ptr;
+use package::{ptr, target};
 
 /// Text that ends at its first zero byte. `&CStr` is the `const char *` of C.
 pub extern struct CStr;
 
+// SAFETY: it is text that nothing changes, and that belongs to no thread.
 unsafe impl Send for CStr {}
+// SAFETY: as above.
 unsafe impl Sync for CStr {}
 
 impl CStr {
@@ -13,7 +15,8 @@ impl CStr {
     pub fn bytes(s: &CStr): &[u8] {
         first := (s as *CStr) as *u8;
         mut n: usize = 0;
-        // A `CStr` has a zero byte, and the bytes before it can be read.
+        // SAFETY: a `CStr` has a zero byte, and that and the bytes before it can be
+        // read as long as the reference lives.
         unsafe {
             while *ptr::offset(first, n as isize) != 0 { n += 1; }
             &*ptr::slice(first, n)
@@ -21,14 +24,19 @@ impl CStr {
     }
 }
 
-pub const char: type = i8;
+/// Signed or not as the platform has it.
+pub const char: type = comptime match target::OS {
+    .windows! | .macos! => i8,
+    _ => comptime if target::ARCH == .x86_64 { i8 } else { u8 },
+};
 pub const schar: type = i8;
 pub const uchar: type = u8;
 pub const short: type = i16;
 pub const ushort: type = u16;
 pub const int: type = i32;
 pub const uint: type = u32;
-pub const long: type = i64;
-pub const ulong: type = u64;
+/// 32 bits wide on Windows, and as wide as a pointer elsewhere.
+pub const long: type = comptime match target::OS { .windows! => i32, _ => i64 };
+pub const ulong: type = comptime match target::OS { .windows! => u32, _ => u64 };
 pub const longlong: type = i64;
 pub const ulonglong: type = u64;

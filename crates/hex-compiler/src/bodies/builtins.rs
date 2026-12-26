@@ -95,8 +95,8 @@ impl Checker<'_> {
                 };
                 self.field(base, name, self.span(args[1]), span)
             }
-            "field" | "typeof" | "offsetof" | "tagoffset" | "decl" | "error" | "typeinfo" | "decls" | "reify"
-            | "construct" => {
+            "error" if let &[message] = args => self.error_call(message, span),
+            "field" | "typeof" | "offsetof" | "tagoffset" | "decl" | "typeinfo" | "decls" | "reify" | "construct" => {
                 let what = self.source(span);
                 self.fail(span, BodyErrorKind::NotYet { what })
             }

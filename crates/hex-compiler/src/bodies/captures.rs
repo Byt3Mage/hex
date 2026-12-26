@@ -106,6 +106,9 @@ impl Checker<'_> {
         if let Some(body) = body {
             stack::deep(|| self.walk_value(&mut walk, body));
         }
+        for own in self.captured.remove(&index).unwrap_or_default() {
+            walk.uses.push((own.local, own.path, own.mode));
+        }
         let mut kind = CallKind::Call;
         let mut captures: Vec<Capture> = Vec::new();
         for (local, mut path, mode) in walk.uses {

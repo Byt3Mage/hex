@@ -113,6 +113,9 @@ pub enum OriginPart {
         param: u32,
         path: List<Field>,
     },
+    /// One in an argument for a type parameter, by its place among those of the
+    /// instance that is checked. Nothing is known of it (spec 10.15.2).
+    Hidden(u32),
     /// A variable of the borrow check of one body, by its number there.
     Region(u32),
 }
@@ -587,7 +590,8 @@ impl Types {
             OriginPart::Generic(id) => (2, id.owner.index() as u32, id.index, 0),
             OriginPart::Fresh { depth, param, index } => (3, depth, param, index),
             OriginPart::Place { depth, param, .. } => (4, depth, param, 0),
-            OriginPart::Region(region) => (5, region, 0, 0),
+            OriginPart::Hidden(index) => (5, index, 0, 0),
+            OriginPart::Region(region) => (6, region, 0, 0),
         };
         key(a).cmp(&key(b)).then_with(|| match (a, b) {
             (OriginPart::Place { path: a, .. }, OriginPart::Place { path: b, .. }) => self.list(a).cmp(self.list(b)),

@@ -27,9 +27,9 @@ pub fn is_marker(db: &Db, def: DefId) -> bool {
     matches!(db.core_name(def), Some("Send" | "Sync"))
 }
 
-/// The traits no impl can give (spec 5.9.1, 7.2.7, 11.3.16).
+/// The traits no impl can give (spec 5.2.16, 5.9.1, 7.2.7, 11.3.16).
 pub fn is_compiler_only(name: &str) -> bool {
-    matches!(name, "Reflect" | "Lane" | "Int" | "Float")
+    matches!(name, "Reflect" | "Sized" | "Lane" | "Int" | "Float")
 }
 
 /// The traits that only the package of a type implements for it (spec 6.2.5).

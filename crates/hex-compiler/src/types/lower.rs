@@ -21,6 +21,7 @@ use super::{
     values::{self, Kind},
 };
 use crate::{
+    bodies,
     db::{Db, ParsedFile},
     diagnostics::{Diagnostic, DiagnosticKind, Reported},
     resolve::{Builtin, DefId, DefKind, OriginRes, Res, Resolution, Vis},
@@ -89,6 +90,8 @@ pub struct Lower<'a> {
     shaping: Vec<GenericId>,
     /// Whether a trait among the bounds lowered last has an error.
     bad_bound: bool,
+    /// What the parameters stand for, in an instance.
+    given: Option<Rc<Subst>>,
 }
 
 pub fn marks(quals: FnQuals) -> FnMarks {
@@ -121,6 +124,7 @@ impl<'a> Lower<'a> {
         Lower {
             parsed: db.file_ast(file),
             res: db.resolution(def),
+            given: db.given(def),
             db,
             def,
             file,
@@ -135,7 +139,7 @@ impl<'a> Lower<'a> {
     }
 
     fn env(&self) -> Env {
-        Some(self.def)
+        Some(self.db.env_of(self.def))
     }
 
     fn error(&mut self, span: Span, kind: TypeErrorKind) -> Reported {
@@ -592,6 +596,9 @@ impl<'a> Lower<'a> {
             },
             ExprKind::Error => return self.failed_earlier(expr),
             _ if self.is_unresolved(expr) => return self.failed_earlier(expr),
+            ExprKind::Unary { op: UnOp::Comptime, operand } if bodies::branch_of(ast, operand).is_some() => {
+                return self.chosen_ty(expr, operand);
+            }
             ExprKind::Builtin { .. }
             | ExprKind::Field { .. }
             | ExprKind::Index { .. }
@@ -605,6 +612,24 @@ impl<'a> Lower<'a> {
             _ => return self.not_a_type(expr),
         };
         self.intern(kind)
+    }
+
+    /// The type in the branch that is taken of `operand`, after the `comptime` of
+    /// `expr`.
+    fn chosen_ty(&mut self, expr: ExprId, operand: ExprId) -> TyId {
+        let taken = bodies::taken(self.db, self.def, operand);
+        match taken {
+            Ok(Some(taken)) => self.ty(taken),
+            // It depends on a parameter, or on what a pattern binds.
+            Ok(None) => {
+                let what = self.source(expr);
+                self.fail(expr, TypeErrorKind::NotYet { what })
+            }
+            Err(found) => {
+                self.notes.diagnostics.extend(found);
+                self.failed_here()
+            }
+        }
     }
 
     /// The declared type `name` of `core`, which `expr` is short for, applied
@@ -733,6 +758,7 @@ impl<'a> Lower<'a> {
             };
         };
         let applied = args.unwrap_or_default();
+        let given = self.given.clone().unwrap_or_default();
         let ty = match res {
             Res::Builtin(builtin) => return self.builtin(whole, builtin, args),
             Res::Def(def) => return self.def_ty(whole, def, args),
@@ -755,7 +781,7 @@ impl<'a> Lower<'a> {
             },
         };
         match applied.is_empty() {
-            true => ty,
+            true => given.ty(self.db, self.env(), ty),
             false => self.not_a_type(whole),
         }
     }
@@ -1035,7 +1061,10 @@ impl<'a> Lower<'a> {
         if self.keep_self && matches!(self.db.types.kind(of), TyKind::Param(param) if param.index == GenericId::SELF) {
             return of;
         }
-        let found = traits::assoc_named(self.db, self.env(), of, from, item.name);
+        let found = match self.bound_of(base, item.name).filter(|_| from.is_none()) {
+            Some(found) => found,
+            None => traits::assoc_named(self.db, self.env(), of, from, item.name),
+        };
         let (trait_args, item_def) = match found {
             Lookup::Trait { args, item } => (args, item),
             Lookup::Inherent(ty) if args.is_none() => return ty,
@@ -1062,6 +1091,29 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// In an instance, what a bound of the parameter that `base` names says of its
+    /// associated type `item`, so that it is that of the same trait for all
+    /// arguments.
+    fn bound_of(&mut self, base: ExprId, item: Symbol) -> Option<Lookup> {
+        let given = self.given.take()?;
+        let of = match self.res.names.get(&base).copied() {
+            Some(Res::Generic { .. } | Res::SelfType(_)) => Some(self.ty(base)),
+            _ => None,
+        };
+        let env = Some(self.db.declared_as(self.db.env_of(self.def)).def);
+        let found = of.map(|of| traits::assoc_named(self.db, env, of, None, item));
+        let found = match found {
+            Some(Lookup::Trait { args, item }) => {
+                let args: Vec<Arg> = self.db.types.list(args).to_vec();
+                let args: Vec<Arg> = args.into_iter().map(|arg| given.arg(self.db, None, arg)).collect();
+                Some(Lookup::Trait { args: self.db.types.list_of(&args), item })
+            }
+            _ => None,
+        };
+        self.given = Some(given);
+        found
+    }
+
     /// Whether `expr` is a type expression, whose value is read off without
     /// running code (spec 7.6.8).
     pub fn is_type_expr(&mut self, expr: ExprId) -> bool {
@@ -1085,6 +1137,9 @@ impl<'a> Lower<'a> {
             | ExprKind::Ref { operand, .. } => self.is_type_expr(operand),
             ExprKind::Array(elems) => (elems.len() == 1) && self.is_type_expr(parsed.ast.list(elems)[0]),
             ExprKind::ArrayType { .. } => true,
+            ExprKind::Unary { op: UnOp::Comptime, operand } => {
+                bodies::branch_of(&parsed.ast, operand).is_some_and(|branch| self.is_type_expr(branch))
+            }
             ExprKind::Call { callee, inferred: None, .. } => self.names_type(callee),
             ExprKind::Name(_) | ExprKind::Path { .. } => self.names_type(expr),
             _ => false,
@@ -1583,7 +1638,15 @@ impl<'a> Lower<'a> {
             Some(Res::Generic { owner, index }) => {
                 let id = GenericId { owner, index };
                 match self.param(id) {
-                    ParamKind::Value(ty) => Ok((Value::param(id), ty)),
+                    ParamKind::Value(ty) => {
+                        let given = self.given.clone().unwrap_or_default();
+                        let value = super::subst::param_value(&mut self.db.types, id);
+                        let value = given.arg(self.db, self.env(), Arg::Value(value));
+                        match (value, given.arg(self.db, self.env(), Arg::Ty(ty))) {
+                            (Arg::Value(value), Arg::Ty(ty)) => Ok((self.db.types.value(value).clone(), ty)),
+                            _ => unreachable!("each stays of its kind"),
+                        }
+                    }
                     _ => Err(self.not_a_value(expr)),
                 }
             }

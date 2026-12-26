@@ -318,12 +318,6 @@ impl Writer<'_> {
 /// `args` with their origins erased, as the arguments of an instance are.
 fn known_args(db: &mut Db, args: List<Arg>) -> List<Arg> {
     let args: Vec<Arg> = db.types.list(args).to_vec();
-    let args: Vec<Arg> = args
-        .into_iter()
-        .map(|arg| match arg {
-            Arg::Ty(ty) => Arg::Ty(instance::known(db, ty)),
-            _ => db.types.erase_arg(arg),
-        })
-        .collect();
+    let args: Vec<Arg> = args.into_iter().map(|arg| instance::known_arg(db, arg)).collect();
     db.types.list_of(&args)
 }

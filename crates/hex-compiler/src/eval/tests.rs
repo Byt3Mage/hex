@@ -696,3 +696,125 @@ fn type_ids() {
     ];
     assert_eq!(names, expected);
 }
+
+// rule: 7.2.5, 7.5.3, 7.5.6, 10.15.4
+#[test]
+fn branches_that_arguments_decide() {
+    gives(
+        "
+        trait Kinded is type(Reflect) { fn kind(x: &Self): i32 { comptime if Self == i32 { 1 } else if Self == bool { 2 } else { 3 } } }
+        impl Kinded for i32 {}
+        impl Kinded for bool {}
+        impl Kinded for char {}
+        const KINDS: [i32; 3] = [1.kind(), true.kind(), 'a'.kind()];
+
+        struct Pair(T: type) { a: T, b: T }
+        impl<T: type(Reflect, Copy)> Pair(T) {
+            const WIDE: bool = comptime if @sizeof(T) > 4 { true } else { false };
+            fn one(p: &Self): T { comptime if Self::WIDE { p.a } else { p.b } }
+            fn each<F: type(fn(T): i32)>(p: &Self, f: F): i32 {
+                g := |x: T|: i32 { comptime if T == i32 { f(x) + 1000 } else { f(x) } };
+                g(p.a) + g(p.b)
+            }
+        }
+        const ONE: struct { i32, f64 } = .{ Pair { a: 1, b: 2 }.one(), Pair { a: 1.5, b: 2.5 }.one() };
+        const EACH: struct { i32, i32 } = .{ Pair { a: 1, b: 2 }.each(|x| x * 2), Pair { a: 1.5, b: 2.5 }.each(|x| 3) };
+
+        fn count<N: usize>(): i32 { mut n := 0; loop { n += 1; comptime if N == 3 { if n == 30 { break; } } else { break; } } n }
+        fn grab<N: usize>(): i32 { loop { x: i32 = 5; comptime if N == 1 { break x; } else { break x * 2; } } }
+        const LOOPS: [i32; 4] = [count<3>(), count<4>(), grab<1>(), grab<2>()];
+
+        fn make<T: type(Reflect)>(x: T): some(fn(): i32) { move || comptime if T == i32 { x } else { 0 } }
+        const MADE: [i32; 2] = [make(7)(), make(true)()];
+
+        fn late<T: type(Reflect)>(): i32 { x: i32; comptime if T == i32 { x = 4; } else { x = 5; } x }
+        const LATE: [i32; 2] = [late<i32>(), late<u8>()];
+
+        fn fact<N: i32>(): i32 { comptime if N == 0 { 1 } else { N * fact<(N - 1)>() } }
+        const FACT: i32 = fact<5>();
+
+        union Shape { round: f32, square: struct { w: i32, h: i32 }, none }
+        fn shape(n: i32): Shape {
+            if n == 0 { .none } else if n == 1 { .{ round: 2.5 } } else { .{ square: .{ w: n - 1, h: 7 } } }
+        }
+        fn area<S: i32>(): i32 {
+            comptime match shape(S) {
+                .{ square: s } if s.w > 1 => s.w * s.h,
+                .{ square: _ } => 1,
+                .{ round: r } => comptime (r as i32),
+                .none => 0,
+            }
+        }
+        const AREAS: [i32; 4] = [area<0>(), area<1>(), area<2>(), area<4>()];
+        const PICKED: [i32; 2] = [comptime match \"ab\" { \"cd\" => 1, \"ab\" => 2, _ => 3 }, comptime match 7 { 1 | 2 => 1, n => n * 2 }];
+
+        fn try_it<T: type(Reflect)>(x: T): i32?u8 {
+            comptime if T == i32 { y: i32?u8 = .{ err: 3 }; return (try y) + x; } else { 9 }
+        }
+        const TRIED: [i32; 2] = [try_it(1) catch |e| e as i32, try_it(true) catch 0];
+
+        fn total<T: type(Reflect)>(xs: &[T]): i32 {
+            mut sum := 0;
+            for x in xs.iter() {
+                comptime if T == i32 { if *x == 2 { continue; } sum += *x; } else { sum += 1; if sum == 2 { break; } }
+            }
+            sum
+        }
+        const TOTALS: [i32; 2] = [total(&[1, 2, 3]), total(&[true, false, true])];
+
+        fn len<T: type(Reflect)>(x: &T): usize { comptime if T == str { x.len() } else { 0 } }
+        const LENGTHS: [usize; 2] = [len(\"hello\"), len(&1)];
+        fn has<T: type(Reflect)>(x: T): [bool; 3] { comptime [T is type(Copy), T is type(Add(T, Output = T)), T is type(Add(T, Output = bool))] }
+        const IS: [[bool; 3]; 2] = [has(1), has(@alloc(1))];
+        fn end<T: type(Reflect)>(x: T): i32 { comptime if T == *own i32 { y := x; *y } else { z := @alloc(x); 0 } }
+        const ENDED: [i32; 2] = [end(@alloc(3)), end(2)];
+        ",
+        &[
+            ("KINDS", "[1, 2, 3]"),
+            ("ONE", "{2, 1.5}"),
+            ("EACH", "{2006, 6}"),
+            ("LOOPS", "[30, 1, 5, 10]"),
+            ("MADE", "[7, 0]"),
+            ("LATE", "[4, 5]"),
+            ("FACT", "120"),
+            ("AREAS", "[0, 2, 1, 21]"),
+            ("PICKED", "[2, 14]"),
+            ("TRIED", "[3, 9]"),
+            ("TOTALS", "[4, 2]"),
+            ("LENGTHS", "[5, 0]"),
+            ("IS", "[[true, true, false], [false, false, false]]"),
+            ("ENDED", "[3, 0]"),
+        ],
+    );
+}
+
+// rule: 7.5.3, 10.22.11
+#[test]
+fn types_that_the_target_decides() {
+    use crate::target::{Arch, Os, Target};
+    let text = "
+        use core::c;
+        const Word: type = comptime if 1 == 2 { u16 } else if 2 == 2 { u32 } else { u64 };
+        const SIZES: [usize; 3] = [@sizeof(Word), @sizeof(c::long), @sizeof(c::ulong)];
+        const LEAST: c::char = c::char::MIN;
+    ";
+    let cases = [
+        (Arch::X86_64, Os::Linux, "[4, 8, 8]", "-128"),
+        (Arch::X86_64, Os::Windows, "[4, 4, 4]", "-128"),
+        (Arch::Aarch64, Os::Linux, "[4, 8, 8]", "0"),
+        (Arch::Aarch64, Os::Macos, "[4, 8, 8]", "-128"),
+    ];
+    for (arch, os, sizes, least) in cases {
+        let mut p = file(text);
+        p.db.target = Target { arch, os };
+        let app = p.app;
+        assert_eq!(p.errors(app), Vec::<String>::new());
+        for (name, value) in [("SIZES", sizes), ("LEAST", least)] {
+            let defs = p.db.package_items(app).defs.clone();
+            let def = defs.into_iter().find(|&def| p.db.name_of(def) == name).unwrap();
+            let ConstKind::Value { ty, .. } = p.db.const_item(def).kind else { panic!("{name} is a value") };
+            let id = p.db.const_data(def).expect("it has no error");
+            assert_eq!(p.db.show_data(id, ty), value, "{name} for {arch:?} and {os:?}");
+        }
+    }
+}

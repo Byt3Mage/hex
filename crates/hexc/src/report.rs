@@ -15,7 +15,10 @@ use crate::{Failure, load::Loaded};
 pub fn checked(loaded: &mut Loaded) -> Result<String, Failure> {
     let mut found = Vec::new();
     for &package in &loaded.all {
-        found.extend(loaded.db.diagnostics(package));
+        // One in the files of a package may be found by another that uses it.
+        let mut own = loaded.db.diagnostics(package);
+        own.retain(|own| !found.contains(own));
+        found.append(&mut own);
     }
     let errors = found.iter().filter(|own| own.severity() == Severity::Error).count();
     let mut out = shown(&loaded.db, &found);

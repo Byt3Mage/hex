@@ -17,7 +17,7 @@ use crate::{
         kinds,
         subst::Subst,
         traits::{self, Env},
-        ty::{Arg, Bounds, Field, Fold, Origin, OriginPart, TyId, TyKind, Types, fold_kind},
+        ty::{Arg, Bounds, ClosureId, Field, Fold, Origin, OriginPart, TyId, TyKind, Types, fold_kind},
         variance,
     },
 };
@@ -56,6 +56,9 @@ pub enum Outer {
     Own(u32),
     /// The borrow through which the closure is called.
     Closure,
+    /// One that a closure of another body needs, by its place in what that needs. It
+    /// is known there, and stands here only for itself.
+    Foreign(ClosureId, u32),
 }
 
 /// Whose signature the origins of parameters are of, as `'w.players` or one that
@@ -443,7 +446,7 @@ impl<'a> Regions<'a> {
             let traits = self.db.types.list(bounds.traits).to_vec();
             let is_dull = |db: &Db, id| {
                 let def = db.types.trait_ref(id).def;
-                matches!(db.core_name(def), Some("Copy" | "Send" | "Sync" | "Bits"))
+                matches!(db.core_name(def), Some("Sized" | "Copy" | "Send" | "Sync" | "Bits"))
             };
             let is_named = |db: &Db, bounds: Bounds| {
                 let mut found = false;

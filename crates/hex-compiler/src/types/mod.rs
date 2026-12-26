@@ -44,6 +44,7 @@ pub mod items;
 pub mod kinds;
 pub mod layout;
 pub(crate) mod lower;
+pub mod sized;
 pub mod subst;
 mod table;
 #[cfg(test)]

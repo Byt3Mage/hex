@@ -129,6 +129,15 @@ impl Db {
             .expect("data is read once it is made")
     }
 
+    /// The text of `id`, whose type is `&str`.
+    pub(crate) fn text_of_data(&self, id: DataId) -> String {
+        let block = &self.data(id).block;
+        let len = block.number(memory::WORD, memory::WORD).unwrap_or_default() as usize;
+        let Ok(Pointer { base: Some(Base::Data(id)), at }) = block.pointer(0) else { return String::new() };
+        let bytes = &self.data(id).block.bytes[(at as usize)..];
+        String::from_utf8_lossy(&bytes[..len]).into_owned()
+    }
+
     /// The function that a pointer points at.
     pub fn code(&self, id: CodeId) -> Code {
         *self.eval.codes.get(id.0)
@@ -199,10 +208,19 @@ impl Db {
 
     /// The declaration that the code is written in. `None` for what the compiler
     /// wrote.
-    fn def_of(&self, code: Code) -> Option<DefId> {
+    pub(crate) fn def_of(&self, code: Code) -> Option<DefId> {
         match code {
             Code::Fn(of) | Code::Computed { of, .. } => Some(of.def),
             Code::Closure { id, .. } => Some(self.closures[id.0 as usize].def),
+            Code::Glue(_) => None,
+        }
+    }
+
+    /// The function that `code` is written in, with its arguments.
+    pub(crate) fn function_of(&self, code: Code) -> Option<FnRef> {
+        match code {
+            Code::Fn(of) | Code::Computed { of, .. } => Some(of),
+            Code::Closure { id, args } => Some(FnRef { def: self.closures[id.0 as usize].def, args }),
             Code::Glue(_) => None,
         }
     }

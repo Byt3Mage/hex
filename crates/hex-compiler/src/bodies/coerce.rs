@@ -60,6 +60,22 @@ impl Join {
         checker.coerce(node, self.ty)
     }
 
+    /// Whether no value was added that gives a type.
+    pub fn is_empty(&self) -> bool {
+        !self.set
+    }
+
+    /// The type when there may be values that were not added: the one that is
+    /// expected, and otherwise `void`.
+    pub fn finish_open(self, checker: &mut Checker) -> TyId {
+        let ty = match self.to {
+            Some(to) => to,
+            None => checker.void(),
+        };
+        checker.unify(self.ty, ty);
+        ty
+    }
+
     /// The type of them all, which is `never` when each is.
     pub fn finish(self, checker: &mut Checker) -> TyId {
         if self.set {

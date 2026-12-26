@@ -38,6 +38,7 @@ pub mod lower;
 pub mod moves;
 mod names;
 pub mod print;
+pub(crate) mod reach;
 #[cfg(test)]
 mod tests;
 pub mod verify;
@@ -171,6 +172,8 @@ pub(crate) fn checked(db: &mut Db, def: DefId) -> Lowered {
     moves::check(db, def, &mut lowered);
     if lowered.diagnostics.is_empty() {
         borrows::check(db, def, &mut lowered);
+    }
+    if lowered.diagnostics.is_empty() && db.made(def).is_none() {
         borrows::check_declaration(db, def, &mut lowered.diagnostics);
     }
     lowered
@@ -528,6 +531,13 @@ pub enum ConstKind {
     },
     /// The id of a type, as `Value::TypeOf` gives it.
     TypeId(TyId),
+    /// Whether two types are the same. A `bool`, as the next one is.
+    SameType(TyId, TyId),
+    /// Whether the type implements what is in `bounds`, a `type(...)`.
+    Satisfies {
+        ty: TyId,
+        bounds: TyId,
+    },
     /// A function as a value.
     Fn(FnRef),
     /// The closure type, which captures nothing, as a function value. It leaves

@@ -301,6 +301,9 @@ impl Db {
     /// `code` as messages name it.
     pub fn show_code(&self, code: Code) -> String {
         match code {
+            Code::Fn(FnRef { def, .. }) if self.env_of(def) != def => {
+                format!("a value computed in `{}`", self.path(def))
+            }
             Code::Fn(FnRef { def, args }) | Code::Glue(Glue::Method(FnRef { def, args })) => {
                 format!("`{}`", self.show_member(def, args))
             }
@@ -337,7 +340,10 @@ impl Db {
 
 fn make(db: &mut Db, code: Code) -> Option<Instance> {
     let (lowered, which, def, args) = match code {
-        Code::Fn(FnRef { def, args }) => (db.mir(def), Which::Whole, def, args),
+        Code::Fn(of) => {
+            let FnRef { def, args } = db.solid(of);
+            (db.mir(def), Which::Whole, def, args)
+        }
         Code::Closure { id, args } => {
             let def = db.closures[id.0 as usize].def;
             let lowered = db.mir(def);
@@ -345,7 +351,10 @@ fn make(db: &mut Db, code: Code) -> Option<Instance> {
             let found = lowered.closures.iter().position(|body| body.owner == owner);
             (lowered, Which::Closure(found.unwrap_or(usize::MAX)), def, args)
         }
-        Code::Computed { of, index } => (db.mir(of.def), Which::Computed(index as usize), of.def, of.args),
+        Code::Computed { of, index } => {
+            let FnRef { def, args } = db.solid(of);
+            (db.mir(def), Which::Computed(index as usize), def, args)
+        }
         Code::Glue(glue) => {
             let body = glue::write(db, glue);
             let tables = body.tables.clone();
@@ -369,6 +378,16 @@ fn make(db: &mut Db, code: Code) -> Option<Instance> {
         targets: Vec::new(),
     };
     let tables = filled(db, &subst, &instance.body().tables);
+    // The checker finds it where the types come together (`types::sized`).
+    debug_assert!(
+        instance
+            .body()
+            .locals
+            .iter()
+            .all(|local| !kinds::is_unsized(db, tables.tys[local.ty.index()])),
+        "{} has a local without a size",
+        db.show_code(code)
+    );
     Some(finish(db, code, instance.source, tables))
 }
 
@@ -415,6 +434,12 @@ fn filled(db: &mut Db, subst: &Subst, tables: &Tables) -> Tables {
                 ConstKind::Item { of: own, by_ref } => ConstKind::Item { of: of(db, own), by_ref },
                 ConstKind::Fn(own) => ConstKind::Fn(of(db, own)),
                 ConstKind::TypeId(own) => ConstKind::TypeId(ty(db, own)),
+                ConstKind::SameType(a, b) => ConstKind::Int(i128::from(ty(db, a) == ty(db, b))),
+                ConstKind::Satisfies { ty: own, bounds } => {
+                    let (own, bounds) = (ty(db, own), ty(db, bounds));
+                    let TyKind::Type(bounds) = db.types.kind(bounds) else { unreachable!("it is a `type(...)`") };
+                    ConstKind::Int(i128::from(traits::unsatisfied(db, None, bounds, own).is_none()))
+                }
                 ConstKind::Closure(own) => ConstKind::Closure(ty(db, own)),
                 ConstKind::Void
                 | ConstKind::Int(_)
@@ -486,7 +511,7 @@ pub fn known(db: &mut Db, ty: TyId) -> TyId {
     found
 }
 
-fn known_arg(db: &mut Db, arg: Arg) -> Arg {
+pub fn known_arg(db: &mut Db, arg: Arg) -> Arg {
     match arg {
         Arg::Ty(ty) => Arg::Ty(known(db, ty)),
         _ => db.types.erase_arg(arg),
@@ -514,6 +539,7 @@ impl Fold for Reveal<'_> {
                     Target::Code(Code::Fn(of)) => of,
                     _ => FnRef { def, args },
                 };
+                let of = self.db.solid(of);
                 let chosen = self.db.body(of.def).opaques.get(index as usize).copied();
                 let Some(chosen) = chosen else { return ty };
                 let chosen = self.db.member_subst(of.def, of.args).ty(self.db, None, chosen);

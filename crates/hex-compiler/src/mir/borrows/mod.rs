@@ -53,6 +53,29 @@ pub struct Needs {
     pairs: Vec<(Outer, Outer)>,
 }
 
+impl Needs {
+    /// `outer`, which the closure `id` needs, in a body that the closure is not of.
+    fn seen_outside(&self, id: ClosureId, outer: Outer) -> Outer {
+        if !matches!(outer, Outer::Part(_) | Outer::Hidden(_)) {
+            return outer;
+        }
+        let mut all = self.pairs.iter().flat_map(|&(a, b)| [a, b]);
+        let first = all.position(|other| other == outer).unwrap_or(0);
+        Outer::Foreign(id, first as u32)
+    }
+}
+
+impl Db {
+    /// What the closure `id` needs, once the body that it is in is checked.
+    fn needs_of(&mut self, id: ClosureId) -> Option<Rc<Needs>> {
+        let def = self.closures[id.0 as usize].def;
+        if !self.mirs.running(def) {
+            self.mir(def);
+        }
+        self.closure_needs.get(&id).cloned()
+    }
+}
+
 /// Checks each body of `def`.
 pub fn check(db: &mut Db, def: DefId, lowered: &mut Lowered) {
     let tree = db.body(def);
@@ -76,7 +99,9 @@ pub fn check(db: &mut Db, def: DefId, lowered: &mut Lowered) {
             }
             None => {
                 let found = Checker::check(db, &tree, def, file, body, &needs, diagnostics);
-                needs.insert(id, Rc::new(found));
+                let found = Rc::new(found);
+                db.closure_needs.insert(id, found.clone());
+                needs.insert(id, found);
             }
         }
     }
@@ -295,7 +320,7 @@ impl Checker<'_, '_, '_> {
         needs: &HashMap<ClosureId, Rc<Needs>>,
         errors: &mut Vec<Diagnostic>,
     ) -> Needs {
-        let builder = Builder::new(Regions::new(db, Some(def)), body, tree, needs);
+        let builder = Builder::new(Regions::new(db, Some(db.env_of(def))), body, tree, needs);
         let mut checker = Checker {
             builder,
             tree,
@@ -565,7 +590,15 @@ impl Checker<'_, '_, '_> {
             return;
         }
         let inner = self.origin_name(from);
+        let is_hidden = |outer: Outer| matches!(outer, Outer::Part(OriginPart::Hidden(_)));
         let kind = match to {
+            _ if is_hidden(from) || is_hidden(to) => MirErrorKind::HiddenOutlived {
+                to: match to {
+                    Outer::Static => "what must last for the whole program".to_string(),
+                    to if is_hidden(to) => "where such a borrow is expected".to_string(),
+                    to => format!("`{}`", self.origin_name(to)),
+                },
+            },
             Outer::Static => MirErrorKind::NotStatic { inner },
             _ => MirErrorKind::NotOutlived { inner, outer: self.origin_name(to) },
         };
@@ -593,9 +626,10 @@ impl Checker<'_, '_, '_> {
                 }
                 name
             }
+            Outer::Part(OriginPart::Hidden(_)) => "a type argument".to_string(),
             Outer::Part(_) => "what `Self` borrows".to_string(),
             Outer::Hidden(ty) => regions.db.show(ty),
-            Outer::Own(_) | Outer::Closure => "the closure".to_string(),
+            Outer::Own(_) | Outer::Closure | Outer::Foreign(..) => "the closure".to_string(),
             Outer::Either(parts) => {
                 let mut regions = Vec::with_capacity(parts.len());
                 self.builder.regions.each(parts, &mut |part| regions.push(part));

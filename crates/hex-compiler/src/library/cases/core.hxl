@@ -86,7 +86,10 @@ fn values() {
     need(x == 2 and y == 1 and @replace(&mut x, 7) == 2 and @take(&mut x) == 7 and x == 0, "places");
     need(@same(&x, &x) and not @same(&x, &y) and not @same(&d[..1], &d[..2]) and @same(&d[..2], &d[..2]), "same");
     need(@typeid(i32) == @typeid(i32) and @typeid(i32) != @typeid(u32), "typeid");
-    need(@layout(u32).size() == 4 and Layout::new(3, 3) == .none and Layout::array<u16>(usize::MAX) == .none, "layout");
+    need(@layout(u32)!.size() == 4 and @layout(void) == .none and Layout::array<u16>(3)!.size() == 6, "layout");
+    need(Layout::new(3, 3) == .{ err: .bad_align } and Layout::new(0, 8) == .{ err: .empty }, "layout errors");
+    need(Layout::array<u16>(usize::MAX) == .{ err: .too_large } and Layout::new(1 << 63, 1) == .{ err: .too_large }, "too large");
+    need(Layout::array<void>(5) == .{ err: .empty } and Layout::new((1 << 63) - 1, 1)!.align() == 1, "layout limits");
     need(1.0 + 2.0 == 3.0 and (true ^ true) == false, "ops");
 }
 

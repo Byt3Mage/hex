@@ -28,6 +28,44 @@ fn formatted_text() {
     is_right(include_str!("cases/fmt.hxl"));
 }
 
+/// Each `unsafe` function and trait of a library says what it asks for, under
+/// `# Safety`, and a comment that starts with `SAFETY:` is above each use of
+/// `unsafe` (spec 10.21.4). What implements a trait has the trait's words.
+#[test]
+fn what_is_unsafe_says_why() {
+    let mut wrong = Vec::new();
+    for &(path, text) in library::CORE.iter().chain(library::STD) {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut in_impl = false;
+        for (index, line) in lines.iter().enumerate() {
+            let code = line.split("//").next().unwrap_or_default();
+            if !line.is_empty() && !line.starts_with(' ') {
+                in_impl = code.contains("impl") && code.contains(" for ");
+            }
+            // The comments above it, over its attributes
+            let mut above = lines[..index]
+                .iter()
+                .rev()
+                .map(|line| line.trim_start())
+                .skip_while(|line| line.starts_with("#["))
+                .take_while(|line| line.starts_with("//"));
+            let declares = (code.contains("unsafe fn") && !in_impl) || code.contains("unsafe trait");
+            let uses = ["unsafe {", "unsafe impl", "#[unsafe("]
+                .iter()
+                .any(|what| code.contains(what));
+            let is_said = match (declares, uses) {
+                (true, _) => above.any(|line| line == "/// # Safety"),
+                (_, true) => above.any(|line| line.starts_with("// SAFETY:")),
+                _ => true,
+            };
+            if !is_said || (declares && uses) {
+                wrong.push(format!("{path}:{}: {}", index + 1, line.trim()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 /// The text of each float is what Rust gives, which finds it in another way.
 // rule: 11.3.15, 11.3.11
 #[test]
@@ -93,6 +131,15 @@ fn what_core_refuses() {
         ("fn f(x: Two) { Atomic::new(x); }", "`Two` does not implement `Word`"),
         ("fn f() { Atomic::new(1.0); }", "`f64` does not implement `Word`"),
         ("fn f() { Atomic::new(1 as u7); }", "`u7` does not implement `Word`"),
+        (
+            "fn f(x: &Atomic(u32)) { x.load(.relaxed); x.load(.acquire); x.load(.release); }",
+            "`LoadOrder` has no variant `release`",
+        ),
+        (
+            "fn f(x: &Atomic(u32)) { x.store(1, .release); x.store(1, .acquire); }",
+            "`StoreOrder` has no variant `acquire`",
+        ),
+        ("fn f(x: *str) { Atomic::new(x); }", "`*str` does not implement `Word`"),
         ("use core::atomic::Word;", "`Word` is private"),
         ("impl Int for Two {}", "only the compiler implements `Int`"),
         (
