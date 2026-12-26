@@ -77,6 +77,8 @@ pub(crate) struct AllMade {
     uses: HashMap<Code, (FileId, Span)>,
     /// The description of each type as each module sees it (`describe`).
     pub described: HashMap<(TyId, DefId), FnRef>,
+    /// A constant for each value that is an argument (`Db::constant_of`).
+    pub holding: HashMap<DataId, FnRef>,
     /// The constants that the type of a trait object fixes, by the trait's.
     pub fixed: HashMap<FnRef, FnRef>,
 }

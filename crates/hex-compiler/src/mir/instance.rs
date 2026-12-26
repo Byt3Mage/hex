@@ -30,14 +30,15 @@ use crate::{
     made::Known,
     resolve::{DefId, DefKind},
     types::{
-        TypeErrorKind,
+        Site, TypeErrorKind,
         closures::{self, CallKind},
         items::{self, ParamKind},
         kinds,
         layout::NoLayout,
         subst::Subst,
         traits::{self, Answer, Source},
-        ty::{Arg, ClosureId, Fold, Origin, TyId, TyKind, Types, fold_kind},
+        ty::{Arg, ClosureId, Fold, Origin, TyId, TyKind, Types, ValueId, fold_calls, fold_kind},
+        value::Call,
     },
 };
 
@@ -316,6 +317,7 @@ impl Db {
     /// `code` as messages name it.
     pub fn show_code(&self, code: Code) -> String {
         match code {
+            Code::Fn(FnRef { def, .. }) if let Some(call) = self.made_for(def) => format!("`{}`", self.show_call(call)),
             Code::Fn(FnRef { def, .. }) if self.env_of(def) != def => {
                 format!("a value computed in `{}`", self.path(def))
             }
@@ -446,11 +448,13 @@ fn filled(db: &mut Db, subst: &Subst, tables: &Tables) -> Tables {
             let kind = match kind {
                 ConstKind::Value(value) => {
                     let value = subst.arg(db, None, Arg::Value(value));
-                    let number = match value {
-                        Arg::Value(value) => db.types.value(value).as_constant(),
-                        _ => None,
-                    };
-                    number.map_or(kind, ConstKind::Int)
+                    let Arg::Value(value) = value else { return Const { kind, ty: ty(db, own) } };
+                    let known = db.types.value(value);
+                    match (known.as_constant(), known.as_data()) {
+                        (Some(number), _) => ConstKind::Int(number),
+                        (_, Some(data)) => ConstKind::Item { of: db.constant_of(data), by_ref: false },
+                        _ => kind,
+                    }
                 }
                 ConstKind::Item { of: own, by_ref } => {
                     let own = of(db, own);
@@ -543,11 +547,11 @@ pub fn operand_ty(body: &Body, tables: &Tables, operand: Operand) -> TyId {
 // -------------------------------------------------------------------------
 // Types
 
-/// `ty`, which has no parameters, with its origins erased and the type that
-/// stands behind each `some(...)`.
+/// `ty`, which has no parameters, with its origins erased, the type that stands
+/// behind each `some(...)`, and what each call in it gives.
 pub fn known(db: &mut Db, ty: TyId) -> TyId {
     let ty = db.types.erase(ty);
-    if !db.types.has_opaques(Arg::Ty(ty)) {
+    if !db.types.has_opaques(Arg::Ty(ty)) && !db.types.has_calls(Arg::Ty(ty)) {
         return ty;
     }
     if let Some(&known) = db.instances.revealed.get(&ty) {
@@ -561,6 +565,7 @@ pub fn known(db: &mut Db, ty: TyId) -> TyId {
 pub fn known_arg(db: &mut Db, arg: Arg) -> Arg {
     match arg {
         Arg::Ty(ty) => Arg::Ty(known(db, ty)),
+        Arg::Value(value) if db.types.has_calls(arg) => Arg::Value(Reveal { db }.fold_value(value)),
         _ => db.types.erase_arg(arg),
     }
 }
@@ -602,7 +607,7 @@ impl Fold for Reveal<'_> {
     }
 
     fn fold_ty(&mut self, ty: TyId) -> TyId {
-        if !self.db.types.has_opaques(Arg::Ty(ty)) {
+        if !self.db.types.has_opaques(Arg::Ty(ty)) && !self.db.types.has_calls(Arg::Ty(ty)) {
             return ty;
         }
         let kind = self.db.types.kind(ty);
@@ -626,8 +631,17 @@ impl Fold for Reveal<'_> {
                     None => self.db.types.intern(TyKind::Assoc { of, trait_args, item, args }),
                 }
             }
+            TyKind::Call { def, args } => {
+                let ty = self.db.called_ty(Site::from(None), Call { def, args });
+                known(self.db, ty)
+            }
             kind => self.db.types.intern(kind),
         }
+    }
+
+    fn fold_value(&mut self, value: ValueId) -> ValueId {
+        let value = fold_calls(self, value);
+        self.db.with_calls_run(None, value)
     }
 
     fn fold_origin(&mut self, origin: Origin) -> Origin {

@@ -48,6 +48,7 @@ impl Hash for never { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { *x } }
 impl Hash for str { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { h.write_bytes(x.as_bytes()); } }
 impl<T: type(Hash)> Hash for &T { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { T::hash(*x, h); } }
 impl<T: type(Hash)> Hash for &mut T { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { T::hash(*x, h); } }
+impl<T: type(Hash)> Hash for *own T { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { T::hash(&**x, h); } }
 
 impl<T: type(Hash)> Hash for [T] {
     fn hash<H: type(Hasher)>(x: &Self, h: &mut H) {

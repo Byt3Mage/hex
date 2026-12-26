@@ -1,0 +1,268 @@
+//! Calls inside types (spec 5.5, 7.6.11): of a function that gives a type, as `Pair(T)`
+//! does in a field, or a value, as `@sizeof(T)` does in `[u8; @sizeof(T)]`. A constant of
+//! a trait, as `T::N`, is like one.
+//!
+//! A call is kept as it is written while an argument is not known. Two are the same when
+//! they are of one function and have the same arguments, so nothing has to look inside a
+//! function to compare types. It is run once all arguments are known, once for each set
+//! of them.
+
+use hex_syntax::{
+    fx::{HashMap, HashSet},
+    list::List,
+    span::Span,
+};
+
+use super::{
+    TypeErrorKind, carried,
+    items::ConstKind,
+    subst::report_failed,
+    traits::{self, Env},
+    ty::{Arg, Bounds, TyId, TyKind, ValueId},
+    value::{Atom, Call, Place, Value},
+    values,
+};
+use crate::{
+    bodies::{
+        self,
+        tree::{Expr, FnRef, Kind, Node},
+    },
+    db::Db,
+    diagnostics::{Diagnostic, Reported},
+    eval::DataId,
+    made::Known,
+    mir::instance::Code,
+    resolve::{DefId, DefKind},
+};
+
+impl Db {
+    /// The type that `call` gives, whose arguments are all known.
+    ///
+    /// The code sees no origins, so each reference in the type has every origin that is
+    /// in the arguments (spec 10.15.11).
+    pub(crate) fn called_ty(&mut self, at: impl Into<Site>, call: Call) -> TyId {
+        let at = at.into();
+        let args = self.types.list(call.args).to_vec();
+        let args: Vec<Arg> = args.into_iter().map(|arg| self.types.erase_arg(arg)).collect();
+        let erased = Call { args: self.types.list_of(&args), ..call };
+        let ty = match self.calls.tys.get(&erased) {
+            Some(&known) => known,
+            None => {
+                let ty = self.compute_ty(at, erased);
+                self.calls.tys.insert(erased, ty);
+                ty
+            }
+        };
+        if erased.args == call.args {
+            return ty;
+        }
+        let origin = self.types.origins_in(call.args);
+        carried::liven(self, ty, &mut |_| origin)
+    }
+
+    fn compute_ty(&mut self, at: Site, call: Call) -> TyId {
+        let data = match self.run_call(at, call) {
+            Ok(data) => data,
+            Err(reported) => return self.types.error(reported),
+        };
+        let ty = self.type_at(data.into());
+        let bounds = self.bounds_of_call(None, call);
+        // What the function says of its types holds for each (spec 7.6.10).
+        let Some(unmet) = traits::unsatisfied(self, None, bounds, ty) else { return ty };
+        let (file, span) = (self.def(call.def).file, self.def_span(call.def));
+        let kind = TypeErrorKind::ValueBound {
+            ty: self.show(ty),
+            bound: unmet,
+            name: self.show_call(call),
+        };
+        let reported = self.late(Diagnostic::ty(file, span, kind));
+        let Place(file, span) = self.place_at(at);
+        let what = self.show_call(call);
+        self.note(file, span, format!("this needs `{what}`"));
+        self.types.error(reported)
+    }
+
+    /// The value that `call` gives, whose arguments are all known. `None` when it has an
+    /// error, which is reported.
+    pub(crate) fn called_value(&mut self, at: impl Into<Site>, call: Call) -> Option<Value> {
+        let data = self.run_call(at.into(), call).ok()?;
+        let ty = self.result_of_call(call);
+        match values::kind_of(self, ty) {
+            Some(_) => self.known_at(data.into(), ty).map(Value::constant),
+            None => self.same_data(data, ty).map(Value::data),
+        }
+    }
+
+    /// `value` with what each call in it gives whose arguments are all known. Without
+    /// `env`, that is all but those with parameters.
+    pub(crate) fn with_calls_run(&mut self, env: Env, value: ValueId) -> ValueId {
+        if !self.types.has_calls(Arg::Value(value)) {
+            return value;
+        }
+        let own = self.types.value(value).clone();
+        let mut given: Vec<(Call, Value)> = Vec::new();
+        own.each_atom(&mut |atom| {
+            if let Atom::Call(call) = *atom
+                && (self.types.are_known(call.args) || (env.is_none() && self.types.are_closed(call.args)))
+                && let Some(value) = self.called_value(env, call)
+            {
+                given.push((call, value));
+            }
+        });
+        let at = self.place_of(env);
+        let run = own.map(at, &mut |atom| match atom {
+            Atom::Call(call) => given
+                .iter()
+                .find(|(own, _)| own == call)
+                .map(|(_, value)| value.clone()),
+            _ => None,
+        });
+        match run {
+            Ok(run) => self.types.intern_value(run),
+            Err(failed) => {
+                report_failed(self, failed);
+                value
+            }
+        }
+    }
+
+    /// The type of what `call` gives.
+    pub(crate) fn result_of_call(&mut self, call: Call) -> TyId {
+        let ty = match self.def(call.def).kind {
+            DefKind::Fn => self.signature(call.def).ret,
+            _ => match self.const_item(call.def).kind {
+                ConstKind::Value { ty, .. } => ty,
+                _ => self.types.intern(TyKind::Void),
+            },
+        };
+        let (own, _) = self.split_call(call);
+        let ty = self.member_subst(call.def, own).ty(self, None, ty);
+        self.types.erase(ty)
+    }
+
+    /// What the function that `call` is of says of the types that it gives.
+    pub(crate) fn bounds_of_call(&mut self, env: Env, call: Call) -> Bounds {
+        let ret = self.signature(call.def).ret;
+        let TyKind::Type(bounds) = self.types.kind(ret) else { return Bounds::default() };
+        let (own, _) = self.split_call(call);
+        self.member_subst(call.def, own).bounds(self, env, bounds)
+    }
+
+    /// The arguments of `call` for the parameters that are known at compile time, and
+    /// those for the others.
+    fn split_call(&mut self, call: Call) -> (List<Arg>, Vec<Arg>) {
+        let count = self.member_args(call.def).len();
+        let args = self.types.list(call.args).to_vec();
+        let (own, passed) = args.split_at(count);
+        (self.types.list_of(own), passed.to_vec())
+    }
+
+    /// The data that `call` gives. It is that of a constant that has the call for a value.
+    fn run_call(&mut self, at: Site, call: Call) -> Result<DataId, Reported> {
+        let known = self.calls.made.get(&call).copied();
+        let of = known.unwrap_or_else(|| {
+            let of = self.make_call(at, call);
+            self.calls.made.insert(call, of);
+            of
+        });
+        if let Some(data) = self.value_of(Code::Fn(of)) {
+            return Ok(data);
+        }
+        if known.is_none() && at.env.is_none() {
+            self.calls.unplaced.insert(call);
+        } else if at.env.is_some() && self.calls.unplaced.remove(&call) {
+            let Place(file, span) = self.place_at(at);
+            self.note(file, span, "this is computed here".to_string());
+        }
+        Err(self.late_reported().unwrap_or_else(|| {
+            // The error is in the function, where it is reported.
+            let what = self.show_call(call);
+            let Place(file, span) = self.place_at(at);
+            self.late(Diagnostic::ty(file, span, TypeErrorKind::NeedsFailed { what }))
+        }))
+    }
+
+    fn make_call(&mut self, at: Site, call: Call) -> FnRef {
+        let around = at.env.unwrap_or_else(|| self.package_items(Db::CORE).root);
+        let Place(_, span) = self.place_at(at);
+        let def = self.make_value(around, span);
+        let ty = self.result_of_call(call);
+        let mut body = bodies::empty(self, def);
+        body.ret = ty;
+        body.result = ty;
+        let (own, passed) = self.split_call(call);
+        let of = FnRef { def: call.def, args: own };
+        let kind = match self.def(call.def).kind {
+            DefKind::Fn => {
+                let params = self.signature(call.def).params.clone();
+                let mut args = Vec::with_capacity(passed.len());
+                for (arg, param) in passed.into_iter().zip(params) {
+                    let param = self.member_subst(call.def, own).ty(self, None, param);
+                    let param = self.types.erase(param);
+                    let kind = self.argument(def, span, param, arg);
+                    body.exprs.push(Expr { kind, ty: param, span });
+                    args.push(Node(body.exprs.len() as u32 - 1));
+                }
+                Kind::Call { callee: of, args }
+            }
+            _ => Kind::Const(of),
+        };
+        body.exprs.push(Expr { kind, ty, span });
+        body.root = Some(Node(body.exprs.len() as u32 - 1));
+        self.set_value(def, body);
+        self.calls.of.insert(def, call);
+        FnRef { def, args: List::EMPTY }
+    }
+
+    /// The argument `arg`, of the type `ty`, as a constant.
+    fn argument(&mut self, of: DefId, span: Span, ty: TyId, arg: Arg) -> Kind {
+        let value = match arg {
+            Arg::Ty(ty) => return Kind::Type(ty),
+            Arg::Value(value) => self.types.value(value).clone(),
+            Arg::Origin(_) => unreachable!("an origin is no argument for a value"),
+        };
+        Kind::Const(match value.as_data() {
+            Some(data) => self.constant_of(data),
+            None => {
+                let number = value.as_constant().expect("the arguments are known");
+                self.make_known(of, span, ty, Known::Number(number))
+            }
+        })
+    }
+
+    /// The call that the constant `def` is made for, if it is.
+    pub(crate) fn made_for(&self, def: DefId) -> Option<Call> {
+        self.calls.of.get(&def).copied()
+    }
+
+    fn place_at(&mut self, at: Site) -> Place {
+        let Place(file, span) = self.place_of(at.env);
+        Place(file, at.span.unwrap_or(span))
+    }
+}
+
+/// Where a call is asked for: in the declaration `env`, and there at `span`, or at its
+/// name when that is not known.
+#[derive(Clone, Copy)]
+pub(crate) struct Site {
+    pub env: Env,
+    pub span: Option<Span>,
+}
+
+impl From<Env> for Site {
+    fn from(env: Env) -> Site {
+        Site { env, span: None }
+    }
+}
+
+/// Every call in a type that was run.
+#[derive(Default)]
+pub(crate) struct Calls {
+    made: HashMap<Call, FnRef>,
+    /// The call that each such constant is made for.
+    of: HashMap<DefId, Call>,
+    /// Those with an error of which nothing says yet where they are asked for.
+    unplaced: HashSet<Call>,
+    /// The type that each gives, without origins.
+    tys: HashMap<Call, TyId>,
+}

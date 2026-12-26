@@ -32,6 +32,7 @@ pub(crate) fn resolution(db: &mut Db, def: DefId) -> Resolution {
         exits: Vec::new(),
         closure: None,
         in_asm: false,
+        in_params: false,
         out: Resolution::default(),
     };
     resolver.item(item);
@@ -82,6 +83,8 @@ struct Resolver<'a> {
     closure: Option<ExprId>,
     /// Whether a name that is not found is left for the assembly checker.
     in_asm: bool,
+    /// In the pattern of a parameter.
+    in_params: bool,
     out: Resolution,
 }
 
@@ -339,12 +342,14 @@ impl<'a> Resolver<'a> {
         let mut bound = Vec::new();
         // The bindings of each parameter end at these places in `bound`.
         let mut ends = Vec::new();
+        self.in_params = true;
         for param in params {
             if !skip(param) {
                 self.pattern(param.pat, false, &mut bound, None);
             }
             ends.push(bound.len());
         }
+        self.in_params = false;
         let mut plain = Vec::new();
         for &(name, id) in &bound {
             let local = &mut self.out.locals[id.index()];
@@ -527,9 +532,9 @@ impl<'a> Resolver<'a> {
             PatKind::Wild | PatKind::Lit(_) | PatKind::Variant(_) | PatKind::Error => {}
             PatKind::Bind { name, mutable: own } => {
                 let mutable = mutable || own;
-                match self.lookup_def(name.name, DefKind::Const) {
-                    Some(constant) if !mutable => {
-                        self.out.pats.insert(pat, PatRes::Const(constant));
+                match self.lookup(name.name) {
+                    Some(res) if !mutable && self.is_known(res) => {
+                        self.out.pats.insert(pat, PatRes::Named(res));
                     }
                     _ => self.binding(pat, name, mutable, bound, shared),
                 }
@@ -563,6 +568,22 @@ impl<'a> Resolver<'a> {
             PatKind::Present(pat) => self.pattern(pat, mutable, bound, shared),
             PatKind::Or(alternatives) => self.or_pattern(ast.list(alternatives), mutable, bound, shared),
         });
+    }
+
+    /// Whether `res` is a value or a type that is known at compile time, for which its
+    /// name stands in a pattern too.
+    fn is_known(&self, res: Res) -> bool {
+        match res {
+            Res::Def(def) => matches!(
+                self.db.def(def).kind,
+                DefKind::Const | DefKind::Struct | DefKind::Union | DefKind::ForeignType
+            ),
+            // The parameters of one function are of one scope, so a name that two of them
+            // have is bound twice (spec 4.4.4).
+            Res::Generic { owner, .. } => !self.in_params || (owner != self.def),
+            Res::Builtin(_) => true,
+            Res::Local(_) | Res::SelfType(_) => false,
+        }
     }
 
     fn or_pattern(

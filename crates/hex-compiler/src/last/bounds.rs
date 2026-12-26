@@ -181,7 +181,7 @@ impl Asked {
         }
         let kind = db.types.kind(ty);
         if let TyKind::Named { def, args } = kind {
-            self.declared(db, def, &Subst::of(def, args), &|db| db.show(ty), say);
+            self.declared(db, def, &Subst::of(def, args), false, &|db| db.show(ty), say);
         }
         let mut parts = Vec::new();
         db.types.each_part(kind, &mut |part| {
@@ -200,28 +200,39 @@ impl Asked {
         if of.args.is_empty() || !self.fns.insert(of) {
             return;
         }
+        let is_computed = db.is_made_value(of.def);
         let def = db.written_as(of.def);
         let subst = db.member_subst(def, of.args);
         let what = |db: &Db| db.show_member(def, of.args);
         for owner in [Some(def), db.impl_or_trait(def)].into_iter().flatten() {
-            self.declared(db, owner, &subst, &what, say);
+            self.declared(db, owner, &subst, is_computed, &what, say);
         }
     }
 
     /// What the parameters of `owner` and its `where` ask of the arguments in `subst`.
+    ///
+    /// A value that was computed for a body has nothing in the place of a parameter that it
+    /// does not read (`Db::unread`), of which nothing is asked. What the body itself was
+    /// given is asked where the body is.
     fn declared(
         &mut self,
         db: &mut Db,
         owner: DefId,
         subst: &Subst,
+        is_computed: bool,
         what: &dyn Fn(&Db) -> String,
         say: &mut dyn FnMut(String),
     ) {
         let generics = db.generics(owner);
+        let mut reads_all = true;
         for (index, param) in generics.params.iter().enumerate() {
             let ParamKind::Type(bounds) = param.kind else { continue };
             let own = db.types.intern(TyKind::Param(GenericId { owner, index: index as u32 }));
             let ty = subst.ty(db, None, own);
+            if is_computed && (Arg::Ty(ty) == db.unread(Arg::Ty(ty))) {
+                reads_all = false;
+                continue;
+            }
             let bounds = subst.bounds(db, None, bounds);
             if let Some(bound) = self.unmet(db, bounds, ty) {
                 say(format!(
@@ -231,7 +242,7 @@ impl Asked {
                 ));
             }
         }
-        for &fact in &generics.facts {
+        for &fact in generics.facts.iter().filter(|_| reads_all) {
             if let Some(fact) = traits::false_fact(db, None, subst, fact) {
                 say(format!("the `where` of `{}` does not hold: {fact}", what(db)));
             }
@@ -422,7 +433,7 @@ impl Asked {
         }
         let subst = Subst::of(own, db.types.list_of(&given));
         let mut is_met = true;
-        self.declared(db, own, &subst, &|_| String::new(), &mut |_| is_met = false);
+        self.declared(db, own, &subst, false, &|_| String::new(), &mut |_| is_met = false);
         is_met
     }
 }

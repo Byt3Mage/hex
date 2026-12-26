@@ -13,11 +13,12 @@ use crate::{
     diagnostics::Reported,
     resolve::{DefId, DefKind},
     types::{
-        impls,
+        Site, impls,
         items::{Fact, ParamKind},
         subst::Subst,
         traits::{self, Answer},
         ty::{Arg, Bounds, Fold, Origin, TraitRef, TyId, TyKind, Types, ValueId, fold_kind},
+        value::{Atom, Call, Place, Value},
     },
 };
 
@@ -49,6 +50,8 @@ pub enum GoalKind {
     },
     /// The two are equal.
     Values(ValueId, ValueId),
+    /// `to` is what the call gives, a type or a value.
+    Call { call: Call, to: Arg },
 }
 
 /// A goal that leads to ever more is given up at this depth.
@@ -75,7 +78,7 @@ impl Goal {
 
     /// Whether it was never tried.
     pub fn is_new(&self) -> bool {
-        self.tried.is_none() && !self.waited && !matches!(self.kind, GoalKind::Values(..))
+        self.tried.is_none() && !self.waited && !matches!(self.kind, GoalKind::Values(..) | GoalKind::Call { .. })
     }
 }
 
@@ -193,6 +196,16 @@ impl Checker<'_> {
                 }
                 self.project_goal(goal, key.0, key.1, item, args, to)
             }
+            GoalKind::Call { call, to } => {
+                let args = self.resolve_args(call.args);
+                let call = Call { args, ..call };
+                goal.kind = GoalKind::Call { call, to };
+                if self.db.types.list(args).iter().any(|&arg| self.db.types.has_vars(arg)) {
+                    return Step::Waiting;
+                }
+                self.called(call, to, goal.span);
+                Step::Done
+            }
             GoalKind::Values(a, b) => {
                 let (a, b) = match (self.resolve_arg(Arg::Value(a)), self.resolve_arg(Arg::Value(b))) {
                     (Arg::Value(a), Arg::Value(b)) => (a, b),
@@ -203,7 +216,7 @@ impl Checker<'_> {
                     return Step::Done;
                 }
                 let is_var = |types: &Types, value| types.value(value).as_var().is_some();
-                let open = |types: &Types, value| types.value(value).has_var();
+                let open = |types: &Types, value| types.has_vars(Arg::Value(value));
                 let types = &self.db.types;
                 if (is_var(types, a) && !open(types, b)) || (is_var(types, b) && !open(types, a)) {
                     self.equate_values(a, b);
@@ -216,6 +229,43 @@ impl Checker<'_> {
                 self.error(goal.span, BodyErrorKind::ValuesDiffer { left, right });
                 Step::Done
             }
+        }
+    }
+
+    /// Makes `to` what `call` gives, in whose arguments all is found. That is the call
+    /// itself while one has a parameter.
+    fn called(&mut self, call: Call, to: Arg, span: Span) {
+        let is_known = self.db.types.are_known(call.args);
+        let at = Site { env: self.env, span: Some(span) };
+        match to {
+            Arg::Ty(to) => {
+                let ty = match is_known {
+                    true => self.db.called_ty(at, call),
+                    false => self.db.types.intern(TyKind::Call { def: call.def, args: call.args }),
+                };
+                if !self.unify(to, ty) {
+                    let (expected, found) = (self.show(to), self.show(ty));
+                    self.error(span, BodyErrorKind::Mismatch { expected, found });
+                }
+            }
+            Arg::Value(to) => {
+                let value = match is_known {
+                    true => self.db.called_value(at, call),
+                    false => Some(Value::call(call)),
+                };
+                // Without one, there is an error, and nothing more is said of it.
+                let Some(value) = value else {
+                    self.failed = self.failed.or_else(|| self.db.late_reported());
+                    return;
+                };
+                let value = self.db.types.intern_value(value);
+                if !self.equate_values(to, value) {
+                    let Arg::Value(to) = self.resolve_arg(Arg::Value(to)) else { return };
+                    let (left, right) = (self.db.show_value(to), self.db.show_value(value));
+                    self.error(span, BodyErrorKind::ValuesDiffer { left, right });
+                }
+            }
+            Arg::Origin(_) => {}
         }
     }
 
@@ -359,8 +409,10 @@ impl Checker<'_> {
                 Some(parent) => (of, parent, trait_args),
                 None => return,
             },
-            GoalKind::Values(..) => {
-                self.error(goal.span, BodyErrorKind::CannotInfer);
+            GoalKind::Values(..) | GoalKind::Call { .. } => {
+                if self.reported().is_none() {
+                    self.error(goal.span, BodyErrorKind::CannotInfer);
+                }
                 return;
             }
         };
@@ -484,7 +536,7 @@ impl Checker<'_> {
     }
 
     /// Puts an unknown, with a goal to find it, in place of each associated
-    /// type that depends on something not known.
+    /// type and each call that depends on something not known.
     pub fn normalize(&mut self, ty: TyId) -> TyId {
         Normalize { checker: self, done: HashMap::default() }.fold_ty(ty)
     }
@@ -642,9 +694,50 @@ impl Fold for Normalize<'_, '_> {
             self.done.insert(ty, to);
             return to;
         }
+        if let TyKind::Call { def, args } = kind {
+            let to = self.checker.fresh();
+            let call = Call { def, args };
+            self.checker
+                .goal(GoalKind::Call { call, to: Arg::Ty(to) }, self.checker.at);
+            self.done.insert(ty, to);
+            return to;
+        }
         let done = self.checker.db.types.intern(kind);
         self.done.insert(ty, done);
         done
+    }
+
+    fn fold_value(&mut self, id: ValueId) -> ValueId {
+        let types = &self.checker.db.types;
+        if !types.has_calls(Arg::Value(id)) || !types.has_vars(Arg::Value(id)) {
+            return id;
+        }
+        let value = types.value(id).clone();
+        let mut calls: Vec<(Call, Value)> = Vec::new();
+        value.each_atom(&mut |atom| {
+            let Atom::Call(call) = *atom else { return };
+            let args = self.checker.db.types.list(call.args).to_vec();
+            if !args.iter().any(|&arg| self.checker.db.types.has_vars(arg)) {
+                return;
+            }
+            let args: Vec<Arg> = args.into_iter().map(|arg| self.fold_arg(arg)).collect();
+            let args = self.checker.db.types.list_of(&args);
+            let to = self.checker.fresh_value();
+            let goal = GoalKind::Call { call: Call { args, ..call }, to: Arg::Value(to) };
+            self.checker.goal(goal, self.checker.at);
+            calls.push((call, self.checker.db.types.value(to).clone()));
+        });
+        let changed = value.map(Place(self.checker.file, self.checker.at), &mut |atom| match atom {
+            Atom::Call(call) => calls
+                .iter()
+                .find(|(own, _)| own == call)
+                .map(|(_, value)| value.clone()),
+            _ => None,
+        });
+        match changed {
+            Ok(changed) => self.checker.db.types.intern_value(changed),
+            Err(_) => id,
+        }
     }
 
     fn fold_origin(&mut self, origin: Origin) -> Origin {

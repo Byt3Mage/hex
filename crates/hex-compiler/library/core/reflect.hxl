@@ -106,6 +106,33 @@ impl Field {
     }
 }
 
+/// `real`, which is what a type says of itself, but for the fields of a struct. They are
+/// those of `info`, which may be used where that was written.
+///
+/// Anything can be written in a description, so nothing else of `info` counts, and it is
+/// checked to have every field of the type once, in their order.
+pub(package) fn whole(info: TypeInfo, real: TypeInfo): TypeInfo {
+    match .{ info, real } {
+        .{ .{ struct_type: given }, .{ struct_type: s } } => {
+            if given.fields.len() != (s.fields.len() + s.hidden) {
+                @panic("the description leaves out fields; pass one from where they are visible");
+            }
+            for i in 0..given.fields.len() {
+                f := given.fields[i];
+                if (f.owner == void) or (f.index != i) {
+                    @panic("the description does not have each field once, in order");
+                }
+            }
+            mut all := s;
+            all.fields = given.fields;
+            .{ struct_type: all }
+        }
+        .{ .{ union_type: _ }, .{ union_type: _ } } => real,
+        .{ .{ struct_type: _ } | .{ union_type: _ }, _ } => @panic("this describes another type"),
+        _ => real,
+    }
+}
+
 pub struct ArrayInfo { pub elem: type, pub len: usize }
 
 /// A reference or a raw pointer

@@ -353,15 +353,17 @@ impl Writer<'_> {
     }
 
     /// The fields of `ty` that are seen, each with its index and its type, and how many
-    /// are not.
+    /// are not. The variants of a tagged union all are, also where nothing can name it
+    /// (spec 7.8.5).
     fn seen(&mut self, ty: TyId) -> (Vec<(u32, Field, TyId)>, usize) {
         let held = kinds::held_by_value(self.db, None, ty);
         let names: Vec<(Field, bool)> = match self.db.types.kind(ty) {
             TyKind::Named { def, .. } => {
                 let fields = self.db.fields(def);
+                let all = (self.db.def(def).kind == DefKind::Union) && !fields.raw;
                 let fields = fields.fields.iter();
                 fields
-                    .map(|field| (field.name, self.db.visible(field.vis, self.from)))
+                    .map(|field| (field.name, all || self.db.visible(field.vis, self.from)))
                     .collect()
             }
             TyKind::Record { fields, .. } => self

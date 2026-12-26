@@ -55,6 +55,8 @@ pub fn is_same(db: &mut Db, env: Env, a: TyId, b: TyId) -> bool {
     // An origin of a function type may name its parameter in one alone.
     match (db.types.kind(a), db.types.kind(b)) {
         (TyKind::Fn { params: a, .. }, TyKind::Fn { params: b, .. }) => a.len() == b.len(),
+        // What a type meets is no part of its value.
+        (TyKind::Type(_), TyKind::Type(_)) => true,
         _ => db.show(a) == db.show(b),
     }
 }

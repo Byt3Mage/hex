@@ -596,6 +596,9 @@ impl Lowering<'_, '_> {
                 && (last == Some(base))
                 && !self.shared.contains_key(&base)
                 && self.b.is_open()
+                // One that is only a place can be named again, and a closure may have
+                // captured no more than its elements.
+                && !self.is_plain(base)
             {
                 shared.push(base);
                 let place = self.place(base);
@@ -779,7 +782,10 @@ impl Lowering<'_, '_> {
                 start.into_iter().chain(end).all(|node| self.is_constant(node))
             }
             Kind::Borrow { mutable: false, place } => self.promotes(place),
-            Kind::Coerce { how: Coercion::Success | Coercion::Slice, value } => self.is_constant(value),
+            Kind::Coerce {
+                how: Coercion::Success | Coercion::Slice | Coercion::Constraint,
+                value,
+            } => self.is_constant(value),
             Kind::Coerce { how: Coercion::Function, value } => matches!(tree[value].kind, Kind::Fn(_)),
             _ => false,
         }
@@ -951,6 +957,7 @@ impl Lowering<'_, '_> {
                     _ => Value::Convert(Convert::Pointer, operand),
                 }
             }
+            Coercion::Constraint => Value::Use(self.operand(value)),
             Coercion::Never | Coercion::Widen => unreachable!("they are lowered in `write`"),
         }
     }

@@ -19,7 +19,7 @@ use super::{
     Around, BodyErrorKind, Checker, Loop, Want,
     coerce::Join,
     empty,
-    tree::{AskedTrait, Body, Coercion, Deciding, FnRef, Kind, Names, Stands, Varying},
+    tree::{AskedTrait, Body, Coercion, Deciding, FnRef, Kind, Names, Node, PatKind, Stands, Stmt, Varying},
 };
 use crate::{
     db::Db,
@@ -209,12 +209,8 @@ impl Checker<'_> {
                 Kind::Generic(id) => {
                     let value = param_value(&mut self.db.types, *id);
                     let value = put.plain.arg(self.db, None, Arg::Value(value));
-                    let known = match value {
-                        Arg::Value(value) => self.db.types.value(value).as_constant(),
-                        _ => None,
-                    };
-                    if let Some(known) = known {
-                        expr.kind = Kind::Int(known);
+                    if let Some(known) = self.known_argument(value) {
+                        expr.kind = known;
                     }
                 }
                 Kind::Stated { written, .. } => *written = put.written(self.db, *written),
@@ -228,6 +224,9 @@ impl Checker<'_> {
         }
         for pat in &mut body.pats {
             pat.ty = put.ty(self.db, pat.ty);
+            if let PatKind::Type(ty) = &mut pat.kind {
+                *ty = put.ty(self.db, *ty);
+            }
         }
         for ty in &mut body.opaques {
             *ty = put.ty(self.db, *ty);
@@ -302,6 +301,18 @@ impl Checker<'_> {
         }
     }
 
+    /// `node` as a statement, whose value nothing uses.
+    fn unused(&mut self, node: Node) -> Node {
+        if let Kind::Varying(index) = self.body[node].kind {
+            self.body.varying[index as usize].is_unused = true;
+            return node;
+        }
+        self.after.thrown.push(node);
+        let (void, span) = (self.void(), self.body[node].span);
+        let kind = Kind::Block { stmts: vec![Stmt::Expr(node)], tail: None };
+        self.node(kind, void, span)
+    }
+
     /// Decides `varying`, and puts the branch that is taken in its place.
     fn decide(&mut self, declared: &Body, varying: &Varying, put: &Put) {
         let parsed = self.parsed.clone();
@@ -354,6 +365,9 @@ impl Checker<'_> {
             // An `else if`, which is `comptime` as the first one is.
             _ => self.taken(varying.expr, deciding, want, span),
         };
+        if varying.is_unused {
+            node = self.unused(node);
+        }
         let found = self.body[node].ty;
         let has_value = !matches!(self.kind(found), TyKind::Void | TyKind::Never | TyKind::Error(_));
         if has_value && !varying.is_expected {

@@ -186,6 +186,14 @@ impl Checker<'_> {
                 self.widens(from, into, to, span)?;
                 Ok(self.coerced(Coercion::Widen, node, to))
             }
+            // What code computes is asked where it is given: for a parameter, or as what a
+            // function or a constant is (spec 7.6.10).
+            (TyKind::Type(_), TyKind::Type(bounds)) => {
+                if let Kind::Type(ty) = self.body[node].kind {
+                    self.bounds(ty, bounds, &Subst::default(), span);
+                }
+                Ok(self.coerced(Coercion::Constraint, node, to))
+            }
             _ => Err(Refused::Silent),
         }
     }

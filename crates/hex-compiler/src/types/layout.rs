@@ -15,6 +15,7 @@ use super::{
     subst::Subst,
     traits::{self, Env},
     ty::{Arg, TyId, TyKind, ValueId},
+    value::{Call, Op, Value},
     values::{POINTER_BYTES, TAG_BITS},
 };
 use crate::{
@@ -219,6 +220,27 @@ pub fn extent(db: &mut Db, env: Env, ty: TyId) -> Option<Extent> {
         true => Extent::Bytes(POINTER_BYTES),
         false => Extent::PointerTo(to),
     })
+}
+
+/// The size of `ty` as a value that a type can hold, with the `@sizeof(T)` of each part
+/// that is not known, so that two types of equal values have one size. `None` when it has
+/// none.
+pub fn size_value(db: &mut Db, env: Env, ty: TyId) -> Option<Value> {
+    match extent(db, env, ty)? {
+        Extent::Bytes(size) => return Some(Value::constant(size.into())),
+        Extent::PointerTo(_) => return None,
+        Extent::Open(_) => {}
+    }
+    if let TyKind::Array(elem, len) = db.types.kind(ty) {
+        let elem = size_value(db, env, elem)?;
+        let at = db.place_of(env);
+        return Value::op(Op::Mul, &elem, &db.types.value(len).clone(), at).ok();
+    }
+    let name = db.interner.intern("sizeof");
+    let def = *db.builtins.get(&name)?;
+    let ty = db.types.erase(ty);
+    let args = db.types.list_of(&[Arg::Ty(ty)]);
+    Some(Value::call(Call { def, args }))
 }
 
 fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {

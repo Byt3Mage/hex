@@ -229,11 +229,9 @@ impl Checker<'_> {
                         let given = self.db.given(self.def).unwrap_or_default();
                         let ty = self.put(&given, ty);
                         let value = param_value(&mut self.db.types, id);
-                        let known = match given.arg(self.db, self.env, Arg::Value(value)) {
-                            Arg::Value(value) => self.db.types.value(value).as_constant(),
-                            _ => None,
-                        };
-                        self.node(known.map_or(Kind::Generic(id), Kind::Int), ty, span)
+                        let value = given.arg(self.db, self.env, Arg::Value(value));
+                        let kind = self.known_argument(value).unwrap_or(Kind::Generic(id));
+                        self.node(kind, ty, span)
                     }
                     _ => self.type_value(expr),
                 }
@@ -279,12 +277,23 @@ impl Checker<'_> {
         self.outside.as_ref().is_some_and(|outside| !within(span, outside.part))
     }
 
+    /// The error for the local `name` where its value is needed before the program runs.
+    pub fn run_time_name(&self, name: LocalId, text: Symbol) -> BodyErrorKind {
+        let own = self.res.locals.get(name.index());
+        let is_param = own.is_some_and(|local| local.is_param && local.closure.is_none());
+        let name = self.db.text(text).to_string();
+        match is_param {
+            true => BodyErrorKind::RunTimeParam { name },
+            false => BodyErrorKind::RunTimeName { name },
+        }
+    }
+
     /// The local `name` of the body around, which has its value only when the program
     /// runs, and this is computed before. In a `@typeof` one of its type stands in.
     fn outside_local(&mut self, name: LocalId, span: Span) -> Node {
         if !self.in_typeof {
-            let name = self.source(span);
-            return self.fail(span, BodyErrorKind::RunTimeName { name });
+            let kind = self.run_time_name(name, self.res.locals[name.index()].name.name);
+            return self.fail(span, kind);
         }
         let declared = self.res.locals[name.index()].name.span;
         let at = Place(self.file, span);
@@ -339,6 +348,17 @@ impl Checker<'_> {
     }
 
     /// The constant `of`, whose arguments are in the order of `member_args`.
+    /// The value that is given for a parameter, when it is known.
+    pub fn known_argument(&mut self, value: Arg) -> Option<Kind> {
+        let Arg::Value(value) = value else { return None };
+        let value = self.db.types.value(value);
+        match (value.as_constant(), value.as_data()) {
+            (Some(number), _) => Some(Kind::Int(number)),
+            (_, Some(data)) => Some(Kind::Const(self.db.constant_of(data))),
+            _ => None,
+        }
+    }
+
     pub fn constant_use(&mut self, of: FnRef, span: Span) -> Node {
         match self.constant_ty(of) {
             Some(ty) => self.node(Kind::Const(of), ty, span),

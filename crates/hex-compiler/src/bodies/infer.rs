@@ -228,7 +228,7 @@ impl Checker<'_> {
         }
         for (var, other) in [(a, b), (b, a)] {
             if let Some(var) = self.db.types.value(var).as_var()
-                && !self.db.types.value(other).has_var()
+                && !self.db.types.has_vars(Arg::Value(other))
             {
                 self.table.values[var as usize] = Some(other);
                 self.table.log.push(Found::Value(var));
@@ -240,7 +240,7 @@ impl Checker<'_> {
             self.table.log.push(Found::Value(var));
             return true;
         }
-        let open = self.db.types.value(a).has_var() || self.db.types.value(b).has_var();
+        let open = self.db.types.has_vars(Arg::Value(a)) || self.db.types.has_vars(Arg::Value(b));
         if open {
             // Nothing is solved through arithmetic (spec 7.2.2), so this waits
             // until something else tells what is in them.
@@ -314,10 +314,8 @@ fn holds_var(types: &Types, ty: TyId, var: u32, seen: &mut HashSet<TyId>) -> boo
         return id == var;
     }
     let mut found = false;
-    types.each_part(kind, &mut |part| {
-        if let Arg::Ty(part) = part {
-            found = found || stack::deep(|| holds_var(types, part, var, seen));
-        }
+    types.each_ty_part(kind, &mut |part| {
+        found = found || stack::deep(|| holds_var(types, part, var, seen));
     });
     found
 }
@@ -427,11 +425,11 @@ impl Fold for Resolve<'_> {
     }
 
     fn fold_value(&mut self, id: ValueId) -> ValueId {
-        let value = self.types.value(id);
-        if !value.has_var() {
+        if !self.types.has_vars(Arg::Value(id)) {
             return id;
         }
         let types = &*self.types;
+        let value = types.value(id);
         let result = value.map(self.at, &mut |atom| match *atom {
             Atom::Var(var) => {
                 let mut found = self.table.values[var as usize]?;

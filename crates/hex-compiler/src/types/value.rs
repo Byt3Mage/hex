@@ -8,20 +8,22 @@
 //! with no coefficient of zero. Equal sums are then equal values, which makes
 //! `[T; N + M]` and `[T; M + N]` one type (spec 5.4.2). An operation that a
 //! polynomial cannot hold, such as `N / 2`, is an atom of its own, equal only
-//! to the same operation on equal values (spec 5.4.3).
+//! to the same operation on equal values (spec 5.4.3). So is a call, such as
+//! `@sizeof(T)`, of one function with equal arguments (`calls`).
 //!
 //! Values are exact. Whether one is a value of the type it is used at is
 //! checked where it is used.
 
 use std::{
+    cmp::Ordering,
     hash::{Hash, Hasher},
     rc::Rc,
 };
 
-use hex_syntax::span::Span;
+use hex_syntax::{index::Idx, list::List, span::Span};
 
-use super::ty::GenericId;
-use crate::source::FileId;
+use super::ty::{Arg, GenericId};
+use crate::{eval::DataId, resolve::DefId, source::FileId};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Atom {
@@ -29,6 +31,35 @@ pub enum Atom {
     /// A value not known yet, while a body is inferred.
     Var(u32),
     Op(Rc<OpTerm>),
+    /// What a function gives, or a constant of a trait, which is run once its arguments
+    /// are known (`Db::called_value`).
+    Call(Call),
+    /// A value of a type that has more than numbers. All that are the same are one
+    /// (`Db::same_data`).
+    Data(DataId),
+}
+
+/// A function with an argument for each of its parameters: those known at compile time,
+/// as in `Db::member_args`, and then the others, in the order of its signature. No
+/// origin in them is known. For a constant of a trait, those of the trait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Call {
+    pub def: DefId,
+    pub args: List<Arg>,
+}
+
+/// Any order will do, as long as it is one.
+impl Ord for Call {
+    fn cmp(&self, other: &Call) -> Ordering {
+        let key = |call: &Call| (call.def.index(), call.args.parts());
+        key(self).cmp(&key(other))
+    }
+}
+
+impl PartialOrd for Call {
+    fn partial_cmp(&self, other: &Call) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// An operation with a parameter in one of its operands.
@@ -46,6 +77,12 @@ pub struct OpTerm {
 #[derive(Clone, Copy, Debug)]
 pub struct Place(pub FileId, pub Span);
 
+impl Default for Place {
+    fn default() -> Place {
+        Place(FileId::from_index(0), Span::default())
+    }
+}
+
 impl PartialEq for Place {
     fn eq(&self, _: &Place) -> bool {
         true
@@ -55,14 +92,14 @@ impl PartialEq for Place {
 impl Eq for Place {}
 
 impl PartialOrd for Place {
-    fn partial_cmp(&self, other: &Place) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Place) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl Ord for Place {
-    fn cmp(&self, _: &Place) -> std::cmp::Ordering {
-        std::cmp::Ordering::Equal
+    fn cmp(&self, _: &Place) -> Ordering {
+        Ordering::Equal
     }
 }
 
@@ -156,6 +193,18 @@ impl Value {
         }
     }
 
+    pub fn data(data: DataId) -> Value {
+        Value {
+            terms: Box::from([(Box::from([Atom::Data(data)]) as Product, 1)]),
+        }
+    }
+
+    pub fn call(call: Call) -> Value {
+        Value {
+            terms: Box::from([(Box::from([Atom::Call(call)]) as Product, 1)]),
+        }
+    }
+
     /// The unknown value `var`.
     pub fn var(var: u32) -> Value {
         Value {
@@ -174,16 +223,6 @@ impl Value {
         }
     }
 
-    /// Whether an unknown is in the value.
-    pub fn has_var(&self) -> bool {
-        let mut atoms = self.terms.iter().flat_map(|(product, _)| product);
-        atoms.any(|atom| match atom {
-            Atom::Param(_) => false,
-            Atom::Var(_) => true,
-            Atom::Op(op) => op.lhs.has_var() || op.rhs.has_var(),
-        })
-    }
-
     /// The value, when it names no parameter.
     pub fn as_constant(&self) -> Option<i128> {
         match &*self.terms {
@@ -191,6 +230,21 @@ impl Value {
             [(product, value)] if product.is_empty() => Some(*value),
             _ => None,
         }
+    }
+
+    pub fn as_data(&self) -> Option<DataId> {
+        match &*self.terms {
+            [(product, 1)] => match &**product {
+                [Atom::Data(data)] => Some(*data),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether there is nothing in it that is not known.
+    pub fn is_known(&self) -> bool {
+        self.as_constant().is_some() || self.as_data().is_some()
     }
 
     /// The parameter, when the value is one alone.
@@ -264,7 +318,7 @@ impl Value {
         Some(Value { terms: out.into() })
     }
 
-    /// The value with each parameter and unknown replaced by what `replace`
+    /// The value with each parameter, unknown, and call replaced by what `replace`
     /// gives for it, if anything, worked out again.
     pub fn map(&self, at: Place, replace: &mut impl FnMut(&Atom) -> Option<Value>) -> Result<Value, Failed> {
         let mut total = Value::constant(0);
@@ -274,6 +328,8 @@ impl Value {
                 let atom = match atom {
                     Atom::Param(param) => replace(atom).unwrap_or_else(|| Value::param(*param)),
                     Atom::Var(var) => replace(atom).unwrap_or_else(|| Value::var(*var)),
+                    Atom::Call(call) => replace(atom).unwrap_or_else(|| Value::call(*call)),
+                    Atom::Data(data) => Value::data(*data),
                     Atom::Op(op) => {
                         let (lhs, rhs) = (op.lhs.map(at, replace)?, op.rhs.map(at, replace)?);
                         Value::op(op.op, &lhs, &rhs, op.at)?
@@ -286,16 +342,16 @@ impl Value {
         Ok(total)
     }
 
-    /// Calls `f` with each parameter the value names.
-    pub fn each_param(&self, f: &mut impl FnMut(GenericId)) {
+    /// Calls `f` with each atom but the operations, whose operands it goes into. It does
+    /// not go into the arguments of a call.
+    pub fn each_atom(&self, f: &mut impl FnMut(&Atom)) {
         for atom in self.terms.iter().flat_map(|(product, _)| product) {
             match atom {
-                Atom::Param(param) => f(*param),
-                Atom::Var(_) => {}
                 Atom::Op(op) => {
-                    op.lhs.each_param(f);
-                    op.rhs.each_param(f);
+                    op.lhs.each_atom(f);
+                    op.rhs.each_atom(f);
                 }
+                atom => f(atom),
             }
         }
     }

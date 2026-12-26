@@ -270,11 +270,7 @@ fn reflect(db: &mut Db, env: Env, def: DefId, ty: TyId) -> Option<bool> {
         return Some(true);
     }
     let mut parts = Vec::new();
-    db.types.each_part(db.types.kind(ty), &mut |part| {
-        if let Arg::Ty(part) = part {
-            parts.push(part);
-        }
-    });
+    db.types.each_ty_part(db.types.kind(ty), &mut |part| parts.push(part));
     let truths: Vec<_> = parts
         .into_iter()
         .map(|part| solve(db, env, def, List::EMPTY, part).truth())

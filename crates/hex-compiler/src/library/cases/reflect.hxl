@@ -498,6 +498,57 @@ fn associated() {
     need(comptime { (Held(i32)::Behind == ?*i32) and (Held(i32)::Behind != ?*u8) }, "one of an impl alone");
 }
 
+// -------------------------------------------------------------------------
+// A type in a pattern
+
+struct Player { hp: i32 }
+struct Named('o) { name: &'o str }
+struct Mixed { a: i32, b: bool, c: i32, d: f32 }
+mod inside { pub struct Hidden { x: i32 } pub const Long: type = i64; }
+const Short: type = u16;
+const KEY: struct { type, i32 } = .{ u8, 3 };
+
+fn number_of<T: type(Reflect)>(x: &T): i32 {
+    comptime match T {
+        u8 => 1,
+        i32 | u32 => 2,
+        Player => 3,
+        Short => 4,
+        inside::Hidden => 5,
+        inside::Long => 6,
+        Named => 7,
+        _ => 0,
+    }
+}
+
+fn is_same<T: type(Reflect), U: type(Reflect)>(x: &T, y: &U): bool { comptime match T { U => true, _ => false } }
+fn is_other<T: type(Reflect), U: type(Pair)>(x: &T, y: &U): bool { comptime match T { U::Other => true, _ => false } }
+fn by_guard<T: type(Reflect)>(x: &T): i32 { comptime match T { t if t == ?i32 => 1, t => @sizeof(t) as i32 } }
+impl Player { fn is_one<T: type(Reflect)>(x: &T): bool { comptime match T { Self => true, _ => false } } }
+
+fn total<T: type(Reflect)>(x: &T): i32 {
+    mut sum: i32 = 0;
+    comptime for f in @typeinfo(T).struct_type!.fields {
+        comptime match f.ty { i32 => { sum += @field(x, f); }, bool => { sum += 100; }, _ => {} }
+    }
+    sum
+}
+
+fn types_in_patterns() {
+    p := Player { hp: 1 };
+    need((number_of(&1u8) == 1) and (number_of(&1) == 2) and (number_of(&1u32) == 2), "a type of the language");
+    need((number_of(&p) == 3) and (number_of(&Named { name: "a" }) == 7), "a struct");
+    need((number_of(&1u16) == 4) and (number_of(&1i64) == 6), "a constant");
+    need(number_of(&true) == 0, "none of them");
+    need(is_same(&1, &2) and not is_same(&1, &true), "a parameter");
+    need(is_other(&1u8, &1i32) and not is_other(&1u8, &1u8), "an associated type");
+    need(Player::is_one(&p) and not Player::is_one(&1), "`Self`");
+    o: ?i32 = 1;
+    need((by_guard(&o) == 1) and (by_guard(&1u16) == 2), "a guard");
+    need(total(&Mixed { a: 1, b: true, c: 2, d: 0.0 }) == 103, "the types of fields");
+    need(comptime match KEY { .{ i32, _ } => false, .{ u8, 3 } => true, _ => false }, "in a tuple");
+}
+
 fn all(): i32 {
     items();
     need(jumps() == 15, "jumps");
@@ -510,6 +561,7 @@ fn all(): i32 {
     descriptions();
     computed();
     associated();
+    types_in_patterns();
     7
 }
 

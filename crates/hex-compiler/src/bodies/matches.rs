@@ -3,7 +3,7 @@
 //! the first column's type, those that accept it are taken apart. A value that
 //! no row accepts is the one the message names.
 
-use hex_syntax::stack;
+use hex_syntax::{fx::HashSet, stack};
 
 use super::{
     BodyErrorKind, BodyWarningKind, Checker,
@@ -11,7 +11,8 @@ use super::{
     tree::{Arm, Kind, Node, PatKind, PatNode},
 };
 use crate::{
-    diagnostics::Diagnostic,
+    diagnostics::{Diagnostic, Reported},
+    made::Made,
     types::{
         ty::{Arg, Field, TyId, TyKind},
         values,
@@ -73,6 +74,135 @@ impl Checker<'_> {
                 let span = self.body[scrutinee].span;
                 self.error(span, BodyErrorKind::NotExhaustive { missing });
             }
+            self.check_arms(node);
+        }
+    }
+
+    /// Warns of each arm of the `match` at `node` that the arms before it leave nothing
+    /// for (spec 9.11.13).
+    fn check_arms(&mut self, node: Node) {
+        // What an arm matches is not known where there is an error. In an instance, other
+        // arguments may leave something for it.
+        let mut def = self.def;
+        while let Some(&Made::Value { of }) = self.db.made(def) {
+            def = of;
+        }
+        if self.db.made(def).is_some() || Reported::earlier(&self.body.diagnostics).is_some() {
+            return;
+        }
+        let Kind::Match { scrutinee, ref arms } = self.body[node].kind else { return };
+        let arms: Vec<(PatNode, bool)> = arms.iter().map(|arm| (arm.pat, arm.guard.is_none())).collect();
+        let ty = self.body[scrutinee].ty;
+        // A number among many is looked up, and compared with no other.
+        let mut numbers: HashSet<i128> = HashSet::default();
+        let mut others: Vec<Row> = Vec::new();
+        let mut before: Vec<Row> = Vec::with_capacity(arms.len());
+        for (pat, is_sure) in arms {
+            let mut own = Vec::new();
+            self.flatten(vec![Cell::Pat(pat)], &mut own);
+            let mut steps = MOST_STEPS;
+            let is_reached = own.iter().any(|row| match self.number_of(row[0]) {
+                Some(number) => !numbers.contains(&number) && self.takes_more(&others, row.clone(), &[ty], &mut steps),
+                None => self.takes_more(&before, row.clone(), &[ty], &mut steps),
+            });
+            if !is_reached {
+                // A pattern that could not be read may have been any.
+                if self.body.pats.iter().any(|pat| matches!(pat.kind, PatKind::Error)) {
+                    return;
+                }
+                self.warn(self.body[pat].span, BodyWarningKind::NeverRuns);
+            }
+            if !is_sure {
+                continue;
+            }
+            for row in own {
+                match self.number_of(row[0]) {
+                    Some(number) => {
+                        numbers.insert(number);
+                    }
+                    None => others.push(row.clone()),
+                }
+                before.push(row);
+            }
+        }
+    }
+
+    fn number_of(&self, cell: Cell) -> Option<i128> {
+        match cell {
+            Cell::Pat(pat) if let PatKind::Value(value) = self.body[pat].kind => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Whether `row` matches values of the types `tys` that none of `rows` does. The first
+    /// of each of `rows` is no `|` and no reference.
+    fn takes_more(&mut self, rows: &[Row], row: Row, tys: &[TyId], steps: &mut usize) -> bool {
+        stack::deep(|| self.takes_more_in(rows, row, tys, steps))
+    }
+
+    fn takes_more_in(&mut self, rows: &[Row], row: Row, tys: &[TyId], steps: &mut usize) -> bool {
+        let Some((&ty, rest)) = tys.split_first() else { return rows.is_empty() };
+        if rows.is_empty() || (*steps == 0) {
+            return true;
+        }
+        *steps -= 1;
+        let mut ty = ty;
+        while let TyKind::Ref { to, .. } = self.db.types.kind(ty) {
+            ty = to;
+        }
+        let mut own = Vec::new();
+        self.flatten(row, &mut own);
+        let mut all = rows.to_vec();
+        all.extend_from_slice(&own);
+        // The rows that match where the first part is taken away, for the next one.
+        let next = |this: &Self, rows: &[Row], take: &dyn Fn(Cell) -> Option<Row>| {
+            let mut out = Vec::new();
+            for row in rows {
+                if let Some(mut taken) = take(row[0]) {
+                    taken.extend_from_slice(&row[1..]);
+                    match taken.is_empty() {
+                        true => out.push(taken),
+                        false => this.flatten(taken, &mut out),
+                    }
+                }
+            }
+            out
+        };
+        let Some(ctors) = self.constructors(ty, &all) else {
+            // Values that cannot be listed: one that `own` names, or for a pattern that
+            // matches anything, one that nothing names.
+            return own.into_iter().any(|row| {
+                let first = row[0];
+                let take = |cell: Cell| (self.is_same(cell, first) || matches!(cell, Cell::Any)).then(Vec::new);
+                let left = next(self, rows, &take);
+                self.takes_more(&left, row[1..].to_vec(), rest, steps)
+            });
+        };
+        for ctor in ctors {
+            let parts = self.parts_of(ty, ctor);
+            let count = parts.len();
+            let taken = next(self, &own, &|cell| self.take_apart(cell, ctor, count));
+            if taken.is_empty() {
+                continue;
+            }
+            let left = next(self, rows, &|cell| self.take_apart(cell, ctor, count));
+            let mut tys = parts;
+            tys.extend_from_slice(rest);
+            if taken.into_iter().any(|row| self.takes_more(&left, row, &tys, steps)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the two name one value of a type whose values cannot be listed.
+    fn is_same(&self, a: Cell, b: Cell) -> bool {
+        let (Cell::Pat(a), Cell::Pat(b)) = (a, b) else { return false };
+        match (&self.body[a].kind, &self.body[b].kind) {
+            (PatKind::Str(a), PatKind::Str(b)) => a == b,
+            (PatKind::Float(a), PatKind::Float(b)) => a == b,
+            (PatKind::Type(a), PatKind::Type(b)) => a == b,
+            _ => false,
         }
     }
 

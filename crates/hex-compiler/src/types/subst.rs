@@ -2,15 +2,19 @@
 //! them, and matching a type against one written with parameters.
 //!
 //! Once its parts are known, an associated type is replaced by the type it
-//! stands for (`traits::project`), and a value is worked out.
+//! stands for (`traits::project`), a value is worked out, and a call is run
+//! (`calls`).
 
 use hex_syntax::list::List;
 
 use super::{
     TypeErrorKind,
     traits::{self, Env},
-    ty::{Arg, Bounds, Field, Fold, GenericId, Origin, OriginPart, TraitRef, TyId, TyKind, Types, ValueId, fold_kind},
-    value::{Atom, Failed, Place, Value},
+    ty::{
+        Arg, Bounds, Field, Fold, GenericId, Origin, OriginPart, TraitRef, TyId, TyKind, Types, ValueId, fold_calls,
+        fold_kind,
+    },
+    value::{Atom, Call, Failed, Place, Value},
     values,
 };
 use crate::{db::Db, diagnostics::Diagnostic, resolve::DefId};
@@ -113,6 +117,11 @@ impl Fold for Apply<'_> {
         {
             return found;
         }
+        if let TyKind::Call { def, args } = kind
+            && self.db.types.are_known(args)
+        {
+            return self.db.called_ty(self.env, Call { def, args });
+        }
         let ty = self.db.types.intern(kind);
         match values::misplaced(self.db, ty) {
             Some(kind) => {
@@ -127,6 +136,8 @@ impl Fold for Apply<'_> {
         if !self.db.types.has_params(Arg::Value(id)) {
             return id;
         }
+        let id = fold_calls(self, id);
+        let id = self.db.with_calls_run(self.env, id);
         let value = self.db.types.value(id).clone();
         let at = self.db.place_of(self.env);
         let types = &self.db.types;
@@ -162,7 +173,7 @@ impl Fold for Apply<'_> {
 }
 
 /// Reports an operation in a type with no result, where it is written.
-fn report_failed(db: &mut Db, failed: Failed) {
+pub(super) fn report_failed(db: &mut Db, failed: Failed) {
     let Place(file, span) = failed.at;
     let kind = TypeErrorKind::ValueFailed {
         op: failed.op.symbol(),
@@ -331,10 +342,10 @@ impl<'t> Match<'t> {
         }
         let mut open = false;
         for id in [pattern, value] {
-            open |= self.types.value(id).has_var();
-            self.types
-                .value(id)
-                .each_param(&mut |param| open |= self.is_wild(param) || (Some(param.owner) == self.binder));
+            open |= self.types.has_vars(Arg::Value(id));
+            self.types.each_param_of(id, &mut |param| {
+                open |= self.is_wild(param) || (Some(param.owner) == self.binder)
+            });
         }
         if open { Fit::Maybe } else { Fit::No }
     }
@@ -395,7 +406,7 @@ pub fn mentions(types: &Types, arg: Arg, test: &dyn Fn(GenericId) -> bool) -> bo
         },
         Arg::Value(value) => {
             let mut found = false;
-            types.value(value).each_param(&mut |param| found = found || test(param));
+            types.each_param_of(value, &mut |param| found = found || test(param));
             found
         }
         Arg::Origin(origin) => types

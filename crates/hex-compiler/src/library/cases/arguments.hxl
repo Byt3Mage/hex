@@ -1,0 +1,103 @@
+// Parameters that are known at compile time, of types that are more than a number.
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+
+struct Pair { a: i32, b: i32 }
+
+// -------------------------------------------------------------------------
+// Of each kind of type
+
+fn count(comptime info: TypeInfo): usize {
+    comptime match info {
+        TypeInfo { struct_type: s } => s.fields.len(),
+        _ => 0,
+    }
+}
+
+fn tag(comptime s: &str, n: i32): i32 { (s.len() as i32) + n }
+fn half(comptime x: f32): f32 { x * 0.5 }
+fn sum(comptime p: Pair): i32 { p.a + p.b }
+fn both(comptime p: Pair): i32 { q := p; r := p; q.a + r.b }
+fn call(comptime f: fn(i32): i32, x: i32): i32 { f(x) }
+fn twice(x: i32): i32 { x * 2 }
+fn first(comptime p: struct { i32, bool }): i32 { comptime if p.1 { p.0 } else { 0 } }
+
+fn all(comptime xs: &[i32]): i32 {
+    mut t := 0;
+    comptime for x in xs { t += x; }
+    t
+}
+
+fn or_less(comptime o: ?i32): i32 {
+    comptime match o {
+        n! => n,
+        .none => -1,
+    }
+}
+
+impl Pair { fn plus(p: &Self, comptime q: Self): i32 { p.a + q.a } }
+
+fn same<T: type(Copy)>(comptime x: T): T { x }
+fn passed<T: type(Copy, Reflect)>(comptime x: T): T { same(x) }
+
+// What the parameter does not say of its type, the argument does.
+fn alike<T: type(Eq, Sized)>(comptime xs: &[T]): bool { xs[0] == xs[1] }
+const NONE: ?i32 = .none;
+fn or_other<T: type(Copy)>(comptime x: ?T, y: T): T {
+    match x {
+        it! => it,
+        .none => y,
+    }
+}
+
+fn kinds() {
+    need((count(@typeinfo(Pair)) == 2) and (count(@typeinfo(i32)) == 0), "a description");
+    need(tag("abc", 4) == 7, "a text");
+    need(half(3.0) == 1.5, "a float");
+    need((sum(Pair { a: 1, b: 2 }) == 3) and (both(Pair { a: 1, b: 2 }) == 3), "a struct");
+    need(all(&[1, 2, 3]) == 6, "a slice");
+    need((first(.{ 5, true }) == 5) and (first(.{ 5, false }) == 0), "a tuple");
+    need(call(twice, 4) == 8, "a function");
+    need((or_less(3) == 3) and (or_less(.none) == -1), "an optional");
+    need(Pair { a: 1, b: 0 }.plus(Pair { a: 2, b: 0 }) == 3, "of a method");
+    need((same(3u8) == 3) and (passed(2.5) == 2.5), "of the type of a parameter");
+    need(alike(&[3, 3]) and not alike(&["a", "b"]), "a slice of the type of a parameter");
+    need((or_other(3, 4) == 3) and (or_other(NONE, 5) == 5), "an optional of it");
+}
+
+// -------------------------------------------------------------------------
+// Arguments that depend on parameters
+
+struct Of(T: type) { a: T, b: T }
+
+fn parts<T: type(Reflect)>(x: &T): usize { count(@typeinfo(T)) }
+fn size(comptime N: usize): usize { N }
+fn size_of<T: type(Reflect, Sized)>(x: &T): usize { size(@sizeof(T)) }
+fn passed_on(comptime info: TypeInfo): usize { count(info) }
+fn has_parts<T: type(Reflect)>(x: &T): bool { not (count(@typeinfo(T)) == 0) }
+
+fn total<T: type(Reflect)>(x: &T, comptime info: TypeInfo): i32 {
+    mut t := 0;
+    comptime for f in info.struct_type!.fields { t += @field(x, f) as i32; }
+    t
+}
+
+trait Sum is type(Reflect) { fn sum(x: &Self): i32; }
+impl Sum for Pair { fn sum(x: &Self): i32 { total(x, @typeinfo(Self)) } }
+impl<T: type(Reflect, Int)> Sum for Of(T) { fn sum(x: &Self): i32 { total(x, @typeinfo(Self)) } }
+
+fn dependent() {
+    p := Pair { a: 3, b: 4 };
+    need((parts(&p) == 2) and (parts(&1) == 0), "a description of a parameter");
+    need((size_of(&p) == 8) and (size_of(&1u8) == 1), "a size");
+    need(passed_on(@typeinfo(Pair)) == 2, "a parameter passed on");
+    need(has_parts(&p) and not has_parts(&1), "a result whose type is known");
+    need((total(&p, @typeinfo(Pair)) == 7) and (p.sum() == 7), "fields of a value of a parameter");
+    need(Of(u8) { a: 1, b: 2 }.sum() == 3, "in an impl for a generic type");
+}
+
+pub fn main(): i32 {
+    kinds();
+    dependent();
+    0
+}

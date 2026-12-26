@@ -122,6 +122,10 @@ impl Lowering<'_, '_> {
                 let value = self.constant(ConstKind::Float(bits), tree[pat].ty);
                 self.test_compare(Compare::Eq, Operand::Copy(place), value, miss);
             }
+            PatKind::Type(ty) => {
+                let value = self.constant(ConstKind::Type(ty), tree[pat].ty);
+                self.test_compare(Compare::Eq, Operand::Copy(place), value, miss);
+            }
             PatKind::Str(text) => {
                 let ty = tree[pat].ty;
                 let text = self.constant(ConstKind::Str(text), ty);

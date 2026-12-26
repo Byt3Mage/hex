@@ -16,6 +16,7 @@ pub const CORE: &[(&str, &str)] = files![
     "core/c.hxl",
     "core/cell.hxl",
     "core/cmp.hxl",
+    "core/fields.hxl",
     "core/float.hxl",
     "core/fmt.hxl",
     "core/hash.hxl",

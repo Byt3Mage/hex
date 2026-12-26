@@ -78,11 +78,7 @@ impl Checker<'_> {
             return;
         }
         let mut parts = Vec::new();
-        self.db.types.each_part(kind, &mut |part| {
-            if let Arg::Ty(part) = part {
-                parts.push(part);
-            }
-        });
+        self.db.types.each_ty_part(kind, &mut |part| parts.push(part));
         for part in parts {
             self.capture_in(part);
         }

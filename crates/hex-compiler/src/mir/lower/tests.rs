@@ -1244,7 +1244,7 @@ bb0:
 fn a_cast_of_an_object() {
     lowers(
         "
-        trait Draw { fn draw(d: &Self); }
+        trait Draw is type(Reflect) { fn draw(d: &Self); }
         struct Sq { a: i32 }
         impl Draw for Sq { fn draw(d: &Self) {} }
         fn f(d: &any(Draw, 'static)): ?&Sq { d.draw(); d.cast(Sq) }

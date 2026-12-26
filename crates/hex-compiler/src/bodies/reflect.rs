@@ -24,6 +24,7 @@ use crate::{
     types::{
         ty::{Arg, Field, TyId, TyKind},
         value::Value,
+        values,
     },
 };
 
@@ -84,14 +85,24 @@ impl Checker<'_> {
             let what = self.source(span);
             let kind = match ty {
                 None => BodyErrorKind::TypeDepends,
-                Some(_) => BodyErrorKind::NotYet { what },
+                Some(_) => {
+                    let on = self.db.settled(of).1;
+                    if let Some(asked) = &mut self.asked_on {
+                        asked.extend(on);
+                    }
+                    BodyErrorKind::ValueDepends { what }
+                }
             };
             return Err(self.error(span, kind));
         }
         let Some(data) = self.computed(of) else { return Err(self.failed_already(span)) };
         let Some(ty) = ty else { return Ok(Arg::Ty(self.db.type_at(data.into()))) };
-        match self.db.known_at(data.into(), ty) {
-            Some(value) => Ok(Arg::Value(self.db.types.intern_value(Value::constant(value)))),
+        let value = match values::kind_of(self.db, ty) {
+            Some(_) => self.db.known_at(data.into(), ty).map(Value::constant),
+            None => self.db.same_data(data, ty).map(Value::data),
+        };
+        match value {
+            Some(value) => Ok(Arg::Value(self.db.types.intern_value(value))),
             None => Err(self.failed_already(span)),
         }
     }

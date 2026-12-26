@@ -145,7 +145,7 @@ fn f<T: type(Debug)>(x: T): *own any(Debug, 'static) { @alloc(x) }
 ### any_cast
 fn f(x: &any(Debug)): ?&&'static i32 { x.cast(&'static i32) }
 ### any_cast2
-fn f<T>(x: &any(Debug, 'static)): ?&T { x.cast(T) }
+fn f<T: type(Reflect)>(x: &any(Debug, 'static)): ?&T { x.cast(T) }
 ### any_upcast
 trait A { fn a(x: &Self) {} } trait B is type(A) {}
 fn f<'o>(x: *own any(B, 'o)): *own any(A, 'static) { x }
@@ -300,7 +300,7 @@ fn ap2<'o, F: type(Call(struct { &'o i32 }))>(f: F, x: &'o i32): F::Output { f(x
 fn id(x: &i32): &'x i32 { x }
 fn f(): &'static i32 { mut n := 1; ap2(id, &n) }
 ### cast_mut
-fn f(x: &mut any('static)) { n := 1; if c! := x.cast(&i32) { *c = &n; } }
+fn f(x: &mut any(Reflect, 'static)) { n := 1; if c! := x.cast(&i32) { *c = &n; } }
 ### back1
 fn f(v: &mut &'static i32) { n := 1; c := &mut *v; *c = &n; }
 ### back2

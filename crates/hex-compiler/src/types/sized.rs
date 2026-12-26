@@ -1,9 +1,9 @@
 //! Which types have a known size, the core trait `Sized` (spec 5.2.13 to 5.2.16).
 //!
 //! `str`, `[T]`, `any(...)`, and foreign types have none, and every other type has
-//! one. A parameter may stand for any type, so it has one only where something says
-//! so: the bound `Sized`, or that the declaration holds a value of it, in a parameter,
-//! the result, a field, or a bound. What implements a trait has one when a method that
+//! one. A parameter may stand for any type, and a function that computes one may give
+//! any, so each has one only where something says so: the bound `Sized`, or that the
+//! declaration holds a value of it, in a parameter, the result, a field, or a bound. What implements a trait has one when a method that
 //! each impl must write holds a value of `Self`, and the same goes for the associated
 //! types of the trait.
 //!
@@ -60,18 +60,7 @@ pub fn answer(db: &mut Db, env: Env, def: DefId, ty: TyId) -> Answer {
     }
     match db.types.kind(ty) {
         TyKind::Assoc { item, .. } if is_held(db, item) => Answer::builtin(List::EMPTY),
-        // What it is, is known once it is computed, and so is what a function that
-        // computes a type does with its parameters.
-        TyKind::Call { .. } => Answer::Unknown,
-        TyKind::Param(_) if env.is_some_and(|env| computes_a_type(db, env)) => Answer::Unknown,
         _ => Answer::No,
-    }
-}
-
-fn computes_a_type(db: &mut Db, def: DefId) -> bool {
-    (db.def(def).kind == DefKind::Fn) && {
-        let ret = db.signature(def).ret;
-        matches!(db.types.kind(ret), TyKind::Type(_))
     }
 }
 

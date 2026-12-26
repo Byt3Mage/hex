@@ -151,6 +151,8 @@ pub enum Coercion {
     /// A reference or a raw pointer to a raw pointer, which may be one that
     /// can be `.none`, or point to `void`.
     Raw,
+    /// A type to one of a constraint, which it meets.
+    Constraint,
 }
 
 #[derive(Clone, Debug)]
@@ -477,6 +479,8 @@ pub enum PatKind {
     /// The bits of an `f64`.
     Float(u64),
     Str(Symbol),
+    /// A type, where types are matched.
+    Type(TyId),
     /// From the first to the second, both included.
     Range(i128, i128),
     /// The fields that have a pattern, by index.
@@ -521,6 +525,8 @@ pub struct Varying {
     pub expr: ExprId,
     /// Whether a type is expected of it. It is `void` otherwise.
     pub is_expected: bool,
+    /// Whether it is a statement that ends in `;`, so that nothing uses its value.
+    pub is_unused: bool,
     pub deciding: Deciding,
     /// The parameters that it depends on, by their places in `Db::member_args`.
     pub on: Vec<u32>,

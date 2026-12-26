@@ -25,9 +25,10 @@ use super::{
     impls::{self, Head},
     items::{ConstKind, Fact, ParamKind},
     kinds, sized,
-    subst::{Fit, Match, Subst},
+    subst::{Fit, Match, Subst, mentions},
     table::{self, Row},
     ty::{Arg, Bounds, Field, GenericId, TraitRef, TraitRefId, TyId, TyKind, Types, ValueId},
+    value::Call,
 };
 use crate::{
     bodies::tree::FnRef,
@@ -277,10 +278,7 @@ fn solve_itself(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) ->
                 if let Some(found) = from_bounds(db, env, bounds.traits, def, args, ty) {
                     return found;
                 }
-                return match db.types.kind(ty) {
-                    TyKind::Call { .. } => Answer::Unknown,
-                    _ => Answer::No,
-                };
+                return Answer::No;
             }
         }
     }
@@ -394,7 +392,22 @@ pub fn satisfies(db: &mut Db, env: Env, goal: TraitRef, ty: TyId) -> Option<bool
 /// Whether the constant `item` of a trait is `wanted` for the type `of`, which
 /// implements the trait with these arguments.
 pub fn value_fits(db: &mut Db, env: Env, (of, trait_args): (TyId, List<Arg>), item: DefId, wanted: ValueId) -> Fit {
-    let Some(is) = known_value(db, env, of, trait_args, item) else { return Fit::Maybe };
+    let is = match known_value(db, env, of, trait_args, item) {
+        Some(value) => value,
+        None => {
+            let mut args = vec![Arg::Ty(of)];
+            args.extend_from_slice(db.types.list(trait_args));
+            let call = Call { def: item, args: db.types.list_of(&args) };
+            if !db.types.are_known(call.args) || stands_for_itself(&db.types, of) {
+                return Fit::Maybe;
+            }
+            match db.called_value(env, call) {
+                Some(value) => db.types.intern_value(value),
+                // It has an error, which is reported.
+                None => return Fit::Yes,
+            }
+        }
+    };
     let (is_constant, wants_constant) = (db.types.value(is).as_constant(), db.types.value(wanted).as_constant());
     match (is_constant, wants_constant) {
         _ if is == wanted => Fit::Yes,
@@ -483,9 +496,9 @@ pub fn is_dynamic(db: &mut Db, method: DefId) -> bool {
         return false;
     }
     let signature = db.signature(method);
-    let own = db.types.intern(TyKind::Param(GenericId::self_of(parent)));
+    let own = GenericId::self_of(parent);
     let Some((&receiver, rest)) = signature.params.split_first() else { return false };
-    let by_ref = matches!(db.types.kind(receiver), TyKind::Ref { to, .. } if to == own);
+    let by_ref = matches!(db.types.kind(receiver), TyKind::Ref { to, .. } if db.types.kind(to) == TyKind::Param(own));
     by_ref
         && !rest
             .iter()
@@ -506,25 +519,30 @@ pub fn in_vtable(db: &mut Db, of: FnRef) -> bool {
         .all(|fact| false_fact(db, None, &subst, fact).is_none())
 }
 
-/// Whether `ty` holds the type `own`, other than as the owner of an
-/// associated type. An opaque type holds every parameter around it.
-fn names_self(types: &Types, ty: TyId, own: TyId) -> bool {
-    if (ty == own) || matches!(types.kind(ty), TyKind::Opaque { .. }) {
-        return true;
-    }
-    if !types.has_params(Arg::Ty(ty)) {
-        return false;
-    }
-    let kind = types.kind(ty);
-    if matches!(kind, TyKind::Assoc { of, .. } if of == own) {
-        return false;
+/// Whether `ty` holds the type `own`, in a value as well, other than as the owner of
+/// an associated type. An opaque type holds every parameter around it.
+fn names_self(types: &Types, ty: TyId, own: GenericId) -> bool {
+    let arg = Arg::Ty(ty);
+    if !types.has_params(arg) {
+        return matches!(types.kind(ty), TyKind::Opaque { .. });
     }
     let mut found = false;
-    types.each_part(kind, &mut |part| {
-        if let Arg::Ty(part) = part {
-            found = found || names_self(types, part, own);
+    let mut part = |part| {
+        found = found
+            || match part {
+                Arg::Ty(ty) => names_self(types, ty, own),
+                part => mentions(types, part, &|param| param == own),
+            }
+    };
+    match types.kind(ty) {
+        TyKind::Param(param) => return param == own,
+        TyKind::Opaque { .. } => return true,
+        TyKind::Assoc { of, trait_args, args, .. } if types.kind(of) == TyKind::Param(own) => {
+            types.list(trait_args).iter().for_each(|&arg| part(arg));
+            types.list(args).iter().for_each(|&arg| part(arg));
         }
-    });
+        kind => types.each_part(kind, &mut part),
+    }
     found
 }
 
@@ -586,22 +604,7 @@ pub fn bounds_of(db: &mut Db, env: Env, ty: TyId) -> Option<Bounds> {
             let args = db.types.without_carried(args);
             Some(db.member_subst(def, args).bounds(db, env, bounds))
         }
-        TyKind::Call { def, args } => {
-            let declared = match db.def(def).kind {
-                DefKind::Fn => {
-                    let ret = db.signature(def).ret;
-                    match db.types.kind(ret) {
-                        TyKind::Type(bounds) => bounds,
-                        _ => Bounds::default(),
-                    }
-                }
-                _ => match db.const_item(def).kind {
-                    ConstKind::Type { bounds, .. } => bounds,
-                    _ => Bounds::default(),
-                },
-            };
-            Some(Subst::of(def, args).bounds(db, env, declared))
-        }
+        TyKind::Call { def, args } => Some(db.bounds_of_call(env, Call { def, args })),
         _ => None,
     }
 }
@@ -873,7 +876,7 @@ fn all_hold(db: &mut Db, env: Env, subst: &Subst, bounds: Bounds, ty: TyId) -> O
 /// Where a name after `T::` is found.
 #[derive(Clone, Copy, Debug)]
 pub enum Lookup {
-    /// The associated type `item` of a trait with the arguments `args`.
+    /// What is wanted, the constant `item` of a trait with the arguments `args`.
     Trait {
         args: List<Arg>,
         item: DefId,
@@ -881,6 +884,11 @@ pub enum Lookup {
     /// A type constant of an inherent impl, which is the last with the arguments that it
     /// has.
     Inherent(TyId, DefId, List<Arg>),
+    /// A constant with a value of an inherent impl with the arguments `args`.
+    Constant {
+        args: List<Arg>,
+        item: DefId,
+    },
     /// In several traits.
     Many,
     None,
@@ -889,12 +897,19 @@ pub enum Lookup {
     Busy,
 }
 
-/// The associated type `name` of `ty` (spec 6.1.2): of the trait `from` when
-/// it is given, and otherwise of the first bound that declares it, or of an
-/// impl.
-pub fn assoc_named(db: &mut Db, env: Env, ty: TyId, from: Option<TraitRef>, name: Symbol) -> Lookup {
+/// Which constants a name after `T::` may be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wanted {
+    /// Those that are types, which are associated types in a trait.
+    Type,
+    Value,
+}
+
+/// The associated type or the constant `name` of `ty` (spec 6.1.2): of the trait `from`
+/// when it is given, and otherwise of the first bound that declares it, or of an impl.
+pub fn assoc_named(db: &mut Db, env: Env, ty: TyId, from: Option<TraitRef>, name: Symbol, wanted: Wanted) -> Lookup {
     if let Some(from) = from {
-        return match assoc_type_item(db, from.def, name) {
+        return match assoc_item(db, from.def, name, wanted) {
             Some(item) => Lookup::Trait { args: from.args, item },
             None => Lookup::None,
         };
@@ -905,7 +920,7 @@ pub fn assoc_named(db: &mut Db, env: Env, ty: TyId, from: Option<TraitRef>, name
     };
     if let Some(traits) = declared {
         for bound in elaborate(db, env, traits, ty) {
-            if let Some(item) = assoc_type_item(db, bound.def, name) {
+            if let Some(item) = assoc_item(db, bound.def, name, wanted) {
                 return Lookup::Trait { args: bound.args, item };
             }
         }
@@ -919,14 +934,18 @@ pub fn assoc_named(db: &mut Db, env: Env, ty: TyId, from: Option<TraitRef>, name
     for &impl_def in table.inherent.get(&head).into_iter().flatten() {
         let Some(item) = db.member(impl_def, name, DefKind::Const) else { continue };
         let Some((Some(args), _)) = impls::matched(db, env, impl_def, ty, List::EMPTY) else { continue };
-        if let ConstKind::Type { value: Some(value), .. } = db.const_item(item).kind {
-            return Lookup::Inherent(Subst::of(impl_def, args).ty(db, env, value), impl_def, args);
+        match (db.const_item(item).kind, wanted) {
+            (ConstKind::Type { value: Some(value), .. }, Wanted::Type) => {
+                return Lookup::Inherent(Subst::of(impl_def, args).ty(db, env, value), impl_def, args);
+            }
+            (ConstKind::Value { .. }, Wanted::Value) => return Lookup::Constant { args, item },
+            _ => {}
         }
     }
     let mut found = Lookup::None;
     for &impl_def in table.for_head.get(&head).into_iter().flatten() {
         let Some(trait_ref) = db.impl_header(impl_def).trait_ref else { continue };
-        let Some(item) = assoc_type_item(db, trait_ref.def, name) else { continue };
+        let Some(item) = assoc_item(db, trait_ref.def, name, wanted) else { continue };
         let Some(args) = impls::matched_any(db, env, impl_def, ty) else { continue };
         found = match (found, args) {
             (Lookup::None, Some(args)) => Lookup::Trait { args, item },
@@ -936,14 +955,19 @@ pub fn assoc_named(db: &mut Db, env: Env, ty: TyId, from: Option<TraitRef>, name
     found
 }
 
-/// The constant `name` of the trait `def`, when it is an associated type.
-fn assoc_type_item(db: &mut Db, def: DefId, name: Symbol) -> Option<DefId> {
+/// The constant `name` of the trait `def`, when it is what is wanted.
+fn assoc_item(db: &mut Db, def: DefId, name: Symbol, wanted: Wanted) -> Option<DefId> {
     let item = db.member(def, name, DefKind::Const)?;
     // One may name itself in its own bound.
     if db.const_items.running(item) {
-        return Some(item);
+        return (wanted == Wanted::Type).then_some(item);
     }
-    matches!(db.const_item(item).kind, ConstKind::Type { .. }).then_some(item)
+    let kind = db.const_item(item).kind;
+    let is_wanted = match wanted {
+        Wanted::Type => matches!(kind, ConstKind::Type { .. }),
+        Wanted::Value => matches!(kind, ConstKind::Value { .. }),
+    };
+    is_wanted.then_some(item)
 }
 
 /// The type that the associated type `item` stands for in `of`'s

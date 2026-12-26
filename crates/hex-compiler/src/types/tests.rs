@@ -515,10 +515,7 @@ fn computed_and_transparent_types() {
             ),
             ("fn f(x: Twice(u8)) {}", ""),
             ("fn f<T: type(Sized)>(x: Make(T), y: ?Make(T)) {}", ""),
-            (
-                "fn f(x: Make(u8)) {}",
-                "`Make(u8)` has to run at compile time, which is not supported yet (Make(u8))",
-            ),
+            ("fn f(x: Make(u8)) {}", ""),
             ("fn f<T: Num>(x: T) {}\nstruct S(T: Num) {}\nfn g(x: S(u8)) {}", ""),
             (
                 "struct S(T: Num) {}\nfn g(x: S(String)) {}\nstruct String {}",
@@ -530,6 +527,11 @@ fn computed_and_transparent_types() {
             ),
             ("const W(T: type): type(Copy) = i32;", ""),
             ("const A: type = B;\nconst B: type = A;", "`A` depends on itself (A)"),
+            ("const W = Make(u8);\nfn f(x: W): u8 { x }", ""),
+            (
+                "fn Kept(T: type(Sized)): type(Sized, 'static) { T }",
+                "the code that computes a type sees no origins, so nothing can be said of them here (type(Sized, 'static))",
+            ),
             ("trait T {}\nfn f(x: T) {}", "`T` is not a type (T)"),
             (
                 "const Kept = type(Send, 'static);\nfn f<T: Kept>(x: T) {}\ntrait Stays is type('static) {}",
@@ -1936,7 +1938,7 @@ fn constants_and_statics() {
             ),
             (
                 "const A: usize = len();\nfn len(): usize { 1 }\nfn f(x: [u8; A]) {}",
-                "`A` has to run at compile time, which is not supported yet (A)",
+                "",
             ),
         ],
     );

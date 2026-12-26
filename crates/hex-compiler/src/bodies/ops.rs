@@ -15,7 +15,7 @@ use super::{
     BodyErrorKind, Checker, Want,
     goals::{Goal, GoalKind},
     places::DEREFS,
-    tree::{FnRef, Kind, Node},
+    tree::{Deciding, FnRef, Kind, Node},
 };
 use crate::{
     resolve::DefId,
@@ -25,6 +25,18 @@ use crate::{
         value::{Op, Place, Value},
     },
 };
+
+/// `base[start..end]`, as it is written.
+#[derive(Clone, Copy)]
+struct Slice {
+    expr: ExprId,
+    want: Want,
+    range: ExprId,
+    start: Option<ExprId>,
+    end: Option<ExprId>,
+    is_count: bool,
+    inclusive: bool,
+}
 
 /// What an operator needs of its operands, checked once their types are known.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -144,8 +156,16 @@ impl Checker<'_> {
         self.fail(span, kind)
     }
 
-    /// Whether one of the operands has an error, which is reported.
+    /// Whether one of the operands has an error, which is reported. One that is checked in
+    /// each instance, with no type that is expected of it, has none to compute with.
     pub fn failed_operand(&mut self, nodes: &[Node], span: Span) -> Option<Node> {
+        for &node in nodes {
+            if let Kind::Varying(index) = self.body[node].kind
+                && !self.body.varying[index as usize].is_expected
+            {
+                return Some(self.fail(self.body[node].span, BodyErrorKind::VaryingOperand));
+            }
+        }
         let failed = nodes.iter().copied().find(|&node| self.is_error(self.body[node].ty))?;
         let ty = self.body[failed].ty;
         Some(self.node(Kind::Error, ty, span))
@@ -160,6 +180,9 @@ impl Checker<'_> {
             // An operand that does not finish.
             let ty = self.bool();
             return self.node(Kind::Binary { op, lhs, rhs }, ty, span);
+        }
+        if let Some(failed) = self.failed_operand(&[lhs, rhs], span) {
+            return failed;
         }
         let ty = self.body[lhs].ty;
         if !self.unify(ty, self.body[rhs].ty) {
@@ -284,10 +307,13 @@ impl Checker<'_> {
         let at = self.span(lhs);
         let lhs = self.expr(lhs, Want::Nothing);
         let ty = self.known(self.body[lhs].ty, at);
-        if self.is_error(ty) || (self.kind(ty) == TyKind::Never) {
+        if let Some(failed) = self.failed_operand(&[lhs], span) {
+            self.expr(rhs, Want::Nothing);
+            return failed;
+        }
+        if self.kind(ty) == TyKind::Never {
             let rhs = self.expr(rhs, Want::Nothing);
-            let kind = if self.is_error(ty) { Kind::Error } else { Kind::Binary { op, lhs, rhs } };
-            return self.node(kind, ty, span);
+            return self.node(Kind::Binary { op, lhs, rhs }, ty, span);
         }
         match self.second_operand(op, ty, rhs, span) {
             Ok(Operand::Direct(rhs)) => {
@@ -547,8 +573,8 @@ impl Checker<'_> {
     // ---------------------------------------------------------------------
     // Indexing
 
-    /// `base[index]`
-    pub fn index(&mut self, base: ExprId, index: ExprId, span: Span) -> Node {
+    /// `expr`, which is `base[index]`
+    pub fn index(&mut self, expr: ExprId, base: ExprId, index: ExprId, want: Want, span: Span) -> Node {
         let parsed = self.parsed.clone();
         let at = self.span(base);
         let base = self.expr(base, Want::Nothing);
@@ -558,10 +584,19 @@ impl Checker<'_> {
             self.expr(index, Want::Nothing);
             return self.node(Kind::Error, ty, span);
         }
-        if let ExprKind::Range { start, end, is_count, inclusive } = parsed.ast[index].kind
-            && let Some(node) = self.slice(base, start, end, is_count, inclusive, index, span)
-        {
-            return node;
+        if let ExprKind::Range { start, end, is_count, inclusive } = parsed.ast[index].kind {
+            let written = Slice {
+                expr,
+                want,
+                range: index,
+                start,
+                end,
+                is_count,
+                inclusive,
+            };
+            if let Some(node) = self.slice(base, written) {
+                return node;
+            }
         }
         let mut place = base;
         for _ in 0..=DEREFS {
@@ -638,19 +673,11 @@ impl Checker<'_> {
         Some(place)
     }
 
-    /// `base[start..end]` of an array, a slice, a `str`, or a tuple. `None` for
+    /// `written`, a slice of an array, a slice, a `str`, or a tuple. `None` for
     /// another type, which may have an `Index` that takes a range.
-    #[expect(clippy::too_many_arguments, reason = "they are the parts of the range")]
-    fn slice(
-        &mut self,
-        base: Node,
-        start: Option<ExprId>,
-        end: Option<ExprId>,
-        is_count: bool,
-        inclusive: bool,
-        range: ExprId,
-        span: Span,
-    ) -> Option<Node> {
+    fn slice(&mut self, base: Node, written: Slice) -> Option<Node> {
+        let Slice { expr, want, range, start, end, is_count, inclusive } = written;
+        let span = self.span(expr);
         let mut place = base;
         let ty = loop {
             let ty = self.shallow(self.body[place].ty);
@@ -658,7 +685,7 @@ impl Checker<'_> {
                 TyKind::Slice(_) | TyKind::Str => break ty,
                 TyKind::Array(elem, _) => break self.intern(TyKind::Slice(elem)),
                 TyKind::Record { union: false, .. } if place == base => {
-                    return Some(self.slice_tuple(base, start, end, is_count, inclusive, range, span));
+                    return Some(self.slice_tuple(base, written));
                 }
                 _ => {}
             }
@@ -667,6 +694,11 @@ impl Checker<'_> {
                 && self.may_implement(ty, def)
             {
                 return None;
+            }
+            if (place == base) && self.is_opaque(ty) && (self.target(place).is_none()) {
+                // It is a tuple, or nothing that has slices.
+                let on = self.asked_of(None, ty);
+                return Some(self.vary(expr, Deciding::Again, on, want.ty(), span));
             }
             place = self.target(place)?;
         };
@@ -679,18 +711,10 @@ impl Checker<'_> {
         Some(self.node(Kind::Slice { base: place, start, end, is_count, inclusive }, ty, span))
     }
 
-    /// `t[a..b]` of a tuple, whose bounds are known (spec 9.7.9).
-    #[expect(clippy::too_many_arguments, reason = "they are the parts of the range")]
-    fn slice_tuple(
-        &mut self,
-        base: Node,
-        start: Option<ExprId>,
-        end: Option<ExprId>,
-        is_count: bool,
-        inclusive: bool,
-        range: ExprId,
-        span: Span,
-    ) -> Node {
+    /// `written`, a slice of a tuple, whose bounds are known (spec 9.7.9).
+    fn slice_tuple(&mut self, base: Node, written: Slice) -> Node {
+        let Slice { expr, want, range, start, end, is_count, inclusive } = written;
+        let span = self.span(expr);
         let ty = self.shallow(self.body[base].ty);
         let TyKind::Record { fields, .. } = self.db.types.kind(ty) else { return self.failed_here(span) };
         let fields = self.db.types.list(fields).to_vec();
@@ -699,26 +723,29 @@ impl Checker<'_> {
             return self.fail(self.body[base].span, BodyErrorKind::NotIndexable { ty });
         }
         let usize_ty = self.usize();
-        let bound = |this: &mut Self, expr: Option<ExprId>, default: usize| match expr {
-            None => Ok(default as i128),
-            Some(expr) => {
-                let value = this.lower(|lower| lower.value_of(expr, usize_ty))?;
-                match this.db.types.value(value).as_constant() {
-                    Some(value) => Ok(value),
-                    None => {
-                        let span = this.span(expr);
-                        let what = this.source(span);
-                        Err(this.error(span, BodyErrorKind::NotYet { what }))
-                    }
-                }
-            }
-        };
-        let (low, high) = match (bound(self, start, 0), bound(self, end, fields.len())) {
-            (Ok(low), Ok(high)) => (low, high),
-            (Err(reported), _) | (_, Err(reported)) => {
-                let ty = self.db.types.error(reported);
-                return self.node(Kind::Error, ty, span);
-            }
+        let mut on = Vec::new();
+        let mut bounds = [Some(0), Some(fields.len() as i128)];
+        for (bound, own) in bounds.iter_mut().zip([start, end]) {
+            let Some(own) = own else { continue };
+            let of = self.value(self.span(own), |inner| inner.expr(own, Want::To(usize_ty)));
+            let open = of.map_or(Vec::new(), |of| self.asked_of(Some(of), ty));
+            *bound = match of {
+                Some(of) if open.is_empty() => self
+                    .computed(of)
+                    .and_then(|data| self.db.known_at(data.into(), usize_ty)),
+                _ => None,
+            };
+            on.extend(open);
+        }
+        if !on.is_empty() {
+            on.sort_unstable();
+            on.dedup();
+            return self.vary(expr, Deciding::Again, on, want.ty(), span);
+        }
+        let [Some(low), Some(high)] = bounds else {
+            let reported = self.failed_already(self.span(range));
+            let ty = self.db.types.error(reported);
+            return self.node(Kind::Error, ty, span);
         };
         let high = high.saturating_add(if is_count { low } else { 0 });
         let high = high.saturating_add(i128::from(inclusive && end.is_some()));

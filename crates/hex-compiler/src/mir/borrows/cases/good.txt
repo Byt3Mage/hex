@@ -48,7 +48,7 @@ fn f() { mut n := 1; mut m := 2; mut r := &mut n; q := &mut *r; r = &mut m; *q =
 fn ap2<'o, F: type(Call(struct { &'o i32 }))>(f: F, x: &'o i32): F::Output { f(x) }
 fn f() { mut n := 1; r := ap2(|x: &i32| *x, &n); n = 2; r; }
 ### cast_mut2
-fn f(x: &mut any('static)) { if c! := x.cast(&i32) { *c = &1; } }
+fn f(x: &mut any(Reflect, 'static)) { if c! := x.cast(&i32) { *c = &1; } }
 ### tls_ok
 struct Q { x: i32 }
 #[thread_local] static C: Q = .{ x: 0 };

@@ -2,15 +2,16 @@
 //! if`, the items of a `comptime for`, a type, or a `Field`.
 
 use super::{
-    Base, Block, Data, DataId,
+    Base, Block, Data, DataId, Pointer,
     info::{Form, info},
     memory::WORD,
+    run::Machine,
     values::widen,
 };
 use crate::{
     db::Db,
     types::{
-        ty::{Field, TyId},
+        ty::{Field, TyId, TyKind},
         values,
     },
 };
@@ -74,14 +75,57 @@ impl Db {
         values::kind_of(self, ty)?;
         let own = info(self, ty).ok()?;
         let number = self.number_at(spot, own.size as usize);
+        self.known_of(number, ty, None)
+    }
+
+    /// The value that a field of a packed struct has, whose `width` bits are `bits`.
+    pub(crate) fn known_of_bits(&mut self, bits: u64, width: u32, ty: TyId) -> Option<i128> {
+        self.known_of(bits, ty, Some(width))
+    }
+
+    /// The value of the type `ty` that is stored as `number`, or in only `width` bits.
+    fn known_of(&mut self, number: u64, ty: TyId, width: Option<u32>) -> Option<i128> {
+        values::kind_of(self, ty)?;
+        let own = info(self, ty).ok()?;
         Some(match &own.form {
-            &Form::Int { signed, bits } => widen(number, bits, signed),
+            &Form::Int { signed, bits } => widen(number, width.unwrap_or(bits), signed),
             Form::Union(tags) => {
-                let variant = tags.values.iter().position(|&value| value == number);
+                let same = |value: u64| match width {
+                    Some(width) if width < 64 => ((value ^ number) << (64 - width)) == 0,
+                    _ => value == number,
+                };
+                let variant = tags.values.iter().position(|&value| same(value));
                 values::tags(self, ty)?.get(variant?)?.value
             }
             _ => number.into(),
         })
+    }
+
+    /// All bits of the value at `spot`, of the type `ty`, a packed struct.
+    pub(crate) fn bits_at(&mut self, spot: Spot, ty: TyId) -> u64 {
+        let size = self.layout(ty).map_or(0, |layout| layout.size);
+        self.number_at(spot, size as usize)
+    }
+
+    /// The bits of an `f64` that is the float at `spot`, of the type `ty`.
+    pub(crate) fn float_at(&mut self, spot: Spot, ty: TyId) -> u64 {
+        match self.types.kind(ty) {
+            TyKind::Float { bits: 32 } => f64::from(f32::from_bits(self.number_at(spot, 4) as u32)).to_bits(),
+            _ => self.number_at(spot, 8),
+        }
+    }
+
+    /// The variant of the union at `spot`, of the type `ty`, with its payload and the type
+    /// of that. `None` for a value of an open union that is none.
+    pub(crate) fn variant_at(&mut self, spot: Spot, ty: TyId) -> Option<(u32, Spot, TyId)> {
+        let own = info(self, ty).ok()?;
+        let base = spot.data.map(Base::Data);
+        let (_, variant) = Machine::new(self)
+            .tag_at(Pointer { base, at: spot.at as u64 }, &own)
+            .ok()?;
+        let variant = variant?;
+        let part = self.held(ty)[variant as usize];
+        Some((variant, spot.plus(own.offset(variant)), part))
     }
 
     /// The field `name` of the struct at `spot`, of the type `ty`, with its type.

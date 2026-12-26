@@ -27,6 +27,7 @@ impl Eq for never { fn eq(a: &Self, b: &Self): bool { *a } }
 impl Eq for str { fn eq(a: &Self, b: &Self): bool { *a.as_bytes() == *b.as_bytes() } }
 impl<T: type(Eq)> Eq for &T { fn eq(a: &Self, b: &Self): bool { **a == **b } }
 impl<T: type(Eq)> Eq for &mut T { fn eq(a: &Self, b: &Self): bool { **a == **b } }
+impl<T: type(Eq)> Eq for *own T { fn eq(a: &Self, b: &Self): bool { **a == **b } }
 impl<T: type(Reflect)> Eq for *T { fn eq(a: &Self, b: &Self): bool { *a == *b } }
 impl<T: type(Reflect)> Eq for *mut T { fn eq(a: &Self, b: &Self): bool { *a == *b } }
 impl<T: type(Eq)> Eq for [T] { fn eq(a: &Self, b: &Self): bool { *a == *b } }
@@ -54,6 +55,7 @@ impl Ord for never { fn cmp(a: &Self, b: &Self): Ordering { *a } }
 impl Ord for str { fn cmp(a: &Self, b: &Self): Ordering { ([u8] as Ord)::cmp(a.as_bytes(), b.as_bytes()) } }
 impl<T: type(Ord)> Ord for &T { fn cmp(a: &Self, b: &Self): Ordering { T::cmp(*a, *b) } }
 impl<T: type(Ord)> Ord for &mut T { fn cmp(a: &Self, b: &Self): Ordering { T::cmp(*a, *b) } }
+impl<T: type(Ord)> Ord for *own T { fn cmp(a: &Self, b: &Self): Ordering { T::cmp(&**a, &**b) } }
 
 impl<T: type(Ord), N: usize> Ord for [T; N] {
     fn cmp(a: &Self, b: &Self): Ordering { ([T] as Ord)::cmp(a, b) }

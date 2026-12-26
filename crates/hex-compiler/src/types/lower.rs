@@ -18,13 +18,13 @@ use hex_syntax::{
 };
 
 use super::{
-    TypeErrorKind,
+    Site, TypeErrorKind,
     items::{self, ConstKind, Fact, Generics, Notes, ParamKind, Repr, Written},
     kinds,
     subst::Subst,
-    traits::{self, Env, Lookup},
+    traits::{self, Env, Lookup, Wanted},
     ty::{Arg, Bounds, Field, FnMarks, GenericId, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind, ValueId},
-    value::{Op, Place, Value},
+    value::{Call, Op, Place, Value},
     values::{self, Kind},
 };
 use crate::{
@@ -109,6 +109,11 @@ pub struct Lower<'a> {
     /// The expressions that are to be computed before this is lowered again, each with
     /// the type of its value, or `None` when it gives a type.
     pub wanted: Vec<(ExprId, Option<TyId>)>,
+    /// Whether what code gives is left to be computed later: the value of a constant,
+    /// which is had when something uses it.
+    leaves_code: bool,
+    /// An error in code that ran for this, which is reported there.
+    pub failed: Option<Reported>,
 }
 
 pub fn marks(quals: FnQuals) -> FnMarks {
@@ -155,22 +160,167 @@ impl<'a> Lower<'a> {
             names: None,
             computed: HashMap::default(),
             wanted: Vec::new(),
+            leaves_code: false,
+            failed: None,
         }
     }
 
     /// What `expr` gives, for which code runs: a value of the type `ty`, or for
-    /// `None`, a type. Only a body computes it, and any other place cannot have it
-    /// yet.
+    /// `None`, a type. Nothing in it may depend on a parameter. In a body, it is computed
+    /// before this is lowered again, since it may name what the body knows.
     fn compute(&mut self, expr: ExprId, ty: Option<TyId>) -> Result<Arg, Reported> {
         if let Some(&known) = self.computed.get(&expr) {
             return known;
         }
-        let what = self.source(expr);
-        let reported = self.error(self.span(expr), TypeErrorKind::NotYet { what });
-        if self.names.is_some() {
-            self.wanted.push((expr, ty));
+        if self.names.is_none() && !self.leaves_code {
+            return bodies::computed(self.db, self.def, expr, ty).map_err(|found| {
+                self.notes.diagnostics.extend(found);
+                Reported::earlier(&self.notes.diagnostics).expect("what has no value has an error")
+            });
         }
-        Err(reported)
+        self.wanted.push((expr, ty));
+        // It is dropped with all else that was found this time.
+        let what = self.source(expr);
+        Err(self.error(self.span(expr), TypeErrorKind::NotAValue { what }))
+    }
+
+    /// The call `expr`, with an argument for each parameter of its function. `None` when
+    /// some have to be inferred, or it is of something else than a declared function.
+    fn written_call(&mut self, expr: ExprId) -> Result<Option<Call>, Reported> {
+        let parsed = self.parsed.clone();
+        let ast = &parsed.ast;
+        let (name, inferred, args) = match ast[expr].kind {
+            ExprKind::Call { callee, inferred, args } => (callee, inferred, args),
+            ExprKind::Builtin { args, .. } => (expr, None, args),
+            _ => return Ok(None),
+        };
+        let Some(&Res::Def(def)) = self.res.names.get(&name) else { return Ok(None) };
+        let Some((theirs, ItemKind::Fn(decl))) = self.db.decl(def) else { return Ok(None) };
+        // The compiler works out the others itself, or they are not in the program.
+        let has_code = decl.body.is_some() || self.db.attr_name(def, "intrinsic").is_some();
+        let is_whole = ast
+            .list(args)
+            .iter()
+            .all(|&arg| !matches!(ast[arg].kind, ExprKind::Spread(_)));
+        if !has_code || !is_whole || decl.quals.is_unsafe || self.db.impl_or_trait(def).is_some() {
+            return Ok(None);
+        }
+        let at: Vec<usize> = decl.comptime_generics(&theirs.ast).map(|(at, ..)| at).collect();
+        let is_origin = |param: &GenericParam| matches!(param.kind, GenericKind::Origin { .. });
+        let declared = theirs.ast.list(decl.generics);
+        let inferred = inferred.map_or(&[][..], |inferred| ast.list(inferred));
+        if inferred.is_empty() && !declared.iter().all(is_origin) {
+            return Ok(None);
+        }
+        let args = ast.list(args);
+        let expected = decl.runtime_params(&theirs.ast).count() + at.len();
+        if args.len() != expected {
+            let kind = TypeErrorKind::ArgCount {
+                name: self.db.name_of(def),
+                expected,
+                found: args.len(),
+            };
+            return Err(self.error(self.span(expr), kind));
+        }
+        let mut written = inferred.to_vec();
+        written.extend(at.iter().map(|&at| args[at]));
+        let own = self.args(expr, def, &written)?;
+        self.written(expr, Written::Args { def, args: own });
+        let mut all = self.db.types.list(own).to_vec();
+        let subst = Subst::of(def, own);
+        let passed = args.iter().enumerate().filter(|(index, _)| !at.contains(index));
+        let params = self.db.signature(def).params.clone();
+        for ((_, &arg), param) in passed.zip(params) {
+            let param = subst.ty(self.db, self.env(), param);
+            let param = self.db.types.erase(param);
+            all.push(match self.db.types.kind(param) {
+                TyKind::Type(_) => self.arg(arg, ParamKind::Type(Bounds::default()))?,
+                _ => Arg::Value(self.value_of(arg, param)?),
+            });
+        }
+        Ok(Some(Call { def, args: self.db.types.list_of(&all) }))
+    }
+
+    /// The value that the call `expr` gives, or the call while an argument is not known.
+    /// `None` when it is no call that a type can hold.
+    fn call_value(&mut self, expr: ExprId) -> Result<Option<(Value, TyId)>, Reported> {
+        if self.leaves_code {
+            return Ok(None);
+        }
+        match self.written_call(expr)? {
+            Some(call) => self.run(call, expr).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// What `call`, which `expr` writes, gives.
+    fn run(&mut self, call: Call, expr: ExprId) -> Result<(Value, TyId), Reported> {
+        let args = self.db.types.list(call.args).to_vec();
+        let args: Vec<Arg> = args.into_iter().map(|arg| self.db.types.erase_arg(arg)).collect();
+        let call = Call { args: self.db.types.list_of(&args), ..call };
+        let ty = self.db.result_of_call(call);
+        if !self.db.types.are_known(call.args) {
+            return Ok((Value::call(call), ty));
+        }
+        let at = Site { env: self.env(), span: Some(self.span(expr)) };
+        match self.db.called_value(at, call) {
+            Some(value) => Ok((value, ty)),
+            None => {
+                self.failed = self.db.late_reported();
+                Err(self.failed.expect("what has no value has an error"))
+            }
+        }
+    }
+
+    /// The value of `whole`, which is `base::name`, a constant of a type. `None` for anything else.
+    fn constant_of(&mut self, whole: ExprId, base: ExprId, name: Ident) -> Result<Option<(Value, TyId)>, Reported> {
+        let parsed = self.parsed.clone();
+        // `(S as Trait(args))::name` reads it from that trait alone.
+        let mut from = None;
+        let mut base = base;
+        if let ExprKind::Paren(inner) = parsed.ast[base].kind
+            && let ExprKind::Cast { expr, ty } = parsed.ast[inner].kind
+            && self.is_type_expr(expr)
+        {
+            base = expr;
+            from = self.trait_ref(ty);
+            if from.is_none() {
+                return Err(self.earlier(base));
+            }
+        }
+        if !self.is_type_expr(base) {
+            return Ok(None);
+        }
+        let of = self.ty(base);
+        if let Some(reported) = self.db.types.error_in(of) {
+            return Err(reported);
+        }
+        let found = match self.bound_of(base, name.name, Wanted::Value).filter(|_| from.is_none()) {
+            Some(found) => found,
+            None => traits::assoc_named(self.db, self.env(), of, from, name.name, Wanted::Value),
+        };
+        let call = match found {
+            Lookup::Trait { args, item } => {
+                let mut all = vec![Arg::Ty(of)];
+                all.extend_from_slice(self.db.types.list(args));
+                if let Some(parent) = self.db.def(item).parent {
+                    let by = self.db.types.intern_trait_ref(TraitRef::new(parent, args));
+                    self.notes.written.push((name.span, Written::Implements { of, by }));
+                }
+                let of = self.db.types.erase(of);
+                let call = Call { def: item, args: self.db.types.list_of(&all) };
+                if let Some(value) = traits::known_value(self.db, self.env(), of, args, item) {
+                    let ty = self.db.result_of_call(call);
+                    return Ok(Some((self.db.types.value(value).clone(), ty)));
+                }
+                call
+            }
+            Lookup::Constant { args, item } if self.db.visible(self.db.def(item).vis, self.db.def(self.def).module) => {
+                Call { def: item, args }
+            }
+            _ => return Ok(None),
+        };
+        self.run(call, whole).map(Some)
     }
 
     fn computed_ty(&mut self, expr: ExprId) -> TyId {
@@ -596,6 +746,7 @@ impl<'a> Lower<'a> {
             ExprKind::Paren(inner) => return self.ty(inner),
             ExprKind::Name(_) | ExprKind::SelfType | ExprKind::Path { .. } => return self.named(expr, expr, None),
             ExprKind::Call { callee, inferred: None, args } => return self.named(expr, callee, Some(ast.list(args))),
+            ExprKind::Call { .. } if self.calls_type(expr) => return self.call_ty(expr),
             ExprKind::Ref { mutable, origin, operand } => {
                 let origin = match origin {
                     Some(origin) => self.origin(origin),
@@ -946,18 +1097,10 @@ impl<'a> Lower<'a> {
                     None => ty,
                 };
             }
-            _ if args.is_some() => return self.not_a_type(whole),
-            Builtin::Bool => TyKind::Bool,
-            Builtin::Char => TyKind::Char,
-            Builtin::Void => TyKind::Void,
-            Builtin::Never => TyKind::Never,
-            Builtin::Isize => TyKind::Size { signed: true },
-            Builtin::Usize => TyKind::Size { signed: false },
-            Builtin::F32 => TyKind::Float { bits: 32 },
-            Builtin::F64 => TyKind::Float { bits: 64 },
-            Builtin::Str => TyKind::Str,
-            Builtin::Module => TyKind::Module,
-            Builtin::Int { signed, bits } => TyKind::Int { signed, bits },
+            _ => match plain(builtin) {
+                Some(kind) if args.is_none() => kind,
+                _ => return self.not_a_type(whole),
+            },
         };
         self.intern(kind)
     }
@@ -980,7 +1123,7 @@ impl<'a> Lower<'a> {
                 }
             }
             DefKind::Const => match self.db.const_item(def).kind {
-                ConstKind::Type { value, computed, .. } => {
+                ConstKind::Type { value, .. } => {
                     let args = match self.args(whole, def, applied) {
                         Ok(args) => args,
                         Err(reported) => return self.db.types.error(reported),
@@ -988,45 +1131,49 @@ impl<'a> Lower<'a> {
                     self.written(whole, Written::Args { def, args });
                     match value {
                         Some(ty) => Subst::of(def, args).ty(self.db, self.env(), ty),
-                        None if computed => self.call(whole, def, args),
                         None => self.not_a_type(whole),
                     }
                 }
                 ConstKind::Failed(reported) => self.db.types.error(reported),
                 _ => self.not_a_type(whole),
             },
-            DefKind::Fn if args.is_some() && self.is_type_function(def) => match self.args(whole, def, applied) {
-                Ok(args) => {
-                    self.written(whole, Written::Args { def, args });
-                    self.call(whole, def, args)
-                }
-                Err(reported) => self.db.types.error(reported),
-            },
-            // In a body, any call that gives a type may be written (spec 7.5.7).
-            DefKind::Fn if args.is_some() && self.names.is_some() && self.gives_type(def) => self.computed_ty(whole),
+            DefKind::Fn if args.is_some() && self.gives_type(def) => self.call_ty(whole),
             _ => self.not_a_type(whole),
         }
     }
 
-    /// Whether `def` gives a type and takes only comptime parameters (spec
-    /// 5.5.1).
-    fn is_type_function(&mut self, def: DefId) -> bool {
-        self.gives_type(def) && self.db.signature(def).params.is_empty()
+    /// Whether `expr` is a call of a function that gives types.
+    pub fn calls_type(&mut self, expr: ExprId) -> bool {
+        let ExprKind::Call { callee, .. } = self.parsed.ast[expr].kind else { return false };
+        match self.res.names.get(&callee) {
+            Some(&Res::Def(def)) => (self.db.def(def).kind == DefKind::Fn) && self.gives_type(def),
+            _ => false,
+        }
     }
 
+    /// Whether `def` is a function that gives types (spec 5.5.1).
     fn gives_type(&mut self, def: DefId) -> bool {
         let ret = self.db.signature(def).ret;
         matches!(self.db.types.kind(ret), TyKind::Type(_))
     }
 
-    /// A type that code computes. It is kept as written while an argument is
+    /// The type that the call `whole` gives. It is kept as written while an argument is
     /// a parameter (spec 5.5.3).
-    fn call(&mut self, whole: ExprId, def: DefId, args: List<Arg>) -> TyId {
-        let ty = self.intern(TyKind::Call { def, args });
-        if self.db.types.has_params(Arg::Ty(ty)) {
-            return ty;
+    fn call_ty(&mut self, whole: ExprId) -> TyId {
+        match self.written_call(whole) {
+            Ok(Some(call)) if !self.db.types.are_known(call.args) => {
+                let Call { def, args } = call;
+                self.intern(TyKind::Call { def, args })
+            }
+            Ok(Some(call)) => {
+                let at = Site { env: self.env(), span: Some(self.span(whole)) };
+                let ty = self.db.called_ty(at, call);
+                self.failed = self.failed.or(self.db.types.error_in(ty));
+                ty
+            }
+            Ok(None) => self.computed_ty(whole),
+            Err(reported) => self.db.types.error(reported),
         }
-        self.computed_ty(whole)
     }
 
     /// The arguments `written` after `name` for the parameters of `def`, which
@@ -1135,9 +1282,9 @@ impl<'a> Lower<'a> {
         if self.keep_self && matches!(self.db.types.kind(of), TyKind::Param(param) if param.index == GenericId::SELF) {
             return of;
         }
-        let found = match self.bound_of(base, item.name).filter(|_| from.is_none()) {
+        let found = match self.bound_of(base, item.name, Wanted::Type).filter(|_| from.is_none()) {
             Some(found) => found,
-            None => traits::assoc_named(self.db, self.env(), of, from, item.name),
+            None => traits::assoc_named(self.db, self.env(), of, from, item.name, Wanted::Type),
         };
         let (trait_args, item_def) = match found {
             Lookup::Trait { args, item } => (args, item),
@@ -1153,7 +1300,7 @@ impl<'a> Lower<'a> {
                 let (ty, name) = (self.db.show(of), self.db.text(item.name).to_string());
                 return self.fail(whole, TypeErrorKind::AssocInHeader { ty, name });
             }
-            Lookup::Inherent(..) | Lookup::None => {
+            Lookup::Inherent(..) | Lookup::Constant { .. } | Lookup::None => {
                 let (ty, name) = (self.db.show(of), self.db.text(item.name).to_string());
                 return self.fail(whole, TypeErrorKind::NoAssocType { ty, name });
             }
@@ -1173,16 +1320,16 @@ impl<'a> Lower<'a> {
     }
 
     /// In an instance, what a bound of the parameter that `base` names says of its
-    /// associated type `item`, so that it is that of the same trait for all
+    /// constant `item`, so that it is that of the same trait for all
     /// arguments.
-    fn bound_of(&mut self, base: ExprId, item: Symbol) -> Option<Lookup> {
+    fn bound_of(&mut self, base: ExprId, item: Symbol, wanted: Wanted) -> Option<Lookup> {
         let given = self.given.take()?;
         let of = match self.res.names.get(&base).copied() {
             Some(Res::Generic { .. } | Res::SelfType(_)) => Some(self.ty(base)),
             _ => None,
         };
         let env = Some(self.db.declared_as(self.db.env_of(self.def)).def);
-        let found = of.map(|of| traits::assoc_named(self.db, env, of, None, item));
+        let found = of.map(|of| traits::assoc_named(self.db, env, of, None, item, wanted));
         let found = match found {
             Some(Lookup::Trait { args, item }) => {
                 let args: Vec<Arg> = self.db.types.list(args).to_vec();
@@ -1242,7 +1389,7 @@ impl<'a> Lower<'a> {
                 DefKind::Struct | DefKind::Union | DefKind::ForeignType => true,
                 DefKind::Const => {
                     let kind = self.db.const_item(def).kind;
-                    matches!(kind, ConstKind::Type { computed: false, .. } | ConstKind::Failed(_))
+                    matches!(kind, ConstKind::Type { .. } | ConstKind::Failed(_))
                 }
                 _ => false,
             },
@@ -1273,7 +1420,7 @@ impl<'a> Lower<'a> {
         let notes = self.notes.clone();
         let of = self.ty(base);
         self.notes = notes;
-        let found = traits::assoc_named(self.db, self.env(), of, None, item);
+        let found = traits::assoc_named(self.db, self.env(), of, None, item, Wanted::Type);
         !matches!(found, Lookup::None)
     }
 
@@ -1518,6 +1665,18 @@ impl<'a> Lower<'a> {
         if let Some(reported) = self.db.types.error_in(ty) {
             return Err(reported);
         }
+        if values::kind_of(self.db, ty).is_none() {
+            // Only the parameters of functions have such a type (spec 7.6.5).
+            if let Some((value, found)) = self.call_value(expr)?
+                && (self.db.types.erase(found) == self.db.types.erase(ty))
+            {
+                return Ok(self.db.types.intern_value(value));
+            }
+            return match self.compute(expr, Some(ty))? {
+                Arg::Value(value) => Ok(value),
+                _ => unreachable!("a value was asked for"),
+            };
+        }
         let (value, found) = self.value(expr, ty)?;
         if let Some(reported) = self.db.types.error_in(found) {
             return Err(reported);
@@ -1545,19 +1704,16 @@ impl<'a> Lower<'a> {
         if values::kind_of(self.db, ty).is_none() {
             return Ok(None);
         }
-        let before = self.notes.diagnostics.len();
-        match self.value_of(expr, ty) {
-            Ok(value) => Ok(Some(value)),
-            Err(reported) => {
-                let not_yet =
-                    |error: &Diagnostic| matches!(error.kind, DiagnosticKind::Type(TypeErrorKind::NotYet { .. }));
-                let computed = self.notes.diagnostics[before..].iter().any(not_yet);
-                if computed {
-                    self.notes.diagnostics.truncate(before);
-                }
-                if computed { Ok(None) } else { Err(reported) }
-            }
+        let before = self.notes.clone();
+        self.leaves_code = true;
+        let found = self.value_of(expr, ty);
+        self.leaves_code = false;
+        if self.wanted.is_empty() {
+            return found.map(Some);
         }
+        self.wanted.clear();
+        self.notes = before;
+        Ok(None)
     }
 
     /// The value `expr`, with its type. `wanted` tells the union of a variant
@@ -1616,7 +1772,10 @@ impl<'a> Lower<'a> {
             | ExprKind::Closure { .. }
             | ExprKind::FnType { .. }
             | ExprKind::TypeType { .. } => Err(self.not_a_value(expr)),
-            _ => self.computed_value(expr, wanted),
+            _ => match self.call_value(expr)? {
+                Some(found) => Ok(found),
+                None => self.computed_value(expr, wanted),
+            },
         }
     }
 
@@ -1760,21 +1919,23 @@ impl<'a> Lower<'a> {
                     None => self.computed_value(expr, wanted),
                 }
             }
+            Some(Res::Local(_)) if self.names.is_some() => self.computed_value(expr, wanted),
             Some(_) => Err(self.not_a_value(expr)),
             None => {
                 let ExprKind::Path { base, name } = parsed.ast[expr].kind else {
                     return Err(self.earlier(expr));
                 };
-                if !self.is_type_expr(base) {
-                    return Err(self.not_a_value(expr));
+                if self.is_type_expr(base) {
+                    let ty = self.ty(base);
+                    if let Some(reported) = self.db.types.error_in(ty) {
+                        return Err(reported);
+                    }
+                    if let Some(value) = self.variant(ty, name)? {
+                        return Ok((value, ty));
+                    }
                 }
-                let ty = self.ty(base);
-                if let Some(reported) = self.db.types.error_in(ty) {
-                    return Err(reported);
-                }
-                match self.variant(ty, name)? {
-                    Some(value) => Ok((value, ty)),
-                    // An associated constant, whose value is computed.
+                match self.constant_of(expr, base, name)? {
+                    Some(found) => Ok(found),
                     None => self.computed_value(expr, wanted),
                 }
             }
@@ -1811,4 +1972,22 @@ fn origins_in_arg(types: &super::ty::Types, arg: Arg, out: &mut Vec<OriginPart>)
         Arg::Origin(origin) => out.extend_from_slice(types.list(origin)),
         Arg::Value(_) => {}
     }
+}
+
+/// The type that `builtin` is by itself. `None` for one that takes arguments.
+pub fn plain(builtin: Builtin) -> Option<TyKind> {
+    Some(match builtin {
+        Builtin::Any | Builtin::Some | Builtin::Simd => return None,
+        Builtin::Bool => TyKind::Bool,
+        Builtin::Char => TyKind::Char,
+        Builtin::Void => TyKind::Void,
+        Builtin::Never => TyKind::Never,
+        Builtin::Isize => TyKind::Size { signed: true },
+        Builtin::Usize => TyKind::Size { signed: false },
+        Builtin::F32 => TyKind::Float { bits: 32 },
+        Builtin::F64 => TyKind::Float { bits: 64 },
+        Builtin::Str => TyKind::Str,
+        Builtin::Module => TyKind::Module,
+        Builtin::Int { signed, bits } => TyKind::Int { signed, bits },
+    })
 }

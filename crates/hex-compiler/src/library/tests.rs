@@ -53,6 +53,30 @@ fn patterns_with_alternatives() {
     is_right(include_str!("cases/alternatives.hxl"));
 }
 
+// rule: 7.2.5, 9.7.9, 9.8.5, 9.9.4, 9.9.6
+#[test]
+fn tuples_that_are_taken_apart() {
+    is_right(include_str!("cases/tuples.hxl"));
+}
+
+// rule: 7.2.5, 7.6.4, 7.6.5
+#[test]
+fn arguments_that_are_known() {
+    is_right(include_str!("cases/arguments.hxl"));
+}
+
+// rule: 6.7.1, 6.7.2, 6.7.3, 11.10.2, 11.10.3, 11.10.4, 11.10.5, 11.10.6
+#[test]
+fn impls_by_the_fields() {
+    is_right(include_str!("cases/fields.hxl"));
+}
+
+// rule: 5.4.5, 5.5.2, 5.5.3, 7.6.9, 7.6.11, 10.15.11, 10.17.15
+#[test]
+fn types_and_values_that_functions_give() {
+    is_right(include_str!("cases/calls.hxl"));
+}
+
 // rule: 9.11.10, 10.2.6, 10.2.8, 10.2.9, 10.3.1
 #[test]
 fn when_values_are_dropped() {

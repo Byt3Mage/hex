@@ -171,6 +171,7 @@ impl Checker<'_> {
         if !self.may_look_at(&on, at) {
             return self.failed_here(span);
         }
+        let on = self.filled_in();
         let is_expected = ty.is_some();
         let ty = ty.unwrap_or_else(|| self.void());
         let index = self.body.varying.len() as u32;
@@ -179,6 +180,7 @@ impl Checker<'_> {
             node,
             expr,
             is_expected,
+            is_unused: false,
             deciding,
             on,
             names: self.names.clone(),
@@ -190,6 +192,28 @@ impl Checker<'_> {
             loops: self.loops.keys().copied().collect(),
         });
         node
+    }
+
+    /// The parameters that are filled in wherever one is: all but the types that nothing
+    /// may look at, which stay what their bounds say (spec 7.2.5).
+    fn filled_in(&mut self) -> Vec<u32> {
+        let own = self.db.member_args(self.def);
+        let reflect = self.db.core_def("Reflect");
+        let mut on = Vec::with_capacity(own.len());
+        for index in 0..own.len() {
+            let is_filled = match (self.db.types.at(own, index), reflect) {
+                (Arg::Ty(ty), Some(reflect)) => {
+                    let is_open = self.db.types.has_params(Arg::Ty(ty));
+                    is_open && (traits::solve(self.db, self.env, reflect, List::EMPTY, ty).truth() == Some(true))
+                }
+                (arg @ Arg::Value(_), _) => self.db.types.has_params(arg),
+                _ => false,
+            };
+            if is_filled {
+                on.push(index as u32);
+            }
+        }
+        on
     }
 
     /// Whether each type among the parameters `on` has the bound `Reflect`, which is
@@ -448,11 +472,9 @@ impl Checker<'_> {
         let bounds = self.db.types.erase(bounds);
         // An impl for some arguments alone would tell what they are.
         let mut parts = Vec::new();
-        self.db.types.each_part(self.db.types.kind(bounds), &mut |part| {
-            if let Arg::Ty(part) = part {
-                parts.push(part);
-            }
-        });
+        self.db
+            .types
+            .each_ty_part(self.db.types.kind(bounds), &mut |part| parts.push(part));
         for part in parts {
             self.looks_at(part, self.span(constraint));
         }
@@ -517,6 +539,18 @@ pub(crate) fn branch_of(ast: &ast::Ast, expr: ExprId) -> Option<ExprId> {
 /// The expression that `block` is, when it has no statements.
 fn only(block: &Block) -> Option<ExprId> {
     block.tail.filter(|_| block.stmts.is_empty())
+}
+
+/// What `expr` gives where `def` writes a type: a value of the type `ty`, or for `None`,
+/// a type.
+pub(crate) fn computed(db: &mut Db, def: DefId, expr: ExprId, ty: Option<TyId>) -> Result<Arg, Vec<Diagnostic>> {
+    let env = Some(db.env_of(def));
+    let around = db.solver.enter_body(env);
+    let mut checker = Checker::new(db, def);
+    let found = checker.computed_arg(expr, ty);
+    let Checker { db, body, .. } = checker;
+    db.solver.enter_body(around);
+    found.map_err(|_| body.diagnostics)
 }
 
 /// The branch or the arm that is taken of `expr`, an `if` or a `match` after a
@@ -661,7 +695,7 @@ impl Db {
                 TyKind::Closure { id, .. } if self.closures[id.0 as usize].def == own => {}
                 kind => self.types.each_part(kind, &mut |part| self.params_in(part, own, out)),
             },
-            Arg::Value(value) => self.types.value(value).each_param(&mut add),
+            Arg::Value(value) => self.types.each_param_of(value, &mut add),
             Arg::Origin(_) => {}
         }
     }

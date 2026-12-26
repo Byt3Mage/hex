@@ -176,8 +176,9 @@ pub enum Res {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PatRes {
     Binding(LocalId),
-    /// It compares with this constant.
-    Const(DefId),
+    /// It stands for what it names: a constant, a type, or a parameter that is known
+    /// at compile time.
+    Named(Res),
 }
 
 /// What an origin is named after.

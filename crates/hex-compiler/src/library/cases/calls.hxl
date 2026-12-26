@@ -1,0 +1,129 @@
+// Types and values in types that functions give.
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+
+// -------------------------------------------------------------------------
+// Values
+
+/// The bytes of `x`
+fn bytes<T: type(Bits, Copy)>(x: &T): [u8; @sizeof(T)] { @bitcast([u8; @sizeof(T)], *x) }
+fn through<U: type(Bits, Copy)>(x: &U): [u8; @sizeof(U)] { bytes(x) }
+
+fn round_up(n: usize): usize {
+    mut size: usize = 1;
+    while size < n { size *= 2; }
+    size
+}
+
+struct Ring(T: type(Sized), N: usize) { items: [T; round_up(N)], next: usize }
+
+impl<T: type(Copy), N: usize> Ring(T, N) {
+    fn new(x: T): Self { .{ items: [x ** round_up(N)], next: 0 } }
+
+    fn push(r: &mut Self, x: T) {
+        r.items[r.next % round_up(N)] = x;
+        r.next += 1;
+    }
+}
+
+fn values() {
+    b := bytes(&0x01020304u32);
+    need((b.len() == 4) and (b[0] == 4), "the size of a parameter");
+    c: [u8; 8] = through(&1u64);
+    need(c[0] == 1, "one size through another function");
+    mut r: Ring(i32, 5) = Ring::new(0);
+    for i in 0..10 { r.push(i); }
+    need((r.items.len() == 8) and (r.items[0] == 8) and (r.items[2] == 2), "in a field");
+    n := 1u64;
+    add := |x: i32| x + (n as i32);
+    need(size(&add).len() == 8, "the size of a closure");
+    need(size(&hidden()).len() == 2, "the size of what is behind `some`");
+}
+
+fn size<T: type(Sized)>(x: &T): [u8; @sizeof(T)] { [0 ** @sizeof(T)] }
+fn hidden(): some(Copy) { 5u16 }
+
+// -------------------------------------------------------------------------
+// Constants of traits
+
+trait Packet {
+    const SIZE: usize;
+    fn write(p: &Self): [u8; Self::SIZE];
+}
+
+struct Ping {}
+struct Move { x: u8, y: u8 }
+
+impl Packet for Ping {
+    const SIZE: usize = 1;
+    fn write(p: &Self): [u8; 1] { [7] }
+}
+impl Packet for Move {
+    const SIZE: usize = 1 + two();
+    fn write(p: &Self): [u8; Self::SIZE] { [9, p.x, p.y] }
+}
+
+fn two(): usize { 2 }
+fn sent<P: type(Packet)>(p: &P): [u8; P::SIZE] { p.write() }
+fn twice<P: type(Packet)>(p: &P): [u8; P::SIZE * 2] {
+    mut out: [u8; P::SIZE * 2] = [0 ** (P::SIZE * 2)];
+    one := p.write();
+    for i in 0..P::SIZE {
+        out[i] = one[i];
+        out[P::SIZE + i] = one[i];
+    }
+    out
+}
+
+fn constants() {
+    need((sent(&Ping {}).len() == 1) and (sent(&Move { x: 1, y: 2 })[2] == 2), "a constant of a trait");
+    t := twice(&Move { x: 3, y: 4 });
+    need((t.len() == 6) and (t[5] == 4), "with arithmetic");
+}
+
+// -------------------------------------------------------------------------
+// Types
+
+fn Pair(T: type(Sized)): type(Sized) { struct { a: T, b: T } }
+fn Uint(bits: u32): type(Sized, Copy) { if bits > 32 { u64 } else if bits > 16 { u32 } else { u16 } }
+fn Small(T: type(Sized)): type(Sized) { if @sizeof(T) > 16 { *own T } else { T } }
+fn Holder<'a>(T: type(Sized)): type(Sized) { struct { r: &'a T } }
+
+struct Slot(T: type(Sized)) { kept: Small(T), at: Uint(40) }
+const Two: type = Pair(i32);
+
+fn total(p: Pair(i32)): i32 { p.a + p.b }
+fn given_back<T: type(Sized)>(p: Pair(T)): Pair(T) { p }
+fn hold<'a>(x: &'a i32): Holder<'a>(i32) { .{ r: x } }
+
+fn types() {
+    p: Two = .{ a: 1, b: 2 };
+    need(total(p) == 3, "a computed type");
+    q := given_back<u8>(.{ a: 3, b: 4 });
+    need((q.a + q.b) == 7, "through generic code");
+    s := Slot([u8; 20]) { kept: @alloc([1 ** 20]), at: 5000000000 };
+    t := Slot(u8) { kept: 1, at: 1 };
+    need((s.kept[19] == 1) and (t.kept == 1) and (@sizeof(Uint(20)) == 4), "decided by a size");
+    x := 5;
+    need(*hold(&x).r == 5, "with an origin");
+}
+
+// -------------------------------------------------------------------------
+// Expressions with no parameter in them
+
+struct Point { x: i32, y: u8 }
+const TABLE: [i32; 3] = [1, 2, 3];
+struct Whole { y: @typeinfo(Point).struct_type!.fields[1].ty, all: [u8; TABLE.len() + 1] }
+
+fn whole() {
+    w := Whole { y: 200, all: [0 ** 4] };
+    need((w.y == 200u8) and (w.all.len() == 4), "any code");
+}
+
+pub fn main(): i32 {
+    values();
+    constants();
+    types();
+    whole();
+    0
+}

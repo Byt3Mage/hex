@@ -11,6 +11,10 @@ pub enum TypeErrorKind {
     NotAType { what: String },
     #[error("`{what}` is not a value known at compile time")]
     NotAValue { what: String },
+    #[error("`{what}` cannot be computed, since something that it needs has an error")]
+    NeedsFailed { what: String },
+    #[error("the code that computes a type sees no origins, so nothing can be said of them here")]
+    ComputedOutlives,
     #[error("`{what}` has to run at compile time, which is not supported yet")]
     NotYet { what: String },
     #[error("{name} depends on itself")]

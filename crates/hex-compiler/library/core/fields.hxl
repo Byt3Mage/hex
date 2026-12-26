@@ -1,0 +1,255 @@
+// What an impl says of a type by its fields alone. Each function takes a
+// description of the type, which the impl passes as `@typeinfo(Self)`, so it sees
+// the fields that the impl can see (spec 6.7). It has the fields one after
+// another, as if they were written out:
+//
+//     impl Eq for Extent {
+//         fn eq(a: &Self, b: &Self): bool { fields::eq(a, b, @typeinfo(Self)) }
+//     }
+//
+// The impls that the compiler supplies, those of anonymous structs and unions, do
+// the same.
+//
+// A field of a packed struct is some of its bits, and no place to refer to. Where a
+// function needs a reference to one, it reads the field first, which must be `Copy`.
+
+use package::{
+    cmp::{Ord, Ordering},
+    fmt::{Formatter, WriteError},
+    hash::{Hash, Hasher},
+    marker::{Clone, Reflect, Sized},
+    mem::Uninit,
+    num::Int,
+    ptr,
+    reflect::{StructInfo, TypeInfo, UnionInfo, whole},
+};
+
+/// Whether all fields are equal, or two unions hold the same variant with equal
+/// payloads.
+pub fn eq<T: type(Reflect)>(a: &T, b: &T, comptime info: TypeInfo): bool {
+    comptime match whole(info, @typeinfo(T)) {
+        TypeInfo { struct_type: s } => {
+            comptime for f in s.fields {
+                if @field(a, f) != @field(b, f) { return false; }
+            }
+            true
+        }
+        TypeInfo { union_type: u } => {
+            comptime match u.tag {
+                N! if u.open => number<N, T>(a) == number<N, T>(b),
+                .none => @error(RAW),
+                _ => {
+                    comptime for f in u.fields {
+                        if x! := &@field(a, f) {
+                            return if y! := &@field(b, f) { *x == *y } else { false };
+                        }
+                    }
+                    false
+                }
+            }
+        }
+        _ => @error(OTHER),
+    }
+}
+
+/// The order of the first fields that differ, in the order of the declaration. Of two
+/// variants of a union, the one declared first is less. Those of an open union compare
+/// as their numbers.
+pub fn cmp<T: type(Reflect)>(a: &T, b: &T, comptime info: TypeInfo): Ordering {
+    comptime match whole(info, @typeinfo(T)) {
+        TypeInfo { struct_type: s } => {
+            comptime for f in s.fields {
+                order := comptime if is_packed(s) {
+                    x := @field(a, f);
+                    y := @field(b, f);
+                    Ord::cmp(&x, &y)
+                } else {
+                    Ord::cmp(&@field(a, f), &@field(b, f))
+                };
+                if order != .equal { return order; }
+            }
+            .equal
+        }
+        TypeInfo { union_type: u } => {
+            comptime match u.tag {
+                N! if u.open => number<N, T>(a).cmp(&number<N, T>(b)),
+                .none => @error(RAW),
+                _ => {
+                    comptime for f in u.fields {
+                        if x! := &@field(a, f) {
+                            return if y! := &@field(b, f) { Ord::cmp(x, y) } else { .less };
+                        }
+                        if _! := &@field(b, f) { return .greater; }
+                    }
+                    .equal
+                }
+            }
+        }
+        _ => @error(OTHER),
+    }
+}
+
+/// Writes what `eq` compares: each field, and for a union the number of the variant,
+/// then its payload.
+pub fn hash<T: type(Reflect), H: type(Hasher)>(x: &T, h: &mut H, comptime info: TypeInfo) {
+    comptime match whole(info, @typeinfo(T)) {
+        TypeInfo { struct_type: s } => {
+            comptime for f in s.fields {
+                comptime if is_packed(s) {
+                    part := @field(x, f);
+                    Hash::hash(&part, h);
+                } else {
+                    Hash::hash(&@field(x, f), h);
+                }
+            }
+        }
+        TypeInfo { union_type: u } => {
+            comptime match u.tag {
+                N! if u.open => h.write(number<N, T>(x) as u64),
+                .none => @error(RAW),
+                _ => {
+                    comptime for i in 0..u.fields.len() {
+                        if part! := &@field(x, u.fields[i]) {
+                            h.write((comptime u.tags[i]) as u64);
+                            Hash::hash(part, h);
+                        }
+                    }
+                }
+            }
+        }
+        _ => @error(OTHER),
+    }
+}
+
+/// A clone of each part.
+pub fn clone<T: type(Reflect, Sized)>(x: &T, comptime info: TypeInfo): T {
+    comptime match whole(info, @typeinfo(T)) {
+        TypeInfo { struct_type: s } => {
+            comptime if is_packed(s) {
+                // SAFETY: `x` is a whole value, and no field has a `Drop`. Each field is
+                // replaced by a clone of it, so only its bits are here twice.
+                mut out := unsafe { ptr::read(x) };
+                comptime for f in s.fields {
+                    part := @field(x, f);
+                    @field(out, f) = Clone::clone(&part);
+                }
+                out
+            } else {
+                mut out: Uninit(T) = Uninit::new();
+                at := out.as_mut_ptr();
+                comptime for f in s.fields {
+                    part := Clone::clone(&@field(x, f));
+                    // SAFETY: `at` is where `out` has room for a `T`, so for each field too.
+                    unsafe { ptr::write(@raw_mut(@field(*at, f)), part); }
+                }
+                // SAFETY: each field was written, since `whole` has them all.
+                unsafe { out.assume_init() }
+            }
+        }
+        TypeInfo { union_type: u } => {
+            comptime match u.tag {
+                N! if u.open => number<N, T>(x) as T,
+                .none => @error(RAW),
+                _ => {
+                    comptime for f in u.fields {
+                        if part! := &@field(x, f) { return @construct(T, .{ f }, .{ Clone::clone(part) }); }
+                    }
+                    // SAFETY: a union with a tag, and that is not open, is one of its variants,
+                    // and these are all.
+                    unsafe { @unreachable() }
+                }
+            }
+        }
+        _ => @error(OTHER),
+    }
+}
+
+/// Writes the value as it is written in the source: `Name { a: 1 }`, and for a union
+/// `Name { variant: payload }`, or `Name::variant` without a payload. An anonymous type
+/// has no name, and is `.{ a: 1 }`.
+pub fn debug<T: type(Reflect)>(x: &T, out: &mut Formatter, comptime info: TypeInfo): void?WriteError {
+    comptime match whole(info, @typeinfo(T)) {
+        TypeInfo { struct_type: s } => {
+            try out.write_str(comptime last_part(s.name));
+            comptime for i in 0..s.fields.len() {
+                try before(comptime label(s, i), out);
+                comptime if is_packed(s) {
+                    part := @field(x, s.fields[i]);
+                    try out.debug_part(&part);
+                } else {
+                    try out.debug_part(&@field(x, s.fields[i]));
+                }
+            }
+            out.write_str(comptime last(s))
+        }
+        TypeInfo { union_type: u } => {
+            comptime if is_raw(u) { @error(RAW); }
+            try out.write_str(comptime last_part(u.name));
+            comptime for f in u.fields {
+                if part! := &@field(x, f) {
+                    comptime if f.ty == void {
+                        try out.write_str(comptime if u.kind == .named { "::" } else { "." });
+                        return out.write_str(comptime f.name);
+                    } else {
+                        try before(comptime Label { start: opening(u.kind == .named), name: f.name, end: ": " }, out);
+                        try out.debug_part(part);
+                        return out.write_str(" }");
+                    }
+                }
+            }
+            comptime match u.tag {
+                N! if u.open => {
+                    try out.write_str("(");
+                    try out.debug_part(&number<N, T>(x));
+                    out.write_str(")")
+                }
+                _ => .{ ok: {} },
+            }
+        }
+        _ => @error(OTHER),
+    }
+}
+
+const RAW: &str = "nothing tells which variant a raw union holds";
+const OTHER: &str = "only a struct and a union have fields";
+
+fn is_packed(s: StructInfo): bool { if _! := s.packed { true } else { false } }
+fn is_raw(u: UnionInfo): bool { if _! := u.tag { false } else { true } }
+
+/// The number that an open union is
+fn number<N: type(Int), T: type(Reflect)>(x: &T): N {
+    // SAFETY: an open union is stored as its number and nothing else.
+    unsafe { ptr::read(@raw(*x) as *N) }
+}
+
+/// What `debug` writes before a part
+struct Label { start: &'static str, name: &'static str, end: &'static str }
+
+fn before(label: Label, out: &mut Formatter): void?WriteError {
+    try out.write_str(label.start);
+    try out.write_str(label.name);
+    out.write_str(label.end)
+}
+
+/// Of the field at `index`. Those of a tuple have no names.
+fn label(s: StructInfo, index: usize): Label {
+    start := if index > 0 { ", " } else { opening(s.kind == .named) };
+    if s.kind == .tuple { return .{ start: start, name: "", end: "" }; }
+    .{ start: start, name: s.fields[index].name, end: ": " }
+}
+
+fn opening(is_named: bool): &'static str { if is_named { " { " } else { ".{ " } }
+
+/// What comes after the fields
+fn last(s: StructInfo): &'static str {
+    if s.fields.len() > 0 { return " }"; }
+    if s.kind == .named { " {}" } else { ".{}" }
+}
+
+/// What comes after the last `::` of a path
+fn last_part(path: &'static str): &'static str {
+    bytes := path.as_bytes();
+    mut from := bytes.len();
+    while (from > 0) and (bytes[from - 1] != (':' as u8)) { from -= 1; }
+    &path[from..]
+}

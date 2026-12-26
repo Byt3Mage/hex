@@ -1,0 +1,110 @@
+// Tuples that are spread and sliced, of a known type and of the type of a parameter.
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+
+fn add(a: i32, b: i32): i32 { (a * 10) + b }
+fn one(x: i32): i32 { x }
+fn eat(a: *own i32, b: *own i32): i32 { (*a * 10) + *b }
+fn pair(): struct { i32, i32 } { .{ 1, 2 } }
+fn pick<'a>(x: &'a i32): &'a i32 { x }
+
+// -------------------------------------------------------------------------
+// In a closure
+
+struct Held { t: struct { i32, i32 }, o: struct { *own i32, *own i32 } }
+
+fn captured() {
+    h := Held { t: .{ 3, 4 }, o: .{ @alloc(1), @alloc(2) } };
+    r := &h;
+    a := || add(...h.t);
+    b := || add(...r.t);
+    c := || add(...pair());
+    need((a() == 34) and (b() == 34) and (c() == 12), "captured by reference");
+    d := || eat(...h.o);
+    need(d() == 12, "captured by its parts");
+    u := .{ @alloc(5), @alloc(6) };
+    e := move || eat(...u);
+    need(e() == 56, "moved in");
+    xs := [.{ 1, 2 }, .{ 5, 6 }];
+    i := 1usize;
+    f := || add(...xs[i]);
+    need(f() == 56, "an element");
+}
+
+// -------------------------------------------------------------------------
+// The type of a parameter
+
+struct Sum { n: i32 }
+impl Sum { fn put(s: &mut Self, x: i32, y: i32): i32 { s.n += x * y; s.n } }
+
+fn all<T: type(Reflect)>(t: T): i32 { add(...t) }
+fn after<T: type(Reflect)>(t: T): i32 { add(7, ...t) }
+fn ends<T: type(Reflect)>(t: T): i32 { eat(...t[1..=2]) }
+fn behind<T: type(Reflect)>(t: &T): i32 { one(...t[..1]) }
+fn as_statement<T: type(Reflect)>(t: T) { add(...t); }
+fn joined<T: type(Reflect), U: type(Reflect)>(t: T, u: U): i32 { add(...t, ...u) }
+fn nested<T: type(Reflect), U: type(Reflect)>(t: T, u: U): i32 { add(add(...t), ...u) }
+fn given<F: type(fn(i32, i32): i32), T: type(Reflect)>(f: F, t: T): i32 { f(...t) }
+fn twice<T: type(Reflect, Copy)>(s: &mut Sum, t: T): i32 { s.put(...t); s.put(...t) }
+fn maybe<T: type(Reflect)>(s: ?&mut Sum, t: T): ?i32 { s?.put(...t) }
+fn borrowed<'a, T: type(Reflect)>(t: &'a T): &'a i32 { pick(...t) }
+fn inside<T: type(Reflect, Copy)>(t: T): i32 { g := |x: i32|: i32 { n: i32 = add(...t); n + x }; g(1) + g(2) }
+fn copied<T: type(Reflect, Copy)>(t: T): i32 {
+    mut s: i32 = 0;
+    comptime for i in 0..3 { n: i32 = add(...t); s += n + i; }
+    s
+}
+fn chosen<T: type(Reflect)>(comptime N: i32, t: T): i32 { comptime if N == 1 { add(...t) } else { 0 } }
+fn sum<T: type(Reflect)>(t: T): i32 {
+    comptime if @typeinfo(T).struct_type!.fields.len() == 0 { 0 } else { t.0 + sum(t[1..]) }
+}
+
+fn of_a_parameter() {
+    need(all(.{ 1, 2 }) == 12, "all");
+    need(after(.{ 5 }) == 75, "after another");
+    need(ends(.{ @alloc(1), @alloc(2), @alloc(4) }) == 24, "a slice");
+    need(behind(&.{ 9, true }) == 9, "through a reference");
+    as_statement(.{ 1, 2 });
+    need(joined(.{ 1 }, .{ 2 }) == 12, "two");
+    need(nested(.{ 1, 2 }, .{ 5 }) == 125, "one in another");
+    k := 3;
+    need(given(|a, b| (a + b) * k, .{ 1, 2 }) == 9, "a closure");
+    mut s := Sum { n: 1 };
+    need(twice(&mut s, .{ 2, 5 }) == 21, "a method");
+    need((maybe(&mut s, .{ 1, 1 }) catch 0) == 22, "a method after `?.`");
+    n := 4;
+    need(*borrowed(&.{ &n }) == 4, "a reference");
+    need(inside(.{ 1, 2 }) == 27, "in a closure");
+    need(copied(.{ 1, 2 }) == 39, "in copies");
+    need(chosen(1, .{ 1, 2 }) == 12, "in a branch");
+    need(sum(.{ 1, 2, 3, 4 }) == 10, "one after another");
+}
+
+// -------------------------------------------------------------------------
+// Bounds that depend on a parameter, and literals
+
+fn last(comptime N: usize, t: struct { i32, i32, i32 }): i32 { one(...t[N..]) }
+fn part<T: type(Reflect)>(comptime N: usize, t: &T): i32 { add(...t[N..+2]) }
+fn three<T: type(Reflect)>(t: T): [i32; 3] { .{ 1, ...t } }
+fn longer<T: type(Reflect)>(t: T): struct { i32, i32, bool } { .{ ...t, true } }
+
+struct Old { a: i32, b: i32 }
+fn rest(o: Old): Old { .{ a: 5, ...o } }
+fn whole(o: Old): Old { .{ ...o } }
+
+fn bounds_and_literals() {
+    need(last(2, .{ 1, 2, 3 }) == 3, "a bound");
+    need(part(1, &.{ 1, 2, 3, 4 }) == 23, "a bound and a type");
+    x := three(.{ 2, 3 });
+    need((x[0] + x[1] + x[2]) == 6, "an array");
+    y := longer(.{ 4, 5 });
+    need(y.2 and (y.1 == 5), "a tuple");
+    need(rest(Old { a: 1, b: 2 }).a == 5, "the rest of a struct");
+    need(whole(Old { a: 1, b: 2 }).b == 2, "all of a struct");
+}
+
+fn all_of_it(): i32 { captured(); of_a_parameter(); bounds_and_literals(); 7 }
+
+const EARLY: i32 = all_of_it();
+
+pub fn main(): i32 { if all_of_it() == EARLY { 0 } else { 1 } }

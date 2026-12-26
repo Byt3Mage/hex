@@ -26,7 +26,8 @@ use crate::{
         items::{ConstKind, ParamKind},
         subst::Subst,
         traits,
-        ty::{Arg, Field, TyId, TyKind},
+        ty::{Arg, Field, TyId, TyKind, ValueId},
+        value::Value,
         values,
     },
 };
@@ -224,15 +225,9 @@ impl Checker<'_> {
                 if self.is_error(ty) {
                     return;
                 }
-                if values::kind_of(self.db, ty).is_none() {
-                    let span = self.span(expr);
-                    let what = self.source(span);
-                    self.error(span, BodyErrorKind::NotYet { what });
-                    return;
-                }
-                match self.lower(|lower| lower.value_of(expr, ty)) {
-                    Ok(value) => Arg::Value(value),
-                    Err(_) => return,
+                match self.value_arg(expr, ty) {
+                    Some(value) => Arg::Value(value),
+                    None => return,
                 }
             }
             ParamKind::Origin { .. } => return,
@@ -240,6 +235,55 @@ impl Checker<'_> {
         let (own, given) = (self.db.types.list_of(&[*slot]), self.db.types.list_of(&[given]));
         self.unify_args(own, given);
         *slot = self.db.types.at(given, 0);
+    }
+
+    /// The value `expr` for a parameter of the type `ty` that is known at compile time.
+    /// `None` when it has an error, or depends on parameters itself, which are then
+    /// added to `Checker::depends`.
+    fn value_arg(&mut self, expr: ExprId, ty: TyId) -> Option<ValueId> {
+        let ty = self.resolve(ty);
+        if values::kind_of(self.db, ty).is_some() {
+            let before = self.body.diagnostics.len();
+            let around = self.asked_on.replace(Vec::new());
+            let value = self.lower(|lower| lower.value_of(expr, ty)).ok();
+            let on = std::mem::replace(&mut self.asked_on, around).unwrap_or_default();
+            if !on.is_empty() {
+                // It is computed in each instance.
+                self.body.diagnostics.truncate(before);
+                self.depends.extend(on);
+            }
+            return value;
+        }
+        let at = self.span(expr);
+        let is_known = !self.db.types.has_vars(Arg::Ty(ty));
+        let want = if is_known { Want::To(ty) } else { Want::Nothing };
+        let mut of = self.value(at, |inner| inner.expr(expr, want))?;
+        let mut found = self.value_ty(of);
+        if !is_known {
+            // What it is tells the rest of the type, which it is then made one of.
+            let before = self.body.diagnostics.len();
+            let own = self.node(Kind::Void, found, at);
+            self.coerce(own, ty);
+            let ty = self.resolve(ty);
+            if self.body.diagnostics.len() > before {
+                return None;
+            }
+            if ty != found {
+                of = self.value(at, |inner| inner.expr(expr, Want::To(ty)))?;
+                found = ty;
+            }
+        }
+        let (of, on) = self.db.settled(of);
+        if !on.is_empty() {
+            self.depends.extend(on);
+            return None;
+        }
+        let Some(data) = self.computed(of) else {
+            self.failed_already(self.span(expr));
+            return None;
+        };
+        let data = self.db.same_data(data, found)?;
+        Some(self.db.types.intern_value(Value::data(data)))
     }
 
     /// Asks for everything `callee` needs of its arguments.
@@ -313,7 +357,16 @@ impl Checker<'_> {
         if self.is_drop(def) {
             return self.fail(span, BodyErrorKind::DropCall);
         }
+        let depends = self.depends.len();
         let of = self.instantiate(callee, args.inferred, &given, span);
+        if self.depends.len() > depends {
+            // The whole call is checked in each instance. What it gives is known here only
+            // where the function says so for all arguments.
+            let ret = self.db.signature(def).ret;
+            let varies = self.db.types.has_params(Arg::Ty(ret)) || self.db.types.has_origins(Arg::Ty(ret));
+            let ty = if varies { self.void() } else { ret };
+            return self.node(Kind::Void, ty, span);
+        }
         let subst = self.db.member_subst(def, of.args);
         self.require_all(callee, of, &subst, span);
         let signature = self.db.signature(def);
@@ -407,12 +460,38 @@ impl Checker<'_> {
         true
     }
 
+    /// The parameters that it depends on how many elements the `...t` among `values` stand
+    /// for. The tuples are checked before all else, and kept for `tuple_elements`.
+    pub fn open_spreads(&mut self, values: &[ExprId]) -> Vec<u32> {
+        let parsed = self.parsed.clone();
+        let mut on = Vec::new();
+        for &value in values {
+            let ExprKind::Spread(expr) = parsed.ast[value].kind else { continue };
+            let tuple = self.expr(expr, Want::Nothing);
+            let tuple = self.peel(tuple, self.span(expr));
+            on.extend(match self.body[tuple].kind {
+                // What the tuple is depends on them already.
+                Kind::Varying(index) => self.body.varying[index as usize].on.clone(),
+                _ => self.asked_of(None, self.body[tuple].ty),
+            });
+            self.tuples.insert(expr, tuple);
+        }
+        on.sort_unstable();
+        on.dedup();
+        on
+    }
+
     /// The elements of the tuple `expr`, each read as `t.i` reads it. `None`
     /// when it is not a tuple, which is reported.
     pub fn tuple_elements(&mut self, expr: ExprId) -> Option<Vec<Node>> {
         let span = self.span(expr);
-        let tuple = self.expr(expr, Want::Nothing);
-        let tuple = self.peel(tuple, span);
+        let tuple = match self.tuples.remove(&expr) {
+            Some(tuple) => tuple,
+            None => {
+                let tuple = self.expr(expr, Want::Nothing);
+                self.peel(tuple, span)
+            }
+        };
         let ty = self.shallow(self.body[tuple].ty);
         let is_tuple = |fields: &[(Field, TyId)]| fields.iter().all(|(name, _)| matches!(name, Field::Index(_)));
         match self.db.types.kind(ty) {
@@ -425,11 +504,6 @@ impl Checker<'_> {
                 Some(nodes)
             }
             TyKind::Error(_) => None,
-            TyKind::Param(_) | TyKind::Assoc { .. } => {
-                let what = self.source(span);
-                self.error(span, BodyErrorKind::NotYet { what: format!("...{what}") });
-                None
-            }
             _ => {
                 let ty = self.show(ty);
                 self.error(span, BodyErrorKind::SpreadNeedsTuple { ty });
@@ -830,10 +904,17 @@ impl Checker<'_> {
             Kind::Deref(node) => matches!(self.kind_of(node), TyKind::Ref { mutable: true, .. }),
             _ => return None,
         };
+        let is_look = matches!(self.db.text(name.name), "cast" | "typeid");
+        if is_look && !self.tells_its_type(place) {
+            let ty = self.show(self.body[place].ty);
+            return Some(self.fail(span, BodyErrorKind::ObjectHides { ty }));
+        }
         match (self.db.text(name.name), args.written) {
             ("cast", &[to]) => {
+                let at = self.span(to);
                 let to = self.lower(|lower| lower.value_ty(to));
                 let to = self.db.types.erase(to);
+                self.looks_at(to, at);
                 let to = self.reference(mutable, to);
                 let ty = self.optional(to);
                 let object = self.borrow(mutable, place);
@@ -850,6 +931,18 @@ impl Checker<'_> {
             }
             _ => None,
         }
+    }
+
+    /// Whether the trait object `place` has `Reflect` among its traits and those that they
+    /// require. That every type implements it says nothing: only what is listed was asked of
+    /// the type that the object hides.
+    fn tells_its_type(&mut self, place: Node) -> bool {
+        let ty = self.body[place].ty;
+        let TyKind::Any { traits, .. } = self.kind_of(place) else {
+            unreachable!("only a trait object has these methods");
+        };
+        let all = traits::elaborate(self.db, self.env, traits, ty);
+        all.iter().any(|own| self.db.core_name(own.def) == Some("Reflect"))
     }
 
     /// `base?.name` or `base?.name(args)` (spec 9.10.3).

@@ -44,7 +44,7 @@ use crate::{
     source::{DirEntry, FileId, FileSystem, MemoryFileSystem, SourceMap},
     target::Target,
     types::{
-        TypeErrorKind, check,
+        Calls, TypeErrorKind, check,
         closures::Closure,
         implied,
         impls::{self, ImplTable},
@@ -143,6 +143,8 @@ pub struct Db {
     pub(crate) instances: Instances,
     pub(crate) eval: Eval,
     pub(crate) made: AllMade,
+    /// The calls in types that were run.
+    pub(crate) calls: Calls,
     pub(crate) reached: Reached,
     /// The type that each type id is of (spec 12.3.2).
     pub(crate) type_ids: HashMap<u64, TyId>,
@@ -307,6 +309,7 @@ impl Db {
             instances: Instances::default(),
             eval: Eval::default(),
             made: AllMade::default(),
+            calls: Calls::default(),
             reached: Reached::default(),
             type_ids: HashMap::default(),
             sized_in: HashMap::default(),
@@ -777,6 +780,15 @@ impl Db {
         all.retain(|error| {
             (error.severity() == Severity::Note) || seen.insert((error.file, error.span, error.kind.to_string()))
         });
+        // One that was found where no place was known may have been found again where one is.
+        let nowhere = self.place_of(None);
+        let is_nowhere = |error: &Diagnostic| (error.file == nowhere.0) && (error.span == nowhere.1);
+        let placed: HashSet<String> = all
+            .iter()
+            .filter(|error| !is_nowhere(error))
+            .map(|error| error.kind.to_string())
+            .collect();
+        all.retain(|error| !is_nowhere(error) || !placed.contains(&error.kind.to_string()));
         all
     }
 }

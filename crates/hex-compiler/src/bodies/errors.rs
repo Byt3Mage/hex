@@ -108,8 +108,13 @@ pub enum BodyErrorKind {
     NotIndexable { ty: String },
     #[error("the bounds must be numbers from 0 to {len}, in order")]
     TupleBounds { len: usize },
-    #[error("`{name}` is a run-time value, and a `comptime` expression is computed before the program runs")]
+    #[error("`{name}` is a run-time value, and this is computed before the program runs")]
     RunTimeName { name: String },
+    #[error(
+        "`{name}` is a run-time value, and this is computed before the program runs; a parameter written \
+         `comptime {name}` is known then"
+    )]
+    RunTimeParam { name: String },
     #[error("a `comptime if` has one condition, a `bool`, and binds nothing; `comptime match` takes a value apart")]
     ComptimeCondition,
     #[error(
@@ -117,6 +122,11 @@ pub enum BodyErrorKind {
          around it; write the type where the value goes"
     )]
     VaryingType { found: String },
+    #[error(
+        "this may give another type for other arguments, so its type must be known from around it; put it in a local \
+         that has a type"
+    )]
+    VaryingOperand,
     #[error("a name in a `comptime match` stands for a value computed at compile time, so it cannot be `mut`")]
     ComptimeMut,
     #[error("a `comptime for` gives each item one name, which is not `mut`, or `_`")]
@@ -130,8 +140,9 @@ pub enum BodyErrorKind {
     #[error("a value of the type `{ty}` exists only at compile time{hint}")]
     OnlyComptime { ty: String, hint: &'static str },
     #[error(
-        "this type depends on the parameters of the declaration it is in, so it is known only where each set of \
-         arguments is checked: in a `comptime if`, `comptime for`, or `comptime match` that depends on them too"
+        "this type depends on the parameters of the declaration it is in, so it has to be a call of a function, which \
+         is known by its arguments; any other is known only in a `comptime if`, `comptime for`, or `comptime match` that \
+         depends on them too"
     )]
     TypeDepends,
     #[error("no origin is known at compile time, so nothing can ask for one")]
@@ -143,8 +154,14 @@ pub enum BodyErrorKind {
          put it in a `comptime if`"
     )]
     ErrorDepends,
+    #[error(
+        "`{what}` depends on the parameters of the declaration it is in, so here it has to be a call of a function"
+    )]
+    ValueDepends { what: String },
     #[error("`{param}` needs `Reflect` among its bounds, since this depends on what `{param}` is")]
     NeedsReflect { param: String },
+    #[error("`{ty}` does not tell what it hides; that needs `Reflect` among its traits, as in `any(Reflect)`")]
+    ObjectHides { ty: String },
     #[error("types are compared only in code that runs at compile time")]
     TypeAtRunTime,
     #[error("a counted range needs a start; write `..n`")]
@@ -297,6 +314,18 @@ pub enum BodyErrorKind {
     // Patterns.
     #[error("this pattern cannot match a `{ty}`")]
     PatternType { ty: String },
+    #[error("`{name}` is a type, and this matches a value of the type `{ty}`; a new name must be another one")]
+    PatternIsType { name: String, ty: String },
+    #[error(
+        "`{name}` takes arguments, so its name alone is no type to match; match any type `t`, and compare it in a \
+         guard, as in `t if t == {name}(...)`"
+    )]
+    PatternTypeArgs { name: String },
+    #[error(
+        "`{name}` is a parameter, whose value no pattern can be written for; match any value `x`, and compare it in a \
+         guard, as in `x if x == {name}`"
+    )]
+    PatternParam { name: String },
     #[error("the pattern does not match every value: `{missing}` is missing")]
     Refutable { missing: String },
     #[error("the `match` does not cover `{missing}`")]
@@ -306,7 +335,8 @@ pub enum BodyErrorKind {
     #[error("a pattern for a union names exactly one variant")]
     PatternVariant,
     #[error(
-        "`{name}` is a constant, so this would compare with it; write `{name}: {name}` to compare, or another name to bind"
+        "`{name}` is the name of something known at compile time, so this would compare with it; write `{name}: {name}` \
+         to compare, or `{name}: x` to bind"
     )]
     ShorthandConstant { name: String },
     #[error("a `comptime` pattern needs a `bool` or a union, and this is `{ty}`{hint}")]
@@ -329,6 +359,8 @@ pub enum BodyErrorKind {
 pub enum BodyWarningKind {
     #[error("this always matches, so the body always runs{hint}")]
     AlwaysMatches { hint: String },
+    #[error("the arms before this one match everything that it does, so it never runs")]
+    NeverRuns,
     #[error("this throws away a `{ty}`, which must be used; `_ := ...;` says that it is meant")]
     ThrownAway { ty: String },
 }

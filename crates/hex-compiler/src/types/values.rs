@@ -161,6 +161,8 @@ fn show_atom(db: &Db, atom: &Atom) -> String {
     match atom {
         Atom::Param(param) => db.param_name(*param),
         Atom::Var(_) => "_".to_string(),
+        Atom::Call(call) => db.show_call(*call),
+        Atom::Data(data) => db.name_of_data(*data),
         Atom::Op(op) => format!("({} {} {})", show(db, &op.lhs), op.op.symbol(), show(db, &op.rhs)),
     }
 }

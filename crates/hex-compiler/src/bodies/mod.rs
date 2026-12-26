@@ -63,7 +63,7 @@ use hex_syntax::{
     span::Span,
 };
 
-pub(crate) use comptime::{branch_of, taken, within};
+pub(crate) use comptime::{branch_of, computed, taken, within};
 pub use errors::{BodyErrorKind, BodyWarningKind};
 
 use self::{
@@ -207,6 +207,13 @@ struct Checker<'a> {
     /// The proof that something which was computed for this body has an error, which is
     /// in no list of its own.
     failed: Option<Reported>,
+    /// The parameters that arguments of the call being checked depend on, where they are
+    /// computed at compile time.
+    depends: Vec<u32>,
+    /// While such an argument is computed, those that it was found to depend on.
+    asked_on: Option<Vec<u32>>,
+    /// The tuples of the `...t` in the call or literal that is being checked, by `t`.
+    tuples: HashMap<ExprId, Node>,
     /// Whether the last lookup found something it cannot see.
     hidden: bool,
     /// The type that starts a path, when it is written with origins.
@@ -428,6 +435,9 @@ impl Checker<'_> {
             in_unsafe: false,
             in_comptime: false,
             failed: None,
+            tuples: HashMap::default(),
+            depends: Vec::new(),
+            asked_on: None,
             hidden: false,
             written: None,
             is_value: None,
@@ -655,8 +665,9 @@ impl Checker<'_> {
             lower.names = Some(self.names.clone());
             lower.computed = std::mem::take(&mut computed);
             let result = f(&mut lower);
-            let Lower { notes, wanted, computed: known, .. } = lower;
+            let Lower { notes, wanted, computed: known, failed, .. } = lower;
             if wanted.is_empty() {
+                self.failed = self.failed.or(failed);
                 self.keep(notes);
                 return result;
             }

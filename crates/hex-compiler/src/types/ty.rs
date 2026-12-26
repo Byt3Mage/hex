@@ -18,7 +18,7 @@ use hex_syntax::{fx::HashMap, list::List, stack, symbol::Symbol};
 
 use super::{
     intern::{Interner, Lists},
-    value::Value,
+    value::{Atom, Call, Place, Value},
 };
 use crate::{diagnostics::Reported, resolve::DefId};
 
@@ -335,6 +335,8 @@ struct Holds {
     slots: bool,
     /// A `some(...)`.
     opaques: bool,
+    /// A type or a value that a function gives.
+    calls: bool,
 }
 
 /// Every type, value, trait reference, and list made so far.
@@ -391,6 +393,7 @@ impl Types {
                 regions: false,
                 slots: matches!(kind, TyKind::Closure { .. } | TyKind::Opaque { .. }),
                 opaques: matches!(kind, TyKind::Opaque { .. }),
+                calls: matches!(kind, TyKind::Call { .. }),
             };
             self.each_part(kind, &mut |part| {
                 let part = self.holds_of(part);
@@ -403,6 +406,7 @@ impl Types {
                 holds.regions |= part.regions;
                 holds.slots |= part.slots;
                 holds.opaques |= part.opaques;
+                holds.calls |= part.calls;
             });
             self.holds.push(holds);
         }
@@ -413,12 +417,7 @@ impl Types {
     fn holds_of(&self, arg: Arg) -> Holds {
         match arg {
             Arg::Ty(ty) => self.holds[ty.0 as usize],
-            Arg::Value(value) => Holds {
-                open: self.value(value).as_constant().is_none(),
-                params: self.value(value).as_constant().is_none(),
-                vars: self.value(value).has_var(),
-                ..Holds::default()
-            },
+            Arg::Value(value) => self.value_holds(self.value(value)),
             Arg::Origin(origin) => Holds {
                 params: self
                     .list(origin)
@@ -433,6 +432,29 @@ impl Types {
                 ..Holds::default()
             },
         }
+    }
+
+    fn value_holds(&self, value: &Value) -> Holds {
+        let is_open = !value.is_known();
+        let mut holds = Holds { open: is_open, params: is_open, ..Holds::default() };
+        if is_open {
+            value.each_atom(&mut |atom| match atom {
+                Atom::Var(_) => holds.vars = true,
+                Atom::Call(call) => {
+                    for &arg in self.list(call.args) {
+                        let part = self.holds_of(arg);
+                        holds.vars |= part.vars;
+                        holds.closures |= part.closures;
+                        holds.error |= part.error;
+                        holds.opaques |= part.opaques;
+                        holds.calls |= part.calls;
+                    }
+                    holds.calls = true;
+                }
+                _ => {}
+            });
+        }
+        holds
     }
 
     #[inline]
@@ -453,11 +475,7 @@ impl Types {
             return Some(reported);
         }
         let mut found = None;
-        self.each_part(self.kind(ty), &mut |part| {
-            if let Arg::Ty(part) = part {
-                found = found.or_else(|| self.error_in(part));
-            }
-        });
+        self.each_ty_part(self.kind(ty), &mut |part| found = found.or_else(|| self.error_in(part)));
         found
     }
 
@@ -488,6 +506,52 @@ impl Types {
     /// Whether a `some(...)` is in `arg`.
     pub fn has_opaques(&self, arg: Arg) -> bool {
         self.holds_of(arg).opaques
+    }
+
+    /// Whether a call is in `arg`, which gives a type or a value.
+    pub fn has_calls(&self, arg: Arg) -> bool {
+        self.holds_of(arg).calls
+    }
+
+    /// Whether code can see all of `args`, which a call in a type is run with then: they
+    /// have no parameters, but for origins, and nothing that is not found yet or is kept
+    /// from this code, as the type behind a `some(...)` is.
+    pub fn are_known(&self, args: List<Arg>) -> bool {
+        let is_hidden = |arg| self.has_closures(arg) || self.has_opaques(arg);
+        self.are_closed(args) && !self.list(args).iter().any(|&arg| is_hidden(arg))
+    }
+
+    /// The same for an instance that is built, which nothing is kept from.
+    pub fn are_closed(&self, args: List<Arg>) -> bool {
+        self.list(args).iter().all(|&arg| {
+            let mut has_param = false;
+            self.each_param_in(arg, &mut |_| has_param = true);
+            !has_param && !self.has_vars(arg)
+        })
+    }
+
+    /// Calls `f` with each parameter that `value` names, also in the arguments of a call.
+    pub fn each_param_of(&self, value: ValueId, f: &mut dyn FnMut(GenericId)) {
+        self.value(value).each_atom(&mut |atom| match atom {
+            Atom::Param(param) => f(*param),
+            Atom::Call(call) => self.list(call.args).iter().for_each(|&arg| self.each_param_in(arg, f)),
+            _ => {}
+        });
+    }
+
+    /// Calls `f` with each type and value parameter in `arg`.
+    pub fn each_param_in(&self, arg: Arg, f: &mut dyn FnMut(GenericId)) {
+        if !self.has_params(arg) {
+            return;
+        }
+        match arg {
+            Arg::Ty(ty) => match self.kind(ty) {
+                TyKind::Param(param) => f(param),
+                kind => self.each_part(kind, &mut |part| self.each_param_in(part, f)),
+            },
+            Arg::Value(value) => self.each_param_of(value, f),
+            Arg::Origin(_) => {}
+        }
     }
 
     /// Whether a type or value not known yet is in `arg`.
@@ -721,6 +785,24 @@ impl Types {
         }
     }
 
+    /// Calls `f` with each type that `kind` is made of, and with those that a value in it
+    /// is computed from, as the `T` in `[u8; @sizeof(T)]`.
+    pub fn each_ty_part(&self, kind: TyKind, f: &mut dyn FnMut(TyId)) {
+        self.each_part(kind, &mut |part| self.each_ty_of(part, f));
+    }
+
+    fn each_ty_of(&self, arg: Arg, f: &mut dyn FnMut(TyId)) {
+        match arg {
+            Arg::Ty(ty) => f(ty),
+            Arg::Value(value) => self.value(value).each_atom(&mut |atom| {
+                if let Atom::Call(call) = atom {
+                    self.list(call.args).iter().for_each(|&arg| self.each_ty_of(arg, f));
+                }
+            }),
+            Arg::Origin(_) => {}
+        }
+    }
+
     fn each_trait_part(&self, traits: List<TraitRefId>, f: &mut impl FnMut(Arg)) {
         for &id in self.list(traits) {
             let trait_ref = self.trait_ref(id);
@@ -738,7 +820,7 @@ pub trait Fold {
     fn fold_ty(&mut self, ty: TyId) -> TyId;
 
     fn fold_value(&mut self, value: ValueId) -> ValueId {
-        value
+        fold_calls(self, value)
     }
 
     fn fold_origin(&mut self, origin: Origin) -> Origin;
@@ -772,6 +854,34 @@ pub trait Fold {
                 false => self.fold_origin(bounds.outlives),
             },
         }
+    }
+}
+
+/// Changes the arguments of the calls in `value`, whose origins stay unknown.
+pub fn fold_calls<F: Fold + ?Sized>(fold: &mut F, value: ValueId) -> ValueId {
+    if !fold.types().has_calls(Arg::Value(value)) {
+        return value;
+    }
+    let mut calls: Vec<(Call, Call)> = Vec::new();
+    fold.types().value(value).clone().each_atom(&mut |atom| {
+        if let Atom::Call(call) = atom {
+            let args = fold_list(fold, call.args, |fold, arg| {
+                let arg = fold.fold_arg(arg);
+                fold.types().erase_arg(arg)
+            });
+            calls.push((*call, Call { args, ..*call }));
+        }
+    });
+    let changed = fold.types().value(value).map(Place::default(), &mut |atom| match atom {
+        Atom::Call(call) => {
+            let (_, changed) = calls.iter().find(|(own, _)| own == call)?;
+            Some(Value::call(*changed))
+        }
+        _ => None,
+    });
+    match changed {
+        Ok(changed) => fold.types().intern_value(changed),
+        Err(_) => value,
     }
 }
 

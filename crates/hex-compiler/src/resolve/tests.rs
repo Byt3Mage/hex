@@ -55,7 +55,7 @@ impl Program {
 
     fn errors_in(&mut self, package: PackageId) -> Vec<String> {
         let mut found = self.db.declaration_diagnostics(package);
-        found.retain(|error| !matches!(error.kind, DiagnosticKind::Type(_)));
+        found.retain(|error| !matches!(error.kind, DiagnosticKind::Type(_) | DiagnosticKind::Body(_)));
         let show = |error: Diagnostic| {
             let source = self.db.sources.get(error.file);
             let path = source.path.display().to_string().replace('\\', "/");
@@ -573,7 +573,7 @@ fn patterns() {
     let mutable: Vec<bool> = out.locals.iter().map(|local| local.mutable).collect();
     assert_eq!(mutable, [false, true, false, false, true, false, true, true]);
     assert_eq!(
-        out.pats.values().filter(|res| matches!(res, PatRes::Const(_))).count(),
+        out.pats.values().filter(|res| matches!(res, PatRes::Named(_))).count(),
         1
     );
 

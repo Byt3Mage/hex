@@ -14,6 +14,7 @@
 //! - `value`, `values`: the lengths and arguments in types.
 //! - `lower`: from the expression that writes a type to the type.
 //! - `subst`: putting arguments in place of parameters, and matching.
+//! - `calls`: the types and values that functions give.
 //! - `closures`: what is known of each closure.
 //! - `carried`: types with the variables of the borrow check for origins.
 //! - `variance`: which origins in a type may grow.
@@ -26,10 +27,10 @@
 //!
 //! # Not here
 //!
-//! Whether an origin outlives another is the borrow checker's to tell. What
-//! needs code to run, such as a `where` predicate or a type function, waits
-//! for the interpreter, and is an error until then (`TypeErrorKind::NotYet`).
+//! Whether an origin outlives another is the borrow checker's to tell. A `where`
+//! predicate is not run yet, and is an error until then (`TypeErrorKind::NotYet`).
 
+mod calls;
 pub mod carried;
 pub mod check;
 pub mod closures;
@@ -56,4 +57,5 @@ pub mod value;
 pub mod values;
 pub mod variance;
 
+pub(crate) use calls::{Calls, Site};
 pub use errors::TypeErrorKind;

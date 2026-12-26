@@ -255,12 +255,8 @@ pub struct ConstItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ConstKind {
     /// A type, with the bounds declared for it. `value` is `None` when it is
-    /// abstract, in a trait, or `computed` by code.
-    Type {
-        bounds: Bounds,
-        value: Option<TyId>,
-        computed: bool,
-    },
+    /// abstract, in a trait.
+    Type { bounds: Bounds, value: Option<TyId> },
     /// A value of the type `ty`.
     Value {
         ty: TyId,
@@ -720,12 +716,8 @@ pub(crate) fn const_item(db: &mut Db, def: DefId) -> ConstItem {
     let declared = ty.map(|ty| lower.param_kind(Some(ty)));
     let kind = match declared {
         Some(ParamKind::Type(bounds)) => {
-            let is_expr = value.filter(|&value| lower.is_type_expr(value));
-            ConstKind::Type {
-                bounds,
-                value: is_expr.map(|value| lower.ty(value)),
-                computed: value.is_some() && is_expr.is_none(),
-            }
+            let value = value.map(|value| lower.ty(value));
+            ConstKind::Type { bounds, value }
         }
         Some(ParamKind::Value(ty)) => match value.map(|value| lower.known_value(value, ty)) {
             Some(Ok(value)) => ConstKind::Value { ty, value },
@@ -734,10 +726,9 @@ pub(crate) fn const_item(db: &mut Db, def: DefId) -> ConstItem {
         },
         Some(ParamKind::Origin { .. }) => ConstKind::Inferred,
         None => match value {
-            Some(value) if lower.is_type_expr(value) => ConstKind::Type {
+            Some(value) if lower.is_type_expr(value) || lower.calls_type(value) => ConstKind::Type {
                 bounds: Bounds::default(),
                 value: Some(lower.ty(value)),
-                computed: false,
             },
             _ => ConstKind::Inferred,
         },

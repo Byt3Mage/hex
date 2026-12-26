@@ -6,7 +6,9 @@ use std::fmt::Write;
 use hex_syntax::list::List;
 
 use super::{
+    items::ParamKind,
     ty::{Arg, Bounds, Field, FnMarks, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind, ValueId, VarClass},
+    value::Call,
     values,
 };
 use crate::{
@@ -70,6 +72,47 @@ impl Db {
             Some(parent) => format!("{}::{}", self.path(parent), self.name_of(def)),
             None => self.name_of(def),
         }
+    }
+
+    /// `call` as it is written, or nearly so.
+    pub fn show_call(&self, call: Call) -> String {
+        let args = self.types.list(call.args);
+        if self.def(call.def).kind != DefKind::Fn {
+            let own = match args.first() {
+                Some(&Arg::Ty(ty)) => self.show(ty),
+                _ => String::new(),
+            };
+            return format!("{own}::{}", self.name_of(call.def));
+        }
+        let is_builtin = (self.def(call.def).package == Db::CORE) && self.builtins.values().any(|&own| own == call.def);
+        let mut out = String::from(if is_builtin { "@" } else { "" });
+        out.push_str(&self.name_of(call.def));
+        out.push('(');
+        let is_bool = |index: usize| {
+            let generics = self.generics.done(call.def)?;
+            let ty = match generics.params.get(index) {
+                Some(param) => match param.kind {
+                    ParamKind::Value(ty) => ty,
+                    _ => return None,
+                },
+                None => *self
+                    .signatures
+                    .done(call.def)?
+                    .params
+                    .get(index - generics.params.len())?,
+            };
+            Some(self.types.kind(ty) == TyKind::Bool)
+        };
+        let args: Vec<(usize, Arg)> = args.iter().copied().enumerate().collect();
+        self.write_all(&mut out, &args, |out, &(index, arg)| match arg {
+            Arg::Value(value) if is_bool(index) == Some(true) => match self.types.value(value).as_constant() {
+                Some(value) => out.push_str(if value == 0 { "false" } else { "true" }),
+                None => self.write_arg(out, arg),
+            },
+            _ => self.write_arg(out, arg),
+        });
+        out.push(')');
+        out
     }
 
     /// The function or constant `def` with `args`, in the order of

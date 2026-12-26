@@ -28,6 +28,7 @@ mod memory;
 mod ops;
 mod read;
 mod run;
+mod same;
 mod show;
 #[cfg(test)]
 mod tests;
@@ -48,7 +49,7 @@ use crate::{
     mir::instance::{Code, Target},
     resolve::{DefId, DefKind},
     source::FileId,
-    types::{intern::Interner, ty::TyId},
+    types::{intern::Interner, ty::TyId, value::Place},
 };
 use info::{Info, Ready};
 use run::Machine;
@@ -89,6 +90,10 @@ pub(crate) struct Eval {
     running: Vec<Code>,
     /// The bytes of each string literal. The second is whether a zero ends them.
     texts: HashMap<(Symbol, bool), DataId>,
+    /// What stands for all values that are the same, by the key of each (`same`).
+    same: HashMap<Box<[u64]>, DataId>,
+    /// The type of each of those.
+    arguments: HashMap<DataId, TyId>,
     codes: Interner<Code>,
     vtables: Interner<Vtable>,
     infos: HashMap<TyId, Rc<Info>>,
@@ -200,7 +205,10 @@ impl Db {
         // No name tells where a value is that a body needs while it is checked.
         if let Some(def) = self.def_of(code).filter(|&def| !is_own && self.is_made_value(def)) {
             let (file, span) = (self.def(def).file, self.def_span(def));
-            self.note(file, span, "this is computed here".to_string());
+            let Place(core, nowhere) = self.place_of(None);
+            if (file, span) != (core, nowhere) {
+                self.note(file, span, "this is computed here".to_string());
+            }
         }
     }
 

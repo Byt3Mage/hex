@@ -534,8 +534,8 @@ impl Checker<'_> {
             let fits = traits::value_fits(self.db, self.env, (of, args), item, wanted);
             let parts = self.db.types.list(args).iter().copied().chain([Arg::Ty(of)]);
             // What cannot be inferred is reported too.
-            let is_reported =
-                self.db.types.value(wanted).has_var() || parts.into_iter().any(|part| self.db.types.has_error(part));
+            let is_reported = self.db.types.has_vars(Arg::Value(wanted))
+                || parts.into_iter().any(|part| self.db.types.has_error(part));
             if (fits == Fit::Yes) || is_reported {
                 continue;
             }
@@ -566,6 +566,10 @@ impl Checker<'_> {
             self.error(span, BodyErrorKind::NeedsUnsafe { what });
         }
         if from == to {
+            return;
+        }
+        let size = layout::size_value(self.db, self.env, from);
+        if size.is_some() && (size == layout::size_value(self.db, self.env, to)) {
             return;
         }
         let kind = match (
@@ -772,8 +776,8 @@ impl Checker<'_> {
                 Kind::Local(local) => {
                     let name = self.body.locals[local.index()].name;
                     if !within(name.span, around) {
-                        let name = self.db.text(name.name).to_string();
-                        self.error(self.body[node].span, BodyErrorKind::RunTimeName { name });
+                        let kind = self.run_time_name(local, name.name);
+                        self.error(self.body[node].span, kind);
                     }
                 }
                 Kind::Closure(index) => left.extend(self.body.closures[index as usize].body),
@@ -832,7 +836,7 @@ impl Fold for Close<'_> {
     }
 
     fn fold_value(&mut self, value: ValueId) -> ValueId {
-        match self.types.value(value).has_var() {
+        match self.types.has_vars(Arg::Value(value)) {
             true => self.types.intern_value(Value::constant(0)),
             false => value,
         }

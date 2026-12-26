@@ -1,0 +1,270 @@
+// Impls that go through the fields of a type, with `core::fields`.
+
+use core::{Write, WriteError, atomic::Atomic, fields};
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+
+/// The bytes written to it, up to 256
+struct Text { bytes: [u8; 256], len: usize }
+
+impl Text {
+    fn new(): Self { .{ bytes: [0 ** 256], len: 0 } }
+    fn holds(t: &Self, s: &str): bool { t.bytes[..t.len] == *s.as_bytes() }
+}
+
+impl Write for Text {
+    fn write_str(w: &mut Self, s: &str): void?WriteError {
+        for i in 0..s.len() {
+            w.bytes[w.len] = s.as_bytes()[i];
+            w.len += 1;
+        }
+        .{ ok: {} }
+    }
+}
+
+fn shows<T: type(Debug)>(x: &T, as_text: &str) {
+    mut t := Text::new();
+    discard(core::fmt::write(&mut t, @fmt("{x:?}")));
+    need(t.holds(as_text), as_text);
+}
+
+/// Adds up what it is given, with the order counted in
+struct Sum { all: u64 }
+
+impl Hasher for Sum {
+    fn write(h: &mut Self, x: u64) { h.all = (h.all *% 31) +% x; }
+    fn finish(h: &Self): u64 { h.all }
+}
+
+fn hashed<T: type(Hash)>(x: &T): u64 {
+    mut h := Sum { all: 7 };
+    T::hash(x, &mut h);
+    h.finish()
+}
+
+// -------------------------------------------------------------------------
+// The types
+
+struct Extent { width: u32, height: u32 }
+
+impl Eq for Extent { fn eq(a: &Self, b: &Self): bool { fields::eq(a, b, @typeinfo(Self)) } }
+impl Ord for Extent { fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @typeinfo(Self)) } }
+impl Clone for Extent { fn clone(x: &Self): Self { fields::clone(x, @typeinfo(Self)) } }
+impl Hash for Extent { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { fields::hash(x, h, @typeinfo(Self)); } }
+impl Debug for Extent {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+}
+
+/// A clone counts itself.
+struct Counted('c) { made: &'c Atomic(i32), value: *own i32 }
+
+impl<'c> Clone for Counted('c) {
+    fn clone(x: &Self): Self {
+        x.made.fetch_add(1, .relaxed);
+        .{ made: x.made, value: @alloc(*x.value) }
+    }
+}
+
+struct Pair(A: type, B: type) { a: A, b: B }
+
+impl<A: type(Eq), B: type(Eq)> Eq for Pair(A, B) {
+    fn eq(a: &Self, b: &Self): bool { fields::eq(a, b, @typeinfo(Self)) }
+}
+impl<A: type(Ord), B: type(Ord)> Ord for Pair(A, B) {
+    fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @typeinfo(Self)) }
+}
+impl<A: type(Clone), B: type(Clone)> Clone for Pair(A, B) {
+    fn clone(x: &Self): Self { fields::clone(x, @typeinfo(Self)) }
+}
+impl<A: type(Hash), B: type(Hash)> Hash for Pair(A, B) {
+    fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { fields::hash(x, h, @typeinfo(Self)); }
+}
+impl<A: type(Debug), B: type(Debug)> Debug for Pair(A, B) {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+}
+
+union Shape { circle: f32, line: struct { a: i32, b: i32 }, name: Boxed, empty }
+
+/// `*own i32` is compared by what it points at, but is never cloned unasked.
+struct Boxed { of: *own i32 }
+
+impl Eq for Boxed { fn eq(a: &Self, b: &Self): bool { fields::eq(a, b, @typeinfo(Self)) } }
+impl Ord for Boxed { fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @typeinfo(Self)) } }
+impl Clone for Boxed { fn clone(x: &Self): Self { .{ of: @alloc(*x.of) } } }
+impl Hash for Boxed { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { fields::hash(x, h, @typeinfo(Self)); } }
+impl Debug for Boxed { fn debug(x: &Self, out: &mut Formatter): void?WriteError { i32::debug(&*x.of, out) } }
+
+impl Eq for Shape { fn eq(a: &Self, b: &Self): bool { fields::eq(a, b, @typeinfo(Self)) } }
+impl Ord for Shape { fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @typeinfo(Self)) } }
+impl Clone for Shape { fn clone(x: &Self): Self { fields::clone(x, @typeinfo(Self)) } }
+impl Hash for Shape { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { fields::hash(x, h, @typeinfo(Self)); } }
+impl Debug for Shape {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+}
+
+union(i32) Code { good = 0, late = 7, bad = -3, _ }
+
+impl Eq for Code { fn eq(a: &Self, b: &Self): bool { fields::eq(a, b, @typeinfo(Self)) } }
+impl Ord for Code { fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @typeinfo(Self)) } }
+impl Clone for Code { fn clone(x: &Self): Self { fields::clone(x, @typeinfo(Self)) } }
+impl Hash for Code { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { fields::hash(x, h, @typeinfo(Self)); } }
+impl Debug for Code {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+}
+
+struct(u16) Bits_ { on: bool, low: u4, high: u11 }
+
+impl Eq for Bits_ { fn eq(a: &Self, b: &Self): bool { fields::eq(a, b, @typeinfo(Self)) } }
+impl Ord for Bits_ { fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @typeinfo(Self)) } }
+impl Clone for Bits_ { fn clone(x: &Self): Self { fields::clone(x, @typeinfo(Self)) } }
+impl Hash for Bits_ { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { fields::hash(x, h, @typeinfo(Self)); } }
+impl Debug for Bits_ {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+}
+
+struct Nothing {}
+
+impl Eq for Nothing { fn eq(a: &Self, b: &Self): bool { fields::eq(a, b, @typeinfo(Self)) } }
+impl Ord for Nothing { fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @typeinfo(Self)) } }
+impl Clone for Nothing { fn clone(x: &Self): Self { fields::clone(x, @typeinfo(Self)) } }
+impl Debug for Nothing {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+}
+
+const LONE: ?i32 = 1;
+
+mod inner {
+    pub struct Hidden { a: i32, pub b: i32 }
+
+    impl Hidden { pub fn new(a: i32, b: i32): Self { .{ a: a, b: b } } }
+
+    impl Eq for Hidden { fn eq(a: &Self, b: &Self): bool { core::fields::eq(a, b, @typeinfo(Self)) } }
+}
+
+// -------------------------------------------------------------------------
+
+fn structs() {
+    a := Extent { width: 1, height: 2 };
+    b := Extent { width: 1, height: 3 };
+    need((a == a.clone()) and (a != b), "eq of a struct");
+    need((a < b) and (b > a) and (a.cmp(&a) == .equal), "cmp of a struct");
+    need(Extent { width: 2, height: 0 } > b, "the first field counts first");
+    need((hashed(&a) == hashed(&a.clone())) and (hashed(&a) != hashed(&b)), "hash of a struct");
+    need(hashed(&a) == (((7 * 31) + 1) * 31) + 2, "what is written");
+    shows(&a, "Extent { width: 1, height: 2 }");
+
+    need((Nothing {} == Nothing {}.clone()) and (Nothing {}.cmp(&Nothing {}) == .equal), "no fields");
+    shows(&Nothing {}, "Nothing {}");
+
+    x := inner::Hidden::new(1, 2);
+    need((x == inner::Hidden::new(1, 2)) and (x != inner::Hidden::new(3, 2)) and (x.b == 2), "a private field");
+}
+
+fn generic() {
+    made := Atomic::new(0);
+    p := Pair { a: Counted { made: &made, value: @alloc(5) }, b: 1u8 };
+    q := p.clone();
+    need((*q.a.value == 5) and (made.load(.relaxed) == 1) and (q.b == 1), "a clone of each field");
+    r := Pair { a: q, b: p.clone() }.clone();
+    need((*r.b.a.value == 5) and (made.load(.relaxed) == 4), "a clone in a clone");
+
+    a := Pair { a: 1.5, b: "x" };
+    need((a == a.clone()) and (a < Pair { a: 1.5, b: "y" }), "of two types");
+    need((Pair { a: 0.0, b: 1 } == Pair { a: -0.0, b: 1 }), "`==` of a float");
+    need((Pair { a: -0.0, b: 2 } < Pair { a: 0.0, b: 1 }), "`cmp` of a float");
+    shows(&a, "Pair { a: 1.5, b: \"x\" }");
+    shows(&Pair { a: .{ 1, true }, b: Pair { a: 'c', b: LONE } }, "Pair { a: .{ 1, true }, b: Pair { a: 'c', b: 1 } }");
+    need(hashed(&Pair { a: 1, b: 2 }) == hashed(&.{ 1, 2 }), "as an anonymous struct");
+}
+
+fn unions() {
+    circle := Shape { circle: 1.5 };
+    line := Shape { line: .{ a: 1, b: 2 } };
+    name := Shape { name: .{ of: @alloc(4) } };
+    empty := Shape::empty;
+    need((circle == circle.clone()) and (circle != Shape { circle: 2.5 }), "the same variant");
+    need((line == line.clone()) and (line != circle) and (circle != line) and (empty == empty.clone()), "variants");
+    need((name == name.clone()) and (name < Shape { name: .{ of: @alloc(5) } }), "a payload on the heap");
+    need((circle < line) and (line < name) and (name < empty) and (empty > circle), "the order of the variants");
+    need((circle < Shape { circle: 2.5 }) and (empty.cmp(&empty) == .equal), "the order of the payloads");
+    need((hashed(&name) == hashed(&name.clone())) and (hashed(&name) != hashed(&empty)), "hash of a union");
+    shows(&circle, "Shape { circle: 1.5 }");
+    shows(&line, "Shape { line: .{ a: 1, b: 2 } }");
+    shows(&name, "Shape { name: 4 }");
+    shows(&empty, "Shape::empty");
+}
+
+fn numbers() {
+    odd := 12 as Code;
+    need((odd == odd.clone()) and (odd != Code::late) and (Code::late == 7 as Code), "eq of an open union");
+    need((Code::bad < Code::good) and (Code::late < odd) and (odd.cmp(&odd) == .equal), "cmp of an open union");
+    need((hashed(&odd) == hashed(&(12 as Code))) and (hashed(&odd) != hashed(&Code::late)), "hash of an open union");
+    shows(&Code::bad, "Code::bad");
+    shows(&odd, "Code(12)");
+
+    a := Bits_ { on: true, low: 9, high: 1000 };
+    b := Bits_ { on: true, low: 10, high: 3 };
+    need((a == a.clone()) and (a != b) and (a < b), "a packed struct");
+    need((hashed(&a) == hashed(&a.clone())) and (a.clone().high == 1000), "each field of a packed struct");
+    shows(&a, "Bits_ { on: true, low: 9, high: 1000 }");
+}
+
+/// Shown by `fields::debug`
+struct Shown('x, T: type) { x: &'x T }
+
+impl<'x, T: type(Reflect, Sized)> Debug for Shown('x, T) {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x.x, out, @typeinfo(T)) }
+}
+
+/// What the compiler writes for an anonymous type is what these give.
+fn agree<T: type(Eq, Ord, Clone, Hash, Debug, Sized)>(a: T, b: T, comptime info: TypeInfo) {
+    need(fields::eq(&a, &b, info) == (a == b), "eq as the compiler's");
+    need(fields::eq(&a, &a, info), "a value equals itself");
+    need(fields::cmp(&a, &b, info) == a.cmp(&b), "cmp as the compiler's");
+    need(fields::cmp(&b, &a, info) == b.cmp(&a), "the other way");
+    copy: T = fields::clone(&a, info);
+    need(copy == a, "clone as the compiler's");
+    mut h := Sum { all: 7 };
+    fields::hash(&a, &mut h, info);
+    need(h.finish() == hashed(&a), "hash as the compiler's");
+    mut one := Text::new();
+    mut two := Text::new();
+    discard(core::fmt::write(&mut one, @fmt("{a:?}")));
+    discard(core::fmt::write(&mut two, @fmt("{Shown { x: &a }:?}")));
+    need(one.bytes[..one.len] == two.bytes[..two.len], "debug as the compiler's");
+}
+
+const Anon: type = struct { a: i32, b: bool };
+const Either: type = union { x: i32, y: bool, z };
+
+fn anonymous() {
+    agree(.{ 1, 2.5 }, .{ 1, 3.5 }, @typeinfo(struct { i32, f64 }));
+    agree(.{ a: 3, b: true } as Anon, .{ a: 3, b: false } as Anon, @typeinfo(Anon));
+    agree(.{ x: 3 } as Either, .{ y: false } as Either, @typeinfo(Either));
+    agree(.z as Either, .{ y: false } as Either, @typeinfo(Either));
+    agree(.z as Either, .z as Either, @typeinfo(Either));
+}
+
+/// A description that says of a type what is not so
+fn described(): TypeInfo {
+    mut u := @typeinfo(Shape).union_type!;
+    u.fields = &[];
+    u.open = true;
+    u.tag = u64;
+    .{ union_type: u }
+}
+
+fn untrue() {
+    x := Shape { circle: 1.5 };
+    need(fields::clone(&x, described()) == x, "what a union says of itself counts");
+}
+
+pub fn main(): i32 {
+    untrue();
+    structs();
+    generic();
+    unions();
+    numbers();
+    anonymous();
+    0
+}

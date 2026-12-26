@@ -217,11 +217,7 @@ fn closures_of(db: &Db, body: &Body) -> Vec<ClosureId> {
             // What it captures is known by its declaration.
             left.extend(db.closures[id.0 as usize].captures.iter().flatten());
         }
-        db.types.each_part(kind, &mut |part| {
-            if let Arg::Ty(part) = part {
-                left.push(part);
-            }
-        });
+        db.types.each_ty_part(kind, &mut |part| left.push(part));
     }
     found
 }

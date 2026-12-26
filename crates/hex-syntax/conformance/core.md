@@ -293,7 +293,7 @@ Vectors are postponed (section 5.9): these operations are checked, but no back e
 
 ### 11.10 Implementing traits from fields
 
-[11.10.1] The functions of `core::fields` do the repetitive part of an impl. Each takes a description of the type, which the impl passes as `@typeinfo(Self)`, so it sees the fields that the impl can see (section 6.7). `T` needs `Reflect` (7.2.7), which each of these traits requires. A description that hides a field is a compile error.
+[11.10.1] The functions of `core::fields` do the repetitive part of an impl. Each takes a description of the type, which the impl passes as `@typeinfo(Self)`, so it sees the fields that the impl can see (section 6.7). `T` needs `Reflect` (7.2.7), which each of these traits requires. The description must have every field of the type once, in their order, or it is a compile error. A field of a packed struct is read before it is ordered, hashed, cloned, or shown, so its type must be `Copy`. Two values of an open union (5.3.8) are compared by their numbers.
 
 | Function | Meaning |
 | --- | --- |

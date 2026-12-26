@@ -11,15 +11,17 @@ use hex_syntax::{
 
 use super::{
     BodyErrorKind, Checker, Number, Want,
-    places::{Part, Shape},
-    tree::{Body, Coercion, FnRef, Kind, Node, Pat, PatKind, PatNode},
+    places::{Part, Parts, Shape},
+    tree::{FnRef, Kind, Node, Pat, PatKind, PatNode},
 };
 use crate::{
-    diagnostics::Reported,
-    resolve::{DefId, LocalId, PatRes},
+    eval::Spot,
+    resolve::{Builtin, DefKind, LocalId, PatRes, Res},
     types::{
-        items::ConstKind,
-        ty::{Arg, Field, TyId, TyKind, ValueId},
+        items::{ConstKind, GenericParam, ParamKind},
+        kinds,
+        lower::plain,
+        ty::{Arg, Field, GenericId, TyId, TyKind, ValueId},
         value::{Op, Value},
         values,
     },
@@ -76,11 +78,7 @@ impl Checker<'_> {
             ast::PatKind::Wild => self.pat(PatKind::Wild, ty, span),
             ast::PatKind::Bind { .. } => match self.res.pats.get(&pat) {
                 Some(&PatRes::Binding(local)) => self.bind(self.local(local), ty, mode, span),
-                Some(&PatRes::Const(def)) => {
-                    let of = FnRef { def, args: List::EMPTY };
-                    let node = self.constant_use(of, span);
-                    self.value_pattern(node, ty, span)
-                }
+                Some(&PatRes::Named(res)) => self.named_pattern(res, ty, span),
                 None => self.pattern_failed(pat, ty),
             },
             ast::PatKind::Or(alternatives) => {
@@ -98,6 +96,10 @@ impl Checker<'_> {
                     }
                     this.variant_pattern(name, ty, span)
                 })
+            }
+            ast::PatKind::Path(expr) if self.lower(|lower| lower.is_type_expr(expr)) => {
+                let own = self.lower(|lower| lower.ty(expr));
+                self.type_pattern(own, ty, span)
             }
             ast::PatKind::Lit(expr) | ast::PatKind::Path(expr) => {
                 let node = self.expr(expr, Want::Nothing);
@@ -140,6 +142,66 @@ impl Checker<'_> {
             // The parser puts one only among the elements of an array.
             ast::PatKind::Rest { .. } | ast::PatKind::Error => self.pattern_failed(pat, ty),
         }
+    }
+
+    /// The name of `res`, which is known at compile time.
+    fn named_pattern(&mut self, res: Res, ty: TyId, span: Span) -> PatNode {
+        let own = match res {
+            Res::Def(def) if self.db.def(def).kind == DefKind::Const => match self.db.const_item(def).kind {
+                ConstKind::Type { value: Some(own), .. } => Some(own),
+                ConstKind::Type { .. } => None,
+                _ => {
+                    let node = self.constant_use(FnRef { def, args: List::EMPTY }, span);
+                    return self.value_pattern(node, ty, span);
+                }
+            },
+            Res::Def(def) => {
+                let shapes = self.db.param_shapes(def);
+                let has_args = shapes.iter().any(|shape| !matches!(shape, ParamKind::Origin { .. }));
+                (!has_args).then(|| {
+                    let args = self.db.erased_member_args(def);
+                    self.intern(TyKind::Named { def, args })
+                })
+            }
+            Res::Builtin(Builtin::Any) => {
+                let kind = TyKind::Any { traits: List::EMPTY, origin: self.db.types.erased };
+                Some(self.intern(kind))
+            }
+            Res::Builtin(builtin) => plain(builtin).map(|kind| self.intern(kind)),
+            Res::Generic { owner, index } => {
+                let id = GenericId { owner, index };
+                let is_type = |param: GenericParam| matches!(param.kind, ParamKind::Type(_));
+                if !self.db.generic_param(id).is_some_and(is_type) {
+                    let name = self.source(span);
+                    return self.pattern_error(span, BodyErrorKind::PatternParam { name });
+                }
+                Some(self.intern(TyKind::Param(id)))
+            }
+            Res::Local(_) | Res::SelfType(_) => unreachable!("neither is a name that stands for itself"),
+        };
+        match own {
+            Some(own) => self.type_pattern(own, ty, span),
+            None => {
+                let name = self.source(span);
+                self.pattern_error(span, BodyErrorKind::PatternTypeArgs { name })
+            }
+        }
+    }
+
+    /// The type `own`, which matches a type that is the same.
+    fn type_pattern(&mut self, own: TyId, ty: TyId, span: Span) -> PatNode {
+        self.behind(ty, None, span, |this, ty, _| {
+            let own = this.db.types.erase(own);
+            if this.is_error(own) {
+                return this.pat(PatKind::Error, own, span);
+            }
+            if !matches!(this.kind(ty), TyKind::Type(_)) {
+                let (name, ty) = (this.source(span), this.show(ty));
+                return this.pattern_error(span, BodyErrorKind::PatternIsType { name, ty });
+            }
+            this.looks_at(own, span);
+            this.pat(PatKind::Type(own), ty, span)
+        })
     }
 
     /// `.name` or `State::name`, which tests for a variant and nothing else
@@ -252,11 +314,7 @@ impl Checker<'_> {
         }
         let kind = match self.body[node].kind {
             Kind::Const(of) => {
-                return self.behind_layers(
-                    layers,
-                    |this| this.constant_pattern(of, own, span, &mut Vec::new()),
-                    span,
-                );
+                return self.behind_layers(layers, |this| this.constant_pattern(of, own, span), span);
             }
             Kind::Int(value) => PatKind::Value(value),
             Kind::Float(bits) => PatKind::Float(bits),
@@ -281,92 +339,117 @@ impl Checker<'_> {
 
     /// The pattern that would be written for the value of the constant `of`,
     /// whose type is `ty` (spec 9.12.19).
-    /// `around` has the constants whose values it is in.
-    fn constant_pattern(&mut self, of: FnRef, ty: TyId, span: Span, around: &mut Vec<DefId>) -> PatNode {
-        if around.contains(&of.def) {
-            return self.no_pattern(span);
+    fn constant_pattern(&mut self, of: FnRef, ty: TyId, span: Span) -> PatNode {
+        let args = self.resolve_args(of.args);
+        if !self.db.types.are_known(args) {
+            let what = self.source(span);
+            return self.pattern_error(span, BodyErrorKind::PatternParam { name: what });
         }
-        if let Some(value) = self.constant_value(of.def) {
-            let ty = self.resolve(ty);
-            let tags = values::tags(self.db, ty);
-            let kind = match tags {
-                None => Some(PatKind::Value(value)),
-                Some(tags) => {
-                    let variant = tags.iter().position(|tag| tag.value == value);
-                    variant.map(|variant| PatKind::Union { variant: variant as u32, payload: None })
-                }
-            };
-            return match kind {
-                Some(kind) => self.pat(kind, ty, span),
-                None => self.no_pattern(span),
-            };
-        }
-        let body = self.db.body(of.def);
-        if let Some(reported) = Reported::earlier(&body.diagnostics).or_else(|| self.db.types.error_in(body.ret)) {
-            let ty = self.db.types.error(reported);
-            return self.pat(PatKind::Error, ty, span);
-        }
-        match body.root {
-            Some(root) => {
-                around.push(of.def);
-                let pat = stack::deep(|| self.written_value(&body, root, span, around));
-                around.pop();
-                pat
+        match self.computed(FnRef { args, ..of }) {
+            Some(data) => {
+                let ty = self.resolve(ty);
+                stack::deep(|| self.pattern_of(data.into(), ty, span))
             }
-            None => self.no_pattern(span),
+            None => {
+                let reported = self.failed_already(span);
+                let ty = self.db.types.error(reported);
+                self.pat(PatKind::Error, ty, span)
+            }
         }
     }
 
-    /// The pattern for `node` of `body`, which is in the value of a constant.
-    fn written_value(&mut self, body: &Body, node: Node, span: Span, around: &mut Vec<DefId>) -> PatNode {
-        let ty = body[node].ty;
-        let kind = match body[node].kind {
-            Kind::Error => PatKind::Error,
-            Kind::Int(value) => PatKind::Value(value),
-            Kind::Float(bits) => PatKind::Float(bits),
-            Kind::Str(text) => PatKind::Str(text),
-            Kind::Char(value) => PatKind::Value(i128::from(value as u32)),
-            Kind::Bool(value) => PatKind::Value(value.into()),
-            Kind::Void => PatKind::Wild,
-            Kind::Const(of) => return self.constant_pattern(of, ty, span, around),
-            Kind::Comptime(value) => return self.written_value(body, value, span, around),
-            Kind::Coerce { how: Coercion::Success, value } if let Some(outcome) = self.outcome(ty) => {
-                let payload = Some(self.written_value(body, value, span, around));
-                PatKind::Union { variant: outcome.success, payload }
+    /// The pattern for what is at `spot`, a value of the type `ty`.
+    fn pattern_of(&mut self, spot: Spot, ty: TyId, span: Span) -> PatNode {
+        if let Some(value) = self.db.known_at(spot, ty) {
+            return self.number_pattern(value, ty, span);
+        }
+        let kind = match self.db.types.kind(ty) {
+            TyKind::Void => PatKind::Wild,
+            TyKind::Float { .. } => PatKind::Float(self.db.float_at(spot, ty)),
+            TyKind::Type(_) => PatKind::Type(self.db.type_at(spot)),
+            TyKind::Ref { to, .. } if self.db.types.kind(to) == TyKind::Str => {
+                let text = self.db.text_at(spot);
+                PatKind::Str(self.db.interner.intern(&text))
             }
-            Kind::Union { variant, payload } => {
-                let payload = payload.map(|value| self.written_value(body, value, span, around));
-                PatKind::Union { variant, payload }
-            }
-            Kind::Struct(ref fields) => {
-                let hidden = self
-                    .parts(ty)
-                    .is_some_and(|parts| parts.fields.iter().any(|part| !part.visible));
-                if hidden {
-                    return self.no_pattern(span);
+            TyKind::Array(elem, _) => {
+                let (len, size) = (
+                    self.db.types.array_len(ty),
+                    self.db.layout(elem).map(|layout| layout.size),
+                );
+                let (Some(len), Ok(size)) = (len, size) else { return self.no_pattern(span) };
+                let front = (0..u64::from(len)).map(|index| self.pattern_of(spot.plus(index * size), elem, span));
+                PatKind::Slice {
+                    front: front.collect(),
+                    rest: false,
+                    middle: None,
+                    back: Vec::new(),
                 }
-                let fields = fields.iter();
-                PatKind::Struct(
-                    fields
-                        .map(|&(index, value)| (index, self.written_value(body, value, span, around)))
-                        .collect(),
-                )
             }
-            Kind::Array(ref elems) => PatKind::Slice {
-                front: elems
-                    .iter()
-                    .map(|&elem| self.written_value(body, elem, span, around))
-                    .collect(),
-                rest: false,
-                middle: None,
-                back: Vec::new(),
+            _ => match self.parts(ty) {
+                Some(parts) if parts.fields.iter().all(|part| part.visible) => {
+                    return self.pattern_of_parts(spot, ty, &parts, span);
+                }
+                _ => return self.no_pattern(span),
             },
-            Kind::Borrow { .. } | Kind::Coerce { .. } | Kind::Fn(_) | Kind::Closure(_) => return self.no_pattern(span),
-            // Its value takes code to know.
-            _ => {
-                let what = self.source(span);
-                return self.pattern_error(span, BodyErrorKind::NotYet { what });
+        };
+        self.pat(kind, ty, span)
+    }
+
+    fn pattern_of_parts(&mut self, spot: Spot, ty: TyId, parts: &Parts, span: Span) -> PatNode {
+        let kind = match parts.shape {
+            Shape::Raw => return self.no_pattern(span),
+            Shape::Union => match self.db.variant_at(spot, ty) {
+                Some((variant, at, part)) => {
+                    let is_void = self.db.types.kind(part) == TyKind::Void;
+                    let payload = (!is_void).then(|| self.pattern_of(at, part, span));
+                    PatKind::Union { variant, payload }
+                }
+                None => return self.no_pattern(span),
+            },
+            Shape::Struct => {
+                let mut fields = Vec::with_capacity(parts.fields.len());
+                for (index, part) in parts.fields.iter().enumerate() {
+                    let Some((at, own)) = self.db.part_at(spot, ty, part.name) else { return self.no_pattern(span) };
+                    fields.push((index as u32, self.pattern_of(at, own, span)));
+                }
+                PatKind::Struct(fields)
             }
+            Shape::Packed => {
+                let bits = self.db.bits_at(spot, ty);
+                return self.pattern_of_bits(bits, ty, parts, span);
+            }
+        };
+        self.pat(kind, ty, span)
+    }
+
+    /// The pattern for the packed struct `ty` whose fields are in `bits`.
+    fn pattern_of_bits(&mut self, bits: u64, ty: TyId, parts: &Parts, span: Span) -> PatNode {
+        let mut left = bits;
+        let mut fields = Vec::with_capacity(parts.fields.len());
+        for (index, part) in parts.fields.iter().enumerate() {
+            let width = kinds::packed_width(self.db, part.ty).unwrap_or(0);
+            let own = if width < 64 { left & ((1 << width) - 1) } else { left };
+            left = left.checked_shr(width).unwrap_or(0);
+            let pat = match self.parts(part.ty) {
+                Some(inner) if inner.shape == Shape::Packed => self.pattern_of_bits(own, part.ty, &inner, span),
+                _ => match self.db.known_of_bits(own, width, part.ty) {
+                    Some(value) => self.number_pattern(value, part.ty, span),
+                    None => return self.no_pattern(span),
+                },
+            };
+            fields.push((index as u32, pat));
+        }
+        self.pat(PatKind::Struct(fields), ty, span)
+    }
+
+    /// The pattern for a value that types can hold. The variant of a union is one.
+    fn number_pattern(&mut self, value: i128, ty: TyId, span: Span) -> PatNode {
+        let kind = match values::tags(self.db, ty) {
+            None => PatKind::Value(value),
+            Some(tags) => match tags.iter().position(|tag| tag.value == value) {
+                Some(variant) => PatKind::Union { variant: variant as u32, payload: None },
+                None => return self.no_pattern(span),
+            },
         };
         self.pat(kind, ty, span)
     }
@@ -377,15 +460,6 @@ impl Checker<'_> {
         self.pattern_error(span, BodyErrorKind::ConstantPattern { name })
     }
 
-    /// The value of a constant, when it is one that types can hold and takes no
-    /// code to know.
-    fn constant_value(&mut self, def: DefId) -> Option<i128> {
-        match self.db.const_item(def).kind {
-            ConstKind::Value { value: Some(value), .. } => self.db.types.value(value).as_constant(),
-            _ => None,
-        }
-    }
-
     fn range_pattern(&mut self, low: Node, high: Node, inclusive: bool, ty: TyId, span: Span) -> PatNode {
         let mut bounds = [0i128; 2];
         for (bound, node) in bounds.iter_mut().zip([low, high]) {
@@ -393,13 +467,14 @@ impl Checker<'_> {
             *bound = match self.body[node].kind {
                 Kind::Int(value) => value,
                 Kind::Char(value) => i128::from(value as u32),
-                Kind::Const(of) => match self.constant_value(of.def) {
-                    Some(value) => value,
-                    None => {
-                        let what = self.source(self.body[node].span);
-                        return self.pattern_error(span, BodyErrorKind::NotYet { what });
+                Kind::Const(of) => {
+                    let pat = self.constant_pattern(of, ty, self.body[node].span);
+                    match self.body[pat].kind {
+                        PatKind::Value(value) => value,
+                        PatKind::Error => return pat,
+                        _ => return self.wrong_type(ty, span),
                     }
-                },
+                }
                 Kind::Error => return self.pat(PatKind::Error, ty, span),
                 _ => return self.wrong_type(ty, span),
             };
@@ -452,7 +527,7 @@ impl Checker<'_> {
                         .fields
                         .iter()
                         .position(|part| part.name == Field::Named(name.name));
-                    if let (Some(PatRes::Const(_)), Some(index)) = (self.res.pats.get(&pat), own) {
+                    if let (Some(PatRes::Named(_)), Some(index)) = (self.res.pats.get(&pat), own) {
                         let name = self.db.text(name.name).to_string();
                         let error = self.pattern_error(at, BodyErrorKind::ShorthandConstant { name });
                         out.push((index as u32, error));
@@ -530,7 +605,7 @@ impl Checker<'_> {
         // The mistake is reported, and the payload is checked all the same.
         let _ = self.see_variant(ty, part, name);
         let variant = index as u32;
-        if is_short && let Some(PatRes::Const(_)) = self.res.pats.get(&pat) {
+        if is_short && let Some(PatRes::Named(_)) = self.res.pats.get(&pat) {
             let text = self.db.show_field(part.name);
             return self.pattern_error(name.span, BodyErrorKind::ShorthandConstant { name: text });
         }

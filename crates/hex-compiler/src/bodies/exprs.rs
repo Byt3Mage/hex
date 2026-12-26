@@ -36,13 +36,36 @@ impl Checker<'_> {
     pub fn expr(&mut self, expr: ExprId, want: Want) -> Node {
         let span = self.span(expr);
         let at = std::mem::replace(&mut self.at, span);
+        let before = self.body.varying.len();
         let node = stack::deep(|| self.expr_kind(expr, want));
+        if let Kind::Varying(index) = &mut self.body[node].kind {
+            // It is checked whole in each instance, so what was left in it before that was
+            // seen is not needed.
+            let own = std::mem::replace(index, before as u32) as usize;
+            self.body.varying.drain(before..own);
+        }
         let node = match want {
             Want::To(ty) => self.coerce(node, ty),
             _ => node,
         };
         self.at = at;
         node
+    }
+
+    /// The call `expr`, as `call` checks it. One with an argument that is computed at
+    /// compile time, and depends on parameters, is left to be checked in each instance.
+    fn once_known(&mut self, expr: ExprId, want: Want, call: impl FnOnce(&mut Self) -> Node) -> Node {
+        let around = std::mem::take(&mut self.depends);
+        let node = call(self);
+        let mut on = std::mem::replace(&mut self.depends, around);
+        if on.is_empty() {
+            return node;
+        }
+        on.sort_unstable();
+        on.dedup();
+        let given = self.body[node].ty;
+        let ty = want.ty().or((given != self.void()).then_some(given));
+        self.vary(expr, Deciding::Again, on, ty, self.span(expr))
     }
 
     fn expr_kind(&mut self, expr: ExprId, want: Want) -> Node {
@@ -79,14 +102,29 @@ impl Checker<'_> {
             ExprKind::Call { .. } if self.in_comptime && self.lower(|lower| lower.is_type_expr(expr)) => {
                 self.type_value(expr)
             }
-            ExprKind::Call { callee, inferred, args } => match ast[callee].kind {
-                ExprKind::OptField { base, name } => self.chain(base, name, Some((callee, inferred, args)), want, span),
-                _ => self.call(callee, inferred, args, want, span),
-            },
-            ExprKind::Builtin { args, .. } => self.builtin(expr, args, want, span),
-            ExprKind::Index { base, index } => self.index(base, index, span),
+            ExprKind::Call { callee, inferred, args } => {
+                let on = self.open_spreads(ast.list(args));
+                if !on.is_empty() {
+                    return self.vary(expr, Deciding::Again, on, want.ty(), span);
+                }
+                self.once_known(expr, want, |this| match ast[callee].kind {
+                    ExprKind::OptField { base, name } => {
+                        this.chain(base, name, Some((callee, inferred, args)), want, span)
+                    }
+                    _ => this.call(callee, inferred, args, want, span),
+                })
+            }
+            ExprKind::Builtin { args, .. } => self.once_known(expr, want, |this| this.builtin(expr, args, want, span)),
+            ExprKind::Index { base, index } => self.index(expr, base, index, want, span),
             ExprKind::Unwrap(value) => self.unwrap(value, span),
-            ExprKind::StructLit { ty, fields } => self.struct_literal(expr, ty, ast.list(fields), want, span),
+            ExprKind::StructLit { ty, fields } => {
+                let fields = ast.list(fields);
+                let on = self.open_in_literal(ty, fields, want);
+                if !on.is_empty() {
+                    return self.vary(expr, Deciding::Again, on, want.ty(), span);
+                }
+                self.struct_literal(expr, ty, fields, want, span)
+            }
             ExprKind::Variant(name) => self.variant_named(name, want, span),
             ExprKind::Array(elems) => self.array(ast.list(elems), want, span),
             ExprKind::ArrayRepeat { elem, len } => self.repeat(elem, len, want, span),
@@ -94,6 +132,9 @@ impl Checker<'_> {
                 UnOp::Neg | UnOp::BitNot | UnOp::Not => self.unary(op, operand, want, span),
                 UnOp::Try => self.try_value(operand, span),
                 UnOp::Comptime => self.comptime(expr, operand, want, span),
+                UnOp::Deref if self.in_comptime && self.lower(|lower| lower.is_type_expr(operand)) => {
+                    self.type_value(expr)
+                }
                 UnOp::Deref => self.deref(operand, span),
                 UnOp::RawMut | UnOp::RawOwn | UnOp::Optional => self.type_value(expr),
             },
@@ -507,6 +548,30 @@ impl Checker<'_> {
         self.node(Kind::Call { callee, args: Vec::new() }, ty, span)
     }
 
+    /// `open_spreads` of a literal with the type `ty` written before it. A last `...e` in
+    /// one of a struct with named fields is no tuple, but gives the rest of them.
+    fn open_in_literal(&mut self, ty: Option<ExprId>, fields: &[FieldInit], want: Want) -> Vec<u32> {
+        let mut values = Vec::with_capacity(fields.len());
+        for field in fields {
+            let FieldInit::Positional(value) = *field else { return Vec::new() };
+            values.push(value);
+        }
+        let is_spread = |&value: &ExprId| matches!(self.parsed.ast[value].kind, ExprKind::Spread(_));
+        if !values.iter().any(is_spread) {
+            return Vec::new();
+        }
+        let expected = match ty {
+            Some(ty) => Some(self.written_ty(ty).0),
+            None => want.ty().map(|ty| self.filled(ty, None)),
+        };
+        let parts = expected.and_then(|ty| self.parts(ty));
+        let is_named = |part: &Part| matches!(part.name, Field::Named(_));
+        if parts.is_some_and(|parts| parts.fields.iter().any(is_named)) {
+            return Vec::new();
+        }
+        self.open_spreads(&values)
+    }
+
     /// Whether each of `fields`, of a literal of the type `ty`, is positional,
     /// as they must be. The first that is not is reported.
     fn all_positional(&mut self, ty: TyId, fields: &[FieldInit]) -> bool {
@@ -912,7 +977,13 @@ impl Checker<'_> {
             StmtKind::Decl { pat, ty, value, otherwise, .. } => {
                 let written = ty.map(|ty| self.written_ty(ty));
                 let want = written.map_or(Want::Nothing, |(ty, _)| Want::To(ty));
-                let value = value.map(|value| self.expr(value, want));
+                let mut value = value.map(|value| self.expr(value, want));
+                if written.is_none()
+                    && let Some(own) = value
+                    && let Some(failed) = self.failed_operand(&[own], span)
+                {
+                    value = Some(failed);
+                }
                 let leaves = value.is_some_and(|value| self.kind_of(value) == TyKind::Never);
                 let ty = match (written, value) {
                     (Some((ty, _)), _) => ty,
@@ -949,6 +1020,9 @@ impl Checker<'_> {
                 let void = self.void();
                 let want = if semi { Want::Nothing } else { Want::To(void) };
                 let node = self.expr(expr, want);
+                if semi && let Kind::Varying(index) = self.body[node].kind {
+                    self.body.varying[index as usize].is_unused = true;
+                }
                 self.after.thrown.push(node);
                 let leaves = match self.body[node].kind {
                     Kind::Coerce { value, .. } if !semi => self.kind_of(value) == TyKind::Never,

@@ -1518,7 +1518,9 @@ fn calls() {
             ),
             (
                 "fn f(n: usize) { zeros(n); }",
-                &["`n` is not a value known at compile time (n)"],
+                &[
+                    "`n` is a run-time value, and this is computed before the program runs; a parameter written `comptime n` is known then (n)",
+                ],
             ),
             (
                 "fn f() { x := List::new(); }",
@@ -1570,7 +1572,20 @@ fn methods() {
                 &["`twice` cannot be called on a trait object: its signature names `Self` again (d.twice())"],
             ),
             (
-                "fn f(d: &any(Draw, 'static)) { x: ?&C = d.cast(C); t: TypeId = d.typeid(); }",
+                "trait W is type(Sized) { fn all(x: &Self): [u8; @sizeof(Self)]; } fn f(w: &any(W)) { x := w.all(); }",
+                &["`all` cannot be called on a trait object: its signature names `Self` again (w.all())"],
+            ),
+            (
+                "fn Opt(T: type): type(Sized) { ?*T } trait W { fn all(x: &Self): Opt(Self); } fn f(w: &any(W)) { x := \
+                 w.all(); }",
+                &["`all` cannot be called on a trait object: its signature names `Self` again (w.all())"],
+            ),
+            (
+                "fn f<T: type(Sized)>(): &str { @typename([u8; @sizeof(T)]) }",
+                &["`[u8; @sizeof(T)]` does not implement `Reflect` (@typename([u8; @sizeof(T)]))"],
+            ),
+            (
+                "fn f(d: &any(Draw, Reflect, 'static)) { x: ?&C = d.cast(C); t: TypeId = d.typeid(); }",
                 &[],
             ),
             ("fn f(x: i32, y: u8) { y.name(); A::name(&x); }", &[]),
@@ -2120,7 +2135,7 @@ fn patterns() {
             (
                 "fn f(q: Q) { Q { K } := q; }",
                 &[
-                    "`K` is a constant, so this would compare with it; write `K: K` to compare, or another name to bind (K)",
+                    "`K` is the name of something known at compile time, so this would compare with it; write `K: K` to compare, or `K: x` to bind (K)",
                 ],
             ),
             ("fn f(q: Q) { match q { Q { K: K } => {}, _ => {} } }", &[]),
@@ -2434,8 +2449,8 @@ fn constants() {
             (
                 "fn f(a: i32) { b := 1; comptime (a + b); comptime { c := 1; comptime c; g := || comptime c; g() + c }; }",
                 &[
-                    "`a` is a run-time value, and a `comptime` expression is computed before the program runs (a)",
-                    "`b` is a run-time value, and a `comptime` expression is computed before the program runs (b)",
+                    "`a` is a run-time value, and this is computed before the program runs; a parameter written `comptime a` is known then (a)",
+                    "`b` is a run-time value, and this is computed before the program runs (b)",
                 ],
             ),
             (
@@ -2709,6 +2724,80 @@ fn literals_of_optionals_and_results() {
     );
 }
 
+// rule: 7.2.5, 9.7.9, 9.8.5
+#[test]
+fn a_tuple_of_a_type_that_is_a_parameter() {
+    let used = |of: &str, at: &str| format!("this is for `app::{of}`, which is used here ({at})");
+    let gives = |ty: &str, at: &str| {
+        format!(
+            "this gives a `{ty}` here, and may give another type for other arguments, so its type must be known from \
+             around it; write the type where the value goes ({at})"
+        )
+    };
+    let operand = "this may give another type for other arguments, so its type must be known from around it; put it in \
+                   a local that has a type (add(...t))";
+    let look = |at: &str| format!("`T` needs `Reflect` among its bounds, since this depends on what `T` is ({at})");
+    each(
+        "fn add(a: i32, b: i32): i32 { a + b } fn eat(a: *own i32, b: i32) {}",
+        &[
+            ("fn f<T>(t: T): i32 { add(...t) }", &[&look("add(...t)")]),
+            ("fn f<T>(t: T) { t[1..]; }", &[&look("t[1..]")]),
+            (
+                "fn f<T: type(Reflect)>(t: T): i32 { add(...t) } fn g() { f(.{ 1, 2 }); f(.{ 1 }); f(5); }",
+                &[
+                    "this takes 2 arguments, and 1 are given (add(...t))",
+                    &used("f(struct { i32 })", "f(.{ 1 })"),
+                    "`...` needs a tuple, and this is `i32` (t)",
+                    &used("f(i32)", "f(5)"),
+                ],
+            ),
+            (
+                "fn f<T: type(Reflect)>(t: &T) { eat(...t); } fn g(q: struct { *own i32, i32 }) { f(&q); }",
+                &[
+                    "`t` cannot be moved out of what a reference points at; borrow it, or exchange it with `@take` or \
+                     `@replace` (t)",
+                    &used("f(struct { *own i32, i32 })", "f(&q)"),
+                ],
+            ),
+            (
+                "fn f<T: type(Reflect)>(t: T) { add(...t[0..9]); } fn g() { f(.{ 1, 2 }); }",
+                &[
+                    "the bounds must be numbers from 0 to 2, in order (0..9)",
+                    &used("f(struct { i32, i32 })", "f(.{ 1, 2 })"),
+                ],
+            ),
+            // Its type comes from around it, but a statement needs none.
+            (
+                "fn f<T: type(Reflect)>(t: T) { add(...t); x: i32 = add(...t); } fn g() { f(.{ 1, 2 }); }",
+                &[],
+            ),
+            (
+                "fn f<T: type(Reflect)>(t: T) { loop { break add(...t); }; } fn g() { f(.{ 1, 2 }); }",
+                &[
+                    &gives("i32", "add(...t)"),
+                    &used("f(struct { i32, i32 })", "f(.{ 1, 2 })"),
+                ],
+            ),
+            (
+                "fn f<T: type(Reflect)>(t: T) { loop { break t[1..]; }; } fn g() { f(.{ 1, 2 }); }",
+                &[
+                    &gives("struct { i32 }", "t[1..]"),
+                    &used("f(struct { i32, i32 })", "f(.{ 1, 2 })"),
+                ],
+            ),
+            ("fn f<T: type(Reflect)>(t: T) { x := add(...t); }", &[operand]),
+            ("fn f<T: type(Reflect)>(t: T): i32 { 1 + add(...t) }", &[operand]),
+            ("fn f<T: type(Reflect)>(t: T): i32 { add(...t) * 2 }", &[operand]),
+            ("fn f<T: type(Reflect)>(t: T): bool { add(...t) == 2 }", &[operand]),
+            // A type that has slices of its own is no tuple.
+            (
+                "fn f<T: type(Index(Range(usize), Output = i32))>(t: &T): i32 { t[1..2] }",
+                &[],
+            ),
+        ],
+    );
+}
+
 // rule: 5.3.8, 7.7.13, 9.5.14, 9.11.2, 10.17.9
 #[test]
 fn open_unions() {
@@ -2849,6 +2938,132 @@ fn values_thrown_away() {
     );
 }
 
+// rule: 4.4.5, 9.12.11, 9.12.20
+#[test]
+fn a_name_of_a_type_is_no_new_name() {
+    let is_type = |name: &str, ty: &str| {
+        format!(
+            "`{name}` is a type, and this matches a value of the type `{ty}`; a new name must be another one ({name})"
+        )
+    };
+    let has_args = |name: &str| {
+        format!(
+            "`{name}` takes arguments, so its name alone is no type to match; match any type `t`, and compare it in a \
+             guard, as in `t if t == {name}(...)` ({name})"
+        )
+    };
+    let short = |name: &str| {
+        format!(
+            "`{name}` is the name of something known at compile time, so this would compare with it; write \
+             `{name}: {name}` to compare, or `{name}: x` to bind ({name})"
+        )
+    };
+    each(
+        "struct Player { hp: i32 } struct Of(T: type) { t: T } struct S { str: i32, u8: bool } union J { bool: bool, n: i32 }",
+        &[
+            (
+                "fn f(x: i32) { match x { u8 => {}, _ => {} } }",
+                &[&is_type("u8", "i32")],
+            ),
+            ("fn f(str: i32) {}", &[&is_type("str", "i32")]),
+            ("fn f(x: ?i32) { if Player! := x {} }", &[&is_type("Player", "i32")]),
+            ("fn f() { mut str := 1; str = 2; }", &[]),
+            ("fn f(s: S) { S { str, u8: b } := s; }", &[&short("str")]),
+            ("fn f(s: S) { S { str: a, u8: b } := s; }", &[]),
+            (
+                "fn f(j: J) { match j { .{ bool } => {}, .n => {} } }",
+                &[&short("bool")],
+            ),
+            ("fn f(j: J) { match j { .bool => {}, .{ n } => {} } }", &[]),
+            (
+                "fn f<T: type(Reflect)>() { comptime match T { Of => {}, _ => {} } }",
+                &[&has_args("Of")],
+            ),
+            (
+                "fn f<T: type(Reflect)>() { comptime match T { simd => {}, _ => {} } }",
+                &[&has_args("simd")],
+            ),
+            (
+                "fn f<T: type(Reflect)>() { comptime match T { u8 => {} } }",
+                &["the `match` does not cover `_` (T)"],
+            ),
+            (
+                "fn f<T, U: type(Reflect)>() { comptime match U { T => {}, _ => {} } }",
+                &["`T` does not implement `Reflect` (T)"],
+            ),
+            (
+                "fn f<N: i32>(x: i32) { match x { N => {}, _ => {} } }",
+                &[
+                    "`N` is a parameter, whose value no pattern can be written for; match any value `x`, and compare it \
+                   in a guard, as in `x if x == N` (N)",
+                ],
+            ),
+            // A name that is declared in the function hides the other one.
+            ("fn f(x: i32) { mut u8 := 1; u8 = 2; match x { u8 => {} } }", &[]),
+        ],
+    );
+}
+
+// rule: 9.11.13
+#[test]
+fn arms_that_never_run() {
+    let never = |arm: &str| format!("the arms before this one match everything that it does, so it never runs ({arm})");
+    each(
+        "struct P { a: i32, b: bool } union U { x: i32, y: bool, z } const A: i32 = 5;",
+        &[
+            ("fn f(n: i32) { match n { other => {}, 5 => {} } }", &[&never("5")]),
+            // The parser has said what is wrong with it.
+            (
+                "fn f(n: i32) { match n { own => {}, 5 => {} } }",
+                &["expected pattern, found `own` (own)"],
+            ),
+            (
+                "fn f(n: u8) { match n { 0..=100 => {}, 50 => {}, 101..=255 => {}, _ => {} } }",
+                &[&never("50"), &never("_")],
+            ),
+            // An arm with a guard may leave what it matches to those after it.
+            (
+                "fn f(n: i32) { match n { 5 | 6 => {}, A => {}, 7 if n > 1 => {}, 7 => {}, _ => {} } }",
+                &[&never("A")],
+            ),
+            (
+                "fn f(u: U) { match u { .{ x: 1 } => {}, .x => {}, .{ x: 2 } => {}, .y => {}, .z => {} } }",
+                &[&never(".{ x: 2 }")],
+            ),
+            (
+                "fn f(p: &P) { match p { P { a: 1, .. } => {}, P { a: 1, b: true } => {}, P { b, .. } => {} } }",
+                &[&never("P { a: 1, b: true }")],
+            ),
+            (
+                r#"fn f(s: &str) { match s { "a" => {}, "b" => {}, "a" => {}, _ => {}, "c" => {} } }"#,
+                &[&never(r#""a""#), &never(r#""c""#)],
+            ),
+            (
+                "fn f(s: &[i32]) { match s { [] => {}, [1, ..] => {}, [1, 2] => {}, [_, ..] => {}, [.., 3] => {} } }",
+                &[&never("[1, 2]"), &never("[.., 3]")],
+            ),
+            (
+                "fn f(b: bool, c: bool) { match .{ b, c } { .{ true, _ } => {}, .{ _, true } => {}, .{ true, c } => {}, _ => {} } }",
+                &[&never(".{ true, c }")],
+            ),
+            // The name of a trait is a new name.
+            (
+                "fn f<T: type(Reflect)>() { comptime match T { u8 => {}, Copy => {}, _ => {} } }",
+                &[&never("_")],
+            ),
+            (
+                "fn f<T: type(Reflect)>(b: bool) { comptime if T == u8 { match b { true => {}, false => {}, _ => {} } } } fn g() { f<u8>(true); }",
+                &[],
+            ),
+            // Nothing is said of arms that have an error.
+            (
+                "fn f(n: i32) { match n { true => {}, 5 => {}, _ => {} } }",
+                &["this pattern cannot match a `i32` (true)"],
+            ),
+        ],
+    );
+}
+
 // rule: 9.12.7, 9.12.19
 #[test]
 fn constants_in_patterns() {
@@ -2873,10 +3088,7 @@ fn constants_in_patterns() {
             ),
             (
                 "const I: P = J; const J: P = I; fn f(c: P) { match c { I => {}, _ => {} } }",
-                &[
-                    "the value of `I` cannot be written as a pattern (I)",
-                    "the value of `app::I` depends on itself (I)",
-                ],
+                &["the value of `app::I` depends on itself (I)"],
             ),
             // They count toward covering every case.
             (
@@ -2885,10 +3097,24 @@ fn constants_in_patterns() {
             ),
             (
                 "fn f(b: f32, r: &[u8]) { match b { SUM => {}, _ => {} } match r { REF => {}, _ => {} } }",
+                &["the value of `REF` cannot be written as a pattern (REF)"],
+            ),
+            // What code gives counts as well.
+            (
+                "fn two(): u8 { 2 } const LOW: u8 = two(); const ALL: ?bool = pick(true); fn pick(b: bool): ?bool { b } \
+                 fn f(n: u8, o: ?bool) { match n { 0..LOW => {}, LOW..=255 => {} } match o { ALL => {}, false! => {}, .none => {} } }",
+                &[],
+            ),
+            (
+                "struct(u8) B { a: u3, b: bool, c: i4 } const BITS: B = .{ a: 5, b: true, c: -3 }; \
+                 fn f(b: B) { match b { BITS => {}, .{ a: 5, b: true, c: -3 } => {}, _ => {} } }",
                 &[
-                    "`SUM` is not supported yet (SUM)",
-                    "the value of `REF` cannot be written as a pattern (REF)",
+                    "the arms before this one match everything that it does, so it never runs (.{ a: 5, b: true, c: -3 })",
                 ],
+            ),
+            (
+                "mod m { pub struct S { a: i32 } pub const C: S = .{ a: 1 }; } fn f(s: m::S) { match s { m::C => {}, _ => {} } }",
+                &["the value of `m::C` cannot be written as a pattern (m::C)"],
             ),
         ],
     );
@@ -3045,7 +3271,7 @@ fn what_is_decided_at_compile_time() {
             // What decides.
             (
                 "fn f(x: i32) { comptime if x == 1 {} }",
-                &["`x` is a run-time value, and a `comptime` expression is computed before the program runs (x)"],
+                &["`x` is a run-time value, and this is computed before the program runs; a parameter written `comptime x` is known then (x)"],
             ),
             ("fn f() { comptime if 1 {} }", &["expected `bool`, and this is `<integer>` (1)"]),
             (
@@ -3071,6 +3297,24 @@ fn what_is_decided_at_compile_time() {
                 "fn f<T: type(Reflect)>(x: T) { comptime if T is type('static) {} }",
                 &["no origin is known at compile time, so nothing can ask for one (type('static))"],
             ),
+            // So does what asks a trait object what it hides.
+            (
+                "fn f<T: type('static)>(x: &T): bool { a: &any('static) = x; a.typeid() == @typeid(i32) }",
+                &["`any` does not tell what it hides; that needs `Reflect` among its traits, as in `any(Reflect)` (a.typeid())"],
+            ),
+            (
+                "fn f(a: &any(Send, 'static)): bool { a.cast(i32) != .none }",
+                &["`any(Send)` does not tell what it hides; that needs `Reflect` among its traits, as in `any(Reflect)` (a.cast(i32))"],
+            ),
+            (
+                "fn f<T: type('static)>(x: &T) { a: &any(Reflect, 'static) = x; }",
+                &["`T` does not implement `Reflect` (x)"],
+            ),
+            (
+                "fn f<T: type('static)>(): bool { n: i32 = 1; a: &any(Reflect) = &n; if t! := a.cast(T) { true } else { false } }",
+                &["`T` does not implement `Reflect` (T)"],
+            ),
+            ("fn f(a: &any(Reflect, 'static), b: &any(Debug, 'static)): bool { a.typeid() == b.typeid() }", &[]),
             // Nothing is said of a branch until it is taken, and then of each.
             ("fn f<T: type(Reflect)>(x: T): i32 { comptime if T == i32 { x } else { 1 } }", &[]),
             (
@@ -3090,7 +3334,14 @@ fn what_is_decided_at_compile_time() {
             ),
             // Its type is what is expected of it.
             (
-                "fn f<T: type(Reflect)>(x: T) { y := comptime if T == i32 { 1 } else { 'a' }; } fn g() { f(true); }",
+                "fn f<T: type(Reflect)>(x: T) { y := comptime if T == i32 { 1 } else { 'a' }; }",
+                &[
+                    "this may give another type for other arguments, so its type must be known from around it; put it in a \
+                     local that has a type (comptime if T == i32 { 1 } else { 'a' })",
+                ],
+            ),
+            (
+                "fn f<T: type(Reflect)>(x: T) { loop { break comptime if T == i32 { 1 } else { 'a' }; }; } fn g() { f(true); }",
                 &[
                     "this gives a `char` here, and may give another type for other arguments, so its type must be \
                      known from around it; write the type where the value goes (comptime if T == i32 { 1 } else { 'a' })",
@@ -3343,6 +3594,7 @@ fn a_fixed_constant_has_its_value() {
         impl Has for i32 { const N: i32 = 3; }
         impl Has for u8 {}
         impl Has for bool { const N: i32 = code(); }
+        impl Has for char { const N: i32 = code() + 1; }
         impl<K: i32> Has for S(K) { const N: i32 = K; }
         fn code(): i32 { 3 }
         fn three<T: type(Has(N = 3))>(x: T) {}
@@ -3369,8 +3621,9 @@ fn a_fixed_constant_has_its_value() {
             ),
             ("fn f<T: type(Has)>(x: T) { three(x); }", &[&open("T", "3", "three(x)")]),
             ("fn f<K: i32>(x: S(K)) { three(x); }", &[&open("S(K)", "3", "three(x)")]),
-            // It takes code to know.
-            ("fn f() { three(true); }", &[&open("bool", "3", "three(true)")]),
+            // Code gives it.
+            ("fn f() { three(true); }", &[]),
+            ("fn f() { three('a'); }", &[&not("char", "3", "three('a')")]),
         ],
     );
 }
@@ -3770,8 +4023,8 @@ fn copies_and_fields() {
             (
                 "pub fn main() { a := [1, 2]; comptime for x in a { } b: i32 = 5; comptime if b == 2 {} }",
                 &[
-                    "`a` is a run-time value, and a `comptime` expression is computed before the program runs (a)",
-                    "`b` is a run-time value, and a `comptime` expression is computed before the program runs (b)",
+                    "`a` is a run-time value, and this is computed before the program runs (a)",
+                    "`b` is a run-time value, and this is computed before the program runs (b)",
                 ],
             ),
             (
@@ -3806,7 +4059,9 @@ fn copies_and_fields() {
             ),
             (
                 "struct P { a: i32 } fn n(i: usize): &'static str { @typeinfo(P).struct_type!.fields[i].name }",
-                &["`i` is a run-time value, and a `comptime` expression is computed before the program runs (i)"],
+                &[
+                    "`i` is a run-time value, and this is computed before the program runs; a parameter written `comptime i` is known then (i)",
+                ],
             ),
             (
                 r#"struct P { a: i32 } pub fn main() { p := P { a: 1 }; x := @field(p, Field::def("z", i32)); y := @field(p, "z"); }"#,
@@ -3817,7 +4072,9 @@ fn copies_and_fields() {
             ),
             (
                 "struct P { a: i32 } fn f(n: &str) { p := P { a: 1 }; x := @field(p, n); }",
-                &["`n` is a run-time value, and a `comptime` expression is computed before the program runs (n)"],
+                &[
+                    "`n` is a run-time value, and this is computed before the program runs; a parameter written `comptime n` is known then (n)",
+                ],
             ),
             (
                 "struct P { a: i32 } pub fn main() { p := P { a: 1 }; x := @field(p, 1); }",
@@ -3858,7 +4115,7 @@ fn copies_and_fields() {
             (
                 "fn f<T: type(Reflect)>(x: &T) { y: @typeinfo(T).struct_type!.fields[0].ty; }",
                 &[
-                    "this type depends on the parameters of the declaration it is in, so it is known only where each set of arguments is checked: in a `comptime if`, `comptime for`, or `comptime match` that depends on them too (@typeinfo(T).struct_type!.fields[0].ty)",
+                    "this type depends on the parameters of the declaration it is in, so it has to be a call of a function, which is known by its arguments; any other is known only in a `comptime if`, `comptime for`, or `comptime match` that depends on them too (@typeinfo(T).struct_type!.fields[0].ty)",
                 ],
             ),
             (
@@ -3922,14 +4179,14 @@ fn copies_and_fields() {
             (
                 "fn pick(big: bool): type { if big { i64 } else { u8 } } fn f(b: bool) { x: pick(b) = 1; y: 5 = 1; }",
                 &[
-                    "`b` is a run-time value, and a `comptime` expression is computed before the program runs (b)",
+                    "`b` is a run-time value, and this is computed before the program runs; a parameter written `comptime b` is known then (b)",
                     "`5` is not a type (5)",
                 ],
             ),
             (
                 "fn g(): usize { 1 / 0 } fn f() { n: [u8; g()] = []; }",
                 &[
-                    "division by zero, while computing a value computed in `app::f` (1 / 0)",
+                    "division by zero, while computing `g()` (1 / 0)",
                     "this is computed here (g())",
                 ],
             ),
@@ -3943,7 +4200,7 @@ fn copies_and_fields() {
             (
                 "fn h(): type { h() } fn f() { x: h() = 1; }",
                 &[
-                    "this takes more than 512 calls inside one another, while computing a value computed in `app::f` (h())",
+                    "this takes more than 512 calls inside one another, while computing `h()` (h())",
                     "this is computed here (h())",
                 ],
             ),
@@ -3969,6 +4226,293 @@ fn copies_and_fields() {
             (
                 "fn f<T>(u: ?T): i32 { match u { .{ comptime t: _ } => 1 } } fn g<T>(u: ?T) { match u { .{ comptime t: _ } => {} } } pub fn main() { f(?i32::none); }",
                 &["`?i32::none` is not a value (?i32::none)"],
+            ),
+        ],
+    );
+}
+
+// rule: 7.2.5, 7.6.4, 7.6.5
+#[test]
+fn arguments_known_at_compile_time() {
+    each(
+        "struct P { a: i32 } fn f(comptime p: P): i32 { p.a } fn n(comptime s: &str): usize { s.len() } \
+         fn has(comptime info: TypeInfo): bool { true } fn give<T>(comptime info: TypeInfo, x: T): T { x }",
+        &[
+            ("fn g(): i32 { f(P { a: 1 }) }", &[]),
+            // A type that is not known yet is told by the argument.
+            (
+                "fn all<T>(comptime xs: &[T], y: T) {} fn g() { all(&[1u8, 2], 3); }",
+                &[],
+            ),
+            (
+                "fn all<T>(comptime xs: &[T], y: T) {} fn g() { all(3, 4); all(&[\"a\"], 4); }",
+                &[
+                    "expected `&[_]`, and this is `i32` (3)",
+                    "expected `&str`, and this is `<integer>` (4)",
+                ],
+            ),
+            (
+                "fn g(x: i32): i32 { f(P { a: x }) }",
+                &[
+                    "`x` is a run-time value, and this is computed before the program runs; a parameter written `comptime x` is known then (x)",
+                ],
+            ),
+            (
+                "fn g(): i32 { f(3) + f(\"x\") }",
+                &[
+                    "expected `P`, and this is `<integer>` (3)",
+                    "expected `P`, and this is `&str` (\"x\")",
+                ],
+            ),
+            ("fn g(): i32 { f(P { a: 1 / 0 }) }", &["division by zero (1 / 0)"]),
+            // The argument of a type is a number.
+            (
+                "struct S(p: P) { a: i32 }",
+                &[
+                    "a parameter cannot have the type `P`: an argument is a type, an integer, a `bool`, a `char`, or a value of an all-void union (P)",
+                ],
+            ),
+            // One that depends on a parameter looks at it.
+            (
+                "fn g<T>(): bool { has(@typeinfo(T)) }",
+                &["`T` does not implement `Reflect` (@typeinfo(T))"],
+            ),
+            // What the call gives is known where the function says so.
+            ("fn g<T: type(Reflect)>(): bool { x := has(@typeinfo(T)); not x }", &[]),
+            (
+                "fn g<T: type(Reflect)>(): i32 { x: i32 = give(@typeinfo(T), 1); x }",
+                &[],
+            ),
+            (
+                "fn g<T: type(Reflect)>(): i32 { x := give(@typeinfo(T), 1); x }",
+                &[
+                    "this may give another type for other arguments, so its type must be known from around it; put it in a local that has a type (give(@typeinfo(T), 1))",
+                ],
+            ),
+        ],
+    );
+}
+
+/// A description is a value like any other, so `core::fields` counts on nothing in one that
+/// it did not check.
+// rule: 11.10.1, 6.7.2, 7.8.7
+#[test]
+fn descriptions_given_to_core_fields() {
+    let used = |of: &str, at: &str| format!("this is for `core::fields::{of}`, which is used here ({at})");
+    let not_whole = |what: &str| format!("panic: {what} (whole(info, @typeinfo(T)))");
+    let hides = not_whole("the description leaves out fields; pass one from where they are visible");
+    each(
+        "
+            use core::fields;
+            mod m { pub struct Shut { a: *own i32, pub b: i32 } }
+            struct No { a: i32 }
+            struct S { a: No, b: i32 }
+            struct P { a: i32, b: i32 }
+            struct Q { a: i32, b: i32 }
+            union U { a: i32, b: i32 }
+            raw union R { a: i32, b: f32 }
+            const P_INFO: StructInfo = @typeinfo(P).struct_type!;
+            fn with(fields: &'static [Field]): TypeInfo { mut s := P_INFO; s.fields = fields; .{ struct_type: s } }
+            const TWICE: [Field; 2] = [P_INFO.fields[0], P_INFO.fields[0]];
+            fn renamed(): Field { mut f := P_INFO.fields[1]; f.name = \"a\"; f }
+            const RENAMED: [Field; 2] = [P_INFO.fields[0], renamed()];
+            fn copy(x: &P, comptime info: TypeInfo): P { fields::clone(x, info) }
+        ",
+        &[
+            ("fn f(x: &P): P { copy(x, @typeinfo(P)) }", &[]),
+            (
+                "fn f(x: &m::Shut): bool { fields::eq(x, x, @typeinfo(m::Shut)) }",
+                &[
+                    &hides,
+                    &used("eq(Shut, <TypeInfo>)", "fields::eq(x, x, @typeinfo(m::Shut))"),
+                ],
+            ),
+            (
+                "fn f(x: &P): P { fields::clone(x, with(&P_INFO.fields[1..])) }",
+                &[
+                    &hides,
+                    &used("clone(P, <TypeInfo>)", "fields::clone(x, with(&P_INFO.fields[1..]))"),
+                ],
+            ),
+            (
+                "fn f(x: &P): P { fields::clone(x, with(&TWICE)) }",
+                &[
+                    &not_whole("the description does not have each field once, in order"),
+                    &used("clone(P, <TypeInfo>)", "fields::clone(x, with(&TWICE))"),
+                ],
+            ),
+            // One of no type has no place, and may name any field.
+            (
+                "const MADE: [Field; 2] = [Field::def(\"b\", i32), P_INFO.fields[1]]; \
+                 fn f(x: &P): P { fields::clone(x, with(&MADE)) }",
+                &[
+                    &not_whole("the description does not have each field once, in order"),
+                    &used("clone(P, <TypeInfo>)", "fields::clone(x, with(&MADE))"),
+                ],
+            ),
+            (
+                "fn f(x: &P): bool { fields::eq(x, x, @typeinfo(Q)) }",
+                &[
+                    "the `Field` `a` belongs to `Q`, and not to `P` (f)",
+                    "here `f` is the `Field` `a` (f)",
+                    "the `Field` `a` belongs to `Q`, and not to `P` (f)",
+                    "here `f` is the `Field` `a` (f)",
+                    &used("eq(P, <TypeInfo>)", "fields::eq(x, x, @typeinfo(Q))"),
+                ],
+            ),
+            (
+                "fn f(x: &P): bool { fields::eq(x, x, with(&RENAMED)) }",
+                &[
+                    "this `Field` was changed after it was taken from a description of `P` (f)",
+                    "here `f` is the `Field` `a` (f)",
+                    "this `Field` was changed after it was taken from a description of `P` (f)",
+                    "here `f` is the `Field` `a` (f)",
+                    &used("eq(P, <TypeInfo>)", "fields::eq(x, x, with(&RENAMED))"),
+                ],
+            ),
+            (
+                "fn f(x: &P): P { fields::clone(x, @typeinfo(U)) }",
+                &[
+                    &not_whole("this describes another type"),
+                    &used("clone(P, <TypeInfo>)", "fields::clone(x, @typeinfo(U))"),
+                ],
+            ),
+            (
+                "fn f(x: &R): bool { fields::eq(x, x, @typeinfo(R)) }",
+                &[
+                    "nothing tells which variant a raw union holds (@error(RAW))",
+                    &used("eq(R, <TypeInfo>)", "fields::eq(x, x, @typeinfo(R))"),
+                ],
+            ),
+            (
+                "fn f(x: &i32): bool { fields::eq(x, x, @typeinfo(i32)) }",
+                &[
+                    "only a struct and a union have fields (@error(OTHER))",
+                    &used("eq(i32, <TypeInfo>)", "fields::eq(x, x, @typeinfo(i32))"),
+                ],
+            ),
+            (
+                "fn f(x: &S): bool { fields::eq(x, x, @typeinfo(S)) }",
+                &[
+                    "there is no `!=` for `No` and `No` (@field(a, f) != @field(b, f))",
+                    "here `f` is the `Field` `a` (@field(a, f) != @field(b, f))",
+                    &used("eq(S, <TypeInfo>)", "fields::eq(x, x, @typeinfo(S))"),
+                ],
+            ),
+        ],
+    );
+}
+
+// rule: 5.4.5, 5.5.1, 5.5.2, 5.5.3, 7.5.7, 7.6.9, 7.6.10, 7.6.11, 10.15.10
+#[test]
+fn calls_in_types() {
+    let needs_call = "depends on the parameters of the declaration it is in, so here it has to be a call of a function";
+    each(
+        "fn pack<T: type(Sized)>(x: &T): [u8; @sizeof(T)] { [7 ** @sizeof(T)] } \
+         trait A { const N: usize; } trait B { const N: usize; } fn div(x: usize): usize { 10 / x } \
+         fn Id(T: type(Sized)): type(Sized) { T } fn Any(T: type): type { T }",
+        &[
+            ("fn f(): [u8; 8] { pack(&1i64) }", &[]),
+            (
+                "fn f() { a: [u8; 4] = pack(&1i64); }",
+                &["expected `[u8; 4]`, and this is `[u8; 8]` (pack(&1i64))"],
+            ),
+            // Two calls are the same when their functions and arguments are.
+            ("fn f<U: type(Sized)>(x: &U): [u8; @sizeof(U)] { pack(x) }", &[]),
+            (
+                "fn f<U: type(Sized)>(x: &U): [u8; @sizeof(?U)] { pack(x) }",
+                &["expected `[u8; @sizeof(?U)]`, and this is `[u8; @sizeof(U)]` (pack(x))"],
+            ),
+            (
+                "fn f<T: type(Sized)>(): [u8; @sizeof(T)] { [7 ** 4] }",
+                &["expected `[u8; @sizeof(T)]`, and this is `[u8; 4]` ([7 ** 4])"],
+            ),
+            // So the constants of two traits differ, whatever their names are.
+            (
+                "fn a<T: type(A)>(): [u8; T::N] { [0 ** T::N] } fn b<T: type(B)>(): [u8; T::N] { [0 ** T::N] } \
+                 fn f<T: type(A, B)>() { mut x := a<T>(); x = b<T>(); }",
+                &["expected `[u8; T::N]`, and this is `[u8; T::N]` (b<T>())"],
+            ),
+            // What a function computes says nothing but what its bound does.
+            (
+                "fn f<T: type(Sized)>(x: Id(T)): T { x }",
+                &["expected `T`, and this is `Id(T)` (x)"],
+            ),
+            ("fn f<T: type(Sized)>(x: Id(T)): Id(T) { y := x; y }", &[]),
+            (
+                "fn f<T: type(Sized)>(x: Id(T)) { y := x; z := x; }",
+                &["`x` was moved on line 2 (x)"],
+            ),
+            (
+                "fn f<T: type(Sized)>(x: Any(T)) {}",
+                &[
+                    "a value of `Any(T)` is held here, and it may have no fixed size; ask for one with `type(Sized)` (x)",
+                ],
+            ),
+            (
+                "fn f(x: Any(str)) {}",
+                &["`str` has no fixed size, so it can only be behind a reference or a raw pointer (Any(str))"],
+            ),
+            (
+                "fn g<T: type(Sized)>(x: Id(T)) {} fn f() { g(5); }",
+                &["cannot infer a type here; write it (g(5))"],
+            ),
+            // Its bound holds for each type that it gives.
+            (
+                "fn C(T: type(Sized)): type(Copy) { T }",
+                &["`T` does not implement `Copy` (T)"],
+            ),
+            (
+                "fn C(b: bool): type(Copy) { t: type = if b { *own i32 } else { i32 }; t } fn f(x: C(false), y: C(true)) {}",
+                &[
+                    "`*own i32` does not implement `Copy`, which `C(true)` is declared with (C)",
+                    "this needs `C(true)` (C(true))",
+                ],
+            ),
+            // One with nothing to be known is any code, and another has to be a call.
+            (
+                "struct P { a: i32 } struct S { x: @typeinfo(P).struct_type!.fields[0].ty, y: [u8; [1, 2].len()] }",
+                &[],
+            ),
+            (
+                "struct S(T: type(Reflect)) { a: [u8; @typeinfo(T).struct_type!.fields.len()] }",
+                &[&format!(
+                    "`@typeinfo(T).struct_type!.fields.len()` {needs_call} (@typeinfo(T).struct_type!.fields.len())"
+                )],
+            ),
+            (
+                "fn f(n: usize, x: [u8; n]) {}",
+                &["`n` is not a value known at compile time (n)"],
+            ),
+            // An error is told where it is, and then where that is asked for.
+            (
+                "struct S(N: usize) { a: [u8; div(N)] } fn f(x: S(0)) {}",
+                &[
+                    "division by zero, while computing `div(0)` (10 / x)",
+                    "this is computed here (f)",
+                ],
+            ),
+            (
+                "struct S { a: [u8; div(0)] }",
+                &[
+                    "division by zero, while computing `div(0)` (10 / x)",
+                    "this is computed here (div(0))",
+                ],
+            ),
+            ("struct S { a: [u8; @sizeof(S)] }", &["`S` depends on itself (S)"]),
+            (
+                "fn G(n: usize): type { G(n + 1) } fn f(x: G(3)) {}",
+                &[
+                    "this takes more than 512 calls inside one another, while computing `G(3)` (G(n + 1))",
+                    "this is computed here (G(3))",
+                ],
+            ),
+            // An impl is for a type that its head tells.
+            (
+                "trait Tr {} impl<T: type(Sized)> Tr for Id(T) {}",
+                &[
+                    "an impl is for a type constructor applied to different parameters of the impl, and `Id(T)` is not that (Id(T))",
+                ],
             ),
         ],
     );

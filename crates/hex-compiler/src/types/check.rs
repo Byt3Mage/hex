@@ -36,6 +36,7 @@ pub(crate) fn check(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
             let signature = check.db.signature(def);
             check.notes(&signature.notes);
             check.foreign_fn(&signature);
+            check.type_fn(&signature);
         }
         DefKind::Struct | DefKind::Union => {
             let fields = check.db.fields(def);
@@ -132,6 +133,13 @@ impl Check<'_> {
             Written::Args { def, args } => {
                 self.args(span, def, args, &Subst::of(def, args));
                 if matches!(self.db.def(def).kind, DefKind::Struct | DefKind::Union) {
+                    // What its fields need is computed for this place.
+                    let fields: Vec<TyId> = self.db.fields(def).fields.iter().map(|field| field.ty).collect();
+                    for ty in fields {
+                        if self.db.types.has_calls(Arg::Ty(ty)) {
+                            Subst::of(def, args).ty(self.db, self.env(), ty);
+                        }
+                    }
                     let ty = self.db.types.intern(TyKind::Named { def, args });
                     self.sized(span, ty);
                     let ty = self.db.types.erase(ty);
@@ -316,6 +324,19 @@ impl Check<'_> {
         if !matches!(name, "C" | "<missing>") {
             let abi_name = name.to_string();
             self.error(abi.span, TypeErrorKind::UnknownAbi { abi: abi_name });
+        }
+    }
+
+    /// What a function says of the types that it gives holds without their origins, which
+    /// are those of its arguments (spec 7.6.10, 10.15.11).
+    fn type_fn(&mut self, signature: &Signature) {
+        let TyKind::Type(bounds) = self.db.types.kind(signature.ret) else { return };
+        if bounds.outlives.is_empty() {
+            return;
+        }
+        let Some((parsed, ItemKind::Fn(decl))) = self.db.decl(self.def) else { return };
+        if let Some(ret) = decl.ret {
+            self.error(parsed.ast[ret].span, TypeErrorKind::ComputedOutlives);
         }
     }
 

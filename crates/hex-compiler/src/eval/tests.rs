@@ -800,3 +800,32 @@ fn types_that_the_target_decides() {
         }
     }
 }
+
+/// Arguments that hold the same are one, wherever each was computed.
+// rule: 7.6.5
+#[test]
+fn arguments_that_are_the_same() {
+    let count = |calls: &str| {
+        let mut p = file(&format!(
+            "struct P {{ x: f64, s: &'static str }} union U {{ a: i32, b: i32, c }}
+             fn text(): &'static str {{ \"none\" }} const TWO: &'static [i32] = &[1, 2];
+             fn f<T>(comptime x: T) {{}}
+             pub fn main() {{ {calls} }}"
+        ));
+        let app = p.app;
+        let errors = p.errors(app);
+        assert!(errors.is_empty(), "{calls}\n{}", errors.join("\n"));
+        p.db.eval.arguments.len()
+    };
+    for (calls, expected) in [
+        ("f(P { x: 1.5, s: \"none\" }); f(P { x: 0.5 + 1.0, s: text() });", 1),
+        ("f(P { x: 1.5, s: \"none\" }); f(P { x: 1.5, s: \"nine\" });", 2),
+        ("f(P { x: 0.0, s: \"\" }); f(P { x: -0.0, s: \"\" });", 2),
+        ("f(U { a: 1 }); f(U { a: 2 - 1 }); f(U { b: 1 }); f(U::c); f(U::c);", 3),
+        ("f(TWO); f(comptime &TWO[..]); f(comptime &TWO[1..]);", 2),
+        ("f(@typeinfo(P)); f(@typeinfo(P)); f(@typeinfo(U));", 2),
+        ("f(1.5f32); f(1.5f64);", 2),
+    ] {
+        assert_eq!(count(calls), expected, "{calls}");
+    }
+}
