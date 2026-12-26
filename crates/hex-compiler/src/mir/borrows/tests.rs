@@ -668,6 +668,107 @@ fn no_place_takes_a_function_that_borrows_another_parameter() {
 }
 
 /// The programs of a file of cases, each after a line `### ` and what it is.
+// rule: 10.16.2, 10.16.3
+#[test]
+fn what_makes_a_parameter_plain() {
+    let with = "
+        trait Sink(X: type) { fn put(u: &mut Self, x: X); }
+        impl<X> Sink(X) for i32 { fn put(u: &mut Self, x: X) {} }
+        trait Has { const In: type; }
+        impl Has for i32 { const In: type = i32; }
+        trait Of(X: type) {}
+        impl<X, T: type(Sized)> Of(X) for *T {}
+        struct Pair(T: type) { a: T, b: T }
+        struct Node(T: type(Sized)) { v: T, next: ?*own Node(T) }
+        struct Slot(T: type(Sized)) { c: UnsafeCell(T) }
+        struct Fun { f: fn(i32) }
+        union Either(T: type) { a: T, b }
+        fn P(T: type): type { T }
+        extern struct File;
+        struct Show('x) { n: ?&'x i32 }
+        impl<'x> Has for Show('x) { const In: type = &'x i32; }
+    ";
+    // The parameters of `W`, its `where`, its fields, and arguments for the parameters.
+    let plain = [
+        ("T: type(Sized)", "", "t: *T, len: usize, cap: usize", "&'o i32"),
+        ("T: type", "", "t: ?T", "&'o i32"),
+        ("T: type(Copy, Send, Sync)", "", "t: ?T", "&'o i32"),
+        (
+            "T: type(Sized)",
+            "",
+            "t: ?*own Node(T), u: ?Pair(T), v: ?Slot(T), w: ?Either(T)",
+            "&'o i32",
+        ),
+        (
+            "T: type(Sized)",
+            "",
+            "t: struct { ?T, bool }, u: [char; 3], v: simd(f32, 4), w: ?&'static str",
+            "&'o i32",
+        ),
+        ("T: type, A: type(Has)", "", "t: ?T, a: ?A", "&'o i32, i32"),
+        ("T: type, N: usize", "", "t: ?T, a: [i32; N]", "&'o i32, 3"),
+    ];
+    let not_plain = [
+        // A bound of its own, or of another parameter
+        ("T: type(Eq)", "", "t: ?T", "&'o i32"),
+        ("T: type(Reflect)", "", "t: ?T", "&'o i32"),
+        ("T: type, U: type(Sink(T))", "", "t: ?T, u: ?U", "&'o i32, i32"),
+        ("T: type, F: type(fn(&T))", "", "t: ?T, f: ?F", "&'o i32, fn(&&'o i32)"),
+        ("T: type(Sized), U: type(Of(Self))", "", "t: *T, u: ?U", "&'o i32, *i32"),
+        // A `where`
+        (
+            "T: type, U: type(Has)",
+            "where U::In == T",
+            "t: ?T, u: ?U",
+            "&'o i32, Show('o)",
+        ),
+        // Code in a field, wherever it is
+        ("T: type", "", "t: ?T, f: ?fn(&T)", "&'o i32"),
+        ("T: type", "", "t: ?T, f: ?fn(i32)", "&'o i32"),
+        ("T: type", "", "t: ?T, f: ?Fun", "&'o i32"),
+        ("T: type", "", "t: ?T, f: [*Fun; 2]", "&'o i32"),
+        ("T: type", "", "t: ?T, f: ?*own any(Has(In = i32))", "&'o i32"),
+        // What is not known, or not data of this language
+        ("T: type, U: type(Has)", "", "t: ?T, u: ?*U::In", "&'o i32, i32"),
+        ("T: type", "", "t: ?T, f: *File", "&'o i32"),
+    ];
+    let mut wrong = String::new();
+    let cases = plain
+        .iter()
+        .map(|case| (case, true))
+        .chain(not_plain.iter().map(|case| (case, false)));
+    for (&(params, facts, fields, args), is_plain) in cases {
+        // `n` ends before `w`, whose `drop` then has a borrow that is dead.
+        let names: Vec<&str> = params
+            .split(", ")
+            .filter_map(|param| Some(param.split_once(": ")?.0))
+            .collect();
+        let own = names.join(", ");
+        let text = format!(
+            "{with}\nstruct W({params}) {facts} {{ {fields} }}\n\
+             impl<{params}> Drop for W({own}) {facts} {{ fn drop(w: &mut Self) {{}} }}\n\
+             fn mk<'o>(x: &'o i32): W({args}) {{ loop {{}} }}\n\
+             fn f() {{ mut w: ?W({}) = .none; n := 1; w = mk(&n); }}",
+            args.replace("('o)", "").replace("'o ", "")
+        );
+        let mut p = file(&text);
+        let found = p.errors(p.app);
+        let is_right = match is_plain {
+            true => found.is_empty(),
+            false => found
+                .iter()
+                .any(|error| error.contains("`n` does not live long enough")),
+        };
+        if !is_right {
+            wrong.push_str(&format!(
+                "struct W({params}) {facts} {{ {fields} }}\n    {}\n",
+                found.join("\n    ")
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
 fn cases(texts: &str) -> impl Iterator<Item = (&str, &str)> {
     texts
         .split("### ")

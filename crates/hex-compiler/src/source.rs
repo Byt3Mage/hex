@@ -2,7 +2,10 @@
 //! compiler has loaded, each under a `FileId`, and reads through a
 //! `FileSystem` so tests can supply files from memory.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::OnceCell,
+    path::{Path, PathBuf},
+};
 
 use hex_syntax::fx::HashMap;
 
@@ -104,14 +107,18 @@ pub struct SourceFile {
     pub text: String,
     /// True when the file could not be read and `text` is empty.
     pub missing: bool,
+    /// The offset after each line break, found when a line is first asked for.
+    breaks: OnceCell<Vec<u32>>,
 }
 
 impl SourceFile {
-    /// The line that the byte `offset` is on, counted from 1. It reads the text
-    /// up to there, so it is for messages.
+    /// The line that the byte `offset` is on, counted from 1.
     pub fn line(&self, offset: u32) -> u32 {
-        let before = &self.text.as_bytes()[..(offset as usize)];
-        (before.iter().filter(|&&byte| byte == b'\n').count() as u32) + 1
+        let breaks = self.breaks.get_or_init(|| {
+            let breaks = self.text.bytes().enumerate().filter(|&(_, byte)| byte == b'\n');
+            breaks.map(|(at, _)| (at as u32) + 1).collect()
+        });
+        (breaks.partition_point(|&at| at <= offset) as u32) + 1
     }
 }
 
@@ -125,7 +132,12 @@ pub struct SourceMap {
 impl SourceMap {
     fn insert(&mut self, path: &Path, text: String, missing: bool) -> FileId {
         let id = FileId(self.files.len() as u32);
-        self.files.push(SourceFile { path: path.to_path_buf(), text, missing });
+        self.files.push(SourceFile {
+            path: path.to_path_buf(),
+            text,
+            missing,
+            breaks: OnceCell::new(),
+        });
         self.by_path.insert(path.to_path_buf(), id);
         id
     }

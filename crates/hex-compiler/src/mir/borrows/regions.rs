@@ -7,6 +7,7 @@
 
 use hex_syntax::{fx::HashMap, list::List};
 
+use super::plain;
 use crate::{
     db::Db,
     mir::{LocalId, Step},
@@ -15,9 +16,9 @@ use crate::{
         carried, implied,
         items::{Fact, ParamKind},
         kinds,
-        subst::{Subst, mentions},
+        subst::Subst,
         traits::{self, Env},
-        ty::{Arg, Bounds, ClosureId, Field, Fold, GenericId, Origin, OriginPart, TyId, TyKind, Types, fold_kind},
+        ty::{Arg, Bounds, ClosureId, Field, Fold, Origin, OriginPart, TyId, TyKind, Types, fold_kind},
         variance,
     },
 };
@@ -91,7 +92,6 @@ pub struct Regions<'a> {
     /// Whether an origin that is new is of a local or of a statement.
     pub next: Kind,
     pub scope: Scope,
-    plain: HashMap<DefId, Vec<bool>>,
 }
 
 impl<'a> Regions<'a> {
@@ -106,7 +106,6 @@ impl<'a> Regions<'a> {
             settled: HashMap::default(),
             next: Kind::Temp,
             scope: Scope::Body,
-            plain: HashMap::default(),
         };
         regions.outer(Outer::Static);
         regions
@@ -404,10 +403,10 @@ impl<'a> Regions<'a> {
         }
         seen.push(ty);
         if let TyKind::Named { def, args } = kind
-            && self.has_drop(ty)
+            && traits::has_drop(self.db, ty)
         {
-            let plain = self.plain(def);
-            for (index, is_plain) in plain.into_iter().enumerate().take(args.len()) {
+            let plain = plain::of(self.db, def);
+            for (index, &is_plain) in plain.iter().enumerate().take(args.len()) {
                 match self.db.types.at(args, index) {
                     Arg::Ty(arg) if is_plain => self.dropped(arg, seen, out),
                     Arg::Ty(arg) => self.regions_in(arg, out),
@@ -420,84 +419,6 @@ impl<'a> Regions<'a> {
             let part = self.settle(part);
             self.dropped(part, seen, out);
         }
-    }
-
-    /// Whether `ty` has a `drop` of its own.
-    pub fn has_drop(&mut self, ty: TyId) -> bool {
-        let TyKind::Named { def, .. } = self.db.types.kind(ty) else { return false };
-        let drop = self.db.core_def("Drop");
-        drop.is_some_and(|drop| traits::impl_for(self.db, drop, def).is_some())
-    }
-
-    /// Whether each parameter of the type `def` is one that code which has a
-    /// value of it can only move, store, and drop (spec 10.16.3).
-    fn plain(&mut self, def: DefId) -> Vec<bool> {
-        if let Some(plain) = self.plain.get(&def) {
-            return plain.clone();
-        }
-        let generics = self.db.generics(def);
-        let holds_code = self.holds_code(def, &mut Vec::new());
-        let mut plain = Vec::with_capacity(generics.params.len());
-        for (index, param) in generics.params.iter().enumerate() {
-            let ParamKind::Type(bounds) = param.kind else {
-                plain.push(false);
-                continue;
-            };
-            let traits = self.db.types.list(bounds.traits).to_vec();
-            let is_dull = |db: &Db, id| {
-                let def = db.types.trait_ref(id).def;
-                matches!(db.core_name(def), Some("Sized" | "Copy" | "Send" | "Sync" | "Bits"))
-            };
-            let is_own = |param: GenericId| (param.owner == def) && (param.index as usize == index);
-            let is_named_in = |db: &Db, arg: Arg| mentions(&db.types, arg, &is_own);
-            let is_named = |db: &Db, bounds: Bounds| {
-                db.types.list(bounds.traits).iter().any(|&id| {
-                    let trait_ref = db.types.trait_ref(id);
-                    let args = db.types.list(trait_ref.args).iter().copied();
-                    let fixed = db.types.list(trait_ref.fixed).iter().map(|&(_, arg)| arg);
-                    args.chain(fixed).any(|arg| is_named_in(db, arg))
-                })
-            };
-            let in_bounds = generics.params.iter().any(|other| match other.kind {
-                ParamKind::Type(bounds) => is_named(self.db, bounds),
-                _ => false,
-            });
-            let in_facts = generics.facts.iter().any(|fact| match *fact {
-                Fact::Bound { assoc, bounds } => is_named_in(self.db, Arg::Ty(assoc)) || is_named(self.db, bounds),
-                Fact::Equal { assoc, to } => [assoc, to].into_iter().any(|ty| is_named_in(self.db, Arg::Ty(ty))),
-                Fact::Outlives { .. } => false,
-            });
-            let is_elsewhere = in_bounds || in_facts;
-            plain.push(!holds_code && !is_elsewhere && traits.into_iter().all(|id| is_dull(self.db, id)));
-        }
-        self.plain.insert(def, plain.clone());
-        plain
-    }
-
-    /// Whether a value of the type `def` may hold a function value or an
-    /// `any(...)`, but for one in an argument.
-    fn holds_code(&mut self, def: DefId, seen: &mut Vec<DefId>) -> bool {
-        if seen.contains(&def) {
-            return false;
-        }
-        seen.push(def);
-        let mut left: Vec<TyId> = self.db.fields(def).fields.iter().map(|field| field.ty).collect();
-        while let Some(ty) = left.pop() {
-            let kind = self.db.types.kind(ty);
-            match kind {
-                TyKind::Fn { .. } | TyKind::Any { .. } => return true,
-                // It may be either, once it is computed.
-                TyKind::Call { .. } => return true,
-                TyKind::Named { def, .. } if self.holds_code(def, seen) => return true,
-                _ => {}
-            }
-            self.db.types.each_part(kind, &mut |part| {
-                if let Arg::Ty(part) = part {
-                    left.push(part);
-                }
-            });
-        }
-        false
     }
 
     // ---------------------------------------------------------------------

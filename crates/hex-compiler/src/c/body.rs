@@ -74,20 +74,18 @@ impl Writer<'_> {
         let Some(instance) = self.db.instance(code) else {
             return Err(self.failed("a function with an error".to_string()));
         };
-        let mut infos = Vec::with_capacity(instance.tables.tys.len());
-        for &ty in &instance.tables.tys {
-            infos.push(self.info(ty)?);
-        }
         let of = match code {
             Code::Fn(FnRef { def, .. }) | Code::Computed { of: FnRef { def, .. }, .. } => Some(def),
             Code::Closure { id, .. } => Some(self.db.closures[id.0 as usize].def),
             Code::Glue(_) => None,
         };
-        let here = Here {
-            instance,
-            infos,
-            file: of.map(|def| self.db.def(def).file),
-        };
+        let file = of.map(|def| self.db.def(def).file);
+        self.last_check(&instance, file)?;
+        let mut infos = Vec::with_capacity(instance.tables.tys.len());
+        for &ty in &instance.tables.tys {
+            infos.push(self.info(ty)?);
+        }
+        let here = Here { instance, infos, file };
         let body = here.instance.body();
         let mut head = match here.local(0).size {
             0 => "void".to_string(),

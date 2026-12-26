@@ -863,11 +863,11 @@ impl<'a> Writer<'a> {
     fn hash_number(&mut self, of: FnRef, number: Operand) {
         let u64_ty = self.intern(TyKind::Int { signed: false, bits: 64 });
         let word = self.read(Value::Convert(Convert::Number, number), u64_ty);
-        let hasher = self.param(1);
+        let hasher = self.lend(1);
         let (result, hasher_ty) = (self.result(), self.db.types.at(of.args, of.args.len() - 1));
         let Arg::Ty(hasher_ty) = hasher_ty else { return };
         if let Some(method) = self.named_method("Hasher", "write", hasher_ty) {
-            self.call(result, Callee::Fn(method), &[Operand::Copy(hasher), word]);
+            self.call(result, Callee::Fn(method), &[hasher, word]);
         }
     }
 
@@ -881,16 +881,26 @@ impl<'a> Writer<'a> {
         })
     }
 
+    /// What the `&mut` in this parameter refers to, borrowed for one call.
+    fn lend(&mut self, param: usize) -> Operand {
+        let own = self.param(param);
+        let TyKind::Ref { to, .. } = self.db.types.kind(self.ty(own)) else {
+            unreachable!("it is a `&mut`");
+        };
+        let place = self.part(own, Step::Deref, to);
+        self.borrow(true, place)
+    }
+
     fn hash_part(&mut self, of: FnRef, place: PlaceId) {
         let ty = self.ty(place);
         if self.db.types.kind(ty) == TyKind::Void {
             return;
         }
-        let (own, hasher, result) = (self.borrow(false, place), self.param(1), self.result());
+        let (own, hasher, result) = (self.borrow(false, place), self.lend(1), self.result());
         let mut args = self.db.types.list(of.args).to_vec();
         args[0] = Arg::Ty(ty);
         let method = FnRef { def: of.def, args: self.db.types.list_of(&args) };
-        self.call(result, Callee::Fn(method), &[own, Operand::Copy(hasher)]);
+        self.call(result, Callee::Fn(method), &[own, hasher]);
     }
 
     // ---------------------------------------------------------------------
@@ -943,11 +953,12 @@ impl<'a> Writer<'a> {
     /// Calls the function `name` of `core::fmt` with `given` and the formatter,
     /// and goes on where it succeeds.
     fn debug_call(&mut self, name: &str, args: List<Arg>, given: Operand) {
-        let (out, result) = (self.param(1), self.result());
+        let result = self.result();
         let Some(def) = self.db.core_path(&["fmt", name]) else {
             return self.exit(Exit::Unreachable);
         };
-        self.call(result, Callee::Fn(FnRef { def, args }), &[given, Operand::Copy(out)]);
+        let out = self.lend(1);
+        self.call(result, Callee::Fn(FnRef { def, args }), &[given, out]);
         let ty = self.ty(result);
         let (tag_ty, tags) = tags(self.db, ty);
         let tag = Operand::Copy(self.hold(Value::Tag(result), tag_ty));

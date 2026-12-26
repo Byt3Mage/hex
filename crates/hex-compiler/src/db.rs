@@ -37,7 +37,7 @@ use crate::{
     bodies::{self, tree::Body},
     diagnostics::{Diagnostic, DiagnosticKind, Reported, Severity},
     eval::Eval,
-    hooks,
+    hooks, last,
     made::AllMade,
     mir::{self, Lowered, borrows::Needs, instance::Instances, reach::Reached},
     resolve::{self, Binding, Def, DefId, DefKind, PackageId, PackageItems, Resolution, Scope, ScopeId, Vis},
@@ -129,6 +129,14 @@ pub struct Db {
     pub closures: Vec<Closure>,
     /// See `types::variance`.
     pub(crate) variances: HashMap<DefId, Rc<[bool]>>,
+    /// Which parameters of each type are plain (`borrows::plain`).
+    pub(crate) plain: HashMap<DefId, Rc<[bool]>>,
+    /// What the last check found to be right.
+    pub(crate) asked: last::Asked,
+    /// Whether a test wants every body as if the checks had found nothing, to see that the
+    /// last check stops what they would have.
+    #[cfg(test)]
+    pub(crate) is_unchecked: bool,
     pub(crate) implied: HashMap<DefId, Rc<[implied::Outlives]>>,
     pub(crate) solver: Solver,
     pub(crate) layouts: Layouts,
@@ -289,6 +297,10 @@ impl Db {
             impls_running: false,
             closures: Vec::new(),
             variances: HashMap::default(),
+            plain: HashMap::default(),
+            asked: last::Asked::default(),
+            #[cfg(test)]
+            is_unchecked: false,
             implied: HashMap::default(),
             solver: Solver::default(),
             layouts: Layouts::default(),
@@ -746,10 +758,12 @@ impl Db {
         let late = self.late.iter().enumerate();
         let late = late.filter(|(index, error)| (*index >= before) || items.files.contains(&error.file));
         all.extend(late.map(|(_, error)| error.clone()));
+        let is_right = !all.iter().any(|error| error.severity() == Severity::Error);
+        if cfg!(debug_assertions) && is_right {
+            self.assert_right();
+        }
         // Nothing without code goes by in silence.
-        if !all.iter().any(|error| error.severity() == Severity::Error)
-            && let Some(code) = self.reached.without_code()
-        {
+        if is_right && let Some(code) = self.reached.without_code() {
             let what = self.show_code(code);
             let place = self.def_of(code).map(|def| (self.def(def).file, self.def_span(def)));
             let (file, span) = place

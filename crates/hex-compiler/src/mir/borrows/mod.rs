@@ -16,6 +16,7 @@
 
 mod build;
 mod flow;
+mod plain;
 mod regions;
 #[cfg(test)]
 mod tests;
@@ -42,6 +43,7 @@ use crate::{
     types::{
         items::{ConstKind, Notes, Written},
         subst::Subst,
+        traits,
         ty::{Arg, ClosureId, OriginPart, TyId, TyKind},
     },
 };
@@ -482,7 +484,7 @@ impl Checker<'_, '_, '_> {
         // The loan is of a part of what is accessed, or of what it points at.
         for index in way.steps.len()..loan.way.steps.len() {
             let ty = loan.way.tys[index];
-            if (access == Access::Drop) && self.builder.regions.has_drop(ty) {
+            if (access == Access::Drop) && traits::has_drop(self.builder.regions.db, ty) {
                 return true;
             }
             if loan.way.steps[index] == Step::Deref {

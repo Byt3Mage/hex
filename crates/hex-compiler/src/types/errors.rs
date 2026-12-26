@@ -93,6 +93,8 @@ pub enum TypeErrorKind {
         "a field of a packed struct is an integer, a `bool`, a declared all-void union, or a packed struct, and `{ty}` is none"
     )]
     PackedField { ty: String },
+    #[error("`{ty}` has a `drop`, which borrows its value, and a field of a packed struct cannot be borrowed")]
+    PackedDrop { ty: String },
     #[error("the fields take {found} bits, and `{ty}` has {expected}")]
     PackedWidth { ty: String, expected: u32, found: u32 },
     #[error("`repr` is for a struct that is not packed, and for a union with no payloads")]

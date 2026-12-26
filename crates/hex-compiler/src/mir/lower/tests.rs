@@ -19,8 +19,7 @@ pub(crate) fn check_all(p: &mut Program, package: PackageId) {
             .flat_map(|lowered| lowered.body.iter().chain(&lowered.closures).chain(&lowered.computed))
             .collect();
         for body in all {
-            let mut wrong = verify::verify(&mut p.db, Some(def), body, &body.tables);
-            wrong.extend(verify::unset(&p.db, body));
+            let wrong = verify::verify(&mut p.db, Some(def), body, &body.tables);
             let text = p.db.show_mir(body, &body.tables);
             assert!(wrong.is_empty(), "{}\n{text}", wrong.join("\n"));
         }

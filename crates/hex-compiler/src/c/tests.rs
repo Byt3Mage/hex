@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use super::{FLAGS, Missing, write};
+use super::{FLAGS, Fault, write};
 use crate::{bodies::tests::file, library};
 
 /// What a program did: what it wrote to its output and its error stream, and its
@@ -17,7 +17,7 @@ pub(crate) struct Ran {
     pub status: Option<i32>,
 }
 
-fn written(text: &str) -> Result<String, Vec<Missing>> {
+fn written(text: &str) -> Result<String, Vec<Fault>> {
     let mut p = file(text);
     let app = p.app;
     let std = p.db.add_given("std", library::STD).expect("a new name");
@@ -36,7 +36,7 @@ fn written(text: &str) -> Result<String, Vec<Missing>> {
 /// Builds and runs the program. `None` when there is no C compiler.
 pub(crate) fn run(text: &str, more: &str) -> Option<Ran> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
-    let text = written(text).unwrap_or_else(|missing| panic!("{missing:?}"));
+    let text = written(text).unwrap_or_else(|faults| panic!("{faults:#?}"));
     let number = COUNT.fetch_add(1, Ordering::Relaxed);
     let base = std::env::temp_dir().join(format!("hex_c_{}_{number}", std::process::id()));
     let source = base.with_extension("c");

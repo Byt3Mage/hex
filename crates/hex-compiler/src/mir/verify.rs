@@ -1,10 +1,12 @@
 //! Whether a body is well formed: that each number names something, that each
 //! part of a place fits the type it is a part of, and that each statement is of
-//! one type. A body that is not comes from a mistake in the compiler, so only a
-//! build of it with debug assertions looks. What a program may do wrong is for the
-//! checkers.
+//! one type. A body that is not comes from a mistake in the compiler. What a program
+//! may do wrong is for the checkers.
+//!
+//! The last check (`last`) asks this of every instance that is built. A build of the
+//! compiler with debug assertions asks it of every body as soon as it is made.
 
-use hex_syntax::{fx::HashMap, index::Idx, list::List};
+use hex_syntax::{index::Idx, list::List};
 
 use super::{
     BinOp, Body, Callee, ConstSlot, Convert, Exit, LocalId, Operand, Part, PlaceId, Step, Stmt, Tables, UnOp, Value,
@@ -31,11 +33,30 @@ pub fn verify(db: &mut Db, env: Env, body: &Body, tables: &Tables) -> Vec<String
         env,
         body,
         tables,
-        at: String::new(),
+        at: At::Locals,
         wrong: Vec::new(),
     };
     verifier.body();
     verifier.wrong
+}
+
+/// Whether the two are one type, whatever their origins.
+pub fn is_same(db: &mut Db, env: Env, a: TyId, b: TyId) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = match env {
+        Some(_) => (db.types.erase(a), db.types.erase(b)),
+        None => (instance::known(db, a), instance::known(db, b)),
+    };
+    if a == b {
+        return true;
+    }
+    // An origin of a function type may name its parameter in one alone.
+    match (db.types.kind(a), db.types.kind(b)) {
+        (TyKind::Fn { params: a, .. }, TyKind::Fn { params: b, .. }) => a.len() == b.len(),
+        _ => db.show(a) == db.show(b),
+    }
 }
 
 struct Verifier<'a> {
@@ -43,8 +64,19 @@ struct Verifier<'a> {
     env: Env,
     body: &'a Body,
     tables: &'a Tables,
-    at: String,
+    at: At,
     wrong: Vec<String>,
+}
+
+/// Where in the body.
+#[derive(Clone, Copy)]
+enum At {
+    Locals,
+    Place(usize),
+    Block(usize),
+    /// The block, and the statement in it
+    Stmt(usize, usize),
+    Exit(usize),
 }
 
 /// A pointer: a reference, a raw pointer, or a `*own`.
@@ -54,7 +86,14 @@ struct Pointer {
 
 impl Verifier<'_> {
     fn say(&mut self, what: String) {
-        self.wrong.push(format!("{}: {what}", self.at));
+        let at = match self.at {
+            At::Locals => "locals".to_string(),
+            At::Place(index) => format!("place {index}"),
+            At::Block(block) => format!("bb{block}"),
+            At::Stmt(block, index) => format!("bb{block}[{index}]"),
+            At::Exit(block) => format!("bb{block} exit"),
+        };
+        self.wrong.push(format!("{at}: {what}"));
     }
 
     fn need(&mut self, holds: bool, what: &str) {
@@ -63,20 +102,8 @@ impl Verifier<'_> {
         }
     }
 
-    /// Whether the two are one type, whatever their origins.
     fn is_same(&mut self, a: TyId, b: TyId) -> bool {
-        let (a, b) = match self.env {
-            Some(_) => (self.db.types.erase(a), self.db.types.erase(b)),
-            None => (instance::known(self.db, a), instance::known(self.db, b)),
-        };
-        if a == b {
-            return true;
-        }
-        // An origin of a function type may name its parameter in one alone.
-        match (self.db.types.kind(a), self.db.types.kind(b)) {
-            (TyKind::Fn { params: a, .. }, TyKind::Fn { params: b, .. }) => a.len() == b.len(),
-            _ => self.db.show(a) == self.db.show(b),
-        }
+        is_same(self.db, self.env, a, b)
     }
 
     fn same(&mut self, found: TyId, expected: TyId, what: &str) {
@@ -106,7 +133,7 @@ impl Verifier<'_> {
     }
 
     fn body(&mut self) {
-        self.at = "locals".to_string();
+        self.at = At::Locals;
         self.need(
             self.body.locals.len() > self.body.params,
             "the result and the parameters have locals",
@@ -117,7 +144,7 @@ impl Verifier<'_> {
         );
         self.need(!self.body.blocks.is_empty(), "there is a first block");
         for index in 0..self.body.places.len() {
-            self.at = format!("place {index}");
+            self.at = At::Place(index);
             self.place(PlaceId::from_index(index));
         }
         let mut next = 0;
@@ -127,17 +154,17 @@ impl Verifier<'_> {
         }
         for id in self.body.block_ids() {
             let block = self.body[id];
-            self.at = format!("bb{}", id.index());
+            self.at = At::Block(id.index());
             self.need(
                 block.stmts.is_empty() || (block.stmts.range().start == next),
                 "the blocks are in order",
             );
             next += block.stmts.len();
             for (index, &stmt) in self.body[block.stmts].iter().enumerate() {
-                self.at = format!("bb{}[{index}]", id.index());
+                self.at = At::Stmt(id.index(), index);
                 self.stmt(stmt);
             }
-            self.at = format!("bb{} exit", id.index());
+            self.at = At::Exit(id.index());
             if let Exit::Switch { on, cases, .. } = block.exit {
                 let ty = self.operand(on);
                 let is_number = self.is_int(ty) || matches!(self.kind(ty), TyKind::Bool | TyKind::Char);
@@ -444,7 +471,7 @@ impl Verifier<'_> {
                 };
                 is_number(lanes.0) && is_number(lanes.1)
             }
-            (Convert::Pointer, Some(_), Some(_)) => true,
+            (Convert::Pointer, Some(own), Some(into)) => self.is_weaker(inner(self, from), inner(self, to), own, into),
             (Convert::Expose, Some(_), None) => self.is_int(to),
             (Convert::Slice, Some(own), Some(into)) => {
                 matches!(
@@ -467,6 +494,26 @@ impl Verifier<'_> {
             let (from, to) = (self.db.show(from), self.db.show(to));
             self.say(format!("`{from}` does not become `{to}` by {how:?}"));
         }
+    }
+
+    /// Whether a pointer may become the other at the same address: any becomes a raw one, a
+    /// reference to a text one to its bytes, and one to an `any(...)` one to what it is,
+    /// which was tested before.
+    fn is_weaker(&mut self, from: TyId, to: TyId, own: Pointer, into: Pointer) -> bool {
+        match (self.kind(from), self.kind(to)) {
+            (_, TyKind::Raw { .. }) => true,
+            (TyKind::Ref { mutable: from, .. }, TyKind::Ref { mutable: to, .. }) => {
+                let is_bytes = (self.kind(own.to) == TyKind::Str)
+                    && matches!(self.kind(into.to), TyKind::Slice(elem) if self.is_byte(elem));
+                let is_object = matches!(self.kind(own.to), TyKind::Any { .. });
+                (from == to) && (is_bytes || is_object || self.is_same(own.to, into.to))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_byte(&self, ty: TyId) -> bool {
+        self.kind(ty) == TyKind::Int { signed: false, bits: 8 }
     }
 
     fn build(&mut self, parts: &[TyId], to: TyId) {
@@ -508,6 +555,8 @@ impl Verifier<'_> {
                     TyKind::Fn { params, ret, .. } => (params, ret),
                     TyKind::Closure { id, args } => closures::signature(self.db, self.env, id, args),
                     TyKind::FnDef { def, args } => closures::declared(self.db, self.env, def, args),
+                    // A bound, an `any(...)`, or an impl gives the call. `last` looks at the
+                    // function that it runs.
                     _ => return,
                 };
                 let params = self.db.types.list(params).to_vec();
@@ -550,141 +599,4 @@ impl Verifier<'_> {
             self.same(arg, param, "the argument");
         }
     }
-}
-
-/// Reads and uses of a local that no way there gives a value, or after its
-/// storage ended. In a program that keeps to the rules, each is a mistake in
-/// the compiler. Moves out of a local do not count, and neither does a local that
-/// is declared with no value, which `moves` follows.
-pub fn unset(db: &Db, body: &Body) -> Vec<String> {
-    let mut wrong: Vec<String> = Vec::new();
-    // For each block, whether each local has a value on every way to its start.
-    let mut starts: HashMap<usize, Vec<bool>> = HashMap::default();
-    let mut first = vec![false; body.locals.len()];
-    for param in body.param_ids() {
-        first[param.index()] = true;
-    }
-    starts.insert(0, first);
-    let mut left = vec![0];
-    let mut is_final = false;
-    loop {
-        let index = match left.pop() {
-            Some(index) => index,
-            None if is_final => break,
-            None => {
-                is_final = true;
-                left.extend(starts.keys().copied());
-                continue;
-            }
-        };
-        let block = body.blocks[index];
-        let mut set = starts[&index].clone();
-        for &stmt in &body[block.stmts] {
-            let (reads, writes) = uses(body, stmt);
-            for place in reads {
-                if let Some(local) = root(body, place).filter(|&local| !set[local.index()] && !body[local].late)
-                    && is_final
-                {
-                    let name = body[local].name.map_or(String::new(), |name| db.text(name).to_string());
-                    wrong.push(format!("bb{index}: {name}%{} has no value", local.index()));
-                }
-            }
-            if let Some(local) = writes.and_then(|place| root(body, place)) {
-                set[local.index()] = true;
-            }
-            if let Stmt::End(local) = stmt {
-                set[local.index()] = false;
-            }
-        }
-        if let Exit::Switch { on, .. } = block.exit
-            && let Some(local) = on.place().and_then(|place| root(body, place))
-            && is_final
-            && !set[local.index()]
-        {
-            wrong.push(format!("bb{index}: %{} has no value at the exit", local.index()));
-        }
-        if (block.exit == Exit::Return) && is_final && !set[0] {
-            wrong.push(format!("bb{index}: there is no result"));
-        }
-        if is_final {
-            continue;
-        }
-        for to in block.exit.targets(&body.lists) {
-            let to = to.index();
-            match starts.get_mut(&to) {
-                None => {
-                    starts.insert(to, set.clone());
-                    left.push(to);
-                }
-                Some(own) => {
-                    let mut changed = false;
-                    for (own, &new) in own.iter_mut().zip(&set) {
-                        changed |= *own && !new;
-                        *own &= new;
-                    }
-                    if changed {
-                        left.push(to);
-                    }
-                }
-            }
-        }
-    }
-    wrong.sort();
-    wrong.dedup();
-    wrong
-}
-
-/// The local that `place` is in.
-fn root(body: &Body, place: PlaceId) -> Option<LocalId> {
-    let mut place = body[place];
-    while let Some(parent) = place.parent {
-        place = body[parent];
-    }
-    match place.step {
-        Step::Local(local) => Some(local),
-        _ => None,
-    }
-}
-
-/// The places that `stmt` reads, and the whole local that it writes.
-fn uses(body: &Body, stmt: Stmt) -> (Vec<PlaceId>, Option<PlaceId>) {
-    let mut reads: Vec<PlaceId> = Vec::new();
-    let mut operand = |operand: Operand| reads.extend(operand.place());
-    let mut writes = None;
-    match stmt {
-        Stmt::Set { to, value } => {
-            writes = Some(to);
-            match value {
-                Value::Use(a) | Value::Unary(_, a) | Value::Convert(_, a) => operand(a),
-                Value::Variant { payload: a, .. } | Value::Repeat { value: a, .. } => operand(a),
-                Value::Binary(_, a, b) => [a, b].into_iter().for_each(operand),
-                Value::Build(parts) => body[parts].iter().copied().for_each(operand),
-                Value::Borrow { place, .. } | Value::Tag(place) | Value::Len(place) | Value::TypeOf(place) => {
-                    reads.push(place);
-                }
-                Value::Address { .. } => {}
-            }
-        }
-        Stmt::Call { to, args, .. } => {
-            writes = Some(to);
-            body[args].iter().copied().for_each(operand);
-        }
-        Stmt::Bounds(place) | Stmt::Use(place) => reads.push(place),
-        Stmt::Asm(asm) => {
-            for &(_, bind) in &body[asm].binds {
-                match bind {
-                    super::AsmBind::In(value) => reads.extend(value.place()),
-                    super::AsmBind::Out { place, .. } => writes = Some(place),
-                }
-            }
-        }
-        Stmt::Drop(_) | Stmt::End(_) => {}
-    }
-    if let Some(place) = writes
-        && body[place].parent.is_some()
-    {
-        // Writing a part goes through what is above it, but for fields.
-        writes = None;
-    }
-    (reads, writes)
 }

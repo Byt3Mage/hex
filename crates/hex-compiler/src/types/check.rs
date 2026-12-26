@@ -450,6 +450,12 @@ impl Check<'_> {
     fn packed(&mut self, fields: &Fields, backing: TyId) {
         let mut found = 0;
         for field in &fields.fields {
+            // A `drop` borrows its value, and a field has no place to borrow.
+            if traits::has_drop(self.db, field.ty) {
+                let ty = self.db.show(field.ty);
+                self.error(field.span, TypeErrorKind::PackedDrop { ty });
+                return;
+            }
             match kinds::packed_width(self.db, field.ty) {
                 Some(width) => found += width,
                 None if self.db.types.has_error(Arg::Ty(field.ty)) => return,

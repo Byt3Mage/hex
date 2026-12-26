@@ -458,8 +458,8 @@ A type's arguments are part of its identity, so each must have one canonical for
 
 - [5.6.1] A value of type `type` exists only at compile time. Such values may appear only in comptime positions: the bodies of functions that return `type`, the values of constants (which are computed at compile time, section 7.6, so a constant written without a type may be a type or a constraint), comptime arguments and other compile-time code (section 7). Anywhere else a type value is an error.
 - [5.6.2] `type(Trait, …)` is itself a type: the type of the types that implement every listed trait. A parameter, constant or function result of that type holds such a type, and a constant whose value is one is a trait alias: `const Num = type(Add, Sub, Mul);`, used as `T: Num`.
-- [5.6.3] **Comptime-only types.** A type is comptime-only when it is `type`, a constraint `type(…)` or `module`, or a struct, union, tuple, array, slice, optional or reference type with a comptime-only part, or a function type with a comptime-only parameter or result; a named type counts by its fields. `TypeInfo` and every reflection struct that holds a type are comptime-only.
-- [5.6.4] A value of a comptime-only type exists only at compile time, as 5.6.1 says of type values. Run-time code may read a part of a compile-time value whose type is not comptime-only, such as `f.name` of a `comptime for` item `f`; the part is then read as a constant. No local, parameter, result, field or temporary of run-time code has a comptime-only type.
+- [5.6.3] **Comptime-only types.** A type is comptime-only when it is `type`, a constraint `type(…)` or `module`, or a struct, union, tuple, array, slice, optional, reference, or pointer type with a comptime-only part, or a function type with a comptime-only parameter or result; a named type counts by its fields. `TypeInfo` and every reflection struct that holds a type are comptime-only.
+- [5.6.4] A value of a comptime-only type exists only at compile time, as 5.6.1 says of type values. Run-time code may read a part of a compile-time value whose type is not comptime-only, such as `f.name` of a `comptime for` item `f`; the part is then read as a constant. No static, and no local, parameter, result, field, or temporary of run-time code, has a comptime-only type.
 - [5.6.5] A call of a function with a parameter not marked `comptime`, or a result, of comptime-only type is evaluated at compile time wherever it is written, and every argument must be a compile-time value. Such a function runs only at compile time: its body may hold type values, and it is never exported or compiled for run time. A `comptime` parameter of comptime-only type is an ordinary compile-time parameter (7.6.5).
 - [5.6.6] **Module values.** A path that names a module, such as `game::systems`, `package` or `super`, is a value of type `module`, which exists only at compile time (5.6.3). Two module values are equal when they name the same module.
 - [5.6.7] **Constraint types are sets.** A constraint type `type(K…)` is the set of its traits, with every supertrait they require added (6.1.4). Order, repetition, and supertraits written out make no difference, so `type(Add, Eq) == type(Eq, Add)` and `type(Ord) == type(Ord, Eq)`, and `type()` is `type`. A constraint constant listed inside `type(…)` contributes its traits (7.6.8).
@@ -494,8 +494,8 @@ struct(u32) Control {
 ```
 
 - [5.8.1] **Declaration.** `struct(B) Name { fields }`, where `B` is an unsigned integer type, declares a packed struct. Its fields are bit fields laid out from the least significant bit of a `B` in declaration order, and it has the size, alignment, and ABI of `B`. That is its whole layout, so it takes no `#[repr(…)]`.
-- [5.8.2] **Fields.** A field may be an integer of any width (5.1.11), `bool` as one bit, a named all-void union, which takes its tag type’s width, or another packed struct, which takes its backing type’s width. The widths must add up to exactly the width of `B`. A field named `_` is an error: bits a program does not use are named fields like any other, such as reserved0 above, and a literal gives them a value (9.9.1).
-- [5.8.3] **Access.** Reading a field extracts its bits; writing one changes only its bits, by reading and writing the whole value. A field is not a place of its own: `&r.mode`, `&mut r.mode`, and `@raw(r.mode)` are errors. The struct as a whole is an ordinary value that can be borrowed, compared when it implements `Eq`, and passed anywhere.
+- [5.8.2] **Fields.** A field may be an integer of any width (5.1.11), `bool` as one bit, a named all-void union, which takes its tag type’s width, or another packed struct, which takes its backing type’s width. Its type has no `Drop` impl, since a `drop` borrows its value and a field cannot be borrowed (5.8.3). The widths must add up to exactly the width of `B`. A field named `_` is an error: bits a program does not use are named fields like any other, such as reserved0 above, and a literal gives them a value (9.9.1).
+- [5.8.3] **Access.** Reading a field extracts its bits; writing one changes only its bits, by reading and writing the whole value. A field is not a place of its own: `&r.mode`, `&mut r.mode`, and `@raw(r.mode)` are errors, and so is a pattern that would bind one by reference. Where the compiler borrows it, as for `r.mode == .fast`, a `&Self` call, or the guard of a `match`, it borrows a copy. The struct as a whole is an ordinary value that can be borrowed, compared when it implements `Eq`, and passed anywhere.
 - [5.8.4] **Kind.** A packed struct may implement `Copy` (6.3.2). It cannot implement `Drop`.
 - [5.8.5] **`Bits`.** A packed struct may implement `Bits` (10.17.9) when every pattern of each field’s bits is a valid value of the field: an integer, a `bool`, which is one bit here, an open union (5.3.8), an all-void union with a variant for every value of its tag, or a packed struct that is `Bits`. `@bitcast` between it and `B` is then safe (10.17.15); otherwise it requires `unsafe`, as for any type that is not `Bits`.
 - [5.8.6] **Device registers.** `read_volatile` and `write_volatile` (10.21.6) on a packed struct read or write the whole backing integer once, so a register’s fields are updated by reading the value, changing fields, and writing it back.
@@ -752,7 +752,7 @@ fn mul<R: usize, K: usize, C: usize>(a: &Matrix(R, K), b: &Matrix(K, C)): Matrix
 | [7.7.25] `@construct(T, fields, values)` | A new `T` built from the tuple `values`, matched in order to the `Field`s in the compile-time `fields` (7.8.18). |
 | [7.7.26] `@leak(x)` | Ends `x` without running anything for it or anything inside it (10.6.1). |
 | [7.7.27] `@raw(p)`, `@raw_mut(p)` | Special. A `*T` or `*mut T` to the place p, made without creating a reference (10.21.5). |
-| [7.7.28] `@bitcast(T, x)` | The bytes of x as a T of the same size; requires unsafe unless both types are Bits (10.17.15). |
+| [7.7.28] `@bitcast(T, x)` | The bytes of x as a T, which must have the same size; requires unsafe unless both types are Bits (10.17.15). |
 | [7.7.29] `@ptr_from_addr(a)` | A `?*T` for the address `a`, with the provenance of an exposed allocation, `.none` for 0 (10.21.9). |
 | [7.7.30] `@unreachable()`, `@assume(c)` | Unsafe. Reaching @unreachable, or @assume with c false, is undefined behaviour (10.21.14). |
 | [7.7.32] `@tagoffset(T)` | Special. The byte offset of the tag of the tagged union T, as usize. Access follows 7.8.7. |
@@ -1126,6 +1126,21 @@ g := |a: i32, b: i32|: i32 { a + b };
 [10.1.1] **Scope.** This chapter defines ownership, copying and moving, dropping, `defer` and `errdefer`, references and origins, the borrow checker, unions, static data, interior mutability, allocation, unsafe code and the abstract machine, foreign functions, traps, threads, and how all of it runs at compile time.
 
 [10.1.2] **The safety guarantee.** A program whose code contains no `unsafe` block, and which calls only sound libraries, has no undefined behaviour. In particular it has no use after free, no double free, no dangling reference, no data race, no read of uninitialized memory, and no invalid value. Leaking memory or a resource is possible and is not undefined behaviour (10.6.1).
+
+[10.1.8] **The ten rules.** The guarantee rests on these. Every other rule about safety in this document follows from them, and one that does not is a mistake in it.
+
+1. **One owner.** Every value has one owner. Using a value moves it, unless its type is `Copy` (10.3.1, 10.4.1).
+2. **A read finds a value.** A place is read only when it is there and holds a valid value of its type (10.2.4, 10.21.10). What can only be told while the program runs, such as whether an index is in bounds, is tested then, and a failed test traps.
+3. **Loans.** A borrow is a loan on a place. While a `&` is in use, nobody writes that place. While a `&mut` is in use, nobody else touches it (10.11.6).
+4. **A value carries its loans.** Every loan that went into a value is in it, wherever it goes (10.11.3).
+5. **A drop uses them.** Dropping a value counts as using every loan in it, but for those in a plain parameter, which nothing can look at (10.16.3).
+6. **Signatures.** A function is known only by its signature. Its body and its callers are both checked against that (10.1.6).
+7. **Bounds.** Generic code knows only what its bounds say, and every bound is checked at every use (7.2.1, 10.9.6). A type implements a trait in one way at most (6.2.4).
+8. **Compile time first.** Compile-time code runs first, and what it leaves is checked like any other code. It never sees an origin (10.15.12).
+9. **Threads.** What another thread can reach is `Send` or `Sync` (10.24.1).
+10. **`unsafe`.** Only `unsafe` can do what these rules cannot check (10.21.2).
+
+[10.1.9] **Nothing else needs a rule.** The rest of the language says what simpler code it stands for, and that code is checked. A closure is a struct of its captures and a function (10.14.8), an optional is a union (10.17.2), a pattern is tests and reads of parts, a `for` is a loop that calls `next` (9.11.5), and a deferred statement is written out at each exit (10.7.9). So a new feature is safe when what it stands for is, and one that needs a safety rule of its own has to change these ten first.
 
 [10.1.4] **Unsafe code.** Code inside `unsafe` may break the guarantee only by violating a rule of section 10.21. Upholding those rules is the responsibility of whoever writes the `unsafe` block.
 
@@ -1783,6 +1798,13 @@ s.spawn({
 
 Origins exist only for the borrow checker: comptime code and reflection never see them, and inside a generic body every origin that arrives through a type argument is opaque.
 
+[10.15.12] **Compile-time code runs first.** A body is taken in two steps. First, its compile-time code runs, with the parameters that it depends on filled in (7.2.5), and leaves a body with none in it. Then that body is checked by the rules of this chapter, as if it had been written so, and only what was checked ever runs. So compile-time code cannot make a program unsafe, and all that has to hold for that is this:
+
+- What is left is checked whole, and not only the parts that were decided (10.15.4).
+- It is checked against the signature that callers see, `some(…)` included, since callers know nothing else (10.1.6).
+- A parameter that is not filled in changes nothing in what is left. Code that depends on what a type parameter is has it filled in, and needs `Reflect` for it (7.2.7).
+- What the first step hands to the second is a value that a constant could hold. It has no pointer into memory that ends with the step (10.15.9), and shares nothing that is not `Sync` (10.18.8).
+
 [10.15.1] **Erasure.** Origins are erased before comptime evaluation and code generation:
 
 - `@typeinfo` does not show origins;
@@ -1805,13 +1827,13 @@ An origin in a function type that names one of that type’s own parameters is n
 
 [10.15.9] **Comptime memory.** The heap blocks made while computing a compile-time value end when it is finished, as a function’s locals end when it returns. So a value that then still holds a pointer into one is an error. The interpreter finds such a pointer by its provenance (10.21.9), whatever type holds it: a `List` that has allocated holds one, and an empty `List` does not. `ptr::make_static` keeps a block (10.18.7).
 
-[10.15.10] **A computed type decides nothing.** A computed type is the result of a type function (section 5.5). It may be used wherever a type is, but it never picks an impl for generic code, guides inference, or proves anything about a borrow. In a generic body it is opaque except for its declared bound, and everything else about it is checked once its arguments are known. Without computed types, what remains is a complete type system, and every feature that adds to them must keep it so.
+[10.15.10] **A computed type decides nothing.** A computed type is the result of a type function (section 5.5). It may be used wherever a type is, but it never picks an impl for generic code, guides inference, or proves anything about a borrow. A generic body knows it only by its declared bound, so what it needs of the type is in that bound (7.2.1). Without computed types, what remains is a complete type system, and every feature that adds to them must keep it so.
 
 [10.15.11] **Origins of computed types.** The code that computes a type sees no origins, so the references in its result get theirs from its arguments: each carries every origin found in the arguments, origin arguments included, or `'static` when there are none. Its variance is that of the type computed (10.10.2), and invariant in generic code, where the type is not known. So with `fn Row<'w>(Q: type): type { build(Q) }`, every reference in `Row<'w>(Q)` has the origin `'w` and whatever `Q` holds, and a borrow cannot change its origin by passing through a computed type.
 
 ### 10.16 Drop and borrows
 
-Dropping a value whose type has a `Drop` impl uses every borrow inside it, except those of a type parameter that its bounds give no way to look at.
+Dropping a value whose type has a `Drop` impl uses every borrow inside it, except those of a type parameter that its declaration gives no way to look at.
 
 [10.16.1] **The problem.** A `drop` might read through references inside its value, so those must still be valid when it runs. Here `score` is declared last, so it ends first:
 
@@ -1832,13 +1854,13 @@ When `refs` is dropped, it holds a reference to a local that is gone. That is ha
 
 So a struct with no `Drop` impl of its own, such as one that holds a `List(&str)`, uses only what its parts use.
 
-[10.16.3] **Plain parameters.** A type parameter `T` of a type is plain when code that holds a `T` can only move it, store it, and drop it:
+[10.16.3] **Plain parameters.** A type parameter `T` of a type is plain when code that has a value of the type can only move a `T`, store it, and drop it. That is so when all of this holds, and in no other case:
 
-- its bounds hold nothing but `Sized`, `Copy`, `Send`, `Sync`, `Bits`, and origin bounds;
-- no other parameter’s bound mentions it, as `F: type(fn(&T))` would;
-- the type holds no function value and no `any(…)`, in its own fields or in those of the types they name. What an argument holds does not count.
+- its bounds are only `Sized`, `Copy`, `Send`, `Sync`, `Bits`, and origin bounds;
+- the declaration names `T`, or `Self`, nowhere else but in the types of its fields, so in no other bound and in no `where`;
+- the types of its fields are made only of numbers, vectors, `bool`, `char`, `void`, `never`, `str`, type parameters, pointers, references, arrays, slices, tuples, and structs and unions whose own fields are. What the type is given for a parameter does not count.
 
-The type’s declaration decides this, and its author writes nothing for it:
+This lists what is allowed, so whatever it does not name, a later feature included, makes `T` not plain. A program may then be refused for no reason, and the value dropped earlier with `discard`, but a borrow that has ended is never read. The type’s declaration decides it, and its author writes nothing for it:
 
 ```
 struct Vec(T: type(Sized)) { ptr: *T, len: usize, cap: usize }
@@ -1855,7 +1877,7 @@ impl<T: type(Sized)> Drop for Vec(T) {
 
 So a `Vec(&i32)` may outlive the `i32`. A `Vec(Printer(&i32))`, where `Printer` has a `Drop` impl and a parameter that is not plain, may not, by rule 2. In `ListIn(T, A)`, `T` is plain and `A: type(Allocator)` is not, so a list never outlives its allocator.
 
-[10.16.4] **Why it is enough.** Generic code may use only what its bounds provide (7.2.1), and looking at a type, or having it filled in, needs a bound as well (7.2.5, 7.2.7). A function that reads a `T` must ask for the bound that lets it, and `drop`, whose impl has the bounds of its type (10.5.4), cannot give what it does not have. So no body is examined, however many calls lie between. A function value could have been made where `T` was known, which is why a type that holds one is excluded. Unsafe code that hides a `T` behind a pointer that does not name it, such as a `*mut void`, must keep the borrows in the `T` valid itself, or bound the parameter with `Reflect`, which makes it not plain.
+[10.16.4] **Why it is enough.** Generic code may use only what its bounds provide (7.2.1), and looking at a type, or having it filled in, needs a bound as well (7.2.5, 7.2.7). A function that reads a `T` must ask for the bound that lets it, and `drop`, whose impl has the bounds of its type (10.5.4), cannot give what it does not have. So no body is examined, however many calls lie between. Another bound or a `where` that names `T` could give `drop` something that takes a `T`. A function value or an `any(…)` could have been made where `T` was known, and a computed type may turn out to be either. That is why none of these is on the list of 10.16.3. Unsafe code that hides a `T` behind a pointer that does not name it, such as a `*mut void`, must keep the borrows in the `T` valid itself, or bound the parameter with `Reflect`, which makes it not plain.
 
 [10.16.7] **Trait objects.** Dropping an `any(…, 'o)` uses `'o`: the hidden type is unknown, so its destructor may observe everything the object’s origin allows.
 
@@ -1946,7 +1968,7 @@ Writing is always safe: overwriting bytes cannot create an invalid value of the 
 
 **Bitcasts**
 
-[10.17.15] **`@bitcast(T, x)`** reinterprets the bytes of `x` as a `T` of the same size. It is safe when both types are `Bits`, and requires `unsafe` otherwise, where the bytes must form a valid `T`.
+[10.17.15] **`@bitcast(T, x)`** reinterprets the bytes of `x` as a `T` of the same size. The two sizes must be known to be equal where it is written, in `unsafe` code as well, and otherwise it is an error. So in generic code, both are the same for every argument, as those of `*T` and `*mut T` are, or the parameters are filled in (7.2.5). It is safe when both types are `Bits`, and requires `unsafe` otherwise, where the bytes must form a valid `T`.
 
 ### 10.18 Static data and constants
 
@@ -2329,7 +2351,7 @@ Each known class of soundness hole in Rust’s ownership and borrowing has a rul
 | A trait object’s built-in impl overlapping a blanket impl (issue #57893) | A blanket impl and `dyn Trait`’s built-in impl disagree about an associated type | 10.13.8 |
 | Impl methods more permissive than the trait | An impl’s signature or bounds differ from the trait’s, so generic code relies on a contract the impl does not keep | 10.13.1 |
 | Type identity ignoring lifetimes | Downcasting through type ids that ignore lifetimes extends a borrow | 10.13.7, 10.15.1, 10.15.2 |
-| Misuse of `#[may_dangle]` | An unsafe promise that a destructor does not read a parameter; without a separate `PhantomData` marker, what it drops is then not counted | 10.16.3: a type’s bounds decide it, and reflection needs a bound too (7.2.7), so there is no promise to make |
+| Misuse of `#[may_dangle]` | An unsafe promise that a destructor does not read a parameter; without a separate `PhantomData` marker, what it drops is then not counted | 10.16.3: a type’s declaration decides it, by a list of what is allowed, and reflection needs a bound too (7.2.7), so there is no promise to make |
 | Specialization on lifetimes | Impl selection that depends on lifetimes | 10.13.3, and no specialization |
 | `Pin` | Pinning guarantees broken through `Deref` and coercion impls | No `Pin` type, and no self-referential data (10.9.3) |
 | APIs relying on destructors running | Pre-1.0 scoped threads relied on a guard’s destructor; leaks broke them | 10.6.2, 10.19.6, 10.24.4 |

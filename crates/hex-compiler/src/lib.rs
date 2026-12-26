@@ -23,6 +23,7 @@ mod describe;
 pub mod diagnostics;
 pub mod eval;
 pub mod hooks;
+mod last;
 pub mod library;
 mod made;
 pub mod mir;

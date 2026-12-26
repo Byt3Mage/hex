@@ -187,7 +187,11 @@ pub(crate) fn lower(db: &mut Db, def: DefId) -> Lowered {
     if !tree.varying.is_empty() {
         return Lowered::default();
     }
-    if Reported::earlier(&tree.diagnostics).is_some() || has_error(db, &tree) {
+    #[cfg(test)]
+    let is_unchecked = db.is_unchecked;
+    #[cfg(not(test))]
+    let is_unchecked = false;
+    if (Reported::earlier(&tree.diagnostics).is_some() && !is_unchecked) || has_error(db, &tree) {
         return Lowered::default();
     }
     let parsed = db.file_ast(db.def(def).file);

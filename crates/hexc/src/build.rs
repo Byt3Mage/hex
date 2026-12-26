@@ -7,7 +7,10 @@ use std::{
     process::{Command, Output},
 };
 
-use hex_compiler::{c, resolve::DefKind};
+use hex_compiler::{
+    c::{self, Fault, FaultKind},
+    resolve::DefKind,
+};
 
 use crate::{
     Failure,
@@ -27,11 +30,8 @@ pub fn program(root: &Path, release: bool) -> Result<PathBuf, Failure> {
         .db
         .program(loaded.package)
         .map_err(|errors| Failure::Program(report::shown(&loaded.db, &errors)))?;
-    let text = c::write(&mut loaded.db, &program).map_err(|missing| {
-        let lines: Vec<String> = missing
-            .iter()
-            .map(|own| format!("error: {} is not supported yet, in {}", own.what, own.within))
-            .collect();
+    let text = c::write(&mut loaded.db, &program).map_err(|faults| {
+        let lines: Vec<String> = faults.iter().map(shown).collect();
         Failure::Program(lines.join("\n"))
     })?;
 
@@ -62,6 +62,16 @@ pub fn program(root: &Path, release: bool) -> Result<PathBuf, Failure> {
             file: source,
             output: String::from_utf8_lossy(&output.stderr).into_owned(),
         }),
+    }
+}
+
+fn shown(Fault { kind, what, within }: &Fault) -> String {
+    match kind {
+        FaultKind::Missing => format!("error: {what} is not supported yet, in {within}"),
+        FaultKind::Mistake => format!(
+            "compiler bug: {what}, in {within}\n\
+             The last check found this, and the program is not built. Your code may be right."
+        ),
     }
 }
 

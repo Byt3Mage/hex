@@ -21,6 +21,7 @@ use crate::{
     bodies::tree::FnRef,
     db::Db,
     diagnostics::Diagnostic,
+    last,
     resolve::{DefId, DefKind},
     source::FileId,
     types::{
@@ -60,6 +61,8 @@ pub(crate) struct Reached {
     depths: HashMap<TyId, usize>,
     /// What is used and has no code, which an error is the reason for.
     without_code: Vec<Code>,
+    /// How many of `steps` the last check has seen (`Db::assert_right`).
+    asserted: usize,
 }
 
 impl Reached {
@@ -112,6 +115,27 @@ impl Db {
 }
 
 impl Db {
+    /// Panics where the last check finds something in the code of a program without errors
+    /// (`last`), so that a build of the compiler with debug assertions tells of it as soon
+    /// as a program is checked.
+    pub(crate) fn assert_right(&mut self) {
+        for index in self.reached.asserted..self.reached.steps.len() {
+            let code = self.reached.steps[index].code;
+            let Some(instance) = self.instance(code) else { continue };
+            let found = last::check(self, &instance);
+            let what: Vec<&str> = found.iter().map(|own| own.what.as_str()).collect();
+            let text = || self.show_mir(instance.body(), &instance.tables);
+            assert!(
+                what.is_empty(),
+                "{}: {}\n{}",
+                self.show_code(code),
+                what.join("\n"),
+                text()
+            );
+        }
+        self.reached.asserted = self.reached.steps.len();
+    }
+
     /// Reports each type in `instance` that is too large (spec 12.5.7), and each call that
     /// nothing runs for.
     fn check_instance(&mut self, instance: &Instance) {
@@ -278,8 +302,8 @@ impl Reached {
     }
 }
 
-/// What `instance` runs or refers to, with where it does.
-fn uses(db: &mut Db, instance: &Instance) -> Vec<(Code, Span)> {
+/// What `instance` runs or refers to, with where it does. A static is none of it.
+pub(crate) fn uses(db: &mut Db, instance: &Instance) -> Vec<(Code, Span)> {
     let body = instance.body();
     let tables = &instance.tables;
     let mut found = Vec::new();

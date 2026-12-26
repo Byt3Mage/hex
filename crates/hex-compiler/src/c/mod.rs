@@ -19,6 +19,8 @@
 //! integers is written so that none overflows, unless that is undefined in the
 //! program too.
 //!
+//! Each instance goes through the last check (`last`) before it is written.
+//!
 //! # How to add a statement, a value, or an intrinsic
 //!
 //! Every `match` here is over all variants, so the compiler says where.
@@ -44,7 +46,8 @@ use crate::{
     db::Db,
     eval::{DataId, Vtable},
     hooks::Program,
-    mir::instance::Code,
+    last,
+    mir::instance::{Code, Instance},
     resolve::{DefId, DefKind, PackageId},
     source::FileId,
     types::ty::{TraitRefId, TyId},
@@ -61,15 +64,24 @@ pub const FLAGS: &[&str] = &[
 
 const PRELUDE: &str = include_str!("prelude.h");
 
-/// Something that the program needs and this back end cannot write.
+/// Why a program without errors cannot be written.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Missing {
+pub struct Fault {
+    pub kind: FaultKind,
     pub what: String,
-    /// The function that needs it.
+    /// The function that it is in, and the line where that is known.
     pub within: String,
 }
 
-/// Why nothing was written. What it was is in `Writer::missing`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultKind {
+    /// The program needs something that this back end cannot write yet.
+    Missing,
+    /// The last check found what no program without errors has (`last`).
+    Mistake,
+}
+
+/// Why nothing was written. What it was is in `Writer::faults`.
 #[derive(Clone, Copy, Debug)]
 struct Failed;
 
@@ -103,13 +115,13 @@ struct Writer<'a> {
     uses_heap: bool,
     /// How many temporaries the checks have.
     temps: u32,
-    /// What `missing` is about.
+    /// What `faults` is about.
     within: String,
-    missing: Vec<Missing>,
+    faults: Vec<Fault>,
 }
 
 /// `program` as C. Its packages have no errors.
-pub fn write(db: &mut Db, program: &Program) -> Result<String, Vec<Missing>> {
+pub fn write(db: &mut Db, program: &Program) -> Result<String, Vec<Fault>> {
     let mut writer = Writer {
         db,
         out: Out::default(),
@@ -126,9 +138,9 @@ pub fn write(db: &mut Db, program: &Program) -> Result<String, Vec<Missing>> {
         uses_heap: false,
         temps: 0,
         within: "the program".to_string(),
-        missing: Vec::new(),
+        faults: Vec::new(),
     };
-    // What is missing is kept, and the rest is still looked at.
+    // Each fault is kept, and the rest is still looked at.
     let start = program.start.map(|start| writer.start(start));
     let _ = writer.trap_handler(program.trap_handler);
     writer.exported(program.package);
@@ -138,8 +150,8 @@ pub fn write(db: &mut Db, program: &Program) -> Result<String, Vec<Missing>> {
         let _ = writer.heap(program.allocator);
         writer.all_waiting();
     }
-    if !writer.missing.is_empty() {
-        return Err(writer.missing);
+    if !writer.faults.is_empty() {
+        return Err(writer.faults);
     }
     let Out { types, declared, data, bodies } = writer.out;
     let start = start.and_then(Result::ok).unwrap_or_default();
@@ -150,11 +162,32 @@ pub fn write(db: &mut Db, program: &Program) -> Result<String, Vec<Missing>> {
 
 impl Writer<'_> {
     fn failed(&mut self, what: String) -> Failed {
-        let missing = Missing { what, within: self.within.clone() };
-        if !self.missing.contains(&missing) {
-            self.missing.push(missing);
+        self.fault(FaultKind::Missing, what, self.within.clone())
+    }
+
+    fn fault(&mut self, kind: FaultKind, what: String, within: String) -> Failed {
+        let fault = Fault { kind, what, within };
+        if !self.faults.contains(&fault) {
+            self.faults.push(fault);
         }
         Failed
+    }
+
+    /// Asks the last check about `instance`, whose spans are in `file`.
+    fn last_check(&mut self, instance: &Instance, file: Option<FileId>) -> Result<(), Failed> {
+        let mut result = Ok(());
+        for last::Found { span, what } in last::check(self.db, instance) {
+            let within = match (file, span) {
+                (Some(file), Some(span)) => {
+                    let source = self.db.sources.get(file);
+                    let (path, line) = (source.path.display(), source.line(span.start));
+                    format!("{} at {path}:{line}", self.within)
+                }
+                _ => self.within.clone(),
+            };
+            result = Err(self.fault(FaultKind::Mistake, what, within));
+        }
+        result
     }
 
     /// Writes every function that is named and not written yet, and those that

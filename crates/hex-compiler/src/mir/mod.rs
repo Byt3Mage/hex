@@ -170,6 +170,11 @@ pub struct Lowered {
 pub(crate) fn checked(db: &mut Db, def: DefId) -> Lowered {
     let mut lowered = lower::lower(db, def);
     moves::check(db, def, &mut lowered);
+    #[cfg(test)]
+    if db.is_unchecked {
+        lowered.diagnostics.clear();
+        return lowered;
+    }
     if lowered.diagnostics.is_empty() {
         borrows::check(db, def, &mut lowered);
     }
@@ -180,8 +185,7 @@ pub(crate) fn checked(db: &mut Db, def: DefId) -> Lowered {
         let bodies = lowered.body.iter().chain(&lowered.closures).chain(&lowered.computed);
         for body in bodies {
             let env = Some(db.env_of(def));
-            let mut wrong = verify::verify(db, env, body, &body.tables);
-            wrong.extend(verify::unset(db, body));
+            let wrong = verify::verify(db, env, body, &body.tables);
             assert!(
                 wrong.is_empty(),
                 "`{}` is lowered to what is not well formed:\n{}",

@@ -434,6 +434,25 @@ fn what_cannot_be_told_is_an_error() {
     );
 }
 
+// rule: 5.8.2
+#[test]
+fn a_field_of_a_packed_struct_has_no_drop() {
+    let loud = "`M` has a `drop`, which borrows its value, and a field of a packed struct cannot be borrowed (m)";
+    each(
+        "union(u3) M { a, b }\nunion(u3) Q { a, b }",
+        &[
+            (
+                "impl Drop for M { fn drop(m: &mut Self) {} }\nstruct(u8) S { m: M, n: u5 }",
+                loud,
+            ),
+            (
+                "impl Drop for M { fn drop(m: &mut Self) {} }\nstruct(u8) S { m: Q, n: u5 }",
+                "",
+            ),
+        ],
+    );
+}
+
 // rule: 5.2.13, 6.2.3, 7.4.6, 10.22.3
 #[test]
 fn each_place_asks() {

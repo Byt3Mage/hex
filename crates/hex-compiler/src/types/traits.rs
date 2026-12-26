@@ -1145,6 +1145,13 @@ pub fn field_tys(db: &mut Db, env: Env, def: DefId, args: List<Arg>) -> Vec<TyId
     fields.fields.iter().map(|field| subst.ty(db, env, field.ty)).collect()
 }
 
+/// Whether `ty` has a `drop` of its own.
+pub fn has_drop(db: &mut Db, ty: TyId) -> bool {
+    let TyKind::Named { def, .. } = db.types.kind(ty) else { return false };
+    let drop = db.core_def("Drop");
+    drop.is_some_and(|drop| impl_for(db, drop, def).is_some())
+}
+
 /// Whether some impl of the trait `def` is for the declared type `named`.
 pub fn impl_for(db: &mut Db, def: DefId, named: DefId) -> Option<DefId> {
     db.impl_table()
