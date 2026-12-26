@@ -16,10 +16,11 @@ use super::{
     Around, BodyErrorKind, Checker, Deferred, DeferredKind, Loop, Number, Unsafe, Want, bare_name,
     coerce::Join,
     comptime::within,
+    copies::copied_arm,
     goals::GoalKind,
     lookup::Item,
     places::{DEREFS, Part, Shape},
-    tree::{Arm, ClosureBody, Coercion, Cond, Kind, Node, Stmt},
+    tree::{Arm, ClosureBody, Coercion, Cond, Deciding, Kind, Node, Stmt},
 };
 use crate::{
     resolve::DefId,
@@ -75,6 +76,9 @@ impl Checker<'_> {
                 self.field(base, name, at, span)
             }
             ExprKind::OptField { base, name } => self.chain(base, name, None, want, span),
+            ExprKind::Call { .. } if self.in_comptime && self.lower(|lower| lower.is_type_expr(expr)) => {
+                self.type_value(expr)
+            }
             ExprKind::Call { callee, inferred, args } => match ast[callee].kind {
                 ExprKind::OptField { base, name } => self.chain(base, name, Some((callee, inferred, args)), want, span),
                 _ => self.call(callee, inferred, args, want, span),
@@ -91,12 +95,12 @@ impl Checker<'_> {
                 UnOp::Try => self.try_value(operand, span),
                 UnOp::Comptime => self.comptime(expr, operand, want, span),
                 UnOp::Deref => self.deref(operand, span),
-                UnOp::RawMut | UnOp::RawOwn | UnOp::Optional => self.not_a_value(expr),
+                UnOp::RawMut | UnOp::RawOwn | UnOp::Optional => self.type_value(expr),
             },
             ExprKind::Ref { mutable, operand, .. } => {
                 // `&` of a value is a value, however many there are.
                 if self.is_value != Some(expr) && self.lower(|lower| lower.is_type_expr(operand)) {
-                    return self.not_a_value(expr);
+                    return self.type_value(expr);
                 }
                 self.is_value = Some(operand);
                 let hint = match want.ty().map(|ty| self.kind(self.success_of(ty))) {
@@ -148,27 +152,22 @@ impl Checker<'_> {
                 let value = self.expr(scrutinee, Want::Nothing);
                 let mut join = Join::new(self, to(want));
                 let mut out = Vec::with_capacity(arms.len());
-                let mut is_open = false;
+                let on = self.arms_vary(value, ast.list(arms));
+                if !on.is_empty() {
+                    return self.vary(expr, Deciding::Again, on, want.ty(), span);
+                }
                 for arm in ast.list(arms) {
-                    let pat = self.matched(arm.pat, value);
-                    if is_comptime(ast, arm.pat) {
-                        // What it stands for is written out by the interpreter,
-                        // so that it is not supported is reported already.
-                        let body = self.failed_here(ast[arm.body].span);
-                        out.push(Arm { pat, guard: None, body });
-                        is_open = true;
+                    if let Some(tag) = copied_arm(ast, arm.pat) {
+                        self.arm_copies(tag, *arm, value, &mut join, &mut out, want);
                         continue;
                     }
+                    let pat = self.matched(arm.pat, value);
                     let bool_ty = self.bool();
                     let guard = arm.guard.map(|guard| self.expr(guard, Want::To(bool_ty)));
                     let body = self.branch(&mut join, arm.body, want);
                     out.push(Arm { pat, guard, body });
                 }
                 let ty = join.finish(self);
-                if is_open && (self.kind(ty) == TyKind::Never) {
-                    // The arms left out may give another type.
-                    return self.failed_here(span);
-                }
                 let node = self.node(Kind::Match { scrutinee: value, arms: out }, ty, span);
                 self.after.matches.push(node);
                 node
@@ -238,14 +237,13 @@ impl Checker<'_> {
                 let (elem, len) = (self.source(self.span(elem)), self.source(self.span(len)));
                 self.fail(span, BodyErrorKind::ArrayTypeValue { elem, len })
             }
-            ExprKind::Spread(_)
-            | ExprKind::Origin(_)
-            | ExprKind::Result { .. }
+            ExprKind::Spread(_) | ExprKind::Origin(_) => self.not_a_value(expr),
+            ExprKind::Result { .. }
             | ExprKind::FnType { .. }
             | ExprKind::StructType { .. }
             | ExprKind::UnionType { .. }
             | ExprKind::ArrayType { .. }
-            | ExprKind::TypeType { .. } => self.not_a_value(expr),
+            | ExprKind::TypeType { .. } => self.type_value(expr),
         }
     }
 
@@ -574,6 +572,8 @@ impl Checker<'_> {
             kind,
             scopes: self.scopes.clone(),
             in_unsafe: self.in_unsafe,
+            in_comptime: self.in_comptime,
+            names: self.names.clone(),
         };
         self.deferred.push(deferred);
     }
@@ -1035,7 +1035,7 @@ impl Checker<'_> {
     // Control flow
 
     /// A branch that gives its value to `join`.
-    fn branch(&mut self, join: &mut Join, expr: ExprId, want: Want) -> Node {
+    pub fn branch(&mut self, join: &mut Join, expr: ExprId, want: Want) -> Node {
         let node = self.expr(expr, want);
         join.add(self, node)
     }
@@ -1194,13 +1194,8 @@ impl Checker<'_> {
         let parsed = self.parsed.clone();
         match parsed.ast[operand].kind {
             ExprKind::If { .. } | ExprKind::Match { .. } => return self.chosen(expr, operand, want, span),
-            ExprKind::For { .. } => {
-                return self.fail(span, BodyErrorKind::NotYet { what: "comptime for".to_string() });
-            }
+            ExprKind::For { pat, iter, .. } => return self.comptime_for(expr, operand, (pat, iter), span),
             _ => {}
-        }
-        if self.lower(|lower| lower.is_type_expr(operand)) {
-            return self.fail(span, BodyErrorKind::NotYet { what: self.source(self.span(expr)) });
         }
         // It is computed on its own, so nothing in it leaves the function.
         let around = std::mem::take(&mut self.around);
@@ -1262,7 +1257,6 @@ impl Checker<'_> {
             body: None,
             captures: Vec::new(),
         });
-        self.closure_around.insert(expr, self.in_closure);
         let node = self.node(Kind::Closure(index), ty, span);
         let is_known = |this: &Self, ty| !matches!(this.kind(ty), TyKind::Var { class: VarClass::Any, .. });
         if tys.iter().all(|&ty| is_known(self, ty)) {
@@ -1342,6 +1336,7 @@ impl Checker<'_> {
         let ExprKind::Closure { params, body, ret: written, .. } = parsed.ast[expr].kind else { return };
         let Closure { params: tys, ret, .. } = self.db.closures[id.0 as usize];
         let tys = self.db.types.list(tys).to_vec();
+        let in_closure = self.in_closure.replace(index);
         let mut pats = Vec::with_capacity(tys.len());
         for (param, ty) in parsed.ast.list(params).iter().zip(tys) {
             let pat = self.pattern(param.pat, ty);
@@ -1349,8 +1344,6 @@ impl Checker<'_> {
             pats.push(pat);
         }
         let around = std::mem::replace(&mut self.around, vec![Around { ret: Some(ret) }]);
-        let in_comptime = std::mem::replace(&mut self.in_comptime, false);
-        let in_closure = self.in_closure.replace(expr);
         let want = match self.kind(ret) {
             TyKind::Var { .. } => Want::Hint(ret),
             _ => Want::To(ret),
@@ -1369,22 +1362,9 @@ impl Checker<'_> {
             None => node,
         };
         self.in_closure = in_closure;
-        self.in_comptime = in_comptime;
         self.around = around;
         self.body.closures[index as usize].params = pats;
         self.body.closures[index as usize].body = Some(node);
-    }
-}
-
-/// Whether `pat` is a `comptime` pattern, which stands for several arms.
-fn is_comptime(ast: &ast::Ast, pat: ast::PatId) -> bool {
-    match ast[pat].kind {
-        ast::PatKind::Comptime(_) => true,
-        ast::PatKind::Struct { fields, .. } => {
-            let mut fields = ast.list(fields).iter();
-            fields.any(|field| matches!(field, ast::FieldPat::Comptime { .. }))
-        }
-        _ => false,
     }
 }
 

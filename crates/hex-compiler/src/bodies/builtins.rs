@@ -2,18 +2,14 @@
 //! any other. Those here act like syntax, so what they take and give is worked
 //! out by hand.
 
-use hex_syntax::{
-    ast::{ExprId, ExprKind, Lit},
-    list::List,
-    span::Span,
-};
+use hex_syntax::{ast::ExprId, list::List, span::Span};
 
 use super::{
     BodyErrorKind, Checker, Want,
     calls::Args,
     lookup::Callee,
     places::{Part, Shape},
-    tree::{Kind, Node},
+    tree::{Deciding, Kind, Node},
 };
 use crate::{
     resolve::{DefId, Res},
@@ -82,21 +78,39 @@ impl Checker<'_> {
             }
             "destruct" => {
                 let &[value] = args else { return count(self, 1) };
-                self.destruct(def, value, span)
-            }
-            "field"
-                if let &[base, name] = args
-                    && let ExprKind::Lit(Lit::Str(text)) = parsed.ast[name].kind =>
-            {
-                let base = self.expr(base, Want::Nothing);
-                let name = match self.db.text(text).parse() {
-                    Ok(index) => Field::Index(index),
-                    Err(_) => Field::Named(text),
-                };
-                self.field(base, name, self.span(args[1]), span)
+                self.destruct(expr, def, value, want, span)
             }
             "error" if let &[message] = args => self.error_call(message, span),
-            "field" | "typeof" | "offsetof" | "tagoffset" | "decl" | "typeinfo" | "decls" | "reify" | "construct" => {
+            "typeof" => {
+                let &[_] = args else { return count(self, 1) };
+                self.type_value(expr)
+            }
+            "field" => {
+                let &[base, by] = args else { return count(self, 2) };
+                self.field_by(expr, base, by, want, span)
+            }
+            "offsetof" => {
+                let &[ty, by] = args else { return count(self, 2) };
+                self.offset(expr, ty, Some(by), span)
+            }
+            "tagoffset" => {
+                let &[ty] = args else { return count(self, 1) };
+                self.offset(expr, ty, None, span)
+            }
+            "construct" => {
+                let &[ty, fields, values] = args else { return count(self, 3) };
+                self.construct(expr, ty, fields, values, span)
+            }
+            "typeinfo" => {
+                let &[_] = args else { return count(self, 1) };
+                self.type_info(def, args, want, span)
+            }
+            "decl" | "decls" | "reify" => {
+                let what = self.source(span);
+                self.fail(span, BodyErrorKind::NotYet { what })
+            }
+            // Nothing says yet what it does.
+            _ if !self.db.has_default(def) && self.db.attr_name(def, "intrinsic").is_none() => {
                 let what = self.source(span);
                 self.fail(span, BodyErrorKind::NotYet { what })
             }
@@ -114,16 +128,16 @@ impl Checker<'_> {
 
     /// `@destruct(value)`: what the value is made of, as an anonymous type (spec
     /// 10.5.9).
-    fn destruct(&mut self, def: DefId, value: ExprId, span: Span) -> Node {
+    fn destruct(&mut self, expr: ExprId, def: DefId, value: ExprId, want: Want, span: Span) -> Node {
         let at = self.span(value);
         let value = self.expr(value, Want::Nothing);
         let ty = self.known(self.body[value].ty, at);
         if self.is_error(ty) {
             return self.node(Kind::Error, ty, span);
         }
-        if matches!(self.kind(ty), TyKind::Param(_) | TyKind::Assoc { .. }) {
-            let what = self.source(span);
-            return self.fail(span, BodyErrorKind::NotYet { what });
+        if self.is_opaque(ty) {
+            let on = self.asked_of(None, ty);
+            return self.vary(expr, Deciding::Again, on, want.ty(), span);
         }
         let parts = self.parts(ty).filter(|parts| parts.shape != Shape::Raw);
         let Some(parts) = parts.filter(|_| !self.is_open_union(ty)) else {

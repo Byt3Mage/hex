@@ -12,18 +12,24 @@ use hex_syntax::{
 };
 
 use super::{
-    BodyErrorKind, BodyWarningKind, Checker, DeferredKind, Number, Unsafe, Written,
+    BodyErrorKind, BodyWarningKind, Checker, DeferredKind, FixedValue, Number, Unsafe, Written,
     comptime::within,
     pats::show_number,
     places::Part,
-    tree::{FnRef, Kind, Node},
+    tree::{AskedTrait, FnRef, Kind, Node},
 };
 use crate::{
     resolve::{DefId, DefKind},
     types::{
+        check as declarations,
         closures::CallKind,
-        ffi, impls, kinds, sized,
-        traits::{self, Answer},
+        ffi, impls,
+        items::Notes,
+        kinds,
+        layout::{self, Extent},
+        sized,
+        subst::Fit,
+        traits,
         ty::{Arg, Fold, Origin, TyId, TyKind, Types, ValueId, VarClass, fold_kind},
         value::Value,
         values,
@@ -50,6 +56,7 @@ impl Checker<'_> {
             self.settle_number(ty);
         }
         self.close_results();
+        self.close_varying();
         self.select();
         self.put_types_in();
         self.capture_all();
@@ -65,7 +72,11 @@ impl Checker<'_> {
         self.check_foreign();
         self.check_thrown();
         self.check_preds();
+        self.check_written();
+        self.keep_asked();
+        self.check_fixed_values();
         self.check_values();
+        self.check_run_time();
         self.check_comptime();
         self.check_matches();
         self.once_each();
@@ -89,6 +100,8 @@ impl Checker<'_> {
             let item = self.deferred.remove(ready.unwrap_or(0));
             let scopes = std::mem::replace(&mut self.scopes, item.scopes);
             let was_unsafe = std::mem::replace(&mut self.in_unsafe, item.in_unsafe);
+            let in_comptime = std::mem::replace(&mut self.in_comptime, item.in_comptime);
+            let names = std::mem::replace(&mut self.names, item.names);
             match item.kind {
                 DeferredKind::Closure { index } => self.close(index),
                 DeferredKind::Literal { expr, node } if ready.is_some() => self.fill_literal(expr, node),
@@ -102,6 +115,8 @@ impl Checker<'_> {
             }
             self.scopes = scopes;
             self.in_unsafe = was_unsafe;
+            self.in_comptime = in_comptime;
+            self.names = names;
             self.select();
         }
     }
@@ -121,6 +136,19 @@ impl Checker<'_> {
         }
     }
 
+    /// What is decided for each set of arguments is `void` where nothing tells which
+    /// type is expected of it (spec 7.5.3).
+    fn close_varying(&mut self) {
+        for index in 0..self.body.varying.len() {
+            let ty = self.body[self.body.varying[index].node].ty;
+            if matches!(self.kind(ty), TyKind::Var { class: VarClass::Any, .. }) {
+                let void = self.void();
+                self.unify(ty, void);
+                self.body.varying[index].is_expected = false;
+            }
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Types
 
@@ -129,13 +157,11 @@ impl Checker<'_> {
     fn put_types_in(&mut self) {
         for index in 0..self.body.locals.len() {
             let local = self.body.locals[index];
-            if self.is_skipped(local.name.span) && self.db.types.has_vars(Arg::Ty(local.ty)) {
-                self.body.locals[index].ty = self.void();
-                continue;
-            }
             // One that nothing binds is in a pattern with an error, or is the
             // name of a variant.
             self.body.locals[index].ty = self.closed(local.ty, local.name.span);
+            // What `@typeof` gives may be unknown where it is written.
+            self.body.locals[index].declared = local.declared.map(|ty| self.closed(ty, local.name.span));
         }
         for index in 0..self.body.exprs.len() {
             let span = self.body.exprs[index].span;
@@ -149,6 +175,10 @@ impl Checker<'_> {
                 | Kind::For { next: of, .. }
                 | Kind::AssignOp { method: Some(of), .. }
                 | Kind::Range { add: Some(of), .. } => self.close_fn(of, span),
+                Kind::Type(ty)
+                | Kind::TypeInfo { ty, .. }
+                | Kind::Offset { ty, .. }
+                | Kind::Stated { written: ty, .. } => *ty = self.closed(*ty, span),
                 Kind::Repeat { len, .. } => {
                     if let Arg::Value(value) = self.closed_arg(Arg::Value(*len), span) {
                         *len = value;
@@ -186,11 +216,6 @@ impl Checker<'_> {
                 self.body.varying[index].around = Some(Some(self.closed(ret, span)));
             }
         }
-    }
-
-    /// Whether what `span` declares is not checked here.
-    fn is_skipped(&self, span: Span) -> bool {
-        self.only_within.is_some_and(|only| !within(span, only)) || self.skipped.iter().any(|&own| within(span, own))
     }
 
     fn close_fn(&mut self, of: &mut FnRef, span: Span) {
@@ -345,8 +370,7 @@ impl Checker<'_> {
     /// 9.2.4).
     fn check_changed(&mut self) {
         for callee in std::mem::take(&mut self.after.closure_calls) {
-            let TyKind::Closure { id, .. } = self.db.types.kind(self.body[callee].ty) else { continue };
-            if self.db.closures[id.0 as usize].kind == Some(CallKind::CallMut) {
+            if self.closure_kind(callee) == CallKind::CallMut {
                 self.after.changed.push((callee, false));
             }
         }
@@ -456,14 +480,8 @@ impl Checker<'_> {
             };
             self.error(self.body[node].span, BodyErrorKind::NeedsUnsafe { what });
         }
-        for node in std::mem::take(&mut self.after.bitcasts) {
-            let Kind::Call { ref args, .. } = self.body[node].kind else { continue };
-            let from = args.first().map(|&arg| self.body[arg].ty);
-            let is_bits = self.is_core(self.body[node].ty, "Bits");
-            if from.is_some_and(|from| !is_bits || !self.is_core(from, "Bits")) {
-                let what = "`@bitcast` between types that are not both `Bits`";
-                self.error(self.body[node].span, BodyErrorKind::NeedsUnsafe { what });
-            }
+        for (node, in_unsafe) in std::mem::take(&mut self.after.bitcasts) {
+            self.check_bitcast(node, in_unsafe);
         }
         for (id, span) in std::mem::take(&mut self.after.fn_values) {
             let captures = self.db.closures[id.0 as usize].captures.as_ref();
@@ -471,6 +489,103 @@ impl Checker<'_> {
                 self.error(span, BodyErrorKind::CapturesInFn);
             }
         }
+    }
+
+    /// What was written with arguments that were not known then meets what is asked of
+    /// them.
+    fn check_written(&mut self) {
+        let mut notes = Notes::default();
+        for (span, written) in std::mem::take(&mut self.after.open_written) {
+            let written = written.map(self, &mut |this, arg| this.closed_arg(arg, span));
+            notes.written.push((span, written));
+        }
+        let errors = declarations::written(self.db, self.def, &notes);
+        self.body.diagnostics.extend(errors);
+        self.body.asked.written.extend(notes.written);
+    }
+
+    /// Keeps what was asked of the closures of this body for its instances, each of which
+    /// asks for it again: what a branch in a closure does tells what it captures, and
+    /// that is known in an instance alone.
+    fn keep_asked(&mut self) {
+        let mut asked = std::mem::take(&mut self.body.asked);
+        if self.body.varying.is_empty() {
+            return;
+        }
+        for AskedTrait { ty, def, args, span } in std::mem::take(&mut self.after.asked) {
+            let args = self.db.types.list(args).to_vec();
+            let args: Vec<Arg> = args.into_iter().map(|arg| self.closed_arg(arg, span)).collect();
+            asked.traits.push(AskedTrait {
+                ty: self.closed(ty, span),
+                def,
+                args: self.db.types.list_of(&args),
+                span,
+            });
+        }
+        let types = &self.db.types;
+        asked.written.retain(|(_, written)| written.is_open(types));
+        self.body.asked = asked;
+    }
+
+    /// Each constant that a bound fixes has that value for the type (spec 6.1.6).
+    fn check_fixed_values(&mut self) {
+        for FixedValue { of, args, item, wanted, span } in std::mem::take(&mut self.after.fixed_values) {
+            let (of, args) = (self.resolve(of), self.resolve_args(args));
+            let fits = traits::value_fits(self.db, self.env, (of, args), item, wanted);
+            let parts = self.db.types.list(args).iter().copied().chain([Arg::Ty(of)]);
+            // What cannot be inferred is reported too.
+            let is_reported =
+                self.db.types.value(wanted).has_var() || parts.into_iter().any(|part| self.db.types.has_error(part));
+            if (fits == Fit::Yes) || is_reported {
+                continue;
+            }
+            let (ty, name) = (self.show(of), self.db.name_of(item));
+            let wanted = self.db.show_value(wanted);
+            self.error(
+                span,
+                match fits {
+                    Fit::No => BodyErrorKind::FixedValue { ty, name, wanted },
+                    _ => BodyErrorKind::FixedUnknown { ty, name, wanted },
+                },
+            );
+        }
+    }
+
+    /// The two types of a `@bitcast` have one size, and without `unsafe` both are `Bits`
+    /// (spec 10.17.15).
+    fn check_bitcast(&mut self, node: Node, in_unsafe: bool) {
+        let span = self.body[node].span;
+        let Kind::Call { ref args, .. } = self.body[node].kind else { return };
+        let Some(&from) = args.first() else { return };
+        let (from, to) = (self.body[from].ty, self.body[node].ty);
+        if self.is_error(from) || self.is_error(to) {
+            return;
+        }
+        if !in_unsafe && !(self.is_core(from, "Bits") && self.is_core(to, "Bits")) {
+            let what = "`@bitcast` between types that are not both `Bits`";
+            self.error(span, BodyErrorKind::NeedsUnsafe { what });
+        }
+        if from == to {
+            return;
+        }
+        let kind = match (
+            layout::extent(self.db, self.env, from),
+            layout::extent(self.db, self.env, to),
+        ) {
+            (Some(Extent::Open(ty)), _) | (_, Some(Extent::Open(ty))) => {
+                BodyErrorKind::BitcastOpen { ty: self.show(ty) }
+            }
+            (Some(a), Some(b)) if a == b => return,
+            (Some(Extent::Bytes(a)), Some(Extent::Bytes(b))) => {
+                let (from, to) = (self.show(from), self.show(to));
+                BodyErrorKind::BitcastSize { from, to, sizes: (a, b) }
+            }
+            // One is a pointer to what may have no size.
+            (Some(_), Some(_)) => BodyErrorKind::BitcastOpen { ty: self.show(from) },
+            // A type without a layout is reported where its size is asked for.
+            (None, _) | (_, None) => return,
+        };
+        self.error(span, kind);
     }
 
     /// What C takes in place of a `...` (spec 10.22.16), and what a register
@@ -591,9 +706,6 @@ impl Checker<'_> {
             return true;
         }
         let Some(part) = sized::missing(self.db, self.env, ty, is_value) else {
-            if is_value && !self.db.types.is_open(Arg::Ty(ty)) {
-                self.db.sized.insert(ty);
-            }
             self.after.sized.insert((ty, is_value));
             return true;
         };
@@ -628,7 +740,7 @@ impl Checker<'_> {
             if self.after.unsized_params.contains(&ty) {
                 continue;
             }
-            if traits::solve(self.db, self.env, sized, List::EMPTY, ty) == Answer::No {
+            if !traits::implements(self.db, self.env, sized, ty) {
                 let (param, ty) = (self.db.show(need), self.db.show(ty));
                 let owner = self.db.name_of(callee.def);
                 self.error(span, BodyErrorKind::ArgUnsized { owner, param, ty });
@@ -652,12 +764,7 @@ impl Checker<'_> {
     }
 
     /// `root`, which is computed at compile time, names only the locals declared in
-    /// `around`.
-    pub fn names_only_within(&mut self, root: Node, around: Span) {
-        self.each_name_within(root, around, &mut HashSet::default());
-    }
-
-    /// Adds each `comptime` expression in `root` to `inside`.
+    /// `around`. Adds each `comptime` expression in `root` to `inside`.
     fn each_name_within(&mut self, root: Node, around: Span, inside: &mut HashSet<Node>) {
         let mut left = vec![root];
         while let Some(node) = left.pop() {

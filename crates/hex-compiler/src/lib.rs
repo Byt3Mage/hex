@@ -19,6 +19,7 @@
 pub mod bodies;
 pub mod c;
 pub mod db;
+mod describe;
 pub mod diagnostics;
 pub mod eval;
 pub mod hooks;

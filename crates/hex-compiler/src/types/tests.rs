@@ -392,11 +392,101 @@ fn values_in_types() {
     );
 }
 
+// rule: 5.6.3, 5.6.4, 6.6.6, 10.18.8
+#[test]
+fn what_cannot_be_told_is_an_error() {
+    // The question goes deeper than any is followed.
+    let mut deep = "struct S0 { c: UnsafeCell(i32) }\n".to_string();
+    let mut value = "S0 { c: UnsafeCell::new(1) }".to_string();
+    for index in 1..200 {
+        deep += &format!("struct S{index} {{ x: S{} }}\n", index - 1);
+        value = format!("S{index} {{ x: {value} }}");
+    }
+    let program = format!("{deep}static A: S199 = {value};");
+    let shared = "a static is shared by every thread, and `S199` is not `Sync` (A)";
+    assert_eq!(file(&program).errors(), [shared]);
+    let only = |ty: &str| {
+        format!(
+            "a static is there while the program runs, and a value of the type `{ty}` exists only at compile time (A)"
+        )
+    };
+    each(
+        "struct Of { t: type, n: i32 }\nstruct K(T: type) { t: T }\ntrait Has { const F: type; }\n\
+         impl<T: type(Copy)> Has for K(T) { const F: type = T; }\nimpl<T: type(Copy)> K(T) { const G: type = T; }",
+        &[
+            ("static A: Of = Of { t: i32, n: 1 };", &only("Of")),
+            ("static A: ?type = .none;", &only("?type")),
+            (
+                "fn f(x: K(*own i32)::F) {}",
+                "`K(*own i32)` does not implement `Has`, so it has none of its associated types (K(*own i32)::F)",
+            ),
+            (
+                "fn f<T>(x: &K(T)::F) {}",
+                "`K(T)` does not implement `Has`, so it has none of its associated types (K(T)::F)",
+            ),
+            ("fn f<T: type(Copy)>(x: K(T)::F) {}", ""),
+            (
+                "fn f(x: K(*own i32)::G) {}",
+                "`*own i32` does not implement `Copy`, which the parameter `T` of `impl` asks for (K(*own i32)::G)",
+            ),
+            ("fn f(x: K(i32)::G) {}", ""),
+        ],
+    );
+}
+
+// rule: 5.2.13, 6.2.3, 7.4.6, 10.22.3
+#[test]
+fn each_place_asks() {
+    let more =
+        |name: &str| format!("`m` differs from the one in `{name}`: its `where` asks for more than the trait's (m)");
+    each(
+        "trait Has { const X: type; }\nimpl Has for i32 { const X: type = *own i32; }\nimpl Has for u8 { const X: type = u8; }\n\
+         trait Sub is type(Has) where Self::X: type(Copy) {}\ntrait One { fn m<T: type(Has)>(x: T); }\n\
+         trait Two { fn m(x: &i32, y: &i32); }\nconst B = i32;\nconst A(T: type(Copy)): type = ?T;",
+        &[
+            ("impl Sub for u8 {}", ""),
+            (
+                "impl Sub for i32 {}",
+                "the `where` of `Sub` does not hold: `Self::X` is `*own i32`, which does not implement `Copy` (Sub)",
+            ),
+            (
+                "impl One for i32 { fn m<T: type(Has)>(x: T) where T::X: type(Copy) {} }",
+                &more("One"),
+            ),
+            (
+                "impl One for i32 { fn m<T: type(Has)>(x: T) where T::X == u8 {} }",
+                &more("One"),
+            ),
+            (
+                "impl One for i32 { fn m<T: type(Has)>(x: T) where 1 == 1 {} }",
+                &more("One"),
+            ),
+            (
+                "impl Two for i32 { fn m(x: &i32, y: &i32) where 'x: 'y {} }",
+                &more("Two"),
+            ),
+            (
+                "fn f(x: extern \"C\" fn(): [i32; 2]) {}",
+                "`[i32; 2]` cannot cross to foreign code (extern \"C\" fn(): [i32; 2])",
+            ),
+            ("fn f<T: type(B)>(x: T) {}", "`B` is not a trait (B)"),
+            (
+                "fn f(x: A(*own i32)) {}",
+                "`*own i32` does not implement `Copy`, which the parameter `T` of `A` asks for (A(*own i32))",
+            ),
+            (
+                "fn f(x: &?str) {}",
+                "`str` has no fixed size, so it can only be behind a reference or a raw pointer (str)",
+            ),
+        ],
+    );
+}
+
 // rule: 5.5.1, 5.5.3, 5.5.5, 7.6.8, 7.6.10
 #[test]
 fn computed_and_transparent_types() {
     let with = "struct Pair(A: type, B: type) { a: A, b: B }\nconst Twice(T: type): type = Pair(T, T);\n\
-                fn Make(T: type): type { T }\nconst Num = type(Copy, Ord);\ntrait Is(T: type) {}";
+                fn Make(T: type(Sized)): type(Sized) { T }\nconst Num = type(Copy, Ord);\ntrait Is(T: type) {}";
     each(
         with,
         &[
@@ -405,7 +495,7 @@ fn computed_and_transparent_types() {
                 "an impl is for a type constructor applied to different parameters of the impl, and `Pair(u8, u8)` is not that (Pair(u8, u8))",
             ),
             ("fn f(x: Twice(u8)) {}", ""),
-            ("fn f<T>(x: Make(T), y: ?Make(T)) {}", ""),
+            ("fn f<T: type(Sized)>(x: Make(T), y: ?Make(T)) {}", ""),
             (
                 "fn f(x: Make(u8)) {}",
                 "`Make(u8)` has to run at compile time, which is not supported yet (Make(u8))",

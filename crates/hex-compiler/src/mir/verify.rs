@@ -1,7 +1,8 @@
 //! Whether a body is well formed: that each number names something, that each
 //! part of a place fits the type it is a part of, and that each statement is of
-//! one type. A body that is not comes from a mistake in the compiler, so this
-//! is for its tests. What a program may do wrong is for the checkers.
+//! one type. A body that is not comes from a mistake in the compiler, so only a
+//! build of it with debug assertions looks. What a program may do wrong is for the
+//! checkers.
 
 use hex_syntax::{fx::HashMap, index::Idx, list::List};
 
@@ -276,6 +277,15 @@ impl Verifier<'_> {
         }
     }
 
+    fn has_address(&mut self, place: PlaceId) {
+        let here = self.body[place];
+        if let (Step::Field(_), Some(parent)) = (here.step, here.parent) {
+            let around = self.ty(parent);
+            let is_packed = kinds::is_packed(self.db, around);
+            self.need(!is_packed, "a field of a packed struct has no address");
+        }
+    }
+
     fn value(&mut self, value: Value, to: TyId) {
         match value {
             Value::Use(operand) => {
@@ -284,6 +294,7 @@ impl Verifier<'_> {
             }
             Value::Borrow { mutable, place, only } => {
                 let of = self.ty(place);
+                self.has_address(place);
                 match self.kind(to) {
                     TyKind::Ref { mutable: own, to, .. } if own == mutable => self.same(of, to, "what is borrowed"),
                     _ => self.say("a borrow gives a reference".to_string()),
@@ -298,6 +309,7 @@ impl Verifier<'_> {
             }
             Value::Address { mutable, place } => match self.kind(to) {
                 TyKind::Raw { mutable: own, to } if own == mutable => {
+                    self.has_address(place);
                     self.same(self.ty(place), to, "what is pointed at");
                 }
                 _ => self.say("an address is a raw pointer".to_string()),
@@ -388,7 +400,11 @@ impl Verifier<'_> {
             BinOp::Compare(_) => {
                 self.same(rhs, lhs, "the right operand");
                 self.need(self.kind(self.lane(to)) == TyKind::Bool, "a comparison gives a `bool`");
-                let is_one = is_number || matches!(self.kind(lane), TyKind::Bool | TyKind::Char | TyKind::Raw { .. });
+                let is_one = is_number
+                    || matches!(
+                        self.kind(lane),
+                        TyKind::Bool | TyKind::Char | TyKind::Raw { .. } | TyKind::Type(_)
+                    );
                 self.need(is_one, "only what is one value is compared at once");
             }
             BinOp::Concat => {

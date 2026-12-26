@@ -27,7 +27,7 @@ use crate::{
 
 /// How the parts of a value are bound: `None` by value, and otherwise by
 /// reference, `&mut` when true.
-type Mode = Option<bool>;
+pub type Mode = Option<bool>;
 
 impl Checker<'_> {
     /// Checks `pat` against a value of the type `ty`.
@@ -43,8 +43,13 @@ impl Checker<'_> {
     /// Checks `pat` against `value` as the type `ty`. When the pattern binds
     /// `&mut`s to parts of a place, the way to the place must allow it.
     pub fn matched_as(&mut self, pat: PatId, value: Node, ty: TyId) -> PatNode {
+        self.matched_by(value, |this| this.pattern(pat, ty))
+    }
+
+    /// The pattern that `f` gives for `value`.
+    pub fn matched_by(&mut self, value: Node, f: impl FnOnce(&mut Self) -> PatNode) -> PatNode {
         let before = self.body.pats.len();
-        let pat = self.pattern(pat, ty);
+        let pat = f(self);
         let binds_mut = |pat: &Pat| matches!(pat.kind, PatKind::Bind { by_ref: Some(true), .. });
         if self.body.pats[before..].iter().any(binds_mut) && self.body.is_place(value) {
             let span = self.body[value].span;
@@ -54,12 +59,12 @@ impl Checker<'_> {
         pat
     }
 
-    fn pat(&mut self, kind: PatKind, ty: TyId, span: Span) -> PatNode {
+    pub fn pat(&mut self, kind: PatKind, ty: TyId, span: Span) -> PatNode {
         self.body.pats.push(Pat { kind, ty, span });
         PatNode(self.body.pats.len() as u32 - 1)
     }
 
-    fn pattern_in(&mut self, pat: PatId, ty: TyId, mode: Mode) -> PatNode {
+    pub fn pattern_in(&mut self, pat: PatId, ty: TyId, mode: Mode) -> PatNode {
         stack::deep(|| self.pattern_kind(pat, ty, mode))
     }
 
@@ -70,7 +75,7 @@ impl Checker<'_> {
         match ast[pat].kind {
             ast::PatKind::Wild => self.pat(PatKind::Wild, ty, span),
             ast::PatKind::Bind { .. } => match self.res.pats.get(&pat) {
-                Some(&PatRes::Binding(local)) => self.bind(local, ty, mode, span),
+                Some(&PatRes::Binding(local)) => self.bind(self.local(local), ty, mode, span),
                 Some(&PatRes::Const(def)) => {
                     let of = FnRef { def, args: List::EMPTY };
                     let node = self.constant_use(of, span);
@@ -101,32 +106,13 @@ impl Checker<'_> {
             ast::PatKind::Variant(name) => {
                 self.behind(ty, mode, span, |this, ty, _| this.variant_pattern(name, ty, span))
             }
-            ast::PatKind::Comptime(_) => self.behind(ty, mode, span, |this, ty, _| {
-                let hint = match this.kind(ty) {
-                    TyKind::Bool => "",
-                    _ if this.is_tag(ty) => "",
-                    TyKind::Int { .. } | TyKind::Size { .. } | TyKind::Char | TyKind::Var { .. } => {
-                        "; match the values that are needed"
-                    }
-                    _ if this.is_union(ty) => " with payloads; write `.{ comptime t: x }`",
-                    _ => return this.comptime_pattern(ty, "", false, span),
-                };
-                this.comptime_pattern(ty, hint, hint.is_empty(), span)
-            }),
+            // `match` writes out the arms that have one, and the parser puts it nowhere
+            // else.
+            ast::PatKind::Comptime(_) => self.pattern_failed(pat, ty),
             ast::PatKind::Range { start, end, inclusive } => {
                 let (low, high) = (self.expr(start, Want::Nothing), self.expr(end, Want::Nothing));
                 self.behind(ty, mode, span, |this, ty, _| {
                     this.range_pattern(low, high, inclusive, ty, span)
-                })
-            }
-            ast::PatKind::Struct { fields, .. } if let Some(&FieldPat::Comptime { .. }) = ast.list(fields).first() => {
-                self.behind(ty, mode, span, |this, ty, _| {
-                    let hint = match this.kind(ty) {
-                        TyKind::Bool => "; write `comptime t`",
-                        _ => "",
-                    };
-                    let is_union = this.is_union(ty);
-                    this.comptime_pattern(ty, hint, is_union, span)
                 })
             }
             ast::PatKind::Struct { ty: written, fields, rest } => {
@@ -178,16 +164,6 @@ impl Checker<'_> {
         }
     }
 
-    /// A `comptime` pattern (spec 9.12.16), whose arm is written out for each
-    /// value that `ty` has, when it is one that `fits`.
-    fn comptime_pattern(&mut self, ty: TyId, hint: &'static str, fits: bool, span: Span) -> PatNode {
-        let kind = match fits {
-            true => BodyErrorKind::NotYet { what: self.source(span) },
-            false => BodyErrorKind::ComptimePatternType { ty: self.show(ty), hint },
-        };
-        self.pattern_error(span, kind)
-    }
-
     /// A pattern that an earlier stage reported. What it binds has the error
     /// type.
     fn pattern_failed(&mut self, pat: PatId, ty: TyId) -> PatNode {
@@ -208,7 +184,7 @@ impl Checker<'_> {
 
     /// Checks a pattern that takes a value apart against what `ty` is behind
     /// its references, whose parts are then bound by reference.
-    fn behind(
+    pub fn behind(
         &mut self,
         ty: TyId,
         mode: Mode,
@@ -244,8 +220,10 @@ impl Checker<'_> {
             }
         } else {
             self.bound.push(local);
-            self.unify(own, ty);
-            if mode.is_some() && self.res.locals[local.index()].mutable {
+            let is_new = self.unify(own, ty);
+            debug_assert!(is_new, "a local has no type before the pattern that binds it");
+            self.body.locals[local.index()].closure = self.in_closure;
+            if mode.is_some() && self.body.locals[local.index()].mutable {
                 self.error(span, BodyErrorKind::MutBehindRef);
             }
         }
@@ -441,6 +419,15 @@ impl Checker<'_> {
         self.pat(PatKind::Range(low, high), ty, span)
     }
 
+    /// Whether `pat` binds the whole of what it matches by reference.
+    fn binds_by_ref(&self, pat: PatNode) -> bool {
+        match self.body[pat].kind {
+            PatKind::Bind { by_ref, .. } => by_ref.is_some(),
+            PatKind::Or(ref alternatives) => alternatives.iter().any(|&pat| self.binds_by_ref(pat)),
+            _ => false,
+        }
+    }
+
     fn struct_pattern(&mut self, fields: &[FieldPat], rest: bool, ty: TyId, mode: Mode, span: Span) -> PatNode {
         let Some(parts) = self.parts(ty) else { return self.wrong_type(ty, span) };
         match parts.shape {
@@ -492,6 +479,9 @@ impl Checker<'_> {
                 self.error(at, kind);
             }
             let pat = self.pattern_in(pat, part.ty, mode);
+            if (parts.shape == Shape::Packed) && self.binds_by_ref(pat) {
+                self.error(at, BodyErrorKind::PackedByRef);
+            }
             out.push((index, pat));
         }
         if !rest {
@@ -584,7 +574,7 @@ impl Checker<'_> {
             if Some(index) == rest {
                 if let Some(&PatRes::Binding(local)) = self.res.pats.get(&pat) {
                     let span = ast.ast[pat].span;
-                    middle = Some(self.bind(local, between, mode, span));
+                    middle = Some(self.bind(self.local(local), between, mode, span));
                 }
                 continue;
             }

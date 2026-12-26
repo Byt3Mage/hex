@@ -9,7 +9,10 @@ use hex_syntax::{
 
 use super::{Cleanup, Entry, Leaving, Loop, Lowering, Target, end_of, values::Owned};
 use crate::{
-    bodies::tree::{Arm, Coercion, Cond, FnRef, Kind, Node, PatKind, PatNode, Stmt as TreeStmt},
+    bodies::{
+        outcomes::Outcome,
+        tree::{Arm, Coercion, Cond, FnRef, Kind, Node, PatKind, PatNode, Stmt as TreeStmt},
+    },
     mir::{BlockId, Callee, Exit, LocalId, Operand, PlaceId, Step, Stmt, Value},
     types::{
         kinds,
@@ -342,6 +345,27 @@ impl Lowering<'_, '_> {
         self.b.begin(done);
     }
 
+    /// The copies of the body of a `comptime for`: `continue` goes to the next, and
+    /// `break` behind the last.
+    pub fn copies(&mut self, id: ExprId, copies: &[Node], dest: Option<PlaceId>) {
+        let depth = self.cleanup.len();
+        let at = self.at;
+        let done = self.b.block();
+        for &copy in copies {
+            let next = self.b.block();
+            self.enter(id, done, next, None);
+            self.write(copy, None);
+            self.join(depth, next);
+            self.cleanup.truncate(depth);
+            self.loops.pop();
+            self.b.begin(next);
+        }
+        self.goto(done);
+        self.b.begin(done);
+        self.at = at;
+        self.set_void(dest);
+    }
+
     /// `for pat in iter { body }`, as the loop of spec 9.11.5.
     pub fn for_loop(
         &mut self,
@@ -370,7 +394,7 @@ impl Lowering<'_, '_> {
         self.stmt(Stmt::Call { to: item, callee, args });
         self.own(item);
         let (some, none) = (self.b.block(), self.b.block());
-        let success = self.cx.outcome(optional).map_or(0, |outcome| outcome.success);
+        let success = self.outcome_of(optional).success;
         self.test_variant(item, success, some, none);
         self.b.begin(none);
         self.join(depth, done);
@@ -394,9 +418,16 @@ impl Lowering<'_, '_> {
         self.set_void(dest);
     }
 
+    /// The variants of the optional or the result `ty`.
+    pub fn outcome_of(&self, ty: TyId) -> Outcome {
+        self.cx
+            .outcome(ty)
+            .expect("only an optional or a result is asked for its value")
+    }
+
     /// `?of`
     fn optional(&mut self, of: TyId) -> TyId {
-        let Some(option) = self.cx.db.core_def("Option") else { return of };
+        let option = self.cx.db.core_def("Option").expect("an optional is one");
         let args = self.cx.db.types.list_of(&[Arg::Ty(of)]);
         self.cx.intern(TyKind::Named { def: option, args })
     }
@@ -468,7 +499,7 @@ impl Lowering<'_, '_> {
     /// success value.
     pub fn try_value(&mut self, value: Node, failure: Node, dest: Option<PlaceId>) {
         let Owned { place, depth } = self.owned(value);
-        let Some(outcome) = self.cx.outcome(self.ty(place)) else { return };
+        let outcome = self.outcome_of(self.ty(place));
         let (found, failed) = (self.b.block(), self.b.block());
         self.test_variant(place, outcome.success, found, failed);
 
@@ -487,7 +518,7 @@ impl Lowering<'_, '_> {
     /// The error in the value of the `try` that `node` is the failure of.
     pub fn failure_place(&mut self, value: Node, ty: TyId) -> PlaceId {
         let place = self.place(value);
-        let failure = self.cx.outcome(self.ty(place)).map_or(0, |outcome| outcome.failure);
+        let failure = self.outcome_of(self.ty(place)).failure;
         self.part(place, Step::Payload(failure), ty)
     }
 
@@ -503,7 +534,7 @@ impl Lowering<'_, '_> {
     /// `value catch |binding| handler` (spec 9.13.3).
     pub fn catch(&mut self, value: Node, binding: Option<PatNode>, handler: Node, dest: Option<PlaceId>) {
         let Owned { place, depth } = self.owned(value);
-        let Some(outcome) = self.cx.outcome(self.ty(place)) else { return };
+        let outcome = self.outcome_of(self.ty(place));
         let (found, failed, done) = (self.b.block(), self.b.block(), self.b.block());
         self.test_variant(place, outcome.success, found, failed);
 
@@ -535,7 +566,7 @@ impl Lowering<'_, '_> {
                 Owned { place, depth: self.cleanup.len() }
             }
         };
-        let Some(outcome) = self.cx.outcome(self.ty(place)) else { return };
+        let outcome = self.outcome_of(self.ty(place));
         let (found, missing, done) = (self.b.block(), self.b.block(), self.b.block());
         self.test_variant(place, outcome.success, found, missing);
 
@@ -716,6 +747,7 @@ impl Lowering<'_, '_> {
             part = self.b.body()[parent];
         }
         for place in &mut places {
+            *place = self.with_address(*place);
             let ty = self.cx.reference(false, self.ty(*place));
             let borrow = Value::Borrow { mutable: false, place: *place, only: List::EMPTY };
             *place = self.hold(borrow, ty);

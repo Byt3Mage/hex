@@ -187,6 +187,15 @@ pub fn is_foreign(db: &Db, ty: TyId) -> bool {
     matches!(db.types.kind(ty), TyKind::Named { def, .. } if db.def(def).kind == DefKind::ForeignType)
 }
 
+/// Whether `ty` is a packed struct, whose fields are not places of their own (spec
+/// 5.8.3).
+pub fn is_packed(db: &mut Db, ty: TyId) -> bool {
+    match db.types.kind(ty) {
+        TyKind::Named { def, .. } => (db.def(def).kind == DefKind::Struct) && db.fields(def).backing.is_some(),
+        _ => false,
+    }
+}
+
 /// The bits a field of the type `ty` takes in a packed struct (spec 5.8.2).
 /// `None` when it cannot be one.
 pub fn packed_width(db: &mut Db, ty: TyId) -> Option<u32> {

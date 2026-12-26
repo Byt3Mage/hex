@@ -1,0 +1,175 @@
+// Descriptions of types, which `@typeinfo` gives. The compiler fills in each field
+// by its name.
+//
+// A type that a description mentions is a type value, so a description exists only
+// at compile time.
+
+/// One description for each kind of type. A struct, a tuple, and a closure are each a
+/// `struct_type`, as `List(T)` and `String` are, and `Option(T)` is an
+/// `optional_type`.
+pub union TypeInfo {
+    primitive: Primitive,
+    struct_type: StructInfo,
+    union_type: UnionInfo,
+    array_type: ArrayInfo,
+    /// With the type of the elements
+    slice_type: type,
+    /// With the `T` of the `?T`
+    optional_type: type,
+    ref_type: RefInfo,
+    raw_type: RefInfo,
+    /// With the `T` of the `*own T`
+    own_type: type,
+    fn_type: FnInfo,
+    any_type: ConstraintInfo,
+    some_type: ConstraintInfo,
+    simd_type: SimdInfo,
+    str_type,
+    /// With its name
+    foreign_type: &'static str,
+    type_type: ConstraintInfo,
+    module_type,
+}
+
+/// A type that is made of no others, but for `str`
+pub union Primitive { bool, char, void, never, int: IntInfo, isize, usize, f32, f64 }
+
+/// An integer whose name has its size
+pub struct IntInfo { pub signed: bool, pub bits: u32 }
+
+/// A struct, a tuple, or a closure
+pub struct StructInfo {
+    /// The path of a declared struct, and `""` for the others
+    pub name: &'static str,
+    pub kind: StructKind,
+    pub args: &'static [TypeArg],
+    /// Those that are visible where the description is written, in the order of the
+    /// declaration
+    pub fields: &'static [Field],
+    /// How many fields are left out. What a closure captures always is.
+    pub hidden: usize,
+    /// Where the fields of a packed struct are
+    pub packed: ?PackedInfo,
+}
+
+pub union StructKind { named, anonymous, tuple, closure }
+
+pub struct PackedInfo {
+    pub backing: type,
+    /// The bits of each field in `fields`
+    pub bits: &'static [BitRange],
+}
+
+/// `width` bits, from the bit `offset` on, which counts from the lowest
+pub struct BitRange { pub offset: u32, pub width: u32 }
+
+/// A union, each variant of which is a field
+pub struct UnionInfo {
+    /// The path of a declared union, and `""` for an anonymous one
+    pub name: &'static str,
+    pub kind: UnionKind,
+    pub args: &'static [TypeArg],
+    pub fields: &'static [Field],
+    /// How many fields are left out, which only a raw union has
+    pub hidden: usize,
+    /// The type that the tag is stored as, which a raw union has none of
+    pub tag: ?type,
+    /// The bits of the tag of each variant in `fields`
+    pub tags: &'static [i64],
+    /// Whether a value may be no variant
+    pub open: bool,
+}
+
+pub union UnionKind { named, anonymous }
+
+/// An argument of a declared type: a type, or the bits of a value
+pub union TypeArg { ty: type, value: i64 }
+
+/// A field of a struct, or a variant of a union. The fields of a tuple are named by
+/// their positions.
+///
+/// One from a description belongs to a type, and gives access to that field of it
+/// wherever the `Field` is passed.
+pub struct Field {
+    pub name: &'static str,
+    pub ty: type,
+    /// The type it belongs to, or `void` when it belongs to none
+    owner: type,
+    index: usize,
+}
+
+impl Field {
+    /// A `Field` that belongs to no type. Used on a value, it names the field `name`,
+    /// which must be visible there and be a `ty`.
+    pub fn def(name: &'static str, ty: type(Reflect)): Self {
+        .{ name: name, ty: ty, owner: void, index: 0 }
+    }
+}
+
+pub struct ArrayInfo { pub elem: type, pub len: usize }
+
+/// A reference or a raw pointer
+pub struct RefInfo { pub to: type, pub mutable: bool }
+
+pub struct SimdInfo { pub elem: type, pub lanes: usize }
+
+pub struct FnInfo {
+    pub params: &'static [type],
+    pub ret: type,
+    pub is_unsafe: bool,
+    /// The calling convention, as the `C` of `extern "C"`
+    pub abi: ?&'static str,
+    /// Whether the result borrows from a parameter
+    pub borrows: bool,
+}
+
+/// What `any(...)`, `some(...)`, or `type(...)` lists, in the order of the paths
+pub struct ConstraintInfo { pub traits: &'static [TraitInfo] }
+
+pub struct TraitInfo {
+    pub name: &'static str,
+    pub args: &'static [TypeArg],
+    /// Each trait that it requires, as a `type(...)` of it alone
+    pub supers: &'static [type],
+    /// `type(...)` of the trait alone
+    of: type,
+}
+
+impl Copy for TypeInfo {}
+impl Copy for Primitive {}
+impl Copy for IntInfo {}
+impl Copy for StructInfo {}
+impl Copy for StructKind {}
+impl Copy for PackedInfo {}
+impl Copy for BitRange {}
+impl Copy for UnionInfo {}
+impl Copy for UnionKind {}
+impl Copy for TypeArg {}
+impl Copy for Field {}
+impl Copy for ArrayInfo {}
+impl Copy for RefInfo {}
+impl Copy for SimdInfo {}
+impl Copy for FnInfo {}
+impl Copy for ConstraintInfo {}
+impl Copy for TraitInfo {}
+
+impl Clone for TypeInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for Primitive { fn clone(x: &Self): Self { *x } }
+impl Clone for IntInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for StructInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for StructKind { fn clone(x: &Self): Self { *x } }
+impl Clone for PackedInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for BitRange { fn clone(x: &Self): Self { *x } }
+impl Clone for UnionInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for UnionKind { fn clone(x: &Self): Self { *x } }
+impl Clone for TypeArg { fn clone(x: &Self): Self { *x } }
+impl Clone for Field { fn clone(x: &Self): Self { *x } }
+impl Clone for ArrayInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for RefInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for SimdInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for FnInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for ConstraintInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for TraitInfo { fn clone(x: &Self): Self { *x } }
+
+impl Eq for StructKind { fn eq(a: &Self, b: &Self): bool { @tag(a) == @tag(b) } }
+impl Eq for UnionKind { fn eq(a: &Self, b: &Self): bool { @tag(a) == @tag(b) } }

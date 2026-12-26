@@ -398,7 +398,7 @@ impl Check<'_> {
     fn supertraits(&mut self, trait_ref: TraitRef) {
         let env = self.env();
         for sup in traits::supertraits(self.db, env, trait_ref, self.self_ty) {
-            if traits::satisfies(self.db, env, sup, self.self_ty) == Some(false) {
+            if traits::unmet(self.db, env, sup, self.self_ty).is_some() {
                 let kind = TypeErrorKind::MissingSuper {
                     ty: self.db.show(self.self_ty),
                     needed: self.db.show_trait(sup),
@@ -765,7 +765,11 @@ impl Check<'_> {
                     let (ty, name) = (self.db.show(value), self.db.name_of(given));
                     self.error_at(
                         given,
-                        TypeErrorKind::ValueBound { ty, bound: "Sized".to_string(), name },
+                        TypeErrorKind::ValueBound {
+                            ty,
+                            bound: traits::Unmet { bound: "Sized".to_string(), is_known: true },
+                            name,
+                        },
                     );
                 }
             }
@@ -827,7 +831,7 @@ impl Check<'_> {
         let env = self.env();
         let tys = traits::field_tys(self.db, env, named, args);
         for (field, ty) in fields.fields.iter().zip(tys) {
-            if traits::solve(self.db, env, copy, List::EMPTY, ty) == Answer::No {
+            if !traits::implements(self.db, env, copy, ty) {
                 let (name, ty) = (self.db.show_field(field.name), self.db.show(ty));
                 self.not_copy(format!("its field `{name}` is `{ty}`, which is not"));
             }

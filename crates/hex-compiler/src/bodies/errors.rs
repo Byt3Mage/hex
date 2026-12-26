@@ -24,6 +24,8 @@ pub enum BodyErrorKind {
     AmbiguousImpl { ty: String, bound: String },
     #[error("`{what}` is not supported yet")]
     NotYet { what: String },
+    #[error("`{what}` cannot be computed, since something that it needs has an error")]
+    NeedsFailed { what: String },
     #[error("`core` has no `{name}`, which this needs")]
     MissingCore { name: String },
     #[error("`{ty}` has no fixed size, so it cannot be a value; borrow it")]
@@ -117,6 +119,21 @@ pub enum BodyErrorKind {
     VaryingType { found: String },
     #[error("a name in a `comptime match` stands for a value computed at compile time, so it cannot be `mut`")]
     ComptimeMut,
+    #[error("a `comptime for` gives each item one name, which is not `mut`, or `_`")]
+    ComptimeForName,
+    #[error("a `comptime for` goes through an array, a slice, or a range of integers, and this is `{ty}`")]
+    NoItems { ty: String },
+    #[error(
+        "with this, one body has more than {most} copies of what a `comptime for` or a `comptime` pattern writes out"
+    )]
+    TooManyCopies { most: usize },
+    #[error("a value of the type `{ty}` exists only at compile time{hint}")]
+    OnlyComptime { ty: String, hint: &'static str },
+    #[error(
+        "this type depends on the parameters of the declaration it is in, so it is known only where each set of \
+         arguments is checked: in a `comptime if`, `comptime for`, or `comptime match` that depends on them too"
+    )]
+    TypeDepends,
     #[error("no origin is known at compile time, so nothing can ask for one")]
     OriginAsked,
     #[error("{text}")]
@@ -126,6 +143,8 @@ pub enum BodyErrorKind {
          put it in a `comptime if`"
     )]
     ErrorDepends,
+    #[error("`{param}` needs `Reflect` among its bounds, since this depends on what `{param}` is")]
+    NeedsReflect { param: String },
     #[error("types are compared only in code that runs at compile time")]
     TypeAtRunTime,
     #[error("a counted range needs a start; write `..n`")]
@@ -184,6 +203,41 @@ pub enum BodyErrorKind {
         ty: String,
         hint: &'static str,
     },
+    #[error("this names no field: it takes a `Field`, a `&str`, or the tag of a union, and is `{ty}`")]
+    NoFieldName { ty: String },
+    #[error("the `Field` `{name}` belongs to `{owner}`, and not to `{ty}`")]
+    FieldOwner { name: String, owner: String, ty: String },
+    #[error("this `Field` was changed after it was taken from a description of `{owner}`")]
+    FieldChanged { owner: String },
+    #[error("this `Field` gives `{name}` the type `{given}`, and that field is a `{ty}`")]
+    FieldType { name: String, given: String, ty: String },
+    #[error(
+        "a field of a packed struct is not a place of its own, so nothing refers to it; match the struct itself, as `*p`"
+    )]
+    PackedByRef,
+    #[error(
+        "`@bitcast` is between types of one size, and `{from}` has {} bytes and `{to}` has {}", sizes.0, sizes.1
+    )]
+    BitcastSize {
+        from: String,
+        to: String,
+        sizes: (u64, u64),
+    },
+    #[error(
+        "the size of `{ty}` is not known here, so nothing tells that `@bitcast` keeps every byte; a `comptime if` on it \
+         fills in what it depends on"
+    )]
+    BitcastOpen { ty: String },
+    #[error("the `{name}` of `{ty}` is not `{wanted}`, which is asked for here")]
+    FixedValue { ty: String, name: String, wanted: String },
+    #[error("nothing tells here whether the `{name}` of `{ty}` is `{wanted}`, which is asked for")]
+    FixedUnknown { ty: String, name: String, wanted: String },
+    #[error("a field of a packed struct starts at a bit, so it has no offset in bytes")]
+    PackedOffset,
+    #[error("this needs a tuple of the values, and is `{ty}`")]
+    ValuesNeedTuple { ty: String },
+    #[error("{fields} fields are named, and {values} values are given")]
+    ConstructCount { fields: usize, values: usize },
     #[error("`@destruct` takes a struct, a tuple, or a union that is not raw or open, and this is `{ty}`")]
     NoParts { ty: String },
     #[error("only the compiler calls `drop`; `discard(x)` drops a value early")]
@@ -257,6 +311,8 @@ pub enum BodyErrorKind {
     ShorthandConstant { name: String },
     #[error("a `comptime` pattern needs a `bool` or a union, and this is `{ty}`{hint}")]
     ComptimePatternType { ty: String, hint: &'static str },
+    #[error("a `comptime` pattern is for a `match` at run time; a `comptime match` knows which arm it takes")]
+    ComptimePatternHere,
     #[error("matching through a reference binds a reference, so `mut` has nothing to apply to")]
     MutBehindRef,
     #[error("the array has {expected} elements, and the pattern lists {found}")]

@@ -2006,15 +2006,12 @@ fn comptime_patterns() {
         "union C { red, green } union S { idle, run: i32 }",
         &[
             (
-                "fn f(c: C, b: bool): i32 { match c { comptime t => 1 } match b { comptime t => 1 } }",
-                &[
-                    "`comptime t` is not supported yet (comptime t)",
-                    "`comptime t` is not supported yet (comptime t)",
-                ],
+                "fn f(c: C, b: bool): i32 { _ := match c { comptime t => 1 }; match b { comptime t => 1 } }",
+                &[],
             ),
             (
                 "fn f(s: &S) { match s { .idle => {}, .{ comptime t: x } => { *x; } } }",
-                &["`.{ comptime t: x }` is not supported yet (.{ comptime t: x })"],
+                &[],
             ),
             (
                 "fn f(x: u8) { match x { comptime t => {} } }",
@@ -2996,22 +2993,13 @@ fn format_strings() {
 fn not_supported_yet() {
     each(
         "",
-        &[
-            (
-                "fn f<T>(x: T) { @typeinfo(T); comptime for i in 0..3 {} }",
-                &[
-                    "`@typeinfo(T)` is not supported yet (@typeinfo(T))",
-                    "`comptime for` is not supported yet (comptime for i in 0..3 {})",
-                ],
-            ),
-            (
-                "fn f<T: type(Reflect)>(x: T) { @destruct(x); @field(x, T); }",
-                &[
-                    "`@destruct(x)` is not supported yet (@destruct(x))",
-                    "`@field(x, T)` is not supported yet (@field(x, T))",
-                ],
-            ),
-        ],
+        &[(
+            "fn f<T: type(Reflect)>(x: T) { @decls(T); @reify(@typeinfo(T)); }",
+            &[
+                "`@decls(T)` is not supported yet (@decls(T))",
+                "`@reify(@typeinfo(T))` is not supported yet (@reify(@typeinfo(T)))",
+            ],
+        )],
     );
 }
 
@@ -3093,7 +3081,7 @@ fn what_is_decided_at_compile_time() {
                 ],
             ),
             (
-                "fn f<T>(x: T): i32 { y: i32 = \"a\"; comptime if @sizeof(T) == 4 { 1 } else { 2 } } fn g() { f(1); }",
+                "fn f<T: type(Reflect)>(x: T): i32 { y: i32 = \"a\"; comptime if @sizeof(T) == 4 { 1 } else { 2 } } fn g() { f(1); }",
                 &["expected `i32`, and this is `&str` (\"a\")"],
             ),
             (
@@ -3151,6 +3139,508 @@ fn what_is_decided_at_compile_time() {
             (
                 "fn f<T: type(Reflect)>() { comptime if T == bool { @error(\"no\"); } } fn g() { x: fn() = f<bool>; }",
                 &["no (@error(\"no\"))", "this is for `app::f(bool)`, which is used here (f<bool>)"],
+            ),
+        ],
+    );
+}
+
+// rule: 7.2.5, 7.2.7, 10.16.4
+#[test]
+fn only_what_decides_is_filled_in() {
+    let needs = |at: &str| format!("`T` needs `Reflect` among its bounds, since this depends on what `T` is ({at})");
+    let hidden = "`T` does not implement `Reflect`";
+    let with = "
+        struct Keep(T: type, N: usize) { v: T }
+        struct Hold(T: type) { v: T }
+        fn is_i32<T: type(Reflect)>(x: &T): bool { comptime (T == i32) }
+        const FIRST: Field = @typeinfo(struct { &*own i32 }).struct_type!.fields[0];
+    ";
+    each(
+        with,
+        &[
+            // A `drop` with a plain `T` never reads one, whatever else is known there.
+            (
+                "impl<T, N: usize> Drop for Keep(T, N) {
+                     fn drop(k: &mut Self) { comptime if N == 0 { comptime if T == &*own i32 { x := **k.v; } } }
+                 }
+                 fn f(s: &*own i32) { k: Keep(&*own i32, 0) = Keep { v: s }; }",
+                &[
+                    &format!("{hidden} (T)"),
+                    "this is for `<impl Drop for Keep(T, N)>::drop(&*own i32, 0)`, which is used here (})",
+                ],
+            ),
+            (
+                "impl<T> Drop for Hold(T) { fn drop(k: &mut Self) { r: &*own i32 = @field(k.v, FIRST); } }",
+                &[&needs("@field(k.v, FIRST)")],
+            ),
+            (
+                "impl<T> Drop for Hold(T) { fn drop(k: &mut Self) { r: &*own i32 = @field(k.v, \"0\"); } }",
+                &[&needs("@field(k.v, \"0\")")],
+            ),
+            (
+                "fn f<T, N: usize>(x: &T): bool { comptime if N == 0 { is_i32(x) } else { false } } fn g() { f<u8, 0>(&1); }",
+                &[
+                    &format!("{hidden} (is_i32(x))"),
+                    "this is for `app::f(u8, 0)`, which is used here (f<u8, 0>(&1))",
+                ],
+            ),
+            // It stays a parameter, so nothing is known of it but its bounds.
+            (
+                "fn f<T, N: usize>(x: &T): T { comptime if N == 0 { *x } else { loop {} } } fn g() { f<i32, 0>(&1); }",
+                &[
+                    "`*x` cannot be moved out of what a reference points at; borrow it, or exchange it with `@take` or \
+                     `@replace` (*x)",
+                    "this is for `app::f(i32, 0)`, which is used here (f<i32, 0>(&1))",
+                ],
+            ),
+            // Whatever depends on it, and in any way
+            ("fn f<T>(x: T) { @destruct(x); }", &[&needs("@destruct(x)")]),
+            ("fn f<T>(): usize { @offsetof(T, \"a\") }", &[&needs("@offsetof(T, \"a\")")]),
+            ("fn f<T>(): usize { @tagoffset(T) }", &[&needs("@tagoffset(T)")]),
+            ("fn f<T>(): T { @construct(T, .{ \"a\" }, .{ 1 }) }", &[&needs("@construct(T, .{ \"a\" }, .{ 1 })")]),
+            ("fn f<T>(x: T): i32 { match x { comptime t => 1 } }", &[&needs("match x { comptime t => 1 }")]),
+            (
+                "fn f<T: type(Sized)>(): i32 { comptime if @sizeof(T) == 4 { 1 } else { 2 } }",
+                &[&needs("@sizeof(T) == 4")],
+            ),
+            (
+                "fn f<T: type(Sized)>(): i32 { comptime match @alignof(T) { 4 => 1, _ => 2 } }",
+                &[&needs("@alignof(T)")],
+            ),
+            ("fn f<T: type(Sized)>() { comptime for i in 0..@sizeof(T) {} }", &[&needs("0..@sizeof(T)")]),
+            (
+                "fn size<T: type(Sized)>(): usize { @sizeof(T) }
+                 fn f<T: type(Sized)>(): i32 { comptime if size<T>() == 4 { 1 } else { 2 } }",
+                &[&needs("size<T>() == 4")],
+            ),
+            (
+                "fn f<I: type(Iterator)>(x: I::Item): i32 { match x { comptime t => 1 } }",
+                &["`I` needs `Reflect` among its bounds, since this depends on what `I` is (match x { comptime t => 1 })"],
+            ),
+            // What decides may depend on more once some of it is known.
+            (
+                "fn f<T: type(Sized), N: usize>(): i32 { comptime if { comptime if N == 0 { true } else { @sizeof(T) == 4 } } { 1 } else { 2 } }
+                 fn g() { f<u8, 0>(); f<u8, 1>(); }",
+                &[
+                    &needs("{ comptime if N == 0 { true } else { @sizeof(T) == 4 } }"),
+                    "this is for `app::f(u8, 1)`, which is used here (f<u8, 1>())",
+                ],
+            ),
+            // The variants of a `?T` are those of any other.
+            ("fn f<T>(x: ?T): i32 { match x { .{ comptime t: v } => 1 } } fn g() { f(1); f(\"a\"); }", &[]),
+            ("fn f<T, N: usize>(x: [T; N]): i32 { comptime if N == 0 { 1 } else { 2 } } fn g() { f([1]); f([\"a\"]); }", &[]),
+            // Its error is the same for each `T`.
+            (
+                "fn f<T, N: usize>(x: T): i32 { comptime if N == 0 { \"a\" } else { 2 } } fn g() { f<i32, 0>(1); f<u8, 0>(1); }",
+                &[
+                    "expected `i32`, and this is `&str` (\"a\")",
+                    "this is for `app::f(i32, 0)`, which is used here (f<i32, 0>(1))",
+                ],
+            ),
+        ],
+    );
+}
+
+// rule: 5.8.3
+#[test]
+fn a_field_of_a_packed_struct_has_no_address() {
+    let by_ref = |name: &str| {
+        format!(
+            "a field of a packed struct is not a place of its own, so nothing refers to it; match the struct itself, as \
+             `*p` ({name})"
+        )
+    };
+    let borrowed =
+        |what: &str| format!("a field of a packed struct is not a place of its own, so it cannot be borrowed ({what})");
+    let with = "
+        struct(u8) P { m: u3, n: u5 }
+        trait Up { fn up(x: &mut Self); fn seen(x: &Self) {} }
+        impl Up for u3 { fn up(x: &mut Self) { *x += 1; } }
+    ";
+    each(
+        with,
+        &[
+            ("fn f(p: &P) { P { m, n } := p; }", &[&by_ref("m"), &by_ref("n")]),
+            (
+                "fn f(p: &mut P) { match p { P { m: x | x, .. } => {} } }",
+                &[&by_ref("m")],
+            ),
+            ("fn f(p: P) { P { m, n } := p; }", &[]),
+            (
+                "fn f(p: &P): u3 { match *p { P { m, .. } if m == 2 => m, _ => p.m } }",
+                &[],
+            ),
+            ("fn f(p: &P) { &p.m; }", &[&borrowed("&p.m")]),
+            ("fn f(p: &P) { @raw(p.m); }", &[&borrowed("@raw(p.m)")]),
+            ("fn f(mut p: P) { p.m.up(); }", &[&borrowed("p.m")]),
+            // Code that nobody writes the `&` of gets a copy.
+            ("fn f(p: &P) { p.m.seen(); }", &[]),
+        ],
+    );
+}
+
+// rule: 7.7.28, 10.17.15
+#[test]
+fn a_bitcast_keeps_every_byte() {
+    let open = |ty: &str, at: &str| {
+        format!(
+            "the size of `{ty}` is not known here, so nothing tells that `@bitcast` keeps every byte; a `comptime if` \
+             on it fills in what it depends on ({at})"
+        )
+    };
+    each(
+        "",
+        &[
+            (
+                "fn f(): u64 { @bitcast(u64, 1u8) }",
+                &["`@bitcast` is between types of one size, and `u8` has 1 bytes and `u64` has 8 (@bitcast(u64, 1u8))"],
+            ),
+            (
+                "fn f(s: &str): &i32 { unsafe { @bitcast(&i32, s) } }",
+                &[
+                    "`@bitcast` is between types of one size, and `&str` has 16 bytes and `&i32` has 8 (@bitcast(&i32, s))",
+                ],
+            ),
+            (
+                "fn f<T: type(Bits), U: type(Bits)>(x: T): U { @bitcast(U, x) }",
+                &[&open("T", "@bitcast(U, x)")],
+            ),
+            (
+                "fn f<T>(p: *T): *u8 { unsafe { @bitcast(*u8, p) } }",
+                &[&open("*T", "@bitcast(*u8, p)")],
+            ),
+            (
+                "fn mk(): some(fn()) { || {} } fn f() { unsafe { @bitcast(void, mk()); } }",
+                &[&open("some(...) from mk", "@bitcast(void, mk())")],
+            ),
+            ("fn f<T: type(Sized)>(p: *T): *u8 { unsafe { @bitcast(*u8, p) } }", &[]),
+            ("fn f<T>(p: *T): *mut T { unsafe { @bitcast(*mut T, p) } }", &[]),
+            ("fn f<T>(p: ?*own T): *T { unsafe { @bitcast(*T, p) } }", &[]),
+            ("fn f<T: type(Bits)>(x: T): T { @bitcast(T, x) }", &[]),
+            (
+                "fn f<T: type(Bits, Reflect)>(x: T): u32 { comptime if @sizeof(T) == 4 { @bitcast(u32, x) } else { 0 } }",
+                &[],
+            ),
+            (
+                "fn f(): u32 { @bitcast(u32, 1) } fn g(): f64 { @bitcast(f64, 1u64) }",
+                &[],
+            ),
+        ],
+    );
+}
+
+// rule: 6.1.6
+#[test]
+fn a_fixed_constant_has_its_value() {
+    let not =
+        |ty: &str, value: &str, at: &str| format!("the `N` of `{ty}` is not `{value}`, which is asked for here ({at})");
+    let open = |ty: &str, value: &str, at: &str| {
+        format!("nothing tells here whether the `N` of `{ty}` is `{value}`, which is asked for ({at})")
+    };
+    let with = "
+        trait Has { const N: i32 = 4; }
+        struct S(K: i32) {}
+        impl Has for i32 { const N: i32 = 3; }
+        impl Has for u8 {}
+        impl Has for bool { const N: i32 = code(); }
+        impl<K: i32> Has for S(K) { const N: i32 = K; }
+        fn code(): i32 { 3 }
+        fn three<T: type(Has(N = 3))>(x: T) {}
+        fn same<K: i32, T: type(Has(N = K))>(x: T) {}
+    ";
+    each(
+        with,
+        &[
+            (
+                "fn f(x: S(3)) { three(1); three(x); same<4, u8>(1); y: &any(Has(N = 3)) = &1; }",
+                &[],
+            ),
+            (
+                "fn f<T: type(Has(N = 3))>(x: T, y: T) { three(x); same<3, T>(y); }",
+                &[],
+            ),
+            ("fn f() { three(1u8); }", &[&not("u8", "3", "three(1u8)")]),
+            ("fn f(x: S(2)) { three(x); }", &[&not("S(2)", "3", "three(x)")]),
+            ("fn f(x: &i32): &any(Has(N = 5)) { x }", &[&not("i32", "5", "x")]),
+            ("fn f(): some(Has(N = 5)) { 1 }", &[&not("i32", "5", "f")]),
+            (
+                "fn f<T: type(Has(N = 3))>(x: T) { same<4, T>(x); }",
+                &[&not("T", "4", "same<4, T>(x)")],
+            ),
+            ("fn f<T: type(Has)>(x: T) { three(x); }", &[&open("T", "3", "three(x)")]),
+            ("fn f<K: i32>(x: S(K)) { three(x); }", &[&open("S(K)", "3", "three(x)")]),
+            // It takes code to know.
+            ("fn f() { three(true); }", &[&open("bool", "3", "three(true)")]),
+        ],
+    );
+}
+
+// rule: 5.2.14, 7.2.3
+#[test]
+fn what_is_inferred_late_meets_its_bounds() {
+    let with = "
+        struct Two(T: type(Copy)) { x: T }
+        fn any_value<T>(): T { loop {} }
+    ";
+    let not = |ty: &str, at: &str| {
+        format!("`{ty}` does not implement `Copy`, which the parameter `T` of `Two` asks for ({at})")
+    };
+    each(
+        with,
+        &[
+            (
+                "fn f() { y := any_value(); z: ?Two(@typeof(y)) = .none; q: *own i32 = y; }",
+                &[&not("*own i32", "Two(@typeof(y))")],
+            ),
+            (
+                "fn f() { y := any_value(); z: ?Two(@typeof(y)) = .none; q: i32 = y; }",
+                &[],
+            ),
+            (
+                "fn f() { mut n := 1; c := || { n += 1; }; z: ?Two(@typeof(c)) = .none; }",
+                &[&not("<closure>", "Two(@typeof(c))")],
+            ),
+            ("fn f() { n := 1; c := || n; z: ?Two(@typeof(c)) = .none; }", &[]),
+        ],
+    );
+}
+
+// rule: 6.2.6, 7.4.6
+#[test]
+fn what_an_impl_gives_needs_its_bounds() {
+    let with = "
+        struct K(T: type) { t: T }
+        trait Has { const X: type; }
+        fn dup<T: type(Copy)>(x: &T): T { *x }
+        impl<T: type(Copy)> K(T) { const F: fn(&T): T = dup<T>; const N: i32 = 1; }
+        const Bad = K(*own i32);
+        const Good = K(i32);
+        impl Has for i32 { const X: type = u8; }
+        struct L(T: type) { t: T }
+        impl<T: type(Has)> L(T) where T::X == i32 { const N: i32 = 1; }
+    ";
+    let not = |at: &str| format!("`*own i32` does not implement `Copy` ({at})");
+    each(
+        with,
+        &[
+            (
+                "fn f(a: *own i32): *own i32 { K(*own i32)::F(&a) }",
+                &[&not("K(*own i32)::F")],
+            ),
+            ("fn f(a: i32): i32 { K(i32)::F(&a) }", &[]),
+            ("fn f(a: i32) { match a { Bad::N => {} _ => {} } }", &[&not("Bad::N")]),
+            ("fn f(a: i32) { match a { Good::N => {} _ => {} } }", &[]),
+            (
+                "fn f(): i32 { L(i32)::N }",
+                &["expected `i32`, and this is `u8` (L(i32)::N)"],
+            ),
+        ],
+    );
+}
+
+// rule: 5.6.4, 7.7.1, 12.5.7
+#[test]
+fn what_no_code_can_be_made_for() {
+    let large = "a value of the type `[u64; 4611686018427387904]` takes more bytes than an `isize` can count";
+    let only = "a value of the type `type` exists only at compile time (x)";
+    each(
+        "const MANY: usize = 4611686018427387904;",
+        &[
+            ("fn f() { mut x: [u64; MANY]; }", &[&format!("{large} (x)")]),
+            ("fn f(x: [u64; MANY]) {}", &[&format!("{large} (x)")]),
+            (
+                "fn f<T: type(Sized)>(): usize { mut x: [T; MANY]; 1 } fn g() { f<u8>(); f<u64>(); }",
+                &[
+                    &format!("{large} (x)"),
+                    "this is for `app::f(u64)`, which is used here (f<u64>())",
+                ],
+            ),
+            ("fn f() { mut x: type; }", &[only]),
+            (
+                "fn f() { x := comptime { mut t: type; t = i32; if t == i32 { 1 } else { 2 } }; }",
+                &[],
+            ),
+        ],
+    );
+}
+
+// rule: 7.2.5, 8.7.3, 9.14.3, 10.14.4
+#[test]
+fn what_a_branch_in_a_closure_changes_is_asked_again() {
+    let with = "
+        fn eat(x: *own i32) {}
+        fn twice<F: type(fn())>(f: F) { f(); f(); }
+        fn nothing<T>() {}
+        struct W(F: type(fn())) { f: F }
+        struct V(F: type) { f: F }
+        impl<F: type(fn())> Iterator for V(F) {
+            const Item: type = i32;
+            fn next(w: &mut Self): ?i32 { (w.f)(); .none }
+        }
+        impl<F: type(fn())> Add(i32) for V(F) {
+            const Output: type = i32;
+            fn add(a: Self, b: i32): i32 { (a.f)(); b }
+        }
+        impl<F: type(fn())> V(F) { const N: i32 = 1; }
+    ";
+    let call = "`<closure>` does not implement `Call(struct {  })`";
+    let here = "this is for `app::f(0)`, which is used here (f(0))";
+    // `USE` is what is done with `c`, a closure that takes `x` when `N` is 0.
+    let cases = [
+        ("twice(c);", call, "twice(c)"),
+        ("d: *own any(fn()) = @alloc(c);", call, "@alloc(c)"),
+        ("d: &any(fn()) = &c;", call, "&c"),
+        (
+            "d: fn() = c;",
+            "only a closure with no captures is a function value",
+            "c",
+        ),
+        ("w := W { f: c };", call, "W"),
+        ("d := twice<@typeof(c)>;", call, "twice<@typeof(c)>"),
+        ("n := V(@typeof(c))::N;", call, "V(@typeof(c))::N"),
+        ("for i in (V { f: c }) {}", call, "(V { f: c })"),
+        ("n := V { f: c } + 1;", call, "V { f: c } + 1"),
+        ("a := [c ** 2];", "`<closure>` does not implement `Copy`", "c"),
+        (
+            "twice(|| c());",
+            "`c` cannot be moved out of what a reference points at; borrow it, or exchange it with `@take` or `@replace`",
+            "c",
+        ),
+        ("c(); c();", "`c` was moved on line 16", "c()"),
+        (
+            "nothing<W(@typeof(c))>();",
+            "`<closure>` does not implement `Call(struct {  }, Output = void)`, which the parameter `F` of `W` asks for",
+            "W(@typeof(c))",
+        ),
+        (
+            "mut w: ?W(@typeof(c));",
+            "`<closure>` does not implement `Call(struct {  }, Output = void)`, which the parameter `F` of `W` asks for",
+            "W(@typeof(c))",
+        ),
+    ];
+    let mut wrong = String::new();
+    for (code, error, at) in cases {
+        let text = format!(
+            "{with}fn f(comptime N: i32) {{ x := @alloc(1); c := || {{ comptime if N == 0 {{ eat(x); }} }}; {code} }}\n\
+             fn g() {{ f(1); f(0); }}"
+        );
+        let mut p = file(&text);
+        let found = p.errors(p.app);
+        let wanted = [format!("{error} ({at})"), here.to_string()];
+        if found != wanted {
+            wrong.push_str(&format!("{code}\n  is\n    {}\n", found.join("\n    ")));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+    each(
+        with,
+        &[
+            // A caller knows only what `some(...)` says.
+            (
+                "fn f(comptime N: i32): some(fn()) { x := @alloc(1); move || { comptime if N == 0 { eat(x); } } }\n\
+                 fn g() { f(1); f(0); }",
+                &[&format!("{call} (f)"), "this is for `app::f(0)` (f)"],
+            ),
+            (
+                "fn f(comptime N: i32): some(Copy) { x := @alloc(1); move || { comptime if N == 0 { y := &x; } } }\n\
+                 fn g() { f(1); f(0); }",
+                &[
+                    "`<closure>` does not implement `Copy` (f)",
+                    "this is for `app::f(0)` (f)",
+                ],
+            ),
+            // The second parameter is filled in after the first.
+            (
+                "fn f(comptime N: i32, comptime M: i32) {\n\
+                     x := @alloc(1);\n\
+                     comptime if M == 1 { twice(|| { comptime if N == 0 { eat(x); } }); }\n\
+                 }\n\
+                 fn g() { f(1, 1); f(0, 2); f(0, 1); }",
+                &[
+                    &format!("{call} (twice(|| {{ comptime if N == 0 {{ eat(x); }} }}))"),
+                    "this is for `app::f(0, 1)`, which is used here (f(0, 1))",
+                ],
+            ),
+        ],
+    );
+}
+
+// rule: 6.2.6, 7.2.3, 9.7.7, 10.14.4
+#[test]
+fn bounds_of_what_is_found_later() {
+    let with = "
+        trait Tr { fn m(x: &Self); }
+        struct S(T: type) { t: ?T }
+        impl<T: type(Copy)> Tr for S(T) { fn m(x: &Self) {} }
+        fn wants<X: type(Tr)>(x: &X) {}
+        fn dup<T: type(Copy)>(x: &T): T { *x }
+        struct P { x: *own i32 }
+        impl Add(P) for P { const Output: type = P; fn add(a: P, b: P): P { a } }
+        const A(T: type(Copy)): type = ?T;
+        struct At(T: type) { t: T }
+        impl<T> Index(usize) for At(T) { const Output: type = T; fn index(x: &Self, i: usize): &T { &x.t } }
+        impl<T: type(Copy)> IndexMut(usize) for At(T) { fn index_mut(x: &mut Self, i: usize): &mut T { &mut x.t } }
+        union U { n: i32, none }
+        struct One { u: U }
+        impl Index(usize) for One { const Output: type = U; fn index(x: &Self, i: usize): &U { &x.u } }
+        trait Has { const X: type; }
+        impl Has for i32 { const X: type = *own i32; }
+        impl Has for u8 { const X: type = u8; }
+        fn gives<T: type(Has)>(x: T) where T::X: type(Copy) {}
+    ";
+    let not = |ty: &str, name: &str, at: &str| format!("`{ty}` does not implement `{name}` ({at})");
+    each(
+        with,
+        &[
+            // The only impl that can fit has a bound of its own.
+            (
+                "fn f() { mut s := S { t: .none }; wants(&s); s.t = @alloc(1 as i32); }",
+                &[&not("*own i32", "Copy", "wants(&s)")],
+            ),
+            ("fn f() { mut s := S { t: .none }; wants(&s); s.t = 1 as i32; }", &[]),
+            (
+                "fn f() { g := dup<*own i32>; }",
+                &[&not("*own i32", "Copy", "dup<*own i32>")],
+            ),
+            (
+                "fn f() { g: fn(&*own i32): *own i32 = dup; }",
+                &[&not("*own i32", "Copy", "dup")],
+            ),
+            ("fn f(a: P, b: P) { r := a..+b; }", &[&not("P", "Copy", "a")]),
+            (
+                "fn f() { y := A(*own i32); }",
+                &[
+                    "`*own i32` does not implement `Copy`, which the parameter `T` of `A` asks for (A)",
+                    "`A(*own i32)` is not a value (A(*own i32))",
+                ],
+            ),
+            (
+                "fn f(mut a: At(i32), mut b: At(*own i32)) { a[0] = 1; b[0] = @alloc(1); }",
+                &["`At(*own i32)` does not implement `IndexMut`, so what it gives cannot be changed (b[0])"],
+            ),
+            (
+                "fn f(mut a: One) { r := &a[0].n; s := &mut a[0].n; }",
+                &["`One` does not implement `IndexMut`, so what it gives cannot be changed (&mut a[0].n)"],
+            ),
+            (
+                "fn f() { gives(1 as u8); gives(1 as i32); }",
+                &[&not("*own i32", "Copy", "gives(1 as i32)")],
+            ),
+            (
+                "fn f<T: type(Has, Reflect)>() { comptime if T::X == u8 {} x := u8::X; comptime if u8::Y == u8 {} }",
+                &[
+                    "`T::X` does not implement `Reflect` (T::X)",
+                    "`u8::X` is not a value (u8::X)",
+                    "`u8` has no associated item `Y` (u8::Y)",
+                ],
+            ),
+            (
+                "fn f<F: type(CallMut(struct {}, Output = void))>(f: F) { f(); }",
+                &["`f` is not declared `mut` (f)"],
+            ),
+            (
+                "fn f(g: &any(CallMut(struct {}, Output = void))) { g(); }",
+                &["this is behind a `&`, so it cannot be changed (g)"],
             ),
         ],
     );
@@ -3254,6 +3744,231 @@ fn generic_code_without_an_end() {
             (
                 "fn f<N: i32>(): i32 { comptime if N == 500 { 1 } else { f<(N + 1)>() } } fn g() { f<0>(); }",
                 &[],
+            ),
+        ],
+    );
+}
+
+// rule: 5.6.1, 5.6.4, 5.6.5, 7.5.2, 7.5.4, 7.5.7, 7.7.11, 7.7.12, 7.7.20, 7.7.25, 7.7.32, 7.8.7, 7.8.18, 9.12.16,
+// 9.12.17, 12.5.8
+#[test]
+fn copies_and_fields() {
+    each(
+        "",
+        &[
+            (
+                "pub fn main() { comptime for mut x in [1, 2] { } }",
+                &["a `comptime for` gives each item one name, which is not `mut`, or `_` (mut x)"],
+            ),
+            (
+                "pub fn main() { a := comptime for x in [1, 2] { break x; }; }",
+                &[
+                    "`break` with a value is only allowed in a `loop` (break x)",
+                    "here `x` is `1` (break x)",
+                ],
+            ),
+            (
+                "pub fn main() { a := [1, 2]; comptime for x in a { } b: i32 = 5; comptime if b == 2 {} }",
+                &[
+                    "`a` is a run-time value, and a `comptime` expression is computed before the program runs (a)",
+                    "`b` is a run-time value, and a `comptime` expression is computed before the program runs (b)",
+                ],
+            ),
+            (
+                "pub fn main() { comptime for x in 5 { } comptime for f in 1.0..2.0 {} }",
+                &[
+                    "a `comptime for` goes through an array, a slice, or a range of integers, and this is `i32` (5)",
+                    "a `comptime for` goes through an array, a slice, or a range of integers, and this is `Range(f64)` (1.0..2.0)",
+                ],
+            ),
+            (
+                "pub fn main() { comptime for t in [i32, bool, f64] { x: t = 5; } comptime for i in [3, 4] { comptime if i == 4 { y: bool = 1; } } }",
+                &[
+                    "expected `bool`, and this is `<integer>` (5)",
+                    "here `t` is `bool` (5)",
+                    "expected `bool`, and this is `<integer>` (1)",
+                    "here `i` is `4` (1)",
+                ],
+            ),
+            ("pub fn main() { x := i32; }", &["`i32` is not a value (i32)"]),
+            (
+                "pub fn main() { x := comptime i32; f := comptime @typeinfo(i32); }",
+                &[
+                    "a value of the type `type` exists only at compile time; name it with a `const`, or in a `comptime match` (comptime i32)",
+                    "a value of the type `TypeInfo` exists only at compile time; name it with a `const`, or in a `comptime match` (comptime @typeinfo(i32))",
+                ],
+            ),
+            (
+                "struct P { a: i32 } pub fn main() { f := @typeinfo(P).struct_type!.fields; }",
+                &[
+                    "a value of the type `&[Field]` exists only at compile time; name it with a `const`, or in a `comptime match` (@typeinfo(P).struct_type!.fields)",
+                ],
+            ),
+            (
+                "struct P { a: i32 } fn n(i: usize): &'static str { @typeinfo(P).struct_type!.fields[i].name }",
+                &["`i` is a run-time value, and a `comptime` expression is computed before the program runs (i)"],
+            ),
+            (
+                r#"struct P { a: i32 } pub fn main() { p := P { a: 1 }; x := @field(p, Field::def("z", i32)); y := @field(p, "z"); }"#,
+                &[
+                    r#"`P` has no field `z` (Field::def("z", i32))"#,
+                    r#"`P` has no field `z` ("z")"#,
+                ],
+            ),
+            (
+                "struct P { a: i32 } fn f(n: &str) { p := P { a: 1 }; x := @field(p, n); }",
+                &["`n` is a run-time value, and a `comptime` expression is computed before the program runs (n)"],
+            ),
+            (
+                "struct P { a: i32 } pub fn main() { p := P { a: 1 }; x := @field(p, 1); }",
+                &["this names no field: it takes a `Field`, a `&str`, or the tag of a union, and is `i32` (1)"],
+            ),
+            (
+                r#"mod g { pub struct H { pub max: f32, cur: f32 } pub fn make(): H { H { max: 1.0, cur: 1.0 } } } pub fn main() { h := g::make(); c := @field(h, Field::def("cur", f32)); }"#,
+                &[r#"the field `cur` of `H` is private (Field::def("cur", f32))"#],
+            ),
+            (
+                r#"struct P { a: i32 } pub fn main() { p := P { a: 1 }; x := @field(p, Field::def("a", bool)); }"#,
+                &[r#"this `Field` gives `a` the type `bool`, and that field is a `i32` (Field::def("a", bool))"#],
+            ),
+            (
+                "struct P { a: i32 } struct Q { a: i32 } pub fn main() { q := Q { a: 1 }; x := @field(q, @typeinfo(P).struct_type!.fields[0]); }",
+                &["the `Field` `a` belongs to `P`, and not to `Q` (@typeinfo(P).struct_type!.fields[0])"],
+            ),
+            (
+                r#"struct P { a: i32, b: i32 } pub fn main() { p := P { a: 1, b: 2 }; x := @field(p, comptime { mut f := @typeinfo(P).struct_type!.fields[0]; f.name = "b"; f }); }"#,
+                &[
+                    r#"this `Field` was changed after it was taken from a description of `P` (comptime { mut f := @typeinfo(P).struct_type!.fields[0]; f.name = "b"; f })"#,
+                ],
+            ),
+            (
+                r#"const F: Field = Field { name: "a", ty: i32, owner: void, index: 0 };"#,
+                &[
+                    "the field `owner` of `Field` is private (owner)",
+                    "the field `index` of `Field` is private (index)",
+                ],
+            ),
+            (
+                "fn f<T>(x: T): i32 { comptime if T == i32 { 1 } else { 2 } } fn g<T>(x: &T): bool { comptime for f in @typeinfo(T).struct_type!.fields {} true }",
+                &[
+                    "`T` does not implement `Reflect` (T)",
+                    "`T` does not implement `Reflect` (@typeinfo(T))",
+                ],
+            ),
+            (
+                "fn f<T: type(Reflect)>(x: &T) { y: @typeinfo(T).struct_type!.fields[0].ty; }",
+                &[
+                    "this type depends on the parameters of the declaration it is in, so it is known only where each set of arguments is checked: in a `comptime if`, `comptime for`, or `comptime match` that depends on them too (@typeinfo(T).struct_type!.fields[0].ty)",
+                ],
+            ),
+            (
+                "fn f<T: type(Reflect)>(x: &T) { comptime for f in @typeinfo(T).struct_type!.fields { @field(x, f); } } pub fn main() { f(&5); }",
+                &[
+                    "`!` on what holds no value (@typeinfo(T).struct_type!)",
+                    "this is for `app::f(i32)`, which is used here (f(&5))",
+                ],
+            ),
+            (
+                "struct P { a: i32, b: bool } fn sum<T: type(Reflect)>(x: &T): i32 { mut s: i32 = 0; comptime for f in @typeinfo(T).struct_type!.fields { s += @field(x, f); } s } pub fn main() { sum(&P { a: 1, b: true }); }",
+                &[
+                    "there is no `+` for `i32` and `bool` (s += @field(x, f))",
+                    "here `f` is the `Field` `b` (s += @field(x, f))",
+                    "this is for `app::sum(P)`, which is used here (sum(&P { a: 1, b: true }))",
+                ],
+            ),
+            (
+                "pub fn main() { comptime match true { comptime t => {} } }",
+                &[
+                    "a `comptime` pattern is for a `match` at run time; a `comptime match` knows which arm it takes (comptime t)",
+                ],
+            ),
+            (
+                "pub fn main() { comptime for i in 0..70000 { } comptime for i in 0..300 { comptime for j in 0..300 { } } }",
+                &[
+                    "with this, one body has more than 65536 copies of what a `comptime for` or a `comptime` pattern writes out (comptime for i in 0..70000 { })",
+                    "with this, one body has more than 65536 copies of what a `comptime for` or a `comptime` pattern writes out (comptime for j in 0..300 { })",
+                    "here `i` is `217` (comptime for j in 0..300 { })",
+                ],
+            ),
+            (
+                r#"struct P { a: i32, b: i32 } pub fn main() { p := @construct(P, .{ "a" }, .{ 1 }); q := @construct(P, .{ "a", "a" }, .{ 1, 2 }); r := @construct(P, .{ "a", "b" }, .{ 1 }); s := @construct(P, .{ "a", "b" }, .{ 1, true }); t := @construct(P, .{ "a", "b" }, 5); }"#,
+                &[
+                    r#"missing in this `P`: `b` (.{ "a" })"#,
+                    r#"the field `a` is given twice (.{ "a", "a" })"#,
+                    "2 fields are named, and 1 values are given (.{ 1 })",
+                    "expected `i32`, and this is `bool` (true)",
+                    "this needs a tuple of the values, and is `<integer>` (5)",
+                ],
+            ),
+            (
+                r#"struct(u8) F { a: u4, b: u4 } pub fn main() { x := @offsetof(F, "a"); y := @tagoffset(F); }"#,
+                &[
+                    r#"a field of a packed struct starts at a bit, so it has no offset in bytes ("a")"#,
+                    "`@tagoffset` needs a union with a tag, and this is `F` (F)",
+                ],
+            ),
+            (
+                "struct P { a: i32 } fn f() { for f in @typeinfo(P).struct_type!.fields.iter() {} }",
+                &[
+                    "a value of the type `SliceIter(Field)` exists only at compile time; `comptime for` goes through an array or a slice of them (@typeinfo(P).struct_type!.fields.iter())",
+                ],
+            ),
+            (
+                "struct P { a: i32 } fn f() { match @typeinfo(P) { TypeInfo { struct_type: s } => {}, _ => {} } }",
+                &[
+                    "a value of the type `TypeInfo` exists only at compile time; `comptime match` takes it apart (@typeinfo(P))",
+                ],
+            ),
+            (
+                "fn pick(big: bool): type { if big { i64 } else { u8 } } fn f(b: bool) { x: pick(b) = 1; y: 5 = 1; }",
+                &[
+                    "`b` is a run-time value, and a `comptime` expression is computed before the program runs (b)",
+                    "`5` is not a type (5)",
+                ],
+            ),
+            (
+                "fn g(): usize { 1 / 0 } fn f() { n: [u8; g()] = []; }",
+                &[
+                    "division by zero, while computing a value computed in `app::f` (1 / 0)",
+                    "this is computed here (g())",
+                ],
+            ),
+            (
+                "fn g(): usize { x: i32 = true; 1 } fn f() { n: [u8; g()] = []; }",
+                &[
+                    "expected `i32`, and this is `bool` (true)",
+                    "`g()` cannot be computed, since something that it needs has an error (g())",
+                ],
+            ),
+            (
+                "fn h(): type { h() } fn f() { x: h() = 1; }",
+                &[
+                    "this takes more than 512 calls inside one another, while computing a value computed in `app::f` (h())",
+                    "this is computed here (h())",
+                ],
+            ),
+            (
+                "struct S {} impl Drop for S { fn drop(x: &mut Self) {} } fn eat(s: S) {} pub fn main() { s := S {}; comptime for i in 0..3 { eat(s); } }",
+                &["`s` was moved on line 2 (eat(s))"],
+            ),
+            (
+                "pub fn main() { x := 5; y: @typeof(x) = 7u8; z: @typeof(x + 1) = 5; comptime if @typeof(x) == u8 { w: bool = 3; } }",
+                &["expected `bool`, and this is `<integer>` (3)"],
+            ),
+            (
+                "union U { a: i32, b: bool } fn f(u: &U) { match u { .{ comptime t: x } => { y: i32 = *x; } } }",
+                &["expected `i32`, and this is `bool` (*x)", "here `t` is `.b` (*x)"],
+            ),
+            (
+                "union U { a: i32, b: bool, c } fn f(u: U): i32 { match u { .c => 1, .{ b: true } => 1, .{ b: false } => 2, .{ comptime t: x } => x } } fn g(u: U): i32 { match u { .{ comptime t: x } if false => 1 } } fn h(b: ?bool): i32 { match b { .none => 0, .{ comptime t: true } => 1 } }",
+                &[
+                    "the `match` does not cover `_` (u)",
+                    "the `match` does not cover `false!` (b)",
+                ],
+            ),
+            (
+                "fn f<T>(u: ?T): i32 { match u { .{ comptime t: _ } => 1 } } fn g<T>(u: ?T) { match u { .{ comptime t: _ } => {} } } pub fn main() { f(?i32::none); }",
+                &["`?i32::none` is not a value (?i32::none)"],
             ),
         ],
     );

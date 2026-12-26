@@ -619,3 +619,13 @@ struct Ref(T: type, 'o) { x: &'o T } fn f<'a>(r: ?Ref(&'a i32, 'static)) {} fn g
 struct Ref(T: type, 'o) { x: &'o T } struct Two(T: type, 'o) { r: ?Ref(T, 'o) } fn mk<T>(x: T): Two(T, 'static) { Two { r: .none } } fn f<'a>(x: &'a i32) { mk(x); }
 ### field_implies_5
 struct Lim(T: type('o), 'o) { x: ?T, y: ?&'o i32 } struct Two(T: type, 'o) { r: Lim(T, 'o) }
+### plain_where
+trait Sink { const In: type; fn put(u: &mut Self, x: Self::In); } struct Show('o) { n: ?&'o i32 } impl<'o> Sink for Show('o) { const In: type = &'o *own i32; fn put(u: &mut Self, x: &'o *own i32) { y := **x; } } struct Keep(T: type, U: type(Sink)) where U::In == T { t: ?T, u: U } impl<T, U: type(Sink)> Drop for Keep(T, U) where U::In == T { fn drop(k: &mut Self) { if t! := @replace(&mut k.t, .none) { k.u.put(t); } } } fn f() { mut k: ?Keep(&*own i32, Show) = .none; s := @alloc(7); k = Keep { t: &s, u: Show { n: .none } }; }
+### plain_fixed
+trait Sink { const In: type; fn put(u: &mut Self, x: Self::In); } struct Show('o) { n: ?&'o i32 } impl<'o> Sink for Show('o) { const In: type = &'o *own i32; fn put(u: &mut Self, x: &'o *own i32) { y := **x; } } struct Keep(T: type, U: type(Sink(In = T))) { t: ?T, u: U } impl<T, U: type(Sink(In = T))> Drop for Keep(T, U) { fn drop(k: &mut Self) { if t! := @replace(&mut k.t, .none) { k.u.put(t); } } } fn f() { mut k: ?Keep(&*own i32, Show) = .none; s := @alloc(7); k = Keep { t: &s, u: Show { n: .none } }; }
+### closure_needs_made_1
+fn run<F: type(CallOnce(struct {}, Output = void))>(f: F) { f(); } fn f(slot: &mut &'static i32, x: &i32) { run(|| { *slot = x; }); }
+### closure_needs_made_2
+fn run<F: type(CallOnce(struct {}, Output = void))>(f: F) { f(); } fn f(): i32 { zero := 0; mut slot := &zero; { n := 1; r := &n; run(|| { slot = r; }); } *slot }
+### closure_needs_made_3
+fn f(): i32 { zero := 0; mut slot := &zero; { n := 1; r := &n; mut c: *own any(CallMut(struct {}, Output = void)) = @alloc(|| { slot = r; }); c(); } *slot }

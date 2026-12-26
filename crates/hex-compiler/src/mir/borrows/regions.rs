@@ -15,9 +15,9 @@ use crate::{
         carried, implied,
         items::{Fact, ParamKind},
         kinds,
-        subst::Subst,
+        subst::{Subst, mentions},
         traits::{self, Env},
-        ty::{Arg, Bounds, ClosureId, Field, Fold, Origin, OriginPart, TyId, TyKind, Types, fold_kind},
+        ty::{Arg, Bounds, ClosureId, Field, Fold, GenericId, Origin, OriginPart, TyId, TyKind, Types, fold_kind},
         variance,
     },
 };
@@ -448,24 +448,26 @@ impl<'a> Regions<'a> {
                 let def = db.types.trait_ref(id).def;
                 matches!(db.core_name(def), Some("Sized" | "Copy" | "Send" | "Sync" | "Bits"))
             };
+            let is_own = |param: GenericId| (param.owner == def) && (param.index as usize == index);
+            let is_named_in = |db: &Db, arg: Arg| mentions(&db.types, arg, &is_own);
             let is_named = |db: &Db, bounds: Bounds| {
-                let mut found = false;
-                for &id in db.types.list(bounds.traits) {
+                db.types.list(bounds.traits).iter().any(|&id| {
                     let trait_ref = db.types.trait_ref(id);
                     let args = db.types.list(trait_ref.args).iter().copied();
                     let fixed = db.types.list(trait_ref.fixed).iter().map(|&(_, arg)| arg);
-                    let is_own =
-                        |param: crate::types::ty::GenericId| (param.owner == def) && (param.index as usize == index);
-                    for arg in args.chain(fixed) {
-                        found |= crate::types::subst::mentions(&db.types, arg, &is_own);
-                    }
-                }
-                found
+                    args.chain(fixed).any(|arg| is_named_in(db, arg))
+                })
             };
-            let is_elsewhere = generics.params.iter().any(|other| match other.kind {
+            let in_bounds = generics.params.iter().any(|other| match other.kind {
                 ParamKind::Type(bounds) => is_named(self.db, bounds),
                 _ => false,
             });
+            let in_facts = generics.facts.iter().any(|fact| match *fact {
+                Fact::Bound { assoc, bounds } => is_named_in(self.db, Arg::Ty(assoc)) || is_named(self.db, bounds),
+                Fact::Equal { assoc, to } => [assoc, to].into_iter().any(|ty| is_named_in(self.db, Arg::Ty(ty))),
+                Fact::Outlives { .. } => false,
+            });
+            let is_elsewhere = in_bounds || in_facts;
             plain.push(!holds_code && !is_elsewhere && traits.into_iter().all(|id| is_dull(self.db, id)));
         }
         self.plain.insert(def, plain.clone());
@@ -484,6 +486,8 @@ impl<'a> Regions<'a> {
             let kind = self.db.types.kind(ty);
             match kind {
                 TyKind::Fn { .. } | TyKind::Any { .. } => return true,
+                // It may be either, once it is computed.
+                TyKind::Call { .. } => return true,
                 TyKind::Named { def, .. } if self.holds_code(def, seen) => return true,
                 _ => {}
             }

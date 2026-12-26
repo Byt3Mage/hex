@@ -33,6 +33,7 @@
 pub mod carried;
 pub mod check;
 pub mod closures;
+mod comptime;
 mod display;
 mod errors;
 pub mod ffi;

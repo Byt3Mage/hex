@@ -19,7 +19,9 @@
 //!
 //! A value that is needed while a body is checked, as the condition of a `comptime
 //! if` is, goes through all of this by itself, and is then lowered and run
-//! (`comptime`). A body in which such a value depends on the parameters is checked
+//! (`comptime`). It may tell how often a part of the source is checked, each time
+//! with other values for its names (`copies`), or which type or field is meant
+//! (`reflect`). A body in which such a value depends on the parameters is checked
 //! again for each set of arguments (`instance`).
 //!
 //! # Not here
@@ -33,6 +35,7 @@ mod calls;
 mod captures;
 mod coerce;
 mod comptime;
+mod copies;
 mod errors;
 mod exprs;
 mod finish;
@@ -45,6 +48,7 @@ mod ops;
 pub(crate) mod outcomes;
 mod pats;
 mod places;
+mod reflect;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod tree;
@@ -54,6 +58,7 @@ use std::rc::Rc;
 use hex_syntax::{
     ast::{self, ExprId, ExprKind, FnDecl, ItemKind, StmtId, StmtKind},
     fx::{HashMap, HashSet},
+    index::Idx,
     list::List,
     span::Span,
 };
@@ -66,7 +71,7 @@ use self::{
     goals::Goal,
     infer::{Inside, Table},
     outcomes::Outcomes,
-    tree::{Body, Expr, FnRef, Kind, Local, Node},
+    tree::{Body, Expr, FnRef, Kind, Local, Names, Node},
 };
 use crate::{
     db::{Db, ParsedFile},
@@ -75,10 +80,11 @@ use crate::{
     source::FileId,
     types::{
         check as declarations,
-        items::{ConstKind, Notes},
+        closures::CallKind,
+        items::{self, ConstKind, Notes},
         lower::{Lower, Unwritten},
         traits::Env,
-        ty::{Arg, ClosureId, TyId, TyKind},
+        ty::{Arg, ClosureId, TyId, TyKind, Types, ValueId},
     },
 };
 
@@ -125,6 +131,8 @@ struct Deferred {
     /// What was around it.
     scopes: Vec<ScopeId>,
     in_unsafe: bool,
+    in_comptime: bool,
+    names: Names,
 }
 
 #[derive(Clone, Copy)]
@@ -133,6 +141,19 @@ enum DeferredKind {
     Closure { index: u32 },
     /// A literal, whose expression is this node.
     Literal { expr: ExprId, node: Node },
+}
+
+/// What the check of a body had come to when a part of it was checked on its own. Of
+/// its locals only their types are had there, for `@typeof`.
+struct Outside {
+    /// The part.
+    part: Span,
+    names: Names,
+    locals: Vec<Local>,
+    table: Table,
+    inside: Inside,
+    /// What is around the body itself.
+    around: Option<Box<Outside>>,
 }
 
 struct Checker<'a> {
@@ -164,25 +185,28 @@ struct Checker<'a> {
     /// Innermost last.
     around: Vec<Around>,
     loops: HashMap<ExprId, Loop>,
-    /// The closure around each closure, if there is one.
-    closure_around: HashMap<ExprId, Option<ExprId>>,
-    /// The closure whose body is being checked.
-    in_closure: Option<ExprId>,
+    /// The closure whose body is being checked, by its index.
+    in_closure: Option<u32>,
     /// The locals that the pattern being checked binds so far.
     bound: Vec<LocalId>,
     /// The scopes that name the traits in scope, innermost last.
     scopes: Vec<ScopeId>,
     in_unsafe: bool,
-    /// In a `comptime` expression, whose value may be a type.
+    /// In code that runs at compile time, where a value may be a type.
     in_comptime: bool,
-    /// The names that stand for values computed at compile time.
-    values: HashMap<LocalId, FnRef>,
-    /// The parts of the source that are not checked, as a branch that is not taken.
-    skipped: Vec<Span>,
-    /// What is checked, when that is not the whole body.
-    only_within: Option<Span>,
+    names: Names,
+    /// What is around a part of a body that is checked on its own.
+    outside: Option<Box<Outside>>,
+    /// In the operand of a `@typeof`, of which nothing is evaluated.
+    in_typeof: bool,
+    /// In an instance, how each closure that is an argument of it is called, which is
+    /// as the bounds of its parameter say.
+    called_as: HashMap<ClosureId, CallKind>,
     /// What closures capture for more than their bodies tell, by index.
     captured: HashMap<usize, Vec<tree::Capture>>,
+    /// The proof that something which was computed for this body has an error, which is
+    /// in no list of its own.
+    failed: Option<Reported>,
     /// Whether the last lookup found something it cannot see.
     hidden: bool,
     /// The type that starts a path, when it is written with origins.
@@ -192,6 +216,16 @@ struct Checker<'a> {
     /// The place in the source that is being worked on.
     at: Span,
     after: After,
+}
+
+/// A constant of a trait that a bound fixes to `wanted`, for the type `of`.
+struct FixedValue {
+    of: TyId,
+    /// The arguments of the trait.
+    args: List<Arg>,
+    item: DefId,
+    wanted: ValueId,
+    span: Span,
 }
 
 /// What is checked once every type is known.
@@ -221,10 +255,16 @@ struct After {
     /// What is written with origins in a call or function value of the
     /// declaration beside it. The types of a body have none.
     written: Vec<(Span, DefId, Written)>,
+    /// What is written with arguments that were not known then.
+    open_written: Vec<(Span, items::Written)>,
+    /// The traits that types with closures in them were found to implement.
+    asked: Vec<tree::AskedTrait>,
     /// Closures used as function values.
     fn_values: Vec<(ClosureId, Span)>,
-    /// Calls of `@bitcast` outside `unsafe`.
-    bitcasts: Vec<Node>,
+    /// The constants that bounds fix to a value.
+    fixed_values: Vec<FixedValue>,
+    /// Calls of `@bitcast`, and whether each is in `unsafe`.
+    bitcasts: Vec<(Node, bool)>,
     /// The places of the closures that are called.
     closure_calls: Vec<Node>,
     /// What a `where` asks of these arguments, as it is written.
@@ -272,23 +312,19 @@ enum Number {
     Float(f64),
 }
 
-/// Whether `def` has a body to check. One that exists only at compile time
-/// waits until it can run.
+/// Whether `def` has a body to check.
 fn has_body(db: &mut Db, def: DefId) -> bool {
     match db.decl(def) {
-        Some((_, ItemKind::Fn(decl))) => decl.body.is_some() && !is_comptime_only(db, def),
+        Some((_, ItemKind::Fn(decl))) => decl.body.is_some(),
         Some((_, ItemKind::Const(decl))) => decl.value.is_some(),
         Some((_, ItemKind::Static(decl))) => decl.value.is_some(),
         _ => false,
     }
 }
 
-/// Whether `def` is a function that runs only at compile time: one with a
-/// parameter or a result of a type of types (spec 5.6.5).
-fn is_comptime_only(db: &mut Db, def: DefId) -> bool {
-    let signature = db.signature(def);
-    let mut tys = signature.params.iter().chain([&signature.ret]);
-    tys.any(|&ty| matches!(db.types.kind(ty), TyKind::Type(_) | TyKind::Module))
+/// Whether the body of `def` runs only at compile time.
+fn runs_at_comptime(db: &mut Db, def: DefId) -> bool {
+    matches!(db.def(def).kind, DefKind::Const | DefKind::Static) || db.runs_at_comptime(def)
 }
 
 /// Stands in for a body that depends on itself.
@@ -311,6 +347,8 @@ pub(crate) fn empty(db: &mut Db, def: DefId) -> Body {
         root: None,
         closures: Vec::new(),
         varying: Vec::new(),
+        asked: tree::Asked::default(),
+        copies: 0,
         overloaded: HashSet::default(),
         opaques: Vec::new(),
         diagnostics: Vec::new(),
@@ -324,10 +362,12 @@ pub(crate) fn body(db: &mut Db, def: DefId) -> Body {
     if !has_body(db, def) {
         return empty(db, def);
     }
+    let in_comptime = runs_at_comptime(db, def);
     let mut checker = Checker::new(db, def);
+    checker.in_comptime = in_comptime;
     let around = checker.db.solver.enter_body(Some(def));
-    for index in 0..checker.body.locals.len() {
-        checker.body.locals[index].ty = checker.fresh();
+    for index in 0..checker.res.locals.len() {
+        checker.declare(LocalId::from_index(index));
     }
     match checker.db.decl(def) {
         Some((_, ItemKind::Fn(decl))) => checker.function(&decl),
@@ -338,8 +378,13 @@ pub(crate) fn body(db: &mut Db, def: DefId) -> Body {
     checker.finish();
     let Checker { db, body, .. } = checker;
     db.solver.enter_body(around);
-    db.varies |= !body.varying.is_empty();
     body
+}
+
+impl AsMut<Types> for Checker<'_> {
+    fn as_mut(&mut self) -> &mut Types {
+        &mut self.db.types
+    }
 }
 
 impl Checker<'_> {
@@ -350,26 +395,15 @@ impl Checker<'_> {
         let res = db.resolution(def);
         let outcomes = Outcomes::of(db);
         let env = Some(db.env_of(def));
-        let mut empty = empty(db, def);
-        let unknown = empty.ret;
-        empty.locals = res
-            .locals
-            .iter()
-            .map(|local| Local {
-                name: local.name,
-                ty: unknown,
-                declared: None,
-                mutable: local.mutable,
-                late: false,
-            })
-            .collect();
+        let empty = empty(db, def);
         Checker {
             db,
             def,
             env,
-            values: HashMap::default(),
-            skipped: Vec::new(),
-            only_within: None,
+            names: Names::default(),
+            outside: None,
+            in_typeof: false,
+            called_as: HashMap::default(),
             captured: HashMap::default(),
             module: data.module,
             file: data.file,
@@ -388,18 +422,33 @@ impl Checker<'_> {
             deferred: Vec::new(),
             around: Vec::new(),
             loops: HashMap::default(),
-            closure_around: HashMap::default(),
             in_closure: None,
             bound: Vec::new(),
             scopes: Vec::new(),
             in_unsafe: false,
             in_comptime: false,
+            failed: None,
             hidden: false,
             written: None,
             is_value: None,
             at: Span::default(),
             after: After::default(),
         }
+    }
+
+    /// Adds a local to the body for the one that `name` is in the source.
+    fn declare(&mut self, name: LocalId) -> LocalId {
+        let own = self.res.locals[name.index()];
+        let ty = self.fresh();
+        self.body.locals.push(Local {
+            name: own.name,
+            ty,
+            declared: None,
+            mutable: own.mutable,
+            late: false,
+            closure: None,
+        });
+        LocalId::from_index(self.body.locals.len() - 1)
     }
 
     fn function(&mut self, decl: &FnDecl) {
@@ -597,16 +646,33 @@ impl Checker<'_> {
     }
 
     /// Runs `f` with what reads types as they are written, and keeps the
-    /// errors it finds.
-    fn lower<T>(&mut self, f: impl FnOnce(&mut Lower) -> T) -> T {
-        let mut lower = Lower::new(self.db, self.def, Unwritten::Erased);
-        let result = f(&mut lower);
-        let notes = std::mem::take(&mut lower.notes);
-        self.keep(notes);
-        result
+    /// errors it finds. When `f` comes to a type or a number that code computes, that
+    /// is computed, and `f` is run again.
+    fn lower<T>(&mut self, mut f: impl FnMut(&mut Lower) -> T) -> T {
+        let mut computed = HashMap::default();
+        loop {
+            let mut lower = Lower::new(self.db, self.def, Unwritten::Erased);
+            lower.names = Some(self.names.clone());
+            lower.computed = std::mem::take(&mut computed);
+            let result = f(&mut lower);
+            let Lower { notes, wanted, computed: known, .. } = lower;
+            if wanted.is_empty() {
+                self.keep(notes);
+                return result;
+            }
+            computed = known;
+            for (expr, ty) in wanted {
+                let arg = self.computed_arg(expr, ty);
+                computed.insert(expr, arg);
+            }
+        }
     }
 
-    fn keep(&mut self, notes: Notes) {
+    fn keep(&mut self, mut notes: Notes) {
+        // What is not known yet is checked at the end (`Checker::check_written`).
+        let types = &self.db.types;
+        let later = notes.written.extract_if(.., |(_, written)| written.is_open(types));
+        self.after.open_written.extend(later);
         let errors = declarations::written(self.db, self.def, &notes);
         self.body.diagnostics.extend(errors);
     }

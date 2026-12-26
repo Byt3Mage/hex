@@ -8,7 +8,7 @@
 
 use hex_syntax::{fx::HashMap, list::List, span::Span};
 
-use super::{BodyErrorKind, Checker};
+use super::{BodyErrorKind, Checker, FixedValue, tree::AskedTrait};
 use crate::{
     diagnostics::Reported,
     resolve::{DefId, DefKind},
@@ -242,6 +242,16 @@ impl Checker<'_> {
         self.db.solver.guessed = false;
         match traits::solve(self.db, self.env, def, args, ty) {
             Answer::Yes(found) => {
+                if self.db.types.has_closures(Arg::Ty(ty))
+                    || self
+                        .db
+                        .types
+                        .list(args)
+                        .iter()
+                        .any(|&arg| self.db.types.has_closures(arg))
+                {
+                    self.after.asked.push(AskedTrait { ty, def, args, span: goal.span });
+                }
                 let guessed = self.db.solver.guessed;
                 if !self.unify_args(args, found.args) {
                     self.not_implemented(goal, ty, def, args);
@@ -331,6 +341,7 @@ impl Checker<'_> {
         Reported::earlier(&self.body.diagnostics)
             .or_else(|| Reported::earlier(&self.res.diagnostics))
             .or_else(|| Reported::earlier(&self.parsed.diagnostics))
+            .or(self.failed)
     }
 
     fn not_implemented(&mut self, goal: &mut Goal, ty: TyId, def: DefId, args: List<Arg>) {
@@ -486,16 +497,24 @@ impl Checker<'_> {
             self.implements(ty, trait_ref.def, args, span);
             for index in 0..trait_ref.fixed.len() {
                 let (item, arg) = self.db.types.at(trait_ref.fixed, index);
-                if let Arg::Ty(fixed) = arg {
-                    let to = self.put(subst, fixed);
-                    let kind = GoalKind::Project {
-                        of: ty,
-                        trait_args: args,
-                        item,
-                        args: List::EMPTY,
-                        to,
-                    };
-                    self.goal(kind, span);
+                match subst.arg(self.db, self.env, arg) {
+                    Arg::Ty(fixed) => {
+                        let to = self.db.types.erase(fixed);
+                        let to = self.normalize(to);
+                        let kind = GoalKind::Project {
+                            of: ty,
+                            trait_args: args,
+                            item,
+                            args: List::EMPTY,
+                            to,
+                        };
+                        self.goal(kind, span);
+                    }
+                    Arg::Value(wanted) => self
+                        .after
+                        .fixed_values
+                        .push(FixedValue { of: ty, args, item, wanted, span }),
+                    Arg::Origin(_) => unreachable!("no constant is an origin"),
                 }
             }
         }

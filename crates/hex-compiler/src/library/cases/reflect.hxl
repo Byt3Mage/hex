@@ -1,0 +1,518 @@
+// What is computed from types and written out in copies, at compile time and at run
+// time.
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+
+struct Text { room: [u8; 900], len: usize }
+
+impl Write for Text {
+    fn write_str(w: &mut Self, s: &str): void?WriteError {
+        if s.len() > (900 - w.len) { return .{ err: WriteError {} }; }
+        w.room[w.len..+s.len()].copy_from(s.as_bytes());
+        w.len += s.len();
+        .{ ok: {} }
+    }
+}
+
+impl Text {
+    fn new(): Self { Text { room: [0 ** 900], len: 0 } }
+    fn add<A: type(Format)>(w: &mut Self, value: A) { _ := core::write(w, value); }
+    fn holds(w: &Self, wanted: &str) { if w.room[..w.len] != *wanted.as_bytes() { @panic(wanted); } }
+}
+
+// -------------------------------------------------------------------------
+// `comptime for`
+
+fn items() {
+    mut n: i32 = 0;
+    comptime for x in [1, 2, 3] { n += x; }
+    comptime for x in &[10, 20] { n += x; }
+    comptime for i in 1..=4 { n += i * 1000; }
+    comptime for _ in 0..0 { n = 0; }
+    need(n == 10036, "items");
+    mut t := Text::new();
+    comptime for x in [.{ 1, "a" }, .{ 2, "b" }] { t.add(x.0); t.add(x.1); }
+    comptime for c in ['x', 'y'] { t.add(c); }
+    comptime for b in [true, false] { t.add(b); }
+    comptime for s in ["p", "qr"] { a := [0u8 ** s.len()]; t.add(a.len()); }
+    comptime for n in 1usize..4 { a: [u8; n] = numbers(n); t.add(a.len()); }
+    comptime for a in [[1, 2], [3, 4]] { t.add(a[0] + a[1]); }
+    t.holds("1a2bxytruefalse1212337");
+}
+
+fn numbers(comptime N: usize): [u8; N] { [N as u8 ** N] }
+
+fn jumps(): i32 {
+    mut n: i32 = 0;
+    comptime for i in 0..10 { if i == 4 { break; } if i == 0 { continue; } n += i; }
+    need(n == 6, "break and continue");
+    comptime outer: for i in 0..4 {
+        comptime for j in 0..4 {
+            if (i * j) == 4 { break :outer; }
+            if j == i { continue :outer; }
+            n += 1;
+        }
+    }
+    need(n == 9, "labels");
+    outer: loop {
+        comptime for j in 0..4 {
+            if n > 14 { break :outer; }
+            if j == 3 { continue :outer; }
+            n += 1;
+        }
+    }
+    n
+}
+
+fn returns(at: i32): i32 {
+    comptime for i in 0..4 { if at == i { return i * 10; } }
+    -1
+}
+
+struct Counted('l) { log: &mut 'l Text, n: i32 }
+impl<'l> Drop for Counted('l) { fn drop(c: &mut Self) { c.log.add(c.n); } }
+
+fn drops() {
+    mut t := Text::new();
+    comptime for i in 0..5 {
+        c := Counted { log: &mut t, n: i };
+        if i == 1 { continue; }
+        c.log.add("-");
+        if i == 3 { break; }
+    }
+    t.holds("-01-2-3");
+}
+
+/// Each copy has locals and closures of its own.
+fn closures<T: type(Copy, Reflect)>(x: T): usize {
+    mut n: usize = 0;
+    comptime for i in 0usize..3 {
+        f := |k: usize| (k + i) * @sizeof(T);
+        n += f(1);
+        comptime for j in 0..i {
+            comptime if @sizeof(T) == j { continue; }
+            y := x;
+            mut g := |z: &T| { q := y; n += 1; };
+            g(&y);
+            n += j;
+        }
+    }
+    n
+}
+
+// -------------------------------------------------------------------------
+// What is filled in, and what stays a parameter
+
+fn first<T, N: usize>(xs: &[T; N]): ?&T { comptime if N == 0 { .none } else { &xs[0] } }
+
+fn chosen<N: usize>(): i32 { comptime if 1 == 2 { 1 } else if N == 0 { 2 } else if N == 1 { 5 } else { 3 } }
+
+fn inner<T: type(Reflect, Copy), N: usize>(x: &T): i32 {
+    comptime if N == 0 { comptime if T == i32 { *x + 1 } else { 2 } } else { 3 }
+}
+
+fn either<T: type(Reflect), N: usize>(): i32 {
+    comptime if { comptime if N == 0 { true } else { @typename(T).len() == 3 } } { 1 } else { 2 }
+}
+
+fn called<F: type(fn(i32): i32)>(f: F): i32 { f(1) }
+
+fn captured<T: type(Copy), N: i32>(x: T, y: i32): i32 {
+    f := |a: i32| { q := x; comptime if N == 0 { a } else { a + y + N } };
+    more: i32 = comptime if N == 2 { called(|a| { z := x; a * 100 }) } else { 0 };
+    called(f) + more
+}
+
+fn giver<T: type(Copy), N: usize>(x: T, n: &mut i32): some(fn(): T, 'static) {
+    comptime if N == 0 { *n += 1; }
+    move || x
+}
+
+trait Has { const A: type(Copy); fn a(x: &Self): Self::A; }
+trait Give(T: type) { fn give(x: Self): T; }
+impl Has for i32 { const A: type = u8; fn a(x: &Self): u8 { 3 } }
+impl Has for bool { const A: type = u8; fn a(x: &Self): u8 { 4 } }
+impl Give(u8) for i32 { fn give(x: i32): u8 { 7 } }
+
+/// What a `where` or a bound says of one parameter holds when another is filled in.
+fn same<I: type(Has), J: type(Reflect)>(i: &I, j: J): J where I::A == J { comptime if J == u8 { q: J = i.a(); q } else { j } }
+fn given<I: type(Give(J)), J: type(Reflect)>(i: I): J { comptime if J == u8 { i.give() } else { loop {} } }
+
+fn filled_in() {
+    mut t := Text::new();
+    none: [u8; 0] = .{};
+    t.add(*first(&[4, 5])!);
+    t.add(first(&none) == .none);
+    t.add(*first(&["a"])!);
+    t.add(chosen<0>()); t.add(chosen<1>()); t.add(chosen<4>());
+    t.add(" ");
+    t.add(inner<i32, 0>(&5)); t.add(inner<u8, 0>(&5)); t.add(inner<u8, 1>(&5));
+    t.add(either<i32, 0>()); t.add(either<bool, 0>()); t.add(either<i32, 1>()); t.add(either<bool, 1>());
+    t.add(" ");
+    t.add(captured<u8, 0>(1, 5)); t.add(captured<bool, 1>(true, 5)); t.add(captured<&str, 2>("", 5));
+    t.add(" ");
+    mut n: i32 = 0;
+    a := giver<i32, 0>(4, &mut n);
+    b := giver<bool, 0>(true, &mut n);
+    c := giver<bool, 1>(false, &mut n);
+    t.add(a()); t.add(b()); t.add(c()); t.add(n);
+    t.add(same<bool, u8>(&true, 1)); t.add(same<i32, u8>(&1, 1)); t.add(given<i32, u8>(5));
+    t.holds("4truea253 6231112 17108 4truefalse2437");
+}
+
+// -------------------------------------------------------------------------
+// `comptime` patterns
+
+union Shape { circle: f32, rect: struct { w: i32, h: i32 }, empty }
+union(u8) Color { red = 3, green = 7, blue }
+
+fn shown(s: &Shape, t: &mut Text) {
+    match s {
+        .empty => t.add("nothing"),
+        .{ comptime tag: x } => {
+            t.add(@tagname(tag));
+            comptime if @typeof(*x) == f32 { t.add(*x); } else { t.add(x.w + x.h); }
+        }
+    }
+    t.add(" ");
+}
+
+fn grown(s: &mut Shape) {
+    match s {
+        .{ comptime tag: x } if true => comptime match tag {
+            .circle => *x *= 2.0,
+            .rect => { x.w += 1; x.h = 7; }
+            .empty => {}
+        },
+        _ => {}
+    }
+}
+
+fn number(c: Color): u8 { match c { .green => 0, comptime t => comptime (t as u8) } }
+fn flipped(b: bool): bool { match b { comptime t => comptime (not t) } }
+
+/// The copies of a pattern on `?T` are checked for each `T`.
+fn held<T>(x: ?T): usize { match x { .{ comptime t: _ } => comptime @tagname(t).len() } }
+
+fn arms() {
+    mut t := Text::new();
+    mut a := Shape { circle: 2.5 };
+    mut b := Shape { rect: .{ w: 1, h: 2 } };
+    grown(&mut a);
+    grown(&mut b);
+    shown(&a, &mut t);
+    shown(&b, &mut t);
+    shown(&Shape::empty, &mut t);
+    t.holds("circle5 rect9 nothing ");
+    need((number(.red) == 3) and (number(.green) == 0) and (number(.blue) == 8), "tags");
+    need(flipped(false) and not flipped(true), "bool");
+    need((held(5) == 4) and (held<bool>(.none) == 4), "of a parameter");
+}
+
+// -------------------------------------------------------------------------
+// Fields
+
+mod hidden {
+    pub struct Mixed { pub a: u8, b: i64, c: u16 }
+    pub fn new(): Mixed { Mixed { a: 1, b: 2, c: 3 } }
+    pub fn field(): Field { @typeinfo(Mixed).struct_type!.fields[1] }
+    pub fn count(): usize { comptime @typeinfo(Mixed).struct_type!.hidden }
+}
+
+struct Point(T: type) { x: T, y: T }
+struct Two { n: i32, on: bool }
+
+fn sum<T: type(Reflect)>(p: &T): i32 {
+    mut n: i32 = 0;
+    comptime for f in @typeinfo(T).struct_type!.fields { n += @field(p, f) as i32; }
+    n
+}
+
+fn zero<T: type(Reflect)>(p: &mut T) {
+    comptime for f in @typeinfo(T).struct_type!.fields {
+        comptime if f.ty == i32 {
+            @field(p, f) = 0;
+            @field(p, f) += 2;
+            r := &mut @field(p, f);
+            *r *= 5;
+        }
+    }
+}
+
+fn added<T: type(Reflect)>(a: &T, b: &T): T {
+    comptime match @typeinfo(T) {
+        TypeInfo { struct_type: s } => comptime match s.fields {
+            [p, q] => @construct(T, .{ *q, *p }, .{ @field(a, *q) + @field(b, *q), @field(a, *p) + @field(b, *p) }),
+            _ => @error("this needs two fields"),
+        },
+        _ => @error("this needs a struct"),
+    }
+}
+
+fn offset(name: &str): ?usize {
+    comptime for f in @typeinfo(Two).struct_type!.fields {
+        if name == f.name { return @offsetof(Two, f); }
+    }
+    .none
+}
+
+fn last<T: type(Reflect)>(): usize {
+    mut at: usize = 0;
+    comptime for f in @typeinfo(T).struct_type!.fields { at = @offsetof(T, f); }
+    at
+}
+
+fn has(fields: &[Field], A: type(Reflect)): bool {
+    for f in fields.iter() { if f.ty == A { return true; } }
+    false
+}
+
+const FIELDS: &[Field] = @typeinfo(Two).struct_type!.fields;
+const SHORT: bool = FIELDS.iter().any(|f| (f.name.len() == 1) and (f.ty == i32));
+
+fn fields() {
+    mut m := hidden::new();
+    @field(m, comptime hidden::field()) = 9;
+    need(@field(&m, hidden::field()) == 9, "a field that is not visible");
+    need((hidden::count() == 0) and (comptime @typeinfo(hidden::Mixed).struct_type!.hidden == 2), "hidden");
+    mut p := Two { n: 1, on: true };
+    need(sum(&p) == 2, "sum");
+    zero(&mut p);
+    need((p.n == 10) and p.on, "zero");
+    @field(p, "n") = 4;
+    need(@field(p, Field::def("n", i32)) == 4, "by name");
+    q := added(&Point { x: 1, y: 2 }, &Point { x: 10, y: 20 });
+    need((q.x == 11) and (q.y == 22), "added");
+    r := added(&Point { x: 1.5, y: 2.5 }, &Point { x: 1.0, y: 1.0 });
+    need((r.x == 2.5) and (r.y == 3.5), "added floats");
+    u := @construct(Shape, .{ comptime @tag(Shape { circle: 0.0 }) }, .{ 9.5 });
+    need(@field(u, "circle")! == 9.5, "construct a variant");
+    need((&@field(u, "circle"))! == &9.5, "a reference to a payload");
+    need(@construct(Two, FIELDS, .{ 7, false }).n == 7, "construct with a constant");
+    pair: struct { i32, bool } = .{ 8, true };
+    need(@construct(Two, FIELDS, pair).n == 8, "construct from a tuple");
+    need((offset("on")! == 4) and (offset("off") == .none), "offset");
+    need((last<Two>() == 4) and (last<hidden::Mixed>() == 10), "last");
+    need((@offsetof(Two, "on") == 4) and (@tagoffset(Shape) == 0) and (@tagoffset(?&i32) == 0), "offsets");
+    need(has(FIELDS, bool) and not has(FIELDS, u8) and SHORT, "code that takes fields");
+    need((FIELDS.len() == 2) and (FIELDS[1].name.len() == 2), "a part of a constant");
+}
+
+// -------------------------------------------------------------------------
+// Descriptions
+
+raw union Raw { a: i32, b: f32 }
+struct(u16) Flags { lo: u4, on: bool, hi: u11 }
+struct Room(T: type, N: usize) { x: T, y: [u8; N] }
+extern struct File;
+trait Draw { fn draw(x: &Self): i32; }
+trait Big is type(Draw) { fn big(x: &Self): i32; }
+fn opaque(): some(Debug, 'static) { 5i32 }
+
+/// The name of `T` as its description tells it.
+fn describe<T: type(Reflect)>(t: &mut Text) {
+    comptime match @typeinfo(T) {
+        TypeInfo { primitive: .{ int: i } } => { t.add(if i.signed { "i" } else { "u" }); t.add(i.bits); }
+        TypeInfo { primitive: p } => t.add(@tagname(comptime p)),
+        TypeInfo { struct_type: s } => {
+            t.add(@tagname(comptime s.kind));
+            t.add(s.name);
+            comptime for a in s.args {
+                t.add(" ");
+                comptime match a { TypeArg { ty: of } => describe<of>(t), TypeArg { value: v } => t.add(v) }
+            }
+            t.add("{");
+            comptime for f in s.fields { t.add(f.name); t.add(":"); describe<f.ty>(t); t.add(","); }
+            t.add(s.hidden);
+            t.add("}");
+            comptime match s.packed {
+                p! => comptime for b in p.bits { t.add(@fmt("{b.offset}+{b.width},")); },
+                .none => {}
+            }
+        }
+        TypeInfo { union_type: u } => {
+            t.add(u.name);
+            comptime match u.tag { tag! => describe<tag>(t), .none => t.add(" raw") }
+            comptime for i in 0..u.fields.len() {
+                t.add("|");
+                t.add(u.fields[i].name);
+                comptime if u.tags.len() > 0 { t.add(u.tags[i]); }
+            }
+            t.add(u.open);
+        }
+        TypeInfo { array_type: a } => { t.add("["); describe<a.elem>(t); t.add(@fmt(";{a.len}]")); }
+        TypeInfo { slice_type: of } => { t.add("["); describe<of>(t); t.add("]"); }
+        TypeInfo { optional_type: of } => { t.add("?"); describe<of>(t); }
+        TypeInfo { ref_type: r } => { t.add(if r.mutable { "&mut " } else { "&" }); describe<r.to>(t); }
+        TypeInfo { raw_type: r } => { t.add(if r.mutable { "*mut " } else { "*" }); describe<r.to>(t); }
+        TypeInfo { own_type: of } => { t.add("*own "); describe<of>(t); }
+        TypeInfo { fn_type: f } => {
+            t.add(comptime (f.abi catch ""));
+            t.add(if f.is_unsafe { "unsafe " } else { "" });
+            t.add(if f.borrows { "fn'(" } else { "fn(" });
+            comptime for p in f.params { describe<p>(t); t.add(","); }
+            t.add(")");
+            describe<f.ret>(t);
+        }
+        TypeInfo { any_type: c } => {
+            t.add("any");
+            comptime for k in c.traits {
+                t.add(" ");
+                t.add(k.name);
+                comptime for s in k.supers { t.add("<"); t.add(@typename(s)); }
+            }
+        }
+        TypeInfo { some_type: c } => t.add("some"),
+        TypeInfo { type_type: c } => t.add("type"),
+        TypeInfo { simd_type: s } => { describe<s.elem>(t); t.add(@fmt("x{s.lanes}")); }
+        TypeInfo { foreign_type: name } => t.add(name),
+        .str_type => t.add("str"),
+        .module_type => t.add("module"),
+    }
+}
+
+fn descriptions() {
+    mut t := Text::new();
+    comptime for kind in [
+        i7, usize, never, Room(?&str, 3), struct { i32, *mut char }, Flags, Color, Raw, Shape, *own [f64], fn(&i32, u8): &i32,
+        extern "C" fn(*File), &mut any(Big, Send), simd(f32, 4), hidden::Mixed,
+    ] {
+        describe<kind>(&mut t);
+        t.add("\n");
+    }
+    x: i32 = 3;
+    c := |y: i32| x + y;
+    describe<@typeof(c)>(&mut t);
+    t.add(" ");
+    describe<@typeof(offset)>(&mut t);
+    t.add(" ");
+    comptime match @typeinfo(@typeof(opaque())) { TypeInfo { some_type: c } => t.add(c.traits[0].name), _ => {} }
+    t.holds(
+        "i7\nusize\nnever\nnamedapp::Room ?&str 3{x:?&str,y:[u8;3],0}\ntuple{0:i32,1:*mut char,0}\nnamedapp::Flags{lo:u4,on:bool,hi:u11,0}0+4,4+1,5+11,\napp::Coloru8|red3|green7|blue8false\napp::Raw raw|a|bfalse\napp::Shapeu32|circle0|rect1|empty2false\n*own [f64]\nfn'(&i32,u8,)&i32\nCunsafe fn(*app::File,)void\n&mut any app::Big<type(Draw) Send\nf32x4\nnamedapp::hidden::Mixed{a:u8,2}\nclosure{1} fn(&str,)?usize Debug",
+    );
+}
+
+// -------------------------------------------------------------------------
+// Computed types, and code that uses all of it
+
+fn pick(big: bool): type { if big { i64 } else { u8 } }
+fn Opt(T: type(Sized)): type { ?T }
+fn Next(T: type(Reflect)): type { if T == u8 { u16 } else if T == u16 { u32 } else { T } }
+const PAIR: struct { type, usize } = .{ bool, 3 };
+
+fn rooms<T: type(Reflect)>(): usize {
+    mut n: usize = 0;
+    comptime for t in [T, bool] { room := core::mem::Uninit(Next(t))::new(); n = (n * 10) + @sizeof(@typeof(room)); }
+    n
+}
+
+trait Name { fn name(): &'static str; }
+struct Left {}
+struct Right {}
+impl Name for Left { fn name(): &'static str { "left" } }
+impl Name for Right { fn name(): &'static str { "right" } }
+
+impl Debug for Two {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
+        try out.write_str(@typeinfo(Self).struct_type!.name);
+        comptime for f in @typeinfo(Self).struct_type!.fields { try out.write_str("."); try out.write_str(f.name); try @field(x, f).debug(out); }
+        .{ ok: {} }
+    }
+}
+
+trait Total is type(Reflect) {
+    fn total(x: &Self): usize {
+        mut n: usize = 0;
+        comptime for f in @typeinfo(Self).struct_type!.fields { n += @sizeof(f.ty); }
+        n
+    }
+}
+impl Total for Two {}
+
+/// What is decided for each `T` in the closures that the copies have.
+fn nested<T: type(Reflect, Copy)>(x: T): usize {
+    mut n: usize = 0;
+    mut last := x;
+    comptime for i in 0usize..4 {
+        mut g := |k: usize| {
+            comptime if @sizeof(T) == i {
+                n += 10 * k;
+                mut h := || { comptime if i == 2 { last = x; 5usize } else { 7 } };
+                n += h();
+            } else {
+                n += i;
+            }
+        };
+        g(1);
+        g(2);
+    }
+    n
+}
+
+/// A closure is called as the bound of its parameter says, whatever it could do more.
+fn once<T: type(Reflect), F: type(move fn(): T)>(f: F): T { comptime if T == u7 { loop {} } else { f() } }
+
+fn checked(x: ?i32): i32 { comptime for b in [1, 2] { if x! := x, x == b { return b * 10; } } 0 }
+
+fn summed(xs: [?i32; 3]): ?i32 {
+    mut n: i32 = 0;
+    comptime for i in 0usize..3 { n += try xs[i]; }
+    n
+}
+
+fn computed() {
+    a: pick(true) = 5;
+    b: Opt(i32) = .none;
+    c: Next(Next(u8)) = 7;
+    d: [PAIR.0; PAIR.1] = [true ** 3];
+    need((@sizeof(@typeof(a)) == 8) and (b == .none) and (@sizeof(@typeof(c)) == 4) and (d.len() == 3), "types");
+    need((rooms<u8>() == 21) and (rooms<u64>() == 81), "types for each argument");
+    // What `@typeof` gives may be known only later.
+    e := 1;
+    f: @typeof(e) = 2;
+    g := |x: @typeof(e)|: @typeof(f) { x + f };
+    h: u8 = e;
+    need((@sizeof(@typeof(f)) == 1) and (g(h) == 3) and (@typename(?@typeof(f)) == "?u8"), "typeof");
+    mut t := Text::new();
+    comptime for side in [Left, Right] { t.add(side::name()); }
+    t.add(@fmt("{Two { n: 1, on: true }:?}"));
+    t.add(Two { n: 1, on: true }.total());
+    t.holds("leftrightapp::Two.n1.ontrue5");
+    mut n: i32 = 0;
+    need(once(move || { n += 1; n }) == 1, "once");
+    need((nested(1u8) == 54) and (nested(1u16) == 48) and (nested(1u64) == 12), "nested");
+    need((checked(2) == 20) and (checked(.none) == 0), "return from a copy");
+    need((summed([1, 2, 3])! == 6) and (summed([1, .none, 3]) == .none), "try in a copy");
+}
+
+// An associated type is a type like any other.
+trait Pair is type(Reflect) { const Other: type(Reflect); }
+impl Pair for i32 { const Other: type = u8; }
+impl Pair for u8 { const Other: type = i32; }
+impl<T> Held(T) { const Behind: type = ?*T; }
+struct Held(T: type) { t: T }
+fn other<T: type(Pair)>(): i32 { comptime if T::Other == i32 { 1 } else { @sizeof(T::Other) as i32 + 1 } }
+
+fn associated() {
+    need((other<i32>() == 2) and (other<u8>() == 1), "an associated type");
+    need(comptime { (Held(i32)::Behind == ?*i32) and (Held(i32)::Behind != ?*u8) }, "one of an impl alone");
+}
+
+fn all(): i32 {
+    items();
+    need(jumps() == 15, "jumps");
+    need((returns(2) == 20) and (returns(9) == -1), "return");
+    drops();
+    need((closures(1u8) == 8) and (closures(1u16) == 16), "closures");
+    arms();
+    filled_in();
+    fields();
+    descriptions();
+    computed();
+    associated();
+    7
+}
+
+const EARLY: i32 = all();
+
+pub fn main(): i32 { if all() == EARLY { 0 } else { 1 } }

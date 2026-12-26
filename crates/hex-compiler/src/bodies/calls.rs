@@ -117,9 +117,8 @@ impl Checker<'_> {
             let found = self.lower(|lower| lower.applied(name, def, args.written));
             return match found {
                 Ok(args) => {
+                    // Its arguments were checked with the rest of what is written.
                     let args = self.erase_args(args);
-                    let subst = Subst::of(def, args);
-                    self.require(def, args, &subst, span);
                     self.constant_use(FnRef { def, args }, span)
                 }
                 Err(reported) => {
@@ -365,15 +364,14 @@ impl Checker<'_> {
         self.select();
         let is_bitcast = self.db.name_of(def) == "bitcast" && self.is_builtin(def);
         let node = self.node(Kind::Call { callee: of, args: nodes }, ret, span);
-        if !self.in_unsafe {
-            if is_bitcast {
-                self.after.bitcasts.push(node);
-            } else if signature.marks.is_unsafe {
-                self.error(
-                    span,
-                    BodyErrorKind::NeedsUnsafe { what: "a call of an `unsafe` function" },
-                );
-            }
+        if is_bitcast {
+            self.after.bitcasts.push((node, self.in_unsafe));
+        }
+        if !self.in_unsafe && signature.marks.is_unsafe {
+            self.error(
+                span,
+                BodyErrorKind::NeedsUnsafe { what: "a call of an `unsafe` function" },
+            );
         }
         node
     }

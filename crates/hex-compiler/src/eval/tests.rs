@@ -1,13 +1,7 @@
 //! Tests of code that runs at compile time. A test names the rules it covers
 //! in a `// rule: <id>` comment, after the language definition.
 
-use crate::{
-    bodies::tests::{Program, file},
-    eval::Limits,
-    mir::verify,
-    resolve::DefKind,
-    types::items::ConstKind,
-};
+use crate::{bodies::tests::file, eval::Limits, resolve::DefKind, types::items::ConstKind};
 
 /// Each constant and static of `text` has the value given for it.
 #[track_caller]
@@ -42,19 +36,7 @@ fn gives(text: &str, expected: &[(&str, &str)]) {
             ));
         }
     }
-    check_instances(&mut p, &mut wrong);
     assert!(wrong.is_empty(), "\n{wrong}");
-}
-
-/// Everything that ran, and what the compiler wrote for it, is well formed.
-fn check_instances(p: &mut Program, wrong: &mut String) {
-    for instance in p.db.all_instances() {
-        for what in verify::verify(&mut p.db, None, instance.body(), &instance.tables) {
-            let name = p.db.show_code(instance.code);
-            let body = p.db.show_mir(instance.body(), &instance.tables);
-            wrong.push_str(&format!("{name}: {what}\n{body}\n"));
-        }
-    }
 }
 
 /// Each text, after `with`, has the one error beside it.

@@ -10,6 +10,8 @@
 //! inside its item (spec 7.4.6). `Env` is the declaration the question is
 //! asked in.
 
+use std::fmt;
+
 use hex_syntax::{
     ast::{CallBy, ItemKind},
     fx::HashMap,
@@ -25,9 +27,10 @@ use super::{
     kinds, sized,
     subst::{Fit, Match, Subst},
     table::{self, Row},
-    ty::{Arg, Bounds, Field, GenericId, TraitRef, TraitRefId, TyId, TyKind, Types},
+    ty::{Arg, Bounds, Field, GenericId, TraitRef, TraitRefId, TyId, TyKind, Types, ValueId},
 };
 use crate::{
+    bodies::tree::FnRef,
     db::Db,
     resolve::{DefId, DefKind, Vis},
 };
@@ -299,17 +302,67 @@ pub fn stands_for_itself(types: &Types, ty: TyId) -> bool {
     }
 }
 
-/// Whether `ty` satisfies every one of `bounds`, but for what it outlives,
-/// which is the borrow checker's to tell. The first it does not is given.
-pub fn unsatisfied(db: &mut Db, env: Env, bounds: Bounds, ty: TyId) -> Option<String> {
+/// A bound that a type does not meet, or is not known to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unmet {
+    pub bound: String,
+    pub is_known: bool,
+}
+
+impl fmt::Display for Unmet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.is_known {
+            true => write!(f, "does not implement `{}`", self.bound),
+            false => write!(f, "cannot be told to implement `{}`", self.bound),
+        }
+    }
+}
+
+/// The first of `bounds` that `ty` is not known to satisfy, but for what it outlives,
+/// which is the borrow checker's to tell. One with an error in it is reported already.
+pub fn unsatisfied(db: &mut Db, env: Env, bounds: Bounds, ty: TyId) -> Option<Unmet> {
     for index in 0..bounds.traits.len() {
         let id = db.types.at(bounds.traits, index);
         let trait_ref = db.types.trait_ref(id);
-        if satisfies(db, env, trait_ref, ty) == Some(false) {
-            return Some(db.show_trait(trait_ref));
+        if let Some(is_known) = unmet(db, env, trait_ref, ty) {
+            return Some(Unmet { bound: db.show_trait(trait_ref), is_known });
         }
     }
     None
+}
+
+/// Whether `ty` is not known to satisfy `goal`, and then whether it is known not to.
+/// `None` when it does, or when one of the two has an error, which is reported already,
+/// or a type that is still to be inferred: a body asks again with a goal of its own.
+pub fn unmet(db: &mut Db, env: Env, goal: TraitRef, ty: TyId) -> Option<bool> {
+    let truth = satisfies(db, env, goal, ty);
+    let fixed = db.types.list(goal.fixed).iter().map(|&(_, arg)| arg);
+    let mut parts = db
+        .types
+        .list(goal.args)
+        .iter()
+        .copied()
+        .chain(fixed)
+        .chain([Arg::Ty(ty)]);
+    match truth {
+        Some(true) => None,
+        Some(false) => Some(true),
+        None => (!parts.any(|part| db.types.has_error(part) || db.types.has_vars(part))).then_some(false),
+    }
+}
+
+/// Whether `ty`, which may not be known yet, may satisfy `bounds`.
+pub fn may_satisfy(db: &mut Db, env: Env, bounds: Bounds, ty: TyId) -> bool {
+    (0..bounds.traits.len()).all(|index| {
+        let trait_ref = db.types.trait_ref(db.types.at(bounds.traits, index));
+        satisfies(db, env, trait_ref, ty) != Some(false)
+    })
+}
+
+/// Whether `ty` is known to implement `def`, a trait with no parameters. One with an
+/// error counts, since that is reported already.
+pub fn implements(db: &mut Db, env: Env, def: DefId, ty: TyId) -> bool {
+    unmet(db, env, TraitRef::new(def, List::EMPTY), ty).is_none()
 }
 
 /// Whether `ty` implements the trait of `goal` with its arguments and the
@@ -327,14 +380,65 @@ pub fn satisfies(db: &mut Db, env: Env, goal: TraitRef, ty: TyId) -> Option<bool
                 Some(is) => Match::new(&mut db.types).ty(wanted, is),
                 None => Fit::Maybe,
             },
-            // The value of a constant takes code to know.
-            _ => Fit::Maybe,
+            (item, Arg::Value(wanted)) => value_fits(db, env, (ty, goal.args), item, wanted),
+            (_, Arg::Origin(_)) => Fit::Maybe,
         });
     }
     match fits {
         Fit::Yes => Some(true),
         Fit::Maybe => None,
         Fit::No => Some(false),
+    }
+}
+
+/// Whether the constant `item` of a trait is `wanted` for the type `of`, which
+/// implements the trait with these arguments.
+pub fn value_fits(db: &mut Db, env: Env, (of, trait_args): (TyId, List<Arg>), item: DefId, wanted: ValueId) -> Fit {
+    let Some(is) = known_value(db, env, of, trait_args, item) else { return Fit::Maybe };
+    let (is_constant, wants_constant) = (db.types.value(is).as_constant(), db.types.value(wanted).as_constant());
+    match (is_constant, wants_constant) {
+        _ if is == wanted => Fit::Yes,
+        (Some(_), Some(_)) => Fit::No,
+        _ => Fit::Maybe,
+    }
+}
+
+/// The value of the constant `item` of a trait for the type `of`. `None` when it takes
+/// code to know.
+pub fn known_value(db: &mut Db, env: Env, of: TyId, trait_args: List<Arg>, item: DefId) -> Option<ValueId> {
+    let trait_def = db.def(item).parent?;
+    let declared = match db.types.kind(of) {
+        TyKind::Any { traits, .. } => Some(traits),
+        _ => bounds_of(db, env, of).map(|bounds| bounds.traits),
+    };
+    if let Some(traits) = declared {
+        for bound in elaborate(db, env, traits, of) {
+            let bound = db.types.called(bound);
+            if (bound.def != trait_def) || (Match::new(&mut db.types).args(trait_args, bound.args) != Fit::Yes) {
+                continue;
+            }
+            let fixed = db.types.list(bound.fixed).iter().find(|(fixed, _)| *fixed == item);
+            if let Some(&(_, Arg::Value(value))) = fixed {
+                return Some(value);
+            }
+        }
+    }
+    let Answer::Yes(Found { source: Source::Impl { def, args }, .. }) = solve(db, env, trait_def, trait_args, of)
+    else {
+        return None;
+    };
+    let name = db.def(item).name?.name;
+    let given = db.member(def, name, DefKind::Const);
+    let ConstKind::Value { value: Some(value), .. } = db.const_item(given.unwrap_or(item)).kind else {
+        return None;
+    };
+    let subst = match given {
+        Some(_) => Subst::of(def, args),
+        None => Subst::of_trait(trait_def, trait_args, of),
+    };
+    match subst.arg(db, env, Arg::Value(value)) {
+        Arg::Value(value) => Some(value),
+        _ => None,
     }
 }
 
@@ -389,6 +493,19 @@ pub fn is_dynamic(db: &mut Db, method: DefId) -> bool {
             .any(|&ty| names_self(&db.types, ty, own))
 }
 
+/// Whether a vtable has the method `of`, whose arguments have no parameters: one that
+/// can be called through it, and whose `where` holds, since nothing calls it otherwise.
+pub fn in_vtable(db: &mut Db, of: FnRef) -> bool {
+    if !is_dynamic(db, of.def) {
+        return false;
+    }
+    let subst = db.member_subst(of.def, of.args);
+    let facts = db.generics(of.def).facts.clone();
+    facts
+        .into_iter()
+        .all(|fact| false_fact(db, None, &subst, fact).is_none())
+}
+
 /// Whether `ty` holds the type `own`, other than as the owner of an
 /// associated type. An opaque type holds every parameter around it.
 fn names_self(types: &Types, ty: TyId, own: TyId) -> bool {
@@ -417,18 +534,14 @@ fn names_self(types: &Types, ty: TyId, own: TyId) -> bool {
 /// What is declared of `ty`, when that is all that is known of it.
 pub fn bounds_of(db: &mut Db, env: Env, ty: TyId) -> Option<Bounds> {
     match db.types.kind(ty) {
-        TyKind::Param(param) if param.index == GenericId::SELF => {
-            let args = db.identity_args(param.owner);
-            let own = db.types.intern_trait_ref(TraitRef::new(param.owner, args));
-            Some(Bounds {
-                traits: db.types.list_of(&[own]),
-                outlives: List::EMPTY,
+        TyKind::Param(param) => {
+            let bounds = param_bounds(db, param);
+            // They may name parameters that are filled in there.
+            Some(match env.and_then(|env| db.given(env)) {
+                Some(given) => given.bounds(db, None, bounds),
+                None => bounds,
             })
         }
-        TyKind::Param(param) => match db.generic_param(param).map(|param| param.kind) {
-            Some(ParamKind::Type(bounds)) => Some(bounds),
-            _ => Some(Bounds::default()),
-        },
         TyKind::Assoc { of, trait_args, item, args } => {
             let mut bounds = Bounds::default();
             if !db.const_items.running(item)
@@ -493,16 +606,50 @@ pub fn bounds_of(db: &mut Db, env: Env, ty: TyId) -> Option<Bounds> {
     }
 }
 
+fn param_bounds(db: &mut Db, param: GenericId) -> Bounds {
+    if param.index == GenericId::SELF {
+        let args = db.identity_args(param.owner);
+        let own = db.types.intern_trait_ref(TraitRef::new(param.owner, args));
+        return Bounds {
+            traits: db.types.list_of(&[own]),
+            outlives: List::EMPTY,
+        };
+    }
+    match db.generic_param(param).map(|param| param.kind) {
+        Some(ParamKind::Type(bounds)) => bounds,
+        _ => Bounds::default(),
+    }
+}
+
 /// The facts that the `where`s of `env`, and of the trait or impl it is a
 /// member of, state. One still being worked out states none yet.
 fn facts(db: &mut Db, env: Env) -> Vec<Fact> {
     let mut out = Vec::new();
     let Some(def) = env else { return out };
+    let given = db.given(def);
+    let def = db.written_as(def);
     let parent = db.impl_or_trait(def);
     for def in [Some(def), parent].into_iter().flatten() {
         if !db.generics.running(def) {
             out.extend_from_slice(&db.generics(def).facts);
         }
+    }
+    let Some(given) = given else { return out };
+    for fact in &mut out {
+        *fact = match *fact {
+            Fact::Bound { assoc, bounds } => Fact::Bound {
+                assoc: given.ty(db, None, assoc),
+                bounds: given.bounds(db, None, bounds),
+            },
+            Fact::Equal { assoc, to } => Fact::Equal {
+                assoc: given.ty(db, None, assoc),
+                to: given.ty(db, None, to),
+            },
+            Fact::Outlives { origin, outlived } => Fact::Outlives {
+                origin: given.apply_origin(db, None, origin),
+                outlived: given.apply_origin(db, None, outlived),
+            },
+        };
     }
     out
 }
@@ -684,25 +831,27 @@ fn fact_holds(db: &mut Db, env: Env, subst: &Subst, fact: Fact) -> Option<bool> 
     }
 }
 
-/// What is wrong with `fact` for the arguments `subst` gives, when it is false.
+/// What is wrong with `fact` for the arguments `subst` gives, when it is not known to
+/// be true.
 pub fn false_fact(db: &mut Db, env: Env, subst: &Subst, fact: Fact) -> Option<String> {
-    if fact_holds(db, env, subst, fact) != Some(false) {
+    let truth = fact_holds(db, env, subst, fact);
+    if truth == Some(true) {
         return None;
     }
     Some(match fact {
         Fact::Bound { assoc, bounds } => {
             let ty = subst.ty(db, env, assoc);
             let bounds = subst.bounds(db, env, bounds);
-            let bound = unsatisfied(db, env, bounds, ty).unwrap_or_else(|| db.show_bounds(bounds));
-            format!(
-                "`{}` is `{}`, which does not implement `{bound}`",
-                db.show(assoc),
-                db.show(ty)
-            )
+            let unmet = unsatisfied(db, env, bounds, ty)?;
+            format!("`{}` is `{}`, which {unmet}", db.show(assoc), db.show(ty))
         }
         Fact::Equal { assoc, to } => {
             let (a, b) = (subst.ty(db, env, assoc), subst.ty(db, env, to));
-            format!("`{}` is `{}`, and not `{}`", db.show(assoc), db.show(a), db.show(b))
+            if (truth.is_none()) && [a, b].into_iter().any(|ty| db.types.has_error(Arg::Ty(ty))) {
+                return None;
+            }
+            let not = if truth.is_some() { "and not" } else { "which cannot be told to be" };
+            format!("`{}` is `{}`, {not} `{}`", db.show(assoc), db.show(a), db.show(b))
         }
         Fact::Outlives { .. } => return None,
     })
@@ -729,8 +878,9 @@ pub enum Lookup {
         args: List<Arg>,
         item: DefId,
     },
-    /// A type constant of an inherent impl.
-    Inherent(TyId),
+    /// A type constant of an inherent impl, which is the last with the arguments that it
+    /// has.
+    Inherent(TyId, DefId, List<Arg>),
     /// In several traits.
     Many,
     None,
@@ -770,7 +920,7 @@ pub fn assoc_named(db: &mut Db, env: Env, ty: TyId, from: Option<TraitRef>, name
         let Some(item) = db.member(impl_def, name, DefKind::Const) else { continue };
         let Some((Some(args), _)) = impls::matched(db, env, impl_def, ty, List::EMPTY) else { continue };
         if let ConstKind::Type { value: Some(value), .. } = db.const_item(item).kind {
-            return Lookup::Inherent(Subst::of(impl_def, args).ty(db, env, value));
+            return Lookup::Inherent(Subst::of(impl_def, args).ty(db, env, value), impl_def, args);
         }
     }
     let mut found = Lookup::None;

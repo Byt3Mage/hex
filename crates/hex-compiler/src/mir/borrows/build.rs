@@ -208,7 +208,7 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// in it.
     fn stated(&mut self, def: DefId) {
         let given = self.regions.db.given(def).unwrap_or_default();
-        let is_instance = matches!(self.regions.db.made(def), Some(Made::Instance { .. }));
+        let is_instance = matches!(self.regions.db.made(def), Some(Made::Instance(_)));
         let def = self.regions.db.declared_as(def).def;
         for def in std::iter::once(def).chain(self.regions.db.impl_or_trait(def)) {
             let mut facts = Vec::new();

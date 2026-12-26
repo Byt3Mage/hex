@@ -272,13 +272,20 @@ fn gather(db: &mut Db, env: Env, ty: TyId, is_value: bool, known: &HashMap<DefId
 pub fn missing(db: &mut Db, env: Env, ty: TyId, is_value: bool) -> Option<TyId> {
     let sized = db.core_def("Sized")?;
     let mut found = None;
+    let mut held = Vec::new();
     each_value(db, env, ty, is_value, &HashMap::default(), &mut |db, ty| {
-        let lacks = traits::solve(db, env, sized, List::EMPTY, ty) == Answer::No;
+        let lacks = !traits::implements(db, env, sized, ty);
         if lacks {
             found = Some(ty);
         }
+        held.push(ty);
         lacks
     });
+    if found.is_none() {
+        // Everything in them was looked at, so none of it is again.
+        held.retain(|&ty| !db.types.is_open(Arg::Ty(ty)));
+        db.sized.extend(held);
+    }
     found
 }
 
@@ -297,7 +304,8 @@ fn each_value(
     let mut seen: HashSet<(TyId, bool)> = HashSet::default();
     let mut left = vec![(ty, is_value)];
     while let Some((ty, is_value)) = left.pop() {
-        if !seen.insert((ty, is_value)) {
+        // What `Db::sized` has holds no unsized type, and no parameter.
+        if db.sized.contains(&ty) || !seen.insert((ty, is_value)) {
             continue;
         }
         if is_value && f(db, ty) {

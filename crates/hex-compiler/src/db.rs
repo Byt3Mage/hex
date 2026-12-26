@@ -136,8 +136,6 @@ pub struct Db {
     pub(crate) eval: Eval,
     pub(crate) made: AllMade,
     pub(crate) reached: Reached,
-    /// Whether some body is checked for each set of arguments.
-    pub(crate) varies: bool,
     /// The type that each type id is of (spec 12.3.2).
     pub(crate) type_ids: HashMap<u64, TyId>,
     /// The parameters of each declaration that have a size (`types::sized`).
@@ -146,6 +144,8 @@ pub struct Db {
     pub(crate) trait_holds: HashMap<(DefId, Option<DefId>), bool>,
     /// Types without parameters that are known to hold no unsized one.
     pub(crate) sized: HashSet<TyId>,
+    /// What `is_comptime_only` said, by the number of the type.
+    pub(crate) comptime_only: Vec<Option<bool>>,
     /// Errors found while something else was asked, each in its own file.
     late: Vec<Diagnostic>,
 }
@@ -196,7 +196,13 @@ impl<T> Query<T> {
 /// needs its own answer, that is an error, and `cycle` gives what stands in.
 macro_rules! queries {
     ($($(#[$meta:meta])* $name:ident in $field:ident: $ty:ty = $compute:path, cycle $cycle:expr;)*) => {
-        impl Db {
+        impl AsMut<Types> for Db {
+    fn as_mut(&mut self) -> &mut Types {
+        &mut self.types
+    }
+}
+
+impl Db {
             $(
                 $(#[$meta])*
                 pub fn $name(&mut self, def: DefId) -> Rc<$ty> {
@@ -290,11 +296,11 @@ impl Db {
             eval: Eval::default(),
             made: AllMade::default(),
             reached: Reached::default(),
-            varies: false,
             type_ids: HashMap::default(),
             sized_in: HashMap::default(),
             trait_holds: HashMap::default(),
             sized: HashSet::default(),
+            comptime_only: Vec::new(),
             late: Vec::new(),
         };
         let root = db.give_files("core", core);
@@ -661,6 +667,12 @@ impl Db {
         self.late.contains(diagnostic)
     }
 
+    /// Whether an error was kept for this very place.
+    pub(crate) fn is_late_at(&self, file: FileId, span: Span) -> bool {
+        let mut errors = self.late.iter().filter(|own| own.severity() == Severity::Error);
+        errors.any(|own| (own.file == file) && (own.span == span))
+    }
+
     /// How many were kept so far.
     pub(crate) fn late_count(&self) -> usize {
         self.late.len()
@@ -734,6 +746,17 @@ impl Db {
         let late = self.late.iter().enumerate();
         let late = late.filter(|(index, error)| (*index >= before) || items.files.contains(&error.file));
         all.extend(late.map(|(_, error)| error.clone()));
+        // Nothing without code goes by in silence.
+        if !all.iter().any(|error| error.severity() == Severity::Error)
+            && let Some(code) = self.reached.without_code()
+        {
+            let what = self.show_code(code);
+            let place = self.def_of(code).map(|def| (self.def(def).file, self.def_span(def)));
+            let (file, span) = place
+                .or_else(|| self.used(code))
+                .unwrap_or((items.files[0], Span::default()));
+            all.push(Diagnostic::mir(file, span, crate::mir::MirErrorKind::NoCode { what }));
+        }
         // Two parts of a declaration may both lower one type in it.
         let mut seen: HashSet<(FileId, Span, String)> = HashSet::default();
         // A loop may show the same note each time around.

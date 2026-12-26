@@ -657,7 +657,11 @@ impl Writer<'_> {
             },
             ConstKind::Closure(ty) => format!("(P){}", self.code(Code::Glue(Glue::Function(ty)))),
             ConstKind::Value(value) => return Err(self.failed(format!("the value `{}`", self.db.show_value(value)))),
-            ConstKind::SameType(..) | ConstKind::Satisfies { .. } => unreachable!("an instance has the answer"),
+            ConstKind::TypeInfo { .. } | ConstKind::Offset { .. } | ConstKind::Satisfies { .. } => {
+                unreachable!("an instance has the answer")
+            }
+            // Only a closure that a constant holds may have one, to compare it.
+            ConstKind::Type(ty) => format!("{}ull", ty.to_bits()),
         })
     }
 

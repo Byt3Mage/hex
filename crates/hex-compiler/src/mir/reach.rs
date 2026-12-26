@@ -15,7 +15,7 @@ use hex_syntax::{
 
 use super::{
     ConstKind, ConstSlot, Convert, MirErrorKind, Operand, Part, Stmt, Value,
-    instance::{Code, Glue, Instance, Target, known_arg, operand_ty, resolve},
+    instance::{Code, Glue, Instance, Intrinsic, Target, known_arg, operand_ty, resolve},
 };
 use crate::{
     bodies::tree::FnRef,
@@ -25,6 +25,7 @@ use crate::{
     source::FileId,
     types::{
         items::ParamKind,
+        layout::NoLayout,
         traits,
         ty::{Arg, TyId, TyKind},
     },
@@ -57,6 +58,15 @@ pub(crate) struct Reached {
     /// Where chains began that have no end.
     endless: HashSet<Place>,
     depths: HashMap<TyId, usize>,
+    /// What is used and has no code, which an error is the reason for.
+    without_code: Vec<Code>,
+}
+
+impl Reached {
+    /// Something that is used and has no code, for a program without an error.
+    pub(crate) fn without_code(&self) -> Option<Code> {
+        self.without_code.first().copied()
+    }
 }
 
 impl Db {
@@ -73,10 +83,18 @@ impl Db {
         }
         while let Some(index) = waiting.pop_front() {
             let Step { code, start, .. } = reached.steps[index];
-            let Some(instance) = self.instance(code) else { continue };
+            let Some(instance) = self.instance(code) else {
+                // The value of a constant may be known without any.
+                let of = self.def_of(code).map(|def| self.def(def).kind);
+                if (of != Some(DefKind::Const)) || self.value_of(code).is_none() {
+                    reached.without_code.push(code);
+                }
+                continue;
+            };
             // The compiler's own functions have no place, and are used in one.
             let around = self.used(code);
             let is_plain = self.def_of(code).is_some() && start.is_none();
+            self.check_instance(&instance);
             for (next, span) in uses(self, &instance) {
                 let place = match self.def_of(code) {
                     Some(def) => Some((self.def(def).file, span)),
@@ -90,6 +108,78 @@ impl Db {
             }
         }
         self.reached = reached;
+    }
+}
+
+impl Db {
+    /// Reports each type in `instance` that is too large (spec 12.5.7), and each call that
+    /// nothing runs for.
+    fn check_instance(&mut self, instance: &Instance) {
+        let code = instance.code;
+        let (body, tables) = (instance.body(), &instance.tables);
+        // Next to none has anything wrong, so its code is gone through only then.
+        let is_large = |db: &mut Db, ty: TyId| matches!(db.layout(ty), Err(NoLayout::TooLarge(_)));
+        let mut is_wrong = tables.tys.iter().any(|&ty| is_large(self, ty));
+        for &target in instance.targets() {
+            is_wrong |= match target {
+                Target::Intrinsic(Intrinsic::SizeOf | Intrinsic::AlignOf, of) => {
+                    let ty = self.types.list(of.args).first().copied();
+                    matches!(ty, Some(Arg::Ty(ty)) if is_large(self, ty))
+                }
+                Target::Unknown(_) => true,
+                _ => false,
+            };
+        }
+        if !is_wrong {
+            return;
+        }
+        let mut found: Vec<(Span, MirErrorKind)> = Vec::new();
+        let mut is_new: HashSet<TyId> = HashSet::default();
+        let mut check = |db: &mut Db, ty: TyId, span: Span, found: &mut Vec<(Span, MirErrorKind)>| {
+            if is_new.insert(ty)
+                && let Err(NoLayout::TooLarge(ty)) = db.layout(ty)
+            {
+                found.push((span, MirErrorKind::TooLarge { ty: db.show(ty) }));
+            }
+        };
+        for local in &body.locals {
+            check(self, tables[local.ty], local.span, &mut found);
+        }
+        for (&stmt, &span) in body.stmts.iter().zip(&body.spans) {
+            let Stmt::Call { callee, .. } = stmt else { continue };
+            match instance.target(callee) {
+                Target::Intrinsic(Intrinsic::SizeOf | Intrinsic::AlignOf, of) => {
+                    if let Some(&Arg::Ty(ty)) = self.types.list(of.args).first() {
+                        check(self, ty, span, &mut found);
+                    }
+                }
+                Target::Unknown(def) => {
+                    let what = format!("`{}`", self.path(def));
+                    found.push((span, MirErrorKind::NoCode { what }));
+                }
+                _ => {}
+            }
+        }
+        let (own, around) = (self.def_of(code), self.used(code));
+        let is_generic = self.function_of(code).is_some_and(|of| !of.args.is_empty());
+        for (span, kind) in found {
+            // The compiler's own functions have no place, and are used in one.
+            let place = match own {
+                Some(def) => Some((self.def(def).file, span)),
+                None => around,
+            };
+            let (file, span) = place.expect("the compiler's own code is for what uses it");
+            let error = Diagnostic::mir(file, span, kind);
+            // The code may have run already, and told of the same.
+            if self.is_late_at(file, span) {
+                continue;
+            }
+            self.late(error);
+            if let Some((file, span)) = around.filter(|_| is_generic) {
+                let what = format!("this is for {}, which is used here", self.show_code(code));
+                self.note(file, span, what);
+            }
+        }
     }
 }
 
@@ -280,7 +370,7 @@ fn methods(db: &mut Db, from: TyId, to: TyId) -> Vec<Code> {
     let TyKind::Any { traits, .. } = db.types.kind(to) else { return found };
     for each in traits::elaborate(db, None, traits, from) {
         for def in db.members(each.def) {
-            if (db.def(def).kind != DefKind::Fn) || !traits::is_dynamic(db, def) {
+            if db.def(def).kind != DefKind::Fn {
                 continue;
             }
             let mut args = vec![Arg::Ty(from)];
@@ -295,7 +385,10 @@ fn methods(db: &mut Db, from: TyId, to: TyId) -> Vec<Code> {
                 *arg = known_arg(db, *arg);
             }
             let args = db.types.list_of(&args);
-            if let Target::Code(code) = resolve(db, FnRef { def, args }) {
+            let of = FnRef { def, args };
+            if traits::in_vtable(db, of)
+                && let Target::Code(code) = resolve(db, of)
+            {
                 found.push(code);
             }
         }

@@ -28,6 +28,37 @@ fn formatted_text() {
     is_right(include_str!("cases/fmt.hxl"));
 }
 
+// rule: 5.6.3, 5.6.4, 5.6.5, 7.5.2, 7.5.4, 7.5.6, 7.5.7, 7.7.9, 7.7.11, 7.7.12, 7.7.20, 7.7.25, 7.7.32, 7.8.1, 7.8.2,
+// 7.8.3, 7.8.5, 7.8.6, 7.8.7, 7.8.8, 7.8.18, 7.8.19, 8.7.6, 9.12.16
+#[test]
+fn copies_and_descriptions() {
+    is_right(include_str!("cases/reflect.hxl"));
+}
+
+// rule: 5.8.3, 7.4.6, 8.3.3, 8.4.1
+#[test]
+fn objects_and_packed_structs() {
+    is_right(include_str!("cases/parts.hxl"));
+}
+
+// rule: 9.11.8, 10.7.1, 10.14.1, 10.14.2, 10.14.3
+#[test]
+fn what_closures_capture() {
+    is_right(include_str!("cases/closures.hxl"));
+}
+
+// rule: 9.12.10, 9.12.18
+#[test]
+fn patterns_with_alternatives() {
+    is_right(include_str!("cases/alternatives.hxl"));
+}
+
+// rule: 9.11.10, 10.2.6, 10.2.8, 10.2.9, 10.3.1
+#[test]
+fn when_values_are_dropped() {
+    is_right(include_str!("cases/drops.hxl"));
+}
+
 /// Each `unsafe` function and trait of a library says what it asks for, under
 /// `# Safety`, and a comment that starts with `SAFETY:` is above each use of
 /// `unsafe` (spec 10.21.4). What implements a trait has the trait's words.

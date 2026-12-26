@@ -275,10 +275,7 @@ impl Writer<'_> {
         words.push(format!("(P){id}ull"));
         if let Some(of) = of {
             for method in self.methods(of, ty).iter() {
-                words.push(match traits::is_dynamic(self.db, method.def) {
-                    true => self.method(*method, ty)?,
-                    false => "0".to_string(),
-                });
+                words.push(self.method(*method, ty)?);
             }
             for (index, each) in self.required(of, ty).into_iter().enumerate() {
                 words.push(match index {
@@ -300,7 +297,7 @@ impl Writer<'_> {
         Ok(name)
     }
 
-    /// What `method` is for `ty`.
+    /// What `method` is for `ty` in a vtable, or 0 where nothing calls it.
     fn method(&mut self, method: Method, ty: TyId) -> Result<String, Failed> {
         let mut args = vec![Arg::Ty(ty)];
         args.extend_from_slice(self.db.types.list(method.args));
@@ -308,7 +305,11 @@ impl Writer<'_> {
         let origins = self.db.param_shapes(method.def).len();
         args.extend(std::iter::repeat_n(Arg::Origin(self.db.types.erased), origins));
         let args = self.db.types.list_of(&args);
-        match instance::resolve(self.db, FnRef { def: method.def, args }) {
+        let of = FnRef { def: method.def, args };
+        if !traits::in_vtable(self.db, of) {
+            return Ok("0".to_string());
+        }
+        match instance::resolve(self.db, of) {
             Target::Code(code) => Ok(format!("(P){}", self.code(code))),
             _ => Err(self.failed(format!("`{}` in a vtable", self.db.path(method.def)))),
         }

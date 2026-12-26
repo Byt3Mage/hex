@@ -10,19 +10,21 @@ use hex_syntax::{
 
 use super::{
     BodyErrorKind, Checker, Unsafe,
+    comptime::within,
+    infer::Resolve,
     places::{Part, Shape},
-    tree::{FnRef, Kind, Node},
+    tree::{FnRef, Kind, Node, Stands},
 };
 use crate::{
     diagnostics::Reported,
-    resolve::{DefId, DefKind, Res},
+    resolve::{DefId, DefKind, LocalId, Res},
     types::{
         impls,
         items::{ConstKind, ParamKind},
         subst::{Subst, param_value},
         traits::{self, Answer},
-        ty::{Arg, Field, GenericId, TyId, TyKind},
-        values,
+        ty::{Arg, Field, Fold, GenericId, TyId, TyKind},
+        value::Place,
     },
 };
 
@@ -203,7 +205,7 @@ impl Checker<'_> {
         let span = self.span(expr);
         let Some(&res) = self.res.names.get(&expr) else {
             return match parsed.ast[expr].kind {
-                ExprKind::Path { base, name } => self.member_path(base, name, span),
+                ExprKind::Path { base, name } => self.member_path(expr, base, name, span),
                 _ => Item::Value(self.failed_earlier(expr)),
             };
         };
@@ -212,11 +214,14 @@ impl Checker<'_> {
             _ => DefKind::Module,
         };
         let node = match res {
-            Res::Local(local) if let Some(&value) = self.values.get(&local) => self.constant_use(value, span),
-            Res::Local(local) => {
-                let ty = self.body.locals[local.index()].ty;
-                self.node(Kind::Local(local), ty, span)
-            }
+            Res::Local(local) => match self.stands_for(local) {
+                Stands::Value(value) => self.constant_use(value, span),
+                Stands::Local(_) if self.is_outside(local) => self.outside_local(local, span),
+                Stands::Local(local) => {
+                    let ty = self.body.locals[local.index()].ty;
+                    self.node(Kind::Local(local), ty, span)
+                }
+            },
             Res::Generic { owner, index } => {
                 let id = GenericId { owner, index };
                 match self.db.generic_param(id).map(|param| param.kind) {
@@ -230,10 +235,10 @@ impl Checker<'_> {
                         };
                         self.node(known.map_or(Kind::Generic(id), Kind::Int), ty, span)
                     }
-                    _ => self.not_a_value(expr),
+                    _ => self.type_value(expr),
                 }
             }
-            Res::SelfType(_) | Res::Builtin(_) => self.not_a_value(expr),
+            Res::SelfType(_) | Res::Builtin(_) => self.type_value(expr),
             Res::Def(def) if kind == DefKind::Fn => {
                 return Item::Fn(Callee {
                     def,
@@ -251,7 +256,7 @@ impl Checker<'_> {
                     let ty = match self.db.const_item(def).kind {
                         ConstKind::Value { ty, .. } => self.db.types.erase(ty),
                         ConstKind::Failed(reported) => self.db.types.error(reported),
-                        _ => return Item::Value(self.not_a_value(expr)),
+                        _ => return Item::Value(self.type_value(expr)),
                     };
                     let node = self.node(Kind::Static(def), ty, span);
                     if self.is_foreign(def) && !self.in_unsafe {
@@ -262,10 +267,61 @@ impl Checker<'_> {
                 DefKind::Const if self.db.param_shapes(def).is_empty() => {
                     self.constant_use(FnRef { def, args: List::EMPTY }, span)
                 }
-                _ => self.not_a_value(expr),
+                _ => self.type_value(expr),
             },
         };
         Item::Value(node)
+    }
+
+    /// Whether the part that is checked on its own does not declare `name`.
+    fn is_outside(&self, name: LocalId) -> bool {
+        let span = self.res.locals[name.index()].name.span;
+        self.outside.as_ref().is_some_and(|outside| !within(span, outside.part))
+    }
+
+    /// The local `name` of the body around, which has its value only when the program
+    /// runs, and this is computed before. In a `@typeof` one of its type stands in.
+    fn outside_local(&mut self, name: LocalId, span: Span) -> Node {
+        if !self.in_typeof {
+            let name = self.source(span);
+            return self.fail(span, BodyErrorKind::RunTimeName { name });
+        }
+        let declared = self.res.locals[name.index()].name.span;
+        let at = Place(self.file, span);
+        let mut outside = self.outside.as_mut();
+        while let Some(own) = outside {
+            if own.around.as_ref().is_some_and(|around| !within(declared, around.part)) {
+                outside = own.around.as_mut();
+                continue;
+            }
+            let local = match own.names.get(&name) {
+                Some(&Stands::Local(local)) => local,
+                _ => name,
+            };
+            let ty = own.locals[local.index()].ty;
+            let ty = Resolve::new(&mut self.db.types, &own.table, &mut own.inside, at).fold_ty(ty);
+            if self.db.types.has_vars(Arg::Ty(ty)) {
+                return self.fail(span, BodyErrorKind::TypeNeeded);
+            }
+            let local = self.declare(name);
+            self.body.locals[local.index()].ty = ty;
+            return self.node(Kind::Local(local), ty, span);
+        }
+        unreachable!("some body around declares it")
+    }
+
+    /// What `local` of the source is here.
+    pub fn stands_for(&self, local: LocalId) -> Stands {
+        self.names.get(&local).copied().unwrap_or(Stands::Local(local))
+    }
+
+    /// The local of the body that `local` of the source is.
+    pub fn local(&self, local: LocalId) -> LocalId {
+        match self.stands_for(local) {
+            Stands::Local(own) => own,
+            // Only a pattern of what is not checked binds one that has a value.
+            Stands::Value(_) => local,
+        }
     }
 
     /// Whether an `extern` block declares `def`.
@@ -279,37 +335,42 @@ impl Checker<'_> {
     pub fn not_a_value(&mut self, expr: ExprId) -> Node {
         let span = self.span(expr);
         let name = self.source(span);
-        let kind = match self.in_comptime {
-            true => BodyErrorKind::NotYet { what: name },
-            false => BodyErrorKind::NotAValue { name },
-        };
-        self.fail(span, kind)
+        self.fail(span, BodyErrorKind::NotAValue { name })
     }
 
     /// The constant `of`, whose arguments are in the order of `member_args`.
     pub fn constant_use(&mut self, of: FnRef, span: Span) -> Node {
-        let subst = self.db.member_subst(of.def, of.args);
-        let ty = match self.db.const_item(of.def).kind {
-            ConstKind::Value { ty, .. } => self.put(&subst, ty),
-            ConstKind::Failed(reported) => self.db.types.error(reported),
-            ConstKind::Inferred => {
-                let ty = self.db.body(of.def).ret;
-                self.put(&subst, ty)
-            }
-            ConstKind::Type { .. } => {
+        match self.constant_ty(of) {
+            Some(ty) => self.node(Kind::Const(of), ty, span),
+            None => {
                 let name = self.source(span);
-                let kind = match self.in_comptime {
-                    true => BodyErrorKind::NotYet { what: name },
-                    false => BodyErrorKind::NotAValue { name },
-                };
-                return self.fail(span, kind);
+                self.fail(span, BodyErrorKind::NotAValue { name })
             }
-        };
-        self.node(Kind::Const(of), ty, span)
+        }
     }
 
-    /// `base::name`, which goes on from a type or a trait.
-    fn member_path(&mut self, base: ExprId, name: Ident, span: Span) -> Item {
+    /// The type of what the constant `of` holds. `None` for one that is a type.
+    fn constant_ty(&mut self, of: FnRef) -> Option<TyId> {
+        let ty = match self.db.const_item(of.def).kind {
+            ConstKind::Value { ty, .. } => ty,
+            ConstKind::Failed(reported) => return Some(self.db.types.error(reported)),
+            ConstKind::Inferred => self.db.body(of.def).ret,
+            ConstKind::Type { .. } => return None,
+        };
+        let subst = self.db.member_subst(of.def, of.args);
+        Some(self.put(&subst, ty))
+    }
+
+    /// The type of what `of` holds, a value that was computed.
+    pub fn value_ty(&mut self, of: FnRef) -> TyId {
+        match self.constant_ty(of) {
+            Some(ty) => self.shallow(ty),
+            None => unreachable!("a value that was computed has a type"),
+        }
+    }
+
+    /// `base::name`, which goes on from a type or a trait and is `whole`.
+    fn member_path(&mut self, whole: ExprId, base: ExprId, name: Ident, span: Span) -> Item {
         let parsed = self.parsed.clone();
         let ast = &parsed.ast;
         // `(S as Trait(args))::name`
@@ -377,9 +438,15 @@ impl Checker<'_> {
             },
             Ok(Some(found @ Found::Inherent { args, member })) => match self.db.def(member).kind {
                 DefKind::Fn => Item::Fn(Callee { written, ..self.callee_of(found, ty) }),
-                _ => Item::Value(self.constant_use(FnRef { def: member, args }, span)),
+                _ => {
+                    self.require_impl(member, args, span);
+                    Item::Value(self.constant_use(FnRef { def: member, args }, span))
+                }
             },
             Ok(None) if let Some(variant) = variant => Item::Value(self.variant_value(ty, variant, name, span)),
+            Ok(None) if !self.hidden && self.lower(|lower| lower.has_assoc_ty(whole)) => {
+                Item::Value(self.type_value(whole))
+            }
             Ok(None) => {
                 let (ty, name) = (self.show(ty), self.db.text(name.name).to_string());
                 let kind = match self.hidden {
@@ -397,10 +464,8 @@ impl Checker<'_> {
 
     /// A node for a mistake reported just before.
     pub fn failed_here(&mut self, span: Span) -> Node {
-        let ty = match self.reported() {
-            Some(reported) => self.db.types.error(reported),
-            None => self.void(),
-        };
+        let reported = self.failed_already(span);
+        let ty = self.db.types.error(reported);
         self.node(Kind::Error, ty, span)
     }
 
@@ -418,7 +483,17 @@ impl Checker<'_> {
             return Item::Fn(callee);
         }
         self.implements(self_ty, def, args, span);
+        let subst = Subst::of_trait(def, args, self_ty);
+        self.require(def, args, &subst, span);
         Item::Value(self.constant_use(FnRef { def: member, args: callee.outer }, span))
+    }
+
+    /// The impl that the constant `member` is in, with the arguments `args`, has what it
+    /// asks for.
+    fn require_impl(&mut self, member: DefId, args: List<Arg>, span: Span) {
+        if let Some(parent) = self.db.impl_or_trait(member) {
+            self.require(parent, args, &Subst::of(parent, args), span);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -427,12 +502,6 @@ impl Checker<'_> {
     /// Whether `ty` is a tagged union.
     pub fn is_union(&mut self, ty: TyId) -> bool {
         self.parts(ty).is_some_and(|parts| parts.shape == Shape::Union)
-    }
-
-    /// Whether `ty` is an all-void union (spec 5.3.2).
-    pub fn is_tag(&mut self, ty: TyId) -> bool {
-        let ty = self.resolve(ty);
-        values::tags(self.db, ty).is_some()
     }
 
     /// The variant `name` of the tagged union `ty`, with its index.
@@ -516,7 +585,7 @@ impl Checker<'_> {
                 };
                 let arg = this.resolve(arg);
                 let bounds = subst.bounds(this.db, this.env, bounds);
-                this.db.types.has_vars(Arg::Ty(arg)) || traits::unsatisfied(this.db, this.env, bounds, arg).is_none()
+                this.db.types.has_vars(Arg::Ty(arg)) || traits::may_satisfy(this.db, this.env, bounds, arg)
             })
         })
     }

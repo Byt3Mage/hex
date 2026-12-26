@@ -1,0 +1,138 @@
+// When each value is dropped. Each drop and each step adds its digit to `LOG`.
+
+static LOG: core::atomic::Atomic(i64) = core::atomic::Atomic::new(0);
+fn log(x: i64) { LOG.store((LOG.load(.relaxed) * 10) + x, .relaxed); }
+fn got(wanted: i64, s: &str) { x := LOG.swap(0, .relaxed); if x != wanted { @panic(s); } }
+struct D { n: i64 }
+impl Drop for D { fn drop(d: &mut Self) { log(d.n); } }
+fn d(n: i64): D { D { n: n } }
+fn some(n: i64): ?D { d(n) }
+fn fails(n: i64): i64?D { .{ err: d(n) } }
+fn works(n: i64): D?D { .{ ok: d(n) } }
+fn see(x: &D): ?i64 { x.n }
+struct Two { a: D, b: D }
+fn two(a: i64, b: i64): Two { Two { a: d(a), b: d(b) } }
+fn pick(n: i64, ok: bool): ?Two { if ok { two(n, n + 1) } else { log(8); .none } }
+fn els(n: i64, ok: bool): i64 { .{ a: x, b: _ }! := pick(n, ok) else { log(9); return 0; }; log(7); x.n }
+fn els2(n: i64): i64 { .{ ok: x } := fails(n) else { log(9); return 0; }; log(7); x }
+fn pick2(n: i64, ok: bool): D?D { if ok { d(n) } else { .{ err: d(n) } } }
+fn tr(n: i64, ok: bool): i64?D { y := try pick2(n, ok); log(7); y.n }
+fn tr2(n: i64): i64?D { try fails(n); log(7); 1 }
+fn wrap(x: &D, y: D): D { log(8); y }
+fn n_of(x: &D): i64 { x.n }
+struct Holds('a) { d: &'a D, n: i64 }
+fn at(x: i64): usize { log(x); 0 }
+fn at_n(x: i64, n: usize): usize { log(x); n }
+fn void_of(x: i64) { log(x); }
+fn ed(ok: bool): i64?i64 { errdefer |e| { x := d(3); log(e.err!); } errdefer log(4); y := d(5); if not ok { return .{ err: 7 }; } 1 }
+fn ed2(ok: bool): i64?i64 { errdefer log(4); defer log(6); x := try (if ok { ed(true) } else { ed(false) }); x }
+pub fn main() {
+    for _ in [d(1), d(2)].into_iter() { log(5); }
+    got(1525, "ignored items");
+    for x in [d(1), d(2), d(3)].into_iter() { log(5); if x.n == 2 { break; } }
+    got(51523, "break");
+    for .{ a, b: _ } in [two(1, 2), two(3, 4)].into_iter() { log(5); }
+    got(251453, "part of an item");
+    els(1, true);
+    got(271, "let else");
+    els(1, false);
+    got(89, "let else miss");
+    els2(3);
+    got(39, "let else error");
+    { r := tr(1, true); log(6); }
+    got(716, "try");
+    { r := tr(1, false); log(6); }
+    got(61, "try fails");
+    { r := tr2(4); log(6); }
+    got(64, "try fails 2");
+    { x := works(1) catch { log(9); d(2) }; log(6); }
+    got(61, "catch ok");
+    { x := fails(1) catch { log(9); 2 }; log(6); }
+    got(916, "catch");
+    { x := fails(1) catch |e| { log(9); e.n }; log(6); }
+    got(916, "catch binding");
+    { works(1) catch { log(9); d(2) }; log(6); }
+    got(16, "catch as a statement");
+    { fails(1) catch |_| { log(9); 1 }; log(6); }
+    got(916, "catch _");
+    { x := some(1)?.n; log(6); }
+    got(16, "chain");
+    { x := some(1)?.n; }
+    got(1, "chain 2");
+    { x := see(&some(1)!); log(6); }
+    got(16, "temporary");
+    { if see(&d(1))! == 1 { log(6); } }
+    got(16, "bool condition");
+    { if x! := see(&d(1)) { log(6); } }
+    got(61, "binding condition");
+    { if x! := see(&d(1)) { log(6); } else { log(3); } }
+    got(61, "binding condition else");
+    { if .{ err: _ } := works(1) { log(6); } else { log(3); } }
+    got(13, "else after the temporaries");
+    mut i := 0; while see(&d(1))! == 1 { i += 1; if i > 2 { break; } log(6); }
+    got(16161, "while");
+    i = 0; while x! := see(&d(1)) { i += 1; if i > 2 { break; } log(6); }
+    got(61611, "while binding");
+    match some(1) { x! => log(6), .none => {} }
+    got(61, "match moves");
+    match some(1) { _ => log(6) }
+    got(61, "match _");
+    match two(1, 2) { .{ a, .. } => log(6) }
+    got(612, "match part");
+    { x := two(1, 2).a; log(6); }
+    got(261, "field of a temporary");
+    { .{ a, .. } := two(1, 2); log(6); }
+    got(261, "pattern of a temporary");
+    { _ := d(1); log(6); }
+    got(16, "_ :=");
+    { _x := d(1); log(6); }
+    got(61, "_x");
+    { x := d(1); y := d(2); log(6); }
+    got(621, "order");
+    { x := [d(1), d(2)]; log(6); }
+    got(612, "array");
+    { x := two(1, 2); log(6); }
+    got(612, "struct");
+    { mut x := two(1, 2); x.a = d(3); log(6); }
+    got(1632, "assign");
+    { mut x := two(1, 2); y := x.a; log(6); x.a = d(3); log(5); }
+    got(65132, "back");
+    { mut x := d(1); x = { log(4); d(2) }; log(6); }
+    got(4162, "assign order");
+    { x := @alloc(d(1)); y := *x; log(6); }
+    got(61, "out of a box");
+    { x := @alloc(two(1, 2)); y := x.a; log(6); }
+    got(612, "part of a box");
+    { c := move || { log(6); }; x := d(1); e := move || { y := &x; log(5); }; e(); c(); }
+    got(561, "closure");
+    { x := d(1); e := move || { y := x; log(5); }; e(); log(6); }
+    got(516, "closure once");
+    { x := d(1); e := move || { y := x; log(5); }; log(6); }
+    got(61, "closure never");
+    { x := @replace(&mut two(1, 2).a, d(3)); log(6); }
+    got(3261, "replace");
+    { x := &wrap(&d(1), d(2)); log(6); }
+    got(8162, "kept and not kept");
+    { x := Holds { d: &d(1), n: n_of(&d(2)) }; log(6); }
+    got(261, "kept in a struct");
+    { x := &two(n_of(&d(3)), 1).a; log(6); }
+    got(3631, "kept part");
+    { .{ a, b, c } := .{ d(1), d(2), d(3) }; log(6); }
+    got(6321, "tuple");
+    { t := .{ d(1), d(2), d(3) }; s := t[1..3]; log(6); }
+    got(6231, "slice of a tuple");
+    { a := [1, 2, 3]; x := a[at_n(1, 2)] + (a[at(2)] * a[at_n(3, 1)]); log(x as i64); }
+    got(1235, "order of indexes");
+    { mut a := [1, 2]; a[at(1)] = { log(2); 5 }; a[at_n(3, 1)] += { log(4); 1 }; }
+    got(1234, "order of assignment");
+    { mut a := [[1, 2], [3, 4]]; b := &mut a[at(1)][at(2)..at_n(3, 2)]; b[at(4)] = 1; }
+    got(1234, "slices");
+    { if void_of(1) == void_of(2) { log(3); } if void_of(4) != void_of(5) { log(6); } }
+    got(12345, "void");
+    { _ := ed(true); }
+    got(5, "errdefer ok");
+    { _ := ed(false); }
+    got(5473, "errdefer");
+    { _ := ed2(false); }
+    got(547364, "errdefer 2");
+}

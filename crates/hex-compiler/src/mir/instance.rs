@@ -23,15 +23,18 @@ use std::rc::Rc;
 
 use hex_syntax::{fx::HashMap, index::Idx, list::List};
 
-use super::{Body, CallSlot, Callee, Compare, Const, ConstKind, Lowered, Operand, Owner, Stmt, Tables, glue};
+use super::{Body, CallSlot, Callee, Compare, Const, ConstKind, Lowered, Operand, Owner, Stmt, Tables, glue, verify};
 use crate::{
     bodies::tree::FnRef,
     db::Db,
+    made::Known,
     resolve::{DefId, DefKind},
     types::{
+        TypeErrorKind,
         closures::{self, CallKind},
-        items::ParamKind,
+        items::{self, ParamKind},
         kinds,
+        layout::NoLayout,
         subst::Subst,
         traits::{self, Answer, Source},
         ty::{Arg, ClosureId, Fold, Origin, TyId, TyKind, Types, fold_kind},
@@ -268,6 +271,11 @@ impl Instance {
     pub fn target(&self, slot: CallSlot) -> Target {
         self.targets[slot.index()]
     }
+
+    /// What all of its calls run.
+    pub fn targets(&self) -> &[Target] {
+        &self.targets
+    }
 }
 
 /// The instances made so far, and what is known of the types in them.
@@ -289,13 +297,20 @@ impl Db {
         }
         let made = make(self, code).map(Rc::new);
         self.instances.done.insert(code, made.clone());
+        if cfg!(debug_assertions)
+            && let Some(instance) = &made
+        {
+            let wrong = verify::verify(self, None, instance.body(), &instance.tables);
+            let text = || self.show_mir(instance.body(), &instance.tables);
+            assert!(
+                wrong.is_empty(),
+                "{}: {}\n{}",
+                self.show_code(code),
+                wrong.join("\n"),
+                text()
+            );
+        }
         made
-    }
-
-    /// Every instance made so far.
-    #[cfg(test)]
-    pub fn all_instances(&self) -> Vec<Rc<Instance>> {
-        self.instances.done.values().flatten().cloned().collect()
     }
 
     /// `code` as messages name it.
@@ -397,6 +412,12 @@ fn filled(db: &mut Db, subst: &Subst, tables: &Tables) -> Tables {
         let ty = subst.ty(db, None, ty);
         known(db, ty)
     };
+    // Code that asks what a type is does not see what is behind a `some(...)` (spec
+    // 8.7.6).
+    let asked = |db: &mut Db, ty: TyId| {
+        let ty = subst.ty(db, None, ty);
+        db.types.erase(ty)
+    };
     let of = |db: &mut Db, of: FnRef| {
         let args = db.types.list(of.args).to_vec();
         let args: Vec<Arg> = args
@@ -431,14 +452,40 @@ fn filled(db: &mut Db, subst: &Subst, tables: &Tables) -> Tables {
                     };
                     number.map_or(kind, ConstKind::Int)
                 }
-                ConstKind::Item { of: own, by_ref } => ConstKind::Item { of: of(db, own), by_ref },
+                ConstKind::Item { of: own, by_ref } => {
+                    let own = of(db, own);
+                    ConstKind::Item { of: fixed_constant(db, own).unwrap_or(own), by_ref }
+                }
                 ConstKind::Fn(own) => ConstKind::Fn(of(db, own)),
                 ConstKind::TypeId(own) => ConstKind::TypeId(ty(db, own)),
-                ConstKind::SameType(a, b) => ConstKind::Int(i128::from(ty(db, a) == ty(db, b))),
+                ConstKind::Type(own) => ConstKind::Type(asked(db, own)),
+                ConstKind::TypeInfo { ty: own, from } => {
+                    let own = asked(db, own);
+                    ConstKind::Item { of: db.described(own, from), by_ref: false }
+                }
+                ConstKind::Offset { ty: own, part } => {
+                    let own = ty(db, own);
+                    let offset = match db.layout(own) {
+                        Ok(layout) => layout.offset_of(part),
+                        Err(NoLayout::TooLarge(own)) => {
+                            let ty = db.show(own);
+                            db.late_error(None, TypeErrorKind::TooLarge { ty });
+                            0
+                        }
+                        // One with no layout has an error where it is declared.
+                        Err(_) => 0,
+                    };
+                    ConstKind::Int(offset.into())
+                }
                 ConstKind::Satisfies { ty: own, bounds } => {
-                    let (own, bounds) = (ty(db, own), ty(db, bounds));
+                    let (own, bounds) = (asked(db, own), asked(db, bounds));
                     let TyKind::Type(bounds) = db.types.kind(bounds) else { unreachable!("it is a `type(...)`") };
-                    ConstKind::Int(i128::from(traits::unsatisfied(db, None, bounds, own).is_none()))
+                    let unmet = traits::unsatisfied(db, None, bounds, own);
+                    if let Some(traits::Unmet { bound, is_known: false }) = &unmet {
+                        let (ty, bound) = (db.show(own), bound.clone());
+                        db.late_error(None, TypeErrorKind::BoundUnknown { ty, bound });
+                    }
+                    ConstKind::Int(i128::from(unmet.is_none()))
                 }
                 ConstKind::Closure(own) => ConstKind::Closure(ty(db, own)),
                 ConstKind::Void
@@ -516,6 +563,33 @@ pub fn known_arg(db: &mut Db, arg: Arg) -> Arg {
         Arg::Ty(ty) => Arg::Ty(known(db, ty)),
         _ => db.types.erase_arg(arg),
     }
+}
+
+/// The constant for `of`, one of a trait, when it is that of a trait object, whose type
+/// fixes its value (spec 8.3.3).
+fn fixed_constant(db: &mut Db, of: FnRef) -> Option<FnRef> {
+    if let Some(&known) = db.made.fixed.get(&of) {
+        return Some(known);
+    }
+    let parent = db
+        .def(of.def)
+        .parent
+        .filter(|&parent| db.def(parent).kind == DefKind::Trait)?;
+    let args = db.types.list(of.args).to_vec();
+    let (&Arg::Ty(own), rest) = args.split_first()? else { return None };
+    if !matches!(db.types.kind(own), TyKind::Any { .. }) {
+        return None;
+    }
+    let count = db.param_shapes(parent).len().min(rest.len());
+    let trait_args = db.types.list_of(&rest[..count]);
+    let value = traits::known_value(db, None, own, trait_args, of.def)?;
+    let value = db.types.value(value).as_constant()?;
+    let items::ConstKind::Value { ty, .. } = db.const_item(of.def).kind else { return None };
+    let ty = db.member_subst(of.def, of.args).ty(db, None, ty);
+    let span = db.def_span(of.def);
+    let known = db.make_known(of.def, span, ty, Known::Number(value));
+    db.made.fixed.insert(of, known);
+    Some(known)
 }
 
 struct Reveal<'a> {

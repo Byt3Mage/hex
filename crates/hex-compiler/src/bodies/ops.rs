@@ -145,7 +145,7 @@ impl Checker<'_> {
     }
 
     /// Whether one of the operands has an error, which is reported.
-    fn failed_operand(&mut self, nodes: &[Node], span: Span) -> Option<Node> {
+    pub fn failed_operand(&mut self, nodes: &[Node], span: Span) -> Option<Node> {
         let failed = nodes.iter().copied().find(|&node| self.is_error(self.body[node].ty))?;
         let ty = self.body[failed].ty;
         Some(self.node(Kind::Error, ty, span))

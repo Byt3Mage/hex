@@ -124,9 +124,9 @@ fn walk(db: &Db, known: &HashMap<DefId, Vec<Use>>, owner: DefId, arg: Arg, is_fi
 fn holds_fixed(db: &Db, kind: TyKind, index: usize, known: &HashMap<DefId, Vec<Use>>) -> bool {
     match kind {
         TyKind::Named { def, .. } => match (db.variances.get(&def), known.get(&def)) {
-            (Some(fixed), _) => fixed.get(index).copied().unwrap_or(false),
-            (None, Some(uses)) => uses.get(index).is_some_and(|used| used.is_fixed),
-            (None, None) => false,
+            (Some(fixed), _) => fixed[index],
+            (None, Some(uses)) => uses[index].is_fixed,
+            (None, None) => unreachable!("`of` gathers every type in a field"),
         },
         _ => is_fixed_in(db, kind, index),
     }

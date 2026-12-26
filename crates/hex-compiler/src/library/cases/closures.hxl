@@ -1,0 +1,51 @@
+// What a closure captures, and how, for each way of using a place.
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+union U { a: *own i32, b: i32, c }
+struct P { x: *own i32, y: i32, t: struct { i32, *own i32 } }
+fn mk(n: i32): P { P { x: @alloc(n), y: n + 1, t: .{ n + 2, @alloc(n + 3) } } }
+fn once<R, F: type(CallOnce(struct {}, Output = R))>(f: F): R { f() }
+fn many<R, F: type(fn(): R)>(f: F): R { _ := f(); f() }
+fn muts<R, F: type(CallMut(struct {}, Output = R))>(mut f: F): R { _ := f(); f() }
+fn all(): i32 {
+    limit := 4;
+    u := U { b: 5 };
+    need(many(|| match u { .{ b: n } if n > limit => 1, .{ b: _ } => 2, _ => 3 }) == 1, "guard");
+    need(many(|| match &u { .{ b: n } if (*n - limit) == 1 => 1, _ => 3 }) == 1, "ref guard");
+    p := mk(10);
+    need(many(|| { P { x, y, t: .{ a, b } } := &p; (**x + *y) + (*a + **b) }) == 46, "by ref");
+    need(once(|| { .{ a, b } := p.t; a + *b }) == 25, "moves a field");
+    need((*p.x + p.y) == 21, "the rest stays");
+    mut q := mk(1);
+    need(muts(|| { match &mut q.t { .{ a, b } if *a > 0 => { *a += 1; **b += 1; *a + **b } _ => 0 } }) == 11, "through a pattern");
+    need(q.y == 2, "other");
+    mut o: ?i32 = 3;
+    need(muts(|| { if n! := &mut o { *n += 1; } o! }) == 5, "optional");
+    need(muts(|| { o! += 1; o! }) == 7, "optional place");
+    a := [1, 2, 3, 4];
+    need(many(|| { [x, .., y] := a; x + y }) == 5, "array");
+    need(many(|| match &a[..] { [x, ..rest] => *x + (rest.len() as i32), _ => 0 }) == 4, "slice");
+    mut log := 0;
+    muts(|| { defer log += 1; log *= 10; });
+    need(log == 11, "defer");
+    w := U { b: 8 };
+    need(once(|| { v := w; match v { .{ b: n } => n, _ => 0 } }) == 8, "moved");
+    z := U { a: @alloc(6) };
+    need(once(|| match z { .{ a: b } => *b, .{ b: n } => n, .c => 0 }) == 6, "union");
+    c1 := || { c2 := || limit + a[1]; c2() + c2() };
+    need(many(c1) == 12, "inside");
+    mut n := 0;
+    muts(|| { mut c := || { n += 1; }; c(); c(); });
+    need(n == 4, "inside mut");
+    r := &mut n;
+    muts(|| { *r += 1; });
+    need(n == 6, "through a reference");
+    ow := @alloc(mk(3));
+    need(many(|| match *ow { P { y, .. } if y == limit => *ow.x, _ => 0 }) == 3, "own");
+    need(once(|| { P { x, .. } := *ow; *x }) == 3, "own taken");
+    7
+}
+
+const EARLY: i32 = all();
+
+pub fn main(): i32 { if all() == EARLY { 0 } else { 1 } }

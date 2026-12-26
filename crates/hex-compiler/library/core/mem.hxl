@@ -93,7 +93,7 @@ pub fn discard<T>(x: T) {}
 #[builtin] fn tagoffset(comptime T: type(Sized)): usize;
 
 // Descriptions.
-#[builtin] fn typeinfo(comptime T: type);
+#[builtin] fn typeinfo(comptime T: type(Reflect)): TypeInfo;
 #[builtin] fn reify();
 #[builtin] fn decls();
 #[builtin] fn decl();

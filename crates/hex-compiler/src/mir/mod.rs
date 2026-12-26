@@ -176,6 +176,20 @@ pub(crate) fn checked(db: &mut Db, def: DefId) -> Lowered {
     if lowered.diagnostics.is_empty() && db.made(def).is_none() {
         borrows::check_declaration(db, def, &mut lowered.diagnostics);
     }
+    if cfg!(debug_assertions) && lowered.diagnostics.is_empty() {
+        let bodies = lowered.body.iter().chain(&lowered.closures).chain(&lowered.computed);
+        for body in bodies {
+            let env = Some(db.env_of(def));
+            let mut wrong = verify::verify(db, env, body, &body.tables);
+            wrong.extend(verify::unset(db, body));
+            assert!(
+                wrong.is_empty(),
+                "`{}` is lowered to what is not well formed:\n{}",
+                db.path(def),
+                wrong.join("\n")
+            );
+        }
+    }
     lowered
         .diagnostics
         .sort_by_key(|error| (error.span.start, error.span.end));
@@ -531,9 +545,20 @@ pub enum ConstKind {
     },
     /// The id of a type, as `Value::TypeOf` gives it.
     TypeId(TyId),
-    /// Whether two types are the same. A `bool`, as the next one is.
-    SameType(TyId, TyId),
-    /// Whether the type implements what is in `bounds`, a `type(...)`.
+    /// A type as a value, which only code that runs at compile time has.
+    Type(TyId),
+    /// The description of the type `ty` as the module `from` sees it.
+    TypeInfo {
+        ty: TyId,
+        from: DefId,
+    },
+    /// Where in a value of the type `ty` its part of this index is, or its tag for
+    /// `None`.
+    Offset {
+        ty: TyId,
+        part: Option<u32>,
+    },
+    /// Whether the type implements what is in `bounds`, a `type(...)`. A `bool`.
     Satisfies {
         ty: TyId,
         bounds: TyId,

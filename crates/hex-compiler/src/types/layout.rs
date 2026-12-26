@@ -13,7 +13,7 @@ use super::{
     closures,
     items::Repr,
     subst::Subst,
-    traits,
+    traits::{self, Env},
     ty::{Arg, TyId, TyKind, ValueId},
     values::{POINTER_BYTES, TAG_BITS},
 };
@@ -84,6 +84,15 @@ pub enum NoLayout {
 const DEEPEST: usize = 4096;
 
 impl Layout {
+    /// Where its part of this index is, or its tag for `None`.
+    pub fn offset_of(&self, part: Option<u32>) -> u64 {
+        match (part, &self.tag) {
+            (Some(part), _) => self.offsets.get(part as usize).copied().unwrap_or(0),
+            (None, &Some(Tag::Unused { offset, .. })) => offset,
+            (None, _) => 0,
+        }
+    }
+
     fn scalar(bytes: u64) -> Layout {
         Layout {
             size: bytes,
@@ -169,6 +178,49 @@ pub(crate) fn layout(db: &mut Db, ty: TyId) -> Result<Rc<Layout>, NoLayout> {
     found
 }
 
+/// How large a type is, as far as that is known.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Extent {
+    Bytes(u64),
+    /// That of a pointer to this type, which may have no size, or be a trait object.
+    PointerTo(TyId),
+    /// It depends on this type.
+    Open(TyId),
+}
+
+/// How large `ty` is, in a body that may have parameters. `None` when it has an error,
+/// or no size.
+pub fn extent(db: &mut Db, env: Env, ty: TyId) -> Option<Extent> {
+    // What a `some(...)` stands for is not known to the code that has one.
+    if db.types.has_opaques(Arg::Ty(ty)) {
+        return Some(Extent::Open(ty));
+    }
+    match layout(db, ty) {
+        Ok(layout) => return Some(Extent::Bytes(layout.size)),
+        Err(NoLayout::Open(_)) => {}
+        Err(_) => return None,
+    }
+    let mut inner = ty;
+    if let TyKind::Named { def, args } = db.types.kind(ty)
+        && (db.core_name(def) == Some("Option"))
+        && let &[Arg::Ty(some)] = db.types.list(args)
+    {
+        // It is as large as the pointer that it may hold (spec 5.7.3).
+        inner = some;
+    }
+    let (TyKind::Ref { to, .. } | TyKind::Raw { to, .. } | TyKind::Own(to)) = db.types.kind(inner) else {
+        return Some(Extent::Open(ty));
+    };
+    let is_sized = db.core_def("Sized").is_some_and(|sized| {
+        let answer = traits::solve(db, env, sized, List::EMPTY, to);
+        answer.truth() == Some(true)
+    });
+    Some(match is_sized {
+        true => Extent::Bytes(POINTER_BYTES),
+        false => Extent::PointerTo(to),
+    })
+}
+
 fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
     Ok(match db.types.kind(ty) {
         // What a `u8` holds besides 0 and 1.
@@ -210,10 +262,7 @@ fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
                 TyKind::Bool => bytes_for(lanes as u32),
                 _ => layout(db, elem)?.size * lanes,
             };
-            Layout {
-                align: size.clamp(1, 64),
-                ..Layout::scalar(size)
-            }
+            Layout { align: size.clamp(1, 64), ..Layout::scalar(size) }
         }
         TyKind::Named { def, args } => named(db, ty, def, args)?,
         TyKind::Record { union, fields } => {
@@ -240,15 +289,15 @@ fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
             let chosen = db.member_subst(of.def, of.args).ty(db, None, chosen);
             Layout::clone(&*layout(db, chosen)?)
         }
+        // At compile time a type is a number, and at run time there is none.
+        TyKind::Type(_) => Layout::scalar(8),
         TyKind::Str | TyKind::Slice(_) | TyKind::Any { .. } => return Err(NoLayout::Unsized(ty)),
         TyKind::Param(_)
         | TyKind::Assoc { .. }
         | TyKind::Call { .. }
         | TyKind::Var { .. }
-        // Neither exists at run time.
         | TyKind::Module
-        | TyKind::Carried(_)
-        | TyKind::Type(_) => return Err(NoLayout::Open(ty)),
+        | TyKind::Carried(_) => return Err(NoLayout::Open(ty)),
         TyKind::Error(_) => return Err(NoLayout::Failed),
     })
 }

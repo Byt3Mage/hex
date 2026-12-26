@@ -1,10 +1,11 @@
-//! The bodies that are checked for each set of arguments (spec 7.2.5, 10.15.4).
+//! The bodies that are checked again with arguments filled in (spec 7.2.5, 10.15.4).
 //!
 //! A body with a `comptime if` that depends on its parameters is checked once as
-//! it stands, but for that. For each set of arguments it is then taken again with
-//! the arguments in place of the parameters, and what was left out is decided and
-//! checked in it, with every name around it at the type it was found to have. So
-//! what the first check found holds in each instance.
+//! it stands, but for that. It is then taken again with the arguments for those
+//! parameters in their place, and what was left out is decided and checked in it,
+//! with every name around it at the type it was found to have. So what the first
+//! check found holds in each instance. The other parameters stay, and what depends
+//! on those is left out again, for an instance of the instance.
 
 use std::rc::Rc;
 
@@ -12,25 +13,24 @@ use hex_syntax::{
     ast::ExprKind,
     fx::{HashMap, HashSet},
     list::List,
-    span::Span,
 };
 
 use super::{
     Around, BodyErrorKind, Checker, Loop, Want,
     coerce::Join,
-    comptime::within,
     empty,
-    tree::{Body, Coercion, Deciding, FnRef, Kind, Node, Varying},
+    tree::{AskedTrait, Body, Coercion, Deciding, FnRef, Kind, Names, Stands, Varying},
 };
 use crate::{
     db::Db,
     diagnostics::Reported,
     made::Made,
-    resolve::{DefId, DefKind},
+    resolve::DefId,
     types::{
-        closures::Closure,
+        closures::{CallKind, Closure},
         subst::{Subst, param_value},
-        ty::{Arg, Bounds, ClosureId, Fold, Origin, TyId, TyKind, Types, fold_kind},
+        traits,
+        ty::{Arg, ClosureId, Fold, Origin, TyId, TyKind, Types, fold_kind},
     },
 };
 
@@ -43,6 +43,8 @@ struct Put {
     given: Rc<Subst>,
     /// The closures of the instance, by those of the declared body.
     closures: HashMap<ClosureId, ClosureId>,
+    /// The arguments that the types of its closures have.
+    own: List<Arg>,
 }
 
 impl Put {
@@ -59,19 +61,28 @@ impl Put {
 
     fn renewed(&self, db: &mut Db, ty: TyId) -> TyId {
         match db.types.has_closures(Arg::Ty(ty)) {
-            true => Renew { types: &mut db.types, closures: &self.closures }.fold_ty(ty),
+            true => Renew {
+                types: &mut db.types,
+                closures: &self.closures,
+                own: self.own,
+            }
+            .fold_ty(ty),
             false => ty,
+        }
+    }
+
+    fn arg(&self, db: &mut Db, arg: Arg) -> Arg {
+        let subst = if db.types.has_origins(arg) { &*self.given } else { &self.plain };
+        match subst.arg(db, None, arg) {
+            Arg::Ty(ty) => Arg::Ty(self.renewed(db, ty)),
+            arg => arg,
         }
     }
 
     fn of(&self, db: &mut Db, of: FnRef) -> FnRef {
         let mut args = db.types.list(of.args).to_vec();
         for arg in &mut args {
-            let subst = if db.types.has_origins(*arg) { &*self.given } else { &self.plain };
-            *arg = match subst.arg(db, None, *arg) {
-                Arg::Ty(ty) => Arg::Ty(self.renewed(db, ty)),
-                arg => arg,
-            };
+            *arg = self.arg(db, *arg);
         }
         FnRef { def: of.def, args: db.types.list_of(&args) }
     }
@@ -80,6 +91,7 @@ impl Put {
 struct Renew<'a> {
     types: &'a mut Types,
     closures: &'a HashMap<ClosureId, ClosureId>,
+    own: List<Arg>,
 }
 
 impl Fold for Renew<'_> {
@@ -93,9 +105,8 @@ impl Fold for Renew<'_> {
         }
         let kind = self.types.kind(ty);
         let kind = match kind {
-            // The instance has no parameters for it to have arguments for.
             TyKind::Closure { id, .. } if let Some(&id) = self.closures.get(&id) => {
-                TyKind::Closure { id, args: List::EMPTY }
+                TyKind::Closure { id, args: self.own }
             }
             kind => fold_kind(self, kind),
         };
@@ -109,17 +120,19 @@ impl Fold for Renew<'_> {
 
 /// The body of the instance `def`.
 pub(crate) fn body(db: &mut Db, def: DefId) -> Body {
-    let Some(Made::Instance { of, given }) = db.made(def).cloned() else {
+    let Some(Made::Instance(instance)) = db.made(def).cloned() else {
         unreachable!("a value has its body from the start");
     };
+    let of = instance.from;
     let declared = db.body(of.def);
     if Reported::earlier(&declared.diagnostics).is_some() {
         return empty(db, def);
     }
     let mut put = Put {
         plain: db.member_subst(of.def, of.args),
-        given,
+        given: instance.given.clone(),
         closures: HashMap::default(),
+        own: db.erased_member_args(def),
     };
     let first = db.closures.len() as u32;
     for (index, closure) in declared.closures.iter().enumerate() {
@@ -130,14 +143,38 @@ pub(crate) fn body(db: &mut Db, def: DefId) -> Body {
     }
     let around = db.solver.enter_body(Some(def));
     let mut checker = Checker::new(db, def);
+    checker.called_as = called_as(checker.db, of);
     checker.take(&declared, &put);
     for varying in &declared.varying {
-        checker.decide(&declared, varying, of, &put);
+        checker.decide(&declared, varying, &put);
     }
     checker.finish();
     let Checker { db, body, .. } = checker;
     db.solver.enter_body(around);
     body
+}
+
+/// How each closure among the arguments of `of` is called: as the bounds of its
+/// parameter say, so that this is the same for all arguments.
+fn called_as(db: &mut Db, of: FnRef) -> HashMap<ClosureId, CallKind> {
+    let mut found = HashMap::default();
+    let params = db.member_args(of.def);
+    for index in 0..of.args.len() {
+        let (Arg::Ty(param), Arg::Ty(given)) = (db.types.at(params, index), db.types.at(of.args, index)) else {
+            continue;
+        };
+        let TyKind::Closure { id, .. } = db.types.kind(given) else { continue };
+        let env = Some(of.def);
+        let bounds = traits::bounds_of(db, env, param).unwrap_or_default();
+        for bound in traits::elaborate(db, env, bounds.traits, param) {
+            if let Some(name @ ("Call" | "CallMut" | "CallOnce")) = db.core_name(bound.def) {
+                let kind = CallKind::of_trait(name);
+                let known = found.entry(id).or_insert(kind);
+                *known = kind.min(*known);
+            }
+        }
+    }
+    found
 }
 
 impl Checker<'_> {
@@ -176,12 +213,15 @@ impl Checker<'_> {
                         Arg::Value(value) => self.db.types.value(value).as_constant(),
                         _ => None,
                     };
-                    expr.kind = known.map_or(Kind::Error, Kind::Int);
+                    if let Some(known) = known {
+                        expr.kind = Kind::Int(known);
+                    }
                 }
                 Kind::Stated { written, .. } => *written = put.written(self.db, *written),
-                Kind::SameType(a, b) | Kind::Satisfies { ty: a, bounds: b } => {
-                    *a = put.ty(self.db, *a);
-                    *b = put.ty(self.db, *b);
+                Kind::Type(ty) | Kind::TypeInfo { ty, .. } | Kind::Offset { ty, .. } => *ty = put.ty(self.db, *ty),
+                Kind::Satisfies { ty, bounds } => {
+                    *ty = put.ty(self.db, *ty);
+                    *bounds = put.ty(self.db, *bounds);
                 }
                 _ => {}
             }
@@ -191,6 +231,15 @@ impl Checker<'_> {
         }
         for ty in &mut body.opaques {
             *ty = put.ty(self.db, *ty);
+        }
+        for asked in &mut body.asked.traits {
+            let args = self.db.types.list(asked.args).to_vec();
+            let args: Vec<Arg> = args.into_iter().map(|arg| put.arg(self.db, arg)).collect();
+            asked.args = self.db.types.list_of(&args);
+            asked.ty = put.ty(self.db, asked.ty);
+        }
+        for (_, written) in &mut body.asked.written {
+            *written = written.map(self.db, &mut |db, arg| put.arg(db, arg));
         }
         let varied = varied_closures(declared);
         for (index, closure) in body.closures.iter_mut().enumerate() {
@@ -215,7 +264,6 @@ impl Checker<'_> {
                 captures: captures.filter(|_| !is_varied),
                 ..self.db.closures[own]
             };
-            self.closure_around.insert(closure.expr, closure.around);
             // One that moves takes each whole place, whatever is done with it.
             if is_varied && !closure.moves {
                 self.captured.insert(index, std::mem::take(&mut closure.captures));
@@ -230,14 +278,16 @@ impl Checker<'_> {
     /// Asks again for what was asked of the closures of the body, since what a
     /// branch in one does tells how it can be called.
     fn recheck(&mut self) {
+        let asked = std::mem::take(&mut self.body.asked);
+        for AskedTrait { ty, def, args, span } in asked.traits {
+            self.implements(ty, def, args, span);
+        }
+        self.after.open_written.extend(asked.written);
         for index in 0..self.body.exprs.len() {
             let span = self.body.exprs[index].span;
-            let node = Node(index as u32);
-            let ty = self.body[node].ty;
-            match self.body[node].kind {
-                Kind::Const(of) | Kind::Fn(of) | Kind::Call { callee: of, .. } => self.require_of(of, span),
+            match self.body.exprs[index].kind {
                 Kind::CallTrait { callee, .. } if matches!(self.kind_of(callee), TyKind::Closure { .. }) => {
-                    if let Kind::CallTrait { kind, .. } = &mut self.body[node].kind {
+                    if let Kind::CallTrait { kind, .. } = &mut self.body.exprs[index].kind {
                         *kind = None;
                     }
                     self.after.closure_calls.push(callee);
@@ -247,88 +297,28 @@ impl Checker<'_> {
                         self.after.fn_values.push((id, span));
                     }
                 }
-                Kind::Coerce { how: Coercion::Object, value } => {
-                    let (from, to) = (self.pointee(self.body[value].ty), self.pointee(ty));
-                    if let TyKind::Any { traits, .. } = self.kind(to) {
-                        let bounds = Bounds { traits, outlives: List::EMPTY };
-                        self.bounds(from, bounds, &Subst::default(), span);
-                    }
-                }
                 _ => {}
-            }
-            self.require_ty(ty, span);
-        }
-    }
-
-    fn pointee(&self, ty: TyId) -> TyId {
-        match self.kind(ty) {
-            TyKind::Ref { to, .. } | TyKind::Raw { to, .. } | TyKind::Own(to) => to,
-            _ => ty,
-        }
-    }
-
-    /// What the declaration of `of` asks of its arguments, when a closure is in
-    /// them.
-    fn require_of(&mut self, of: FnRef, span: Span) {
-        let has_closures = |&arg: &Arg| self.db.types.has_closures(arg);
-        if !self.db.types.list(of.args).iter().any(has_closures) {
-            return;
-        }
-        let subst = self.db.member_subst(of.def, of.args);
-        let args = self.db.types.list(of.args).to_vec();
-        let mut rest = &args[..];
-        if let Some(parent) = self.db.impl_or_trait(of.def) {
-            let mut self_ty = None;
-            if let (DefKind::Trait, Some((&Arg::Ty(ty), more))) = (self.db.def(parent).kind, rest.split_first()) {
-                self_ty = Some(ty);
-                rest = more;
-            }
-            let count = self.db.param_shapes(parent).len().min(rest.len());
-            let (own, more) = rest.split_at(count);
-            rest = more;
-            let own = self.db.types.list_of(own);
-            if let Some(ty) = self_ty {
-                self.implements(ty, parent, own, span);
-            }
-            self.require(parent, own, &subst, span);
-        }
-        let own = self.db.types.list_of(rest);
-        self.require(of.def, own, &subst, span);
-    }
-
-    fn require_ty(&mut self, ty: TyId, span: Span) {
-        if !self.db.types.has_closures(Arg::Ty(ty)) {
-            return;
-        }
-        let kind = self.db.types.kind(ty);
-        if let TyKind::Named { def, args } = kind {
-            self.require(def, args, &Subst::of(def, args), span);
-        }
-        let mut parts = Vec::new();
-        self.db.types.each_part(kind, &mut |part| parts.push(part));
-        for part in parts {
-            if let Arg::Ty(part) = part {
-                self.require_ty(part, span);
             }
         }
     }
 
     /// Decides `varying`, and puts the branch that is taken in its place.
-    fn decide(&mut self, declared: &Body, varying: &Varying, of: FnRef, put: &Put) {
+    fn decide(&mut self, declared: &Body, varying: &Varying, put: &Put) {
         let parsed = self.parsed.clone();
         let span = parsed.ast[varying.expr].span;
-        let ExprKind::Unary { operand, .. } = parsed.ast[varying.expr].kind else {
-            unreachable!("it starts with `comptime`");
-        };
         self.scopes = varying.scopes.clone();
         self.in_unsafe = varying.in_unsafe;
+        self.in_comptime = varying.in_comptime;
         self.in_closure = varying.in_closure;
         self.at = span;
         let ret = varying.around.map(|ret| ret.map(|ret| put.ty(self.db, ret)));
         self.around = ret.map(|ret| Around { ret }).into_iter().collect();
-        self.values.clear();
-        for &(local, value) in &varying.values {
-            self.values.insert(local, put.of(self.db, value));
+        self.names = varying.names.clone();
+        for stands in Names::make_mut(&mut self.names).values_mut() {
+            if let Stands::Value(value) = stands {
+                let own = put.of(self.db, *value);
+                *value = self.db.settled(own).0;
+            }
         }
         self.loops.clear();
         for &target in &varying.loops {
@@ -342,26 +332,28 @@ impl Checker<'_> {
             });
             self.loops.insert(target, Loop { values });
         }
-        for index in 0..self.body.locals.len() {
-            if within(self.res.locals[index].name.span, span) {
-                self.body.locals[index].ty = self.fresh();
-            }
+        for local in self.declared_in(span) {
+            self.body.locals[local.index()].ty = self.fresh();
         }
         // The declared body computed them for its own parameters.
-        let solid = |own: FnRef| match own.args.is_empty() {
-            true => own,
-            false => FnRef { args: of.args, ..own },
-        };
-        let deciding = Deciding {
-            by: solid(varying.deciding.by),
-            matched: varying.deciding.matched.map(solid),
-        };
+        let mut deciding = varying.deciding;
+        for value in deciding.values() {
+            *value = put.of(self.db, *value);
+        }
+        let on = self.open_in(&mut deciding);
         let ty = self.body[varying.node].ty;
         let want = match varying.is_expected {
             true => Want::To(ty),
             false => Want::Nothing,
         };
-        let mut node = self.taken(operand, deciding, want, span);
+        let mut node = match (deciding, parsed.ast[varying.expr].kind) {
+            (Deciding::Again, _) => self.expr(varying.expr, want),
+            // It depends on more of them, now that some are known.
+            _ if !on.is_empty() => self.vary(varying.expr, deciding, on, want.ty(), span),
+            (_, ExprKind::Unary { operand, .. }) => self.taken(operand, deciding, want, span),
+            // An `else if`, which is `comptime` as the first one is.
+            _ => self.taken(varying.expr, deciding, want, span),
+        };
         let found = self.body[node].ty;
         let has_value = !matches!(self.kind(found), TyKind::Void | TyKind::Never | TyKind::Error(_));
         if has_value && !varying.is_expected {
@@ -388,8 +380,7 @@ fn varied_closures(body: &Body) -> HashSet<usize> {
     }
     for varying in &body.varying {
         let mut around = varying.in_closure;
-        while let Some(expr) = around {
-            let Some(index) = body.closures.iter().position(|closure| closure.expr == expr) else { break };
+        while let Some(index) = around.map(|index| index as usize) {
             varied.insert(index);
             around = body.closures[index].around;
         }

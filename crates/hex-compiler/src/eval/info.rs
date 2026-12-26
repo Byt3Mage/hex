@@ -220,6 +220,8 @@ fn form(db: &mut Db, ty: TyId) -> Run<Form> {
         TyKind::Char => Form::Char,
         TyKind::Int { signed, bits } => Form::Int { signed, bits: bits.into() },
         TyKind::Size { signed } => Form::Int { signed, bits: 64 },
+        // The number of its `TyId`.
+        TyKind::Type(_) => Form::Int { signed: false, bits: 64 },
         TyKind::Float { .. } => Form::Float,
         TyKind::Ref { to, .. } | TyKind::Raw { to, .. } | TyKind::Own(to) => match db.types.kind(to) {
             TyKind::Slice(_) | TyKind::Str => Form::Wide(to),

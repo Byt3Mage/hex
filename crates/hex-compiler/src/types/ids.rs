@@ -132,8 +132,14 @@ impl Db {
                 let index = same_body.take_while(|other| other.def == closure.def).count();
                 let around = self.declared_as(closure.def);
                 let _ = write!(out, "closure#{index} in {}", self.canonical_path(around.def));
-                self.write_canonical_args(out, around.args, param);
-                self.write_canonical_args(out, args, param);
+                // An instance has the arguments that are filled in, and the type has
+                // the others.
+                let filled = self.types.list(around.args).iter();
+                let filled = filled.map(|&arg| Some(arg).filter(|&arg| !self.types.has_params(arg)));
+                let filled = filled.chain(std::iter::repeat(None));
+                let args = self.types.list(args).iter().zip(filled);
+                let args = args.map(|(&own, filled)| filled.unwrap_or(own));
+                self.write_canonical_each(out, args, param);
                 self.write_signature(out, closure.params, closure.ret);
             }
             TyKind::FnDef { def, args } => {
@@ -146,7 +152,7 @@ impl Db {
     }
 
     /// The path of `def`. An item of the prelude is its name alone.
-    fn canonical_path(&self, def: DefId) -> String {
+    pub(crate) fn canonical_path(&self, def: DefId) -> String {
         match self.impl_or_trait(def) {
             _ if self.is_prelude(def) => self.name_of(def),
             // Impls have no names, and their place in the program is their own.
@@ -172,8 +178,12 @@ impl Db {
     }
 
     fn write_canonical_args(&self, out: &mut String, args: List<Arg>, param: Option<u32>) {
+        self.write_canonical_each(out, self.types.list(args).iter().copied(), param);
+    }
+
+    fn write_canonical_each(&self, out: &mut String, args: impl Iterator<Item = Arg>, param: Option<u32>) {
         let mut before = "(";
-        for &arg in self.types.list(args) {
+        for arg in args {
             if let Arg::Origin(_) = arg {
                 continue;
             }

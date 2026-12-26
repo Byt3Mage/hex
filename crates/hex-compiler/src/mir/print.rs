@@ -506,8 +506,17 @@ impl Printer<'_> {
             ConstKind::TypeId(ty) => {
                 put!(self, "typeid({})", self.db.show(ty));
             }
-            ConstKind::SameType(a, b) => {
-                put!(self, "{} == {}", self.db.show(a), self.db.show(b));
+            ConstKind::Type(ty) => {
+                put!(self, "type {}", self.db.show(ty));
+            }
+            ConstKind::TypeInfo { ty, .. } => {
+                put!(self, "typeinfo({})", self.db.show(ty));
+            }
+            ConstKind::Offset { ty, part: Some(part) } => {
+                put!(self, "offsetof({}, {part})", self.db.show(ty));
+            }
+            ConstKind::Offset { ty, part: None } => {
+                put!(self, "tagoffset({})", self.db.show(ty));
             }
             ConstKind::Satisfies { ty, bounds } => {
                 put!(self, "{} is {}", self.db.show(ty), self.db.show(bounds));

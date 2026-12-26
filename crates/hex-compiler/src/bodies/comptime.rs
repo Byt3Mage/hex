@@ -1,29 +1,35 @@
-//! `comptime if` and `comptime match` (spec 7.5), and the values that they are
-//! decided by.
+//! `comptime if` and `comptime match` (spec 7.5), the values that they are decided
+//! by, and what code that runs at compile time asks of types.
 //!
 //! What decides one is computed while the body is checked, as a constant of its
 //! own (`Checker::value`), and then only the branch that is taken is checked.
-//! When it depends on the parameters of the body, none is: the expression is left
-//! as a `Kind::Varying`, and it is decided in each instance (`instance`).
+//! When it depends on parameters of the body, none is: the expression is left as a
+//! `Kind::Varying`, and it is decided in each instance, which has the arguments for
+//! those parameters filled in (`instance`). A type among them needs `Reflect`,
+//! since the code in a branch then sees what it is (spec 7.2.5).
 
 use hex_syntax::{
-    ast::{self, Block, ExprId, ExprKind, UnOp},
+    ast::{self, BinOp, Block, ExprId, ExprKind},
     index::Idx,
     list::List,
     span::Span,
 };
 
 use super::{
-    BodyErrorKind, Checker, Want,
-    tree::{Arm, Deciding, FnRef, Kind, Node, Varying},
+    BodyErrorKind, Checker, Outside, Want,
+    copies::copied_arm,
+    tree::{Arm, Deciding, FnRef, Kind, Local, Names, Node, Stands, Varying},
 };
 use crate::{
     db::Db,
     diagnostics::{Diagnostic, Reported},
     eval::DataId,
     mir::{Callee, ConstKind, instance::Code},
-    resolve::{DefId, Local},
-    types::ty::{Arg, Bounds, TyId, TyKind},
+    resolve::{DefId, LocalId},
+    types::{
+        traits,
+        ty::{Arg, Bounds, GenericId, TyId, TyKind},
+    },
 };
 
 impl Checker<'_> {
@@ -33,34 +39,48 @@ impl Checker<'_> {
     pub fn value(&mut self, span: Span, f: impl FnOnce(&mut Checker) -> Node) -> Option<FnRef> {
         // What it declares is of its own body.
         self.skip(span);
+        self.value_apart(span, f)
+    }
+
+    /// `value` of only some of `span`, the rest of which is checked here.
+    fn value_apart(&mut self, span: Span, f: impl FnOnce(&mut Checker) -> Node) -> Option<FnRef> {
         let def = self.db.make_value(self.def, span);
-        let mut locals = self.body.locals.clone();
-        for local in &mut locals {
-            local.ty = self.resolve(local.ty);
-        }
+        let own = self.names_in(span);
+        let outside = Outside {
+            part: span,
+            names: self.names.clone(),
+            locals: std::mem::take(&mut self.body.locals),
+            table: std::mem::take(&mut self.table),
+            inside: std::mem::take(&mut self.inside),
+            around: self.outside.take(),
+        };
         let env = self.env;
         let around = self.db.solver.enter_body(env);
         let mut inner = Checker::new(self.db, def);
-        for local in &mut locals {
-            // What is not known out there yet is not known in here.
-            if inner.db.types.has_vars(Arg::Ty(local.ty)) {
-                local.ty = inner.fresh();
-            }
-        }
-        inner.body.locals = locals;
         inner.scopes = self.scopes.clone();
-        inner.values = self.values.clone();
+        inner.names = self.names.clone();
+        for name in own {
+            let local = inner.declare(name);
+            Names::make_mut(&mut inner.names).insert(name, Stands::Local(local));
+        }
         inner.in_unsafe = self.in_unsafe;
         inner.in_comptime = true;
-        inner.only_within = Some(span);
+        inner.outside = Some(Box::new(outside));
         inner.at = self.at;
+        inner.in_typeof = self.in_typeof;
         let root = f(&mut inner);
         inner.body.root = Some(root);
         inner.body.ret = inner.body[root].ty;
         inner.body.result = inner.body.ret;
         inner.finish();
-        inner.names_only_within(root, span);
-        let mut body = inner.body;
+        let Checker { mut body, outside, .. } = inner;
+        if let Some(outside) = outside {
+            let Outside { locals, table, inside, around, .. } = *outside;
+            self.body.locals = locals;
+            self.table = table;
+            self.inside = inside;
+            self.outside = around;
+        }
         self.db.solver.enter_body(around);
         let has_error = Reported::earlier(&body.diagnostics).is_some();
         // Its messages are those of this body.
@@ -70,19 +90,37 @@ impl Checker<'_> {
         }
         let is_varying = !body.varying.is_empty();
         self.db.set_value(def, body);
-        if is_varying {
-            return Some(FnRef { def, args: self.db.erased_member_args(self.def) });
+        if !is_varying {
+            let lowered = self.db.mir(def);
+            self.body.diagnostics.extend_from_slice(&lowered.diagnostics);
+            if lowered.body.is_none() || !lowered.diagnostics.is_empty() {
+                return None;
+            }
         }
-        let lowered = self.db.mir(def);
-        self.body.diagnostics.extend_from_slice(&lowered.diagnostics);
-        if lowered.body.is_none() || !lowered.diagnostics.is_empty() {
-            return None;
+        let args = self.db.erased_member_args(self.def);
+        Some(self.db.settled(FnRef { def, args }).0)
+    }
+
+    /// Whether a value that was computed depends on a parameter.
+    pub fn is_open(&self, of: FnRef) -> bool {
+        self.db
+            .types
+            .list(of.args)
+            .iter()
+            .any(|&arg| self.db.types.has_params(arg))
+    }
+
+    /// The parameters that `deciding` depends on, whose values are settled.
+    pub fn open_in(&mut self, deciding: &mut Deciding) -> Vec<u32> {
+        let mut on = Vec::new();
+        for of in deciding.values() {
+            let (settled, own) = self.db.settled(*of);
+            *of = settled;
+            on.extend(own);
         }
-        let args = match self.db.varies_with_args(def) {
-            true => self.db.erased_member_args(self.def),
-            false => List::EMPTY,
-        };
-        Some(FnRef { def, args })
+        on.sort_unstable();
+        on.dedup();
+        on
     }
 
     /// The data of the value `of`, which depends on no parameter.
@@ -95,19 +133,79 @@ impl Checker<'_> {
         Some(self.db.data(data).block.bytes[0] != 0)
     }
 
-    /// A node for something whose error may be in another body.
-    fn failed_value(&mut self, span: Span) -> Node {
-        let reported = self.reported().or_else(|| self.db.late_reported());
-        let ty = match reported {
-            Some(reported) => self.db.types.error(reported),
-            None => self.void(),
-        };
-        self.node(Kind::Error, ty, span)
+    /// Nothing in `span` is checked here, so what it declares needs no type.
+    pub fn skip(&mut self, span: Span) {
+        let void = self.void();
+        for local in self.declared_in(span) {
+            self.body.locals[local.index()].ty = void;
+        }
     }
 
-    /// Nothing in `span` is checked, so what it declares has no type.
-    fn skip(&mut self, span: Span) {
-        self.skipped.push(span);
+    /// The locals of the body that `span` declares.
+    pub fn declared_in(&self, span: Span) -> Vec<LocalId> {
+        let names = self.names_in(span).into_iter();
+        let locals = names.filter_map(|name| match self.stands_for(name) {
+            Stands::Local(local) => Some(local),
+            Stands::Value(_) => None,
+        });
+        locals.collect()
+    }
+
+    /// The names that `span` declares, as the source counts them.
+    pub fn names_in(&self, span: Span) -> Vec<LocalId> {
+        let locals = self.res.locals.iter().enumerate();
+        let own = locals.filter(|(_, local)| within(local.name.span, span));
+        own.map(|(index, _)| Idx::from_index(index)).collect()
+    }
+
+    /// Leaves `expr` to be checked in each instance, by what `deciding` gives there,
+    /// which depends on the parameters `on`. Its type is `ty`, the one that is expected
+    /// of it, or `void` without one.
+    pub fn vary(&mut self, expr: ExprId, deciding: Deciding, on: Vec<u32>, ty: Option<TyId>, span: Span) -> Node {
+        debug_assert!(!on.is_empty(), "it is decided here");
+        self.skip(span);
+        // What decides it is written in a small part of it.
+        let mut own = deciding;
+        let by = own.values().first().map(|by| by.def);
+        let at = by.map_or(span, |by| self.db.def_span(by));
+        if !self.may_look_at(&on, at) {
+            return self.failed_here(span);
+        }
+        let is_expected = ty.is_some();
+        let ty = ty.unwrap_or_else(|| self.void());
+        let index = self.body.varying.len() as u32;
+        let node = self.node(Kind::Varying(index), ty, span);
+        self.body.varying.push(Varying {
+            node,
+            expr,
+            is_expected,
+            deciding,
+            on,
+            names: self.names.clone(),
+            scopes: self.scopes.clone(),
+            in_unsafe: self.in_unsafe,
+            in_comptime: self.in_comptime,
+            in_closure: self.in_closure,
+            around: self.around.last().map(|around| around.ret),
+            loops: self.loops.keys().copied().collect(),
+        });
+        node
+    }
+
+    /// Whether each type among the parameters `on` has the bound `Reflect`, which is
+    /// reported at `span` when not.
+    fn may_look_at(&mut self, on: &[u32], span: Span) -> bool {
+        let Some(reflect) = self.db.core_def("Reflect") else { return true };
+        let own = self.db.member_args(self.def);
+        for &index in on {
+            let Arg::Ty(param) = self.db.types.at(own, index as usize) else { continue };
+            if traits::solve(self.db, self.env, reflect, List::EMPTY, param).truth() != Some(true) {
+                let param = self.show(param);
+                self.error(span, BodyErrorKind::NeedsReflect { param });
+                return false;
+            }
+        }
+        true
     }
 
     // ---------------------------------------------------------------------
@@ -117,70 +215,58 @@ impl Checker<'_> {
     pub fn chosen(&mut self, expr: ExprId, operand: ExprId, want: Want, span: Span) -> Node {
         let parsed = self.parsed.clone();
         let deciding = match parsed.ast[operand].kind {
-            ExprKind::If { cond, .. } => self.condition(cond, span),
+            ExprKind::If { cond, .. } => self.condition(cond, span).map(Deciding::If),
             ExprKind::Match { scrutinee, arms } => self.matching(scrutinee, arms, span),
             _ => None,
         };
-        let Some(deciding) = deciding else {
+        let Some(mut deciding) = deciding else {
             self.skip(span);
-            return self.failed_value(span);
+            return self.failed_here(span);
         };
-        if deciding.by.args.is_empty() {
+        let on = self.open_in(&mut deciding);
+        if on.is_empty() {
             return self.taken(operand, deciding, want, span);
         }
         // Its type is what is expected, since its branches are not looked at.
         let is_if = matches!(parsed.ast[operand].kind, ExprKind::If { otherwise: None, .. });
-        let ty = match want.ty() {
-            Some(ty) if !is_if => ty,
-            _ => self.void(),
+        let ty = match is_if {
+            true => Some(self.void()),
+            false => want.ty(),
         };
-        self.skip(span);
-        let index = self.body.varying.len() as u32;
-        let node = self.node(Kind::Varying(index), ty, span);
-        self.body.varying.push(Varying {
-            node,
-            expr,
-            is_expected: want.ty().is_some() || is_if,
-            deciding,
-            values: self.values.iter().map(|(&local, &of)| (local, of)).collect(),
-            scopes: self.scopes.clone(),
-            in_unsafe: self.in_unsafe,
-            in_closure: self.in_closure,
-            around: self.around.last().map(|around| around.ret),
-            loops: self.loops.keys().copied().collect(),
-        });
-        node
+        self.vary(expr, deciding, on, ty, span)
     }
 
-    /// The branch or the arm of `operand` that `deciding` tells to take.
+    /// What `operand` is by `deciding`, whose values depend on no parameter.
     pub fn taken(&mut self, operand: ExprId, deciding: Deciding, want: Want, span: Span) -> Node {
         let parsed = self.parsed.clone();
-        match parsed.ast[operand].kind {
-            ExprKind::If { then, otherwise, .. } => {
-                let Some(is_then) = self.is_true(deciding.by) else {
+        match (deciding, parsed.ast[operand].kind) {
+            (Deciding::If(by), ExprKind::If { then, otherwise, .. }) => {
+                let Some(is_then) = self.is_true(by) else {
                     self.skip(span);
-                    return self.failed_value(span);
+                    return self.failed_here(span);
                 };
                 self.branch_taken(is_then, &then, otherwise, want, span)
             }
-            ExprKind::Match { arms, .. } => self.arm_taken(deciding, arms, want, span),
-            _ => unreachable!("nothing else is chosen from"),
+            (Deciding::Match { matched, arm }, ExprKind::Match { arms, .. }) => {
+                self.arm_taken(matched, arm, arms, want, span)
+            }
+            (Deciding::For(items), ExprKind::For { pat, body, .. }) => self.copied(operand, items, pat, &body, span),
+            _ => unreachable!("each is decided by its own"),
         }
     }
 
     /// The condition of a `comptime if`.
-    fn condition(&mut self, cond: List<ast::Cond>, span: Span) -> Option<Deciding> {
+    fn condition(&mut self, cond: List<ast::Cond>, span: Span) -> Option<FnRef> {
         let parsed = self.parsed.clone();
         let &[ast::Cond::Expr(cond)] = parsed.ast.list(cond) else {
             self.error(span, BodyErrorKind::ComptimeCondition);
             return None;
         };
         let at = self.span(cond);
-        let by = self.value(at, |inner| {
+        self.value(at, |inner| {
             let ty = inner.bool();
             inner.expr(cond, Want::To(ty))
-        })?;
-        Some(Deciding { by, matched: None })
+        })
     }
 
     fn branch_taken(&mut self, is_then: bool, then: &Block, otherwise: Option<ExprId>, want: Want, span: Span) -> Node {
@@ -199,15 +285,21 @@ impl Checker<'_> {
         match self.parsed.ast[otherwise].kind {
             // An `else if` is `comptime` too.
             ExprKind::If { cond, then, otherwise: last } => {
-                let is_then = self.condition(cond, at).and_then(|deciding| {
-                    debug_assert!(deciding.by.args.is_empty(), "what comes before it has no parameters");
-                    self.is_true(deciding.by)
-                });
-                match is_then {
+                let Some(by) = self.condition(cond, at) else {
+                    self.skip(at);
+                    return self.failed_here(at);
+                };
+                let mut deciding = Deciding::If(by);
+                let on = self.open_in(&mut deciding);
+                if !on.is_empty() {
+                    let ty = if last.is_none() { Some(void) } else { want.ty() };
+                    return self.vary(otherwise, deciding, on, ty, at);
+                }
+                match self.is_true(by) {
                     Some(is_then) => self.branch_taken(is_then, &then, last, want, at),
                     None => {
                         self.skip(at);
-                        self.failed_value(at)
+                        self.failed_here(at)
                     }
                 }
             }
@@ -226,14 +318,19 @@ impl Checker<'_> {
         let matched = self.value(at, |inner| inner.expr(scrutinee, Want::Nothing))?;
         for arm in parsed.ast.list(arms) {
             let around = parsed.ast[arm.pat].span;
-            let is_mut = |local: &&Local| local.mutable && within(local.name.span, around);
-            if let Some(local) = self.res.locals.iter().find(is_mut) {
-                let span = local.name.span;
-                self.error(span, BodyErrorKind::ComptimeMut);
+            if copied_arm(&parsed.ast, arm.pat).is_some() {
+                self.error(around, BodyErrorKind::ComptimePatternHere);
                 return None;
             }
+            for local in self.names_in(around) {
+                let local = self.res.locals[local.index()];
+                if local.mutable {
+                    self.error(local.name.span, BodyErrorKind::ComptimeMut);
+                    return None;
+                }
+            }
         }
-        let by = self.value(span, |inner| {
+        let arm = self.value_apart(span, |inner| {
             let value = inner.constant_use(matched, at);
             let number = inner.usize();
             let mut out = Vec::with_capacity(arms.len());
@@ -250,19 +347,14 @@ impl Checker<'_> {
             inner.after.matches.push(node);
             node
         })?;
-        // The number may depend on nothing though the value does.
-        let by = match matched.args.is_empty() {
-            true => by,
-            false => FnRef { args: matched.args, ..by },
-        };
-        Some(Deciding { by, matched: Some(matched) })
+        Some(Deciding::Match { matched, arm })
     }
 
-    fn arm_taken(&mut self, deciding: Deciding, arms: List<ast::MatchArm>, want: Want, span: Span) -> Node {
+    fn arm_taken(&mut self, matched: FnRef, arm: FnRef, arms: List<ast::MatchArm>, want: Want, span: Span) -> Node {
         let parsed = self.parsed.clone();
-        let (Some(data), Some(matched)) = (self.computed(deciding.by), deciding.matched) else {
+        let Some(data) = self.computed(arm) else {
             self.skip(span);
-            return self.failed_value(span);
+            return self.failed_here(span);
         };
         let index = self.db.data(data).block.number(0, 8).unwrap_or_default() as usize;
         let arms = parsed.ast.list(arms);
@@ -278,28 +370,29 @@ impl Checker<'_> {
         }
         let arm = arms[index];
         let at = parsed.ast[arm.pat].span;
-        for index in 0..self.res.locals.len() {
-            let name = self.res.locals[index].name;
-            if !within(name.span, at) {
-                continue;
-            }
-            let local = Idx::from_index(index);
+        let around = self.names.clone();
+        let mut names = around.clone();
+        for name in self.names_in(at) {
             // What the name is bound to in the value.
             let value = self.value(at, |inner| {
                 let value = inner.constant_use(matched, at);
                 let pat = inner.matched(arm.pat, value);
-                let ty = inner.body.locals[index].ty;
+                let local = inner.local(name);
+                let Local { ty, name, .. } = inner.body.locals[local.index()];
                 let body = inner.node(Kind::Local(local), ty, name.span);
                 let arms = vec![Arm { pat, guard: None, body }];
                 inner.node(Kind::Match { scrutinee: value, arms }, ty, at)
             });
             let Some(value) = value else {
                 self.skip(parsed.ast[arm.body].span);
-                return self.failed_value(span);
+                return self.failed_here(span);
             };
-            self.values.insert(local, value);
+            Names::make_mut(&mut names).insert(name, Stands::Value(value));
         }
-        self.expr(arm.body, want)
+        self.names = names;
+        let node = self.expr(arm.body, want);
+        self.names = around;
+        node
     }
 
     // ---------------------------------------------------------------------
@@ -307,19 +400,40 @@ impl Checker<'_> {
 
     /// `lhs == rhs` for two types, or with `is_not`, `lhs != rhs` (spec 9.4.2).
     pub fn same_type(&mut self, lhs: ExprId, rhs: ExprId, is_not: bool, span: Span) -> Node {
-        let (a, b) = (self.asked_ty(lhs), self.asked_ty(rhs));
+        let type_ty = self.type_ty();
+        let lhs = self.expr(lhs, Want::To(type_ty));
+        let rhs = self.expr(rhs, Want::To(type_ty));
+        if let Some(failed) = self.failed_operand(&[lhs, rhs], span) {
+            return failed;
+        }
+        for operand in [lhs, rhs] {
+            if let Kind::Type(ty) = self.body[operand].kind {
+                self.looks_at(ty, self.body[operand].span);
+            }
+        }
         let ty = self.bool();
-        if let Some(reported) = self.db.types.error_in(a).or_else(|| self.db.types.error_in(b)) {
-            let ty = self.db.types.error(reported);
+        let op = if is_not { BinOp::Ne } else { BinOp::Eq };
+        self.node(Kind::Binary { op, lhs, rhs }, ty, span)
+    }
+
+    /// The type of every type value.
+    pub fn type_ty(&mut self) -> TyId {
+        self.intern(TyKind::Type(Bounds::default()))
+    }
+
+    /// The type that `expr` is, as a value.
+    pub fn type_value(&mut self, expr: ExprId) -> Node {
+        if !self.in_comptime || !self.lower(|lower| lower.is_type_expr(expr)) {
+            return self.not_a_value(expr);
+        }
+        let span = self.span(expr);
+        let ty = self.lower(|lower| lower.ty(expr));
+        let ty = self.db.types.erase(ty);
+        if self.is_error(ty) {
             return self.node(Kind::Error, ty, span);
         }
-        self.looks_at(a, self.span(lhs));
-        self.looks_at(b, self.span(rhs));
-        let node = self.node(Kind::SameType(a, b), ty, span);
-        match is_not {
-            true => self.node(Kind::Unary { op: UnOp::Not, operand: node }, ty, span),
-            false => node,
-        }
+        let type_ty = self.type_ty();
+        self.node(Kind::Type(ty), type_ty, span)
     }
 
     /// `subject is constraint` (spec 7.3.1).
@@ -330,7 +444,6 @@ impl Checker<'_> {
         if !bounds.outlives.is_empty() {
             return self.fail(self.span(constraint), BodyErrorKind::OriginAsked);
         }
-        self.looks_at(ty, self.span(subject));
         let bounds = self.intern(TyKind::Type(Bounds { outlives: List::EMPTY, ..bounds }));
         let bounds = self.db.types.erase(bounds);
         // An impl for some arguments alone would tell what they are.
@@ -347,15 +460,18 @@ impl Checker<'_> {
         self.node(Kind::Satisfies { ty, bounds }, bool_ty, span)
     }
 
-    /// The type that `expr` is, of which no value is had, so it may have no size.
-    fn asked_ty(&mut self, expr: ExprId) -> TyId {
+    /// The type that `expr` is, for code that asks what it is. No value of it is had,
+    /// so it may have no size.
+    pub fn asked_ty(&mut self, expr: ExprId) -> TyId {
         let ty = self.lower(|lower| lower.ty(expr));
-        self.db.types.erase(ty)
+        let ty = self.db.types.erase(ty);
+        self.looks_at(ty, self.span(expr));
+        ty
     }
 
     /// Code that looks at what `ty` is needs `Reflect` of it when it has a
     /// parameter in it (spec 7.2.7).
-    fn looks_at(&mut self, ty: TyId, span: Span) {
+    pub fn looks_at(&mut self, ty: TyId, span: Span) {
         if !self.db.types.has_params(Arg::Ty(ty)) {
             return;
         }
@@ -372,18 +488,18 @@ impl Checker<'_> {
             let ty = inner.reference(false, ty);
             inner.expr(message, Want::To(ty))
         });
-        let Some(text) = text else { return self.failed_value(span) };
-        if !text.args.is_empty() {
+        let Some(text) = text else { return self.failed_here(span) };
+        if self.is_open(text) {
             return self.fail(at, BodyErrorKind::ErrorDepends);
         }
         match self.computed(text) {
             Some(data) => {
-                let text = self.db.text_of_data(data);
+                let text = self.db.text_at(data.into());
                 self.fail(span, BodyErrorKind::Written { text });
                 let never = self.never();
                 self.node(Kind::Error, never, span)
             }
-            None => self.failed_value(span),
+            None => self.failed_here(span),
         }
     }
 }
@@ -425,11 +541,11 @@ impl Checker<'_> {
         let span = self.span(expr);
         match parsed.ast[expr].kind {
             ExprKind::If { cond, then, otherwise } => {
-                let deciding = self.condition(cond, span)?;
-                if !deciding.by.args.is_empty() {
+                let by = self.condition(cond, span)?;
+                if self.is_open(by) {
                     return None;
                 }
-                match (self.is_true(deciding.by)?, otherwise) {
+                match (self.is_true(by)?, otherwise) {
                     (true, _) => only(&then),
                     (false, Some(otherwise)) => self.taken_type(otherwise),
                     (false, None) => None,
@@ -437,15 +553,15 @@ impl Checker<'_> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 let deciding = self.matching(scrutinee, arms, span)?;
-                if !deciding.by.args.is_empty() {
+                let Deciding::Match { matched, arm } = deciding else { return None };
+                if self.is_open(matched) || self.is_open(arm) {
                     return None;
                 }
-                let data = self.computed(deciding.by)?;
+                let data = self.computed(arm)?;
                 let index = self.db.data(data).block.number(0, 8).unwrap_or_default() as usize;
                 let arm = parsed.ast.list(arms)[index];
                 let at = parsed.ast[arm.pat].span;
-                let binds = self.res.locals.iter().any(|local| within(local.name.span, at));
-                (!binds).then_some(arm.body)
+                self.names_in(at).is_empty().then_some(arm.body)
             }
             ExprKind::Block(block) => only(&block),
             _ => Some(expr),
@@ -457,37 +573,141 @@ pub fn within(inner: Span, outer: Span) -> bool {
     (outer.start <= inner.start) && (inner.end <= outer.end)
 }
 
+/// Something that a body names which may have parameters in it.
+enum Named {
+    Arg(Arg),
+    /// A value that was computed for the body.
+    Value(FnRef),
+}
+
 impl Db {
-    /// Whether what the made value `def` computes depends on the parameters of the
-    /// declaration around it.
-    fn varies_with_args(&mut self, def: DefId) -> bool {
+    /// `of`, a value that was computed for a body, with the parameters in its arguments
+    /// that it depends on, by their places in `member_args`. An argument that it does
+    /// not depend on is one that nothing reads. So the value is known when no argument
+    /// has a parameter in it.
+    pub(crate) fn settled(&mut self, of: FnRef) -> (FnRef, Vec<u32>) {
+        let (of, on, is_sure) = self.settle(of);
+        if !is_sure {
+            return (of, on);
+        }
+        let mut args = self.types.list(of.args).to_vec();
+        for (index, arg) in args.iter_mut().enumerate() {
+            if self.types.has_params(*arg) && !on.contains(&(index as u32)) {
+                *arg = self.unread(*arg);
+            }
+        }
+        (FnRef { args: self.types.list_of(&args), ..of }, on)
+    }
+
+    /// `settled`, but for the arguments. The last is whether there is nothing else
+    /// that it may depend on, once what is found is known.
+    fn settle(&mut self, of: FnRef) -> (FnRef, Vec<u32>, bool) {
+        let is_open = |db: &Db, of: FnRef| db.types.list(of.args).iter().any(|&arg| db.types.has_params(arg));
+        if !is_open(self, of) {
+            return (of, Vec::new(), true);
+        }
+        let of = self.solid(of);
+        let args = self.types.list(of.args).to_vec();
+        let mut on = Vec::new();
+        let mut is_sure = true;
+        let left = self.body(of.def).depends_on();
+        if left.is_empty() {
+            let subst = self.member_subst(of.def, of.args);
+            let mut found = Vec::new();
+            for named in self.named_in(of.def) {
+                match named {
+                    Named::Arg(arg) => {
+                        let arg = subst.arg(self, None, arg);
+                        self.params_in(arg, of.def, &mut found);
+                    }
+                    Named::Value(value) => {
+                        let own = self.types.list(value.args).to_vec();
+                        let own: Vec<Arg> = own.into_iter().map(|arg| subst.arg(self, None, arg)).collect();
+                        let own = self.types.list_of(&own);
+                        let (_, inner, is_known) = self.settle(FnRef { args: own, ..value });
+                        on.extend(inner);
+                        is_sure &= is_known;
+                    }
+                }
+            }
+            on.extend(found.into_iter().filter_map(|param| self.member_index(of.def, param)));
+        } else {
+            is_sure = false;
+            let mut found = Vec::new();
+            for index in left {
+                self.params_in(args[index as usize], of.def, &mut found);
+            }
+            on.extend(found.into_iter().filter_map(|param| self.member_index(of.def, param)));
+        }
+        on.sort_unstable();
+        on.dedup();
+        (of, on, is_sure)
+    }
+
+    /// Adds the parameters in `arg` to `out`, but not those that are only in the type
+    /// of a closure of `own`, whose body is looked at itself.
+    pub(crate) fn params_in(&self, arg: Arg, own: DefId, out: &mut Vec<GenericId>) {
+        if !self.types.has_params(arg) {
+            return;
+        }
+        let mut add = |param: GenericId| {
+            if !out.contains(&param) {
+                out.push(param);
+            }
+        };
+        match arg {
+            Arg::Ty(ty) => match self.types.kind(ty) {
+                TyKind::Param(param) => add(param),
+                TyKind::Closure { id, .. } if self.closures[id.0 as usize].def == own => {}
+                kind => self.types.each_part(kind, &mut |part| self.params_in(part, own, out)),
+            },
+            Arg::Value(value) => self.types.value(value).each_param(&mut add),
+            Arg::Origin(_) => {}
+        }
+    }
+
+    /// What the code of the made value `def`, which has no error, names.
+    fn named_in(&mut self, def: DefId) -> Vec<Named> {
         let lowered = self.mir(def);
-        let types = &self.types;
-        let is_open = |ty: TyId| types.has_params(Arg::Ty(ty));
-        let has_open = |of: FnRef| types.list(of.args).iter().any(|&arg| types.has_params(arg));
+        let mut out = Vec::new();
+        let ty = |ty: TyId| Named::Arg(Arg::Ty(ty));
+        let of = |out: &mut Vec<Named>, of: FnRef| {
+            if self.is_made_value(of.def) {
+                out.push(Named::Value(of));
+            } else {
+                out.extend(self.types.list(of.args).iter().map(|&arg| Named::Arg(arg)));
+            }
+        };
         let bodies = lowered.body.iter().chain(&lowered.closures).chain(&lowered.computed);
-        bodies.map(|body| &body.tables).any(|tables| {
-            tables.tys.iter().any(|&ty| is_open(ty))
-                || tables.calls.iter().any(|&callee| match callee {
-                    Callee::Fn(of) => has_open(of),
-                    Callee::Value { ty, .. } | Callee::Compare { ty, .. } => is_open(ty),
-                })
-                || tables.consts.iter().any(|constant| {
-                    is_open(constant.ty)
-                        || match constant.kind {
-                            ConstKind::Value(_) => true,
-                            ConstKind::Item { of, .. } | ConstKind::Fn(of) => has_open(of),
-                            ConstKind::TypeId(ty) | ConstKind::Closure(ty) => is_open(ty),
-                            ConstKind::SameType(a, b) => is_open(a) || is_open(b),
-                            ConstKind::Satisfies { ty, bounds } => is_open(ty) || is_open(bounds),
-                            ConstKind::Void
-                            | ConstKind::Int(_)
-                            | ConstKind::Float(_)
-                            | ConstKind::Str(_)
-                            | ConstKind::CStr(_)
-                            | ConstKind::Computed { .. } => false,
-                        }
-                })
-        })
+        for tables in bodies.map(|body| &body.tables) {
+            out.extend(tables.tys.iter().map(|&own| ty(own)));
+            for &callee in &tables.calls {
+                match callee {
+                    Callee::Fn(callee) => of(&mut out, callee),
+                    Callee::Value { ty: own, .. } | Callee::Compare { ty: own, .. } => out.push(ty(own)),
+                }
+            }
+            for constant in &tables.consts {
+                out.push(ty(constant.ty));
+                match constant.kind {
+                    ConstKind::Value(value) => out.push(Named::Arg(Arg::Value(value))),
+                    ConstKind::Item { of: own, .. } | ConstKind::Fn(own) => of(&mut out, own),
+                    ConstKind::TypeId(own)
+                    | ConstKind::Closure(own)
+                    | ConstKind::Type(own)
+                    | ConstKind::TypeInfo { ty: own, .. }
+                    | ConstKind::Offset { ty: own, .. } => out.push(ty(own)),
+                    ConstKind::Satisfies { ty: own, bounds } => out.extend([ty(own), ty(bounds)]),
+                    ConstKind::Void
+                    | ConstKind::Int(_)
+                    | ConstKind::Float(_)
+                    | ConstKind::Str(_)
+                    | ConstKind::CStr(_)
+                    // It is among the bodies.
+                    | ConstKind::Computed { .. } => {}
+                }
+            }
+        }
+        out
     }
 }

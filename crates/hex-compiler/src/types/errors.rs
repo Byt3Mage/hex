@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use super::traits::Unmet;
+
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum TypeErrorKind {
     // Names and expressions as types and values.
@@ -44,13 +46,15 @@ pub enum TypeErrorKind {
         "a parameter cannot have the type `{ty}`: an argument is a type, an integer, a `bool`, a `char`, or a value of an all-void union"
     )]
     ParamOfType { ty: String },
-    #[error("`{ty}` does not implement `{bound}`, which the parameter `{param}` of `{owner}` asks for")]
+    #[error("`{ty}` {bound}, which the parameter `{param}` of `{owner}` asks for")]
     BoundNotMet {
         ty: String,
-        bound: String,
+        bound: Unmet,
         param: String,
         owner: String,
     },
+    #[error("`{ty}` {bound}, so it has none of its associated types")]
+    NotImplemented { ty: String, bound: Unmet },
     #[error("the `where` of `{owner}` does not hold: {fact}")]
     FactNotMet { owner: String, fact: String },
 
@@ -158,8 +162,14 @@ pub enum TypeErrorKind {
     FactSubject { what: String },
 
     // Constants and statics.
-    #[error("`{ty}` does not implement `{bound}`, which `{name}` is declared with")]
-    ValueBound { ty: String, bound: String, name: String },
+    #[error("`{ty}` {bound}, which `{name}` is declared with")]
+    ValueBound { ty: String, bound: Unmet, name: String },
+    #[error("`{ty}` cannot be told to implement `{bound}`")]
+    BoundUnknown { ty: String, bound: String },
+    #[error("a value of the type `{ty}` takes more bytes than an `isize` can count")]
+    TooLarge { ty: String },
+    #[error("a static is there while the program runs, and a value of the type `{ty}` exists only at compile time")]
+    StaticComptime { ty: String },
     #[error("a static is shared by every thread, and `{ty}` is not `Sync`")]
     StaticNotSync { ty: String },
 

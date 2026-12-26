@@ -26,6 +26,7 @@ pub const CORE: &[(&str, &str)] = files![
     "core/ops.hxl",
     "core/option.hxl",
     "core/ptr.hxl",
+    "core/reflect.hxl",
     "core/slice.hxl",
     "core/target.hxl",
     "core/text.hxl",

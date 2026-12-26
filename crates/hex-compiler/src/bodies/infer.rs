@@ -133,12 +133,13 @@ impl Checker<'_> {
 
     /// Runs `f`, and forgets everything it found out.
     pub fn probe<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let (log, goals) = (self.table.log.len(), self.goals.len());
+        let (log, goals, asked) = (self.table.log.len(), self.goals.len(), self.after.asked.len());
         let probing = std::mem::replace(&mut self.probing, true);
         let result = f(self);
         self.probing = probing;
         self.table.undo(log);
         self.goals.truncate(goals);
+        self.after.asked.truncate(asked);
         result
     }
 
@@ -379,7 +380,7 @@ impl Inside {
     }
 }
 
-struct Resolve<'a> {
+pub struct Resolve<'a> {
     types: &'a mut Types,
     table: &'a Table,
     inside: &'a mut Inside,
@@ -389,7 +390,7 @@ struct Resolve<'a> {
 }
 
 impl<'a> Resolve<'a> {
-    fn new(types: &'a mut Types, table: &'a Table, inside: &'a mut Inside, at: Place) -> Resolve<'a> {
+    pub fn new(types: &'a mut Types, table: &'a Table, inside: &'a mut Inside, at: Place) -> Resolve<'a> {
         Resolve { types, table, inside, at, done: HashMap::default() }
     }
 }

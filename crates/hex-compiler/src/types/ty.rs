@@ -38,6 +38,18 @@ type_ids! {
     TraitRefId,
 }
 
+/// The value that a `type` has at compile time.
+impl TyId {
+    pub fn to_bits(self) -> u64 {
+        self.0.into()
+    }
+
+    /// The type that `bits` are of, which `to_bits` gave.
+    pub fn from_bits(bits: u64) -> TyId {
+        TyId(bits as u32)
+    }
+}
+
 /// A closure of some body. Its signature and what it captures are in
 /// `Db::closures`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

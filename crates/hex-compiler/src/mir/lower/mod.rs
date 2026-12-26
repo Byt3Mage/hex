@@ -205,7 +205,8 @@ pub(crate) fn lower(db: &mut Db, def: DefId) -> Lowered {
         computed: Vec::new(),
         diagnostics: Vec::new(),
     };
-    let is_comptime = matches!(cx.db.def(def).kind, DefKind::Const | DefKind::Static);
+    let is_constant = matches!(cx.db.def(def).kind, DefKind::Const | DefKind::Static);
+    let is_comptime = is_constant || cx.db.runs_at_comptime(def);
     let body = Lowering::new(&mut cx, Owner::Def(def), tree.params.len(), is_comptime).function(root);
     // Each of these may lead to more of both.
     let mut closures: Vec<Option<Body>> = vec![None; tree.closures.len()];
@@ -401,8 +402,8 @@ impl<'c, 'a> Lowering<'c, 'a> {
             _ => unreachable!("only these give a value"),
         };
         self.b.stmt(first, self.at);
-        self.b
-            .stmt(Stmt::Set { to, value: Value::Use(Operand::Move(new)) }, self.at);
+        let new = self.read(new);
+        self.b.stmt(Stmt::Set { to, value: Value::Use(new) }, self.at);
     }
 
     /// The whole local to which `stmt` gives a value that borrows and is made from

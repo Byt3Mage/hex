@@ -8,11 +8,14 @@
 //! as a value reads it, which copies or moves; which of the two is decided
 //! when the tree is lowered.
 
-use std::ops::{Index, IndexMut};
+use std::{
+    ops::{Index, IndexMut},
+    rc::Rc,
+};
 
 use hex_syntax::{
     ast::{BinOp, ExprId, Ident, StmtId, UnOp},
-    fx::HashSet,
+    fx::{HashMap, HashSet},
     list::List,
     span::Span,
     symbol::Symbol,
@@ -23,6 +26,7 @@ use crate::{
     resolve::{DefId, LocalId, ScopeId},
     types::{
         closures::CallKind,
+        items::Written,
         ty::{Arg, ClosureId, GenericId, TyId, ValueId},
     },
 };
@@ -45,7 +49,8 @@ pub struct Body {
     /// The type of the value it gives: `ret` with its origins erased, and with
     /// what each `some(...)` stands for in its place.
     pub result: TyId,
-    /// By `LocalId`, closures' locals included.
+    /// By `LocalId`, closures' locals included. After those that the source declares
+    /// come the ones that further copies of a part of it have for them.
     pub locals: Vec<Local>,
     pub exprs: Vec<Expr>,
     pub pats: Vec<Pat>,
@@ -53,9 +58,13 @@ pub struct Body {
     /// body.
     pub root: Option<Node>,
     pub closures: Vec<ClosureBody>,
-    /// What is decided for each set of arguments. A body with any is only the start
+    /// What depends on arguments for the parameters. A body with any is only the start
     /// of its instances, and is not lowered itself.
     pub varying: Vec<Varying>,
+    /// What was asked of its closures, when it has instances.
+    pub asked: Asked,
+    /// How many copies of parts of it were made (spec 12.5.8).
+    pub copies: usize,
     /// The calls of `deref` and `index` that a place stands for, which are made
     /// when the place is found (spec 9.1.2). Each is the pointer of a `Deref`,
     /// and its first argument is a `Borrow`.
@@ -63,6 +72,23 @@ pub struct Body {
     /// The type that each `some(...)` of the result stands for, by index.
     pub opaques: Vec<TyId>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// What the closures of a body have to be, as far as it depends on what they capture.
+#[derive(Clone, Debug, Default)]
+pub struct Asked {
+    pub traits: Vec<AskedTrait>,
+    /// What is written with one.
+    pub written: Vec<(Span, Written)>,
+}
+
+/// `ty` implements `def` with these arguments, and a closure is in one of them.
+#[derive(Clone, Copy, Debug)]
+pub struct AskedTrait {
+    pub ty: TyId,
+    pub def: DefId,
+    pub args: List<Arg>,
+    pub span: Span,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -74,7 +100,20 @@ pub struct Local {
     pub mutable: bool,
     /// Declared with no value, so an assignment gives it its first.
     pub late: bool,
+    /// The closure that declares it, by its index in `Body::closures`.
+    pub closure: Option<u32>,
 }
+
+/// What a name of the source stands for, when that is not the local of its number.
+#[derive(Clone, Copy, Debug)]
+pub enum Stands {
+    /// What a constant holds that was computed while the body was checked.
+    Value(FnRef),
+    /// The local of a further copy of the part of the source that declares it.
+    Local(LocalId),
+}
+
+pub type Names = Rc<HashMap<LocalId, Stands>>;
 
 #[derive(Clone, Debug)]
 pub struct Expr {
@@ -135,6 +174,19 @@ pub enum Kind {
     /// A parameter known at compile time, used as a value.
     Generic(GenericId),
     Fn(FnRef),
+    /// A type as a value.
+    Type(TyId),
+    /// The description of the type `ty` as the module `from` sees it, a `TypeInfo`.
+    TypeInfo {
+        ty: TyId,
+        from: DefId,
+    },
+    /// How many bytes into a value of the type `ty` its part of this index is, or
+    /// its tag for `None`.
+    Offset {
+        ty: TyId,
+        part: Option<u32>,
+    },
 
     /// A struct or tuple, by the index of each field, in the order written.
     ///
@@ -321,6 +373,11 @@ pub enum Kind {
         pat: PatNode,
         body: Node,
     },
+    /// The copies of the body of the `comptime for` `id`, one after the other.
+    Copies {
+        id: ExprId,
+        copies: Vec<Node>,
+    },
     Break {
         target: ExprId,
         value: Option<Node>,
@@ -354,10 +411,8 @@ pub enum Kind {
     Closure(u32),
     /// An expression that runs at compile time.
     Comptime(Node),
-    /// The `comptime if` or `comptime match` of this index in `Body::varying`.
+    /// What is decided for each set of arguments, by its index in `Body::varying`.
     Varying(u32),
-    /// Whether two types are the same.
-    SameType(TyId, TyId),
     /// Whether the type implements what is in `bounds`, a `type(...)`.
     Satisfies {
         ty: TyId,
@@ -448,8 +503,8 @@ pub enum PatKind {
 pub struct ClosureBody {
     pub id: ClosureId,
     pub expr: ExprId,
-    /// The closure whose body it is in, if any.
-    pub around: Option<ExprId>,
+    /// The closure whose body it is in, by its index.
+    pub around: Option<u32>,
     pub moves: bool,
     pub params: Vec<PatNode>,
     /// `None` when its body has an error that kept it from being checked.
@@ -457,22 +512,23 @@ pub struct ClosureBody {
     pub captures: Vec<Capture>,
 }
 
-/// A `comptime if` or a `comptime match` whose branch depends on the arguments for
-/// the parameters of the body, with what is around it.
+/// An expression whose tree depends on the arguments for the parameters of the body,
+/// as a `comptime if` with a condition that does, with what is around it.
 #[derive(Clone, Debug)]
 pub struct Varying {
-    /// Its node, whose type is that of the branch.
+    /// Its node, which has the type that is expected of it.
     pub node: Node,
-    /// The `comptime` expression.
     pub expr: ExprId,
     /// Whether a type is expected of it. It is `void` otherwise.
     pub is_expected: bool,
     pub deciding: Deciding,
-    /// The names that stand for computed values.
-    pub values: Vec<(LocalId, FnRef)>,
+    /// The parameters that it depends on, by their places in `Db::member_args`.
+    pub on: Vec<u32>,
+    pub names: Names,
     pub scopes: Vec<ScopeId>,
     pub in_unsafe: bool,
-    pub in_closure: Option<ExprId>,
+    pub in_comptime: bool,
+    pub in_closure: Option<u32>,
     /// What a `return` in it gives: `None` where there is nothing to return from,
     /// and `Some(None)` in a deferred statement.
     pub around: Option<Option<TyId>>,
@@ -480,13 +536,39 @@ pub struct Varying {
     pub loops: Vec<ExprId>,
 }
 
-/// What a `Varying` is decided by.
+impl Body {
+    /// The parameters that something in it depends on, by their places in
+    /// `Db::member_args`, in order.
+    pub fn depends_on(&self) -> Vec<u32> {
+        let mut on: Vec<u32> = self.varying.iter().flat_map(|varying| &varying.on).copied().collect();
+        on.sort_unstable();
+        on.dedup();
+        on
+    }
+}
+
+/// What a `Varying` is decided by, which is computed for each set of arguments.
 #[derive(Clone, Copy, Debug)]
-pub struct Deciding {
-    /// The condition, or the number of the arm that matches.
-    pub by: FnRef,
-    /// The value that is matched.
-    pub matched: Option<FnRef>,
+pub enum Deciding {
+    /// The condition of a `comptime if`.
+    If(FnRef),
+    /// The value that a `comptime match` matches, and the number of its arm.
+    Match { matched: FnRef, arm: FnRef },
+    /// The items of a `comptime for`.
+    For(FnRef),
+    /// The arguments themselves: all of the expression is checked with them.
+    Again,
+}
+
+impl Deciding {
+    /// The values that it is decided by.
+    pub fn values(&mut self) -> Vec<&mut FnRef> {
+        match self {
+            Deciding::If(of) | Deciding::For(of) => vec![of],
+            Deciding::Match { matched, arm } => vec![matched, arm],
+            Deciding::Again => Vec::new(),
+        }
+    }
 }
 
 /// A step from a place to one in it.
@@ -595,7 +677,9 @@ impl Kind {
             | Kind::Continue { .. }
             | Kind::Failure(_)
             | Kind::Varying(_)
-            | Kind::SameType(..)
+            | Kind::Type(_)
+            | Kind::TypeInfo { .. }
+            | Kind::Offset { .. }
             | Kind::Satisfies { .. }
             | Kind::Closure(_) => {}
             Kind::Struct(fields) | Kind::Asm { binds: fields, .. } => fields.iter().for_each(|&(_, node)| f(node)),
@@ -606,7 +690,10 @@ impl Kind {
             Kind::Union { payload: node, .. } | Kind::Break { value: node, .. } | Kind::Return(node) => {
                 node.iter().for_each(|&node| f(node));
             }
-            Kind::Array(nodes) | Kind::Call { args: nodes, .. } | Kind::Special { args: nodes, .. } => {
+            Kind::Array(nodes)
+            | Kind::Copies { copies: nodes, .. }
+            | Kind::Call { args: nodes, .. }
+            | Kind::Special { args: nodes, .. } => {
                 nodes.iter().for_each(|&node| f(node));
             }
             Kind::CallValue { callee, args } | Kind::CallTrait { callee, args, .. } => {

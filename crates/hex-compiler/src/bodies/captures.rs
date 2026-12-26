@@ -8,7 +8,7 @@
 //! captures are uses in the closure around it, and calling a closure uses it
 //! as its own kind says, so each is worked out when it is first asked for.
 
-use hex_syntax::{ast::ExprId, stack};
+use hex_syntax::stack;
 
 use super::{
     Checker,
@@ -49,10 +49,13 @@ impl Checker<'_> {
     }
 
     /// How the closure in the place `callee` is called.
-    fn closure_kind(&mut self, callee: Node) -> CallKind {
+    pub fn closure_kind(&mut self, callee: Node) -> CallKind {
         let TyKind::Closure { id, .. } = self.db.types.kind(self.body[callee].ty) else {
             return CallKind::Call;
         };
+        if let Some(&kind) = self.called_as.get(&id) {
+            return kind;
+        }
         self.capture_id(id.0);
         self.db.closures[id.0 as usize].kind.unwrap_or(CallKind::Call)
     }
@@ -199,13 +202,12 @@ impl Checker<'_> {
     /// Whether `local` is declared in the closure `index`, or in one inside
     /// it.
     fn is_inside(&self, local: LocalId, index: usize) -> bool {
-        let mut around: Option<ExprId> = self.res.locals[local.index()].closure;
-        let expr = self.body.closures[index].expr;
-        while let Some(closure) = around {
-            if closure == expr {
+        let mut around = self.body.locals[local.index()].closure;
+        while let Some(closure) = around.map(|closure| closure as usize) {
+            if closure == index {
                 return true;
             }
-            around = self.closure_around.get(&closure).copied().flatten();
+            around = self.body.closures[closure].around;
         }
         false
     }

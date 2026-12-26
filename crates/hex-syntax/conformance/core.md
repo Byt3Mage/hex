@@ -293,7 +293,7 @@ Vectors are postponed (section 5.9): these operations are checked, but no back e
 
 ### 11.10 Implementing traits from fields
 
-[11.10.1] The functions of `core::fields` do the repetitive part of an impl. Each takes a description of the type, which the impl passes as `@typeinfo(Self)`, so it sees the fields that the impl can see (section 6.7). A description that hides a field is a compile error.
+[11.10.1] The functions of `core::fields` do the repetitive part of an impl. Each takes a description of the type, which the impl passes as `@typeinfo(Self)`, so it sees the fields that the impl can see (section 6.7). `T` needs `Reflect` (7.2.7), which each of these traits requires. A description that hides a field is a compile error.
 
 | Function | Meaning |
 | --- | --- |

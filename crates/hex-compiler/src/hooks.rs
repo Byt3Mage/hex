@@ -22,7 +22,7 @@ use crate::{
         items::{ConstKind, ParamKind},
         subst::{Fit, Match},
         traits,
-        ty::{Arg, TraitRef, TyId, TyKind},
+        ty::{Arg, TyId, TyKind},
     },
 };
 
@@ -263,13 +263,7 @@ fn allocator(db: &mut Db, def: DefId) -> Option<HookErrorKind> {
     let ConstKind::Value { ty, .. } = db.const_item(def).kind else { return None };
     for bound in ["Allocator", "Sync"] {
         let Some(trait_def) = db.core_def(bound) else { continue };
-        let goal = TraitRef {
-            def: trait_def,
-            args: List::EMPTY,
-            fixed: List::EMPTY,
-            is_signature: false,
-        };
-        if traits::satisfies(db, None, goal, ty) == Some(false) {
+        if !traits::implements(db, None, trait_def, ty) {
             return Some(HookErrorKind::NotAnAllocator { ty: db.show(ty), bound });
         }
     }

@@ -15,7 +15,7 @@ use super::{
     layout::NoLayout,
     sized,
     subst::{Fit, Match, Subst, mentions},
-    traits::{self, Answer, Env},
+    traits::{self, Env},
     ty::{Arg, GenericId, TraitRefId, TyId, TyKind},
     values,
 };
@@ -151,6 +151,14 @@ impl Check<'_> {
                 );
                 self.fixed(span, trait_ref);
             }
+            Written::Implements { of, by } => {
+                let trait_ref = self.db.types.trait_ref(by);
+                if let Some(is_known) = traits::unmet(self.db, self.env(), trait_ref, of) {
+                    let bound = traits::Unmet { bound: self.db.show_trait(trait_ref), is_known };
+                    let ty = self.db.show(of);
+                    self.error(span, TypeErrorKind::NotImplemented { ty, bound });
+                }
+            }
             Written::Bounds(traits) => self.fixed_once(span, traits),
             Written::Foreign { params, ret } => {
                 for index in 0..params.len() {
@@ -163,7 +171,7 @@ impl Check<'_> {
             Written::Lane(ty) => {
                 let Some(lane) = self.db.core_def("Lane") else { return };
                 let is_mask = self.db.types.kind(ty) == TyKind::Bool;
-                if !is_mask && (traits::solve(self.db, self.env(), lane, List::EMPTY, ty) == Answer::No) {
+                if !is_mask && !traits::implements(self.db, self.env(), lane, ty) {
                     let ty = self.db.show(ty);
                     self.error(span, TypeErrorKind::NotALane { ty });
                 }
@@ -250,7 +258,14 @@ impl Check<'_> {
                 self.error(span, kind);
             } else if sized::lacks(self.db, env, item, ty) {
                 let (ty, name) = (self.db.show(ty), self.db.name_of(item));
-                self.error(span, TypeErrorKind::ValueBound { ty, bound: "Sized".to_string(), name });
+                self.error(
+                    span,
+                    TypeErrorKind::ValueBound {
+                        ty,
+                        bound: traits::Unmet { bound: "Sized".to_string(), is_known: true },
+                        name,
+                    },
+                );
             }
         }
     }
@@ -468,8 +483,6 @@ impl Check<'_> {
                     false => TypeErrorKind::HoldsUnsized { ty, part },
                 },
             );
-        } else if !self.db.types.has_params(Arg::Ty(ty)) {
-            self.db.sized.insert(ty);
         }
     }
 
@@ -493,13 +506,17 @@ impl Check<'_> {
                     self.error(span, TypeErrorKind::NotFfiSafe { ty });
                 }
             }
+            ConstKind::Value { ty, .. } if (kind == DefKind::Static) && self.db.is_comptime_only(ty) => {
+                let ty = self.db.show(ty);
+                self.error_here(TypeErrorKind::StaticComptime { ty });
+            }
             ConstKind::Value { ty, .. } => {
                 // Each thread has its own of a static that is thread-local, so
                 // that may have any type (spec 10.18.8).
                 if (kind == DefKind::Static)
                     && !self.db.has_attr(self.def, "thread_local")
                     && let Some(sync) = self.db.core_def("Sync")
-                    && (traits::solve(self.db, env, sync, List::EMPTY, ty) == Answer::No)
+                    && !traits::implements(self.db, env, sync, ty)
                 {
                     let ty = self.db.show(ty);
                     self.error_here(TypeErrorKind::StaticNotSync { ty });

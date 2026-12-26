@@ -103,6 +103,7 @@ impl Lowering<'_, '_> {
             Kind::While { id, ref cond, body } => self.while_loop(id, cond, body, dest),
             Kind::Loop { id, body } => self.loop_forever(id, body, dest),
             Kind::For { id, iter, next, pat, body } => self.for_loop(id, iter, next, (pat, body), dest),
+            Kind::Copies { id, ref copies } => self.copies(id, copies, dest),
             Kind::Break { target, value } => self.break_loop(target, value),
             Kind::Continue { target } => self.continue_loop(target),
             Kind::Return(value) => self.return_value(value),
@@ -341,7 +342,9 @@ impl Lowering<'_, '_> {
                 self.number(value)
             }
             Kind::Fn(of) => ConstKind::Fn(of),
-            Kind::SameType(a, b) => ConstKind::SameType(a, b),
+            Kind::Type(ty) => ConstKind::Type(ty),
+            Kind::TypeInfo { ty, from } => ConstKind::TypeInfo { ty, from },
+            Kind::Offset { ty, part } => ConstKind::Offset { ty, part },
             Kind::Satisfies { ty, bounds } => ConstKind::Satisfies { ty, bounds },
             Kind::Comptime(value) if !self.is_comptime => {
                 ConstKind::Computed { index: self.compute(value), by_ref: false }
@@ -645,7 +648,9 @@ impl Lowering<'_, '_> {
             | Kind::Const(_)
             | Kind::Generic(_)
             | Kind::Fn(_)
-            | Kind::SameType(..)
+            | Kind::Type(_)
+            | Kind::TypeInfo { .. }
+            | Kind::Offset { .. }
             | Kind::Satisfies { .. }
             | Kind::Comptime(_) => true,
             Kind::Local(_) | Kind::Static(_) => !inside || self.cx.is_copy(tree[node].ty),
@@ -684,7 +689,20 @@ impl Lowering<'_, '_> {
         {
             return Value::Use(Operand::Copy(parent));
         }
+        let place = if mutable { place } else { self.with_address(place) };
         Value::Borrow { mutable, place, only: List::EMPTY }
+    }
+
+    /// `place`, or a copy of what is in it when it has no address: a field of a packed
+    /// struct, whose bits are all that there is of it (spec 5.8.3).
+    pub fn with_address(&mut self, place: PlaceId) -> PlaceId {
+        let here = self.b.body()[place];
+        let (Step::Field(_), Some(parent)) = (here.step, here.parent) else { return place };
+        if !kinds::is_packed(self.cx.db, self.ty(parent)) {
+            return place;
+        }
+        let ty = self.ty(place);
+        self.hold(Value::Use(Operand::Copy(place)), ty)
     }
 
     pub fn borrow(&mut self, mutable: bool, place: PlaceId) -> Operand {
@@ -747,7 +765,9 @@ impl Lowering<'_, '_> {
             | Kind::Const(_)
             | Kind::Generic(_)
             | Kind::Fn(_)
-            | Kind::SameType(..)
+            | Kind::Type(_)
+            | Kind::TypeInfo { .. }
+            | Kind::Offset { .. }
             | Kind::Satisfies { .. }
             | Kind::Comptime(_) => true,
             Kind::Struct(ref fields) => fields.iter().all(|&(_, node)| self.is_constant(node)),
@@ -901,7 +921,7 @@ impl Lowering<'_, '_> {
     fn coerced(&mut self, how: Coercion, value: Node, ty: TyId) -> Value {
         match how {
             Coercion::Success => {
-                let index = self.cx.outcome(ty).map_or(0, |outcome| outcome.success);
+                let index = self.outcome_of(ty).success;
                 Value::Variant { index, payload: self.operand(value) }
             }
             Coercion::Slice => Value::Convert(Convert::Slice, self.operand(value)),
@@ -1014,13 +1034,15 @@ impl Lowering<'_, '_> {
 
     /// `object.cast(T)`, a `?&T` (spec 8.6.2).
     fn object_cast(&mut self, node: Node, ty: TyId, dest: Option<PlaceId>) {
-        let Some(outcome) = self.cx.outcome(ty) else { return };
+        let outcome = self.outcome_of(ty);
         let to = match self.cx.db.types.kind(outcome.value) {
             TyKind::Ref { to, .. } => to,
             _ => outcome.value,
         };
         let object = self.object(node);
-        let Some(pointer) = self.b.body()[object].parent else { return };
+        let Some(pointer) = self.b.body()[object].parent else {
+            unreachable!("an object is behind a pointer");
+        };
         let u64_ty = self.cx.intern(TyKind::Int { signed: false, bits: 64 });
         let bool_ty = self.cx.intern(TyKind::Bool);
         let own = Operand::Copy(self.hold(Value::TypeOf(object), u64_ty));
@@ -1223,7 +1245,9 @@ impl Lowering<'_, '_> {
 
     fn asm(&mut self, stmt: StmtId, binds: &[(u32, Node)]) {
         let parsed = self.cx.parsed.clone();
-        let StmtKind::Asm(block) = parsed.ast[stmt].kind else { return };
+        let StmtKind::Asm(block) = parsed.ast[stmt].kind else {
+            unreachable!("its statement is an assembly block");
+        };
         let entries = parsed.ast.list(block.binds);
         let is_out = |entry: u32| matches!(entries[entry as usize].value, AsmValue::Out(_));
         let start = self.given.len();

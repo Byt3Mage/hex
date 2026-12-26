@@ -8,7 +8,7 @@ use hex_syntax::stack;
 use super::{
     BodyErrorKind, BodyWarningKind, Checker,
     places::Shape,
-    tree::{Kind, Node, PatKind, PatNode},
+    tree::{Arm, Kind, Node, PatKind, PatNode},
 };
 use crate::{
     diagnostics::Diagnostic,
@@ -74,6 +74,25 @@ impl Checker<'_> {
                 self.error(span, BodyErrorKind::NotExhaustive { missing });
             }
         }
+    }
+
+    /// Whether `arms` match every value of `ty` that is the variant `index`, or for a
+    /// `bool`, that number.
+    pub fn covers(&mut self, arms: &[Arm], ty: TyId, index: u32) -> bool {
+        let ty = self.resolve(ty);
+        let ctor = match self.db.types.kind(ty) {
+            TyKind::Bool => Ctor::Values(index.into(), index.into()),
+            _ => Ctor::Variant(index),
+        };
+        let parts = self.parts_of(ty, ctor);
+        let mut rows = Vec::new();
+        for arm in arms.iter().filter(|arm| arm.guard.is_none()) {
+            self.flatten(vec![Cell::Pat(arm.pat)], &mut rows);
+        }
+        let taken = rows.iter().filter_map(|row| self.take_apart(row[0], ctor, parts.len()));
+        let taken: Vec<Row> = taken.collect();
+        let mut steps = MOST_STEPS;
+        !taken.is_empty() && self.uncovered(taken, &parts, &mut steps).is_none()
     }
 
     /// Warns of a condition that is one binding which always matches (spec

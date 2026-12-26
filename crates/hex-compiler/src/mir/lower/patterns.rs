@@ -265,6 +265,7 @@ impl Lowering<'_, '_> {
             && let Some(&reference) = self.guard_refs.get(&local)
         {
             let reference = self.b.local_place(reference);
+            let place = self.with_address(place);
             self.set(reference, Value::Borrow { mutable: false, place, only: List::EMPTY });
         }
         for (pat, place) in self.parts(pat, place) {
@@ -412,7 +413,9 @@ impl Lowering<'_, '_> {
             }
             PatKind::Or(_) => {
                 for name in self.bound_names(pat) {
-                    let Some(&reference) = self.guard_refs.get(&name) else { continue };
+                    let Some(&reference) = self.guard_refs.get(&name) else {
+                        unreachable!("the test of a pattern with a guard makes one for each name");
+                    };
                     let reference = self.b.local_place(reference);
                     let to = match self.cx.db.types.kind(self.ty(reference)) {
                         TyKind::Ref { to, .. } => to,
@@ -449,11 +452,26 @@ impl Lowering<'_, '_> {
         locals
     }
 
+    /// Finds which of `alternatives` matches where one of them always does, so that
+    /// nothing tested `pat` before.
+    fn test_alternatives(&mut self, pat: PatNode, alternatives: &[PatNode], place: PlaceId) -> LocalId {
+        let miss = self.b.block();
+        self.test_any(pat, alternatives, place, miss, false);
+        let hit = self.b.block();
+        self.goto(hit);
+        self.b.begin(miss);
+        self.exit(Exit::Unreachable);
+        self.b.begin(hit);
+        self.chosen.remove(&pat).expect("a pattern that was tested has one")
+    }
+
     fn fill(&mut self, pat: PatNode, place: PlaceId) {
         let tree = self.tree;
         match tree[pat].kind {
             PatKind::Bind { local, by_ref } => {
-                let Some(&Named::Local(local)) = self.names.get(&local) else { return };
+                let Some(&Named::Local(local)) = self.names.get(&local) else {
+                    unreachable!("each name of a pattern is declared before it is given a value");
+                };
                 let at = std::mem::replace(&mut self.at, tree[pat].span);
                 let value = match by_ref {
                     Some(mutable) => Value::Borrow { mutable, place, only: List::EMPTY },
@@ -464,7 +482,13 @@ impl Lowering<'_, '_> {
                 self.at = at;
             }
             PatKind::Or(ref alternatives) => {
-                let Some(&which) = self.chosen.get(&pat) else { return };
+                if self.bound_names(pat).is_empty() {
+                    return;
+                }
+                let which = match self.chosen.remove(&pat) {
+                    Some(which) => which,
+                    None => self.test_alternatives(pat, alternatives, place),
+                };
                 let which = Operand::Copy(self.b.local_place(which));
                 let cases: Vec<(i128, BlockId)> = (0..alternatives.len())
                     .map(|index| (index as i128, self.b.block()))

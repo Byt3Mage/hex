@@ -61,6 +61,10 @@ pub enum MirErrorKind {
         longest: usize,
         deepest: usize,
     },
+    #[error("a value of the type `{ty}` takes more bytes than an `isize` can count")]
+    TooLarge { ty: String },
+    #[error("there is no code for {what}")]
+    NoCode { what: String },
     #[error("what this gives borrows `{name}`, where a function has to give what is right for every call of it")]
     NotForAnyCall { name: String },
     #[error("this keeps what it is called with, which lasts only as long as the call")]

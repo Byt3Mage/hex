@@ -11,6 +11,7 @@
 //! - `ops`: arithmetic and conversions.
 //! - `intrinsics`: what `core` does through a builtin.
 //! - `keep`: the checks of a finished value, which is then static data.
+//! - `read`: what the compiler reads of a finished value.
 //! - `errors`: the messages.
 //! - `show`: a value as text, for tests.
 //!
@@ -25,6 +26,7 @@ mod intrinsics;
 mod keep;
 mod memory;
 mod ops;
+mod read;
 mod run;
 mod show;
 #[cfg(test)]
@@ -37,6 +39,7 @@ use hex_syntax::{fx::HashMap, list::List, span::Span, symbol::Symbol};
 
 pub use errors::{EvalErrorKind, Undefined, Why};
 pub use memory::{Base, Block, CodeId, DataId, Pointer, Vtable, VtableId};
+pub(crate) use read::Spot;
 
 use crate::{
     bodies::tree::FnRef,
@@ -129,15 +132,6 @@ impl Db {
             .expect("data is read once it is made")
     }
 
-    /// The text of `id`, whose type is `&str`.
-    pub(crate) fn text_of_data(&self, id: DataId) -> String {
-        let block = &self.data(id).block;
-        let len = block.number(memory::WORD, memory::WORD).unwrap_or_default() as usize;
-        let Ok(Pointer { base: Some(Base::Data(id)), at }) = block.pointer(0) else { return String::new() };
-        let bytes = &self.data(id).block.bytes[(at as usize)..];
-        String::from_utf8_lossy(&bytes[..len]).into_owned()
-    }
-
     /// The function that a pointer points at.
     pub fn code(&self, id: CodeId) -> Code {
         *self.eval.codes.get(id.0)
@@ -183,6 +177,11 @@ impl Db {
         found
     }
 
+    /// Makes `id` the value that `code` gives.
+    pub(crate) fn set_value_of(&mut self, code: Code, id: DataId) {
+        self.eval.values.insert(code, Some(id));
+    }
+
     /// The value of the constant or static `def`, which has no parameters.
     pub fn const_data(&mut self, def: DefId) -> Option<DataId> {
         self.value_of(Code::Fn(FnRef { def, args: List::EMPTY }))
@@ -198,6 +197,11 @@ impl Db {
         let within = (!is_own).then(|| self.show_code(code));
         let kind = DiagnosticKind::Eval(EvalErrorKind { why, within });
         self.late(Diagnostic { file, span, kind });
+        // No name tells where a value is that a body needs while it is checked.
+        if let Some(def) = self.def_of(code).filter(|&def| !is_own && self.is_made_value(def)) {
+            let (file, span) = (self.def(def).file, self.def_span(def));
+            self.note(file, span, "this is computed here".to_string());
+        }
     }
 
     /// Where the declaration that `code` is in is.

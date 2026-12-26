@@ -543,6 +543,7 @@ impl Machine<'_> {
                 self.computed(code, by_ref, info)?
             }
             ConstKind::TypeId(ty) => Given::One(Pointer::number(self.db.type_id(ty))),
+            ConstKind::Type(ty) => Given::One(Pointer::number(ty.to_bits())),
             ConstKind::Fn(_) if info.size == 0 => Given::Nothing,
             ConstKind::Fn(of) => Given::One(match instance::resolve(self.db, of) {
                 Target::Code(code) => Pointer::to(self.db.code_base(code)),
@@ -554,7 +555,9 @@ impl Machine<'_> {
                 Given::One(Pointer::to(self.db.code_base(code)))
             }
             ConstKind::Value(value) => return Err(Why::NotYet(self.db.show_value(value)).into()),
-            ConstKind::SameType(..) | ConstKind::Satisfies { .. } => unreachable!("an instance has the answer"),
+            ConstKind::TypeInfo { .. } | ConstKind::Offset { .. } | ConstKind::Satisfies { .. } => {
+                unreachable!("an instance has the answer")
+            }
         };
         Ok((given, info))
     }

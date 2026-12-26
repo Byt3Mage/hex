@@ -5,6 +5,7 @@ use hex_syntax::{list::List, span::Span};
 
 use super::{
     BodyErrorKind, Checker, Unsafe,
+    reflect::{By, FieldValue},
     tree::{Kind, Node},
 };
 use crate::{
@@ -58,6 +59,10 @@ impl Checker<'_> {
         }
         let ty = self.reference(mutable, self.body[place].ty);
         let span = self.body[place].span;
+        // Code that nobody writes a `&` for may be given a copy of a part.
+        if mutable && let Some(what) = self.part_of_value(place) {
+            self.error(span, BodyErrorKind::PartBorrow { what });
+        }
         self.node(Kind::Borrow { mutable, place }, ty, span)
     }
 
@@ -199,7 +204,18 @@ impl Checker<'_> {
 
     /// `place` is borrowed, `&mut` when `mutable`.
     pub fn borrowed(&mut self, place: Node, mutable: bool, span: Span) {
-        let part = match self.body[place].kind {
+        if let Some(what) = self.part_of_value(place) {
+            self.error(span, BodyErrorKind::PartBorrow { what });
+        }
+        if mutable {
+            self.make_mutable(place, span);
+            self.after.changed.push((place, false));
+        }
+    }
+
+    /// What `place` is when it has no address of its own.
+    fn part_of_value(&mut self, place: Node) -> Option<&'static str> {
+        match self.body[place].kind {
             Kind::Index { base, .. } if matches!(self.kind_of(base), TyKind::Simd(..)) => Some("a lane of a vector"),
             Kind::Field { base, .. } => {
                 let ty = self.body[base].ty;
@@ -207,13 +223,6 @@ impl Checker<'_> {
                 packed.then_some("a field of a packed struct")
             }
             _ => None,
-        };
-        if let Some(what) = part {
-            self.error(span, BodyErrorKind::PartBorrow { what });
-        }
-        if mutable {
-            self.make_mutable(place, span);
-            self.after.changed.push((place, false));
         }
     }
 
@@ -258,6 +267,12 @@ impl Checker<'_> {
     /// The field `name` of what `base` is or points at, or of what that stands
     /// for (spec 9.7.2).
     pub fn field(&mut self, base: Node, name: Field, at: Span, span: Span) -> Node {
+        self.field_named(base, &By::Name(name), at, span)
+    }
+
+    /// The field that `by` names of what `base` is or points at, or of what that
+    /// stands for.
+    pub fn field_named(&mut self, base: Node, by: &By, at: Span, span: Span) -> Node {
         let base_span = self.body[base].span;
         let mut place = self.peel(base, base_span);
         let first = self.shallow(self.body[place].ty);
@@ -267,7 +282,7 @@ impl Checker<'_> {
             if self.is_error(ty) {
                 return self.node(Kind::Error, ty, span);
             }
-            match self.part(ty, name) {
+            match self.part_by(ty, by, at) {
                 Some((shape, index, part)) if part.visible => return self.part_of(place, shape, index, part, span),
                 Some((shape, ..)) => hidden = hidden.or(Some((shape, ty))),
                 None => {}
@@ -275,13 +290,24 @@ impl Checker<'_> {
             let Some(target) = self.target(place) else { break };
             place = self.peel(target, base_span);
         }
-        let name = self.db.show_field(name);
-        let kind = match hidden {
+        let kind = self.no_part(first, by, hidden);
+        self.fail(at, kind)
+    }
+
+    /// Why `ty` has no part that `by` names, or `hidden` one that is not visible.
+    pub fn no_part(&mut self, ty: TyId, by: &By, hidden: Option<(Shape, TyId)>) -> BodyErrorKind {
+        let name = match by {
+            By::Name(name) | By::Typed(name, _) => self.db.show_field(*name),
+            By::Of(FieldValue { name, owner, .. }) => {
+                let (owner, ty) = (self.show(*owner), self.show(ty));
+                return BodyErrorKind::FieldOwner { name: name.clone(), owner, ty };
+            }
+        };
+        match hidden {
             Some((Shape::Union, ty)) => BodyErrorKind::PrivateVariant { ty: self.show(ty), name },
             Some((_, ty)) => BodyErrorKind::PrivateField { ty: self.show(ty), name },
-            None => BodyErrorKind::NoField { ty: self.show(first), name },
-        };
-        self.fail(at, kind)
+            None => BodyErrorKind::NoField { ty: self.show(ty), name },
+        }
     }
 
     /// The part `part`, at `index`, of the value in the place `base`.

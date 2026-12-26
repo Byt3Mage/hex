@@ -10,7 +10,9 @@ use super::{
     TypeErrorKind,
     lower::{Lower, Unwritten},
     subst::Subst,
-    ty::{Arg, Bounds, Field, FnMarks, GenericId, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind, ValueId},
+    ty::{
+        Arg, Bounds, Field, FnMarks, GenericId, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind, Types, ValueId,
+    },
     value::Value,
 };
 use crate::{
@@ -29,6 +31,11 @@ pub enum Written {
         args: List<Arg>,
     },
     Trait(TraitRefId),
+    /// A type before the name of an associated type, which the trait gives it.
+    Implements {
+        of: TyId,
+        by: TraitRefId,
+    },
     /// The type of the lanes of a vector.
     Lane(TyId),
     /// Traits that are listed together.
@@ -38,6 +45,77 @@ pub enum Written {
         params: List<TyId>,
         ret: TyId,
     },
+}
+
+impl Written {
+    /// Whether some argument in it is not known yet, or is a closure, of which it is not
+    /// known yet what it captures.
+    pub fn is_open(self, types: &Types) -> bool {
+        let is_open = |arg: Arg| types.has_vars(arg) || types.has_closures(arg);
+        let any = |args: List<Arg>| types.list(args).iter().any(|&arg| is_open(arg));
+        let any_in = |id: TraitRefId| {
+            let trait_ref = types.trait_ref(id);
+            any(trait_ref.args) || types.list(trait_ref.fixed).iter().any(|&(_, arg)| is_open(arg))
+        };
+        match self {
+            Written::Args { args, .. } => any(args),
+            Written::Trait(id) => any_in(id),
+            Written::Implements { of, by } => is_open(Arg::Ty(of)) || any_in(by),
+            Written::Lane(ty) => is_open(Arg::Ty(ty)),
+            Written::Bounds(traits) => types.list(traits).iter().any(|&id| any_in(id)),
+            Written::Foreign { params, ret } => {
+                let mut parts = types.list(params).iter().chain([&ret]);
+                parts.any(|&ty| is_open(Arg::Ty(ty)))
+            }
+        }
+    }
+
+    /// The same, with what `f` gives for each argument in it. `cx` has the types.
+    pub fn map<C: AsMut<Types>>(self, cx: &mut C, f: &mut dyn FnMut(&mut C, Arg) -> Arg) -> Written {
+        match self {
+            Written::Args { def, args } => Written::Args { def, args: map_args(cx, args, f) },
+            Written::Trait(id) => Written::Trait(map_trait(cx, id, f)),
+            Written::Implements { of, by } => Written::Implements { of: map_ty(cx, of, f), by: map_trait(cx, by, f) },
+            Written::Lane(ty) => Written::Lane(map_ty(cx, ty, f)),
+            Written::Bounds(traits) => {
+                let traits = cx.as_mut().list(traits).to_vec();
+                let traits: Vec<_> = traits.into_iter().map(|id| map_trait(cx, id, f)).collect();
+                Written::Bounds(cx.as_mut().list_of(&traits))
+            }
+            Written::Foreign { params, ret } => {
+                let params = cx.as_mut().list(params).to_vec();
+                let params: Vec<TyId> = params.into_iter().map(|ty| map_ty(cx, ty, f)).collect();
+                Written::Foreign {
+                    params: cx.as_mut().list_of(&params),
+                    ret: map_ty(cx, ret, f),
+                }
+            }
+        }
+    }
+}
+
+fn map_ty<C>(cx: &mut C, ty: TyId, f: &mut dyn FnMut(&mut C, Arg) -> Arg) -> TyId {
+    match f(cx, Arg::Ty(ty)) {
+        Arg::Ty(ty) => ty,
+        _ => unreachable!("a type stays one"),
+    }
+}
+
+fn map_args<C: AsMut<Types>>(cx: &mut C, args: List<Arg>, f: &mut dyn FnMut(&mut C, Arg) -> Arg) -> List<Arg> {
+    let args = cx.as_mut().list(args).to_vec();
+    let args: Vec<Arg> = args.into_iter().map(|arg| f(cx, arg)).collect();
+    cx.as_mut().list_of(&args)
+}
+
+fn map_trait<C: AsMut<Types>>(cx: &mut C, id: TraitRefId, f: &mut dyn FnMut(&mut C, Arg) -> Arg) -> TraitRefId {
+    let trait_ref = cx.as_mut().trait_ref(id);
+    let args = map_args(cx, trait_ref.args, f);
+    let mut fixed = cx.as_mut().list(trait_ref.fixed).to_vec();
+    for (_, arg) in &mut fixed {
+        *arg = f(cx, *arg);
+    }
+    let fixed = cx.as_mut().list_of(&fixed);
+    cx.as_mut().intern_trait_ref(TraitRef { args, fixed, ..trait_ref })
 }
 
 /// What lowering part of a declaration found.
@@ -273,6 +351,9 @@ impl Db {
     /// argument for itself: `Self` in a trait, those of the trait or impl,
     /// and its own.
     pub fn member_args(&mut self, member: DefId) -> List<Arg> {
+        if let Some(own) = self.instance_args(member) {
+            return own;
+        }
         let member = self.env_of(member);
         let mut args = Vec::new();
         if let Some(parent) = self.impl_or_trait(member) {
@@ -299,7 +380,7 @@ impl Db {
 
     /// Puts `args`, in the order of `member_args`, in place of the parameters.
     pub fn member_subst(&mut self, member: DefId, args: List<Arg>) -> Subst {
-        let member = self.env_of(member);
+        let member = self.written_as(member);
         let args = self.types.list(args).to_vec();
         let mut rest = &args[..];
         let mut subst = Subst::default();
@@ -320,6 +401,20 @@ impl Db {
         }
         let own = self.types.list_of(rest);
         subst.and(member, own)
+    }
+
+    /// Where the argument for `param` is among those of `member`.
+    pub fn member_index(&mut self, member: DefId, param: GenericId) -> Option<u32> {
+        let member = self.written_as(member);
+        let mut before = 0;
+        if let Some(parent) = self.impl_or_trait(member) {
+            before = u32::from(self.def(parent).kind == DefKind::Trait);
+            if param.owner == parent {
+                return Some(if param.index == GenericId::SELF { 0 } else { before + param.index });
+            }
+            before += self.param_shapes(parent).len() as u32;
+        }
+        (param.owner == member).then_some(before + param.index)
     }
 
     /// The trait or impl that `def` is a member of.

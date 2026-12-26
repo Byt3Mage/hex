@@ -1,0 +1,108 @@
+// What a vtable has, what a trait object fixes, the fields of packed structs, and
+// patterns with a `|`.
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+
+// -------------------------------------------------------------------------
+// Trait objects
+
+trait Shown {
+    const Item: type(Sized);
+    const N: i32;
+    fn get(x: &Self): Self::Item;
+    fn number(x: &Self): i32 where Self::Item == i32 { x.get() + Self::N }
+    fn length(x: &Self): usize where Self::Item: type(Long) { x.get().long() }
+}
+
+trait Long { fn long(x: Self): usize; }
+struct Words { text: &'static str }
+impl Long for Words { fn long(x: Self): usize { x.text.len() } }
+
+struct Text {}
+struct Number {}
+impl Shown for Text {
+    const Item: type = Words;
+    const N: i32 = 1;
+    fn get(x: &Self): Words { Words { text: "abc" } }
+}
+impl Shown for Number {
+    const Item: type = i32;
+    const N: i32 = 2;
+    fn get(x: &Self): i32 { 40 }
+}
+
+fn n_of<T: type(Shown)>(x: &T): i32 { T::N }
+
+/// A method whose `where` does not hold is in no vtable.
+fn objects() {
+    a: &any(Shown(Item = Words, N = 1)) = &Text {};
+    b: &any(Shown(Item = i32, N = 2)) = &Number {};
+    need((a.get().text.len() == 3) and (a.length() == 3), "of a text");
+    need((b.get() == 40) and (b.number() == 42), "of a number");
+    need((n_of(a) == 1) and (n_of(b) == 2) and (n_of(&Text {}) == 1), "constants");
+}
+
+// -------------------------------------------------------------------------
+// Packed structs
+
+union(u3) Mode { idle, slow, fast }
+impl Copy for Mode {}
+impl Eq for Mode { fn eq(x: &Self, y: &Self): bool { (*x as u3) == (*y as u3) } }
+
+struct(u8) Status { mode: Mode, count: u5 }
+impl Copy for Status {}
+struct(u16) Both { status: Status, rest: u8 }
+
+fn packed() {
+    mut s := Status { mode: .slow, count: 3 };
+    r := &s;
+    need((r.mode == .slow) and (r.mode != Mode::fast), "compared");
+    both := Both { status: s, rest: 9 };
+    need(both.status.mode == s.mode, "inside another");
+    found := match s {
+        Status { mode, count } if (mode == .fast) or (count == 4) => 1,
+        Status { mode, count } if mode == .slow => 10 + (count as i32),
+        _ => 3,
+    };
+    need(found == 13, "a guard");
+    mut up := || { s.count += 1; s.mode = .fast; };
+    up();
+    up();
+    need((s.count == 5) and (s.mode == .fast), "in a closure");
+}
+
+// -------------------------------------------------------------------------
+// Patterns with `|` that always match, so that nothing tests them first
+
+union Either { a: *own i32, b: *own i32 }
+
+fn taken(e: Either): i32 { .{ a: x } | .{ b: x } := e; *x }
+fn seen(e: &Either): &i32 { .{ a: x } | .{ b: x } := e; &**x }
+
+fn deferred(early: bool): i32 {
+    mut n := 0;
+    outer: loop {
+        defer { .{ 2, s } | .{ _, s } := .{ 1, "abc" }; n += s.len() as i32; }
+        if early { break :outer; }
+        n += 10;
+        break :outer;
+    }
+    n
+}
+
+fn alternatives() {
+    need((taken(Either { a: @alloc(3) }) + taken(Either { b: @alloc(4) })) == 7, "moved");
+    need(*seen(&Either { b: @alloc(5) }) == 5, "borrowed");
+    mut n := 0;
+    for .{ 1, y } | .{ _, y } in [.{ 1, 5 }, .{ 2, 6 }].into_iter() { n += y; }
+    need(n == 11, "in a loop");
+    [.{ a: x } | .{ b: x }, .{ a: y } | .{ b: y }] := [Either { a: @alloc(1) }, Either { b: @alloc(2) }];
+    need((*x == 1) and (*y == 2), "inside another");
+    need((deferred(false) == 13) and (deferred(true) == 3), "in a `defer`");
+}
+
+fn all(): i32 { objects(); packed(); alternatives(); 7 }
+
+const EARLY: i32 = all();
+
+pub fn main(): i32 { if all() == EARLY { 0 } else { 1 } }

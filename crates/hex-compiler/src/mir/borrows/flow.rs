@@ -296,7 +296,7 @@ impl Events {
     }
 }
 
-/// Which regions are live where, by a set of bits for each block.
+/// Which regions are live where.
 pub struct Liveness {
     /// The first region of a local; those before it are outer.
     pub first: usize,
@@ -310,100 +310,149 @@ pub enum Event {
     Give(u32),
 }
 
+/// What a point does to one region.
+#[derive(Clone, Copy)]
+struct Touch {
+    point: Point,
+    is_used: bool,
+    is_given: bool,
+}
+
+/// Where one region was found to be live.
+struct Found {
+    /// For each block, the last region that was found to be live where it starts, and
+    /// where it ends.
+    at_start: Vec<usize>,
+    at_end: Vec<usize>,
+    /// The blocks that it is live at the end of.
+    ends: Vec<usize>,
+    waiting: Vec<usize>,
+}
+
 impl Liveness {
     /// Finds the ranges of `graph.live`. `events` gives what happens at a point,
     /// and `of_local` the regions of each local.
+    ///
+    /// Each region is followed back from its uses alone, so one that is live in few
+    /// blocks costs little however many there are.
     pub fn find(&self, graph: &mut Graph, events: &Events, of_local: &[(Region, Region)]) {
         let blocks = graph.starts.len() - 1;
-        let width = self.count.div_ceil(64);
-        let mut at_start = vec![0u64; blocks * width];
-        let mut is_waiting = vec![true; blocks];
-        let mut now = vec![0u64; width];
-        let bit = |region: usize| (region / 64, 1u64 << (region % 64));
-        let step = |now: &mut [u64], events: &[Event]| {
-            for event in events {
-                if let Event::Give(local) = *event {
-                    let (start, end) = of_local[local as usize];
-                    for region in start..end {
-                        let (word, bit) = bit(region as usize - self.first);
-                        now[word] &= !bit;
+        let touches = self.touches(graph.starts[blocks], events, of_local);
+        let mut live = vec![Vec::new(); graph.kinds.len()];
+        let mut found = Found {
+            at_start: vec![usize::MAX; blocks],
+            at_end: vec![usize::MAX; blocks],
+            ends: Vec::new(),
+            waiting: Vec::new(),
+        };
+        for (index, touches) in touches.iter().enumerate() {
+            live[self.first + index] = found.ranges(graph, touches, index);
+        }
+        graph.live = live;
+    }
+
+    /// What touches each region, in the order of the points.
+    fn touches(&self, points: Point, events: &Events, of_local: &[(Region, Region)]) -> Vec<Vec<Touch>> {
+        let mut out: Vec<Vec<Touch>> = vec![Vec::new(); self.count];
+        let mut touch = |region: Region, point: Point, is_given: bool| {
+            let own = &mut out[(region as usize) - self.first];
+            match own.last_mut().filter(|last| last.point == point) {
+                Some(last) => {
+                    last.is_given |= is_given;
+                    last.is_used |= !is_given;
+                }
+                None => own.push(Touch { point, is_used: !is_given, is_given }),
+            }
+        };
+        for point in 0..points {
+            for event in events.at(point) {
+                match *event {
+                    Event::Use(region) => touch(region, point, false),
+                    Event::Give(local) => {
+                        let (start, end) = of_local[local as usize];
+                        (start..end).for_each(|region| touch(region, point, true));
                     }
                 }
             }
-            for event in events {
-                if let Event::Use(region) = *event {
-                    let (word, bit) = bit(region as usize - self.first);
-                    now[word] |= bit;
-                }
+        }
+        out
+    }
+}
+
+/// The block that `point` is in.
+fn block_of(graph: &Graph, point: Point) -> usize {
+    graph.blocks[point as usize].index()
+}
+
+/// Those of `touches` that are in `block`.
+fn touches_in<'t>(graph: &Graph, touches: &'t [Touch], block: usize) -> &'t [Touch] {
+    let start = touches.partition_point(|touch| touch.point < graph.starts[block]);
+    let end = touches.partition_point(|touch| touch.point < graph.starts[block + 1]);
+    &touches[start..end]
+}
+
+impl Found {
+    /// Where the region that `touches` are of is live, and `region` is its number.
+    fn ranges(&mut self, graph: &Graph, touches: &[Touch], region: usize) -> Vec<(Point, Point)> {
+        self.ends.clear();
+        // Those blocks that use it before they give it a value need it from before.
+        let mut before = None;
+        for touch in touches {
+            let block = block_of(graph, touch.point);
+            if (before != Some(block)) && touch.is_used {
+                self.at_start[block] = region;
+                self.waiting.push(block);
             }
-        };
-        let at_end = |graph: &Graph, at_start: &[u64], block: usize, now: &mut Vec<u64>| {
-            now.fill(0);
-            for &after in &graph.after[block] {
-                let next = graph.blocks[after as usize].index();
-                for (word, own) in now.iter_mut().enumerate() {
-                    *own |= at_start[(next * width) + word];
-                }
-            }
-        };
-        while is_waiting.contains(&true) {
-            for block in (0..blocks).rev() {
-                if !std::mem::take(&mut is_waiting[block]) {
+            before = Some(block);
+        }
+        while let Some(block) = self.waiting.pop() {
+            for &exit in &graph.before[block] {
+                let from = block_of(graph, exit);
+                if self.at_end[from] == region {
                     continue;
                 }
-                at_end(graph, &at_start, block, &mut now);
-                for point in (graph.starts[block]..graph.starts[block + 1]).rev() {
-                    step(&mut now, events.at(point));
-                }
-                let own = &mut at_start[(block * width)..((block + 1) * width)];
-                if own != &now[..] {
-                    own.copy_from_slice(&now);
-                    for &before in &graph.before[block] {
-                        is_waiting[graph.blocks[before as usize].index()] = true;
-                    }
+                self.at_end[from] = region;
+                self.ends.push(from);
+                let gives = touches_in(graph, touches, from).iter().any(|touch| touch.is_given);
+                if !gives && (self.at_start[from] != region) {
+                    self.at_start[from] = region;
+                    self.waiting.push(from);
                 }
             }
         }
-        graph.live = vec![Vec::new(); graph.kinds.len()];
-        // Going back through each block, a region that is live starts a range at
-        // its end and ends it where it was given or first used.
-        let mut until: Vec<Point> = vec![0; self.count];
-        for block in 0..blocks {
-            at_end(graph, &at_start, block, &mut now);
-            let end = graph.starts[block + 1];
-            for (region, until) in until.iter_mut().enumerate() {
-                let (word, bit) = bit(region);
-                *until = if (now[word] & bit) != 0 { end } else { 0 };
-            }
-            let mut found: Vec<(usize, Point, Point)> = Vec::new();
-            for point in (graph.starts[block]..end).rev() {
-                for event in events.at(point) {
-                    if let Event::Give(local) = *event {
-                        for region in of_local[local as usize].0..of_local[local as usize].1 {
-                            let index = region as usize - self.first;
-                            if until[index] > (point + 1) {
-                                found.push((index, point + 1, until[index]));
-                            }
-                            until[index] = 0;
-                        }
+        let mut out = Vec::new();
+        // Going back through a block, a range ends where the region is used last or the
+        // block ends, and starts where it was given its value or the block starts.
+        let mut in_block = |block: usize, own: &[Touch], is_open: bool| {
+            let mut until = if is_open { graph.starts[block + 1] } else { 0 };
+            for touch in own.iter().rev() {
+                if touch.is_given {
+                    if until > (touch.point + 1) {
+                        out.push((touch.point + 1, until));
                     }
+                    until = 0;
                 }
-                for event in events.at(point) {
-                    if let Event::Use(region) = *event {
-                        let index = region as usize - self.first;
-                        until[index] = until[index].max(point + 1);
-                    }
+                if touch.is_used {
+                    until = until.max(touch.point + 1);
                 }
             }
-            for (index, &until) in until.iter().enumerate() {
-                if until > 0 {
-                    found.push((index, graph.starts[block], until));
-                }
+            if until > 0 {
+                out.push((graph.starts[block], until));
             }
-            found.sort_unstable();
-            for (index, start, end) in found {
-                graph.live[self.first + index].push((start, end));
-            }
+        };
+        for &block in &self.ends {
+            in_block(block, touches_in(graph, touches, block), true);
         }
+        let mut rest = touches;
+        while let Some(first) = rest.first() {
+            let block = block_of(graph, first.point);
+            let (own, more) = rest.split_at(rest.partition_point(|touch| touch.point < graph.starts[block + 1]));
+            if self.at_end[block] != region {
+                in_block(block, own, false);
+            }
+            rest = more;
+        }
+        out.sort_unstable();
+        out
     }
 }
