@@ -1,0 +1,91 @@
+// `?T` is `Option(T)`, and `T?E` is `Result(T, E)`.
+
+pub union(u8) Option(T: type) { none, some: T }
+
+#[must_use]
+pub union(u8) Result(T: type, E: type) { ok: T, err: E }
+
+impl<T: type(Copy)> Copy for Option(T) {}
+impl<T> Default for Option(T) { fn default(): Self { .none } }
+
+impl<T: type(Clone)> Clone for Option(T) {
+    fn clone(x: &Self): Self {
+        match x {
+            .none => .none,
+            v! => T::clone(v),
+        }
+    }
+}
+
+impl<T: type(Eq)> Eq for Option(T) {
+    fn eq(a: &Self, b: &Self): bool {
+        match .{ a, b } {
+            .{ x!, y! } => *x == *y,
+            .{ .none, .none } => true,
+            _ => false,
+        }
+    }
+}
+
+/// `.none` is less than every value.
+impl<T: type(Ord)> Ord for Option(T) {
+    fn cmp(a: &Self, b: &Self): Ordering {
+        match .{ a, b } {
+            .{ x!, y! } => T::cmp(x, y),
+            .{ .none, .none } => .equal,
+            .{ .none, _ } => .less,
+            _ => .greater,
+        }
+    }
+}
+
+impl<T: type(Hash)> Hash for Option(T) {
+    fn hash<H: type(Hasher)>(x: &Self, h: &mut H) {
+        match x {
+            v! => { h.write(1); T::hash(v, h); }
+            .none => h.write(0),
+        }
+    }
+}
+
+impl<T: type(Copy), E: type(Copy)> Copy for Result(T, E) {}
+
+impl<T: type(Clone), E: type(Clone)> Clone for Result(T, E) {
+    fn clone(x: &Self): Self {
+        match x {
+            .{ ok: v } => .{ ok: T::clone(v) },
+            .{ err: e } => .{ err: E::clone(e) },
+        }
+    }
+}
+
+impl<T: type(Eq), E: type(Eq)> Eq for Result(T, E) {
+    fn eq(a: &Self, b: &Self): bool {
+        match .{ a, b } {
+            .{ .{ ok: x }, .{ ok: y } } => *x == *y,
+            .{ .{ err: x }, .{ err: y } } => *x == *y,
+            _ => false,
+        }
+    }
+}
+
+/// Every success is less than every error.
+impl<T: type(Ord), E: type(Ord)> Ord for Result(T, E) {
+    fn cmp(a: &Self, b: &Self): Ordering {
+        match .{ a, b } {
+            .{ .{ ok: x }, .{ ok: y } } => T::cmp(x, y),
+            .{ .{ err: x }, .{ err: y } } => E::cmp(x, y),
+            .{ .{ ok: _ }, _ } => .less,
+            _ => .greater,
+        }
+    }
+}
+
+impl<T: type(Hash), E: type(Hash)> Hash for Result(T, E) {
+    fn hash<H: type(Hasher)>(x: &Self, h: &mut H) {
+        match x {
+            .{ ok: v } => { h.write(0); T::hash(v, h); }
+            .{ err: e } => { h.write(1); E::hash(e, h); }
+        }
+    }
+}

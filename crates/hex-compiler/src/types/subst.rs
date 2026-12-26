@@ -4,7 +4,7 @@
 //! Once its parts are known, an associated type is replaced by the type it
 //! stands for (`traits::project`), and a value is worked out.
 
-use hex_syntax::{fx::HashMap, list::List};
+use hex_syntax::list::List;
 
 use super::{
     TypeErrorKind,
@@ -175,8 +175,9 @@ fn report_failed(db: &mut Db, failed: Failed) {
 // -------------------------------------------------------------------------
 // Matching
 
-/// Whether two types can be the same. Origins are never compared (spec
-/// 10.13.3).
+/// Whether two types can be the same. No origin is compared (spec 10.13.3) but
+/// those that name a parameter of a function type, which are part of what the
+/// type is (spec 10.15.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fit {
     No,
@@ -279,8 +280,13 @@ impl<'t> Match<'t> {
         {
             return Fit::Maybe;
         }
-        if self.types.erase(pattern) == self.types.erase(ty) && !self.has_binder(pattern) {
-            return Fit::Yes;
+        if !self.has_binder(pattern) {
+            if self.types.erase(pattern) == self.types.erase(ty) {
+                return Fit::Yes;
+            }
+            if !self.types.is_open(Arg::Ty(pattern)) && !self.types.is_open(Arg::Ty(ty)) {
+                return Fit::No;
+            }
         }
         let unknown = |kind| matches!(kind, TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Var { .. });
         if unknown(a) || unknown(b) {
@@ -288,6 +294,15 @@ impl<'t> Match<'t> {
         }
         if !same_constructor(self.types, a, b) {
             return Fit::No;
+        }
+        // The most common ones have their parts at hand.
+        match (a, b) {
+            (TyKind::Named { args: patterns, .. }, TyKind::Named { args, .. }) => return self.args(patterns, args),
+            (TyKind::Ref { origin: x, to: pattern, .. }, TyKind::Ref { origin: y, to, .. }) => {
+                self.arg(Arg::Origin(x), Arg::Origin(y));
+                return self.ty(pattern, to);
+            }
+            _ => {}
         }
         let (mut patterns, mut parts) = (Vec::new(), Vec::new());
         self.types.each_part(a, &mut |part| patterns.push(part));
@@ -330,7 +345,12 @@ impl<'t> Match<'t> {
                 self.bound[param.index as usize] = Some(arg);
                 Fit::Yes
             }
-            Some(Some(before)) => Match { wild: self.wild, ..Match::new(self.types) }.arg(before, arg),
+            Some(Some(before)) => {
+                if (before != arg) && (self.types.has_regions(before) || self.types.has_regions(arg)) {
+                    self.types.equal.push((before, arg));
+                }
+                Match { wild: self.wild, ..Match::new(self.types) }.arg(before, arg)
+            }
             None => Fit::No,
         }
     }
@@ -356,84 +376,6 @@ impl<'t> Match<'t> {
             .map(|(index, arg)| arg.or_else(|| is_origin(index).then_some(Arg::Origin(erased))))
             .collect();
         args.map(|args| self.types.list_of(&args))
-    }
-}
-
-/// Whether some arguments make two types one, where a parameter stands for the
-/// same type in both.
-pub fn can_be_equal(types: &Types, a: TyId, b: TyId) -> bool {
-    let mut equal = Equal { types, is: HashMap::default() };
-    equal.ty(a, b)
-}
-
-/// The equations two types come to. A parameter is given one type, which must
-/// not hold the parameter itself.
-struct Equal<'t> {
-    types: &'t Types,
-    is: HashMap<GenericId, TyId>,
-}
-
-impl Equal<'_> {
-    fn known(&self, mut ty: TyId) -> TyId {
-        while let TyKind::Param(param) = self.types.kind(ty)
-            && let Some(&is) = self.is.get(&param)
-        {
-            ty = is;
-        }
-        ty
-    }
-
-    fn ty(&mut self, a: TyId, b: TyId) -> bool {
-        let (a, b) = (self.known(a), self.known(b));
-        if a == b {
-            return true;
-        }
-        let (x, y) = (self.types.kind(a), self.types.kind(b));
-        let unknown = |kind| matches!(kind, TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Error(_));
-        match (x, y) {
-            _ if unknown(x) || unknown(y) => true,
-            (TyKind::Param(param), _) => self.give(param, b),
-            (_, TyKind::Param(param)) => self.give(param, a),
-            _ => {
-                let (mut lefts, mut rights) = (Vec::new(), Vec::new());
-                self.types.each_part(x, &mut |part| lefts.push(part));
-                self.types.each_part(y, &mut |part| rights.push(part));
-                let same = same_constructor(self.types, x, y) && (lefts.len() == rights.len());
-                same && lefts.into_iter().zip(rights).all(|parts| match parts {
-                    (Arg::Ty(a), Arg::Ty(b)) => hex_syntax::stack::deep(|| self.ty(a, b)),
-                    (Arg::Value(a), Arg::Value(b)) => {
-                        let known = |value| self.types.value(value).as_constant().is_some();
-                        (a == b) || !known(a) || !known(b)
-                    }
-                    (Arg::Origin(_), Arg::Origin(_)) => true,
-                    _ => false,
-                })
-            }
-        }
-    }
-
-    fn give(&mut self, param: GenericId, ty: TyId) -> bool {
-        let inside = self.holds(ty, param);
-        if !inside {
-            self.is.insert(param, ty);
-        }
-        !inside
-    }
-
-    fn holds(&self, ty: TyId, param: GenericId) -> bool {
-        let ty = self.known(ty);
-        match self.types.kind(ty) {
-            TyKind::Param(other) => other == param,
-            kind => {
-                let mut found = false;
-                self.types.each_part(kind, &mut |part| {
-                    if let Arg::Ty(part) = part {
-                        found = found || self.holds(part, param);
-                    }
-                });
-                found
-            }
-        }
     }
 }
 
@@ -470,13 +412,13 @@ pub fn same_constructor(types: &Types, a: TyKind, b: TyKind) -> bool {
     let traits = |ids| types.list(ids).iter().map(|&id| types.trait_ref(id));
     let same_traits = |x, y| {
         traits(x)
-            .map(|t| (t.def, t.notrap, t.fixed.len()))
-            .eq(traits(y).map(|t| (t.def, t.notrap, t.fixed.len())))
+            .map(|t| (t.def, t.is_signature, t.fixed.len()))
+            .eq(traits(y).map(|t| (t.def, t.is_signature, t.fixed.len())))
     };
     match (a, b) {
         (TyKind::Ref { mutable: x, .. }, TyKind::Ref { mutable: y, .. })
         | (TyKind::Raw { mutable: x, .. }, TyKind::Raw { mutable: y, .. }) => x == y,
-        (TyKind::Optional(_), TyKind::Optional(_))
+        (TyKind::Own(_), TyKind::Own(_))
         | (TyKind::Array(..), TyKind::Array(..))
         | (TyKind::Slice(_), TyKind::Slice(_))
         | (TyKind::Simd(..), TyKind::Simd(..)) => true,
@@ -484,14 +426,16 @@ pub fn same_constructor(types: &Types, a: TyKind, b: TyKind) -> bool {
             (m == n) && (x.len() == y.len())
         }
         (TyKind::Named { def: x, .. }, TyKind::Named { def: y, .. }) => x == y,
-        (TyKind::View { fields: x, .. }, TyKind::View { fields: y, .. }) => x == y,
         (TyKind::Record { union: u, fields: x }, TyKind::Record { union: v, fields: y }) => {
             (u == v) && names(x).eq(names(y))
         }
         (TyKind::Any { traits: x, .. }, TyKind::Any { traits: y, .. }) => same_traits(x, y),
-        (TyKind::Type(x), TyKind::Type(y)) => (x.linear == y.linear) && same_traits(x.traits, y.traits),
+        (TyKind::Type(x), TyKind::Type(y)) => {
+            (x.outlives.is_empty() == y.outlives.is_empty()) && same_traits(x.traits, y.traits)
+        }
         (TyKind::Opaque { def: x, index: i, .. }, TyKind::Opaque { def: y, index: j, .. }) => (x, i) == (y, j),
         (TyKind::Closure { id: x, .. }, TyKind::Closure { id: y, .. }) => x == y,
+        (TyKind::FnDef { def: x, .. }, TyKind::FnDef { def: y, .. }) => x == y,
         _ => false,
     }
 }

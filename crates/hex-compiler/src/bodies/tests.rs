@@ -4,10 +4,16 @@
 use std::path::Path;
 
 use crate::{
-    bodies::tree::{Body, CaptureMode, Coercion, Kind, Node, Step},
+    bodies::{
+        BodyErrorKind,
+        tree::{Body, CaptureMode, Coercion, Kind, Node, Step},
+    },
     db::Db,
     diagnostics::{Diagnostic, DiagnosticKind, Severity},
+    library,
+    mir::lower::tests::check_all,
     resolve::{DefId, DefKind, PackageId},
+    samples,
     source::MemoryFileSystem,
     types::{
         closures::CallKind,
@@ -15,263 +21,116 @@ use crate::{
     },
 };
 
-/// Enough of `core` for the tests, with bodies that are checked too.
-const CORE: &str = r#"
-pub trait Copy { derive {} }
-pub trait Discard {}
-pub trait Bits {}
-pub trait Int {}
-pub trait Float {}
-pub trait Lane {}
-pub unsafe trait Send {}
-pub unsafe trait Sync {}
-pub trait Drop { fn drop(x: Self); }
-pub trait Clone {
-    fn clone(x: &Self): Self;
-    derive { fn clone(x: &Self): Self { @construct(Self, @typeinfo(Self), x) } }
+/// What the tests use beside `core`, as `base` has it. It is added to the root of
+/// `core`, so that every test sees it.
+const MORE: &str = r#"
+pub struct List(T: type) { data: *mut T, room: usize, used: usize }
+impl<T> List(T) {
+    pub fn new(): List(T) { List { data: ptr::dangling(), room: 0, used: 0 } }
+    pub fn push(v: &mut List(T), x: T) {
+        if v.used == v.room { v.grow(); }
+        unsafe { ptr::write(ptr::offset_mut(v.data, v.used as isize), x); }
+        v.used += 1;
+    }
+    pub fn pop(v: &mut List(T)): ?T {
+        if v.used == 0 { return .none; }
+        v.used -= 1;
+        unsafe { ptr::read(ptr::offset(v.data, v.used as isize)) }
+    }
+    pub fn count(v: &Self): usize { v.used }
+    pub fn into_iter(v: Self): ListIter(T) { ListIter { v } }
+    fn hidden(v: &Self) {}
+    fn grow(v: &mut Self) {
+        room := if v.room == 0 { 4 } else { v.room * 2 };
+        if @sizeof(T) > 0 {
+            old := v.data as *mut u8;
+            to := Layout::array<T>(room)!;
+            made := unsafe {
+                if v.room == 0 { Global {}.alloc(to) } else { Global {}.resize(old, Layout::array<T>(v.room)!, to) }
+            };
+            match made {
+                block! => v.data = block as *mut T,
+                .none => trap::out_of_memory(),
+            }
+        }
+        v.room = room;
+    }
 }
-pub trait Default {
-    fn default(): Self;
-    derive { fn default(): Self { @construct(Self, @typeinfo(Self), null) } }
-}
-
-pub trait Eq {
-    fn eq(a: &Self, b: &Self): bool;
-    derive {
-        fn eq(a: &Self, b: &Self): bool {
-            match a { .{ comptime t: x } => if y! := &@field(b, t) { *x == *y } else { false } }
+impl<T> Drop for List(T) {
+    fn drop(x: &mut List(T)) {
+        for i in 0..x.used {
+            unsafe { discard(ptr::read(ptr::offset(x.data, i as isize))); }
+        }
+        if x.room > 0 and @sizeof(T) > 0 {
+            unsafe { Global {}.free(x.data as *mut u8, Layout::array<T>(x.room)!); }
         }
     }
 }
-pub trait Attribute(T: type(?Discard)) {}
-pub struct DefaultMark {}
-pub const default: DefaultMark = DefaultMark {};
-impl Attribute(void) for DefaultMark {}
-pub union Ordering { less, equal, greater }
-pub trait Ord is type(Eq) {
-    fn cmp(a: &Self, b: &Self): Ordering;
-    fn max(a: Self, b: Self): Self { if a < b { b } else { a } }
-    derive { fn cmp(a: &Self, b: &Self): Ordering { .equal } }
-}
-
-pub trait Add(Rhs: type(?Discard)) { const Output: type(?Discard); fn add(a: Self, b: Rhs): Self::Output; }
-pub trait Sub(Rhs: type(?Discard)) { const Output: type(?Discard); fn sub(a: Self, b: Rhs): Self::Output; }
-pub trait Mul(Rhs: type(?Discard)) { const Output: type(?Discard); fn mul(a: Self, b: Rhs): Self::Output; }
-pub trait Shl(Rhs: type(?Discard)) { const Output: type(?Discard); fn shl(a: Self, b: Rhs): Self::Output; }
-pub trait BitAnd(Rhs: type(?Discard)) { const Output: type(?Discard); fn bit_and(a: Self, b: Rhs): Self::Output; }
-pub trait Neg { const Output: type(?Discard); fn neg(a: Self): Self::Output; }
-pub trait BitNot { const Output: type(?Discard); fn bit_not(a: Self): Self::Output; }
-pub trait AddAssign(Rhs: type(?Discard)) { fn add_assign(a: &mut Self, b: Rhs); }
-pub trait MulAssign(Rhs: type(?Discard)) { fn mul_assign(a: &mut Self, b: Rhs); }
-
-pub trait From(T: type(?Discard)) { fn from(x: T): Self; }
-pub trait Index(I: type(?Discard)) { const Output: type(?Discard); fn index(x: &Self, i: I): &Self::Output; }
-pub trait IndexMut(I: type(?Discard)) is type(Index(I)) { fn index_mut(x: &mut Self, i: I): &mut Self::Output; }
-pub trait Deref { const Target: type(?Discard); fn deref(x: &Self): &Self::Target; }
-pub trait DerefMut is type(Deref) { fn deref_mut(x: &mut Self): &mut Self::Target; }
-
-pub trait CallOnce(Args: type(?Discard)) { const Output: type(?Discard); fn call_once(f: Self, args: Args): Self::Output; }
-pub trait CallMut(Args: type(?Discard)) { const Output: type(?Discard); fn call_mut(f: &mut Self, args: Args): Self::Output; }
-pub trait Call(Args: type(?Discard)) { const Output: type(?Discard); fn call(f: &Self, args: Args): Self::Output; }
-
-pub trait Iterator {
-    const Item: type(?Discard);
-    fn next(it: &mut Self): ?Self::Item;
-    fn map<B, F: type(CallMut(struct { Self::Item }, Output = B))>(it: Self, f: F): Mapped(Self, F) {
-        Mapped { it, f }
-    }
-    fn filter<P: type(fn(&Self::Item): bool)>(it: Self, keep: P): Filtered(Self, P)
-        where Self::Item: type(Discard)
-    {
-        Filtered { it, keep }
-    }
-    fn fold<A, F: type(CallMut(struct { A, Self::Item }, Output = A))>(it: Self, init: A, f: F): A {
-        mut it := it;
-        mut f := f;
-        mut total := init;
-        while x! := it.next() {
-            total = f(total, x);
-        }
-        total
-    }
-    fn for_each<F: type(CallMut(struct { Self::Item }, Output = void))>(it: Self, f: F) {
-        mut it := it;
-        mut f := f;
-        while x! := it.next() { f(x); }
-    }
-    fn collect<C: type(Collect(Self::Item))>(it: Self): C {
-        mut it := it;
-        mut out := C::default();
-        while x! := it.next() { out.add(x); }
+impl<T> Default for List(T) { fn default(): Self { List::new() } }
+impl<T> Collect(T) for List(T) { fn add(c: &mut Self, x: T) { c.push(x); } }
+impl<T> Deref for List(T) { const Target: type = [T]; fn deref(x: &Self): &[T] { unsafe { &*ptr::slice(x.data, x.used) } } }
+impl<T> DerefMut for List(T) { fn deref_mut(x: &mut Self): &mut [T] { unsafe { &mut *ptr::slice_mut(x.data, x.used) } } }
+impl<T: type(Clone)> Clone for List(T) {
+    fn clone(x: &Self): Self {
+        mut out := List::new();
+        for item in x.iter() { out.push(T::clone(item)); }
         out
     }
 }
-pub trait Collect(T: type(?Discard)) is type(Default) { fn add(c: &mut Self, x: T); }
-pub trait IntoIterator { const IntoIter: type(Iterator, ?Discard); fn into_iter(x: Self): Self::IntoIter; }
-pub trait Iterable { const Iter: type(Iterator); fn iter(x: &Self): Self::Iter; }
-pub trait IterableMut is type(Iterable) { const IterMut: type(Iterator); fn iter_mut(x: &mut Self): Self::IterMut; }
+pub struct ListIter(T: type) { v: List(T) }
+impl<T> Iterator for ListIter(T) { const Item: type = T; fn next(it: &mut Self): ?T { it.v.pop() } }
 
-pub struct Mapped(I: type(?Discard), F: type) { it: I, f: F }
-impl<I: type(Iterator), F: type(CallMut(struct { I::Item }))> Iterator for Mapped(I, F) {
-    const Item: type = F::Output;
-    fn next(m: &mut Self): ?Self::Item {
-        match m.it.next() {
-            x! => (m.f)(x),
-            null => null,
-        }
-    }
-}
-pub struct Filtered(I: type(?Discard), P: type) { it: I, keep: P }
-impl<I: type(Iterator), P: type(fn(&I::Item): bool)> Iterator for Filtered(I, P)
-    where I::Item: type(Discard)
-{
-    const Item: type = I::Item;
-    fn next(m: &mut Self): ?I::Item {
-        while x! := m.it.next() {
-            if (m.keep)(&x) { return x; }
-        }
-        null
+pub struct String { bytes: List(u8) }
+impl Deref for String { const Target: type = str; fn deref(x: &Self): &str { unsafe { @bitcast(&str, &x.bytes[..]) } } }
+impl String { pub fn new(): String { String { bytes: List::new() } } }
+impl Write for String {
+    fn write_str(w: &mut Self, s: &str): void?WriteError {
+        for byte in s.as_bytes().iter() { w.bytes.push(*byte); }
+        .{ ok: {} }
     }
 }
 
-impl<T: type(Eq)> Eq for &T { fn eq(a: &Self, b: &Self): bool { **a == **b } }
-impl<T: type(Ord)> Ord for &T { fn cmp(a: &Self, b: &Self): Ordering { T::cmp(*a, *b) } }
-impl Eq for str { fn eq(a: &str, b: &str): bool { a.len() == b.len() } }
-impl str { #[builtin] pub fn len(s: &str): usize; }
-
-pub union ControlFlow(C: type(?Discard), B: type(?Discard)) { proceed: C, exit: B }
-pub trait Try {
-    const Output: type(?Discard);
-    const Residual: type(?Discard);
-    fn branch(x: Self): ControlFlow(Self::Output, Self::Residual);
-    fn failed(x: &Self): bool;
-}
-pub trait FromResidual(R: type(?Discard)) { fn from_residual(r: R): Self; }
-impl<T> Try for ?T {
-    const Output: type = T;
-    const Residual: type = ?never;
-    fn branch(x: ?T): ControlFlow(T, ?never) {
-        match x { v! => .{ proceed: v }, null => .{ exit: null } }
-    }
-    fn failed(x: &?T): bool { match x { _! => false, null => true } }
-}
-impl<T> FromResidual(?never) for ?T { fn from_residual(r: ?never): ?T { null } }
-pub union Result(T: type, E: type) { ok: T, err: E }
-impl<T, E> Try for Result(T, E) {
-    const Output: type = T;
-    const Residual: type = E;
-    fn branch(x: Self): ControlFlow(T, E) {
-        match x { .{ ok } => .{ proceed: ok }, .{ err } => .{ exit: err } }
-    }
-    fn failed(x: &Self): bool { match x { .{ ok: _ } => false, .{ err: _ } => true } }
-}
-impl<T, E, F: type(From(E))> FromResidual(E) for Result(T, F) {
-    fn from_residual(r: E): Self { .{ err: F::from(r) } }
-}
-
-pub struct Range(T: type) { pub start: T, pub end: T }
-pub struct RangeInclusive(T: type) { pub start: T, pub end: T }
-pub struct RangeFrom(T: type) { pub start: T }
-pub struct RangeTo(T: type) { pub end: T }
-pub struct RangeToInclusive(T: type) { pub end: T }
-pub struct RangeFull {}
-trait Step is type(Copy, Ord) { fn step(x: Self): Self; }
-impl Step for i32 { fn step(x: i32): i32 { x + 1 } }
-impl Step for u8 { fn step(x: u8): u8 { x + 1 } }
-impl Step for usize { fn step(x: usize): usize { x + 1 } }
-pub struct RangeIter(T: type) { next: T, end: T }
-impl<T: type(Step)> Iterator for RangeIter(T) {
-    const Item: type = T;
-    fn next(it: &mut Self): ?T {
-        if it.next >= it.end { return null; }
-        x := it.next;
-        it.next = x.step();
-        x
+/// As `heap` of a C library
+pub mod heap {
+    use package::ptr;
+    pub fn alloc(size: usize, align: usize): ?*mut u8 { Global {}.alloc(Layout::new(size, align)!) }
+    pub unsafe fn free(block: *mut u8, size: usize, align: usize) {
+        unsafe { Global {}.free(block, Layout::new(size, align)!) }
     }
 }
-impl<T: type(Step)> IntoIterator for Range(T) {
-    const IntoIter: type = RangeIter(T);
-    fn into_iter(r: Self): RangeIter(T) { RangeIter { next: r.start, end: r.end } }
-}
-
-impl<T> [T] {
-    #[builtin] pub fn len(s: &[T]): usize;
-    pub fn first(s: &[T]): ?&T { match s { [x, ..] => x, [] => null } }
-}
-impl<T, N: usize> Deref for [T; N] { const Target: type = [T]; fn deref(x: &Self): &[T] { x } }
-impl<T, N: usize> DerefMut for [T; N] { fn deref_mut(x: &mut Self): &mut [T] { x } }
+pub use package::cell::UnsafeCell;
+impl<T> [T] { pub fn first(s: &[T]): ?&T { match s { [x, ..] => x, [] => .none } } }
 impl<T> Index(i32) for [T] { const Output: type = T; fn index(x: &[T], i: i32): &T { &x[i as usize] } }
 impl<T> IndexMut(i32) for [T] { fn index_mut(x: &mut [T], i: i32): &mut T { &mut x[i as usize] } }
-pub struct SliceIter(T: type, 'o) { rest: &'o [T] }
-impl<T, 'o> Iterator for SliceIter(T, 'o) {
-    const Item: type = &'o T;
-    fn next(it: &mut Self): ?&'o T {
-        match it.rest {
-            [first, ..rest] => { it.rest = rest; first }
-            [] => null,
-        }
-    }
-}
-impl<T> Iterable for [T] { const Iter: type = SliceIter(T, 'static); fn iter(x: &[T]): Self::Iter { SliceIter { rest: x } } }
-pub struct SliceIterMut(T: type, 'o) { rest: &mut 'o [T] }
-impl<T, 'o> Iterator for SliceIterMut(T, 'o) {
-    const Item: type = &mut 'o T;
-    fn next(it: &mut Self): ?&mut 'o T { null }
-}
-impl<T> IterableMut for [T] { const IterMut: type = SliceIterMut(T, 'static); fn iter_mut(x: &mut [T]): Self::IterMut { SliceIterMut { rest: x } } }
+pub fn larger<T: type(Ord)>(a: T, b: T): T { if a < b { b } else { a } }
 
-pub struct List(T: type(?Discard)) { buf: *mut [T], used: usize }
-impl<T> List(T) {
-    pub fn new(): List(T) { List { buf: unsafe { @empty_buffer() }, used: 0 } }
-    pub fn push(v: &mut List(T), x: T) { v.used += 1; _ := x; }
-    pub fn pop(v: &mut List(T)): ?T { null }
-    pub fn count(v: &Self): usize { v.used }
-    fn hidden(v: &Self) {}
-}
-#[builtin] unsafe fn empty_buffer<T: type(?Discard)>(): *mut [T];
-impl<T> Drop for List(T) { fn drop(x: List(T)) { @leak(x); } }
-impl<T> Default for List(T) { fn default(): Self { List::new() } }
-impl<T> Collect(T) for List(T) { fn add(c: &mut Self, x: T) { c.push(x); } }
-impl<T> Deref for List(T) { const Target: type = [T]; fn deref(x: &Self): &[T] { unsafe { &*x.buf } } }
-impl<T> DerefMut for List(T) { fn deref_mut(x: &mut Self): &mut [T] { unsafe { &mut *x.buf } } }
-pub struct String { bytes: List(u8) }
-impl Deref for String { const Target: type = str; fn deref(x: &Self): &str { "" } }
-impl String { pub fn new(): String { String { bytes: List::new() } } }
-pub struct Box(T: type(?Discard)) { ptr: *mut T }
-impl<T> Box(T) { pub fn new(x: T): Box(T) { mut x := x; p := Box { ptr: @raw_mut(x) }; @leak(x); p } }
-impl<T> Deref for Box(T) { const Target: type = T; fn deref(x: &Self): &T { unsafe { &*x.ptr } } }
-impl<T> DerefMut for Box(T) { fn deref_mut(x: &mut Self): &mut T { unsafe { &mut *x.ptr } } }
-pub struct TypeId { hash: u64 }
+pub struct Rc(T: type) { ptr: *T }
+impl<T> Rc(T) { pub fn new(x: T): Rc(T) { Rc { ptr: ptr::into_raw(@alloc(x)) } } }
+impl<T> Deref for Rc(T) { const Target: type = T; fn deref(x: &Self): &T { unsafe { &*x.ptr } } }
 
-#[builtin] pub fn leak<T: type(?Discard)>(x: T);
-#[builtin] pub fn replace<T: type(?Discard)>(p: &mut T, x: T): T;
-#[builtin] pub fn sizeof(comptime T: type): usize;
-#[builtin] pub fn bitcast<U>(comptime T: type, x: U): T;
-#[builtin] pub fn trap(): never;
-#[builtin] pub fn raw_mut<T>(x: T): T;
-#[builtin] pub fn typeinfo<T>(x: T): T;
-#[builtin] pub fn construct<T>(x: T): T;
-#[builtin] pub fn field<T>(x: T): T;
-#[builtin] pub fn tag<T>(x: T): T;
-#[builtin] pub fn tagname<T>(x: T): T;
+pub fn owned<T>(x: T): *own T { @alloc(x) }
+#[builtin] pub fn trap(): never { @panic("trap") }
 "#;
 
-struct Program {
-    db: Db,
-    app: PackageId,
+pub(crate) struct Program {
+    pub db: Db,
+    pub app: PackageId,
 }
 
-fn file(text: &str) -> Program {
+pub(crate) fn file(text: &str) -> Program {
     let mut fs = MemoryFileSystem::new();
     fs.insert("app.hxl", text);
-    let mut db = Db::new(Box::new(fs), &[("core.hxl", CORE)]);
+    let mut core = library::CORE.to_vec();
+    let root = format!("{}{MORE}", core[0].1);
+    core[0].1 = &root;
+    let mut db = Db::new(Box::new(fs), &core);
     let app = db.add_package("app", "app.hxl").expect("a new name");
     Program { db, app }
 }
 
 impl Program {
     /// Every error, as `message (source text)`.
-    fn errors(&mut self, package: PackageId) -> Vec<String> {
+    pub fn errors(&mut self, package: PackageId) -> Vec<String> {
         let found = self.db.diagnostics(package);
         let text = |error: &Diagnostic| {
             let source = self.db.sources.get(error.file);
@@ -296,6 +155,10 @@ fn each(with: &str, cases: &[(&str, &[&str])]) {
     for (text, errors) in cases {
         let mut p = file(&format!("{with}\n{text}"));
         let found = p.errors(p.app);
+        if errors.is_empty() {
+            let app = p.app;
+            check_all(&mut p, app);
+        }
         if found != *errors {
             wrong.push_str(&format!(
                 "{text}\n  is\n    {}\n  not\n    {}\n",
@@ -356,21 +219,30 @@ fn verify(db: &mut Db, def: DefId) -> Vec<String> {
                 same(db, "borrow", own, expr.ty);
             }
             Kind::Deref(inner) => match db.types.kind(ty(*inner)) {
-                TyKind::Ref { to, .. } | TyKind::Raw { to, .. } => same(db, "deref", to, expr.ty),
+                TyKind::Ref { to, .. } | TyKind::Raw { to, .. } | TyKind::Own(to) => same(db, "deref", to, expr.ty),
                 _ => same(db, "deref of", ty(*inner), expr.ty),
             },
             Kind::Assign { place, value } => same(db, "assign", ty(*value), ty(*place)),
             Kind::Local(local) => same(db, "local", body.locals[local.index()].ty, expr.ty),
-            Kind::Coerce { how: Coercion::Wrap, value } => {
-                let own = db.types.intern(TyKind::Optional(ty(*value)));
-                same(db, "wrap", own, expr.ty);
-            }
-            Kind::OptOr { opt, other } => {
-                let own = db.types.intern(TyKind::Optional(ty(*other)));
-                if db.types.kind(ty(*other)) != TyKind::Never {
-                    same(db, "or", own, ty(*opt));
+            Kind::Coerce { how: Coercion::Success, value } | Kind::Failure(value) => {
+                let is_failure = matches!(expr.kind, Kind::Failure(_));
+                let (whole, part) = match is_failure {
+                    true => (ty(*value), expr.ty),
+                    false => (expr.ty, ty(*value)),
+                };
+                let TyKind::Named { args, .. } = db.types.kind(whole) else { panic!("not a `?T` or a `T?E`") };
+                if let Arg::Ty(own) = db.types.at(args, usize::from(is_failure)) {
+                    same(db, "success or failure", part, own);
                 }
             }
+            Kind::Try { value, failure } => {
+                same(db, "failure", ty(*failure), body.ret);
+                let TyKind::Named { args, .. } = db.types.kind(ty(*value)) else { panic!("not a `?T` or a `T?E`") };
+                if let Arg::Ty(own) = db.types.at(args, 0) {
+                    same(db, "try", expr.ty, own);
+                }
+            }
+            Kind::Catch { handler, .. } => same(db, "catch", ty(*handler), expr.ty),
             Kind::If { then, otherwise: Some(otherwise), .. } => {
                 same(db, "then", ty(*then), expr.ty);
                 same(db, "else", ty(*otherwise), expr.ty);
@@ -388,8 +260,10 @@ fn verify(db: &mut Db, def: DefId) -> Vec<String> {
                     let to = db.types.at(fields, *variant as usize).1;
                     let origin = db.types.erased;
                     let own = db.types.intern(TyKind::Ref { mutable: *mutable, origin, to });
-                    let own = db.types.intern(TyKind::Optional(own));
-                    same(db, "payload", own, expr.ty);
+                    let TyKind::Named { args, .. } = db.types.kind(expr.ty) else { panic!("not a `?T`") };
+                    if let Arg::Ty(is) = db.types.at(args, 0) {
+                        same(db, "payload", own, is);
+                    }
                 }
             }
             Kind::Struct(fields) => {
@@ -429,7 +303,6 @@ struct Vec2 { x: f32, y: f32 }
 impl Copy for Vec2 {}
 impl Add(Vec2) for Vec2 { const Output: type = Vec2; fn add(a: Self, b: Vec2): Vec2 { .{ x: a.x + b.x, y: a.y + b.y } } }
 impl Mul(f32) for Vec2 { const Output: type = Vec2; fn mul(a: Self, b: f32): Vec2 { .{ x: a.x * b, y: a.y * b } } }
-impl AddAssign(Vec2) for Vec2 { fn add_assign(a: &mut Self, b: Vec2) { a.x += b.x; a.y += b.y; } }
 impl Eq for Vec2 { fn eq(a: &Self, b: &Self): bool { a.x == b.x and a.y == b.y } }
 struct Entity { pos: Vec2, vel: Vec2, hp: i32, tag: ?i32, state: State }
 union State { idle, chase: Vec2, dead: i32 }
@@ -438,7 +311,7 @@ impl World {
     fn new(): Self { World { entities: List::new(), score: 0, time: 0.0 } }
     fn step(w: &mut Self, dt: f32) {
         w.time += dt;
-        for e in &mut w.entities {
+        for e in w.entities.iter_mut() {
             e.pos += e.vel * dt;
             e.pos = e.pos + e.vel * dt;
             match &mut e.state {
@@ -451,13 +324,13 @@ impl World {
     }
     fn alive(w: &Self): i32 { w.entities.iter().filter(|e| e.hp > 0).fold(0, |n, e| n + e.hp) }
     fn find(w: &Self, tag: i32): ?&Entity {
-        for e in &w.entities { if (e.tag or 0) == tag { return e; } }
-        null
+        for e in w.entities.iter() { if (e.tag catch 0) == tag { return e; } }
+        .none
     }
     fn best(w: &Self): ?i32 {
         first := try w.entities.first();
         mut best := first.hp;
-        for e in w.entities.iter() { best = Ord::max(best, e.hp); }
+        for e in w.entities.iter() { best = larger(best, e.hp); }
         best
     }
 }
@@ -465,8 +338,8 @@ fn main() {
     mut world := World::new();
     world.entities.push(.{ pos: .{ x: 0.0, y: 1.0 }, vel: .{ x: 1.0, y: 1.0 }, hp: 10, tag: 3, state: .idle });
     world.step(0.16);
-    x := world.find(3)?.hp or 0;
-    y: i32 = x + (world.best() or 1);
+    x := world.find(3)?.hp catch 0;
+    y: i32 = x + (world.best() catch 1);
     world.entities[0].hp -= 5;
     world.entities[y as usize].pos.x += 1.0;
     p := &mut world.entities[0];
@@ -479,15 +352,15 @@ struct Sq { a: f32 } struct Ci { r: f32 }
 impl Shape for Sq { const SIDES: i32 = 4; fn area(s: &Self): f32 { s.a * s.a } }
 impl Shape for Ci { const SIDES: i32 = 0; fn area(s: &Self): f32 { s.r * s.r * 3.14 } fn name(s: &Self): &str { "circle" } }
 trait Drawn { fn draw(s: &Self, depth: i32); }
-impl<T: type(Shape)> Drawn for Box(T) { fn draw(s: &Self, depth: i32) { s.name(); s.area(); } }
-fn total<S: type(Shape)>(xs: &[S]): f32 { mut t := 0.0; for x in xs { t += x.area(); } t }
+impl<T: type(Shape)> Drawn for Rc(T) { fn draw(s: &Self, depth: i32) { s.name(); s.area(); } }
+fn total<S: type(Shape)>(xs: &[S]): f32 { mut t := 0.0; for x in xs.iter() { t += x.area(); } t }
 fn sides<A: type(Shape), B: type(Shape)>(a: &A, b: &B): i32 { A::SIDES + B::SIDES }
 fn f() {
-    b := Box::new(Sq { a: 2.0 }); b.draw(1);
+    b := Rc::new(Sq { a: 2.0 }); b.draw(1);
     t := total(&[Ci { r: 1.0 }, Ci { r: 2.0 }]) + total<Sq>(&[]);
     n := sides(&Sq { a: 1.0 }, &Ci { r: 1.0 });
-    objs: [&any(Drawn); 2] = [&b, &Box::new(Ci { r: 1.0 })];
-    for o in &objs { o.draw(2); }
+    objs: [&any(Drawn); 2] = [&b, &Rc::new(Ci { r: 1.0 })];
+    for o in objs.iter() { o.draw(2); }
     for o in objs.iter() { Drawn::draw(*o, 1); }
 }
 
@@ -502,32 +375,31 @@ fn main() {
     mut log: List(i32) = List::new();
     mut add := |x| log.push(x);
     add(1); add(2);
-    sorted := |a: &Ordering| a.cmp(&.less);
+    sorted := |a: &i32| a.cmp(&1);
     k := (|a, b| a + b)(1, 2.0 as i32);
 }
 
 //# a list of nodes
-struct Node(T: type) { value: T, next: ?Box(Node(T)) }
+struct Node(T: type) { value: T, next: ?*own Node(T) }
 impl<T: type(Copy, Ord)> Node(T) {
-    fn max(n: &Self): T { match &n.next { rest! => Ord::max(n.value, rest.max()), null => n.value } }
-    fn depth(n: &Self): usize { match &n.next { rest! => 1 + rest.depth(), null => 1 } }
-    fn push(n: &mut Self, x: T) { match &mut n.next { rest! => rest.push(x), null => {} } n.next = Box::new(Node { value: x, next: null }); }
+    fn max(n: &Self): T { match &n.next { rest! => larger(n.value, rest.max()), .none => n.value } }
+    fn depth(n: &Self): usize { match &n.next { rest! => 1 + rest.depth(), .none => 1 } }
+    fn push(n: &mut Self, x: T) { match &mut n.next { rest! => rest.push(x), .none => {} } n.next = owned(Node { value: x, next: .none }); }
 }
-fn f(): i32 { mut n := Node { value: 1, next: null }; n.push(5); n.max() + (n.depth() as i32) }
+fn f(): i32 { mut n := Node { value: 1, next: .none }; n.push(5); n.max() + (n.depth() as i32) }
 
 //# an expression evaluator
-union Expr { num: i32, add: struct { Box(Expr), Box(Expr) }, neg: Box(Expr) }
+union Expr { num: i32, add: struct { *own Expr, *own Expr }, neg: *own Expr }
 union Bad { overflow, parse: String }
-impl From(String) for Bad { fn from(s: String): Bad { .{ parse: s } } }
-fn eval(e: &Expr): Result(i32, Bad) {
+fn eval(e: &Expr): i32?Bad {
     match e {
-        .{ num } => .{ ok: *num },
-        .{ add: .{ a, b } } => { x := try eval(a); y := try eval(b); .{ ok: x + y } }
-        .{ neg } => { .{ ok: -(try eval(neg)) } }
+        .{ num } => *num,
+        .{ add: .{ a, b } } => { x := try eval(&**a); y := try eval(&**b); x + y }
+        .{ neg } => -(try eval(&**neg)),
     }
 }
-fn read(): Result(i32, String) { .{ err: String::new() } }
-fn both(): Result(i32, Bad) { a := try read(); errdefer |r| { s: &Result(i32, Bad) = r; } b := read() catch |s| return .{ err: .{ parse: s } }; .{ ok: a + b } }
+fn read(): i32?String { .{ err: String::new() } }
+fn both(): i32?Bad { errdefer |r| { s: &(i32?Bad) = r; } b := read() catch |s| return .{ err: .{ parse: s } }; b + try eval(&.{ num: b }) }
 
 //# sorting and grids
 fn swap<T>(a: &mut T, b: &mut T) { t := @replace(a, @replace(b, loop {})); }
@@ -540,11 +412,11 @@ fn bubble<T: type(Ord, Copy)>(xs: &mut [T]) {
         }
     }
 }
-fn grid<W: usize, H: usize>(g: &[[u8; W]; H]): usize { mut n := 0; for row in g { for c in row { if *c != 0 { n += 1; } } } n }
+fn grid<W: usize, H: usize>(g: &[[u8; W]; H]): usize { mut n := 0; for row in g.iter() { for c in row.iter() { if *c != 0 { n += 1; } } } n }
 fn f() { mut a := [3, 1, 2]; bubble(&mut a); mut l: List(u8) = List::new(); bubble(&mut l); grid(&[[1, 2], [3, 4], [0, 0]]); c := [1 as i32 ** 2]; }
 
 //# nested optionals and arrays
-fn f(x: ?&mut i32, y: ??i32) { if p! := x { *p = 1; } match y { null => {}, null! => {}, v!! => { z: i32 = v; } } a := [[1, 2], [3, 4]]; b: i64 = a[0][1]; }
+fn f(x: ?&mut i32, y: ??i32) { if p! := x { *p = 1; } match y { .none => {}, .none! => {}, v!! => { z: i32 = v; } } a := [[1, 2], [3, 4]]; b: i64 = a[0][1]; }
 
 //# literals checked later
 fn f() { p := .{ 1, 2.0 }; .{ a, b } := p; q := .{ ...p, "x" }; s: &str = q.2; mut m := .{ x: 1, y: 2 }; take(m); n: ?P = .{ x: 1, y: 2 }; c := .{}; e(c); }
@@ -575,42 +447,46 @@ fn whole_programs() {
     }
 }
 
-/// The errors in the bodies of the samples of the language definition come
-/// from what the samples leave out: names, bodies, and what `core` has here.
+/// The bodies of the samples of the language definition are right, as far as
+/// names that a sample leaves out let that be told.
 #[test]
 fn the_samples_of_the_definition() {
-    let expected = [
-        "5.9: `simd(f32, 8)` has no associated item `load`",
-        "5.9: `simd(f32, 8)` has no associated item `load_partial`",
-        "7.1: expected `T`, and this is `void`",
-        "7.1: expected `[f32; N]`, and this is `void`",
-        "7.1: expected `Matrix(R, C)`, and this is `void`",
-        "7.8: `comptime for` is not supported yet",
-        "14.8: `asm` is not supported yet",
-    ];
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hex-syntax/conformance");
-    let mut found: Vec<String> = Vec::new();
-    for entry in std::fs::read_dir(dir).expect("the samples") {
-        let text = std::fs::read_to_string(entry.expect("a file").path()).expect("a text file");
-        for case in text.split("//# case: ").skip(1) {
-            let (head, body) = case.split_once("//# as: ").expect("what the case is");
-            let (form, body) = body.split_once('\n').expect("the text of the case");
-            let source = match form.trim() {
-                "items" => body.to_string(),
-                "statements" => format!("fn sample() {{\n{body}}}\n"),
-                _ => continue,
-            };
-            let mut p = file(&source);
-            let errors = p.db.diagnostics(p.app);
-            let errors = errors
-                .iter()
-                .filter(|error| matches!(error.kind, DiagnosticKind::Body(_)));
-            let section = head.split_whitespace().next().expect("a section");
-            found.extend(errors.map(|error| format!("{section}: {}", error.kind)));
+    // The body of a function that shows its signature alone, or the function
+    // around statements.
+    let is_left_out = |kind: &BodyErrorKind| match kind {
+        BodyErrorKind::Mismatch { found: ty, .. } | BodyErrorKind::TryReturn { ret: ty, .. } => ty == "void",
+        _ => false,
+    };
+    let mut wrong = Vec::new();
+    for name in ["definition.md", "core.md"] {
+        let document = std::fs::read_to_string(dir.join(name)).expect("a readable document");
+        for sample in samples::samples(&document) {
+            let is_parsed =
+                |error: &Diagnostic| !matches!(error.kind, DiagnosticKind::Lex(_) | DiagnosticKind::Parse(_));
+            let mut read = samples::forms(&sample.text).into_iter().map(|form| {
+                let mut p = file(&form);
+                p.db.diagnostics(p.app)
+            });
+            let Some(found) = read.find(|errors| errors.iter().all(is_parsed)) else { continue };
+            for error in &found {
+                // What takes the interpreter is no mistake, nor is what `core`
+                // has and the one of these tests does not.
+                if let DiagnosticKind::Body(kind) = &error.kind
+                    && !matches!(
+                        kind,
+                        BodyErrorKind::NotYet { .. }
+                            | BodyErrorKind::NoMethod { .. }
+                            | BodyErrorKind::NoAssocItem { .. }
+                    )
+                    && !is_left_out(kind)
+                {
+                    wrong.push(format!("{name}:{} ({}): {kind}", sample.line, sample.section));
+                }
+            }
         }
     }
-    found.retain(|error| !expected.contains(&error.as_str()));
-    assert!(found.is_empty(), "\n{}", found.join("\n"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The captures of each closure in the function `f`, and its call trait.
@@ -656,6 +532,8 @@ fn what_closures_capture() {
         r#"
             struct W { all: List(i32), score: i32, name: String, at: ?i32 }
             struct Pair { a: W, b: W }
+            struct D { name: String, n: i32 }
+            impl Drop for D { fn drop(d: &mut D) {} }
             fn take(s: String) {}
             fn call<F: type(CallMut(struct {}, Output = void))>(f: F) {}
             fn copy<T: type(Copy)>(x: T) {}
@@ -695,15 +573,15 @@ fn what_closures_capture() {
                 &["CallMut &i &mut xs"],
             ),
             (
-                "fn f(w: W) { g := || match w.at { v! => v, null => 0 }; }",
+                "fn f(w: W) { g := || match w.at { v! => v, .none => 0 }; }",
                 &["Call &w.3"],
             ),
             (
-                "fn f(x: ?String) { g := || match x { v! => take(v), null => {} }; }",
+                "fn f(x: ?String) { g := || match x { v! => take(v), .none => {} }; }",
                 &["CallOnce move x"],
             ),
             (
-                "fn f(x: ?String) { g := || match &x { v! => v.len(), null => 0 }; }",
+                "fn f(x: ?String) { g := || match &x { v! => v.len(), .none => 0 }; }",
                 &["Call &x"],
             ),
             (
@@ -725,6 +603,20 @@ fn what_closures_capture() {
             (
                 "fn f() { mut n := 0; call(|| { n += 1; }); call(|| {}); }",
                 &["CallMut &mut n", "Call"],
+            ),
+            ("fn f(d: D) { g := move || { d.name.len(); }; }", &["Call move d"]),
+            ("fn f(d: D) { g := move || d.n; }", &["Call move d.1"]),
+            ("fn f(b: *own W) { g := || b.score; }", &["Call &(*b).1"]),
+            (
+                "fn f(mut b: *own W) { g := || { b.score = 1; }; }",
+                &["CallMut &mut (*b).1"],
+            ),
+            ("fn f(b: *own W) { g := || take(b.name); }", &["CallOnce move b"]),
+            ("fn f(b: *own W) { g := move || b.score; }", &["Call move b"]),
+            ("fn f(w: W) { g := || { _ := w; }; }", &["Call &w"]),
+            (
+                "fn f(a: i32?String, b: i32?String) { g := || a catch 0; h := || b!; }",
+                &["CallOnce move a", "Call &b"],
             ),
         ],
     );
@@ -786,9 +678,14 @@ fn shape(db: &Db, body: &Body, node: Node) -> String {
                 .collect();
             format!("{{{}, ...{}}}", fields.join(", "), of(*rest))
         }
+        Kind::Unwrap(value) => format!("{}!", of(*value)),
+        Kind::Try { value, failure } => format!("(try {} else {})", of(*value), of(*failure)),
+        Kind::Catch { value, handler, .. } => format!("({} catch {})", of(*value), of(*handler)),
+        Kind::Failure(value) => format!("error({})", of(*value)),
+        Kind::Static(def) => db.name_of(*def),
         Kind::Fn(_) => "fn".to_string(),
         Kind::Closure(_) => "closure".to_string(),
-        Kind::Union { variant, payload: Some(payload) } => format!("union.{variant}({})", of(*payload)),
+        Kind::Union { variant, payload: Some(payload) } => format!(".{{{variant}: {}}}", of(*payload)),
         kind => format!("{kind:?}"),
     }
 }
@@ -818,12 +715,12 @@ fn what_is_not_written() {
             struct P { x: i32 }
             impl Eq for P { fn eq(a: &P, b: &P): bool { true } }
             impl Ord for P { fn cmp(a: &P, b: &P): Ordering { .less } }
-            impl AddAssign(P) for P { fn add_assign(a: &mut P, b: P) {} }
+            impl Add(P) for P { const Output: type = P; fn add(a: P, b: P): P { a } }
             fn len(xs: &[i32]): usize { 0 }
             fn change(x: &mut i32) {}
         "#,
         &[
-            ("fn f(x: i32): ?i32 { x }", "Wrap(x)"),
+            ("fn f(x: i32): ?i32 { x }", "Success(x)"),
             ("fn f(x: &[i32; 2]): &[i32] { x }", "Slice(x)"),
             ("fn f(x: &mut i32): &i32 { x }", "&*x"),
             ("fn f(v: &List(i32)): &[i32] { v }", "Deref::deref(&*v)"),
@@ -839,7 +736,7 @@ fn what_is_not_written() {
             ("fn f(a: P, b: P): bool { a != b }", "Not Eq::eq(&a, &b)"),
             ("fn f(a: P, b: P): bool { a <= b }", "(Ord::cmp(&a, &b) Le .1)"),
             ("fn f(a: i32, b: i32): bool { a <= b }", "(a Le b)"),
-            ("fn f(mut a: P, b: P) { a += b }", "add_assign(a, b)"),
+            ("fn f(mut a: P, b: P) { a += b }", "add(a, b)"),
             ("fn f(mut a: i32) { a += 1 }", "op(a, 1)"),
             ("fn f(v: &List(P)): i32 { v[1].x }", "*Deref::deref(&*v)[1].0"),
             (
@@ -913,7 +810,7 @@ fn literals() {
                 "fn f() { a: [i32; 2] = [1, 2, 3]; }",
                 &["expected `[i32; 2]`, and this is `[i32; 3]` ([1, 2, 3])"],
             ),
-            ("fn f() { a: [?i32; 2] = [1, null]; b: [i64; 3] = [0 ** 3]; }", &[]),
+            ("fn f() { a: [?i32; 2] = [1, .none]; b: [i64; 3] = [0 ** 3]; }", &[]),
             (
                 "fn f() { a := [String::new() ** 3]; }",
                 &["`String` does not implement `Copy` (String::new())"],
@@ -994,11 +891,11 @@ fn struct_literals() {
 fn the_rest_of_a_struct() {
     each(
         r#"
-            #[derive(Default)]
             struct P { x: i32, y: f32 }
+            impl Default for P { fn default(): P { .{ x: 0, y: 0.0 } } }
             struct N { x: i32, s: String }
-            #[derive(Default)]
-            union S { [[default]] idle, run: i32 }
+            union S { idle, run: i32 }
+            impl Default for S { fn default(): S { .idle } }
             struct G(T: type) { a: T, b: T }
         "#,
         &[
@@ -1046,13 +943,13 @@ fn the_rest_of_a_struct() {
         ],
     );
     trees(
-        "struct P { x: i32, y: i32, z: i32 } #[derive(Default)] struct D { x: i32, y: i32 }",
+        "struct P { x: i32, y: i32, z: i32 } struct D { x: i32, y: i32 } impl Default for D { fn default(): D { .{ x: 0, y: 0 } } }",
         &[
             ("fn f(p: P): P { .{ z: 1, x: 2, ...p } }", "{2: 1, 0: 2, ...p}"),
             ("fn f(): D { .{ y: 1, ... } }", "{1: 1, ...Default::default()}"),
             ("fn f(): D { .{ ... } }", "Default::default()"),
             ("fn f(): ?D { .{ ... } }", "Default::default()"),
-            ("fn f(): ?D { D { ... } }", "Wrap({, ...Default::default()})"),
+            ("fn f(): ?D { D { ... } }", "Success({, ...Default::default()})"),
         ],
     );
 }
@@ -1066,7 +963,7 @@ fn array_literals() {
             ("fn f(): [i32; 3] { .{ 1, 2, 3 } }", &[]),
             ("fn f() { g(&.{ 1, 2 }); g(&.{}); } fn g(x: &[u8]) {}", &[]),
             (
-                "fn f() { a: [?i32; 2] = .{ 1, null }; b: [[u8; 2]; 1] = .{ .{ 1, 2 } }; }",
+                "fn f() { a: [?i32; 2] = .{ 1, .none }; b: [[u8; 2]; 1] = .{ .{ 1, 2 } }; }",
                 &[],
             ),
             (
@@ -1132,20 +1029,26 @@ fn unions() {
                 "fn f() { x := .red; }",
                 &["`.red` needs a union as the expected type (.red)"],
             ),
-            ("fn f(c: C): bool { c == .red and C::green == c }", &[]),
+            (
+                "fn f(c: C): bool { c == .red } fn g(s: S): bool { s == .idle }",
+                &[
+                    "there is no `==` for `C` and `C` (c == .red)",
+                    "there is no `==` for `S` and `S` (s == .idle)",
+                ],
+            ),
+            (
+                "impl Eq for C { fn eq(a: &C, b: &C): bool { @tag(a) == @tag(b) } } fn f(c: C): bool { c == .red and C::green == c }",
+                &[],
+            ),
             ("fn f(s: &S): ?i32 { s.run }", &[]),
             (
                 "fn f(s: &S, c: C) { n: union { idle, run, name } = @tag(s); t: &str = @tagname(s); u: &str = @tagname(c); d: union { red, green } = @tag(@tag(c)); @tag(1 as u8); }",
-                &["`@tag` needs a union, and this is `u8` (1 as u8)"],
+                &["`@tag` needs a union with a tag, and this is `u8` (1 as u8)"],
             ),
             ("fn f(s: &S): bool { @tag(s) == .idle and @tag(s) != .name }", &[]),
             (
                 "union T(A: type) { none, some_of: A } impl<A> T(A) { fn some_of(x: A): Self { .{ some_of: x } } } fn f() { a: T(u8) = T::none; b := T::some_of(1 as u8); c: T(u8) = b; }",
                 &[],
-            ),
-            (
-                "linear union L { a, b } fn f(x: L, y: L) { x == y; }",
-                &["there is no `==` for `L` and `L` (x == y)"],
             ),
             (
                 "mod m { pub union V { a, b: i32 } } fn f(v: m::V) { x: m::V = .a; y := m::V::a; z: m::V = .{ b: 1 }; match v { .a => {}, .{ b } => { b; } } if .{ b } := &v {} &v.b; }",
@@ -1241,11 +1144,10 @@ fn coercions() {
             struct P {}
         "#,
         &[
-            ("fn f(b: bool): ?i32 { if b { null } else { 1 } }", &[]),
-            ("fn f(b: bool) { x := if b { null } else { 1 }; y: ?i32 = x; }", &[]),
+            ("fn f(b: bool): ?i32 { if b { .none } else { 1 } }", &[]),
             (
-                "fn f(b: bool) { x := if b { 1 } else { null }; }",
-                &["expected `<integer>`, and this is `?_` ({ null })"],
+                "fn f(b: bool) { x := if b { 1 } else { .none }; }",
+                &["`.none` needs a union as the expected type (.none)"],
             ),
             (
                 "fn f(x: ?i32) { y: ??i32 = x; z: ??i32 = 1; }",
@@ -1261,7 +1163,7 @@ fn coercions() {
                 &["expected `?&i32`, and this is `&mut i32` (x)"],
             ),
             (
-                "fn f(x: &[i32; 3], y: &mut [i32; 3]) { a: &[i32] = x; b: &[i32] = y; c: &mut [i32] = y; }",
+                "fn f(x: &[i32; 3], y: &mut [i32; 3], z: &mut [i32; 3]) { a: &[i32] = x; b: &[i32] = y; c: &mut [i32] = z; }",
                 &[],
             ),
             (
@@ -1281,8 +1183,8 @@ fn coercions() {
                 &["expected `&mut [i32]`, and this is `&List(i32)` (v)"],
             ),
             (
-                "fn f(v: &Box(List(i32))) { a: &[i32] = v; }",
-                &["expected `&[i32]`, and this is `&Box(List(i32))` (v)"],
+                "fn f(v: &Rc(List(i32)), w: &mut List(i32)) { a: &[i32] = v; b: &[i32] = w; c: &str = v; }",
+                &["expected `&str`, and this is `&Rc(List(i32))` (v)"],
             ),
             (
                 "fn f(x: union { a: i32, b }) { y: union { b, c: u8, a: i32 } = x; z: union { a: i64, b } = x; }",
@@ -1292,7 +1194,7 @@ fn coercions() {
                 "fn f(x: &i32, y: &mut i32) { a: *i32 = x; b: *mut i32 = y; c: *mut i32 = x; }",
                 &["expected `*mut i32`, and this is `&i32` (x)"],
             ),
-            ("fn f(x: ?i32): i32 { x or return 0 }", &[]),
+            ("fn f(x: ?i32): i32 { x catch return 0 }", &[]),
         ],
     );
 }
@@ -1307,7 +1209,6 @@ fn operators() {
             impl Add(V) for V { const Output: type = V; fn add(a: V, b: V): V { .{ x: a.x + b.x } } }
             impl Mul(f32) for V { const Output: type = V; fn mul(a: V, b: f32): V { .{ x: a.x * b } } }
             impl Mul(V) for V { const Output: type = f32; fn mul(a: V, b: V): f32 { a.x * b.x } }
-            impl MulAssign(f32) for V { fn mul_assign(a: &mut V, b: f32) { a.x *= b; } }
         "#,
         &[
             ("fn f(a: V, b: V): V { a + b }", &[]),
@@ -1320,8 +1221,12 @@ fn operators() {
             ),
             ("fn f(a: V) { a - a; }", &["there is no `-` for `V` and `V` (a - a)"]),
             (
-                "fn f(mut a: V) { a *= 2.0; a += a; }",
-                &["there is no `+=` for `V` and `V` (a += a)"],
+                "fn f(mut a: V, b: V, mut n: i32) { a *= 2.0; a += b; a *= b; a -= b; n += 1; n <<= 2 as u8; n +%= 1; n += 1.0; }",
+                &[
+                    "`+=` and its like store what the operator gives: here `*` gives a `f32`, and the place holds a `V` (a *= b)",
+                    "there is no `-` for `V` and `V` (a -= b)",
+                    "there is no `+` for `i32` and `<float>` (n += 1.0)",
+                ],
             ),
             ("fn f(a: V) { a *= 2.0; }", &["`a` is not declared `mut` (a)"]),
             (
@@ -1383,7 +1288,7 @@ fn comparisons() {
                 &["there is no `==` for `?P` and `?P` (a == a)"],
             ),
             (
-                "fn f(a: ?i32) { a == null; a == 1; }",
+                "fn f(a: ?i32) { a == .none; a == 1; }",
                 &["there is no `==` for `?i32` and `<integer>` (a == 1)"],
             ),
             (
@@ -1403,7 +1308,10 @@ fn comparisons() {
                 "fn f(x: i32) { x is type(Copy); }",
                 &["types are compared only in code that runs at compile time (x is type(Copy))"],
             ),
-            ("fn f(a: ?bool, b: bool): bool { a or b }", &[]),
+            (
+                "fn f(a: ?bool, b: bool): bool { a or b }",
+                &["expected `bool`, and this is `?bool` (a)"],
+            ),
         ],
     );
 }
@@ -1436,8 +1344,8 @@ fn casts() {
                 &["`&u8` cannot be converted to `*mut u8` with `as` ((&x) as *mut u8)"],
             ),
             (
-                "fn f(x: *i32, y: *mut i32) { x as *u8; y as *u8; x as *mut i32; }",
-                &["`*i32` cannot be converted to `*mut i32` with `as` (x as *mut i32)"],
+                "fn f(x: *i32, y: *mut i32, z: *[u8]) { x as *u8; y as *u8; x as *mut i32; z as *u8; z as *mut [i8]; x as *[u8]; x as *void; }",
+                &["`*i32` cannot be converted to `*[u8]` with `as` (x as *[u8])"],
             ),
             (
                 "fn f<T>(x: *i32, y: *mut T, z: *[u8], c: C, u: union { a, b }, v: V) { x as usize; y as usize; x as u64; z as usize; u as u8; v as u8; c as u8; }",
@@ -1591,7 +1499,7 @@ fn calls() {
             ("fn f(h: H): i32 { (h.f)(1) }", &[]),
             (
                 "fn f(h: H): i32 { h.f(1) }",
-                &["this takes 1 arguments, and 2 are given (h.f(1))"],
+                &["`H` has no method `f`; the field is called as `(x.f)(...)` (f)"],
             ),
             (
                 "fn f(t: struct { i32, f32 }) { two(...t); two(1, ...t); two(...1); }",
@@ -1619,8 +1527,13 @@ fn calls() {
             ("fn f() { mut x := List::new(); x.push(1); y: List(i64) = x; }", &[]),
             ("fn f(x: i32) { x(1); }", &["`i32` cannot be called (x)"]),
             (
-                "fn f(b: Box(i32)) { Drop::drop(b); }",
-                &["only the compiler calls `drop`; use `core::discard` (Drop::drop(b))"],
+                "fn f(mut b: List(i32)) { Drop::drop(&mut b); b.drop(); g := List::drop; h := Drop::drop; discard(b); }",
+                &[
+                    "only the compiler calls `drop`; `discard(x)` drops a value early (Drop::drop(&mut b))",
+                    "only the compiler calls `drop`; `discard(x)` drops a value early (b.drop())",
+                    "only the compiler calls `drop`; `discard(x)` drops a value early (List::drop)",
+                    "only the compiler calls `drop`; `discard(x)` drops a value early (Drop::drop)",
+                ],
             ),
         ],
     );
@@ -1641,7 +1554,6 @@ fn methods() {
             impl B for i32 {}
             impl A for u8 {}
             fn free(x: &i32, n: i32) {}
-            fn total(xs: &[i32]): i32 { 0 }
         "#,
         &[
             ("fn f(mut c: C) { c.grow(2.0); c.area(); (&c).area(); c.into(); }", &[]),
@@ -1658,7 +1570,7 @@ fn methods() {
                 &["`twice` cannot be called on a trait object: its signature names `Self` again (d.twice())"],
             ),
             (
-                "fn f(d: &any(Draw)) { x: ?&C = d.cast(C); t: TypeId = d.typeid(); }",
+                "fn f(d: &any(Draw, 'static)) { x: ?&C = d.cast(C); t: TypeId = d.typeid(); }",
                 &[],
             ),
             ("fn f(x: i32, y: u8) { y.name(); A::name(&x); }", &[]),
@@ -1666,12 +1578,21 @@ fn methods() {
                 "fn f(x: i32) { x.name(); }",
                 &["several traits give `i32` a method `name`: `A`, `B` (name)"],
             ),
-            ("fn f(x: i32) { x.free(1); }", &[]),
-            ("fn f(v: List(i32)) { v.total(); v.count(); v.first(); v.len(); }", &[]),
+            (
+                "fn f(x: i32) { x.free(1); }",
+                &["`i32` has no method `free`; the function `free` takes it as an argument, as in `free(x)` (free)"],
+            ),
+            (
+                "fn f(v: List(i32), a: [u8; 2]) { v.count(); v.first(); v.len(); a.len(); }",
+                &[],
+            ),
             ("fn f(v: List(i32)) { v.hidden(); }", &["`hidden` is private (hidden)"]),
             (
-                "fn f(b: Box(C)) { b.area(); b.grow(1.0); }",
-                &["`b` is not declared `mut` (b)"],
+                "fn f(b: Rc(C), o: *own C, mut m: *own C) { b.area(); b.grow(1.0); o.area(); o.grow(1.0); m.grow(1.0); m.into(); }",
+                &[
+                    "`Rc(C)` does not implement `DerefMut`, so what it gives cannot be changed (b)",
+                    "`o` is not declared `mut` (o)",
+                ],
             ),
             ("fn f() { x := 1; x.draw(); }", &["`i32` has no method `draw` (draw)"]),
         ],
@@ -1721,10 +1642,7 @@ fn closures() {
                 "fn f() { xs := [1, 2, 3]; ys: i32 = xs.iter().map(|x| *x * 2).filter(|y| *y > 2).fold(0, |a, b| a + b); }",
                 &[],
             ),
-            (
-                "fn f() { v: List(i32) = (0..10).into_iter().map(|x| x + 1).collect(); }",
-                &[],
-            ),
+            ("fn f() { v: List(i32) = (0..10).map(|x| x + 1).collect(); }", &[]),
             (
                 "fn f(g: &any(fn(i32): i32)) { x: i32 = g(1); g(true); }",
                 &["expected `i32`, and this is `bool` (true)"],
@@ -1743,10 +1661,13 @@ fn optionals() {
             impl B { fn inc(b: &mut Self) { b.c += 1; } fn get(b: &Self): i32 { b.c } }
         "#,
         &[
-            ("fn f(a: ?i32): i32 { a! + (a or 0) }", &[]),
+            ("fn f(a: ?i32): i32 { a! + (a catch 0) }", &[]),
             (
-                "fn f(a: i32) { a!; a?.x; }",
-                &["`i32` is not an optional (a)", "`i32` is not an optional (a)"],
+                "fn f(a: i32, r: B?u8) { a?.x; r?.c; r!.c; }",
+                &[
+                    "`?.` needs a `?T`, and this is `i32` (a)",
+                    "`?.` needs a `?T`, and this is `B?u8` (r)",
+                ],
             ),
             ("fn f(a: A): ?i32 { x: ?i32 = a.b?.c; a.b?.get() }", &[]),
             (
@@ -1787,7 +1708,7 @@ fn control_flow() {
                 &[],
             ),
             (
-                "fn f(b: bool) { x: ?i32 = loop { if b { break null; } break 5; }; while b { break 5; } }",
+                "fn f(b: bool) { x: ?i32 = loop { if b { break .none; } break 5; }; while b { break 5; } }",
                 &["`break` with a value is only allowed in a `loop` (break 5)"],
             ),
             (
@@ -1798,11 +1719,11 @@ fn control_flow() {
                 "fn f() { defer { return; } defer 1; errdefer 2; }",
                 &[
                     "`return` cannot leave a deferred statement (return)",
-                    "`errdefer` needs a function whose result implements `Try`, and `void` does not (errdefer 2;)",
+                    "`errdefer` runs when a function returns a failure, so it needs one that returns a `?T` or a `T?E`, and this one returns `void` (errdefer 2;)",
                 ],
             ),
             (
-                "fn f(): ?i32 { errdefer |r| { s: &?i32 = r; } defer { 5 } null }",
+                "fn f(): ?i32 { errdefer |r| { s: &?i32 = r; } defer { 5 } .none }",
                 &["expected `void`, and this is `<integer>` (5)"],
             ),
             (
@@ -1810,7 +1731,10 @@ fn control_flow() {
                 &["the block after `else` must leave: with `return`, `break`, `continue`, or a trap ({ v; })"],
             ),
             ("const A: i32 = return;", &["`return` outside of a function (return)"]),
-            ("const A: ?i32 = try null;", &["`try` outside of a function (try null)"]),
+            (
+                "const B: ?i32 = .none; const A: i32 = try B;",
+                &["`try` outside of a function (try B)"],
+            ),
         ],
     );
 }
@@ -1829,62 +1753,132 @@ fn loops() {
                 &[],
             ),
             (
-                "fn f(v: List(i32), w: &mut List(i32)) { for x in &v { take(*x); } for x in w { *x = 1; } }",
+                "fn f(v: List(i32), w: &mut List(i32)) { for x in v.iter() { take(*x); } for x in w.iter_mut() { *x = 1; } for x in v.into_iter() { take(x); } }",
                 &[],
             ),
             (
-                "fn f(it: RangeIter(i32), jt: &mut RangeIter(i32)) { for x in it { take(x); } for x in jt { take(x); } }",
-                &[],
-            ),
-            ("fn f(p: P) { for x in p {} }", &["`P` cannot be iterated (p)"]),
-            (
-                "fn f(v: List(i32)) { for x in v {} }",
-                &["`List(i32)` cannot be iterated (v)"],
-            ),
-            (
-                "fn f(v: List(struct { i32, bool })) { for .{ a, b } in &v { c: &bool = b; } }",
+                "fn f(it: Range(i32), jt: &mut Range(i32)) { for x in it { take(x); } for x in jt { take(x); } }",
                 &[],
             ),
             (
-                "fn f(v: [?i32; 2]) { for x! in &v {} }",
-                &["the pattern does not match every value: `null` is missing (x!)"],
+                "fn f(p: P) { for x in p {} }",
+                &["`for` needs an iterator, and this is `P` (p)"],
+            ),
+            (
+                "fn f(v: List(i32), a: [i32; 2]) { for x in v {} for x in &v {} for x in a {} }",
+                &[
+                    "`for` needs an iterator, and this is `List(i32)`; `.iter()` or `.iter_mut()` or `.into_iter()` gives one (v)",
+                    "`for` needs an iterator, and this is `&List(i32)`; `.iter()` gives one (&v)",
+                    "`for` needs an iterator, and this is `[i32; 2]`; `.iter()` or `.iter_mut()` or `.into_iter()` gives one (a)",
+                ],
+            ),
+            (
+                "fn f(v: List(struct { i32, bool })) { for .{ a, b } in v.iter() { c: &bool = b; } }",
+                &[],
+            ),
+            (
+                "fn f(v: [?i32; 2]) { for x! in v.iter() {} }",
+                &["the pattern does not match every value: `.none` is missing (x!)"],
             ),
         ],
     );
 }
 
-// rule: 9.13.2, 9.13.3, 9.13.4
+// rule: 5.7.4, 9.13.2, 9.13.3, 9.13.4
 #[test]
 fn errors() {
     each(
         r#"
             union Bad { io, parse: String }
-            impl From(String) for Bad { fn from(s: String): Bad { .{ parse: s } } }
+            fn read(): i32?String { 1 }
         "#,
         &[
             ("fn f(a: ?i32): ?i64 { x: i32 = try a; x as i64 }", &[]),
+            ("fn f(a: i32?u8): f32?u8 { x := try a; x as f32 }", &[]),
             (
-                "fn f(a: Result(i32, u8)): Result(f32, u8) { x := try a; .{ ok: x as f32 } }",
-                &[],
-            ),
-            ("fn f(a: Result(i32, String)): Result(i32, Bad) { .{ ok: try a } }", &[]),
-            (
-                "fn f(a: Result(i32, String)): ?i32 { try a }",
-                &["`?i32` does not implement `FromResidual(String)` (try a)"],
+                "fn f(): i32?Bad { try read() }",
+                &["expected `Bad`, and this is `String` (try read())"],
             ),
             (
-                "fn f(a: Result(i32, u8)): i32 { try a }",
-                &["`i32` does not implement `FromResidual(u8)` (try a)"],
-            ),
-            (
-                "fn f(a: Result(i32, u8)): i32 { (a catch |e| (e as i32)) + (a catch return 5) }",
+                "fn f(): i32?Bad { read() catch |s| return .{ err: .{ parse: s } } }",
                 &[],
             ),
             (
-                "fn f(a: Result(i32, u8)): i32 { a catch 1.5 }",
+                "fn f(a: i32?union { io }): i32?union { parse: u8, io } { x := try a; x }",
+                &[],
+            ),
+            (
+                "fn f(a: i32?union { io, x }): i32?union { io } { try a }",
+                &["expected `union { io }`, and this is `union { io, x }` (try a)"],
+            ),
+            (
+                "fn f(): ?i32 { try read() }",
+                &[
+                    "`try` on a `i32?String` returns its failure, so the function returns a `T?E`, and this one returns `?i32` (try read())",
+                ],
+            ),
+            (
+                "fn f(a: ?i32): i32?String { try a }",
+                &[
+                    "`try` on a `?i32` returns its failure, so the function returns a `?T`, and this one returns `i32?String` (try a)",
+                ],
+            ),
+            (
+                "fn f(a: i32?u8): i32 { try a }",
+                &[
+                    "`try` on a `i32?u8` returns its failure, so the function returns a `T?E`, and this one returns `i32` (try a)",
+                ],
+            ),
+            (
+                "fn f(a: i32?u8): i32 { (a catch |e| (e as i32)) + (a catch return 5) }",
+                &[],
+            ),
+            ("fn f(a: ?i32, b: ?i32): i32 { a catch (b catch 0) }", &[]),
+            (
+                "fn f(a: i32?u8): i32 { a catch 1.5 }",
                 &["expected `i32`, and this is `<float>` (1.5)"],
             ),
-            ("fn f(a: i32) { try a; }", &["`i32` does not implement `Try` (a)"]),
+            (
+                "fn f(a: ?i32): i32 { a catch |e| 0 }",
+                &["a `?i32` holds no error, so there is nothing to bind (e)"],
+            ),
+            (
+                "fn f(a: i32): i32 { try a; a!; a catch 0 }",
+                &[
+                    "this needs a `?T` or a `T?E`, and is `i32` (a)",
+                    "this needs a `?T` or a `T?E`, and is `i32` (a)",
+                    "this needs a `?T` or a `T?E`, and is `i32` (a)",
+                ],
+            ),
+            (
+                "fn f(a: i32?u8, b: ?i32) { g := || { x := try a; x }; r: i32?u8 = g(); h := |c: bool| { if c { return try b; } 5 }; s: ?i32 = h(true); }",
+                &[],
+            ),
+            (
+                "fn f(a: i32?u8): i32 { a! + (match a { x! => x, .{ err } => err as i32 }) }",
+                &[],
+            ),
+            ("fn get<T>(): ?T { .none } fn f(): i64 { get() catch 5 }", &[]),
+            (
+                "fn get<T>(): T?u8 { .{ err: 1 } } fn f(): i64?u8 { x: i64 = try get(); x + get()! }",
+                &[],
+            ),
+        ],
+    );
+    trees(
+        "union E { a, b: u8 }",
+        &[
+            (
+                "fn f(a: i32?u8): i32?u8 { try a }",
+                "Success((try a else .{1: error(a)}))",
+            ),
+            ("fn f(a: ?i32): ?i32 { try a }", "Success((try a else .0))"),
+            ("fn f(a: ?i32): i32 { a catch 3 }", "(a catch 3)"),
+            ("fn f(a: ?i32): i32 { a! }", "a!"),
+            (
+                "fn f(a: i32?union { x }): i32?union { y, x } { try a }",
+                "Success((try a else .{1: Widen(error(a))}))",
+            ),
         ],
     );
 }
@@ -1898,6 +1892,10 @@ fn ranges() {
             (
                 "fn f() { a := 1..2; b: Range(u8) = 1..2; c: RangeInclusive(i32) = 1..=2; d: RangeFull = ..; e: RangeFrom(i32) = 1..; g: Range(i32) = 1..+2; }",
                 &[],
+            ),
+            (
+                "struct Day { n: i32 } impl Copy for Day {} fn f(d: Day) { d..+Day { n: 1 }; }",
+                &["there is no `+` for `Day` and `Day` (d..+Day { n: 1 })"],
             ),
             (
                 "fn f() { 1..2.0; }",
@@ -1952,7 +1950,7 @@ fn exhaustive_matches() {
                 &["`300` does not fit `u8` (300)"],
             ),
             (
-                "fn f(x: ?i32) { match x { v! if v > 1 => {}, null => {} } }",
+                "fn f(x: ?i32) { match x { v! if v > 1 => {}, .none => {} } }",
                 &["the `match` does not cover `_!` (x)"],
             ),
             (
@@ -2143,7 +2141,7 @@ fn patterns() {
             ),
             (
                 "fn f(x: ?i32) { v! := x; }",
-                &["the pattern does not match every value: `null` is missing (v!)"],
+                &["the pattern does not match every value: `.none` is missing (v!)"],
             ),
             (
                 "fn f(x: ?i32) { if v! := x { w: i32 = v; } while mut v! := x { v = 1; break; } }",
@@ -2154,11 +2152,11 @@ fn patterns() {
                 &[r#"this pattern cannot match a `i32` ("a")"#],
             ),
             (
-                "fn f(x: &?String) { match x { v! => { s: &String = v; } null => {} } }",
+                "fn f(x: &?String) { match x { v! => { s: &String = v; } .none => {} } }",
                 &[],
             ),
             (
-                "fn f(x: struct { ?i32, i32 }) { match x { .{ a!, _ } | .{ null, a } => { b: i32 = a; } } }",
+                "fn f(x: struct { ?i32, i32 }) { match x { .{ a!, _ } | .{ .none, a } => { b: i32 = a; } } }",
                 &[],
             ),
         ],
@@ -2198,7 +2196,7 @@ fn generic_bodies() {
                 &[],
             ),
             (
-                "fn g<I: type(Iterator)>(x: I) where I::Item == i32 {} fn f(a: RangeIter(i32), b: RangeIter(u8)) { g(a); g(b); }",
+                "fn g<I: type(Iterator)>(x: I) where I::Item == i32 {} fn f(a: Range(i32), b: Range(u8)) { g(a); g(b); }",
                 &["expected `i32`, and this is `u8` (g(b))"],
             ),
             (
@@ -2219,14 +2217,12 @@ fn opaque_results() {
         "",
         &[
             (
-                "fn f(): some(Iterator(Item = i32)) { (0..3).into_iter().map(|x| x + 1) } fn g() { mut it := f(); x: ?i32 = it.next(); it.foo(); }",
+                "fn f(): some(Iterator(Item = i32)) { (0..3).map(|x| x + 1) } fn g() { mut it := f(); x: ?i32 = it.next(); it.foo(); }",
                 &["`some(...) from f` has no method `foo` (foo)"],
             ),
             (
-                "fn f(b: bool): some(Iterator(Item = i32)) { if b { return (0..3).into_iter(); } (0..3).into_iter().map(|x| x + 1) }",
-                &[
-                    "expected `RangeIter(i32)`, and this is `Mapped(RangeIter(<integer>), <closure>)` ((0..3).into_iter().map(|x| x + 1))",
-                ],
+                "fn f(b: bool): some(Iterator(Item = i32)) { if b { return (0..3); } (0..3).map(|x| x + 1) }",
+                &["expected `Range(i32)`, and this is `Mapped(Range(<integer>), <closure>)` ((0..3).map(|x| x + 1))"],
             ),
             (
                 "fn f(): some(Copy) { String::new() }",
@@ -2297,7 +2293,7 @@ fn constants() {
             const A = 5;
             const B = A + 1;
             const G = "s";
-            const Mk(T: type): ?T = null;
+            const Mk(T: type): ?T = .none;
             fn even<N: usize>(x: [u8; N]) where N % 2 == 0 {}
         "#,
         &[
@@ -2323,6 +2319,18 @@ fn constants() {
                     "`return` outside of a function (return)",
                 ],
             ),
+            // rule: 7.5.2
+            (
+                "fn f(a: i32) { b := 1; comptime (a + b); comptime { c := 1; comptime c; g := || comptime c; g() + c }; }",
+                &[
+                    "`a` is a run-time value, and a `comptime` expression is computed before the program runs (a)",
+                    "`b` is a run-time value, and a `comptime` expression is computed before the program runs (b)",
+                ],
+            ),
+            (
+                "fn f(): i32 { comptime { c := 1; comptime c; g := || comptime c; g() + c } }",
+                &[],
+            ),
         ],
     );
 }
@@ -2333,8 +2341,16 @@ fn unsafe_code() {
     each(
         r#"
             unsafe fn d() {}
-            extern "C" fn puts(s: *u8): i32;
+            extern "C" {
+                fn puts(s: *u8): i32;
+                static errno: i32;
+                fn printf(format: &core::c::CStr, ...): i32;
+            }
+            extern "C" fn mine(x: i32): i32 { x }
+            struct M { x: u32 }
+            impl Bits for M {}
             raw union W { bits: u32, flag: bool }
+            raw union B { bits: u32, x: f32, m: M }
             struct P { x: i32 }
         "#,
         &[
@@ -2359,10 +2375,38 @@ fn unsafe_code() {
                 ],
             ),
             (
-                "fn f(mut w: W) { w.bits; w.flag; w.flag = true; unsafe { w.flag; } p := &w.bits; q := &w.flag; }",
+                "fn f(mut w: W, mut b: B) { w.bits; w.flag = true; unsafe { w.flag; } q := &w.flag; b.bits; p := &mut b.x; b.m.x = b.m.x; r := @raw(w.flag); }",
                 &[
-                    "reading or borrowing a field of a raw union whose type is not `Bits` needs an `unsafe` block (w.flag)",
-                    "reading or borrowing a field of a raw union whose type is not `Bits` needs an `unsafe` block (w.flag)",
+                    "reading or borrowing a field of a raw union whose fields are not all `Bits` needs an `unsafe` block (w.bits)",
+                    "reading or borrowing a field of a raw union whose fields are not all `Bits` needs an `unsafe` block (w.flag)",
+                ],
+            ),
+            (
+                "fn f(b: B, c: B): M { m := &c.m; b.m }",
+                &["moving a value out of a raw union needs an `unsafe` block (b.m)"],
+            ),
+            (
+                "fn f(p: *mut W, q: *struct { i32, i32 }) { a := @raw((*p).bits); b := @raw_mut(*p); c := @raw(q); d := @raw((*q).1); e := &(*q).1; }",
+                &["a dereference of a raw pointer needs an `unsafe` block (*q)"],
+            ),
+            (
+                "fn f() { errno; errno = 1; p := @raw_mut(errno); unsafe { errno = errno + 1; q := &mut errno; } }",
+                &[
+                    "a foreign variable needs an `unsafe` block (errno)",
+                    "a foreign variable needs an `unsafe` block (errno)",
+                ],
+            ),
+            (
+                r#"fn f(g: extern "C" fn(i32): i32) { mine(1); g(1); h := mine; h(1); unsafe { g(1); } k: extern "C" fn(i32): i32 = |x| x; }"#,
+                &["a call of a value of an `extern` function type needs an `unsafe` block (g(1))"],
+            ),
+            (
+                r#"fn f(s: &str, x: f32, p: &i32, o: ?*void) { unsafe { printf(c"%d", 1, x, true, p, o, 'a' as u8); printf(c"", s, .{ 1 }); printf(); } g := printf; }"#,
+                &[
+                    "a variadic function takes numbers, `bool`, and pointers that C has for its `...`, and this is `&str` (s)",
+                    "a variadic function takes numbers, `bool`, and pointers that C has for its `...`, and this is `struct { i32 }` (.{ 1 })",
+                    "this takes at least 1 arguments, and 0 are given (printf())",
+                    "a variadic function can only be called (printf)",
                 ],
             ),
             (
@@ -2379,38 +2423,455 @@ fn unsafe_code() {
     );
 }
 
-// rule: 10.12.2, 10.12.3
+// rule: 9.6.3, 9.6.4, 9.6.5, 9.6.6, 9.6.7
 #[test]
-fn views() {
+fn coercions_of_pointers() {
     each(
         r#"
-            struct Phys { bodies: List(i32), g: f32 }
-            struct World { hud: i32, players: List(i32), physics: Phys }
-            fn step(w: &mut World::{players, physics.bodies}) { w.players.push(1); w.physics.bodies.push(2); }
+            trait Draw { fn draw(d: &Self); }
+            struct D {}
+            impl Draw for D { fn draw(d: &Self) {} }
+            extern struct F;
         "#,
         &[
-            ("fn f(w: &mut World) { step(w); h := &w.hud; }", &[]),
             (
-                "fn f(w: &World) { step(w); }",
-                &["expected `&mut World::{players, physics.bodies}`, and this is `&World` (w)"],
+                "fn f(x: &i32, y: &mut i32, z: *mut i32, n: ?*mut i32, w: &mut i32) { a: *i32 = z; b: ?*i32 = x; c: ?*mut i32 = y; d: ?*i32 = z; e: ?*i32 = n; g: ?*i32 = w; }",
+                &[],
             ),
             (
-                "fn f(w: &mut World::{players}) { w.hud; step(w); }",
+                "fn f(x: &i32, y: &mut i32, z: *i32, n: ?*i32, o: &F) { a: ?*void = x; b: *mut void = y; c: *void = z; d: ?*void = n; e: ?*void = o; g: ?*void = z; }",
+                &[],
+            ),
+            (
+                "fn f(x: &i32, z: *i32, n: ?*i32) { a: ?*mut i32 = x; b: *mut i32 = z; c: *i32 = n; }",
                 &[
-                    "`World::{players}` has no field `hud` (hud)",
-                    "expected `&mut World::{players, physics.bodies}`, and this is `&mut World::{players}` (w)",
+                    "expected `?*mut i32`, and this is `&i32` (x)",
+                    "expected `*mut i32`, and this is `*i32` (z)",
+                    "expected `*i32`, and this is `?*i32` (n)",
                 ],
             ),
             (
-                "fn f(w: &mut World::{physics.bodies}) { w.physics.g; x := w.physics; }",
+                "fn f(x: &[i32], y: &i32) { a: *void = x; b: *u8 = y; c: &void = y; }",
                 &[
-                    "`Phys::{bodies}` has no field `g` (g)",
-                    "`Phys::{bodies}` has no fixed size, so it cannot be a value; borrow it (x)",
+                    "expected `*void`, and this is `&[i32]` (x)",
+                    "expected `*u8`, and this is `&i32` (y)",
+                    "expected `&void`, and this is `&i32` (y)",
                 ],
             ),
             (
-                "fn f(w: &World::{hud}): &World { w }",
-                &["expected `&World`, and this is `&World::{hud}` (w)"],
+                "fn f(x: *own D, y: *own [i32; 3], z: *own any(Draw, Send)) { a: *own any(Draw) = x; b: *own [i32] = y; c: *own any(Draw) = z; }",
+                &[],
+            ),
+            (
+                "fn f(x: *own i32, y: *own List(i32)) { a: *own any(Draw) = x; b: *own [i32] = y; c: &i32 = &x; d: &i32 = &*x; }",
+                &[
+                    "`i32` does not implement `Draw` (x)",
+                    "expected `*own [i32]`, and this is `*own List(i32)` (y)",
+                    "expected `&i32`, and this is `&*own i32` (&x)",
+                ],
+            ),
+            (
+                "fn f(x: i32?u8, y: u8) { a: i32?u8 = 5; b: u8?u8 = y; c: ?(i32?u8) = x; d: ?i32?u8 = a!; e: i32?u8 = .{ err: y }; }",
+                &["expected `?i32?u8`, and this is `i32` (a!)"],
+            ),
+            (
+                "fn f(s: &String) { a: ?&str = s; b: ?*i32 = &1; c: *any(Draw) = &D {}; }",
+                &[
+                    "expected `?&str`, and this is `&String` (s)",
+                    "expected `*any(Draw)`, and this is `&D` (&D {})",
+                ],
+            ),
+        ],
+    );
+    trees(
+        "struct D {}",
+        &[
+            ("fn f(x: &mut i32): ?*void { x }", "Raw(x)"),
+            ("fn f(x: *i32): ?*i32 { x }", "Success(x)"),
+            ("fn f(x: *own [i32; 2]): *own [i32] { x }", "Slice(x)"),
+            (
+                "fn f(x: &Rc(List(i32))): &[i32] { x }",
+                "Deref::deref(&*Deref::deref(&*x))",
+            ),
+            ("fn f(x: &*own D): &D { &**x }", "&**x"),
+        ],
+    );
+}
+
+// rule: 9.7.2, 9.7.10, 9.8.1, 9.8.2, 10.14.4, 10.20.7
+#[test]
+fn looking_through() {
+    each(
+        r#"
+            struct P { x: i32, inner: Q, f: fn(i32): i32 }
+            struct Q { y: f32 }
+            impl P { fn get(p: &Self): i32 { p.x } fn into(p: Self): i32 { p.x } fn boxed(p: *own Self): i32 { p.x } }
+            impl Clone for P { fn clone(x: &Self): Self { @trap() } }
+        "#,
+        &[
+            (
+                "fn f(a: *own P, b: &*own P, c: Rc(P), d: &Rc(*own P), mut e: *own P) { a.x + b.x + c.x + d.x; z: f32 = d.inner.y; e.inner.y = 1.0; (*c).x; p := &mut e.inner; }",
+                &[],
+            ),
+            (
+                "fn f(a: *own P, c: Rc(P)) { a.x = 1; c.x = 2; }",
+                &[
+                    "`a` is not declared `mut` (a.x)",
+                    "`Rc(P)` does not implement `DerefMut`, so what it gives cannot be changed (c.x)",
+                ],
+            ),
+            (
+                "fn f(a: *own P, b: *own P, c: Rc(P)) { a.get(); a.into(); b.boxed(); c.get(); x: *own P = b.clone(); (a.f)(1); a.nope; a.nope(); }",
+                &[
+                    "`*own P` has no field `nope` (nope)",
+                    "`*own P` has no method `nope` (nope)",
+                ],
+            ),
+            (
+                "fn f(a: *own any(fn(i32): i32), b: *own any(move fn(): u8), c: &*own fn(i32): i32, mut d: *own any(mut fn(): i32), e: *own any(mut fn(): i32)) { x: i32 = a(1); y: u8 = b(); c(1); d(); e(); }",
+                &["`e` is not declared `mut` (e)"],
+            ),
+            (
+                "fn f(a: *own [i32], b: *own [u8; 4], c: Rc(List(i32))) { a[0] + c[1]; &b[1..]; for x in a.iter() {} a.len() + b.len(); }",
+                &[],
+            ),
+            ("fn f(x: i32) { *x; }", &["`i32` cannot be dereferenced (x)"]),
+            (
+                "fn f(o: ?*own P, q: ?Rc(P)) { o?.x; o?.get(); q?.x; q?.get(); }",
+                &["`Rc(P)` has no method `get` (get)"],
+            ),
+        ],
+    );
+}
+
+// rule: 9.9.2, 9.9.3, 9.9.6
+#[test]
+fn literals_of_optionals_and_results() {
+    each(
+        r#"
+            struct P { x: i32 }
+            struct E { err: i32 }
+            union S { none, on: i32 }
+            impl Default for P { fn default(): P { .{ x: 0 } } }
+        "#,
+        &[
+            (
+                "fn f(): ?P { .{ x: 1 } } fn g(): P?u8 { .{ x: 1 } } fn h(): P?u8 { .{ err: 1 } } fn i(): P?u8 { .{ ok: .{ x: 1 } } }",
+                &[],
+            ),
+            (
+                "fn f(): ?P { .none } fn g(): ?P { .{ some: .{ x: 1 } } } fn h(ok: P): P?u8 { .{ ok } }",
+                &[],
+            ),
+            ("fn f(): ??P { .{ x: 1 } }", &["`?P` has no variant `x` (x)"]),
+            // `err` names the variant, and never the field of `E`.
+            (
+                "fn f(): E?bool { .{ err: 1 } }",
+                &["expected `bool`, and this is `<integer>` (1)"],
+            ),
+            (
+                "fn f(): ?S { .on } fn g(): ?S { .{ on: 1 } } fn h(): S?u8 { .none }",
+                &["the variant `on` holds a `i32`, so it is written `.{ on: value }` (.on)"],
+            ),
+            ("fn f(): ?P { .{ ... } } fn g(): P?u8 { P { ... } }", &[]),
+            (
+                "fn f(): P?u8 { .{ ... } }",
+                &["`P?u8` does not implement `Default` (...)"],
+            ),
+            (
+                "fn f(): ?[i32; 2] { [1, 2] } fn g(): ?&[i32] { &[1] } fn h(): ?[u8; 2] { [0 ** 2] }",
+                &["expected `?&[i32]`, and this is `&[i32; 1]` (&[1])"],
+            ),
+            (
+                "fn take(p: ?P) {} fn f() { p := .{ x: 1 }; take(p); q := .{ some: .{ x: 1 } }; take(q); }",
+                &[],
+            ),
+            ("fn f(): ?fn(i32): i32 { |x| x }", &[]),
+        ],
+    );
+    trees(
+        "struct P { x: i32 }",
+        &[
+            ("fn f(): ?i32 { .none }", ".0"),
+            ("fn f(x: u8): i32?u8 { .{ err: x } }", ".{1: x}"),
+        ],
+    );
+}
+
+// rule: 5.3.8, 7.7.13, 9.5.14, 9.11.2, 10.17.9
+#[test]
+fn open_unions() {
+    each(
+        "union(i32) R { ok = 0, busy = 1, _ }",
+        &[
+            (
+                "fn f(r: R): i32 { match r { .ok => 0, .busy => 1 } }",
+                &["the `match` does not cover `_` (r)"],
+            ),
+            (
+                "fn f(r: R): i32 { match r { .ok => 0, _ => 1 } } fn g(r: R): i32 { match r { .ok | .busy => 0, x => x as i32 } }",
+                &[],
+            ),
+            ("fn f(x: i64) { r := x as R; s := 5 as R; y := r as u8; }", &[]),
+            (
+                "fn f(x: f32) { x as R; }",
+                &["`f32` cannot be converted to `R` with `as` (x as R)"],
+            ),
+            (
+                "fn f(r: R) { @tag(r); @destruct(r); }",
+                &[
+                    "`@tag` needs a union with a tag, and this is `R`, whose value may be no variant; `as` gives its number (r)",
+                    "`@destruct` takes a struct, a tuple, or a union that is not raw or open, and this is `R` (r)",
+                ],
+            ),
+        ],
+    );
+}
+
+// rule: 7.7.11, 7.7.41, 10.5.9
+#[test]
+fn special_builtins() {
+    each(
+        r#"
+            struct P { a: String, b: i32 }
+            impl Drop for P { fn drop(p: &mut P) {} }
+            union U { x: String, y }
+            raw union R { a: i32 }
+            mod m { pub struct H { pub a: i32, b: i32 } pub fn h(): H { .{ a: 1, b: 2 } } }
+        "#,
+        &[
+            (
+                "fn f(p: P, u: U, t: struct { i32, bool }) { .{ a, b } := @destruct(p); s: String = a; n: i32 = b; v: union { x: String, y } = @destruct(u); w: struct { i32, bool } = @destruct(t); }",
+                &[],
+            ),
+            (
+                "fn f(p: &P, r: R) { @destruct(p); @destruct(r); @destruct(1); @destruct(m::h()); @destruct(); }",
+                &[
+                    "`@destruct` takes a struct, a tuple, or a union that is not raw or open, and this is `&P` (p)",
+                    "`@destruct` takes a struct, a tuple, or a union that is not raw or open, and this is `R` (r)",
+                    "`@destruct` takes a struct, a tuple, or a union that is not raw or open, and this is `<integer>` (1)",
+                    "the field `b` of `H` is private (m::h())",
+                    "this takes 1 arguments, and 0 are given (@destruct())",
+                ],
+            ),
+            (
+                r#"fn f(mut p: P, u: U, t: struct { i32, bool }) { x: i32 = @field(p, "b"); @field(p, "b") = 2; y: ?&String = &@field(u, "x"); z: bool = @field(t, "1"); @field(p, "c"); }"#,
+                &[r#"`P` has no field `c` ("c")"#],
+            ),
+        ],
+    );
+}
+
+// rule: 10.24.7
+#[test]
+fn thread_local_statics() {
+    each(
+        "struct Cell { x: i32 } impl Cell { fn get(c: &Self): i32 { c.x } }\n#[thread_local] static C: Cell = .{ x: 0 };",
+        &[
+            ("fn f(): i32 { C.with(|c| c.get()) }", &[]),
+            (
+                "fn g(c: &Cell): bool { true } fn f() { b: bool = C.with(g); mut n := 0; C.with(|c| { n += c.x; }); }",
+                &[],
+            ),
+            (
+                "fn f() { x := &C; C.get(); C.with(1); C.with(); }",
+                &[
+                    "each thread has its own `C`, which only `C.with(|v| ...)` reaches (C)",
+                    "each thread has its own `C`, which only `C.with(|v| ...)` reaches (C)",
+                    "`i32` does not implement `CallOnce(struct { &Cell })` (1)",
+                    "this takes 1 arguments, and 0 are given (C.with())",
+                ],
+            ),
+        ],
+    );
+}
+
+// rule: 14.8.4, 14.8.5, 14.8.7, 14.8.8
+#[test]
+fn assembly() {
+    each(
+        "",
+        &[
+            (
+                "fn f(fd: i32, data: &[u8]): isize { mut ret: isize = 1; late: u32; unsafe { asm x86_64 [rax: mut ret, rdi: fd, rsi: &data[0], rdx: data.len(), rbx: mut late, rcx: _] { syscall; } } ret }",
+                &[],
+            ),
+            (
+                "fn f(x: i32, s: &str, t: struct { i32 }) { asm x86_64 { nop; } unsafe { asm x86_64 [rax: mut x, rbx: s, rcx: t, rdx: mut 1] { nop; } } }",
+                &[
+                    "an assembly block needs an `unsafe` block (x86_64)",
+                    "`x` is not declared `mut` (x)",
+                    "a register holds a number, a `bool`, a `char`, a union that is only a tag, or a thin pointer, and this is `&str` (s)",
+                    "a register holds a number, a `bool`, a `char`, a union that is only a tag, or a thin pointer, and this is `struct { i32 }` (t)",
+                    "this is not a place, so it cannot be assigned (1)",
+                ],
+            ),
+            (
+                r#"#[naked] extern "C" fn f(x: i32): i32 { unsafe { asm x86_64 { ret; } } } fn g() { f(1); }"#,
+                &[],
+            ),
+            (
+                r#"#[naked] extern "C" fn f(x: i32): i32 { x } #[naked] fn g() { unsafe { asm x86_64 [rax: _] { ret; } } }"#,
+                &[
+                    "the body of a naked function is one `unsafe` block with one assembly block in it, which binds nothing (f)",
+                    "a naked function is an `extern \"C\"` function with no parameters known at compile time (g)",
+                    "the body of a naked function is one `unsafe` block with one assembly block in it, which binds nothing (g)",
+                ],
+            ),
+        ],
+    );
+}
+
+// rule: 4.6.25
+#[test]
+fn values_thrown_away() {
+    each(
+        "fn r(): i32?u8 { 1 } #[must_use] struct M {} fn m(): M { .{} }",
+        &[(
+            "fn f() { r(); m(); _ := r(); x := r(); r() catch 0; defer r(); r()!; }",
+            &[
+                "this throws away a `i32?u8`, which must be used; `_ := ...;` says that it is meant (r())",
+                "this throws away a `M`, which must be used; `_ := ...;` says that it is meant (m())",
+                "this throws away a `i32?u8`, which must be used; `_ := ...;` says that it is meant (r())",
+            ],
+        )],
+    );
+}
+
+// rule: 9.12.7, 9.12.19
+#[test]
+fn constants_in_patterns() {
+    each(
+        r#"
+            struct P { x: i32, y: f32 }
+            union U { a, b: u8 }
+            const NAME: &str = "x";
+            const HALF: f32 = 0.5;
+            const ORIGIN: P = .{ x: 0, y: 0.0 };
+            const TWO: U = .{ b: 2 };
+            const PAIR: struct { i32, bool } = .{ 1, true };
+            const LIST: [u8; 2] = [1, 2];
+            const SOME: ?i32 = 4;
+            const SUM: f32 = 1.0 + 2.0;
+            const REF: &[u8] = &LIST;
+        "#,
+        &[
+            (
+                "fn f(a: &str, b: f32, c: P, d: U, e: struct { i32, bool }, g: [u8; 2], h: ?i32) { match a { NAME => {}, _ => {} } match b { HALF => {}, _ => {} } match c { ORIGIN => {}, _ => {} } match d { TWO => {}, _ => {} } match e { PAIR => {}, _ => {} } match g { LIST => {}, _ => {} } match h { SOME => {}, _ => {} } match &c { ORIGIN => {}, _ => {} } }",
+                &[],
+            ),
+            (
+                "const I: P = J; const J: P = I; fn f(c: P) { match c { I => {}, _ => {} } }",
+                &[
+                    "the value of `I` cannot be written as a pattern (I)",
+                    "the value of `app::I` depends on itself (I)",
+                ],
+            ),
+            // They count toward covering every case.
+            (
+                "const T: bool = true; const N: ?bool = .none; fn f(x: ?bool) { match x { N => {}, T! => {}, false! => {} } match x { N => {}, T! => {} } }",
+                &["the `match` does not cover `false!` (x)"],
+            ),
+            (
+                "fn f(b: f32, r: &[u8]) { match b { SUM => {}, _ => {} } match r { REF => {}, _ => {} } }",
+                &[
+                    "`SUM` is not supported yet (SUM)",
+                    "the value of `REF` cannot be written as a pattern (REF)",
+                ],
+            ),
+        ],
+    );
+}
+
+// rule: 5.9.5, 5.9.6, 5.9.7, 5.9.9
+#[test]
+fn vectors() {
+    each(
+        "",
+        &[
+            (
+                "fn f(a: simd(f32, 4), b: simd(i32, 4), mut c: simd(u8, 2), m: simd(bool, 4)) { a + a * a; -a; b << b; ~b; b +% b; c +%= c; c += c; m & m; x: simd(i32, 4) = a as simd(i32, 4); y: simd(bool, 4) = a < a; }",
+                &[],
+            ),
+            (
+                "fn f(a: simd(f32, 4), b: simd(i32, 4), c: simd(u8, 4), d: simd(i32, 2)) { a * 2.0; b + d; b << d; -c; a +% a; b << 1; }",
+                &[
+                    "there is no `*` for `simd(f32, 4)` and `<float>` (a * 2.0)",
+                    "there is no `+` for `simd(i32, 4)` and `simd(i32, 2)` (b + d)",
+                    "there is no `<<` for `simd(i32, 4)` and `simd(i32, 2)` (b << d)",
+                    "there is no `-` for `simd(u8, 4)` (-c)",
+                    "there is no `+%` for `simd(f32, 4)` and `simd(f32, 4)` (a +% a)",
+                    "there is no `<<` for `simd(i32, 4)` and `<integer>` (b << 1)",
+                ],
+            ),
+        ],
+    );
+}
+
+// rule: 2.3.11, 10.14.7, 10.14.9
+#[test]
+fn c_strings_and_function_types() {
+    each(
+        "struct N { v: i32 } fn value(n: &N): &i32 { &n.v } fn apply(f: fn(x: &N): &'x i32, n: &N): &'n i32 { f(n) }",
+        &[
+            ("fn f(): &'static core::c::CStr { c\"main\" }", &[]),
+            ("fn f(n: &N): i32 { *apply(value, n) + *apply(|x| &x.v, n) }", &[]),
+            ("fn f(n: &N) { g := value; h: fn(x: &N): &'x i32 = g; *h(n) + 1; }", &[]),
+        ],
+    );
+}
+
+// rule: 9.6.3, 10.10.3, 10.14.11
+#[test]
+fn declared_functions() {
+    each(
+        "fn double(x: i32): i32 { x * 2 } fn half(x: i32): i32 { x / 2 } unsafe fn bad(x: i32): i32 { x }\n\
+         fn apply<F: type(fn(i32): i32)>(f: F, x: i32): i32 { f(x) }",
+        &[
+            (
+                "fn f(b: bool) { g: fn(i32): i32 = if b { double } else { half }; mut h: fn(i32): i32 = double; h = half; }",
+                &[],
+            ),
+            (
+                "fn f(b: bool) { g := if b { double } else { half }; mut h := double; h = half; }",
+                &[
+                    "expected `fn double`, and this is `fn half` ({ half })",
+                    "expected `fn double`, and this is `fn half` (half)",
+                ],
+            ),
+            (
+                "fn f(): ?fn(i32): i32 { apply(double, 1); fs: [fn(i32): i32; 2] = [double, half]; half }",
+                &[],
+            ),
+            (
+                "fn f() { apply(bad, 1); g := bad; g(1); h: fn(i64): i32 = double; k: unsafe fn(i32): i32 = bad; }",
+                &[
+                    "`fn bad` does not implement `Call(struct { i32 })` (apply(bad, 1))",
+                    "a call of an `unsafe` function needs an `unsafe` block (g(1))",
+                    "expected `fn(i64): i32`, and this is `fn(i32): i32` (double)",
+                ],
+            ),
+        ],
+    );
+}
+
+// rule: 11.3.3, 11.3.12, 11.3.17, 11.3.19
+#[test]
+fn format_strings() {
+    each(
+        "struct P { hp: i32, name: &'static str }",
+        &[
+            (
+                r#"fn f(p: &P, mut s: String): void?WriteError { try write(&mut s, @fmt("{p.name} has {(p.hp * 100) / 7:>5}% {p.hp:#x}")); write(&mut s, "x") }"#,
+                &[],
+            ),
+            (
+                r#"fn f(p: &P) { x := @fmt("{*p} {p.name:x} {p.hq}"); }"#,
+                &[
+                    "`P` does not implement `Format` ({*p})",
+                    "`&str` does not implement `Int` ({p.name:x})",
+                    "`P` has no field `hq` (hq)",
+                ],
             ),
         ],
     );
@@ -2430,8 +2891,11 @@ fn not_supported_yet() {
                 ],
             ),
             (
-                "fn f() { asm x86_64 { nop; } }",
-                &["`asm` is not supported yet (asm x86_64 { nop; })"],
+                "fn f<T: type(Reflect)>(x: T) { @destruct(x); @field(x, T); }",
+                &[
+                    "`@destruct(x)` is not supported yet (@destruct(x))",
+                    "`@field(x, T)` is not supported yet (@field(x, T))",
+                ],
             ),
         ],
     );

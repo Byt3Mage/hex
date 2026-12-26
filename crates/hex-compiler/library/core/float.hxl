@@ -1,0 +1,356 @@
+// Floats as text: the fewest digits that read back as the same value, or a given
+// number of them, rounded from the exact value, a tie going to the even digit.
+//
+// A float is a fraction of two whole numbers, which may have many digits. Each
+// digit of the text is what the one divided by the other gives, and the rest is
+// ten times as large for the next. That needs no tables and rounds only once.
+
+use package::fmt::ascii;
+
+/// What the bits of a float say.
+pub(package) struct Parts {
+    negative: bool,
+    /// The value is `number * 2^exponent`, unless it is infinite or a NaN.
+    number: u64,
+    exponent: i32,
+    /// Whether the float below is only half as far as the one above.
+    is_edge: bool,
+    is_finite: bool,
+}
+
+impl Parts {
+    /// Of a float that has `fraction` bits after its point, and `width` bits for
+    /// its exponent.
+    pub(package) fn of(bits: u64, fraction: i32, width: i32): Self {
+        one: u64 = 1;
+        low := bits & ((one << fraction) - 1);
+        largest := ((one << width) - 1) as i32;
+        written := ((bits >> fraction) as i32) & largest;
+        // The numbers next to 0 have no 1 before their point.
+        is_small := written == 0;
+        Parts {
+            negative: (bits >> (fraction + width)) != 0,
+            number: if is_small { low } else { low | (one << fraction) },
+            exponent: (if is_small { 1 } else { written }) - ((largest / 2) + fraction),
+            is_edge: (low == 0) and (written > 1),
+            is_finite: written != largest,
+        }
+    }
+}
+
+/// Shows a float as `spec` says.
+pub(package) fn show(x: Parts, out: &mut Formatter, spec: &FormatSpec): void?WriteError {
+    if not x.is_finite {
+        is_nan := x.number.count_ones() > 1;
+        text := if is_nan { "NaN" } else { "inf" };
+        // Zeros would not pad a word.
+        mut spec := *spec;
+        spec.zero = false;
+        return out.number(&spec, x.negative and not is_nan, "", 3, |out| out.write_str(text));
+    }
+    has_exponent := @tag(&spec.kind) == .exponent;
+    if places! := spec.precision {
+        exact := Exact::new(&x, places, has_exponent);
+        if has_exponent {
+            power := exact.point - 1;
+            len := length(1, places) + power_len(power);
+            return out.number(spec, x.negative, "", len, |out| {
+                try exact.write(1, places, out);
+                write_power(power, out)
+            });
+        }
+        return out.number(spec, x.negative, "", length(exact.point, places), |out| exact.write(exact.point, places, out));
+    }
+    mut room: [u8; 17] = [0 ** 17];
+    .{ count, point } := shortest(&x, &mut room);
+    digits := ascii(&room[..count]);
+    if has_exponent {
+        power := point - 1;
+        len := length(1, count - 1) + power_len(power);
+        return out.number(spec, x.negative, "", len, |out| {
+            try write_digits(digits, 1, out);
+            write_power(power, out)
+        });
+    }
+    places := if (count as i32) > point { ((count as i32) - point) as usize } else { 0 };
+    out.number(spec, x.negative, "", length(point, places), |out| write_digits(digits, point, out))
+}
+
+/// How many characters a number has whose point is after `point` digits, with
+/// `places` digits after it.
+fn length(point: i32, places: usize): usize {
+    whole: usize = if point > 0 { point as usize } else { 1 };
+    whole + (if places > 0 { places + 1 } else { 0 })
+}
+
+/// `digits`, with the point after the first `point` of them, and with the zeros
+/// that they need to reach it
+fn write_digits(digits: &str, point: i32, out: &mut Formatter): void?WriteError {
+    if point <= 0 {
+        try out.write_str("0.");
+        for _ in point..0 { try out.write_str("0"); }
+        return out.write_str(digits);
+    }
+    point := point as usize;
+    if digits.len() <= point {
+        try out.write_str(digits);
+        for _ in digits.len()..point { try out.write_str("0"); }
+        return .{ ok: {} };
+    }
+    try out.write_str(&digits[..point]);
+    try out.write_str(".");
+    out.write_str(&digits[point..])
+}
+
+/// `e` and the power of ten
+fn write_power(power: i32, out: &mut Formatter): void?WriteError {
+    try out.write_str("e");
+    power.fmt(out, &FormatSpec::default())
+}
+
+/// How many characters `write_power` writes. No power has four digits.
+fn power_len(power: i32): usize {
+    size := if power < 0 { -power } else { power };
+    digits: usize = if size < 10 { 1 } else if size < 100 { 2 } else { 3 };
+    (digits + 1) + (if power < 0 { 1 } else { 0 })
+}
+
+/// The power of ten that is at most `10 * number * 2^exponent`, and at least the
+/// number itself, or the one below that.
+fn power_above(number: u64, exponent: i32): i32 {
+    log2 := (exponent + 63) - (number.leading_zeros() as i32);
+    // The logarithm of 2 to the base 10 is 78913 / 2^18, near enough.
+    ((log2 * 78913) >> 18) + 1
+}
+
+/// Writes the fewest digits that no other float is nearer to, and gives how many
+/// they are and where the point is, as `0.123` has it after 0 digits.
+fn shortest(x: &Parts, room: &mut [u8; 17]): struct { usize, i32 } {
+    if x.number == 0 {
+        room[0] = 48;
+        return .{ 1, 1 };
+    }
+    // The value is `rest / scale`, and it may be off by `under / scale` or by
+    // `over / scale`: half the way to the next float on each side.
+    up := if x.exponent > 0 { x.exponent as u32 } else { 0 };
+    down := if x.exponent < 0 { (-x.exponent) as u32 } else { 0 };
+    edge: u32 = if x.is_edge { 1 } else { 0 };
+    mut rest := Large::shifted(x.number, (up + 1) + edge);
+    mut scale := Large::shifted(1, (down + 1) + edge);
+    mut under := Large::shifted(1, up);
+    mut over := Large::shifted(1, up + edge);
+    mut point := power_above(x.number, x.exponent);
+    if point > 0 {
+        scale.times_power(point as u32);
+    } else {
+        for part in [&mut rest, &mut under, &mut over].into_iter() { part.times_power((-point) as u32); }
+    }
+    // A value halfway between two floats reads as the one whose number is even.
+    even := (x.number & 1) == 0;
+    is_over := |rest: &Large, over: &Large, scale: &Large|: bool {
+        mut sum := *rest;
+        sum.add(over);
+        match sum.cmp(scale) {
+            .less => false,
+            .equal => even,
+            .greater => true,
+        }
+    };
+    if is_over(&rest, &over, &scale) {
+        point += 1;
+        scale.times(10);
+    }
+    mut count: usize = 0;
+    loop {
+        rest.times(10);
+        under.times(10);
+        over.times(10);
+        mut digit := rest.divide(&scale);
+        low := match rest.cmp(&under) {
+            .less => true,
+            .equal => even,
+            .greater => false,
+        };
+        high := is_over(&rest, &over, &scale);
+        if low or high {
+            // The digits are enough. The last one goes to the nearer side.
+            rest.times(2);
+            nearer := match rest.cmp(&scale) {
+                .less => false,
+                .equal => (digit & 1) == 1,
+                .greater => true,
+            };
+            if high and (not low or nearer) { digit += 1; }
+        }
+        room[count] = 48 + digit;
+        count += 1;
+        if low or high { return .{ count, point }; }
+    }
+}
+
+/// A number whose digits are still to be written: `rest / scale`, which is less
+/// than 1, times ten to the power of `point`.
+struct Exact { rest: Large, scale: Large, point: i32 }
+
+impl Copy for Exact {}
+
+impl Exact {
+    /// `x`, to be written with `places` digits after its point, or after its
+    /// first digit.
+    fn new(x: &Parts, places: usize, after_first: bool): Self {
+        if x.number == 0 { return Exact { rest: Large::shifted(0, 0), scale: Large::shifted(1, 0), point: 1 }; }
+        up := if x.exponent > 0 { x.exponent as u32 } else { 0 };
+        down := if x.exponent < 0 { (-x.exponent) as u32 } else { 0 };
+        mut rest := Large::shifted(x.number, up);
+        mut scale := Large::shifted(1, down);
+        mut point := power_above(x.number, x.exponent);
+        if point > 0 { scale.times_power(point as u32); } else { rest.times_power((-point) as u32); }
+        if rest.cmp(&scale) != .less {
+            point += 1;
+            scale.times(10);
+        }
+        // Rounding may give the next power of ten, as 9.99 becomes 10.0.
+        digits := (places as i64) + (if after_first { 1 } else { point as i64 });
+        if rounds_up(&rest, &scale, digits, false) {
+            return Exact { rest: Large::shifted(1, 0), scale: Large::shifted(10, 0), point: point + 1 };
+        }
+        Exact { rest, scale, point }
+    }
+
+    /// The digits, with the point after the first `point`, and `places` after it.
+    fn write(e: &Self, point: i32, places: usize, out: &mut Formatter): void?WriteError {
+        mut e := *e;
+        if point <= 0 { try out.write_str("0"); }
+        mut left := (point as i64) + (places as i64);
+        for _ in 0..point { try e.digit(&mut left, out); }
+        if places == 0 { return .{ ok: {} }; }
+        try out.write_str(".");
+        // The zeros between the point and the first digit
+        zeros: usize = if point < 0 { (-point) as usize } else { 0 };
+        for at in 0..places {
+            if at < zeros { try out.write_str("0"); } else { try e.digit(&mut left, out); }
+        }
+        .{ ok: {} }
+    }
+
+    /// The next digit, after which `left`, less this one, are to follow.
+    fn digit(e: &mut Self, left: &mut i64, out: &mut Formatter): void?WriteError {
+        *left -= 1;
+        e.rest.times(10);
+        mut digit := e.rest.divide(&e.scale);
+        if rounds_up(&e.rest, &e.scale, *left, (digit & 1) == 1) {
+            digit += 1;
+            e.rest = Large::shifted(0, 0);
+        }
+        out.write_str(ascii(&[48 + digit]))
+    }
+}
+
+/// Whether `rest / scale`, rounded to `digits` digits after its point, is 1.
+/// `odd` says that the digit before them is odd, which decides a tie.
+fn rounds_up(rest: &Large, scale: &Large, digits: i64, odd: bool): bool {
+    if digits < 0 { return false; }
+    // What it lacks to 1 must be at most half of the last digit.
+    mut gap := *scale;
+    gap.subtract(rest);
+    gap.times(2);
+    for _ in 0..digits {
+        if gap.cmp(scale) == .greater { return false; }
+        gap.times(10);
+    }
+    match gap.cmp(scale) {
+        .less => true,
+        .equal => odd or (digits > 0),
+        .greater => false,
+    }
+}
+
+/// A whole number of up to 1280 bits, the lowest first. No float needs more.
+struct Large { words: [u32; 40], len: usize }
+
+impl Copy for Large {}
+
+impl Large {
+    /// `number * 2^by`
+    fn shifted(number: u64, by: u32): Self {
+        mut words: [u32; 40] = [0 ** 40];
+        first := (by / 32) as usize;
+        low := (number & 0xFFFFFFFF) << (by % 32);
+        high := (number >> 32) << (by % 32);
+        words[first] = low as u32;
+        words[first + 1] = ((low >> 32) as u32) | (high as u32);
+        words[first + 2] = (high >> 32) as u32;
+        mut large := Large { words, len: first + 3 };
+        large.trim();
+        large
+    }
+
+    /// Leaves out the zeros at the top.
+    fn trim(a: &mut Self) {
+        while (a.len > 0) and (a.words[a.len - 1] == 0) { a.len -= 1; }
+    }
+
+    fn cmp(a: &Self, b: &Self): Ordering {
+        mut at := a.len;
+        if at != b.len { return at.cmp(&b.len); }
+        while at > 0 {
+            at -= 1;
+            if a.words[at] != b.words[at] { return a.words[at].cmp(&b.words[at]); }
+        }
+        .equal
+    }
+
+    fn times(a: &mut Self, by: u32) {
+        mut carry: u64 = 0;
+        for i in 0..a.len {
+            carry += (a.words[i] as u64) * (by as u64);
+            a.words[i] = carry as u32;
+            carry >>= 32;
+        }
+        if carry > 0 {
+            a.words[a.len] = carry as u32;
+            a.len += 1;
+        }
+    }
+
+    /// Times ten to the power of `power`
+    fn times_power(a: &mut Self, power: u32) {
+        for _ in 0..(power / 9) { a.times(1000000000); }
+        for _ in 0..(power % 9) { a.times(10); }
+    }
+
+    fn add(a: &mut Self, b: &Self) {
+        if a.len < b.len { a.len = b.len; }
+        mut carry: u64 = 0;
+        for i in 0..a.len {
+            carry += (a.words[i] as u64) + (b.words[i] as u64);
+            a.words[i] = carry as u32;
+            carry >>= 32;
+        }
+        if carry > 0 {
+            a.words[a.len] = 1;
+            a.len += 1;
+        }
+    }
+
+    /// `b` is at most `a`.
+    fn subtract(a: &mut Self, b: &Self) {
+        mut borrowed: u64 = 0;
+        for i in 0..a.len {
+            left := ((a.words[i] as u64) -% (b.words[i] as u64)) -% borrowed;
+            a.words[i] = left as u32;
+            borrowed = left >> 63;
+        }
+        a.trim();
+    }
+
+    /// `a / b`, which is a digit, leaving the rest in `a`
+    fn divide(a: &mut Self, b: &Self): u8 {
+        mut digit: u8 = 0;
+        while a.cmp(b) != .less {
+            a.subtract(b);
+            digit += 1;
+        }
+        digit
+    }
+}

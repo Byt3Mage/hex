@@ -1,6 +1,6 @@
 # Hexlang Language Definition
 
-Dec 5, 2026 · @Ireoluwa
+Dec 5, 2026
 
 ## 1. Introduction
 

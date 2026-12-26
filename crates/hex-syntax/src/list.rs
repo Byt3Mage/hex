@@ -9,6 +9,7 @@
 use std::{
     hash::{Hash, Hasher},
     marker::PhantomData,
+    ops::Range,
 };
 
 /// A run of `T`s in an arena: where it starts and how long it is. Lists
@@ -90,6 +91,13 @@ impl<T> List<T> {
     pub fn is_empty(self) -> bool {
         self.len == 0
     }
+
+    /// The indices of its elements in its arena.
+    #[inline]
+    pub fn range(self) -> Range<usize> {
+        let start = self.start as usize;
+        start..(start + self.len())
+    }
 }
 
 /// Runs of `T`s, appended and never removed except by `truncate`.
@@ -116,8 +124,12 @@ pub struct ArenaMark {
 impl<T: Copy> ListArena<T> {
     #[inline]
     pub fn get(&self, list: List<T>) -> &[T] {
-        let start = list.start as usize;
-        &self.items[start..(start + list.len())]
+        &self.items[list.range()]
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, list: List<T>) -> &mut [T] {
+        &mut self.items[list.range()]
     }
 
     /// A list holding `values`.

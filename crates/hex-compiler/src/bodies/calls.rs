@@ -1,5 +1,4 @@
-//! Calls: of functions by name, of methods, of values, and of builtins (spec
-//! 9.8, 7.7).
+//! Calls: of functions by name, of methods, and of values (spec 9.8).
 //!
 //! The arguments are checked from left to right against the types of the
 //! parameters, each as far as the ones before tell it, and an argument that
@@ -8,14 +7,15 @@
 //! still be converted from.
 
 use hex_syntax::{
-    ast::{ExprId, ExprKind, FieldName, Ident, Lit, UnOp},
+    ast::{ExprId, ExprKind, FieldName, Ident},
     list::List,
     span::Span,
 };
 
 use super::{
     BodyErrorKind, Checker, Want,
-    lookup::{Callee, DEREFS, Item, Shape},
+    lookup::{Callee, Item},
+    places::DEREFS,
     tree::{FnRef, Kind, Node},
 };
 use crate::{
@@ -23,17 +23,17 @@ use crate::{
     resolve::{DefId, DefKind, Res},
     types::{
         closures::{self, CallKind},
-        items::ParamKind,
+        items::{ConstKind, ParamKind},
         subst::Subst,
         traits,
-        ty::{Arg, Field, TraitRef, TyId, TyKind},
+        ty::{Arg, Field, TyId, TyKind},
         values,
     },
 };
 
 /// The arguments of a call.
 #[derive(Clone, Copy)]
-struct Args<'a> {
+pub struct Args<'a> {
     written: &'a [ExprId],
     /// What comes before them: the receiver of a method call.
     receiver: Option<Node>,
@@ -42,6 +42,18 @@ struct Args<'a> {
     /// Whether the receiver is the value in an optional, where lookup does not
     /// go on through `Deref` (spec 9.8.2).
     in_chain: bool,
+}
+
+impl Args<'_> {
+    /// Those written in the `(...)` alone.
+    pub fn of(written: &[ExprId]) -> Args<'_> {
+        Args {
+            written,
+            receiver: None,
+            inferred: None,
+            in_chain: false,
+        }
+    }
 }
 
 /// One argument, ready to be checked.
@@ -64,10 +76,8 @@ impl Checker<'_> {
         let parsed = self.parsed.clone();
         let ast = &parsed.ast;
         let args = Args {
-            written: ast.list(args),
-            receiver: None,
             inferred: inferred.map(|inferred| ast.list(inferred)),
-            in_chain: false,
+            ..Args::of(ast.list(args))
         };
         // `(parse<Test>)(x)` is a call of the function, and `(x.f)(y)` one of
         // the field.
@@ -77,6 +87,12 @@ impl Checker<'_> {
         }
         match ast[head].kind {
             ExprKind::Field { base, name: FieldName::Named(name) } if head == callee => {
+                if let Some(&Res::Def(def)) = self.res.names.get(&base)
+                    && (self.db.text(name.name) == "with")
+                    && self.db.has_attr(def, "thread_local")
+                {
+                    return self.with_local(def, args.written, span);
+                }
                 let receiver = self.expr(base, Want::Nothing);
                 self.method(callee, receiver, name, args, want, span)
             }
@@ -131,7 +147,10 @@ impl Checker<'_> {
     /// are known at compile time: what `inferred` writes, what is found
     /// later, and, among `args`, what the call gives in its `(...)`.
     fn instantiate(&mut self, callee: Callee, inferred: Option<&[ExprId]>, args: &[Given], span: Span) -> FnRef {
-        let Callee { def, outer, .. } = callee;
+        let Callee { def, outer, written: own_written, .. } = callee;
+        if let Some(ty) = own_written {
+            self.after.written.push((span, def, super::Written::Own(ty)));
+        }
         let generics = self.db.generics(def);
         let own = self.fresh_args(def);
         let mut all: Vec<Arg> = self.db.types.list(outer).to_vec();
@@ -161,6 +180,18 @@ impl Checker<'_> {
             for (&index, &expr) in explicit.iter().zip(written) {
                 let so_far = self.db.types.list_of(&all);
                 self.comptime_arg(FnRef { def, args: so_far }, index, expr, &mut all[start + index]);
+                let given = match generics.params[index].kind {
+                    ParamKind::Type(_) => Arg::Ty(self.lower(|lower| lower.ty(expr))),
+                    ParamKind::Origin { .. } if let ExprKind::Origin(origin) = self.parsed.ast[expr].kind => {
+                        Arg::Origin(self.lower(|lower| lower.origin(origin)))
+                    }
+                    _ => continue,
+                };
+                if self.db.types.has_origins(given) {
+                    self.after
+                        .written
+                        .push((span, def, super::Written::Arg(start + index, given)));
+                }
             }
         }
         for (index, param) in generics.params.iter().enumerate() {
@@ -171,8 +202,7 @@ impl Checker<'_> {
                     self.comptime_arg(FnRef { def, args: so_far }, index, expr, &mut all[start + index]);
                 }
                 Some(&Given::Ready(node)) => {
-                    let what = self.source(self.body[node].span);
-                    self.error(self.body[node].span, BodyErrorKind::NotYet { what });
+                    self.error(self.body[node].span, BodyErrorKind::SpreadComptime);
                 }
                 None => {}
             }
@@ -228,30 +258,19 @@ impl Checker<'_> {
             return;
         };
         let args = self.db.types.list_of(&outer[1..]);
-        // A trait object is called through its vtable, though it need not
-        // implement the whole trait (spec 8.3.5).
-        if let TyKind::Any { traits, .. } = self.kind(self_ty) {
-            let bounds = traits::elaborate(self.db, self.env, traits, self_ty);
-            let listed = bounds.into_iter().find(|bound| bound.def == parent);
-            if let Some(bound) = listed {
-                self.unify_args(args, bound.args);
-                if !traits::is_dynamic(self.db, of.def) {
-                    let kind = BodyErrorKind::NotDynamic {
-                        name: self.db.name_of(of.def),
-                        why: self.not_dynamic(of.def),
-                    };
-                    self.error(span, kind);
-                }
-                return;
+        if let Some(listed) = self.listed(self_ty, parent)
+            && self.unify_args(args, listed)
+        {
+            if !traits::is_dynamic(self.db, of.def) {
+                let kind = BodyErrorKind::NotDynamic {
+                    name: self.db.name_of(of.def),
+                    why: self.not_dynamic(of.def),
+                };
+                self.error(span, kind);
             }
+            return;
         }
-        let trait_ref = TraitRef {
-            def: parent,
-            args,
-            fixed: List::EMPTY,
-            notrap: false,
-        };
-        self.implements(self_ty, trait_ref, span);
+        self.implements(self_ty, parent, args, span);
         self.require(parent, args, subst, span);
     }
 
@@ -286,7 +305,7 @@ impl Checker<'_> {
         self.db.builtins.values().any(|&other| other == def)
     }
 
-    fn call_fn(&mut self, callee: Callee, args: Args, want: Want, span: Span) -> Node {
+    pub fn call_fn(&mut self, callee: Callee, args: Args, want: Want, span: Span) -> Node {
         let mut given: Vec<Given> = args.receiver.map(Given::Ready).into_iter().collect();
         if !self.spread(args.written, &mut given) {
             return self.failed_here(span);
@@ -319,7 +338,10 @@ impl Checker<'_> {
         for &param in &signature.params {
             params.push(self.put(&subst, param));
         }
-        if given.len() != total {
+        if signature.variadic && (given.len() < total) {
+            let kind = BodyErrorKind::TooFewArgs { least: total, found: given.len() };
+            self.error(span, kind);
+        } else if !signature.variadic && (given.len() != total) {
             let kind = BodyErrorKind::ArgCount { expected: total, found: given.len() };
             self.error(span, kind);
         }
@@ -327,21 +349,26 @@ impl Checker<'_> {
         for (index, given) in runtime.into_iter().enumerate() {
             let node = match params.get(index) {
                 Some(&param) => self.arg(given, param, hints.get(index).copied()),
-                None => match given {
-                    Given::Written(expr) => self.expr(expr, Want::Nothing),
-                    Given::Ready(node) => node,
-                },
+                None => {
+                    let node = match given {
+                        Given::Written(expr) => self.expr(expr, Want::Nothing),
+                        Given::Ready(node) => node,
+                    };
+                    if signature.variadic {
+                        self.after.variadic.push(node);
+                    }
+                    self.passed(node)
+                }
             };
             nodes.push(node);
         }
         self.select();
-        let foreign = signature.marks.abi.is_some_and(|abi| self.db.text(abi) == "C") && !self.db.has_default(def);
         let is_bitcast = self.db.name_of(def) == "bitcast" && self.is_builtin(def);
         let node = self.node(Kind::Call { callee: of, args: nodes }, ret, span);
         if !self.in_unsafe {
             if is_bitcast {
                 self.after.bitcasts.push(node);
-            } else if signature.marks.is_unsafe || foreign {
+            } else if signature.marks.is_unsafe {
                 self.error(
                     span,
                     BodyErrorKind::NeedsUnsafe { what: "a call of an `unsafe` function" },
@@ -457,17 +484,14 @@ impl Checker<'_> {
         if generics.params.iter().any(|param| param.position.is_some()) {
             return self.fail(span, BodyErrorKind::ComptimeFnValue);
         }
+        let signature = self.db.signature(def);
+        if signature.variadic {
+            return self.fail(span, BodyErrorKind::VariadicValue);
+        }
         let of = self.instantiate(callee, inferred, &[], span);
         let subst = self.db.member_subst(def, of.args);
         self.require_all(callee, of, &subst, span);
-        let signature = self.db.signature(def);
-        let mut params = Vec::with_capacity(signature.params.len());
-        for &param in &signature.params {
-            params.push(self.put(&subst, param));
-        }
-        let ret = self.put(&subst, signature.ret);
-        let params = self.db.types.list_of(&params);
-        let ty = self.intern(TyKind::Fn { marks: signature.marks, params, ret });
+        let ty = self.intern(TyKind::FnDef { def, args: of.args });
         self.node(Kind::Fn(of), ty, span)
     }
 
@@ -478,7 +502,12 @@ impl Checker<'_> {
     /// that implements a call trait.
     fn call_value(&mut self, callee: Node, args: Args, want: Want, span: Span) -> Node {
         let callee_span = self.body[callee].span;
-        let callee = self.peel(callee, callee_span);
+        let mut callee = self.peel(callee, callee_span);
+        // A `*own` is called as what it points at is (spec 10.14.4).
+        while let TyKind::Own(_) = self.kind_of(callee) {
+            let place = self.deref_of(callee);
+            callee = self.peel(place, callee_span);
+        }
         let ty = self.shallow(self.body[callee].ty);
         let kind = self.db.types.kind(ty);
         if let Some(inferred) = args.inferred {
@@ -490,20 +519,33 @@ impl Checker<'_> {
             self.error(span, kind);
         }
         match kind {
-            TyKind::Error(_) => {
-                for &arg in args.written {
-                    self.expr(arg, Want::Nothing);
+            TyKind::Error(_) => self.failed_call(args.written, ty, span),
+            TyKind::Fn { .. } | TyKind::FnDef { .. } => {
+                let (params, ret, needs_unsafe) = match kind {
+                    TyKind::FnDef { def, args } => {
+                        let (params, ret) = closures::declared(self.db, self.env, def, args);
+                        let is_unsafe = self.db.signature(def).marks.is_unsafe;
+                        (params, ret, is_unsafe.then_some("a call of an `unsafe` function"))
+                    }
+                    TyKind::Fn { marks, params, ret } if marks.abi.is_some() => {
+                        (params, ret, Some("a call of a value of an `extern` function type"))
+                    }
+                    TyKind::Fn { marks, params, ret } => {
+                        (params, ret, marks.is_unsafe.then_some("a call of an `unsafe` function"))
+                    }
+                    _ => unreachable!("it is a function"),
+                };
+                if !self.in_unsafe
+                    && let Some(what) = needs_unsafe
+                {
+                    self.error(span, BodyErrorKind::NeedsUnsafe { what });
                 }
-                self.node(Kind::Error, ty, span)
-            }
-            TyKind::Fn { marks, params, ret } => {
-                if marks.is_unsafe && !self.in_unsafe {
-                    self.error(
-                        span,
-                        BodyErrorKind::NeedsUnsafe { what: "a call of an `unsafe` function" },
-                    );
+                // Each call has origins of its own for the parameters.
+                let mut params = self.db.types.list(params).to_vec();
+                for param in &mut params {
+                    *param = self.db.types.erase(*param);
                 }
-                let params = self.db.types.list(params).to_vec();
+                let ret = self.db.types.erase(ret);
                 let args = self.value_args(&params, args, ret, want, span);
                 self.node(Kind::CallValue { callee, args }, ret, span)
             }
@@ -543,34 +585,52 @@ impl Checker<'_> {
     fn call_trait(&mut self, ty: TyId) -> Option<(CallKind, DefId)> {
         for kind in [CallKind::Call, CallKind::CallMut, CallKind::CallOnce] {
             let Some(def) = self.db.core_def(kind.trait_name()) else { continue };
-            if self.may_implement(ty, def) || self.lists(ty, def) {
+            if self.may_implement(ty, def) || self.listed(ty, def).is_some() {
                 return Some((kind, def));
             }
         }
         None
     }
 
-    /// Whether the trait object `ty` lists `def`, itself or through another.
-    fn lists(&mut self, ty: TyId, def: DefId) -> bool {
-        let TyKind::Any { traits, .. } = self.kind(ty) else { return false };
+    /// The arguments with which the trait object `ty` lists `def`, itself or
+    /// through another trait. It is called through its vtable then, though it
+    /// need not implement the whole trait (spec 8.3.5). `None` when it lists the
+    /// trait more than once, and what is asked must tell which.
+    fn listed(&mut self, ty: TyId, def: DefId) -> Option<List<Arg>> {
+        let TyKind::Any { traits, .. } = self.kind(ty) else { return None };
         let bounds = traits::elaborate(self.db, self.env, traits, ty);
-        bounds.into_iter().any(|bound| bound.def == def)
+        let mut all: Vec<List<Arg>> = Vec::new();
+        for bound in bounds.into_iter().filter(|bound| bound.def == def) {
+            let args = self.db.types.called(bound).args;
+            if !all.contains(&args) {
+                all.push(args);
+            }
+        }
+        match all[..] {
+            [args] => Some(args),
+            _ => None,
+        }
     }
 
     fn call_through_trait(&mut self, callee: Node, ty: TyId, args: Args, want: Want, span: Span) -> Node {
         let Some((kind, def)) = self.call_trait(ty) else {
-            let ty = self.show(ty);
-            return self.fail(self.body[callee].span, BodyErrorKind::NotCallable { ty });
+            let failed = match self.lost_bound(ty) {
+                Some(reported) => self.db.types.error(reported),
+                None => {
+                    let ty = self.show(ty);
+                    self.error_ty(self.body[callee].span, BodyErrorKind::NotCallable { ty })
+                }
+            };
+            return self.failed_call(args.written, failed, span);
         };
         let tuple = self.fresh();
         let trait_args = self.db.types.list_of(&[Arg::Ty(tuple)]);
-        let trait_ref = TraitRef {
-            def,
-            args: trait_args,
-            fixed: List::EMPTY,
-            notrap: false,
-        };
-        self.implements(ty, trait_ref, span);
+        match self.listed(ty, def) {
+            Some(args) => {
+                self.unify_args(trait_args, args);
+            }
+            None => self.implements(ty, def, trait_args, span),
+        }
         let ret = self.assoc(ty, def, trait_args, "Output");
         self.select();
         let nodes = match self.kind(tuple) {
@@ -593,7 +653,10 @@ impl Checker<'_> {
                 let tys: Vec<TyId> = nodes.iter().map(|&node| self.body[node].ty).collect();
                 let tys = self.db.types.list_of(&tys);
                 let own = traits::call_args(self.db, tys);
-                self.unify_args(trait_args, own);
+                if !self.unify_args(trait_args, own) {
+                    // What the trait takes is not a list of arguments.
+                    self.implements(ty, def, own, span);
+                }
                 self.select();
                 nodes
             }
@@ -603,6 +666,34 @@ impl Checker<'_> {
             self.after.changed.push((callee, false));
         }
         self.node(Kind::CallTrait { callee, kind: Some(kind), args: nodes }, ret, span)
+    }
+
+    /// `NAME.with(f)`, which calls `f` with a reference to the thread's own
+    /// `NAME` (spec 10.24.7).
+    fn with_local(&mut self, def: DefId, args: &[ExprId], span: Span) -> Node {
+        let &[f] = args else {
+            return self.fail(span, BodyErrorKind::ArgCount { expected: 1, found: args.len() });
+        };
+        let ConstKind::Value { ty, .. } = self.db.const_item(def).kind else {
+            return self.failed_here(span);
+        };
+        let ty = self.db.types.erase(ty);
+        let place = self.node(Kind::Static(def), ty, span);
+        let given = self.borrow(false, place);
+        let Ok(call_once) = self.core_trait("CallOnce") else { return self.failed_here(span) };
+        let params = self.db.types.list_of(&[self.body[given].ty]);
+        let trait_args = traits::call_args(self.db, params);
+        let of = self.fresh();
+        let given_at = self.span(f);
+        let at = std::mem::replace(&mut self.at, given_at);
+        self.implements(of, call_once, trait_args, self.at);
+        let ret = self.assoc(of, call_once, trait_args, "Output");
+        self.at = at;
+        let f = self.expr(f, Want::Hint(of));
+        let callee = self.coerce(f, of);
+        self.select();
+        let kind = Some(CallKind::CallOnce);
+        self.node(Kind::CallTrait { callee, kind, args: vec![given] }, ret, span)
     }
 
     // ---------------------------------------------------------------------
@@ -617,10 +708,7 @@ impl Checker<'_> {
         let first = self.peel(receiver, at);
         let ty = self.shallow(self.body[first].ty);
         if self.is_error(ty) {
-            for &arg in args.written {
-                self.expr(arg, Want::Nothing);
-            }
-            return self.node(Kind::Error, ty, span);
+            return self.failed_call(args.written, ty, span);
         }
         let mut place = first;
         self.hidden = false;
@@ -630,14 +718,9 @@ impl Checker<'_> {
                 Ok(found) => found.map(|found| self.callee_of(found, ty)),
                 Err(reported) => {
                     let ty = self.db.types.error(reported);
-                    return self.node(Kind::Error, ty, span);
+                    return self.failed_call(args.written, ty, span);
                 }
             };
-            let found = found.or_else(|| {
-                let def = *self.res.method_fns.get(&callee)?;
-                let accepts = self.accepts(def, ty);
-                accepts.then_some(Callee { def, outer: List::EMPTY, self_ty: None })
-            });
             if let Some(found) = found {
                 return self.call_method(found, place, args, want, span);
             }
@@ -646,37 +729,61 @@ impl Checker<'_> {
             {
                 return node;
             }
-            let target = match args.in_chain {
-                true => None,
-                false => self.deref_target(place),
+            let target = match (args.in_chain, self.db.types.kind(ty)) {
+                (true, kind) if !matches!(kind, TyKind::Own(_)) => None,
+                _ => self.target(place),
             };
             match target {
                 Some(target) => {
                     let known = self.known(self.body[target].ty, at);
                     if self.is_error(known) {
-                        return self.node(Kind::Error, known, span);
+                        return self.failed_call(args.written, known, span);
                     }
                     place = self.peel(target, at);
                 }
                 None => break,
             }
         }
-        for &arg in args.written {
-            self.expr(arg, Want::Nothing);
-        }
-        // A bound that is not found may be the one that has it.
-        if matches!(self.db.types.kind(ty), TyKind::Param(_))
-            && let Some(reported) = Reported::earlier(&self.res.diagnostics)
-        {
+        if let Some(reported) = self.lost_bound(ty) {
             let ty = self.db.types.error(reported);
-            return self.node(Kind::Error, ty, span);
+            return self.failed_call(args.written, ty, span);
         }
-        let (ty, text) = (self.show(ty), self.db.text(name.name).to_string());
-        let kind = match self.hidden {
-            true => BodyErrorKind::PrivateMethod { name: text },
-            false => BodyErrorKind::NoMethod { ty, name: text },
+        let text = self.db.text(name.name).to_string();
+        let kind = if self.hidden {
+            BodyErrorKind::PrivateMethod { name: text }
+        } else {
+            let free = self.res.method_fns.get(&callee).copied();
+            let hint = if self.part(ty, Field::Named(name.name)).is_some() {
+                format!("; the field is called as `(x.{text})(...)`")
+            } else if free.is_some_and(|def| self.accepts(def, ty)) {
+                format!("; the function `{text}` takes it as an argument, as in `{text}(x)`")
+            } else {
+                String::new()
+            };
+            BodyErrorKind::NoMethod { ty: self.show(ty), name: text, hint }
         };
-        self.fail(name.span, kind)
+        let failed = self.error_ty(name.span, kind);
+        self.failed_call(args.written, failed, span)
+    }
+
+    /// A call of something with the error `ty`. Its arguments are checked for
+    /// mistakes of their own.
+    fn failed_call(&mut self, args: &[ExprId], ty: TyId, span: Span) -> Node {
+        for &arg in args {
+            if !matches!(self.parsed.ast[arg].kind, ExprKind::Spread(_)) {
+                self.expr(arg, Want::Hint(ty));
+            }
+        }
+        self.node(Kind::Error, ty, span)
+    }
+
+    /// The error that may be why `ty` lacks something: a parameter with a bound
+    /// that is not found.
+    fn lost_bound(&self, ty: TyId) -> Option<Reported> {
+        match self.kind(ty) {
+            TyKind::Param(_) => Reported::earlier(&self.res.diagnostics),
+            _ => None,
+        }
     }
 
     /// A call of `callee` on `place`, which is borrowed as many times as its
@@ -690,13 +797,21 @@ impl Checker<'_> {
             .copied()
             .filter(|_| !generics.params.iter().any(|param| param.position == Some(0)));
         let Some(first) = takes else {
-            let found = args.written.len() + 1;
-            return self.fail(span, BodyErrorKind::ArgCount { expected: 0, found });
+            return self.fail(span, BodyErrorKind::NoReceiver { name: self.db.name_of(callee.def) });
         };
         let mut layers = Vec::new();
         let mut ty = first;
         while let TyKind::Ref { mutable, to, .. } = self.db.types.kind(ty) {
             layers.push(mutable);
+            ty = to;
+        }
+        let mut place = place;
+        while let TyKind::Own(to) = self.db.types.kind(ty)
+            && let Kind::Deref(node) = self.body[place].kind
+            && let TyKind::Own(_) = self.kind_of(node)
+        {
+            // It takes the `*own` that the place was reached through.
+            place = node;
             ty = to;
         }
         let mut receiver = place;
@@ -722,7 +837,7 @@ impl Checker<'_> {
                 let to = self.lower(|lower| lower.value_ty(to));
                 let to = self.db.types.erase(to);
                 let to = self.reference(mutable, to);
-                let ty = self.intern(TyKind::Optional(to));
+                let ty = self.optional(to);
                 let object = self.borrow(mutable, place);
                 Some(self.node(Kind::ObjectCast(object), ty, span))
             }
@@ -751,11 +866,12 @@ impl Checker<'_> {
         let at = self.span(base);
         let base = self.expr(base, Want::Nothing);
         let base = self.peel(base, at);
-        let inner = match self.kind_of(base) {
-            TyKind::Optional(inner) => inner,
-            TyKind::Error(_) => return self.node(Kind::Error, self.body[base].ty, span),
+        let ty = self.body[base].ty;
+        let inner = match self.outcome(ty) {
+            Some(outcome) if outcome.error.is_none() => outcome.value,
+            _ if self.is_error(ty) => return self.node(Kind::Error, ty, span),
             _ => {
-                let ty = self.show(self.body[base].ty);
+                let ty = self.show(ty);
                 return self.fail(at, BodyErrorKind::NotOptional { ty });
             }
         };
@@ -771,10 +887,9 @@ impl Checker<'_> {
             (Some((callee, inferred, args)), FieldName::Named(name)) => {
                 let parsed = self.parsed.clone();
                 let args = Args {
-                    written: parsed.ast.list(args),
-                    receiver: None,
                     inferred: inferred.map(|inferred| parsed.ast.list(inferred)),
                     in_chain: true,
+                    ..Args::of(parsed.ast.list(args))
                 };
                 self.method(callee, value, name, args, want.hint(), span)
             }
@@ -784,155 +899,7 @@ impl Checker<'_> {
         if self.is_error(ty) {
             return self.node(Kind::Error, ty, span);
         }
-        let ty = self.intern(TyKind::Optional(ty));
+        let ty = self.optional(ty);
         self.node(Kind::OptChain { base, body }, ty, span)
-    }
-
-    // ---------------------------------------------------------------------
-    // Builtins
-
-    /// `@name(args)`
-    pub fn builtin(&mut self, expr: ExprId, args: List<ExprId>, want: Want, span: Span) -> Node {
-        let Some(&Res::Def(def)) = self.res.names.get(&expr) else {
-            return self.failed_earlier(expr);
-        };
-        let parsed = self.parsed.clone();
-        let args = parsed.ast.list(args);
-        let name = self.db.name_of(def);
-        let count = |this: &mut Self, expected: usize| {
-            let kind = BodyErrorKind::ArgCount { expected, found: args.len() };
-            this.fail(span, kind)
-        };
-        match name.as_str() {
-            "raw" | "raw_mut" => {
-                let &[place] = args else { return count(self, 1) };
-                let mutable = name == "raw_mut";
-                let place = self.expr(place, Want::Nothing);
-                if !self.body.is_place(place) {
-                    return self.fail(self.body[place].span, BodyErrorKind::NotAPlace);
-                }
-                self.borrowed(place, mutable, span);
-                let to = self.body[place].ty;
-                let ty = self.intern(TyKind::Raw { mutable, to });
-                self.node(Kind::RawBorrow { mutable, place }, ty, span)
-            }
-            "tag" | "tagname" => {
-                let &[value] = args else { return count(self, 1) };
-                let at = self.span(value);
-                let value = self.expr(value, Want::Nothing);
-                let value = self.peel(value, at);
-                let ty = self.shallow(self.body[value].ty);
-                if self.is_error(ty) {
-                    return self.node(Kind::Error, ty, span);
-                }
-                let Some(parts) = self.parts(ty).filter(|parts| parts.shape == Shape::Union) else {
-                    let kind = BodyErrorKind::NoTag { name: name.clone(), ty: self.show(ty) };
-                    return self.fail(at, kind);
-                };
-                let ty = match name.as_str() {
-                    // The anonymous union of the same variants, each `void`.
-                    "tag" => {
-                        let void = self.void();
-                        let variants: Vec<(Field, TyId)> = parts.fields.iter().map(|part| (part.name, void)).collect();
-                        let fields = self.db.types.list_of(&variants);
-                        self.intern(TyKind::Record { union: true, fields })
-                    }
-                    _ => {
-                        let text = self.intern(TyKind::Str);
-                        self.reference(false, text)
-                    }
-                };
-                self.node(Kind::Special { def, args: vec![value] }, ty, span)
-            }
-            "field" | "typeof" | "offsetof" | "tagoffset" | "decl" | "error" | "typeinfo" | "decls" | "reify"
-            | "construct" => {
-                let what = self.source(span);
-                self.fail(span, BodyErrorKind::NotYet { what })
-            }
-            _ => {
-                let callee = Callee { def, outer: List::EMPTY, self_ty: None };
-                let args = Args {
-                    written: args,
-                    receiver: None,
-                    inferred: None,
-                    in_chain: false,
-                };
-                self.call_fn(callee, args, want, span)
-            }
-        }
-    }
-
-    /// `&place` or `&mut place`. A payload of a union is borrowed where it is,
-    /// and so is the field in `opt?.field` (spec 9.7.3, 9.10.7).
-    pub fn borrow_written(&mut self, place: Node, mutable: bool, span: Span) -> Node {
-        match self.body[place].kind {
-            Kind::Payload { base, variant } => {
-                if mutable {
-                    self.make_mutable(base, span);
-                    self.after.changed.push((base, false));
-                }
-                let TyKind::Optional(payload) = self.kind_of(place) else { return place };
-                let to = self.reference(mutable, payload);
-                let ty = self.intern(TyKind::Optional(to));
-                self.node(Kind::PayloadRef { mutable, base, variant }, ty, span)
-            }
-            Kind::OptChain { base, body }
-                if matches!(self.body[body].kind, Kind::Field { .. } | Kind::Payload { .. }) =>
-            {
-                let body = self.borrow_written(body, mutable, span);
-                let ty = self.intern(TyKind::Optional(self.body[body].ty));
-                self.node(Kind::OptChain { base, body }, ty, span)
-            }
-            _ => {
-                self.borrowed(place, mutable, span);
-                let ty = self.reference(mutable, self.body[place].ty);
-                self.node(Kind::Borrow { mutable, place }, ty, span)
-            }
-        }
-    }
-
-    /// Why nothing is assigned to `node`, which is not a place.
-    pub fn not_assigned(&mut self, node: Node, at: Span) -> BodyErrorKind {
-        let Kind::Payload { base, variant } = self.body[node].kind else { return BodyErrorKind::NotAPlace };
-        let name = match self.parts(self.body[base].ty) {
-            Some(parts) => self.db.show_field(parts.fields[variant as usize].name),
-            None => return BodyErrorKind::NotAPlace,
-        };
-        BodyErrorKind::AssignVariant { name, place: self.source(at) }
-    }
-
-    /// `place` is borrowed, `&mut` when `mutable`.
-    pub fn borrowed(&mut self, place: Node, mutable: bool, span: Span) {
-        let part = match self.body[place].kind {
-            Kind::Index { base, .. } if matches!(self.kind_of(base), TyKind::Simd(..)) => Some("a lane of a vector"),
-            Kind::Field { base, .. } => {
-                let ty = self.body[base].ty;
-                let packed = self.parts(ty).is_some_and(|parts| parts.shape == Shape::Packed);
-                packed.then_some("a field of a packed struct")
-            }
-            _ => None,
-        };
-        if let Some(what) = part {
-            self.error(span, BodyErrorKind::PartBorrow { what });
-        }
-        if mutable {
-            self.make_mutable(place, span);
-            self.after.changed.push((place, false));
-        }
-    }
-
-    /// Whether `expr` is a number that is written, or `-` on one.
-    pub fn written_number(&self, expr: ExprId) -> bool {
-        let ast = &self.parsed.ast;
-        let is_number = |expr: ExprId| {
-            matches!(
-                ast[expr].kind,
-                ExprKind::Lit(Lit::Int(_) | Lit::Float(_)) | ExprKind::Suffixed { .. }
-            )
-        };
-        match ast[expr].kind {
-            ExprKind::Unary { op: UnOp::Neg, operand } => is_number(operand),
-            _ => is_number(expr),
-        }
     }
 }

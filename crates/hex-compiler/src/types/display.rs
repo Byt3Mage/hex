@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     db::Db,
-    resolve::{Def, DefId},
+    resolve::{Def, DefId, DefKind},
 };
 
 /// Where a message stops writing a type out.
@@ -41,6 +41,21 @@ impl Db {
         }
     }
 
+    /// The name of the field or variant `index` of `ty`; its index when it has
+    /// none, as a capture of a closure.
+    pub fn show_part(&self, ty: TyId, index: u32) -> String {
+        let at = index as usize;
+        let name = match self.types.kind(ty) {
+            TyKind::Named { def, .. } => {
+                let fields = self.fields.done(def);
+                fields.and_then(|fields| fields.fields.get(at)).map(|field| field.name)
+            }
+            TyKind::Record { fields, .. } => self.types.list(fields).get(at).map(|&(name, _)| name),
+            _ => None,
+        };
+        self.show_field(name.unwrap_or(Field::Index(index)))
+    }
+
     pub fn name_of(&self, def: DefId) -> String {
         self.def(def)
             .name
@@ -54,6 +69,39 @@ impl Db {
             Some(parent) => format!("{}::{}", self.path(parent), self.name_of(def)),
             None => self.name_of(def),
         }
+    }
+
+    /// The function or constant `def` with `args`, in the order of
+    /// `member_args`: `demo::max(i32)`, `<String as Eq>::eq`, or
+    /// `<impl List(T)>::push(i32)`.
+    pub fn show_member(&self, def: DefId, args: List<Arg>) -> String {
+        let mut out = String::new();
+        let args = self.types.list(args);
+        let Some(parent) = self.impl_or_trait(def) else {
+            out.push_str(&self.path(def));
+            self.write_args(&mut out, args);
+            return out;
+        };
+        let mut own = args;
+        out.push('<');
+        if let (DefKind::Trait, Some((&of, rest))) = (self.def(parent).kind, args.split_first()) {
+            let count = self.generics.done(parent).map_or(0, |generics| generics.params.len());
+            let (of_trait, rest) = rest.split_at(count.min(rest.len()));
+            own = rest;
+            self.write_arg(&mut out, of);
+            write_to(&mut out, format_args!(" as {}", self.name_of(parent)));
+            self.write_args(&mut out, of_trait);
+        } else if let Some(header) = self.impl_headers.done(parent) {
+            out.push_str("impl ");
+            if let Some(trait_ref) = header.trait_ref {
+                self.write_trait(&mut out, trait_ref);
+                out.push_str(" for ");
+            }
+            self.write_ty(&mut out, header.self_ty);
+        }
+        write_to(&mut out, format_args!(">::{}", self.name_of(def)));
+        self.write_args(&mut out, own);
+        out
     }
 
     fn write_ty(&self, out: &mut String, ty: TyId) {
@@ -83,15 +131,15 @@ impl Db {
                     out.push_str(&origin);
                     out.push(' ');
                 }
-                self.write_ty(out, to);
+                self.write_pointee(out, to);
             }
             TyKind::Raw { mutable, to } => {
                 out.push_str(if mutable { "*mut " } else { "*" });
-                self.write_ty(out, to);
+                self.write_pointee(out, to);
             }
-            TyKind::Optional(of) => {
-                out.push('?');
-                self.write_ty(out, of);
+            TyKind::Own(to) => {
+                out.push_str("*own ");
+                self.write_pointee(out, to);
             }
             TyKind::Slice(of) => {
                 out.push('[');
@@ -120,17 +168,21 @@ impl Db {
                 self.write_ty(out, ret);
             }
             TyKind::Named { def, args } | TyKind::Call { def, args } => {
-                out.push_str(&self.name_of(def));
-                self.write_args(out, args);
-            }
-            TyKind::View { of, fields } => {
-                self.write_ty(out, of);
-                out.push_str("::{");
-                self.write_all(out, self.types.list(fields), |out, &path| {
-                    let names = self.types.list(path).iter().map(|&name| self.show_field(name));
-                    out.push_str(&names.collect::<Vec<_>>().join("."));
-                });
-                out.push('}');
+                match (self.core_name(def), self.types.list(args)) {
+                    (Some("Option"), &[Arg::Ty(some)]) => {
+                        out.push('?');
+                        self.write_operand(out, some);
+                    }
+                    (Some("Result"), &[Arg::Ty(ok), Arg::Ty(err)]) => {
+                        self.write_operand(out, ok);
+                        out.push('?');
+                        self.write_operand(out, err);
+                    }
+                    _ => {
+                        out.push_str(&self.name_of(def));
+                        self.write_args(out, self.types.list(args));
+                    }
+                }
             }
             TyKind::Record { union, fields } => {
                 out.push_str(if union { "union { " } else { "struct { " });
@@ -147,29 +199,30 @@ impl Db {
                 out.push_str(" }");
             }
             TyKind::Any { traits, origin } => {
-                let origin = self.show_origin(origin).filter(|origin| origin != "'static");
+                let origin = self.show_origin(origin);
                 out.push_str("any");
                 if !traits.is_empty() || origin.is_some() {
                     self.write_bounds(out, traits, origin.into_iter().collect());
                 }
             }
-            TyKind::Type(bounds) => {
-                out.push_str("type");
-                if !bounds.traits.is_empty() {
-                    self.write_bounds(out, bounds.traits, Vec::new());
-                }
-            }
+            TyKind::Type(bounds) => out.push_str(&self.show_bounds(bounds)),
             TyKind::Param(param) => out.push_str(&self.param_name(param)),
             TyKind::Assoc { of, item, args, .. } => {
                 self.write_ty(out, of);
                 out.push_str("::");
                 out.push_str(&self.name_of(item));
-                self.write_args(out, args);
+                self.write_args(out, self.types.list(args));
             }
             TyKind::Opaque { def, .. } => {
                 write_to(out, format_args!("some(...) from {}", self.name_of(def)));
             }
             TyKind::Closure { .. } => out.push_str("<closure>"),
+            TyKind::FnDef { def, args } => {
+                out.push_str("fn ");
+                out.push_str(&self.name_of(def));
+                self.write_args(out, self.types.list(args));
+            }
+            TyKind::Carried(_) => {}
             TyKind::Var { class, .. } => out.push_str(match class {
                 VarClass::Any => "_",
                 VarClass::Int => "<integer>",
@@ -179,12 +232,36 @@ impl Db {
         }
     }
 
+    /// `ty` beside a `?`, in parentheses when the `?` would be read as part of
+    /// it.
+    fn write_operand(&self, out: &mut String, ty: TyId) {
+        let joins = matches!(self.types.kind(ty), TyKind::Fn { .. });
+        self.write_grouped(out, ty, joins || self.is_result(ty));
+    }
+
+    /// What a pointer is to, in parentheses when it is a `T?E`, whose `?` would
+    /// take the pointer as its `T`.
+    fn write_pointee(&self, out: &mut String, ty: TyId) {
+        self.write_grouped(out, ty, self.is_result(ty));
+    }
+
+    fn is_result(&self, ty: TyId) -> bool {
+        matches!(self.types.kind(ty), TyKind::Named { def, .. } if self.core_name(def) == Some("Result"))
+    }
+
+    fn write_grouped(&self, out: &mut String, ty: TyId, grouped: bool) {
+        if grouped {
+            out.push('(');
+        }
+        self.write_ty(out, ty);
+        if grouped {
+            out.push(')');
+        }
+    }
+
     fn write_marks(&self, out: &mut String, marks: FnMarks) {
         if marks.is_unsafe {
             out.push_str("unsafe ");
-        }
-        if marks.notrap {
-            out.push_str("notrap ");
         }
         if let Some(abi) = marks.abi {
             write_to(out, format_args!("extern \"{}\" ", self.text(abi)));
@@ -209,12 +286,12 @@ impl Db {
     }
 
     /// `(args)`, without the origins that are not written. Nothing for none.
-    fn write_args(&self, out: &mut String, args: List<Arg>) {
+    fn write_args(&self, out: &mut String, args: &[Arg]) {
         let shown = |arg: &&Arg| match arg {
             Arg::Origin(origin) => self.show_origin(*origin).is_some(),
             _ => true,
         };
-        let args: Vec<Arg> = self.types.list(args).iter().filter(shown).copied().collect();
+        let args: Vec<Arg> = args.iter().filter(shown).copied().collect();
         if args.is_empty() {
             return;
         }
@@ -224,9 +301,6 @@ impl Db {
     }
 
     fn write_trait(&self, out: &mut String, trait_ref: TraitRef) {
-        if trait_ref.notrap {
-            out.push_str("notrap ");
-        }
         out.push_str(&self.name_of(trait_ref.def));
         let mut parts: Vec<String> = Vec::new();
         for &arg in self.types.list(trait_ref.args) {
@@ -258,9 +332,6 @@ impl Db {
     /// `type(...)` as a declaration writes it.
     pub fn show_bounds(&self, bounds: Bounds) -> String {
         let mut more = Vec::new();
-        if bounds.linear {
-            more.push("?Discard".to_string());
-        }
         if !bounds.outlives.is_empty() {
             more.extend(self.show_origin(bounds.outlives));
         }
@@ -279,7 +350,9 @@ impl Db {
             parts.push(match part {
                 OriginPart::Static => "'static".to_string(),
                 OriginPart::Generic(param) => self.param_name(param),
-                OriginPart::Erased | OriginPart::Fresh { .. } | OriginPart::Place { .. } => return None,
+                OriginPart::Erased | OriginPart::Fresh { .. } | OriginPart::Place { .. } | OriginPart::Region(_) => {
+                    return None;
+                }
             });
         }
         match &parts[..] {

@@ -20,6 +20,9 @@ pub enum TypeErrorKind {
     #[error("`{ty}` cannot be looked at for `{name}` here, since the header of an impl decides which impls there are")]
     AssocInHeader { ty: String, name: String },
 
+    #[error("`{ty}` and `{other}` have the same type id; rename one of them")]
+    SameId { ty: String, other: String },
+
     // Arguments.
     #[error("`{name}` takes {expected} arguments, and {found} are given")]
     ArgCount {
@@ -66,10 +69,6 @@ pub enum TypeErrorKind {
     Unsized { ty: String },
     #[error("`{ty}` holds `{part}` by value, which has no fixed size")]
     HoldsUnsized { ty: String, part: String },
-    #[error("a view of some fields can only be behind a reference")]
-    ViewByValue,
-    #[error("a view shows fields of a struct, and `{ty}` is not one")]
-    ViewOfNoStruct { ty: String },
     #[error("`{ty}` has no field `{name}`")]
     NoField { name: String, ty: String },
     #[error("the field `{name}` is not visible everywhere this declaration is")]
@@ -98,12 +97,23 @@ pub enum TypeErrorKind {
     AlignNotAPower { align: String },
     #[error("`{ty}` is aligned to {natural} bytes by what it holds, which `align({align})` cannot lower")]
     AlignTooSmall { ty: String, align: u64, natural: u64 },
-    #[error("a packed struct is `Copy`, so it cannot be `linear`")]
-    PackedLinear,
     #[error("`{name}` holds itself by value, so it has no finite size: {path}")]
     InfiniteSize { name: String, path: String },
     #[error("`some(...)` is only allowed in the result of a function that has a body")]
     OpaqueHere,
+
+    #[error("`core` has no `{name}`")]
+    NotInCore { name: String },
+
+    // The boundary to other languages.
+    #[error("`*own {ty}` cannot be dropped, since only foreign code knows what a `{ty}` is")]
+    OwnedForeign { ty: String },
+    #[error("`{abi}` is not a calling convention: there is only `C`")]
+    UnknownAbi { abi: String },
+    #[error("`{ty}` cannot cross to foreign code")]
+    NotFfiSafe { ty: String },
+    #[error("a function of an `extern` block has no parameters known at compile time but origins")]
+    GenericForeign,
 
     // Origins.
     #[error("this needs an origin, as in `&'a T`")]
@@ -112,18 +122,32 @@ pub enum TypeErrorKind {
     OriginNotElided { carriers: usize },
     #[error("the type of this parameter depends on its own origin")]
     OriginCycle,
-    #[error("`{name}` borrows from nothing, so it names no origin")]
+    #[error("`{name}` names no origin, since that parameter borrows from nothing")]
     NoOriginIn { name: String },
-    #[error("`{name}` is not a reference, so `*{name}` is not a place")]
+    #[error("`{name}` is not a reference, so it borrows from no field")]
     NotAReference { name: String },
+    #[error("`{name}` is not named after a parameter, so it has no fields")]
+    OriginPath { name: String },
+
+    // Field lists.
+    #[error("a field list is only for a reference to a declared struct, and this is a `{ty}`")]
+    FieldListOf { ty: String },
+    #[error("a method of a trait, or of an impl of one, takes no field lists")]
+    FieldListInTrait,
 
     // Bounds and constraints.
     #[error("`{what}` is not a trait")]
     NotATrait { what: String },
     #[error("`{what}` is not a constraint such as `type(Copy)`")]
     NotAConstraint { what: String },
-    #[error("`?Discard` and origins are only allowed in the bound of a declaration")]
-    DeclaredBoundOnly,
+    #[error("a function type stands for a call trait here, whose calls are safe, so it takes no `unsafe` or `extern`")]
+    QualifiedCallTrait,
+    #[error("`{name}` is fixed as `{first}` and as `{second}`")]
+    FixedTwice {
+        name: String,
+        first: String,
+        second: String,
+    },
     #[error("an argument goes before the constants a trait reference fixes")]
     PositionalAfterFixed,
     #[error("`{trait_name}` has no constant `{name}`")]
@@ -136,24 +160,22 @@ pub enum TypeErrorKind {
     ValueBound { ty: String, bound: String, name: String },
     #[error("a static is shared by every thread, and `{ty}` is not `Sync`")]
     StaticNotSync { ty: String },
-    #[error("a constant cannot have the linear type `{ty}`")]
-    LinearConst { ty: String },
-
-    // Kinds of type.
-    #[error("`{name}` holds `{ty}`, which cannot be discarded; implement `Drop` for `{name}` or declare it `linear`")]
-    NotDiscarded { name: String, ty: String },
 
     // Impls.
     #[error("an impl is for a type constructor applied to different parameters of the impl, and `{ty}` is not that")]
     ImplHead { ty: String },
     #[error("an impl holds for every origin, so its header cannot name `'static` or a place")]
     ImplOrigin,
-    #[error("the `where` of an impl cannot mention origins")]
-    ImplWhereOrigin,
-    #[error("nothing gives `{name}` a value: it must be a parameter of the type, or a whole argument of the trait")]
+    #[error(
+        "nothing gives `{name}` a value: it must be in the type or in the arguments of the trait, other than where it is only computed with"
+    )]
     UnusedImplParam { name: String },
-    #[error("this impl must be in the package that declares `{trait_name}` or the type")]
-    Orphan { trait_name: String },
+    #[error(
+        "`{user}` depends on this package, so this impl must be in the package that declares `{trait_name}`, the type, or a type given to the trait that holds every parameter of the impl"
+    )]
+    Orphan { trait_name: String, user: String },
+    #[error("only the package that declares a type implements `{trait_name}` for it")]
+    NotTheOwner { trait_name: String },
     #[error("functions can only be added to a type in the package that declares it")]
     InherentOrphan,
     #[error("only the compiler implements `{trait_name}`")]
@@ -188,12 +210,10 @@ pub enum TypeErrorKind {
         trait_name: String,
         how: String,
     },
-    #[error("`{trait_name}` has no `derive` block, so it is implemented by an `impl`")]
-    NoDerive { trait_name: String },
-    #[error("a trait with parameters cannot be derived, since `#[derive]` gives no arguments")]
-    DeriveOfParams,
-    #[error("an unsafe trait cannot be derived: an impl of it is a promise, written `unsafe impl`")]
-    DeriveOfUnsafe,
+    #[error(
+        "`{ty}` cannot be `Bits`: every pattern of its bytes must be a value, for all the arguments the impl allows, with no padding and no `Drop`"
+    )]
+    NotBits { ty: String },
     #[error("`{ty}` cannot be `Copy`: {why}")]
     NotCopy { ty: String, why: String },
     #[error("`Drop` cannot be implemented here: {why}")]

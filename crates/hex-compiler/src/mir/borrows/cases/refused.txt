@@ -1,0 +1,60 @@
+### cannot name `'static`
+trait Keep(T: type) { fn keep(x: &Self, v: T); }
+struct S {}
+impl Keep(&'static i32) for S { fn keep(x: &Self, v: &'static i32) {} }
+fn g<T, K: type(Keep(T))>(k: &K, v: T) { k.keep(v) }
+fn f(k: &S, v: &i32) { g(k, v) }
+### `U` does not implement `Send`
+fn need<T: type(Send)>(x: T) {} fn f<U>(x: U) { need(x) }
+### `I::Item` does not implement `Send`
+fn need<T: type(Send)>(x: T) {} fn f<I: type(Iterator)>(x: I::Item) { need(x) }
+### does not implement `Send`
+fn need<T: type(Send)>(x: T) {} fn mk(): some(Debug) { 1 } fn f() { need(mk()) }
+### does not implement `Send`
+fn need<T: type(Send)>(x: T) {} fn f(x: *own any(Debug)) { need(x) }
+### `*i32` does not implement `Send`
+fn need<T: type(Send)>(x: T) {} fn f(x: *i32) { need(x) }
+### `<closure>` does not implement `Send`
+fn need<T: type(Send)>(x: T) {} fn f(x: *i32) { need(move || { x; }) }
+### `S` does not implement `Send`
+struct S { x: *i32 } fn need<T: type(Send)>(x: T) {} fn f(x: S) { need(x) }
+### `&C` does not implement `Send`
+struct C { x: UnsafeCell(i32) } fn need<T: type(Send)>(x: T) {} fn f(x: &C) { need(x) }
+### `C` does not implement `Sync`
+struct C { x: UnsafeCell(i32) } fn need<T: type(Sync)>(x: T) {} fn f(x: C) { need(x) }
+### `U` does not implement `Copy`
+fn need<T: type(Copy)>(x: T) {} fn f<U>(x: U) { need(x) }
+### does not implement `Copy`
+fn need<T: type(Copy)>(x: T) {} fn mk(): some(Debug) { 1 } fn f() { need(mk()) }
+### does not implement `Copy`
+fn need<T: type(Copy)>(x: T) {} fn f(x: &mut i32) { need(|| { *x = 1; }) }
+### cannot be `Bits`
+struct S(T: type) { x: T } impl<T> Bits for S(T) {}
+### does not implement `Reflect`
+fn f<T>(x: T): *own any(Reflect, 'static) { @alloc(x) }
+### behind a `&`
+fn f(x: &&mut i32) { **x = 1; }
+### behind a `&`
+fn f(x: &&mut i32): &mut 'x i32 { &mut **x }
+### there is no `+`
+struct V { x: i32 } impl Add(i32) for V { const Output: type = i32; fn add(l: Self, r: i32): i32 { l.x + r } } fn f(v: V): i32 { v + true }
+### does not implement `Take(bool)`
+trait Take(T: type) { fn take(x: &Self, v: T); } fn f(x: &any(Take(i32))) { Take(bool)::take(x, true); }
+### does not implement `CallMut(struct { <integer> })`
+fn call<F: type(CallMut(i32))>(mut f: F) { f(1); }
+### does not implement `CallOnce(struct { <integer> })`
+fn call<F: type(CallOnce(i32))>(f: F) { f(1); }
+### does not implement `CallOnce(struct { A })`
+fn call<A, F: type(CallOnce(A))>(f: F, a: A) { f(a); }
+### does not implement `Call(
+fn call(f: &any(Call(i32))) { f(1); }
+### does not implement `Call(struct { <integer> })`
+struct Id {} impl Call(i32) for Id { const Output: type = i32; fn call(f: &Self, args: i32): i32 { args } } fn g(x: Id): i32 { x(1) }
+### expected `i32`
+fn call<F: type(CallMut(struct { i32 }))>(mut f: F) { f(true); }
+### 2 are given
+fn call<F: type(CallMut(struct { i32 }))>(mut f: F) { f(1, 2); }
+### expected `i32`
+struct Id {} impl Call(struct { i32 }) for Id { const Output: type = i32; fn call(f: &Self, args: struct { i32 }): i32 { args.0 } } fn g(x: Id): i32 { x(true) }
+### does not implement `Call(struct { bool })`
+struct Id {} impl Call(struct { i32 }) for Id { const Output: type = i32; fn call(f: &Self, args: struct { i32 }): i32 { args.0 } } impl Call(struct { u8 }) for Id { const Output: type = i32; fn call(f: &Self, args: struct { u8 }): i32 { 1 } } fn g(x: Id): i32 { x(true) }

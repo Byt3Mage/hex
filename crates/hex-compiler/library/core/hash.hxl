@@ -1,0 +1,60 @@
+// Hashing. A type writes in its `Hash` exactly what its `Eq` compares, so that
+// equal values hash alike. The compiler supplies the impls of integers, and of
+// anonymous structs and unions.
+
+/// What takes in the parts of a value and makes one number of them.
+pub trait Hasher {
+    fn write(h: &mut Self, x: u64);
+    fn finish(h: &Self): u64;
+
+    /// The length, then the bytes eight at a time, the lowest first.
+    fn write_bytes(h: &mut Self, b: &[u8]) {
+        h.write(b.len() as u64);
+        words := b.len() / 8;
+        for i in 0..words {
+            // The eight bytes are within `b`.
+            word := unsafe { package::ptr::read_unaligned(package::ptr::offset(b.as_ptr(), (i * 8) as isize) as *u64) };
+            h.write(word);
+        }
+        rest := &b[(words * 8)..];
+        if rest.len() > 0 {
+            mut last: u64 = 0;
+            for i in 0..rest.len() {
+                last |= (rest[i] as u64) << (i * 8);
+            }
+            h.write(last);
+        }
+    }
+}
+
+pub trait Hash is type(Reflect) {
+    fn hash<H: type(Hasher)>(x: &Self, h: &mut H);
+}
+
+// `-0.0 == 0.0`, so both are written as `0.0`.
+impl Hash for f32 {
+    fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { h.write((if *x == 0.0 { 0.0 } else { *x }).to_bits() as u64); }
+}
+impl Hash for f64 {
+    fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { h.write((if *x == 0.0 { 0.0 } else { *x }).to_bits()); }
+}
+impl Hash for bool { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { h.write(*x as u64); } }
+impl Hash for char { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { h.write((*x as u32) as u64); } }
+impl Hash for void { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) {} }
+impl Hash for never { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { *x } }
+impl Hash for str { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { h.write_bytes(x.as_bytes()); } }
+impl<T: type(Hash)> Hash for &T { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { T::hash(*x, h); } }
+impl<T: type(Hash)> Hash for &mut T { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { T::hash(*x, h); } }
+
+impl<T: type(Hash)> Hash for [T] {
+    fn hash<H: type(Hasher)>(x: &Self, h: &mut H) {
+        h.write(x.len() as u64);
+        for item in x.iter() { T::hash(item, h); }
+    }
+}
+
+impl<T: type(Hash), N: usize> Hash for [T; N] {
+    fn hash<H: type(Hasher)>(x: &Self, h: &mut H) {
+        for item in x.iter() { T::hash(item, h); }
+    }
+}

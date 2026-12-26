@@ -1,0 +1,85 @@
+// What the operators, indexing, and calls run. The compiler supplies the impls
+// of integers, functions, and closures.
+
+/// `a + b`
+pub trait Add(Rhs: type) { const Output: type; fn add(a: Self, b: Rhs): Self::Output; }
+/// `a - b`
+pub trait Sub(Rhs: type) { const Output: type; fn sub(a: Self, b: Rhs): Self::Output; }
+/// `a * b`
+pub trait Mul(Rhs: type) { const Output: type; fn mul(a: Self, b: Rhs): Self::Output; }
+/// `a / b`
+pub trait Div(Rhs: type) { const Output: type; fn div(a: Self, b: Rhs): Self::Output; }
+/// `a % b`
+pub trait Rem(Rhs: type) { const Output: type; fn rem(a: Self, b: Rhs): Self::Output; }
+/// `a & b`
+pub trait BitAnd(Rhs: type) { const Output: type; fn bit_and(a: Self, b: Rhs): Self::Output; }
+/// `a | b`
+pub trait BitOr(Rhs: type) { const Output: type; fn bit_or(a: Self, b: Rhs): Self::Output; }
+/// `a ^ b`
+pub trait BitXor(Rhs: type) { const Output: type; fn bit_xor(a: Self, b: Rhs): Self::Output; }
+/// `a << b`
+pub trait Shl(Rhs: type) { const Output: type; fn shl(a: Self, b: Rhs): Self::Output; }
+/// `a >> b`
+pub trait Shr(Rhs: type) { const Output: type; fn shr(a: Self, b: Rhs): Self::Output; }
+/// `-a`
+pub trait Neg { const Output: type; fn neg(a: Self): Self::Output; }
+/// `~a`
+pub trait BitNot { const Output: type; fn bit_not(a: Self): Self::Output; }
+
+impl Add(f32) for f32 { const Output: type = f32; fn add(a: f32, b: f32): f32 { a + b } }
+impl Sub(f32) for f32 { const Output: type = f32; fn sub(a: f32, b: f32): f32 { a - b } }
+impl Mul(f32) for f32 { const Output: type = f32; fn mul(a: f32, b: f32): f32 { a * b } }
+impl Div(f32) for f32 { const Output: type = f32; fn div(a: f32, b: f32): f32 { a / b } }
+impl Rem(f32) for f32 { const Output: type = f32; fn rem(a: f32, b: f32): f32 { a % b } }
+impl Neg for f32 { const Output: type = f32; fn neg(a: f32): f32 { -a } }
+impl Add(f64) for f64 { const Output: type = f64; fn add(a: f64, b: f64): f64 { a + b } }
+impl Sub(f64) for f64 { const Output: type = f64; fn sub(a: f64, b: f64): f64 { a - b } }
+impl Mul(f64) for f64 { const Output: type = f64; fn mul(a: f64, b: f64): f64 { a * b } }
+impl Div(f64) for f64 { const Output: type = f64; fn div(a: f64, b: f64): f64 { a / b } }
+impl Rem(f64) for f64 { const Output: type = f64; fn rem(a: f64, b: f64): f64 { a % b } }
+impl Neg for f64 { const Output: type = f64; fn neg(a: f64): f64 { -a } }
+impl BitAnd(bool) for bool { const Output: type = bool; fn bit_and(a: bool, b: bool): bool { a & b } }
+impl BitOr(bool) for bool { const Output: type = bool; fn bit_or(a: bool, b: bool): bool { a | b } }
+impl BitXor(bool) for bool { const Output: type = bool; fn bit_xor(a: bool, b: bool): bool { a ^ b } }
+
+/// `a[i]`, which is the place `*Index::index(&a, i)`
+pub trait Index(I: type) {
+    const Output: type;
+    fn index(x: &Self, i: I): &Self::Output;
+}
+
+/// `a[i]` where the place is written or borrowed `&mut`
+pub trait IndexMut(I: type) is type(Index(I)) {
+    fn index_mut(x: &mut Self, i: I): &mut Self::Output;
+}
+
+/// A type that stands for another, as a list stands for a slice: its fields,
+/// methods, and indexing are looked for in `Target` too.
+pub trait Deref {
+    const Target: type;
+    fn deref(x: &Self): &Self::Target;
+}
+
+/// Where the target is written or borrowed `&mut`
+pub trait DerefMut is type(Deref) {
+    fn deref_mut(x: &mut Self): &mut Self::Target;
+}
+
+/// `f(a, b)` on a value, with the arguments as one tuple. `type(fn(A): R)` is
+/// `type(Call(struct { A }, Output = R))`.
+pub trait Call(Args: type) {
+    const Output: type;
+    fn call(f: &Self, args: Args): Self::Output;
+}
+
+/// As `Call`, for what changes when called: `type(mut fn(A): R)`.
+pub trait CallMut(Args: type) {
+    const Output: type;
+    fn call_mut(f: &mut Self, args: Args): Self::Output;
+}
+
+/// As `Call`, for what is called once: `type(move fn(A): R)`.
+pub trait CallOnce(Args: type) {
+    const Output: type;
+    fn call_once(f: Self, args: Args): Self::Output;
+}

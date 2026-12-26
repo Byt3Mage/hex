@@ -106,6 +106,15 @@ pub struct SourceFile {
     pub missing: bool,
 }
 
+impl SourceFile {
+    /// The line that the byte `offset` is on, counted from 1. It reads the text
+    /// up to there, so it is for messages.
+    pub fn line(&self, offset: u32) -> u32 {
+        let before = &self.text.as_bytes()[..(offset as usize)];
+        (before.iter().filter(|&&byte| byte == b'\n').count() as u32) + 1
+    }
+}
+
 /// Every source file the compiler has loaded, each read at most once.
 #[derive(Clone, Debug, Default)]
 pub struct SourceMap {

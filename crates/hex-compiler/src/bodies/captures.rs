@@ -3,7 +3,8 @@
 //!
 //! A closure captures each place its body names, in the weakest way that its
 //! uses of the place allow. A path to a place stops at a raw pointer, an
-//! element, or a variant, and the place above it is captured. One closure's
+//! element, or a variant, and the place above it is captured. A capture that
+//! moves stops earlier (`Checker::stop_move`). One closure's
 //! captures are uses in the closure around it, and calling a closure uses it
 //! as its own kind says, so each is worked out when it is first asked for.
 
@@ -11,13 +12,14 @@ use hex_syntax::{ast::ExprId, stack};
 
 use super::{
     Checker,
-    lookup::Shape,
+    places::Shape,
     tree::{Capture, CaptureMode, Cond, Kind, Node, PatKind, PatNode, Step, Stmt},
 };
 use crate::{
     resolve::LocalId,
     types::{
         closures::CallKind,
+        traits,
         ty::{Arg, TyId, TyKind},
     },
 };
@@ -112,14 +114,9 @@ impl Checker<'_> {
                 CaptureMode::Mutable => CallKind::CallMut,
                 CaptureMode::Move => CallKind::CallOnce,
             });
-            let mut mode = mode;
-            if moves {
-                // What is behind a reference stays there, and the reference
-                // is moved.
-                if let Some(deref) = path.iter().position(|step| *step == Step::Deref) {
-                    path.truncate(deref);
-                }
-                mode = CaptureMode::Move;
+            let mode = if moves { CaptureMode::Move } else { mode };
+            if mode == CaptureMode::Move {
+                self.stop_move(local, &mut path);
             }
             // One place is captured once, as the shortest path to it.
             let mut merged = Capture {
@@ -158,11 +155,34 @@ impl Checker<'_> {
         self.db.solver.forget();
     }
 
+    /// Shortens the path to a place that is captured by moving it to the part
+    /// that can be: what is behind a pointer stays there, and so does a field of
+    /// a type with a `drop` (spec 10.14.2).
+    fn stop_move(&mut self, local: LocalId, path: &mut Vec<Step>) {
+        if let Some(deref) = path.iter().position(|step| *step == Step::Deref) {
+            path.truncate(deref);
+        }
+        let ty = self.ty_at(local, path);
+        if self.copies(ty) {
+            return;
+        }
+        let Some(drop) = self.db.core_def("Drop") else { return };
+        for index in 0..path.len() {
+            let owner = self.ty_at(local, &path[..index]);
+            if let TyKind::Named { def, .. } = self.db.types.kind(owner)
+                && traits::impl_for(self.db, drop, def).is_some()
+            {
+                path.truncate(index);
+                return;
+            }
+        }
+    }
+
     fn ty_at(&mut self, local: LocalId, path: &[Step]) -> TyId {
         let mut ty = self.body.locals[local.index()].ty;
         for step in path {
             ty = match (*step, self.db.types.kind(ty)) {
-                (Step::Deref, TyKind::Ref { to, .. }) => to,
+                (Step::Deref, TyKind::Ref { to, .. } | TyKind::Own(to)) => to,
                 (Step::Field(index), _) => match self.parts(ty) {
                     Some(parts) => parts.fields[index as usize].ty,
                     None => ty,
@@ -245,8 +265,11 @@ impl Checker<'_> {
                         self.walk_value(walk, base);
                         None
                     }
-                    TyKind::Ref { mutable, .. } if is_place => {
-                        let mode = if mutable { mode } else { CaptureMode::Shared };
+                    kind @ (TyKind::Ref { .. } | TyKind::Own(_)) if is_place => {
+                        let mode = match kind {
+                            TyKind::Ref { mutable: false, .. } => CaptureMode::Shared,
+                            _ => mode,
+                        };
                         let (local, mut path, inner) = self.path_of(walk, base, mode)?;
                         if self.is_whole(base, local, &path) {
                             path.push(Step::Deref);
@@ -387,14 +410,8 @@ impl Checker<'_> {
                     match *stmt {
                         Stmt::Let { pat, value, otherwise } => {
                             if let Some(value) = value {
-                                // `_ := x;` takes the value too.
-                                match self.body[pat].kind {
-                                    PatKind::Wild => self.walk_value(walk, value),
-                                    _ => {
-                                        self.walk_matched(walk, value, pat);
-                                        self.walk_scrutinee(walk, value);
-                                    }
-                                }
+                                self.walk_matched(walk, value, pat);
+                                self.walk_scrutinee(walk, value);
                             }
                             otherwise.into_iter().for_each(|node| self.walk_value(walk, node));
                         }
@@ -483,7 +500,7 @@ impl Checker<'_> {
                 );
                 self.walk_pat(walk, local, &below(Step::Deref), whole, shared || is_shared, inner);
             }
-            PatKind::Union { payload: Some(inner), .. } | PatKind::Present(inner) => {
+            PatKind::Union { payload: Some(inner), .. } => {
                 self.walk_pat(walk, local, path, false, shared, inner);
             }
             PatKind::Slice { front, middle, back, .. } => {

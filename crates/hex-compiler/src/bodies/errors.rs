@@ -84,7 +84,17 @@ pub enum BodyErrorKind {
     NoUnary { op: &'static str, ty: String },
     #[error("`{from}` cannot be converted to `{to}` with `as`")]
     BadCast { from: String, to: String },
-    #[error("`{ty}` is not an optional")]
+    #[error(
+        "`+=` and its like store what the operator gives: here `{op}` gives a `{result}`, and the place holds a `{ty}`"
+    )]
+    CompoundResult {
+        op: &'static str,
+        ty: String,
+        result: String,
+    },
+    #[error("this needs a `?T` or a `T?E`, and is `{ty}`")]
+    NotAnOutcome { ty: String },
+    #[error("`?.` needs a `?T`, and this is `{ty}`")]
     NotOptional { ty: String },
     #[error("`{ty}` cannot be dereferenced")]
     NotAPointer { ty: String },
@@ -92,6 +102,8 @@ pub enum BodyErrorKind {
     NotIndexable { ty: String },
     #[error("the bounds must be numbers from 0 to {len}, in order")]
     TupleBounds { len: usize },
+    #[error("`{name}` is a run-time value, and a `comptime` expression is computed before the program runs")]
+    RunTimeName { name: String },
     #[error("types are compared only in code that runs at compile time")]
     TypeAtRunTime,
     #[error("a counted range needs a start; write `..n`")]
@@ -108,6 +120,8 @@ pub enum BodyErrorKind {
     NotMutable { name: String },
     #[error("this is behind a `&`, so it cannot be changed")]
     BehindShared,
+    #[error("`{ty}` does not implement `{needs}`, so what it gives cannot be changed")]
+    OnlyShared { ty: String, needs: &'static str },
     #[error("{what} cannot be changed")]
     Constant { what: &'static str },
     #[error("{what} is not a place of its own, so it cannot be borrowed")]
@@ -124,8 +138,16 @@ pub enum BodyErrorKind {
     },
     #[error("`{ty}` cannot be called")]
     NotCallable { ty: String },
-    #[error("`{ty}` has no method `{name}`")]
-    NoMethod { ty: String, name: String },
+    #[error("this takes at least {least} arguments, and {found} are given")]
+    TooFewArgs { least: usize, found: usize },
+    #[error("a variadic function takes numbers, `bool`, and pointers that C has for its `...`, and this is `{ty}`")]
+    VariadicArg { ty: String },
+    #[error("an element of a tuple is known only at run time, so it cannot be a comptime argument")]
+    SpreadComptime,
+    #[error("`{ty}` has no method `{name}`{hint}")]
+    NoMethod { ty: String, name: String, hint: String },
+    #[error("`{name}` takes no first argument at run time, so it is not called with `.`")]
+    NoReceiver { name: String },
     #[error("`{name}` is private")]
     PrivateMethod { name: String },
     #[error("several traits give `{ty}` a method `{name}`: `{traits}`")]
@@ -134,18 +156,33 @@ pub enum BodyErrorKind {
     NoAssocItem { ty: String, name: String },
     #[error("`{name}` cannot be called on a trait object: {why}")]
     NotDynamic { name: String, why: &'static str },
-    #[error("`@{name}` needs a union, and this is `{ty}`")]
-    NoTag { name: String, ty: String },
-    #[error("only the compiler calls `drop`; use `core::discard`")]
+    #[error("`@{name}` needs a union with a tag, and this is `{ty}`{hint}")]
+    NoTag {
+        name: String,
+        ty: String,
+        hint: &'static str,
+    },
+    #[error("`@destruct` takes a struct, a tuple, or a union that is not raw or open, and this is `{ty}`")]
+    NoParts { ty: String },
+    #[error("only the compiler calls `drop`; `discard(x)` drops a value early")]
     DropCall,
     #[error("a function with comptime parameters can only be called")]
     ComptimeFnValue,
     #[error("a builtin can only be called")]
     BuiltinValue,
+    #[error("a variadic function can only be called")]
+    VariadicValue,
+    #[error("each thread has its own `{name}`, which only `{name}.with(|v| ...)` reaches")]
+    ThreadLocal { name: String },
     #[error("this calls the closure as `{needed}`, which it is not: it {why}")]
     ClosureKind { needed: &'static str, why: &'static str },
     #[error("only a closure with no captures is a function value")]
     CapturesInFn,
+
+    #[error("a naked function is an `extern \"C\"` function with no parameters known at compile time")]
+    NakedSignature,
+    #[error("the body of a naked function is one `unsafe` block with one assembly block in it, which binds nothing")]
+    NakedBody,
 
     // Unsafe code.
     #[error("{what} needs an `unsafe` block")]
@@ -162,10 +199,24 @@ pub enum BodyErrorKind {
     TryOutside,
     #[error("`{what}` cannot leave a deferred statement")]
     LeavesDefer { what: &'static str },
-    #[error("`errdefer` needs a function whose result implements `Try`, and `{ty}` does not")]
-    ErrdeferNeedsTry { ty: String },
-    #[error("`{ty}` cannot be iterated")]
-    NotIterable { ty: String },
+    #[error("`try` on a `{ty}` returns its failure, so the function returns a `{needs}`, and this one returns `{ret}`")]
+    TryReturn {
+        ty: String,
+        ret: String,
+        needs: &'static str,
+    },
+    #[error("a `{ty}` holds no error, so there is nothing to bind")]
+    NothingToBind { ty: String },
+    #[error(
+        "`errdefer` runs when a function returns a failure, so it needs one that returns a `?T` or a `T?E`, and this one returns `{ty}`"
+    )]
+    ErrdeferNeedsFailure { ty: String },
+    #[error("`for` needs an iterator, and this is `{ty}`{hint}")]
+    NotIterable { ty: String, hint: String },
+    #[error(
+        "a register holds a number, a `bool`, a `char`, a union that is only a tag, or a thin pointer, and this is `{ty}`"
+    )]
+    RegisterValue { ty: String },
 
     // Patterns.
     #[error("this pattern cannot match a `{ty}`")]
@@ -188,6 +239,8 @@ pub enum BodyErrorKind {
     MutBehindRef,
     #[error("the array has {expected} elements, and the pattern lists {found}")]
     PatternLength { expected: String, found: usize },
+    #[error("the value of `{name}` cannot be written as a pattern")]
+    ConstantPattern { name: String },
     #[error("the range is empty")]
     EmptyRange,
     #[error("a counted range is not a pattern")]
@@ -198,4 +251,6 @@ pub enum BodyErrorKind {
 pub enum BodyWarningKind {
     #[error("this always matches, so the body always runs{hint}")]
     AlwaysMatches { hint: String },
+    #[error("this throws away a `{ty}`, which must be used; `_ := ...;` says that it is meant")]
+    ThrownAway { ty: String },
 }

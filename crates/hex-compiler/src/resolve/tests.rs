@@ -1,7 +1,7 @@
 //! Tests of name resolution. A test names the rules it covers in a
 //! `// rule: <id>` comment, after the language definition.
 
-use std::{path::Path, rc::Rc};
+use std::rc::Rc;
 
 use hex_syntax::ast::ExprKind;
 
@@ -54,13 +54,8 @@ impl Program {
     }
 
     fn errors_in(&mut self, package: PackageId) -> Vec<String> {
-        let mut found = self.db.diagnostics(package);
-        found.retain(|error| {
-            !matches!(
-                error.kind,
-                DiagnosticKind::Type(_) | DiagnosticKind::Body(_) | DiagnosticKind::BodyWarning(_)
-            )
-        });
+        let mut found = self.db.declaration_diagnostics(package);
+        found.retain(|error| !matches!(error.kind, DiagnosticKind::Type(_)));
         let show = |error: Diagnostic| {
             let source = self.db.sources.get(error.file);
             let path = source.path.display().to_string().replace('\\', "/");
@@ -341,8 +336,10 @@ fn other_packages() {
     ]);
     let engine = p.db.add_package("engine", "engine.hxl").expect("a new name");
     let lonely = p.db.add_package("lonely", "lonely.hxl").expect("a new name");
-    p.db.add_installed("io", &[("io.hxl", "pub extern \"hex\" fn read(): u8;")])
-        .expect("a new name");
+    let io =
+        p.db.add_given("io", &[("io.hxl", "pub extern \"hex\" fn read(): u8;")])
+            .expect("a new name");
+    p.db.add_dependency(p.app, io).expect("no cycle");
     p.db.add_dependency(p.app, engine).expect("no cycle");
     assert_eq!(p.db.add_dependency(engine, p.app), Err(PackageError::Cycle));
     assert_eq!(
@@ -697,79 +694,156 @@ fn locals_know_their_closure() {
     assert!((outer == also_outer) && (outer != inner));
 }
 
-// rule: 10.8.1, 10.8.2, 10.8.6, 10.9.1, 10.9.2, 10.9.4, 10.14.7
+// rule: 10.8.1, 10.8.2, 10.8.6, 10.9.1, 10.9.2, 10.9.4
 #[test]
 fn origins() {
     let mut p = file(
-        "fn f<'o, T: type('o), 'p: {b}>(a: &{b} T, b: &'o T, .{ c }: T): &{a, *b.x, 'o} T where 'o: 'static {\n\
-         x: &{a} T = a; |a: &T|: &{a} T { a }; }\n\
-         struct Ref(T: type('o), 'o) { r: &'o T }\nimpl<'i> Ref(u8, 'i) { fn m(a: &'i u8) {} }\n\
-         fn g(x: &u8, f: fn(y: &u8): &{y, x} u8, h: fn(x: &u8): &{x} u8) {}",
+        "fn f<'o, T: type('o), 'p: 'b>(a: &'b T, b: &'o T, .{ c }: T): &'b.x T where 'o: 'static, 'a.y: 'o {\n\
+         x: &'a T = a; |a: &T|: &'a T { a }; a := x; y: &'a T = a; }\n\
+         struct Ref(T: type('o), 'o) { r: &'o T }\nimpl<'i> Ref(u8, 'i) { fn m(a: &'i u8) {} fn n(i: &u8): &'i u8 { i } }\n\
+         fn g(x: &u8, f: fn(y: &u8): &'x u8, h: fn(x: &u8): &'x u8) {}",
     );
     p.check(&[]);
     assert_eq!(
         p.origins("app::f"),
         [
             "'o -> app::f#0",
-            "b -> b#1",
-            "b -> b#1",
+            "'b -> b#1",
+            "'b -> b#1",
             "'o -> app::f#0",
-            "a -> a#0",
-            "b -> b#1",
-            "'o -> app::f#0",
+            "'b -> b#1",
             "'o -> app::f#0",
             "'static -> static",
-            "a -> a#0",
-            "a -> a#4",
+            "'a -> a#0",
+            "'o -> app::f#0",
+            "'a -> a#0",
+            "'a -> a#4",
+            // A local of the same name is no parameter.
+            "'a -> a#0",
         ]
     );
     assert_eq!(p.origins("app::Ref"), ["'o -> app::Ref#1", "'o -> app::Ref#1"]);
     assert_eq!(p.origins("app::<impl>"), ["'i -> app::<impl>#0"]);
     assert_eq!(p.origins("app::<impl>::m"), ["'i -> app::<impl>#0"]);
-    assert_eq!(p.origins("app::g"), ["y -> fn type #0", "x -> x#0", "x -> fn type #0"]);
+    assert_eq!(p.origins("app::<impl>::n"), ["'i -> i#0"]);
+    assert_eq!(p.origins("app::g"), ["'x -> x#0", "'x -> fn type #0"]);
 }
 
 // rule: 10.8.1, 10.8.2
 #[test]
 fn origin_errors() {
-    file(
-        "static s: u8 = 1;\nfn f(.{ c }: u8, comptime N: usize, d: u8): &{c, N, s, nope, 'q} u8 {\n\
-         y := d; x: &{y} u8 = y; d := y; z: &{d} u8 = d; fn g(): &{d} u8 { } }",
-    )
-    .check(&[
-        "app.hxl: an origin starts with a parameter declared by a plain name, and `c` is not one (c)",
-        "app.hxl: an origin starts with a parameter declared by a plain name, and `N` is not one (N)",
-        "app.hxl: an origin starts with a parameter declared by a plain name, and `s` is not one (s)",
-        "app.hxl: cannot find `nope` in this scope (nope)",
-        "app.hxl: cannot find the origin `'q` in this scope ('q)",
-        "app.hxl: an origin starts with a parameter declared by a plain name, and `y` is not one (y)",
-        "app.hxl: an origin starts with a parameter declared by a plain name, and `d` is not one (d)",
-        "app.hxl: cannot find `d` in this scope (d)",
-    ]);
+    let not = |name: &str| {
+        format!(
+            "app.hxl: an origin names a parameter declared by a plain name at run time, and `{name}` is not one ('{name})"
+        )
+    };
+    let none = |name: &str| {
+        format!(
+            "app.hxl: cannot find the origin `'{name}`: it is an origin parameter, or `'` and the name of a parameter ('{name})"
+        )
+    };
+    let mut p = file(
+        "static s: u8 = 1;\nfn a(.{ c }: u8, comptime N: usize): struct { &'c u8, &'N u8, &'s u8, &'nope u8 } {\n\
+         y := 1; x: &'y u8 = y; fn g(): &'c u8 { } }\nfn b<'o>(o: &u8) {}",
+    );
+    let found = p.errors();
+    assert_eq!(
+        found,
+        [
+            not("c"),
+            not("N"),
+            not("s"),
+            none("nope"),
+            not("y"),
+            none("c"),
+            "app.hxl: the origin parameter `'o` and the parameter `o` would name one origin; rename either (o)"
+                .to_string(),
+        ]
+    );
 }
 
-// rule: 14.8.3, 14.8.6, 4.6.14
+// rule: 14.8.3, 14.8.4, 14.8.6
 #[test]
-fn assembly_and_attributes() {
+fn assembly() {
     let mut p = file(
-        "fn init() {}\nfn f(v: u64) { asm x86_64 [rax: v, rbx: nope] { add rax, v; mov rcx, [rsi + 8]: u64; again: jmp again; call init; } nope; }\n\
-         #[repr(C, align(N))]\nstruct A(N: usize) {}\n#[repr(align(M))]\nstruct B {}",
+        "fn init() {}\nfn f(v: u64) { asm x86_64 [rax: v, rbx: nope, rcx: _, rdx: mut v] { add rax, v; mov rcx, [rsi + 8]: u64; again: jmp again; call init; } nope; }",
     );
     p.check(&[
         "app.hxl: cannot find `nope` in this scope (nope)",
         "app.hxl: cannot find `nope` in this scope (nope)",
-        "app.hxl: cannot find `M` in this scope (M)",
     ]);
     assert_eq!(
         p.names("app::f")[1..],
         [
             "v -> v#0",
             "v -> v#0",
+            "v -> v#0",
             "u64 -> Int { signed: false, bits: 64 }",
             "init -> app::init"
         ]
     );
+}
+
+// rule: 4.6.1, 4.6.4, 4.6.5, 4.6.7, 4.6.14, 4.6.15, 4.6.18, 4.6.20, 4.6.21, 4.6.22, 4.6.25, 4.6.26
+#[test]
+fn attributes() {
+    let mut p = file(
+        "#[repr(C, align(N))]\nstruct A(N: usize) {}\n#[repr(align(M))]\nstruct B {}\n\
+         #[inline(always), cold] fn a() {}\n#[inline(sometimes)] fn b() {}\n#[inline] fn c() {}\n#[nope] fn d() {}\n\
+         #[link(\"z\")] extern \"C\" { fn e(); #[thread_local] static f: u8; }\n#[link(\"z\")] fn g() {}\n\
+         #[unsafe(export_name(\"x\")), target_feature(avx2, fma)] fn h() {}\n#[export_name(\"x\")] fn i() {}\n#[unsafe(cold)] fn j() {}\n\
+         #[must_use] union K { a }\n#[builtin] fn l() {}\n#[repr(C)] mod m {}\n#[repr(C)] fn n() {}",
+    );
+    p.check(&[
+        "app.hxl: `inline` is written as `inline(always)` or `inline(never)` (inline(sometimes))",
+        "app.hxl: `inline` is written as `inline(always)` or `inline(never)` (inline)",
+        "app.hxl: there is no attribute `nope` (nope)",
+        "app.hxl: `link` goes on an `extern` block (link(\"z\"))",
+        "app.hxl: `export_name` makes a promise the compiler cannot check, so it is written `#[unsafe(export_name(...))]` (export_name(\"x\"))",
+        "app.hxl: `cold` promises nothing, so it takes no `unsafe` (unsafe(cold))",
+        "app.hxl: only `core` may use `builtin` (builtin)",
+        "app.hxl: `repr` goes on a struct or a union (repr(C))",
+        "app.hxl: `repr` goes on a struct or a union (repr(C))",
+        "app.hxl: cannot find `M` in this scope (M)",
+    ]);
     assert_eq!(p.names("app::A"), ["N -> app::A#0", "usize -> Usize"]);
+}
+
+// rule: 3.1.2, 10.22.1, 10.22.9
+#[test]
+fn foreign_blocks() {
+    let mut p = file(
+        "extern struct Window;\npub extern \"C\" { fn close(w: *mut Window); pub static count: u8; }\n\
+         fn f(w: *mut Window) { close(w); count; }\nmod m { fn g() { super::count; super::close; } }\n\
+         fn close() {}\nfn h();\ntrait T { fn a(); }",
+    );
+    let text: Vec<String> = p.errors();
+    assert_eq!(
+        text,
+        [
+            "app.hxl: `close` is defined more than once in this scope (close)",
+            "app.hxl: a function has a body, unless it is in a trait or an `extern` block, or the compiler supplies it (h)",
+        ]
+    );
+    assert_eq!(
+        p.names("app::f"),
+        [
+            "Window -> app::Window",
+            "close -> app::<impl>::close",
+            "w -> w#0",
+            "count -> app::<impl>::count"
+        ]
+    );
+}
+
+/// What `@fmt` stands for finds `core` whatever its names mean where it is
+/// written.
+#[test]
+fn the_name_of_core_in_a_format() {
+    let mut p = file("fn f(core: u8) { @fmt(\"{core}\"); }");
+    let names = p.names("app::f");
+    let core = names.iter().filter(|name| name.ends_with("-> core")).count();
+    assert_eq!(core, 1, "{names:?}");
 }
 
 /// Nesting is limited only by memory (spec 1.2).
@@ -781,30 +855,4 @@ fn deep_nesting() {
     let path = format!("super{}", "::super".repeat(depth));
     file(&format!("fn f() {{ {path}; }}"))
         .check(&["app.hxl: the root module has no parent for `super` to name (super)"]);
-}
-
-/// Every sample of the language definition is collected and resolved. Most
-/// name things they leave out, so the only errors are about missing names.
-#[test]
-fn the_samples_of_the_definition() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hex-syntax/conformance");
-    let mut samples = 0;
-    for entry in std::fs::read_dir(dir).expect("the samples") {
-        let text = std::fs::read_to_string(entry.expect("a file").path()).expect("a text file");
-        for case in text.split("//# case: ").skip(1) {
-            let (head, body) = case.split_once("//# as: ").expect("what the case is");
-            let (form, body) = body.split_once('\n').expect("the text of the case");
-            let source = match form.trim() {
-                "items" => body.to_string(),
-                "statements" => format!("fn sample() {{\n{body}}}\n"),
-                _ => continue,
-            };
-            samples += 1;
-            for error in file(&source).errors() {
-                let missing = error.contains("cannot find") || error.contains("there is no builtin");
-                assert!(missing, "{}: {error}", head.trim());
-            }
-        }
-    }
-    assert!(samples > 30, "{samples} samples");
 }

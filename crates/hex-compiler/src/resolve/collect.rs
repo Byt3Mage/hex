@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use hex_syntax::{
     ast::*,
     fx::{HashMap, HashSet},
+    parser,
     span::Span,
     stack,
     symbol::Symbol,
@@ -21,7 +22,7 @@ use hex_syntax::{
 };
 
 use super::{
-    Binding, Def, DefId, DefKind, Derived, PackageId, PackageItems, ResolveErrorKind, ScopeId, Vis, error,
+    Binding, Def, DefId, DefKind, PackageId, PackageItems, ResolveErrorKind, ScopeId, Vis, asm_bindings, attrs, error,
     for_each_asm_operand,
     imports::{self, Import},
 };
@@ -43,7 +44,6 @@ pub(crate) fn package_items(db: &mut Db, package: PackageId) -> PackageItems {
         files: Vec::new(),
         block_scopes: HashMap::default(),
         member_defs: HashMap::default(),
-        derives: HashMap::default(),
         imports: Vec::new(),
         diagnostics: Vec::new(),
     };
@@ -53,23 +53,27 @@ pub(crate) fn package_items(db: &mut Db, package: PackageId) -> PackageItems {
         files,
         block_scopes,
         member_defs,
-        derives,
         imports,
         mut diagnostics,
         ..
     } = collector;
-    let deps = dependencies
+    let mut deps: Vec<(Symbol, DefId)> = dependencies
         .into_iter()
         .map(|dep| (db.package(dep).name, db.package_items(dep).root))
         .collect();
-    imports::resolve(db, root, deps, imports, &mut diagnostics);
+    let core = match package {
+        Db::CORE => root,
+        _ => db.package_items(Db::CORE).root,
+    };
+    deps.push((db.interner.intern(parser::CORE), core));
+    imports::resolve(db, root, &deps, imports, &mut diagnostics);
     PackageItems {
         root,
+        deps,
         defs,
         files,
         block_scopes,
         members: member_defs,
-        derives,
         diagnostics,
     }
 }
@@ -84,7 +88,6 @@ struct Collector<'db> {
     files: Vec<FileId>,
     block_scopes: HashMap<(FileId, ItemId), ScopeId>,
     member_defs: HashMap<DefId, Vec<DefId>>,
-    derives: HashMap<DefId, DefId>,
     /// Every `use`, one entry for each name it binds.
     imports: Vec<Import>,
     diagnostics: Vec<Diagnostic>,
@@ -94,7 +97,7 @@ struct Collector<'db> {
 #[derive(Clone, Copy)]
 struct Place {
     file: FileId,
-    /// The module, trait, impl, or function.
+    /// The module, trait, impl, `extern` block, or function.
     parent: DefId,
     module: DefId,
     scope: ScopeId,
@@ -228,6 +231,7 @@ impl Collector<'_> {
                     let vis = self.marked_vis(place, item.vis, decl.name.span);
                     let child = self.module(decl.name, file, Some(id), Some(module), vis);
                     self.bind(place.scope, child);
+                    self.attrs(ast, place, item, child);
                     self.items(ast, file, child, decl.items);
                 }
                 ItemKind::Use(tree) => {
@@ -296,6 +300,17 @@ impl Collector<'_> {
     /// `core` is bound as `@name` instead (spec 4.5.6).
     fn scoped_item(&mut self, ast: &Ast, place: Place, id: ItemId, marks: Marks) {
         let Some(def) = self.item(ast, place, id, marks) else { return };
+        if let ItemKind::Foreign(block) = &ast[id].kind {
+            // What it declares is named like the items around it.
+            let inside = Place { parent: def, ..place };
+            for &member in ast.list(block.items) {
+                self.scoped_item(ast, inside, member, marks);
+            }
+            return;
+        }
+        if self.db.def(place.parent).kind == DefKind::Foreign {
+            self.member_defs.entry(place.parent).or_default().push(def);
+        }
         let Some(name) = self.db.def(def).name else { return };
         if !self.is_builtin(ast, id) {
             self.bind(place.scope, def);
@@ -306,11 +321,30 @@ impl Collector<'_> {
     }
 
     fn is_builtin(&self, ast: &Ast, id: ItemId) -> bool {
-        (self.package == Db::CORE)
-            && ast
-                .list(ast[id].attrs)
-                .iter()
-                .any(|attr| self.db.text(attr.name.name) == "builtin")
+        (self.package == Db::CORE) && self.has_attr(ast, &ast[id], "builtin")
+    }
+
+    fn has_attr(&self, ast: &Ast, item: &Item, name: &str) -> bool {
+        ast.list(item.attrs)
+            .iter()
+            .any(|attr| self.db.text(attr.name.name) == name)
+    }
+
+    /// Whether the function `item` may be only a signature.
+    fn may_lack_body(&self, ast: &Ast, place: Place, item: &Item) -> bool {
+        matches!(self.db.def(place.parent).kind, DefKind::Trait | DefKind::Foreign)
+            || self.has_attr(ast, item, "builtin")
+            || self.has_attr(ast, item, "intrinsic")
+    }
+
+    /// Reports the attributes of `item`, which is `def`, that it cannot have.
+    fn attrs(&mut self, ast: &Ast, place: Place, item: &Item, def: DefId) {
+        let kind = self.db.def(def).kind;
+        for attr in ast.list(item.attrs) {
+            if let Some(wrong) = attrs::check(self.db, ast, attr, kind, self.package == Db::CORE) {
+                self.error(place.file, attr.span, wrong);
+            }
+        }
     }
 
     /// Makes the definition of an item other than a module's `use` or `mod`,
@@ -327,6 +361,8 @@ impl Collector<'_> {
             ItemKind::Impl(_) => (DefKind::Impl, None),
             ItemKind::Const(decl) => (DefKind::Const, Some(decl.name)),
             ItemKind::Static(decl) => (DefKind::Static, Some(decl.name)),
+            ItemKind::ForeignType(name) => (DefKind::ForeignType, Some(*name)),
+            ItemKind::Foreign(_) => (DefKind::Foreign, None),
             ItemKind::Use(_) | ItemKind::Mod(_) => {
                 let what = if matches!(item.kind, ItemKind::Use(_)) { "use" } else { "mod" };
                 self.error(place.file, item.span, ResolveErrorKind::ModuleLevelOnly { what });
@@ -343,16 +379,6 @@ impl Collector<'_> {
                 vis
             }
         };
-        if !matches!(kind, DefKind::Struct | DefKind::Union) {
-            for attr in ast.list(item.attrs) {
-                let kind = match self.db.text(attr.name.name) {
-                    "derive" => ResolveErrorKind::DeriveHere,
-                    "repr" => ResolveErrorKind::ReprHere,
-                    _ => continue,
-                };
-                self.error(place.file, attr.span, kind);
-            }
-        }
         let def = self.db.add_def(Def {
             kind,
             name,
@@ -365,6 +391,7 @@ impl Collector<'_> {
             scope: place.scope,
         });
         self.defs.push(def);
+        self.attrs(ast, place, item, def);
 
         let inside = Place { parent: def, ..place };
         self.exprs(ast, inside, ast.list(item.user_attrs));
@@ -377,8 +404,10 @@ impl Collector<'_> {
                 }
                 self.exprs(ast, inside, decl.ret.as_slice());
                 self.preds(ast, inside, decl.preds);
-                if let Some(body) = &decl.body {
-                    self.block(ast, inside, body);
+                match &decl.body {
+                    Some(body) => self.block(ast, inside, body),
+                    None if self.may_lack_body(ast, place, item) => {}
+                    None => self.error(place.file, span, ResolveErrorKind::NoBody),
                 }
             }
             ItemKind::Struct(decl) | ItemKind::Union(decl) => {
@@ -391,7 +420,6 @@ impl Collector<'_> {
                     self.exprs(ast, inside, field.ty.as_slice());
                     self.exprs(ast, inside, field.value.as_slice());
                 }
-                self.derived(ast, place, id, def);
             }
             ItemKind::Trait(decl) => {
                 self.generics(ast, inside, decl.params);
@@ -400,23 +428,6 @@ impl Collector<'_> {
                 // Its members are visible wherever it is (spec 4.3.10).
                 let marks = Marks::Refused { what: "a trait's member", vis };
                 self.members(ast, inside, decl.items, marks);
-                if let Some(items) = decl.derive {
-                    let block = self.db.add_def(Def {
-                        kind: DefKind::Derive,
-                        name: None,
-                        file: place.file,
-                        item: Some(id),
-                        parent: Some(def),
-                        module: place.module,
-                        package: self.package,
-                        vis,
-                        scope: place.scope,
-                    });
-                    self.defs.push(block);
-                    self.derives.insert(def, block);
-                    let marks = Marks::Refused { what: "what a `derive` block holds", vis };
-                    self.members(ast, Place { parent: block, ..inside }, items, marks);
-                }
             }
             ItemKind::Impl(decl) => {
                 self.generics(ast, inside, decl.generics);
@@ -436,39 +447,13 @@ impl Collector<'_> {
                 self.exprs(ast, inside, decl.ty.as_slice());
                 self.exprs(ast, inside, decl.value.as_slice());
             }
-            ItemKind::Static(decl) => self.exprs(ast, inside, &[decl.ty, decl.value]),
-            ItemKind::Use(_) | ItemKind::Mod(_) => {}
+            ItemKind::Static(decl) => {
+                self.expr(ast, inside, decl.ty);
+                self.exprs(ast, inside, decl.value.as_slice());
+            }
+            ItemKind::Use(_) | ItemKind::Mod(_) | ItemKind::ForeignType(_) | ItemKind::Foreign(_) => {}
         }
         Some(def)
-    }
-
-    /// Makes the impls that the `#[derive(...)]`s on the item `id` ask for,
-    /// which is the type `of`.
-    fn derived(&mut self, ast: &Ast, place: Place, id: ItemId, of: DefId) {
-        for attr in ast.list(ast[id].attrs) {
-            if self.db.text(attr.name.name) != "derive" {
-                continue;
-            }
-            for arg in ast.list(attr.args) {
-                let AttrArg::Path(path) = *arg else {
-                    self.error(place.file, attr.span, ResolveErrorKind::DeriveArgument);
-                    continue;
-                };
-                let def = self.db.add_def(Def {
-                    kind: DefKind::Impl,
-                    name: None,
-                    file: place.file,
-                    item: Some(id),
-                    parent: Some(place.parent),
-                    module: place.module,
-                    package: self.package,
-                    vis: Vis::Pub,
-                    scope: place.scope,
-                });
-                self.defs.push(def);
-                self.db.derived.insert(def, Derived { of, path });
-            }
-        }
     }
 
     /// Collects the members of a trait or impl. They are in no scope, but no
@@ -552,10 +537,10 @@ impl Collector<'_> {
                 }
                 StmtKind::Expr { expr, .. } | StmtKind::Defer { body: expr, .. } => self.expr(ast, place, expr),
                 StmtKind::Asm(asm) => {
-                    for bind in ast.list(asm.binds) {
-                        self.expr(ast, place, bind.value);
+                    for value in asm_bindings(ast, &asm) {
+                        self.expr(ast, place, value);
                     }
-                    for_each_asm_operand(ast, asm.items, |expr| self.expr(ast, place, expr));
+                    for_each_asm_operand(ast, &asm, |expr| self.expr(ast, place, expr));
                 }
                 StmtKind::Item(_) => {}
             }

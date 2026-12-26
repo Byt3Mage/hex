@@ -1,0 +1,438 @@
+// Formatting (spec 11.3). The parser turns `@fmt("...")` into a call of `args`
+// with a closure that makes one call of a `Formatter` for each run of text and
+// for each `{x:spec}`. Nothing else in the language knows of it.
+
+use package::float;
+use package::num::cast;
+
+/// How `{x}` shows a value.
+pub trait Format {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError;
+}
+
+/// How `{x:?}` shows a value. An impl writes the parts of the value with
+/// `Formatter::debug_part`.
+pub trait Debug is type(Reflect) {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError;
+}
+
+/// What text can be written to.
+pub trait Write {
+    fn write_str(w: &mut Self, s: &str): void?WriteError;
+}
+
+/// Writing failed. What failed is for the writer to know.
+pub struct WriteError {}
+
+/// What follows the `:` in `{x:spec}`.
+pub struct FormatSpec {
+    /// What pads the value to `width`
+    pub fill: char,
+    pub align: Align,
+    /// The fewest characters that the value takes
+    pub width: usize,
+    /// How many digits a float has after its point
+    pub precision: ?usize,
+    /// `+`: a number that is not negative has a sign too.
+    pub plus: bool,
+    /// `#`: `0x`, `0b`, and `0o` go before the digits.
+    pub alternate: bool,
+    /// `0`: zeros pad a number after its sign and prefix.
+    pub zero: bool,
+    pub kind: FormatKind,
+}
+
+/// Where a value is within its width. `default` is right for numbers, and left
+/// for everything else.
+pub union Align { default, left, center, right }
+
+/// No letter, `?`, `x`, `X`, `b`, `o`, and `e`
+pub union FormatKind { display, debug, lower_hex, upper_hex, binary, octal, exponent }
+
+impl Copy for WriteError {}
+impl Copy for FormatSpec {}
+impl Copy for Align {}
+impl Copy for FormatKind {}
+
+impl Default for FormatSpec {
+    fn default(): Self {
+        FormatSpec {
+            fill: ' ', align: .default, width: 0, precision: .none, plus: false, alternate: false, zero: false,
+            kind: .display,
+        }
+    }
+}
+
+/// Shows `value` on `w`.
+pub fn write<A: type(Format)>(w: &mut any(Write), value: A): void?WriteError {
+    mut out := Formatter { out: w, depth: 0 };
+    A::fmt(&value, &mut out, &FormatSpec::default())
+}
+
+/// What `@fmt` gives: the values it names, and how to show them all.
+pub struct Args(T: type) { values: T, show: fn(values: &T, out: &mut Formatter): void?WriteError }
+
+pub fn args<T>(values: T, show: fn(values: &T, out: &mut Formatter): void?WriteError): Args(T) { Args { values, show } }
+
+impl<T> Format for Args(T) {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError { (x.show)(&x.values, out) }
+}
+
+/// How many references deep `Debug` goes, so that a cycle ends.
+const MAX_DEPTH: u32 = 16;
+
+/// What `Format` and `Debug` write to.
+pub struct Formatter('w) { out: &mut 'w any(Write, 'w), depth: u32 }
+
+impl<'w> Formatter('w) {
+    pub fn write_str(f: &mut Self, s: &str): void?WriteError { f.out.write_str(s) }
+
+    pub fn write_char(f: &mut Self, c: char): void?WriteError {
+        mut room: [u8; 4] = [0 ** 4];
+        f.out.write_str(c.encode(&mut room))
+    }
+
+    /// `x`, with `spec` applied
+    pub fn value<T: type(Format)>(f: &mut Self, x: &T, spec: FormatSpec): void?WriteError {
+        f.padded(&spec, |out| T::fmt(x, out, &spec))
+    }
+
+    /// An integer in the base that `spec.kind` names
+    pub fn radix<T: type(Int, Format)>(f: &mut Self, x: &T, spec: FormatSpec): void?WriteError { T::fmt(x, f, &spec) }
+
+    /// A float with an exponent
+    pub fn exponent<T: type(Float, Format)>(f: &mut Self, x: &T, spec: FormatSpec): void?WriteError {
+        T::fmt(x, f, &spec)
+    }
+
+    pub fn debug<T: type(Debug)>(f: &mut Self, x: &T, spec: FormatSpec): void?WriteError {
+        f.padded(&spec, |out| T::debug(x, out))
+    }
+
+    /// A part of a value whose `Debug` is being written
+    pub fn debug_part<T: type(Debug)>(f: &mut Self, x: &T): void?WriteError { T::debug(x, f) }
+
+    /// What `show` writes, padded to the width of `spec`. It is written to a
+    /// counter first. A number has padded itself, so nothing is left to pad.
+    fn padded<F: type(fn(&mut Formatter): void?WriteError)>(f: &mut Self, spec: &FormatSpec, show: F): void?WriteError {
+        if spec.width == 0 { return show(f); }
+        mut counter := Counter { count: 0 };
+        try show(&mut Formatter { out: &mut counter, depth: f.depth });
+        after := try f.pad_before(spec, counter.count, .left);
+        try show(f);
+        f.repeat(spec.fill, after)
+    }
+
+    /// Writes what goes before a value of `len` characters, and gives how many
+    /// go after it. `default` is where the value is when `spec` does not say.
+    fn pad_before(f: &mut Self, spec: &FormatSpec, len: usize, default: Align): usize?WriteError {
+        room := spec.width -| len;
+        align := match spec.align {
+            .default => default,
+            align => align,
+        };
+        before := match align {
+            .right => room,
+            .center => room / 2,
+            _ => 0,
+        };
+        try f.repeat(spec.fill, before);
+        room - before
+    }
+
+    fn repeat(f: &mut Self, c: char, n: usize): void?WriteError {
+        for _ in 0..n { try f.write_char(c); }
+        .{ ok: {} }
+    }
+
+    /// Writes what goes before the digits of a number, of which `digits` writes
+    /// `len`, and what goes after them.
+    pub(package) fn number<F: type(fn(&mut Formatter): void?WriteError)>(
+        f: &mut Self, spec: &FormatSpec, negative: bool, prefix: &str, len: usize, digits: F,
+    ): void?WriteError {
+        sign := if negative { "-" } else if spec.plus { "+" } else { "" };
+        whole := sign.len() + prefix.len() + len;
+        after := if spec.zero { 0 } else { try f.pad_before(spec, whole, .right) };
+        try f.write_str(sign);
+        try f.write_str(prefix);
+        if spec.zero { try f.repeat('0', spec.width -| whole); }
+        try digits(f);
+        f.repeat(spec.fill, after)
+    }
+}
+
+/// Counts the characters written to it.
+struct Counter { count: usize }
+
+impl Write for Counter {
+    fn write_str(w: &mut Self, s: &str): void?WriteError {
+        for byte in s.as_bytes().iter() {
+            // Every byte but one that continues a character
+            if (*byte & 0xC0) != 0x80 { w.count += 1; }
+        }
+        .{ ok: {} }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Format
+
+/// `Format::fmt` of every integer type
+fn int<T: type(Int)>(x: &T, out: &mut Formatter, spec: &FormatSpec): void?WriteError {
+    // The base, what may go before the digits, and the byte of the digit ten
+    form: struct { u64, &str, u8 } = match spec.kind {
+        .lower_hex => .{ 16, "0x", 97 },
+        .upper_hex => .{ 16, "0x", 65 },
+        .binary => .{ 2, "0b", 0 },
+        .octal => .{ 8, "0o", 0 },
+        _ => .{ 10, "", 0 },
+    };
+    .{ base, prefix, ten } := form;
+    // Another base shows the bits of a negative number as the type has them.
+    negative := (*x < T::default()) and (base == 10);
+    bits := cast<T, u64>(*x);
+    mut rest := if negative { 0 -% bits } else { bits & ((~(0 as u64)) >> (64 - T::BITS)) };
+    mut digits: [u8; 64] = [0 ** 64];
+    mut at := digits.len();
+    loop {
+        digit := (rest % base) as u8;
+        at -= 1;
+        digits[at] = if digit < 10 { 48 + digit } else { (digit - 10) + ten };
+        rest /= base;
+        if rest == 0 { break; }
+    }
+    shown := ascii(&digits[at..]);
+    out.number(spec, negative, if spec.alternate { prefix } else { "" }, shown.len(), |out| out.write_str(shown))
+}
+
+/// Digits and signs, as text
+pub(package) fn ascii(bytes: &[u8]): &str { unsafe { str::from_utf8_unchecked(bytes) } }
+
+impl Format for f32 {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError {
+        float::show(float::Parts::of(x.to_bits() as u64, 23, 8), out, spec)
+    }
+}
+
+impl Format for f64 {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError {
+        float::show(float::Parts::of(x.to_bits(), 52, 11), out, spec)
+    }
+}
+
+impl Format for bool {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError {
+        out.write_str(if *x { "true" } else { "false" })
+    }
+}
+
+impl Format for char {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError { out.write_char(*x) }
+}
+
+impl Format for str {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError { out.write_str(x) }
+}
+
+impl<T: type(Format)> Format for &T {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError { T::fmt(*x, out, spec) }
+}
+
+impl<T: type(Format)> Format for &mut T {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError { T::fmt(*x, out, spec) }
+}
+
+// ---------------------------------------------------------------------------
+// Debug
+
+/// `Debug::debug` of every integer type
+fn debug_int<T: type(Int)>(x: &T, out: &mut Formatter): void?WriteError { int(x, out, &FormatSpec::default()) }
+
+// What the compiler calls in the `Debug` that it writes for anonymous types.
+fn debug_text(text: &str, out: &mut Formatter): void?WriteError { out.write_str(text) }
+fn debug_part<T: type(Debug)>(x: &T, out: &mut Formatter): void?WriteError { T::debug(x, out) }
+
+impl Debug for f32 {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { x.fmt(out, &FormatSpec::default()) }
+}
+
+impl Debug for f64 {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { x.fmt(out, &FormatSpec::default()) }
+}
+
+impl Debug for bool {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { x.fmt(out, &FormatSpec::default()) }
+}
+
+impl Debug for void { fn debug(x: &Self, out: &mut Formatter): void?WriteError { out.write_str("{}") } }
+impl Debug for never { fn debug(x: &Self, out: &mut Formatter): void?WriteError { *x } }
+
+impl Debug for char {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
+        try out.write_char('\'');
+        try escaped(*x, '\'', out);
+        out.write_char('\'')
+    }
+}
+
+impl Debug for str {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
+        try out.write_char('"');
+        for c in x.chars() { try escaped(c, '"', out); }
+        out.write_char('"')
+    }
+}
+
+/// `c` as it is written between two `quote`s
+fn escaped(c: char, quote: char, out: &mut Formatter): void?WriteError {
+    n := c as u32;
+    match c {
+        '\n' => out.write_str("\\n"),
+        '\r' => out.write_str("\\r"),
+        '\t' => out.write_str("\\t"),
+        '\\' => out.write_str("\\\\"),
+        _ if c == quote => {
+            try out.write_char('\\');
+            out.write_char(c)
+        }
+        _ if (n < 32) or ((n >= 127) and (n < 160)) => {
+            try out.write_str("\\u{");
+            try int(&n, out, &FormatSpec { kind: .lower_hex, ... });
+            out.write_char('}')
+        }
+        _ => out.write_char(c),
+    }
+}
+
+impl<T: type(Debug)> Debug for &T {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { deeper(*x, out) }
+}
+
+impl<T: type(Debug)> Debug for &mut T {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { deeper(*x, out) }
+}
+
+impl<T: type(Debug)> Debug for *own T {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { deeper(&**x, out) }
+}
+
+/// What a reference leads to
+fn deeper<T: type(Debug)>(x: &T, out: &mut Formatter): void?WriteError {
+    if out.depth == MAX_DEPTH { return out.write_str("..."); }
+    out.depth += 1;
+    done := T::debug(x, out);
+    out.depth -= 1;
+    done
+}
+
+impl<T: type(Reflect)> Debug for *T { fn debug(x: &Self, out: &mut Formatter): void?WriteError { out.write_str("<raw>") } }
+impl<T: type(Reflect)> Debug for *mut T { fn debug(x: &Self, out: &mut Formatter): void?WriteError { out.write_str("<raw>") } }
+
+impl<T: type(Debug)> Debug for [T] {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
+        mut before := "[";
+        for item in x.iter() {
+            try out.write_str(before);
+            try T::debug(item, out);
+            before = ", ";
+        }
+        out.write_str(if x.len() == 0 { "[]" } else { "]" })
+    }
+}
+
+impl<T: type(Debug), N: usize> Debug for [T; N] {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { ([T] as Debug)::debug(x, out) }
+}
+
+// The types of `core`.
+
+impl<T: type(Debug)> Debug for Option(T) {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
+        match x {
+            v! => T::debug(v, out),
+            .none => out.write_str(".none"),
+        }
+    }
+}
+
+impl<T: type(Debug), E: type(Debug)> Debug for Result(T, E) {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
+        match x {
+            .{ ok: v } => try part("Result { ok: ", v, out),
+            .{ err: e } => try part("Result { err: ", e, out),
+        }
+        out.write_str(" }")
+    }
+}
+
+/// `text`, then `x`
+fn part<T: type(Debug)>(text: &str, x: &T, out: &mut Formatter): void?WriteError {
+    try out.write_str(text);
+    T::debug(x, out)
+}
+
+/// A union whose variants are all `void`
+fn variant(ty: &str, name: &str, out: &mut Formatter): void?WriteError {
+    try out.write_str(ty);
+    try out.write_str("::");
+    out.write_str(name)
+}
+
+impl Debug for Ordering {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { variant("Ordering", @tagname(x), out) }
+}
+impl Debug for Align {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { variant("Align", @tagname(x), out) }
+}
+impl Debug for FormatKind {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError { variant("FormatKind", @tagname(x), out) }
+}
+
+impl<T: type(Debug)> Debug for Range(T) {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
+        try part("Range { start: ", &x.start, out);
+        try part(", end: ", &x.end, out);
+        out.write_str(" }")
+    }
+}
+
+impl<T: type(Debug)> Debug for RangeInclusive(T) {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
+        try part("RangeInclusive { start: ", &x.start, out);
+        try part(", end: ", &x.end, out);
+        out.write_str(" }")
+    }
+}
+
+impl<T: type(Debug)> Debug for RangeFrom(T) {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
+        try part("RangeFrom { start: ", &x.start, out);
+        out.write_str(" }")
+    }
+}
+
+impl<T: type(Debug)> Debug for RangeTo(T) {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
+        try part("RangeTo { end: ", &x.end, out);
+        out.write_str(" }")
+    }
+}
+
+impl<T: type(Debug)> Debug for RangeToInclusive(T) {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
+        try part("RangeToInclusive { end: ", &x.end, out);
+        out.write_str(" }")
+    }
+}
+
+impl Debug for RangeFull { fn debug(x: &Self, out: &mut Formatter): void?WriteError { out.write_str("RangeFull {}") } }
+impl Debug for Global { fn debug(x: &Self, out: &mut Formatter): void?WriteError { out.write_str("Global {}") } }
+impl Debug for WriteError { fn debug(x: &Self, out: &mut Formatter): void?WriteError { out.write_str("WriteError {}") } }
+
+impl Debug for Layout {
+    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
+        try part("Layout { size: ", &x.size(), out);
+        try part(", align: ", &x.align(), out);
+        out.write_str(" }")
+    }
+}

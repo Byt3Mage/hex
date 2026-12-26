@@ -1,10 +1,10 @@
 //! The impls of a program: the table that finds one by its trait and the
 //! constructor of its type, and the rules an impl must follow (spec 6.2,
-//! 10.3, 10.5, 10.13).
+//! 10.3, 10.5, 10.13, 10.17.9).
 
 use hex_syntax::{
-    ast::{ExprId, ItemKind, WherePred},
-    fx::HashMap,
+    ast::{ExprId, ItemKind},
+    fx::{HashMap, HashSet},
     list::List,
     span::Span,
     symbol::Symbol,
@@ -14,7 +14,7 @@ use super::{
     TypeErrorKind,
     items::{ConstKind, Fact, ImplHeader, ParamKind, Signature},
     kinds,
-    subst::{self, Fit, Match, Subst},
+    subst::{Fit, Match, Subst, mentions},
     table,
     traits::{self, Answer, Env},
     ty::{Arg, Bounds, Field, Fold, GenericId, Origin, OriginPart, TraitRef, TyId, TyKind, Types, ValueId, fold_kind},
@@ -22,7 +22,7 @@ use super::{
 use crate::{
     db::Db,
     diagnostics::Diagnostic,
-    resolve::{DefId, DefKind, Derived},
+    resolve::{DefId, DefKind},
 };
 
 /// A type constructor (spec 6.2.2).
@@ -36,7 +36,7 @@ pub enum Head {
     Raw {
         mutable: bool,
     },
-    Optional,
+    Own,
     Slice,
     Array,
     Simd,
@@ -62,7 +62,7 @@ pub fn head_of(types: &mut Types, ty: TyId) -> Option<Head> {
         | TyKind::Float { .. } => Head::Whole(ty),
         TyKind::Ref { mutable, .. } => Head::Ref { mutable },
         TyKind::Raw { mutable, .. } => Head::Raw { mutable },
-        TyKind::Optional(_) => Head::Optional,
+        TyKind::Own(_) => Head::Own,
         TyKind::Slice(_) => Head::Slice,
         TyKind::Array(..) => Head::Array,
         TyKind::Simd(..) => Head::Simd,
@@ -75,12 +75,13 @@ pub fn head_of(types: &mut Types, ty: TyId) -> Option<Head> {
         TyKind::Module
         | TyKind::Type(_)
         | TyKind::Fn { .. }
-        | TyKind::View { .. }
         | TyKind::Param(_)
         | TyKind::Assoc { .. }
         | TyKind::Opaque { .. }
         | TyKind::Call { .. }
         | TyKind::Closure { .. }
+        | TyKind::FnDef { .. }
+        | TyKind::Carried(_)
         | TyKind::Var { .. }
         | TyKind::Error(_) => return None,
     })
@@ -94,6 +95,9 @@ pub struct ImplTable {
     /// The impls of any trait for a constructor.
     pub for_head: HashMap<Head, Vec<DefId>>,
     pub inherent: HashMap<Head, Vec<DefId>>,
+    /// The impls that are only allowed because no package depends on theirs,
+    /// which no other package sees (spec 6.2.5, 6.2.9).
+    pub loose: HashSet<DefId>,
 }
 
 pub(crate) fn table(db: &mut Db, impls: &[DefId]) -> ImplTable {
@@ -102,6 +106,9 @@ pub(crate) fn table(db: &mut Db, impls: &[DefId]) -> ImplTable {
         let header = db.impl_header(def);
         let Some(head) = head_of(&mut db.types, header.self_ty) else { continue };
         if let Some(trait_ref) = header.trait_ref {
+            if !has_owner(db, def, trait_ref, head) {
+                table.loose.insert(def);
+            }
             table.of_trait.entry((trait_ref.def, head)).or_default().push(def);
             table.for_head.entry(head).or_default().push(def);
         } else if header.inherent {
@@ -111,12 +118,34 @@ pub(crate) fn table(db: &mut Db, impls: &[DefId]) -> ImplTable {
     table
 }
 
+/// Whether the package of the impl `def` declares its trait, its type, or a
+/// type given to the trait which holds every parameter of the impl (spec
+/// 6.2.5).
+fn has_owner(db: &mut Db, def: DefId, trait_ref: TraitRef, head: Head) -> bool {
+    let package = db.def(def).package;
+    let is_own = |db: &Db, other: DefId| db.def(other).package == package;
+    if is_own(db, trait_ref.def) || matches!(head, Head::Named(ty) if is_own(db, ty)) {
+        return true;
+    }
+    let count = db.param_shapes(def).len();
+    db.types.list(trait_ref.args).iter().any(|&arg| {
+        let Arg::Ty(ty) = arg else { return false };
+        let is_own = matches!(db.types.kind(ty), TyKind::Named { def, .. } if is_own(db, def));
+        is_own
+            && (0..count as u32).all(|index| {
+                let param = GenericId { owner: def, index };
+                mentions(&db.types, arg, &|own| own == param)
+            })
+    })
+}
+
 /// Matches the impl `def` against `ty` and the trait arguments `args`, none
 /// for an inherent impl. Gives the arguments for the impl's parameters, when
 /// they are known, and the trait's there.
 pub fn matched(db: &mut Db, env: Env, def: DefId, ty: TyId, args: List<Arg>) -> Option<(Option<List<Arg>>, List<Arg>)> {
     let header = db.impl_header(def);
-    let params = db.generics(def).params.clone();
+    let generics = db.generics(def);
+    let params = &generics.params;
     let header_args = header.trait_ref.map_or(List::EMPTY, |trait_ref| trait_ref.args);
     let covers_all = covers_all(&db.types, header.self_ty, ty);
     let mut matching = Match::binding(&mut db.types, def, params.len());
@@ -154,7 +183,8 @@ fn header_args_with(db: &mut Db, env: Env, header: &ImplHeader, def: DefId, impl
 /// arguments, when the type tells them.
 pub fn matched_any(db: &mut Db, env: Env, def: DefId, ty: TyId) -> Option<Option<List<Arg>>> {
     let header = db.impl_header(def);
-    let params = db.generics(def).params.clone();
+    let generics = db.generics(def);
+    let params = &generics.params;
     let covers_all = covers_all(&db.types, header.self_ty, ty);
     let mut matching = Match::binding(&mut db.types, def, params.len());
     if !covers_all && (matching.ty(header.self_ty, ty) == Fit::No) {
@@ -170,9 +200,6 @@ pub fn matched_any(db: &mut Db, env: Env, def: DefId, ty: TyId) -> Option<Option
 
 /// Every error about the impl `def`, but for those of lowering its parts.
 pub(crate) fn check(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
-    if let Some(&derived) = db.derived.get(&def) {
-        return check_derived(db, def, derived);
-    }
     let Some((parsed, ItemKind::Impl(decl))) = db.decl(def) else { return Vec::new() };
     let header = db.impl_header(def);
     if db.types.has_error(Arg::Ty(header.self_ty)) {
@@ -188,83 +215,11 @@ pub(crate) fn check(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
         db,
     };
     let Some(head) = check.head(&header) else { return check.out };
-    let preds: Vec<WherePred> = parsed.ast.list(decl.preds).to_vec();
-    check.where_origins(&preds);
     match header.trait_ref {
         Some(trait_ref) => check.trait_impl(trait_ref, head, header.is_unsafe),
         None if header.inherent => check.inherent(head, header.is_unsafe),
         None => {}
     }
-    check.out
-}
-
-/// Every error about the impl `def` that `#[derive(...)]` asks for (spec
-/// 6.7.2). What its members are was checked with the trait.
-fn check_derived(db: &mut Db, def: DefId, derived: Derived) -> Vec<Diagnostic> {
-    let header = db.impl_header(def);
-    let span = db.def_span(def);
-    let mut check = Check {
-        def,
-        self_ty: header.self_ty,
-        ty_span: span,
-        trait_span: span,
-        out: Vec::new(),
-        db,
-    };
-    // Name resolution or lowering reported a trait that is none.
-    let Some(trait_ref) = header.trait_ref else { return check.out };
-    let trait_name = check.db.name_of(trait_ref.def);
-    let has_block = match check.db.decl(trait_ref.def) {
-        Some((_, ItemKind::Trait(decl))) => decl.derive.is_some(),
-        _ => false,
-    };
-    if !has_block {
-        check.error(span, TypeErrorKind::NoDerive { trait_name });
-        return check.out;
-    }
-    let head = Head::Named(derived.of);
-    // It changes nothing for a type that has the trait already.
-    if check.compiler_implements(trait_ref, head) || check.conflicts(trait_ref, head) {
-        return check.out;
-    }
-    check.trait_where(trait_ref);
-    check.supertraits(trait_ref);
-    if check.db.core_name(trait_ref.def) == Some("Copy") {
-        check.copy(head);
-    }
-    check.out
-}
-
-/// Every error about the derive block `def` of a trait: what it holds must be
-/// what an impl of the trait would (spec 6.7.1, 6.7.4).
-pub(crate) fn check_derive_block(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
-    let Some(trait_def) = db.def(def).parent else { return Vec::new() };
-    let Some((_, ItemKind::Trait(decl))) = db.decl(trait_def) else { return Vec::new() };
-    let args = db.identity_args(trait_def);
-    let self_ty = db.types.intern(TyKind::Param(GenericId::self_of(trait_def)));
-    let span = db.def_span(trait_def);
-    let mut check = Check {
-        def,
-        self_ty,
-        ty_span: span,
-        trait_span: span,
-        out: Vec::new(),
-        db,
-    };
-    if decl.is_unsafe {
-        check.error(span, TypeErrorKind::DeriveOfUnsafe);
-    }
-    if !decl.params.is_empty() {
-        check.error(span, TypeErrorKind::DeriveOfParams);
-        return check.out;
-    }
-    let trait_ref = TraitRef {
-        def: trait_def,
-        args,
-        fixed: List::EMPTY,
-        notrap: false,
-    };
-    check.members(trait_ref);
     check.out
 }
 
@@ -328,7 +283,7 @@ impl Check<'_> {
         if let Some(trait_ref) = header.trait_ref {
             for index in 0..trait_ref.args.len() {
                 let arg = self.db.types.at(trait_ref.args, index);
-                used.extend(as_param(&self.db.types, arg));
+                params_given(&self.db.types, arg, &mut used);
                 fixed_origin |= holds_static(&self.db.types, arg);
             }
         }
@@ -344,20 +299,6 @@ impl Check<'_> {
             }
         }
         Some(head)
-    }
-
-    /// The `where` of an impl states nothing of origins (spec 10.13.3).
-    fn where_origins(&mut self, preds: &[WherePred]) {
-        for pred in preds {
-            if let WherePred::Outlives { origin, .. } = pred {
-                self.error(origin.span, TypeErrorKind::ImplWhereOrigin);
-            }
-        }
-        let generics = self.db.generics(self.def);
-        let bounded = |fact: &Fact| matches!(fact, Fact::Bound { bounds, .. } if !bounds.outlives.is_empty());
-        if generics.facts.iter().any(bounded) {
-            self.error(self.ty_span, TypeErrorKind::ImplWhereOrigin);
-        }
     }
 
     /// Whether the type is declared in the package of the impl.
@@ -401,18 +342,19 @@ impl Check<'_> {
     // Impls of a trait
 
     fn trait_impl(&mut self, trait_ref: TraitRef, head: Head, is_unsafe: bool) {
-        let trait_name = self.db.name_of(trait_ref.def);
-        if self.db.def(trait_ref.def).package == Db::CORE && kinds::is_compiler_only(&trait_name) {
+        if self.db.core_name(trait_ref.def).is_some_and(kinds::is_compiler_only) {
+            let trait_name = self.db.name_of(trait_ref.def);
             self.error(self.trait_span, TypeErrorKind::CompilerOnly { trait_name });
             return;
         }
-        let owns_trait = self.db.def(trait_ref.def).package == self.db.def(self.def).package;
-        if !owns_trait && !self.owns_type(head) {
-            self.error(self.trait_span, TypeErrorKind::Orphan { trait_name });
+        if !self.may_implement(trait_ref, head) {
             return;
         }
         match (self.db.trait_item(trait_ref.def).is_unsafe, is_unsafe) {
-            (true, false) => self.error(self.trait_span, TypeErrorKind::NeedsUnsafe { trait_name }),
+            (true, false) => {
+                let trait_name = self.db.name_of(trait_ref.def);
+                self.error(self.trait_span, TypeErrorKind::NeedsUnsafe { trait_name });
+            }
             (false, true) => self.error(self.trait_span, TypeErrorKind::NoUnsafe),
             _ => {}
         }
@@ -424,9 +366,32 @@ impl Check<'_> {
         self.supertraits(trait_ref);
         match self.db.core_name(trait_ref.def) {
             Some("Copy") => self.copy(head),
+            Some("Bits") => self.bits(head),
             Some("Drop") => self.drop(head),
             _ => {}
         }
+    }
+
+    /// Whether the package of the impl may have it, which is reported when it
+    /// may not (spec 6.2.5).
+    fn may_implement(&mut self, trait_ref: TraitRef, head: Head) -> bool {
+        let package = self.db.def(self.def).package;
+        if self.db.core_name(trait_ref.def).is_some_and(kinds::is_owners_only) {
+            let owned = self.owns_type(head);
+            if !owned {
+                let trait_name = self.db.name_of(trait_ref.def);
+                self.error(self.trait_span, TypeErrorKind::NotTheOwner { trait_name });
+            }
+            return owned;
+        }
+        let is_loose = self.db.impl_table().loose.contains(&self.def);
+        if is_loose && let Some(user) = self.db.user_of(package) {
+            let user = self.db.text(self.db.package(user).name).to_string();
+            let trait_name = self.db.name_of(trait_ref.def);
+            self.error(self.trait_span, TypeErrorKind::Orphan { trait_name, user });
+            return false;
+        }
+        true
     }
 
     /// The type implements what the trait requires of it.
@@ -447,9 +412,8 @@ impl Check<'_> {
     /// Reports another implementation that this one overlaps: the compiler's,
     /// or an impl before it (spec 6.2.4).
     fn conflicts(&mut self, trait_ref: TraitRef, head: Head) -> bool {
-        let trait_name = self.db.name_of(trait_ref.def);
         if self.compiler_implements(trait_ref, head) {
-            let ty = self.db.show(self.self_ty);
+            let (trait_name, ty) = (self.db.name_of(trait_ref.def), self.db.show(self.self_ty));
             self.error(self.trait_span, TypeErrorKind::CompilerImpl { trait_name, ty });
             return true;
         }
@@ -459,7 +423,7 @@ impl Check<'_> {
             let Some(before) = self.db.impl_header(other).trait_ref else { continue };
             let mut overlap = Match::overlap(&mut self.db.types, self.def, other);
             if overlap.args(before.args, trait_ref.args) != Fit::No {
-                let ty = self.db.show(self.self_ty);
+                let (trait_name, ty) = (self.db.name_of(trait_ref.def), self.db.show(self.self_ty));
                 self.error(self.trait_span, TypeErrorKind::Overlap { trait_name, ty });
                 return true;
             }
@@ -477,23 +441,37 @@ impl Check<'_> {
             let (def, args) = (trait_ref.def, trait_ref.args);
             return traits::undispatched(self.db, None, traits, def, args, self.self_ty).is_none();
         }
-        traits::know_fields(self.db, kind);
         let Some(name) = self.db.core_name(trait_ref.def) else { return false };
-        if table::row(name, self.db, kind).is_some() {
+        if table::row(name, kind).is_some() {
             return true;
         }
         match name {
-            "Copy" => {
+            "Copy" | "Bits" => {
                 let answer = kinds::solve_by_rule(self.db, Some(self.def), trait_ref.def, List::EMPTY, self.self_ty);
                 matches!(answer, Some(Answer::Yes(_)))
             }
-            // The identity (spec 6.5.9).
-            "From" => match *self.db.types.list(trait_ref.args) {
-                [Arg::Ty(source)] => subst::can_be_equal(&self.db.types, source, self.self_ty),
-                _ => false,
-            },
+            // An impl of a stronger call trait gives this one too (spec 6.5.5).
+            "CallMut" => self.is_implied(&["Call"], trait_ref, head),
+            "CallOnce" => self.is_implied(&["Call", "CallMut"], trait_ref, head),
             _ => false,
         }
+    }
+
+    /// Whether an impl of one of the core traits `stronger` for the type takes
+    /// arguments that this one does too.
+    fn is_implied(&mut self, stronger: &[&str], trait_ref: TraitRef, head: Head) -> bool {
+        let table = self.db.impl_table();
+        for name in stronger {
+            let Some(stronger) = self.db.core_def(name) else { continue };
+            for &other in table.of_trait.get(&(stronger, head)).into_iter().flatten() {
+                let Some(by) = self.db.impl_header(other).trait_ref else { continue };
+                let mut overlap = Match::overlap(&mut self.db.types, self.def, other);
+                if overlap.args(by.args, trait_ref.args) != Fit::No {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The facts of the trait's `where` hold for the type (spec 7.4.6).
@@ -515,7 +493,6 @@ impl Check<'_> {
     /// Each member of the trait is here or has a default, and there is no
     /// other (spec 6.2.3).
     fn members(&mut self, trait_ref: TraitRef) {
-        let trait_name = self.db.name_of(trait_ref.def);
         let mut missing: Vec<String> = Vec::new();
         for wanted in self.db.members(trait_ref.def) {
             let data = *self.db.def(wanted);
@@ -529,7 +506,7 @@ impl Check<'_> {
         }
         if !missing.is_empty() {
             let kind = TypeErrorKind::MissingItems {
-                trait_name: trait_name.clone(),
+                trait_name: self.db.name_of(trait_ref.def),
                 names: missing.join("`, `"),
             };
             self.error(self.trait_span, kind);
@@ -539,11 +516,8 @@ impl Check<'_> {
             let Some(name) = data.name else { continue };
             if self.db.member(trait_ref.def, name.name, data.kind).is_none() {
                 let what = if data.kind == DefKind::Fn { "function" } else { "constant" };
-                let name = self.db.name_of(given);
-                self.error_at(
-                    given,
-                    TypeErrorKind::NotInTrait { trait_name: trait_name.clone(), what, name },
-                );
+                let (trait_name, name) = (self.db.name_of(trait_ref.def), self.db.name_of(given));
+                self.error_at(given, TypeErrorKind::NotInTrait { trait_name, what, name });
             }
         }
     }
@@ -617,7 +591,7 @@ impl Check<'_> {
         };
         let (theirs, ours) = (sorted(self.db, a), sorted(self.db, b));
         let same = (theirs.len() == ours.len()) && theirs.iter().all(|bound| ours.contains(bound));
-        same && (a.linear == b.linear) && (a.outlives == b.outlives)
+        same && (a.outlives == b.outlives)
     }
 
     /// The method `given` has the signature of the trait's, `wanted` (spec
@@ -631,9 +605,6 @@ impl Check<'_> {
                 given,
                 "one is `unsafe` or `extern`, and the other is not".to_string(),
             );
-        }
-        if theirs.marks.notrap && !ours.marks.notrap {
-            self.differs(trait_ref, given, "the trait's is `notrap`".to_string());
         }
         if theirs.params.len() != ours.params.len() {
             let how = format!(
@@ -726,16 +697,7 @@ impl Check<'_> {
         let own = Subst::default();
         for &fact in &ours.facts {
             let fact = self.fact(given, &own, fact);
-            let is_known = known.iter().any(|&other| match (other, fact) {
-                (Fact::Bound { assoc: a, bounds: x }, Fact::Bound { assoc: b, bounds: y }) => {
-                    (a == b) && self.same_bounds(x, y)
-                }
-                (Fact::Equal { assoc: a, to: x }, Fact::Equal { assoc: b, to: y }) => (a, x) == (b, y),
-                (Fact::Outlives { origin: a, outlived: x }, Fact::Outlives { origin: b, outlived: y }) => {
-                    (a, x) == (b, y)
-                }
-                _ => false,
-            });
+            let is_known = known.iter().any(|&other| self.same_fact(other, fact));
             if !is_known {
                 self.differs(
                     trait_ref,
@@ -751,6 +713,17 @@ impl Check<'_> {
                 given,
                 "its `where` asks for more than the trait's".to_string(),
             );
+        }
+    }
+
+    fn same_fact(&mut self, a: Fact, b: Fact) -> bool {
+        match (a, b) {
+            (Fact::Bound { assoc: a, bounds: x }, Fact::Bound { assoc: b, bounds: y }) => {
+                (a == b) && self.same_bounds(x, y)
+            }
+            (Fact::Equal { assoc: a, to: x }, Fact::Equal { assoc: b, to: y }) => (a, x) == (b, y),
+            (Fact::Outlives { origin: a, outlived: x }, Fact::Outlives { origin: b, outlived: y }) => (a, x) == (b, y),
+            _ => false,
         }
     }
 
@@ -806,26 +779,39 @@ impl Check<'_> {
     }
 
     // ---------------------------------------------------------------------
-    // Copy and Drop
+    // Copy, Bits, and Drop
 
     fn not_copy(&mut self, why: String) {
         let ty = self.db.show(self.self_ty);
         self.error(self.trait_span, TypeErrorKind::NotCopy { ty, why });
     }
 
-    /// Spec 10.3.3, 10.3.7.
-    fn copy(&mut self, head: Head) {
-        let Head::Named(named) = head else {
-            self.not_copy("only a declared struct or union can be made so".to_string());
-            return;
-        };
-        let fields = self.db.fields(named);
-        if fields.linear {
-            self.not_copy("it is declared `linear`".to_string());
+    fn has_drop(&mut self, named: DefId) -> bool {
+        let drop = self.db.core_def("Drop");
+        drop.is_some_and(|drop| traits::impl_for(self.db, drop, named).is_some())
+    }
+
+    /// Spec 10.17.9. Its type is a declared one, as for every trait that only
+    /// the owner of a type implements.
+    fn bits(&mut self, head: Head) {
+        let Head::Named(named) = head else { return };
+        let Some(bits) = self.db.core_def("Bits") else { return };
+        let env = self.env();
+        let has_drop = self.has_drop(named);
+        if has_drop || !kinds::may_be_bits(self.db, env, bits, self.self_ty) {
+            let ty = self.db.show(self.self_ty);
+            self.error(self.trait_span, TypeErrorKind::NotBits { ty });
         }
-        if let Some(drop) = self.db.core_def("Drop")
-            && traits::impl_for(self.db, drop, named).is_some()
-        {
+    }
+
+    /// Spec 10.3.3.
+    fn copy(&mut self, head: Head) {
+        let Head::Named(named) = head else { return };
+        let fields = self.db.fields(named);
+        if self.db.def(named).kind == DefKind::ForeignType {
+            self.not_copy("what it holds is not known".to_string());
+        }
+        if self.has_drop(named) {
             self.not_copy("it implements `Drop`".to_string());
         }
         let (Some(copy), TyKind::Named { args, .. }) = (self.db.core_def("Copy"), self.db.types.kind(self.self_ty))
@@ -848,58 +834,74 @@ impl Check<'_> {
 
     /// Spec 10.5.4.
     fn drop(&mut self, head: Head) {
-        let Head::Named(named) = head else {
-            self.bad_drop("only a declared struct or union has a destructor".to_string());
-            return;
-        };
+        let Head::Named(named) = head else { return };
         let fields = self.db.fields(named);
         let name = self.db.name_of(named);
-        if self.db.def(named).module != self.db.def(self.def).module {
-            self.bad_drop(format!("the impl must be in the module that declares `{name}`"));
-        }
-        if fields.linear {
-            self.bad_drop(format!("`{name}` is declared `linear`, so it never ends by itself"));
-        }
+        let is_right = match self.db.def(named).kind {
+            DefKind::Struct => fields.backing.is_none(),
+            DefKind::Union => !fields.raw,
+            _ => false,
+        };
         // An impl of `Copy` is where that conflict is reported.
-        if let Some(copy) = self.db.core_def("Copy")
-            && let Some(Answer::Yes(_)) = kinds::solve_by_rule(self.db, Some(self.def), copy, List::EMPTY, self.self_ty)
-        {
-            self.bad_drop(format!("`{name}` is `Copy`"));
+        if !is_right {
+            self.bad_drop("only a struct that is not packed, or a tagged union, has a destructor".to_string());
+        } else if !self.has_bounds_of(named) {
+            self.bad_drop(format!(
+                "`{name}` has one for all of its arguments or for none, so the impl has exactly its parameters and bounds"
+            ));
         }
-        self.drop_bounds(named, &name);
     }
 
-    /// The impl asks no more of the type's parameters than the type does, but
-    /// for `Discard`.
-    fn drop_bounds(&mut self, named: DefId, name: &str) {
-        let TyKind::Named { args, .. } = self.db.types.kind(self.self_ty) else { return };
+    /// Whether the impl asks of the parameters of its type exactly what the
+    /// type does.
+    fn has_bounds_of(&mut self, named: DefId) -> bool {
+        let TyKind::Named { args, .. } = self.db.types.kind(self.self_ty) else { return false };
         let env = self.env();
         let subst = Subst::of(named, args);
         let (theirs, ours) = (self.db.generics(named), self.db.generics(self.def));
-        let discard = self.db.core_def("Discard");
         for (index, their) in theirs.params.iter().enumerate() {
-            let Some(own) = as_param(&self.db.types, self.db.types.at(args, index)) else { continue };
-            let Some(our) = ours.params.get(own.index as usize) else { continue };
-            let (ParamKind::Type(theirs), ParamKind::Type(ours)) = (their.kind, our.kind) else { continue };
-            let theirs = subst.bounds(self.db, env, theirs);
-            let ty = self.db.types.intern(TyKind::Param(own));
-            let known = traits::elaborate(self.db, env, theirs.traits, ty);
-            for index in 0..ours.traits.len() {
-                let bound = self.db.types.trait_ref(self.db.types.at(ours.traits, index));
-                if (Some(bound.def) != discard) && !known.contains(&bound) {
-                    let bound = self.db.show_trait(bound);
-                    self.bad_drop(format!("`{name}` does not ask for `{bound}`, so its destructor cannot"));
+            let arg = self.db.types.at(args, index);
+            // An origin that is left out is one of its own.
+            let own = as_param(&self.db.types, arg);
+            let our = own
+                .and_then(|own| ours.params.get(own.index as usize))
+                .map(|our| our.kind);
+            let same = match (their.kind, our) {
+                (ParamKind::Type(their), Some(ParamKind::Type(our))) => {
+                    let their = subst.bounds(self.db, env, their);
+                    self.same_bounds(their, our)
                 }
-            }
-            if !ours.outlives.is_empty() && (ours.outlives != theirs.outlives) {
-                self.bad_drop(format!(
-                    "`{name}` does not ask for this origin, so its destructor cannot"
-                ));
+                (ParamKind::Value(_), Some(ParamKind::Value(_))) => true,
+                (ParamKind::Origin { outlives: their }, our) => {
+                    let their = subst.apply_origin(self.db, env, their);
+                    let our = match our {
+                        Some(ParamKind::Origin { outlives }) => outlives,
+                        _ => List::EMPTY,
+                    };
+                    their == our
+                }
+                _ => false,
+            };
+            if !same {
+                return false;
             }
         }
-        if (ours.facts.len() > theirs.facts.len()) || (ours.preds.len() > theirs.preds.len()) {
-            self.bad_drop(format!("its `where` asks for more than that of `{name}`"));
-        }
+        let known: Vec<Fact> = theirs
+            .facts
+            .iter()
+            .map(|&fact| self.fact(self.def, &subst, fact))
+            .collect();
+        let none = Subst::default();
+        let own: Vec<Fact> = ours
+            .facts
+            .iter()
+            .map(|&fact| self.fact(self.def, &none, fact))
+            .collect();
+        let all_in = |check: &mut Self, some: &[Fact], others: &[Fact]| {
+            some.iter()
+                .all(|&fact| others.iter().any(|&other| check.same_fact(fact, other)))
+        };
+        all_in(self, &known, &own) && all_in(self, &own, &known) && (theirs.preds.len() == ours.preds.len())
     }
 }
 
@@ -918,17 +920,23 @@ fn as_param(types: &Types, arg: Arg) -> Option<GenericId> {
     }
 }
 
+/// Adds the parameters that matching `arg` gives a value: those in it, but for
+/// what is only computed from (spec 6.2.2).
+fn params_given(types: &Types, arg: Arg, out: &mut Vec<GenericId>) {
+    out.extend(as_param(types, arg));
+    let Arg::Ty(ty) = arg else { return };
+    match types.kind(ty) {
+        TyKind::Assoc { .. } | TyKind::Call { .. } => {}
+        kind => types.each_part(kind, &mut |part| params_given(types, part, out)),
+    }
+}
+
 /// Whether `'static` is in a part of `arg` that a selection would compare.
 fn holds_static(types: &Types, arg: Arg) -> bool {
     match arg {
         Arg::Ty(ty) => {
-            let kind = types.kind(ty);
-            // `any(X)` means `any(X, 'static)`, which names no origin.
-            if matches!(kind, TyKind::Any { .. }) {
-                return false;
-            }
             let mut found = false;
-            types.each_part(kind, &mut |part| found = found || holds_static(types, part));
+            types.each_part(types.kind(ty), &mut |part| found = found || holds_static(types, part));
             found
         }
         Arg::Value(_) => false,

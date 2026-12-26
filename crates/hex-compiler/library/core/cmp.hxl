@@ -1,0 +1,74 @@
+// Comparison. The compiler supplies the impls of integers, and of anonymous
+// structs and unions.
+
+/// `==` and `!=`
+pub trait Eq is type(Reflect) {
+    fn eq(a: &Self, b: &Self): bool;
+}
+
+/// `<`, `<=`, `>`, and `>=`
+pub trait Ord is type(Eq) {
+    fn cmp(a: &Self, b: &Self): Ordering;
+}
+
+/// What `Ord::cmp` gives: how its first argument compares with the second.
+pub union Ordering { less, equal, greater }
+
+impl Copy for Ordering {}
+impl Clone for Ordering { fn clone(x: &Self): Self { *x } }
+impl Eq for Ordering { fn eq(a: &Self, b: &Self): bool { @tag(a) == @tag(b) } }
+
+impl Eq for f32 { fn eq(a: &Self, b: &Self): bool { *a == *b } }
+impl Eq for f64 { fn eq(a: &Self, b: &Self): bool { *a == *b } }
+impl Eq for bool { fn eq(a: &Self, b: &Self): bool { *a == *b } }
+impl Eq for char { fn eq(a: &Self, b: &Self): bool { *a == *b } }
+impl Eq for void { fn eq(a: &Self, b: &Self): bool { true } }
+impl Eq for never { fn eq(a: &Self, b: &Self): bool { *a } }
+impl Eq for str { fn eq(a: &Self, b: &Self): bool { *a.as_bytes() == *b.as_bytes() } }
+impl<T: type(Eq)> Eq for &T { fn eq(a: &Self, b: &Self): bool { **a == **b } }
+impl<T: type(Eq)> Eq for &mut T { fn eq(a: &Self, b: &Self): bool { **a == **b } }
+impl<T: type(Reflect)> Eq for *T { fn eq(a: &Self, b: &Self): bool { *a == *b } }
+impl<T: type(Reflect)> Eq for *mut T { fn eq(a: &Self, b: &Self): bool { *a == *b } }
+impl<T: type(Eq)> Eq for [T] { fn eq(a: &Self, b: &Self): bool { *a == *b } }
+impl<T: type(Eq), N: usize> Eq for [T; N] { fn eq(a: &Self, b: &Self): bool { *a == *b } }
+
+/// The total order of IEEE 754: from the negative NaNs, through `-0.0` and
+/// `0.0`, to the positive ones.
+impl Ord for f32 {
+    fn cmp(a: &Self, b: &Self): Ordering { total(a.to_bits() as i32).cmp(&total(b.to_bits() as i32)) }
+}
+
+impl Ord for f64 {
+    fn cmp(a: &Self, b: &Self): Ordering { total_long(a.to_bits() as i64).cmp(&total_long(b.to_bits() as i64)) }
+}
+
+/// The bits of a float as a number that orders as `Ord` does: those of a
+/// negative one count down.
+fn total(bits: i32): i32 { bits ^ ((((bits >> 31) as u32) >> 1) as i32) }
+fn total_long(bits: i64): i64 { bits ^ ((((bits >> 63) as u64) >> 1) as i64) }
+
+impl Ord for bool { fn cmp(a: &Self, b: &Self): Ordering { (*a as u8).cmp(&(*b as u8)) } }
+impl Ord for char { fn cmp(a: &Self, b: &Self): Ordering { (*a as u32).cmp(&(*b as u32)) } }
+impl Ord for void { fn cmp(a: &Self, b: &Self): Ordering { .equal } }
+impl Ord for never { fn cmp(a: &Self, b: &Self): Ordering { *a } }
+impl Ord for str { fn cmp(a: &Self, b: &Self): Ordering { ([u8] as Ord)::cmp(a.as_bytes(), b.as_bytes()) } }
+impl<T: type(Ord)> Ord for &T { fn cmp(a: &Self, b: &Self): Ordering { T::cmp(*a, *b) } }
+impl<T: type(Ord)> Ord for &mut T { fn cmp(a: &Self, b: &Self): Ordering { T::cmp(*a, *b) } }
+
+impl<T: type(Ord), N: usize> Ord for [T; N] {
+    fn cmp(a: &Self, b: &Self): Ordering { ([T] as Ord)::cmp(a, b) }
+}
+
+/// The first two elements that differ decide, and then the lengths.
+impl<T: type(Ord)> Ord for [T] {
+    fn cmp(a: &Self, b: &Self): Ordering {
+        shorter := if a.len() < b.len() { a.len() } else { b.len() };
+        for i in 0..shorter {
+            match T::cmp(&a[i], &b[i]) {
+                .equal => {}
+                order => return order,
+            }
+        }
+        a.len().cmp(&b.len())
+    }
+}

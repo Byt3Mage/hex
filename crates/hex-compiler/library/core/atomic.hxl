@@ -1,0 +1,98 @@
+// Values that several threads may read and write at once (spec 10.24.5).
+
+use package::cell::UnsafeCell;
+
+/// What an operation orders beside itself, as the C++20 memory model says.
+/// Each number is the one that C compilers use.
+pub union(u8) Order {
+    /// Nothing.
+    relaxed = 0,
+    /// What another thread did before it released the value is done before what
+    /// comes after this read.
+    acquire = 2,
+    /// What comes before this write is done before what another thread does after
+    /// it acquires the value.
+    release = 3,
+    acq_rel = 4,
+    /// As `acq_rel`, and every thread sees all such operations in one order.
+    seq_cst = 5,
+}
+
+impl Copy for Order {}
+
+/// What an `Atomic` can hold: `bool`, a raw pointer, or an integer type of 8, 16,
+/// 32, or 64 bits. No other type can be made one.
+trait Word is type(Copy) {}
+impl Word for bool {}
+impl<T> Word for *T {}
+impl<T> Word for *mut T {}
+
+/// A `T` that threads share.
+pub struct Atomic(T: type) { value: UnsafeCell(T) }
+
+unsafe impl<T: type(Word)> Sync for Atomic(T) {}
+unsafe impl<T: type(Word)> Send for Atomic(T) {}
+
+impl<T: type(Word)> Atomic(T) {
+    pub fn new(value: T): Self { Atomic { value: UnsafeCell::new(value) } }
+
+    /// With `.relaxed`, `.acquire`, or `.seq_cst`.
+    pub fn load(a: &Self, order: Order): T {
+        match order {
+            .release | .acq_rel => @panic("a load releases nothing"),
+            _ => atomic_load(a.value.get(), order),
+        }
+    }
+
+    /// With `.relaxed`, `.release`, or `.seq_cst`.
+    pub fn store(a: &Self, x: T, order: Order) {
+        match order {
+            .acquire | .acq_rel => @panic("a store acquires nothing"),
+            _ => atomic_store(a.value.get(), x, order),
+        }
+    }
+
+    /// Stores `x`, and gives the value before.
+    pub fn swap(a: &Self, x: T, order: Order): T { atomic_swap(a.value.get(), x, order) }
+
+    /// Stores `new` where the value is `old`, and gives the value before: as the
+    /// success when it was stored, and as the error when not. `failed` orders the
+    /// read alone, and is as that of `load`.
+    pub fn compare_exchange(a: &Self, old: T, new: T, order: Order, failed: Order): T?T {
+        match failed {
+            .release | .acq_rel => @panic("a load releases nothing"),
+            _ => {}
+        }
+        .{ before, stored } := atomic_compare_exchange(a.value.get(), old, new, order, failed);
+        if stored { .{ ok: before } } else { .{ err: before } }
+    }
+
+    /// The value, which nothing shares any more.
+    pub fn into_inner(a: Self): T { a.value.into_inner() }
+}
+
+// Each changes the value as one step, and gives the value before. Adding and
+// subtracting wrap around.
+impl<T: type(Word, Int)> Atomic(T) {
+    pub fn fetch_add(a: &Self, x: T, order: Order): T { atomic_add(a.value.get(), x, order) }
+    pub fn fetch_sub(a: &Self, x: T, order: Order): T { atomic_sub(a.value.get(), x, order) }
+    pub fn fetch_and(a: &Self, x: T, order: Order): T { atomic_and(a.value.get(), x, order) }
+    pub fn fetch_or(a: &Self, x: T, order: Order): T { atomic_or(a.value.get(), x, order) }
+    pub fn fetch_xor(a: &Self, x: T, order: Order): T { atomic_xor(a.value.get(), x, order) }
+}
+
+/// Orders what this thread does before and after it, as an operation with this
+/// order would, without one.
+#[intrinsic(fence)] pub fn fence(order: Order);
+
+// Each pointer is that of an `Atomic`, which is valid as long as the call runs.
+#[intrinsic(atomic_load)] fn atomic_load<T>(p: *mut T, order: Order): T;
+#[intrinsic(atomic_store)] fn atomic_store<T>(p: *mut T, x: T, order: Order);
+#[intrinsic(atomic_swap)] fn atomic_swap<T>(p: *mut T, x: T, order: Order): T;
+#[intrinsic(atomic_compare_exchange)]
+fn atomic_compare_exchange<T>(p: *mut T, old: T, new: T, order: Order, failed: Order): struct { T, bool };
+#[intrinsic(atomic_add)] fn atomic_add<T>(p: *mut T, x: T, order: Order): T;
+#[intrinsic(atomic_sub)] fn atomic_sub<T>(p: *mut T, x: T, order: Order): T;
+#[intrinsic(atomic_and)] fn atomic_and<T>(p: *mut T, x: T, order: Order): T;
+#[intrinsic(atomic_or)] fn atomic_or<T>(p: *mut T, x: T, order: Order): T;
+#[intrinsic(atomic_xor)] fn atomic_xor<T>(p: *mut T, x: T, order: Order): T;

@@ -1,0 +1,621 @@
+### bound_args
+trait Keep(T: type) { fn keep(x: &Self, v: T); }
+fn g<T, K: type(Keep(T))>(k: &K, v: T) { k.keep(v) }
+fn f<K: type(Keep(&'static i32))>(k: &K, v: &i32) { g(k, v) }
+### bound_direct
+trait Keep(T: type) { fn keep(x: &Self, v: T); }
+fn f<K: type(Keep(&'static i32))>(k: &K, v: &i32) { k.keep(v) }
+### any_args
+trait Keep(T: type) { fn keep(x: &Self, v: T); }
+fn g<T, K: type(Keep(T))>(k: &K, v: T) { k.keep(v) }
+fn f(k: &any(Keep(&'static i32)), v: &i32) { g(k, v) }
+### any_direct
+trait Keep(T: type) { fn keep(x: &Self, v: T); }
+fn f(k: &any(Keep(&'static i32)), v: &i32) { k.keep(v) }
+### assoc_bound
+trait Src { const Out: type; fn get(x: &Self): Self::Out; }
+fn g<S: type(Src(Out = &'static i32))>(s: &S): &'static i32 { s.get() }
+fn f<'o, S: type(Src(Out = &'o i32))>(s: &S): &'static i32 { g(s) }
+### assoc_any
+trait Src { const Out: type; fn get(x: &Self): Self::Out; }
+fn f<'o>(s: &any(Src(Out = &'o i32))): &'static i32 { s.get() }
+### assoc_fact
+trait Src { const Out: type; fn get(x: &Self): Self::Out; }
+fn f<'o, S: type(Src)>(s: &S): &'static i32 where S::Out == &'o i32 { s.get() }
+### assoc_fact_call
+trait Src { const Out: type; fn get(x: &Self): Self::Out; }
+fn g<S: type(Src)>(s: &S): &'static i32 where S::Out == &'static i32 { s.get() }
+fn f<'o, S: type(Src)>(s: &S): &'static i32 where S::Out == &'o i32 { g(s) }
+### assoc_two
+trait Src { const Out: type; fn get(x: &Self): Self::Out; }
+trait Dst { const In: type; fn put(x: &Self, v: Self::In); }
+fn f<'o, S: type(Src(Out = &'o i32)), D: type(Dst(In = &'static i32))>(s: &S, d: &D) { d.put(s.get()) }
+### deep_impl
+trait Tr { fn go(x: &Self) {} }
+struct B(T: type) { x: T }
+struct W(T: type) { x: T }
+impl<T: type('static)> Tr for B(T) {}
+impl<T: type(Tr)> Tr for W(T) {}
+fn need<T: type(Tr)>(x: &T) {}
+fn f(v: &i32) { need(&W { x: W { x: W { x: W { x: W { x: W { x: W { x: W { x: W { x: W { x: W { x: W { x: W { x: W { x: W { x: W { x: W { x: W { x: W { x: B { x: v } } } } } } } } } } } } } } } } } } } }) }
+### shallow_impl
+trait Tr { fn go(x: &Self) {} }
+struct B(T: type) { x: T }
+struct W(T: type) { x: T }
+impl<T: type('static)> Tr for B(T) {}
+impl<T: type(Tr)> Tr for W(T) {}
+fn need<T: type(Tr)>(x: &T) {}
+fn f(v: &i32) { need(&W { x: W { x: B { x: v } } }) }
+### param_impl
+trait Tr { fn go(x: &Self) {} }
+struct B(T: type) { x: T }
+impl<T: type('static)> Tr for B(T) {}
+fn need<T: type(Tr)>(x: &T) {}
+fn f<U>(v: U) { need(&B { x: v }) }
+### param_impl_method
+trait Tr { fn go(x: &Self) {} }
+struct B(T: type) { x: T }
+impl<T: type('static)> Tr for B(T) {}
+fn f<U>(v: U) { b := B { x: v }; b.go() }
+### param_inherent
+struct B(T: type) { x: T }
+impl<T: type('static)> B(T) { fn go(x: &Self) {} }
+fn f<U>(v: U) { b := B { x: v }; b.go() }
+### param_fn
+fn need<T: type('static)>(x: T) {}
+fn f<U>(v: U) { need(v) }
+### param_struct
+struct B(T: type('static)) { x: T }
+fn f<U>(v: U) { b := B { x: v }; }
+### struct_field
+struct A(T: type('static)) { x: T }
+struct B(T: type) { a: A(T) }
+### struct_field2
+struct A(T: type('static)) { x: T }
+struct B('o) { a: A(&'o i32) }
+### union_field
+struct A(T: type('static)) { x: T }
+union B('o) { a: A(&'o i32), b }
+### super_static
+trait Tr is type('static) {}
+struct R('o) { x: &'o i32 }
+impl<'o> Tr for R('o) {}
+### super_static2
+trait Tr is type('static) {}
+struct R(T: type) { x: T }
+impl<T> Tr for R(T) {}
+### super_args
+trait A(T: type) { fn a(x: &Self, v: T) {} }
+trait C is type(A(&'static i32)) {}
+struct R('o) { x: &'o i32 }
+impl<'o> A(&'o i32) for R('o) {}
+impl<'o> C for R('o) {}
+### assoc_static
+trait Src { const Out: type('static); }
+struct R('o) { x: &'o i32 }
+impl<'o> Src for R('o) { const Out: type('static) = &'o i32; }
+### assoc_static2
+trait Src { const Out: type('static); }
+struct R('o) { x: &'o i32 }
+impl<'o> Src for R('o) { const Out: type = &'o i32; }
+### assoc_static3
+trait Src { const Out: type('static); }
+struct R(T: type) { x: T }
+impl<T> Src for R(T) { const Out: type = T; }
+### lend_bound
+fn twice<T, F: type(mut fn(): T)>(mut f: F): struct { T, T } { .{ f(), f() } }
+fn f() { mut buf := 1; x := twice(|| &mut buf); }
+### lend_bound_move
+fn call<T, F: type(fn(): T)>(f: F): T { f() }
+fn f(): i32 { buf := "a"; b := 5; x := call(move || &b); *x }
+### lend_ptr
+fn call<T, F: type(mut fn(): T)>(mut f: F): T { a := f(); b := f(); a }
+fn f() { mut n := 1; m := &mut n; x := call(|| &mut *m); }
+### call_own_trait
+struct Id {}
+impl<'o> Call(struct { &'o i32 }) for Id { const Output: type = &'o i32; fn call(f: &Self, args: struct { &'o i32 }): &'o i32 { args.0 } }
+fn f(): &'static i32 { n := 1; i := Id {}; i(&n) }
+### call_static_bound
+fn ap<F: type(fn(&'static i32))>(f: F, x: &i32) { f(x) }
+### call_static_pass
+fn ap<F: type(fn(&i32))>(f: F) { n := 1; f(&n) }
+fn stat(x: &'static i32) {}
+fn f() { ap(stat) }
+### closure_escape
+fn f(): *own any(fn(): i32) { n := 1; @alloc(|| n) }
+### closure_keeps_out
+fn ap<F: type(mut fn(&i32))>(mut f: F) { n := 1; f(&n) }
+fn f() { mut keep: ?&i32 = .none; ap(|x| { keep = x; }); keep; }
+### closure_static
+fn need<F: type(fn(), 'static)>(f: F) {}
+fn f() { n := 1; need(|| { n; }); }
+### closure_static_generic
+fn need<F: type(fn(), 'static)>(f: F) {}
+fn f<T: type(Copy)>(v: T) { need(move || { v; }); }
+### opaque_use
+fn f(x: &i32): some(Debug, 'x) { x }
+fn g(): some(Debug) { n := 1; f(&n) }
+### opaque_kept
+fn f(x: &i32): some(Debug, 'x) { x }
+fn g() { mut n := 1; o := f(&n); n = 2; o; }
+### any_static
+fn f(x: &i32): *own any(Debug, 'static) { @alloc(x) }
+### any_static_generic
+fn f<T: type(Debug)>(x: T): *own any(Debug, 'static) { @alloc(x) }
+### any_cast
+fn f(x: &any(Debug)): ?&&'static i32 { x.cast(&'static i32) }
+### any_cast2
+fn f<T>(x: &any(Debug, 'static)): ?&T { x.cast(T) }
+### any_upcast
+trait A { fn a(x: &Self) {} } trait B is type(A) {}
+fn f<'o>(x: *own any(B, 'o)): *own any(A, 'static) { x }
+### any_mut_shrink
+fn put<'o>(d: &mut *own any(Debug, 'o), x: &'o i32) { *d = @alloc(x); }
+fn f(d: &mut *own any(Debug, 'static)) { n := 1; put(d, &n); }
+### mut_invariant
+fn put<'o>(d: &mut &'o i32, x: &'o i32) { *d = x; }
+fn f(d: &mut &'static i32) { n := 1; put(d, &n); }
+### cell_invariant
+struct C(T: type) { v: UnsafeCell(T) }
+impl<T> C(T) { fn set(c: &Self, v: T) {} }
+fn f(c: &C(&'static i32)) { n := 1; c.set(&n); }
+### fnptr_field_invariant
+struct H(T: type) { f: fn(T) }
+fn go(h: H(&'static i32)) { n := 1; (h.f)(&n); }
+### raw_field
+struct H(T: type) { p: *mut T }
+impl<T> H(T) { fn set(c: &Self, v: T) {} }
+fn f(c: &H(&'static i32)) { n := 1; c.set(&n); }
+### deref_static
+fn f(x: &&'static i32, y: &i32): &'static i32 { mut z := x; z = &y; *z }
+### explicit_args
+fn id<T>(x: T): T { x }
+fn f() { n := 1; id<&'static i32>(&n); }
+### method_explicit
+fn f(l: &mut List(&'static i32)) { n := 1; l.push(&n); }
+### tls_escape
+struct Q { x: i32 }
+#[thread_local] static C: Q = .{ x: 0 };
+fn f(): &i32 { C.with(|c| &c.x) }
+### tls_escape2
+struct Q { x: i32 }
+#[thread_local] static C: Q = .{ x: 0 };
+fn f() { mut k: ?&Q = .none; C.with(|c| { k = c; }); k; }
+### tls_static
+struct Q { x: i32 }
+#[thread_local] static C: Q = .{ x: 0 };
+fn f(): &'static Q { C.with(|c| c) }
+### fn_implied
+fn w<'a, 'b>(x: &'a &'b i32, y: &'b i32): &'a i32 { y }
+fn f(y: &i32): &'static i32 { p: fn(&'static &'static i32, &i32): &'static i32 = w; p(&&1, y) }
+### trait_implied
+trait T { const O: type; fn go<'a, 'b>(x: &'a &'b i32, y: &'b i32): &'a i32; }
+struct S {}
+impl T for S { const O: type = i32; fn go<'a, 'b>(x: &'a &'b i32, y: &'b i32): &'a i32 { y } }
+fn f(y: &i32): &'static i32 { S::go(&&1, y) }
+### nested_ref_local
+fn f<T>(x: &'static T) {} fn g<T>(x: T) { f(&'static x); }
+### loop_ref
+fn f() { mut r := &0; loop { n := 1; if *r == 2 { break; } r = &n; } }
+### replace_static
+fn f(a: &mut &'static i32) { n := 1; @replace(a, &n); }
+### option_nested
+fn f(a: &mut ?&'static i32) { n := 1; *a = &n; }
+### array_static
+fn f(a: &mut [&'static i32; 2]) { n := 1; a[0] = &n; }
+### slice_coerce
+fn put<'o>(s: &mut [&'o i32], x: &'o i32) { s[0] = x; }
+fn f(a: &mut [&'static i32; 2]) { n := 1; put(a, &n); }
+### const_gen
+const Z: ?&'static i32 = .none;
+fn f(): &'static i32 { n := 1; mut z := Z; z = &n; z! }
+### impl_wf2
+struct Two('a, 'b) { x: ?&'a &'b i32 }
+impl<'a, 'b> Two('a, 'b) { fn conv(y: &'b i32): &'a i32 { y } }
+fn f(y: &i32): &'static i32 { Two::conv(y) }
+### impl_wf3
+trait Conv(A: type, B: type) { fn conv(y: B): A; }
+struct Two('a, 'b) { x: ?&'a &'b i32 }
+impl<'a, 'b> Conv(&'a i32, &'b i32) for Two('a, 'b) { fn conv(y: &'b i32): &'a i32 { y } }
+fn g<A, B, S: type(Conv(A, B))>(s: ?S, y: B): A { S::conv(y) }
+fn f(y: &i32): &'static i32 { g<&'static i32, &i32, Two>(.none, y) }
+### origin_where
+fn w<'a, 'b>(x: &'b i32, z: &'a i32): &'a i32 where 'b: 'a { x }
+fn f(y: &i32): &'static i32 { w(y, &0) }
+### origin_where2
+fn w<'a, 'b>(x: &'b i32): &'a i32 { x }
+### nested_closure
+fn f() { mut k: ?&i32 = .none; n := 1; { m := 2; mut g := || { mut h := || { k = &m; }; h(); }; g(); } k; }
+### nested_closure2
+fn f(x: &i32, k: &mut ?&'static i32) { mut g := || { mut h := || { *k = x; }; h(); }; g(); }
+### closure_ret
+fn f(): &'static i32 { n := 1; g := || &n; g() }
+### mk_closure
+fn mk(x: &i32): some(fn(): i32, 'x) { move || *x }
+fn f() { mut n := 1; g := mk(&n); n = 2; g(); }
+### mk_closure2
+fn mk(): some(fn(a: &i32, b: &i32): &'b i32) { |a: &i32, b: &i32| a }
+### mk_closure3
+fn mk(): some(fn(a: &i32, b: &i32): &'b i32) { |a: &i32, b: &i32| b }
+fn f(a: &i32): &'a i32 { n := 1; g := mk(); g(a, &n) }
+### any_fn
+fn f(g: &any(fn(a: &i32, b: &i32): &'b i32), a: &i32): &'a i32 { n := 1; g(a, &n) }
+### own_any_ret
+fn f(g: *own any(fn(): &'static i32)): &'static i32 { g() }
+fn h(): *own any(fn(): &'static i32) { n := 1; @alloc(move || &n) }
+### match_overwrite
+union U { a: i32, b }
+fn f(mut u: U): i32 { match &mut u { .{ a: x } => { u = .b; *x }, .b => 0 } }
+### index_two
+fn f(a: &mut [i32; 4], i: usize, j: usize) { x := &mut a[i]; y := &mut a[j]; *x = *y; }
+### move_borrowed
+fn eat(x: *own i32) {}
+fn f(x: *own i32) { r := &*x; eat(x); *r; }
+### box_ref
+fn f(): &i32 { x := @alloc(1); &*x }
+### drop_reads
+struct Look('o) { x: &'o i32 } impl<'o> Drop for Look('o) { fn drop(x: &mut Self) {} }
+fn f() { mut l: ?Look = .none; n := 1; l = Look { x: &n }; }
+### drop_in_any
+struct Look('o) { x: &'o i32 } impl<'o> Debug for Look('o) { fn debug(x: &Self, out: &mut Formatter): void?WriteError { .{ ok: {} } } }
+fn f() { mut l: ?*own any(Debug) = .none; n := 1; b: *own any(Debug) = @alloc(Look { x: &n }); l = b; }
+### static_borrow_param
+static N: i32 = 1;
+fn f(x: &i32): &'static i32 { mut r := &N; r = x; r }
+### ret_part
+struct P { a: i32, b: i32 }
+fn a(p: &mut P): &mut 'p.a i32 { &mut p.b }
+### ret_part2
+struct P { a: i32, b: i32 }
+fn a(p: &mut P): &mut 'p.a i32 { &mut p.a }
+fn f(p: &mut P) { x := a(p); p.a = 2; *x = 1; }
+### assign_ref
+fn f() { mut n := 1; mut m := 2; mut r := &mut n; q := &mut *r; r = &mut m; n = 5; *q = 1; }
+### while_let
+fn f(l: &mut List(i32)) { for x in l.iter() { l.push(*x); } }
+### trait_const_origin
+trait G { const R: type; fn g(x: &Self): Self::R; }
+struct S {}
+impl G for S { const R: type = &'static i32; fn g(x: &Self): &'static i32 { &1 } }
+struct Z('o) { x: &'o i32 }
+impl<'o> G for Z('o) { const R: type = &'static i32; fn g(x: &Self): &'static i32 { x.x } }
+### gat
+trait L { const R('a): type; fn g(x: &mut Self): Self::R('x); }
+struct S { v: i32 }
+impl L for S { const R('a): type = &mut 'a i32; fn g(x: &mut Self): &mut 'x i32 { &mut x.v } }
+fn f<T: type(L)>(mut t: T) { a := t.g(); b := t.g(); a; }
+### default_method
+trait L { fn g(x: &Self, y: &i32): &'x i32 { y } }
+### generic_ret
+fn f<T>(x: &T): T { *x }
+### open_out
+fn ap<F: type(Call(struct { &'static i32 }))>(f: F): F::Output { f(&3) }
+fn f(): *own i32 { g := ap(|x: &i32| x); mut n := 1; r := ap2(|x: &i32| x, &n); n = 2; r; @alloc(1) }
+fn ap2<'o, F: type(Call(struct { &'o i32 }))>(f: F, x: &'o i32): F::Output { f(x) }
+### open_out3
+fn ap2<'o, F: type(Call(struct { &'o i32 }))>(f: F, x: &'o i32): F::Output { f(x) }
+fn f(): &'static i32 { mut n := 1; ap2(|x: &i32| x, &n) }
+### open_out4
+fn ap2<'o, F: type(Call(struct { &'o i32 }))>(f: F, x: &'o i32): F::Output { f(x) }
+fn id(x: &i32): &'x i32 { x }
+fn f(): &'static i32 { mut n := 1; ap2(id, &n) }
+### cast_mut
+fn f(x: &mut any('static)) { n := 1; if c! := x.cast(&i32) { *c = &n; } }
+### back1
+fn f(v: &mut &'static i32) { n := 1; c := &mut *v; *c = &n; }
+### back2
+fn f(v: &mut &'static i32) { n := 1; c := v; *c = &n; }
+### back3
+struct S('o) { x: &'o i32, k: i32 }
+fn f(v: &mut S('static)) { n := 1; c := &mut *v; c.x = &n; }
+### back4
+fn f(v: &mut [&'static i32]) { n := 1; c := &mut *v; c[0] = &n; }
+### back5
+fn f() { mut keep := &0; { n := 1; c := &mut keep; *c = &n; } keep; }
+### back7
+fn f(v: &mut ?&'static i32) { n := 1; if .{ some: x } := v { *x = &n; } }
+### closure_calls
+fn f() { mut keep: ?&i32 = .none; mut g := |y: &i32| { keep = y; }; mut h := || { n := 1; g(&n); }; h(); }
+### closure_calls2
+fn f(x: &i32, k: &mut ?&'static i32) { mut g := |y: &'x i32| { *k = y; }; mut h := || { g(x); }; h(); }
+### imp2
+struct Two('a, 'b) { x: ?&'a &'b i32 }
+impl<'a, 'b> Two('a, 'b) { fn conv(x: ?Self, y: &'b i32): &'a i32 { y } }
+fn f(y: &i32): &'static i32 { Two::conv(.none, y) }
+### imp3
+struct In('a, 'b) { x: ?&'a &'b i32 } struct Out('a, 'b) { i: ?*own In('b, 'a) }
+fn conv<'a, 'b>(x: ?Out('b, 'a), y: &'b i32): &'a i32 { y }
+fn f(y: &i32): &'static i32 { conv(.none, y) }
+### imp4
+struct Two('a, 'b) { x: ?&'a &'b i32 }
+fn conv<'a, 'b>(x: ?Two('a, 'b), y: &'b i32): &'a i32 { y }
+fn f(y: &i32): &'static i32 { conv(.none, y) }
+### imp5
+struct Two('a, 'b) { x: ?&'a &'b i32 }
+fn conv<'a, 'b>(x: ?Two('a, 'b), y: &'b i32): &'a i32 { y }
+fn f(y: &i32): &'static i32 { p: fn(?Two('static, 'y), &'y i32): &'static i32 = conv; p(.none, y) }
+### imp6
+trait Get { const O: type; fn get(x: &Self): Self::O; } struct R(T: type) { x: T }
+struct S(T: type('static)) { x: T }
+impl<T: type(Copy)> Get for R(T) { const O: type = S(T); fn get(x: &Self): S(T) { S { x: x.x } } }
+### imp9
+struct It(T: type, 'o) { rest: *T, k: &'o i32 } impl<T, 'o> Iterator for It(T, 'o) { const Item: type = &'o T; fn next(it: &mut Self): ?&'o T { .none } }
+### self_arg_wf
+struct A(T: type('static)) { x: ?T }
+impl<T> A(T) { fn hide(x: T): *own any('static) { @alloc(x) } }
+fn f(v: &i32) { A::hide(v); }
+### self_arg_wf2
+struct A(T: type('static)) { x: ?T }
+trait H(T: type) { fn hide(x: T): *own any('static); }
+impl<T> H(T) for A(T) { fn hide(x: T): *own any('static) { @alloc(x) } }
+fn g<T, S: type(H(T))>(s: ?S, x: T): *own any('static) { S::hide(x) }
+fn f(v: &i32) { g<&i32, A(&i32)>(.none, v); }
+### ex1
+fn id<T>(x: T): T { x }
+fn f() { n := 1; id<&'static i32>(&n); }
+### ex2
+struct A(T: type) { x: ?T } impl<T> A(T) { fn mk(x: T) {} }
+fn f() { n := 1; A(&'static i32)::mk(&n); }
+### ex3
+fn k<'o>(x: &'o i32) {} fn f() { n := 1; k<'static>(&n); }
+### ex5
+fn id<T>(x: T): T { x }
+fn f() { n := 1; g := id<&'static i32>; g(&n); }
+### ex6
+trait Mk(T: type) { fn mk(x: Self, y: T) {} } impl<T> Mk(T) for &T {}
+fn f() { n := 1; (&'static i32)::mk(&n, 1); }
+### kill_index
+fn f() {
+    mut x := 1; mut y := 2; mut z := 3; mut a: [&mut i32; 2] = [&mut x, &mut y];
+    mut keep: ?&mut i32 = .none; mut k: usize = 0; mut p: ?&mut i32 = &mut z;
+    while k < 2 {
+        i := k;
+        if i == 0 { keep = &mut *a[i]; } else { if q! := p { a[i] = q; } p = .none; *a[0] = 9; if r! := keep { *r = 1; } keep = .none; }
+        k += 1;
+    }
+}
+### kill_param
+fn f(a: &mut [&mut 'static i32], i: usize, o: &mut 'static i32) { r := &mut *a[i]; a[i] = o; *a[0] = 9; *r = 1; }
+### two_phase
+fn f(l: &mut List(i32)) { r := &l; l.push(1); (**r).len(); }
+### shared_then_mut
+fn f(x: &mut i32) { r := &*x; *x = 2; *r; }
+### union_part
+raw union R { a: i32, b: i32 }
+fn f(r: &mut R) { x := &mut r.a; y := &mut r.b; *x = 1; *y = 2; }
+### destruct_ref
+struct Q { a: *own i32, b: i32 }
+fn f(): &'static i32 { p := Q { a: @alloc(1), b: 1 }; q := @destruct(p); &*q.a }
+### slice_split
+fn f(a: &mut [i32]) { x := &mut a[0..2]; y := &mut a[1..3]; x[0] = 1; y[0] = 2; }
+### self1
+fn eat(x: *own i32) {} fn f(x: *own i32) { mut v := &x; v = v; eat(x); **v; }
+### self2
+fn eat(x: *own i32) {} fn f(mut x: *own i32) { mut v := &mut *x; v = &mut *v; eat(x); *v = 1; }
+### self3
+fn eat(x: *own i32) {} fn f(x: *own i32) { mut v: struct { &*own i32, i32 } = .{ &x, 1 }; v = .{ v.0, 2 }; eat(x); **v.0; }
+### self4
+fn eat(x: *own i32) {} fn f(x: *own i32) { mut v: ?&*own i32 = &x; v = if y! := v { y } else { .none }; eat(x); v; }
+### cl_named1
+fn f<'k>(x: &'k i32, d: &mut ?&'static i32) { mut g := |y: &'k i32| { *d = y; }; g(x); }
+### cl_named2
+fn f<'k>(x: &'k i32) { mut keep: ?&i32 = .none; { n := 1; mut g := |y: &'k i32| { keep = y; }; g(&n); } keep; }
+### cl_named3
+fn f<'k>(x: &'k i32, z: &i32) { mut keep: &'k i32 = x; mut g := |y| { keep = y; }; g(z); }
+### cl_named5
+fn f<'k>(x: &'k i32, z: &i32): &'k i32 { g := || z; g() }
+### cl_named7
+fn run<T, F: type(mut fn(): T)>(mut f: F): T { f() }
+fn f<'k>(x: &'k i32, z: &i32): &'k i32 { run(|| run(|| z)) }
+### cl_named8
+struct S('o) { p: &'o i32 } impl<'k> S('k) { fn f(s: &mut Self, z: &i32) { mut g := || { s.p = z; }; g(); } }
+### w1
+fn f() { mut keep: ?&'static i32 = .none; mut g := |y: &'static i32| { keep = y; }; n := 1; g(&n); }
+### w2
+fn f(z: &i32): &'static i32 { g := |y: &'static i32| y; g(z) }
+### w3
+fn f(z: &i32) { g := |y: &i32|: &'static i32 { y }; g(z); }
+### w4
+struct S('o) { p: &'o i32 } fn f(z: &i32) { s := S('static) { p: z }; }
+### w5
+fn f(z: &i32) { p: &'static i32 = z; }
+### w6
+fn f(z: &i32) { x := z as &'static i32; }
+### w7
+fn f(z: &i32) { x: ?&'static i32 = .{ some: z }; }
+### w9
+fn f(z: &i32) { x: struct { &'static i32, i32 } = .{ z, 1 }; }
+### w10
+fn f(z: &i32) { g: fn(&'static i32) = |y| {}; g(z); }
+### keeps1
+fn f(): i32 { mut keep: ?&i32 = .none; mut g := |x: &i32| { keep = x; }; { n := 1; g(&n); } *keep! }
+### keeps2
+fn f(): i32 { zero := 0; mut keep: &i32 = &zero; mut g := |x: &i32| { keep = x; }; { n := 1; g(&n); } *keep }
+### keeps3
+fn call(f: &mut any(mut fn(&i32))) { n := 1; f(&n); } fn f(): i32 { zero := 0; mut keep: &i32 = &zero; mut g := |x: &i32| { keep = x; }; call(&mut g); *keep }
+### keeps4
+fn call<F: type(mut fn(&i32))>(mut f: F) { n := 1; f(&n); } fn f(): i32 { zero := 0; mut keep: &i32 = &zero; call(|x| { keep = x; }); *keep }
+### keeps5
+fn call<F: type(mut fn(&i32))>(mut f: F) { n := 1; f(&n); } fn f(): i32 { zero := 0; mut keep: &i32 = &zero; mut g := |x: &i32| { keep = x; }; call(g); *keep }
+### keeps6
+fn f(): i32 { zero := 0; mut keep: &i32 = &zero; mut g := |x| { keep = x; }; { n := 1; g(&n); } *keep }
+### keeps7
+fn f() { zero := 0; mut keep: &i32 = &zero; mut g := |x: &i32| { keep = x; }; { n := 1; g(&n); } m := 2; g(&m); }
+### trait_where_bad
+trait Keep(T: type('static)) { } struct S {} impl<'a> Keep(&'a i32) for S { }
+### whole_not_part
+struct Two { a: i32, b: i32 } fn g(p: &mut Two): &mut 'p.b i32 { &mut p.a }
+### any_mut_origin
+trait T1 { fn go(s: &Self); } fn f(x: &mut any(T1, 'static)): &mut 'static any(T1, 'static) { x }
+### any_mut_inner
+trait T1 { fn go(s: &Self); } fn f<'a, 'b>(x: &mut 'a any(T1, 'b)): &mut 'a any(T1, 'static) { x }
+### any_shared_inner
+trait T1 { fn go(s: &Self); } fn f<'a, 'b>(x: &'a any(T1, 'b)): &'a any(T1, 'static) { x }
+### any_local
+trait T1 { fn go(s: &Self); } impl T1 for i32 { fn go(s: &Self) {} } fn f(): i32 { mut r: ?&mut any(T1) = .none; { mut n := 1; q: &mut any(T1) = &mut n; r = q; } r!.go(); 1 }
+### mut_static_s1
+fn f<'a>(x: &mut 'a i32): &mut 'static i32 { x }
+### any_filled_c1
+trait T1 { fn go(s: &Self); } impl T1 for i32 { fn go(s: &Self) {} } fn f<'a>(x: &'a any(T1)): &'static any(T1) { x } fn g() { n := 1; r := f(&n); r.go(); }
+### any_filled_c2
+trait T1 { fn go(s: &Self); } impl T1 for i32 { fn go(s: &Self) {} } fn f<'a>(x: &'a any(T1)): &'static any(T1) { x } fn g(): &'static any(T1) { n := 1; f(&n) }
+### fn_in_optional_f1
+fn f(g: *own any(fn(a: &i32, b: &i32): &'b i32)): *own any(fn(a: &i32, b: &i32): &'a i32) { g }
+### fn_in_optional_f2
+fn f(g: fn(a: &i32, b: &i32): &'b i32): ?fn(a: &i32, b: &i32): &'a i32 { h: ?fn(a: &i32, b: &i32): &'b i32 = g; h }
+### fn_in_optional_f3
+fn f(g: fn(a: &i32): &'a i32): ?fn(a: &i32): &'static i32 { h: ?fn(a: &i32): &'a i32 = g; h }
+### fn_in_optional_f4
+fn f(g: fn(a: &i32): &'static i32): ?fn(a: &i32): &'a i32 { h: ?fn(a: &i32): &'static i32 = g; h }
+### fn_in_optional_f5
+fn f(g: fn(a: &i32): &'static i32): ?fn(a: &i32): &'a i32 { g }
+### fn_in_optional_f6
+fn f(g: ?fn(a: &'static i32)): ?fn(a: &i32) { g }
+### fn_in_optional_f7
+fn f(g: ?fn(a: &i32)): ?fn(a: &'static i32) { g }
+### fn_in_optional_f8
+fn f(g: fn(a: &i32)): ?fn(a: &'static i32) { g }
+### repeat
+fn f<'a>(x: &'a i32) { a: [&'static i32; 3] = [x ** 3]; }
+### destruct_part
+struct Q('o) { a: &'o i32, b: i32 } fn f<'a>(x: &'a i32): &'static i32 { q := Q { a: x, b: 1 }; t := @destruct(q); t.a }
+### fn_states
+fn need<T: type('static)>(x: T) {} fn f<'a>(x: &'a i32) { g: fn(&'a i32) = need; g(x); }
+### ret_formed
+struct Pin(T: type('o), 'o) { x: T, y: &'o i32 } fn mk<T>(x: T): ?Pin(T, 'static) { .none } fn f<'a>(x: &'a i32) { mk(x); }
+### arg_formed
+fn id0<T>() {} fn f<'a>(x: &'a i32) { id0<&'static &'a i32>(); }
+### where_bound
+trait Keep(T: type) {} trait Has { const It: type; } struct H('o) { a: &'o i32 } impl<'o> Keep(&'o i32) for H('o) {} struct W('o) { a: &'o i32 } impl<'o> Has for W('o) { const It: type = H('o); } fn g<X: type(Has)>(x: X) where X::It: type(Keep(&'static i32)) {} fn f<'a>(w: W('a)) { g(w); }
+### raw_inner
+fn f<'a>(x: &'a i32) { p: *&'static i32 = @raw(x); }
+### up_args
+trait Tr(T: type) { fn go(s: &Self): T; } trait Ot {} fn f<'a>(x: &any(Tr(&'a i32), Ot)): &'x any(Tr(&'static i32)) { x }
+### variant_formed
+union U(T: type('o), 'o) { a: T, b: &'o i32 } fn f<'a>(x: &'a i32) { u: U(&'a i32, 'static) = .{ a: x }; }
+### where_equal
+trait Has { const It: type; } struct W('o) { a: &'o i32 } impl<'o> Has for W('o) { const It: type = &'o i32; } fn g<X: type(Has)>(x: X) where X::It == &'static i32 {} fn f<'a>(w: W('a)) { g(w); }
+### either_u5
+struct Two('a, 'b) { x: &'a i32, y: &'b i32 } fn g<'a, 'b>(t: Two('a, 'b)): &'b i32 { r := t.x; r }
+### either_u8
+struct Two('a, 'b) { x: &'a i32, y: &'b i32 } fn g<'c>(t: Two, z: &'c i32): &'t i32 { z }
+### either_u9
+struct Two('a, 'b) { x: &'a i32, y: &'b i32 } fn g(t: Two): &i32 { t.x } fn f(): i32 { n := 1; mut r := &n; { m := 1; r = g(Two { x: &n, y: &m }); } *r }
+### either_u10
+struct Two('a, 'b) { x: &'a i32, y: &'b i32 } fn g(t: Two): &i32 { t.x } fn f(): i32 { n := 1; mut r := &n; { m := 1; r = g(Two { x: &m, y: &n }); } *r }
+### either_u13
+struct Two('a, 'b) { x: &'a i32, y: &'b i32 } fn g(t: Two): &i32 { n := 1; if *t.x == 1 { return &n; } t.y }
+### either_u14
+struct Two('a, 'b) { x: &'a i32, y: &'b i32 } fn g(t: Two): &'static i32 { t.x }
+### either_u16
+struct Two('a, 'b) { x: &mut 'a i32, y: &mut 'b i32 } fn g(t: Two): &mut i32 { t.x } fn f() { mut n := 1; mut m := 1; r := g(Two { x: &mut n, y: &mut m }); m = 2; *r = 1; }
+### either_u18
+struct Two('a, 'b) { x: &mut 'a &'b i32, y: &'b i32 } fn g<'c>(t: &mut Two, z: &'c i32) { *t.x = z; }
+### object_cast1
+struct L('o) { r: &'o i32 } fn f(x: &any(Debug)): i32 { y := x.cast(L('static)); 1 }
+### object_cast2
+fn f(x: &any(Debug)): i32 { y := x.cast(i32); 1 }
+### object_cast4
+fn f(x: &any(Debug)): i32 { y := x.typeid(); 1 }
+### object_cast6
+fn f(x: &mut any(Debug)): i32 { y := x.cast(i32); 1 }
+### object_cast7
+fn f<'o>(x: *own any(Debug, 'o)): i32 { y := x.cast(i32); 1 }
+### object_cast8
+fn f(): i32 { n := 1; r := &n; x: &any(Debug) = &r; y := x.cast(&'static i32); 1 }
+### object_cast10
+fn f(): i32 { n := 1; r := &n; x: &any(Debug) = &r; y := x.typeid(); 1 }
+### hidden_d1
+fn f(): i32 { n := 1; r := &n; x: &any(Debug) = &r; y := x.typeid(); 1 }
+### hidden_d2
+fn f(): TypeId { n := 1; r := &n; x: &any(Debug) = &r; x.typeid() }
+### hidden_d3
+fn f(): i32 { n := 1; r := &n; x: &any(Debug) = &r; y := x.cast(i32); 1 }
+### hidden_d4
+fn need<T: type('static)>(x: T) {} fn f() { n := 1; need(&n); }
+### hidden_d5
+fn need<T: type('static)>(x: T) {} fn f() { n := 1; r := &n; need(r); }
+### hidden_d6
+fn need(x: &any(Debug, 'static)) {} fn f() { n := 1; r := &n; x: &any(Debug) = &r; need(x); }
+### hidden_d7
+fn need(x: &any(Debug, 'static)) {} fn f() { n := 1; r := &n; need(&r); }
+### part_p2
+struct Two { a: i32, b: i32 } fn g(p: &Two, q: &'p i32): &'p.b i32 { q }
+### part_p3
+struct Two { a: i32, b: i32 } fn g(p: &Two, q: &'p.b i32): &'p.a i32 { q }
+### part_p5
+struct Q('a, 'b) { x: &'a i32, y: &'b i32 } fn f<'a, 'b>(q: Q('a, 'b)): &'b i32 { t := @destruct(q); t.x }
+### part_p7
+struct Q('a, 'b) { x: &mut 'a i32, y: &mut 'b i32 } fn f() { mut n := 1; mut m := 1; t := @destruct(Q { x: &mut n, y: &mut m }); n = 2; *t.x = 1; }
+### open_result_o1
+fn late<F: type(CallMut(struct {}))>(mut f: F): F::Output { a := f(); b := f(); a } fn g() { mut buf := 1; p := late(move || &mut buf); *p = 2; }
+### open_result_o3
+fn late<F: type(CallMut(struct {}))>(mut f: F): F::Output { a := f(); b := f(); a } fn g(): i32 { zero := 0; mut p := &zero; { buf := 1; p = late(|| &buf); } *p }
+### open_result_o4
+fn ap<A, F: type(CallMut(struct { A }))>(mut f: F, a: A): F::Output { f(a) } fn g(): i32 { zero := 0; mut p := &zero; { buf := 1; p = ap(|x: &i32| x, &buf); } *p }
+### lent_part_l1
+struct Pair(T: type) { a: T, b: T } struct Duo(T: type, 'b) { b: &mut 'b T } fn part<T>(p: &mut Pair(T)): &mut 'p.b T { &mut p.b } fn f(): i32 { mut p := Pair { a: @alloc(1), b: @alloc(2) }; v := Duo { b: &mut p }; z := part(v.b); p = Pair { a: @alloc(3), b: @alloc(4) }; **z }
+### lent_part_l2
+struct Pair(T: type) { a: T, b: T } fn part<T>(p: &mut Pair(T)): &mut 'p.b T { &mut p.b } fn f(): i32 { mut p := Pair { a: @alloc(1), b: @alloc(2) }; v := &mut p; z := part(v); p = Pair { a: @alloc(3), b: @alloc(4) }; **z }
+### lent_part_l3
+struct Pair(T: type) { a: T, b: T } fn part<T>(p: &mut Pair(T)): &mut 'p.b T { &mut p.b } fn f(): i32 { mut p := Pair { a: @alloc(1), b: @alloc(2) }; v := &mut p; z := part(&mut *v); p = Pair { a: @alloc(3), b: @alloc(4) }; **z }
+### lent_part_l4
+struct Pair(T: type) { a: T, b: T } fn part<T>(p: &Pair(T)): &'p.b T { &p.b } fn f(): i32 { mut p := Pair { a: @alloc(1), b: @alloc(2) }; v := &p; z := part(&*v); p = Pair { a: @alloc(3), b: @alloc(4) }; **z }
+### asked_t1
+trait Tr('o) { fn go(s: &Self): &'o i32; } fn need<T: type(Tr('static))>(x: T): &'static i32 { x.go() } fn f<'a, T: type(Tr('a))>(x: T): &'static i32 { need(x) }
+### asked_t3
+trait Tr('o) { fn go(s: &Self): &'o i32; } fn f<'a>(x: &any(Tr('a))): &'x any(Tr('static)) { x }
+### asked_t4
+trait Tr('o) { fn put(s: &Self, x: &'o i32); } fn need<T: type(Tr('static))>(x: T) {} fn f<'a, T: type(Tr('a))>(x: T, y: &'a i32) { need(x); }
+### asked_t5
+trait Tr('o) { fn put(s: &Self, x: &'o i32); } fn need<'b, T: type(Tr('b))>(x: T, y: &'b i32) { x.put(y); } fn f<T: type(Tr('static))>(x: T) { n := 1; need(x, &n); }
+### asked_t6
+trait Tr('o) { fn go(s: &Self): &'o i32; } fn f<T: type(Tr('static))>(x: T): &'static i32 { x.go() } fn g<'a, T: type(Tr('a))>(x: T): &'static i32 { x.go() }
+### asked_n1
+fn id0<T>() {} fn f<'a>(x: &'a i32) { id0<&'a &'static &'a i32>(); }
+### asked_k1
+struct K {} impl<T: type('static)> CallOnce(struct { T }) for K { const Output: type = i32; fn call_once(f: Self, args: struct { T }): i32 { 1 } } fn f(k: K) { n := 1; k(&n); }
+### asked_k3
+struct Pin(T: type('o), 'o) { x: ?T, y: ?&'o i32 } fn f<'a>(x: &'a i32, g: fn(&'a i32): Pin(&'a i32, 'static)) { g(x); }
+### names_1
+fn f(): i32 { zero := 0; mut a := &zero; mut r := &mut a; r = r; { n := 1; *r = &n; } *a }
+### names_2
+fn f(): i32 { zero := 0; mut a := &zero; mut r := &mut a; { n := 1; *r = &n; } *a }
+### names_3
+fn f(): i32 { zero := 0; mut a := &zero; mut r := &mut a; r = &mut *r; { n := 1; *r = &n; } *a }
+### names_4
+fn f(): i32 { zero := 0; mut a := &zero; mut r := &mut a; s := r; r = s; { n := 1; *r = &n; } *a }
+### names_6
+fn f(): i32 { zero := 0; mut a := &zero; mut b := &zero; mut r := &mut a; r = if *b == 0 { r } else { &mut b }; { n := 1; *r = &n; } *a }
+### names_7
+fn f(): i32 { zero := 0; mut a := &zero; mut r := &mut a; mut i := 0; while i < 3 { r = r; { n := 1; *r = &n; } i += 1; } *a }
+### names_11
+struct P('a, 'b, 'c, 'd) { x: &mut 'a &'b i32, y: &mut 'c &'d i32 } fn f(): i32 { zero := 0; mut a := &zero; mut b := &zero; mut t := P { x: &mut a, y: &mut b }; t = P { x: t.y, y: t.x }; { n := 1; *t.x = &n; } *b }
+### names_14
+fn id<T>(x: T): T { x } fn f(): i32 { zero := 0; mut a := &zero; mut r := &mut a; r = id(r); { n := 1; *r = &n; } *a }
+### names_16
+struct P('a, 'b) { x: &mut 'a &'b i32 } fn id<T>(x: T): T { x } fn f(): i32 { zero := 0; mut a := &zero; mut t := P { x: &mut a }; t = id(t); { n := 1; *t.x = &n; } *a }
+### names_17
+struct P('a, 'b) { x: &mut 'a &'b i32 } fn f(): i32 { zero := 0; mut a := &zero; mut t := P { x: &mut a }; t = P { x: t.x }; { n := 1; *t.x = &n; } *a }
+### names_18
+fn f(): i32 { zero := 0; mut a := &zero; mut t: ?&mut &i32 = .none; t = &mut a; t = t; { n := 1; *t! = &n; } *a }
+### names_19
+fn f(): i32 { zero := 0; mut a := &zero; mut t := .{ &mut a, 1 }; t = .{ t.0, 2 }; { n := 1; *t.0 = &n; } *a }
+### names_20
+fn f(): i32 { zero := 0; mut a := &zero; mut g := |x: &mut &i32| x; mut r := &mut a; r = g(r); { n := 1; *r = &n; } *a }
+### swap_3
+struct P('a, 'b, 'c, 'd) { x: &mut 'a &'b i32, y: &mut 'c &'d i32 } fn f(): i32 { zero := 0; mut a := &zero; mut b := &zero; mut t := P { x: &mut a, y: &mut b }; u := P { x: t.y, y: t.x }; t = u; { n := 1; *t.x = &n; } *b }
+### swap_8
+struct Q('a, 'b) { x: &'a i32, y: &'b i32 } fn f(): i32 { a := 1; mut r := &a; { b := 2; mut t := Q { x: &a, y: &b }; t = Q { x: t.y, y: t.x }; r = t.x; } *r }
+### swap_9
+struct P('a, 'b, 'c, 'd) { x: &mut 'a &'b i32, y: &mut 'c &'d i32 } fn f(): i32 { zero := 0; mut a := &zero; mut b := &zero; mut t := P { x: &mut a, y: &mut b }; t = P { x: t.y, y: t.x }; { n := 1; *t.x = &n; } *b }
+### swap_10
+struct Q('a, 'b) { x: &mut 'a i32, y: &mut 'b i32 } fn f(): i32 { mut a := 1; mut b := 2; mut t := Q { x: &mut a, y: &mut b }; t = Q { x: t.y, y: t.x }; a += 1; *t.y = 6; a }
+### swap_11
+struct P('a, 'b, 'c, 'd) { x: &mut 'a &'b i32, y: &mut 'c &'d i32 } fn f(): i32 { zero := 0; mut a := &zero; mut b := &zero; mut t := P { x: &mut a, y: &mut b }; mut i := 0; while i < 2 { t = P { x: t.y, y: t.x }; i += 1; } { n := 1; *t.x = &n; } *a }
+### field_implies_2
+struct Ref(T: type, 'o) { x: &'o T } fn f<'a>(r: ?Ref(&'a i32, 'static)) {} fn g<'a>(x: &'a i32) { f(.none as ?Ref(&'a i32, 'static)); }
+### field_implies_4
+struct Ref(T: type, 'o) { x: &'o T } struct Two(T: type, 'o) { r: ?Ref(T, 'o) } fn mk<T>(x: T): Two(T, 'static) { Two { r: .none } } fn f<'a>(x: &'a i32) { mk(x); }
+### field_implies_5
+struct Lim(T: type('o), 'o) { x: ?T, y: ?&'o i32 } struct Two(T: type, 'o) { r: Lim(T, 'o) }

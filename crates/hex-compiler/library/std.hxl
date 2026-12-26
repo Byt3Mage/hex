@@ -1,0 +1,155 @@
+// What needs an operating system (spec 14.4, 14.5).
+//
+// For now it reaches the system through the C library, and holds only what a
+// program needs to begin, to have a heap, and to be heard. Nothing outside this
+// file knows of the C library.
+
+use core::{c, ptr, trap::TrapInfo};
+
+mod system {
+    use core::c;
+
+    extern "C" {
+        pub fn malloc(size: usize): ?*mut u8;
+        pub fn realloc(block: *mut u8, size: usize): ?*mut u8;
+        pub fn free(block: *mut u8);
+        pub fn write(file: c::int, bytes: *u8, count: usize): isize;
+        pub fn exit(status: c::int): never;
+        pub fn abort(): never;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The start and the end
+
+/// What `main` may give, and the status that the process then ends with.
+pub trait Exit {
+    fn code(x: Self): i32;
+}
+
+impl Exit for void { fn code(x: Self): i32 { 0 } }
+impl Exit for i32 { fn code(x: Self): i32 { x } }
+
+/// An error is written to the standard error stream.
+impl<T: type(Exit), E: type(Debug)> Exit for Result(T, E) {
+    fn code(x: Self): i32 {
+        match x {
+            .{ ok: value } => value.code(),
+            .{ err: error } => {
+                _ := show(2, @fmt("error: {error:?}\n"));
+                1
+            }
+        }
+    }
+}
+
+#[unsafe(start)]
+fn begin<T: type(Exit)>(stack: *usize, main: fn(): T): never { exit(main().code()) }
+
+/// Ends the process now, with this status. Nothing is dropped.
+pub fn exit(status: i32): never { unsafe { system::exit(status) } }
+
+#[trap_handler]
+fn trapped(info: &TrapInfo): never {
+    _ := show(2, @fmt("{info.file}:{info.line}:{info.column}: {info.message}\n"));
+    unsafe { system::abort() }
+}
+
+// ---------------------------------------------------------------------------
+// The heap
+
+/// The heap of the C library
+struct Heap {}
+
+#[global_allocator]
+static HEAP: Heap = Heap {};
+
+/// `malloc` gives blocks with this alignment, or a multiple of it.
+const ALIGNED: usize = 16;
+
+// A block with a larger alignment is inside one of `malloc`, whose address is in
+// the word before it.
+unsafe impl Allocator for Heap {
+    fn alloc(a: &Self, layout: Layout): ?*mut u8 {
+        if layout.align() <= ALIGNED { return unsafe { system::malloc(layout.size()) }; }
+        size := try layout.size().checked_add(layout.align());
+        unsafe {
+            whole := try system::malloc(size);
+            // To the next multiple of the alignment, 16 bytes on at least
+            room := layout.align() - ((whole as usize) % layout.align());
+            block := ptr::offset_mut(whole, room as isize);
+            ptr::write(whole_of(block), whole);
+            block
+        }
+    }
+
+    unsafe fn free(a: &Self, block: *mut u8, layout: Layout) {
+        unsafe { system::free(if layout.align() <= ALIGNED { block } else { ptr::read(whole_of(block)) }); }
+    }
+
+    unsafe fn resize(a: &Self, block: *mut u8, from: Layout, to: Layout): ?*mut u8 {
+        if from.align() <= ALIGNED { return unsafe { system::realloc(block, to.size()) }; }
+        made := try a.alloc(to);
+        kept := if from.size() < to.size() { from.size() } else { to.size() };
+        unsafe {
+            ptr::copy_nonoverlapping(block, made, kept);
+            a.free(block, from);
+        }
+        made
+    }
+}
+
+/// Where the address of the whole block is that `block` is inside of.
+unsafe fn whole_of(block: *mut u8): *mut *mut u8 { unsafe { ptr::offset_mut(block as *mut *mut u8, -1) } }
+
+// ---------------------------------------------------------------------------
+// The standard streams
+
+/// Writes `value` to the standard output. It traps when that fails.
+pub fn print<A: type(Format)>(value: A) {
+    match show(1, value) {
+        .{ ok: _ } => {}
+        .{ err: _ } => @panic("the standard output cannot be written"),
+    }
+}
+
+/// Writes `value` to the standard error stream, whether that works or not.
+pub fn eprint<A: type(Format)>(value: A) { _ := show(2, value); }
+
+fn show<A: type(Format)>(file: c::int, value: A): void?WriteError {
+    mut stream := Stream { file, room: [0 ** 512], used: 0 };
+    try core::write(&mut stream, value);
+    stream.flush()
+}
+
+/// Text on its way to an open file. It is written a full room at a time.
+struct Stream { file: c::int, room: [u8; 512], used: usize }
+
+impl Stream {
+    fn flush(w: &mut Self): void?WriteError {
+        used := w.used;
+        w.used = 0;
+        write_all(w.file, &w.room[..used])
+    }
+}
+
+impl Write for Stream {
+    fn write_str(w: &mut Self, s: &str): void?WriteError {
+        bytes := s.as_bytes();
+        if bytes.len() > (w.room.len() - w.used) { try w.flush(); }
+        if bytes.len() > w.room.len() { return write_all(w.file, bytes); }
+        w.room[w.used..+bytes.len()].copy_from(bytes);
+        w.used += bytes.len();
+        .{ ok: {} }
+    }
+}
+
+fn write_all(file: c::int, bytes: &[u8]): void?WriteError {
+    mut rest := bytes;
+    while rest.len() > 0 {
+        count := unsafe { system::write(file, rest.as_ptr(), rest.len()) };
+        if count <= 0 { return .{ err: WriteError {} }; }
+        rest = &rest[(count as usize)..];
+    }
+    .{ ok: {} }
+}

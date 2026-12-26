@@ -4,7 +4,7 @@ use hex_syntax::symbol::Symbol;
 
 use super::{
     TypeErrorKind,
-    items::{FieldTy, Fields},
+    items::FieldTy,
     ty::{Arg, Field, TyId, TyKind},
     value::{Atom, Value},
 };
@@ -34,24 +34,9 @@ pub fn is_all_void(db: &mut Db, def: DefId) -> bool {
     if db.def(def).kind != DefKind::Union {
         return false;
     }
-    db.fields(def);
-    all_void(db, def).is_some()
-}
-
-/// Whether the declared type `def` is an all-void union that is `Copy` and has
-/// the traits that go with it, which a `linear` one is not. The fields of
-/// `def` must be known.
-pub fn is_plain_tag(db: &Db, def: DefId) -> bool {
-    all_void(db, def).is_some_and(|fields| !fields.linear)
-}
-
-fn all_void(db: &Db, def: DefId) -> Option<&Fields> {
-    if db.def(def).kind != DefKind::Union {
-        return None;
-    }
-    let fields = db.fields.done(def)?;
+    let fields = db.fields(def);
     let is_void = |field: &FieldTy| db.types.kind(field.ty) == TyKind::Void;
-    (!fields.raw && fields.fields.iter().all(is_void)).then_some(fields)
+    !fields.raw && fields.fields.iter().all(is_void)
 }
 
 /// The variants of the all-void union `ty`, declared or anonymous. `None` for

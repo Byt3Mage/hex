@@ -1,8 +1,10 @@
-[11.0.1] `core` is written in Hexlang and comes with the compiler. This is the reference for what it holds beyond the traits and builtins that the Hexlang Language Definition describes. The two share one numbering: the sections here are 11.1 to 11.10, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
+[11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.10, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
+
+[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), and maps with their hashers (11.6) are in `base`, and so are the cells, `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8).
 
 ### 11.1 List(T)
 
-[11.1.1] `List(T)` is `ListIn(T, Global)` (10.20.5), a growable array: a struct whose fields only `core` can see, holding its buffer `buf`, whose length is the capacity, its length `len`, of which the first `len` elements are in use, and its allocator, which takes no space for `Global`. Dropping it drops the elements and frees the buffer.
+[11.1.1] `List(T)` is `ListIn(T, Global)` (10.20.5), a growable array: a struct whose fields only `base` can see, holding its buffer `buf`, whose length is the capacity, its length `len`, of which the first `len` elements are in use, and its allocator, which takes no space for `Global`. Dropping it drops the elements and frees the buffer.
 
 [11.1.2] `List(T)` implements `Deref` and `DerefMut` with target `[T]`, the elements in use (9.7.10). So indexing, slicing, and the methods of slices, `iter` and `iter_mut` among them, work on a list through its slice, and `&List(T)` coerces to `&[T]` (sections 9.6 to 9.11). Its debug output comes from its `Debug` impl, as `[1, 2, 3]`.
 
@@ -33,11 +35,11 @@
 - [11.1.21] **Empty buffers** are at a non-null address and allocate nothing, so a slice made from one has a valid address, and every index into it is out of bounds.
 - [11.1.22] **Element references.** `&v[i]` and `&v[a..b]` point into the current buffer. They borrow `v`, so the list cannot grow, shrink, or move while they live (10.11.6).
 - [11.1.23] **Removed elements** are moved out of their slots. No reference into the list can be live across a removal, since removing borrows the list mutably.
-- [11.1.24] **Pools** with stable handles are library code built on `List`, not part of `core`.
+- [11.1.24] **Pools** with stable handles are library code built on `List`, not part of `base`.
 
 ### 11.2 String and str
 
-[11.2.1] `String` and `str` are UTF-8 text. `String` is a struct holding a `List(u8)` whose fields only `core` can see, and `&str` has the representation of `&[u8]`, but each is a distinct nominal type, so the UTF-8 invariant cannot be broken from outside. `String` implements `Deref` with target `str`, and no `DerefMut`.
+[11.2.1] `String` and `str` are UTF-8 text. `String` is a struct in `base` holding a `List(u8)` whose fields only `base` can see, and `&str` has the representation of `&[u8]`, but each is a distinct nominal type, so the UTF-8 invariant cannot be broken from outside. `String` implements `Deref` with target `str`, and no `DerefMut`.
 
 | Function | Meaning |
 | --- | --- |
@@ -127,7 +129,7 @@ pub fn write<A: type(Format)>(w: &mut any(Write), value: A): void?WriteError { �
 pub fn format<A: type(Format)>(value: A): String { … }
 ```
 
-`write` shows a value on a writer. `format` shows it on a new `String`, and traps with code 5 when there is no memory. `String` implements `Write`, so `write(&mut text, value)` appends to one and gives the error back instead. A `WriteError` says only that writing failed, since every writer behind an `any(Write)` has the same error type; a writer that knows more, such as the error code of a file, keeps it.
+`write`, in `core`, shows a value on a writer. `format`, in `base`, shows it on a new `String`, and traps with code 5 when there is no memory. `String` implements `Write`, so `write(&mut text, value)` appends to one and gives the error back instead. A `WriteError` says only that writing failed, since every writer behind an `any(Write)` has the same error type; a writer that knows more, such as the error code of a file, keeps it.
 
 [11.3.20] **The `Debug` trait.** `{x:?}` calls the `Debug` impl of the type of `x`, and is an error when it has none. An impl writes its parts with `Formatter::debug_part(f: &mut Self, x: &T)`, for `T: type(Debug)`, which keeps the depth count that ends a cycle. A named type’s impl is usually one call:
 
@@ -139,7 +141,7 @@ impl Debug for User {
 }
 ```
 
-`core` implements `Debug` for its own types and the built-in ones, and the compiler supplies it for the types no impl can name (6.5.12). They, and `fields::debug`, show:
+`core` implements `Debug` for its own types and the built-in ones, `base` does for its own, and the compiler supplies it for the types no impl can name (6.5.12). They, and `fields::debug`, show:
 
 - [11.3.21] integers, floats and `bool` as with `Format`; a `char` quoted as `'c'` and a `str` or `String` as `"text"`, with `\n`, `\r`, `\t`, `\\`, the quote that encloses it (`\'` in a `char`, `\"` in a `str`; the other quote is written as it is), and `\u{…}` for other control characters (U+0000 to U+001F and U+007F to U+009F);
 - [11.3.22] a struct as `Name { a: 1, b: 2 }`, a tuple as `.{ 1, true }`, a closure as `<closure>`;
@@ -148,7 +150,7 @@ impl Debug for User {
 - [11.3.25] a reference as what it refers to, with `...` past 16 references deep, so a cycle ends;
 - [11.3.26] a raw pointer as `<raw>`, and a function value as `<fn>`. A trait object that lists `Debug` shows the value it holds.
 
-[11.3.27] **Printing.** `core` has no output of its own. `print(value)` is a function of `std` that writes to the standard output, and traps if that fails. When the compiler runs `main` itself, as `hex run --comptime` does, it supplies the output that `print` writes to. Other compile-time code shows text with `@note` (7.7.43), whose notes the compiler keeps with the result, so that a build that reuses the result shows them again.
+[11.3.27] **Printing.** `core` has no output of its own. `print(value)` is a function of `std` that writes to the standard output, and traps if that fails. It does not run at compile time. Compile-time code shows text with `@note` (7.7.43), whose notes the compiler keeps with the result, so that a build that reuses the result shows them again.
 
 ### 11.4 Other functions
 
@@ -161,24 +163,26 @@ impl Debug for User {
 | [11.4.2] `char::from_u32(c: u32): ?char` | The character, or `.none` above `0x10FFFF` or for a surrogate. |
 | [11.4.3] `f32::to_bits(x: f32): u32`, `f64::to_bits(x: f64): u64` | The IEEE 754 bits. |
 | [11.4.4] `Range(T) { start, end }`, `RangeInclusive(T)`, `RangeFrom(T) { start }`, `RangeTo(T) { end }`, `RangeToInclusive(T)`, `RangeFull` | The values of `a..b`, `a..=b`, `a..`, `..b`, `..=b` and `..`, with `pub` fields. `a..+n` is a `Range(T)` and `a..+=n` a `RangeInclusive(T)`. |
-| [11.4.5] `Aligned(T, N)` | A T stored with alignment N: #[repr(align(N))] pub struct Aligned(T: type, N: usize) { pub value: T }, implementing Deref and DerefMut to T. It aligns locals, fields, statics, and elements, as in mut buf: Aligned([u8; 4096], 64) = .{ value: [0 ** 4096] };. A local aligned beyond the target’s stack alignment makes its function realign its frame. |
+| [11.4.5] `Aligned(T, N)`, in `base` | A T stored with alignment N: #[repr(align(N))] pub struct Aligned(T: type, N: usize) { pub value: T }, implementing Deref and DerefMut to T. It aligns locals, fields, statics, and elements, as in mut buf: Aligned([u8; 4096], 64) = .{ value: [0 ** 4096] };. A local aligned beyond the target’s stack alignment makes its function realign its frame. |
 
 ### 11.5 How core is built
 
-[11.5.1] **Modules.** `core` is a package like any other (section 4.1): `core.hxl` and one module per area beside it in `core/`, such as `cmp`, `hash`, `ops`, `list`, `text`, `map`, `fmt` and `mem`. The root binds its modules and the names of the prelude (section 4.5), and nothing else. Every other public item is reached by its path, such as `core::ptr::read`, so two modules may use one name, as `core::target::has` and the prelude's `has` do. A module of `core` sees the prelude as other packages do, and names the rest of `core` with `use`. In diagnostics and canonical names (12.3.1), an item of the prelude is written by its name alone, and any other item of `core` by its path.
+[11.5.8] **What is in `core`.** `core` holds an item only when the language names it, as it names `Option`, `Iterator`, and what `@fmt` expands to; when no other package may write it, as the methods of built-in types (6.2.5) and the default methods of a core trait; or when it needs an operation that the compiler supplies (4.6.4). Everything else is in a library. So a library can do all that `base` and `std` do, and replace either.
 
-The containers are written in Hexlang over their allocator (section 10.20), `unsafe` code (section 10.21), and a few primitives:
+[11.5.1] **Modules.** `core` is a package like any other (section 4.1): `core.hxl` and one module per area beside it in `core/`, such as `cmp`, `hash`, `ops`, `text`, `fmt`, and `mem`. The root binds its modules and the names of the prelude (section 4.5), and nothing else. Every other public item is reached by its path, such as `core::ptr::read`, so two modules may use one name, as `core::target::has` and the prelude's `has` do. A module of `core` sees the prelude as other packages do, and names the rest of `core` with `use`. In diagnostics and canonical names (12.3.1), an item of the prelude is written by its name alone, and any other item of `core` by its path.
+
+The containers of `base` are written in Hexlang over their allocator (section 10.20), `unsafe` code (section 10.21), and a few primitives of `core`, all of them public:
 
 - [11.5.2] buffers are raw memory from the container’s allocator, holding `Uninit(T)` elements (10.21.11), and an empty buffer allocates nothing;
 - [11.5.3] `core::ptr::read` and `write` (10.21.6) move values out of and into buffer slots, `ptr::copy` shifts elements within a buffer, `ptr::copy_nonoverlapping` moves them to another, and `get_unchecked(s, i)` and `get_unchecked_mut(s, i)` give `&s[i]` and `&mut s[i]` without the bounds check, for an index the caller has already checked;
 - [11.5.5] `@bitcast` (10.17.15) reinterprets bytes, inside `unsafe` where the two types are not both `Bits`, such as `&str` and `&[u8]` or `char` and `u32`;
-- [11.5.6] `out_of_bounds()`, `char_boundary()`, `out_of_memory()`, and `overflow()` trap with codes 3, 4, 5, and 1, for the parts of the language’s own checks that `core` makes. Only `core` can call them.
+- [11.5.6] `core::trap` has `out_of_bounds()`, `char_boundary()`, `out_of_memory()`, and `overflow()`, which trap with codes 3, 4, 5, and 1. They are safe, since they only end the program. A library calls one when it finds what that check of the language would (12.1.1), and `@panic` for everything else.
 
 [11.5.7] Everything else is Hexlang: lengths and capacities are field reads, `str::as_bytes` and `f32::to_bits` are bitcasts, `char::from_u32` is a range check and then a bitcast, and `@replace` and `@swap` are reads and writes. They are small enough for a back end to inline.
 
 ### 11.6 Maps and hashing
 
-[11.6.1] `Map(K, V)` is `MapIn(K, V, DefaultHasher, Global)` (10.20.5). A `MapIn(K, V, S, A)` maps keys to values, hashing keys with the hashers its builder `S` makes, in memory from its allocator `A`. It implements `Default` (an empty map) and `Debug` (`{key: value, ...}`), and its methods need `K: type(Eq, Hash)` and `S: type(BuildHasher)`.
+[11.6.1] `Map(K, V)` is `MapIn(K, V, DefaultHasher, Global)` (10.20.5), in `base`. A `MapIn(K, V, S, A)` maps keys to values, hashing keys with the hashers its builder `S` makes, in memory from its allocator `A`. It implements `Default` (an empty map) and `Debug` (`{key: value, ...}`), and its methods need `K: type(Eq, Hash)` and `S: type(BuildHasher)`.
 
 | Function | Meaning |
 | --- | --- |
@@ -200,7 +204,7 @@ The containers are written in Hexlang over their allocator (section 10.20), `uns
 - [11.6.15] **References into a map** behave as references into a `List` (section 11.1): they borrow the map, so it cannot change while they live.
 - [11.6.16] **Order** is unspecified, but the same on every run and at compile time, since `DefaultHasher` has no seed.
 
-[11.6.17] **Hashing.** `Hasher` has `write(h: &mut Self, x: u64)`, `finish(h: &Self): u64`, and `write_bytes(h: &mut Self, b: &[u8])`, which writes the length, then the bytes eight at a time, little endian. `BuildHasher` has `const Hasher: type(Hasher)`, `new(): Self` and `build(b: &Self): Self::Hasher`. A builder with a seed keeps it as a field. `DefaultHasher` builds `FxHasher`s: FxHash's rotate, xor and multiply per word, then murmur3's 64-bit finishing mix. A type that implements `Eq` itself must write in its `Hash` only what its `Eq` compares, so equal keys hash alike.
+[11.6.17] **Hashing.** `Hash` and `Hasher` are in `core`, and the builders and hashers here in `base`. `Hasher` has `write(h: &mut Self, x: u64)`, `finish(h: &Self): u64`, and `write_bytes(h: &mut Self, b: &[u8])`, which writes the length, then the bytes eight at a time, little endian. `BuildHasher` has `const Hasher: type(Hasher)`, `new(): Self` and `build(b: &Self): Self::Hasher`. A builder with a seed keeps it as a field. `DefaultHasher` builds `FxHasher`s: FxHash's rotate, xor and multiply per word, then murmur3's 64-bit finishing mix. A type that implements `Eq` itself must write in its `Hash` only what its `Eq` compares, so equal keys hash alike.
 
 ### 11.7 Iteration
 
@@ -268,7 +272,7 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 | [11.8.9] `min`, `max`, `copysign` | `f32`, `f64` | IEEE 754 `minimumNumber` and `maximumNumber`, and the magnitude of the first with the sign of the second |
 | [11.8.10] `mul_add(a, b)` | `f32`, `f64` | `(x * a) + b` with one rounding |
 
-[11.8.11] Other mathematical functions, such as `sin`, `exp`, and `ln`, are ordinary Hexlang functions in `core::math`.
+[11.8.11] Other mathematical functions, such as `sin`, `exp`, and `ln`, are ordinary Hexlang functions in `base::math`.
 
 ### 11.9 Vector operations
 

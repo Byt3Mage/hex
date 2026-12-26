@@ -15,10 +15,14 @@
 //! - `lower`: from the expression that writes a type to the type.
 //! - `subst`: putting arguments in place of parameters, and matching.
 //! - `closures`: what is known of each closure.
+//! - `carried`: types with the variables of the borrow check for origins.
+//! - `variance`: which origins in a type may grow.
 //! - `layout`: the size, the alignment, and the offsets of a type.
 //! - `traits`: whether a type implements a trait, with the compiler's own
 //!   implementations in `kinds` and `table`.
+//! - `ffi`: which types foreign code can take.
 //! - `display`: types as they are written, for messages.
+//! - `ids`: the canonical name and the id of a type.
 //!
 //! # Not here
 //!
@@ -26,14 +30,18 @@
 //! needs code to run, such as a `where` predicate or a type function, waits
 //! for the interpreter, and is an error until then (`TypeErrorKind::NotYet`).
 
+pub mod carried;
 pub mod check;
 pub mod closures;
 mod display;
 mod errors;
+pub mod ffi;
+mod ids;
+pub mod implied;
 pub mod impls;
-mod intern;
+pub(crate) mod intern;
 pub mod items;
-mod kinds;
+pub mod kinds;
 pub mod layout;
 pub(crate) mod lower;
 pub mod subst;
@@ -44,5 +52,6 @@ pub mod traits;
 pub mod ty;
 pub mod value;
 pub mod values;
+pub mod variance;
 
 pub use errors::TypeErrorKind;

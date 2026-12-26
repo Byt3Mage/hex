@@ -13,6 +13,7 @@ use hex_syntax::{ast::*, fx::HashSet, list::List, span::Span, stack, symbol::Sym
 use super::{
     TypeErrorKind,
     items::{self, ConstKind, Fact, Generics, Notes, ParamKind, Repr, Written},
+    kinds,
     subst::Subst,
     traits::{self, Env, Lookup},
     ty::{Arg, Bounds, Field, FnMarks, GenericId, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind, ValueId},
@@ -31,6 +32,8 @@ use crate::{
 pub enum Unwritten {
     /// It must be written.
     Error,
+    /// `'static` for a trait object, and otherwise it must be written.
+    Field,
     /// The borrow checker finds it, in a body.
     Erased,
     Static,
@@ -91,7 +94,6 @@ pub struct Lower<'a> {
 pub fn marks(quals: FnQuals) -> FnMarks {
     FnMarks {
         is_unsafe: quals.is_unsafe,
-        notrap: quals.notrap,
         abi: quals.abi.map(|abi| abi.name),
     }
 }
@@ -262,7 +264,8 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn fn_type(&mut self, expr: ExprId, quals: FnQuals, params: List<FnTypeParam>, ret: Option<ExprId>) -> TyKind {
+    /// The parameter types and the result type of the function type `expr`.
+    fn fn_type(&mut self, expr: ExprId, params: List<FnTypeParam>, ret: Option<ExprId>) -> (List<TyId>, TyId) {
         let parsed = self.parsed.clone();
         let slots = parsed.ast.list(params).iter().map(|param| Slot {
             pat: None,
@@ -278,23 +281,24 @@ impl<'a> Lower<'a> {
         self.opaques = opaques;
         self.unwritten = unwritten;
         self.binders.pop();
-        TyKind::Fn { marks: marks(quals), params, ret }
+        (params, ret)
     }
 
     // ---------------------------------------------------------------------
     // Origins
 
-    /// The origin left out at `span`.
-    fn unwritten_origin(&mut self, span: Span) -> Origin {
+    /// The origin left out at `span`, of a trait object when `is_object`.
+    fn unwritten_origin(&mut self, span: Span, is_object: bool) -> Origin {
         match &mut self.unwritten {
             Unwritten::Static => self.db.types.statics,
+            Unwritten::Field if is_object => self.db.types.statics,
             Unwritten::Erased => self.db.types.erased,
             Unwritten::Fresh { param, next } => {
                 let part = OriginPart::Fresh { depth: 0, param: *param, index: *next };
                 *next += 1;
                 self.db.types.list_of(&[part])
             }
-            Unwritten::Error => {
+            Unwritten::Error | Unwritten::Field => {
                 self.error(span, TypeErrorKind::OriginNeeded);
                 self.db.types.erased
             }
@@ -333,119 +337,145 @@ impl<'a> Lower<'a> {
         ty
     }
 
-    /// The origins of the one parameter that has any, for the result of the
-    /// innermost signature, or how many have. `'static` alone counts only
-    /// when no parameter has another.
+    /// The origins of the one parameter that carries any, for the result of
+    /// the innermost signature, and `'static` when none does. Gives how many
+    /// do when they are several.
     fn elided(&mut self) -> Result<Origin, usize> {
-        let mut carried: Vec<Vec<OriginPart>> = Vec::new();
+        let mut carried = Vec::new();
+        let mut carriers = 0;
         let count = self.binders.last().map_or(0, |binder| binder.slots.len());
         for index in 0..count {
             let ty = self.carrier(index);
-            let mut parts = Vec::new();
-            origins_in(&self.db.types, ty, &mut parts);
-            if !parts.is_empty() {
-                carried.push(parts);
-            }
+            let before = carried.len();
+            origins_in(&self.db.types, ty, &mut carried);
+            carriers += usize::from(carried.len() > before);
         }
-        let borrows = |parts: &Vec<OriginPart>| parts.iter().any(|part| *part != OriginPart::Static);
-        match carried.iter().filter(|parts| borrows(parts)).count() {
-            0 if !carried.is_empty() => Ok(self.db.types.statics),
-            1 => {
-                let parts = carried.into_iter().find(borrows).unwrap_or_default();
-                Ok(self.db.types.origin(parts))
-            }
-            count => Err(count),
+        match carriers {
+            0 => Ok(self.db.types.statics),
+            1 => Ok(self.db.types.origin(carried)),
+            _ => Err(carriers),
         }
     }
 
+    /// What an origin names (spec 10.8.2). It is erased when something is wrong
+    /// with it, which is reported.
     pub fn origin(&mut self, origin: hex_syntax::ast::Origin) -> Origin {
-        let parsed = self.parsed.clone();
-        let mut parts = Vec::new();
-        for item in parsed.ast.list(origin.items) {
-            match *item {
-                OriginItem::Name(name) => match self.origin_name(name) {
-                    Some(part) => parts.push(part),
-                    None => return self.db.types.erased,
-                },
-                OriginItem::Place { deref, root, path, span } => match self.place(deref, root, path, span) {
-                    Some(place) => parts.extend(place),
-                    None => return self.db.types.erased,
-                },
+        self.named_origin(origin).unwrap_or(self.db.types.erased)
+    }
+
+    fn named_origin(&mut self, origin: hex_syntax::ast::Origin) -> Option<Origin> {
+        let hex_syntax::ast::Origin { name, path, span } = origin;
+        let found = *self.res.origins.get(&name.span.start)?;
+        let (binder, index) = match found {
+            OriginRes::Static | OriginRes::Generic { .. } => {
+                if !path.is_empty() {
+                    let name = self.db.text(name.name).to_string();
+                    self.error(span, TypeErrorKind::OriginPath { name });
+                    return None;
+                }
+                return Some(match found {
+                    OriginRes::Generic { owner, index } => {
+                        let part = OriginPart::Generic(GenericId { owner, index });
+                        self.db.types.list_of(&[part])
+                    }
+                    _ => self.db.types.statics,
+                });
             }
-        }
-        self.db.types.origin(parts)
-    }
-
-    /// `'o` or `'static`. `None` for a name that is not found, which is
-    /// reported.
-    fn origin_name(&self, name: Ident) -> Option<OriginPart> {
-        match *self.res.origins.get(&name.span.start)? {
-            OriginRes::Static => Some(OriginPart::Static),
-            OriginRes::Generic { owner, index } => Some(OriginPart::Generic(GenericId { owner, index })),
-            OriginRes::Param(_) | OriginRes::FnTypeParam { .. } => None,
-        }
-    }
-
-    /// The parts of an origin that a place gives (spec 10.8.2). `None` when
-    /// something is wrong with it, which is reported.
-    fn place(&mut self, deref: bool, root: Ident, path: List<FieldName>, span: Span) -> Option<Vec<OriginPart>> {
-        let (binder, index) = match *self.res.origins.get(&root.span.start)? {
             OriginRes::Param(local) => {
                 let pat = self.res.locals[local.index()].pat;
-                let index = self
-                    .binders
-                    .first()?
-                    .slots
-                    .iter()
-                    .position(|slot| slot.pat == Some(pat))?;
-                (0, index)
+                let slots = &self.binders.first()?.slots;
+                (0, slots.iter().position(|slot| slot.pat == Some(pat))?)
             }
             OriginRes::FnTypeParam { ty, index } => {
                 let binder = self.binders.iter().position(|binder| binder.ty == Some(ty))?;
                 (binder, index as usize)
             }
-            OriginRes::Static | OriginRes::Generic { .. } => return None,
         };
         let ty = self.slot(binder, index);
         if self.db.types.has_error(Arg::Ty(ty)) {
             return None;
         }
         let depth = (self.binders.len() - 1 - binder) as u32;
-        let mut base = ty;
-        if deref {
-            match self.db.types.kind(ty) {
-                TyKind::Ref { to, .. } => base = to,
-                _ => {
-                    let name = self.db.text(root.name).to_string();
-                    self.error(span, TypeErrorKind::NotAReference { name });
-                    return None;
-                }
-            }
+        let is_ref = match self.db.types.kind(ty) {
+            TyKind::Ref { origin, to, .. } => Some((origin, to)),
+            _ => None,
+        };
+        if !path.is_empty() {
+            let Some((_, to)) = is_ref else {
+                let name = self.db.text(name.name).trim_start_matches('\'').to_string();
+                self.error(span, TypeErrorKind::NotAReference { name });
+                return None;
+            };
+            let path = self.field_path(to, path)?;
+            let part = OriginPart::Place { depth, param: index as u32, path };
+            return Some(self.db.types.list_of(&[part]));
         }
-        let mut parts = Vec::new();
-        outer_origins(&self.db.types, base, &mut parts);
-        if parts.is_empty() && !(deref && !path.is_empty()) {
+        let origin = match is_ref {
+            Some((origin, _)) => origin,
+            None => {
+                let mut parts = Vec::new();
+                origins_in(&self.db.types, ty, &mut parts);
+                self.db.types.origin(parts)
+            }
+        };
+        if origin.is_empty() {
             let name = self.source_of(span);
             self.error(span, TypeErrorKind::NoOriginIn { name });
             return None;
         }
-        if path.is_empty() {
-            let origin = self.db.types.origin(parts);
-            let origin = self.db.types.shift_origin(origin, depth);
-            return Some(self.db.types.list(origin).to_vec());
-        }
-        let path = self.field_path(base, path, true)?;
-        Some(vec![OriginPart::Place { depth, param: index as u32, deref, path }])
+        Some(self.db.types.shift_origin(origin, depth))
     }
 
     fn source_of(&self, span: Span) -> String {
         self.db.sources.get(self.file).text[span.range()].to_string()
     }
 
-    /// The names of a path of fields from a value of the type `ty`. With
-    /// `in_signature`, each must be visible wherever the declaration is (spec
-    /// 10.8.4).
-    fn field_path(&mut self, ty: TyId, path: List<FieldName>, in_signature: bool) -> Option<List<Field>> {
+    /// The only fields that each run-time parameter of `decl` is used for (spec
+    /// 10.12).
+    pub fn used_fields(&mut self, decl: &FnDecl, params: &[TyId]) -> Vec<List<List<Field>>> {
+        let parsed = self.parsed.clone();
+        let ast = &parsed.ast;
+        let is_method = self
+            .db
+            .impl_or_trait(self.def)
+            .is_some_and(|parent| match self.db.def(parent).kind {
+                DefKind::Trait => true,
+                _ => self.db.impl_header(parent).trait_ref.is_some(),
+            });
+        let mut out = Vec::with_capacity(params.len());
+        for (param, &ty) in decl.runtime_params(ast).zip(params) {
+            let mut paths = Vec::new();
+            if !param.fields.is_empty() && !self.db.types.has_error(Arg::Ty(ty)) {
+                let of = match self.db.types.kind(ty) {
+                    TyKind::Ref { to, .. } => Some(to),
+                    _ => None,
+                };
+                let of = of.filter(|&of| {
+                    matches!(self.db.types.kind(of), TyKind::Named { def, .. } if self.db.def(def).kind == DefKind::Struct)
+                });
+                match of {
+                    _ if is_method => {
+                        self.error(param.span, TypeErrorKind::FieldListInTrait);
+                    }
+                    Some(of) => {
+                        for path in ast.list(param.fields) {
+                            paths.extend(self.field_path(of, path.names));
+                        }
+                    }
+                    None => {
+                        let ty = self.db.show(ty);
+                        self.error(param.span, TypeErrorKind::FieldListOf { ty });
+                    }
+                }
+            }
+            out.push(self.db.types.list_of(&paths));
+        }
+        out
+    }
+
+    /// The names of a path of fields of a struct of the type `ty`, each of
+    /// which must be visible wherever the declaration is (spec 10.8.4).
+    fn field_path(&mut self, ty: TyId, path: List<FieldName>) -> Option<List<Field>> {
         let parsed = self.parsed.clone();
         let mut names = Vec::new();
         let mut ty = ty;
@@ -454,7 +484,13 @@ impl<'a> Lower<'a> {
                 FieldName::Named(name) => (Field::Named(name.name), name.span),
                 FieldName::Index { index, span } => (Field::Index(index), span),
             };
-            let Some((next, vis)) = traits::field(self.db, self.env(), ty, name) else {
+            // What a reference points at is no part of the struct it is in.
+            let is_struct = match self.db.types.kind(ty) {
+                TyKind::Named { def, .. } => self.db.def(def).kind == DefKind::Struct,
+                kind => matches!(kind, TyKind::Record { union: false, .. }),
+            };
+            let found = is_struct.then(|| traits::field(self.db, self.env(), ty, name));
+            let Some((next, vis)) = found.flatten() else {
                 if !self.db.types.has_error(Arg::Ty(ty)) {
                     let (name, ty) = (self.db.show_field(name), self.db.show(ty));
                     self.error(span, TypeErrorKind::NoField { name, ty });
@@ -467,7 +503,7 @@ impl<'a> Lower<'a> {
                 (Vis::In(_), Vis::Pub) => false,
                 (Vis::In(field), Vis::In(own)) => self.db.is_within(own, field),
             };
-            if in_signature && !shown {
+            if !shown {
                 let name = self.db.show_field(name);
                 self.error(span, TypeErrorKind::HiddenField { name });
                 return None;
@@ -485,15 +521,9 @@ impl<'a> Lower<'a> {
     /// 5.2.15).
     pub fn value_ty(&mut self, expr: ExprId) -> TyId {
         let ty = self.ty(expr);
-        if matches!(
-            self.db.types.kind(ty),
-            TyKind::Str | TyKind::Slice(_) | TyKind::Any { .. }
-        ) {
+        if kinds::is_unsized(self.db, ty) {
             let ty = self.db.show(ty);
             return self.fail(expr, TypeErrorKind::Unsized { ty });
-        }
-        if matches!(self.db.types.kind(ty), TyKind::View { .. }) {
-            return self.fail(expr, TypeErrorKind::ViewByValue);
         }
         ty
     }
@@ -509,33 +539,25 @@ impl<'a> Lower<'a> {
             ExprKind::Paren(inner) => return self.ty(inner),
             ExprKind::Name(_) | ExprKind::SelfType | ExprKind::Path { .. } => return self.named(expr, expr, None),
             ExprKind::Call { callee, inferred: None, args } => return self.named(expr, callee, Some(ast.list(args))),
-            ExprKind::View { base, fields } => {
-                let of = self.ty(base);
-                if self.db.types.has_error(Arg::Ty(of)) {
-                    return of;
-                }
-                let is_struct = matches!(self.db.types.kind(of), TyKind::Named { def, .. }
-                    if self.db.def(def).kind == DefKind::Struct);
-                if !is_struct {
-                    let ty = self.db.show(of);
-                    return self.fail(base, TypeErrorKind::ViewOfNoStruct { ty });
-                }
-                let mut paths = Vec::new();
-                for path in ast.list(fields) {
-                    paths.extend(self.field_path(of, path.names, true));
-                }
-                TyKind::View { of, fields: self.db.types.list_of(&paths) }
-            }
             ExprKind::Ref { mutable, origin, operand } => {
                 let origin = match origin {
                     Some(origin) => self.origin(origin),
-                    None => self.unwritten_origin(ast[expr].span),
+                    None => self.unwritten_origin(ast[expr].span, false),
                 };
                 TyKind::Ref { mutable, origin, to: self.ty(operand) }
             }
             ExprKind::Unary { op: UnOp::Deref, operand } => TyKind::Raw { mutable: false, to: self.ty(operand) },
             ExprKind::Unary { op: UnOp::RawMut, operand } => TyKind::Raw { mutable: true, to: self.ty(operand) },
-            ExprKind::Unary { op: UnOp::Optional, operand } => TyKind::Optional(self.value_ty(operand)),
+            ExprKind::Unary { op: UnOp::RawOwn, operand } => {
+                let to = self.ty(operand);
+                if kinds::is_foreign(self.db, to) {
+                    let ty = self.db.show(to);
+                    return self.fail(expr, TypeErrorKind::OwnedForeign { ty });
+                }
+                TyKind::Own(to)
+            }
+            ExprKind::Unary { op: UnOp::Optional, operand } => return self.core_ty(expr, "Option", &[operand]),
+            ExprKind::Result { ok, error } => return self.core_ty(expr, "Result", &[ok, error]),
             ExprKind::Array(elems) if elems.len() == 1 => TyKind::Slice(self.value_ty(ast.list(elems)[0])),
             ExprKind::ArrayType { elem, len } => {
                 let elem = self.value_ty(elem);
@@ -545,7 +567,18 @@ impl<'a> Lower<'a> {
                     Err(reported) => return self.db.types.error(reported),
                 }
             }
-            ExprKind::FnType { quals, params, ret } => self.fn_type(expr, quals, params, ret),
+            // The parser takes a `mut fn` or `move fn` only as a bound.
+            ExprKind::FnType { call: CallBy::Shared, quals, params, ret } => {
+                let (params, ret) = self.fn_type(expr, params, ret);
+                let mut marks = marks(quals);
+                // Calling any value of a type with a calling convention is
+                // `unsafe`, so that is not said twice (spec 10.10.3).
+                marks.is_unsafe &= marks.abi.is_none();
+                if marks.abi.is_some() {
+                    self.written(expr, Written::Foreign { params, ret });
+                }
+                TyKind::Fn { marks, params, ret }
+            }
             ExprKind::StructType { fields } | ExprKind::UnionType { fields } => {
                 let tys = self.field_tys(fields);
                 TyKind::Record {
@@ -572,6 +605,22 @@ impl<'a> Lower<'a> {
             _ => return self.not_a_type(expr),
         };
         self.intern(kind)
+    }
+
+    /// The declared type `name` of `core`, which `expr` is short for, applied
+    /// to `args`.
+    fn core_ty(&mut self, expr: ExprId, name: &str, args: &[ExprId]) -> TyId {
+        let mut tys = Vec::with_capacity(args.len());
+        for &arg in args {
+            tys.push(Arg::Ty(self.value_ty(arg)));
+        }
+        let Some(def) = self.db.core_def(name) else {
+            let name = name.to_string();
+            return self.fail(expr, TypeErrorKind::NotInCore { name });
+        };
+        let args = self.db.types.list_of(&tys);
+        self.written(expr, Written::Args { def, args });
+        self.intern(TyKind::Named { def, args })
     }
 
     /// The error type for a mistake reported just before in this lowering.
@@ -769,13 +818,13 @@ impl<'a> Lower<'a> {
         let kind = match builtin {
             Builtin::Any => {
                 self.bad_bound = false;
-                let bounds = self.bounds(args.unwrap_or_default(), Bounding::Object);
+                let bounds = self.bounds(whole, args.unwrap_or_default());
                 // Without one of its traits it would be another type.
                 if self.bad_bound {
                     return self.failed_here();
                 }
                 let origin = match bounds.outlives.is_empty() {
-                    true => self.db.types.statics,
+                    true => self.unwritten_origin(self.span(whole), true),
                     false => bounds.outlives,
                 };
                 TyKind::Any { traits: self.sorted_traits(bounds.traits), origin }
@@ -785,16 +834,9 @@ impl<'a> Lower<'a> {
                 if self.opaques.is_none() {
                     return self.fail(whole, TypeErrorKind::OpaqueHere);
                 }
-                let mut bounds = self.bounds(args, Bounding::Declared);
+                let mut bounds = self.bounds(whole, args);
                 if bounds.outlives.is_empty() {
-                    bounds.outlives = match self.elided() {
-                        Ok(origin) => origin,
-                        Err(0) => self.db.types.statics,
-                        Err(carriers) => {
-                            let kind = TypeErrorKind::OriginNotElided { carriers };
-                            return self.fail(whole, kind);
-                        }
-                    };
+                    bounds.outlives = self.unwritten_origin(self.span(whole), true);
                 }
                 let args = self.db.member_args(self.def);
                 let opaques = self.opaques.get_or_insert_default();
@@ -842,7 +884,7 @@ impl<'a> Lower<'a> {
         let applied = args.unwrap_or_default();
         let kind = self.db.def(def).kind;
         match kind {
-            DefKind::Struct | DefKind::Union => {
+            DefKind::Struct | DefKind::Union | DefKind::ForeignType => {
                 let args = match self.args(whole, def, applied) {
                     Ok(args) => args,
                     Err(reported) => return self.db.types.error(reported),
@@ -918,30 +960,33 @@ impl<'a> Lower<'a> {
             .filter(|shape| matches!(shape, ParamKind::Origin { .. }))
             .count();
         let given = written.iter().filter(|&&expr| is_origin(expr)).count();
-        let name = self
-            .db
-            .def(def)
-            .name
-            .map_or(String::new(), |name| self.db.text(name.name).to_string());
         let span = self.span(whole);
         if (given != 0) && (given != origins) {
+            let name = self.db.name_of(def);
             let kind = TypeErrorKind::OriginCount { name, expected: origins, found: given };
             return Err(self.error(span, kind));
         }
         let (expected, found) = (shapes.len() - origins, written.len() - given);
         if expected != found {
+            let name = self.db.name_of(def);
             return Err(self.error(span, TypeErrorKind::ArgCount { name, expected, found }));
         }
         let mut written = written.iter().copied();
         let mut args: Vec<Arg> = Vec::with_capacity(shapes.len());
         for &shape in shapes.iter() {
             let arg = match shape {
-                ParamKind::Origin { .. } if given == 0 => Arg::Origin(self.unwritten_origin(span)),
+                ParamKind::Origin { .. } if given == 0 => Arg::Origin(self.unwritten_origin(span, false)),
                 kind => {
                     let Some(expr) = written.next() else { break };
-                    // The type of a value parameter may name the ones before.
-                    let before = self.db.types.list_of(&args);
-                    self.arg(expr, kind, &Subst::of(def, before))?
+                    let kind = match kind {
+                        // The type of a value may name the parameters before.
+                        ParamKind::Value(ty) if self.db.types.has_params(Arg::Ty(ty)) => {
+                            let before = self.db.types.list_of(&args);
+                            ParamKind::Value(Subst::of(def, before).ty(self.db, self.env(), ty))
+                        }
+                        kind => kind,
+                    };
+                    self.arg(expr, kind)?
                 }
             };
             args.push(arg);
@@ -949,7 +994,7 @@ impl<'a> Lower<'a> {
         Ok(self.db.types.list_of(&args))
     }
 
-    fn arg(&mut self, expr: ExprId, kind: ParamKind, before: &Subst) -> Result<Arg, Reported> {
+    fn arg(&mut self, expr: ExprId, kind: ParamKind) -> Result<Arg, Reported> {
         let parsed = self.parsed.clone();
         let written = parsed.ast[expr].kind;
         match (kind, written) {
@@ -963,10 +1008,7 @@ impl<'a> Lower<'a> {
                     None => Ok(Arg::Ty(ty)),
                 }
             }
-            (ParamKind::Value(ty), _) => {
-                let ty = before.ty(self.db, self.env(), ty);
-                self.value_of(expr, ty).map(Arg::Value)
-            }
+            (ParamKind::Value(ty), _) => self.value_of(expr, ty).map(Arg::Value),
         }
     }
 
@@ -1034,10 +1076,10 @@ impl<'a> Lower<'a> {
             | ExprKind::FnType { .. }
             | ExprKind::StructType { .. }
             | ExprKind::UnionType { .. }
-            | ExprKind::TypeType { .. }
-            | ExprKind::View { .. } => true,
+            | ExprKind::TypeType { .. } => true,
+            ExprKind::Result { ok, .. } => self.is_type_expr(ok),
             ExprKind::Unary {
-                op: UnOp::Optional | UnOp::Deref | UnOp::RawMut,
+                op: UnOp::Optional | UnOp::Deref | UnOp::RawMut | UnOp::RawOwn,
                 operand,
             }
             | ExprKind::Ref { operand, .. } => self.is_type_expr(operand),
@@ -1057,7 +1099,7 @@ impl<'a> Lower<'a> {
                 matches!(self.param(GenericId { owner, index }), ParamKind::Type(_))
             }
             Some(Res::Def(def)) => match self.db.def(def).kind {
-                DefKind::Struct | DefKind::Union => true,
+                DefKind::Struct | DefKind::Union | DefKind::ForeignType => true,
                 DefKind::Const => {
                     let kind = self.db.const_item(def).kind;
                     matches!(kind, ConstKind::Type { computed: false, .. } | ConstKind::Failed(_))
@@ -1100,13 +1142,12 @@ impl<'a> Lower<'a> {
         let Some(expr) = ty else { return ParamKind::Type(Bounds::default()) };
         let parsed = self.parsed.clone();
         if let ExprKind::TypeType { bounds } = parsed.ast[expr].kind {
-            let bounds = self.bounds(parsed.ast.list_or_empty(bounds), Bounding::Declared);
+            let bounds = self.bounds(expr, parsed.ast.list_or_empty(bounds));
             return ParamKind::Type(bounds);
         }
         let ty = self.value_ty(expr);
         match self.db.types.kind(ty) {
-            // A constant names the constraint, which leaves `Discard` implied.
-            TyKind::Type(bounds) => ParamKind::Type(Bounds { linear: false, ..bounds }),
+            TyKind::Type(bounds) => ParamKind::Type(bounds),
             _ => ParamKind::Value(ty),
         }
     }
@@ -1124,9 +1165,8 @@ impl<'a> Lower<'a> {
     pub fn constraint(&mut self, expr: ExprId) -> Option<Bounds> {
         let parsed = self.parsed.clone();
         if let ExprKind::TypeType { bounds } = parsed.ast[expr].kind {
-            let mut bounds = self.bounds(parsed.ast.list_or_empty(bounds), Bounding::Value);
+            let mut bounds = self.bounds(expr, parsed.ast.list_or_empty(bounds));
             bounds.traits = self.sorted_traits(bounds.traits);
-            bounds.linear = true;
             return Some(bounds);
         }
         let ty = self.ty(expr);
@@ -1155,47 +1195,32 @@ impl<'a> Lower<'a> {
         self.db.types.list_of(&ids)
     }
 
-    /// What is listed in `type(...)`, `any(...)`, or `some(...)`.
-    fn bounds(&mut self, exprs: &[ExprId], bounding: Bounding) -> Bounds {
+    /// What is listed in `whole`, a `type(...)`, `any(...)`, or `some(...)`.
+    fn bounds(&mut self, whole: ExprId, exprs: &[ExprId]) -> Bounds {
         let parsed = self.parsed.clone();
         let mut traits: Vec<TraitRefId> = Vec::new();
-        let mut linear = false;
         let mut outlives: Vec<OriginPart> = Vec::new();
         for &expr in exprs {
             match parsed.ast[expr].kind {
                 ExprKind::Origin(origin) => {
                     let origin = self.origin(origin);
-                    match bounding {
-                        Bounding::Value => {
-                            self.error(self.span(expr), TypeErrorKind::DeclaredBoundOnly);
-                        }
-                        _ => outlives.extend_from_slice(self.db.types.list(origin)),
-                    }
-                }
-                ExprKind::Unary { op: UnOp::Optional, operand } => {
-                    let names_discard = match self.res.names.get(&operand) {
-                        Some(&Res::Def(def)) => self.db.core_name(def) == Some("Discard"),
-                        _ => false,
-                    };
-                    match (names_discard, bounding) {
-                        (true, Bounding::Declared) => linear = true,
-                        (true, _) => {
-                            self.error(self.span(expr), TypeErrorKind::DeclaredBoundOnly);
-                        }
-                        (false, _) => self.not_a_trait(expr),
-                    }
+                    outlives.extend_from_slice(self.db.types.list(origin));
                 }
                 // `fn(A): R` is `Call(struct { A }, Output = R)`.
-                ExprKind::FnType { quals, params, ret } => {
-                    let kind = self.fn_type(expr, quals, params, ret);
-                    if let TyKind::Fn { marks, params, ret } = kind
-                        && let Some(trait_ref) = traits::call_ref(self.db, marks.notrap, params, ret)
-                    {
+                ExprKind::FnType { call, quals, params, ret } => {
+                    if quals != FnQuals::default() {
+                        self.error(self.span(expr), TypeErrorKind::QualifiedCallTrait);
+                    }
+                    let (params, ret) = self.fn_type(expr, params, ret);
+                    if let Some(trait_ref) = traits::call_ref(self.db, call, params, ret) {
                         traits.push(self.db.types.intern_trait_ref(trait_ref));
                     }
                 }
                 _ => match self.constraint_const(expr) {
-                    Some(bounds) => traits.extend_from_slice(self.db.types.list(bounds.traits)),
+                    Some(bounds) => {
+                        traits.extend_from_slice(self.db.types.list(bounds.traits));
+                        outlives.extend_from_slice(self.db.types.list(bounds.outlives));
+                    }
                     None => match self.trait_ref(expr) {
                         Some(trait_ref) => traits.push(self.db.types.intern_trait_ref(trait_ref)),
                         None => self.bad_bound = true,
@@ -1203,9 +1228,12 @@ impl<'a> Lower<'a> {
                 },
             }
         }
+        if traits.len() > 1 {
+            let traits = self.db.types.list_of(&traits);
+            self.written(whole, Written::Bounds(traits));
+        }
         Bounds {
             traits: self.db.types.list_of(&traits),
-            linear,
             outlives: match outlives.is_empty() {
                 true => List::EMPTY,
                 false => self.db.types.origin(outlives),
@@ -1261,7 +1289,7 @@ impl<'a> Lower<'a> {
         let split = args.iter().position(assigns).unwrap_or(args.len());
         let (positional, fixed) = args.split_at(split);
         let args = self.args(expr, def, positional).ok()?;
-        let mut trait_ref = TraitRef { def, args, fixed: List::EMPTY, notrap: false };
+        let mut trait_ref = TraitRef { def, args, fixed: List::EMPTY, is_signature: false };
         let mut pairs: Vec<(DefId, Arg)> = Vec::new();
         for &expr in fixed {
             let ExprKind::Assign { lhs, rhs } = parsed.ast[expr].kind else {
@@ -1314,10 +1342,7 @@ impl<'a> Lower<'a> {
                 }
             }
             WherePred::Outlives { origin, bound } => {
-                let origin = match self.origin_name(origin) {
-                    Some(part) => self.db.types.list_of(&[part]),
-                    None => self.db.types.erased,
-                };
+                let origin = self.origin(origin);
                 let outlived = self.origin(bound);
                 out.facts.push(Fact::Outlives { origin, outlived });
             }
@@ -1599,49 +1624,33 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// Where traits are listed, which decides what else may be.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Bounding {
-    /// A declared bound: `?Discard` and origins too (spec 5.6.9).
-    Declared,
-    /// A constraint as a value: traits only.
-    Value,
-    /// `any(...)`: an origin too.
-    Object,
-}
-
 /// Every origin in `ty`, but for those a function type inside it has as its
 /// own. What a type parameter holds is no part of it (spec 10.8.5).
 fn origins_in(types: &super::ty::Types, ty: TyId, out: &mut Vec<OriginPart>) {
     let kind = types.kind(ty);
-    if matches!(kind, TyKind::Fn { .. }) {
-        return;
-    }
-    types.each_part(kind, &mut |part| match part {
-        Arg::Ty(part) => origins_in(types, part, out),
-        Arg::Origin(origin) => out.extend_from_slice(types.list(origin)),
-        Arg::Value(_) => {}
-    });
-}
-
-/// What a value of the type `ty` borrows from itself, and not through what it
-/// points at: `{p}` for a parameter `p` (spec 10.8.2).
-fn outer_origins(types: &super::ty::Types, ty: TyId, out: &mut Vec<OriginPart>) {
-    let kind = types.kind(ty);
     match kind {
-        TyKind::Ref { origin, .. } => out.extend_from_slice(types.list(origin)),
-        TyKind::Fn { .. } | TyKind::Raw { .. } => {}
-        TyKind::Named { args, .. } | TyKind::Opaque { args, .. } => {
-            for arg in types.list(args) {
-                if let Arg::Origin(origin) = arg {
-                    out.extend_from_slice(types.list(*origin));
+        TyKind::Fn { .. } => {}
+        TyKind::Any { traits, origin } => {
+            for &id in types.list(traits) {
+                let trait_ref = types.trait_ref(id);
+                if trait_ref.is_signature {
+                    continue;
+                }
+                let fixed = types.list(trait_ref.fixed).iter().map(|&(_, arg)| arg);
+                for arg in types.list(trait_ref.args).iter().copied().chain(fixed) {
+                    origins_in_arg(types, arg, out);
                 }
             }
+            out.extend_from_slice(types.list(origin));
         }
-        _ => types.each_part(kind, &mut |part| match part {
-            Arg::Ty(part) => outer_origins(types, part, out),
-            Arg::Origin(origin) => out.extend_from_slice(types.list(origin)),
-            Arg::Value(_) => {}
-        }),
+        _ => types.each_part(kind, &mut |part| origins_in_arg(types, part, out)),
+    }
+}
+
+fn origins_in_arg(types: &super::ty::Types, arg: Arg, out: &mut Vec<OriginPart>) {
+    match arg {
+        Arg::Ty(ty) => origins_in(types, ty, out),
+        Arg::Origin(origin) => out.extend_from_slice(types.list(origin)),
+        Arg::Value(_) => {}
     }
 }

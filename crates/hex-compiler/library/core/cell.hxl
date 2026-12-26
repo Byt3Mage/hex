@@ -1,0 +1,15 @@
+// The one way to change what a shared reference leads to.
+
+/// A place whose value may change behind a `&`. Every type that allows it, as
+/// a `Cell`, a counter, or a lock does, is written with one.
+pub struct UnsafeCell(T: type) { value: T }
+
+impl<T> UnsafeCell(T) {
+    pub fn new(value: T): Self { UnsafeCell { value } }
+
+    /// Where the value is. Whoever writes through the pointer promises that no
+    /// reference to the value is in use then, and no other thread.
+    pub fn get(c: &Self): *mut T { @raw(c.value) as *mut T }
+
+    pub fn into_inner(c: Self): T { c.value }
+}

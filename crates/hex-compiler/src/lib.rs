@@ -4,14 +4,32 @@
 //! - `db`: everything the compiler knows about a program, and the results of
 //!   each stage, computed when first asked for.
 //! - `resolve`: what every name refers to.
+//! - `target`: what the program is compiled for.
 //! - `types`: what every declaration says in types, and whether it is valid.
 //! - `bodies`: the types inside functions, as a tree that leaves nothing to
 //!   be inferred.
+//! - `mir`: a function as a graph of simple statements, which the checks of
+//!   moves and borrows, the interpreter, and the back ends read.
+//! - `eval`: runs the MIR at compile time, for constants and `comptime` code.
+//! - `c`: the back end that writes C.
+//! - `hooks`: what a program starts with and falls back on.
+//! - `library`: the packages that come with the compiler, `core` first.
 //! - `diagnostics`: the one type every stage reports errors through.
 
 pub mod bodies;
+pub mod c;
 pub mod db;
 pub mod diagnostics;
+pub mod eval;
+pub mod hooks;
+pub mod library;
+pub mod mir;
 pub mod resolve;
 pub mod source;
+pub mod target;
 pub mod types;
+
+/// The samples that the parser is tested with.
+#[cfg(test)]
+#[path = "../../hex-syntax/tests/samples/mod.rs"]
+mod samples;

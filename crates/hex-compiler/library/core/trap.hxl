@@ -1,0 +1,23 @@
+// Traps: what ends a program when a check fails (spec 12.1).
+
+/// What the trap handler of a program is given.
+pub struct TrapInfo('i) {
+    /// Which check failed.
+    pub code: u32,
+    /// What failed, or the message of a panic.
+    pub message: &'i str,
+    pub file: &'i str,
+    pub line: u32,
+    pub column: u32,
+}
+
+// For a library that finds what a check of the language would.
+
+/// Code 1: a number past the range of its type.
+#[intrinsic(overflow)] pub fn overflow(): never;
+/// Code 3: an index or a length out of range.
+#[intrinsic(out_of_bounds)] pub fn out_of_bounds(): never;
+/// Code 4: a text cut inside a character.
+#[intrinsic(char_boundary)] pub fn char_boundary(): never;
+/// Code 5: no memory left.
+#[intrinsic(out_of_memory)] pub fn out_of_memory(): never;

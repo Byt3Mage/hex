@@ -11,7 +11,8 @@
 use std::ops::{Index, IndexMut};
 
 use hex_syntax::{
-    ast::{BinOp, ExprId, Ident, UnOp},
+    ast::{BinOp, ExprId, Ident, StmtId, UnOp},
+    fx::HashSet,
     list::List,
     span::Span,
     symbol::Symbol,
@@ -39,7 +40,11 @@ pub struct Body {
     pub def: DefId,
     /// The run-time parameters, with the types of the signature.
     pub params: Vec<(PatNode, TyId)>,
+    /// The type of the result as the signature says it.
     pub ret: TyId,
+    /// The type of the value it gives: `ret` with its origins erased, and with
+    /// what each `some(...)` stands for in its place.
+    pub result: TyId,
     /// By `LocalId`, closures' locals included.
     pub locals: Vec<Local>,
     pub exprs: Vec<Expr>,
@@ -48,6 +53,10 @@ pub struct Body {
     /// body.
     pub root: Option<Node>,
     pub closures: Vec<ClosureBody>,
+    /// The calls of `deref` and `index` that a place stands for, which are made
+    /// when the place is found (spec 9.1.2). Each is the pointer of a `Deref`,
+    /// and its first argument is a `Borrow`.
+    pub overloaded: HashSet<Node>,
     /// The type that each `some(...)` of the result stands for, by index.
     pub opaques: Vec<TyId>,
     pub diagnostics: Vec<Diagnostic>,
@@ -74,7 +83,7 @@ pub struct Expr {
 /// A function with the arguments for its parameters and those of the trait or
 /// impl it is in, in the order of `Db::member_args`. For a trait's method,
 /// the type that implements it is the first, and the impl is found from it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FnRef {
     pub def: DefId,
     pub args: List<Arg>,
@@ -85,24 +94,21 @@ pub struct FnRef {
 pub enum Coercion {
     /// `never` to any type.
     Never,
-    /// `T` to `?T`.
-    Wrap,
-    /// `&[T; N]` to `&[T]`, or the same behind `&mut`.
+    /// `T` to `?T` or `T?E`, as the success value.
+    Success,
+    /// `&[T; N]` to `&[T]`, or the same behind `&mut` or `*own`.
     Slice,
-    /// `&T` to `&any(...)`, with a vtable.
+    /// `&T` to `&any(...)`, with a vtable, or the same behind `&mut` or `*own`.
     Object,
-    /// `&any(A, B)` to `&any(A)`.
+    /// `&any(A, B)` to `&any(A)`, or the same behind `&mut` or `*own`.
     Upcast,
     /// A closure with no captures to a function value.
     Function,
-    /// A function value to one that promises less.
-    Weaken,
     /// An anonymous union to one with more variants.
     Widen,
-    /// A reference to a raw pointer.
+    /// A reference or a raw pointer to a raw pointer, which may be one that
+    /// can be `.none`, or point to `void`.
     Raw,
-    /// A reference to a struct, to a view of some of its fields.
-    View,
 }
 
 #[derive(Clone, Debug)]
@@ -113,9 +119,10 @@ pub enum Kind {
     /// The bits of an `f64`.
     Float(u64),
     Str(Symbol),
+    /// `c"text"`, without the zero byte that ends it.
+    CStr(Symbol),
     Char(char),
     Bool(bool),
-    Null,
     Void,
 
     Local(LocalId),
@@ -186,9 +193,9 @@ pub enum Kind {
         start: u32,
         end: u32,
     },
-    /// The place behind a reference or a raw pointer.
+    /// The place behind a reference, a raw pointer, or a `*own`.
     Deref(Node),
-    /// The value inside the optional place, which is not `null` here.
+    /// The value inside the optional place, which has one here.
     OptValue(Node),
 
     Borrow {
@@ -223,8 +230,8 @@ pub enum Kind {
         args: Vec<Node>,
     },
 
-    /// The value of the trait object that the reference points at, as the
-    /// type in the expression's type, or `null` when it is of another.
+    /// The reference to a trait object as one to the type in the expression's
+    /// type, or `.none` when the value it points at is of another.
     ObjectCast(Node),
     /// The `TypeId` of the value that the reference points at.
     ObjectTypeId(Node),
@@ -239,14 +246,10 @@ pub enum Kind {
         lhs: Node,
         rhs: Node,
     },
-    /// `opt or other`
-    OptOr {
-        opt: Node,
-        other: Node,
-    },
-    /// `opt!`, a place when the optional is one or is a `Payload` of one.
+    /// `x!`, a place when the optional or result is one or is a `Payload` of
+    /// one.
     Unwrap(Node),
-    /// `null` when `base` is, and otherwise `body`, which reads the value as
+    /// `.none` when `base` is, and otherwise `body`, which reads the value as
     /// `OptValue(base)`, as an optional.
     OptChain {
         base: Node,
@@ -254,8 +257,12 @@ pub enum Kind {
     },
     Range {
         start: Option<Node>,
+        /// A count to add to `start` when `is_count`.
         end: Option<Node>,
         is_count: bool,
+        /// The method of `Add` that a count is added with; `None` for an
+        /// addition of the built-in types.
+        add: Option<FnRef>,
         inclusive: bool,
     },
 
@@ -267,7 +274,9 @@ pub enum Kind {
         op: BinOp,
         place: Node,
         value: Node,
-        /// The trait's method; `None` for an operator of the built-in types.
+        /// The method of the operator's trait, which takes the value in the
+        /// place and gives the new one; `None` for an operator of the built-in
+        /// types.
         method: Option<FnRef>,
     },
     Coerce {
@@ -318,21 +327,36 @@ pub enum Kind {
     },
     Return(Option<Node>),
 
+    /// `try value`. When there is no success value, `failure` is returned.
     Try {
         value: Node,
-        branch: FnRef,
-        from_residual: FnRef,
+        failure: Node,
     },
+    /// The error that the value of a `Try`, this node, holds. It is in the
+    /// `failure` of that `Try` alone.
+    Failure(Node),
+    /// `value catch |binding| handler`
     Catch {
         value: Node,
-        branch: FnRef,
         binding: Option<PatNode>,
         handler: Node,
+    },
+    /// `value`, whose type is written as `written`, with origins. The types of a
+    /// body have none, so only the borrow check reads them.
+    Stated {
+        value: Node,
+        written: TyId,
     },
     /// By its index in `Body::closures`.
     Closure(u32),
     /// An expression that runs at compile time.
     Comptime(Node),
+    /// The assembly block `stmt`, with the value or the place that each entry
+    /// of its list binds, by the index of the entry.
+    Asm {
+        stmt: StmtId,
+        binds: Vec<(u32, Node)>,
+    },
 }
 
 /// One part of a condition (spec 9.11.10).
@@ -386,8 +410,6 @@ pub enum PatKind {
     /// The bits of an `f64`.
     Float(u64),
     Str(Symbol),
-    /// A constant whose value is not known here.
-    Const(FnRef),
     /// From the first to the second, both included.
     Range(i128, i128),
     /// The fields that have a pattern, by index.
@@ -397,8 +419,6 @@ pub enum PatKind {
         /// `None` when only the variant is tested, whatever its payload.
         payload: Option<PatNode>,
     },
-    Null,
-    Present(PatNode),
     Slice {
         front: Vec<PatNode>,
         /// Whether there is a `..`.
@@ -517,9 +537,9 @@ impl Kind {
             | Kind::Int(_)
             | Kind::Float(_)
             | Kind::Str(_)
+            | Kind::CStr(_)
             | Kind::Char(_)
             | Kind::Bool(_)
-            | Kind::Null
             | Kind::Void
             | Kind::Local(_)
             | Kind::Static(_)
@@ -527,8 +547,9 @@ impl Kind {
             | Kind::Generic(_)
             | Kind::Fn(_)
             | Kind::Continue { .. }
+            | Kind::Failure(_)
             | Kind::Closure(_) => {}
-            Kind::Struct(fields) => fields.iter().for_each(|&(_, node)| f(node)),
+            Kind::Struct(fields) | Kind::Asm { binds: fields, .. } => fields.iter().for_each(|&(_, node)| f(node)),
             Kind::Update { fields, rest } => {
                 fields.iter().for_each(|&(_, node)| f(node));
                 f(*rest);
@@ -557,17 +578,17 @@ impl Kind {
             | Kind::ObjectCast(node)
             | Kind::ObjectTypeId(node)
             | Kind::Coerce { value: node, .. }
+            | Kind::Stated { value: node, .. }
             | Kind::Cast(node)
             | Kind::Loop { body: node, .. }
-            | Kind::Try { value: node, .. }
             | Kind::Comptime(node) => f(*node),
             Kind::Index { base: a, index: b }
             | Kind::Binary { lhs: a, rhs: b, .. }
-            | Kind::OptOr { opt: a, other: b }
             | Kind::OptChain { base: a, body: b }
             | Kind::Assign { place: a, value: b }
             | Kind::AssignOp { place: a, value: b, .. }
             | Kind::For { iter: a, body: b, .. }
+            | Kind::Try { value: a, failure: b }
             | Kind::Catch { value: a, handler: b, .. } => {
                 f(*a);
                 f(*b);

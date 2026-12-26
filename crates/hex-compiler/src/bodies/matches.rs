@@ -7,7 +7,7 @@ use hex_syntax::stack;
 
 use super::{
     BodyErrorKind, BodyWarningKind, Checker,
-    lookup::Shape,
+    places::Shape,
     tree::{Kind, Node, PatKind, PatNode},
 };
 use crate::{
@@ -38,8 +38,8 @@ enum Ctor {
     Values(i128, i128),
     Struct,
     Variant(u32),
-    Null,
-    Present,
+    /// A value of an open union that is no variant.
+    Unlisted,
     /// A slice, or an array, of `front + back` elements, or of at least as
     /// many when `more`.
     Slice {
@@ -90,14 +90,13 @@ impl Checker<'_> {
             matched = to;
         }
         let hint = match (self.db.types.kind(matched), &self.body[pat].kind) {
-            (TyKind::Optional(_), PatKind::Bind { local, .. }) => {
+            (_, PatKind::Bind { local, .. }) if self.outcome(matched).is_some() => {
                 let name = self.body.locals[local.index()].name.name;
                 format!("; write `{}!` to test for a value", self.db.text(name))
             }
             _ => String::new(),
         };
-        let warning = Diagnostic::body_warning(self.file, span, BodyWarningKind::AlwaysMatches { hint });
-        self.body.diagnostics.push(warning);
+        self.warn(span, BodyWarningKind::AlwaysMatches { hint });
     }
 
     /// A value of the type `ty` that none of `rows` matches, as a pattern.
@@ -200,7 +199,6 @@ impl Checker<'_> {
     fn constructors(&mut self, ty: TyId, rows: &[Row]) -> Option<Vec<Ctor>> {
         match self.db.types.kind(ty) {
             TyKind::Never => return Some(Vec::new()),
-            TyKind::Optional(_) => return Some(vec![Ctor::Null, Ctor::Present]),
             TyKind::Array(_, len) => {
                 let len = self.db.types.value(len).as_constant();
                 let (front, back) = self.widest(rows);
@@ -235,9 +233,11 @@ impl Checker<'_> {
         let parts = self.parts(ty)?;
         Some(match parts.shape {
             Shape::Struct | Shape::Packed => vec![Ctor::Struct],
-            Shape::Union => (0..parts.fields.len())
-                .map(|index| Ctor::Variant(index as u32))
-                .collect(),
+            Shape::Union => {
+                let unlisted = self.is_open_union(ty).then_some(Ctor::Unlisted);
+                let variants = (0..parts.fields.len()).map(|index| Ctor::Variant(index as u32));
+                variants.chain(unlisted).collect()
+            }
             Shape::Raw => return None,
         })
     }
@@ -287,8 +287,7 @@ impl Checker<'_> {
     /// The types of what `ctor` holds.
     fn parts_of(&mut self, ty: TyId, ctor: Ctor) -> Vec<TyId> {
         match (ctor, self.db.types.kind(ty)) {
-            (Ctor::Values(..) | Ctor::Null, _) => Vec::new(),
-            (Ctor::Present, TyKind::Optional(inner)) => vec![inner],
+            (Ctor::Values(..) | Ctor::Unlisted, _) => Vec::new(),
             (Ctor::Slice { front, back, .. }, TyKind::Array(elem, _) | TyKind::Slice(elem)) => {
                 vec![elem; front + back]
             }
@@ -311,8 +310,6 @@ impl Checker<'_> {
         match (&self.body[pat].kind, ctor) {
             (PatKind::Value(value), Ctor::Values(low, high)) => ((*value == low) && (low == high)).then(Vec::new),
             (PatKind::Range(from, to), Ctor::Values(low, high)) => ((*from <= low) && (high <= *to)).then(Vec::new),
-            (PatKind::Null, Ctor::Null) => Some(Vec::new()),
-            (PatKind::Present(inner), Ctor::Present) => Some(vec![Cell::Pat(*inner)]),
             (PatKind::Struct(fields), Ctor::Struct) => {
                 let mut row = vec![Cell::Any; count];
                 for &(index, pat) in fields {
@@ -346,8 +343,10 @@ impl Checker<'_> {
 
     fn show_ctor(&mut self, ty: TyId, ctor: Ctor, parts: &[String]) -> String {
         match ctor {
-            Ctor::Null => "null".to_string(),
-            Ctor::Present => format!("{}!", parts[0]),
+            Ctor::Unlisted => "_".to_string(),
+            Ctor::Variant(index) if self.outcome(ty).is_some_and(|outcome| outcome.success == index) => {
+                format!("{}!", parts[0])
+            }
             Ctor::Slice { front, more, .. } => {
                 let mut parts = parts.to_vec();
                 if more {

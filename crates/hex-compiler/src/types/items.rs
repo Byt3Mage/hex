@@ -16,7 +16,7 @@ use super::{
 use crate::{
     db::Db,
     diagnostics::{Diagnostic, Reported},
-    resolve::{DefId, DefKind, Derived, Res, Vis},
+    resolve::{DefId, DefKind, Vis},
 };
 
 /// Something written with arguments, to be checked against what is asked of
@@ -31,6 +31,13 @@ pub enum Written {
     Trait(TraitRefId),
     /// The type of the lanes of a vector.
     Lane(TyId),
+    /// Traits that are listed together.
+    Bounds(List<TraitRefId>),
+    /// What a function type with a calling convention passes.
+    Foreign {
+        params: List<TyId>,
+        ret: TyId,
+    },
 }
 
 /// What lowering part of a declaration found.
@@ -94,6 +101,11 @@ pub struct Signature {
     pub marks: FnMarks,
     /// The types of the run-time parameters.
     pub params: Vec<TyId>,
+    /// For each run-time parameter, the paths of the only fields it is used
+    /// for behind its reference, or none when all may be (spec 10.12).
+    pub used: Vec<List<List<Field>>>,
+    /// It takes more arguments after the parameters (spec 10.22.16).
+    pub variadic: bool,
     pub ret: TyId,
     /// What each `some(...)` in the result says, by index.
     pub opaques: Vec<Bounds>,
@@ -117,8 +129,9 @@ pub struct Fields {
     /// The type before the name: a packed struct's, or a union's tag, which
     /// is `u32` when it is not written.
     pub backing: Option<TyId>,
-    pub linear: bool,
     pub raw: bool,
+    /// It may hold values of its tag's type that no variant has (spec 5.3.8).
+    pub open: bool,
     pub repr: Repr,
     pub notes: Notes,
 }
@@ -137,6 +150,9 @@ pub struct Repr {
 #[derive(Clone, Debug, Default)]
 pub struct TraitItem {
     pub supers: List<TraitRefId>,
+    /// What a type that implements it outlives (spec 5.6.9); empty for
+    /// nothing.
+    pub outlives: Origin,
     pub is_unsafe: bool,
     pub notes: Notes,
 }
@@ -185,6 +201,8 @@ impl Signature {
         Signature {
             marks: FnMarks::default(),
             params: Vec::new(),
+            used: Vec::new(),
+            variadic: false,
             ret: db.types.error(reported),
             opaques: Vec::new(),
             notes: Notes::default(),
@@ -268,6 +286,16 @@ impl Db {
         self.types.list_of(&args)
     }
 
+    /// `member_args` with their origins erased, as the types in a body are.
+    pub fn erased_member_args(&mut self, member: DefId) -> List<Arg> {
+        let args = self.member_args(member);
+        let mut args = self.types.list(args).to_vec();
+        for arg in &mut args {
+            *arg = self.types.erase_arg(*arg);
+        }
+        self.types.list_of(&args)
+    }
+
     /// Puts `args`, in the order of `member_args`, in place of the parameters.
     pub fn member_subst(&mut self, member: DefId, args: List<Arg>) -> Subst {
         let args = self.types.list(args).to_vec();
@@ -292,13 +320,11 @@ impl Db {
         subst.and(member, own)
     }
 
-    /// The trait or impl that `def` is a member of. What a derive block holds
-    /// is seen as members of its trait, whose `Self` is the type deriving it.
+    /// The trait or impl that `def` is a member of.
     pub fn impl_or_trait(&self, def: DefId) -> Option<DefId> {
         let parent = self.def(def).parent?;
         match self.def(parent).kind {
             DefKind::Trait | DefKind::Impl => Some(parent),
-            DefKind::Derive => self.def(parent).parent,
             _ => None,
         }
     }
@@ -318,24 +344,65 @@ impl Db {
         self.types.list_of(&args)
     }
 
-    /// The members of the trait, impl, or derive block `parent`. Those of a
-    /// derived impl are what its trait's derive block holds.
+    /// The members of the trait, impl, or `extern` block `parent`.
     pub fn members(&mut self, parent: DefId) -> Vec<DefId> {
-        let mut parent = parent;
-        if self.derived.contains_key(&parent) {
-            let Some(trait_ref) = self.impl_header(parent).trait_ref else { return Vec::new() };
-            let items = self.package_items(self.def(trait_ref.def).package);
-            let Some(&block) = items.derives.get(&trait_ref.def) else { return Vec::new() };
-            parent = block;
-        }
         let items = self.package_items(self.def(parent).package);
         items.members.get(&parent).cloned().unwrap_or_default()
     }
 
+    /// Whether the attribute `name` is on the declaration `def`.
+    pub fn has_attr(&mut self, def: DefId, name: &str) -> bool {
+        let def = *self.def(def);
+        let Some(item) = def.item else { return false };
+        let parsed = self.file_ast(def.file);
+        let attrs = parsed.ast.list(parsed.ast[item].attrs);
+        attrs.iter().any(|attr| self.text(attr.name.name) == name)
+    }
+
+    /// The name that the attribute `name` of `def` is given, as the `add` of
+    /// `#[intrinsic(add)]`.
+    pub fn attr_name(&mut self, def: DefId, name: &str) -> Option<Symbol> {
+        let def = *self.def(def);
+        let parsed = self.file_ast(def.file);
+        let attrs = parsed.ast.list(parsed.ast[def.item?].attrs);
+        let attr = attrs.iter().find(|attr| self.text(attr.name.name) == name)?;
+        match parsed.ast.list(attr.args) {
+            &[AttrArg::Name { name, .. }] => Some(name.name),
+            _ => None,
+        }
+    }
+
+    /// The text that the attribute `name` of `def` is given, as the `Reset` of
+    /// `#[unsafe(export_name("Reset"))]`.
+    pub fn attr_text(&mut self, def: DefId, name: &str) -> Option<String> {
+        let def = *self.def(def);
+        let parsed = self.file_ast(def.file);
+        let attrs = parsed.ast.list(parsed.ast[def.item?].attrs);
+        let attr = attrs.iter().find(|attr| self.text(attr.name.name) == name)?;
+        match parsed.ast.list(attr.args) {
+            &[AttrArg::Lit { lit: Lit::Str(text), .. }] => Some(self.text(text).to_string()),
+            _ => None,
+        }
+    }
+
+    /// The calling convention of the `extern` block that declares `def`, when
+    /// one does.
+    pub fn foreign_abi(&mut self, def: DefId) -> Option<Symbol> {
+        let parent = self.def(def).parent?;
+        if self.def(parent).kind != DefKind::Foreign {
+            return None;
+        }
+        match self.decl(parent)? {
+            (_, ItemKind::Foreign(block)) => Some(block.abi.name),
+            _ => None,
+        }
+    }
+
     /// The member of `parent` with this name and kind.
     pub fn member(&mut self, parent: DefId, name: Symbol, kind: DefKind) -> Option<DefId> {
-        let members = self.members(parent);
-        members.into_iter().find(|&member| {
+        let items = self.package_items(self.def(parent).package);
+        let mut members = items.members.get(&parent)?.iter().copied();
+        members.find(|&member| {
             let def = self.def(member);
             (def.kind == kind) && def.name.is_some_and(|own| own.name == name)
         })
@@ -361,7 +428,9 @@ pub fn declared_params(kind: &ItemKind) -> (List<hex_syntax::ast::GenericParam>,
         ItemKind::Trait(decl) => (decl.params, decl.preds),
         ItemKind::Impl(decl) => (decl.generics, decl.preds),
         ItemKind::Const(decl) => (decl.params, List::EMPTY),
-        ItemKind::Static(_) | ItemKind::Use(_) | ItemKind::Mod(_) => (List::EMPTY, List::EMPTY),
+        ItemKind::Static(_) | ItemKind::Use(_) | ItemKind::Mod(_) | ItemKind::ForeignType(_) | ItemKind::Foreign(_) => {
+            (List::EMPTY, List::EMPTY)
+        }
     }
 }
 
@@ -435,26 +504,6 @@ pub(crate) fn generics(db: &mut Db, def: DefId) -> Generics {
             }
         }
     }
-    // Each type a derived impl's type holds must have the trait too.
-    if let Some(derived) = lower.db.derived.get(&def).copied()
-        && let Some(trait_def) = derived_trait(lower.db, def, derived)
-    {
-        let own = TraitRef {
-            def: trait_def,
-            args: List::EMPTY,
-            fixed: List::EMPTY,
-            notrap: false,
-        };
-        let own = lower.db.types.intern_trait_ref(own);
-        for index in 0..ast.list(params).len() {
-            let Some(partial) = lower.db.partial_generics.last_mut() else { break };
-            if let ParamKind::Type(bounds) = &mut partial.params[index].kind {
-                let mut traits = lower.db.types.list(bounds.traits).to_vec();
-                traits.push(own);
-                bounds.traits = lower.db.types.list_of(&traits);
-            }
-        }
-    }
     let mut out = Generics::default();
     for pred in ast.list(preds) {
         lower.pred(*pred, &mut out);
@@ -472,6 +521,7 @@ pub(crate) fn signature(db: &mut Db, def: DefId) -> Signature {
     let mut lower = Lower::new(db, def, Unwritten::Error);
     lower.enter_signature(&decl);
     let params = lower.signature_params();
+    let used = lower.used_fields(&decl, &params);
     // An opaque type is chosen by a body, or by each impl of a trait.
     let parent = lower.db.impl_or_trait(def);
     let in_trait = parent.is_some_and(|parent| lower.db.def(parent).kind == DefKind::Trait);
@@ -480,9 +530,15 @@ pub(crate) fn signature(db: &mut Db, def: DefId) -> Signature {
     }
     lower.unwritten = Unwritten::Result;
     let ret = lower.result(decl.ret);
+    let mut marks = super::lower::marks(decl.quals);
+    if let Some(abi) = lower.db.foreign_abi(def) {
+        marks = FnMarks { is_unsafe: true, abi: Some(abi) };
+    }
     Signature {
-        marks: super::lower::marks(decl.quals),
+        marks,
         params,
+        used,
+        variadic: decl.variadic,
         ret,
         opaques: lower.opaques.take().unwrap_or_default(),
         notes: lower.notes,
@@ -493,13 +549,13 @@ pub(crate) fn fields(db: &mut Db, def: DefId) -> Fields {
     let Some((parsed, kind)) = db.decl(def) else { return Fields::default() };
     let ast = &parsed.ast;
     let module = db.def(def).module;
-    let mut lower = Lower::new(db, def, Unwritten::Error);
+    let mut lower = Lower::new(db, def, Unwritten::Field);
     let mut out = Fields::default();
     match kind {
         ItemKind::Struct(decl) | ItemKind::Union(decl) => {
             let is_struct = matches!(kind, ItemKind::Struct(_));
-            out.linear = decl.linear;
             out.raw = decl.raw;
+            out.open = decl.open;
             if let Some(item) = lower.db.def(def).item {
                 out.repr = lower.repr(ast[item].attrs);
             }
@@ -527,70 +583,16 @@ pub(crate) fn fields(db: &mut Db, def: DefId) -> Fields {
 pub(crate) fn trait_item(db: &mut Db, def: DefId) -> TraitItem {
     let Some((_, ItemKind::Trait(decl))) = db.decl(def) else { return TraitItem::default() };
     let mut lower = Lower::new(db, def, Unwritten::Error);
-    let supers = match decl.supers {
-        Some(expr) => lower.constraint(expr).map_or(List::EMPTY, |bounds| bounds.traits),
-        None => List::EMPTY,
-    };
+    let supers = decl.supers.and_then(|expr| lower.constraint(expr)).unwrap_or_default();
     TraitItem {
-        supers,
+        supers: supers.traits,
+        outlives: supers.outlives,
         is_unsafe: decl.is_unsafe,
         notes: lower.notes,
     }
 }
 
-/// The trait that the impl `def` is derived for, when it names one.
-fn derived_trait(db: &mut Db, def: DefId, derived: Derived) -> Option<DefId> {
-    match db.resolution(def).names.get(&derived.path) {
-        Some(&Res::Def(trait_def)) if db.def(trait_def).kind == DefKind::Trait => Some(trait_def),
-        _ => None,
-    }
-}
-
-/// The header of an impl that `#[derive(...)]` asks for: its parameters are
-/// the type's (spec 6.7.2).
-fn derived_header(db: &mut Db, def: DefId, derived: Derived) -> ImplHeader {
-    let args = db.identity_args(def);
-    let self_ty = db.types.intern(TyKind::Named { def: derived.of, args });
-    let trait_def = derived_trait(db, def, derived);
-    let mut notes = Notes::default();
-    if trait_def.is_none() && db.resolution(def).names.contains_key(&derived.path) {
-        let file = db.def(def).file;
-        let span = db.def_span(def);
-        let what = db.sources.get(file).text[span.range()].to_string();
-        notes
-            .diagnostics
-            .push(Diagnostic::ty(file, span, TypeErrorKind::NotATrait { what }));
-    }
-    // One with parameters has no derive block to fill it, which is reported
-    // for the trait.
-    let plain = |db: &mut Db, trait_def: &DefId| db.param_shapes(*trait_def).is_empty();
-    let trait_ref = trait_def.filter(|def| plain(db, def)).map(|def| TraitRef {
-        def,
-        args: List::EMPTY,
-        fixed: List::EMPTY,
-        notrap: false,
-    });
-    if let Some(trait_def) = trait_def
-        && trait_ref.is_none()
-    {
-        let file = db.def(def).file;
-        let trait_name = db.name_of(trait_def);
-        let kind = TypeErrorKind::NoDerive { trait_name };
-        notes.diagnostics.push(Diagnostic::ty(file, db.def_span(def), kind));
-    }
-    ImplHeader {
-        self_ty,
-        trait_ref,
-        inherent: false,
-        is_unsafe: false,
-        notes,
-    }
-}
-
 pub(crate) fn impl_header(db: &mut Db, def: DefId) -> ImplHeader {
-    if let Some(&derived) = db.derived.get(&def) {
-        return derived_header(db, def, derived);
-    }
     let decl = match db.decl(def) {
         Some((_, ItemKind::Impl(decl))) => decl,
         _ => unreachable!("only an impl has a header"),
@@ -608,21 +610,19 @@ pub(crate) fn impl_header(db: &mut Db, def: DefId) -> ImplHeader {
 }
 
 pub(crate) fn const_item(db: &mut Db, def: DefId) -> ConstItem {
-    let parent = db.impl_or_trait(def);
-    let in_trait = parent.is_some_and(|parent| db.def(parent).kind == DefKind::Trait);
     let (ty, value) = match db.decl(def) {
         Some((_, ItemKind::Const(decl))) => (decl.ty, decl.value),
         Some((_, ItemKind::Static(decl))) => (Some(decl.ty), None),
         _ => return ConstItem::default(),
     };
-    let unwritten = if parent.is_some() { Unwritten::Error } else { Unwritten::Static };
+    let unwritten = match db.impl_or_trait(def) {
+        Some(_) => Unwritten::Error,
+        None => Unwritten::Static,
+    };
     let mut lower = Lower::new(db, def, unwritten);
     let declared = ty.map(|ty| lower.param_kind(Some(ty)));
     let kind = match declared {
         Some(ParamKind::Type(bounds)) => {
-            // Only a trait's constant has the bound that types get by default
-            // (spec 5.6.10).
-            let bounds = Bounds { linear: bounds.linear || !in_trait, ..bounds };
             let is_expr = value.filter(|&value| lower.is_type_expr(value));
             ConstKind::Type {
                 bounds,
@@ -638,7 +638,7 @@ pub(crate) fn const_item(db: &mut Db, def: DefId) -> ConstItem {
         Some(ParamKind::Origin { .. }) => ConstKind::Inferred,
         None => match value {
             Some(value) if lower.is_type_expr(value) => ConstKind::Type {
-                bounds: Bounds { linear: true, ..Bounds::default() },
+                bounds: Bounds::default(),
                 value: Some(lower.ty(value)),
                 computed: false,
             },

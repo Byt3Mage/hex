@@ -31,10 +31,10 @@ pub struct Layout {
     /// A power of two that divides `size`.
     pub align: u64,
     /// The offset of each part, in declaration order: a field, a capture, or
-    /// the payload of a variant. An optional has one, for its value. The
-    /// elements of an array and the bits of a packed struct are not listed.
+    /// the payload of a variant. The elements of an array and the bits of a
+    /// packed struct are not listed.
     pub offsets: Vec<u64>,
-    /// `None` for what is neither a tagged union nor an optional.
+    /// `None` for what is not a tagged union.
     pub tag: Option<Tag>,
     /// Values that no value of the type is stored as.
     pub unused: Option<Unused>,
@@ -44,12 +44,11 @@ pub struct Layout {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tag {
     /// An integer of `bytes` bytes at offset 0. `values` has the one for each
-    /// variant, as it is stored. For an optional they are those of `null` and
-    /// of a value.
+    /// variant, as it is stored.
     Stored { bytes: u64, values: Vec<u64> },
-    /// An optional is `null` when the integer of `bytes` bytes at `offset` is
-    /// `null`, which its type never stores there.
-    Unused { offset: u64, bytes: u64, null: u64 },
+    /// An `Option` is `.none` when the integer of `bytes` bytes at `offset` is
+    /// `none`, which the type of its value never stores there.
+    Unused { offset: u64, bytes: u64, none: u64 },
 }
 
 /// The `count` values from `first` on, of the integer of `bytes` bytes at
@@ -196,8 +195,7 @@ fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
         // No function is at address 0.
         TyKind::Fn { .. } => Layout::with_unused(POINTER_BYTES, 0, 1),
         TyKind::Float { bits } => Layout::scalar(u64::from(bits) / 8),
-        TyKind::Ref { to, .. } | TyKind::Raw { to, .. } => pointer(db, to)?,
-        TyKind::Optional(of) => optional(db, ty, of)?,
+        TyKind::Ref { to, .. } | TyKind::Raw { to, .. } | TyKind::Own(to) => pointer(db, to)?,
         TyKind::Array(elem, len) => {
             let len = constant(db, ty, len)?;
             let elem = layout(db, elem)?;
@@ -217,7 +215,6 @@ fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
             }
         }
         TyKind::Named { def, args } => named(db, ty, def, args)?,
-        TyKind::View { of, .. } => Layout::clone(&*layout(db, of)?),
         TyKind::Record { union, fields } => {
             let parts: Vec<TyId> = db.types.list(fields).iter().map(|&(_, ty)| ty).collect();
             let parts = all(db, &parts)?;
@@ -234,6 +231,7 @@ fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
             let captures = all(db, &captures)?;
             sequence(ty, &captures, false)?
         }
+        TyKind::FnDef { .. } => sequence(ty, &[], false)?,
         TyKind::Opaque { def, index, args } => {
             let chosen = db.body(def).opaques.get(index as usize).copied();
             let chosen = chosen.ok_or(NoLayout::Failed)?;
@@ -247,6 +245,7 @@ fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
         | TyKind::Var { .. }
         // Neither exists at run time.
         | TyKind::Module
+        | TyKind::Carried(_)
         | TyKind::Type(_) => return Err(NoLayout::Open(ty)),
         TyKind::Error(_) => return Err(NoLayout::Failed),
     })
@@ -280,32 +279,37 @@ fn pointer(db: &mut Db, to: TyId) -> Result<Layout, NoLayout> {
     })
 }
 
-/// `ty`, which is `?of` (spec 5.7.3).
-fn optional(db: &mut Db, ty: TyId, of: TyId) -> Result<Layout, NoLayout> {
-    let value = layout(db, of)?;
-    let Some(unused) = value.unused else {
-        let null = Rc::new(Layout::scalar(0));
-        let mut whole = tagged(ty, 1, &[0, 1], &[null, value])?;
-        whole.offsets.remove(0);
-        return Ok(whole);
-    };
+/// An `Option` of a `some`, when that has a value for `.none` which it never
+/// stores (spec 5.7.3).
+fn optional(db: &mut Db, some: TyId) -> Result<Option<Layout>, NoLayout> {
+    let value = layout(db, some)?;
+    let Some(unused) = value.unused else { return Ok(None) };
     let Unused { offset, bytes, first, count } = unused;
     let left = Unused {
         first: first.wrapping_add(1) & most(bytes),
         count: count - 1,
         ..unused
     };
-    Ok(Layout {
+    Ok(Some(Layout {
         size: value.size,
         align: value.align,
-        offsets: vec![0],
-        tag: Some(Tag::Unused { offset, bytes, null: first }),
+        offsets: vec![0, 0],
+        tag: Some(Tag::Unused { offset, bytes, none: first }),
         unused: (left.count > 0).then_some(left),
-    })
+    }))
 }
 
-/// A declared struct or union.
+/// A declared struct or union, or a foreign type.
 fn named(db: &mut Db, ty: TyId, def: DefId, args: List<Arg>) -> Result<Layout, NoLayout> {
+    if db.def(def).kind == DefKind::ForeignType {
+        return Err(NoLayout::Unsized(ty));
+    }
+    if db.core_name(def) == Some("Option")
+        && let &[Arg::Ty(some)] = db.types.list(args)
+        && let Some(found) = optional(db, some)?
+    {
+        return Ok(found);
+    }
     let fields = db.fields(def);
     let is_struct = db.def(def).kind == DefKind::Struct;
     if is_struct && let Some(backing) = fields.backing {
@@ -326,11 +330,14 @@ fn named(db: &mut Db, ty: TyId, def: DefId, args: List<Arg>) -> Result<Layout, N
             unused: None,
         }
     } else {
-        let bytes = match fields.backing {
-            Some(backing) => layout(db, backing)?.size,
-            None => u64::from(TAG_BITS / 8),
-        };
-        tagged(ty, bytes, &fields.tags, &parts)?
+        let u32_ty = db.types.intern(TyKind::Int { signed: false, bits: TAG_BITS as u8 });
+        let tag = layout(db, fields.backing.unwrap_or(u32_ty))?;
+        let mut found = tagged(ty, tag.size, &fields.tags, &parts)?;
+        // An open one may hold any value of its tag's type (spec 5.3.8).
+        if fields.open {
+            found.unused = tag.unused;
+        }
+        found
     };
     if let Some(align) = declared_align(db, ty, def, args, fields.repr)? {
         if align < found.align {
@@ -339,7 +346,9 @@ fn named(db: &mut Db, ty: TyId, def: DefId, args: List<Arg>) -> Result<Layout, N
         found.align = align;
         found.size = padded(found.size, align).ok_or(NoLayout::TooLarge(ty))?;
     }
-    if is_cell(db, def) {
+    // What is in it may change behind a shared reference, so nothing can be told
+    // from its bytes.
+    if db.core_name(def) == Some("UnsafeCell") {
         found.unused = None;
     }
     Ok(found)
@@ -356,14 +365,6 @@ fn declared_align(db: &mut Db, ty: TyId, def: DefId, args: List<Arg>, repr: Repr
         return Err(NoLayout::NotAPower { ty, align });
     }
     Ok(Some(align))
-}
-
-/// Whether `def` is a type of `core` whose bytes may be anything, or may
-/// change behind a shared reference, so that nothing can be told from them.
-fn is_cell(db: &Db, def: DefId) -> bool {
-    let data = db.def(def);
-    let is_name = |name| matches!(name, "UnsafeCell" | "Uninit");
-    (data.package == Db::CORE) && data.name.is_some_and(|name| is_name(db.text(name.name)))
 }
 
 /// The fields of a struct, `parts` in declaration order. They are stored in

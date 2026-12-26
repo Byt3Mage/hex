@@ -1,0 +1,34 @@
+// What C calls things (spec 10.22).
+
+use package::ptr;
+
+/// Text that ends at its first zero byte. `&CStr` is the `const char *` of C.
+pub extern struct CStr;
+
+unsafe impl Send for CStr {}
+unsafe impl Sync for CStr {}
+
+impl CStr {
+    /// The text without its zero byte, whose place is looked for.
+    pub fn bytes(s: &CStr): &[u8] {
+        first := (s as *CStr) as *u8;
+        mut n: usize = 0;
+        // A `CStr` has a zero byte, and the bytes before it can be read.
+        unsafe {
+            while *ptr::offset(first, n as isize) != 0 { n += 1; }
+            &*ptr::slice(first, n)
+        }
+    }
+}
+
+pub const char: type = i8;
+pub const schar: type = i8;
+pub const uchar: type = u8;
+pub const short: type = i16;
+pub const ushort: type = u16;
+pub const int: type = i32;
+pub const uint: type = u32;
+pub const long: type = i64;
+pub const ulong: type = u64;
+pub const longlong: type = i64;
+pub const ulonglong: type = u64;

@@ -1,0 +1,129 @@
+// The number types. The compiler implements `Int`, `Float`, and `Lane`, and
+// nothing else can. Their methods are what generic code can do with a number,
+// and none of them traps (spec 11.8, 13.2).
+
+/// Every integer type.
+pub trait Int is type(
+    Copy, Clone, Default, Ord, Hash, Debug, Format, Bits, Send, Sync,
+    Add(Self, Output = Self), Sub(Self, Output = Self), Mul(Self, Output = Self), Div(Self, Output = Self),
+    Rem(Self, Output = Self), BitAnd(Self, Output = Self), BitOr(Self, Output = Self), BitXor(Self, Output = Self),
+    BitNot(Output = Self),
+) {
+    /// How many bits a value has.
+    const BITS: u32 = Self::default().count_zeros();
+    /// The least value, which for a signed type is its highest bit alone.
+    const MIN: Self = if is_signed(Self) { Self::ONE.reverse_bits() } else { Self::default() };
+    const MAX: Self = ~Self::MIN;
+    /// The number 1. A signed integer of one bit has none, and adding this to its
+    /// -1 gives 0 all the same, as the last bit does.
+    const ONE: Self = cast<u8, Self>(1);
+
+    #[intrinsic(count_ones)] fn count_ones(x: Self): u32;
+    fn count_zeros(x: Self): u32 { (~x).count_ones() }
+    #[intrinsic(leading_zeros)] fn leading_zeros(x: Self): u32;
+    #[intrinsic(trailing_zeros)] fn trailing_zeros(x: Self): u32;
+    #[intrinsic(reverse_bits)] fn reverse_bits(x: Self): Self;
+    /// The bytes in reverse order. The width must be a whole number of bytes.
+    #[intrinsic(swap_bytes)] fn swap_bytes(x: Self): Self;
+    #[intrinsic(rotate_left)] fn rotate_left(x: Self, n: u32): Self;
+    #[intrinsic(rotate_right)] fn rotate_right(x: Self, n: u32): Self;
+
+    /// The wrapped result, and whether it overflowed.
+    #[intrinsic(overflowing_add)] fn overflowing_add(a: Self, b: Self): struct { Self, bool };
+    #[intrinsic(overflowing_sub)] fn overflowing_sub(a: Self, b: Self): struct { Self, bool };
+    #[intrinsic(overflowing_mul)] fn overflowing_mul(a: Self, b: Self): struct { Self, bool };
+    /// The low and the high half of the whole product, for an unsigned type.
+    #[intrinsic(widening_mul)] fn widening_mul(a: Self, b: Self): struct { Self, Self };
+
+    // `.none` where the checked operation would trap.
+
+    fn checked_add(a: Self, b: Self): ?Self { unless_over(a.overflowing_add(b)) }
+    fn checked_sub(a: Self, b: Self): ?Self { unless_over(a.overflowing_sub(b)) }
+    fn checked_mul(a: Self, b: Self): ?Self { unless_over(a.overflowing_mul(b)) }
+    fn checked_neg(a: Self): ?Self { unless_over(Self::default().overflowing_sub(a)) }
+
+    fn checked_div(a: Self, b: Self): ?Self {
+        zero := Self::default();
+        // Only the least value divided by -1 overflows, and an unsigned type
+        // has no -1.
+        over := (b == ~zero) and (a == Self::MIN) and is_signed(Self);
+        if (b == zero) or over { .none } else { unsafe { a.unchecked_div(b) } }
+    }
+
+    fn checked_rem(a: Self, b: Self): ?Self {
+        if b == Self::default() { .none } else { unsafe { a.unchecked_rem(b) } }
+    }
+
+    fn checked_shl<N: type(Int)>(a: Self, n: N): ?Self {
+        if is_amount<N>(n, Self::BITS) { unsafe { a.unchecked_shl(n) } } else { .none }
+    }
+
+    fn checked_shr<N: type(Int)>(a: Self, n: N): ?Self {
+        if is_amount<N>(n, Self::BITS) { unsafe { a.unchecked_shr(n) } } else { .none }
+    }
+
+    // The caller promises that the checked operation would not trap.
+
+    #[intrinsic(unchecked_add)] unsafe fn unchecked_add(a: Self, b: Self): Self;
+    #[intrinsic(unchecked_sub)] unsafe fn unchecked_sub(a: Self, b: Self): Self;
+    #[intrinsic(unchecked_mul)] unsafe fn unchecked_mul(a: Self, b: Self): Self;
+    #[intrinsic(unchecked_neg)] unsafe fn unchecked_neg(a: Self): Self;
+    #[intrinsic(unchecked_div)] unsafe fn unchecked_div(a: Self, b: Self): Self;
+    #[intrinsic(unchecked_rem)] unsafe fn unchecked_rem(a: Self, b: Self): Self;
+    #[intrinsic(unchecked_shl)] unsafe fn unchecked_shl<N: type(Int)>(a: Self, n: N): Self;
+    #[intrinsic(unchecked_shr)] unsafe fn unchecked_shr<N: type(Int)>(a: Self, n: N): Self;
+}
+
+/// `x as U`, for integer types that are not known yet.
+#[intrinsic(cast)] pub fn cast<T: type(Int), U: type(Int)>(x: T): U;
+
+pub(package) fn is_signed(comptime T: type(Int)): bool { ~T::default() < T::default() }
+
+fn unless_over<T>(made: struct { T, bool }): ?T { if made.1 { .none } else { made.0 } }
+
+/// Whether a value of `bits` bits can be shifted by `n`.
+fn is_amount<N: type(Int)>(n: N, bits: u32): bool { (n >= N::default()) and (cast<N, u64>(n) < (bits as u64)) }
+
+/// `f32` and `f64`.
+pub trait Float is type(
+    Copy, Clone, Default, Ord, Hash, Debug, Format, Bits, Send, Sync,
+    Add(Self, Output = Self), Sub(Self, Output = Self), Mul(Self, Output = Self), Div(Self, Output = Self),
+    Rem(Self, Output = Self), Neg(Output = Self),
+) {
+    #[intrinsic(abs)] fn abs(x: Self): Self;
+    #[intrinsic(sqrt)] fn sqrt(x: Self): Self;
+    #[intrinsic(floor)] fn floor(x: Self): Self;
+    #[intrinsic(ceil)] fn ceil(x: Self): Self;
+    /// The nearest whole number, and of two, the one further from zero.
+    #[intrinsic(round)] fn round(x: Self): Self;
+    #[intrinsic(trunc)] fn trunc(x: Self): Self;
+    /// The magnitude of `x`, with the sign of `sign`.
+    #[intrinsic(copysign)] fn copysign(x: Self, sign: Self): Self;
+    /// `(x * a) + b`, rounded once.
+    #[intrinsic(mul_add)] fn mul_add(x: Self, a: Self, b: Self): Self;
+
+    /// The lesser number, where `-0.0` is less than `0.0`. A NaN counts only
+    /// beside another.
+    fn min(a: Self, b: Self): Self {
+        if a != a { b } else if b != b { a } else if a.cmp(&b) == .greater { b } else { a }
+    }
+
+    /// The greater number, as `min` is the lesser.
+    fn max(a: Self, b: Self): Self {
+        if a != a { b } else if b != b { a } else if a.cmp(&b) == .less { b } else { a }
+    }
+}
+
+impl f32 {
+    /// The bits of the value as IEEE 754 has them.
+    pub fn to_bits(x: f32): u32 { @bitcast(u32, x) }
+    pub fn from_bits(bits: u32): f32 { @bitcast(f32, bits) }
+}
+
+impl f64 {
+    pub fn to_bits(x: f64): u64 { @bitcast(u64, x) }
+    pub fn from_bits(bits: u64): f64 { @bitcast(f64, bits) }
+}
+
+/// What one lane of a vector may hold.
+pub trait Lane is type(Copy) {}

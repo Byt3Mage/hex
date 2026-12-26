@@ -2,16 +2,21 @@
 //! What it is written with is checked here too: an argument against the bound
 //! of its parameter, which can need every impl of the program.
 
-use hex_syntax::{fx::HashSet, list::List, span::Span};
+use hex_syntax::{
+    ast::{Ident, ItemKind},
+    fx::HashSet,
+    list::List,
+    span::Span,
+};
 
 use super::{
-    TypeErrorKind, impls,
-    items::{ConstKind, Fields, Notes, ParamKind, Written},
+    TypeErrorKind, ffi, impls,
+    items::{ConstKind, Fields, Notes, ParamKind, Signature, Written},
     kinds,
     layout::NoLayout,
-    subst::{Subst, mentions},
+    subst::{Fit, Match, Subst, mentions},
     traits::{self, Answer, Env},
-    ty::{Arg, Fold, GenericId, Origin, TyId, TyKind, Types, fold_kind},
+    ty::{Arg, GenericId, TraitRefId, TyId, TyKind},
     values,
 };
 use crate::{
@@ -30,17 +35,13 @@ pub(crate) fn check(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
         sized: HashSet::default(),
         db,
     };
-    match kind {
-        DefKind::Module => return check.out,
-        DefKind::Derive => return impls::check_derive_block(check.db, def),
-        _ => {}
-    }
     let generics = check.db.generics(def);
     check.notes(&generics.notes);
     match kind {
         DefKind::Fn => {
             let signature = check.db.signature(def);
             check.notes(&signature.notes);
+            check.foreign_fn(&signature);
         }
         DefKind::Struct | DefKind::Union => {
             let fields = check.db.fields(def);
@@ -62,7 +63,12 @@ pub(crate) fn check(db: &mut Db, def: DefId) -> Vec<Diagnostic> {
             check.notes(&item.notes);
             check.constant(kind, item.kind);
         }
-        DefKind::Module | DefKind::Derive => {}
+        DefKind::Foreign => {
+            if let Some((_, ItemKind::Foreign(block))) = check.db.decl(def) {
+                check.abi(block.abi);
+            }
+        }
+        DefKind::Module | DefKind::ForeignType => {}
     }
     check.out
 }
@@ -81,6 +87,21 @@ pub(crate) fn written(db: &mut Db, def: DefId, notes: &Notes) -> Vec<Diagnostic>
         db,
     };
     check.notes(notes);
+    check.out
+}
+
+/// What is wrong with the arguments `args` that `from` calls `def` with, for its
+/// parameters known at compile time.
+pub(crate) fn call(db: &mut Db, from: DefId, def: DefId, args: List<Arg>) -> Vec<Diagnostic> {
+    let span = db.def_span(from);
+    let mut check = Check {
+        file: db.def(from).file,
+        def: from,
+        out: Vec::new(),
+        sized: HashSet::default(),
+        db,
+    };
+    check.args(span, def, args, &Subst::of(def, args));
     check.out
 }
 
@@ -145,6 +166,14 @@ impl Check<'_> {
                 );
                 self.fixed(span, trait_ref);
             }
+            Written::Bounds(traits) => self.fixed_once(span, traits),
+            Written::Foreign { params, ret } => {
+                for index in 0..params.len() {
+                    let ty = self.db.types.at(params, index);
+                    self.crosses(span, ty, false);
+                }
+                self.crosses(span, ret, true);
+            }
             // A vector of `bool` is a mask (spec 5.9.4).
             Written::Lane(ty) => {
                 let Some(lane) = self.db.core_def("Lane") else { return };
@@ -161,7 +190,6 @@ impl Check<'_> {
     fn args(&mut self, span: Span, def: DefId, args: List<Arg>, subst: &Subst) {
         let env = self.env();
         let generics = self.db.generics(def);
-        let owner = self.db.name_of(def);
         for (index, param) in generics.params.iter().enumerate() {
             let (ParamKind::Type(bounds), Arg::Ty(ty)) = (param.kind, self.db.types.at(args, index)) else {
                 continue;
@@ -177,7 +205,7 @@ impl Check<'_> {
                     ty: self.db.show(ty),
                     bound,
                     param: self.db.text(param.name.name).to_string(),
-                    owner: owner.clone(),
+                    owner: self.db.name_of(def),
                 };
                 self.error(span, kind);
             }
@@ -188,7 +216,7 @@ impl Check<'_> {
         }
         for &fact in &generics.facts {
             if let Some(fact) = traits::false_fact(self.db, env, subst, fact) {
-                self.error(span, TypeErrorKind::FactNotMet { owner: owner.clone(), fact });
+                self.error(span, TypeErrorKind::FactNotMet { owner: self.db.name_of(def), fact });
             }
         }
         let concrete = !(0..args.len()).any(|index| self.db.types.has_params(self.db.types.at(args, index)));
@@ -239,6 +267,97 @@ impl Check<'_> {
         }
     }
 
+    /// Traits listed together, with those they require, fix each constant in
+    /// one way (spec 6.1.6).
+    fn fixed_once(&mut self, span: Span, traits: List<TraitRefId>) {
+        // What a trait says of the type that implements it is the same for
+        // each of them, whatever the type is.
+        let never = self.db.types.intern(TyKind::Never);
+        let mut fixed: Vec<(List<Arg>, DefId, Arg)> = Vec::new();
+        for bound in traits::elaborate(self.db, self.env(), traits, never) {
+            for index in 0..bound.fixed.len() {
+                let (item, arg) = self.db.types.at(bound.fixed, index);
+                let before = fixed.iter().find(|(args, other, _)| {
+                    (*other == item) && (Match::new(&mut self.db.types).args(*args, bound.args) == Fit::Yes)
+                });
+                match before.copied() {
+                    Some((_, _, first)) if Match::new(&mut self.db.types).arg(first, arg) == Fit::No => {
+                        let kind = TypeErrorKind::FixedTwice {
+                            name: self.db.name_of(item),
+                            first: self.show_arg(first),
+                            second: self.show_arg(arg),
+                        };
+                        self.error(span, kind);
+                    }
+                    Some(_) => {}
+                    None => fixed.push((bound.args, item, arg)),
+                }
+            }
+        }
+    }
+
+    fn show_arg(&self, arg: Arg) -> String {
+        match arg {
+            Arg::Ty(ty) => self.db.show(ty),
+            Arg::Value(value) => self.db.show_value(value),
+            Arg::Origin(_) => String::new(),
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Foreign code
+
+    fn abi(&mut self, abi: Ident) {
+        let name = self.db.text(abi.name);
+        // The parser reports one that is missing.
+        if !matches!(name, "C" | "<missing>") {
+            let abi_name = name.to_string();
+            self.error(abi.span, TypeErrorKind::UnknownAbi { abi: abi_name });
+        }
+    }
+
+    /// A function with a calling convention passes only what foreign code can
+    /// take (spec 10.22.1, 10.22.2).
+    fn foreign_fn(&mut self, signature: &Signature) {
+        if signature.marks.abi.is_none() {
+            return;
+        }
+        let Some((parsed, ItemKind::Fn(decl))) = self.db.decl(self.def) else { return };
+        let ast = &parsed.ast;
+        if let Some(abi) = decl.quals.abi {
+            self.abi(abi);
+        }
+        let params = decl.runtime_params(ast).map(|param| param.ty);
+        for (written, ty) in params.zip(signature.params.iter().copied()) {
+            self.crosses(written.map_or(decl.name.span, |ty| ast[ty].span), ty, false);
+        }
+        if let Some(ret) = decl.ret {
+            self.crosses(ast[ret].span, signature.ret, true);
+        }
+        if self.db.foreign_abi(self.def).is_some() {
+            let generics = self.db.generics(self.def);
+            for param in &generics.params {
+                if !matches!(param.kind, ParamKind::Origin { .. }) {
+                    self.error(param.name.span, TypeErrorKind::GenericForeign);
+                }
+            }
+        }
+    }
+
+    /// `ty` is passed to foreign code or given back by it.
+    fn crosses(&mut self, span: Span, ty: TyId, is_result: bool) {
+        let kind = self.db.types.kind(ty);
+        let is_right = match kind {
+            TyKind::Void | TyKind::Never => is_result,
+            TyKind::Array(..) => false,
+            _ => ffi::is_safe(self.db, self.env(), ty),
+        };
+        if !is_right {
+            let ty = self.db.show(ty);
+            self.error(span, TypeErrorKind::NotFfiSafe { ty });
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Fields
 
@@ -254,8 +373,6 @@ impl Check<'_> {
             && let Some(backing) = fields.backing
         {
             self.packed(fields, backing);
-        } else {
-            self.discarded(fields);
         }
         let Some(span) = fields.repr.span else { return };
         let fits = match kind {
@@ -328,9 +445,6 @@ impl Check<'_> {
 
     /// The fields of a packed struct fill its backing type (spec 5.8).
     fn packed(&mut self, fields: &Fields, backing: TyId) {
-        if fields.linear {
-            self.error_here(TypeErrorKind::PackedLinear);
-        }
         let mut found = 0;
         for field in &fields.fields {
             match kinds::packed_width(self.db, field.ty) {
@@ -350,56 +464,36 @@ impl Check<'_> {
         }
     }
 
-    /// A field that nothing can discard needs a destructor around it, or a
-    /// `linear` type (spec 10.3.6).
-    fn discarded(&mut self, fields: &Fields) {
-        let (Some(discard), Some(drop)) = (self.db.core_def("Discard"), self.db.core_def("Drop")) else {
-            return;
-        };
-        if fields.linear || traits::impl_for(self.db, drop, self.def).is_some() {
-            return;
-        }
-        for field in &fields.fields {
-            // A field whose kind follows an argument is no mistake (spec
-            // 10.3.8), so what an argument decides is taken to be a type that
-            // can be discarded.
-            let void = self.db.types.intern(TyKind::Void);
-            let ty = Easy { types: &mut self.db.types, void }.fold_ty(field.ty);
-            let no_tag = fields.raw && {
-                let copy = self.db.core_def("Copy");
-                copy.is_some_and(|copy| traits::solve(self.db, None, copy, List::EMPTY, ty) == Answer::No)
-            };
-            if no_tag || (traits::solve(self.db, None, discard, List::EMPTY, ty) == Answer::No) {
-                let (name, ty) = (self.db.name_of(self.def), self.db.show(field.ty));
-                self.error(field.span, TypeErrorKind::NotDiscarded { name, ty });
-            }
-        }
-    }
-
     /// `ty`, written with arguments, holds no unsized type by value (spec
     /// 5.2.14).
     fn sized(&mut self, span: Span, ty: TyId) {
+        if self.db.sized.contains(&ty) {
+            return;
+        }
         let mut left = DEEPEST * DEEPEST;
         if let Some(part) = self.unsized_part(ty, &mut left) {
             // The types on the way to it were taken to be sized.
             self.sized.clear();
             let (ty, part) = (self.db.show(ty), self.db.show(part));
             self.error(span, TypeErrorKind::HoldsUnsized { ty, part });
+        } else if !self.db.types.has_params(Arg::Ty(ty)) {
+            // Every type that one without parameters holds is one too.
+            self.db.sized.insert(ty);
         }
     }
 
     /// The unsized type that `ty` holds, looking through at most `left` types,
     /// since a type can hold others without end behind pointers.
     fn unsized_part(&mut self, ty: TyId, left: &mut usize) -> Option<TyId> {
-        if (*left == 0) || !self.sized.insert(ty) {
+        if (*left == 0) || self.db.sized.contains(&ty) || !self.sized.insert(ty) {
             return None;
         }
         *left -= 1;
         let held = match self.db.types.kind(ty) {
-            TyKind::Str | TyKind::Slice(_) | TyKind::Any { .. } => return Some(ty),
-            TyKind::Ref { to, .. } | TyKind::Raw { to, .. } => match self.db.types.kind(to) {
-                TyKind::Str | TyKind::Any { .. } => return None,
+            _ if kinds::is_unsized(self.db, ty) => return Some(ty),
+            TyKind::Ref { to, .. } | TyKind::Raw { to, .. } | TyKind::Own(to) => match self.db.types.kind(to) {
                 TyKind::Slice(elem) => vec![elem],
+                _ if kinds::is_unsized(self.db, to) => return None,
                 _ => vec![to],
             },
             _ => kinds::held_by_value(self.db, Some(self.def), ty),
@@ -421,52 +515,26 @@ impl Check<'_> {
                     self.error_here(TypeErrorKind::ValueBound { ty, bound, name });
                 }
             }
+            ConstKind::Value { ty, .. } if self.db.foreign_abi(self.def).is_some() => {
+                let span = self.db.def_span(self.def);
+                if !ffi::is_safe(self.db, env, ty) {
+                    let ty = self.db.show(ty);
+                    self.error(span, TypeErrorKind::NotFfiSafe { ty });
+                }
+            }
             ConstKind::Value { ty, .. } => {
+                // Each thread has its own of a static that is thread-local, so
+                // that may have any type (spec 10.18.8).
                 if (kind == DefKind::Static)
+                    && !self.db.has_attr(self.def, "thread_local")
                     && let Some(sync) = self.db.core_def("Sync")
                     && (traits::solve(self.db, env, sync, List::EMPTY, ty) == Answer::No)
                 {
                     let ty = self.db.show(ty);
                     self.error_here(TypeErrorKind::StaticNotSync { ty });
-                } else if (kind == DefKind::Const)
-                    && let Some(discard) = self.db.core_def("Discard")
-                    && (traits::solve(self.db, env, discard, List::EMPTY, ty) == Answer::No)
-                {
-                    let ty = self.db.show(ty);
-                    self.error_here(TypeErrorKind::LinearConst { ty });
                 }
             }
             _ => {}
         }
-    }
-}
-
-/// Puts `void` in place of every type that depends on an argument and is known
-/// only by its bounds.
-struct Easy<'t> {
-    types: &'t mut Types,
-    void: TyId,
-}
-
-impl Fold for Easy<'_> {
-    fn types(&mut self) -> &mut Types {
-        self.types
-    }
-
-    fn fold_ty(&mut self, ty: TyId) -> TyId {
-        if !self.types.has_params(Arg::Ty(ty)) {
-            return ty;
-        }
-        match self.types.kind(ty) {
-            TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. } => self.void,
-            kind => {
-                let kind = fold_kind(self, kind);
-                self.types.intern(kind)
-            }
-        }
-    }
-
-    fn fold_origin(&mut self, origin: Origin) -> Origin {
-        origin
     }
 }

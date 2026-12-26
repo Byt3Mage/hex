@@ -39,7 +39,7 @@ enum Stop {
 pub(super) fn resolve(
     db: &mut Db,
     root: DefId,
-    deps: Vec<(Symbol, DefId)>,
+    deps: &[(Symbol, DefId)],
     imports: Vec<Import>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -71,7 +71,7 @@ pub(super) fn resolve(
 struct Resolver<'a> {
     db: &'a mut Db,
     root: DefId,
-    deps: Vec<(Symbol, DefId)>,
+    deps: &'a [(Symbol, DefId)],
     /// The module and name of each import not yet resolved when the round
     /// began.
     waiting: HashSet<(DefId, Symbol)>,

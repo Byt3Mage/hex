@@ -1,4 +1,4 @@
-//! Operators (spec 9.3, 9.4), `try` and `catch` (9.13), and indexing (9.7).
+//! Operators (spec 9.3, 9.4) and indexing (9.7).
 //!
 //! On the built-in types that have an operator it is an operation of its own.
 //! On any other type it is a call of the trait's method. An operand is not
@@ -6,7 +6,7 @@
 //! may still be.
 
 use hex_syntax::{
-    ast::{BinOp, ExprId, ExprKind, PatId, UnOp},
+    ast::{BinOp, ExprId, ExprKind, UnOp},
     list::List,
     span::Span,
 };
@@ -14,17 +14,15 @@ use hex_syntax::{
 use super::{
     BodyErrorKind, Checker, Want,
     goals::{Goal, GoalKind},
-    lookup::DEREFS,
-    tree::{Kind, Node},
+    places::DEREFS,
+    tree::{FnRef, Kind, Node},
 };
 use crate::{
     resolve::DefId,
     types::{
-        items::ConstKind,
         traits::{self, Answer},
-        ty::{Arg, Field, TraitRef, TyId, TyKind, ValueId, VarClass},
+        ty::{Arg, Field, TyId, TyKind, ValueId, VarClass},
         value::{Op, Place, Value},
-        values,
     },
 };
 
@@ -67,37 +65,19 @@ pub fn symbol(op: BinOp) -> &'static str {
     }
 }
 
-/// The compound assignment of an operator, as it is written.
-fn assign_symbol(op: BinOp) -> &'static str {
-    match op {
-        BinOp::Add => "+=",
-        BinOp::Sub => "-=",
-        BinOp::Mul => "*=",
-        BinOp::Div => "/=",
-        BinOp::Rem => "%=",
-        BinOp::BitAnd => "&=",
-        BinOp::BitOr => "|=",
-        BinOp::BitXor => "^=",
-        BinOp::Shl => "<<=",
-        BinOp::Shr => ">>=",
-        op => symbol(op),
-    }
-}
-
-/// The trait of an operator and its method, and those of its compound
-/// assignment.
-fn traits_of(op: BinOp) -> Option<[(&'static str, &'static str); 2]> {
+/// The trait of an operator and its method.
+fn trait_of(op: BinOp) -> Option<(&'static str, &'static str)> {
     Some(match op {
-        BinOp::Add => [("Add", "add"), ("AddAssign", "add_assign")],
-        BinOp::Sub => [("Sub", "sub"), ("SubAssign", "sub_assign")],
-        BinOp::Mul => [("Mul", "mul"), ("MulAssign", "mul_assign")],
-        BinOp::Div => [("Div", "div"), ("DivAssign", "div_assign")],
-        BinOp::Rem => [("Rem", "rem"), ("RemAssign", "rem_assign")],
-        BinOp::BitAnd => [("BitAnd", "bit_and"), ("BitAndAssign", "bit_and_assign")],
-        BinOp::BitOr => [("BitOr", "bit_or"), ("BitOrAssign", "bit_or_assign")],
-        BinOp::BitXor => [("BitXor", "bit_xor"), ("BitXorAssign", "bit_xor_assign")],
-        BinOp::Shl => [("Shl", "shl"), ("ShlAssign", "shl_assign")],
-        BinOp::Shr => [("Shr", "shr"), ("ShrAssign", "shr_assign")],
+        BinOp::Add => ("Add", "add"),
+        BinOp::Sub => ("Sub", "sub"),
+        BinOp::Mul => ("Mul", "mul"),
+        BinOp::Div => ("Div", "div"),
+        BinOp::Rem => ("Rem", "rem"),
+        BinOp::BitAnd => ("BitAnd", "bit_and"),
+        BinOp::BitOr => ("BitOr", "bit_or"),
+        BinOp::BitXor => ("BitXor", "bit_xor"),
+        BinOp::Shl => ("Shl", "shl"),
+        BinOp::Shr => ("Shr", "shr"),
         _ => return None,
     })
 }
@@ -122,16 +102,29 @@ pub fn has(kind: TyKind, needs: Needs) -> bool {
     }
 }
 
+/// The right operand of an arithmetic operator, checked.
+enum Operand {
+    /// Of an operator of the built-in types.
+    Direct(Node),
+    /// For the method of the operator's trait, by the trait and the name, which
+    /// `ty` implements with the arguments `args`.
+    Through {
+        ty: TyId,
+        args: List<Arg>,
+        method: (DefId, &'static str),
+        value: Node,
+    },
+}
+
 impl Checker<'_> {
     pub fn binary(&mut self, expr: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId, want: Want, span: Span) -> Node {
         match op {
-            BinOp::And => {
+            BinOp::And | BinOp::Or => {
                 let ty = self.bool();
                 let lhs = self.expr(lhs, Want::To(ty));
                 let rhs = self.expr(rhs, Want::To(ty));
                 self.node(Kind::Binary { op, lhs, rhs }, ty, span)
             }
-            BinOp::Or => self.or(lhs, rhs, want, span),
             BinOp::Eq | BinOp::Ne if self.compares_types(lhs) || self.compares_types(rhs) => {
                 let kind = match self.in_comptime {
                     true => BodyErrorKind::NotYet { what: self.source(self.span(expr)) },
@@ -147,24 +140,6 @@ impl Checker<'_> {
 
     fn compares_types(&mut self, expr: ExprId) -> bool {
         self.lower(|lower| lower.is_type_expr(expr))
-    }
-
-    /// `or` of two `bool`s, or the default of an optional (spec 9.4.3).
-    fn or(&mut self, lhs: ExprId, rhs: ExprId, want: Want, span: Span) -> Node {
-        let at = self.span(lhs);
-        let lhs = self.expr(lhs, Want::Nothing);
-        self.known(self.body[lhs].ty, at);
-        if let TyKind::Optional(inner) = self.kind_of(lhs) {
-            if let (Want::To(want) | Want::Hint(want), TyKind::Var { .. }) = (want, self.kind(inner)) {
-                self.unify(inner, want);
-            }
-            let other = self.expr(rhs, Want::To(inner));
-            return self.node(Kind::OptOr { opt: lhs, other }, inner, span);
-        }
-        let ty = self.bool();
-        let lhs = self.coerce(lhs, ty);
-        let rhs = self.expr(rhs, Want::To(ty));
-        self.node(Kind::Binary { op: BinOp::Or, lhs, rhs }, ty, span)
     }
 
     fn no_operator(&mut self, op: &'static str, lhs: TyId, rhs: TyId, span: Span) -> Node {
@@ -216,16 +191,15 @@ impl Checker<'_> {
             | TyKind::Char
             | TyKind::Void
             | TyKind::Var { .. } => true,
-            TyKind::Optional(_) | TyKind::Array(..) | TyKind::Slice(_) | TyKind::Record { .. } | TyKind::Raw { .. } => {
+            TyKind::Array(..) | TyKind::Slice(_) | TyKind::Record { .. } | TyKind::Raw { .. } => {
                 let name = if is_eq { "Eq" } else { "Ord" };
                 let Ok(def) = self.core_trait(name) else {
                     return self.node(Kind::Binary { op, lhs, rhs }, bool_ty, span);
                 };
+                // Their parts are compared, each with its own operator.
                 self.operator_goal(ty, def, List::EMPTY, cause.clone(), span);
                 true
             }
-            // An all-void union that is not `linear` compares by its tag.
-            TyKind::Named { def, .. } => values::is_all_void(self.db, def) && values::is_plain_tag(self.db, def),
             _ => false,
         };
         if direct {
@@ -266,21 +240,33 @@ impl Checker<'_> {
     /// `ty` must implement the trait of an operator; `cause` is the error when
     /// it does not.
     fn operator_goal(&mut self, ty: TyId, def: DefId, args: List<Arg>, cause: BodyErrorKind, span: Span) {
-        let trait_ref = TraitRef { def, args, fixed: List::EMPTY, notrap: false };
-        let mut goal = Goal::new(GoalKind::Trait { ty, trait_ref }, span);
+        let mut goal = Goal::new(GoalKind::Trait { ty, def, args }, span);
         goal.cause = Some(cause);
         self.goals.push(goal);
         self.select();
     }
 
+    /// Whether an operator of the built-in types may have an operand of the
+    /// type `ty`, which one on vectors has in each lane.
+    fn is_operand(&self, ty: TyId, needs: Needs) -> bool {
+        let lane = match self.kind(ty) {
+            TyKind::Simd(lane, _) => self.kind(lane),
+            kind => kind,
+        };
+        has(lane, needs)
+    }
+
     /// Whether `op` on operands of these types is an operation of the built-in
     /// types, which are then of one type, but for a shift's amount.
     fn is_direct(&mut self, op: BinOp, lhs: TyId, rhs: TyId) -> bool {
-        let kind = self.kind(lhs);
-        if !has(kind, needs(op)) {
+        if !self.is_operand(lhs, needs(op)) {
             return false;
         }
         if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::ShlSat) {
+            if let TyKind::Simd(_, lanes) = self.kind(lhs) {
+                let TyKind::Simd(_, own) = self.kind(rhs) else { return false };
+                return self.is_operand(rhs, Needs::Int) && self.equate_values(lanes, own);
+            }
             if matches!(self.kind(rhs), TyKind::Var { class: VarClass::Any, .. }) {
                 let ty = self.fresh_of(VarClass::Int);
                 self.unify(rhs, ty);
@@ -297,56 +283,87 @@ impl Checker<'_> {
         self.unify(lhs, rhs)
     }
 
-    /// Whether `op` is only for the integer types (spec 13.5.2).
-    fn is_int_only(op: BinOp) -> bool {
-        traits_of(op).is_none()
-    }
-
     fn arithmetic(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, span: Span) -> Node {
         let at = self.span(lhs);
         let lhs = self.expr(lhs, Want::Nothing);
         let ty = self.known(self.body[lhs].ty, at);
-        if self.is_error(ty) {
-            self.expr(rhs, Want::Nothing);
-            return self.node(Kind::Error, ty, span);
+        if self.is_error(ty) || (self.kind(ty) == TyKind::Never) {
+            let rhs = self.expr(rhs, Want::Nothing);
+            let kind = if self.is_error(ty) { Kind::Error } else { Kind::Binary { op, lhs, rhs } };
+            return self.node(kind, ty, span);
         }
-        if has(self.kind(ty), needs(op)) || Self::is_int_only(op) {
-            let rhs_node = self.expr(rhs, Want::Nothing);
-            if let Some(failed) = self.failed_operand(&[rhs_node], span) {
-                return failed;
-            }
-            if matches!(self.kind_of(rhs_node), TyKind::Never) || self.is_direct(op, ty, self.body[rhs_node].ty) {
-                if op == BinOp::ShlSat {
-                    self.after.amounts.push(rhs_node);
-                }
+        match self.second_operand(op, ty, rhs, span) {
+            Ok(Operand::Direct(rhs)) => {
                 let ty = self.shallow(ty);
-                return self.node(Kind::Binary { op, lhs, rhs: rhs_node }, ty, span);
+                self.node(Kind::Binary { op, lhs, rhs }, ty, span)
             }
-            if Self::is_int_only(op) {
-                return self.no_operator(symbol(op), ty, self.body[rhs_node].ty, span);
+            Ok(Operand::Through { ty, args, method, value }) => {
+                let ret = self.assoc(ty, method.0, args, "Output");
+                self.select();
+                let Ok(callee) = self.trait_method(method.0, method.1, ty, args) else {
+                    return self.failed_here(span);
+                };
+                let args = vec![self.passed(lhs), value];
+                self.node(Kind::Call { callee, args }, ret, span)
             }
-            // The other operand is of a type that a number has an impl for.
-            let ty = self.settle_number(ty);
-            return self.operator(op, lhs, ty, Err(rhs_node), span);
+            Err(failed) => failed,
         }
-        self.operator(op, lhs, ty, Ok(rhs), span)
     }
 
-    /// `lhs op rhs` through the operator's trait. `rhs` may be checked already.
-    fn operator(&mut self, op: BinOp, lhs: Node, ty: TyId, rhs: Result<ExprId, Node>, span: Span) -> Node {
-        let Some([(name, method), _]) = traits_of(op) else {
-            return self.no_operator(symbol(op), ty, ty, span);
-        };
-        let Ok(def) = self.core_trait(name) else { return self.failed_here(span) };
-        let (args, rhs) = match self.operand(symbol(op), def, ty, rhs, span) {
-            Ok(found) => found,
-            Err(failed) => return failed,
-        };
-        let ret = self.assoc(ty, def, args, "Output");
+    /// The method that adds the count of a range to `start`, which is of the same
+    /// type (spec 9.7.7). `None` for an addition of the built-in types, and for
+    /// a type that has none, which is reported.
+    pub fn count_method(&mut self, start: Node, span: Span) -> Option<FnRef> {
+        let ty = self.known(self.body[start].ty, self.body[start].span);
+        if self.is_error(ty) || (self.kind(ty) == TyKind::Never) || self.is_operand(ty, Needs::Number) {
+            return None;
+        }
+        let def = self.core_trait("Add").ok()?;
+        let args = self.db.types.list_of(&[Arg::Ty(ty)]);
+        let shown = self.show(ty);
+        let cause = BodyErrorKind::NoOperator { op: "+", lhs: shown.clone(), rhs: shown };
+        if !self.may_implement(ty, def) {
+            self.error(span, cause);
+            return None;
+        }
+        self.operator_goal(ty, def, args, cause.clone(), span);
+        let sum = self.assoc(ty, def, args, "Output");
         self.select();
-        let Ok(callee) = self.trait_method(def, method, ty, args) else { return self.failed_here(span) };
-        let args = vec![self.passed(lhs), self.passed(rhs)];
-        self.node(Kind::Call { callee, args }, ret, span)
+        if !self.unify(sum, ty) {
+            self.error(span, cause);
+            return None;
+        }
+        self.trait_method(def, "add", ty, args).ok()
+    }
+
+    /// The right operand `rhs` of `op`, whose left one has the type `ty`, and
+    /// what does the operation. `Err` when nothing does, which is reported.
+    fn second_operand(&mut self, op: BinOp, ty: TyId, rhs: ExprId, span: Span) -> Result<Operand, Node> {
+        let mut given = Ok(rhs);
+        if self.is_operand(ty, needs(op)) || trait_of(op).is_none() {
+            let value = self.expr(rhs, Want::Nothing);
+            if let Some(failed) = self.failed_operand(&[value], span) {
+                return Err(failed);
+            }
+            if matches!(self.kind_of(value), TyKind::Never) || self.is_direct(op, ty, self.body[value].ty) {
+                if op == BinOp::ShlSat {
+                    self.after.amounts.push(value);
+                }
+                return Ok(Operand::Direct(value));
+            }
+            // It may still be of a type that a number has an impl for.
+            given = Err(value);
+        }
+        // The operators with no trait are for the integers alone (spec 13.2.2).
+        let Some((name, method)) = trait_of(op) else {
+            let own = given.map_or_else(|value| self.body[value].ty, |_| ty);
+            return Err(self.no_operator(symbol(op), ty, own, span));
+        };
+        let ty = self.settle_number(ty);
+        let Ok(def) = self.core_trait(name) else { return Err(self.failed_here(span)) };
+        let (args, value) = self.operand(symbol(op), def, ty, given, span)?;
+        let value = self.passed(value);
+        Ok(Operand::Through { ty, args, method: (def, method), value })
     }
 
     /// The right operand of an operator whose trait is `def`, implemented by
@@ -372,10 +389,9 @@ impl Checker<'_> {
             }
             return Err(self.no_operator(op, ty, self.body[rhs].ty, span));
         }
-        let trait_ref = TraitRef { def, args, fixed: List::EMPTY, notrap: false };
         let known = self.probe(|this| {
             // Only what the impls say, before the operand says anything.
-            this.implements(ty, trait_ref, span);
+            this.implements(ty, def, args, span);
             let before = this.body.diagnostics.len();
             this.select_last();
             this.body.diagnostics.truncate(before);
@@ -455,8 +471,12 @@ impl Checker<'_> {
         }
         let (symbol, name, method, direct) = match op {
             UnOp::Neg => {
+                let lane = match kind {
+                    TyKind::Simd(lane, _) => self.kind(lane),
+                    kind => kind,
+                };
                 let is_signed = matches!(
-                    kind,
+                    lane,
                     TyKind::Int { signed: true, .. }
                         | TyKind::Size { signed: true }
                         | TyKind::Float { .. }
@@ -464,7 +484,7 @@ impl Checker<'_> {
                 );
                 ("-", "Neg", "neg", is_signed)
             }
-            _ => ("~", "BitNot", "bit_not", has(kind, Needs::Int)),
+            _ => ("~", "BitNot", "bit_not", self.is_operand(ty, Needs::Int)),
         };
         if direct || (kind == TyKind::Never) {
             if op == UnOp::Neg {
@@ -487,7 +507,8 @@ impl Checker<'_> {
         self.node(Kind::Call { callee, args }, ret, span)
     }
 
-    /// `lhs op= rhs` (spec 9.3.8).
+    /// `lhs op= rhs`, which is `lhs = (lhs op rhs)` with the place found once
+    /// (spec 9.3.8, 10.4.6).
     pub fn compound(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, span: Span) -> Node {
         let at = self.span(lhs);
         let place = self.expr(lhs, Want::Nothing);
@@ -503,112 +524,27 @@ impl Checker<'_> {
         self.make_mutable(place, at);
         self.after.changed.push((place, false));
         let void = self.void();
-        let is_number = has(self.kind(ty), needs(op));
-        let mut given = Ok(rhs);
-        if is_number || Self::is_int_only(op) {
-            let value = self.expr(rhs, Want::Nothing);
-            if let Some(failed) = self.failed_operand(&[value], span) {
-                return failed;
-            }
-            if matches!(self.kind_of(value), TyKind::Never) || self.is_direct(op, ty, self.body[value].ty) {
-                if op == BinOp::ShlSat {
-                    self.after.amounts.push(value);
+        let (value, method) = match self.second_operand(op, ty, rhs, span) {
+            Ok(Operand::Direct(value)) => (value, None),
+            Ok(Operand::Through { ty, args, method, value }) => {
+                let result = self.assoc(ty, method.0, args, "Output");
+                self.select();
+                if !self.unify(result, ty) {
+                    let kind = BodyErrorKind::CompoundResult {
+                        op: symbol(op),
+                        ty: self.show(ty),
+                        result: self.show(result),
+                    };
+                    return self.fail(span, kind);
                 }
-                return self.node(Kind::AssignOp { op, place, value, method: None }, void, span);
+                let Ok(method) = self.trait_method(method.0, method.1, ty, args) else {
+                    return self.failed_here(span);
+                };
+                (value, Some(method))
             }
-            given = Err(value);
-        }
-        let found = traits_of(op).map(|[_, assign]| assign);
-        let (Some((name, method)), true) = (found, !Self::is_int_only(op)) else {
-            let own = given.map_or_else(|value| self.body[value].ty, |_| ty);
-            return self.no_operator(assign_symbol(op), ty, own, span);
-        };
-        let ty = self.settle_number(ty);
-        let Ok(def) = self.core_trait(name) else { return self.failed_here(span) };
-        let (args, value) = match self.operand(assign_symbol(op), def, ty, given, span) {
-            Ok(found) => found,
             Err(failed) => return failed,
         };
-        let Ok(method) = self.trait_method(def, method, ty, args) else { return self.failed_here(span) };
-        let value = self.passed(value);
-        self.node(Kind::AssignOp { op, place, value, method: Some(method) }, void, span)
-    }
-
-    // ---------------------------------------------------------------------
-    // Errors as values
-
-    /// The `Output` and the `Residual` of `ty`, which must implement `Try`.
-    fn try_parts(&mut self, trait_def: DefId, ty: TyId, span: Span) -> (TyId, TyId) {
-        let trait_ref = TraitRef {
-            def: trait_def,
-            args: List::EMPTY,
-            fixed: List::EMPTY,
-            notrap: false,
-        };
-        self.implements(ty, trait_ref, span);
-        let at = std::mem::replace(&mut self.at, span);
-        let output = self.assoc(ty, trait_def, List::EMPTY, "Output");
-        let residual = self.assoc(ty, trait_def, List::EMPTY, "Residual");
-        self.at = at;
-        self.select();
-        (output, residual)
-    }
-
-    /// `try value` (spec 9.13.2).
-    pub fn try_value(&mut self, value: ExprId, span: Span) -> Node {
-        let at = self.span(value);
-        let value = self.expr(value, Want::Nothing);
-        let ty = self.known(self.body[value].ty, at);
-        if self.is_error(ty) {
-            return self.node(Kind::Error, ty, span);
-        }
-        let ret = match self.around.last() {
-            Some(around) => match around.ret {
-                Some(ret) => ret,
-                None => return self.fail(span, BodyErrorKind::LeavesDefer { what: "try" }),
-            },
-            None => return self.fail(span, BodyErrorKind::TryOutside),
-        };
-        let (Ok(try_trait), Ok(from)) = (self.core_trait("Try"), self.core_trait("FromResidual")) else {
-            return self.failed_here(span);
-        };
-        let (output, residual) = self.try_parts(try_trait, ty, at);
-        let args = self.db.types.list_of(&[Arg::Ty(residual)]);
-        let trait_ref = TraitRef { def: from, args, fixed: List::EMPTY, notrap: false };
-        self.implements(ret, trait_ref, span);
-        self.select();
-        let branch = self.trait_method(try_trait, "branch", ty, List::EMPTY);
-        let from_residual = self.trait_method(from, "from_residual", ret, args);
-        let (Ok(branch), Ok(from_residual)) = (branch, from_residual) else {
-            return self.failed_here(span);
-        };
-        self.node(Kind::Try { value, branch, from_residual }, output, span)
-    }
-
-    /// `value catch |binding| handler` (spec 9.13.3).
-    pub fn catch(&mut self, value: ExprId, binding: Option<PatId>, handler: ExprId, span: Span) -> Node {
-        let at = self.span(value);
-        let value = self.expr(value, Want::Nothing);
-        let ty = self.known(self.body[value].ty, at);
-        let (output, residual, branch) = match self.is_error(ty) {
-            true => (ty, ty, None),
-            false => {
-                let Ok(def) = self.core_trait("Try") else { return self.failed_here(span) };
-                let (output, residual) = self.try_parts(def, ty, at);
-                (output, residual, self.trait_method(def, "branch", ty, List::EMPTY).ok())
-            }
-        };
-        let binding = binding.map(|binding| {
-            let pat = self.pattern(binding, residual);
-            self.after.irrefutable.push(pat);
-            pat
-        });
-        let handler = self.expr(handler, Want::To(output));
-        let kind = match branch {
-            Some(branch) => Kind::Catch { value, branch, binding, handler },
-            None => Kind::Error,
-        };
-        self.node(kind, output, span)
+        self.node(Kind::AssignOp { op, place, value, method }, void, span)
     }
 
     // ---------------------------------------------------------------------
@@ -661,7 +597,7 @@ impl Checker<'_> {
             if let Some(node) = self.index_through(place, Ok(index), span) {
                 return node;
             }
-            match self.deref_target(place) {
+            match self.target(place) {
                 Some(target) => {
                     let target = self.peel(target, at);
                     let ty = self.shallow(self.body[target].ty);
@@ -699,7 +635,7 @@ impl Checker<'_> {
         let index = self.passed(index);
         let place = self.reference(false, output);
         let call = self.node(Kind::Call { callee, args: vec![receiver, index] }, place, span);
-        self.overloaded.insert(call);
+        self.body.overloaded.insert(call);
         let place = self.deref_of(call);
         self.body[place].span = span;
         Some(place)
@@ -735,7 +671,7 @@ impl Checker<'_> {
             {
                 return None;
             }
-            place = self.deref_target(place)?;
+            place = self.target(place)?;
         };
         if is_count && start.is_none() {
             return Some(self.fail(self.span(range), BodyErrorKind::CountWithoutStart));
@@ -805,84 +741,12 @@ impl Checker<'_> {
         self.node(kind, ty, span)
     }
 
-    // ---------------------------------------------------------------------
-    // Iteration
-
-    /// The iterator that `for` takes from `value` (spec 9.11.5), and its type.
-    pub fn iterator(&mut self, value: Node, span: Span) -> Option<Node> {
-        let ty = self.known(self.body[value].ty, span);
-        let through = |this: &mut Self, mutable: bool| {
-            let (name, method, iter) = match mutable {
-                true => ("IterableMut", "iter_mut", "IterMut"),
-                false => ("Iterable", "iter", "Iter"),
-            };
-            let def = this.core_trait(name).ok()?;
-            let mut place = this.deref_of(value);
-            for _ in 0..=DEREFS {
-                let ty = this.shallow(this.body[place].ty);
-                if this.may_implement(ty, def) {
-                    let trait_ref = TraitRef {
-                        def,
-                        args: List::EMPTY,
-                        fixed: List::EMPTY,
-                        notrap: false,
-                    };
-                    this.implements(ty, trait_ref, span);
-                    let ret = this.assoc(ty, def, List::EMPTY, iter);
-                    this.select();
-                    let callee = this.trait_method(def, method, ty, List::EMPTY).ok()?;
-                    if mutable {
-                        this.make_mutable(place, span);
-                    }
-                    let receiver = this.borrow(mutable, place);
-                    return Some(this.node(Kind::Call { callee, args: vec![receiver] }, ret, span));
-                }
-                place = this.deref_target(place)?;
-            }
-            None
-        };
-        let iterator = self.core_trait("Iterator").ok()?;
-        match self.kind(ty) {
-            TyKind::Error(_) => None,
-            TyKind::Ref { mutable: false, .. } => through(self, false),
-            TyKind::Ref { mutable: true, to, .. } => {
-                through(self, true).or_else(|| self.may_implement(to, iterator).then_some(value))
-            }
-            _ if self.may_implement(ty, iterator) => Some(value),
-            _ => {
-                let def = self.core_trait("IntoIterator").ok()?;
-                if !self.may_implement(ty, def) {
-                    return None;
-                }
-                let trait_ref = TraitRef {
-                    def,
-                    args: List::EMPTY,
-                    fixed: List::EMPTY,
-                    notrap: false,
-                };
-                self.implements(ty, trait_ref, span);
-                let ret = self.assoc(ty, def, List::EMPTY, "IntoIter");
-                self.select();
-                let callee = self.trait_method(def, "into_iter", ty, List::EMPTY).ok()?;
-                Some(self.node(Kind::Call { callee, args: vec![value] }, ret, span))
-            }
-        }
-    }
-
     /// Whether `ty` is `Copy`, as far as this body knows.
     pub fn is_copy(&mut self, ty: TyId) -> bool {
         let ty = self.resolve(ty);
         match self.db.core_def("Copy") {
             Some(copy) => traits::solve(self.db, self.env, copy, List::EMPTY, ty) != Answer::No,
             None => true,
-        }
-    }
-
-    /// The value of a constant that a pattern compares with, when it is known.
-    pub fn constant_value(&mut self, def: DefId) -> Option<i128> {
-        match self.db.const_item(def).kind {
-            ConstKind::Value { value: Some(value), .. } => self.db.types.value(value).as_constant(),
-            _ => None,
         }
     }
 }

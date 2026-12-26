@@ -4,11 +4,12 @@
 //!
 //! A body goes through three steps:
 //!
-//! 1. Its tree is walked once in source order (`exprs`, `calls`, `ops`,
-//!    `pats`), which builds the typed tree (`tree`). What is not known yet is
-//!    an unknown type (`infer`), and what an unknown must implement is a goal
-//!    that waits for it (`goals`). Where a type is expected, a value is
-//!    converted to it (`coerce`).
+//! 1. Its tree is walked once in source order (`exprs`, `calls`, `builtins`,
+//!    `ops`, `outcomes`, `pats`), which builds the typed tree (`tree`). What a
+//!    name is, is in `lookup`, and how one place is reached from another in
+//!    `places`. What is not known yet is an unknown type (`infer`), and what
+//!    an unknown must implement is a goal that waits for it (`goals`). Where a
+//!    type is expected, a value is converted to it (`coerce`).
 //! 2. What had to wait is done: closures and literals whose types were not
 //!    known, the goals left, and the types of numbers that nothing tells
 //!    (`finish`).
@@ -18,11 +19,12 @@
 //!
 //! # Not here
 //!
-//! Which values are moved, assigned, borrowed, and discarded where, and what
-//! can trap, depends on the order things run in, so it is checked on the
-//! lowered form. What runs at compile time waits for the interpreter, and is
+//! Which places are assigned, moved, borrowed, and dropped where, the fields
+//! that a field list leaves out among them (spec 10.12.4), depends on the order
+//! things run in, so it is checked on the lowered form. What runs at compile time waits for the interpreter, and is
 //! an error until then (`BodyErrorKind::NotYet`).
 
+mod builtins;
 mod calls;
 mod captures;
 mod coerce;
@@ -34,15 +36,17 @@ mod infer;
 mod lookup;
 mod matches;
 mod ops;
+pub(crate) mod outcomes;
 mod pats;
+mod places;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod tree;
 
 use std::rc::Rc;
 
 use hex_syntax::{
-    ast::{self, ExprId, FnDecl, ItemKind},
+    ast::{self, ExprId, ExprKind, FnDecl, ItemKind, StmtId, StmtKind},
     fx::{HashMap, HashSet},
     list::List,
     span::Span,
@@ -54,6 +58,7 @@ use self::{
     coerce::Join,
     goals::Goal,
     infer::{Inside, Table},
+    outcomes::Outcomes,
     tree::{Body, Expr, FnRef, Kind, Local, Node},
 };
 use crate::{
@@ -132,6 +137,7 @@ struct Checker<'a> {
     file: FileId,
     parsed: Rc<ParsedFile>,
     res: Rc<Resolution>,
+    outcomes: Outcomes,
     /// The body as built so far.
     body: Body,
     table: Table,
@@ -139,6 +145,8 @@ struct Checker<'a> {
     goals: Vec<Goal>,
     /// The goals about each unknown type, which are tried once it is found.
     parked: HashMap<u32, Vec<Goal>>,
+    /// The goals that hold unless a closure's captures tell otherwise.
+    guessed: Vec<Goal>,
     /// How much was found when goals were last put back from `parked`.
     woken: usize,
     /// Whether what is found is to be forgotten (`Checker::probe`).
@@ -162,9 +170,8 @@ struct Checker<'a> {
     in_comptime: bool,
     /// Whether the last lookup found something it cannot see.
     hidden: bool,
-    /// The calls of `deref` and `index` made for a place that is dereferenced
-    /// or indexed, which are changed when the place is borrowed `&mut`.
-    overloaded: HashSet<Node>,
+    /// The type that starts a path, when it is written with origins.
+    written: Option<TyId>,
     /// An operand of `&` that is known not to be a type.
     is_value: Option<ExprId>,
     /// The place in the source that is being worked on.
@@ -185,8 +192,14 @@ struct After {
     /// Places of which a pattern binds `&mut`s to parts behind a `&mut` in
     /// them.
     taken_apart: Vec<Node>,
-    /// Reads of raw unions outside `unsafe`.
-    raw_reads: Vec<Node>,
+    /// Uses of places that need `unsafe`, or may, outside of one.
+    unsafe_places: Vec<(Node, Unsafe)>,
+    /// The fields of raw unions among them that are safe to read, though not
+    /// to move out.
+    raw_fields: HashSet<Node>,
+    /// What is written with origins in a call or function value of the
+    /// declaration beside it. The types of a body have none.
+    written: Vec<(Span, DefId, Written)>,
     /// Closures used as function values.
     fn_values: Vec<(ClosureId, Span)>,
     /// Calls of `@bitcast` outside `unsafe`.
@@ -205,6 +218,31 @@ struct After {
     amounts: Vec<Node>,
     /// The operands of `-`, which are signed.
     negated: Vec<Node>,
+    /// The values that statements throw away.
+    thrown: Vec<Node>,
+    /// The arguments for the `...` of a foreign function.
+    variadic: Vec<Node>,
+    /// What assembly blocks have in registers.
+    registers: Vec<Node>,
+}
+
+/// Something that is written with origins for a function that is named.
+#[derive(Clone, Copy, Debug)]
+enum Written {
+    /// The argument at this place among all of them.
+    Arg(usize, Arg),
+    /// The type before the `::`.
+    Own(TyId),
+}
+
+/// What needs `unsafe` in a use of a place (spec 10.21.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unsafe {
+    /// It is behind a raw pointer.
+    Deref,
+    /// It is a field of a raw union. What the union may hold tells.
+    RawField,
+    ForeignStatic,
 }
 
 #[derive(Clone, Copy)]
@@ -216,16 +254,10 @@ enum Number {
 /// Whether `def` has a body to check. One that exists only at compile time
 /// waits until it can run.
 fn has_body(db: &mut Db, def: DefId) -> bool {
-    // A derive block's bodies are checked for each type that derives it, which
-    // takes the interpreter.
-    let parent = db.def(def).parent;
-    if parent.is_some_and(|parent| db.def(parent).kind == DefKind::Derive) {
-        return false;
-    }
     match db.decl(def) {
         Some((_, ItemKind::Fn(decl))) => decl.body.is_some() && !is_comptime_only(db, def),
         Some((_, ItemKind::Const(decl))) => decl.value.is_some(),
-        Some((_, ItemKind::Static(_))) => true,
+        Some((_, ItemKind::Static(decl))) => decl.value.is_some(),
         _ => false,
     }
 }
@@ -245,16 +277,19 @@ pub(crate) fn failed(db: &mut Db, reported: Reported) -> Body {
     body
 }
 
-fn empty(db: &mut Db, def: DefId) -> Body {
+/// The body of what has none.
+pub(crate) fn empty(db: &mut Db, def: DefId) -> Body {
     Body {
         def,
         params: Vec::new(),
         ret: db.types.intern(TyKind::Void),
+        result: db.types.intern(TyKind::Void),
         locals: Vec::new(),
         exprs: Vec::new(),
         pats: Vec::new(),
         root: None,
         closures: Vec::new(),
+        overloaded: HashSet::default(),
         opaques: Vec::new(),
         diagnostics: Vec::new(),
     }
@@ -268,6 +303,7 @@ pub(crate) fn body(db: &mut Db, def: DefId) -> Body {
     }
     let parsed = db.file_ast(data.file);
     let res = db.resolution(def);
+    let outcomes = Outcomes::of(db);
     let unknown = empty.ret;
     empty.locals = res
         .locals
@@ -288,11 +324,13 @@ pub(crate) fn body(db: &mut Db, def: DefId) -> Body {
         file: data.file,
         parsed,
         res,
+        outcomes,
         body: empty,
         table: Table::default(),
         inside: Inside::default(),
         goals: Vec::new(),
         parked: HashMap::default(),
+        guessed: Vec::new(),
         woken: 0,
         probing: false,
         depth: 0,
@@ -306,8 +344,8 @@ pub(crate) fn body(db: &mut Db, def: DefId) -> Body {
         in_unsafe: false,
         in_comptime: false,
         hidden: false,
+        written: None,
         is_value: None,
-        overloaded: HashSet::default(),
         at: Span::default(),
         after: After::default(),
     };
@@ -318,7 +356,7 @@ pub(crate) fn body(db: &mut Db, def: DefId) -> Body {
     match checker.db.decl(def) {
         Some((_, ItemKind::Fn(decl))) => checker.function(&decl),
         Some((_, ItemKind::Const(decl))) => checker.constant(decl.value),
-        Some((_, ItemKind::Static(decl))) => checker.constant(Some(decl.value)),
+        Some((_, ItemKind::Static(decl))) => checker.constant(decl.value),
         _ => {}
     }
     checker.finish();
@@ -342,6 +380,10 @@ impl Checker<'_> {
             self.body.params.push((pat, declared));
         }
         self.body.ret = signature.ret;
+        if self.db.has_attr(self.def, "naked") {
+            self.naked(decl);
+            return;
+        }
         // In its own body, each `some(...)` is the type the body chooses.
         for &bounds in &signature.opaques {
             let ty = self.fresh();
@@ -351,6 +393,7 @@ impl Checker<'_> {
         }
         let ret = self.db.types.erase(signature.ret);
         let ret = self.open_opaques(ret);
+        self.body.result = ret;
         self.around.push(Around { ret: Some(ret) });
         if let Some(block) = &decl.body {
             let span = block.span;
@@ -358,6 +401,43 @@ impl Checker<'_> {
             self.body.root = Some(self.coerce_at(root, ret, end_of(span)));
         }
         self.around.pop();
+    }
+
+    /// A naked function, whose body is an assembly block and nothing else (spec
+    /// 14.8.8).
+    fn naked(&mut self, decl: &FnDecl) {
+        let is_generic = !self.db.param_shapes(self.def).is_empty() || !self.db.member_args(self.def).is_empty();
+        if is_generic || decl.quals.abi.is_none() {
+            self.error(decl.name.span, BodyErrorKind::NakedSignature);
+        }
+        let Some(block) = &decl.body else { return };
+        let parsed = self.parsed.clone();
+        let ast = &parsed.ast;
+        let inside = match (ast.list(block.stmts), block.tail) {
+            (&[], Some(tail)) => Some(tail),
+            (&[stmt], None) => match ast[stmt].kind {
+                StmtKind::Expr { expr, .. } => Some(expr),
+                _ => None,
+            },
+            _ => None,
+        };
+        let only = inside.and_then(|inside| match ast[inside].kind {
+            ExprKind::Unsafe(inner) if inner.tail.is_none() => match *ast.list(inner.stmts) {
+                [only] => Some(only),
+                _ => None,
+            },
+            _ => None,
+        });
+        let is_bare = |stmt: StmtId| matches!(ast[stmt].kind, StmtKind::Asm(asm) if asm.binds.is_empty());
+        let Some(only) = only.filter(|&only| is_bare(only)) else {
+            self.error(decl.name.span, BodyErrorKind::NakedBody);
+            return;
+        };
+        // It leaves by an instruction, so nothing comes after it.
+        self.body.result = self.db.types.erase(self.body.ret);
+        let never = self.never();
+        let kind = Kind::Asm { stmt: only, binds: Vec::new() };
+        self.body.root = Some(self.node(kind, never, block.span));
     }
 
     /// The value of a constant or a static.
@@ -385,6 +465,7 @@ impl Checker<'_> {
         if matches!(kind, ConstKind::Inferred) {
             self.body.ret = self.body[root].ty;
         }
+        self.body.result = self.db.types.erase(self.body.ret);
         self.body.root = Some(root);
     }
 
@@ -394,6 +475,11 @@ impl Checker<'_> {
     fn error(&mut self, span: Span, kind: BodyErrorKind) -> Reported {
         let diagnostic = Diagnostic::body(self.file, span, kind);
         Reported::report(&mut self.body.diagnostics, diagnostic)
+    }
+
+    fn warn(&mut self, span: Span, kind: BodyWarningKind) {
+        let warning = Diagnostic::body_warning(self.file, span, kind);
+        self.body.diagnostics.push(warning);
     }
 
     /// Reports `kind` at `span`, and gives the error type.

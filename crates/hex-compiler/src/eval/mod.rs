@@ -1,0 +1,250 @@
+//! Runs code at compile time (spec 7.6, 10.25). It interprets the MIR of
+//! instances, so it runs the program that a back end compiles, under the
+//! abstract machine of spec 10.21: every use of memory is checked, and what is
+//! undefined behaviour at run time is an error here.
+//!
+//! - `mod`: what is computed, and what is kept of it.
+//! - `memory`: blocks of bytes, and pointers.
+//! - `info`: what the interpreter needs to know of each type and each place.
+//! - `run`: statements and calls.
+//! - `values`: reads and writes of values.
+//! - `ops`: arithmetic and conversions.
+//! - `intrinsics`: what `core` does through a builtin.
+//! - `keep`: the checks of a finished value, which is then static data.
+//! - `errors`: the messages.
+//! - `show`: a value as text, for tests.
+//!
+//! # What is not checked
+//!
+//! The aliasing model (spec 10.25.4). Everything else in 10.21.15 that can
+//! happen here is found where it happens.
+
+mod errors;
+pub(crate) mod info;
+mod intrinsics;
+mod keep;
+mod memory;
+mod ops;
+mod run;
+mod show;
+#[cfg(test)]
+mod tests;
+mod values;
+
+use std::rc::Rc;
+
+use hex_syntax::{fx::HashMap, list::List, span::Span, symbol::Symbol};
+
+pub use errors::{EvalErrorKind, Undefined, Why};
+pub use memory::{Base, Block, CodeId, DataId, Pointer, Vtable, VtableId};
+
+use crate::{
+    bodies::tree::FnRef,
+    db::Db,
+    diagnostics::{Diagnostic, DiagnosticKind},
+    mir::instance::{Code, Target},
+    resolve::{DefId, DefKind},
+    source::FileId,
+    types::{intern::Interner, ty::TyId},
+};
+use info::{Info, Ready};
+use run::Machine;
+
+/// How much one evaluation may take (spec 12.5.2).
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub steps: u64,
+    pub calls: usize,
+    pub bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { steps: 10_000_000, calls: 512, bytes: 256 << 20 }
+    }
+}
+
+/// Static data: a value computed at compile time, with what its pointers point
+/// into.
+#[derive(Debug)]
+pub struct Data {
+    pub block: Block,
+    /// It has an `UnsafeCell`, so it is in memory that can be written.
+    pub changes: bool,
+}
+
+/// What was computed so far, and what is known of the code that did.
+#[derive(Default)]
+pub(crate) struct Eval {
+    pub limits: Limits,
+    /// All static data, by its `DataId`. One is `None` while it is being made.
+    data: Vec<Option<Rc<Data>>>,
+    /// The value that each constant, static, and `comptime` expression has.
+    /// `None` for one with an error.
+    values: HashMap<Code, Option<DataId>>,
+    /// The values being computed, outermost first.
+    running: Vec<Code>,
+    /// The bytes of each string literal. The second is whether a zero ends them.
+    texts: HashMap<(Symbol, bool), DataId>,
+    codes: Interner<Code>,
+    vtables: Interner<Vtable>,
+    infos: HashMap<TyId, Rc<Info>>,
+    ready: HashMap<Code, Rc<Ready>>,
+    /// The method that each type has for one called through a trait object.
+    dynamic: HashMap<(FnRef, TyId), Target>,
+}
+
+/// Why an evaluation has no value.
+#[derive(Debug)]
+pub(crate) enum Stop {
+    Why(Why),
+    /// Something it needs has an error, which is reported there.
+    Failed,
+}
+
+impl From<Why> for Stop {
+    fn from(why: Why) -> Stop {
+        Stop::Why(why)
+    }
+}
+
+impl From<Undefined> for Stop {
+    fn from(what: Undefined) -> Stop {
+        Stop::Why(what.into())
+    }
+}
+
+pub(crate) type Run<T> = Result<T, Stop>;
+
+impl Db {
+    /// Changes how much each evaluation from here on may take.
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.eval.limits = limits;
+    }
+
+    /// The data that `id` names.
+    pub fn data(&self, id: DataId) -> &Rc<Data> {
+        self.eval.data[id.0 as usize]
+            .as_ref()
+            .expect("data is read once it is made")
+    }
+
+    /// The function that a pointer points at.
+    pub fn code(&self, id: CodeId) -> Code {
+        *self.eval.codes.get(id.0)
+    }
+
+    pub fn vtable(&self, id: VtableId) -> Vtable {
+        *self.eval.vtables.get(id.0)
+    }
+
+    fn code_base(&mut self, code: Code) -> Base {
+        Base::Fn(CodeId(self.eval.codes.intern(code)))
+    }
+
+    fn vtable_base(&mut self, vtable: Vtable) -> Base {
+        Base::Vtable(VtableId(self.eval.vtables.intern(vtable)))
+    }
+
+    /// The value that `code`, which has no parameters, gives. It is computed
+    /// once. `None` when it has an error, which is reported.
+    pub fn value_of(&mut self, code: Code) -> Option<DataId> {
+        if let Some(&known) = self.eval.values.get(&code) {
+            return known;
+        }
+        if self.eval.running.contains(&code) {
+            let why = Why::Cycle(self.show_code(code));
+            self.report_why(code, why, None);
+            return None;
+        }
+        self.eval.running.push(code);
+        let mut machine = Machine::new(self);
+        let found = machine.value(code);
+        let at = machine.at();
+        self.eval.running.pop();
+        let found = match found {
+            Ok(id) => Some(id),
+            Err(Stop::Failed) => None,
+            Err(Stop::Why(why)) => {
+                self.report_why(code, why, at);
+                None
+            }
+        };
+        self.eval.values.insert(code, found);
+        found
+    }
+
+    /// The value of the constant or static `def`, which has no parameters.
+    pub fn const_data(&mut self, def: DefId) -> Option<DataId> {
+        self.value_of(Code::Fn(FnRef { def, args: List::EMPTY }))
+    }
+
+    /// Reports why `code` has no value: where its evaluation was, as
+    /// `Machine::at` gives it, or where it is declared.
+    fn report_why(&mut self, code: Code, why: Why, at: Option<(FileId, Span, bool)>) {
+        let (file, span, is_own) = at.unwrap_or_else(|| {
+            let (file, span) = self.place_of_code(code);
+            (file, span, true)
+        });
+        let within = (!is_own).then(|| self.show_code(code));
+        let kind = DiagnosticKind::Eval(EvalErrorKind { why, within });
+        self.late(Diagnostic { file, span, kind });
+    }
+
+    /// Where the declaration that `code` is in is.
+    fn place_of_code(&mut self, code: Code) -> (FileId, Span) {
+        let def = self.def_of(code).unwrap_or_else(|| self.package_items(Db::CORE).root);
+        (self.def(def).file, self.def_span(def))
+    }
+
+    /// The declaration that the code is written in. `None` for what the compiler
+    /// wrote.
+    fn def_of(&self, code: Code) -> Option<DefId> {
+        match code {
+            Code::Fn(of) | Code::Computed { of, .. } => Some(of.def),
+            Code::Closure { id, .. } => Some(self.closures[id.0 as usize].def),
+            Code::Glue(_) => None,
+        }
+    }
+
+    /// Computes every value that is written in `def` and depends on no
+    /// parameter: that of a constant or static, and each `comptime` expression.
+    pub(crate) fn compute_all(&mut self, def: DefId) {
+        if !self.member_args(def).is_empty() {
+            return;
+        }
+        let of = FnRef { def, args: List::EMPTY };
+        if matches!(self.def(def).kind, DefKind::Const | DefKind::Static) && self.mir(def).body.is_some() {
+            self.value_of(Code::Fn(of));
+        }
+        for index in 0..self.mir(def).computed.len() {
+            self.value_of(Code::Computed { of, index: index as u32 });
+        }
+    }
+
+    /// Keeps static data, which `None` stands for until it is made.
+    fn new_data(&mut self, data: Option<Data>) -> DataId {
+        self.eval.data.push(data.map(Rc::new));
+        DataId(self.eval.data.len() as u32 - 1)
+    }
+
+    fn set_data(&mut self, id: DataId, data: Rc<Data>) {
+        self.eval.data[id.0 as usize] = Some(data);
+    }
+
+    /// The bytes of a string literal, which a zero ends for a C string.
+    fn text_data(&mut self, text: Symbol, is_c: bool) -> DataId {
+        if let Some(&id) = self.eval.texts.get(&(text, is_c)) {
+            return id;
+        }
+        let mut bytes = self.text(text).as_bytes().to_vec();
+        if is_c {
+            bytes.push(0);
+        }
+        let mut block = Block::new(bytes.len(), 1);
+        block.write(0, &bytes);
+        let id = self.new_data(Some(Data { block, changes: false }));
+        self.eval.texts.insert((text, is_c), id);
+        id
+    }
+}

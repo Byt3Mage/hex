@@ -1,0 +1,171 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command as Process,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+use crate::{
+    Failure,
+    args::{Command, parse},
+    build, discover, load,
+    manifest::{self, Dependency},
+    new, report,
+};
+
+/// A directory of its own, which goes when the test ends
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Dir {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let number = COUNT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("hexc_{}_{number}", std::process::id()));
+        fs::create_dir_all(&path).expect("a directory can be made");
+        Dir(path)
+    }
+
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().expect("it is in one")).expect("a directory can be made");
+        fs::write(&path, text).expect("a file can be written");
+        path
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn parsed(line: &str) -> Result<Command, String> {
+    let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+    parse(&words)
+}
+
+#[test]
+fn command_lines() {
+    let path = |path: &str| Some(PathBuf::from(path));
+    let run = |path, release, args: &[&str]| {
+        let args = args.iter().map(|arg| arg.to_string()).collect();
+        Ok(Command::Run { path, release, args })
+    };
+    assert_eq!(parsed(""), Ok(Command::Help));
+    assert_eq!(parsed("run"), run(None, false, &[]));
+    assert_eq!(parsed("a.hxl"), run(path("a.hxl"), false, &[]));
+    assert_eq!(
+        parsed("run --release a -- b --release"),
+        run(path("a"), true, &["b", "--release"])
+    );
+    assert_eq!(
+        parsed("build a.toml --release"),
+        Ok(Command::Build { path: path("a.toml"), release: true })
+    );
+    assert_eq!(parsed("check"), Ok(Command::Check { path: None }));
+    for (line, wrong) in [
+        ("foo", "there is no command `foo`"),
+        ("new", "`new` needs the path of the new package"),
+        ("run a b", "`b` is one argument too many"),
+        ("run --fast", "there is no `--fast`"),
+        ("check --release", "`check` has no `--release`"),
+        ("build -- a", "only `run` has arguments for the program"),
+    ] {
+        assert_eq!(parsed(line), Err(wrong.to_string()), "{line}");
+    }
+}
+
+// rule: 4.1.8, 10.22.13
+#[test]
+fn manifests() {
+    let dir = Dir::new();
+    let root = dir.write("game.hxl", "");
+    assert!(manifest::of(&root).expect("none is needed").dependencies.is_empty());
+    let os = std::env::consts::OS;
+    dir.write(
+        "game.toml",
+        &format!(
+            "dependencies = [\"std\", \"../math/math.hxl\"]\n[link]\nz = {{ {os} = \"zlib\" }}\ny = {{ none = \"x\" }}"
+        ),
+    );
+    let found = manifest::of(&root).expect("a right one");
+    let math = dir.0.join("../math/math.hxl");
+    assert_eq!(
+        found.dependencies,
+        [Dependency::Library("std".to_string()), Dependency::Package(math)]
+    );
+    assert_eq!(found.links.len(), 1);
+    assert_eq!(found.links["z"], "zlib");
+    for (text, wrong) in [
+        ("dependencies = 1", "`dependencies` is a list"),
+        (
+            "dependencies = [1]",
+            "a dependency is a text: the path of a root file, or `std`",
+        ),
+        ("name = \"a\"", "there is no key `name`"),
+        ("link.z = \"a\"", "`link.z` gives a name for each operating system"),
+    ] {
+        dir.write("game.toml", text);
+        let Err(Failure::Manifest { reason, .. }) = manifest::of(&root) else { panic!("{text}") };
+        assert_eq!(reason, wrong);
+    }
+}
+
+// rule: 4.1.1, 4.1.8, 4.1.9, 14.5.4
+#[test]
+fn a_program_of_two_packages() {
+    let dir = Dir::new();
+    let root = dir.write("game/game.hxl", "use math::twice;\npub fn main(): i32 { twice(21) }\n");
+    dir.write("game/game.toml", "dependencies = [\"std\", \"../math/math.hxl\"]");
+    dir.write("math/math.hxl", "pub fn twice(x: i32): i32 { x * 2 }\n");
+    let sub = dir.0.join("game/art");
+    fs::create_dir_all(&sub).expect("a directory can be made");
+    let found = discover::root(Some(&sub)).expect("it is above");
+    assert_eq!(found.file_name(), root.file_name());
+    match build::program(&root, false) {
+        Ok(built) => {
+            let status = Process::new(&built).status().expect("what is built can run");
+            assert_eq!(status.code(), Some(42));
+            // Nothing changed, so it is the same file.
+            let time = |path: &Path| {
+                fs::metadata(path)
+                    .and_then(|data| data.modified())
+                    .expect("it is there")
+            };
+            let before = time(&built);
+            assert_eq!(
+                time(&build::program(&root, false).expect("it was built before")),
+                before
+            );
+        }
+        Err(Failure::NoCompiler) => {}
+        Err(failure) => panic!("{failure}"),
+    }
+    dir.write("math/math.toml", "dependencies = [\"../game/game.hxl\"]");
+    let Err(Failure::File { reason, .. }) = load::program(&root).map(|_| ()) else { panic!("a cycle") };
+    assert_eq!(reason, "the dependency would make a cycle");
+}
+
+#[test]
+fn errors_show_the_source() {
+    let dir = Dir::new();
+    let root = dir.write("a.hxl", "fn f() {\n\tx: i32 = true;\n}\n");
+    let mut loaded = load::program(&root).expect("a package");
+    let Err(Failure::Program(shown)) = report::checked(&mut loaded) else { panic!("it has an error") };
+    let wanted = format!(
+        "error: expected `i32`, and this is `bool`\n --> {}:2:11\n  |\n2 | \tx: i32 = true;\n  | \t         ^^^^\n\n1 error",
+        root.display()
+    );
+    assert_eq!(shown, wanted);
+}
+
+#[test]
+fn a_new_package_builds() {
+    let dir = Dir::new();
+    let root = new::package(&dir.0.join("game")).expect("a new directory");
+    let mut loaded = load::program(&root).expect("a package");
+    assert_eq!(report::checked(&mut loaded).expect("it has no errors"), "");
+    assert!(loaded.db.program(loaded.package).is_ok());
+    assert!(matches!(new::package(&dir.0.join("game")), Err(Failure::Exists(_))));
+    assert!(matches!(new::package(&dir.0.join("fn")), Err(Failure::BadName(_))));
+}

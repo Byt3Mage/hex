@@ -1,0 +1,104 @@
+// Text: `str`, which is always valid UTF-8, and `char`, a Unicode scalar value.
+
+impl str {
+    /// The length in bytes.
+    #[intrinsic(len)] pub fn len(s: &str): usize;
+
+    pub fn as_bytes(s: &str): &[u8] { unsafe { @bitcast(&[u8], s) } }
+
+    /// `b` as text, or `.none` when it is not valid UTF-8.
+    pub fn from_utf8(b: &[u8]): ?&str { if is_utf8(b) { unsafe { str::from_utf8_unchecked(b) } } else { .none } }
+
+    /// `b` as text: the caller promises that it is valid UTF-8.
+    pub unsafe fn from_utf8_unchecked(b: &[u8]): &str { unsafe { @bitcast(&str, b) } }
+
+    pub fn chars(s: &str): Chars('s) { .{ rest: s.as_bytes() } }
+}
+
+impl char {
+    /// The character with the number `c`, or `.none` where there is none.
+    pub fn from_u32(c: u32): ?char {
+        if (c > 0x10FFFF) or ((c >= 0xD800) and (c < 0xE000)) { return .none; }
+        unsafe { @bitcast(char, c) }
+    }
+
+    /// `c` as UTF-8, written to the start of `room`.
+    pub fn encode(c: char, room: &mut [u8; 4]): &str {
+        n := c as u32;
+        // The six bits from the bit `at` on, in a byte that continues.
+        more := |at: u32|: u8 { (0x80 | ((n >> at) & 0x3F)) as u8 };
+        len: usize = if n < 0x80 {
+            room[0] = n as u8;
+            1
+        } else if n < 0x800 {
+            room[0] = (0xC0 | (n >> 6)) as u8;
+            room[1] = more(0);
+            2
+        } else if n < 0x10000 {
+            room[0] = (0xE0 | (n >> 12)) as u8;
+            room[1] = more(6);
+            room[2] = more(0);
+            3
+        } else {
+            room[0] = (0xF0 | (n >> 18)) as u8;
+            room[1] = more(12);
+            room[2] = more(6);
+            room[3] = more(0);
+            4
+        };
+        unsafe { str::from_utf8_unchecked(&room[..len]) }
+    }
+}
+
+/// The characters of a text, in order.
+pub struct Chars('s) { rest: &'s [u8] }
+
+impl<'s> Iterator for Chars('s) {
+    const Item: type = char;
+
+    fn next(it: &mut Self): ?char {
+        // Text is valid, so the first byte says how many follow it, and they do.
+        found: struct { u32, &'s [u8] } = match it.rest {
+            [] => return .none,
+            [a, ..rest] if *a < 0x80 => .{ *a as u32, rest },
+            [a, b, ..rest] if *a < 0xE0 => .{ (((*a as u32) & 0x1F) << 6) | low(*b), rest },
+            [a, b, c, ..rest] if *a < 0xF0 => .{ (((*a as u32) & 0x0F) << 12) | (low(*b) << 6) | low(*c), rest },
+            [a, b, c, d, ..rest] => {
+                .{ (((*a as u32) & 0x07) << 18) | (low(*b) << 12) | (low(*c) << 6) | low(*d), rest }
+            }
+            _ => return .none,
+        };
+        .{ n, rest } := found;
+        it.rest = rest;
+        unsafe { @bitcast(char, n) }
+    }
+}
+
+/// What a byte that continues a character adds to it.
+fn low(byte: u8): u32 { (byte & 0x3F) as u32 }
+
+/// Whether `b` is valid UTF-8: no character is cut short or written longer than
+/// it has to be, and none is a surrogate or past U+10FFFF.
+fn is_utf8(b: &[u8]): bool {
+    mut rest := b;
+    loop {
+        rest = match rest {
+            [] => return true,
+            [a, ..rest] if *a < 0x80 => rest,
+            [a, b, ..rest] if (*a >= 0xC2) and (*a < 0xE0) and goes_on(*b) => rest,
+            [a, b, c, ..rest] if (*a & 0xF0) == 0xE0 and goes_on(*b) and goes_on(*c) => {
+                // The least and the largest second byte.
+                if ((*a == 0xE0) and (*b < 0xA0)) or ((*a == 0xED) and (*b >= 0xA0)) { return false; }
+                rest
+            }
+            [a, b, c, d, ..rest] if (*a >= 0xF0) and (*a < 0xF5) and goes_on(*b) and goes_on(*c) and goes_on(*d) => {
+                if ((*a == 0xF0) and (*b < 0x90)) or ((*a == 0xF4) and (*b >= 0x90)) { return false; }
+                rest
+            }
+            _ => return false,
+        };
+    }
+}
+
+/// Whether `byte` continues a character.
+fn goes_on(byte: u8): bool { (byte & 0xC0) == 0x80 }

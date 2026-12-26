@@ -11,22 +11,16 @@ use hex_syntax::{ast::*, fx::HashMap, span::Span, stack, symbol::Symbol};
 
 use super::{
     Builtin, Def, DefId, DefKind, Local, LocalId, OriginRes, PackageItems, PatRes, PathRoot, Res, Resolution,
-    ResolveErrorKind, ScopeId, error, for_each_asm_operand,
+    ResolveErrorKind, ScopeId, asm_bindings, error, for_each_asm_operand,
 };
 use crate::db::Db;
 
 pub(crate) fn resolution(db: &mut Db, def: DefId) -> Resolution {
     let data = *db.def(def);
     let items = db.package_items(data.package);
-    // A derive block names nothing but in its members.
-    let Some(item) = data.item.filter(|_| data.kind != DefKind::Derive) else {
+    let Some(item) = data.item else {
         return Resolution::default();
     };
-    let deps = db
-        .visible_packages(data.package)
-        .into_iter()
-        .map(|dep| (db.package(dep).name, db.package_items(dep).root))
-        .collect();
     let parsed = db.file_ast(data.file);
     let mut resolver = Resolver {
         db,
@@ -34,7 +28,6 @@ pub(crate) fn resolution(db: &mut Db, def: DefId) -> Resolution {
         def,
         data,
         items,
-        deps,
         frames: Vec::new(),
         exits: Vec::new(),
         closure: None,
@@ -82,8 +75,6 @@ struct Resolver<'a> {
     def: DefId,
     data: Def,
     items: Rc<PackageItems>,
-    /// The packages this one can name, as root modules.
-    deps: Vec<(Symbol, DefId)>,
     frames: Vec<Frame>,
     /// The loops and barriers around the code, innermost last.
     exits: Vec<Exit>,
@@ -142,7 +133,13 @@ impl<'a> Resolver<'a> {
         std::iter::successors(Some(self.data.scope), |&scope| self.db.scope(scope).parent)
             .find_map(|scope| self.db.scope(scope).names.get(&name))
             .map(|binding| binding.def)
-            .or_else(|| self.deps.iter().find(|(dep, _)| *dep == name).map(|&(_, root)| root))
+            .or_else(|| {
+                self.items
+                    .deps
+                    .iter()
+                    .find(|(dep, _)| *dep == name)
+                    .map(|&(_, root)| root)
+            })
             .or_else(|| self.db.scope(Db::PRELUDE).names.get(&name).map(|binding| binding.def))
             .map(Res::Def)
             .or_else(|| Builtin::from_name(self.db.text(name)).map(Res::Builtin))
@@ -206,9 +203,10 @@ impl<'a> Resolver<'a> {
             }
             ItemKind::Static(decl) => {
                 self.attrs(item);
-                self.exprs(&[decl.ty, decl.value]);
+                self.expr(decl.ty);
+                self.exprs(decl.value.as_slice());
             }
-            ItemKind::Mod(_) => self.attrs(item),
+            ItemKind::Mod(_) | ItemKind::ForeignType(_) | ItemKind::Foreign(_) => self.attrs(item),
             ItemKind::Use(_) => {}
         }
     }
@@ -217,11 +215,6 @@ impl<'a> Resolver<'a> {
     /// parameters and `Self`. An item in a function sees nothing of it.
     fn member_of(&mut self, parent: DefId) {
         let ast = self.ast;
-        // What a derive block holds sees what the trait's members do.
-        let parent = match self.db.def(parent).kind {
-            DefKind::Derive => self.db.def(parent).parent.unwrap_or(parent),
-            _ => parent,
-        };
         let Some(item) = self.db.def(parent).item else { return };
         let params = match &ast[item].kind {
             ItemKind::Trait(decl) => decl.params,
@@ -295,7 +288,7 @@ impl<'a> Resolver<'a> {
                 WherePred::Expr(expr) => self.expr(expr),
                 WherePred::Bound { subject, bound } => self.exprs(&[subject, bound]),
                 WherePred::Outlives { origin, bound } => {
-                    self.origin_name(origin);
+                    self.origin(origin);
                     self.origin(bound);
                 }
             }
@@ -377,85 +370,77 @@ impl<'a> Resolver<'a> {
     }
 
     /// Reports each run-time parameter of a function with the name of one of
-    /// its other parameters (spec 4.4.4).
+    /// its other parameters (spec 4.4.4), or with that of an origin
+    /// parameter, which `'` and the name would both name (spec 10.8.2).
     fn report_shared_names(&mut self, bound: &[(Symbol, LocalId)]) {
         if self.closure.is_some() {
             return;
         }
+        let own = self.frames.iter().find_map(|frame| match frame {
+            Frame::Generics { owner, names } if *owner == self.def => Some(names),
+            _ => None,
+        });
+        let Some(own) = own else { return };
+        let mut errors = Vec::new();
         for &(name, local) in bound {
-            let shared = self.frames.iter().any(|frame| match frame {
-                Frame::Generics { owner, names } => (*owner == self.def) && names.contains(&name),
-                _ => false,
-            });
-            if shared {
-                let span = self.out.locals[local.index()].name.span;
-                let name = self.text(name);
-                self.error(span, ResolveErrorKind::DuplicateBinding { name });
+            let text = self.text(name);
+            let span = self.out.locals[local.index()].name.span;
+            if own.contains(&name) {
+                errors.push((span, ResolveErrorKind::DuplicateBinding { name: text }));
+            } else if own
+                .iter()
+                .any(|&own| self.db.text(own).strip_prefix('\'') == Some(&text))
+            {
+                errors.push((span, ResolveErrorKind::SharedOriginName { name: text }));
             }
+        }
+        for (span, kind) in errors {
+            self.error(span, kind);
         }
     }
 
     // ---------------------------------------------------------------------
     // Origins
 
+    /// `'x` is the origin parameter `'x`, or the origin of the parameter `x`,
+    /// whichever is innermost (spec 10.8.2).
     fn origin(&mut self, origin: Origin) {
-        for item in self.ast.list(origin.items) {
-            match *item {
-                OriginItem::Name(name) => self.origin_name(name),
-                OriginItem::Place { root, .. } => self.origin_place(root),
+        let written = origin.name.name;
+        let db = self.db;
+        let text = db.text(written);
+        let bare = text.trim_start_matches('\'');
+        // `None` when nothing in the program has the name.
+        let name = db.interner.get(bare);
+        let found = self.frames.iter().rev().find_map(|frame| match frame {
+            Frame::Generics { owner, names } => {
+                position(names, written).map(|index| OriginRes::Generic { owner: *owner, index })
             }
-        }
-    }
-
-    /// `'o`. The name holds its `'`, so it is found only among origin
-    /// parameters.
-    fn origin_name(&mut self, name: Ident) {
-        let res = match self.lookup(name.name) {
-            Some(Res::Generic { owner, index }) => OriginRes::Generic { owner, index },
-            _ if self.db.text(name.name) == "'static" => OriginRes::Static,
-            _ => {
-                let kind = ResolveErrorKind::UnresolvedOrigin { name: self.text(name.name) };
-                self.error(name.span, kind);
+            Frame::Signature(params) => find(params, name?).map(OriginRes::Param),
+            Frame::Locals(locals) => {
+                let is_param =
+                    |&&(own, id): &&(Symbol, LocalId)| (Some(own) == name) && self.out.locals[id.index()].is_param;
+                locals.iter().rev().find(is_param).map(|&(_, id)| OriginRes::Param(id))
+            }
+            Frame::FnType { ty, names } => {
+                position(names, Some(name?)).map(|index| OriginRes::FnTypeParam { ty: *ty, index })
+            }
+            Frame::Items(_) | Frame::SelfType(_) => None,
+        });
+        let kind = match found {
+            _ if text == "'static" => {
+                self.out.origins.insert(origin.name.span.start, OriginRes::Static);
                 return;
             }
+            Some(res) => {
+                self.out.origins.insert(origin.name.span.start, res);
+                return;
+            }
+            None if name.is_some_and(|name| self.lookup(name).is_some()) => {
+                ResolveErrorKind::OriginNotParam { name: bare.to_string() }
+            }
+            None => ResolveErrorKind::UnresolvedOrigin { name: text.to_string() },
         };
-        self.out.origins.insert(name.span.start, res);
-    }
-
-    /// The name that a place in an origin starts with. It is looked up like
-    /// any name, among the parameters of function types and of the signature
-    /// around it too, and must be a parameter (spec 10.8.2).
-    fn origin_place(&mut self, root: Ident) {
-        let name = root.name;
-        // `Some(None)` for a name that is something else.
-        let found = self.frames.iter().rev().find_map(|frame| match frame {
-            Frame::Signature(params) => find(params, name).map(|local| Some(OriginRes::Param(local))),
-            Frame::FnType { ty, names } => {
-                let index = position(names, Some(name))?;
-                Some(Some(OriginRes::FnTypeParam { ty: *ty, index }))
-            }
-            Frame::Locals(locals) => {
-                let local = find(locals, name)?;
-                let is_param = self.out.locals[local.index()].is_param;
-                Some(is_param.then_some(OriginRes::Param(local)))
-            }
-            Frame::Items(scope) => self.db.scope(*scope).names.contains_key(&name).then_some(None),
-            Frame::Generics { names, .. } => names.contains(&name).then_some(None),
-            Frame::SelfType(_) => None,
-        });
-        match found {
-            Some(Some(res)) => {
-                self.out.origins.insert(root.span.start, res);
-            }
-            None if self.lookup_outside(name).is_none() => {
-                let kind = ResolveErrorKind::UnresolvedName { name: self.text(name) };
-                self.error(root.span, kind);
-            }
-            _ => {
-                let kind = ResolveErrorKind::OriginNotParam { name: self.text(name) };
-                self.error(root.span, kind);
-            }
-        }
+        self.error(origin.name.span, kind);
     }
 
     // ---------------------------------------------------------------------
@@ -501,11 +486,11 @@ impl<'a> Resolver<'a> {
                 this.inside(Exit::Barrier { what: "a deferred statement" }, |this| this.expr(body));
             }),
             StmtKind::Asm(asm) => {
-                for bind in self.ast.list(asm.binds) {
-                    self.expr(bind.value);
+                for value in asm_bindings(self.ast, &asm) {
+                    self.expr(value);
                 }
                 self.in_asm = true;
-                for_each_asm_operand(self.ast, asm.items, |expr| self.expr(expr));
+                for_each_asm_operand(self.ast, &asm, |expr| self.expr(expr));
                 self.in_asm = false;
             }
         }
@@ -777,9 +762,7 @@ impl<'a> Resolver<'a> {
                 }
                 self.exprs(ast.list(args));
             }
-            // The fields of a view are looked up in the struct's type.
-            ExprKind::View { base, .. }
-            | ExprKind::Field { base, .. }
+            ExprKind::Field { base, .. }
             | ExprKind::OptField { base, .. }
             | ExprKind::Unwrap(base)
             | ExprKind::Paren(base)
@@ -838,6 +821,7 @@ impl<'a> Resolver<'a> {
             ExprKind::Index { base: lhs, index: rhs }
             | ExprKind::Binary { lhs, rhs, .. }
             | ExprKind::Is { lhs, rhs }
+            | ExprKind::Result { ok: lhs, error: rhs }
             | ExprKind::Cast { expr: lhs, ty: rhs }
             | ExprKind::Assign { lhs, rhs }
             | ExprKind::CompoundAssign { lhs, rhs, .. } => self.exprs(&[lhs, rhs]),
@@ -918,7 +902,7 @@ impl<'a> Resolver<'a> {
                 });
                 self.closure = around;
             }
-            ExprKind::FnType { quals: _, params, ret } => self.scoped(|this| this.fn_type(expr, params, ret)),
+            ExprKind::FnType { params, ret, .. } => self.scoped(|this| this.fn_type(expr, params, ret)),
             ExprKind::StructType { fields } | ExprKind::UnionType { fields } => self.fields(fields),
             ExprKind::TypeType { bounds } => self.exprs(ast.list_or_empty(bounds)),
         }

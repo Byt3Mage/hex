@@ -6,19 +6,22 @@ use std::rc::Rc;
 
 use hex_syntax::{
     fx::{HashMap, HashSet},
+    list::List,
     span::Span,
     stack,
 };
 
 use super::{
-    BodyErrorKind, Checker, DeferredKind, Number,
+    BodyErrorKind, BodyWarningKind, Checker, DeferredKind, Number, Unsafe, Written,
     pats::show_number,
-    tree::{FnRef, Kind, Node, PatKind},
+    places::Part,
+    tree::{FnRef, Kind, Node},
 };
 use crate::{
-    resolve::DefId,
+    resolve::{DefId, DefKind},
     types::{
         closures::CallKind,
+        ffi, impls, kinds,
         ty::{Arg, Fold, Origin, TyId, TyKind, Types, ValueId, VarClass, fold_kind},
         value::Value,
         values,
@@ -57,8 +60,11 @@ impl Checker<'_> {
         self.check_changed();
         self.check_taken_apart();
         self.check_unsafe();
+        self.check_foreign();
+        self.check_thrown();
         self.check_preds();
         self.check_values();
+        self.check_comptime();
         self.check_matches();
         self.once_each();
     }
@@ -131,14 +137,12 @@ impl Checker<'_> {
             self.body.exprs[index].ty = self.closed(ty, span);
             let mut kind = std::mem::replace(&mut self.body.exprs[index].kind, Kind::Error);
             match &mut kind {
-                Kind::Const(of) | Kind::Fn(of) | Kind::Call { callee: of, .. } | Kind::For { next: of, .. } => {
-                    self.close_fn(of, span);
-                }
-                Kind::AssignOp { method: Some(of), .. } | Kind::Catch { branch: of, .. } => self.close_fn(of, span),
-                Kind::Try { branch, from_residual, .. } => {
-                    self.close_fn(branch, span);
-                    self.close_fn(from_residual, span);
-                }
+                Kind::Const(of)
+                | Kind::Fn(of)
+                | Kind::Call { callee: of, .. }
+                | Kind::For { next: of, .. }
+                | Kind::AssignOp { method: Some(of), .. }
+                | Kind::Range { add: Some(of), .. } => self.close_fn(of, span),
                 Kind::Repeat { len, .. } => {
                     if let Arg::Value(value) = self.closed_arg(Arg::Value(*len), span) {
                         *len = value;
@@ -151,10 +155,6 @@ impl Checker<'_> {
         for index in 0..self.body.pats.len() {
             let (ty, span) = (self.body.pats[index].ty, self.body.pats[index].span);
             self.body.pats[index].ty = self.closed(ty, span);
-            if let PatKind::Const(mut of) = self.body.pats[index].kind {
-                self.close_fn(&mut of, span);
-                self.body.pats[index].kind = PatKind::Const(of);
-            }
         }
         for index in 0..self.body.closures.len() {
             let closure = &self.body.closures[index];
@@ -171,6 +171,7 @@ impl Checker<'_> {
             let ty = self.body.opaques[index];
             self.body.opaques[index] = self.closed(ty, span);
         }
+        self.body.result = self.closed(self.body.result, span);
         if self.db.types.has_vars(Arg::Ty(self.body.ret)) {
             self.body.ret = self.closed(self.body.ret, span);
         }
@@ -179,6 +180,34 @@ impl Checker<'_> {
     fn close_fn(&mut self, of: &mut FnRef, span: Span) {
         let args: Vec<Arg> = self.db.types.list(of.args).to_vec();
         let args: Vec<Arg> = args.into_iter().map(|arg| self.closed_arg(arg, span)).collect();
+        of.args = self.db.types.list_of(&args);
+        for index in 0..self.after.written.len() {
+            let (at, def, written) = self.after.written[index];
+            if (at, def) == (span, of.def) {
+                self.write_origins(of, written);
+            }
+        }
+    }
+
+    /// Puts what is written with origins in the arguments of `of`, where the types
+    /// are those that were found.
+    fn write_origins(&mut self, of: &mut FnRef, written: Written) {
+        let mut args: Vec<Arg> = self.db.types.list(of.args).to_vec();
+        let given: Vec<(usize, Arg)> = match (written, self.db.impl_or_trait(of.def)) {
+            (Written::Arg(index, arg), _) => vec![(index, arg)],
+            (Written::Own(ty), Some(parent)) if self.db.def(parent).kind == DefKind::Impl => {
+                let trait_args = List::EMPTY;
+                let found = impls::matched(self.db, self.env, parent, ty, trait_args);
+                let found = found.and_then(|(found, _)| found).unwrap_or(List::EMPTY);
+                self.db.types.list(found).iter().copied().enumerate().collect()
+            }
+            (Written::Own(ty), _) => vec![(0, Arg::Ty(ty))],
+        };
+        for (index, arg) in given {
+            if self.db.types.erase_arg(arg) == self.db.types.erase_arg(args[index]) {
+                args[index] = arg;
+            }
+        }
         of.args = self.db.types.list_of(&args);
     }
 
@@ -275,14 +304,25 @@ impl Checker<'_> {
             (TyKind::Bool | TyKind::Char, b) => is_int(b),
             (TyKind::Int { signed: false, bits: 8 }, TyKind::Char) => true,
             (TyKind::Named { def, .. }, b) if is_int(b) => values::is_all_void(self.db, def),
-            (TyKind::Raw { to: pointee, .. }, TyKind::Size { signed: false }) => !is_unsized(&self.db.types, pointee),
+            (a, TyKind::Named { .. }) if is_int(a) => self.is_open_union(to),
+            (TyKind::Raw { to: pointee, .. }, TyKind::Size { signed: false }) => self.is_thin(pointee),
             (TyKind::Ref { mutable, to: own, .. }, TyKind::Raw { mutable: wants, to }) => {
                 (own == to) && (mutable || !wants)
             }
-            (TyKind::Raw { mutable, .. }, TyKind::Raw { mutable: wants, .. }) => mutable || !wants,
+            (TyKind::Raw { to: from, .. }, TyKind::Raw { to, .. }) => {
+                // What a pointer holds beside the address is kept, or dropped,
+                // and never made up.
+                let has_length = |this: &Self, ty| matches!(this.db.types.kind(ty), TyKind::Str | TyKind::Slice(_));
+                (from == to) || self.is_thin(to) || (has_length(self, from) && has_length(self, to))
+            }
             (TyKind::Simd(a, n), TyKind::Simd(b, m)) => (n == m) && self.casts(a, b),
             _ => false,
         }
+    }
+
+    /// Whether a pointer to a `ty` is an address alone.
+    fn is_thin(&self, ty: TyId) -> bool {
+        !kinds::is_unsized(self.db, ty) || kinds::is_foreign(self.db, ty)
     }
 
     /// Every place that is changed or borrowed `&mut` must be writable (spec
@@ -335,8 +375,13 @@ impl Checker<'_> {
             Kind::Deref(base) => match self.db.types.kind(self.body[base].ty) {
                 TyKind::Ref { mutable: true, .. } if !self.is_behind_shared(base) => None,
                 TyKind::Raw { mutable: true, .. } | TyKind::Error(_) => None,
+                // One that is not in a place is a temporary, which may be.
+                TyKind::Own(_) if self.body.is_place(base) => self.fixed(base, false),
+                TyKind::Own(_) => None,
                 _ => Some(Fixed::Shared),
             },
+            // Foreign code may change its variables too.
+            Kind::Static(def) if self.is_foreign(def) => None,
             Kind::Static(_) => Some(Fixed::Constant("a static")),
             Kind::Const(_) => Some(Fixed::Constant("a constant")),
             Kind::Error => None,
@@ -352,11 +397,12 @@ impl Checker<'_> {
                 Kind::Field { base, .. } | Kind::Index { base, .. } | Kind::Slice { base, .. } => base,
                 Kind::OptValue(base) | Kind::Unwrap(base) => self.body.optional_place(base),
                 Kind::Deref(base) => match self.db.types.kind(self.body[base].ty) {
-                    TyKind::Ref { mutable: true, .. } => base,
+                    TyKind::Ref { mutable: true, .. } | TyKind::Own(_) => base,
                     TyKind::Ref { mutable: false, .. } => return true,
                     _ => return false,
                 },
-                Kind::Static(_) | Kind::Const(_) => return true,
+                Kind::Static(def) => return !self.is_foreign(def),
+                Kind::Const(_) => return true,
                 _ => return false,
             };
         }
@@ -375,12 +421,24 @@ impl Checker<'_> {
     }
 
     fn check_unsafe(&mut self) {
-        for node in std::mem::take(&mut self.after.raw_reads) {
-            let ty = self.body[node].ty;
-            if !self.db.types.has_error(Arg::Ty(ty)) && !self.is_core(ty, "Bits") {
-                let what = "reading or borrowing a field of a raw union whose type is not `Bits`";
-                self.error(self.body[node].span, BodyErrorKind::NeedsUnsafe { what });
-            }
+        for (node, what) in std::mem::take(&mut self.after.unsafe_places) {
+            let what = match what {
+                Unsafe::Deref => "a dereference of a raw pointer",
+                Unsafe::ForeignStatic => "a foreign variable",
+                Unsafe::RawField => {
+                    let Kind::Field { base, .. } = self.body[node].kind else { continue };
+                    let fields = self.parts(self.body[base].ty).map_or(Vec::new(), |parts| parts.fields);
+                    let is_bits =
+                        |part: Part| self.db.types.has_error(Arg::Ty(part.ty)) || self.is_core(part.ty, "Bits");
+                    if fields.into_iter().all(is_bits) {
+                        // What is there may still be no value to move out.
+                        self.after.raw_fields.insert(node);
+                        continue;
+                    }
+                    "reading or borrowing a field of a raw union whose fields are not all `Bits`"
+                }
+            };
+            self.error(self.body[node].span, BodyErrorKind::NeedsUnsafe { what });
         }
         for node in std::mem::take(&mut self.after.bitcasts) {
             let Kind::Call { ref args, .. } = self.body[node].kind else { continue };
@@ -399,12 +457,70 @@ impl Checker<'_> {
         }
     }
 
+    /// What C takes in place of a `...` (spec 10.22.16), and what a register
+    /// holds (14.8.5).
+    fn check_foreign(&mut self) {
+        for node in std::mem::take(&mut self.after.variadic) {
+            let ty = self.body[node].ty;
+            let fits = match self.db.types.kind(ty) {
+                TyKind::Int { .. } | TyKind::Size { .. } | TyKind::Float { .. } | TyKind::Bool => true,
+                TyKind::Ref { .. } | TyKind::Raw { .. } | TyKind::Fn { .. } | TyKind::Named { .. } => {
+                    self.is_pointer(ty) && ffi::is_safe(self.db, self.env, ty)
+                }
+                TyKind::Error(_) | TyKind::Never => true,
+                _ => false,
+            };
+            if !fits {
+                let ty = self.db.show(ty);
+                self.error(self.body[node].span, BodyErrorKind::VariadicArg { ty });
+            }
+        }
+        for node in std::mem::take(&mut self.after.registers) {
+            let ty = self.body[node].ty;
+            let fits = match self.db.types.kind(ty) {
+                TyKind::Float { .. } | TyKind::Error(_) | TyKind::Never => true,
+                TyKind::Ref { to, .. } | TyKind::Raw { to, .. } => self.is_thin(to),
+                _ => values::kind_of(self.db, ty).is_some(),
+            };
+            if !fits {
+                let ty = self.db.show(ty);
+                self.error(self.body[node].span, BodyErrorKind::RegisterValue { ty });
+            }
+        }
+    }
+
+    /// Whether `ty` is a pointer, or a `?` of one.
+    fn is_pointer(&self, ty: TyId) -> bool {
+        let of = match self.outcome(ty) {
+            Some(outcome) if outcome.error.is_none() => outcome.value,
+            _ => ty,
+        };
+        matches!(
+            self.db.types.kind(of),
+            TyKind::Ref { .. } | TyKind::Raw { .. } | TyKind::Fn { .. }
+        )
+    }
+
+    /// Warns of a value that a statement throws away though its type says that
+    /// it must be used (spec 4.6.25).
+    fn check_thrown(&mut self) {
+        for node in std::mem::take(&mut self.after.thrown) {
+            let ty = self.body[node].ty;
+            if let TyKind::Named { def, .. } = self.db.types.kind(ty)
+                && self.db.has_attr(def, "must_use")
+            {
+                let kind = BodyWarningKind::ThrownAway { ty: self.db.show(ty) };
+                self.warn(self.body[node].span, kind);
+            }
+        }
+    }
+
     /// No value is of a type with no fixed size (spec 5.2.15), and no type that
     /// was found holds a value it cannot.
     fn check_values(&mut self) {
         for index in 0..self.body.locals.len() {
             let local = self.body.locals[index];
-            if is_unsized(&self.db.types, local.ty) {
+            if kinds::is_unsized(self.db, local.ty) {
                 let ty = self.db.show(local.ty);
                 self.error(local.name.span, BodyErrorKind::UnsizedValue { ty });
             }
@@ -422,14 +538,18 @@ impl Checker<'_> {
                 Kind::Block { tail, .. } => taken.extend(tail),
                 Kind::Return(value) | Kind::Break { value, .. } => taken.extend(value),
                 Kind::Union { payload, .. } => taken.extend(payload),
-                Kind::Assign { value, .. } | Kind::Unwrap(value) => taken.push(*value),
+                Kind::Assign { value, .. } => taken.push(*value),
+                Kind::Coerce { value, .. } => taken.push(*value),
                 _ => {}
             }
             for node in taken {
                 let ty = self.body[node].ty;
-                if is_unsized(&self.db.types, ty) {
+                if kinds::is_unsized(self.db, ty) {
                     let ty = self.db.show(ty);
                     self.error(self.body[node].span, BodyErrorKind::UnsizedValue { ty });
+                } else if self.after.raw_fields.contains(&node) && !self.is_copy(ty) {
+                    let what = "moving a value out of a raw union";
+                    self.error(self.body[node].span, BodyErrorKind::NeedsUnsafe { what });
                 }
             }
             let ty = self.body.exprs[index].ty;
@@ -440,6 +560,37 @@ impl Checker<'_> {
             {
                 let what = error.to_string();
                 self.error(self.body.exprs[index].span, BodyErrorKind::Misplaced { what });
+            }
+        }
+    }
+
+    /// A `comptime` expression names only the locals declared in it (spec 7.5.2).
+    /// One inside another changes nothing.
+    fn check_comptime(&mut self) {
+        let mut inside: HashSet<Node> = HashSet::default();
+        for index in (0..self.body.exprs.len()).rev() {
+            let Kind::Comptime(value) = self.body.exprs[index].kind else { continue };
+            if inside.contains(&Node(index as u32)) {
+                continue;
+            }
+            let around = self.body.exprs[index].span;
+            let mut left = vec![value];
+            while let Some(node) = left.pop() {
+                match self.body[node].kind {
+                    Kind::Local(local) => {
+                        let name = self.body.locals[local.index()].name;
+                        if (name.span.start < around.start) || (name.span.end > around.end) {
+                            let name = self.db.text(name.name).to_string();
+                            self.error(self.body[node].span, BodyErrorKind::RunTimeName { name });
+                        }
+                    }
+                    Kind::Closure(index) => left.extend(self.body.closures[index as usize].body),
+                    Kind::Comptime(_) => {
+                        inside.insert(node);
+                    }
+                    _ => {}
+                }
+                self.body[node].kind.each_child(&mut |child| left.push(child));
             }
         }
     }
@@ -458,14 +609,6 @@ impl Checker<'_> {
         let opaques = Rc::from(self.body.opaques.as_slice());
         Open { types: &mut self.db.types, def: self.def, opaques }.fold_ty(ty)
     }
-}
-
-/// Whether the size of the values of `ty` is not known (spec 5.2.15).
-fn is_unsized(types: &Types, ty: TyId) -> bool {
-    matches!(
-        types.kind(ty),
-        TyKind::Str | TyKind::Slice(_) | TyKind::Any { .. } | TyKind::View { .. }
-    )
 }
 
 /// Puts the error type in place of each unknown type.

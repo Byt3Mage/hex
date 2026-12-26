@@ -2,23 +2,31 @@
 //! (`ops`).
 
 use hex_syntax::{
-    ast::{self, Block, ExprId, ExprKind, FieldInit, FieldName, Ident, Lit, NumberType, StmtId, StmtKind, UnOp},
+    ast::{
+        self, AsmBlock, AsmValue, Block, ExprId, ExprKind, FieldInit, FieldName, Ident, Lit, NumberType, StmtId,
+        StmtKind, UnOp,
+    },
     list::List,
     span::Span,
     stack,
+    symbol::Symbol,
 };
 
 use super::{
-    Around, BodyErrorKind, Checker, Deferred, DeferredKind, Loop, Number, Want, bare_name,
+    Around, BodyErrorKind, Checker, Deferred, DeferredKind, Loop, Number, Unsafe, Want, bare_name,
     coerce::Join,
     goals::GoalKind,
-    lookup::{Item, Part, Shape},
-    tree::{Arm, ClosureBody, Cond, Kind, Node, Stmt},
+    lookup::Item,
+    places::{DEREFS, Part, Shape},
+    tree::{Arm, ClosureBody, Coercion, Cond, Kind, Node, Stmt},
 };
-use crate::types::{
-    closures::{CallKind, Closure},
-    ty::{Arg, ClosureId, Field, TraitRef, TyId, TyKind, ValueId, VarClass},
-    value::Value,
+use crate::{
+    resolve::DefId,
+    types::{
+        closures::Closure,
+        ty::{Arg, ClosureId, Field, TyId, TyKind, ValueId, VarClass},
+        value::Value,
+    },
 };
 
 impl Checker<'_> {
@@ -72,23 +80,7 @@ impl Checker<'_> {
             },
             ExprKind::Builtin { args, .. } => self.builtin(expr, args, want, span),
             ExprKind::Index { base, index } => self.index(base, index, span),
-            ExprKind::Unwrap(base) => {
-                let hint = match want.ty() {
-                    Some(ty) => Want::Hint(self.intern(TyKind::Optional(ty))),
-                    None => Want::Nothing,
-                };
-                let at = ast[base].span;
-                let base = self.expr(base, hint);
-                let ty = self.known(self.body[base].ty, at);
-                match self.kind(ty) {
-                    TyKind::Optional(inner) => self.node(Kind::Unwrap(base), inner, span),
-                    TyKind::Error(_) => self.node(Kind::Error, ty, span),
-                    _ => {
-                        let ty = self.show(ty);
-                        self.fail(at, BodyErrorKind::NotOptional { ty })
-                    }
-                }
-            }
+            ExprKind::Unwrap(value) => self.unwrap(value, span),
             ExprKind::StructLit { ty, fields } => self.struct_literal(expr, ty, ast.list(fields), want, span),
             ExprKind::Variant(name) => self.variant_named(name, want, span),
             ExprKind::Array(elems) => self.array(ast.list(elems), want, span),
@@ -97,29 +89,8 @@ impl Checker<'_> {
                 UnOp::Neg | UnOp::BitNot | UnOp::Not => self.unary(op, operand, want, span),
                 UnOp::Try => self.try_value(operand, span),
                 UnOp::Comptime => self.comptime(expr, operand, want, span),
-                UnOp::Deref => {
-                    let at = ast[operand].span;
-                    let operand = self.expr(operand, Want::Nothing);
-                    let ty = self.known(self.body[operand].ty, at);
-                    match self.kind(ty) {
-                        TyKind::Ref { .. } => {}
-                        TyKind::Raw { .. } => {
-                            if !self.in_unsafe {
-                                let what = "a dereference of a raw pointer";
-                                self.error(span, BodyErrorKind::NeedsUnsafe { what });
-                            }
-                        }
-                        TyKind::Error(_) => return self.node(Kind::Error, ty, span),
-                        _ => {
-                            let ty = self.show(ty);
-                            return self.fail(at, BodyErrorKind::NotAPointer { ty });
-                        }
-                    }
-                    let place = self.deref_of(operand);
-                    self.body[place].span = span;
-                    place
-                }
-                UnOp::RawMut | UnOp::Optional => self.not_a_value(expr),
+                UnOp::Deref => self.deref(operand, span),
+                UnOp::RawMut | UnOp::RawOwn | UnOp::Optional => self.not_a_value(expr),
             },
             ExprKind::Ref { mutable, operand, .. } => {
                 // `&` of a value is a value, however many there are.
@@ -127,7 +98,7 @@ impl Checker<'_> {
                     return self.not_a_value(expr);
                 }
                 self.is_value = Some(operand);
-                let hint = match want.ty().map(|ty| self.kind(self.behind_optional(ty))) {
+                let hint = match want.ty().map(|ty| self.kind(self.success_of(ty))) {
                     Some(TyKind::Ref { to, .. }) => Want::Hint(to),
                     _ => Want::Nothing,
                 };
@@ -146,7 +117,7 @@ impl Checker<'_> {
                 self.fail(span, kind)
             }
             ExprKind::Cast { expr: value, ty } => {
-                let (ty, _) = self.written_ty(ty);
+                let (ty, written) = self.written_ty(ty);
                 let is_suffixed = |expr: ExprId| matches!(ast[expr].kind, ExprKind::Suffixed { .. });
                 let has_type = match ast[value].kind {
                     ExprKind::Unary { op: UnOp::Neg, operand } => is_suffixed(operand),
@@ -166,9 +137,9 @@ impl Checker<'_> {
                 }
                 let node = self.node(Kind::Cast(value), ty, span);
                 self.after.casts.push(node);
-                node
+                self.stated(node, written)
             }
-            ExprKind::Catch { lhs, binding, handler } => self.catch(lhs, binding, handler, span),
+            ExprKind::Catch { lhs, binding, handler } => self.catch(lhs, binding, handler, want, span),
             ExprKind::Assign { lhs, rhs } => self.assign(lhs, rhs, span),
             ExprKind::CompoundAssign { op, lhs, rhs } => self.compound(op, lhs, rhs, span),
             ExprKind::Range { start, end, is_count, inclusive } => {
@@ -268,9 +239,9 @@ impl Checker<'_> {
                 let (elem, len) = (self.source(self.span(elem)), self.source(self.span(len)));
                 self.fail(span, BodyErrorKind::ArrayTypeValue { elem, len })
             }
-            ExprKind::View { .. }
-            | ExprKind::Spread(_)
+            ExprKind::Spread(_)
             | ExprKind::Origin(_)
+            | ExprKind::Result { .. }
             | ExprKind::FnType { .. }
             | ExprKind::StructType { .. }
             | ExprKind::UnionType { .. }
@@ -307,22 +278,63 @@ impl Checker<'_> {
             }
             Lit::Char(value) => (Kind::Char(value), self.intern(TyKind::Char)),
             Lit::Bool(value) => (Kind::Bool(value), self.bool()),
-            Lit::Null => {
-                let inner = self.fresh();
-                (Kind::Null, self.intern(TyKind::Optional(inner)))
+            Lit::CStr(text) => {
+                let Some(def) = self.db.core_path(&["c", "CStr"]) else {
+                    return self.fail(span, BodyErrorKind::MissingCore { name: "c::CStr".to_string() });
+                };
+                let ty = self.intern(TyKind::Named { def, args: List::EMPTY });
+                (Kind::CStr(text), self.reference(false, ty))
             }
         };
         self.node(kind, ty, span)
     }
 
-    /// The type inside every optional of `ty`, which a literal builds before it
-    /// is wrapped (spec 9.9.3).
-    pub fn behind_optional(&self, ty: TyId) -> TyId {
-        let mut ty = self.shallow(ty);
-        while let TyKind::Optional(inner) = self.db.types.kind(ty) {
-            ty = self.shallow(inner);
+    /// Whether `expr` is a number that is written, or `-` on one.
+    fn written_number(&self, expr: ExprId) -> bool {
+        let ast = &self.parsed.ast;
+        let is_number = |expr: ExprId| {
+            matches!(
+                ast[expr].kind,
+                ExprKind::Lit(Lit::Int(_) | Lit::Float(_)) | ExprKind::Suffixed { .. }
+            )
+        };
+        match ast[expr].kind {
+            ExprKind::Unary { op: UnOp::Neg, operand } => is_number(operand),
+            _ => is_number(expr),
         }
-        ty
+    }
+
+    /// `*operand` (spec 9.7.10).
+    fn deref(&mut self, operand: ExprId, span: Span) -> Node {
+        let at = self.span(operand);
+        let operand = self.expr(operand, Want::Nothing);
+        let ty = self.known(self.body[operand].ty, at);
+        let place = match self.kind(ty) {
+            TyKind::Error(_) => return self.node(Kind::Error, ty, span),
+            TyKind::Ref { .. } | TyKind::Raw { .. } | TyKind::Own(_) => self.deref_of(operand),
+            _ => match self.deref_target(operand) {
+                Some(place) => place,
+                None => {
+                    let ty = self.show(ty);
+                    return self.fail(at, BodyErrorKind::NotAPointer { ty });
+                }
+            },
+        };
+        self.body[place].span = span;
+        if matches!(self.kind(ty), TyKind::Raw { .. }) && !self.in_unsafe {
+            self.after.unsafe_places.push((place, Unsafe::Deref));
+        }
+        place
+    }
+
+    /// The type that a literal which names `variant`, or none, fills where `ty`
+    /// is expected: a `?T` or `T?E` itself for one of its own variants, and
+    /// otherwise its `T`, which then becomes the success value (spec 9.9.3).
+    fn filled(&mut self, ty: TyId, variant: Option<Symbol>) -> TyId {
+        match variant {
+            Some(name) if self.outcome(ty).is_some() && self.variant(ty, name).is_some() => self.shallow(ty),
+            _ => self.success_of(ty),
+        }
     }
 
     /// `.name`, a `void` variant of the union that is expected.
@@ -331,10 +343,10 @@ impl Checker<'_> {
         let Some(ty) = want.ty() else {
             return self.fail(span, BodyErrorKind::VariantNeedsType { name: text });
         };
-        let mut ty = self.behind_optional(ty);
+        let mut ty = self.filled(ty, Some(name.name));
         if matches!(self.kind(ty), TyKind::Var { .. }) {
             self.select();
-            ty = self.behind_optional(ty);
+            ty = self.filled(ty, Some(name.name));
         }
         if self.is_error(ty) {
             return self.node(Kind::Error, ty, span);
@@ -350,7 +362,7 @@ impl Checker<'_> {
     }
 
     fn array(&mut self, elems: &[ExprId], want: Want, span: Span) -> Node {
-        let expected = want.ty().map(|ty| self.kind(self.behind_optional(ty)));
+        let expected = want.ty().map(|ty| self.kind(self.success_of(ty)));
         let elem = match expected {
             Some(TyKind::Array(elem, _) | TyKind::Slice(elem)) => Some(elem),
             _ => None,
@@ -378,7 +390,7 @@ impl Checker<'_> {
     }
 
     fn repeat(&mut self, elem: ExprId, len: ExprId, want: Want, span: Span) -> Node {
-        let expected = want.ty().map(|ty| self.kind(self.behind_optional(ty)));
+        let expected = want.ty().map(|ty| self.kind(self.success_of(ty)));
         let want = match expected {
             Some(TyKind::Array(elem, _) | TyKind::Slice(elem)) => match self.kind(elem) {
                 TyKind::Var { .. } => Want::Hint(elem),
@@ -397,13 +409,7 @@ impl Checker<'_> {
             }
         };
         if let Some(def) = self.db.core_def("Copy") {
-            let trait_ref = TraitRef {
-                def,
-                args: List::EMPTY,
-                fixed: List::EMPTY,
-                notrap: false,
-            };
-            self.implements(elem_ty, trait_ref, self.body[elem].span);
+            self.implements(elem_ty, def, List::EMPTY, self.body[elem].span);
         }
         let ty = self.intern(TyKind::Array(elem_ty, len));
         self.node(Kind::Repeat { elem, len }, ty, span)
@@ -418,8 +424,8 @@ impl Checker<'_> {
         span: Span,
     ) -> Node {
         if let (None, &[FieldInit::Default(at)]) = (ty, fields) {
-            // `.{ ... }` is the default of whatever is expected, an optional
-            // too (spec 9.9.6).
+            // `.{ ... }` is the default of whatever is expected, a `?T` or a
+            // `T?E` too (spec 9.9.6).
             let known = want.ty().filter(|&ty| !matches!(self.kind(ty), TyKind::Var { .. }));
             let ty = match (known, want.ty()) {
                 (Some(ty), _) => return self.default_of(ty, at, span),
@@ -431,18 +437,21 @@ impl Checker<'_> {
             return node;
         }
         if let Some(ty) = ty {
+            self.written = None;
             let ty = self.open_ty(ty);
+            let written = self.written.take();
             if let Some(want) = want.ty() {
-                let want = self.behind_optional(want);
+                let want = self.success_of(want);
                 if !matches!(self.kind(want), TyKind::Var { .. }) {
                     self.unify(ty, want);
                 }
             }
             let node = self.node(Kind::Error, ty, span);
             self.fill(node, ty, fields);
-            return node;
+            return written.map_or(node, |written| self.stated(node, written));
         }
-        let ty = want.ty().map(|ty| self.behind_optional(ty));
+        let named = self.only_name(fields);
+        let ty = want.ty().map(|ty| self.filled(ty, named));
         if let Some(mut ty) = ty.filter(|&ty| !matches!(self.kind(ty), TyKind::Var { .. })) {
             if let TyKind::Slice(elem) = self.kind(ty) {
                 // Behind `&`, it is the array that the slice is of.
@@ -479,6 +488,15 @@ impl Checker<'_> {
         self.node(kind, ty, span)
     }
 
+    /// `node`, whose type is written as `written`.
+    fn stated(&mut self, node: Node, written: TyId) -> Node {
+        if !self.db.types.has_origins(Arg::Ty(written)) {
+            return node;
+        }
+        let (ty, span) = (self.body[node].ty, self.body[node].span);
+        self.node(Kind::Stated { value: node, written }, ty, span)
+    }
+
     /// `T::default()` for `ty`, as `...` at `at` in the literal at `span` asks.
     fn default_of(&mut self, ty: TyId, at: Span, span: Span) -> Node {
         if self.is_error(ty) {
@@ -488,13 +506,7 @@ impl Checker<'_> {
             .core_trait("Default")
             .and_then(|def| Ok((def, self.trait_method(def, "default", ty, List::EMPTY)?)));
         let Ok((def, callee)) = callee else { return self.failed_here(span) };
-        let trait_ref = TraitRef {
-            def,
-            args: List::EMPTY,
-            fixed: List::EMPTY,
-            notrap: false,
-        };
-        self.implements(ty, trait_ref, at);
+        self.implements(ty, def, List::EMPTY, at);
         self.node(Kind::Call { callee, args: Vec::new() }, ty, span)
     }
 
@@ -549,6 +561,15 @@ impl Checker<'_> {
         Some(nodes.into_iter().map(|node| self.coerce(node, elem)).collect())
     }
 
+    /// The name of the one field that a literal has, when it has one alone.
+    fn only_name(&self, fields: &[FieldInit]) -> Option<Symbol> {
+        match *fields {
+            [FieldInit::Named { name, .. }] => Some(name.name),
+            [FieldInit::Positional(value)] => bare_name(&self.parsed.ast, value).map(|name| name.name),
+            _ => None,
+        }
+    }
+
     fn defer(&mut self, kind: DeferredKind) {
         let deferred = Deferred {
             kind,
@@ -569,7 +590,16 @@ impl Checker<'_> {
                 let default = self.default_of(ty, at, self.body[node].span);
                 self.body[node].kind = self.body[default].kind.clone();
             }
-            _ => self.fill(node, ty, fields),
+            _ => {
+                let filled = self.filled(ty, self.only_name(fields));
+                if filled == ty {
+                    self.fill(node, ty, fields);
+                    return;
+                }
+                let value = self.node(Kind::Error, filled, self.body[node].span);
+                self.fill(value, filled, fields);
+                self.body[node].kind = Kind::Coerce { how: Coercion::Success, value };
+            }
         }
     }
 
@@ -610,19 +640,21 @@ impl Checker<'_> {
         }
         let parts = match kind {
             TyKind::Error(_) => None,
-            TyKind::View { .. } => None,
             _ => self.parts(ty),
         };
         let Some(parts) = parts else {
+            let error = match kind {
+                TyKind::Error(_) => ty,
+                _ => {
+                    let ty = self.show(ty);
+                    self.error_ty(span, BodyErrorKind::NotAStruct { ty })
+                }
+            };
             for field in fields {
                 let (FieldInit::Positional(value) | FieldInit::Named { value, .. }) = *field else { continue };
                 if !matches!(self.parsed.ast[value].kind, ExprKind::Name(_) | ExprKind::Spread(_)) {
-                    self.expr(value, Want::Nothing);
+                    self.expr(value, Want::Hint(error));
                 }
-            }
-            if !matches!(kind, TyKind::Error(_)) {
-                let ty = self.show(ty);
-                self.error(span, BodyErrorKind::NotAStruct { ty });
             }
             return;
         };
@@ -696,9 +728,9 @@ impl Checker<'_> {
             let Some(index) = found else {
                 let name = self.source(at);
                 let kind = BodyErrorKind::NoField { ty: self.show(ty), name };
-                self.error(at, kind);
+                let error = self.error_ty(at, kind);
                 if !matches!(parsed.ast[value].kind, ExprKind::Name(_)) {
-                    self.expr(value, Want::Nothing);
+                    self.expr(value, Want::Hint(error));
                 }
                 continue;
             };
@@ -801,7 +833,7 @@ impl Checker<'_> {
             (None, None, _) => "RangeFull",
         };
         let def = self.db.core_def(name);
-        let hint = match want.ty().map(|ty| self.kind(self.behind_optional(ty))) {
+        let hint = match want.ty().map(|ty| self.kind(self.success_of(ty))) {
             Some(TyKind::Named { def: own, args }) if (Some(own) == def) && (args.len() == 1) => {
                 match self.db.types.at(args, 0) {
                     Arg::Ty(ty) => Want::Hint(ty),
@@ -816,14 +848,12 @@ impl Checker<'_> {
         if let (Some(start), Some(end)) = (start, end) {
             self.same(end, self.body[start].ty);
         }
-        if let (true, Some(start), Some(copy)) = (is_count, start, self.db.core_def("Copy")) {
-            let trait_ref = TraitRef {
-                def: copy,
-                args: List::EMPTY,
-                fixed: List::EMPTY,
-                notrap: false,
-            };
-            self.implements(self.body[start].ty, trait_ref, self.body[start].span);
+        let mut add = None;
+        if let (true, Some(start)) = (is_count, start) {
+            if let Some(copy) = self.db.core_def("Copy") {
+                self.implements(self.body[start].ty, copy, List::EMPTY, self.body[start].span);
+            }
+            add = self.count_method(start, span);
         }
         let Some(def) = def else {
             return self.fail(span, BodyErrorKind::MissingCore { name: name.to_string() });
@@ -831,7 +861,7 @@ impl Checker<'_> {
         let of = start.or(end).map(|node| Arg::Ty(self.body[node].ty));
         let args = self.db.types.list_of(of.as_slice());
         let ty = self.intern(TyKind::Named { def, args });
-        self.node(Kind::Range { start, end, is_count, inclusive }, ty, span)
+        self.node(Kind::Range { start, end, is_count, add, inclusive }, ty, span)
     }
 
     // ---------------------------------------------------------------------
@@ -920,6 +950,7 @@ impl Checker<'_> {
                 let void = self.void();
                 let want = if semi { Want::Nothing } else { Want::To(void) };
                 let node = self.expr(expr, want);
+                self.after.thrown.push(node);
                 let leaves = match self.body[node].kind {
                     Kind::Coerce { value, .. } if !semi => self.kind_of(value) == TyKind::Never,
                     _ => self.kind_of(node) == TyKind::Never,
@@ -940,52 +971,51 @@ impl Checker<'_> {
                     _ => Want::Nothing,
                 };
                 let body = self.expr(body, want);
+                self.after.thrown.push(body);
                 self.around.pop();
                 Some((Stmt::Defer { on_error, binding: bound, body }, false))
             }
-            StmtKind::Asm(_) => {
-                let node = self.fail(span, BodyErrorKind::NotYet { what: "asm".to_string() });
-                // What the block gives is not known, so it is not checked.
-                Some((Stmt::Expr(node), true))
-            }
+            StmtKind::Asm(asm) => Some((Stmt::Expr(self.asm(stmt, &asm)), false)),
         }
     }
 
-    /// What an `errdefer` in a function that gives `ret` needs, and what it
-    /// binds (spec 10.7.11, 10.7.13).
-    fn errdefer(&mut self, ret: Option<TyId>, binding: Option<ast::PatId>, span: Span) -> Option<super::tree::PatNode> {
-        let ty = match ret {
-            Some(ret) => ret,
-            None => self.error_ty(span, BodyErrorKind::ErrdeferNeedsTry { ty: "void".to_string() }),
-        };
-        if let Ok(def) = self.core_trait("Try") {
-            let trait_ref = TraitRef {
-                def,
-                args: List::EMPTY,
-                fixed: List::EMPTY,
-                notrap: false,
-            };
-            let mut goal = super::goals::Goal::new(GoalKind::Trait { ty, trait_ref }, span);
-            goal.cause = Some(BodyErrorKind::ErrdeferNeedsTry { ty: self.show(ty) });
-            self.goals.push(goal);
+    /// An assembly block: what its list binds (spec 14.8.4, 14.8.5). Its
+    /// instructions are for the back end that knows them.
+    fn asm(&mut self, stmt: StmtId, asm: &AsmBlock) -> Node {
+        if !self.in_unsafe {
+            let what = "an assembly block";
+            self.error(asm.isa.span, BodyErrorKind::NeedsUnsafe { what });
         }
-        let binding = binding?;
-        let ty = self.reference(false, ty);
-        let pat = self.pattern(binding, ty);
-        self.after.irrefutable.push(pat);
-        Some(pat)
+        let parsed = self.parsed.clone();
+        let mut binds = Vec::with_capacity(asm.binds.len());
+        for (index, bind) in parsed.ast.list(asm.binds).iter().enumerate() {
+            let node = match bind.value {
+                AsmValue::In(value) => self.expr(value, Want::Nothing),
+                AsmValue::Out(place) => {
+                    let at = self.span(place);
+                    let place = self.expr(place, Want::Nothing);
+                    if !self.body.is_place(place) && !self.is_error(self.body[place].ty) {
+                        let kind = self.not_assigned(place, at);
+                        self.error(at, kind);
+                    }
+                    self.make_mutable(place, at);
+                    self.after.changed.push((place, true));
+                    place
+                }
+                AsmValue::Changed => continue,
+            };
+            self.after.registers.push(node);
+            binds.push((index as u32, node));
+        }
+        let void = self.void();
+        self.node(Kind::Asm { stmt, binds }, void, asm.span)
     }
 
     fn assign(&mut self, lhs: ExprId, rhs: ExprId, span: Span) -> Node {
         let at = self.span(lhs);
         let place = self.expr(lhs, Want::Nothing);
         let ty = self.body[place].ty;
-        // Writing a field of a raw union reads nothing (spec 10.17.10).
-        let mut part = place;
-        while let Kind::Field { base, .. } = self.body[part].kind {
-            self.after.raw_reads.retain(|&read| read != part);
-            part = base;
-        }
+        self.only_written(place);
         if self.is_error(ty) {
             self.expr(rhs, Want::Nothing);
             return self.node(Kind::Error, ty, span);
@@ -1051,49 +1081,67 @@ impl Checker<'_> {
 
     fn for_loop(&mut self, expr: ExprId, pat: ast::PatId, iter: ExprId, body: &Block, span: Span) -> Node {
         let at = self.span(iter);
-        let value = self.expr(iter, Want::Nothing);
+        let iter = self.expr(iter, Want::Nothing);
         let void = self.void();
-        let ty = self.body[value].ty;
-        let iter = self.iterator(value, at);
-        let iterator = self.db.core_def("Iterator");
-        let item = match (iter, iterator) {
-            (Some(iter), Some(def)) => {
-                // A `&mut` to an iterator is advanced in place.
-                let own = self.known(self.body[iter].ty, at);
-                let own = match self.kind(own) {
-                    TyKind::Ref { mutable: true, to, .. } if iter == value => to,
-                    _ => own,
-                };
-                let trait_ref = TraitRef {
-                    def,
-                    args: List::EMPTY,
-                    fixed: List::EMPTY,
-                    notrap: false,
-                };
-                self.implements(own, trait_ref, at);
-                let item = self.assoc(own, def, List::EMPTY, "Item");
-                self.select();
-                let next = self.trait_method(def, "next", own, List::EMPTY).ok();
-                next.map(|next| (iter, item, next))
+        let ty = self.known(self.body[iter].ty, at);
+        let iterator = self.core_trait("Iterator");
+        let next = match iterator {
+            Ok(def) if self.is_error(ty) || self.may_implement(ty, def) => {
+                self.implements(ty, def, List::EMPTY, at);
+                self.trait_method(def, "next", ty, List::EMPTY).map(|next| (def, next))
             }
-            _ => None,
+            Ok(_) => {
+                let kind = BodyErrorKind::NotIterable { ty: self.show(ty), hint: self.iterators_of(iter) };
+                Err(self.error(at, kind))
+            }
+            Err(reported) => Err(reported),
         };
-        let item_ty = match item {
-            Some((_, item, _)) => item,
-            None if self.is_error(ty) => ty,
-            None => {
-                let ty = self.show(ty);
-                self.error_ty(at, BodyErrorKind::NotIterable { ty })
+        let item_ty = match next {
+            Ok((def, _)) => {
+                let item = self.assoc(ty, def, List::EMPTY, "Item");
+                self.select();
+                item
             }
+            Err(reported) => self.db.types.error(reported),
         };
         let pat = self.pattern(pat, item_ty);
         self.after.irrefutable.push(pat);
         self.loops.insert(expr, Loop { values: None });
         let body = self.block(body, false, Want::To(void));
         self.loops.remove(&expr);
-        match item {
-            Some((iter, _, next)) => self.node(Kind::For { id: expr, iter, next, pat, body }, void, span),
-            None => self.node(Kind::Error, void, span),
+        match next {
+            Ok((_, next)) => self.node(Kind::For { id: expr, iter, next, pat, body }, void, span),
+            Err(_) => self.node(Kind::Error, void, span),
+        }
+    }
+
+    /// The methods of the container `value` that give an iterator, for the
+    /// error at a `for` over it (spec 9.11.5).
+    fn iterators_of(&mut self, value: Node) -> String {
+        let mut found: Vec<&str> = Vec::new();
+        // What is behind a reference is not moved out, or changed when it is
+        // shared.
+        let names: &[&str] = match self.kind_of(value) {
+            TyKind::Ref { mutable: false, .. } => &["iter"],
+            TyKind::Ref { mutable: true, .. } => &["iter", "iter_mut"],
+            _ => &["iter", "iter_mut", "into_iter"],
+        };
+        for &name in names {
+            let symbol = self.db.interner.intern(name);
+            let mut place = self.peel(value, self.at);
+            for _ in 0..=DEREFS {
+                let ty = self.shallow(self.body[place].ty);
+                if let Ok(Some(_)) = self.find(ty, symbol, true, self.at) {
+                    found.push(name);
+                    break;
+                }
+                let Some(target) = self.target(place) else { break };
+                place = self.peel(target, self.at);
+            }
+        }
+        match found.is_empty() {
+            true => String::new(),
+            false => format!("; `.{}()` gives one", found.join("()` or `.")),
         }
     }
 
@@ -1195,12 +1243,7 @@ impl Checker<'_> {
             kind: None,
             captures: None,
         });
-        let args = self.db.member_args(self.def);
-        let args = {
-            let args: Vec<Arg> = self.db.types.list(args).to_vec();
-            let args: Vec<Arg> = args.into_iter().map(|arg| self.db.types.erase_arg(arg)).collect();
-            self.db.types.list_of(&args)
-        };
+        let args = self.db.erased_member_args(self.def);
         let ty = self.intern(TyKind::Closure { id, args });
         let index = self.body.closures.len() as u32;
         self.body.closures.push(ClosureBody {
@@ -1225,32 +1268,33 @@ impl Checker<'_> {
     /// The parameters and the result of the function that is expected where the
     /// type `ty` is: a function type, or what a bound says of an unknown one.
     fn expected_call(&mut self, ty: TyId) -> Option<(Vec<TyId>, Option<TyId>)> {
-        let ty = self.behind_optional(ty);
+        let ty = self.success_of(ty);
         match self.db.types.kind(ty) {
-            TyKind::Fn { params, ret, .. } => Some((self.db.types.list(params).to_vec(), Some(ret))),
-            TyKind::Any { traits, .. } => {
-                let refs = self.db.types.list(traits).to_vec();
-                refs.into_iter().find_map(|id| {
-                    let trait_ref = self.db.types.trait_ref(id);
-                    let params = self.call_params(trait_ref)?;
-                    let ret = self
-                        .db
-                        .types
-                        .list(trait_ref.fixed)
-                        .iter()
-                        .find_map(|&(_, arg)| match arg {
-                            Arg::Ty(ty) => Some(ty),
-                            _ => None,
-                        });
-                    Some((params, ret))
-                })
+            TyKind::Fn { params, ret, .. } => {
+                // Each call has origins of its own for the parameters.
+                let mut params = self.db.types.list(params).to_vec();
+                for param in &mut params {
+                    *param = self.db.types.erase(*param);
+                }
+                Some((params, Some(self.db.types.erase(ret))))
             }
+            TyKind::Any { traits, .. } => (0..traits.len()).find_map(|index| {
+                let trait_ref = self.db.types.trait_ref(self.db.types.at(traits, index));
+                let trait_ref = self.db.types.called(trait_ref);
+                let params = self.call_params(trait_ref.def, trait_ref.args)?;
+                let ret = self.db.types.list(trait_ref.fixed).first();
+                let ret = match ret {
+                    Some(&(_, Arg::Ty(ret))) => Some(self.db.types.erase(ret)),
+                    _ => None,
+                };
+                Some((params, ret))
+            }),
             TyKind::Var { id, .. } => {
                 let parked = self.parked.get(&id).into_iter().flatten();
                 let kinds: Vec<GoalKind> = self.goals.iter().chain(parked).map(|goal| goal.kind).collect();
                 let (params, def) = kinds.iter().find_map(|&kind| match kind {
-                    GoalKind::Trait { ty: of, trait_ref } if self.shallow(of) == ty => {
-                        Some((self.call_params(trait_ref)?, trait_ref.def))
+                    GoalKind::Trait { ty: of, def, args } if self.shallow(of) == ty => {
+                        Some((self.call_params(def, args)?, def))
                     }
                     _ => None,
                 })?;
@@ -1267,17 +1311,16 @@ impl Checker<'_> {
         }
     }
 
-    /// The types of the parameters that a bound on a call trait says.
-    fn call_params(&mut self, trait_ref: TraitRef) -> Option<Vec<TyId>> {
-        let name = self.db.core_name(trait_ref.def)?;
-        let kinds = [CallKind::Call, CallKind::CallMut, CallKind::CallOnce];
-        if !kinds.iter().any(|kind| kind.trait_name() == name) {
+    /// The types of the parameters that a bound on the call trait `def` says.
+    fn call_params(&mut self, def: DefId, args: List<Arg>) -> Option<Vec<TyId>> {
+        if !matches!(self.db.core_name(def), Some("Call" | "CallMut" | "CallOnce")) {
             return None;
         }
-        let &[Arg::Ty(args)] = self.db.types.list(trait_ref.args) else { return None };
+        let &[Arg::Ty(args)] = self.db.types.list(args) else { return None };
         match self.kind(args) {
             TyKind::Record { union: false, fields } => {
-                Some(self.db.types.list(fields).iter().map(|&(_, ty)| ty).collect())
+                let params: Vec<TyId> = self.db.types.list(fields).iter().map(|&(_, ty)| ty).collect();
+                Some(params.into_iter().map(|ty| self.db.types.erase(ty)).collect())
             }
             _ => None,
         }
@@ -1288,7 +1331,7 @@ impl Checker<'_> {
         let expr = self.body.closures[index as usize].expr;
         let id = self.body.closures[index as usize].id;
         let parsed = self.parsed.clone();
-        let ExprKind::Closure { params, body, .. } = parsed.ast[expr].kind else { return };
+        let ExprKind::Closure { params, body, ret: written, .. } = parsed.ast[expr].kind else { return };
         let Closure { params: tys, ret, .. } = self.db.closures[id.0 as usize];
         let tys = self.db.types.list(tys).to_vec();
         let mut pats = Vec::with_capacity(tys.len());
@@ -1309,6 +1352,13 @@ impl Checker<'_> {
             // The result is what its `return`s say, or `never`.
             TyKind::Never => node,
             _ => self.coerce(node, ret),
+        };
+        let node = match written {
+            Some(written) => {
+                let written = self.written_ty(written).1;
+                self.stated(node, written)
+            }
+            None => node,
         };
         self.in_closure = in_closure;
         self.in_comptime = in_comptime;

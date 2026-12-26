@@ -10,8 +10,11 @@
 //! - `generics`, `signature`, `fields`, `trait_item`, `impl_header`, and
 //!   `const_item`: what a declaration says, in types.
 //! - `body`: the typed tree of a function, or of the value of a constant.
+//! - `mir`: the same as simple statements.
 //! - `impl_table`: every impl of every package.
 //! - `layout`: how the values of a type are kept in memory.
+//! - `instance`: a body of the MIR with the arguments for its parameters.
+//! - `value_of`: the value of a constant, a static, or a `comptime` expression.
 
 use std::{
     path::{Path, PathBuf},
@@ -32,12 +35,17 @@ use thiserror::Error;
 
 use crate::{
     bodies::{self, tree::Body},
-    diagnostics::{Diagnostic, DiagnosticKind, Reported},
-    resolve::{self, Binding, Def, DefId, DefKind, Derived, PackageId, PackageItems, Resolution, Scope, ScopeId, Vis},
+    diagnostics::{Diagnostic, DiagnosticKind, Reported, Severity},
+    eval::Eval,
+    hooks,
+    mir::{self, Lowered, instance::Instances},
+    resolve::{self, Binding, Def, DefId, DefKind, PackageId, PackageItems, Resolution, Scope, ScopeId, Vis},
     source::{DirEntry, FileId, FileSystem, MemoryFileSystem, SourceMap},
+    target::Target,
     types::{
         TypeErrorKind, check,
         closures::Closure,
+        implied,
         impls::{self, ImplTable},
         items::{
             self, ConstItem, ConstKind, Fields, Generics, ImplHeader, ParamKind, PartialGenerics, Signature, TraitItem,
@@ -54,12 +62,9 @@ pub struct Package {
     /// The root file, such as `game.hxl`. The other modules are in the
     /// directory beside it named after it, `game/`.
     pub root: PathBuf,
-    /// The packages it lists. `core` and the installed libraries are not
-    /// listed; `Db::visible_packages` adds them.
+    /// The packages it lists. `core` is not listed, and every other package has
+    /// it (spec 4.1.8).
     pub deps: Vec<PackageId>,
-    /// A library the runtime installs, which every package may name (spec
-    /// 4.1.8).
-    pub installed: bool,
 }
 
 /// Why a package could not be added.
@@ -83,6 +88,8 @@ pub struct Db {
     pub interner: Interner,
     /// Where files are read from, after `given`.
     fs: Box<dyn FileSystem>,
+    /// What the program is for. It is set before anything is computed.
+    pub target: Target,
     /// The files of packages given as text, `core` among them. A package's
     /// files are under the directory `<name>`.
     given: MemoryFileSystem,
@@ -92,8 +99,6 @@ pub struct Db {
     pub(crate) scopes: Vec<Scope>,
     /// The scope of each module's items and imports.
     pub(crate) module_scopes: IdMap<DefId, ScopeId>,
-    /// The impls that `#[derive(...)]`s ask for.
-    pub(crate) derived: HashMap<DefId, Derived>,
     /// The functions called as `@name(...)`, which are in no scope.
     pub(crate) builtins: HashMap<Symbol, DefId>,
 
@@ -110,6 +115,7 @@ pub struct Db {
     pub(crate) impl_headers: Query<ImplHeader>,
     pub(crate) const_items: Query<ConstItem>,
     pub(crate) bodies: Query<Body>,
+    pub(crate) mirs: Query<Lowered>,
     /// The parameters of the declarations whose `generics` are being worked
     /// out, innermost last.
     pub(crate) partial_generics: Vec<PartialGenerics>,
@@ -118,8 +124,17 @@ pub struct Db {
     pub(crate) impls_running: bool,
     /// Every closure of the bodies checked so far, by id.
     pub closures: Vec<Closure>,
+    /// See `types::variance`.
+    pub(crate) variances: HashMap<DefId, Rc<[bool]>>,
+    pub(crate) implied: HashMap<DefId, Rc<[implied::Outlives]>>,
     pub(crate) solver: Solver,
     pub(crate) layouts: Layouts,
+    pub(crate) instances: Instances,
+    pub(crate) eval: Eval,
+    /// The type that each type id is of (spec 12.3.2).
+    pub(crate) type_ids: HashMap<u64, TyId>,
+    /// Types without parameters that are known to hold no unsized one.
+    pub(crate) sized: HashSet<TyId>,
     /// Errors found while something else was asked, each in its own file.
     late: Vec<Diagnostic>,
 }
@@ -201,13 +216,15 @@ queries! {
     trait_item in trait_items: TraitItem = items::trait_item, cycle |_, _| TraitItem::default();
     /// The type and the trait of the impl `def`.
     impl_header in impl_headers: ImplHeader = items::impl_header, cycle |db, reported| ImplHeader::failed(db, reported);
-    /// The body of the function, constant, or static `def`, with its types.
-    body in bodies: Body = bodies::body, cycle bodies::failed;
     /// The type and the value of the constant or static `def`.
     const_item in const_items: ConstItem = items::const_item, cycle |_, reported| ConstItem {
         kind: ConstKind::Failed(reported),
         ..ConstItem::default()
     };
+    /// The body of the function, constant, or static `def`, with its types.
+    body in bodies: Body = bodies::body, cycle bodies::failed;
+    /// The body of `def` in the form that is checked, interpreted, and compiled.
+    mir in mirs: Lowered = mir::checked, cycle |_, _| Lowered::default();
 }
 
 impl Db {
@@ -224,12 +241,12 @@ impl Db {
             sources: SourceMap::default(),
             interner: Interner::new(),
             fs,
+            target: Target::HOST,
             given: MemoryFileSystem::new(),
             packages: Vec::new(),
             defs: Vec::new(),
             scopes: vec![Scope::default()],
             module_scopes: IdMap::new(),
-            derived: HashMap::default(),
             builtins: HashMap::default(),
             asts: IdMap::new(),
             items: IdMap::new(),
@@ -243,18 +260,24 @@ impl Db {
             impl_headers: Query::default(),
             const_items: Query::default(),
             bodies: Query::default(),
+            mirs: Query::default(),
             partial_generics: Vec::new(),
             impls: None,
             impls_running: false,
             closures: Vec::new(),
+            variances: HashMap::default(),
+            implied: HashMap::default(),
             solver: Solver::default(),
             layouts: Layouts::default(),
+            instances: Instances::default(),
+            eval: Eval::default(),
+            type_ids: HashMap::default(),
+            sized: HashSet::default(),
             late: Vec::new(),
         };
         let root = db.give_files("core", core);
         let name = db.interner.intern("core");
-        db.packages
-            .push(Package { name, root, deps: Vec::new(), installed: false });
+        db.packages.push(Package { name, root, deps: Vec::new() });
         db
     }
 
@@ -267,21 +290,16 @@ impl Db {
         if self.packages.iter().any(|package| package.name == symbol) {
             return Err(PackageError::Duplicate(name.to_string()));
         }
-        self.packages.push(Package {
-            name: symbol,
-            root: root.into(),
-            deps: Vec::new(),
-            installed: false,
-        });
+        self.packages
+            .push(Package { name: symbol, root: root.into(), deps: Vec::new() });
         Ok(PackageId::new(self.packages.len() - 1))
     }
 
-    /// Adds a library the runtime installs, whose files are given as path
-    /// and text, `name.hxl` among them.
-    pub fn add_installed(&mut self, name: &str, files: &[(&str, &str)]) -> Result<PackageId, PackageError> {
+    /// Adds a package whose files are given as path and text, `name.hxl` among
+    /// them, as those that come with the compiler are.
+    pub fn add_given(&mut self, name: &str, files: &[(&str, &str)]) -> Result<PackageId, PackageError> {
         let id = self.add_package(name, "")?;
         self.packages[id.index()].root = self.give_files(name, files);
-        self.packages[id.index()].installed = true;
         Ok(id)
     }
 
@@ -299,7 +317,7 @@ impl Db {
     }
 
     /// Whether `package` is `target` or lists it, directly or not.
-    fn depends_on(&self, package: PackageId, target: PackageId) -> bool {
+    pub(crate) fn depends_on(&self, package: PackageId, target: PackageId) -> bool {
         (package == target)
             || self.packages[package.index()]
                 .deps
@@ -307,25 +325,24 @@ impl Db {
                 .any(|&dep| self.depends_on(dep, target))
     }
 
+    /// A package that depends on `package` itself, if any does.
+    pub fn user_of(&self, package: PackageId) -> Option<PackageId> {
+        (0..self.packages.len())
+            .map(PackageId::new)
+            .find(|&user| self.visible_packages(user).contains(&package))
+    }
+
     pub fn package(&self, id: PackageId) -> &Package {
         &self.packages[id.index()]
     }
 
-    /// The packages `package` can name: those it lists, `core`, and, unless
-    /// it is `core` or a library itself, every installed library.
+    /// The packages `package` can name: those it lists, and `core`.
     pub fn visible_packages(&self, package: PackageId) -> Vec<PackageId> {
         if package == Self::CORE {
             return Vec::new();
         }
         let mut visible = self.packages[package.index()].deps.clone();
-        let sees_installed = !self.packages[package.index()].installed;
-        for (index, other) in self.packages.iter().enumerate() {
-            let id = PackageId::new(index);
-            let added = (id == Self::CORE) || (other.installed && sees_installed);
-            if added && !visible.contains(&id) {
-                visible.push(id);
-            }
-        }
+        visible.push(Self::CORE);
         visible
     }
 
@@ -367,7 +384,7 @@ impl Db {
     fn parse_file(&mut self, file: FileId) -> ParsedFile {
         let text = &self.sources.get(file).text;
         let at = |span: Span, kind| Diagnostic { file, span, kind };
-        let Ok(lexed) = tokenize(text) else {
+        let Ok(lexed) = tokenize(text, &mut self.interner) else {
             return ParsedFile {
                 file,
                 ast: Ast::default(),
@@ -552,12 +569,42 @@ impl Db {
         (self.def(def).package == Self::CORE).then_some(def)
     }
 
-    /// The name of the trait `def`, when it is in `core`'s prelude.
+    /// What the path `names` from the root of `core` names, if anything.
+    pub(crate) fn core_path(&mut self, names: &[&str]) -> Option<DefId> {
+        let mut def = self.package_items(Self::CORE).root;
+        for name in names {
+            let name = self.interner.intern(name);
+            def = self.scope(*self.module_scopes.get(&def)?).names.get(&name)?.def;
+        }
+        Some(def)
+    }
+
+    /// The name of `def`, when it is an item of a module of `core`. A name of
+    /// the prelude is that of the item there, and no other item's.
     pub(crate) fn core_name(&self, def: DefId) -> Option<&str> {
+        let data = self.def(def);
+        let name = data.name?.name;
+        if (data.package != Self::CORE) || (self.def(data.parent?).kind != DefKind::Module) {
+            return None;
+        }
+        let known = self.scope(Self::PRELUDE).names.get(&name);
+        known.is_none_or(|binding| binding.def == def).then(|| self.text(name))
+    }
+
+    /// Whether every module sees `def` by its name.
+    pub(crate) fn is_prelude(&self, def: DefId) -> bool {
+        let known = self
+            .def(def)
+            .name
+            .and_then(|name| self.scope(Self::PRELUDE).names.get(&name.name));
+        (self.def(def).package == Self::CORE) && known.is_some_and(|binding| binding.def == def)
+    }
+
+    /// The name of the builtin that the function `def` of `core` declares, as
+    /// `destruct` is of `@destruct`.
+    pub(crate) fn builtin_name(&self, def: DefId) -> Option<&str> {
         let name = self.def(def).name?.name;
-        let binding = self.scope(Self::PRELUDE).names.get(&name)?;
-        let is_core = (binding.def == def) && (self.def(def).package == Self::CORE);
-        is_core.then(|| self.text(name))
+        (self.builtins.get(&name) == Some(&def)).then(|| self.text(name))
     }
 
     /// Where `def` is declared, for an error about it: its name, or the type
@@ -565,10 +612,6 @@ impl Db {
     pub(crate) fn def_span(&mut self, def: DefId) -> Span {
         if let Some(name) = self.def(def).name {
             return name.span;
-        }
-        if let Some(derived) = self.derived.get(&def).copied() {
-            let file = self.def(def).file;
-            return self.file_ast(file).ast[derived.path].span;
         }
         match self.decl(def) {
             Some((parsed, ItemKind::Impl(decl))) => parsed.ast[decl.self_ty].span,
@@ -579,6 +622,12 @@ impl Db {
     /// Keeps an error that is not about what is being computed.
     pub(crate) fn late(&mut self, diagnostic: Diagnostic) -> Reported {
         Reported::report(&mut self.late, diagnostic)
+    }
+
+    /// Keeps a note that code shows while it runs at compile time.
+    pub(crate) fn note(&mut self, file: FileId, span: Span, text: String) {
+        let kind = DiagnosticKind::Note(text);
+        self.late.push(Diagnostic { file, span, kind });
     }
 
     /// Reports `kind` at the declaration `env`.
@@ -598,6 +647,15 @@ impl Db {
 
     /// Every error and warning in the files of `package`, stage by stage.
     pub fn diagnostics(&mut self, package: PackageId) -> Vec<Diagnostic> {
+        self.found_in(package, true)
+    }
+
+    /// Those that need no look inside a body to find.
+    pub fn declaration_diagnostics(&mut self, package: PackageId) -> Vec<Diagnostic> {
+        self.found_in(package, false)
+    }
+
+    fn found_in(&mut self, package: PackageId, with_bodies: bool) -> Vec<Diagnostic> {
         let items = self.package_items(package);
         let mut all = Vec::new();
         for &file in &items.files {
@@ -610,14 +668,20 @@ impl Db {
         for &def in &items.defs {
             all.extend(check::check(self, def));
         }
-        for &def in &items.defs {
+        all.extend(hooks::check(self, package));
+        for &def in items.defs.iter().filter(|_| with_bodies) {
             all.extend_from_slice(&self.body(def).diagnostics);
+            all.extend_from_slice(&self.mir(def).diagnostics);
+            self.compute_all(def);
         }
         let late = self.late.iter().filter(|error| items.files.contains(&error.file));
         all.extend(late.cloned());
         // Two parts of a declaration may both lower one type in it.
         let mut seen: HashSet<(FileId, Span, String)> = HashSet::default();
-        all.retain(|error| seen.insert((error.file, error.span, error.kind.to_string())));
+        // A loop may show the same note each time around.
+        all.retain(|error| {
+            (error.severity() == Severity::Note) || seen.insert((error.file, error.span, error.kind.to_string()))
+        });
         all
     }
 }

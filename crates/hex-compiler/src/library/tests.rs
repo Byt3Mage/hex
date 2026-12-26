@@ -1,0 +1,143 @@
+//! Programs that use a library and check what it gives, in `cases/`. Each runs
+//! while it is compiled, for a constant, and again when it is built.
+
+use crate::{c::tests::is_right, db::Db, library, source::MemoryFileSystem};
+
+// rule: 11.5.1, 11.5.8, 14.5.1
+#[test]
+fn the_libraries_have_no_errors() {
+    let mut db = Db::new(Box::new(MemoryFileSystem::new()), library::CORE);
+    let std = db.add_given("std", library::STD).expect("a new name");
+    for package in [Db::CORE, std] {
+        let found = db.diagnostics(package);
+        let shown: Vec<String> = found.iter().map(|error| error.kind.to_string()).collect();
+        assert_eq!(shown, [""; 0]);
+    }
+}
+
+// rule: 6.4.2, 6.5.2, 6.5.6, 6.5.7, 6.5.11, 7.7.3, 7.7.17, 10.20.3, 10.20.7, 10.24.5, 11.4.1, 11.7.1, 11.8.1,
+// 13.2.4
+#[test]
+fn core_does_what_it_says() {
+    is_right(include_str!("cases/core.hxl"));
+}
+
+// rule: 11.3.1, 11.3.5, 11.3.13, 11.3.15, 11.3.18, 11.3.21, 11.3.24, 11.3.25, 11.3.26
+#[test]
+fn formatted_text() {
+    is_right(include_str!("cases/fmt.hxl"));
+}
+
+/// The text of each float is what Rust gives, which finds it in another way.
+// rule: 11.3.15, 11.3.11
+#[test]
+fn floats_as_rust_shows_them() {
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut lines = String::new();
+    for index in 0..150 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        // Any bits at all, a number next to 0, and an ordinary one
+        let x = match index % 3 {
+            0 => f64::from_bits(seed),
+            1 => f64::from_bits((seed >> 12) >> (seed % 52)),
+            _ => ((seed % 2_000_000) as f64) / 1000.0,
+        };
+        let y = f32::from_bits(seed as u32);
+        lines.push_str(&format!(
+            "    same(@fmt(\"{{f64::from_bits({}):e}}\"), \"{x:e}\");\n",
+            x.to_bits()
+        ));
+        lines.push_str(&format!(
+            "    same(@fmt(\"{{f64::from_bits({}):.3}}\"), \"{x:.3}\");\n",
+            x.to_bits()
+        ));
+        lines.push_str(&format!(
+            "    same(@fmt(\"{{f32::from_bits({}):.2e}}\"), \"{y:.2e}\");\n",
+            y.to_bits()
+        ));
+    }
+    let shown = include_str!("cases/fmt.hxl")
+        .split("struct Meters")
+        .next()
+        .expect("what shows a value");
+    is_right(&format!("{shown}\npub fn main(): i32 {{\n{lines}    0\n}}\n"));
+}
+
+// rule: 6.5.12, 10.19.1, 10.24.1, 10.24.5, 11.3.16
+#[test]
+fn what_core_refuses() {
+    let of = |text: &str| {
+        let with = "use core::{atomic::Atomic, cell::UnsafeCell, marker::{NotSend, NotSync}};
+            fn send<T: type(Send)>(x: T) {} fn sync<T: type(Sync)>(x: T) {}
+            struct Two { a: u64, b: u64 } impl Copy for Two {}";
+        let mut p = crate::bodies::tests::file(&format!("{with}\n{text}"));
+        let found = p.db.diagnostics(p.app);
+        found.iter().map(|error| error.kind.to_string()).collect::<Vec<_>>()
+    };
+    for (text, error) in [
+        ("fn f() { sync(NotSend::new()); send(NotSync::new()); }", ""),
+        (
+            "fn f() { send(NotSend::new()); }",
+            "`NotSend` does not implement `Send`",
+        ),
+        (
+            "fn f() { sync(NotSync::new()); }",
+            "`NotSync` does not implement `Sync`",
+        ),
+        (
+            "fn f() { sync(UnsafeCell::new({})); }",
+            "`UnsafeCell(void)` does not implement `Sync`",
+        ),
+        ("fn f(x: Two) { Atomic::new(x); }", "`Two` does not implement `Word`"),
+        ("fn f() { Atomic::new(1.0); }", "`f64` does not implement `Word`"),
+        ("fn f() { Atomic::new(1 as u7); }", "`u7` does not implement `Word`"),
+        ("use core::atomic::Word;", "`Word` is private"),
+        ("impl Int for Two {}", "only the compiler implements `Int`"),
+        (
+            "fn f(): *own i32 { mut x := 1; core::ptr::from_raw(&mut x) }",
+            "a call of an `unsafe` function needs an `unsafe` block",
+        ),
+    ] {
+        let wanted: &[&str] = if error.is_empty() { &[] } else { &[error] };
+        assert_eq!(of(text), wanted, "{text}");
+    }
+}
+
+/// A program for `std`, and what it writes
+// rule: 14.5.4, 14.6.2, 10.20.4
+#[test]
+fn std_begins_and_ends_a_program() {
+    use crate::c::tests::run;
+    let hello = "use std::print;
+        struct Loud {}
+        impl Drop for Loud { fn drop(x: &mut Self) { print(\"dropped\\n\"); } }
+        pub fn main(): void?i32 {
+            x := @alloc(Loud {});
+            print(@fmt(\"{1 + 1} and {1.5}\\n\"));
+            .{ err: 3 }
+        }";
+    if let Some(ran) = run(hello, "") {
+        assert_eq!(
+            (ran.out.as_str(), ran.err.as_str(), ran.status),
+            ("2 and 1.5\ndropped\n", "error: 3\n", Some(1))
+        );
+    }
+    // More than a stream holds at once, and blocks with a large alignment
+    let more = "use std::print;
+        #[repr(align(256))] struct Wide { x: u8 }
+        fn long(): [u8; 2000] { [97 ** 2000] }
+        pub fn main(): i32 {
+            all := [@alloc(Wide { x: 1 }), @alloc(Wide { x: 2 }), @alloc(Wide { x: 3 })];
+            for x in all.iter() { if (@raw(**x) as usize) % 256 != 0 { return 1; } }
+            text := long();
+            print(str::from_utf8(&text)!);
+            print(\"b\");
+            for i in 0..600 { print(@fmt(\"{i % 10}\")); }
+            0
+        }";
+    if let Some(ran) = run(more, "") {
+        assert_eq!((ran.status, ran.out.len()), (Some(0), 2601), "{}", ran.err);
+    }
+}

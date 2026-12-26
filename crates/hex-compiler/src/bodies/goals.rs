@@ -37,8 +37,8 @@ pub struct Goal {
 
 #[derive(Clone, Copy)]
 pub enum GoalKind {
-    /// `ty` implements the trait. Nothing is fixed in `trait_ref`.
-    Trait { ty: TyId, trait_ref: TraitRef },
+    /// `ty` implements the trait `def` with these arguments.
+    Trait { ty: TyId, def: DefId, args: List<Arg> },
     /// `to` is the associated type `item` of `of`.
     Project {
         of: TyId,
@@ -57,6 +57,8 @@ const DEEPEST: u32 = 128;
 enum Step {
     Done,
     Waiting,
+    /// It holds unless a closure's captures tell otherwise, once they are known.
+    Guessed,
 }
 
 impl Goal {
@@ -94,6 +96,9 @@ impl Checker<'_> {
                         Some(var) => self.parked.entry(var).or_default().push(goal),
                         None => waiting.push(goal),
                     },
+                    // What a probe finds is forgotten again.
+                    Step::Guessed if self.probing => waiting.push(goal),
+                    Step::Guessed => self.guessed.push(goal),
                 }
             }
             // What was found may decide a goal that waited, and the new ones
@@ -150,8 +155,9 @@ impl Checker<'_> {
         self.goals = before;
     }
 
-    /// Tries every goal again, whether or not more is known of its types.
+    /// Tries every goal again, now that the captures of the closures are known.
     pub fn select_again(&mut self) {
+        self.goals.append(&mut self.guessed);
         for goal in &mut self.goals {
             goal.tried = None;
         }
@@ -171,14 +177,13 @@ impl Checker<'_> {
                 goal.waited = true;
                 Step::Waiting
             }
-            GoalKind::Trait { ty, trait_ref } => {
-                let key = (self.resolve(ty), self.resolve_args(trait_ref.args));
-                let trait_ref = TraitRef { args: key.1, ..trait_ref };
-                goal.kind = GoalKind::Trait { ty: key.0, trait_ref };
+            GoalKind::Trait { ty, def, args } => {
+                let key = (self.resolve(ty), self.resolve_args(args));
+                goal.kind = GoalKind::Trait { ty: key.0, def, args: key.1 };
                 if goal.tried.replace(key) == Some(key) {
                     return Step::Waiting;
                 }
-                self.trait_goal(goal, key.0, trait_ref)
+                self.trait_goal(goal, key.0, def, key.1)
             }
             GoalKind::Project { of, trait_args, item, args, to } => {
                 let key = (self.resolve(of), self.resolve_args(trait_args));
@@ -215,32 +220,40 @@ impl Checker<'_> {
     }
 
     fn holds_error(&self, ty: TyId, args: List<Arg>) -> bool {
-        let types = &self.db.types;
-        types.has_error(Arg::Ty(ty)) || types.list(args).iter().any(|&arg| types.has_error(arg))
+        self.error_in(ty, args).is_some()
     }
 
-    fn trait_goal(&mut self, goal: &mut Goal, ty: TyId, trait_ref: TraitRef) -> Step {
-        if self.holds_error(ty, trait_ref.args) {
+    /// The proof of an error that `ty` or `args` holds.
+    fn error_in(&self, ty: TyId, args: List<Arg>) -> Option<Reported> {
+        let types = &self.db.types;
+        let mut args = types.list(args).iter();
+        types.error_in(ty).or_else(|| {
+            args.find_map(|&arg| match arg {
+                Arg::Ty(ty) => types.error_in(ty),
+                _ => None,
+            })
+        })
+    }
+
+    fn trait_goal(&mut self, goal: &mut Goal, ty: TyId, def: DefId, args: List<Arg>) -> Step {
+        if self.holds_error(ty, args) {
             return Step::Done;
         }
         self.db.solver.guessed = false;
-        match traits::solve(self.db, self.env, trait_ref.def, trait_ref.args, ty) {
+        match traits::solve(self.db, self.env, def, args, ty) {
             Answer::Yes(found) => {
                 let guessed = self.db.solver.guessed;
-                if !self.unify_args(trait_ref.args, found.args)
-                    || (trait_ref.notrap && !traits::calls_notrap(self.db, self.env, trait_ref, found, ty))
-                {
-                    self.not_implemented(goal, ty, trait_ref);
+                if !self.unify_args(args, found.args) {
+                    self.not_implemented(goal, ty, def, args);
                     return Step::Done;
                 }
-                // A closure's captures may yet tell otherwise.
-                if guessed { Step::Waiting } else { Step::Done }
+                if guessed { Step::Guessed } else { Step::Done }
             }
             Answer::No => {
-                self.not_implemented(goal, ty, trait_ref);
+                self.not_implemented(goal, ty, def, args);
                 Step::Done
             }
-            Answer::Unknown => match self.only_impl(ty, trait_ref.def, trait_ref.args) {
+            Answer::Unknown => match self.only_impl(ty, def, args) {
                 Fits::One(Some((impl_def, impl_args))) => {
                     let subst = Subst::of(impl_def, impl_args);
                     self.require(impl_def, impl_args, &subst, goal.span);
@@ -248,7 +261,7 @@ impl Checker<'_> {
                 }
                 Fits::One(None) => Step::Done,
                 Fits::None => {
-                    self.not_implemented(goal, ty, trait_ref);
+                    self.not_implemented(goal, ty, def, args);
                     Step::Done
                 }
                 Fits::Many => Step::Waiting,
@@ -265,11 +278,9 @@ impl Checker<'_> {
         args: List<Arg>,
         to: TyId,
     ) -> Step {
-        if self.holds_error(of, trait_args) {
-            if let Some(reported) = self.reported() {
-                let error = self.db.types.error(reported);
-                self.unify(to, error);
-            }
+        if let Some(reported) = self.error_in(of, trait_args) {
+            let error = self.db.types.error(reported);
+            self.unify(to, error);
             return Step::Done;
         }
         let Some(trait_def) = self.db.def(item).parent else { return Step::Done };
@@ -278,13 +289,7 @@ impl Checker<'_> {
         if found.is_none() {
             match traits::solve(self.db, self.env, trait_def, trait_args, of) {
                 Answer::No => {
-                    let trait_ref = TraitRef {
-                        def: trait_def,
-                        args: trait_args,
-                        fixed: List::EMPTY,
-                        notrap: false,
-                    };
-                    self.not_implemented(goal, of, trait_ref);
+                    self.not_implemented(goal, of, trait_def, trait_args);
                     if let Some(reported) = self.reported() {
                         let error = self.db.types.error(reported);
                         self.unify(to, error);
@@ -328,9 +333,9 @@ impl Checker<'_> {
             .or_else(|| Reported::earlier(&self.parsed.diagnostics))
     }
 
-    fn not_implemented(&mut self, goal: &mut Goal, ty: TyId, trait_ref: TraitRef) {
+    fn not_implemented(&mut self, goal: &mut Goal, ty: TyId, def: DefId, args: List<Arg>) {
         let ty = self.db.show(ty);
-        let bound = self.db.show_trait(trait_ref);
+        let bound = self.db.show_trait(TraitRef::new(def, args));
         let kind = goal.cause.take().unwrap_or(BodyErrorKind::NotImplemented { ty, bound });
         self.error(goal.span, kind);
     }
@@ -338,7 +343,7 @@ impl Checker<'_> {
     /// Reports a goal that nothing decides.
     pub fn stuck(&mut self, goal: &Goal) {
         let (ty, def, args) = match goal.kind {
-            GoalKind::Trait { ty, trait_ref } => (ty, trait_ref.def, trait_ref.args),
+            GoalKind::Trait { ty, def, args } => (ty, def, args),
             GoalKind::Project { of, trait_args, item, .. } => match self.db.def(item).parent {
                 Some(parent) => (of, parent, trait_args),
                 None => return,
@@ -359,9 +364,7 @@ impl Checker<'_> {
             }
             BodyErrorKind::CannotInfer
         } else {
-            let bound = self
-                .db
-                .show_trait(TraitRef { def, args, fixed: List::EMPTY, notrap: false });
+            let bound = self.db.show_trait(TraitRef::new(def, args));
             BodyErrorKind::AmbiguousImpl { ty: self.db.show(ty), bound }
         };
         self.error(goal.span, kind);
@@ -370,10 +373,6 @@ impl Checker<'_> {
     /// The one impl of `def` that can be for `ty` with arguments that can be
     /// `args`, which are then made one with the impl's.
     fn only_impl(&mut self, ty: TyId, def: DefId, args: List<Arg>) -> Fits {
-        // Its own implementations are for any type, beside any impl.
-        if self.db.core_name(def) == Some("From") {
-            return Fits::Many;
-        }
         let declared = match self.db.types.kind(ty) {
             TyKind::Any { traits, .. } => Some(traits),
             _ => traits::bounds_of(self.db, self.env, ty).map(|bounds| bounds.traits),
@@ -382,6 +381,7 @@ impl Checker<'_> {
             let bounds = traits::elaborate(self.db, self.env, traits, ty);
             let mut fitting: Vec<List<Arg>> = Vec::new();
             for bound in bounds.into_iter().filter(|bound| bound.def == def) {
+                let bound = self.db.types.called(bound);
                 let fits = !fitting.contains(&bound.args) && self.probe(|this| this.unify_args(args, bound.args));
                 if fits {
                     fitting.push(bound.args);
@@ -483,7 +483,7 @@ impl Checker<'_> {
         for index in 0..bounds.traits.len() {
             let trait_ref = self.db.types.trait_ref(self.db.types.at(bounds.traits, index));
             let args = self.put_args(subst, trait_ref.args);
-            self.implements(ty, TraitRef { args, fixed: List::EMPTY, ..trait_ref }, span);
+            self.implements(ty, trait_ref.def, args, span);
             for index in 0..trait_ref.fixed.len() {
                 let (item, arg) = self.db.types.at(trait_ref.fixed, index);
                 if let Arg::Ty(fixed) = arg {
@@ -499,21 +499,11 @@ impl Checker<'_> {
                 }
             }
         }
-        if !bounds.linear
-            && let Some(def) = self.db.core_def("Discard")
-        {
-            let trait_ref = TraitRef {
-                def,
-                args: List::EMPTY,
-                fixed: List::EMPTY,
-                notrap: false,
-            };
-            self.implements(ty, trait_ref, span);
-        }
     }
 
-    pub fn implements(&mut self, ty: TyId, trait_ref: TraitRef, span: Span) {
-        self.goal(GoalKind::Trait { ty, trait_ref }, span);
+    /// `ty` must implement `def` with these arguments.
+    pub fn implements(&mut self, ty: TyId, def: DefId, args: List<Arg>, span: Span) {
+        self.goal(GoalKind::Trait { ty, def, args }, span);
     }
 
     pub fn goal(&mut self, kind: GoalKind, span: Span) {

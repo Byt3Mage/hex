@@ -1,5 +1,5 @@
-//! What a name after a type or a value finds (spec 6.1.2, 9.8.2), and the
-//! places on the way to it.
+//! What a name after a type or a value finds (spec 6.1.2, 9.8.2), and what a
+//! path names.
 
 use hex_syntax::{
     ast::{ExprId, ExprKind, Ident},
@@ -9,7 +9,8 @@ use hex_syntax::{
 };
 
 use super::{
-    BodyErrorKind, Checker,
+    BodyErrorKind, Checker, Unsafe,
+    places::{Part, Shape},
     tree::{FnRef, Kind, Node},
 };
 use crate::{
@@ -20,13 +21,10 @@ use crate::{
         items::{ConstKind, ParamKind},
         subst::Subst,
         traits::{self, Answer},
-        ty::{Arg, Field, GenericId, TraitRef, TyId, TyKind, VarClass},
+        ty::{Arg, Field, GenericId, TyId, TyKind},
         values,
     },
 };
-
-/// How many times lookup goes on through `Deref`.
-pub const DEREFS: usize = 16;
 
 /// A function or constant that a name after a type finds.
 #[derive(Clone, Copy)]
@@ -53,140 +51,11 @@ pub struct Callee {
     pub outer: List<Arg>,
     /// The type that implements the trait it is in.
     pub self_ty: Option<TyId>,
+    /// The type before the `::`, when it is written with origins.
+    pub written: Option<TyId>,
 }
 
 impl Checker<'_> {
-    // ---------------------------------------------------------------------
-    // Places
-
-    /// The outside of `ty`, which must be known where it is used, at `span`.
-    pub fn known(&mut self, ty: TyId, span: Span) -> TyId {
-        if !matches!(self.kind(ty), TyKind::Var { .. }) {
-            return self.shallow(ty);
-        }
-        self.select();
-        let known = self.shallow(ty);
-        if matches!(self.db.types.kind(known), TyKind::Var { class: VarClass::Any, .. }) {
-            // An error reported already may be why it is not known.
-            let error = match self.reported() {
-                Some(reported) => self.db.types.error(reported),
-                None => self.error_ty(span, BodyErrorKind::TypeNeeded),
-            };
-            self.unify(known, error);
-            return error;
-        }
-        known
-    }
-
-    /// The place behind the reference or raw pointer `node`.
-    pub fn deref_of(&mut self, node: Node) -> Node {
-        let ty = match self.kind_of(node) {
-            TyKind::Ref { to, .. } | TyKind::Raw { to, .. } => to,
-            _ => self.body[node].ty,
-        };
-        let span = self.body[node].span;
-        self.node(Kind::Deref(node), ty, span)
-    }
-
-    /// A reference to `place`. The one to a place behind a `&` is that `&`.
-    pub fn borrow(&mut self, mutable: bool, place: Node) -> Node {
-        if let Kind::Deref(node) = self.body[place].kind
-            && !mutable
-            && matches!(self.kind_of(node), TyKind::Ref { mutable: false, .. })
-        {
-            return node;
-        }
-        let ty = self.reference(mutable, self.body[place].ty);
-        let span = self.body[place].span;
-        self.node(Kind::Borrow { mutable, place }, ty, span)
-    }
-
-    /// The place reached from `node` through every reference, whose type is
-    /// known.
-    pub fn peel(&mut self, node: Node, span: Span) -> Node {
-        let mut node = node;
-        loop {
-            self.known(self.body[node].ty, span);
-            match self.kind_of(node) {
-                TyKind::Ref { .. } => node = self.deref_of(node),
-                _ => return node,
-            }
-        }
-    }
-
-    /// The place behind `place` through its type's `Deref`, or `None` when it
-    /// has none.
-    pub fn deref_target(&mut self, place: Node) -> Option<Node> {
-        let ty = self.shallow(self.body[place].ty);
-        if matches!(self.db.types.kind(ty), TyKind::Error(_) | TyKind::Var { .. }) {
-            return None;
-        }
-        let deref = self.db.core_def("Deref")?;
-        if !self.may_implement(ty, deref) {
-            return None;
-        }
-        let span = self.body[place].span;
-        let callee = self.trait_method(deref, "deref", ty, List::EMPTY).ok()?;
-        let trait_ref = TraitRef {
-            def: deref,
-            args: List::EMPTY,
-            fixed: List::EMPTY,
-            notrap: false,
-        };
-        self.implements(ty, trait_ref, span);
-        let target = self.assoc(ty, deref, List::EMPTY, "Target");
-        self.select();
-        let receiver = self.reference(false, ty);
-        let receiver = self.node(Kind::Borrow { mutable: false, place }, receiver, span);
-        let ty = self.reference(false, target);
-        let call = self.node(Kind::Call { callee, args: vec![receiver] }, ty, span);
-        self.overloaded.insert(call);
-        Some(self.deref_of(call))
-    }
-
-    /// Makes each overloaded dereference and index on the way to `place` give
-    /// a `&mut`, since the place is changed or borrowed `&mut` (spec 9.7.5).
-    pub fn make_mutable(&mut self, place: Node, span: Span) {
-        let mut place = place;
-        loop {
-            match self.body[place].kind {
-                Kind::Field { base, .. } | Kind::Index { base, .. } | Kind::Slice { base, .. } => place = base,
-                Kind::OptValue(base) | Kind::Unwrap(base) => place = self.body.optional_place(base),
-                Kind::Deref(node) if self.overloaded.remove(&node) => {
-                    let Kind::Call { callee, ref args } = self.body[node].kind else { return };
-                    let receiver = args[0];
-                    let ty = match self.db.types.at(callee.args, 0) {
-                        Arg::Ty(ty) => ty,
-                        _ => return,
-                    };
-                    let rest = self.db.types.list(callee.args)[1..].to_vec();
-                    let rest = self.db.types.list_of(&rest);
-                    let of = self.db.def(callee.def).parent;
-                    let is_deref = of.is_some_and(|of| self.db.core_name(of) == Some("Deref"));
-                    let (name, method) = match is_deref {
-                        true => ("DerefMut", "deref_mut"),
-                        false => ("IndexMut", "index_mut"),
-                    };
-                    let Ok(def) = self.core_trait(name) else { return };
-                    let Ok(callee) = self.trait_method(def, method, ty, rest) else { return };
-                    let trait_ref = TraitRef { def, args: rest, fixed: List::EMPTY, notrap: false };
-                    self.implements(ty, trait_ref, span);
-                    if let Kind::Call { callee: own, .. } = &mut self.body[node].kind {
-                        *own = callee;
-                    }
-                    self.body[node].ty = self.reference(true, self.body[place].ty);
-                    let Kind::Borrow { place: base, .. } = self.body[receiver].kind else { return };
-                    self.body[receiver].kind = Kind::Borrow { mutable: true, place: base };
-                    self.body[receiver].ty = self.reference(true, self.body[base].ty);
-                    self.after.changed.push((base, false));
-                    place = base;
-                }
-                Kind::Deref(node) if matches!(self.kind_of(node), TyKind::Ref { mutable: true, .. }) => place = node,
-                _ => return,
-            }
-        }
-    }
-
     // ---------------------------------------------------------------------
     // Lookup
 
@@ -267,12 +136,22 @@ impl Checker<'_> {
     /// in.
     pub fn callee_of(&mut self, found: Found, ty: TyId) -> Callee {
         match found {
-            Found::Inherent { args, member } => Callee { def: member, outer: args, self_ty: None },
+            Found::Inherent { args, member } => Callee {
+                def: member,
+                outer: args,
+                self_ty: None,
+                written: None,
+            },
             Found::Trait { args, member, .. } => {
                 let mut outer = vec![Arg::Ty(ty)];
                 outer.extend_from_slice(self.db.types.list(args));
                 let outer = self.db.types.list_of(&outer);
-                Callee { def: member, outer, self_ty: Some(ty) }
+                Callee {
+                    def: member,
+                    outer,
+                    self_ty: Some(ty),
+                    written: None,
+                }
             }
         }
     }
@@ -287,14 +166,14 @@ impl Checker<'_> {
             Some(&Res::Def(def)) => def,
             _ => {
                 let ty = self.lower(|lower| lower.ty(expr));
-                return self.db.types.erase(ty);
+                return self.unwritten(ty);
             }
         };
         let kind = self.db.def(def).kind;
         let is_type = matches!(kind, DefKind::Struct | DefKind::Union);
         if self.db.param_shapes(def).is_empty() {
             let ty = self.lower(|lower| lower.ty(expr));
-            return self.db.types.erase(ty);
+            return self.unwritten(ty);
         }
         let args = self.fresh_args(def);
         if is_type {
@@ -308,6 +187,13 @@ impl Checker<'_> {
             return self.put(&Subst::of(def, args), value);
         }
         let ty = self.lower(|lower| lower.ty(expr));
+        self.unwritten(ty)
+    }
+
+    /// `ty` without the origins that are written in it, which are kept for the
+    /// path that it starts.
+    fn unwritten(&mut self, ty: TyId) -> TyId {
+        self.written = self.db.types.has_origins(Arg::Ty(ty)).then_some(ty);
         self.db.types.erase(ty)
     }
 
@@ -342,16 +228,29 @@ impl Checker<'_> {
             }
             Res::SelfType(_) | Res::Builtin(_) => self.not_a_value(expr),
             Res::Def(def) if kind == DefKind::Fn => {
-                return Item::Fn(Callee { def, outer: List::EMPTY, self_ty: None });
+                return Item::Fn(Callee {
+                    def,
+                    outer: List::EMPTY,
+                    self_ty: None,
+                    written: None,
+                });
             }
             Res::Def(def) => match kind {
+                DefKind::Static if self.db.has_attr(def, "thread_local") => {
+                    let name = self.source(span);
+                    self.fail(span, BodyErrorKind::ThreadLocal { name })
+                }
                 DefKind::Static => {
                     let ty = match self.db.const_item(def).kind {
                         ConstKind::Value { ty, .. } => self.db.types.erase(ty),
                         ConstKind::Failed(reported) => self.db.types.error(reported),
                         _ => return Item::Value(self.not_a_value(expr)),
                     };
-                    self.node(Kind::Static(def), ty, span)
+                    let node = self.node(Kind::Static(def), ty, span);
+                    if self.is_foreign(def) && !self.in_unsafe {
+                        self.after.unsafe_places.push((node, Unsafe::ForeignStatic));
+                    }
+                    node
                 }
                 DefKind::Const if self.db.param_shapes(def).is_empty() => {
                     self.constant_use(FnRef { def, args: List::EMPTY }, span)
@@ -360,6 +259,12 @@ impl Checker<'_> {
             },
         };
         Item::Value(node)
+    }
+
+    /// Whether an `extern` block declares `def`.
+    pub fn is_foreign(&self, def: DefId) -> bool {
+        let parent = self.db.def(def).parent;
+        parent.is_some_and(|parent| self.db.def(parent).kind == DefKind::Foreign)
     }
 
     /// Reports that `expr`, which names a type, a trait, or a module, is used
@@ -442,7 +347,9 @@ impl Checker<'_> {
             };
             return Item::Value(failed);
         }
+        self.written = None;
         let ty = self.open_ty(base);
+        let written = self.written.take();
         let ty = self.known(ty, self.span(base));
         if self.is_error(ty) {
             return Item::Value(self.node(Kind::Error, ty, span));
@@ -457,9 +364,12 @@ impl Checker<'_> {
         }
         self.hidden = false;
         match self.find(ty, name.name, false, span) {
-            Ok(Some(Found::Trait { def, args, .. })) => self.trait_item_path(def, args, ty, name, span),
+            Ok(Some(Found::Trait { def, args, .. })) => match self.trait_item_path(def, args, ty, name, span) {
+                Item::Fn(callee) => Item::Fn(Callee { written, ..callee }),
+                other => other,
+            },
             Ok(Some(found @ Found::Inherent { args, member })) => match self.db.def(member).kind {
-                DefKind::Fn => Item::Fn(self.callee_of(found, ty)),
+                DefKind::Fn => Item::Fn(Callee { written, ..self.callee_of(found, ty) }),
                 _ => Item::Value(self.constant_use(FnRef { def: member, args }, span)),
             },
             Ok(None) if let Some(variant) = variant => Item::Value(self.variant_value(ty, variant, name, span)),
@@ -500,8 +410,7 @@ impl Checker<'_> {
         if self.db.def(member).kind == DefKind::Fn {
             return Item::Fn(callee);
         }
-        let trait_ref = TraitRef { def, args, fixed: List::EMPTY, notrap: false };
-        self.implements(self_ty, trait_ref, span);
+        self.implements(self_ty, def, args, span);
         Item::Value(self.constant_use(FnRef { def: member, args: callee.outer }, span))
     }
 
@@ -521,9 +430,10 @@ impl Checker<'_> {
 
     /// The variant `name` of the tagged union `ty`, with its index.
     pub fn variant(&mut self, ty: TyId, name: Symbol) -> Option<(u32, Part)> {
-        let parts = self.parts(ty).filter(|parts| parts.shape == Shape::Union)?;
-        let index = parts.fields.iter().position(|part| part.name == Field::Named(name))?;
-        Some((index as u32, parts.fields[index]))
+        match self.part(ty, Field::Named(name))? {
+            (Shape::Union, index, part) => Some((index, part)),
+            _ => None,
+        }
     }
 
     /// Reports the variant `name` of `ty` when it is not visible here.
@@ -569,116 +479,8 @@ impl Checker<'_> {
         None
     }
 
-    // ---------------------------------------------------------------------
-    // Fields
-
-    /// The field `name` of what `base` is, or is a reference to.
-    pub fn field(&mut self, base: Node, name: Field, at: Span, span: Span) -> Node {
-        let base_span = self.body[base].span;
-        let base = self.peel(base, base_span);
-        let ty = self.shallow(self.body[base].ty);
-        if self.is_error(ty) {
-            return self.node(Kind::Error, ty, span);
-        }
-        let Some(parts) = self.parts(ty) else {
-            let kind = BodyErrorKind::NoField { ty: self.show(ty), name: self.db.show_field(name) };
-            return self.fail(at, kind);
-        };
-        let found = parts.fields.iter().position(|part| part.name == name);
-        let Some(index) = found.filter(|&index| parts.fields[index].shown) else {
-            let kind = BodyErrorKind::NoField { ty: self.show(ty), name: self.db.show_field(name) };
-            return self.fail(at, kind);
-        };
-        let part = parts.fields[index];
-        if !part.visible {
-            let (ty, name) = (self.show(ty), self.db.show_field(name));
-            let kind = match parts.shape {
-                Shape::Union => BodyErrorKind::PrivateVariant { ty, name },
-                _ => BodyErrorKind::PrivateField { ty, name },
-            };
-            return self.fail(at, kind);
-        }
-        let index = index as u32;
-        match parts.shape {
-            Shape::Union => {
-                let ty = self.intern(TyKind::Optional(part.ty));
-                self.node(Kind::Payload { base, variant: index }, ty, span)
-            }
-            Shape::Raw => {
-                let node = self.node(Kind::Field { base, index }, part.ty, span);
-                if !self.in_unsafe {
-                    self.after.raw_reads.push(node);
-                }
-                node
-            }
-            Shape::Struct | Shape::Packed => self.node(Kind::Field { base, index }, part.ty, span),
-        }
-    }
-
-    /// The fields or variants of `ty`, as they are seen in this body. `None`
-    /// for a type that has none.
-    pub fn parts(&mut self, ty: TyId) -> Option<Parts> {
-        match self.kind(ty) {
-            TyKind::Named { def, args } => {
-                let shape = self.db.def(def).kind;
-                let declared = self.db.fields(def);
-                let shape = match shape {
-                    DefKind::Struct if declared.backing.is_some() => Shape::Packed,
-                    DefKind::Struct => Shape::Struct,
-                    DefKind::Union if declared.raw => Shape::Raw,
-                    DefKind::Union => Shape::Union,
-                    _ => return None,
-                };
-                let subst = Subst::of(def, args);
-                let mut fields = Vec::with_capacity(declared.fields.len());
-                for field in &declared.fields {
-                    fields.push(Part {
-                        name: field.name,
-                        ty: self.put(&subst, field.ty),
-                        visible: self.db.visible(field.vis, self.module),
-                        shown: true,
-                    });
-                }
-                Some(Parts { shape, fields })
-            }
-            TyKind::Record { union, fields } => {
-                let fields = self.db.types.list(fields).to_vec();
-                let part = |(name, ty)| Part { name, ty, visible: true, shown: true };
-                Some(Parts {
-                    shape: if union { Shape::Union } else { Shape::Struct },
-                    fields: fields.into_iter().map(part).collect(),
-                })
-            }
-            TyKind::View { of, fields } => {
-                let mut parts = self.parts(of)?;
-                let paths = self.db.types.list(fields).to_vec();
-                for part in &mut parts.fields {
-                    let below: Vec<List<Field>> = paths
-                        .iter()
-                        .copied()
-                        .filter(|&path| self.db.types.list(path).first() == Some(&part.name))
-                        .collect();
-                    part.shown = !below.is_empty();
-                    // A field of which only some parts are listed is seen as a
-                    // view too.
-                    if part.shown && below.iter().all(|path| path.len() > 1) {
-                        let mut rest = Vec::new();
-                        for path in below {
-                            let names = self.db.types.list(path)[1..].to_vec();
-                            rest.push(self.db.types.list_of(&names));
-                        }
-                        let fields = self.db.types.list_of(&rest);
-                        part.ty = self.intern(TyKind::View { of: part.ty, fields });
-                    }
-                }
-                Some(parts)
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether the free function `def` takes a receiver of the type `ty`, or a
-    /// reference to one, as its first parameter.
+    /// Whether the free function `def` takes a value of the type `ty`, or a
+    /// reference to one, first. An error may suggest it then (spec 9.8.2).
     pub fn accepts(&mut self, def: DefId, ty: TyId) -> bool {
         let generics = self.db.generics(def);
         // The first parameter is one passed at run time.
@@ -693,13 +495,12 @@ impl Checker<'_> {
             let first = this.put(&subst, first);
             let first = this.behind_refs(first);
             let fits = match (this.kind(first), this.kind(ty)) {
-                // A trait object or a view takes any type that becomes one.
+                // A trait object takes any type that becomes one.
                 (TyKind::Any { traits, .. }, TyKind::Any { .. }) => traits.is_empty() || this.unify(first, ty),
                 (TyKind::Any { traits, .. }, _) => (0..traits.len()).all(|index| {
                     let trait_ref = this.db.types.trait_ref(this.db.types.at(traits, index));
                     traits::solve(this.db, this.env, trait_ref.def, trait_ref.args, ty) != Answer::No
                 }),
-                (TyKind::View { of, .. }, _) => this.unify(of, ty),
                 _ => this.unify(first, ty),
             };
             fits && generics.params.iter().enumerate().all(|(index, param)| {
@@ -712,37 +513,4 @@ impl Checker<'_> {
             })
         })
     }
-
-    /// The type behind every reference of `ty`.
-    pub fn behind_refs(&self, ty: TyId) -> TyId {
-        let mut ty = self.shallow(ty);
-        while let TyKind::Ref { to, .. } = self.db.types.kind(ty) {
-            ty = self.shallow(to);
-        }
-        ty
-    }
-}
-
-/// What holds fields or variants.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Shape {
-    Struct,
-    /// A packed struct, whose fields are not places of their own.
-    Packed,
-    Union,
-    Raw,
-}
-
-pub struct Parts {
-    pub shape: Shape,
-    pub fields: Vec<Part>,
-}
-
-#[derive(Clone, Copy)]
-pub struct Part {
-    pub name: Field,
-    pub ty: TyId,
-    pub visible: bool,
-    /// Whether the view it is seen through lists it.
-    pub shown: bool,
 }

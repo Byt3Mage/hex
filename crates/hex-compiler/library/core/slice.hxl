@@ -1,0 +1,73 @@
+// Slices, and arrays, which stand for the slice of all their elements.
+
+use package::{mem, ptr, trap};
+
+impl<T> [T] {
+    #[intrinsic(len)] pub fn len(s: &[T]): usize;
+
+    /// Where the first element is, or would be.
+    pub fn as_ptr(s: &[T]): *T { (s as *[T]) as *T }
+    pub fn as_mut_ptr(s: &mut [T]): *mut T { (s as *mut [T]) as *mut T }
+
+    /// `&s[i]` without the check: the caller promises that `i` is in range.
+    pub unsafe fn get_unchecked(s: &[T], i: usize): &T { unsafe { &*ptr::offset(s.as_ptr(), i as isize) } }
+    pub unsafe fn get_unchecked_mut(s: &mut [T], i: usize): &mut T {
+        unsafe { &mut *ptr::offset_mut(s.as_mut_ptr(), i as isize) }
+    }
+
+    pub fn iter(s: &[T]): SliceIter(T, 's) { .{ rest: s } }
+    pub fn iter_mut(s: &mut [T]): SliceIterMut(T, 's) { .{ rest: s } }
+}
+
+impl<T: type(Copy)> [T] {
+    /// Copies the elements of `src`, which must have the same length.
+    pub fn copy_from(dst: &mut [T], src: &[T]) {
+        if dst.len() != src.len() { trap::out_of_bounds(); }
+        // Nothing else refers to what is behind a `&mut`.
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), src.len()); }
+    }
+
+    /// Copies the elements of `s[from]` to where the index `to` is. The two may
+    /// overlap.
+    pub fn copy_within(s: &mut [T], from: Range(usize), to: usize) {
+        count := s[from.start..from.end].len();
+        if (to > s.len()) or (count > (s.len() - to)) { trap::out_of_bounds(); }
+        first := s.as_mut_ptr();
+        // Both ranges were in bounds.
+        unsafe { ptr::copy(ptr::offset(first, from.start as isize), ptr::offset_mut(first, to as isize), count); }
+    }
+}
+
+impl<T, N: usize> Deref for [T; N] {
+    const Target: type = [T];
+    fn deref(x: &Self): &[T] { x }
+}
+
+impl<T, N: usize> DerefMut for [T; N] {
+    fn deref_mut(x: &mut Self): &mut [T] { x }
+}
+
+impl<T, N: usize> [T; N] {
+    /// The elements, moved out in order.
+    pub fn into_iter(a: Self): ArrayIter(T, N) { ArrayIter::new(a) }
+}
+
+/// An array of what `make` gives for each index, in order.
+fn build<T, N: usize, F: type(mut fn(usize): T)>(make: F): [T; N] {
+    mut make := make;
+    mut out: mem::Uninit([T; N]) = mem::Uninit::new();
+    first := out.as_mut_ptr() as *mut T;
+    for i in 0..N {
+        unsafe { ptr::write(ptr::offset_mut(first, i as isize), make(i)); }
+    }
+    // Every element was written.
+    unsafe { out.assume_init() }
+}
+
+impl<T: type(Default), N: usize> Default for [T; N] {
+    fn default(): Self { build(|_| T::default()) }
+}
+
+impl<T: type(Clone), N: usize> Clone for [T; N] {
+    fn clone(x: &Self): Self { build(|i| T::clone(&x[i])) }
+}

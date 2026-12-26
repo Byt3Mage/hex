@@ -1,0 +1,67 @@
+// What values can do: be copied, moved between threads, dropped, made from
+// nothing, or cloned.
+
+/// Types whose values are copied when used. Any other value moves.
+pub trait Copy {}
+
+/// Types for which every pattern of bits is a value, with no byte that holds
+/// none.
+pub trait Bits {}
+
+/// Types that may be described by `@typeinfo`. Every type has it, and generic
+/// code asks for it to describe a type parameter.
+pub trait Reflect {}
+
+/// Types whose values may move to another thread.
+pub unsafe trait Send {}
+
+/// Types whose values several threads may refer to at once.
+pub unsafe trait Sync {}
+
+/// What runs when a value of the type ends, before each part of it is dropped.
+pub trait Drop {
+    fn drop(x: &mut Self);
+}
+
+/// Types with a value to start from, as `0`, `false`, or an empty list.
+pub trait Default {
+    fn default(): Self;
+}
+
+/// Types whose values can be duplicated. No syntax calls it.
+pub trait Clone is type(Reflect) {
+    fn clone(x: &Self): Self;
+}
+
+/// In a field, makes a type that no other thread may be given.
+pub struct NotSend { none: [*u8; 0] }
+
+impl NotSend {
+    pub fn new(): Self { NotSend { none: [] } }
+}
+
+unsafe impl Sync for NotSend {}
+
+/// In a field, makes a type that no two threads may refer to at once.
+pub struct NotSync { none: package::cell::UnsafeCell(void) }
+
+impl NotSync {
+    pub fn new(): Self { NotSync { none: package::cell::UnsafeCell::new({}) } }
+}
+
+impl Default for f32 { fn default(): Self { 0.0 } }
+impl Default for f64 { fn default(): Self { 0.0 } }
+impl Default for bool { fn default(): Self { false } }
+impl Default for char { fn default(): Self { '\0' } }
+impl Default for void { fn default(): Self {} }
+
+impl Clone for f32 { fn clone(x: &Self): Self { *x } }
+impl Clone for f64 { fn clone(x: &Self): Self { *x } }
+impl Clone for bool { fn clone(x: &Self): Self { *x } }
+impl Clone for char { fn clone(x: &Self): Self { *x } }
+impl Clone for void { fn clone(x: &Self): Self {} }
+impl Clone for never { fn clone(x: &Self): Self { *x } }
+impl<T: type(Reflect)> Clone for &T { fn clone(x: &Self): Self { *x } }
+impl<T: type(Reflect)> Clone for *T { fn clone(x: &Self): Self { *x } }
+impl<T: type(Reflect)> Clone for *mut T { fn clone(x: &Self): Self { *x } }
+impl<T: type(Clone)> Clone for *own T { fn clone(x: &Self): Self { @alloc(T::clone(&**x)) } }

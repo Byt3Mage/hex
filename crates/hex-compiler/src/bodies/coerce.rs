@@ -6,13 +6,15 @@ use hex_syntax::{list::List, span::Span};
 
 use super::{
     BodyErrorKind, Checker, Want,
+    outcomes::Outcome,
+    places::DEREFS,
     tree::{Coercion, Kind, Node},
 };
 use crate::types::{
-    closures,
+    closures, kinds,
     subst::Subst,
     traits,
-    ty::{Bounds, Field, FnMarks, TyId, TyKind, VarClass},
+    ty::{Bounds, Field, TraitRef, TyId, TyKind, VarClass},
 };
 
 /// The type that several values agree on: the branches of an `if`, the
@@ -71,6 +73,13 @@ impl Join {
     }
 }
 
+/// Why a value is not converted.
+enum Refused {
+    /// The error is reported.
+    Reported,
+    Silent,
+}
+
 impl Checker<'_> {
     /// `node` as a value of the type `to`.
     pub fn coerce(&mut self, node: Node, to: TyId) -> Node {
@@ -80,61 +89,88 @@ impl Checker<'_> {
 
     /// `node` as a value of the type `to`, with any error reported at `span`.
     pub fn coerce_at(&mut self, node: Node, to: TyId, span: Span) -> Node {
-        let before = self.body.diagnostics.len();
-        if let Some(node) = self.convert(node, to, span) {
-            return node;
-        }
-        if self.body.diagnostics.len() == before {
-            let (expected, found) = (self.show(to), self.show(self.body[node].ty));
-            self.error(span, BodyErrorKind::Mismatch { expected, found });
+        match self.convert(node, to, span) {
+            Ok(node) => return node,
+            Err(Refused::Reported) => {}
+            Err(Refused::Silent) => {
+                let mut from = self.body[node].ty;
+                // The signature of a function says why it is not the pointer.
+                if let (TyKind::FnDef { def, args }, TyKind::Fn { .. }) = (self.kind(from), self.kind(to)) {
+                    from = closures::declared_pointer(self.db, self.env, def, args);
+                }
+                let (expected, found) = (self.show(to), self.show(from));
+                self.error(span, BodyErrorKind::Mismatch { expected, found });
+            }
         }
         self.node(Kind::Error, to, span)
     }
 
-    /// `node` as a value of the type `to`, or `None` when it cannot be one. An
-    /// error may be reported then.
-    fn convert(&mut self, node: Node, to: TyId, span: Span) -> Option<Node> {
+    /// `node` as a value of the type `to`, when it can be one.
+    fn convert(&mut self, node: Node, to: TyId, span: Span) -> Result<Node, Refused> {
         let from = self.body[node].ty;
         let (source, target) = (self.kind(from), self.kind(to));
         if (source == TyKind::Never) && (target != TyKind::Never) {
-            return Some(self.coerced(Coercion::Never, node, to));
+            return Ok(self.coerced(Coercion::Never, node, to));
         }
         if self.unify(from, to) {
-            return Some(node);
+            return Ok(node);
+        }
+        if let Some(outcome) = self.outcome(to)
+            && self.unify(from, outcome.value)
+        {
+            return Ok(self.coerced(Coercion::Success, node, to));
+        }
+        // A function goes on to the success value (spec 9.6.3).
+        if let Some(outcome) = self.outcome(to)
+            && matches!(source, TyKind::Closure { .. } | TyKind::FnDef { .. })
+            && let TyKind::Fn { .. } = self.kind(outcome.value)
+        {
+            let pointer = self.convert(node, outcome.value, span)?;
+            return Ok(self.coerced(Coercion::Success, pointer, to));
+        }
+        if self.points_alike(from, to) {
+            return Ok(self.coerced(Coercion::Raw, node, to));
         }
         match (source, target) {
-            (_, TyKind::Optional(inner)) if self.unify(from, inner) => Some(self.coerced(Coercion::Wrap, node, to)),
             (TyKind::Ref { mutable, to: from, .. }, TyKind::Ref { mutable: wants, to: into, .. }) => {
-                match mutable || !wants {
-                    true => self.convert_pointee(node, (mutable, from), (wants, into), to, span),
-                    false => None,
+                if wants && !mutable {
+                    return Err(Refused::Silent);
+                }
+                if self.unify(from, into) {
+                    // Only the mutability differs.
+                    let place = self.deref_of(node);
+                    return Ok(self.borrow(wants, place));
+                }
+                match self.convert_pointee(from, into, span) {
+                    Some(how) => Ok(self.coerced(how, node, to)),
+                    None => self.convert_through_deref(node, wants, into).ok_or(Refused::Silent),
                 }
             }
-            (TyKind::Ref { mutable, to: from, .. }, TyKind::Raw { mutable: wants, to: into }) => {
-                let fits = (mutable || !wants) && self.unify(from, into);
-                fits.then(|| self.coerced(Coercion::Raw, node, to))
+            (TyKind::Own(from), TyKind::Own(into)) => {
+                let how = self.convert_pointee(from, into, span).ok_or(Refused::Silent)?;
+                Ok(self.coerced(how, node, to))
             }
-            (TyKind::Closure { id, args }, TyKind::Fn { marks, params, ret }) => {
-                let (own_params, own_ret) = closures::signature(self.db, self.env, id, args);
-                let own = self.intern(TyKind::Fn { marks, params: own_params, ret: own_ret });
-                let wanted = self.intern(TyKind::Fn { marks, params, ret });
-                if !self.unify(own, wanted) {
-                    return None;
+            (TyKind::Closure { id, args }, TyKind::Fn { marks, .. }) => {
+                let (params, ret) = closures::signature(self.db, self.env, id, args);
+                let own = self.intern(TyKind::Fn { marks, params, ret });
+                if !self.unify(own, to) {
+                    return Err(Refused::Silent);
                 }
                 self.after.fn_values.push((id, span));
-                Some(self.coerced(Coercion::Function, node, to))
+                Ok(self.coerced(Coercion::Function, node, to))
             }
-            (TyKind::Fn { marks, params, ret }, TyKind::Fn { marks: wanted, .. }) => {
-                let weaker = FnMarks { notrap: false, ..marks };
-                let own = self.intern(TyKind::Fn { marks: weaker, params, ret });
-                let fits = marks.notrap && !wanted.notrap && self.unify(own, to);
-                fits.then(|| self.coerced(Coercion::Weaken, node, to))
+            (TyKind::FnDef { def, args }, TyKind::Fn { .. }) => {
+                let own = closures::declared_pointer(self.db, self.env, def, args);
+                match self.unify(own, to) {
+                    true => Ok(self.coerced(Coercion::Function, node, to)),
+                    false => Err(Refused::Silent),
+                }
             }
             (TyKind::Record { union: true, fields: from }, TyKind::Record { union: true, fields: into }) => {
-                let widened = self.widens(from, into, to, span)?;
-                widened.then(|| self.coerced(Coercion::Widen, node, to))
+                self.widens(from, into, to, span)?;
+                Ok(self.coerced(Coercion::Widen, node, to))
             }
-            _ => None,
+            _ => Err(Refused::Silent),
         }
     }
 
@@ -143,97 +179,107 @@ impl Checker<'_> {
         self.node(Kind::Coerce { how, value }, to, span)
     }
 
-    /// The reference `node`, whose pointee does not unify with the one that is
-    /// expected, or which is `&mut` where `&` is.
-    fn convert_pointee(
-        &mut self,
-        node: Node,
-        (mutable, from): (bool, TyId),
-        (wants, into): (bool, TyId),
-        to: TyId,
-        span: Span,
-    ) -> Option<Node> {
-        if self.unify(from, into) {
-            // Only the mutability differs.
-            let place = self.deref_of(node);
-            return Some(self.borrow(wants, place));
+    /// Whether the reference or raw pointer `from` becomes the raw pointer `to`
+    /// (spec 9.6.5): one that promises no more, to the same type or to `void`.
+    fn points_alike(&mut self, from: TyId, to: TyId) -> bool {
+        // Whether it may be changed through, may be `.none`, and what it is to.
+        let raw = |this: &Self, ty: TyId| match this.kind(ty) {
+            TyKind::Raw { mutable, to } => Some((mutable, false, to)),
+            _ => match (this.outcome(ty), this.kind(this.success_of(ty))) {
+                (Some(Outcome { error: None, .. }), TyKind::Raw { mutable, to }) => Some((mutable, true, to)),
+                _ => None,
+            },
+        };
+        let Some((wants, may_be_none, into)) = raw(self, to) else { return false };
+        let own = match self.kind(from) {
+            TyKind::Ref { mutable, to, .. } => Some((mutable, false, to)),
+            _ => raw(self, from),
+        };
+        let Some((mutable, is_none, from)) = own else { return false };
+        if (wants && !mutable) || (is_none && !may_be_none) {
+            return false;
         }
-        let (source, target) = (self.kind(from), self.kind(into));
-        match (source, target) {
-            (TyKind::Array(elem, _), TyKind::Slice(wanted)) if self.unify(elem, wanted) => {
-                return Some(self.coerced(Coercion::Slice, node, to));
-            }
-            (TyKind::Any { traits: own, .. }, TyKind::Any { traits, .. }) => {
-                let own = traits::elaborate(self.db, self.env, own, from);
-                for index in 0..traits.len() {
-                    let wanted = self.db.types.trait_ref(self.db.types.at(traits, index));
-                    let has = own.iter().any(|bound| {
-                        let fits = (bound.def == wanted.def) && (bound.notrap || !wanted.notrap);
-                        fits && self.unify_args(bound.args, wanted.args) && {
-                            let fixed: Vec<_> = self.db.types.list(wanted.fixed).to_vec();
-                            let given: Vec<_> = self.db.types.list(bound.fixed).to_vec();
-                            fixed.iter().all(|&(item, arg)| {
-                                let same = given.iter().find(|&&(other, _)| other == item);
-                                same.is_some_and(|&(_, own)| {
-                                    let (own, arg) = (self.db.types.list_of(&[own]), self.db.types.list_of(&[arg]));
-                                    self.unify_args(own, arg)
-                                })
-                            })
-                        }
-                    });
-                    if !has {
-                        return None;
-                    }
-                }
-                return Some(self.coerced(Coercion::Upcast, node, to));
-            }
-            (TyKind::Str | TyKind::Slice(_) | TyKind::View { .. } | TyKind::Var { class: VarClass::Any, .. }, _) => {}
-            (_, TyKind::Any { traits, .. }) => {
-                let from = self.settle_number(from);
-                let bounds = Bounds { traits, linear: true, outlives: List::EMPTY };
-                self.bounds(from, bounds, &Subst::default(), span);
-                return Some(self.coerced(Coercion::Object, node, to));
-            }
-            _ => {}
-        }
-        if let TyKind::View { of, fields } = target {
-            let shown = match source {
-                TyKind::View { of: own, fields: given } if self.unify(own, of) => Some(given),
-                _ if self.unify(from, of) => None,
-                _ => return None,
-            };
-            let covered = |path: List<Field>| match shown {
-                None => true,
-                Some(given) => {
-                    let path = self.db.types.list(path);
-                    let mut given = self.db.types.list(given).iter();
-                    given.any(|&own| path.starts_with(self.db.types.list(own)))
-                }
-            };
-            let all = self.db.types.list(fields).iter().all(|&path| covered(path));
-            return all.then(|| self.coerced(Coercion::View, node, to));
-        }
-        self.select();
-        let place = self.deref_of(node);
-        let place = self.deref_target(place)?;
-        if !self.unify(self.body[place].ty, into) {
-            return None;
-        }
-        if wants {
-            self.make_mutable(place, span);
-        }
-        debug_assert!(mutable || !wants);
-        Some(self.borrow(wants, place))
+        let from = self.shallow(from);
+        let is_thin = !kinds::is_unsized(self.db, from) || kinds::is_foreign(self.db, from);
+        self.unify(from, into) || (is_thin && (self.kind(into) == TyKind::Void))
     }
 
-    /// Whether the anonymous union `from` widens to `into` (spec 9.6.9). `None`
-    /// when a variant has another payload, which is reported.
-    fn widens(&mut self, from: List<(Field, TyId)>, into: List<(Field, TyId)>, to: TyId, span: Span) -> Option<bool> {
+    /// How what a reference or a `*own` points at becomes another type (spec
+    /// 9.6.6). `None` when it does not.
+    fn convert_pointee(&mut self, from: TyId, into: TyId, span: Span) -> Option<Coercion> {
+        match (self.kind(from), self.kind(into)) {
+            (TyKind::Array(elem, _), TyKind::Slice(wanted)) => self.unify(elem, wanted).then_some(Coercion::Slice),
+            (TyKind::Any { traits: own, .. }, TyKind::Any { traits, .. }) => {
+                let own = traits::elaborate(self.db, self.env, own, from);
+                let all = (0..traits.len()).all(|index| {
+                    let wanted = self.db.types.trait_ref(self.db.types.at(traits, index));
+                    own.iter().any(|&bound| self.lists_as(bound, wanted))
+                });
+                all.then_some(Coercion::Upcast)
+            }
+            (TyKind::Var { class: VarClass::Any, .. }, _) => None,
+            (_, TyKind::Any { traits, .. }) if !kinds::is_unsized(self.db, self.shallow(from)) => {
+                let from = self.settle_number(from);
+                let bounds = Bounds { traits, outlives: List::EMPTY };
+                self.bounds(from, bounds, &Subst::default(), span);
+                Some(Coercion::Object)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the trait `bound` that a trait object lists is `wanted`, with all
+    /// that `wanted` fixes.
+    fn lists_as(&mut self, bound: TraitRef, wanted: TraitRef) -> bool {
+        let (bound, wanted) = (self.db.types.called(bound), self.db.types.called(wanted));
+        (bound.def == wanted.def)
+            && self.unify_args(bound.args, wanted.args)
+            && (0..wanted.fixed.len()).all(|index| {
+                let (item, arg) = self.db.types.at(wanted.fixed, index);
+                let own = self
+                    .db
+                    .types
+                    .list(bound.fixed)
+                    .iter()
+                    .find(|&&(other, _)| other == item);
+                let Some(&(_, own)) = own else { return false };
+                let (own, arg) = (self.db.types.list_of(&[own]), self.db.types.list_of(&[arg]));
+                self.unify_args(own, arg)
+            })
+    }
+
+    /// The reference `node` as one to `into`, `&mut` when `wants`, through the
+    /// `Deref` of what it points at (spec 9.6.7).
+    fn convert_through_deref(&mut self, node: Node, wants: bool, into: TyId) -> Option<Node> {
+        self.select();
+        let mut place = self.deref_of(node);
+        for _ in 0..DEREFS {
+            place = self.deref_target(place)?;
+            if self.unify(self.body[place].ty, into) {
+                if wants {
+                    let span = self.body[place].span;
+                    self.make_mutable(place, span);
+                }
+                return Some(self.borrow(wants, place));
+            }
+        }
+        None
+    }
+
+    /// Whether the anonymous union `from` widens to `into` (spec 9.6.9). A
+    /// variant with another payload is reported.
+    fn widens(
+        &mut self,
+        from: List<(Field, TyId)>,
+        into: List<(Field, TyId)>,
+        to: TyId,
+        span: Span,
+    ) -> Result<(), Refused> {
         let into: Vec<_> = self.db.types.list(into).to_vec();
         let from: Vec<_> = self.db.types.list(from).to_vec();
         let all = from.iter().all(|(name, _)| into.iter().any(|(other, _)| other == name));
         if !all {
-            return Some(false);
+            return Err(Refused::Silent);
         }
         for (name, payload) in from {
             let own = into.iter().find(|&&(other, _)| other == name);
@@ -247,10 +293,10 @@ impl Checker<'_> {
                     found: self.show(payload),
                 };
                 self.error(span, kind);
-                return None;
+                return Err(Refused::Reported);
             }
         }
-        Some(true)
+        Ok(())
     }
 
     /// `node`, whose type must be `ty` with no conversion.

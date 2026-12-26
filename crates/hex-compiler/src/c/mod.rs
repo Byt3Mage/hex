@@ -1,0 +1,233 @@
+//! The back end that writes C: one file for a whole program, for gcc or clang.
+//!
+//! It starts from the functions that something outside calls and writes each
+//! instance (`mir::instance`) that they lead to, once. What the program does is
+//! what the interpreter (`eval`) does: both read the same bodies, layouts, and
+//! static data, and where C says less than the MIR, the C that is written says
+//! it in full.
+//!
+//! - `types`: the types of C.
+//! - `data`: static data and vtables.
+//! - `body`: functions, statements, and places.
+//! - `ops`: arithmetic, conversions, and intrinsics.
+//! - `hooks`: what the program begins with, its heap, and its trap handler.
+//!
+//! # What C may not assume
+//!
+//! The file is compiled with `FLAGS`. Memory has no type in Hexlang, so C must
+//! not infer from two types that two pointers differ. Every operation on
+//! integers is written so that none overflows, unless that is undefined in the
+//! program too.
+//!
+//! # How to add a statement, a value, or an intrinsic
+//!
+//! Every `match` here is over all variants, so the compiler says where.
+
+mod body;
+mod data;
+mod hooks;
+mod ops;
+#[cfg(test)]
+pub(crate) mod tests;
+mod types;
+
+use std::{
+    collections::{BTreeSet, VecDeque},
+    fmt::Write,
+    rc::Rc,
+};
+
+use hex_syntax::{fx::HashMap, list::List};
+
+use crate::{
+    bodies::tree::FnRef,
+    db::Db,
+    eval::{DataId, Vtable},
+    hooks::Program,
+    mir::instance::Code,
+    resolve::{DefId, DefKind, PackageId},
+    source::FileId,
+    types::ty::{TraitRefId, TyId},
+};
+
+/// What the C compiler must be told, beside how much to optimize.
+pub const FLAGS: &[&str] = &[
+    "-std=gnu11",
+    "-fno-strict-aliasing",
+    "-ffp-contract=off",
+    "-fno-math-errno",
+    "-w",
+];
+
+const PRELUDE: &str = include_str!("prelude.h");
+
+/// Something that the program needs and this back end cannot write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missing {
+    pub what: String,
+    /// The function that needs it.
+    pub within: String,
+}
+
+/// Why nothing was written. What it was is in `Writer::missing`.
+#[derive(Clone, Copy, Debug)]
+struct Failed;
+
+/// The parts of the file, in order.
+#[derive(Default)]
+struct Out {
+    types: String,
+    /// What a function or static data may be used by before it is written.
+    declared: String,
+    data: String,
+    bodies: String,
+}
+
+struct Writer<'a> {
+    db: &'a mut Db,
+    out: Out,
+    tys: HashMap<TyId, Rc<str>>,
+    /// The numbers of vtables in the types of pointers to an `any(...)`.
+    objects: BTreeSet<u64>,
+    codes: HashMap<Code, Rc<str>>,
+    /// The functions that are named and not written yet.
+    waiting: VecDeque<(Code, Rc<str>)>,
+    data: HashMap<DataId, Rc<str>>,
+    statics: HashMap<DefId, Rc<str>>,
+    foreign: HashMap<DefId, Rc<str>>,
+    vtables: HashMap<Vtable, Rc<str>>,
+    methods: HashMap<TraitRefId, Rc<[data::Method]>>,
+    /// The `Place` of each byte of a file where a check may fail.
+    places: HashMap<Option<(FileId, u32)>, Rc<str>>,
+    /// Whether something was written that uses the heap.
+    uses_heap: bool,
+    /// How many temporaries the checks have.
+    temps: u32,
+    /// What `missing` is about.
+    within: String,
+    missing: Vec<Missing>,
+}
+
+/// `program` as C. Its packages have no errors.
+pub fn write(db: &mut Db, program: &Program) -> Result<String, Vec<Missing>> {
+    let mut writer = Writer {
+        db,
+        out: Out::default(),
+        tys: HashMap::default(),
+        objects: BTreeSet::new(),
+        codes: HashMap::default(),
+        waiting: VecDeque::new(),
+        data: HashMap::default(),
+        statics: HashMap::default(),
+        foreign: HashMap::default(),
+        vtables: HashMap::default(),
+        methods: HashMap::default(),
+        places: HashMap::default(),
+        uses_heap: false,
+        temps: 0,
+        within: "the program".to_string(),
+        missing: Vec::new(),
+    };
+    // What is missing is kept, and the rest is still looked at.
+    let start = program.start.map(|start| writer.start(start));
+    let _ = writer.trap_handler(program.trap_handler);
+    writer.exported(program.package);
+    writer.all_waiting();
+    if writer.uses_heap {
+        writer.within = "the program".to_string();
+        let _ = writer.heap(program.allocator);
+        writer.all_waiting();
+    }
+    if !writer.missing.is_empty() {
+        return Err(writer.missing);
+    }
+    let Out { types, declared, data, bodies } = writer.out;
+    let start = start.and_then(Result::ok).unwrap_or_default();
+    Ok(format!(
+        "{PRELUDE}\n// Types\n{types}\n// Declarations\n{declared}\n// Data\n{data}\n// Functions\n{bodies}\n{start}"
+    ))
+}
+
+impl Writer<'_> {
+    fn failed(&mut self, what: String) -> Failed {
+        let missing = Missing { what, within: self.within.clone() };
+        if !self.missing.contains(&missing) {
+            self.missing.push(missing);
+        }
+        Failed
+    }
+
+    /// Writes every function that is named and not written yet, and those that
+    /// they name.
+    fn all_waiting(&mut self) {
+        while let Some((code, name)) = self.waiting.pop_front() {
+            self.within = self.db.show_code(code);
+            let _ = self.function(code, &name);
+        }
+    }
+
+    /// The functions that something outside the program may call.
+    fn exported(&mut self, package: PackageId) {
+        for &def in &self.db.package_items(package).defs.clone() {
+            let is_fn = (self.db.def(def).kind == DefKind::Fn) && self.db.has_default(def);
+            if is_fn && self.db.member_args(def).is_empty() && self.symbol(def).is_some() {
+                self.code(Code::Fn(FnRef { def, args: List::EMPTY }));
+            }
+        }
+    }
+
+    /// The symbol by which the linker knows the function or the static `def`.
+    fn symbol(&mut self, def: DefId) -> Option<String> {
+        if let Some(name) = self.db.attr_text(def, "export_name") {
+            return Some(name);
+        }
+        let is_foreign = self
+            .db
+            .def(def)
+            .parent
+            .is_some_and(|parent| self.db.def(parent).kind == DefKind::Foreign);
+        let is_c = (self.db.def(def).kind == DefKind::Fn) && self.db.signature(def).marks.abi.is_some();
+        (is_foreign || is_c).then(|| self.db.name_of(def))
+    }
+
+    /// The name of the function of C that is `code`, which is written later.
+    fn code(&mut self, code: Code) -> Rc<str> {
+        if let Some(known) = self.codes.get(&code) {
+            return known.clone();
+        }
+        let shown: String = self.db.show_code(code);
+        let mut name = format!("f{}", self.codes.len());
+        // The name is for whoever reads a profile or a stack of calls.
+        let shown = shown.strip_prefix('`').unwrap_or(&shown);
+        for part in shown.split(|letter: char| !letter.is_ascii_alphanumeric()) {
+            if !part.is_empty() && (name.len() < 80) {
+                let _ = write!(name, "_{part}");
+            }
+        }
+        let name: Rc<str> = name.into();
+        self.codes.insert(code, name.clone());
+        self.waiting.push_back((code, name.clone()));
+        name
+    }
+}
+
+/// `text` as a literal of C.
+fn quoted(text: &[u8]) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for &byte in text {
+        match byte {
+            b'"' | b'\\' => {
+                out.push('\\');
+                out.push(byte.into());
+            }
+            // `??` may start a trigraph.
+            b' '..=b'~' if byte != b'?' => out.push(byte.into()),
+            _ => {
+                let _ = write!(out, "\\{byte:03o}");
+            }
+        }
+    }
+    out.push('"');
+    out
+}

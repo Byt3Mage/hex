@@ -2,17 +2,24 @@
 //!
 //! A type implements a trait in one of four ways (spec 6.6), tried in order:
 //! by a bound, by a rule of the compiler for its kind (`kinds`), by a row of
-//! the compiler's table (`table`), or by an impl. Origins play no part (spec
+//! the compiler's table (`table`), or by an impl. A call trait can also be
+//! implied by a stronger one (spec 10.14.4). Origins play no part (spec
 //! 10.13.3): what is compared is compared with them erased.
 //!
 //! What holds can depend on where it is asked, since a `where` states facts
 //! inside its item (spec 7.4.6). `Env` is the declaration the question is
 //! asked in.
 
-use hex_syntax::{ast::ItemKind, fx::HashMap, list::List, stack, symbol::Symbol};
+use hex_syntax::{
+    ast::{CallBy, ItemKind},
+    fx::HashMap,
+    list::List,
+    stack,
+    symbol::Symbol,
+};
 
 use super::{
-    closures,
+    carried, closures,
     impls::{self, Head},
     items::{ConstKind, Fact, ParamKind},
     kinds,
@@ -54,6 +61,11 @@ pub enum Source {
     Bound,
     /// The compiler.
     Builtin,
+    /// This call trait, which the type implements and which implies the one
+    /// asked for (spec 6.5.5).
+    Implied {
+        by: DefId,
+    },
 }
 
 impl Answer {
@@ -114,6 +126,8 @@ pub(crate) struct Solver {
     /// Set when an answer took a closure to be called in the way that was
     /// asked, since its captures are not known yet.
     pub guessed: bool,
+    /// Set when an answer would be another in another package (`ImplTable::loose`).
+    local: bool,
 }
 
 /// A question of `project`: the type, the arguments of the trait, the item,
@@ -171,8 +185,10 @@ pub fn solve(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> An
     if let Some(from) = db.solver.open.iter().position(|open| *open == goal) {
         assume(db, from);
         // A type that holds itself behind a pointer has a marker trait when
-        // everything else in it does. No other trait may rest on itself.
-        return match kinds::is_marker(db, def) {
+        // everything else in it does. No other trait may rest on itself (spec
+        // 6.6.6).
+        let around = db.solver.open[from..].iter();
+        return match around.clone().all(|&(def, ..)| kinds::is_marker(db, def)) {
             true => Answer::from_truth(Some(true)),
             false => Answer::No,
         };
@@ -186,6 +202,7 @@ pub fn solve(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> An
     }
     let outer = db.solver.assumed.take();
     let guessed = std::mem::take(&mut db.solver.guessed);
+    let local = std::mem::take(&mut db.solver.local);
     db.solver.open.push(goal);
     let answer = stack::deep(|| solve_ways(db, env, def, args, ty));
     db.solver.open.pop();
@@ -194,7 +211,7 @@ pub fn solve(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> An
     let is_open = |arg| db.types.has_params(arg) || db.types.has_vars(arg) || db.types.has_closures(arg);
     let concrete = !is_open(Arg::Ty(ty)) && !erased.iter().any(|&arg| is_open(arg));
     if db.solver.assumed.is_none() && db.impls.is_some() {
-        if concrete {
+        if concrete && !db.solver.local {
             db.solver.known.insert(goal, answer);
         } else if db.solver.keeps(env) {
             let guessed = db.solver.guessed;
@@ -202,6 +219,7 @@ pub fn solve(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> An
         }
     }
     db.solver.guessed |= guessed;
+    db.solver.local |= local;
     if let Some(outer) = outer {
         assume(db, outer);
     }
@@ -209,6 +227,33 @@ pub fn solve(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> An
 }
 
 fn solve_ways(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> Answer {
+    match solve_itself(db, env, def, args, ty) {
+        Answer::No => implied(db, env, def, args, ty).unwrap_or(Answer::No),
+        answer => answer,
+    }
+}
+
+/// The call trait that implies the call trait `def`: `Call` for `CallMut`, and
+/// `CallMut` for `CallOnce` (spec 10.14.4).
+fn stronger(db: &mut Db, def: DefId) -> Option<DefId> {
+    let name = match db.core_name(def)? {
+        "CallMut" => "Call",
+        "CallOnce" => "CallMut",
+        _ => return None,
+    };
+    db.core_def(name)
+}
+
+fn implied(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> Option<Answer> {
+    let by = stronger(db, def)?;
+    Some(match solve(db, env, by, args, ty) {
+        Answer::Yes(found) => Answer::Yes(Found { source: Source::Implied { by }, args: found.args }),
+        answer => answer,
+    })
+}
+
+/// How `ty` implements `def` without help from another trait.
+fn solve_itself(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> Answer {
     match db.types.kind(ty) {
         TyKind::Error(_) | TyKind::Var { .. } => return Answer::Unknown,
         // The impl that says what it is is not known yet.
@@ -226,7 +271,10 @@ fn solve_ways(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> A
                 if let Some(found) = from_bounds(db, env, bounds.traits, def, args, ty) {
                     return found;
                 }
-                return kinds::by_bounds(db, env, def, args, bounds, ty);
+                return match db.types.kind(ty) {
+                    TyKind::Call { .. } => Answer::Unknown,
+                    _ => Answer::No,
+                };
             }
         }
     }
@@ -258,62 +306,32 @@ pub fn unsatisfied(db: &mut Db, env: Env, bounds: Bounds, ty: TyId) -> Option<St
             return Some(db.show_trait(trait_ref));
         }
     }
-    let discard = db.core_def("Discard")?;
-    let ends = bounds.linear || solve(db, env, discard, List::EMPTY, ty) != Answer::No;
-    (!ends).then(|| "Discard".to_string())
+    None
 }
 
 /// Whether `ty` implements the trait of `goal` with its arguments and the
 /// constants it fixes.
 pub fn satisfies(db: &mut Db, env: Env, goal: TraitRef, ty: TyId) -> Option<bool> {
+    let goal = db.types.called(goal);
     let found = match solve(db, env, goal.def, goal.args, ty) {
         Answer::Yes(found) => found,
         answer => return answer.truth(),
     };
-    if goal.notrap && !calls_notrap(db, env, goal, found, ty) {
-        return Some(false);
-    }
     let mut fits = Match::new(&mut db.types).args(goal.args, found.args);
     for index in 0..goal.fixed.len() {
-        let (item, wanted) = db.types.at(goal.fixed, index);
-        let Arg::Ty(wanted) = wanted else { continue };
-        fits = fits.and(match project(db, env, ty, goal.args, item, List::EMPTY) {
-            Some(is) => Match::new(&mut db.types).ty(wanted, is),
-            None => Fit::Maybe,
+        fits = fits.and(match db.types.at(goal.fixed, index) {
+            (item, Arg::Ty(wanted)) => match project(db, env, ty, goal.args, item, List::EMPTY) {
+                Some(is) => Match::new(&mut db.types).ty(wanted, is),
+                None => Fit::Maybe,
+            },
+            // The value of a constant takes code to know.
+            _ => Fit::Maybe,
         });
     }
     match fits {
         Fit::Yes => Some(true),
         Fit::Maybe => None,
         Fit::No => Some(false),
-    }
-}
-
-/// Whether the methods of `found`, how `ty` implements the trait of `goal`,
-/// are `notrap` (spec 13.4.2).
-pub fn calls_notrap(db: &mut Db, env: Env, goal: TraitRef, found: Found, ty: TyId) -> bool {
-    match (found.source, db.types.kind(ty)) {
-        (Source::Builtin, TyKind::Fn { marks, .. }) => marks.notrap,
-        (Source::Builtin, _) => true,
-        // What a derived function does is worked out for each type (spec
-        // 13.4.7), when its body is.
-        (Source::Impl { def, .. }, _) if db.derived.contains_key(&def) => true,
-        (Source::Impl { def, .. }, _) => {
-            let members = db.members(def);
-            members
-                .into_iter()
-                .all(|member| (db.def(member).kind != DefKind::Fn) || db.signature(member).marks.notrap)
-        }
-        (Source::Bound, kind) => {
-            let traits = match kind {
-                TyKind::Any { traits, .. } => traits,
-                _ => bounds_of(db, env, ty).map_or(List::EMPTY, |bounds| bounds.traits),
-            };
-            let bounds = elaborate(db, env, traits, ty);
-            bounds
-                .into_iter()
-                .any(|bound| bound.notrap && (bound.def == goal.def) && (bound.args == found.args))
-        }
     }
 }
 
@@ -333,7 +351,7 @@ pub fn undispatched(
         .flat_map(|bound| db.types.list(bound.fixed).to_vec())
         .map(|(item, _)| item)
         .collect();
-    let own = TraitRef { def, args, fixed: List::EMPTY, notrap: false };
+    let own = TraitRef::new(def, args);
     let own = db.types.intern_trait_ref(own);
     let own = db.types.list_of(&[own]);
     for needed in elaborate(db, env, own, ty) {
@@ -398,16 +416,9 @@ pub fn bounds_of(db: &mut Db, env: Env, ty: TyId) -> Option<Bounds> {
     match db.types.kind(ty) {
         TyKind::Param(param) if param.index == GenericId::SELF => {
             let args = db.identity_args(param.owner);
-            let own = TraitRef {
-                def: param.owner,
-                args,
-                fixed: List::EMPTY,
-                notrap: false,
-            };
-            let own = db.types.intern_trait_ref(own);
+            let own = db.types.intern_trait_ref(TraitRef::new(param.owner, args));
             Some(Bounds {
                 traits: db.types.list_of(&[own]),
-                linear: true,
                 outlives: List::EMPTY,
             })
         }
@@ -433,7 +444,6 @@ pub fn bounds_of(db: &mut Db, env: Env, ty: TyId) -> Option<Bounds> {
                     let mut traits = db.types.list(bounds.traits).to_vec();
                     traits.extend_from_slice(db.types.list(more.traits));
                     bounds.traits = db.types.list_of(&traits);
-                    bounds.linear &= more.linear;
                 }
             }
             Some(bounds)
@@ -445,6 +455,19 @@ pub fn bounds_of(db: &mut Db, env: Env, ty: TyId) -> Option<Bounds> {
                 .get(index as usize)
                 .copied()
                 .unwrap_or_default();
+            let mut bounds = bounds;
+            if let Some(carried) = db.types.carried(args) {
+                let parts = carried::opaque_parts(db, def, index);
+                let origins = db.types.list(carried).to_vec();
+                bounds = carried::replace_in_bounds(db, bounds, &mut |part| {
+                    let index = parts.iter().position(|&own| own == part)?;
+                    match origins.get(index) {
+                        Some(&Arg::Origin(origin)) => Some(origin),
+                        _ => None,
+                    }
+                });
+            }
+            let args = db.types.without_carried(args);
             Some(db.member_subst(def, args).bounds(db, env, bounds))
         }
         TyKind::Call { def, args } => {
@@ -530,6 +553,7 @@ fn from_bounds(
 ) -> Option<Answer> {
     let mut fitting: Vec<TraitRef> = Vec::new();
     for bound in elaborate(db, env, traits, ty) {
+        let bound = db.types.called(bound);
         let fits = (bound.def == def) && Match::new(&mut db.types).args(args, bound.args) != Fit::No;
         if fits && !fitting.iter().any(|other| other.args == bound.args) {
             fitting.push(bound);
@@ -545,21 +569,10 @@ fn from_bounds(
 // -------------------------------------------------------------------------
 // The table and the impls
 
-/// Works out the fields of a declared type, which a row of the table may ask
-/// for (`values::is_plain_tag`).
-pub fn know_fields(db: &mut Db, kind: TyKind) {
-    if let TyKind::Named { def, .. } = kind
-        && !db.fields.running(def)
-    {
-        db.fields(def);
-    }
-}
-
 fn from_table(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> Option<Answer> {
     db.core_name(def)?;
     let kind = db.types.kind(ty);
-    know_fields(db, kind);
-    match table::row(db.core_name(def)?, db, kind)? {
+    match table::row(db.core_name(def)?, kind)? {
         Row::Plain => Some(Answer::builtin(List::EMPTY)),
         Row::Same => {
             let own = db.types.list_of(&[Arg::Ty(ty)]);
@@ -596,7 +609,16 @@ fn from_table(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> O
 /// when its bounds and facts hold.
 pub fn from_impls(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) -> Answer {
     let mut fitting = Vec::new();
+    let from = env.map(|env| db.def(env).package);
     for impl_def in impls_of(db, def, ty) {
+        // Another package does not see one that only this one may have, while
+        // an instance finds every impl of the program (spec 6.2.9).
+        if db.impl_table().loose.contains(&impl_def) {
+            db.solver.local = true;
+            if from.is_some_and(|from| from != db.def(impl_def).package) {
+                continue;
+            }
+        }
         if let Some(found) = impls::matched(db, env, impl_def, ty, args) {
             fitting.push((impl_def, found));
         }
@@ -690,11 +712,6 @@ fn all_hold(db: &mut Db, env: Env, subst: &Subst, bounds: Bounds, ty: TyId) -> O
         let trait_ref = db.types.trait_ref(db.types.at(bounds.traits, index));
         truths.push(satisfies(db, env, trait_ref, ty));
     }
-    if !bounds.linear
-        && let Some(discard) = db.core_def("Discard")
-    {
-        truths.push(solve(db, env, discard, List::EMPTY, ty).truth());
-    }
     all(truths)
 }
 
@@ -780,7 +797,11 @@ fn assoc_type_item(db: &mut Db, def: DefId, name: Symbol) -> Option<DefId> {
 /// implementation of its trait with the arguments `trait_args`. `None` while
 /// that is not known.
 pub fn project(db: &mut Db, env: Env, of: TyId, trait_args: List<Arg>, item: DefId, args: List<Arg>) -> Option<TyId> {
-    if !db.solver.keeps(env) {
+    let origins = [trait_args, args].into_iter().any(|args| {
+        let args = db.types.list(args);
+        args.iter().any(|&arg| db.types.has_regions(arg))
+    });
+    if !db.solver.keeps(env) || origins || db.types.has_regions(Arg::Ty(of)) {
         return project_found(db, env, of, trait_args, item, args);
     }
     let asked = (of, trait_args, item, args);
@@ -815,34 +836,69 @@ fn project_found(db: &mut Db, env: Env, of: TyId, trait_args: List<Arg>, item: D
                 return Some(to);
             }
         }
+        let has_regions = db.types.has_regions(Arg::Ty(own));
+        // What a call gives may borrow from what it is given.
+        let given = match has_regions {
+            true => db.types.origins_in(trait_args),
+            false => db.types.erased,
+        };
         let declared = match db.types.kind(of) {
             TyKind::Any { traits, .. } => Some(traits),
             _ => bounds_of(db, env, of).map(|bounds| bounds.traits),
         };
         if let Some(traits) = declared {
-            let bounds = elaborate(db, env, traits, of);
-            return bounds.into_iter().find_map(|bound| {
-                let fits =
-                    (bound.def == trait_def) && Match::new(&mut db.types).args(trait_args, bound.args) == Fit::Yes;
-                let fixed = db
-                    .types
-                    .list(bound.fixed)
-                    .iter()
-                    .find(|(fixed, _)| fits && (*fixed == item));
-                match fixed {
-                    Some(&(_, Arg::Ty(ty))) => Some(ty),
-                    _ => None,
+            let mut is_listed = false;
+            for bound in elaborate(db, env, traits, of) {
+                let bound = db.types.called_with(bound, given);
+                if (bound.def != trait_def) || (Match::new(&mut db.types).args(trait_args, bound.args) != Fit::Yes) {
+                    continue;
                 }
-            });
+                is_listed = true;
+                let fixed = db.types.list(bound.fixed).iter().find(|(fixed, _)| *fixed == item);
+                if let Some(&(_, Arg::Ty(ty))) = fixed {
+                    return Some(ty);
+                }
+            }
+            if is_listed {
+                return None;
+            }
         }
-        let Answer::Yes(found) = solve(db, env, trait_def, trait_args, of) else { return None };
+        let mark = db.types.equal.len();
+        let answer = solve(db, env, trait_def, trait_args, of);
+        db.types.equal.truncate(mark);
+        let Answer::Yes(mut found) = answer else { return None };
+        // Answers are kept with their origins erased.
+        if has_regions
+            && let Source::Impl { def, .. } = found.source
+            && let Some((Some(impl_args), args)) = impls::matched(db, env, def, of, trait_args)
+        {
+            found = Found {
+                source: Source::Impl { def, args: impl_args },
+                args,
+            };
+        }
         match found.source {
             Source::Bound => None,
+            // The three call traits give one result.
+            Source::Implied { by } => {
+                let name = db.def(item).name?.name;
+                let item = db.member(by, name, DefKind::Const)?;
+                let same = TyKind::Assoc { of, trait_args: found.args, item, args };
+                project(db, env, of, found.args, item, args).or_else(|| Some(db.types.intern(same)))
+            }
             Source::Builtin => match db.types.kind(of) {
                 // `Call` has one constant, the result; the operators of a
                 // number give the number's type.
+                TyKind::Fn { ret, .. } if has_regions => Some(carried::replace(db, ret, &mut |_| Some(given))),
                 TyKind::Fn { ret, .. } => Some(ret),
                 TyKind::Closure { id, args } => Some(closures::signature(db, env, id, args).1),
+                TyKind::FnDef { def, args } => {
+                    let ret = closures::declared(db, env, def, args).1;
+                    Some(match has_regions {
+                        true => carried::replace(db, ret, &mut |_| Some(given)),
+                        false => ret,
+                    })
+                }
                 _ => Some(of),
             },
             Source::Impl { def, args: impl_args } => {
@@ -868,12 +924,8 @@ pub fn given_type(
     let kind = db.const_item(given.unwrap_or(item)).kind;
     let ConstKind::Type { value: Some(value), .. } = kind else { return None };
     let subst = match given {
-        // What a derive block holds is written with the trait's `Self`.
-        Some(given) if db.derived.contains_key(&impl_def) => {
-            Subst::of_trait(trait_def, trait_args, of).and(given, args)
-        }
         Some(given) => Subst::of(impl_def, impl_args).and(given, args),
-        // So is the trait's own.
+        // The trait's own is written with its `Self`.
         None => Subst::of_trait(trait_def, trait_args, of).and(item, args),
     };
     Some((value, subst))
@@ -882,10 +934,14 @@ pub fn given_type(
 // -------------------------------------------------------------------------
 // Shared with lowering
 
-/// The bound `type(fn(A): R)`: `Call(struct { A }, Output = R)` (spec 6.5.5).
-/// `None` when `core` has no such trait.
-pub fn call_ref(db: &mut Db, notrap: bool, params: List<TyId>, ret: TyId) -> Option<TraitRef> {
-    let def = db.core_def("Call")?;
+/// The bound `type(fn(A): R)`: `Call(struct { A }, Output = R)`, or another call
+/// trait as `call` says (spec 6.5.5). `None` when `core` has no such trait.
+pub fn call_ref(db: &mut Db, call: CallBy, params: List<TyId>, ret: TyId) -> Option<TraitRef> {
+    let def = db.core_def(match call {
+        CallBy::Shared => "Call",
+        CallBy::Mut => "CallMut",
+        CallBy::Move => "CallOnce",
+    })?;
     let output = db.interner.intern("Output");
     let item = db.member(def, output, DefKind::Const)?;
     let args = call_args(db, params);
@@ -893,7 +949,7 @@ pub fn call_ref(db: &mut Db, notrap: bool, params: List<TyId>, ret: TyId) -> Opt
         def,
         args,
         fixed: db.types.list_of(&[(item, Arg::Ty(ret))]),
-        notrap,
+        is_signature: true,
     })
 }
 
@@ -916,14 +972,6 @@ pub fn call_args(db: &mut Db, params: List<TyId>) -> List<Arg> {
 pub fn field(db: &mut Db, env: Env, ty: TyId, name: Field) -> Option<(TyId, Vis)> {
     match db.types.kind(ty) {
         TyKind::Ref { to, .. } => field(db, env, to, name),
-        TyKind::View { of, fields } => {
-            let shown = db
-                .types
-                .list(fields)
-                .iter()
-                .any(|&path| db.types.list(path).first() == Some(&name));
-            if shown { field(db, env, of, name) } else { None }
-        }
         TyKind::Record { fields, .. } => {
             let found = db.types.list(fields).iter().find(|(own, _)| *own == name);
             found.map(|&(_, ty)| (ty, Vis::Pub))

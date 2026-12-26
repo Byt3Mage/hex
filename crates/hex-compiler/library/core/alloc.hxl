@@ -1,0 +1,84 @@
+// Memory from the heap (spec 10.20).
+
+use package::ptr;
+
+/// A size in bytes, and an alignment. Every value is one that memory can have.
+pub struct Layout { size: usize, align: usize }
+
+impl Copy for Layout {}
+impl Clone for Layout { fn clone(x: &Self): Self { *x } }
+impl Eq for Layout { fn eq(a: &Self, b: &Self): bool { (a.size == b.size) and (a.align == b.align) } }
+
+impl Layout {
+    /// `.none` unless `align` is a power of two and `size`, rounded up to it, is
+    /// at most `isize::MAX`.
+    pub fn new(size: usize, align: usize): ?Self {
+        if (align.count_ones() != 1) or (size > ((isize::MAX as usize) - (align - 1))) { return .none; }
+        Layout { size, align }
+    }
+
+    /// `n` values of the type `T` beside each other, as a buffer has them.
+    pub fn array<T>(n: usize): ?Self { Layout::new(try @sizeof(T).checked_mul(n), @alignof(T)) }
+
+    pub fn size(l: &Self): usize { l.size }
+    pub fn align(l: &Self): usize { l.align }
+}
+
+/// The layout of a type, which the compiler has checked.
+pub(package) fn of<T>(): Layout { Layout { size: @sizeof(T), align: @alignof(T) } }
+
+/// Where blocks of memory come from.
+///
+/// An impl promises that every block it gives has the layout asked for and
+/// overlaps no other, until it is freed.
+pub unsafe trait Allocator {
+    /// A new block, whose bytes hold nothing yet, or `.none` when there is no
+    /// memory, or for the size 0.
+    fn alloc(a: &Self, layout: Layout): ?*mut u8;
+
+    /// Takes back `block`, which is one of this allocator's, with this layout.
+    unsafe fn free(a: &Self, block: *mut u8, layout: Layout);
+
+    /// Makes `block` larger or smaller, perhaps by moving it. The bytes that
+    /// both have stay. `to` has the alignment of `from`. On `.none` the block is
+    /// as it was.
+    unsafe fn resize(a: &Self, block: *mut u8, from: Layout, to: Layout): ?*mut u8;
+}
+
+unsafe impl<A: type(Allocator)> Allocator for &A {
+    fn alloc(a: &Self, layout: Layout): ?*mut u8 { A::alloc(*a, layout) }
+    unsafe fn free(a: &Self, block: *mut u8, layout: Layout) { unsafe { A::free(*a, block, layout) } }
+    unsafe fn resize(a: &Self, block: *mut u8, from: Layout, to: Layout): ?*mut u8 {
+        unsafe { A::resize(*a, block, from, to) }
+    }
+}
+
+/// The global allocator of the program, whichever it is.
+pub struct Global {}
+
+impl Copy for Global {}
+impl Clone for Global { fn clone(x: &Self): Self { *x } }
+impl Default for Global { fn default(): Self { Global {} } }
+
+unsafe impl Allocator for Global {
+    fn alloc(a: &Self, layout: Layout): ?*mut u8 {
+        // There is no block of no bytes.
+        if layout.size == 0 { .none } else { heap_alloc(layout.size, layout.align) }
+    }
+    unsafe fn free(a: &Self, block: *mut u8, layout: Layout) { heap_free(block, layout.size, layout.align) }
+    unsafe fn resize(a: &Self, block: *mut u8, from: Layout, to: Layout): ?*mut u8 {
+        heap_resize(block, from.size, from.align, to.size)
+    }
+}
+
+// The static marked `#[global_allocator]`, or the heap of the compiler.
+#[intrinsic(heap_alloc)] fn heap_alloc(size: usize, align: usize): ?*mut u8;
+#[intrinsic(heap_free)] fn heap_free(block: *mut u8, size: usize, align: usize);
+#[intrinsic(heap_resize)] fn heap_resize(block: *mut u8, size: usize, align: usize, new_size: usize): ?*mut u8;
+
+/// A block from `Global` for a `T`, or `.none` when there is no memory. What
+/// takes no memory gets no block.
+pub(package) fn room<T>(): ?*mut T {
+    if @sizeof(T) == 0 { return ptr::dangling<T>(); }
+    (try heap_alloc(@sizeof(T), @alignof(T))) as *mut T
+}

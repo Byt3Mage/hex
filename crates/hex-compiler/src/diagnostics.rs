@@ -20,6 +20,9 @@ use thiserror::Error;
 
 use crate::{
     bodies::{BodyErrorKind, BodyWarningKind},
+    eval::EvalErrorKind,
+    hooks::HookErrorKind,
+    mir::MirErrorKind,
     resolve::ResolveErrorKind,
     source::FileId,
     types::TypeErrorKind,
@@ -39,6 +42,15 @@ pub enum DiagnosticKind {
     Body(BodyErrorKind),
     #[error(transparent)]
     BodyWarning(BodyWarningKind),
+    #[error(transparent)]
+    Mir(MirErrorKind),
+    #[error(transparent)]
+    Eval(EvalErrorKind),
+    #[error(transparent)]
+    Hook(HookErrorKind),
+    /// What `@note` shows (spec 7.7.43).
+    #[error("{0}")]
+    Note(String),
     #[error("source file is larger than 4 GiB")]
     SourceTooLarge,
 }
@@ -50,6 +62,8 @@ pub enum Severity {
     /// The program means what the language says, which may not be what was
     /// intended. It is built all the same.
     Warning,
+    /// The program asked to have this shown.
+    Note,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +86,10 @@ impl Diagnostic {
         Diagnostic { file, span, kind: DiagnosticKind::Body(kind) }
     }
 
+    pub fn mir(file: FileId, span: Span, kind: MirErrorKind) -> Diagnostic {
+        Diagnostic { file, span, kind: DiagnosticKind::Mir(kind) }
+    }
+
     pub fn body_warning(file: FileId, span: Span, kind: BodyWarningKind) -> Diagnostic {
         Diagnostic {
             file,
@@ -83,6 +101,7 @@ impl Diagnostic {
     pub fn severity(&self) -> Severity {
         match self.kind {
             DiagnosticKind::BodyWarning(_) => Severity::Warning,
+            DiagnosticKind::Note(_) => Severity::Note,
             _ => Severity::Error,
         }
     }

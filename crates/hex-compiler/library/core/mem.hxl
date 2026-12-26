@@ -1,0 +1,110 @@
+// Values as bytes in memory, and the builtins about them.
+
+use package::{ptr, trap};
+
+/// Room for a `T`, which may hold none. Dropping one drops nothing.
+pub raw union Uninit(T: type) { none: void, value: T }
+
+impl<T> Uninit(T) {
+    pub fn new(): Self { .{ none: {} } }
+    pub fn of(value: T): Self { .{ value } }
+
+    /// Where the value is, or will be.
+    pub fn as_ptr(u: &Self): *T { @raw(u.value) }
+    pub fn as_mut_ptr(u: &mut Self): *mut T { @raw_mut(u.value) }
+
+    /// The value. The caller promises that there is one.
+    pub unsafe fn assume_init(u: Self): T { unsafe { u.value } }
+}
+
+/// What tells one type from every other of the program.
+pub struct TypeId { hash: u64 }
+
+impl Copy for TypeId {}
+impl Clone for TypeId { fn clone(x: &Self): Self { *x } }
+impl Eq for TypeId { fn eq(a: &Self, b: &Self): bool { a.hash == b.hash } }
+impl Ord for TypeId { fn cmp(a: &Self, b: &Self): Ordering { a.hash.cmp(&b.hash) } }
+impl Hash for TypeId { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { h.write(x.hash); } }
+
+/// Ends `x` here, and drops it.
+pub fn discard<T>(x: T) {}
+
+// Types.
+#[builtin] #[intrinsic(sizeof)] fn sizeof(comptime T: type): usize;
+#[builtin] #[intrinsic(alignof)] fn alignof(comptime T: type): usize;
+#[builtin] fn layout(comptime T: type): Layout { package::alloc::of<T>() }
+#[builtin] #[intrinsic(typename)] fn typename(comptime T: type): &'static str;
+#[builtin] #[intrinsic(typeid)] fn typeid(comptime T: type('static)): TypeId;
+
+// Places.
+#[builtin] fn replace<T>(p: &mut T, x: T): T {
+    // `p` holds a value again before anything can read it.
+    unsafe {
+        old := ptr::read(p);
+        ptr::write(p, x);
+        old
+    }
+}
+#[builtin] fn take<T: type(Default)>(p: &mut T): T { @replace(p, T::default()) }
+#[builtin] fn swap<T>(a: &mut T, b: &mut T) {
+    unsafe {
+        old := ptr::read(a);
+        ptr::copy_nonoverlapping(b, a, 1);
+        ptr::write(b, old);
+    }
+}
+#[builtin] fn raw<T>(place: T): *T;
+#[builtin] fn raw_mut<T>(place: T): *mut T;
+
+// Values.
+#[builtin] #[intrinsic(same)] fn same<T>(a: &T, b: &T): bool;
+#[builtin] #[intrinsic(leak)] fn leak<T>(x: T);
+#[builtin] #[intrinsic(bitcast)] fn bitcast<U>(comptime T: type, x: U): T;
+#[builtin] fn alloc<T>(x: T): *own T {
+    match package::alloc::room<T>() {
+        place! => unsafe {
+            ptr::write(place, x);
+            ptr::from_raw(place)
+        },
+        .none => trap::out_of_memory(),
+    }
+}
+#[builtin] fn tag<T>(x: T): T;
+#[builtin] fn tagname<T>(x: T): T;
+#[builtin] fn destruct<T>(x: T): T;
+#[builtin] fn construct(comptime T: type): T;
+#[builtin] fn field<T>(x: T): T;
+#[builtin] fn typeof<T>(x: T): T;
+#[builtin] fn offsetof(comptime T: type): usize;
+#[builtin] fn tagoffset(comptime T: type): usize;
+
+// Descriptions.
+#[builtin] fn typeinfo(comptime T: type);
+#[builtin] fn reify();
+#[builtin] fn decls();
+#[builtin] fn decl();
+
+// The compiler, and the processor.
+#[builtin] #[intrinsic(panic)] fn panic(message: &str): never;
+#[builtin] fn error(message: &str): never;
+#[builtin] fn note<T: type(Format)>(value: T) {
+    mut notes: Notes = .{};
+    _ := write(&mut notes, value);
+    note_end();
+}
+#[builtin] #[intrinsic(expect)] fn expect(cond: bool, comptime value: bool): bool;
+#[builtin] #[intrinsic(unreachable)] unsafe fn unreachable(): never;
+#[builtin] #[intrinsic(assume)] unsafe fn assume(cond: bool);
+#[builtin] #[intrinsic(prefetch)] fn prefetch<T>(p: *T);
+#[builtin] fn ptr_from_addr<T>(addr: usize): ?*T;
+#[builtin] fn embed_file(path: &str): &'static [u8];
+
+/// Shows the text that is written to it while compiling, and nothing when the
+/// program runs.
+struct Notes {}
+impl Write for Notes {
+    fn write_str(w: &mut Self, s: &str): void?WriteError { note_text(s); .{ ok: {} } }
+}
+#[intrinsic(note_text)] fn note_text(text: &str);
+/// Ends the note that `note_text` has added to.
+#[intrinsic(note_end)] fn note_end();

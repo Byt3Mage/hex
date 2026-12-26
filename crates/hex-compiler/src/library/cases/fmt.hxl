@@ -1,0 +1,80 @@
+// What each format string gives, at compile time and at run time.
+
+struct Text { room: [u8; 700], len: usize }
+
+impl Write for Text {
+    fn write_str(w: &mut Self, s: &str): void?WriteError {
+        if s.len() > (700 - w.len) { return .{ err: WriteError {} }; }
+        w.room[w.len..+s.len()].copy_from(s.as_bytes());
+        w.len += s.len();
+        .{ ok: {} }
+    }
+}
+
+fn same<A: type(Format)>(value: A, wanted: &str) {
+    mut text := Text { room: [0 ** 700], len: 0 };
+    _ := core::write(&mut text, value);
+    if text.room[..text.len] != *wanted.as_bytes() { @panic(wanted); }
+}
+
+struct Meters { x: f64 }
+impl Format for Meters {
+    fn fmt(m: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError {
+        try m.x.fmt(out, spec);
+        out.write_str("m")
+    }
+}
+
+fn integers() {
+    same(@fmt("{0} {-42} {i64::MIN} {u64::MAX} {i8::MIN} {u1::MAX}"), "0 -42 -9223372036854775808 18446744073709551615 -128 1");
+    same(@fmt("{255:x} {255:#X} {-1 as i8:x} {5:08b} {-16 as i5:b} {8:#o}"), "ff 0xFF ff 00000101 10000 0o10");
+    same(@fmt("[{7:>4}] [{7:<4}] [{7:^4}] [{7:*^6}] [{-7:05}] [{7:+}] [{255:#010x}]"), "[   7] [7   ] [ 7  ] [**7***] [-0007] [+7] [0x000000ff]");
+}
+
+fn floats() {
+    same(@fmt("{0.0} {-0.0} {1.5} {-2.0} {0.1} {1.0 / 3.0} {1e21} {1e-7}"), "0 -0 1.5 -2 0.1 0.3333333333333333 1000000000000000000000 0.0000001");
+    same(@fmt("{5e-324:e} {1.7976931348623157e308:e} {2.2250738585072014e-308:e} {123456.789:e}"), "5e-324 1.7976931348623157e308 2.2250738585072014e-308 1.23456789e5");
+    same(@fmt("{0.1 as f32} {16777216.0 as f32} {1e-45 as f32:e} {3.4028235e38 as f32:e}"), "0.1 16777216 1e-45 3.4028235e38");
+    same(@fmt("{1.0 / 0.0} {-1.0 / 0.0} {0.0 / 0.0} {1.0 / 0.0:06}|"), "inf -inf NaN    inf|");
+    same(@fmt("{2.5:.0} {3.5:.0} {0.5:.0} {0.125:.2} {9.995:.1} {9.96:.1} {0.05:.1} {0.049:.1}"), "2 4 0 0.12 10.0 10.0 0.1 0.0");
+    same(@fmt("{1.5:.3} {1e300:.0e} {9.99:.1e} {0.0:.2} {0.0:.1e} {1234.5:.2e}"), "1.500 1e300 1.0e1 0.00 0.0e0 1.23e3");
+    same(@fmt("[{1.5:8}] [{-1.5:08.2}] [{1.5:<8.1}] [{1.5:+}]"), "[     1.5] [-0001.50] [1.5     ] [+1.5]");
+}
+
+fn others() {
+    ab := "ab";
+    same(@fmt("{true} {'é'} {ab} [{ab:4}] [{ab:>4}] [{ab:-^5}] {&&ab}"), "true é ab [ab  ] [  ab] [-ab--] ab");
+    m := Meters { x: 2.5 };
+    same(@fmt("[{m}] [{m:7}] [{m:.2}] {{}}"), "[2.5m] [    2.5m] [2.50m] {}");
+}
+
+fn descriptions() {
+    a: [i32; 3] = [1, 2, 3];
+    o: ?i32 = 4;
+    n: ?i32 = .none;
+    r: i32?bool = .{ err: true };
+    empty: [u8; 0] = [];
+    quoted := "a\"b\\\t\u{7}'\u{85}é";
+    line := '\n';
+    quote := '\'';
+    double := '"';
+    nothing := {};
+    same(@fmt("{a:?} {a[..2]:?} {empty:?} {o:?} {n:?} {r:?}"), "[1, 2, 3] [1, 2] [] 4 .none Result { err: true }");
+    same(@fmt("{quoted:?} {line:?} {quote:?} {double:?}"), "\"a\\\"b\\\\\\t\\u{7}'\\u{85}é\" '\\n' '\\'' '\"'");
+    same(@fmt("{.{ 1, true }:?} {nothing:?} {0..4:?} {..=4:?} {..:?} {1.cmp(&2):?}"), ".{ 1, true } {} Range { start: 0, end: 4 } RangeToInclusive { end: 4 } RangeFull {} Ordering::less");
+    p := @raw(a);
+    b := @alloc(5 as u8);
+    same(@fmt("{&&a[0]:?} {p:?} {b:?} [{o:>3?}] {@layout(u32):?}"), "1 <raw> 5 [  4] Layout { size: 4, align: 4 }");
+}
+
+fn all(): i32 {
+    integers();
+    floats();
+    others();
+    descriptions();
+    7
+}
+
+const EARLY: i32 = all();
+
+pub fn main(): i32 { if all() == EARLY { 0 } else { 1 } }

@@ -1,0 +1,30 @@
+// What every Hexlang program can use, and what the compiler needs to have in
+// Hexlang. An item is here only when the language names it, when no other
+// package may write it, or when it needs an operation that the compiler
+// supplies (spec 11.5.8). Everything else is in a library.
+//
+// The names below that are no modules are the prelude (spec 4.5). The rest is
+// reached by its path, as `core::ptr::read` is. A function marked
+// `#[intrinsic(name)]` has no body, since the compiler supplies what it does,
+// and one marked `#[builtin]` is called as `@name(...)`.
+
+pub use package::{atomic, c, cell, fmt, marker, mem, ptr, target, trap};
+
+pub use package::alloc::{Allocator, Global, Layout};
+pub use package::cmp::{Eq, Ord, Ordering};
+pub use package::fmt::{Align, Debug, Format, FormatKind, FormatSpec, Formatter, Write, WriteError, write};
+pub use package::hash::{Hash, Hasher};
+pub use package::iter::{
+    ArrayIter, Chained, Collect, Enumerated, FilterMapped, Filtered, Iterator, Mapped, Range, RangeFrom, RangeFull,
+    RangeInclusive, RangeTo, RangeToInclusive, Skipped, SkippedWhile, SliceIter, SliceIterMut, Taken, TakenWhile,
+    Zipped,
+};
+pub use package::marker::{Bits, Clone, Copy, Default, Drop, Reflect, Send, Sync};
+pub use package::mem::{TypeId, discard};
+pub use package::num::{Float, Int, Lane};
+pub use package::ops::{
+    Add, BitAnd, BitNot, BitOr, BitXor, Call, CallMut, CallOnce, Deref, DerefMut, Div, Index, IndexMut, Mul, Neg, Rem,
+    Shl, Shr, Sub,
+};
+pub use package::option::{Option, Result};
+pub use package::text::Chars;

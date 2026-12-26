@@ -13,6 +13,7 @@
 //! Add a row to the `builtins!` table below. The name is then found after
 //! the prelude, as `Res::Builtin`, and the type checker gives it a meaning.
 
+mod attrs;
 mod body;
 mod collect;
 mod imports;
@@ -20,7 +21,7 @@ mod imports;
 mod tests;
 
 use hex_syntax::{
-    ast::{AsmItem, AsmMem, AsmOperand, Ast, ExprId, Ident, ItemId, List, PatId},
+    ast::{AsmBlock, AsmItem, AsmMem, AsmOperand, AsmValue, Ast, ExprId, Ident, ItemId, PatId},
     fx::HashMap,
     index::IdMap,
     span::Span,
@@ -73,28 +74,28 @@ pub enum DefKind {
     Struct,
     Union,
     Trait,
-    /// One that is written, or that a `#[derive(...)]` asks for (`Derived`).
     Impl,
-    /// The `derive` block of the trait it is declared in (spec 6.7.1).
-    Derive,
     Const,
     Static,
+    /// `extern "C" { ... }`, the parent of what it declares.
+    Foreign,
+    /// `extern struct Name;`
+    ForeignType,
 }
 
 /// A module or an item.
 #[derive(Clone, Copy, Debug)]
 pub struct Def {
     pub kind: DefKind,
-    /// `None` only for an impl and a derive block.
+    /// `None` only for an impl and an `extern` block.
     pub name: Option<Ident>,
     /// The file it is declared in. A module that is a file is declared by
     /// that file, and one that is a directory by its parent's.
     pub file: FileId,
-    /// `None` for a module that is a file or a directory. The type's for an
-    /// impl derived for it, and the trait's for a derive block.
+    /// `None` for a module that is a file or a directory.
     pub item: Option<ItemId>,
-    /// The module, trait, impl, or function it is declared in; `None` for
-    /// the root module of a package.
+    /// The module, trait, impl, `extern` block, or function it is declared in;
+    /// `None` for the root module of a package.
     pub parent: Option<DefId>,
     /// The nearest module around it, which is itself for a module.
     pub module: DefId,
@@ -103,16 +104,6 @@ pub struct Def {
     /// The scope its own names are looked up in, after its parameters: the
     /// block or module it is declared in, or, for a module, its own.
     pub scope: ScopeId,
-}
-
-/// An impl that a `#[derive(...)]` asks for (spec 6.7.2). Its parameters are
-/// those of the type it is for, each bounded by the trait too.
-#[derive(Clone, Copy, Debug)]
-pub struct Derived {
-    /// The struct or union it is for.
-    pub of: DefId,
-    /// Where the attribute names the trait.
-    pub path: ExprId,
 }
 
 /// Where a name can be used (spec 4.3).
@@ -149,17 +140,18 @@ pub struct Binding {
 pub struct PackageItems {
     /// The root module.
     pub root: DefId,
+    /// The packages this one can name, as root modules, and `core` under the
+    /// name that what `@fmt` stands for gives it.
+    pub deps: Vec<(Symbol, DefId)>,
     /// Every definition, modules included, in source order within a file.
     pub defs: Vec<DefId>,
     /// Every file, the root first.
     pub files: Vec<FileId>,
     /// The scope of each block that declares items, by the first of them.
     pub block_scopes: HashMap<(FileId, ItemId), ScopeId>,
-    /// The members of each trait, impl, and derive block that has any, in
+    /// The members of each trait, impl, and `extern` block that has any, in
     /// source order.
     pub members: HashMap<DefId, Vec<DefId>>,
-    /// The derive block of each trait that has one.
-    pub derives: HashMap<DefId, DefId>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -188,7 +180,7 @@ pub enum PatRes {
     Const(DefId),
 }
 
-/// What an origin name, or the name an origin place starts with, refers to.
+/// What an origin is named after.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OriginRes {
     Static,
@@ -235,13 +227,13 @@ pub struct Resolution {
     pub names: IdMap<ExprId, Res>,
     /// Every single name in a pattern, and the name after a `..`.
     pub pats: IdMap<PatId, PatRes>,
-    /// Every origin name and origin place, by where its name starts.
+    /// Every origin, by where its name starts.
     pub origins: HashMap<u32, OriginRes>,
     pub locals: Vec<Local>,
     /// The loop that each `break` and `continue` refers to.
     pub jumps: HashMap<ExprId, ExprId>,
     /// For the callee `x.f` of a method call, the free function `f` in scope
-    /// there, which is called when no method fits (spec 9.8.2).
+    /// there, which the error may suggest when no method fits (spec 9.8.2).
     pub method_fns: HashMap<ExprId, DefId>,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -317,12 +309,22 @@ pub enum ResolveErrorKind {
     PubSuperAtRoot,
     #[error("{what} takes no `pub`")]
     VisibilityHere { what: &'static str },
-    #[error("only a declared struct or union derives a trait")]
-    DeriveHere,
-    #[error("only a struct or a union has a layout for `repr` to set")]
-    ReprHere,
-    #[error("`derive` lists the names of traits")]
-    DeriveArgument,
+    #[error("a function has a body, unless it is in a trait or an `extern` block, or the compiler supplies it")]
+    NoBody,
+
+    // Attributes.
+    #[error("there is no attribute `{name}`")]
+    UnknownAttr { name: String },
+    #[error("`{name}` goes on {on}")]
+    AttrHere { name: String, on: &'static str },
+    #[error("`{name}` is written {form}")]
+    AttrArgs { name: String, form: &'static str },
+    #[error("`{name}` makes a promise the compiler cannot check, so it is written `#[unsafe({form})]`")]
+    AttrNeedsUnsafe { name: String, form: String },
+    #[error("`{name}` promises nothing, so it takes no `unsafe`")]
+    AttrNoUnsafe { name: String },
+    #[error("only `core` may use `{name}`")]
+    AttrInCore { name: String },
 
     // Paths.
     #[error("cannot find `{name}` in this scope")]
@@ -353,10 +355,12 @@ pub enum ResolveErrorKind {
     SelfOutsideType,
     #[error("`'static` is the origin of static data, and cannot be declared")]
     StaticOriginDeclared,
-    #[error("cannot find the origin `{name}` in this scope")]
+    #[error("cannot find the origin `{name}`: it is an origin parameter, or `'` and the name of a parameter")]
     UnresolvedOrigin { name: String },
-    #[error("an origin starts with a parameter declared by a plain name, and `{name}` is not one")]
+    #[error("an origin names a parameter declared by a plain name at run time, and `{name}` is not one")]
     OriginNotParam { name: String },
+    #[error("the origin parameter `'{name}` and the parameter `{name}` would name one origin; rename either")]
+    SharedOriginName { name: String },
     #[error("there is no loop named `{name}` around this")]
     UnresolvedLabel { name: String },
     #[error("`{jump}` outside of a loop")]
@@ -383,9 +387,17 @@ impl PathRoot {
     }
 }
 
+/// The expressions bound to registers before an assembly block.
+fn asm_bindings<'a>(ast: &'a Ast, asm: &AsmBlock) -> impl Iterator<Item = ExprId> + 'a {
+    ast.list(asm.binds).iter().filter_map(|bind| match bind.value {
+        AsmValue::In(value) | AsmValue::Out(value) => Some(value),
+        AsmValue::Changed => None,
+    })
+}
+
 /// Calls `f` with every expression among the operands of an assembly block.
-fn for_each_asm_operand(ast: &Ast, items: List<AsmItem>, mut f: impl FnMut(ExprId)) {
-    for item in ast.list(items) {
+fn for_each_asm_operand(ast: &Ast, asm: &AsmBlock, mut f: impl FnMut(ExprId)) {
+    for item in ast.list(asm.items) {
         let AsmItem::Inst { operands, .. } = item else { continue };
         for operand in ast.list(*operands) {
             match *operand {

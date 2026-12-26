@@ -12,7 +12,7 @@
 //! `fold_kind`. Every other place that must decide about it is a `match`
 //! that the compiler then rejects.
 
-use std::hash::Hash;
+use std::{cmp::Ordering, hash::Hash};
 
 use hex_syntax::{fx::HashMap, list::List, stack, symbol::Symbol};
 
@@ -106,22 +106,21 @@ pub enum OriginPart {
         param: u32,
         index: u32,
     },
-    /// The place `path` in the parameter `param`, or in what it points at
-    /// with `deref`. A whole parameter is written with the origins in its
-    /// type instead, so `path` is never empty.
+    /// The field at `path`, which is never empty, of what the parameter
+    /// `param` refers to. `'x` alone is the origins in the type of `x`.
     Place {
         depth: u32,
         param: u32,
-        deref: bool,
         path: List<Field>,
     },
+    /// A variable of the borrow check of one body, by its number there.
+    Region(u32),
 }
 
 /// What stands before `fn`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FnMarks {
     pub is_unsafe: bool,
-    pub notrap: bool,
     /// The calling convention, as the `C` of `extern "C"`.
     pub abi: Option<Symbol>,
 }
@@ -133,16 +132,15 @@ pub struct TraitRef {
     pub args: List<Arg>,
     /// The constants it fixes, in the order written.
     pub fixed: List<(DefId, Arg)>,
-    /// The impl's methods must be `notrap`, as `type(notrap fn(A): R)` says.
-    pub notrap: bool,
+    /// It is written as a function type, as in `type(fn(x: &A): &'x B)`. Like
+    /// one, it has parameters of its own, which origins in it may name.
+    pub is_signature: bool,
 }
 
 /// What `type(...)` holds, or what a declared bound says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Bounds {
     pub traits: List<TraitRefId>,
-    /// `?Discard` is listed, so the type may be linear (spec 5.6.10).
-    pub linear: bool,
     /// The origin the type outlives; empty for none.
     pub outlives: Origin,
 }
@@ -177,7 +175,8 @@ pub enum TyKind {
         mutable: bool,
         to: TyId,
     },
-    Optional(TyId),
+    /// `*own T`.
+    Own(TyId),
     Array(TyId, ValueId),
     Slice(TyId),
     Simd(TyId, ValueId),
@@ -186,15 +185,11 @@ pub enum TyKind {
         params: List<TyId>,
         ret: TyId,
     },
-    /// A declared struct or union.
+    /// A declared struct or union, `?T` and `T?E` among them, or a foreign
+    /// type.
     Named {
         def: DefId,
         args: List<Arg>,
-    },
-    /// `of::{f, g.h}`, by the path of each field.
-    View {
-        of: TyId,
-        fields: List<List<Field>>,
     },
     /// An anonymous struct or union, tuples included.
     Record {
@@ -235,6 +230,16 @@ pub enum TyKind {
         id: ClosureId,
         args: List<Arg>,
     },
+    /// The type that a declared function has for itself (spec 10.14.11), with
+    /// the arguments for its parameters and those of what it is a member of.
+    FnDef {
+        def: DefId,
+        args: List<Arg>,
+    },
+    /// The last argument of a closure's type or of a `some(...)` in the borrow
+    /// check: the origins that it has beside those of its arguments. See
+    /// `types::carried`.
+    Carried(List<Arg>),
     /// A type not known yet, while a body is inferred. No type outside the
     /// inference of one body holds any.
     Var {
@@ -243,6 +248,13 @@ pub enum TyKind {
     },
     /// Stands in for a type with an error, which is reported.
     Error(Reported),
+}
+
+impl TraitRef {
+    /// `def` with `args`, which fixes nothing.
+    pub fn new(def: DefId, args: List<Arg>) -> TraitRef {
+        TraitRef { def, args, fixed: List::EMPTY, is_signature: false }
+    }
 }
 
 impl OriginPart {
@@ -297,9 +309,17 @@ struct Holds {
     params: bool,
     vars: bool,
     closures: bool,
+    /// A type that is not known, or only once something else is.
+    open: bool,
     error: bool,
     /// An origin that is not erased.
     origins: bool,
+    /// An `OriginPart::Region`.
+    regions: bool,
+    /// Where `carried::liven` puts an origin.
+    slots: bool,
+    /// A `some(...)`.
+    opaques: bool,
 }
 
 /// Every type, value, trait reference, and list made so far.
@@ -312,6 +332,9 @@ pub struct Types {
     lists: AllLists,
     /// The types that `erase` changed, with what it made of them.
     erased_tys: HashMap<TyId, TyId>,
+    /// Pairs of arguments that one parameter of an impl was matched with, in the
+    /// borrow check, whose origins must be the same.
+    pub equal: Vec<(Arg, Arg)>,
     pub erased: Origin,
     pub statics: Origin,
 }
@@ -325,6 +348,7 @@ impl Default for Types {
             trait_refs: Interner::default(),
             lists: AllLists::default(),
             erased_tys: HashMap::default(),
+            equal: Vec::new(),
             erased: List::EMPTY,
             statics: List::EMPTY,
         };
@@ -338,30 +362,44 @@ impl Types {
     pub fn intern(&mut self, kind: TyKind) -> TyId {
         let id = self.kinds.intern(kind);
         if (id as usize) == self.holds.len() {
+            let is_open = matches!(
+                kind,
+                TyKind::Param(_) | TyKind::Var { .. } | TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Error(_)
+            );
             let mut holds = Holds {
+                open: is_open,
                 params: matches!(kind, TyKind::Param(_)),
                 vars: matches!(kind, TyKind::Var { .. }),
                 closures: matches!(kind, TyKind::Closure { .. }),
                 error: matches!(kind, TyKind::Error(_)),
-                origins: false,
+                origins: matches!(kind, TyKind::Carried(_)),
+                regions: false,
+                slots: matches!(kind, TyKind::Closure { .. } | TyKind::Opaque { .. }),
+                opaques: matches!(kind, TyKind::Opaque { .. }),
             };
             self.each_part(kind, &mut |part| {
                 let part = self.holds_of(part);
                 holds.params |= part.params;
                 holds.vars |= part.vars;
                 holds.closures |= part.closures;
+                holds.open |= part.open;
                 holds.error |= part.error;
                 holds.origins |= part.origins;
+                holds.regions |= part.regions;
+                holds.slots |= part.slots;
+                holds.opaques |= part.opaques;
             });
             self.holds.push(holds);
         }
         TyId(id)
     }
 
+    #[inline]
     fn holds_of(&self, arg: Arg) -> Holds {
         match arg {
             Arg::Ty(ty) => self.holds[ty.0 as usize],
             Arg::Value(value) => Holds {
+                open: self.value(value).as_constant().is_none(),
                 params: self.value(value).as_constant().is_none(),
                 vars: self.value(value).has_var(),
                 ..Holds::default()
@@ -372,6 +410,11 @@ impl Types {
                     .iter()
                     .any(|part| matches!(part, OriginPart::Generic(_))),
                 origins: origin != self.erased,
+                regions: self
+                    .list(origin)
+                    .iter()
+                    .any(|part| matches!(part, OriginPart::Region(_))),
+                slots: origin == self.erased,
                 ..Holds::default()
             },
         }
@@ -412,6 +455,26 @@ impl Types {
         self.holds_of(arg).params
     }
 
+    /// Whether an origin that is not erased is in `arg`.
+    pub fn has_origins(&self, arg: Arg) -> bool {
+        self.holds_of(arg).origins
+    }
+
+    /// Whether a variable of the borrow check is in `arg`.
+    pub fn has_regions(&self, arg: Arg) -> bool {
+        self.holds_of(arg).regions
+    }
+
+    /// Whether `carried::liven` changes `arg`.
+    pub fn has_slots(&self, arg: Arg) -> bool {
+        self.holds_of(arg).slots
+    }
+
+    /// Whether a `some(...)` is in `arg`.
+    pub fn has_opaques(&self, arg: Arg) -> bool {
+        self.holds_of(arg).opaques
+    }
+
     /// Whether a type or value not known yet is in `arg`.
     pub fn has_vars(&self, arg: Arg) -> bool {
         self.holds_of(arg).vars
@@ -421,6 +484,12 @@ impl Types {
     /// its captures are.
     pub fn has_closures(&self, arg: Arg) -> bool {
         self.holds_of(arg).closures
+    }
+
+    /// Whether what `arg` is may still be found out, so that it could turn out
+    /// to be another type or value.
+    pub fn is_open(&self, arg: Arg) -> bool {
+        self.holds_of(arg).open
     }
 
     #[inline]
@@ -457,12 +526,52 @@ impl Types {
         List::from_parts(T::lists_mut(&mut self.lists).intern(values))
     }
 
+    /// Every origin in `args`, as one.
+    pub fn origins_in(&mut self, args: List<Arg>) -> Origin {
+        let mut parts = Vec::new();
+        for index in 0..args.len() {
+            self.collect_origins(self.at(args, index), &mut parts);
+        }
+        match parts.is_empty() {
+            true => self.statics,
+            false => self.origin(parts),
+        }
+    }
+
+    /// The length of the array `ty`, when it is known.
+    pub fn array_len(&self, ty: TyId) -> Option<u32> {
+        let TyKind::Array(_, len) = self.kind(ty) else { return None };
+        self.value(len).as_constant().and_then(|len| u32::try_from(len).ok())
+    }
+
+    /// Every part of the origins in `ty`.
+    pub fn lists_origins(&self, ty: TyId) -> Vec<OriginPart> {
+        let mut parts = Vec::new();
+        self.collect_origins(Arg::Ty(ty), &mut parts);
+        parts
+    }
+
+    /// `ty` with the region that `f` gives in place of each.
+    pub fn rename_regions(&mut self, ty: TyId, f: &dyn Fn(u32) -> u32) -> TyId {
+        Rename { types: self, f }.fold_ty(ty)
+    }
+
+    fn collect_origins(&self, arg: Arg, out: &mut Vec<OriginPart>) {
+        match arg {
+            Arg::Origin(origin) => out.extend_from_slice(self.list(origin)),
+            Arg::Ty(ty) if self.has_origins(arg) => {
+                self.each_part(self.kind(ty), &mut |part| self.collect_origins(part, out));
+            }
+            _ => {}
+        }
+    }
+
     /// The origin holding `parts`, in its one form.
     pub fn origin(&mut self, mut parts: Vec<OriginPart>) -> Origin {
         if parts.contains(&OriginPart::Erased) {
             return self.erased;
         }
-        parts.sort_by_key(|&part| self.origin_key(part));
+        parts.sort_by(|&a, &b| self.origin_order(a, b));
         parts.dedup();
         if parts.len() > 1 {
             parts.retain(|part| *part != OriginPart::Static);
@@ -471,23 +580,65 @@ impl Types {
     }
 
     /// The order of the parts of an origin.
-    fn origin_key(&self, part: OriginPart) -> (u8, u32, u32, u32, bool, Vec<Field>) {
-        match part {
-            OriginPart::Erased => (0, 0, 0, 0, false, Vec::new()),
-            OriginPart::Static => (1, 0, 0, 0, false, Vec::new()),
-            OriginPart::Generic(id) => (2, id.owner.index() as u32, id.index, 0, false, Vec::new()),
-            OriginPart::Fresh { depth, param, index } => (3, depth, param, index, false, Vec::new()),
-            OriginPart::Place { depth, param, deref, path } => (4, depth, param, 0, deref, self.list(path).to_vec()),
+    fn origin_order(&self, a: OriginPart, b: OriginPart) -> Ordering {
+        let key = |part| match part {
+            OriginPart::Erased => (0, 0, 0, 0),
+            OriginPart::Static => (1, 0, 0, 0),
+            OriginPart::Generic(id) => (2, id.owner.index() as u32, id.index, 0),
+            OriginPart::Fresh { depth, param, index } => (3, depth, param, index),
+            OriginPart::Place { depth, param, .. } => (4, depth, param, 0),
+            OriginPart::Region(region) => (5, region, 0, 0),
+        };
+        key(a).cmp(&key(b)).then_with(|| match (a, b) {
+            (OriginPart::Place { path: a, .. }, OriginPart::Place { path: b, .. }) => self.list(a).cmp(self.list(b)),
+            _ => Ordering::Equal,
+        })
+    }
+
+    /// The arguments of a closure's type or of a `some(...)`, without the one
+    /// that the borrow check adds.
+    pub fn without_carried(&mut self, args: List<Arg>) -> List<Arg> {
+        match self.list(args).split_last() {
+            Some((&Arg::Ty(last), own)) if matches!(self.kind(last), TyKind::Carried(_)) => {
+                let own = own.to_vec();
+                self.list_of(&own)
+            }
+            _ => args,
         }
     }
 
-    /// The type with every origin in it erased.
+    /// The origins that the borrow check adds to `args`.
+    pub fn carried(&self, args: List<Arg>) -> Option<List<Arg>> {
+        match self.list(args).last() {
+            Some(&Arg::Ty(last)) if let TyKind::Carried(origins) = self.kind(last) => Some(origins),
+            _ => None,
+        }
+    }
+
+    /// The type with every origin in it erased, but for those that name a
+    /// parameter of a function type inside it (spec 10.15.1).
     pub fn erase(&mut self, ty: TyId) -> TyId {
-        Erase { types: self }.fold_ty(ty)
+        Erase { types: self, inside: 0 }.fold_ty(ty)
     }
 
     pub fn erase_arg(&mut self, arg: Arg) -> Arg {
-        Erase { types: self }.fold_arg(arg)
+        Erase { types: self, inside: 0 }.fold_arg(arg)
+    }
+
+    /// `trait_ref` for one call through it: an origin of a parameter of its
+    /// own is erased, since each call has another there.
+    pub fn called(&mut self, trait_ref: TraitRef) -> TraitRef {
+        self.called_with(trait_ref, self.erased)
+    }
+
+    /// `trait_ref` for one call through it, with `with` for each origin of a
+    /// parameter of its own.
+    pub fn called_with(&mut self, trait_ref: TraitRef, with: Origin) -> TraitRef {
+        if !trait_ref.is_signature {
+            return trait_ref;
+        }
+        let whole = TraitRef { is_signature: false, ..trait_ref };
+        Called { types: self, inside: 0, with }.fold_trait_ref(whole)
     }
 
     /// The type as seen from inside `by` more function types.
@@ -518,10 +669,7 @@ impl Types {
                 f(Arg::Origin(origin));
                 f(Arg::Ty(to));
             }
-            TyKind::Raw { mutable: _, to: part }
-            | TyKind::Optional(part)
-            | TyKind::Slice(part)
-            | TyKind::View { of: part, fields: _ } => f(Arg::Ty(part)),
+            TyKind::Raw { mutable: _, to: part } | TyKind::Own(part) | TyKind::Slice(part) => f(Arg::Ty(part)),
             TyKind::Array(elem, len) | TyKind::Simd(elem, len) => {
                 f(Arg::Ty(elem));
                 f(Arg::Value(len));
@@ -533,7 +681,9 @@ impl Types {
             TyKind::Named { def: _, args }
             | TyKind::Opaque { args, .. }
             | TyKind::Call { def: _, args }
-            | TyKind::Closure { id: _, args } => {
+            | TyKind::Closure { id: _, args }
+            | TyKind::FnDef { def: _, args }
+            | TyKind::Carried(args) => {
                 self.list(args).iter().for_each(|&arg| f(arg));
             }
             TyKind::Record { union: _, fields } => self.list(fields).iter().for_each(|&(_, ty)| f(Arg::Ty(ty))),
@@ -577,8 +727,8 @@ pub trait Fold {
 
     fn fold_origin(&mut self, origin: Origin) -> Origin;
 
-    /// Called with 1 before the parts of a function type, and with -1 after
-    /// them.
+    /// Called with 1 before the parts of a function type, or of a trait
+    /// written as one, and with -1 after them.
     fn enter(&mut self, _by: i32) {}
 
     fn fold_arg(&mut self, arg: Arg) -> Arg {
@@ -590,17 +740,17 @@ pub trait Fold {
     }
 
     fn fold_trait_ref(&mut self, trait_ref: TraitRef) -> TraitRef {
-        TraitRef {
-            args: fold_list(self, trait_ref.args, Self::fold_arg),
-            fixed: fold_list(self, trait_ref.fixed, |fold, (item, arg)| (item, fold.fold_arg(arg))),
-            ..trait_ref
-        }
+        let inside = i32::from(trait_ref.is_signature);
+        self.enter(inside);
+        let args = fold_list(self, trait_ref.args, Self::fold_arg);
+        let fixed = fold_list(self, trait_ref.fixed, |fold, (item, arg)| (item, fold.fold_arg(arg)));
+        self.enter(-inside);
+        TraitRef { args, fixed, ..trait_ref }
     }
 
     fn fold_bounds(&mut self, bounds: Bounds) -> Bounds {
         Bounds {
             traits: fold_traits(self, bounds.traits),
-            linear: bounds.linear,
             outlives: match bounds.outlives.is_empty() {
                 true => bounds.outlives,
                 false => self.fold_origin(bounds.outlives),
@@ -649,7 +799,7 @@ pub fn fold_kind(fold: &mut impl Fold, kind: TyKind) -> TyKind {
             to: fold.fold_ty(to),
         },
         TyKind::Raw { mutable, to } => TyKind::Raw { mutable, to: fold.fold_ty(to) },
-        TyKind::Optional(of) => TyKind::Optional(fold.fold_ty(of)),
+        TyKind::Own(of) => TyKind::Own(fold.fold_ty(of)),
         TyKind::Slice(of) => TyKind::Slice(fold.fold_ty(of)),
         TyKind::Array(elem, len) => TyKind::Array(fold.fold_ty(elem), fold.fold_value(len)),
         TyKind::Simd(elem, len) => TyKind::Simd(fold.fold_ty(elem), fold.fold_value(len)),
@@ -664,7 +814,6 @@ pub fn fold_kind(fold: &mut impl Fold, kind: TyKind) -> TyKind {
             def,
             args: fold_list(fold, args, |fold, arg| fold.fold_arg(arg)),
         },
-        TyKind::View { of, fields } => TyKind::View { of: fold.fold_ty(of), fields },
         TyKind::Record { union, fields } => TyKind::Record {
             union,
             fields: fold_list(fold, fields, |fold, (field, ty)| (field, fold.fold_ty(ty))),
@@ -693,11 +842,29 @@ pub fn fold_kind(fold: &mut impl Fold, kind: TyKind) -> TyKind {
             def,
             args: fold_list(fold, args, |fold, arg| fold.fold_arg(arg)),
         },
+        TyKind::FnDef { def, args } => TyKind::FnDef {
+            def,
+            args: fold_list(fold, args, |fold, arg| fold.fold_arg(arg)),
+        },
+        TyKind::Carried(args) => TyKind::Carried(fold_list(fold, args, |fold, arg| fold.fold_arg(arg))),
     })
 }
 
 struct Erase<'t> {
     types: &'t mut Types,
+    /// The function types gone into so far.
+    inside: u32,
+}
+
+/// Whether the origin part `part` belongs to one of the `inside` signatures
+/// around it.
+fn is_inner(part: OriginPart, inside: u32) -> bool {
+    match part {
+        OriginPart::Fresh { depth, param, .. } | OriginPart::Place { depth, param, .. } => {
+            (depth < inside) && (param != OriginPart::HEADER)
+        }
+        _ => false,
+    }
 }
 
 impl Fold for Erase<'_> {
@@ -709,17 +876,79 @@ impl Fold for Erase<'_> {
         if !self.types.holds[ty.0 as usize].origins {
             return ty;
         }
-        if let Some(&erased) = self.types.erased_tys.get(&ty) {
+        // Inside a function type, what is erased depends on where the type is.
+        let is_whole = self.inside == 0;
+        if is_whole && let Some(&erased) = self.types.erased_tys.get(&ty) {
             return erased;
         }
-        let kind = fold_kind(self, self.types.kind(ty));
+        let kind = match self.types.kind(ty) {
+            TyKind::Closure { id, args } => TyKind::Closure { id, args: self.types.without_carried(args) },
+            TyKind::Opaque { def, index, args } => {
+                TyKind::Opaque { def, index, args: self.types.without_carried(args) }
+            }
+            kind => kind,
+        };
+        let kind = fold_kind(self, kind);
         let erased = self.types.intern(kind);
-        self.types.erased_tys.insert(ty, erased);
+        if is_whole {
+            self.types.erased_tys.insert(ty, erased);
+        }
         erased
     }
 
-    fn fold_origin(&mut self, _: Origin) -> Origin {
-        self.types.erased
+    fn enter(&mut self, by: i32) {
+        self.inside = self.inside.wrapping_add_signed(by);
+    }
+
+    fn fold_origin(&mut self, origin: Origin) -> Origin {
+        let inside = self.inside;
+        if !self.types.list(origin).iter().any(|&part| is_inner(part, inside)) {
+            return self.types.erased;
+        }
+        let mut parts = self.types.list(origin).to_vec();
+        parts.retain(|&part| is_inner(part, inside));
+        self.types.origin(parts)
+    }
+}
+
+/// Takes a type out of the signature it is in: see `Types::called`.
+struct Called<'t> {
+    types: &'t mut Types,
+    inside: u32,
+    with: Origin,
+}
+
+impl Fold for Called<'_> {
+    fn types(&mut self) -> &mut Types {
+        self.types
+    }
+
+    fn enter(&mut self, by: i32) {
+        self.inside = self.inside.wrapping_add_signed(by);
+    }
+
+    fn fold_ty(&mut self, ty: TyId) -> TyId {
+        if !self.types.holds[ty.0 as usize].origins {
+            return ty;
+        }
+        let kind = fold_kind(self, self.types.kind(ty));
+        self.types.intern(kind)
+    }
+
+    fn fold_origin(&mut self, origin: Origin) -> Origin {
+        let mut parts = self.types.list(origin).to_vec();
+        for part in &mut parts {
+            if let OriginPart::Fresh { depth, param, .. } | OriginPart::Place { depth, param, .. } = part
+                && (*depth >= self.inside)
+                && (*param != OriginPart::HEADER)
+            {
+                match *depth == self.inside {
+                    true => return self.with,
+                    false => *depth -= 1,
+                }
+            }
+        }
+        self.types.origin(parts)
     }
 }
 
@@ -757,6 +986,35 @@ impl Fold for Shift<'_> {
                 && (*param != OriginPart::HEADER)
             {
                 *depth += self.by;
+            }
+        }
+        self.types.origin(parts)
+    }
+}
+
+struct Rename<'t> {
+    types: &'t mut Types,
+    f: &'t dyn Fn(u32) -> u32,
+}
+
+impl Fold for Rename<'_> {
+    fn types(&mut self) -> &mut Types {
+        self.types
+    }
+
+    fn fold_ty(&mut self, ty: TyId) -> TyId {
+        if !self.types.holds[ty.0 as usize].regions {
+            return ty;
+        }
+        let kind = fold_kind(self, self.types.kind(ty));
+        self.types.intern(kind)
+    }
+
+    fn fold_origin(&mut self, origin: Origin) -> Origin {
+        let mut parts = self.types.list(origin).to_vec();
+        for part in &mut parts {
+            if let OriginPart::Region(region) = part {
+                *region = (self.f)(*region);
             }
         }
         self.types.origin(parts)

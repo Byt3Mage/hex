@@ -1,0 +1,152 @@
+use core::{atomic, atomic::Atomic, cell::UnsafeCell, mem::Uninit, ptr};
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+
+struct Few { items: [i32; 16], len: usize }
+impl Default for Few { fn default(): Self { Few { items: [0 ** 16], len: 0 } } }
+impl Collect(i32) for Few { fn add(c: &mut Self, x: i32) { c.items[c.len] = x; c.len += 1; } }
+impl Few { fn all(f: &Self): &[i32] { &f.items[..f.len] } }
+
+fn iteration() {
+    a: [i32; 5] = [3, 1, 4, 1, 5];
+    total: i32 = a.into_iter().sum();
+    need(total == 14, "sum");
+    f: Few = a.iter().map(|x| *x * 2).filter(|x| *x > 2).collect();
+    need(*f.all() == [6, 8, 10][..], "map filter collect");
+    need(a.iter().max()! == &5, "max");
+    need(a.iter().min()! == &1, "min");
+    need(a.iter().enumerate().max_by(|p, q| p.1.cmp(q.1))!.0 == 4, "max_by");
+    need(a.iter().enumerate().min_by(|p, q| p.1.cmp(q.1))!.0 == 1, "min_by first");
+    need((0..10).filter_map(|x: i32| if x % 3 == 0 { x } else { .none }).count() == 4, "filter_map");
+    g: Few = (0..3).chain(7..=9).collect();
+    need(*g.all() == [0, 1, 2, 7, 8, 9][..], "chain");
+    h: Few = (0..).skip(2).take(3).zip(5..).map(|p: struct { i32, i32 }| p.0 * p.1).collect();
+    need(*h.all() == [10, 18, 28][..], "zip");
+    k: Few = (0..10).skip_while(|x| *x < 4).take_while(|x| *x < 7).collect();
+    need(*k.all() == [4, 5, 6][..], "while");
+    need((1..5).fold(1, |t, x| t * x) == 24, "fold");
+    need((1..5).reduce(|t: i32, x: i32| t - x)! == -8, "reduce");
+    need((1..5).any(|x| *x == 3) and not (1..5).all(|x| *x == 3), "any all");
+    need((1..5).find(|x| *x * *x > 5)! == 3 and (1..9).position(|x| *x == 4)! == 3, "find");
+    need((1..5).last()! == 4 and (1..5).nth(2)! == 3 and (1..5).nth(9) == .none, "nth");
+    mut count := 0;
+    for x in (250 as u8)..=255 { count += 1; }
+    for x in (-1 as i8)..=127 { count += 1; }
+    for x in ('\u{D7FE}')..='\u{E001}' { count += 1; }
+    for x in (0 as u1)..=1 { count += 1; }
+    for x in (-1 as i1)..=0 { count += 1; }
+    for x in (-1 as i1)..0 { count += 1; }
+    for x in (5 as u8)..=4 { count += 1; }
+    need(count == 6 + 129 + 4 + 2 + 2 + 1, "inclusive");
+    mut b: [i32; 4] = [1, 2, 3, 4];
+    for x in b.iter_mut() { *x *= *x; }
+    b.copy_within(1..3, 2);
+    need(b == [1, 4, 4, 9], "iter_mut, copy_within");
+    mut it := 0..4;
+    for x in &mut it { if x == 1 { break; } }
+    need(it.next()! == 2, "by reference");
+}
+
+fn numbers() {
+    need((-128 as i8) == i8::MIN and i8::MAX == 127 and u5::MAX == 31 and i5::MIN == -16 and usize::BITS == 64, "limits");
+    need((200 as u8).checked_add(100) == .none and (200 as u8).checked_add(55)! == 255, "checked_add");
+    need((-128 as i8).checked_div(-1) == .none and (5 as i8).checked_div(0) == .none and (0 as u8).checked_div(255)! == 0, "checked_div");
+    need((-128 as i8).checked_neg() == .none and (0 as u8).checked_neg()! == 0 and (1 as u8).checked_neg() == .none, "checked_neg");
+    need((1 as u8).checked_shl(7 as i32)! == 128 and (1 as u8).checked_shl(8 as u64) == .none and (1 as u8).checked_shr(-1 as i8) == .none, "checked_shl");
+    need((-128 as i8).checked_rem(-1)! == 0, "checked_rem");
+    need((0b1011 as u7).count_ones() == 3 and (1 as u7).leading_zeros() == 6 and (8 as i32).trailing_zeros() == 3, "bits");
+    need((0x1234 as u16).swap_bytes() == 0x3412 and (1 as u8).reverse_bits() == 128 and (0x81 as u8).rotate_left(1) == 3, "swap");
+    need((200 as u8).widening_mul(200) == .{ 64, 156 } and (127 as i8).overflowing_add(1) == .{ -128, true }, "wide");
+    need((2.5).round() == 3.0 and (-2.5).round() == -3.0 and (2.0).sqrt() > 1.414 and (1.0).copysign(-0.0) == -1.0, "floats");
+    need((0.0).min(-0.0).to_bits() == (-0.0).to_bits() and (0.0 / 0.0).max(1.0) == 1.0 and (1.0).min(0.0 / 0.0) == 1.0, "min max");
+    need((-0.0).cmp(&0.0) == .less and (0.0 / 0.0 as f32).cmp(&1.0) != .equal, "total order");
+    need((2.0).mul_add(3.0, 4.0) == 10.0, "mul_add");
+}
+
+struct Mix { h: u64 }
+impl Hasher for Mix {
+    fn write(h: &mut Self, x: u64) { h.h = (h.h.rotate_left(5) ^ x) *% 0x517cc1b727220a95; }
+    fn finish(h: &Self): u64 { h.h }
+}
+fn hash<T: type(Hash)>(x: &T): u64 { mut h := Mix { h: 1 }; x.hash(&mut h); h.finish() }
+
+fn values() {
+    a: ?i32 = 5;
+    b: ?i32 = .none;
+    need(b < a and a == .{ some: 5 } and hash(&a) != hash(&b), "optional");
+    r: i32?bool = .{ err: true };
+    s: i32?bool = .{ ok: 1 };
+    need(s < r and r == r.clone() and hash(&r) == hash(&r.clone()), "result");
+    need(hash(&"hello, world!") == hash(&"hello, world!") and hash(&(0.0)) == hash(&(-0.0)), "hash");
+    need(hash(&"abcdefgh") != hash(&"abcdefgi") and hash(&[1 as u8, 2][..]) != hash(&[1 as u8, 2]), "hash slices");
+    d: [?i32; 3] = Default::default();
+    need(d == [.none ** 3] and d.clone() == d, "arrays");
+    need("abc" < "abd" and "ab" < "abc" and [1, 2][..] < [1, 3][..], "order");
+    mut x := 1; mut y := 2;
+    @swap(&mut x, &mut y);
+    need(x == 2 and y == 1 and @replace(&mut x, 7) == 2 and @take(&mut x) == 7 and x == 0, "places");
+    need(@same(&x, &x) and not @same(&x, &y) and not @same(&d[..1], &d[..2]) and @same(&d[..2], &d[..2]), "same");
+    need(@typeid(i32) == @typeid(i32) and @typeid(i32) != @typeid(u32), "typeid");
+    need(@layout(u32).size() == 4 and Layout::new(3, 3) == .none and Layout::array<u16>(usize::MAX) == .none, "layout");
+    need(1.0 + 2.0 == 3.0 and (true ^ true) == false, "ops");
+}
+
+struct Loud('a) { count: &'a UnsafeCell(i32) }
+impl<'a> Drop for Loud('a) { fn drop(x: &mut Self) { unsafe { *x.count.get() += 1; } } }
+
+fn memory() {
+    drops := UnsafeCell::new(0);
+    all := [Loud { count: &drops }, Loud { count: &drops }, Loud { count: &drops }];
+    mut it := all.into_iter();
+    discard(it.next());
+    need(unsafe { *drops.get() } == 1, "one drop");
+    discard(it);
+    need(unsafe { *drops.get() } == 3, "the rest");
+    p := @alloc(41 as i32);
+    q := p.clone();
+    raw := ptr::into_raw(q);
+    unsafe { *raw += 1; }
+    q := unsafe { ptr::from_raw(raw) };
+    need(*p + 1 == *q, "own");
+    match ptr::try_alloc([1 as u8, 2, 3]) { .{ ok: b } => need(b[2] == 3, "try_alloc"), .{ err: _ } => need(false, "memory") }
+    z := @alloc({});
+    mut u: Uninit(u64) = Uninit::new();
+    unsafe { ptr::write(u.as_mut_ptr(), 9); }
+    need(unsafe { u.assume_init() } == 9, "uninit");
+    g := Global {};
+    unsafe {
+        l := Layout::new(16, 8)!;
+        block := g.alloc(l)!;
+        ptr::write(block as *mut u64, 77);
+        bigger := (&g).resize(block, l, Layout::new(4096, 8)!)!;
+        need(ptr::read(bigger as *u64) == 77, "resize");
+        g.free(bigger, Layout::new(4096, 8)!);
+    }
+    n: Atomic(u32) = Atomic::new(5);
+    need(n.fetch_add(3, .relaxed) == 5 and n.load(.acquire) == 8 and n.swap(1, .acq_rel) == 8, "atomics");
+    need(n.compare_exchange(1, 2, .seq_cst, .relaxed) == .{ ok: 1 } and n.compare_exchange(1, 3, .seq_cst, .relaxed) == .{ err: 2 }, "exchange");
+    n.store(0, .release);
+    need(n.fetch_sub(1, .seq_cst) == 0 and n.fetch_and(0xF0, .relaxed) == u32::MAX and n.fetch_or(1, .relaxed) == 0xF0, "wrap");
+    need(n.fetch_xor(0xFF, .relaxed) == 0xF1 and n.into_inner() == 0x0E, "xor");
+    f: Atomic(bool) = Atomic::new(false);
+    need(not f.swap(true, .relaxed) and f.load(.seq_cst), "flag");
+    atomic::fence(.seq_cst);
+    i := Atomic::new(-128 as i8);
+    need(i.fetch_sub(1, .relaxed) == -128 and i.load(.relaxed) == 127, "narrow");
+}
+
+fn text() {
+    t := "aé€😀\u{10FFFF}\0";
+    mut n: u32 = 0;
+    for c in t.chars() { n = n +% c as u32; mut room: [u8; 4] = [0 ** 4]; need(c.encode(&mut room).chars().next()! == c, "encode"); }
+    need(n == 97 + 0xE9 + 0x20AC + 0x1F600 + 0x10FFFF, "chars");
+    need(str::from_utf8(t.as_bytes())! == t, "valid");
+    bad: [&[u8]; 12] = [&[0x80], &[0xC0, 0x80], &[0xC1, 0xBF], &[0xE0, 0x80, 0x80], &[0xED, 0xA0, 0x80], &[0xF0, 0x80, 0x80, 0x80],
+        &[0xF4, 0x90, 0x80, 0x80], &[0xF5, 0x80, 0x80, 0x80], &[0xC3], &[0xE2, 0x82], &[0xF0, 0x9F, 0x98], &[0x61, 0xFF]];
+    for b in bad.iter() { need(str::from_utf8(*b) == .none, "invalid"); }
+    need(char::from_u32(0xD800) == .none and char::from_u32(0x110000) == .none and char::from_u32(65)! == 'A', "from_u32");
+    need(c"abc".bytes().len() == 3, "CStr");
+}
+
+fn all(): i32 { iteration(); numbers(); values(); memory(); text(); 5 }
+const EARLY: i32 = all();
+pub fn main(): i32 { need(all() == EARLY, "late"); 0 }

@@ -1,0 +1,311 @@
+//! Programs that are built with the C compiler of this machine and run. Without
+//! one, only what is written is checked.
+
+use std::{
+    process::Command,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+use super::{FLAGS, Missing, write};
+use crate::{bodies::tests::file, library};
+
+/// What a program did: what it wrote to its output and its error stream, and its
+/// status, which is `None` when it ended at a trap.
+pub(crate) struct Ran {
+    pub out: String,
+    pub err: String,
+    pub status: Option<i32>,
+}
+
+fn written(text: &str) -> Result<String, Vec<Missing>> {
+    let mut p = file(text);
+    let app = p.app;
+    let std = p.db.add_given("std", library::STD).expect("a new name");
+    p.db.add_dependency(app, std).expect("no cycle");
+    let mut found = p.db.diagnostics(app);
+    found.extend(p.db.diagnostics(std));
+    assert!(
+        found.is_empty(),
+        "{:?}",
+        found.iter().map(|error| error.kind.to_string()).collect::<Vec<_>>()
+    );
+    let program = p.db.program(app).expect("a start and a `main`");
+    write(&mut p.db, &program)
+}
+
+/// Builds and runs the program. `None` when there is no C compiler.
+pub(crate) fn run(text: &str, more: &str) -> Option<Ran> {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let text = written(text).unwrap_or_else(|missing| panic!("{missing:?}"));
+    let number = COUNT.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!("hex_c_{}_{number}", std::process::id()));
+    let source = base.with_extension("c");
+    std::fs::write(&source, format!("{text}\n{more}")).expect("a file can be written");
+    let compiler = std::env::var("CC").unwrap_or("cc".to_string());
+    let built = Command::new(compiler)
+        .args(FLAGS)
+        .args(["-O1", "-o"])
+        .args([&base, &source])
+        .arg("-lm")
+        .output();
+    let ran = built.ok().map(|built| {
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let ran = Command::new(&base).output().expect("what is built can run");
+        Ran {
+            out: String::from_utf8_lossy(&ran.stdout).into_owned(),
+            err: String::from_utf8_lossy(&ran.stderr).into_owned(),
+            status: ran.status.code(),
+        }
+    });
+    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_file(&base);
+    ran
+}
+
+/// Runs a program whose `main` gives 0 when all is right.
+pub(crate) fn is_right(text: &str) {
+    if let Some(ran) = run(text, "") {
+        assert_eq!(ran.status, Some(0), "{}{}", ran.out, ran.err);
+    }
+}
+
+/// The program traps with `message`, at this line and column.
+fn traps(text: &str, message: &str) {
+    if let Some(ran) = run(text, "") {
+        assert_ne!(ran.status, Some(0), "it ran to its end");
+        assert_eq!(ran.err.trim_end(), message);
+    }
+}
+
+/// Each function gives when the program runs what it gave at compile time.
+fn same(items: &str, calls: &[(&str, &str)]) {
+    let mut text = items.to_string();
+    let mut main = String::new();
+    for (index, (ty, call)) in calls.iter().enumerate() {
+        text.push_str(&format!("const C{index}: {ty} = {call};\n"));
+        text.push_str(&format!("fn k{index}(): {ty} {{ {call} }}\n"));
+        main.push_str(&format!("    if k{index}() != C{index} {{ return {}; }}\n", index + 1));
+    }
+    let text = format!("{text}pub fn main(): i32 {{\n{main}    0\n}}\n");
+    if let Some(ran) = run(&text, "") {
+        let wrong = ran
+            .status
+            .filter(|&status| status > 0)
+            .map(|status| calls[(status - 1) as usize].1);
+        assert_eq!(ran.status, Some(0), "{wrong:?} {}", ran.err);
+    }
+}
+
+// rule: 9.3.2, 9.3.5, 9.5.1, 13.2.2, 13.2.3
+#[test]
+fn numbers() {
+    same(
+        "
+        fn add(a: i7, b: i7): i7 { a +% b }
+        fn narrow(a: i32): i5 { a as i5 }
+        fn wraps(a: i7, b: i7): i7 { a *% b }
+        fn most(a: u3, b: u3): u3 { a +| b }
+        fn least(a: i64, b: i64): i64 { a -| b }
+        fn product(a: i33, b: i33): i33 { a *| b }
+        fn shifted(a: i32, n: u32): i32 { a <<| n }
+        fn wide(a: u64, n: u32): u64 { a <<| n }
+        fn down(a: i13, n: u32): i13 { a >> n }
+        fn part(a: i32, b: i32): i32 { a % b }
+        fn whole(a: f64): i8 { a as i8 }
+        fn bit(a: f32): i1 { a as i1 }
+        fn small(a: f64): f32 { a as f32 }
+        fn from(a: u64): f32 { a as f32 }
+        fn flipped(a: u5): u5 { ~a }
+        ",
+        &[
+            ("i7", "add(63, 5)"),
+            ("i5", "narrow(-1234567)"),
+            ("i7", "wraps(-64, -1)"),
+            ("u3", "most(5, 6)"),
+            ("i64", "least(-9223372036854775807, 5)"),
+            ("i33", "product(-4294967296, 3)"),
+            ("i32", "shifted(-3, 31)"),
+            ("i32", "shifted(-3, 4)"),
+            ("u64", "wide(18446744073709551615, 64)"),
+            ("i13", "down(-4096, 12)"),
+            ("i32", "part(-2147483648, -1)"),
+            ("i8", "whole(-1.0e30)"),
+            ("i8", "whole(0.0 / 0.0)"),
+            ("i8", "whole(-127.9)"),
+            ("i1", "bit(127.5)"),
+            ("f32", "small(0.1)"),
+            ("f32", "small(1.0e-40)"),
+            ("f32", "from(18446744073709551615)"),
+            ("u5", "flipped(9)"),
+        ],
+    );
+}
+
+// rule: 5.3.7, 5.7.3, 5.8.1, 10.17.8
+#[test]
+fn values() {
+    is_right(
+        "
+        struct Mixed { a: u8, b: u64, c: u16, d: [u32; 0], e: [u8; 3] }
+        union Shape { circle: f32, rect: struct { f32, f32 }, none }
+        union(u8) Color { red = 7, green, blue }
+        raw union Word { small: u8, all: u32 }
+        fn area(s: &Shape): f32 {
+            match s { .{ circle: r } => *r * *r, .{ rect: v } => v.0 * v.1, .none => 0.5 }
+        }
+        fn pick(xs: &[i32], n: i32): ?&i32 {
+            for i in 0..xs.len() { if xs[i] == n { return &xs[i]; } }
+            .none
+        }
+        fn twice(o: ??i32): i32 { match o { .none => 1, .{ some: .none } => 2, .{ some: .{ some: n } } => n } }
+        fn ends(xs: &[i32]): i32 { match xs { [] => 0, [a] => *a, [a, .., b] => (*a * 10) + *b } }
+        pub fn main(): i32 {
+            m := Mixed { a: 1, b: 2, c: 3, d: [], e: [4, 5, 6] };
+            if ((m.a as u64) + m.b + (m.c as u64) + (m.e[2] as u64)) != 12 { return 1; }
+            if (area(&.{ circle: 3.0 }) != 9.0) or (area(&.{ rect: .{ 2.0, 4.0 } }) != 8.0) { return 2; }
+            if area(&.none) != 0.5 { return 3; }
+            c: Color = .blue;
+            if (c as i32) != 9 { return 4; }
+            w: Word = .{ small: 0xff };
+            if unsafe { w.all } != 0xff { return 5; }
+            xs := [4, 8, 15];
+            if (*(pick(&xs, 15)!) != 15) or (pick(&xs, 16) != .none) { return 6; }
+            if (twice(.none) != 1) or (twice(.{ some: .none }) != 2) or (twice(.{ some: .{ some: 5 } }) != 5) { return 7; }
+            if (ends(&xs) != 55) or (ends(&xs[0..1]) != 4) or (ends(&xs[1..1]) != 0) { return 8; }
+            0
+        }
+        ",
+    );
+}
+
+// rule: 8.2.1, 8.2.2, 8.6.2, 10.14.4, 12.4.2
+#[test]
+fn trait_objects_and_closures() {
+    is_right(
+        "
+        trait Named { fn name(s: &Self): i32; }
+        trait Speaks is type(Named) { fn say(s: &Self, n: i32): i32; }
+        struct Dog { age: i32 }
+        struct Cat { lives: *own i32 }
+        impl Named for Dog { fn name(s: &Self): i32 { 100 } }
+        impl Speaks for Dog { fn say(s: &Self, n: i32): i32 { s.age * n } }
+        impl Named for Cat { fn name(s: &Self): i32 { 200 } }
+        impl Speaks for Cat { fn say(s: &Self, n: i32): i32 { *s.lives + n } }
+        fn named(x: &any(Named)): i32 { x.name() }
+        fn twice(f: &mut any(mut fn(i32): i32)): i32 { f(1); f(2) }
+        fn thrice<F: type(fn(i32): i32)>(f: F): i32 { f(f(f(1))) }
+        fn double(x: i32): i32 { x * 2 }
+        pub fn main(): i32 {
+            all: [*own any(Speaks); 2] = [@alloc(Dog { age: 3 }), @alloc(Cat { lives: @alloc(9) })];
+            mut sum := 0;
+            for i in 0..2 { s: &any(Speaks) = &*all[i]; sum += s.say(2) + named(s); }
+            if sum != 317 { return 1; }
+            mut total := 10;
+            mut add := |n: i32| { total += n; total };
+            if twice(&mut add) != 13 { return 2; }
+            by := 5;
+            if (thrice(|x| x + by) != 16) or (thrice(double) != 8) { return 3; }
+            mut f: fn(i32): i32 = double;
+            f = |x| x - 1;
+            if f(8) != 7 { return 4; }
+            0
+        }
+        ",
+    );
+}
+
+// rule: 10.4.4, 10.4.9
+#[test]
+fn drops_run_in_order() {
+    let ran = run(
+        "
+        extern \"C\" { fn putchar(c: i32): i32; }
+        struct Loud { c: i32 }
+        impl Drop for Loud { fn drop(x: &mut Self) { unsafe { putchar(x.c); } } }
+        struct Two { a: Loud, b: Loud }
+        fn give(c: i32): Loud { Loud { c } }
+        pub fn main() {
+            a := give(97);
+            mut b := give(98);
+            b = give(99);
+            { t := Two { a: give(100), b: give(101) }; moved := t.b; }
+            boxed: *own any(Debug) = @alloc(1);
+            c: [Loud; 2] = [give(102), give(103)];
+        }
+        ",
+        "",
+    );
+    if let Some(ran) = ran {
+        assert_eq!((ran.out.as_str(), ran.status), ("bedfgca", Some(0)));
+    }
+}
+
+// rule: 12.1.1, 13.1.1, 14.6.1
+#[test]
+fn traps_say_where() {
+    traps(
+        "fn add(a: i32): i32 {\n    a + 1\n}\npub fn main() { add(2147483647); }",
+        "app.hxl:2:5: integer overflow",
+    );
+    traps(
+        "fn at(xs: &[i32], i: usize): i32 { xs[i] }\npub fn main() { at(&[1, 2], 2); }",
+        "app.hxl:1:36: index out of range",
+    );
+    traps(
+        "fn div(a: i32, b: i32): i32 { a / b }\npub fn main() { div(1, 0); }",
+        "app.hxl:1:31: division by zero",
+    );
+    traps(
+        "fn get(o: ?i32): i32 { o! }\npub fn main() { get(.none); }",
+        "app.hxl:1:24: no value",
+    );
+    traps("pub fn main() { @panic(\"the end\"); }", "app.hxl:1:17: the end");
+}
+
+// rule: 10.22.1, 10.22.8, 10.22.15, 10.22.18, 4.6.21
+#[test]
+fn c_calls_and_is_called() {
+    let ran = run(
+        "
+        extern \"C\" {
+            fn from_c(x: i32, f: extern \"C\" fn(i32): i32): i32;
+            static shared: i32;
+        }
+        extern \"C\" fn square(x: i32): i32 { x * x }
+        extern \"C\" fn to_c(x: f32): f32 { x + 0.5 }
+        #[unsafe(export_name(\"other_name\"))] fn renamed(): i32 { 4 }
+        pub fn main(): i32 { unsafe { from_c(3, square) + shared } }
+        ",
+        "
+        int shared = 7;
+        float to_c(float);
+        int other_name(void);
+        int from_c(int x, int (*f)(int)) { return f(x) + (int)(to_c(1.5f) * 10) + other_name(); }
+        ",
+    );
+    if let Some(ran) = ran {
+        assert_eq!(ran.status, Some(9 + 20 + 4 + 7), "{}", ran.err);
+    }
+}
+
+// rule: 10.15.9, 10.18.2, 10.18.7
+#[test]
+fn static_data() {
+    is_right(
+        "
+        struct Node { value: i32, next: ?&'static Node }
+        const LIST: Node = Node { value: 1, next: &Node { value: 2, next: .none } };
+        static NAMES: [&str; 3] = [\"a\", \"\", \"three\"];
+        static TABLE: [i64; 4] = [1, -2, 3, 0];
+        const PI: f64 = 3.25;
+        fn sum(n: &Node): i32 { n.value + (match n.next { .none => 0, m! => sum(m) }) }
+        pub fn main(): i32 {
+            if sum(&LIST) != 3 { return 1; }
+            if (NAMES[2].len() != 5) or (NAMES[1].len() != 0) { return 2; }
+            if ((TABLE[0] + TABLE[1]) + TABLE[2]) != 2 { return 3; }
+            if (PI * 2.0) != 6.5 { return 4; }
+            0
+        }
+        ",
+    );
+}
