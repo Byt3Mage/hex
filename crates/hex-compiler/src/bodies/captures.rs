@@ -293,7 +293,7 @@ impl Checker<'_> {
                 }
                 self.element_of(walk, base, mode)
             }
-            Kind::OptValue(base) | Kind::Unwrap(base) => {
+            Kind::OptValue(base) => {
                 let base = self.body.optional_place(base);
                 self.element_of(walk, base, mode)
             }

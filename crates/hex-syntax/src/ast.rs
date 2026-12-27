@@ -577,8 +577,6 @@ pub enum ExprKind {
         base: ExprId,
         index: ExprId,
     },
-    /// Postfix `base!`.
-    Unwrap(ExprId),
     /// `T { ... }`, or `.{ ... }` when `ty` is `None`.
     StructLit {
         ty: Option<ExprId>,
@@ -624,7 +622,7 @@ pub enum ExprKind {
         lhs: ExprId,
         rhs: ExprId,
     },
-    /// `ok?error`: the result type.
+    /// `ok!error`: the result type.
     Result {
         ok: ExprId,
         error: ExprId,
@@ -874,9 +872,10 @@ pub enum AsmItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AsmOperand {
     /// A register, a place, a label, a symbol, or an immediate. A vector
-    /// arrangement such as `v0.4s` is a field of the register, and the
-    /// writeback of `ldm r0!, {r1}` is its unwrapping.
+    /// arrangement such as `v0.4s` is a field of the register.
     Expr(ExprId),
+    /// `r0!`, as in `ldm r0!, {r1}`: a register that is written back.
+    Writeback(ExprId),
     Mem(AsmMem),
     /// `{r4 - r7, lr}`, `{v0.s, v1.s}[1]` with a `lane`, or `{r0, pc}^` with
     /// `caret`.

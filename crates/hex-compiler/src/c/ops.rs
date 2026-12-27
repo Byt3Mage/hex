@@ -421,6 +421,7 @@ impl Writer<'_> {
             | Intrinsic::UnionType
             | Intrinsic::TupleType
             | Intrinsic::OptionalOf
+            | Intrinsic::ResultOf
             | Intrinsic::OwnOf
             | Intrinsic::RawOf
             | Intrinsic::RawMutOf
@@ -452,7 +453,7 @@ impl Writer<'_> {
 
             Intrinsic::Panic => {
                 let at = self.place_of(here, span);
-                return self.act(out, &format!("trap_with(7, {a}, {at});"));
+                return self.act(out, &format!("trap_with({}, {a}, {at});", Trap::Panic.code()));
             }
             Intrinsic::OutOfBounds => return self.trap_now(here, out, Trap::Bounds, span),
             Intrinsic::CharBoundary => return self.trap_now(here, out, Trap::CharBoundary, span),

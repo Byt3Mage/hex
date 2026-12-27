@@ -59,7 +59,7 @@ impl<T: type(Word)> Atomic(T) {
     /// Stores `new` where the value is `old`, and gives the value before: as the
     /// success when `new` was stored, and as the error when not. `failed` orders the
     /// read alone, for when it was not.
-    pub fn compare_exchange(a: &Self, old: T, new: T, order: Order, failed: LoadOrder): T?T {
+    pub fn compare_exchange(a: &Self, old: T, new: T, order: Order, failed: LoadOrder): T!T {
         .{ before, stored } := atomic_compare_exchange(a.value.get(), old, new, order, failed);
         if stored { before } else { .{ err: before } }
     }

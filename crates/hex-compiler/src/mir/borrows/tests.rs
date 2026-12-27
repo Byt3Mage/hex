@@ -261,7 +261,7 @@ fn a_reborrow_ends_before_what_it_is_from() {
 #[test]
 fn problem_case_three() {
     each(&[(
-        "fn get(m: &mut List(i32)): ?&i32 { .none }\nfn f(m: &mut List(i32)): &'m i32 { if v! := get(m) { return v; } m.push(1); get(m)! }",
+        "fn get(m: &mut List(i32)): ?&i32 { .none }\nfn f(m: &mut List(i32)): &'m i32 { if v! := get(m) { return v; } m.push(1); (get(m) catch @panic(\"no value\")) }",
         &[],
     )]);
 }
@@ -459,11 +459,11 @@ fn what_flows_between_origins_is_stated() {
         ("fn bad(x: &&'b i32, b: &i32): &'x i32 { *x }", &[]),
         ("fn bad(x: &&'b i32, b: &i32): &'b i32 { *x }", &[]),
         (
-            "struct It('o) { r: &'o i32 }\nimpl<'o> Iterator for It('o) { const Item: type = &'o i32; fn next(it: &mut Self): ?Self::Item { it.r } }\nfn f() { mut n := 1; mut it := It { r: &n }; x := it.next()!; y := it.next()!; look(x); look(y); }",
+            "struct It('o) { r: &'o i32 }\nimpl<'o> Iterator for It('o) { const Item: type = &'o i32; fn next(it: &mut Self): ?Self::Item { it.r } }\nfn f() { mut n := 1; mut it := It { r: &n }; x := it.next() catch @panic(\"no value\"); y := it.next() catch @panic(\"no value\"); look(x); look(y); }",
             &[],
         ),
         (
-            "struct It('o) { r: &'o i32 }\nimpl<'o> Iterator for It('o) { const Item: type = &'o i32; fn next(it: &mut Self): ?Self::Item { it.r } }\nfn f() { mut n := 1; mut it := It { r: &n }; x := it.next()!; n = 2; look(x); }",
+            "struct It('o) { r: &'o i32 }\nimpl<'o> Iterator for It('o) { const Item: type = &'o i32; fn next(it: &mut Self): ?Self::Item { it.r } }\nfn f() { mut n := 1; mut it := It { r: &n }; x := it.next() catch @panic(\"no value\"); n = 2; look(x); }",
             &["`n` is assigned here, while the borrow of `n` on line 3 is still used on line 3 (2)"],
         ),
         (

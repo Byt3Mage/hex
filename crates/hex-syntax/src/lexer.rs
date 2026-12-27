@@ -1087,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn postfix_unwrap() {
+    fn bangs() {
         assert_lexes("opt!", &[tt![ident], tt![!]]);
         assert_lexes("opt!.field", &[tt![ident], tt![!], tt![.], tt![ident]]);
         assert_lexes("opt! == x", &[tt![ident], tt![!], tt![==], tt![ident]]);

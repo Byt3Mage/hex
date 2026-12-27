@@ -816,7 +816,7 @@ impl<'a> Lower<'a> {
             ExprKind::Builtin { .. }
             | ExprKind::Field { .. }
             | ExprKind::Index { .. }
-            | ExprKind::Unwrap(_)
+            | ExprKind::Catch { .. }
             | ExprKind::Block(_)
             | ExprKind::If { .. }
             | ExprKind::Match { .. }

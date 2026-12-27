@@ -403,6 +403,7 @@ fn for_each_asm_operand(ast: &Ast, asm: &AsmBlock, mut f: impl FnMut(ExprId)) {
         for operand in ast.list(*operands) {
             match *operand {
                 AsmOperand::Expr(expr)
+                | AsmOperand::Writeback(expr)
                 | AsmOperand::Modified { amount: expr, .. }
                 | AsmOperand::Masked { reg: expr, .. } => f(expr),
                 AsmOperand::Mem(AsmMem { address, width, .. }) => {

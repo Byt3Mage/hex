@@ -6,7 +6,7 @@
 //!   left.
 //! - `values`: expressions as values, and calls.
 //! - `places`: expressions as places.
-//! - `flow`: branches, loops, `match`, and what tests a `?T` or a `T?E`.
+//! - `flow`: branches, loops, `match`, and what tests a `?T` or a `T!E`.
 //! - `patterns`: tests and bindings.
 //!
 //! # Three ways to lower an expression

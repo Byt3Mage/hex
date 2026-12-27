@@ -981,7 +981,7 @@ fn impl_heads() {
             ("impl<T: type('static), 'a> X for R(T, 'a) {}", ""),
             ("impl X for ?u8 {}", &head("?u8")),
             (
-                "impl<T> X for ?T {} impl<T, E> X for (T?E) {} impl<T> X for *own T {}",
+                "impl<T> X for ?T {} impl<T, E> X for (T!E) {} impl<T> X for *own T {}",
                 "",
             ),
         ],
@@ -1165,7 +1165,7 @@ fn copy_and_bits_impls() {
                 "fn f(x: IsCopy(Two)) {}",
                 "`Two` does not implement `Copy`, which the parameter `T` of `IsCopy` asks for (IsCopy(Two))",
             ),
-            ("fn f(x: IsCopy(?u8), y: IsCopy(u8?bool)) {}", ""),
+            ("fn f(x: IsCopy(?u8), y: IsCopy(u8!bool)) {}", ""),
             (
                 "fn f(x: IsCopy(?*own u8)) {}",
                 "`?*own u8` does not implement `Copy`, which the parameter `T` of `IsCopy` asks for (IsCopy(?*own u8))",
@@ -1803,7 +1803,7 @@ fn an_impl_of_core_conflicts_with_the_compiler() {
 #[test]
 fn a_core_without_its_unions() {
     let mut fs = MemoryFileSystem::new();
-    fs.insert("app.hxl", "fn f(x: ?u8): u8?u8 { }");
+    fs.insert("app.hxl", "fn f(x: ?u8): u8!u8 { }");
     let mut db = Db::new(Box::new(fs), &[("core.hxl", "")]);
     let app = db.add_package("app", "app.hxl").expect("a new name");
     let found: Vec<String> = db
@@ -1843,7 +1843,7 @@ fn foreign_code() {
             ("extern \"C\" { fn a(p: void); }", &no("void")),
             ("extern \"C\" { fn a(p: u12); }", &no("u12")),
             ("extern \"C\" { fn a(p: fn(u8): u8); }", &no("fn(u8): u8")),
-            ("extern \"C\" { fn a(): u8?u8; }", &no("u8?u8")),
+            ("extern \"C\" { fn a(): u8!u8; }", &no("u8!u8")),
             (
                 "extern \"C\" { static a: &str; }",
                 "`&'static str` cannot cross to foreign code (a)",

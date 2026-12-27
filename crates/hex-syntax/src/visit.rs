@@ -38,7 +38,6 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         ExprKind::Path { base, .. }
         | ExprKind::Field { base, .. }
         | ExprKind::OptField { base, .. }
-        | ExprKind::Unwrap(base)
         | ExprKind::Paren(base)
         | ExprKind::Spread(base)
         | ExprKind::Unary { operand: base, .. }

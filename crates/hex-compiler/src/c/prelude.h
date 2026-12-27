@@ -43,10 +43,10 @@ static inline P heap_resize(P block, u64 size, u64 align, u64 new_size);
 static NEVER void trap(u32 code, const Place *at) {
 #define MESSAGE(text) {(P)text, sizeof text - 1}
     static const S messages[] = {
-        MESSAGE("trap"), MESSAGE("integer overflow"), MESSAGE("no value"), MESSAGE("index out of range"),
-        MESSAGE("`str` cut inside a character"), MESSAGE("out of memory"), MESSAGE("division by zero"),
+        MESSAGE("trap"), MESSAGE("integer overflow"), MESSAGE("division by zero"), MESSAGE("index out of range"),
+        MESSAGE("`str` cut inside a character"), MESSAGE("out of memory"),
     };
-    trap_with(code, messages[(code < 7) ? code : 0], at);
+    trap_with(code, messages[(code < 6) ? code : 0], at);
 }
 
 static_assert(sizeof(P) == 8, "a pointer has 8 bytes");

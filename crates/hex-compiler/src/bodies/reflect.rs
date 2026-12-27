@@ -536,7 +536,6 @@ impl Checker<'_> {
                 | Kind::Slice { .. }
                 | Kind::Deref(_)
                 | Kind::OptValue(_)
-                | Kind::Unwrap(_)
                 | Kind::OptChain { .. }
                 | Kind::Unary { .. }
                 | Kind::Binary { .. }

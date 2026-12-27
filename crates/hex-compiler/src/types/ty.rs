@@ -210,7 +210,7 @@ pub enum TyKind {
         params: List<TyId>,
         ret: TyId,
     },
-    /// A declared struct or union, `?T` and `T?E` among them, or a foreign
+    /// A declared struct or union, `?T` and `T!E` among them, or a foreign
     /// type.
     Named {
         def: DefId,

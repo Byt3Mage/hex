@@ -34,6 +34,7 @@ use hex_syntax::{
 use thiserror::Error;
 
 use crate::{
+    attributes::{self, Attributes},
     blocks::{Blocks, BlocksOf},
     bodies::{self, tree::Body},
     diagnostics::{Diagnostic, DiagnosticKind, Reported, Severity},
@@ -118,6 +119,7 @@ pub struct Db {
     pub(crate) const_items: Query<ConstItem>,
     pub(crate) bodies: Query<Body>,
     pub(crate) blocks: Query<Blocks>,
+    pub(crate) attributes: Query<Attributes>,
     /// The types whose blocks are to be run.
     pub(crate) blocks_of: BlocksOf,
     pub(crate) mirs: Query<Lowered>,
@@ -261,6 +263,8 @@ queries! {
     body in bodies: Body = bodies::body, cycle bodies::failed;
     /// The `comptime` blocks of the type `def`, each as a value.
     blocks in blocks: Blocks = bodies::blocks, cycle |_, _| Blocks::default();
+    /// The user attributes in the declaration `def`, each as a value.
+    attributes in attributes: Attributes = attributes::attributes, cycle |_, _| Attributes::default();
     /// The body of `def` in the form that is checked, interpreted, and compiled.
     mir in mirs: Lowered = mir::checked, cycle |_, _| Lowered::default();
 }
@@ -299,6 +303,7 @@ impl Db {
             const_items: Query::default(),
             bodies: Query::default(),
             blocks: Query::default(),
+            attributes: Query::default(),
             blocks_of: BlocksOf::default(),
             mirs: Query::default(),
             closure_needs: HashMap::default(),
@@ -769,6 +774,9 @@ impl Db {
             all.extend_from_slice(&self.body(def).diagnostics);
             all.extend_from_slice(&self.mir(def).diagnostics);
             all.extend_from_slice(&self.blocks(def).diagnostics);
+            if self.has_attributes(def) {
+                all.extend_from_slice(&self.attributes(def).diagnostics);
+            }
             self.compute_all(def);
         }
         if with_bodies {

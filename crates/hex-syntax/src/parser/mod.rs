@@ -118,8 +118,12 @@ pub enum ParseErrorKind {
     MutTwice,
     #[error("a pattern of an array or slice holds at most one `..`")]
     SecondRest,
-    #[error("there is no postfix `?`; propagate with `try e`, or write an error type after it, as in `T?E`")]
+    #[error("there is no `?` after an expression; `try e` returns a failure, and `T!E` is a result type")]
     PostfixQuestion,
+    #[error(
+        "there is no `!` after a value; write `x catch @panic(\"why\")`, or test for it with a pattern, as in `if v! := x`"
+    )]
+    PostfixBang,
     #[error("a result type does not chain; use parentheses")]
     ChainedResult,
     #[error("only `while`, `for` and `loop` take labels")]

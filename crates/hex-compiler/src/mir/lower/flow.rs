@@ -1,5 +1,5 @@
 //! Control flow: blocks and statements, branches, loops, and what tests a `?T`
-//! or a `T?E` (spec 9.10, 9.11, 9.13).
+//! or a `T!E` (spec 9.10, 9.11, 9.13).
 
 use hex_syntax::{
     ast::{self, ExprId},

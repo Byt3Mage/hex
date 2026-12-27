@@ -61,6 +61,17 @@ impl Machine<'_> {
                 let def = self.db.core_def("Option").ok_or(Stop::Failed)?;
                 TyKind::Named { def, args: self.db.types.list_of(&[Arg::Ty(of)]) }
             }
+            Intrinsic::ResultOf => {
+                let ok = self.type_given(first, first_info)?;
+                let ok = self.sized(ok, "the value of a result")?;
+                let error = self.type_given(second, second_info)?;
+                let error = self.sized(error, "the error of a result")?;
+                let def = self.db.core_def("Result").ok_or(Stop::Failed)?;
+                TyKind::Named {
+                    def,
+                    args: self.db.types.list_of(&[Arg::Ty(ok), Arg::Ty(error)]),
+                }
+            }
             Intrinsic::OwnOf => {
                 let to = self.type_given(first, first_info)?;
                 if kinds::is_foreign(self.db, to) {

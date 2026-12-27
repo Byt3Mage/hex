@@ -116,7 +116,6 @@ impl Checker<'_> {
             }
             ExprKind::Builtin { args, .. } => self.once_known(expr, want, |this| this.builtin(expr, args, want, span)),
             ExprKind::Index { base, index } => self.index(expr, base, index, want, span),
-            ExprKind::Unwrap(value) => self.unwrap(value, span),
             ExprKind::StructLit { ty, fields } => {
                 let fields = ast.list(fields);
                 let on = self.open_in_literal(ty, fields, want);
@@ -273,8 +272,8 @@ impl Checker<'_> {
             ExprKind::Error => self.failed_earlier(expr),
             ExprKind::ArrayType { elem, len } => self.array_type(expr, elem, len),
             ExprKind::Spread(_) | ExprKind::Origin(_) => self.not_a_value(expr),
-            ExprKind::Result { .. }
-            | ExprKind::FnType { .. }
+            ExprKind::Result { ok, error } => self.result_type(expr, ok, error),
+            ExprKind::FnType { .. }
             | ExprKind::StructType { .. }
             | ExprKind::UnionType { .. }
             | ExprKind::TypeType { .. } => self.type_value(expr),
@@ -364,7 +363,7 @@ impl Checker<'_> {
     }
 
     /// The type that a literal which names `variant`, or none, fills where `ty`
-    /// is expected: a `?T` or `T?E` itself for one of its own variants, and
+    /// is expected: a `?T` or `T!E` itself for one of its own variants, and
     /// otherwise its `T`, which then becomes the success value (spec 9.9.3).
     fn filled(&mut self, ty: TyId, variant: Option<Symbol>) -> TyId {
         match variant {
@@ -461,7 +460,7 @@ impl Checker<'_> {
     ) -> Node {
         if let (None, &[FieldInit::Default(at)]) = (ty, fields) {
             // `.{ ... }` is the default of whatever is expected, a `?T` or a
-            // `T?E` too (spec 9.9.6).
+            // `T!E` too (spec 9.9.6).
             let known = want.ty().filter(|&ty| !matches!(self.kind(ty), TyKind::Var { .. }));
             let ty = match (known, want.ty()) {
                 (Some(ty), _) => return self.default_of(ty, at, span),

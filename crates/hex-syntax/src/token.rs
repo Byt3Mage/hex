@@ -496,7 +496,7 @@ pub enum TokenKind {
     Question,
     /// `?.`, optional mapping.
     QuestionDot,
-    /// `!`, postfix unwrap and the present-value pattern `v!`.
+    /// `!`, in a result type `T!E` and the present-value pattern `v!`.
     Bang,
     /// `#`, which opens an attribute `#[...]`.
     Hash,

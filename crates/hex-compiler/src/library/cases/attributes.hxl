@@ -1,0 +1,134 @@
+// User attributes, and what descriptions say of them.
+
+use std::print;
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+
+/// The name that something has outside the program.
+struct Rename { to: &'static str }
+impl<T> Attribute(T) for Rename {}
+
+/// Left out of what is written.
+struct Skip {}
+impl<T> Attribute(T) for Skip {}
+
+/// The least value, which has the type of what it is attached to.
+struct Min(T: type) { value: T }
+impl<T: type(Copy, Sync, Reflect)> Attribute(T) for Min(T) {}
+
+/// Stored as another type.
+struct As { ty: type }
+impl<T> Attribute(T) for As {}
+
+/// What an `i32` must be.
+struct Check { holds: fn(i32): bool }
+impl Attribute(i32) for Check {}
+
+struct Table { name: &'static str }
+impl Attribute(void) for Table {}
+
+[[Table { name: "users" }]]
+struct User {
+    [[Rename { to: "user_id" }]] id: u32,
+    [[Min { value: 1.5 }, As { ty: f64 }]] [[Skip {}]] height: f32,
+    name: &'static str,
+    [[Check { holds: |x| x > 3 }]] rank: i32,
+}
+
+[[Rename { to: "form" }]]
+union Shape { [[Skip {}]] none, [[Min { value: 2 }]] round: u8, [[Rename { to: "a" }, Rename { to: "b" }]] flat: i32 }
+
+struct Pool(T: type(Reflect, Sync), N: usize) {
+    [[Min { value: N * 2 }, As { ty: [T; N] }]] len: usize,
+    items: [T; N],
+}
+
+[[Rename { to: "outer" }]]
+mod inner {
+    use super::{Min, Rename, Skip};
+    pub fn add([[Rename { to: "first" }]] a: i32, b: i32): i32 { a + b }
+    [[Skip {}]] pub fn many<T>(x: T, [[Min { value: 3 }]] comptime n: usize) {}
+    [[Rename { to: "K" }]] pub const K: i32 = 4;
+    [[Rename { to: "S" }]] pub static S: i32 = 4;
+    [[Rename { to: "Tr" }]] pub trait Tr { [[Skip {}]] fn f(x: &Self, [[Rename { to: "y" }]] y: i32); }
+    [[Rename { to: "P" }]] pub struct P {}
+    [[Rename { to: "Q" }]] pub struct Q(T: type) { x: T }
+    extern "C" { [[Rename { to: "absolute" }]] pub fn abs(x: i32): i32; }
+}
+
+fn fields(comptime T: type(Reflect)): &'static [Field] {
+    (@typeinfo(T).struct_type catch @panic("no struct")).fields
+}
+
+fn value(attrs: Attrs, comptime A: type(Reflect, 'static)): &'static A {
+    attrs.find(A) catch @panic("no such attribute")
+}
+
+fn renamed(attrs: Attrs): &'static str { value(attrs, Rename).to }
+
+comptime {
+    need(*value((@typeinfo(User).struct_type catch @panic("no struct")).attrs, Table).name == *"users", "a struct");
+    id := fields(User)[0].attrs;
+    need((id.all.len() == 1) and (id.all[0].ty == Rename) and not id.has(Skip), "a field");
+    height := fields(User)[1].attrs;
+    need((height.all.len() == 3) and (height.all[2].ty == Skip), "several, in order");
+    need((value(height, Min(f32)).value == 1.5) and (value(height, As).ty == f64), "of the type of the field");
+    need(fields(User)[2].attrs.all.len() == 0, "none");
+    rank := value(fields(User)[3].attrs, Check);
+    need((rank.holds)(4) and not (rank.holds)(3), "a function");
+    need(Field::def("a", i32).attrs.all.len() == 0, "none that is made");
+
+    shape := @typeinfo(Shape).union_type catch @panic("no union");
+    need(*renamed(shape.attrs) == *"form", "a union");
+    need(shape.fields[0].attrs.has(Skip) and (value(shape.fields[1].attrs, Min(u8)).value == 2), "variants");
+    need(*renamed(shape.fields[2].attrs) == *"a", "the first of two");
+
+    // Those of a type are computed for each set of arguments.
+    need(value(fields(Pool(u8, 4))[0].attrs, Min(usize)).value == 8, "a number of the arguments");
+    need(value(fields(Pool(bool, 5))[0].attrs, As).ty == [bool; 5], "a type of them");
+}
+
+comptime {
+    all := @decls(inner);
+    for i in 2..6 { need(*renamed(all[i].attrs) == *all[i].name, "an item"); }
+    need(*renamed(all[7].attrs) == *"absolute", "a foreign item");
+    need(all[6].attrs.all.len() == 0, "a type constructor");
+    add := all[0].kind.func catch @panic("no function");
+    need((*renamed(add.params[0].attrs) == *"first") and not add.params[1].attrs.has(Rename), "a parameter");
+    many := all[1].kind.func catch @panic("no function");
+    need(all[1].attrs.has(Skip) and (value(many.params[1].attrs, Min(usize)).value == 3), "a generic function");
+
+    tr := (@typeinfo(type(inner::Tr)).type_type catch @panic("no constraint")).traits[0];
+    f := tr.decls[0].kind.func catch @panic("no function");
+    need(*renamed(tr.attrs) == *"Tr", "a trait");
+    need(tr.decls[0].attrs.has(Skip) and (*renamed(f.params[1].attrs) == *"y"), "its method");
+}
+
+/// Each field of `x` that is not skipped, under its name outside the program.
+fn shown<T: type(Reflect)>(x: &T): usize {
+    mut n: usize = 0;
+    comptime for f in fields(T) {
+        comptime if not f.attrs.has(Skip) {
+            name := match f.attrs.find(Rename) { r! => r.to, .none => f.name };
+            print(@fmt("{name}={@field(x, f)};"));
+            n += name.len();
+        }
+    }
+    n
+}
+
+/// Whether each `i32` in `x` is what its attribute says.
+fn is_right<T: type(Reflect)>(x: &T): bool {
+    comptime for f in fields(T) {
+        if check! := f.attrs.find(Check) {
+            comptime if f.ty == i32 { if not (check.holds)(@field(x, f)) { return false; } }
+        }
+    }
+    true
+}
+
+pub fn main(): i32 {
+    a := User { id: 3, height: 1.0, name: "x", rank: 4 };
+    if (shown(&a) != 15) or not is_right(&a) { return 1; }
+    if is_right(&(User { rank: 3, ...a })) { 2 } else { 0 }
+}

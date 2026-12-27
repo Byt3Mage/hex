@@ -103,8 +103,10 @@ pub fn discard<T>(x: T) {}
 #[builtin("struct")] #[intrinsic(struct_type)] fn struct_type(fields: &[Field]): type(Sized);
 #[builtin("union")] #[intrinsic(union_type)] fn union_type(fields: &[Field]): type(Sized);
 #[builtin] #[intrinsic(tuple_type)] fn tuple(types: &[type]): type(Sized);
-// `?t`, `*own t`, `*t`, `*mut t`, and `[t; n]`, for a `t` that is computed. `T` is `type`.
+// `?t`, `t!e`, `*own t`, `*t`, `*mut t`, and `[t; n]`, for a `t` that is computed. `T` is
+// `type`.
 #[intrinsic(optional_of)] fn optional_of<T>(t: T): type;
+#[intrinsic(result_of)] fn result_of<T>(t: T, e: T): type;
 #[intrinsic(own_of)] fn own_of<T>(t: T): type;
 #[intrinsic(raw_of)] fn raw_of<T>(t: T): type;
 #[intrinsic(raw_mut_of)] fn raw_mut_of<T>(t: T): type;
@@ -113,7 +115,7 @@ pub fn discard<T>(x: T) {}
 // The compiler, and the processor.
 /// # Traps
 ///
-/// Always, with code 7.
+/// Always, with code 6.
 #[builtin] #[intrinsic(panic)] fn panic(message: &str): never;
 #[builtin] fn error(message: &str): never;
 #[builtin] fn note<T: type(Format)>(value: T) {
@@ -138,7 +140,7 @@ pub fn discard<T>(x: T) {}
 /// program runs.
 struct Notes {}
 impl Write for Notes {
-    fn write_str(w: &mut Self, s: &str): void?WriteError { note_text(s); }
+    fn write_str(w: &mut Self, s: &str): void!WriteError { note_text(s); }
 }
 #[intrinsic(note_text)] fn note_text(text: &str);
 /// Ends the note that `note_text` has added to.

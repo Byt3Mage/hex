@@ -138,9 +138,15 @@ impl Writer<'_> {
             }
         };
         let name = self.db.name_of(item);
+        // Those of a type may depend on its parameters.
+        let is_type = matches!(self.db.def(item).kind, DefKind::Struct | DefKind::Union);
+        let is_open = is_type && !self.db.param_shapes(item).is_empty();
+        let attributes = self.db.attributes(item);
+        let own = if is_open { &[][..] } else { &attributes.own };
         let fields = [
             ("name", self.text(&name)),
             ("kind", kind),
+            ("attrs", self.attrs(own, &Subst::default())),
             ("owner", owner),
             ("item", self.count(item.index())),
         ];
@@ -232,9 +238,10 @@ impl Writer<'_> {
         };
         let signature = self.db.signature(item);
         let is_generic = inside.is_of_trait || !self.db.param_shapes(item).is_empty();
+        let attributes = self.db.attributes(item);
         let mut run_time = signature.params.iter();
         let mut params = Vec::new();
-        for param in parsed.ast.list(decl.params) {
+        for (index, param) in parsed.ast.list(decl.params).iter().enumerate() {
             let name = match parsed.ast[param.pat].kind {
                 PatKind::Bind { name, .. } => self.db.text(name.name).to_string(),
                 _ => String::new(),
@@ -246,6 +253,7 @@ impl Writer<'_> {
                 ("name", self.text(&name)),
                 ("is_comptime", self.flag(is_comptime)),
                 ("ty", self.optional_ty(ty)),
+                ("attrs", self.attrs(attributes.of_part(index), &Subst::default())),
             ];
             params.push(self.structure("Param", &fields));
         }

@@ -260,8 +260,9 @@ impl Parser<'_> {
         Ident { name: self.interner.intern(text), span }
     }
 
-    /// An Arm operand, of either width: a memory operand with an optional
-    /// writeback, a register list, a shift or extension, or an expression.
+    /// An Arm operand, of either width: a memory operand or a register with an
+    /// optional writeback, a register list, a shift or extension, or an
+    /// expression.
     fn arm_operand(&mut self) -> AsmOperand {
         if self.at(tt!['[']) {
             let address = self.asm_address();
@@ -283,6 +284,11 @@ impl Parser<'_> {
         if self.at(tt![ident]) && amount && self.at_word(ARM_MODIFIERS) {
             let name = self.ident();
             return AsmOperand::Modified { name, amount: self.asm_expr() };
+        }
+        if self.at(tt![ident]) && (self.nth(1) == tt![!]) {
+            let name = self.ident();
+            self.advance();
+            return AsmOperand::Writeback(self.new_expr(ExprKind::Name(name), name.span));
         }
         AsmOperand::Expr(self.asm_expr())
     }

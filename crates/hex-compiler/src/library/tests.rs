@@ -47,6 +47,12 @@ fn types_that_code_makes() {
     is_right(include_str!("cases/types.hxl"));
 }
 
+// rule: 4.6.8, 4.6.9, 4.6.10, 4.6.12, 7.8.11, 7.8.12, 7.8.16
+#[test]
+fn attributes_that_code_reads() {
+    is_right(include_str!("cases/attributes.hxl"));
+}
+
 // rule: 7.5.8
 #[test]
 fn comptime_blocks() {
@@ -233,7 +239,7 @@ fn std_begins_and_ends_a_program() {
     let hello = "use std::print;
         struct Loud {}
         impl Drop for Loud { fn drop(x: &mut Self) { print(\"dropped\\n\"); } }
-        pub fn main(): void?i32 {
+        pub fn main(): void!i32 {
             x := @alloc(Loud {});
             print(@fmt(\"{1 + 1} and {1.5}\\n\"));
             .{ err: 3 }
@@ -252,7 +258,7 @@ fn std_begins_and_ends_a_program() {
             all := [@alloc(Wide { x: 1 }), @alloc(Wide { x: 2 }), @alloc(Wide { x: 3 })];
             for x in all.iter() { if (@raw(**x) as usize) % 256 != 0 { return 1; } }
             text := long();
-            print(str::from_utf8(&text)!);
+            print(str::from_utf8(&text) catch @panic(\"no value\"));
             print(\"b\");
             for i in 0..600 { print(@fmt(\"{i % 10}\")); }
             0

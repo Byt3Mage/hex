@@ -89,6 +89,16 @@ impl Db {
                 // One without a layout has an error, which is reported.
                 let _ = self.layout(ty);
             }
+            // An attribute is computed whether or not anything reads it.
+            if self.has_attributes(def) {
+                let attributes = self.attributes(def);
+                for &value in attributes.own.iter().chain(attributes.parts.iter().flatten()).flatten() {
+                    let mut args = self.types.list(value.args).iter();
+                    if !args.any(|&arg| self.types.has_params(arg)) {
+                        reached.add(self, Code::Fn(value), None, None, &mut waiting);
+                    }
+                }
+            }
         }
         loop {
             let Some(index) = waiting.pop_front() else {

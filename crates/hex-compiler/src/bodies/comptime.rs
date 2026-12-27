@@ -10,6 +10,7 @@
 
 use hex_syntax::{
     ast::{self, BinOp, Block, ExprId, ExprKind, ItemKind},
+    fx::HashMap,
     index::Idx,
     list::List,
     span::Span,
@@ -26,9 +27,9 @@ use crate::{
     diagnostics::{Diagnostic, Reported},
     eval::DataId,
     mir::{Callee, ConstKind, instance::Code},
-    resolve::{DefId, LocalId},
+    resolve::{DefId, DefKind, LocalId},
     types::{
-        traits,
+        kinds, traits,
         ty::{Arg, Bounds, GenericId, TyId, TyKind},
     },
 };
@@ -595,6 +596,28 @@ pub(crate) fn blocks(db: &mut Db, def: DefId) -> Blocks {
     Blocks { values, diagnostics: body.diagnostics }
 }
 
+/// The user attributes `all` of `def`, each list with the type of what it is attached to:
+/// `None` when that has an error.
+pub(crate) fn attributes(
+    db: &mut Db,
+    def: DefId,
+    all: &[(List<ExprId>, Option<TyId>)],
+) -> (Vec<Vec<Option<FnRef>>>, Vec<Diagnostic>) {
+    let env = Some(db.env_of(def));
+    let around = db.solver.enter_body(env);
+    let mut checker = Checker::with_names(db, def);
+    let parsed = checker.parsed.clone();
+    let mut out = Vec::with_capacity(all.len());
+    for &(exprs, to) in all {
+        let exprs = parsed.ast.list(exprs).iter();
+        let values = exprs.map(|&expr| to.and_then(|to| checker.attribute(expr, to)));
+        out.push(values.collect());
+    }
+    let Checker { db, body, .. } = checker;
+    db.solver.enter_body(around);
+    (out, body.diagnostics)
+}
+
 /// The branch or the arm that is taken of `expr`, an `if` or a `match` after a
 /// `comptime` where `def` writes a type. `None` when that depends on a parameter, or
 /// the branch is not an expression alone.
@@ -612,6 +635,36 @@ pub(crate) fn taken(db: &mut Db, def: DefId, expr: ExprId) -> Result<Option<Expr
 }
 
 impl Checker<'_> {
+    /// The value of the user attribute `expr`, attached to something of the type `to` (spec
+    /// 4.6.9). `None` when it has an error, which is reported.
+    fn attribute(&mut self, expr: ExprId, to: TyId) -> Option<FnRef> {
+        let span = self.span(expr);
+        let to = self.db.types.erase(to);
+        let value = self.value(span, |inner| {
+            let value = inner.expr(expr, Want::Nothing);
+            let ty = inner.body[value].ty;
+            let Ok(def) = inner.core_trait("Attribute") else { return inner.failed_here(span) };
+            let args = inner.db.types.list_of(&[Arg::Ty(to)]);
+            inner.implements(ty, def, args, span);
+            value
+        })?;
+        let (value, _) = self.db.settled(value);
+        let is_type = matches!(self.db.def(self.def).kind, DefKind::Struct | DefKind::Union);
+        let mut args = self.db.types.list(value.args).iter();
+        if !is_type && args.any(|&arg| self.db.types.has_params(arg)) {
+            self.error(span, BodyErrorKind::AttributeDepends);
+            return None;
+        }
+        let ty = self.db.body(value.def).ret;
+        let drops = kinds::needs_drop(self.db, self.env, ty, &mut HashMap::default());
+        if drops || kinds::holds_cell(self.db, self.env, ty) {
+            let ty = self.show(ty);
+            self.error(span, BodyErrorKind::AttributeStatic { ty });
+            return None;
+        }
+        Some(value)
+    }
+
     fn taken_type(&mut self, expr: ExprId) -> Option<ExprId> {
         let parsed = self.parsed.clone();
         let span = self.span(expr);

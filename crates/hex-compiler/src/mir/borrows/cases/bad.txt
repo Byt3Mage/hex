@@ -208,7 +208,7 @@ fn put<'o>(s: &mut [&'o i32], x: &'o i32) { s[0] = x; }
 fn f(a: &mut [&'static i32; 2]) { n := 1; put(a, &n); }
 ### const_gen
 const Z: ?&'static i32 = .none;
-fn f(): &'static i32 { n := 1; mut z := Z; z = &n; z! }
+fn f(): &'static i32 { n := 1; mut z := Z; z = &n; (z catch @panic("no value")) }
 ### impl_wf2
 struct Two('a, 'b) { x: ?&'a &'b i32 }
 impl<'a, 'b> Two('a, 'b) { fn conv(y: &'b i32): &'a i32 { y } }
@@ -257,7 +257,7 @@ fn f(): &i32 { x := @alloc(1); &*x }
 struct Look('o) { x: &'o i32 } impl<'o> Drop for Look('o) { fn drop(x: &mut Self) {} }
 fn f() { mut l: ?Look = .none; n := 1; l = Look { x: &n }; }
 ### drop_in_any
-struct Look('o) { x: &'o i32 } impl<'o> Debug for Look('o) { fn debug(x: &Self, out: &mut Formatter): void?WriteError { .{ ok: {} } } }
+struct Look('o) { x: &'o i32 } impl<'o> Debug for Look('o) { fn debug(x: &Self, out: &mut Formatter): void!WriteError { .{ ok: {} } } }
 fn f() { mut l: ?*own any(Debug) = .none; n := 1; b: *own any(Debug) = @alloc(Look { x: &n }); l = b; }
 ### static_borrow_param
 static N: i32 = 1;
@@ -428,7 +428,7 @@ fn f(z: &i32) { x: struct { &'static i32, i32 } = .{ z, 1 }; }
 ### w10
 fn f(z: &i32) { g: fn(&'static i32) = |y| {}; g(z); }
 ### keeps1
-fn f(): i32 { mut keep: ?&i32 = .none; mut g := |x: &i32| { keep = x; }; { n := 1; g(&n); } *keep! }
+fn f(): i32 { mut keep: ?&i32 = .none; mut g := |x: &i32| { keep = x; }; { n := 1; g(&n); } *(keep catch @panic("no value")) }
 ### keeps2
 fn f(): i32 { zero := 0; mut keep: &i32 = &zero; mut g := |x: &i32| { keep = x; }; { n := 1; g(&n); } *keep }
 ### keeps3
@@ -452,7 +452,7 @@ trait T1 { fn go(s: &Self); } fn f<'a, 'b>(x: &mut 'a any(T1, 'b)): &mut 'a any(
 ### any_shared_inner
 trait T1 { fn go(s: &Self); } fn f<'a, 'b>(x: &'a any(T1, 'b)): &'a any(T1, 'static) { x }
 ### any_local
-trait T1 { fn go(s: &Self); } impl T1 for i32 { fn go(s: &Self) {} } fn f(): i32 { mut r: ?&mut any(T1) = .none; { mut n := 1; q: &mut any(T1) = &mut n; r = q; } r!.go(); 1 }
+trait T1 { fn go(s: &Self); } impl T1 for i32 { fn go(s: &Self) {} } fn f(): i32 { mut r: ?&mut any(T1) = .none; { mut n := 1; q: &mut any(T1) = &mut n; r = q; } (r catch @panic("no value")).go(); 1 }
 ### mut_static_s1
 fn f<'a>(x: &mut 'a i32): &mut 'static i32 { x }
 ### any_filled_c1
@@ -598,7 +598,7 @@ struct P('a, 'b) { x: &mut 'a &'b i32 } fn id<T>(x: T): T { x } fn f(): i32 { ze
 ### names_17
 struct P('a, 'b) { x: &mut 'a &'b i32 } fn f(): i32 { zero := 0; mut a := &zero; mut t := P { x: &mut a }; t = P { x: t.x }; { n := 1; *t.x = &n; } *a }
 ### names_18
-fn f(): i32 { zero := 0; mut a := &zero; mut t: ?&mut &i32 = .none; t = &mut a; t = t; { n := 1; *t! = &n; } *a }
+fn f(): i32 { zero := 0; mut a := &zero; mut t: ?&mut &i32 = .none; t = &mut a; t = t; { n := 1; *(t catch @panic("no value")) = &n; } *a }
 ### names_19
 fn f(): i32 { zero := 0; mut a := &zero; mut t := .{ &mut a, 1 }; t = .{ t.0, 2 }; { n := 1; *t.0 = &n; } *a }
 ### names_20

@@ -169,7 +169,7 @@ fn values() {
             w: Word = .{ small: 0xff };
             if unsafe { w.all } != 0xff { return 5; }
             xs := [4, 8, 15];
-            if (*(pick(&xs, 15)!) != 15) or (pick(&xs, 16) != .none) { return 6; }
+            if (*(pick(&xs, 15) catch @panic(\"no value\")) != 15) or (pick(&xs, 16) != .none) { return 6; }
             if (twice(.none) != 1) or (twice(.{ some: .none }) != 2) or (twice(.{ some: .{ some: 5 } }) != 5) { return 7; }
             if (ends(&xs) != 55) or (ends(&xs[0..1]) != 4) or (ends(&xs[1..1]) != 0) { return 8; }
             0
@@ -256,10 +256,36 @@ fn traps_say_where() {
         "app.hxl:1:31: division by zero",
     );
     traps(
-        "fn get(o: ?i32): i32 { o! }\npub fn main() { get(.none); }",
-        "app.hxl:1:24: no value",
+        "fn get(o: ?i32): i32 { o catch @panic(\"no value\") }\npub fn main() { get(.none); }",
+        "app.hxl:1:32: no value",
     );
     traps("pub fn main() { @panic(\"the end\"); }", "app.hxl:1:17: the end");
+}
+
+// rule: 12.1.2, 12.1.3, 12.1.4, 12.1.5, 12.1.6, 12.1.8
+#[test]
+fn each_trap_has_its_code() {
+    let handler = "
+        extern \"C\" { fn exit(status: i32): never; }
+        #[trap_handler] fn trapped(info: &core::trap::TrapInfo): never { unsafe { exit(info.code as i32) } }
+        fn add(a: i32): i32 { a + 1 }
+        fn div(a: i32, b: i32): i32 { a / b }
+        fn at(xs: &[i32], i: usize): i32 { xs[i] }
+        fn cut(text: &str, end: usize): &str { &text[..end] }
+    ";
+    let traps = [
+        "add(2147483647);",
+        "div(1, 0);",
+        "at(&[1, 2], 2);",
+        "cut(\"\\u{e9}\", 1);",
+        "core::trap::out_of_memory();",
+        "@panic(\"the end\");",
+    ];
+    for (code, trap) in (1..).zip(traps) {
+        if let Some(ran) = run(&format!("{handler} pub fn main() {{ {trap} }}"), "") {
+            assert_eq!(ran.status, Some(code), "{trap} {}", ran.err);
+        }
+    }
 }
 
 // rule: 10.22.1, 10.22.8, 10.22.15, 10.22.18, 4.6.21

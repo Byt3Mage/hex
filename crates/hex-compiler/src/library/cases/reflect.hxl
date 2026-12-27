@@ -6,7 +6,7 @@ fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
 struct Text { room: [u8; 900], len: usize }
 
 impl Write for Text {
-    fn write_str(w: &mut Self, s: &str): void?WriteError {
+    fn write_str(w: &mut Self, s: &str): void!WriteError {
         if s.len() > (900 - w.len) { return .{ err: WriteError {} }; }
         w.room[w.len..+s.len()].copy_from(s.as_bytes());
         w.len += s.len();
@@ -141,9 +141,9 @@ fn given<I: type(Give(J)), J: type(Reflect)>(i: I): J { comptime if J == u8 { i.
 fn filled_in() {
     mut t := Text::new();
     none: [u8; 0] = .{};
-    t.add(*first(&[4, 5])!);
+    t.add(*(first(&[4, 5]) catch @panic("no value")));
     t.add(first(&none) == .none);
-    t.add(*first(&["a"])!);
+    t.add(*(first(&["a"]) catch @panic("no value")));
     t.add(chosen<0>()); t.add(chosen<1>()); t.add(chosen<4>());
     t.add(" ");
     t.add(inner<i32, 0>(&5)); t.add(inner<u8, 0>(&5)); t.add(inner<u8, 1>(&5));
@@ -215,8 +215,8 @@ fn arms() {
 mod hidden {
     pub struct Mixed { pub a: u8, b: i64, c: u16 }
     pub fn new(): Mixed { Mixed { a: 1, b: 2, c: 3 } }
-    pub fn field(): Field { @typeinfo(Mixed).struct_type!.fields[1] }
-    pub fn count(): usize { comptime @typeinfo(Mixed).struct_type!.hidden }
+    pub fn field(): Field { (@typeinfo(Mixed).struct_type catch @panic("no struct")).fields[1] }
+    pub fn count(): usize { comptime (@typeinfo(Mixed).struct_type catch @panic("no struct")).hidden }
 }
 
 struct Point(T: type) { x: T, y: T }
@@ -224,12 +224,12 @@ struct Two { n: i32, on: bool }
 
 fn sum<T: type(Reflect)>(p: &T): i32 {
     mut n: i32 = 0;
-    comptime for f in @typeinfo(T).struct_type!.fields { n += @field(p, f) as i32; }
+    comptime for f in (@typeinfo(T).struct_type catch @panic("no struct")).fields { n += @field(p, f) as i32; }
     n
 }
 
 fn zero<T: type(Reflect)>(p: &mut T) {
-    comptime for f in @typeinfo(T).struct_type!.fields {
+    comptime for f in (@typeinfo(T).struct_type catch @panic("no struct")).fields {
         comptime if f.ty == i32 {
             @field(p, f) = 0;
             @field(p, f) += 2;
@@ -250,7 +250,7 @@ fn added<T: type(Reflect)>(a: &T, b: &T): T {
 }
 
 fn offset(name: &str): ?usize {
-    comptime for f in @typeinfo(Two).struct_type!.fields {
+    comptime for f in (@typeinfo(Two).struct_type catch @panic("no struct")).fields {
         if name == f.name { return @offsetof(Two, f); }
     }
     .none
@@ -258,7 +258,7 @@ fn offset(name: &str): ?usize {
 
 fn last<T: type(Reflect)>(): usize {
     mut at: usize = 0;
-    comptime for f in @typeinfo(T).struct_type!.fields { at = @offsetof(T, f); }
+    comptime for f in (@typeinfo(T).struct_type catch @panic("no struct")).fields { at = @offsetof(T, f); }
     at
 }
 
@@ -267,14 +267,14 @@ fn has(fields: &[Field], A: type(Reflect)): bool {
     false
 }
 
-const FIELDS: &[Field] = @typeinfo(Two).struct_type!.fields;
+const FIELDS: &[Field] = (@typeinfo(Two).struct_type catch @panic("no struct")).fields;
 const SHORT: bool = FIELDS.iter().any(|f| (f.name.len() == 1) and (f.ty == i32));
 
 fn fields() {
     mut m := hidden::new();
     @field(m, comptime hidden::field()) = 9;
     need(@field(&m, hidden::field()) == 9, "a field that is not visible");
-    need((hidden::count() == 0) and (comptime @typeinfo(hidden::Mixed).struct_type!.hidden == 2), "hidden");
+    need((hidden::count() == 0) and (comptime (@typeinfo(hidden::Mixed).struct_type catch @panic("no struct")).hidden == 2), "hidden");
     mut p := Two { n: 1, on: true };
     need(sum(&p) == 2, "sum");
     zero(&mut p);
@@ -286,12 +286,12 @@ fn fields() {
     r := added(&Point { x: 1.5, y: 2.5 }, &Point { x: 1.0, y: 1.0 });
     need((r.x == 2.5) and (r.y == 3.5), "added floats");
     u := @construct(Shape, .{ comptime @tag(Shape { circle: 0.0 }) }, .{ 9.5 });
-    need(@field(u, "circle")! == 9.5, "construct a variant");
-    need((&@field(u, "circle"))! == &9.5, "a reference to a payload");
+    need((@field(u, "circle") catch @panic("no value")) == 9.5, "construct a variant");
+    need(((&@field(u, "circle")) catch @panic("no value")) == &9.5, "a reference to a payload");
     need(@construct(Two, FIELDS, .{ 7, false }).n == 7, "construct with a constant");
     pair: struct { i32, bool } = .{ 8, true };
     need(@construct(Two, FIELDS, pair).n == 8, "construct from a tuple");
-    need((offset("on")! == 4) and (offset("off") == .none), "offset");
+    need(((offset("on") catch @panic("no value")) == 4) and (offset("off") == .none), "offset");
     need((last<Two>() == 4) and (last<hidden::Mixed>() == 10), "last");
     need((@offsetof(Two, "on") == 4) and (@tagoffset(Shape) == 0) and (@tagoffset(?&i32) == 0), "offsets");
     need(has(FIELDS, bool) and not has(FIELDS, u8) and SHORT, "code that takes fields");
@@ -413,9 +413,9 @@ impl Name for Left { fn name(): &'static str { "left" } }
 impl Name for Right { fn name(): &'static str { "right" } }
 
 impl Debug for Two {
-    fn debug(x: &Self, out: &mut Formatter): void?WriteError {
-        try out.write_str(@typeinfo(Self).struct_type!.name);
-        comptime for f in @typeinfo(Self).struct_type!.fields { try out.write_str("."); try out.write_str(f.name); try @field(x, f).debug(out); }
+    fn debug(x: &Self, out: &mut Formatter): void!WriteError {
+        try out.write_str((@typeinfo(Self).struct_type catch @panic("no struct")).name);
+        comptime for f in (@typeinfo(Self).struct_type catch @panic("no struct")).fields { try out.write_str("."); try out.write_str(f.name); try @field(x, f).debug(out); }
         .{ ok: {} }
     }
 }
@@ -423,7 +423,7 @@ impl Debug for Two {
 trait Total is type(Reflect) {
     fn total(x: &Self): usize {
         mut n: usize = 0;
-        comptime for f in @typeinfo(Self).struct_type!.fields { n += @sizeof(f.ty); }
+        comptime for f in (@typeinfo(Self).struct_type catch @panic("no struct")).fields { n += @sizeof(f.ty); }
         n
     }
 }
@@ -482,7 +482,7 @@ fn computed() {
     need(once(move || { n += 1; n }) == 1, "once");
     need((nested(1u8) == 54) and (nested(1u16) == 48) and (nested(1u64) == 12), "nested");
     need((checked(2) == 20) and (checked(.none) == 0), "return from a copy");
-    need((summed([1, 2, 3])! == 6) and (summed([1, .none, 3]) == .none), "try in a copy");
+    need(((summed([1, 2, 3]) catch @panic("no value")) == 6) and (summed([1, .none, 3]) == .none), "try in a copy");
 }
 
 // An associated type is a type like any other.
@@ -528,7 +528,7 @@ impl Player { fn is_one<T: type(Reflect)>(x: &T): bool { comptime match T { Self
 
 fn total<T: type(Reflect)>(x: &T): i32 {
     mut sum: i32 = 0;
-    comptime for f in @typeinfo(T).struct_type!.fields {
+    comptime for f in (@typeinfo(T).struct_type catch @panic("no struct")).fields {
         comptime match f.ty { i32 => { sum += @field(x, f); }, bool => { sum += 100; }, _ => {} }
     }
     sum

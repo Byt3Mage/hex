@@ -39,7 +39,7 @@ impl Parts {
 }
 
 /// Shows a float as `spec` says.
-pub(package) fn show(x: Parts, out: &mut Formatter, spec: &FormatSpec): void?WriteError {
+pub(package) fn show(x: Parts, out: &mut Formatter, spec: &FormatSpec): void!WriteError {
     if not x.is_finite {
         is_nan := x.number.count_ones() > 1;
         text := if is_nan { "NaN" } else { "inf" };
@@ -85,7 +85,7 @@ fn length(point: i32, places: usize): usize {
 
 /// `digits`, with the point after the first `point` of them, and with the zeros
 /// that they need to reach it
-fn write_digits(digits: &str, point: i32, out: &mut Formatter): void?WriteError {
+fn write_digits(digits: &str, point: i32, out: &mut Formatter): void!WriteError {
     if point <= 0 {
         try out.write_str("0.");
         for _ in point..0 { try out.write_str("0"); }
@@ -103,7 +103,7 @@ fn write_digits(digits: &str, point: i32, out: &mut Formatter): void?WriteError 
 }
 
 /// `e` and the power of ten
-fn write_power(power: i32, out: &mut Formatter): void?WriteError {
+fn write_power(power: i32, out: &mut Formatter): void!WriteError {
     try out.write_str("e");
     power.fmt(out, &FormatSpec::default())
 }
@@ -218,7 +218,7 @@ impl Exact {
     }
 
     /// The digits, with the point after the first `point`, and `places` after it.
-    fn write(e: &Self, point: i32, places: usize, out: &mut Formatter): void?WriteError {
+    fn write(e: &Self, point: i32, places: usize, out: &mut Formatter): void!WriteError {
         mut e := *e;
         if point <= 0 { try out.write_str("0"); }
         mut left := (point as i64) + (places as i64);
@@ -233,7 +233,7 @@ impl Exact {
     }
 
     /// The next digit, after which `left`, less this one, are to follow.
-    fn digit(e: &mut Self, left: &mut i64, out: &mut Formatter): void?WriteError {
+    fn digit(e: &mut Self, left: &mut i64, out: &mut Formatter): void!WriteError {
         *left -= 1;
         e.rest.times(10);
         mut digit := e.rest.divide(&e.scale);

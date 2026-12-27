@@ -17,7 +17,7 @@ use crate::{
     bodies::tree::FnRef,
     eval::info::{Bits, Form, Info},
     mir::{
-        BlockId, Const, ConstKind, Exit, Operand, Part, PlaceId, Step, Stmt, Value,
+        BlockId, Const, ConstKind, Exit, Operand, Part, PlaceId, Step, Stmt, Trap, Value,
         instance::{self, Code, Glue, Instance, Target},
     },
     resolve::DefId,
@@ -315,14 +315,15 @@ impl Writer<'_> {
             }
             _ => return Ok(()),
         };
-        let _ = writeln!(out, "    if (UNLIKELY({test})) trap(3, {at});");
+        let _ = writeln!(out, "    if (UNLIKELY({test})) trap({}, {at});", Trap::Bounds.code());
         if let (Step::Range { start, end }, Form::Str) = (own.step, &here.info(parent).form) {
             let At::Unsized { start: text, .. } = self.at(here, parent)? else { return Ok(()) };
             for index in [start.index(), end.index()] {
                 // Every byte of a character but its first starts with these bits.
                 let _ = writeln!(
                     out,
-                    "    if (UNLIKELY((l{index} < {len}) && ((((u8 *){text})[l{index}] & 0xc0) == 0x80))) trap(4, {at});"
+                    "    if (UNLIKELY((l{index} < {len}) && ((((u8 *){text})[l{index}] & 0xc0) == 0x80))) trap({}, {at});",
+                    Trap::CharBoundary.code()
                 );
             }
         }

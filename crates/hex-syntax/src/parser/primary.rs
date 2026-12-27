@@ -1,7 +1,7 @@
 //! Postfix and primary expressions: calls with optional explicit inference
-//! arguments, indexing, field access, unwrapping, paths, struct literals,
-//! literals, and every expression that starts with its own token, such as
-//! blocks, arrays, builtins, closures and type expressions.
+//! arguments, indexing, field access, paths, struct literals, literals, and
+//! every expression that starts with its own token, such as blocks, arrays,
+//! builtins, closures and type expressions.
 
 use super::{
     Literal, ParseErrorKind, Parser, Restrictions,
@@ -159,7 +159,7 @@ impl Parser<'_> {
     /// postfix_expr = primary { postfix } .
     /// postfix      = '(' args ')' | '<' args '>' '(' args ')' | '<' args '>'
     ///              | '[' expr ']'
-    ///              | '.' field_name | '?.' field_name | '!'
+    ///              | '.' field_name | '?.' field_name
     ///              | '::' ( IDENT | 'super' ) | lit_body .
     /// ```
     /// Each `postfix` is a row of `POSTFIX`; the loop ends at a token with no
@@ -230,10 +230,19 @@ impl Parser<'_> {
         Some(self.new_expr(ExprKind::OptField { base: at.base, name }, self.span_from(at.start)))
     }
 
-    /// `'!'`: an optional's value.
-    fn unwrap(&mut self, at: Postfix) -> Option<ExprId> {
-        self.advance();
-        Some(self.new_expr(ExprKind::Unwrap(at.base), self.span_from(at.start)))
+    /// A `!` with an error type after it makes a result type, which is
+    /// `result_expr`'s. Any other is reported, and makes an expression of any
+    /// type, so nothing else is wrong because of it.
+    fn bang(&mut self, at: Postfix) -> Option<ExprId> {
+        let next = self.nth(1);
+        // Each of these starts an expression, but never a type.
+        let is_type = self.starts_expr(next, at.r) && !matches!(next, tt![!] | tt![.] | tt![-] | tt![|]);
+        if is_type {
+            return None;
+        }
+        let mark = self.advance().span;
+        self.error(ParseErrorKind::PostfixBang, mark);
+        Some(self.new_expr(ExprKind::Error, self.span_from(at.start)))
     }
 
     /// `'::' ( IDENT | 'super' )`: one step of a path. A `::{` is none: it
@@ -377,13 +386,16 @@ impl Parser<'_> {
         self.error_expr()
     }
 
-    /// Whether the token at the cursor can start an expression: a prefix
-    /// operator, `not`, `&` or `&&`, `!` (reported as `not`), `..` aside,
-    /// or a token with a row in `PRIMARY`. A
-    /// `{` cannot where struct literals are turned off, so it is left to
-    /// open a body.
+    /// Whether the token at the cursor can start an expression.
     pub(super) fn can_start_expr(&self, r: Restrictions) -> bool {
-        let token = self.peek();
+        self.starts_expr(self.peek(), r)
+    }
+
+    /// Whether `token` can start an expression: a prefix operator, `not`, `&`
+    /// or `&&`, `!` (reported as `not`), `..` aside, or a token with a row in
+    /// `PRIMARY`. A `{` cannot where struct literals are turned off, so it is
+    /// left to open a body.
+    fn starts_expr(&self, token: TokenKind, r: Restrictions) -> bool {
         match token {
             tt!['{'] => !r.no_struct,
             tt![not] | tt![&] | tt![&&] | tt![!] | tt![**] => true,
@@ -689,7 +701,7 @@ const POSTFIX: Table<PostfixRule> = dispatch::table(&[
     (tt!['['], |p, at| p.index(at)),
     (tt![.],   |p, at| p.field(at)),
     (tt![?.],  |p, at| p.opt_field(at)),
-    (tt![!],   |p, at| p.unwrap(at)),
+    (tt![!],   |p, at| p.bang(at)),
     (tt![::],  |p, at| p.path_step(at)),
     (tt!['{'], |p, at| p.struct_lit(at)),
 ]);

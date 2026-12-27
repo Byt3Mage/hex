@@ -241,7 +241,7 @@ impl Parser<'_> {
     ///              | trait_decl | impl_decl | use_decl | mod_decl | static_decl | foreign_type
     ///              | foreign_block .
     /// member       = { DOC } { attrs | user_attrs } [ vis ] ( fn_decl | const_decl ) .
-    /// foreign_item = { DOC } { attrs } [ vis ] ( foreign_fn | 'static' IDENT ':' type ';' ) .
+    /// foreign_item = { DOC } { attrs | user_attrs } [ vis ] ( foreign_fn | 'static' IDENT ':' type ';' ) .
     /// ```
     /// The keyword picks the declaration from `ITEMS`, whose rows say in which
     /// braces it may stand.
@@ -296,9 +296,9 @@ impl Parser<'_> {
         let kind = kind?;
         self.check_item(ctx, &kind, decl_start);
         let span = self.span_from(start);
-        // Spec 4.6.11; a `use` declares nothing of its own to describe.
+        // Spec 4.6.11: nothing describes these.
         let refused = match kind {
-            _ if ctx == ItemContext::Foreign => Some("the items of an `extern` block"),
+            ItemKind::Foreign(_) => Some("`extern` blocks"),
             ItemKind::Impl(_) => Some("impls"),
             ItemKind::Use(_) => Some("`use` items"),
             _ => None,

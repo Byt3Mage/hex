@@ -42,6 +42,18 @@ pub enum BodyErrorKind {
     // Names and literals.
     #[error("`{name}` is not a value")]
     NotAValue { name: String },
+    #[error(
+        "`{name}` is not a type, so `!` makes no result type here; to take the value of an optional or a result, write `x catch @panic(\"why\")`"
+    )]
+    NotAResult { name: String },
+    #[error(
+        "this attribute depends on a parameter; only those of a struct or a union, and of its fields, are computed for each set of arguments"
+    )]
+    AttributeDepends,
+    #[error(
+        "an attribute is static data that nothing drops or changes, and a `{ty}` may have a `Drop` impl or an `UnsafeCell` in it"
+    )]
+    AttributeStatic { ty: String },
     #[error("`[{elem}; {len}]` is a type; an array of `{len}` copies is `[{elem} ** {len}]`")]
     ArrayTypeValue { elem: String, len: String },
     #[error("cannot find `{name}` in this scope")]
@@ -91,6 +103,10 @@ pub enum BodyErrorKind {
     #[error("`{from}` cannot be converted to `{to}` with `as`")]
     BadCast { from: String, to: String },
     #[error(
+        "`as` cannot convert `{from}` to `{to}`, since they are not both known here; `core::num::cast` converts any two integers"
+    )]
+    GenericCast { from: String, to: String },
+    #[error(
         "`+=` and its like store what the operator gives: here `{op}` gives a `{result}`, and the place holds a `{ty}`"
     )]
     CompoundResult {
@@ -98,7 +114,7 @@ pub enum BodyErrorKind {
         ty: String,
         result: String,
     },
-    #[error("this needs a `?T` or a `T?E`, and is `{ty}`")]
+    #[error("this needs a `?T` or a `T!E`, and is `{ty}`")]
     NotAnOutcome { ty: String },
     #[error("`?.` needs a `?T`, and this is `{ty}`")]
     NotOptional { ty: String },
@@ -171,7 +187,7 @@ pub enum BodyErrorKind {
     #[error("this is not a place, so it cannot be assigned")]
     NotAPlace,
     #[error(
-        "this does not say whether the variant changes: write `= .{{ {name}: value }}` for the whole union to change it, or `{place}! =` to write the payload of the active one"
+        "this does not say whether the variant changes: write `= .{{ {name}: value }}` for the whole union to change it, or match `&mut {place}` to write the payload of the active one"
     )]
     AssignVariant { name: String, place: String },
     #[error("`{name}` is not declared `mut`")]
@@ -311,7 +327,7 @@ pub enum BodyErrorKind {
     #[error("a `{ty}` holds no error, so there is nothing to bind")]
     NothingToBind { ty: String },
     #[error(
-        "`errdefer` runs when a function returns a failure, so it needs one that returns a `?T` or a `T?E`, and this one returns `{ty}`"
+        "`errdefer` runs when a function returns a failure, so it needs one that returns a `?T` or a `T!E`, and this one returns `{ty}`"
     )]
     ErrdeferNeedsFailure { ty: String },
     #[error("`for` needs an iterator, and this is `{ty}`{hint}")]

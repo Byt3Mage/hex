@@ -136,7 +136,7 @@ pub struct FnRef {
 pub enum Coercion {
     /// `never` to any type.
     Never,
-    /// `T` to `?T` or `T?E`, as the success value.
+    /// `T` to `?T` or `T!E`, as the success value.
     Success,
     /// `&[T; N]` to `&[T]`, or the same behind `&mut` or `*own`.
     Slice,
@@ -303,9 +303,6 @@ pub enum Kind {
         lhs: Node,
         rhs: Node,
     },
-    /// `x!`, a place when the optional or result is one or is a `Payload` of
-    /// one.
-    Unwrap(Node),
     /// `.none` when `base` is, and otherwise `body`, which reads the value as
     /// `OptValue(base)`, as an optional.
     OptChain {
@@ -648,7 +645,7 @@ impl Body {
             node = match self[node].kind {
                 Kind::Local(_) | Kind::Static(_) | Kind::Const(_) | Kind::Deref(_) => return true,
                 Kind::Field { base, .. } | Kind::Index { base, .. } | Kind::Slice { base, .. } => base,
-                Kind::OptValue(base) | Kind::Unwrap(base) => self.optional_place(base),
+                Kind::OptValue(base) => self.optional_place(base),
                 _ => return false,
             };
         }
@@ -716,7 +713,6 @@ impl Kind {
             | Kind::Borrow { place: node, .. }
             | Kind::RawBorrow { place: node, .. }
             | Kind::Unary { operand: node, .. }
-            | Kind::Unwrap(node)
             | Kind::ObjectCast(node)
             | Kind::ObjectTypeId(node)
             | Kind::Coerce { value: node, .. }

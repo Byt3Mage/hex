@@ -326,7 +326,12 @@ impl Checker<'_> {
             let (from, to) = (self.body[value].ty, self.body[node].ty);
             let has_error = self.db.types.has_error(Arg::Ty(from)) || self.db.types.has_error(Arg::Ty(to));
             if !has_error && !self.casts(from, to) {
-                let kind = BodyErrorKind::BadCast { from: self.db.show(from), to: self.db.show(to) };
+                let are_ints = self.is_integer(from) && self.is_integer(to);
+                let (from, to) = (self.db.show(from), self.db.show(to));
+                let kind = match are_ints {
+                    true => BodyErrorKind::GenericCast { from, to },
+                    false => BodyErrorKind::BadCast { from, to },
+                };
                 self.error(self.body[node].span, kind);
             }
         }
@@ -358,6 +363,12 @@ impl Checker<'_> {
             (TyKind::Simd(a, n), TyKind::Simd(b, m)) => (n == m) && self.casts(a, b),
             _ => false,
         }
+    }
+
+    /// Whether `ty` is an integer type, a parameter that stands for one included.
+    fn is_integer(&mut self, ty: TyId) -> bool {
+        let int = self.core_trait("Int");
+        int.is_ok_and(|int| traits::implements(self.db, self.env, int, ty))
     }
 
     /// Whether a pointer to a `ty` is an address alone.
@@ -410,7 +421,7 @@ impl Checker<'_> {
                 (!local.mutable && !first).then(|| Fixed::Name(self.db.text(local.name.name).to_string()))
             }
             Kind::Field { base, .. } | Kind::Index { base, .. } | Kind::Slice { base, .. } => self.fixed(base, false),
-            Kind::OptValue(base) | Kind::Unwrap(base) => self.fixed(self.body.optional_place(base), false),
+            Kind::OptValue(base) => self.fixed(self.body.optional_place(base), false),
             Kind::Deref(base) => match self.db.types.kind(self.body[base].ty) {
                 TyKind::Ref { mutable: true, .. } if !self.is_behind_shared(base) => None,
                 TyKind::Raw { mutable: true, .. } | TyKind::Error(_) => None,
@@ -434,7 +445,7 @@ impl Checker<'_> {
         loop {
             node = match self.body[node].kind {
                 Kind::Field { base, .. } | Kind::Index { base, .. } | Kind::Slice { base, .. } => base,
-                Kind::OptValue(base) | Kind::Unwrap(base) => self.body.optional_place(base),
+                Kind::OptValue(base) => self.body.optional_place(base),
                 Kind::Deref(base) => match self.db.types.kind(self.body[base].ty) {
                     TyKind::Ref { mutable: true, .. } | TyKind::Own(_) => base,
                     TyKind::Ref { mutable: false, .. } => return true,

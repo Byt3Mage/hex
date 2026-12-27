@@ -13,7 +13,7 @@ impl Text {
 }
 
 impl Write for Text {
-    fn write_str(w: &mut Self, s: &str): void?WriteError {
+    fn write_str(w: &mut Self, s: &str): void!WriteError {
         for i in 0..s.len() {
             w.bytes[w.len] = s.as_bytes()[i];
             w.len += 1;
@@ -52,7 +52,7 @@ impl Ord for Extent { fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @
 impl Clone for Extent { fn clone(x: &Self): Self { fields::clone(x, @typeinfo(Self)) } }
 impl Hash for Extent { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { fields::hash(x, h, @typeinfo(Self)); } }
 impl Debug for Extent {
-    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+    fn debug(x: &Self, out: &mut Formatter): void!WriteError { fields::debug(x, out, @typeinfo(Self)) }
 }
 
 /// A clone counts itself.
@@ -80,7 +80,7 @@ impl<A: type(Hash), B: type(Hash)> Hash for Pair(A, B) {
     fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { fields::hash(x, h, @typeinfo(Self)); }
 }
 impl<A: type(Debug), B: type(Debug)> Debug for Pair(A, B) {
-    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+    fn debug(x: &Self, out: &mut Formatter): void!WriteError { fields::debug(x, out, @typeinfo(Self)) }
 }
 
 union Shape { circle: f32, line: struct { a: i32, b: i32 }, name: Boxed, empty }
@@ -92,14 +92,14 @@ impl Eq for Boxed { fn eq(a: &Self, b: &Self): bool { fields::eq(a, b, @typeinfo
 impl Ord for Boxed { fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @typeinfo(Self)) } }
 impl Clone for Boxed { fn clone(x: &Self): Self { .{ of: @alloc(*x.of) } } }
 impl Hash for Boxed { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { fields::hash(x, h, @typeinfo(Self)); } }
-impl Debug for Boxed { fn debug(x: &Self, out: &mut Formatter): void?WriteError { i32::debug(&*x.of, out) } }
+impl Debug for Boxed { fn debug(x: &Self, out: &mut Formatter): void!WriteError { i32::debug(&*x.of, out) } }
 
 impl Eq for Shape { fn eq(a: &Self, b: &Self): bool { fields::eq(a, b, @typeinfo(Self)) } }
 impl Ord for Shape { fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @typeinfo(Self)) } }
 impl Clone for Shape { fn clone(x: &Self): Self { fields::clone(x, @typeinfo(Self)) } }
 impl Hash for Shape { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { fields::hash(x, h, @typeinfo(Self)); } }
 impl Debug for Shape {
-    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+    fn debug(x: &Self, out: &mut Formatter): void!WriteError { fields::debug(x, out, @typeinfo(Self)) }
 }
 
 union(i32) Code { good = 0, late = 7, bad = -3, _ }
@@ -109,7 +109,7 @@ impl Ord for Code { fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @ty
 impl Clone for Code { fn clone(x: &Self): Self { fields::clone(x, @typeinfo(Self)) } }
 impl Hash for Code { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { fields::hash(x, h, @typeinfo(Self)); } }
 impl Debug for Code {
-    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+    fn debug(x: &Self, out: &mut Formatter): void!WriteError { fields::debug(x, out, @typeinfo(Self)) }
 }
 
 struct(u16) Bits_ { on: bool, low: u4, high: u11 }
@@ -119,7 +119,7 @@ impl Ord for Bits_ { fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @t
 impl Clone for Bits_ { fn clone(x: &Self): Self { fields::clone(x, @typeinfo(Self)) } }
 impl Hash for Bits_ { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { fields::hash(x, h, @typeinfo(Self)); } }
 impl Debug for Bits_ {
-    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+    fn debug(x: &Self, out: &mut Formatter): void!WriteError { fields::debug(x, out, @typeinfo(Self)) }
 }
 
 struct Nothing {}
@@ -128,7 +128,7 @@ impl Eq for Nothing { fn eq(a: &Self, b: &Self): bool { fields::eq(a, b, @typein
 impl Ord for Nothing { fn cmp(a: &Self, b: &Self): Ordering { fields::cmp(a, b, @typeinfo(Self)) } }
 impl Clone for Nothing { fn clone(x: &Self): Self { fields::clone(x, @typeinfo(Self)) } }
 impl Debug for Nothing {
-    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+    fn debug(x: &Self, out: &mut Formatter): void!WriteError { fields::debug(x, out, @typeinfo(Self)) }
 }
 
 const LONE: ?i32 = 1;
@@ -213,7 +213,7 @@ fn numbers() {
 struct Shown('x, T: type) { x: &'x T }
 
 impl<'x, T: type(Reflect, Sized)> Debug for Shown('x, T) {
-    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x.x, out, @typeinfo(T)) }
+    fn debug(x: &Self, out: &mut Formatter): void!WriteError { fields::debug(x.x, out, @typeinfo(T)) }
 }
 
 /// What the compiler writes for an anonymous type is what these give.
@@ -247,7 +247,7 @@ fn anonymous() {
 
 /// A description that says of a type what is not so
 fn described(): TypeInfo {
-    mut u := @typeinfo(Shape).union_type!;
+    mut u := @typeinfo(Shape).union_type catch @panic("no union");
     u.fields = &[];
     u.open = true;
     u.tag = u64;

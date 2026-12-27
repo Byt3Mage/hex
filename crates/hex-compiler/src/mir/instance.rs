@@ -157,6 +157,7 @@ intrinsics! {
     UnionType = "union_type",
     TupleType = "tuple_type",
     OptionalOf = "optional_of",
+    ResultOf = "result_of",
     OwnOf = "own_of",
     RawOf = "raw_of",
     RawMutOf = "raw_mut_of",

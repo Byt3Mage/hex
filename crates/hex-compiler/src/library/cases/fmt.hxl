@@ -3,7 +3,7 @@
 struct Text { room: [u8; 700], len: usize }
 
 impl Write for Text {
-    fn write_str(w: &mut Self, s: &str): void?WriteError {
+    fn write_str(w: &mut Self, s: &str): void!WriteError {
         if s.len() > (700 - w.len) { return .{ err: WriteError {} }; }
         w.room[w.len..+s.len()].copy_from(s.as_bytes());
         w.len += s.len();
@@ -19,7 +19,7 @@ fn same<A: type(Format)>(value: A, wanted: &str) {
 
 struct Meters { x: f64 }
 impl Format for Meters {
-    fn fmt(m: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError {
+    fn fmt(m: &Self, out: &mut Formatter, spec: &FormatSpec): void!WriteError {
         try m.x.fmt(out, spec);
         out.write_str("m")
     }
@@ -52,7 +52,7 @@ fn descriptions() {
     a: [i32; 3] = [1, 2, 3];
     o: ?i32 = 4;
     n: ?i32 = .none;
-    r: i32?bool = .{ err: true };
+    r: i32!bool = .{ err: true };
     empty: [u8; 0] = [];
     quoted := "a\"b\\\t\u{7}'\u{85}é";
     line := '\n';

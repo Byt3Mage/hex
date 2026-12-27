@@ -50,6 +50,7 @@ pub struct StructInfo {
     pub hidden: usize,
     /// Where the fields of a packed struct are
     pub packed: ?PackedInfo,
+    pub attrs: Attrs,
 }
 
 pub union StructKind { named, anonymous, tuple, closure }
@@ -78,6 +79,7 @@ pub struct UnionInfo {
     pub tags: &'static [i64],
     /// Whether a value may be no variant
     pub open: bool,
+    pub attrs: Attrs,
 }
 
 pub union UnionKind { named, anonymous }
@@ -93,6 +95,7 @@ pub union TypeArg { ty: type, value: i64 }
 pub struct Field {
     pub name: &'static str,
     pub ty: type,
+    pub attrs: Attrs,
     /// The type it belongs to, or `void` when it belongs to none
     owner: type,
     index: usize,
@@ -102,7 +105,7 @@ impl Field {
     /// A `Field` that belongs to no type. Used on a value, it names the field `name`,
     /// which must be visible there and be a `ty`.
     pub fn def(name: &'static str, ty: type(Reflect)): Self {
-        .{ name: name, ty: ty, owner: void, index: 0 }
+        .{ name: name, ty: ty, attrs: NO_ATTRS, owner: void, index: 0 }
     }
 }
 
@@ -160,6 +163,7 @@ pub struct TraitInfo {
     pub supers: &'static [type],
     /// Its items, as `@decls` lists them from a `type(...)` of it alone
     pub decls: &'static [Decl],
+    pub attrs: Attrs,
 }
 
 /// An item of a module, a type, or a trait, which `@decls` lists.
@@ -168,6 +172,9 @@ pub struct TraitInfo {
 pub struct Decl {
     pub name: &'static str,
     pub kind: DeclKind,
+    /// None for a type constructor, since they may depend on its arguments. The
+    /// description of each type that it makes has them.
+    pub attrs: Attrs,
     /// What it was listed from
     owner: Owner,
     /// The number of the item in the compiler
@@ -206,6 +213,40 @@ pub struct Param {
     pub name: &'static str,
     pub is_comptime: bool,
     pub ty: ?type,
+    pub attrs: Attrs,
+}
+
+/// What `[[...]]` may attach to something of the type `T`, which is `void` for an item.
+/// One that fits everything has an `impl<T> Attribute(T)`.
+pub trait Attribute(T: type) is type(Reflect, Sync) {}
+
+/// The attributes before a declaration, a field, a variant, or a parameter
+pub struct Attrs {
+    /// In the order of the source
+    pub all: &'static [Attr],
+}
+
+/// One attribute, with its type
+pub struct Attr { pub ty: type, pub value: &'static any(Reflect, Sync) }
+
+const NO_ATTRS: Attrs = .{ all: &[] };
+
+impl Attrs {
+    /// The first attribute that is an `A`
+    pub fn find(attrs: &Self, comptime A: type(Reflect, 'static)): ?&'static A {
+        for attr in attrs.all.iter() {
+            if value! := attr.value.cast(A) { return value; }
+        }
+        .none
+    }
+
+    /// Whether an attribute is an `A`
+    pub fn has(attrs: &Self, comptime A: type(Reflect, 'static)): bool {
+        match attrs.find(A) {
+            .none => false,
+            _ => true,
+        }
+    }
 }
 
 impl Copy for TypeInfo {}
@@ -230,6 +271,8 @@ impl Copy for Owner {}
 impl Copy for DeclKind {}
 impl Copy for FnDecl {}
 impl Copy for Param {}
+impl Copy for Attrs {}
+impl Copy for Attr {}
 
 impl Clone for TypeInfo { fn clone(x: &Self): Self { *x } }
 impl Clone for Primitive { fn clone(x: &Self): Self { *x } }
@@ -253,6 +296,8 @@ impl Clone for Owner { fn clone(x: &Self): Self { *x } }
 impl Clone for DeclKind { fn clone(x: &Self): Self { *x } }
 impl Clone for FnDecl { fn clone(x: &Self): Self { *x } }
 impl Clone for Param { fn clone(x: &Self): Self { *x } }
+impl Clone for Attrs { fn clone(x: &Self): Self { *x } }
+impl Clone for Attr { fn clone(x: &Self): Self { *x } }
 
 impl Eq for StructKind { fn eq(a: &Self, b: &Self): bool { @tag(a) == @tag(b) } }
 impl Eq for UnionKind { fn eq(a: &Self, b: &Self): bool { @tag(a) == @tag(b) } }

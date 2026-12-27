@@ -20,8 +20,8 @@ fn all(): i32 {
     need(muts(|| { match &mut q.t { .{ a, b } if *a > 0 => { *a += 1; **b += 1; *a + **b } _ => 0 } }) == 11, "through a pattern");
     need(q.y == 2, "other");
     mut o: ?i32 = 3;
-    need(muts(|| { if n! := &mut o { *n += 1; } o! }) == 5, "optional");
-    need(muts(|| { o! += 1; o! }) == 7, "optional place");
+    need(muts(|| { if n! := &mut o { *n += 1; } o catch @panic("no value") }) == 5, "optional");
+    need(muts(|| { n! := &mut o else { return 0; }; *n += 1; *n }) == 7, "optional place");
     a := [1, 2, 3, 4];
     need(many(|| { [x, .., y] := a; x + y }) == 5, "array");
     need(many(|| match &a[..] { [x, ..rest] => *x + (rest.len() as i32), _ => 0 }) == 4, "slice");

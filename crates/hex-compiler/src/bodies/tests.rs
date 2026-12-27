@@ -44,9 +44,9 @@ impl<T> List(T) {
         room := if v.room == 0 { 4 } else { v.room * 2 };
         if @sizeof(T) > 0 {
             old := v.data as *mut u8;
-            to := Layout::array<T>(room)!;
+            to := Layout::array<T>(room) catch @panic("no value");
             made := unsafe {
-                if v.room == 0 { Global {}.alloc(to) } else { Global {}.resize(old, Layout::array<T>(v.room)!, to) }
+                if v.room == 0 { Global {}.alloc(to) } else { Global {}.resize(old, (Layout::array<T>(v.room) catch @panic("no value")), to) }
             };
             match made {
                 block! => v.data = block as *mut T,
@@ -62,7 +62,7 @@ impl<T: type(Sized)> Drop for List(T) {
             unsafe { discard(ptr::read(ptr::offset(x.data, i as isize))); }
         }
         if x.room > 0 and @sizeof(T) > 0 {
-            unsafe { Global {}.free(x.data as *mut u8, Layout::array<T>(x.room)!); }
+            unsafe { Global {}.free(x.data as *mut u8, (Layout::array<T>(x.room) catch @panic("no value"))); }
         }
     }
 }
@@ -84,7 +84,7 @@ pub struct String { bytes: List(u8) }
 impl Deref for String { const Target: type = str; fn deref(x: &Self): &str { unsafe { @bitcast(&str, &x.bytes[..]) } } }
 impl String { pub fn new(): String { String { bytes: List::new() } } }
 impl Write for String {
-    fn write_str(w: &mut Self, s: &str): void?WriteError {
+    fn write_str(w: &mut Self, s: &str): void!WriteError {
         for byte in s.as_bytes().iter() { w.bytes.push(*byte); }
         .{ ok: {} }
     }
@@ -93,9 +93,9 @@ impl Write for String {
 /// As `heap` of a C library
 pub mod heap {
     use package::ptr;
-    pub fn alloc(size: usize, align: usize): ?*mut u8 { Global {}.alloc(Layout::new(size, align)!) }
+    pub fn alloc(size: usize, align: usize): ?*mut u8 { Global {}.alloc(Layout::new(size, align) catch @panic("no value")) }
     pub unsafe fn free(block: *mut u8, size: usize, align: usize) {
-        unsafe { Global {}.free(block, Layout::new(size, align)!) }
+        unsafe { Global {}.free(block, (Layout::new(size, align) catch @panic("no value"))) }
     }
 }
 pub use package::cell::UnsafeCell;
@@ -237,14 +237,14 @@ fn verify(db: &mut Db, def: DefId) -> Vec<String> {
                     true => (ty(*value), expr.ty),
                     false => (expr.ty, ty(*value)),
                 };
-                let TyKind::Named { args, .. } = db.types.kind(whole) else { panic!("not a `?T` or a `T?E`") };
+                let TyKind::Named { args, .. } = db.types.kind(whole) else { panic!("not a `?T` or a `T!E`") };
                 if let Arg::Ty(own) = db.types.at(args, usize::from(is_failure)) {
                     same(db, "success or failure", part, own);
                 }
             }
             Kind::Try { value, failure } => {
                 same(db, "failure", ty(*failure), body.ret);
-                let TyKind::Named { args, .. } = db.types.kind(ty(*value)) else { panic!("not a `?T` or a `T?E`") };
+                let TyKind::Named { args, .. } = db.types.kind(ty(*value)) else { panic!("not a `?T` or a `T!E`") };
                 if let Arg::Ty(own) = db.types.at(args, 0) {
                     same(db, "try", expr.ty, own);
                 }
@@ -398,15 +398,15 @@ fn f(): i32 { mut n := Node { value: 1, next: .none }; n.push(5); n.max() + (n.d
 //# an expression evaluator
 union Expr { num: i32, add: struct { *own Expr, *own Expr }, neg: *own Expr }
 union Bad { overflow, parse: String }
-fn eval(e: &Expr): i32?Bad {
+fn eval(e: &Expr): i32!Bad {
     match e {
         .{ num } => *num,
         .{ add: .{ a, b } } => { x := try eval(&**a); y := try eval(&**b); x + y }
         .{ neg } => -(try eval(&**neg)),
     }
 }
-fn read(): i32?String { .{ err: String::new() } }
-fn both(): i32?Bad { errdefer |r| { s: &(i32?Bad) = r; } b := read() catch |s| return .{ err: .{ parse: s } }; b + try eval(&.{ num: b }) }
+fn read(): i32!String { .{ err: String::new() } }
+fn both(): i32!Bad { errdefer |r| { s: &(i32!Bad) = r; } b := read() catch |s| return .{ err: .{ parse: s } }; b + try eval(&.{ num: b }) }
 
 //# sorting and grids
 fn swap<T: type(Sized)>(a: &mut T, b: &mut T) { t := @replace(a, @replace(b, loop {})); }
@@ -622,8 +622,8 @@ fn what_closures_capture() {
             ("fn f(b: *own W) { g := move || b.score; }", &["Call move b"]),
             ("fn f(w: W) { g := || { _ := w; }; }", &["Call &w"]),
             (
-                "fn f(a: i32?String, b: i32?String) { g := || a catch 0; h := || b!; }",
-                &["CallOnce move a", "Call &b"],
+                "fn f(a: i32!String, b: i32!String) { g := || a catch 0; h := || (b catch @panic(\"no value\")); }",
+                &["CallOnce move a", "CallOnce move b"],
             ),
         ],
     );
@@ -685,7 +685,6 @@ fn shape(db: &Db, body: &Body, node: Node) -> String {
                 .collect();
             format!("{{{}, ...{}}}", fields.join(", "), of(*rest))
         }
-        Kind::Unwrap(value) => format!("{}!", of(*value)),
         Kind::Try { value, failure } => format!("(try {} else {})", of(*value), of(*failure)),
         Kind::Catch { value, handler, .. } => format!("({} catch {})", of(*value), of(*handler)),
         Kind::Failure(value) => format!("error({})", of(*value)),
@@ -1093,26 +1092,24 @@ fn borrowed_payloads() {
                 &["this is behind a `&`, so it cannot be changed (s)"],
             ),
             (
-                "fn f(mut s: S) { s.run! = 2; s.p!.x += 1; s.p!.s = String::new(); }",
+                "fn f(mut s: S) { if n! := &mut s.run { *n = 2; } if p! := &mut s.p { p.x += 1; p.s = String::new(); } }",
                 &[],
             ),
-            ("fn f(s: S) { s.run! = 2; }", &["`s` is not declared `mut` (s.run!)"]),
             (
                 "fn f(mut s: S) { s.run = 2; s.run += 1; }",
                 &[
-                    "this does not say whether the variant changes: write `= .{ run: value }` for the whole union to change it, or `s.run! =` to write the payload of the active one (s.run)",
-                    "this does not say whether the variant changes: write `= .{ run: value }` for the whole union to change it, or `s.run! =` to write the payload of the active one (s.run)",
+                    "this does not say whether the variant changes: write `= .{ run: value }` for the whole union to change it, or match `&mut s.run` to write the payload of the active one (s.run)",
+                    "this does not say whether the variant changes: write `= .{ run: value }` for the whole union to change it, or match `&mut s.run` to write the payload of the active one (s.run)",
                 ],
             ),
             (
-                "fn f(o: ?P, mut m: ?P) { a: ?&String = &o?.s; b: ?&mut i32 = &mut m?.x; c: &P = &o!; m!.x = 3; m! = .{ x: 1, s: String::new() }; }",
+                "fn f(o: ?P, mut m: ?P) { a: ?&String = &o?.s; b: ?&mut i32 = &mut m?.x; if p! := &o { c: &P = p; } if p! := &mut m { p.x = 3; *p = .{ x: 1, s: String::new() }; } }",
                 &[],
             ),
             ("fn f(o: ?P) { &mut o?.x; }", &["`o` is not declared `mut` (o?.x)"]),
-            ("fn f(o: ?P) { &mut o!; }", &["`o` is not declared `mut` (o!)"]),
             (
-                "fn g(): ?i32 { 1 } fn f() { g()! = 1; }",
-                &["this is not a place, so it cannot be assigned (g()!)"],
+                "fn g(): ?i32 { 1 } fn f() { (g() catch 0) = 1; }",
+                &["this is not a place, so it cannot be assigned ((g() catch 0))"],
             ),
             (
                 "fn f(s: &S, o: ?S) { a: ?&String = &(s.name); b: ??&String = &o?.name; }",
@@ -1129,13 +1126,22 @@ fn borrowed_payloads() {
         &[
             ("fn f(s: S) { g := || { &s.name; }; }", &["Call &s"]),
             ("fn f(mut s: S) { g := || { &mut s.name; }; }", &["CallMut &mut s"]),
-            ("fn f(mut s: S) { g := || { s.run! = 1; }; }", &["CallMut &mut s"]),
-            ("fn f(s: S) { g := || take(s.name!); }", &["CallOnce move s"]),
             (
-                "fn f(o: ?P) { g := || o!.x; h := || { &o?.s; }; }",
+                "fn f(mut s: S) { g := || { if n! := &mut s.run { *n = 1; } }; }",
+                &["CallMut &mut s"],
+            ),
+            (
+                "fn f(s: S) { g := || take(s.name catch return); }",
+                &["CallOnce move s"],
+            ),
+            (
+                "fn f(o: ?P) { g := || match &o { p! => p.x, .none => 0 }; h := || { &o?.s; }; }",
                 &["Call &o", "Call &o"],
             ),
-            ("fn f(o: ?P) { g := || take(o!.s); }", &["CallOnce move o"]),
+            (
+                "fn f(o: ?P) { g := || take((o catch return).s); }",
+                &["CallOnce move o"],
+            ),
         ],
     );
 }
@@ -1349,6 +1355,16 @@ fn casts() {
             (
                 "fn f(x: u8, m: &mut i32) { x as char; m as *i32; m as *mut i32; (&x) as *mut u8; }",
                 &["`&u8` cannot be converted to `*mut u8` with `as` ((&x) as *mut u8)"],
+            ),
+            (
+                "fn f<T: type(Int), U: type(Int), V>(x: T, v: V) { x as u8; 1u8 as T; x as U; x as T; x as f32; v as u8; y: U = core::num::cast(x); }",
+                &[
+                    "`as` cannot convert `T` to `u8`, since they are not both known here; `core::num::cast` converts any two integers (x as u8)",
+                    "`as` cannot convert `u8` to `T`, since they are not both known here; `core::num::cast` converts any two integers (1u8 as T)",
+                    "`as` cannot convert `T` to `U`, since they are not both known here; `core::num::cast` converts any two integers (x as U)",
+                    "`T` cannot be converted to `f32` with `as` (x as f32)",
+                    "`V` cannot be converted to `u8` with `as` (v as u8)",
+                ],
             ),
             (
                 "fn f(x: *i32, y: *mut i32, z: *[u8]) { x as *u8; y as *u8; x as *mut i32; z as *u8; z as *mut [i8]; x as *[u8]; x as *void; }",
@@ -1683,12 +1699,24 @@ fn optionals() {
             impl B { fn inc(b: &mut Self) { b.c += 1; } fn get(b: &Self): i32 { b.c } }
         "#,
         &[
-            ("fn f(a: ?i32): i32 { a! + (a catch 0) }", &[]),
+            ("fn f(a: ?i32): i32 { (a catch 1) + (a catch 0) }", &[]),
             (
-                "fn f(a: i32, r: B?u8) { a?.x; r?.c; r!.c; }",
+                "fn f(a: ?i32, p: &i32): i32 { a! * *p }",
+                &[
+                    "`a` is not a type, so `!` makes no result type here; to take the value of an optional or a result, write `x catch @panic(\"why\")` (a)",
+                ],
+            ),
+            (
+                "const T: type = comptime { n := 3; i32!n };",
+                &[
+                    "`n` is not a type, so `!` makes no result type here; to take the value of an optional or a result, write `x catch @panic(\"why\")` (n)",
+                ],
+            ),
+            (
+                "fn f(a: i32, r: B!u8) { a?.x; r?.c; }",
                 &[
                     "`?.` needs a `?T`, and this is `i32` (a)",
-                    "`?.` needs a `?T`, and this is `B?u8` (r)",
+                    "`?.` needs a `?T`, and this is `B!u8` (r)",
                 ],
             ),
             ("fn f(a: A): ?i32 { x: ?i32 = a.b?.c; a.b?.get() }", &[]),
@@ -1741,7 +1769,7 @@ fn control_flow() {
                 "fn f() { defer { return; } defer 1; errdefer 2; }",
                 &[
                     "`return` cannot leave a deferred statement (return)",
-                    "`errdefer` runs when a function returns a failure, so it needs one that returns a `?T` or a `T?E`, and this one returns `void` (errdefer 2;)",
+                    "`errdefer` runs when a function returns a failure, so it needs one that returns a `?T` or a `T!E`, and this one returns `void` (errdefer 2;)",
                 ],
             ),
             (
@@ -1812,52 +1840,52 @@ fn errors() {
     each(
         r#"
             union Bad { io, parse: String }
-            fn read(): i32?String { 1 }
+            fn read(): i32!String { 1 }
         "#,
         &[
             ("fn f(a: ?i32): ?i64 { x: i32 = try a; x as i64 }", &[]),
-            ("fn f(a: i32?u8): f32?u8 { x := try a; x as f32 }", &[]),
+            ("fn f(a: i32!u8): f32!u8 { x := try a; x as f32 }", &[]),
             (
-                "fn f(): i32?Bad { try read() }",
+                "fn f(): i32!Bad { try read() }",
                 &["expected `Bad`, and this is `String` (try read())"],
             ),
             (
-                "fn f(): i32?Bad { read() catch |s| return .{ err: .{ parse: s } } }",
+                "fn f(): i32!Bad { read() catch |s| return .{ err: .{ parse: s } } }",
                 &[],
             ),
             (
-                "fn f(a: i32?union { io }): i32?union { parse: u8, io } { x := try a; x }",
+                "fn f(a: i32!union { io }): i32!union { parse: u8, io } { x := try a; x }",
                 &[],
             ),
             (
-                "fn f(a: i32?union { io, x }): i32?union { io } { try a }",
+                "fn f(a: i32!union { io, x }): i32!union { io } { try a }",
                 &["expected `union { io }`, and this is `union { io, x }` (try a)"],
             ),
             (
                 "fn f(): ?i32 { try read() }",
                 &[
-                    "`try` on a `i32?String` returns its failure, so the function returns a `T?E`, and this one returns `?i32` (try read())",
+                    "`try` on a `i32!String` returns its failure, so the function returns a `T!E`, and this one returns `?i32` (try read())",
                 ],
             ),
             (
-                "fn f(a: ?i32): i32?String { try a }",
+                "fn f(a: ?i32): i32!String { try a }",
                 &[
-                    "`try` on a `?i32` returns its failure, so the function returns a `?T`, and this one returns `i32?String` (try a)",
+                    "`try` on a `?i32` returns its failure, so the function returns a `?T`, and this one returns `i32!String` (try a)",
                 ],
             ),
             (
-                "fn f(a: i32?u8): i32 { try a }",
+                "fn f(a: i32!u8): i32 { try a }",
                 &[
-                    "`try` on a `i32?u8` returns its failure, so the function returns a `T?E`, and this one returns `i32` (try a)",
+                    "`try` on a `i32!u8` returns its failure, so the function returns a `T!E`, and this one returns `i32` (try a)",
                 ],
             ),
             (
-                "fn f(a: i32?u8): i32 { (a catch |e| (e as i32)) + (a catch return 5) }",
+                "fn f(a: i32!u8): i32 { (a catch |e| (e as i32)) + (a catch return 5) }",
                 &[],
             ),
             ("fn f(a: ?i32, b: ?i32): i32 { a catch (b catch 0) }", &[]),
             (
-                "fn f(a: i32?u8): i32 { a catch 1.5 }",
+                "fn f(a: i32!u8): i32 { a catch 1.5 }",
                 &["expected `i32`, and this is `<float>` (1.5)"],
             ),
             (
@@ -1865,24 +1893,23 @@ fn errors() {
                 &["a `?i32` holds no error, so there is nothing to bind (e)"],
             ),
             (
-                "fn f(a: i32): i32 { try a; a!; a catch 0 }",
+                "fn f(a: i32): i32 { try a; a catch 0 }",
                 &[
-                    "this needs a `?T` or a `T?E`, and is `i32` (a)",
-                    "this needs a `?T` or a `T?E`, and is `i32` (a)",
-                    "this needs a `?T` or a `T?E`, and is `i32` (a)",
+                    "this needs a `?T` or a `T!E`, and is `i32` (a)",
+                    "this needs a `?T` or a `T!E`, and is `i32` (a)",
                 ],
             ),
             (
-                "fn f(a: i32?u8, b: ?i32) { g := || { x := try a; x }; r: i32?u8 = g(); h := |c: bool| { if c { return try b; } 5 }; s: ?i32 = h(true); }",
+                "fn f(a: i32!u8, b: ?i32) { g := || { x := try a; x }; r: i32!u8 = g(); h := |c: bool| { if c { return try b; } 5 }; s: ?i32 = h(true); }",
                 &[],
             ),
             (
-                "fn f(a: i32?u8): i32 { a! + (match a { x! => x, .{ err } => err as i32 }) }",
+                "fn f(a: i32!u8): i32 { (a catch 0) + (match a { x! => x, .{ err } => err as i32 }) }",
                 &[],
             ),
             ("fn get<T>(): ?T { .none } fn f(): i64 { get() catch 5 }", &[]),
             (
-                "fn get<T>(): T?u8 { .{ err: 1 } } fn f(): i64?u8 { x: i64 = try get(); x + get()! }",
+                "fn get<T>(): T!u8 { .{ err: 1 } } fn f(): i64!u8 { x: i64 = try get(); x + (get() catch 0) }",
                 &[],
             ),
         ],
@@ -1891,14 +1918,13 @@ fn errors() {
         "union E { a, b: u8 }",
         &[
             (
-                "fn f(a: i32?u8): i32?u8 { try a }",
+                "fn f(a: i32!u8): i32!u8 { try a }",
                 "Success((try a else .{1: error(a)}))",
             ),
             ("fn f(a: ?i32): ?i32 { try a }", "Success((try a else .0))"),
             ("fn f(a: ?i32): i32 { a catch 3 }", "(a catch 3)"),
-            ("fn f(a: ?i32): i32 { a! }", "a!"),
             (
-                "fn f(a: i32?union { x }): i32?union { y, x } { try a }",
+                "fn f(a: i32!union { x }): i32!union { y, x } { try a }",
                 "Success((try a else .{1: Widen(error(a))}))",
             ),
         ],
@@ -2607,8 +2633,8 @@ fn coercions_of_pointers() {
                 ],
             ),
             (
-                "fn f(x: i32?u8, y: u8) { a: i32?u8 = 5; b: u8?u8 = y; c: ?(i32?u8) = x; d: ?i32?u8 = a!; e: i32?u8 = .{ err: y }; }",
-                &["expected `?i32?u8`, and this is `i32` (a!)"],
+                "fn f(x: i32!u8, y: u8) { a: i32!u8 = 5; b: u8!u8 = y; c: ?(i32!u8) = x; d: ?i32!u8 = a catch 1; e: i32!u8 = .{ err: y }; }",
+                &["expected `?i32!u8`, and this is `i32` (a catch 1)"],
             ),
             (
                 "fn f(s: &String) { a: ?&str = s; b: ?*i32 = &1; c: *any(Draw) = &D {}; }",
@@ -2692,27 +2718,27 @@ fn literals_of_optionals_and_results() {
         "#,
         &[
             (
-                "fn f(): ?P { .{ x: 1 } } fn g(): P?u8 { .{ x: 1 } } fn h(): P?u8 { .{ err: 1 } } fn i(): P?u8 { .{ ok: .{ x: 1 } } }",
+                "fn f(): ?P { .{ x: 1 } } fn g(): P!u8 { .{ x: 1 } } fn h(): P!u8 { .{ err: 1 } } fn i(): P!u8 { .{ ok: .{ x: 1 } } }",
                 &[],
             ),
             (
-                "fn f(): ?P { .none } fn g(): ?P { .{ some: .{ x: 1 } } } fn h(ok: P): P?u8 { .{ ok } }",
+                "fn f(): ?P { .none } fn g(): ?P { .{ some: .{ x: 1 } } } fn h(ok: P): P!u8 { .{ ok } }",
                 &[],
             ),
             ("fn f(): ??P { .{ x: 1 } }", &["`?P` has no variant `x` (x)"]),
             // `err` names the variant, and never the field of `E`.
             (
-                "fn f(): E?bool { .{ err: 1 } }",
+                "fn f(): E!bool { .{ err: 1 } }",
                 &["expected `bool`, and this is `<integer>` (1)"],
             ),
             (
-                "fn f(): ?S { .on } fn g(): ?S { .{ on: 1 } } fn h(): S?u8 { .none }",
+                "fn f(): ?S { .on } fn g(): ?S { .{ on: 1 } } fn h(): S!u8 { .none }",
                 &["the variant `on` holds a `i32`, so it is written `.{ on: value }` (.on)"],
             ),
-            ("fn f(): ?P { .{ ... } } fn g(): P?u8 { P { ... } }", &[]),
+            ("fn f(): ?P { .{ ... } } fn g(): P!u8 { P { ... } }", &[]),
             (
-                "fn f(): P?u8 { .{ ... } }",
-                &["`P?u8` does not implement `Default` (...)"],
+                "fn f(): P!u8 { .{ ... } }",
+                &["`P!u8` does not implement `Default` (...)"],
             ),
             (
                 "fn f(): ?[i32; 2] { [1, 2] } fn g(): ?&[i32] { &[1] } fn h(): ?[u8; 2] { [0 ** 2] }",
@@ -2729,7 +2755,7 @@ fn literals_of_optionals_and_results() {
         "struct P { x: i32 }",
         &[
             ("fn f(): ?i32 { .none }", ".0"),
-            ("fn f(x: u8): i32?u8 { .{ err: x } }", ".{1: x}"),
+            ("fn f(x: u8): i32!u8 { .{ err: x } }", ".{1: x}"),
         ],
     );
 }
@@ -2984,13 +3010,13 @@ fn assembly() {
 #[test]
 fn values_thrown_away() {
     each(
-        "fn r(): i32?u8 { 1 } #[must_use] struct M {} fn m(): M { .{} }",
+        "fn r(): i32!u8 { 1 } #[must_use] struct M {} fn m(): M { .{} }",
         &[(
-            "fn f() { r(); m(); _ := r(); x := r(); r() catch 0; defer r(); r()!; }",
+            "fn f() { r(); m(); _ := r(); x := r(); r() catch 0; defer r(); }",
             &[
-                "this throws away a `i32?u8`, which must be used; `_ := ...;` says that it is meant (r())",
+                "this throws away a `i32!u8`, which must be used; `_ := ...;` says that it is meant (r())",
                 "this throws away a `M`, which must be used; `_ := ...;` says that it is meant (m())",
-                "this throws away a `i32?u8`, which must be used; `_ := ...;` says that it is meant (r())",
+                "this throws away a `i32!u8`, which must be used; `_ := ...;` says that it is meant (r())",
             ],
         )],
     );
@@ -3257,7 +3283,7 @@ fn format_strings() {
         "struct P { hp: i32, name: &'static str }",
         &[
             (
-                r#"fn f(p: &P, mut s: String): void?WriteError { try write(&mut s, @fmt("{p.name} has {(p.hp * 100) / 7:>5}% {p.hp:#x}")); write(&mut s, "x") }"#,
+                r#"fn f(p: &P, mut s: String): void!WriteError { try write(&mut s, @fmt("{p.name} has {(p.hp * 100) / 7:>5}% {p.hp:#x}")); write(&mut s, "x") }"#,
                 &[],
             ),
             (
@@ -3629,6 +3655,107 @@ fn what_is_decided_at_compile_time() {
     );
 }
 
+// rule: 4.6.9, 4.6.12, 7.0.5
+#[test]
+fn user_attributes() {
+    let depends = |at: &str| {
+        format!(
+            "this attribute depends on a parameter; only those of a struct or a union, and of its fields, are computed \
+             for each set of arguments ({at})"
+        )
+    };
+    let drops = |ty: &str, at: &str| {
+        format!(
+            "an attribute is static data that nothing drops or changes, and a `{ty}` may have a `Drop` impl or an \
+             `UnsafeCell` in it ({at})"
+        )
+    };
+    each(
+        "
+            struct Name { to: &'static str }
+            impl<T> Attribute(T) for Name {}
+            struct Min(T: type) { value: T }
+            impl<T: type(Copy, Sync, Reflect)> Attribute(T) for Min(T) {}
+            struct Table {}
+            impl Attribute(void) for Table {}
+        ",
+        &[
+            (
+                "[[Table {}]] struct S { [[Table {}]] x: i32, [[Min { value: 1.5 }]] y: i32, [[Min { value: 300 }]] z: u8 }",
+                &[
+                    "`Table` does not implement `Attribute(i32)` (Table {})",
+                    "`Min(<float>)` does not implement `Attribute(i32)` (Min { value: 1.5 })",
+                    "`300` does not fit `u8` (300)",
+                ],
+            ),
+            (
+                "[[5]] fn f([[Table]] x: i32) {}",
+                &[
+                    "`i32` does not implement `Attribute(void)` (5)",
+                    "`type` does not implement `Attribute(i32)` (Table)",
+                ],
+            ),
+            (
+                "struct C { p: *i32 } impl<T> Attribute(T) for C {}",
+                &["`C` must also implement `Sync`, which `Attribute` requires (Attribute(T))"],
+            ),
+            // It sees what is around the declaration, and the parameters known at compile time.
+            (
+                "fn f(a: i32, [[Min { value: a }]] b: i32) {}",
+                &["cannot find `a` in this scope (a)"],
+            ),
+            (
+                "[[Name { to: @typename(T) }]] fn f<T: type(Reflect)>(x: T) {}",
+                &[&depends("Name { to: @typename(T) }")],
+            ),
+            (
+                "struct L(N: usize) { x: i32 } impl<N: usize> L(N) { fn a([[Min { value: N }]] n: usize) {} [[Table {}]] fn b(x: &Self) {} }",
+                &[&depends("Min { value: N }")],
+            ),
+            // One is static data.
+            (
+                "struct D {} impl Drop for D { fn drop(d: &mut D) {} } impl<T> Attribute(T) for D {} struct S { [[D {}]] x: i32 } fn f() { comptime { _ := @typeinfo(S); } }",
+                &[&drops("D", "D {}")],
+            ),
+            (
+                "use core::atomic::Atomic; struct A { a: Atomic(i32) } impl<T> Attribute(T) for A {} struct S { [[A { a: Atomic::new(1) }]] x: i32 }",
+                &[&drops("A", "A { a: Atomic::new(1) }")],
+            ),
+            // Each is computed, read or not, and those of a generic type for each description.
+            (
+                "struct S { [[Min { value: 1 / 0 }]] x: i32 } fn f<T>([[Min { value: 2 / 0 }]] a: i32, x: T) {}",
+                &["division by zero (1 / 0)", "division by zero (2 / 0)"],
+            ),
+            (
+                "struct S(N: usize) { [[Min { value: 10 / N }]] x: usize } fn f() { comptime { _ := @typeinfo(S(2)); } }",
+                &[],
+            ),
+            (
+                "struct S(N: usize) { [[Min { value: 10 / N }]] x: usize } fn f() { comptime { _ := @typeinfo(S(0)); } }",
+                &[
+                    "division by zero (10 / N)",
+                    "this is for `S(0)` (Min { value: 10 / N })",
+                ],
+            ),
+            (
+                "struct P { a: i32 } struct S(T: type) { [[{ p := P { a: 1 }; q := p; Min { value: p.a } }]] x: i32, y: T }",
+                &["`p` was moved on line 9 (Min { value: p.a })"],
+            ),
+            (
+                "struct S { [[Min { value: (@typeinfo(S).struct_type catch @panic(\"\")).fields.len() }]] x: usize }",
+                &[
+                    "the value of a value computed in `app::S` depends on itself (Min { value: (@typeinfo(S).struct_type catch @panic(\"\")).fields.len() })",
+                ],
+            ),
+            // A reference to an object may be in data that is promoted.
+            (
+                "trait Id { fn id(x: &Self): i32; } struct A { n: i32 } impl Id for A { fn id(x: &Self): i32 { x.n } } const ALL: &[&any(Id, Sync)] = &[&A { n: 1 }, &A { n: 2 }]; comptime { if ALL[1].id() != 2 { @panic(\"\"); } }",
+                &[],
+            ),
+        ],
+    );
+}
+
 // rule: 7.0.5, 7.5.8
 #[test]
 fn comptime_blocks_on_their_own() {
@@ -3811,7 +3938,7 @@ fn only_what_decides_is_filled_in() {
         struct Keep(T: type, N: usize) { v: T }
         struct Hold(T: type) { v: T }
         fn is_i32<T: type(Reflect)>(x: &T): bool { comptime (T == i32) }
-        const FIRST: Field = @typeinfo(struct { &*own i32 }).struct_type!.fields[0];
+        const FIRST: Field = (@typeinfo(struct { &*own i32 }).struct_type catch @panic(\"no struct\")).fields[0];
     ";
     each(
         with,
@@ -4459,13 +4586,13 @@ fn copies_and_fields() {
                 ],
             ),
             (
-                "struct P { a: i32 } pub fn main() { f := @typeinfo(P).struct_type!.fields; }",
+                "struct P { a: i32 } pub fn main() { f := (@typeinfo(P).struct_type catch @panic(\"no struct\")).fields; }",
                 &[
-                    "a value of the type `&[Field]` exists only at compile time; name it with a `const`, or in a `comptime match` (@typeinfo(P).struct_type!.fields)",
+                    "a value of the type `&[Field]` exists only at compile time; name it with a `const`, or in a `comptime match` ((@typeinfo(P).struct_type catch @panic(\"no struct\")).fields)",
                 ],
             ),
             (
-                "struct P { a: i32 } fn n(i: usize): &'static str { @typeinfo(P).struct_type!.fields[i].name }",
+                "struct P { a: i32 } fn n(i: usize): &'static str { (@typeinfo(P).struct_type catch @panic(\"no struct\")).fields[i].name }",
                 &[
                     "`i` is a run-time value, and this is computed before the program runs; a parameter written `comptime i` is known then (i)",
                 ],
@@ -4496,44 +4623,46 @@ fn copies_and_fields() {
                 &[r#"this `Field` gives `a` the type `bool`, and that field is a `i32` (Field::def("a", bool))"#],
             ),
             (
-                "struct P { a: i32 } struct Q { a: i32 } pub fn main() { q := Q { a: 1 }; x := @field(q, @typeinfo(P).struct_type!.fields[0]); }",
-                &["the `Field` `a` belongs to `P`, and not to `Q` (@typeinfo(P).struct_type!.fields[0])"],
-            ),
-            (
-                r#"struct P { a: i32, b: i32 } pub fn main() { p := P { a: 1, b: 2 }; x := @field(p, comptime { mut f := @typeinfo(P).struct_type!.fields[0]; f.name = "b"; f }); }"#,
+                "struct P { a: i32 } struct Q { a: i32 } pub fn main() { q := Q { a: 1 }; x := @field(q, (@typeinfo(P).struct_type catch @panic(\"no struct\")).fields[0]); }",
                 &[
-                    r#"this `Field` was changed after it was taken from a description of `P` (comptime { mut f := @typeinfo(P).struct_type!.fields[0]; f.name = "b"; f })"#,
+                    "the `Field` `a` belongs to `P`, and not to `Q` ((@typeinfo(P).struct_type catch @panic(\"no struct\")).fields[0])",
                 ],
             ),
             (
-                r#"const F: Field = Field { name: "a", ty: i32, owner: void, index: 0 };"#,
+                r#"struct P { a: i32, b: i32 } pub fn main() { p := P { a: 1, b: 2 }; x := @field(p, comptime { mut f := (@typeinfo(P).struct_type catch @panic("no struct")).fields[0]; f.name = "b"; f }); }"#,
+                &[
+                    r#"this `Field` was changed after it was taken from a description of `P` (comptime { mut f := (@typeinfo(P).struct_type catch @panic("no struct")).fields[0]; f.name = "b"; f })"#,
+                ],
+            ),
+            (
+                r#"const F: Field = Field { name: "a", ty: i32, attrs: .{ all: &[] }, owner: void, index: 0 };"#,
                 &[
                     "the field `owner` of `Field` is private (owner)",
                     "the field `index` of `Field` is private (index)",
                 ],
             ),
             (
-                "fn f<T>(x: T): i32 { comptime if T == i32 { 1 } else { 2 } } fn g<T>(x: &T): bool { comptime for f in @typeinfo(T).struct_type!.fields {} true }",
+                "fn f<T>(x: T): i32 { comptime if T == i32 { 1 } else { 2 } } fn g<T>(x: &T): bool { comptime for f in (@typeinfo(T).struct_type catch @panic(\"no struct\")).fields {} true }",
                 &[
                     "`T` does not implement `Reflect` (T)",
                     "`T` does not implement `Reflect` (@typeinfo(T))",
                 ],
             ),
             (
-                "fn f<T: type(Reflect)>(x: &T) { y: @typeinfo(T).struct_type!.fields[0].ty; }",
+                "fn f<T: type(Reflect)>(x: &T) { y: (@typeinfo(T).struct_type catch @panic(\"no struct\")).fields[0].ty; }",
                 &[
-                    "this type depends on the parameters of the declaration it is in, so it has to be a call of a function, which is known by its arguments; any other is known only in a `comptime if`, `comptime for`, or `comptime match` that depends on them too (@typeinfo(T).struct_type!.fields[0].ty)",
+                    "this type depends on the parameters of the declaration it is in, so it has to be a call of a function, which is known by its arguments; any other is known only in a `comptime if`, `comptime for`, or `comptime match` that depends on them too ((@typeinfo(T).struct_type catch @panic(\"no struct\")).fields[0].ty)",
                 ],
             ),
             (
-                "fn f<T: type(Reflect)>(x: &T) { comptime for f in @typeinfo(T).struct_type!.fields { @field(x, f); } } pub fn main() { f(&5); }",
+                "fn f<T: type(Reflect)>(x: &T) { comptime for f in (@typeinfo(T).struct_type catch @panic(\"no struct\")).fields { @field(x, f); } } pub fn main() { f(&5); }",
                 &[
-                    "`!` on what holds no value (@typeinfo(T).struct_type!)",
+                    "panic: no struct (@panic(\"no struct\"))",
                     "this is for `app::f(i32)`, which is used here (f(&5))",
                 ],
             ),
             (
-                "struct P { a: i32, b: bool } fn sum<T: type(Reflect)>(x: &T): i32 { mut s: i32 = 0; comptime for f in @typeinfo(T).struct_type!.fields { s += @field(x, f); } s } pub fn main() { sum(&P { a: 1, b: true }); }",
+                "struct P { a: i32, b: bool } fn sum<T: type(Reflect)>(x: &T): i32 { mut s: i32 = 0; comptime for f in (@typeinfo(T).struct_type catch @panic(\"no struct\")).fields { s += @field(x, f); } s } pub fn main() { sum(&P { a: 1, b: true }); }",
                 &[
                     "there is no `+` for `i32` and `bool` (s += @field(x, f))",
                     "here `f` is the `Field` `b` (s += @field(x, f))",
@@ -4572,9 +4701,9 @@ fn copies_and_fields() {
                 ],
             ),
             (
-                "struct P { a: i32 } fn f() { for f in @typeinfo(P).struct_type!.fields.iter() {} }",
+                "struct P { a: i32 } fn f() { for f in (@typeinfo(P).struct_type catch @panic(\"no struct\")).fields.iter() {} }",
                 &[
-                    "a value of the type `SliceIter(Field)` exists only at compile time; `comptime for` goes through an array or a slice of them (@typeinfo(P).struct_type!.fields.iter())",
+                    "a value of the type `SliceIter(Field)` exists only at compile time; `comptime for` goes through an array or a slice of them ((@typeinfo(P).struct_type catch @panic(\"no struct\")).fields.iter())",
                 ],
             ),
             (
@@ -4718,7 +4847,7 @@ fn descriptions_given_to_core_fields() {
             struct Q { a: i32, b: i32 }
             union U { a: i32, b: i32 }
             raw union R { a: i32, b: f32 }
-            const P_INFO: StructInfo = @typeinfo(P).struct_type!;
+            const P_INFO: StructInfo = @typeinfo(P).struct_type catch @panic(\"no struct\");
             fn with(fields: &'static [Field]): TypeInfo { mut s := P_INFO; s.fields = fields; .{ struct_type: s } }
             const TWICE: [Field; 2] = [P_INFO.fields[0], P_INFO.fields[0]];
             fn renamed(): Field { mut f := P_INFO.fields[1]; f.name = \"a\"; f }
@@ -4878,13 +5007,13 @@ fn calls_in_types() {
             ),
             // One with nothing to be known is any code, and another has to be a call.
             (
-                "struct P { a: i32 } struct S { x: @typeinfo(P).struct_type!.fields[0].ty, y: [u8; [1, 2].len()] }",
+                "struct P { a: i32 } struct S { x: (@typeinfo(P).struct_type catch @panic(\"no struct\")).fields[0].ty, y: [u8; [1, 2].len()] }",
                 &[],
             ),
             (
-                "struct S(T: type(Reflect)) { a: [u8; @typeinfo(T).struct_type!.fields.len()] }",
+                "struct S(T: type(Reflect)) { a: [u8; (@typeinfo(T).struct_type catch @panic(\"no struct\")).fields.len()] }",
                 &[&format!(
-                    "`@typeinfo(T).struct_type!.fields.len()` {needs_call} (@typeinfo(T).struct_type!.fields.len())"
+                    "`(@typeinfo(T).struct_type catch @panic(\"no struct\")).fields.len()` {needs_call} ((@typeinfo(T).struct_type catch @panic(\"no struct\")).fields.len())"
                 )],
             ),
             (

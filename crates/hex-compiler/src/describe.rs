@@ -9,20 +9,27 @@
 
 mod decls;
 
+use std::rc::Rc;
+
 use hex_syntax::{fx::HashSet, list::List, span::Span};
 
 use crate::{
+    attributes::Attributes,
     bodies::{
         self, BodyErrorKind,
         tree::{Body, Coercion, Expr, FnRef, Kind, Node},
     },
     db::Db,
     diagnostics::Diagnostic,
-    mir::{glue, instance::known},
+    mir::{
+        glue,
+        instance::{Code, known},
+    },
     resolve::{DefId, DefKind},
     types::{
         closures, kinds,
         lower::origins_in,
+        subst::Subst,
         traits,
         ty::{Arg, Bounds, Field, OriginPart, TraitRef, TraitRefId, TyId, TyKind},
         value::Value,
@@ -57,6 +64,7 @@ pub enum Owner {
 
 struct Writer<'a> {
     db: &'a mut Db,
+    what: What,
     /// The module that sees the type.
     from: DefId,
     body: Body,
@@ -83,7 +91,7 @@ impl Db {
         let span = self.def_span(around);
         let def = self.make_value(around, span);
         let body = bodies::empty(self, def);
-        let mut writer = Writer { db: self, from, body, span };
+        let mut writer = Writer { db: self, what, from, body, span };
         let root = match what {
             What::Type(ty) => writer.info(ty),
             What::Decls(owner) => writer.decls(owner),
@@ -222,6 +230,68 @@ impl Writer<'_> {
         let slice_ty = self.intern(TyKind::Slice(of));
         let ty = self.reference(slice_ty);
         self.node(Kind::Coerce { how: Coercion::Slice, value: borrow }, ty)
+    }
+
+    /// The `Attrs` of what the attributes `values` are before. `subst` gives the arguments of
+    /// what declares it.
+    fn attrs(&mut self, values: &[Option<FnRef>], subst: &Subst) -> Node {
+        if values.is_empty() {
+            let ty = self.ty_of(Of::Core("Attrs"));
+            return match self.db.core_path(&["reflect", "NO_ATTRS"]) {
+                Some(def) => self.node(Kind::Const(FnRef { def, args: List::EMPTY }), ty),
+                None => self.missing("reflect::NO_ATTRS".to_string()),
+            };
+        }
+        let mut out = Vec::with_capacity(values.len());
+        for &of in values {
+            let Some(of) = of else {
+                let ty = self.ty_of(Of::Core("Attrs"));
+                return self.node(Kind::Error, ty);
+            };
+            let args = self.db.put_in(subst, of.args);
+            let own = self.db.solid(FnRef { args, ..of });
+            let ret = self.db.body(own.def).ret;
+            let ty = self.db.member_subst(own.def, own.args).ty(self.db, None, ret);
+            let ty = self.db.types.erase(ty);
+            let ty = known(self.db, ty);
+            self.compute(own, of);
+            let place = self.node(Kind::Const(own), ty);
+            let to = self.reference(ty);
+            let value = self.node(Kind::Borrow { mutable: false, place }, to);
+            let object = self.object_ty();
+            let value = self.node(Kind::Coerce { how: Coercion::Object, value }, object);
+            let fields = [("ty", self.ty(ty)), ("value", value)];
+            out.push(self.structure("Attr", &fields));
+        }
+        let fields = [("all", self.slice(Of::Core("Attr"), out))];
+        self.structure("Attrs", &fields)
+    }
+
+    /// Computes `own`, the attribute `of` with its arguments. What is wrong with it is for the
+    /// type that is described.
+    fn compute(&mut self, own: FnRef, of: FnRef) {
+        let before = self.db.late_count();
+        let is_known = self.db.value_of(Code::Fn(own)).is_some();
+        if is_known || (own == of) || !self.db.late_error_since(before) {
+            return;
+        }
+        if let What::Type(ty) = self.what {
+            let (file, span) = (self.db.def(of.def).file, self.db.def_span(of.def));
+            let text = format!("this is for `{}`", self.db.show(ty));
+            self.db.note(file, span, text);
+        }
+    }
+
+    /// The type that an `Attr` holds its value as.
+    fn object_ty(&mut self) -> TyId {
+        let field = self.db.core_path(&["reflect", "Attr"]).zip(self.index("Attr", "value"));
+        match field {
+            Some((def, index)) => {
+                let ty = self.db.fields(def).fields[index as usize].ty;
+                self.db.types.erase(ty)
+            }
+            None => self.intern(TyKind::Void),
+        }
     }
 
     /// An `Option` of an `of`.
@@ -416,17 +486,33 @@ impl Writer<'_> {
 
     fn fields(&mut self, owner: TyId, seen: &[(u32, Field, TyId)]) -> Node {
         let mut out = Vec::with_capacity(seen.len());
+        let (attributes, subst) = self.attributes_of(owner);
         for &(index, name, ty) in seen {
             let name = self.db.show_field(name);
             let fields = [
                 ("name", self.text(&name)),
                 ("ty", self.ty(ty)),
+                ("attrs", self.attrs(attributes.of_part(index as usize), &subst)),
                 ("owner", self.ty(owner)),
                 ("index", self.count(index as usize)),
             ];
             out.push(self.structure("Field", &fields));
         }
         self.slice(Of::Core("Field"), out)
+    }
+
+    /// The `Attrs` of the type `ty` itself.
+    fn attrs_of(&mut self, ty: TyId) -> Node {
+        let (attributes, subst) = self.attributes_of(ty);
+        self.attrs(&attributes.own, &subst)
+    }
+
+    /// The attributes in the declaration of `ty`, with what its parameters are.
+    fn attributes_of(&mut self, ty: TyId) -> (Rc<Attributes>, Subst) {
+        match self.db.types.kind(ty) {
+            TyKind::Named { def, args } => (self.db.attributes(def), Subst::of(def, args)),
+            _ => Default::default(),
+        }
     }
 
     /// A struct, a tuple, or a closure.
@@ -450,6 +536,7 @@ impl Writer<'_> {
             ("fields", self.fields(ty, &seen)),
             ("hidden", self.count(hidden)),
             ("packed", self.optional(Of::Core("PackedInfo"), packed)),
+            ("attrs", self.attrs_of(ty)),
         ];
         let own = self.structure("StructInfo", &fields);
         self.of_kind("struct_type", own)
@@ -503,6 +590,7 @@ impl Writer<'_> {
             ("tag", self.optional(Of::Ty(type_ty), tag)),
             ("tags", self.slice(Of::Ty(i64_ty), tags)),
             ("open", self.flag(is_open)),
+            ("attrs", self.attrs_of(ty)),
         ];
         let own = self.structure("UnionInfo", &fields);
         self.of_kind("union_type", own)
@@ -554,11 +642,13 @@ impl Writer<'_> {
         let supers = supers.into_iter().map(|ty| self.ty(ty)).collect();
         let type_ty = self.type_ty();
         let name = self.db.canonical_path(of.def);
+        let attributes = self.db.attributes(of.def);
         let fields = [
             ("name", self.text(&name)),
             ("args", self.args(of.args)),
             ("supers", self.slice(Of::Ty(type_ty), supers)),
             ("decls", self.decls(Owner::Ty(whole))),
+            ("attrs", self.attrs(&attributes.own, &Subst::default())),
         ];
         self.structure("TraitInfo", &fields)
     }

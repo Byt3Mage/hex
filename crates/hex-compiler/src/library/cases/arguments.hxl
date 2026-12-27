@@ -78,7 +78,7 @@ fn has_parts<T: type(Reflect)>(x: &T): bool { not (count(@typeinfo(T)) == 0) }
 
 fn total<T: type(Reflect)>(x: &T, comptime info: TypeInfo): i32 {
     mut t := 0;
-    comptime for f in info.struct_type!.fields { t += @field(x, f) as i32; }
+    comptime for f in (info.struct_type catch @panic("no struct")).fields { t += @field(x, f) as i32; }
     t
 }
 

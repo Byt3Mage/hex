@@ -56,7 +56,7 @@ fn copied<T: type(Reflect, Copy)>(t: T): i32 {
 }
 fn chosen<T: type(Reflect)>(comptime N: i32, t: T): i32 { comptime if N == 1 { add(...t) } else { 0 } }
 fn sum<T: type(Reflect)>(t: T): i32 {
-    comptime if @typeinfo(T).struct_type!.fields.len() == 0 { 0 } else { t.0 + sum(t[1..]) }
+    comptime if (@typeinfo(T).struct_type catch @panic("no struct")).fields.len() == 0 { 0 } else { t.0 + sum(t[1..]) }
 }
 
 fn of_a_parameter() {

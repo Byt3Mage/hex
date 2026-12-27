@@ -167,7 +167,7 @@ pub fn clone<T: type(Reflect, Sized)>(x: &T, comptime info: TypeInfo): T {
 /// Writes the value as it is written in the source: `Name { a: 1 }`, and for a union
 /// `Name { variant: payload }`, or `Name::variant` without a payload. An anonymous type
 /// has no name, and is `.{ a: 1 }`.
-pub fn debug<T: type(Reflect)>(x: &T, out: &mut Formatter, comptime info: TypeInfo): void?WriteError {
+pub fn debug<T: type(Reflect)>(x: &T, out: &mut Formatter, comptime info: TypeInfo): void!WriteError {
     comptime match whole(info, @typeinfo(T)) {
         TypeInfo { struct_type: s } => {
             try out.write_str(comptime last_part(s.name));
@@ -225,7 +225,7 @@ fn number<N: type(Int), T: type(Reflect)>(x: &T): N {
 /// What `debug` writes before a part
 struct Label { start: &'static str, name: &'static str, end: &'static str }
 
-fn before(label: Label, out: &mut Formatter): void?WriteError {
+fn before(label: Label, out: &mut Formatter): void!WriteError {
     try out.write_str(label.start);
     try out.write_str(label.name);
     out.write_str(label.end)

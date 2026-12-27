@@ -787,7 +787,6 @@ impl<'a> Resolver<'a> {
             }
             ExprKind::Field { base, .. }
             | ExprKind::OptField { base, .. }
-            | ExprKind::Unwrap(base)
             | ExprKind::Paren(base)
             | ExprKind::Spread(base) => self.expr(base),
             ExprKind::Unary { op, operand } => {

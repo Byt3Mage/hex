@@ -28,7 +28,7 @@
 | [11.1.17] `shrink_to_fit(v: &mut Self)` | Make the capacity the length. |
 | [11.1.18] `leak(v: Self): &mut 'static [T]`, where `T: type('static)` | The elements in use as a slice, consuming the list and copying nothing. The buffer is never freed (10.6.1). |
 | [11.1.26] `freeze(v: Self): &'static [T]`, where `T: type(Sync, 'static)` | The elements in use as a slice, never to be changed or freed. At compile time it keeps the buffer for a constant or a static (10.18.7), which `leak` does not. |
-| [11.1.25] `try_push(v: &mut Self, x: T): void?T`, `try_reserve(v: &mut Self, n: usize): void?AllocError` | `push` and `reserve` that fail instead of trapping when there is no memory (10.20.6). |
+| [11.1.25] `try_push(v: &mut Self, x: T): void!T`, `try_reserve(v: &mut Self, n: usize): void!AllocError` | `push` and `reserve` that fail instead of trapping when there is no memory (10.20.6). |
 
 - [11.1.19] **Bounds:** `insert` with `i` outside `0..=len`, and `remove` and `swap_remove` with `i` outside `0..len`, trap with code 3. `truncate(n)` does nothing when `n >= len`.
 - [11.1.20] **Growth:** when a list needs room, its new capacity is the largest of twice the old capacity, the length needed, and 4. Growing allocates a new buffer and moves the elements into it.
@@ -93,7 +93,7 @@ A spec is `[[fill]align][+][#][0][width][.precision][kind]`, with `width` and `p
 [11.3.14] **The `Format` trait.** A type implements `Format` to choose how `{x}` shows it.
 
 ```
-pub trait Format { fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError; }
+pub trait Format { fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void!WriteError; }
 pub struct FormatSpec {
     pub fill: char, pub align: Align, pub width: usize, pub precision: ?usize,
     pub plus: bool, pub alternate: bool, pub zero: bool, pub kind: FormatKind,
@@ -104,7 +104,7 @@ pub union FormatKind { display, debug, lower_hex, upper_hex, binary, octal, expo
 
 - [11.3.15] **Built-in implementations:** every integer type; `f32` and `f64`, as the shortest text that reads back as the same value (`1.5`, `2`, `-0`, `inf`, `NaN`), or with `precision` digits after the point; `bool` (`true` or `false`), `char`, `str` and `String` (the text itself); and `&T` and `&mut T` as what they refer to.
 - [11.3.16] **`Int` and `Float`** are core traits the compiler implements for the integer and the float primitives. Neither can be implemented.
-- [11.3.17] **`Formatter`** is what `fmt` and `debug` write to. It holds the writer, as a `&mut any(Write)`, so no impl depends on which writer it is, and how deep the debug output is (11.3.25). Each of its methods returns a `void?WriteError`. `write_str(f: &mut Self, s: &str)` and `write_char(f: &mut Self, c: char)` add text. `value(f: &mut Self, x: &T, spec: FormatSpec)` with `T: type(Format)` shows a value with the spec applied; `radix` does the same for `x`, `X`, `b` and `o` with `T: type(Int, Format)`, `exponent` for `e` with `T: type(Float, Format)`, and `debug` for `?` with `T: type(Debug)`.
+- [11.3.17] **`Formatter`** is what `fmt` and `debug` write to. It holds the writer, as a `&mut any(Write)`, so no impl depends on which writer it is, and how deep the debug output is (11.3.25). Each of its methods returns a `void!WriteError`. `write_str(f: &mut Self, s: &str)` and `write_char(f: &mut Self, c: char)` add text. `value(f: &mut Self, x: &T, spec: FormatSpec)` with `T: type(Format)` shows a value with the spec applied; `radix` does the same for `x`, `X`, `b` and `o` with `T: type(Int, Format)`, `exponent` for `e` with `T: type(Float, Format)`, and `debug` for `?` with `T: type(Debug)`.
 - [11.3.18] **Padding.** The numbers apply the whole spec in their own `fmt`. For every other type, `value` and `debug` first write to a writer that only counts characters, and then pad to `width`, so an implementation never handles `fill`, `align` or `width` itself.
 - [11.3.19] **Expansion.** The parser turns `@fmt("…")` into a call of the ordinary function `fmt::args`. It is given a tuple of the `&expr` of each piece, and a closure with no captures that makes one call for each run of text and each piece, in order. The names in the closure are ones no program can write. Nothing else in the language knows of formatting.
 
@@ -122,10 +122,10 @@ fmt::args(.{ &p.name, &((hp * 100) / max) }, |v, out| {
 [11.3.28] **Writers.** A type that text can be written to implements `Write`:
 
 ```
-pub trait Write { fn write_str(w: &mut Self, s: &str): void?WriteError; }
+pub trait Write { fn write_str(w: &mut Self, s: &str): void!WriteError; }
 pub struct WriteError {}
 
-pub fn write<A: type(Format)>(w: &mut any(Write), value: A): void?WriteError { … }
+pub fn write<A: type(Format)>(w: &mut any(Write), value: A): void!WriteError { … }
 pub fn format<A: type(Format)>(value: A): String { … }
 ```
 
@@ -137,7 +137,7 @@ pub fn format<A: type(Format)>(value: A): String { … }
 struct User { name: String, age: u32 }
 
 impl Debug for User {
-    fn debug(x: &Self, out: &mut Formatter): void?WriteError { fields::debug(x, out, @typeinfo(Self)) }
+    fn debug(x: &Self, out: &mut Formatter): void!WriteError { fields::debug(x, out, @typeinfo(Self)) }
 }
 ```
 
@@ -258,7 +258,7 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 
 ### 11.8 Numeric operations
 
-[11.8.1] These are methods of `core`, but for the constants of 11.8.12, and none traps. Each compiles to the processor’s instruction where the target has one, and to a Hexlang implementation elsewhere (14.3); the result is the same either way.
+[11.8.1] These are methods of `core`, but for the constants of 11.8.12 and the function of 11.8.13, and none traps. Each compiles to the processor’s instruction where the target has one, and to a Hexlang implementation elsewhere (14.3); the result is the same either way.
 
 | Method | On | Result |
 | --- | --- | --- |
@@ -269,6 +269,7 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 | [11.8.5] `rotate_left(n: u32)`, `rotate_right(n: u32)` | every integer type | the bits rotated by `n` modulo the width |
 | [11.8.6] `overflowing_add`, `overflowing_sub`, `overflowing_mul` | every integer type | `struct { T, bool }`: the wrapped result, and whether it overflowed |
 | [11.8.7] `widening_mul` | unsigned integer types | `struct { T, T }`: the low and high halves of the full product |
+| [11.8.13] `core::num::cast(x: T): U` | every two integer types | `x as U` (9.5.2), for generic code, where `T` or `U` is known only as an `Int` |
 | [11.8.8] `abs`, `sqrt`, `floor`, `ceil`, `round`, `trunc` | `f32`, `f64` | IEEE 754 results; `sqrt` of a negative number is NaN, and `round` rounds half away from zero |
 | [11.8.9] `min`, `max`, `copysign` | `f32`, `f64` | IEEE 754 `minimumNumber` and `maximumNumber`, and the magnitude of the first with the sign of the second |
 | [11.8.10] `mul_add(a, b)` | `f32`, `f64` | `(x * a) + b` with one rounding |
@@ -301,4 +302,4 @@ Vectors are postponed (section 5.9): these operations are checked, but no back e
 | [11.10.3] `fields::cmp(a: &T, b: &T, comptime info: TypeInfo): Ordering` | The order of the first fields that differ, in declaration order. Of two variants of a union, the one declared first is less. |
 | [11.10.4] `fields::hash(x: &T, h: &mut H, comptime info: TypeInfo)` | Writes what `fields::eq` compares. |
 | [11.10.5] `fields::clone(x: &T, comptime info: TypeInfo): T` | A clone of each part. |
-| [11.10.6] `fields::debug(x: &T, out: &mut Formatter, comptime info: TypeInfo): void?WriteError` | The debug output of 11.3.22 and 11.3.23. |
+| [11.10.6] `fields::debug(x: &T, out: &mut Formatter, comptime info: TypeInfo): void!WriteError` | The debug output of 11.3.22 and 11.3.23. |

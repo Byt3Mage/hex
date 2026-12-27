@@ -54,6 +54,7 @@ impl Machine<'_> {
             | Intrinsic::UnionType
             | Intrinsic::TupleType
             | Intrinsic::OptionalOf
+            | Intrinsic::ResultOf
             | Intrinsic::OwnOf
             | Intrinsic::RawOf
             | Intrinsic::RawMutOf

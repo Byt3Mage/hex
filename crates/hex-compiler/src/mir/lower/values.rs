@@ -270,7 +270,7 @@ impl Lowering<'_, '_> {
     /// Whether `node` is a place, or a part of a value that is in one here.
     fn is_place(&self, node: Node) -> bool {
         match self.tree[node].kind {
-            Kind::Field { .. } | Kind::Index { .. } | Kind::OptValue(_) | Kind::Unwrap(_) | Kind::Failure(_) => true,
+            Kind::Field { .. } | Kind::Index { .. } | Kind::OptValue(_) | Kind::Failure(_) => true,
             _ => self.tree.is_place(node),
         }
     }
@@ -783,7 +783,7 @@ impl Lowering<'_, '_> {
             }
             Kind::Borrow { mutable: false, place } => self.promotes(place),
             Kind::Coerce {
-                how: Coercion::Success | Coercion::Slice | Coercion::Constraint,
+                how: Coercion::Success | Coercion::Slice | Coercion::Object | Coercion::Upcast | Coercion::Constraint,
                 value,
             } => self.is_constant(value),
             Kind::Coerce { how: Coercion::Function, value } => matches!(tree[value].kind, Kind::Fn(_)),

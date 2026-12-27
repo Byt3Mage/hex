@@ -26,7 +26,7 @@ impl Clone for LayoutError { fn clone(x: &Self): Self { *x } }
 impl Eq for LayoutError { fn eq(a: &Self, b: &Self): bool { @tag(a) == @tag(b) } }
 
 impl Layout {
-    pub fn new(size: usize, align: usize): Self?LayoutError {
+    pub fn new(size: usize, align: usize): Self!LayoutError {
         if align.count_ones() != 1 { return .{ err: .bad_align }; }
         if size == 0 { return .{ err: .empty }; }
         if size > ((isize::MAX as usize) - (align - 1)) { return .{ err: .too_large }; }
@@ -34,7 +34,7 @@ impl Layout {
     }
 
     /// `n` values of the type `T` beside each other, as a buffer has them
-    pub fn array<T: type(Sized)>(n: usize): Self?LayoutError {
+    pub fn array<T: type(Sized)>(n: usize): Self!LayoutError {
         match @sizeof(T).checked_mul(n) {
             size! => Layout::new(size, @alignof(T)),
             .none => .{ err: .too_large },

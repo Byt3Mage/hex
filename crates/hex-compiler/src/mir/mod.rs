@@ -464,14 +464,12 @@ pub enum Exit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trap {
     Overflow = 1,
-    /// `x!` without a value.
-    NoValue = 2,
+    DivideByZero = 2,
     Bounds = 3,
     /// A `str` cut inside a character.
     CharBoundary = 4,
     OutOfMemory = 5,
-    DivideByZero = 6,
-    Panic = 7,
+    Panic = 6,
 }
 
 /// The assembly block `stmt` of the source.

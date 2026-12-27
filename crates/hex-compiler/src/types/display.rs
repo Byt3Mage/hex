@@ -219,7 +219,7 @@ impl Db {
                 }
                 (Some("Result"), &[Arg::Ty(ok), Arg::Ty(err)]) => {
                     self.write_operand(out, ok);
-                    out.push('?');
+                    out.push('!');
                     self.write_operand(out, err);
                 }
                 _ => {
@@ -275,14 +275,14 @@ impl Db {
         }
     }
 
-    /// `ty` beside a `?`, in parentheses when the `?` would be read as part of
-    /// it.
+    /// `ty` beside a `?` or a `!`, in parentheses when the mark would be read as
+    /// part of it.
     fn write_operand(&self, out: &mut String, ty: TyId) {
         let joins = matches!(self.types.kind(ty), TyKind::Fn { .. });
         self.write_grouped(out, ty, joins || self.is_result(ty));
     }
 
-    /// What a pointer is to, in parentheses when it is a `T?E`, whose `?` would
+    /// What a pointer is to, in parentheses when it is a `T!E`, whose `!` would
     /// take the pointer as its `T`.
     fn write_pointee(&self, out: &mut String, ty: TyId) {
         self.write_grouped(out, ty, self.is_result(ty));

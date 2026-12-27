@@ -217,7 +217,6 @@ impl<'a> Machine<'a> {
             Exit::Trap(trap) => {
                 return Err(Stop::Why(match trap {
                     Trap::Overflow => Why::Overflow,
-                    Trap::NoValue => Why::NoValue,
                     Trap::Bounds => Why::Bounds,
                     Trap::CharBoundary => Why::CharBoundary,
                     Trap::OutOfMemory => Why::OutOfMemory,

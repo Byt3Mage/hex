@@ -135,7 +135,7 @@ unsafe fn whole_of(block: *mut u8): *mut *mut u8 {
 ///
 /// # Traps
 ///
-/// With code 7, when it cannot be written.
+/// With code 6, when it cannot be written.
 pub fn print<A: type(Format)>(value: A) {
     show(1, value) catch @panic("the standard output cannot be written");
 }
@@ -143,7 +143,7 @@ pub fn print<A: type(Format)>(value: A) {
 /// Writes `value` to the standard error stream, whether that works or not.
 pub fn eprint<A: type(Format)>(value: A) { _ := show(2, value); }
 
-fn show<A: type(Format)>(file: c::int, value: A): void?WriteError {
+fn show<A: type(Format)>(file: c::int, value: A): void!WriteError {
     mut stream := Stream { file, room: [0 ** 512], used: 0 };
     try core::write(&mut stream, value);
     stream.flush()
@@ -153,7 +153,7 @@ fn show<A: type(Format)>(file: c::int, value: A): void?WriteError {
 struct Stream { file: c::int, room: [u8; 512], used: usize }
 
 impl Stream {
-    fn flush(w: &mut Self): void?WriteError {
+    fn flush(w: &mut Self): void!WriteError {
         used := w.used;
         w.used = 0;
         write_all(w.file, &w.room[..used])
@@ -161,7 +161,7 @@ impl Stream {
 }
 
 impl Write for Stream {
-    fn write_str(w: &mut Self, s: &str): void?WriteError {
+    fn write_str(w: &mut Self, s: &str): void!WriteError {
         bytes := s.as_bytes();
         if bytes.len() > (w.room.len() - w.used) { try w.flush(); }
         if bytes.len() > w.room.len() { return write_all(w.file, bytes); }
@@ -170,7 +170,7 @@ impl Write for Stream {
     }
 }
 
-fn write_all(file: c::int, bytes: &[u8]): void?WriteError {
+fn write_all(file: c::int, bytes: &[u8]): void!WriteError {
     mut rest := bytes;
     while rest.len() > 0 {
         // SAFETY: `rest` has as many bytes as it says.

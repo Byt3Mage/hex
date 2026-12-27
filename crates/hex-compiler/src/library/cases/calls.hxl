@@ -113,7 +113,7 @@ fn types() {
 
 struct Point { x: i32, y: u8 }
 const TABLE: [i32; 3] = [1, 2, 3];
-struct Whole { y: @typeinfo(Point).struct_type!.fields[1].ty, all: [u8; TABLE.len() + 1] }
+struct Whole { y: (@typeinfo(Point).struct_type catch @panic("no struct")).fields[1].ty, all: [u8; TABLE.len() + 1] }
 
 fn whole() {
     w := Whole { y: 200, all: [0 ** 4] };

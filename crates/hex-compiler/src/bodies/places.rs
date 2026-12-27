@@ -120,7 +120,7 @@ impl Checker<'_> {
         loop {
             match self.body[place].kind {
                 Kind::Field { base, .. } | Kind::Index { base, .. } | Kind::Slice { base, .. } => place = base,
-                Kind::OptValue(base) | Kind::Unwrap(base) => place = self.body.optional_place(base),
+                Kind::OptValue(base) => place = self.body.optional_place(base),
                 Kind::Deref(node) if self.is_shared_call(node) => {
                     let Kind::Call { callee, ref args } = self.body[node].kind else { return };
                     let receiver = args[0];

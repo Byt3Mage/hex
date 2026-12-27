@@ -207,6 +207,7 @@ impl Printer<'_> {
     fn asm_operand(&self, operand: &AsmOperand) -> String {
         match *operand {
             AsmOperand::Expr(expr) => self.expr(expr),
+            AsmOperand::Writeback(reg) => format!("(! {})", self.expr(reg)),
             AsmOperand::Mem(mem) => format!(
                 "{}[{}]{}{}{}{}",
                 mem.segment.map_or_else(String::new, |s| format!("{}:", self.name(s))),
@@ -299,7 +300,6 @@ impl Printer<'_> {
                 out
             }
             ExprKind::Index { base, index } => format!("(index {} {})", self.expr(*base), self.expr(*index)),
-            ExprKind::Unwrap(e) => format!("(! {})", self.expr(*e)),
             ExprKind::StructLit { ty, fields } => {
                 let ty = ty.map_or_else(|| ".".to_string(), |t| self.expr(t));
                 let fields: Vec<String> = self
@@ -329,7 +329,7 @@ impl Printer<'_> {
                 format!("({} {} {})", Self::bin_op(*op), self.expr(*lhs), self.expr(*rhs))
             }
             ExprKind::Is { lhs, rhs } => format!("(is {} {})", self.expr(*lhs), self.expr(*rhs)),
-            ExprKind::Result { ok, error } => format!("(?? {} {})", self.expr(*ok), self.expr(*error)),
+            ExprKind::Result { ok, error } => format!("(!! {} {})", self.expr(*ok), self.expr(*error)),
             ExprKind::Cast { expr, ty } => format!("(as {} {})", self.expr(*expr), self.expr(*ty)),
             ExprKind::Catch { lhs, binding, handler } => match binding {
                 Some(pat) => format!(
@@ -734,9 +734,6 @@ fn postfix_operators() {
     assert_eq!(expr("(x.f)(a)"), "(call (paren (. x f)) a)");
     assert_eq!(expr("a[i][j]"), "(index (index a i) j)");
     assert_eq!(expr("&s[a..b]"), "(& (index s (.. a b)))");
-    assert_eq!(expr("opt!"), "(! opt)");
-    assert_eq!(expr("opt!.field"), "(. (! opt) field)");
-    assert_eq!(expr("f()!"), "(! (call f))");
     assert_eq!(expr("Color::Red"), "(:: Color Red)");
     assert_eq!(expr("engine::math::Vec2"), "(:: (:: engine math) Vec2)");
     assert_eq!(expr("T::Output"), "(:: T Output)");
@@ -1502,7 +1499,7 @@ fn main() {
     .{ quot, rem } := t;
     comptime if T is type(Copy) { copy(x); } else { move_it(x); }
     comptime { setup(); }
-    comptime for f in @type_info(T).struct_type!.fields {
+    comptime for f in @type_info(T).struct_type.fields {
         out.write(f.name);
     }
     outer: for row in rows {
@@ -1533,7 +1530,7 @@ fn main() {
 #[test]
 fn every_prefix_of_a_program_terminates() {
     let src = "#[intrinsic(s, 1)] pub struct S(T: type) where T is type { a: [T; 3], }\n\
-               fn f<T: type(Ord)>(x: T, |y: int|: int { y }): T { match x { .{ a, .. }! | v! if a < b => { x?.y!.0 } _ => @alloc(S { a }) catch |e| try g<int>(e) } }\n\
+               fn f<T: type(Ord)>(x: T, |y: int|: int { y }): T { match x { .{ a, .. }! | v! if a < b => { x?.y.0 } _ => @alloc(S { a }) catch |e| try g<int>(e) } }\n\
                impl<T> Ord for List(T) { const N: int = 1; } use a::{b, c as d}; trait Q is type(Eq) { fn q(a: &Self): Self; }\n\
                fn h() { outer: for i in 0..=n { while v! := q.pop() { break :outer v; } } .{ x, y } := p; mut z := |a| a ++ [1 ** 2]; }";
     for end in 0..=src.len() {
@@ -1749,8 +1746,8 @@ fn declarations() {
     // What starts like a pattern and is not followed by `:` or `:=` is an
     // expression, read from its start.
     assert_eq!(
-        body("x = 1; .{ a } == b; [a, b]; x!; S { a }"),
-        "{(= x 1); (== (lit . {a}) b); [a b]; (! x); (lit S {a})}"
+        body("x = 1; .{ a } == b; [a, b]; S { a }"),
+        "{(= x 1); (== (lit . {a}) b); [a b]; (lit S {a})}"
     );
     assert_eq!(body("a: loop { break :a; }"), "{(loop :a {(break :a);})}");
     assert_eq!(
@@ -1879,19 +1876,29 @@ fn field_lists() {
 // rule: 5.7.5, 3.5.13
 #[test]
 fn result_types() {
-    assert_eq!(expr("T?E"), "(?? T E)");
-    assert_eq!(expr("&T?E"), "(?? (& T) E)");
-    assert_eq!(expr("?T?&'static str"), "(?? (? T) (& 'static str))");
-    assert_eq!(expr("(A?B)?C"), "(?? (paren (?? A B)) C)");
-    assert_eq!(expr("x as T?E == y"), "(== (as x (?? T E)) y)");
+    assert_eq!(expr("T!E"), "(!! T E)");
+    assert_eq!(expr("&T!E"), "(!! (& T) E)");
+    assert_eq!(expr("?T!&'static str"), "(!! (? T) (& 'static str))");
+    assert_eq!(expr("(A!B)!C"), "(!! (paren (!! A B)) C)");
+    assert_eq!(expr("x as T!E == y"), "(== (as x (!! T E)) y)");
     assert_eq!(
-        expr("fn(A?B): void?union { x: X }"),
-        "(fn ((?? A B)) (?? void (union {x: X})))"
+        expr("fn(A!B): void!union { x: X }"),
+        "(fn ((!! A B)) (!! void (union {x: X})))"
     );
-    let (parsed, ItemKind::Fn(decl)) = item_kind("fn f(): void?WriteError { g() }") else { panic!() };
-    assert_eq!(parsed.printer().opt(decl.ret), "(?? void WriteError)");
-    assert_eq!(expr_errors("A?B?C"), vec![ParseErrorKind::ChainedResult]);
-    assert_eq!(expr_errors("f()?"), vec![ParseErrorKind::PostfixQuestion]);
+    let (parsed, ItemKind::Fn(decl)) = item_kind("fn f(): void!WriteError { g() }") else { panic!() };
+    assert_eq!(parsed.printer().opt(decl.ret), "(!! void WriteError)");
+    assert_eq!(expr_errors("A!B!C"), vec![ParseErrorKind::ChainedResult]);
+    for src in ["f()?", "A?B"] {
+        assert_eq!(expr_errors(src), vec![ParseErrorKind::PostfixQuestion], "{src}");
+    }
+    for src in ["x!", "f()!.a", "x! == y", "x! - 1", "x! | y", "xs[i!]", "T { a: x! }"] {
+        assert_eq!(expr_errors(src), vec![ParseErrorKind::PostfixBang], "{src}");
+    }
+    assert_eq!(expr_errors("x!!"), vec![ParseErrorKind::PostfixBang; 2]);
+    assert_eq!(
+        errors("fn f() { x! = 1; if x! {} }"),
+        vec![ParseErrorKind::PostfixBang; 2]
+    );
     assert_eq!(
         errors("fn f() { g()?.b; h(a?); }"),
         vec![ParseErrorKind::PostfixQuestion]
@@ -2189,6 +2196,24 @@ fn user_attributes_need_what_they_annotate() {
     );
 }
 
+// rule: 4.6.11
+#[test]
+fn what_carries_no_user_attributes() {
+    let refused = |what| vec![ParseErrorKind::UserAttrsHere { what }];
+    assert_eq!(errors("[[a]] impl S {}"), refused("impls"));
+    assert_eq!(errors("[[a]] use b::c;"), refused("`use` items"));
+    assert_eq!(errors("[[a]] extern \"C\" { fn f(); }"), refused("`extern` blocks"));
+    assert_eq!(errors("const F = |[[a]] x: int| x;"), refused("closure parameters"));
+    assert_eq!(
+        errors("fn f(x: struct { [[a]] y: int }) {}"),
+        refused("fields of anonymous types")
+    );
+    assert_eq!(
+        errors("extern \"C\" { [[a]] fn f([[b]] x: int); [[c]] static S: int; }"),
+        vec![]
+    );
+}
+
 // rule: 9.14.1
 #[test]
 fn moving_closures() {
@@ -2337,7 +2362,7 @@ fn asm_blocks() {
 fn every_prefix_of_the_new_syntax_terminates() {
     let src = "#![a]\nstatic S: T = 1; struct F('o, T: type('o)) where 'o.x: 'static { a: &'o T } union E { a, _ }\n\
                extern struct W; extern \"C\" { fn p(a: *own T, ...); static N: i32; }\n\
-               #[unsafe(a(b))] unsafe fn f<'a: 'b>([[k]] x: &mut 'x.y T::{a, b.c}): some(I(J = K), 'x)?type(mut fn(A)) {\n\
+               #[unsafe(a(b))] unsafe fn f<'a: 'b>([[k]] x: &mut 'x.y T::{a, b.c}): some(I(J = K), 'x)!type(mut fn(A)) {\n\
                [a, ..mut r] := e else { return; }; errdefer |r| g(move |x| x +% 1); if mut v! := o {} @fmt(\"a{b:>4}{{\");\n\
                asm x86_64 [rax: mut b, rcx: _] { l: lock add fs:[rdi + 8]: u32, zmm1{k1}{z}, {rn-sae}; }\n\
                asm aarch64 { ld1 {v0.4s - v3.4s}[1], [x0 + 8]!; add x0, x1, lsl 2; } }";
@@ -2380,7 +2405,6 @@ fn what_operators_and_jumps_take() {
     assert_eq!(expr("loop { break :a |x| x; }"), "(loop {(break :a (|x| x));})");
     assert_eq!(expr("*p as T"), "(as (* p) T)");
     assert_eq!(expr("opt!=x"), "(!= opt x)");
-    assert_eq!(expr("opt! == x"), "(== (! opt) x)");
     assert_eq!(expr("?*mut T"), "(? (*mut T))");
     assert_eq!(expr("a * mutable"), "(* a mutable)");
     assert_eq!(expr("p as *mut [u8; 4]"), "(as p (*mut [u8; 4]))");

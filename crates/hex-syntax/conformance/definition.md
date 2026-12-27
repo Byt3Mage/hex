@@ -10,7 +10,7 @@ Hexlang is a statically typed, memory-safe systems language for kernels, firmwar
 
 - **Every value has one owner.** Using a value moves it, unless its type is `Copy`, and `Drop` runs when its owner goes away (chapter 10).
 - **Checked borrows.** `&T` and `&mut T` are plain addresses. A signature says what a result borrows from by naming a parameter, as in `&'xs T`, and the borrow checker proves every reference valid at compile time. There is no garbage collector and no run-time check behind a reference.
-- **Two ways to build a type.** Structs and unions. A union is declared, built, and matched like a struct with exactly one field present. Optionals and errors are unions: `?T` is `Option(T)`, and `T?E` is `Result(T, E)`.
+- **Two ways to build a type.** Structs and unions. A union is declared, built, and matched like a struct with exactly one field present. Optionals and errors are unions: `?T` is `Option(T)`, and `T!E` is `Result(T, E)`.
 - **Types are compile-time values,** written with the expression grammar. Generic and compile-time parameters are one concept, and compile-time code is ordinary Hexlang with reflection.
 - **Traits say what generic code may assume,** for static and dynamic calls alike. A generic body is checked once, against its bounds.
 - **Checked arithmetic and bounds.** Every failed run-time check traps deterministically with a numbered code, in every build (chapter 13).
@@ -203,13 +203,13 @@ shift_expr    = add_expr { ( '<<' | '>>' | '<<|' ) add_expr } .
 add_expr      = mul_expr { ( '+' | '-' | '++' | '+%' | '-%' | '+|' | '-|' ) mul_expr } .
 mul_expr      = cast_expr { ( '*' | '/' | '%' | '*%' | '*|' ) cast_expr } .
 cast_expr     = result_expr { 'as' result_expr } .
-result_expr   = prefix_expr [ '?' prefix_expr ] .
+result_expr   = prefix_expr [ '!' prefix_expr ] .
 prefix_expr   = ( '-' | '~' | '?' | '*' [ 'mut' | 'own' ] | ( '&' | '&&' ) [ 'mut' ] [ origin ]
                 | 'try' | 'comptime' ) prefix_expr
               | postfix_expr .
 postfix_expr  = primary { postfix } .
 postfix       = '(' args ')' | '<' args '>' '(' args ')' | '<' args '>' | '[' expr ']'
-              | '.' field_name | '?.' field_name | '!' | '::' ( IDENT | 'super' ) | '::' field_list | lit_body .
+              | '.' field_name | '?.' field_name | '::' ( IDENT | 'super' ) | '::' field_list | lit_body .
 field_name    = IDENT | INT .
 field_list    = '{' field_path { ',' field_path } '}' .
 field_path    = field_name { '.' field_name } .
@@ -272,13 +272,13 @@ range_tail    = ( '..' | '..=' ) ( path | lit_pat ) .
 - [3.5.4] **Comparisons do not chain.** `a < b < c` is an error; parenthesize.
 - [3.5.5] **`return` and `break`** take a value whenever the next token can start an expression.
 - [3.5.6] **Prefix operators** bind tighter than `as`: `-x as T` is `(-x) as T`. Type operators are prefix operators too: `&?T` is a reference to an optional, `?&T` an optional reference.
-- [3.5.7] **`!` after `!=`.** The lexer reads `!=` greedily, so `opt!=x` is a comparison; write `opt! == x`.
+- [3.5.7] **`!` before `=`.** The lexer reads `!=` greedily, so an arm for a present value has a space after its `!`: `v! => v`.
 - [3.5.8] **Values that do not exist.** `()` is not a value (the void value is `{}`) and `_` is only a pattern.
 - [3.5.9] **Match arms.** An arm whose body is a `block_like` expression (a block, `unsafe` block, `if`, `match`, loop or `comptime` form) needs no `,`, and that body ends at its closing brace, as a statement's does (3.2.1). Any other body needs a `,` unless its arm is the last. A builtin call is never block-like, even one that expands into a block. A closure with a return type must have a block body.
 - [3.5.10] **Origins after `&`.** An `ORIGIN` directly after `&` or `&mut` is the origin of a reference type, and each `.name` directly after it is part of its field path, since no type starts with `.name`: `&mut 'w.players Player` is a reference to a `Player` with the origin `'w.players`.
 - [3.5.11] **Pointer types.** `*mut` is always the mutable raw pointer type, since `mut` never starts an expression. `*T`, like `&T`, is a pointer type when `T` is a type and a dereference otherwise, decided when the operand is evaluated (section 5).
 - [3.5.12] **Declarations.** A statement is a `decl_stmt` when it starts with `mut`, which never starts an expression (3.5.11); when it starts with an identifier and `:` not followed by `while`, `for`, or `loop`, which would make a label (9.11.6); or when the longest pattern that can be read from its start is followed by : or `:=`, a label’s : aside, as in .{ a, b }: Pair = e;. Otherwise it is read as an expression. Each part of a `condition` is told apart the same way, so `if x` is a `bool` condition and `if x! := opt` a binding condition.
-- [3.5.13] **Results.** `?` between two types is the result type, `T?E`, and binds looser than the prefix operators: `&T?E` is `(&T)?E`, and `?T?E` is `(?T)?E`. It does not chain, so `A?B?C` is an error; parenthesize. `?` never follows a complete value, so `f()?` is an error that suggests `try f()`.
+- [3.5.13] **Results.** `!` between two types is the result type, `T!E`, and binds looser than the prefix operators: `&T!E` is `(&T)!E`, and `?T!E` is `(?T)!E`. It does not chain, so `A!B!C` is an error; parenthesize. Neither `?` nor `!` follows a complete value, so `f()?` is an error that suggests `try f()`, and `f()!` one that suggests `catch` (9.10.1).
 
 ## 4. Packages, modules and names
 
@@ -341,7 +341,7 @@ The prelude is every `pub` name bound at the root of `core` that is not a module
 - [4.5.2] the types `Option`, `Result`, `Ordering`, `Global`, and `Chars`, the range types `Range`, `RangeInclusive`, `RangeFrom`, `RangeTo`, `RangeToInclusive`, and `RangeFull`, the iterator types `ArrayIter`, `SliceIter`, and `SliceIterMut`, and the adapter types `Mapped`, `Filtered`, `FilterMapped`, `Enumerated`, `Chained`, `Zipped`, `Taken`, `Skipped`, `TakenWhile`, and `SkippedWhile`;
 - [4.5.3] the core traits `Int`, `Float`, `Lane`, `Allocator`, `Copy`, `Clone`, `Drop`, `Bits`, `Send`, `Sync`, `Reflect`, `Sized`, `Default`, `Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `Shl`, `Shr`, `Index`, `IndexMut`, `Deref`, `DerefMut`, `Call`, `CallMut`, `CallOnce`, `Iterator`, `Collect`, `Hash`, `Hasher`, `Debug`, `Format`, and `Write`;
 - [4.5.4] the formatting types `FormatSpec`, `Align`, `FormatKind`, `Formatter`, and `WriteError`, and the functions `write` (section 11.3) and `discard` (10.5.1);
-- [4.5.5] the reflection types `TypeInfo`, `Primitive`, `StructInfo`, `StructKind`, `UnionInfo`, `UnionKind`, `TypeArg`, `Field`, `ArrayInfo`, `RefInfo`, `FnInfo`, `ConstraintInfo`, `TraitInfo`, `Decl`, `DeclKind`, `FnDecl`, `Param`, `Layout`, `LayoutError`, `TypeId`, `Attribute` and `Attr`, and the functions `has` and `find` (section 7.8);
+- [4.5.5] the reflection types `TypeInfo`, `Primitive`, `StructInfo`, `StructKind`, `UnionInfo`, `UnionKind`, `TypeArg`, `Field`, `ArrayInfo`, `RefInfo`, `FnInfo`, `ConstraintInfo`, `TraitInfo`, `Decl`, `DeclKind`, `FnDecl`, `Param`, `Layout`, `LayoutError`, `TypeId`, `Attrs`, and `Attr`, and the trait `Attribute` (section 7.8);
 - [4.5.6] the builtins, reached only as `@name(…)` (section 7.7).
 
 ### 4.6 Attributes
@@ -371,13 +371,13 @@ The prelude is every `pub` name bound at the root of `core` that is not a module
 
 [4.6.8] **User attributes.** `[[e1, e2, …]]` before an item, a field, a union variant, or a parameter of a declared function attaches attributes to it. Several groups may come before one target; their attributes are taken in source order. An item may carry both `#[…]` and `[[…]]`. The parser reads `[[` and `]]` as two brackets each, and only in these positions. They are user attributes only when what they annotate follows them, so the parameter [[a, b]]: T is an array pattern.
 
-[4.6.9] Each `ei` is a compile-time expression whose type implements `core::Attribute(T)`, where `T` is the type of what it is attached to: the field’s, the parameter’s, or the variant’s payload’s, and `void` for an item. `T` takes part in inferring `ei`, so in `[[Min { value: 1.0 }]]` on an `f32` field the `1.0` is an `f32`, and an attribute that does not fit is an error where it is written. One that fits anything is declared as `impl<T> Attribute(T) for Rename {}`. The value is static data, so its type must be `Sync` (10.18.8).
+[4.6.9] Each `ei` is a compile-time expression whose type implements `core::Attribute(T)`, where `T` is the type of what it is attached to: the field’s, the parameter’s, or the variant’s payload’s, and `void` for an item. `T` takes part in inferring `ei`, so in `[[Min { value: 1.0 }]]` on an `f32` field the `1.0` is an `f32`, and an attribute that does not fit is an error where it is written. One that fits anything is declared as `impl<T> Attribute(T) for Rename {}`. The value is static data, so its type is `Sync`, which `Attribute` requires (10.18.8), and has no `Drop` impl and no `UnsafeCell` in it.
 
 [4.6.10] The compiler gives user attributes no meaning; only reflection reads them (7.8.16). The same attribute type may appear more than once on one target.
 
-[4.6.11] Anonymous types, closures’ parameters, impls and `use` items carry no attributes.
+[4.6.11] Only what is declared by name carries attributes. Anonymous types, closures’ parameters, impls, `use` items, and `extern` blocks carry none; the items in an impl or an `extern` block do.
 
-[4.6.12] An attribute on a struct or union, or on one of its fields or variants, may name that type’s parameters, and is then computed for each instance, when a description of that instance lists it. An attribute anywhere else must not name generic parameters, and is computed once.
+[4.6.12] An attribute on a struct or union, or on one of its fields or variants, may depend on that type’s parameters, and is then computed for each instance, when a description of that instance lists it. An attribute anywhere else must not depend on a parameter. Every attribute that depends on none is computed once, whether or not anything reads it, so a mistake in one is always an error.
 
 ## 5. Types
 
@@ -407,7 +407,7 @@ The prelude is every `pub` name bound at the root of `core` that is not a module
 | --- | --- |
 | [5.2.1] `&T`, `&mut T` | A reference: the address of a `T`, with an origin naming what it borrows; `&'o T` and `&mut 'o T` write the origin (section 10.8). |
 | [5.2.2] `?T` | An optional, `Option(T)`: a `T` or nothing (section 5.7). |
-| [5.2.8] `T?E` | A result, `Result(T, E)`: a `T`, or an error `E` (section 5.7). |
+| [5.2.8] `T!E` | A result, `Result(T, E)`: a `T`, or an error `E` (section 5.7). |
 | [5.2.3] `[T; N]` | A fixed array of `N` values; `N` is a compile-time integer. |
 | [5.2.4] `[T]` | An unsized slice; it exists only behind `&`, `&mut`, or a raw pointer. |
 | [5.2.5] `struct { a: A, b: B }` | An anonymous struct with named fields. |
@@ -477,10 +477,10 @@ pub union(u8) Option(T: type) { none, some: T }
 pub union(u8) Result(T: type, E: type) { ok: T, err: E }
 ```
 
-- [5.7.1] **Two unions.** `Option` and `Result` are declared in `core` and are ordinary unions: they are built, matched, moved, and borrowed as any other. `?T` is another way to write `Option(T)`, and `T?E` another way to write `Result(T, E)`. The compiler knows three more things about them: which variant holds the **success value**, `some` and `ok`; that a value becomes one by coercion (9.6.4); and the layout of an `Option` (5.7.3).
+- [5.7.1] **Two unions.** `Option` and `Result` are declared in `core` and are ordinary unions: they are built, matched, moved, and borrowed as any other. `?T` is another way to write `Option(T)`, and `T!E` another way to write `Result(T, E)`. The compiler knows three more things about them: which variant holds the **success value**, `some` and `ok`; that a value becomes one by coercion (9.6.4); and the layout of an `Option` (5.7.3).
 - [5.7.2] `??T` is a type of its own, with two layers.
 - [5.7.3] **Layout of an optional.** `?&T`, `?&[T]`, `?&str`, and `?&any(…)`, and their `&mut` forms, are the size of the reference, because a reference is never 0, and `.none` is stored as 0. The same holds for `?*T`, `?*mut T`, `?*own T`, and `?` of any function type, since nothing is at address 0. More generally, when `T` has a value it never uses, `?T` has the size and alignment of `T` and stores `.none` as one of those: `?bool` is 1 byte, `?char` is 4, and `?List(T)` is the size of a `List(T)`. Besides references, pointers, and function types, the types with unused values are `bool`, `char`, integers whose width is not a whole number of bytes, unions with unused tag values, which an open union has only when its tag type does (5.3.8), optionals with values left over, and any struct, tuple, or closure that holds one of these. `Uninit(T)`, `UnsafeCell(T)`, raw unions, packed structs, arrays, and vectors have none. Which value stands for `.none` is not specified, except for references, pointers, and function types, where it is 0. Every other `?T` stores its `u8` tag, so `?u8` is 2 bytes.
-- [5.7.4] **What works on both.** `x!` is the success value or a trap (9.10.1), `x catch other` is the success value or another (9.13.3), `try x` is the success value or returns the failure (9.13.2), and the pattern `p!` matches the success value (9.12.9). Nothing else is special about them, and no other type has these forms.
+- [5.7.4] **What works on both.** `x catch other` is the success value or another (9.13.3), `try x` is the success value or returns the failure (9.13.2), and the pattern `p!` matches the success value (9.12.9). Nothing else is special about them, and no other type has these forms.
 
 ### 5.8 Packed structs
 
@@ -556,7 +556,7 @@ trait Add(Rhs: type) { const Output: type; fn add(a: Self, b: Rhs): Self::Output
 ### 6.2 Implementations
 
 - [6.2.1] `impl<params> Trait for Type where preds { items }` implements a trait. `impl<params> Type { items }` adds inherent functions.
-- [6.2.2] **Impl heads:** the implementing type must be a type constructor applied to distinct parameters of the impl, or a type with no parts, so finding an impl is a direct lookup. The heads are: a primitive; the bare `any`, which covers every `any(..)`; `&T`, `&mut T`, `*T`, `*mut T`, `*own T`, and `[T]`; `[T; N]`; `simd(T, N)`; a named type applied to its parameters, as in `impl<T, A: type(Allocator)> Show for ListIn(T, A)`, where `?T` and `T?E` are `Option(T)` and `Result(T, E)`; an anonymous struct or union whose field types are parameters, as in `impl<A, B> Show for struct { A, B }` and `impl<X, Y> Show for struct { x: X, y: Y }`. An anonymous struct's or union's constructor is its field names in order, so `struct { x: X, y: Y }` and `struct { y: Y, x: X }` are different heads, as they are different types. Function types, and the types of closures and of declared functions, have no head, so no impl is written for them. Each impl parameter, origin parameters included, must appear in the type or in the trait’s arguments, as `T` does in `impl<T> Mul(Matrix(T)) for f32`, so that every use of the impl gives it a value. A place that only computes with it gives it none, as `N + 1`, `T::Item`, and the type function call `Pair(T)` (5.5.1) do.
+- [6.2.2] **Impl heads:** the implementing type must be a type constructor applied to distinct parameters of the impl, or a type with no parts, so finding an impl is a direct lookup. The heads are: a primitive; the bare `any`, which covers every `any(..)`; `&T`, `&mut T`, `*T`, `*mut T`, `*own T`, and `[T]`; `[T; N]`; `simd(T, N)`; a named type applied to its parameters, as in `impl<T, A: type(Allocator)> Show for ListIn(T, A)`, where `?T` and `T!E` are `Option(T)` and `Result(T, E)`; an anonymous struct or union whose field types are parameters, as in `impl<A, B> Show for struct { A, B }` and `impl<X, Y> Show for struct { x: X, y: Y }`. An anonymous struct's or union's constructor is its field names in order, so `struct { x: X, y: Y }` and `struct { y: Y, x: X }` are different heads, as they are different types. Function types, and the types of closures and of declared functions, have no head, so no impl is written for them. Each impl parameter, origin parameters included, must appear in the type or in the trait’s arguments, as `T` does in `impl<T> Mul(Matrix(T)) for f32`, so that every use of the impl gives it a value. A place that only computes with it gives it none, as `N + 1`, `T::Item`, and the type function call `Pair(T)` (5.5.1) do.
 - [6.2.3] **Completeness:** a trait impl defines every method and constant that has no default, and nothing the trait does not declare.
 - [6.2.4] **Coherence:** two impls of one trait for one type constructor must differ somewhere inside their trait arguments: at some position, in the constructor, or in two constant values. `impl Mul(f32) for Vec2` and `impl Mul(Vec2) for Vec2` differ, as do `Mul([f32; 3])` and `Mul([i32; 3])`, and `Mul([u8; 3])` and `Mul([u8; 4])`. An impl parameter, or a value with one in it such as `N + 1`, overlaps everything in its place, so `impl<T> X(struct { T }) for S(T)` and `impl<T> X(struct { i32 }) for S(T)` conflict, as do `X(N + 1)` and `X(5)` for `S(N)`; the later impl is the error. There is no specialization (yet). The compiler's own implementations count as impls here.
 - [6.2.5] **Who may write an impl.** A trait impl must be in the package that declares the trait, the one that declares the type, or one that declares a named type given to the trait as an argument, as the package of `Vec3` may write `impl Mul(Vec3) for f32`. In the last case, every parameter of the impl must appear inside that named type. A package that no other package depends on may also implement any trait for any type; making a package that does so a dependency is an error that names the impl, and `hex check` warns of it when the package has no `main`. `Drop`, `Copy`, `Bits`, `Send`, and `Sync` are implemented only in the package that declares the type. An inherent impl is only in the package that declares the type. A type declared nowhere (a primitive, `str`, a reference, pointer, array, or slice, or an anonymous struct or union) belongs to no package, and an inherent impl for one is only in `core`. So two libraries never hold the same impl: each would have to depend on the other, and dependencies form no cycle (4.1.9).
@@ -590,7 +590,7 @@ trait Add(Rhs: type) { const Output: type; fn add(a: Self, b: Rhs): Self::Output
 | [6.4.12] `Deref and DerefMut is type(Deref)` | `const Target: type; fn deref(x: &Self): &Self::Target; fn deref_mut(x: &mut Self): &mut Self::Target` | using a type as the one it stands for: fields, method calls, indexing, `*x`, and coercing `&T` to `&T::Target` (9.7.10) |
 | [6.4.13] `Iterator` | `const Item: type; fn next(it: &mut Self): ?Self::Item` | `for` (9.11.5) |
 | [6.4.16] `Hash`, with `Hasher` and `BuildHasher` | `fn hash<H: type(Hasher)>(x: &Self, h: &mut H)` | map keys (section 11.6) |
-| [6.4.17] `Debug` | `fn debug(x: &Self, out: &mut Formatter): void?WriteError` | `{x:?}` |
+| [6.4.17] `Debug` | `fn debug(x: &Self, out: &mut Formatter): void!WriteError` | `{x:?}` |
 | [6.4.18] `Copy`, `Bits`, `Send`, `Sync`, `Reflect`, `Sized` | markers | copies, safe raw-union reads and bitcasts, threads (section 10.13.10), reflection (7.2.7), and holding a value (5.2.16) |
 | [6.4.20] `Drop` | `fn drop(x: &mut Self)` | dropping a value (section 10.5) |
 
@@ -721,8 +721,8 @@ struct Ring(T: type(Sized), N: usize) {
 - [7.5.4] **`comptime for x in items { … }`** iterates an array, a reference to an array or slice, or a `Range` or `RangeInclusive` of an integer type, computed at compile time. Its pattern is one immutable name or `_`, holding the item as a compile-time value. The body is checked and lowered once per item, within the limit of 12.5.8. `break` leaves after the last copy, `continue` goes to the next, labels work, and `break value` is not allowed.
 - [7.5.6] **`comptime match x { … }`** computes `x` at compile time and takes the first arm whose pattern and guard match it, with the same patterns and guards as a run-time `match`, computed at compile time. Only that arm is checked and lowered, and it is the whole expression, typed as `comptime if` is. Its bindings are immutable, holding what they match as compile-time values, as a `comptime for` item does, so `comptime for f in s.fields` works on a binding `s`; a `mut` binding is an error. The arms must cover every value of `x`'s type, as a run-time `match`'s must. When `x` or a guard depends on generic parameters, the match is decided for each instantiation (section 7.2): `comptime match @typeinfo(T) { TypeInfo { struct_type: s } => …, _ => … }`.
 - [7.5.5] **`comptime { … }`** is a block evaluated at compile time.
-- [7.5.7] **Computed types.** Where a type is written, any compile-time expression whose value is a type may stand: a `comptime for` or `comptime match` item, or a field, element, unwrapped optional, call or block over compile-time values, such as `f.ty` or `@typeinfo(P).struct_type!.fields[0].ty`. It is computed there. So may any compile-time expression for a value in a type, as in `[u8; TABLE.len()]`. One that depends on a generic parameter has to be a call of a function (5.5.3, 7.6.11), unless it is inside code that is checked with that parameter filled in (7.2.5).
-- [7.5.9] **Types of computed types.** In code that runs at compile time, `?t`, `*t`, `*mut t`, `*own t` and `[t; n]` also make a type when `t` or `n` is a value that the code computes, such as a local or `s.fields[i].ty`. A type that they hold by value must have a size. `&t` and `[t]` mean what they mean for any value: a reference to `t`, and an array with one element. So does `*t` when `t` is a pointer.
+- [7.5.7] **Computed types.** Where a type is written, any compile-time expression whose value is a type may stand: a `comptime for` or `comptime match` item, or a field, element, `catch`, call or block over compile-time values, such as `f.ty` or `s.fields[0].ty`. It is computed there. So may any compile-time expression for a value in a type, as in `[u8; TABLE.len()]`. One that depends on a generic parameter has to be a call of a function (5.5.3, 7.6.11), unless it is inside code that is checked with that parameter filled in (7.2.5).
+- [7.5.9] **Types of computed types.** In code that runs at compile time, `?t`, `t!e`, `*t`, `*mut t`, `*own t` and `[t; n]` also make a type when `t`, `e`, or `n` is a value that the code computes, such as a local or `s.fields[i].ty`. A type that they hold by value must have a size. `&t` and `[t]` mean what they mean for any value: a reference to `t`, and an array with one element. So does `*t` when `t` is a pointer.
 - [7.5.8] **A `comptime` block on its own.** `comptime { … }` may also stand in a module, among its items, and in a named struct or union, among its fields. It is there to check something: when it traps or reaches an `@error`, the program does not compile. It gives `void`, declares nothing, and has no attributes and no `pub`. It is part of no signature, so code that uses the type may not rely on what it checks.
   - One in a module runs once.
   - One in a type is checked once, with the type's parameters (section 7.2), and runs once for each set of arguments that the program needs a layout for, as it does for a value of the type and for an `@sizeof` of it. A pointer to the type needs none. The layout is known by then, so the block may use `@sizeof(Self)`. A type without parameters has one set of arguments, and its blocks run also when nothing uses it.
@@ -742,7 +742,7 @@ comptime { if @sizeof(Header) != 16 { @panic("the header has 16 bytes"); } }
 - [7.6.5] **Comptime parameters of any type.** A `comptime` function parameter such as `fn Make(comptime info: TypeInfo): type` may have any type. Its argument must not use run-time values, and is a value that a constant could hold; each use of the parameter is a fresh copy of it, as a use of a constant is (10.18.5). Arguments are compared by what they hold, and through shared references by what those refer to, so two calls with equal values share one instance. What is reached through a `&mut` or a raw pointer, or may change behind a shared reference (10.19.1), is compared by where it is.
 - [7.6.6] **Constants.** `const NAME: T = e;` computes `e` once at compile time. Each use is a fresh copy of that value (10.18.5). Only a trait's constant may leave out `= e`, for its impls to give. A constant may name other constants, but not depend on itself.
 - [7.6.7] **Aliases.** `const NAME(params): T = e;`, where `T` is `type` or `type(…)`, is an alias with type-constructor parameters, as in `const Map(K: type, V: type): type = MapIn(K, V, DefaultHasher, Global);`. Its value is any type that may be written where the constant is (7.6.8, 7.5.7). A constant of any other type takes no parameters: a value that depends on some is given by a function called at compile time, as `comptime bounds<i8>()`. Only module-level constants take parameters that are not origins. A use names every argument, as in `Map(K, i32)`. The value is checked once at the definition against the parameters' bounds, like a generic body.
-- [7.6.8] **Aliases are transparent.** The value of an alias is substituted wherever it is used, in generic code too, so `Map(K, i32)` in a generic signature is `MapIn(K, i32, DefaultHasher, Global)` to inference, and `const W(T: type): type(Copy) = i32;` makes `W(T)` an `i32` there, not only a `Copy` type. A type expression is built only from primitives, parameters, named types applied to arguments, `&T`, `&mut T`, `*T`, `*mut T`, `*own T`, `?T`, `T?E`, `[T]`, `[T; N]`, `str`, `simd(T, N)`, `any(…)`, `fn(…)` types, anonymous `struct` and `union` types, `type(…)` constraints, associated types, calls of type functions, and other constants of type `type`. Used as a path without arguments, as in `Map::new()`, an alias takes inference variables for its parameters, as a generic type does. An impl head written through one must still come out as a type constructor applied to distinct parameters (section 6.2). An alias whose value is a `type(…)` names a set of bounds: with `const Number: type = type(Copy, Ord, Eq);` and `const Summable(R: type): type = type(Copy, Add(R));`, `T: Number` is `T: type(Copy, Ord, Eq)` and `T: Summable(T)` is `T: type(Copy, Add(T))`, the parameter being bounded among the arguments. Among the traits of `any(…)`, of `type(…)`, or of a supertrait list `is type(…)`, such a constant stands for its traits: `any(Number, Debug)` is `any(Copy, Ord, Eq, Debug)`. A constant whose value is not a `type(…)` is not a trait there.
+- [7.6.8] **Aliases are transparent.** The value of an alias is substituted wherever it is used, in generic code too, so `Map(K, i32)` in a generic signature is `MapIn(K, i32, DefaultHasher, Global)` to inference, and `const W(T: type): type(Copy) = i32;` makes `W(T)` an `i32` there, not only a `Copy` type. A type expression is built only from primitives, parameters, named types applied to arguments, `&T`, `&mut T`, `*T`, `*mut T`, `*own T`, `?T`, `T!E`, `[T]`, `[T; N]`, `str`, `simd(T, N)`, `any(…)`, `fn(…)` types, anonymous `struct` and `union` types, `type(…)` constraints, associated types, calls of type functions, and other constants of type `type`. Used as a path without arguments, as in `Map::new()`, an alias takes inference variables for its parameters, as a generic type does. An impl head written through one must still come out as a type constructor applied to distinct parameters (section 6.2). An alias whose value is a `type(…)` names a set of bounds: with `const Number: type = type(Copy, Ord, Eq);` and `const Summable(R: type): type = type(Copy, Add(R));`, `T: Number` is `T: type(Copy, Ord, Eq)` and `T: Summable(T)` is `T: type(Copy, Add(T))`, the parameter being bounded among the arguments. Among the traits of `any(…)`, of `type(…)`, or of a supertrait list `is type(…)`, such a constant stands for its traits: `any(Number, Debug)` is `any(Copy, Ord, Eq, Debug)`. A constant whose value is not a `type(…)` is not a trait there.
 - [7.6.9] **Type functions** are run once per set of arguments, compared by what they hold. In generic code the result stays opaque until its arguments are known, or while one is hidden there, as the type behind a `some(…)` is (section 8.7). It implements the traits of its declared bound, as in `fn Wide(T: type): type(Copy) { … }`.
 - [7.6.10] **Declared bounds are checked.** A type value may go where a constraint `type(…)` is expected, as the value of an alias or type function declared with one. A type written directly there, including in each branch of an `if`, must satisfy the bound at the definition, in terms of the parameters' bounds: `const Plain(T: type): type(Copy) = T;` is an error. Any other is checked once it is computed, where it is used as a type: as the result of a function, the value of a constant, or the argument for a parameter. An unmet bound of a function is an error at its name, with a note at the use. The bound of a type function names no origin, since the code sees none (10.15.11).
 - [7.6.11] **Computed values in generic types.** A value in a type that depends on a parameter is made of parameters and constants with the integer operations (5.4.2, 5.4.3), of calls of functions, such as the `@sizeof(T)` in `[u8; @sizeof(T)]` or `round_up(N)`, and of associated constants, `T::N` or `Self::V`. Anything else goes in a function. A call gives a value for each parameter of its function, those in `<…>` included, and the function is neither `unsafe` nor foreign. In generic code a call and an associated constant stay opaque until their arguments are known. Two of them are the same when they are of one function or constant with the same arguments, wherever each is written: the `@sizeof(T)` in a function's return type is the one in its body, and the return type of `g<P(U)>` holds a caller's own `@sizeof(P(U))`. Two different functions give different values even when they always compute the same. At a call whose generic arguments are inferred, the value is computed once they are known, so `a: [u8; 4] = g(x)` with an `i64` `x` is an error.
@@ -785,7 +785,7 @@ comptime { if @sizeof(Header) != 16 { @panic("the header has 16 bytes"); } }
 | [7.7.37] `@select(m, a, b)` | For each lane, a’s lane where the mask m is true and b’s where it is false. a and b have one vector type, and m has its N. |
 | [7.7.38] `@shuffle(a, idx)`, `@shuffle(a, b, idx)` | A vector of M lanes, where idx is a compile-time [usize; M] and M is a power of two from 1 to 64. Lane i is lane idx[i] of a, or with two operands of the lanes of a followed by those of b. An index out of range is a compile error. Run-time indexes use lookup (11.9.4). |
 | [7.7.39] `@reduce(op, v)` | The lanes of v combined into one value. op is a ReduceOp: .add, .mul, .wrapping_add, .wrapping_mul, .min, .max, and, for integer vectors, .bit_and, .bit_or, .bit_xor; for masks, .any and .all. Lanes are combined in a fixed pairwise tree (lanes 0 and 1, 2 and 3, and so on, then the results in the same way), so float results are the same on every target. .add and .mul are checked like + and *. |
-| [7.7.40] `@panic(msg)` | Traps with code 7 and the message `msg`, a `&str`. Its type is `never`. It is how a program or a library traps on purpose; every other code belongs to a check of the language, or to a library that finds the same thing wrong (12.1.1). In code run at compile time, it is a compile error with the message. |
+| [7.7.40] `@panic(msg)` | Traps with code 6 and the message `msg`, a `&str`. Its type is `never`. It is how a program or a library traps on purpose; every other code belongs to a check of the language, or to a library that finds the same thing wrong (12.1.1). In code run at compile time, it is a compile error with the message. |
 | [7.7.41] `@destruct(x)` | Special. Ends `x` without running its type’s `drop`, and gives its fields as an anonymous struct, tuple, or union (10.5.9). |
 | [7.7.42] `@alloc(x)` | Moves `x` into a heap block of its own and gives the `*own T` that owns it (10.20.7). |
 | [7.7.43] `@note(value)` | Code that runs at compile time has the compiler show `value`, which may be of any type that implements `Format`, as a note that names the line of the call. At run time it evaluates `value` and shows nothing. |
@@ -798,7 +798,7 @@ comptime { if @sizeof(Header) != 16 { @panic("the header has 16 bytes"); } }
 
 ```
 fn write_fields<T: type(Reflect)>(out: &mut Writer, x: &T) {
-    comptime for f in @typeinfo(T).struct_type!.fields {
+    comptime for f in (@typeinfo(T).struct_type catch @panic("this takes a struct")).fields {
         out.write(f.name);
         out.write(@field(x, f));
     }
@@ -824,14 +824,14 @@ fn write_fields<T: type(Reflect)>(out: &mut Writer, x: &T) {
   - `type_decl` holds the type, or `.none`, as for a type constructor and for an associated type of a trait;
   - `module_decl` holds the module value;
   - `trait_decl` holds `type(K)`, or `.none`.
-- [7.8.12] A `FnDecl` is `generic` when the function has `<…>` or comptime parameters, or is a trait method described through its trait, where `Self` is unknown. A generic `FnDecl` gives its parameters’ names and comptime markers only, with every `ty` and `ret` `.none`. `is_unsafe` says whether a call needs an `unsafe` block. Each parameter is a `Param`: its `name` (`""` for a pattern that is not a single name), `is_comptime`, `ty` and `attrs`. The `Decl` of a type constructor carries no `attrs`: each instance’s description lists them (7.8.16).
+- [7.8.12] A `FnDecl` is `generic` when the function has `<…>` or comptime parameters, or is a trait method described through its trait, where `Self` is unknown. A generic `FnDecl` gives its parameters’ names, comptime markers, and attributes, with every `ty` and `ret` `.none`. `is_unsafe` says whether a call needs an `unsafe` block. Each parameter is a `Param`: its `name` (`""` for a pattern that is not a single name), `is_comptime`, `ty` and `attrs`. The `Decl` of a type constructor carries no `attrs`: each instance’s description lists them (7.8.16).
 - [7.8.13] `@decl(x, d)` requires `d` to be a `Decl` listed from `x` and not changed since; one is found by name among `@decls(x)`. A `Decl` listed from `x` gives access to its item wherever it is passed, as a `Field` does (7.8.7). The call stands for the path `x::name`: it is called and given arguments as the item is, `@decl(m, d)<i32>(x)` or `@decl(m, d)(u8)`, it is a place when the item is a static, and it stands where a type is written when the item is one. Only `::` and a struct literal's `{` do not go on from it; a `const` gives a type a name first. For a trait it is an error, since its constraint is in `trait_decl`.
 - [7.8.14] **Making types.** `@int(signed, bits)` is the integer type with `bits` bits, from 1 to 64. `@struct(fields)` and `@union(fields)` are the anonymous struct and union with the name and the type of each `Field` in `fields`, a `&[Field]`, in that order. `@tuple(types)` is the tuple of the types in `types`, a `&[type]`. They are ordinary functions, so code that runs at compile time may compute what it gives them. The result is structural: the same parts give one type, which is also the one written by hand.
   - It is an error when `bits` is out of range, when a name is no identifier or is listed twice, or when a part has no size.
   - Which type a `Field` belongs to is not looked at, so one of a description can be passed on, or changed first. The fields that a description hides (7.8.5) are not in its `fields`, so they are not in the result either.
   - No builtin makes a named type, since only its declaration does. Every other type is written as one, of parts that may be computed (7.5.7, 7.5.9).
 - [7.8.15] `@typeid(T)` is the 64-bit hash of `T`’s canonical name (12.3.1), the same at compile time and at run time, and changes only when that name does. Two types of one program with one id are an error. `TypeId` implements `Copy`, `Eq`, `Ord`, `Hash` and `Debug`, and orders by its bits.
-- [7.8.16] Each `attrs` holds one `Attr { ty, value }` per attribute, in source order: the type of its value, and a `&any` to the value, computed at compile time. `has(attrs, A)` and `find(attrs, A)` are `core` functions; `find` gives the first attribute of type `A` as a `?&A`. A `Field` made by `Field::def` carries none.
+- [7.8.16] **Attributes.** The `attrs` of a struct’s, a union’s, or a trait’s description, and of a `Field`, a `Decl`, or a `Param`, is an `Attrs`: its `all` lists one `Attr { ty, value }` for each attribute in source order, with the type of its value and a reference to the value as an `any(Reflect, Sync)`. `attrs.find(A)` gives the first attribute of the type `A` as a `?&'static A`, and `attrs.has(A)` tells whether there is one. A `Field` made by `Field::def` has none.
 - [7.8.17] A description, or a list of declarations, depends on where it is written, and as a compile-time argument it is compared by what it holds (7.6.5).
 - [7.8.18] `@construct(T, fields, values)`: for a struct `T`, `fields` lists each field of `T` exactly once, in any order; for a union `T`, exactly one field, which selects the variant built. Each element of `values` goes to the field at the same position, coerced to its type, so the lengths must match, and each `Field` must give access under 7.8.7. Elements are evaluated in order, as a struct literal’s fields are (9.1).
 - [7.8.19] **Naming a variant by its tag.** Where `@field`, `@offsetof` or `@construct` takes a `Field` of a union, it also takes a compile-time value of the union’s tag type (7.7.13), or of the union itself when it is an all-void union. The value names that variant, with the visibility rules of `x.name`: `&@field(u, t)`, and `@construct(U, .{ t }, .{ v })`.
@@ -933,7 +933,7 @@ fn evens(xs: &[i32]): some(Iterator(Item = &i32)) {
 - [9.3.1] **No implicit numeric conversions.** Both operands of an arithmetic operator on primitives have the same type; `as` is the only conversion.
 - [9.3.2] **Literals** must fit their type, which is the one a suffix names (2.3.8) or else the inferred one. A `-` written directly before an integer or float literal makes one negative literal, whose value is checked whole, so `-9223372036854775808` is an `i64`. A negative literal must not have an unsigned type; `-0` is 0, not negative. A float literal fits when it rounds to a finite value of its type: `1e40` does not fit an `f32`, while `1e-50` rounds to zero and does.
 - [9.3.3] **Integer arithmetic is checked.** `+`, `-`, `*` and unary `-` trap with code 1 on overflow, and so does `/` for `MIN / -1`. The wrapping, saturating, fallible, and unchecked forms are in section 13.2.
-- [9.3.4] **Division** truncates toward zero, and `%` takes the sign of the dividend. `MIN % -1` is 0 and does not trap. Integer division or remainder by zero traps with code 6.
+- [9.3.4] **Division** truncates toward zero, and `%` takes the sign of the dividend. `MIN % -1` is 0 and does not trap. Integer division or remainder by zero traps with code 2.
 - [9.3.5] **Shifts:** the amount may be any integer type, and the result has the left operand's type. A negative amount, or one at or above the left type's bit width, traps with code 1. `>>` is arithmetic on signed types and logical on unsigned ones.
 - [9.3.6] **Floats** follow IEEE 754: no float operation traps.
 - [9.3.7] **Bitwise operators** bind tighter than comparisons, so `x & MASK == 0` is `(x & MASK) == 0`.
@@ -964,7 +964,7 @@ fn evens(xs: &[i32]): some(Iterator(Item = &i32)) {
 | [9.5.13] `*T`, `*mut T` | usize | The address, for a T that is sized or a foreign type (10.22.9). Safe, and exposes the pointer’s provenance (10.21.9). |
 | [9.5.14] integer | open union (5.3.8) | The union with that tag value, converted to the tag type first as 9.5.2 says. |
 
-[9.5.12] `x as T` where `x` already has type `T` is allowed and does nothing. Integer to `char`, integer to any union that is not open, anonymous union to integer, and integer to raw pointer are not allowed. `@ptr_from_addr` makes a pointer from an address (7.7.29).
+[9.5.12] `x as T` where `x` already has type `T` is allowed and does nothing. Integer to `char`, integer to any union that is not open, anonymous union to integer, and integer to raw pointer are not allowed. `@ptr_from_addr` makes a pointer from an address (7.7.29). In generic code, `core::num::cast` converts one integer type to another (11.8.13).
 
 ### 9.6 Coercions
 
@@ -975,8 +975,8 @@ fn evens(xs: &[i32]): some(Iterator(Item = &i32)) {
 [9.6.11] **A value whose type is not known yet** becomes the expected type, with no coercion. A number literal is known to be a number, so it still becomes the success value of a `?T`.
 
 - [9.6.2] `never` to any type.
-- [9.6.3] A declared function, or a closure with no captures, to a function type of the same signature (10.14.9), or to a `?T` or a `T?E` whose success value has such a type.
-- [9.6.4] **Success.** `T` to `?T`, and `T` to `T?E`: the value becomes the success value, one level deep. An error and `.none` are always written out, as `.{ err: e }`, so nothing is ambiguous when `T` and `E` are the same type.
+- [9.6.3] A declared function, or a closure with no captures, to a function type of the same signature (10.14.9), or to a `?T` or a `T!E` whose success value has such a type.
+- [9.6.4] **Success.** `T` to `?T`, and `T` to `T!E`: the value becomes the success value, one level deep. An error and `.none` are always written out, as `.{ err: e }`, so nothing is ambiguous when `T` and `E` are the same type.
 - [9.6.5] `&mut T` to `&T`, `&T` to `*T` or `?*T`, `&mut T` to `*mut T`, `*T`, `?*mut T`, or `?*T`, `*mut T` to `*T` or `?*T`, and `?*mut T` to `?*T` (10.21.5). A `&mut` that becomes a raw pointer is not moved, since only its address is taken. Where `T` is sized or a foreign type, the pointer that results may point to `void` instead, so that `&x` becomes a `?*void`, and a raw pointer coerces to the same pointer to `void`, as `?*T` does to `?*void`.
 - [9.6.6] Behind a reference, shared or not, the pointee may change: `[T; N]` to `[T]`, a known type to `any(Traits…)`, and an upcast between trait objects (section 8.2). `&mut [T; N]` to `&[T]` changes both at once and is still one coercion. The pointee of a `*own` changes in the same ways, so `*own Circle` coerces to `*own any(Draw)`.
 - [9.6.7] **Deref.** `&T` coerces to `&T::Target` when `T` implements `Deref`, and `&mut T` to `&mut T::Target` when it implements `DerefMut` (section 6.4): `&List(T)` to `&[T]`, and `&String` to `&str`, shared only, since `String` has no `DerefMut`. It is a call of `deref` or `deref_mut`, tried only when the two pointees do not unify, and it goes on to the target’s own target as 9.7.10 says, so `&Rc(List(T))` coerces to `&[T]`. However many steps it takes, it is one coercion. `&mut T` also coerces to `&T::Target` through `deref`, as one coercion, so `&mut v` on a `List(T)` is accepted where `&[T]` is expected.
@@ -986,9 +986,9 @@ fn evens(xs: &[i32]): some(Iterator(Item = &i32)) {
 
 ### 9.7 Places, fields and indexing
 
-- [9.7.1] **Places** are locals, fields `x.f`, tuple fields `x.0`, elements `a[i]`, dereferences `*r`, the success value `x!` (9.10.1), and `@field(x, f)`.
+- [9.7.1] **Places** are locals, fields `x.f`, tuple fields `x.0`, elements `a[i]`, dereferences `*r`, and `@field(x, f)`.
 - [9.7.2] **Field access** looks through any number of references and `*own` pointers, and then through `Deref` (9.7.10): `b.x` on a `*own Point` is a field of the `Point`.
-- [9.7.3] **A tagged union’s field** `u.f`, read by value, is a match on that variant: it gives the payload as a `?T`, copied or moved. `&u.f` borrows the payload in place and is a `?&T`, and `&mut u.f` a `?&mut T`. A method call `u.f?.m()` borrows it in place as well (9.10.4, 9.10.5). Each is `.none` when another variant is active, and none of them traps (10.17.4). `u.f = v` is an error, since it would not say whether the variant changes: `u = .{ f: v }` changes it, and `u.f! = v` writes the payload of the active one.
+- [9.7.3] **A tagged union’s field** `u.f`, read by value, is a match on that variant: it gives the payload as a `?T`, copied or moved. `&u.f` borrows the payload in place and is a `?&T`, and `&mut u.f` a `?&mut T`. A method call `u.f?.m()` borrows it in place as well (9.10.4, 9.10.5). Each is `.none` when another variant is active, and none of them traps (10.17.4). `u.f = v` is an error, since it would not say whether the variant changes: `u = .{ f: v }` changes it, and `if p! := &mut u.f { *p = v; }` writes the payload of the active one.
 - [9.7.4] **Indexing** `a[i]` works on arrays and slices, and on types implementing `Index` (section 6.4). A type with no `Index` of its own is indexed through its `Deref` target, as `List(T)` is through `[T]`, following targets up to 16 times; the place is `*Deref::deref(&a)`, or `*DerefMut::deref_mut(&mut a)` where it is written or borrowed `&mut`. The index of an array or slice is a `usize`, and one at or past the length traps with code 3. `core` also implements indexing by every other integer type, so `a[i]` works with an `i32`: the value of `i` is the index, and a negative one traps with code 3 too. An index whose type nothing else fixes, such as a literal, is a `usize`. The bounds of a slice (9.7.6) are always `usize`.
 - [9.7.5] **Indexing other types** goes through `Index` and `IndexMut`, and `a[i]` is always a place. It is `*Index::index(&a, i)`; where the place is assigned to, compound-assigned, borrowed `&mut` or passed as a `&mut` receiver, it is `*IndexMut::index_mut(&mut a, i)` instead, and `a` must be a mutable place. Reading it copies, and a value that is not `Copy` is taken out with `@take` or `@replace` (10.4.2). A type with exactly one `Index` impl gives the index its expected type, so `grid[.{ x: 1, y: 2 }]` needs no annotation. The impl's index type may be anything, including a reference, as in `m[&key]`.
 - [9.7.6] **Slicing** `&a[lo..hi]` gives a `&[T]` (or `&mut [T]`), and `&s[lo..hi]` on a `str` gives a `&str`. Omitted bounds are 0 and the length. `&a[lo..=hi]` includes `hi`, and `&a[lo..+n]` and `&a[lo..+=n]` are `&a[lo..lo+n]` and `&a[lo..=lo+n]`. A bound out of range, or `lo > hi`, traps with code 3; a `str` bound off a character boundary traps with code 4.
@@ -1025,7 +1025,7 @@ Config { size: 4, ...old }         // the other fields from `old`
 
 - [9.9.1] A struct literal names every field exactly once, unless `...` gives the others (9.9.6). A union literal names exactly one field.
 - [9.9.2] **A `void` variant** is written `.idle`, or `State::idle` with its type. A shorthand field always reads the variable of the same name, in a union’s literal as in a struct’s, so `.{ idle }` is `.{ idle: idle }`.
-- [9.9.3] `.{ a, b }` is a tuple unless the expected type is a struct or union with named fields; then `a` and `b` are shorthand fields. With no expected type, the tuple's type is made from its values' types, so `t := .{ 1, true };` is a `struct { i32, bool }`. A literal with named fields or no values still needs a type to fill; with none expected where it is written, it is checked once later code fixes one (deferred checking, section 7.2). Where a `?T` or `T?E` is expected, `.{ ... }` alone is the default of the union itself (9.9.6), and a literal or a `.name` that names one of the union's variants, as `.{ err: e }` and `.none` do, fills the union. Any other fills `T` and then becomes the success value, so `p: ?Point = .{ x: 1, y: 2 };` works.
+- [9.9.3] `.{ a, b }` is a tuple unless the expected type is a struct or union with named fields; then `a` and `b` are shorthand fields. With no expected type, the tuple's type is made from its values' types, so `t := .{ 1, true };` is a `struct { i32, bool }`. A literal with named fields or no values still needs a type to fill; with none expected where it is written, it is checked once later code fixes one (deferred checking, section 7.2). Where a `?T` or `T!E` is expected, `.{ ... }` alone is the default of the union itself (9.9.6), and a literal or a `.name` that names one of the union's variants, as `.{ err: e }` and `.none` do, fills the union. Any other fills `T` and then becomes the success value, so `p: ?Point = .{ x: 1, y: 2 };` works.
 
 [9.9.4] In a literal with positional fields, a tuple’s or a struct’s, `...t` stands for the elements of the tuple `t` as in 9.8.5: `.{ a, ...t, b }`. In a literal of a struct with named fields, `...` gives the fields not named instead (9.9.6).
 
@@ -1035,7 +1035,7 @@ Config { size: 4, ...old }         // the other fields from `old`
 
 ### 9.10 Optionals and results
 
-- [9.10.1] **`x!`** on a `?T` or `T?E` is its success value, and traps with code 2 when there is none. When `x` is a place or a union field, so is `x!`: `&x!`, `x!.f = 3`, and a method that borrows its receiver use the value where it is, and moving it out moves `x`.
+- [9.10.1] **Taking the value** always says what happens when there is none. `x catch @panic("why")` traps with that message, and any other `catch` gives another value or leaves. A pattern uses the value where it is, without moving it: `p! := &mut x else { return; };` makes `p` a reference to the success value of `x`.
 - [9.10.2] **`x catch other`** is the success value, or `other` when there is none (9.13.3).
 - [9.10.3] **`opt?.field`** and **`opt?.method()`** on a `?T` give `.none` for `.none`, and otherwise the result, as the success value of an optional.
 
@@ -1087,7 +1087,7 @@ The value inside an optional is borrowed in place (10.17.3). In `opt?.method()`:
 | [9.12.6] `State { running: r }`, `.{ running: r }` | one union variant, matching its payload, with no `..` |
 | [9.12.7] `.idle`, `State::idle`, `LIMIT` | one union variant by its tag alone, whatever its payload, or a constant |
 | [9.12.8] `.{ a, b }` | a tuple, by position |
-| [9.12.9] `p!` | a `?T` or `T?E` whose success value matches `p` |
+| [9.12.9] `p!` | a `?T` or `T!E` whose success value matches `p` |
 | [9.12.10] `a \| b` | either alternative; each binds the same names, with the same types |
 | [9.12.13] `[a, b, c]` | an array or slice of exactly that length, element by element |
 | [9.12.14] `[first, ..]`, `[.., last]`, `[a, ..rest, z]` | an array or slice with at least the listed elements; ..rest binds the ones between |
@@ -1115,10 +1115,10 @@ The value inside an optional is borrowed in place (10.17.3). In `opt?.method()`:
 
 ### 9.13 Errors: try and catch
 
-[9.13.1] Errors are ordinary values: a function that can fail returns a `T?E`, whose `E` is usually a union, or a `?T` when there is nothing to say about the failure. `try` and `catch` work on these two types alone.
+[9.13.1] Errors are ordinary values: a function that can fail returns a `T!E`, whose `E` is usually a union, or a `?T` when there is nothing to say about the failure. `try` and `catch` work on these two types alone.
 
 ```
-fn load(path: &str): Config?union { io: IoError, parse: ParseError } {
+fn load(path: &str): Config!union { io: IoError, parse: ParseError } {
     text := try read(path);               // on failure, returns the error from `load`
     if text.is_empty() { return .{ err: .{ parse: .empty } }; }
     return try parse(&text);              // the success value of `load`
@@ -1128,9 +1128,9 @@ config := load(path) catch |e| fallback(e);
 port := find_port(&config) catch 8080;
 ```
 
-- [9.13.2] **`try e`** is the success value of `e`, or returns the failure from the function. On a `T?E` the function must return a `U?F`, and the error `x` is returned as `.{ err: x }`, where it coerces to `F` as any returned value does (section 9.6). So an anonymous union of errors widens to one that lists more (9.6.9), and any other conversion is written out, as in `load(path) catch |e| return .{ err: AppError::from_load(e) }`. On a `?T` the function must return an optional, and `.none` is returned.
-- [9.13.3] **`e catch other`** is the success value of `e`, or `other` when there is none. `other` is evaluated only then, and has the success type, with coercion, or `never`: `catch return .none` and `catch break` leave instead. `catch |x| other` binds the error of a `T?E` to `x`; on a `?T` there is nothing to bind, and a binding is an error. To try a second optional before a default, group from the right: `a catch (b catch 0)`.
-- [9.13.4] There is no conversion between a `?T` and a `T?E`: `m.get(&k) catch return .{ err: .missing }` says which error a missing value is.
+- [9.13.2] **`try e`** is the success value of `e`, or returns the failure from the function. On a `T!E` the function must return a `U!F`, and the error `x` is returned as `.{ err: x }`, where it coerces to `F` as any returned value does (section 9.6). So an anonymous union of errors widens to one that lists more (9.6.9), and any other conversion is written out, as in `load(path) catch |e| return .{ err: AppError::from_load(e) }`. On a `?T` the function must return an optional, and `.none` is returned.
+- [9.13.3] **`e catch other`** is the success value of `e`, or `other` when there is none. `other` is evaluated only then, and has the success type, with coercion, or `never`: `catch return .none` and `catch break` leave instead. `catch |x| other` binds the error of a `T!E` to `x`; on a `?T` there is nothing to bind, and a binding is an error. To try a second optional before a default, group from the right: `a catch (b catch 0)`.
+- [9.13.4] There is no conversion between a `?T` and a `T!E`: `m.get(&k) catch return .{ err: .missing }` says which error a missing value is.
 - [9.13.5] There is no postfix `?`; propagation is always written out.
 
 ### 9.14 Closures
@@ -1198,7 +1198,7 @@ Every value lives in a place, every place has an initialization state at every p
 - a field projection `p.f` or a tuple projection `p.0` of a place `p`
 - a dereference `*r`, where `r` is a reference, a raw pointer, or a `*own`, and `*x` where the type of `x` implements `Deref` (9.7.10)
 - an index projection `p[i]` of an array or slice
-- the payload of a tagged union’s variant, reached by a pattern (10.17.3), by borrowing a field, as `&u.f` (9.7.3), or by `x!` (9.10.1)
+- the payload of a tagged union’s variant, reached by a pattern (10.17.3), or by borrowing a field, as `&u.f` (9.7.3)
 
 Every place has a type.
 
@@ -1218,7 +1218,7 @@ Every place has a type.
 - `&mut` of a temporary is allowed, so a string literal gives `&mut &str`.
 - **Conditions.** Temporaries created in a `bool` part of a condition (9.11.10) end as soon as that part is decided. Temporaries created in the scrutinee of `match`, in a binding part `p := e` of a condition, or in the iterator of a `for`, end after the whole construct, or after each iteration for a `while`, except that the `else` branch of an `if` runs after they end.
 
-[10.2.7] **Promotion.** `&e`, where `e` is a constant expression whose type is `Sync` and contains no `UnsafeCell` and nothing with a `Drop` impl, is promoted to static data. The reference has origin `'static` (10.18.4). A constant expression is a literal, a named constant or a field of one, a parameter known at compile time, a function, a `comptime` expression, or a struct, tuple, array, union, or range literal made only of these. A `&` of one is one as well, and so is one that is coerced to an optional, a result, or a slice. Anything that runs code or could trap is not, so `&(1 + 2)` is a temporary and `&comptime (1 + 2)` is static data.
+[10.2.7] **Promotion.** `&e`, where `e` is a constant expression whose type is `Sync` and contains no `UnsafeCell` and nothing with a `Drop` impl, is promoted to static data. The reference has origin `'static` (10.18.4). A constant expression is a literal, a named constant or a field of one, a parameter known at compile time, a function, a `comptime` expression, or a struct, tuple, array, union, or range literal made only of these. A `&` of one is one as well, and so is one that is coerced to an optional, a result, a slice, or an `any(…)` behind a reference. Anything that runs code or could trap is not, so `&(1 + 2)` is a temporary and `&comptime (1 + 2)` is static data.
 
 [10.2.8] **Expression statements.** The value of an expression statement `e;` is a temporary, dropped at the end of the statement (10.4.7).
 
@@ -1351,7 +1351,7 @@ impl Drop for File {
 
 [10.5.7] **Trait objects.** Dropping an `any(…)` runs the drop glue of the hidden type through the vtable. A value’s drop glue is its `Drop` impl and those of everything inside it.
 
-[10.5.8] **Failure in cleanup.** `drop` returns nothing and cannot report an error. A type whose cleanup can fail offers a function that does the part that can and returns the error, as `finish(f: File): void?IoError` flushes a file before `f` is dropped at its end, and a `Drop` that does the safe thing for callers that do not use it: a file closes, and a transaction rolls back.
+[10.5.8] **Failure in cleanup.** `drop` returns nothing and cannot report an error. A type whose cleanup can fail offers a function that does the part that can and returns the error, as `finish(f: File): void!IoError` flushes a file before `f` is dropped at its end, and a `Drop` that does the safe thing for callers that do not use it: a file closes, and a transaction rolls back.
 
 [10.5.9] **`@destruct(x)`** ends `x` without running its type’s `drop`, and gives its parts as they are, moving `Copy` parts too. A struct gives an anonymous struct with the same field names in the same order, a tuple gives itself, and a tagged union gives an anonymous union with the same variants. It is as if the type had been declared without its `Drop` impl: each part keeps its own `Drop` and is dropped as usual. A function that finishes a value in another way uses it:
 
@@ -1365,7 +1365,7 @@ impl Drop for Transaction {
 }
 
 impl Transaction {
-    pub fn commit(tx: Transaction): void?DbError {
+    pub fn commit(tx: Transaction): void!DbError {
         .{ conn, ops } := @destruct(tx);
         return conn.send(&ops);
     }
@@ -1404,7 +1404,7 @@ A deferred statement runs when control leaves its block by any path that does no
 [10.7.8] **Moves.** A deferred statement may move what it names, as `defer f.close();` does. If a place it names is moved, or maybe moved, at an exit where it may run, that is an error at the move, naming the exit. A value whose cleanup should stop once it is handed over needs no `defer`: its `Drop` follows the value. `defer` and `errdefer` are for values with no `Drop`, as the handles of C libraries are:
 
 ```
-fn make_pipeline(device: VkDevice): Pipeline?VkResult {
+fn make_pipeline(device: VkDevice): Pipeline!VkResult {
     layout := try create_layout(device);
     errdefer unsafe { vkDestroyPipelineLayout(device, layout, .none) };
     handle := try create_pipeline(device, layout);
@@ -1416,7 +1416,7 @@ If `create_pipeline` fails, the layout is destroyed. On success, the pipeline ta
 
 [10.7.9] **Borrow checking.** At each exit where it runs, a deferred statement is a use of every place it names, in the mode it uses them (section 10.11). A loan that conflicts with that use must end before the exit.
 
-[10.7.11] **`errdefer` needs a failure.** `errdefer` may appear only in a function or closure that returns a `?T` or a `T?E`. It runs when that function returns `.none` or an error while the `errdefer`’s block is active.
+[10.7.11] **`errdefer` needs a failure.** `errdefer` may appear only in a function or closure that returns a `?T` or a `T!E`. It runs when that function returns `.none` or an error while the `errdefer`’s block is active.
 
 [10.7.12] **What counts as a failure.** A `try` that propagates is a failure, known statically. For an explicit `return e`, the tag of the returned value is tested.
 
@@ -1633,7 +1633,7 @@ fn get_or_insert<V: type(Default)>(m: &mut Map(u32, V), k: u32): &'m V {
         return v;
     }
     m.insert(k, V::default());
-    return m.get(&k)!;
+    return m.get(&k) catch @panic("it was just inserted");
 }
 ```
 
@@ -1927,7 +1927,7 @@ union(u8) Token {
 
 [10.17.2] **Optionals.** `?T` is the tagged union `Option(T)`, stored without a tag when `T` has a value it never uses (5.7.3). Everything said of tagged unions here applies to it.
 
-[10.17.3] **Payload references are allowed.** A pattern that matches by reference binds references into the active payload, and `&u.f`, `&mut u.f`, and `&x!` borrow it as well. Changing the active variant writes the whole union, which conflicts with any live loan on a payload (10.11.5). The soundness hole that once forced payload references to be banned cannot occur.
+[10.17.3] **Payload references are allowed.** A pattern that matches by reference binds references into the active payload, and `&u.f` and `&mut u.f` borrow it as well. Changing the active variant writes the whole union, which conflicts with any live loan on a payload (10.11.5). The soundness hole that once forced payload references to be banned cannot occur.
 
 [10.17.4] **Reading a payload.** Reading a field of a tagged union directly, `u.number`, is a by-value match on that variant that yields `?T`. For a non-`Copy` payload it moves the union; through a reference it is an error, and `&u.number` borrows the payload instead (9.7.3).
 
@@ -2081,7 +2081,7 @@ fn tick() {
 
 Heap memory comes from allocators. `*own T` is the language’s one owning pointer, containers carry the allocator they use, and running out of memory is a returned value, with trapping wrappers for convenience.
 
-[10.20.1] **`Layout`.** `core::Layout` holds the size and the alignment of a block of memory. `Layout::new(size, align)` and `Layout::array<T>(n)` give a `Layout?LayoutError`, whose error says what is wrong: `bad_align` when the alignment is not a power of two, `empty` when the size is 0, and `too_large` when the size rounded up to the alignment is more than `isize::MAX`. So every `Layout` is one that an allocator can be asked for. What takes no memory has no block: `@layout(T)` is then `.none` (7.7.19), and its address is `ptr::dangling()`. `Layout` is the only layout type: a tagged union’s tag offset comes from `@tagoffset(T)` (7.7.32).
+[10.20.1] **`Layout`.** `core::Layout` holds the size and the alignment of a block of memory. `Layout::new(size, align)` and `Layout::array<T>(n)` give a `Layout!LayoutError`, whose error says what is wrong: `bad_align` when the alignment is not a power of two, `empty` when the size is 0, and `too_large` when the size rounded up to the alignment is more than `isize::MAX`. So every `Layout` is one that an allocator can be asked for. What takes no memory has no block: `@layout(T)` is then `.none` (7.7.19), and its address is `ptr::dangling()`. `Layout` is the only layout type: a tagged union’s tag offset comes from `@tagoffset(T)` (7.7.32).
 
 [10.20.3] **The `Allocator` trait.**
 
@@ -2103,7 +2103,7 @@ pub unsafe trait Allocator {
 
 [10.20.7] **`*own T`** is a built-in type: a pointer to a `T` in a heap block of its own, owning both. The block came from `Global` with the layout of the value in it, and nothing else owns it; a value of size zero has no block. It is one pointer wide, or as wide as a reference to `T` when `T` is unsized, is never null, and has no origin.
 
-- `@alloc(v)` makes one, and traps with code 5 when there is no memory. `ptr::try_alloc(v): *own T?T` gives `v` back instead.
+- `@alloc(v)` makes one, and traps with code 5 when there is no memory. `ptr::try_alloc(v): *own T!T` gives `v` back instead.
 - `*p` is a place of its own, under the same rules as a field of `p`: it is read, written, and borrowed safely, its fields are disjoint, and a value that moves may be moved out of it (10.4.2). Field accesses and method calls look through it (9.7.2).
 - It moves. Dropping one drops the value and frees the block, so nothing else has to, and `discard(p)` does it early.
 - `*own Circle` coerces to `*own any(Draw)`, and `*own [T; N]` to `*own [T]` (9.6.6). A `*own` of a closure is called as the closure is (10.14.4).
@@ -2115,7 +2115,7 @@ An owning pointer into any other allocator is a library type built on raw pointe
 
 [10.20.5] **Containers carry their allocator.** An allocating container is generic over its allocator and stores it: `ListIn(T, A)` and `MapIn(K, V, S, A)`. `base` names the usual forms with aliases, `const List(T: type): type = ListIn(T, Global);` and `const Map(K: type, V: type): type = MapIn(K, V, DefaultHasher, Global);`. A stored `Global` takes no space. What is said of `List(T)` and `Map(K, V)` holds with any allocator unless it says otherwise, and an impl for them is headed by `ListIn(T, A)` or `MapIn(K, V, S, A)`, since `Global` is not a parameter (6.2.2). A constructor that takes no allocator, such as `List::new()`, needs `A: type(Default)` and uses `A::default()`, which `Global` has; `ListIn::new_in(a)` takes the allocator to use.
 
-[10.20.6] **Failure is a value.** Every allocating operation has a fallible form that reports failure and gives back whatever it was handed, as `List::try_push(l: &mut List(T), v: T): void?T` does. The convenient forms, `@alloc` and `List::push`, are thin wrappers that trap with code 5. Code that must survive running out of memory, as a kernel must, uses the fallible forms.
+[10.20.6] **Failure is a value.** Every allocating operation has a fallible form that reports failure and gives back whatever it was handed, as `List::try_push(l: &mut List(T), v: T): void!T` does. The convenient forms, `@alloc` and `List::push`, are thin wrappers that trap with code 5. Code that must survive running out of memory, as a kernel must, uses the fallible forms.
 
 [10.20.8] **Arenas** are library types. An arena hands out references with the arena’s origin, `fn alloc(a: &Arena, v: T): &mut 'a T`, and frees everything at once when it is dropped, without running the values’ destructors. That is a leak of those values, which is safe.
 
@@ -2250,7 +2250,8 @@ Foreign code cannot keep any of Hexlang’s promises, so every call across the b
 
 ```
 unsafe extern "C" fn trampoline<F: type(Call(struct { c::int }))>(user: ?*void, code: c::int) {
-    f := unsafe { &*(user! as *F) };
+    f := user catch @panic("`run_events` always passes a pointer");
+    f := unsafe { &*(f as *F) };
     f(code);
 }
 
@@ -2279,9 +2280,9 @@ pub struct DeviceFns {
     pub vkCmdBeginRendering: ?extern "C" fn(VkCommandBuffer, *VkRenderingInfo),
 }
 
-pub unsafe fn load<T: type(Reflect)>(device: VkDevice): T?&'static str {
+pub unsafe fn load<T: type(Reflect)>(device: VkDevice): T!&'static str {
     mut fns: T;
-    comptime for f in @typeinfo(T).struct_type!.fields {
+    comptime for f in (@typeinfo(T).struct_type catch @panic("this takes a struct")).fields {
         found := unsafe { vkGetDeviceProcAddr(device, core::c::str(f.name)) };
         comptime match @typeinfo(f.ty) {
             .{ optional_type: _ } => {
@@ -2310,7 +2311,7 @@ A trap ends the program at once: nothing unwinds, no destructor or deferred stat
 
 [10.23.1] **No unwinding.** A trap never unwinds the stack. No `Drop`, `defer`, or `errdefer` runs after it, and no code observes a half-finished state. There is no panic safety to reason about and no way to catch a trap.
 
-[10.23.2] **Errors and traps.** A failure a caller can handle is an error value, returned as a `T?E` or a `?T` and handled with `try`, `catch`, or `match` (section 9.13). A trap is a failure no caller handles. A trapping function is best written as a thin wrapper over a fallible one, so code that must not stop has a form to call (10.20.6).
+[10.23.2] **Errors and traps.** A failure a caller can handle is an error value, returned as a `T!E` or a `?T` and handled with `try`, `catch`, or `match` (section 9.13). A trap is a failure no caller handles. A trapping function is best written as a thin wrapper over a fallible one, so code that must not stop has a form to call (10.20.6).
 
 [10.23.3] **Where memory goes.** Natively, the operating system reclaims a trapped process’s memory and handles; on a microcontroller, the configurable trap handler logs and resets, and never returns.
 
@@ -2355,7 +2356,7 @@ impl<'env> Scope('env) {
 
 `'env` comes from outside the closure that `scope` calls, so it outlives that closure’s body (10.14.8), and `Scope` is invariant in it. A thread may therefore borrow what existed before the scope, and never a local of the closure, which ends before the threads are joined.
 
-[10.24.5] **Atomics.** `Atomic(T)`, in `core::atomic`, is `Sync`, for `bool`, raw pointers to types with a size, and the integers of 8, 16, 32, and 64 bits. Its methods are `load`, `store`, `swap`, and `compare_exchange`, and for integers `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`, and `fetch_xor`, which wrap around. Each takes an order with the meaning of the C++20 memory model, of a type that has only the orders the operation can have: `LoadOrder` is `relaxed`, `acquire`, or `seq_cst`; `StoreOrder` is `relaxed`, `release`, or `seq_cst`; and `Order`, for what reads and writes, has these and `acq_rel`. So `n.load(.release)` does not compile. `compare_exchange(old, new, order, failed)` takes a `LoadOrder` for when it stores nothing, and gives the value before as a `T?T`. A fence is `core::atomic::fence(order)`. Atomics may be used in statics (10.18.2).
+[10.24.5] **Atomics.** `Atomic(T)`, in `core::atomic`, is `Sync`, for `bool`, raw pointers to types with a size, and the integers of 8, 16, 32, and 64 bits. Its methods are `load`, `store`, `swap`, and `compare_exchange`, and for integers `fetch_add`, `fetch_sub`, `fetch_and`, `fetch_or`, and `fetch_xor`, which wrap around. Each takes an order with the meaning of the C++20 memory model, of a type that has only the orders the operation can have: `LoadOrder` is `relaxed`, `acquire`, or `seq_cst`; `StoreOrder` is `relaxed`, `release`, or `seq_cst`; and `Order`, for what reads and writes, has these and `acq_rel`. So `n.load(.release)` does not compile. `compare_exchange(old, new, order, failed)` takes a `LoadOrder` for when it stores nothing, and gives the value before as a `T!T`. A fence is `core::atomic::fence(order)`. Atomics may be used in statics (10.18.2).
 
 [10.24.6] **Synchronization types.** `Arc(T)` is a library type in `base`, built on atomics. `Mutex(T)`, `RwLock(T)`, `Condvar`, and `Once` are library types in `std`, built on atomics and the operating system. A lock returns a guard that borrows the lock and gives `&mut T`. Since nothing unwinds (10.23.1), locks have no poisoning. Cloning an `Arc` whose count is at its limit panics, as counting past it would let leaked handles free a value in use; `Rc` counts with `+`, which traps.
 
@@ -2407,17 +2408,16 @@ Each known class of soundness hole in Rust’s ownership and borrowing has a rul
 
 ### 12.1 Trap codes
 
-[12.1.1] A trap is deterministic, happens at the point of the failed check, and ends the program (section 10.23). None of the program’s code runs afterwards, apart from the trap handler (14.6.1). Each trap has a code, so that a report can tell which check failed. Each code is that of a check of the language, except 7, which carries a message instead of a code of its own. A library that finds the same thing wrong, as `List::insert` does with an index past the end, may trap with that check’s code (11.5.6). From the first release on, codes are never reused or renumbered.
+[12.1.1] A trap is deterministic, happens at the point of the failed check, and ends the program (section 10.23). None of the program’s code runs afterwards, apart from the trap handler (14.6.1). Each trap has a code, so that a report can tell which check failed. Each code is that of a check of the language, except 6, which carries a message instead of a code of its own. A library that finds the same thing wrong, as `List::insert` does with an index past the end, may trap with that check’s code (11.5.6). From the first release on, codes are never reused or renumbered.
 
 | Code | Trap |
 | --- | --- |
 | [12.1.2] 1 | Integer overflow, including `MIN / -1` and a shift amount that is negative or at least the bit width |
-| [12.1.3] 2 | `x!` on a `.none` or an error |
+| [12.1.3] 2 | Integer division or remainder by zero |
 | [12.1.4] 3 | Index, range, count or length out of bounds |
 | [12.1.5] 4 | A `str` sliced or truncated off a character boundary |
 | [12.1.6] 5 | Out of memory, raised by a trapping allocation wrapper (10.20.6) |
-| [12.1.7] 6 | Integer division or remainder by zero |
-| [12.1.8] 7 | `@panic(msg)` (7.7.40), with its message: every failure that is not a check of the language, in `core`, in a library, or in the program |
+| [12.1.8] 6 | `@panic(msg)` (7.7.40), with its message: every failure that is not a check of the language, in `core`, in a library, or in the program |
 
 ### 12.2 Incremental builds
 
@@ -2464,15 +2464,14 @@ A vtable belongs to one concrete type seen as one trait, or as the bare `any`, a
 | Operation | Traps when | Code |
 | --- | --- | --- |
 | Integer `+`, `-`, `*`, unary `-` | the result overflows | 1 |
-| Integer `/` | the divisor is 0, or the operands are `MIN` and `-1` | 6, or 1 |
-| Integer `%` | the divisor is 0 | 6 |
+| Integer `/` | the divisor is 0, or the operands are `MIN` and `-1` | 2, or 1 |
+| Integer `%` | the divisor is 0 | 2 |
 | `<<`, `>>` | the amount is negative or at least the bit width | 1 |
 | Counted ranges `a..+n`, `a..+=n` | `a + n` overflows (9.7.7) | 1 |
-| `x!` | `x` is `.none` or an error | 2 |
 | Indexing or slicing an array, slice, or `str` | an index or bound is out of range | 3 |
 | Slicing a `str` | a bound is off a character boundary | 4 |
 | `copy_from`, `copy_within` | the lengths differ, or a range is out of bounds | 3 |
-| `@panic` | always | 7 |
+| `@panic` | always | 6 |
 | Allocation through a trapping wrapper, as `@alloc` and `push` | there is no memory (10.20.6) | 5 |
 
 [13.1.3] **Nothing else traps.** Casts (9.5.1), float arithmetic (9.3.6), comparisons of primitives, field access, union field reads (9.7.3), pattern matching, borrows, and moves never trap. A loop that never ends is not a trap. Running out of stack and hardware faults caused by `unsafe` code are failures of the environment, not traps (10.23.6).
@@ -2569,7 +2568,7 @@ fn begin<T: type(Exit)>(stack: *usize, main: fn(): T): never {
 }
 ```
 
-`void` gives 0, an `i32` itself, and a `T?E` what its value gives, or 1 after its error is written to the standard error stream. A library that wants another `main`, such as an engine whose programs are given a world, declares a start function whose second parameter says so.
+`void` gives 0, an `i32` itself, and a `T!E` what its value gives, or 1 after its error is written to the standard error stream. A library that wants another `main`, such as an engine whose programs are given a world, declares a start function whose second parameter says so.
 
 [14.5.5] **An entry point of your own.** A program may have neither a start function nor a `main`, and supply its own entry point: a `#[naked]` function (14.8.8), which the linker finds by the symbol that `export_name` gives it (4.6.21), or which a table that the processor reads names, such as a Cortex-M vector table, a `static` that `link_section` places in its own section (4.6.20).
 

@@ -293,7 +293,7 @@ fn what_the_compiler_implements() {
         "
         struct Show(T: type) { x: T }
         impl<T: type(Debug)> Format for Show(T) {
-            fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void?WriteError { T::debug(&x.x, out) }
+            fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void!WriteError { T::debug(&x.x, out) }
         }
         fn shows<T: type(Debug)>(x: T, text: &str): bool {
             mut s := String::new();
@@ -391,7 +391,10 @@ fn traps() {
                 "integer overflow, while computing `app::A` (x + 1)",
             ),
             ("fn f(): i32 { comptime (1 / at(0)) }", "division by zero (1 / at(0))"),
-            ("const A: i32 = none()!;", "`!` on what holds no value (none()!)"),
+            (
+                "const A: i32 = none() catch @panic(\"no value\");",
+                "panic: no value (@panic(\"no value\"))",
+            ),
             (
                 "const A: i32 = [1, 2, 3][at(3)];",
                 "the index is 3, and there are 3 elements ([1, 2, 3][at(3)])",
@@ -488,9 +491,9 @@ fn what_a_constant_cannot_be() {
         const KEPT: &'static [&'static i32] = kept();
         fn kept(): &'static [&'static i32] {
             unsafe {
-                one := core::heap::alloc(4, 4)! as *mut i32;
+                one := (core::heap::alloc(4, 4) catch @panic(\"no value\")) as *mut i32;
                 core::ptr::write(one, 5);
-                all := core::heap::alloc(16, 8)! as *mut &'static i32;
+                all := (core::heap::alloc(16, 8) catch @panic(\"no value\")) as *mut &'static i32;
                 core::ptr::write(all, &*one);
                 core::ptr::write(core::ptr::offset_mut(all, 1), &7);
                 core::ptr::make_static(all);
@@ -507,7 +510,7 @@ fn what_a_constant_cannot_be() {
 #[test]
 fn undefined_behaviour() {
     fails(
-        "use core::{heap, ptr};\nfn four(): *mut i32 { heap::alloc(4, 4)! as *mut i32 }",
+        "use core::{heap, ptr};\nfn four(): *mut i32 { (heap::alloc(4, 4) catch @panic(\"no value\")) as *mut i32 }",
         &[
             (
                 "const A: i32 = unsafe { *f() }; fn f(): *i32 { x := 1; @raw(x) }",
@@ -730,8 +733,8 @@ fn branches_that_arguments_decide() {
         const AREAS: [i32; 4] = [area<0>(), area<1>(), area<2>(), area<4>()];
         const PICKED: [i32; 2] = [comptime match \"ab\" { \"cd\" => 1, \"ab\" => 2, _ => 3 }, comptime match 7 { 1 | 2 => 1, n => n * 2 }];
 
-        fn try_it<T: type(Reflect)>(x: T): i32?u8 {
-            comptime if T == i32 { y: i32?u8 = .{ err: 3 }; return (try y) + x; } else { 9 }
+        fn try_it<T: type(Reflect)>(x: T): i32!u8 {
+            comptime if T == i32 { y: i32!u8 = .{ err: 3 }; return (try y) + x; } else { 9 }
         }
         const TRIED: [i32; 2] = [try_it(1) catch |e| e as i32, try_it(true) catch 0];
 

@@ -1,5 +1,5 @@
-//! Optionals and results: `x!`, `try`, `catch`, and `errdefer` (spec 5.7.4,
-//! 9.10, 9.13). `?T` and `T?E` are the unions `Option` and `Result` of `core`,
+//! Optionals and results: `try`, `catch`, and `errdefer` (spec 5.7.4,
+//! 9.10, 9.13). `?T` and `T!E` are the unions `Option` and `Result` of `core`,
 //! and these forms work on no other type.
 
 use hex_syntax::{
@@ -32,7 +32,7 @@ pub struct Outcomes {
     result: Option<Declared>,
 }
 
-/// What a `?T` or a `T?E` holds.
+/// What a `?T` or a `T!E` holds.
 #[derive(Clone, Copy)]
 pub struct Outcome {
     /// The type of the success value.
@@ -87,7 +87,7 @@ impl Outcomes {
 }
 
 impl Checker<'_> {
-    /// What `ty` holds, when it is a `?T` or a `T?E`.
+    /// What `ty` holds, when it is a `?T` or a `T!E`.
     pub fn outcome(&self, ty: TyId) -> Option<Outcome> {
         self.outcomes.get(&self.db.types, self.kind(ty))
     }
@@ -99,7 +99,7 @@ impl Checker<'_> {
         self.intern(TyKind::Named { def, args })
     }
 
-    /// `of?error`
+    /// `of!error`
     fn result(&mut self, of: TyId, error: TyId) -> TyId {
         let Some(Declared { def, .. }) = self.outcomes.result else { return self.missing_union("Result") };
         let args = self.db.types.list_of(&[Arg::Ty(of), Arg::Ty(error)]);
@@ -111,14 +111,14 @@ impl Checker<'_> {
     }
 
     /// The type of the success value of `ty`, or `ty` when it has none. What is
-    /// written where a `?T` or a `T?E` is expected is most often a `T` (spec
+    /// written where a `?T` or a `T!E` is expected is most often a `T` (spec
     /// 9.6.4).
     pub fn success_of(&self, ty: TyId) -> TyId {
         self.shallow(self.outcome(ty).map_or(ty, |outcome| outcome.value))
     }
 
     /// `value`, and what its type holds. `Err` for one that is no `?T` or
-    /// `T?E`, which is reported.
+    /// `T!E`, which is reported.
     fn outcome_value(&mut self, value: ExprId, span: Span) -> Result<(Node, Outcome), Node> {
         let at = self.span(value);
         let value = self.expr(value, Want::Nothing);
@@ -130,14 +130,6 @@ impl Checker<'_> {
                 let ty = self.show(ty);
                 Err(self.fail(at, BodyErrorKind::NotAnOutcome { ty }))
             }
-        }
-    }
-
-    /// `value!` (spec 9.10.1).
-    pub fn unwrap(&mut self, value: ExprId, span: Span) -> Node {
-        match self.outcome_value(value, span) {
-            Ok((value, outcome)) => self.node(Kind::Unwrap(value), outcome.value, span),
-            Err(failed) => failed,
         }
     }
 
@@ -176,7 +168,7 @@ impl Checker<'_> {
                 let kind = BodyErrorKind::TryReturn {
                     ty: self.show(self.body[value].ty),
                     ret: self.show(ret),
-                    needs: if from.error.is_some() { "T?E" } else { "?T" },
+                    needs: if from.error.is_some() { "T!E" } else { "?T" },
                 };
                 return self.fail(span, kind);
             }

@@ -226,7 +226,6 @@ impl Printer<'_> {
             Exit::Trap(trap) => {
                 let why = match trap {
                     Trap::Overflow => "overflow",
-                    Trap::NoValue => "no value",
                     Trap::Bounds => "bounds",
                     Trap::CharBoundary => "char boundary",
                     Trap::OutOfMemory => "out of memory",

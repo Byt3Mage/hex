@@ -16,8 +16,6 @@ pub enum Why {
     // Traps (spec 12.1).
     #[error("integer overflow")]
     Overflow,
-    #[error("`!` on what holds no value")]
-    NoValue,
     #[error("the index is {index}, and there are {len} elements")]
     Index { index: u64, len: u64 },
     #[error("the range is {start}..{end}, and there are {len} elements")]

@@ -3,8 +3,7 @@
 //! An assignment and a call evaluate what is inside a place early and find the
 //! place late (spec 9.1.2, 9.1.5). `prepare` does the first: it evaluates the
 //! indices and the pointers on the way, and keeps them in `early`. `place` then
-//! finds the place: it checks the indices, tests what `x!` needs, and calls
-//! `deref` and `index`.
+//! finds the place: it checks the indices, and calls `deref` and `index`.
 
 use hex_syntax::list::List;
 
@@ -94,7 +93,6 @@ impl Lowering<'_, '_> {
                 }
                 self.success_place(place, ty)
             }
-            Kind::Unwrap(base) => self.unwrapped(base, kept, ty),
             // Nothing can change it, so what only reads a part of it need not
             // copy the whole.
             Kind::Const(_) if self.cx.is_copy(ty) && self.promotes(node) => {
@@ -238,29 +236,11 @@ impl Lowering<'_, '_> {
         place
     }
 
-    /// The success value of the `?T` or `T?E` in `place`.
+    /// The success value of the `?T` or `T!E` in `place`.
     pub fn success_place(&mut self, place: PlaceId, ty: TyId) -> PlaceId {
         let outcome = self.cx.outcome(self.ty(place));
         let success = outcome.map_or(0, |outcome| outcome.success);
         self.part(place, Step::Payload(success), ty)
-    }
-
-    /// `base!`: the success value, where it is, with a trap when there is none.
-    fn unwrapped(&mut self, base: Node, kept: bool, ty: TyId) -> PlaceId {
-        let (place, variant) = match self.tree[base].kind {
-            Kind::Payload { base, variant } => (self.place_in(base, kept), variant),
-            _ => {
-                let place = self.place_in(base, kept);
-                let outcome = self.cx.outcome(self.ty(place));
-                (place, outcome.map_or(0, |outcome| outcome.success))
-            }
-        };
-        let (found, missing) = (self.b.block(), self.b.block());
-        self.test_variant(place, variant, found, missing);
-        self.b.begin(missing);
-        self.exit(crate::mir::Exit::Trap(crate::mir::Trap::NoValue));
-        self.b.begin(found);
-        self.part(place, Step::Payload(variant), ty)
     }
 
     /// The part of `place` that `path` names, a field at a time.
@@ -392,7 +372,7 @@ impl Lowering<'_, '_> {
         match tree[node].kind {
             Kind::Local(_) | Kind::Static(_) | Kind::Const(_) => {}
             Kind::Field { base, .. } => self.prepare(base),
-            Kind::OptValue(base) | Kind::Unwrap(base) => self.prepare(tree.optional_place(base)),
+            Kind::OptValue(base) => self.prepare(tree.optional_place(base)),
             Kind::Index { base, index } => {
                 self.prepare(base);
                 self.evaluate_early(index);
@@ -509,7 +489,7 @@ impl Lowering<'_, '_> {
                 Kind::PayloadRef { base, .. } => base,
                 Kind::Coerce { value, .. } => value,
                 Kind::Field { base, .. } | Kind::Index { base, .. } | Kind::Slice { base, .. } => base,
-                Kind::OptValue(base) | Kind::Unwrap(base) => tree.optional_place(base),
+                Kind::OptValue(base) => tree.optional_place(base),
                 Kind::Deref(pointer) => match tree[pointer].kind {
                     Kind::Call { ref args, .. } if tree.overloaded.contains(&pointer) => args[0],
                     _ => pointer,

@@ -7,25 +7,25 @@ struct D { n: i64 }
 impl Drop for D { fn drop(d: &mut Self) { log(d.n); } }
 fn d(n: i64): D { D { n: n } }
 fn some(n: i64): ?D { d(n) }
-fn fails(n: i64): i64?D { .{ err: d(n) } }
-fn works(n: i64): D?D { .{ ok: d(n) } }
+fn fails(n: i64): i64!D { .{ err: d(n) } }
+fn works(n: i64): D!D { .{ ok: d(n) } }
 fn see(x: &D): ?i64 { x.n }
 struct Two { a: D, b: D }
 fn two(a: i64, b: i64): Two { Two { a: d(a), b: d(b) } }
 fn pick(n: i64, ok: bool): ?Two { if ok { two(n, n + 1) } else { log(8); .none } }
 fn els(n: i64, ok: bool): i64 { .{ a: x, b: _ }! := pick(n, ok) else { log(9); return 0; }; log(7); x.n }
 fn els2(n: i64): i64 { .{ ok: x } := fails(n) else { log(9); return 0; }; log(7); x }
-fn pick2(n: i64, ok: bool): D?D { if ok { d(n) } else { .{ err: d(n) } } }
-fn tr(n: i64, ok: bool): i64?D { y := try pick2(n, ok); log(7); y.n }
-fn tr2(n: i64): i64?D { try fails(n); log(7); 1 }
+fn pick2(n: i64, ok: bool): D!D { if ok { d(n) } else { .{ err: d(n) } } }
+fn tr(n: i64, ok: bool): i64!D { y := try pick2(n, ok); log(7); y.n }
+fn tr2(n: i64): i64!D { try fails(n); log(7); 1 }
 fn wrap(x: &D, y: D): D { log(8); y }
 fn n_of(x: &D): i64 { x.n }
 struct Holds('a) { d: &'a D, n: i64 }
 fn at(x: i64): usize { log(x); 0 }
 fn at_n(x: i64, n: usize): usize { log(x); n }
 fn void_of(x: i64) { log(x); }
-fn ed(ok: bool): i64?i64 { errdefer |e| { x := d(3); log(e.err!); } errdefer log(4); y := d(5); if not ok { return .{ err: 7 }; } 1 }
-fn ed2(ok: bool): i64?i64 { errdefer log(4); defer log(6); x := try (if ok { ed(true) } else { ed(false) }); x }
+fn ed(ok: bool): i64!i64 { errdefer |e| { x := d(3); log(e.err catch @panic("no value")); } errdefer log(4); y := d(5); if not ok { return .{ err: 7 }; } 1 }
+fn ed2(ok: bool): i64!i64 { errdefer log(4); defer log(6); x := try (if ok { ed(true) } else { ed(false) }); x }
 pub fn main() {
     for _ in [d(1), d(2)].into_iter() { log(5); }
     got(1525, "ignored items");
@@ -59,9 +59,9 @@ pub fn main() {
     got(16, "chain");
     { x := some(1)?.n; }
     got(1, "chain 2");
-    { x := see(&some(1)!); log(6); }
+    { x := see(&(some(1) catch @panic("no value"))); log(6); }
     got(16, "temporary");
-    { if see(&d(1))! == 1 { log(6); } }
+    { if (see(&d(1)) catch @panic("no value")) == 1 { log(6); } }
     got(16, "bool condition");
     { if x! := see(&d(1)) { log(6); } }
     got(61, "binding condition");
@@ -69,7 +69,7 @@ pub fn main() {
     got(61, "binding condition else");
     { if .{ err: _ } := works(1) { log(6); } else { log(3); } }
     got(13, "else after the temporaries");
-    mut i := 0; while see(&d(1))! == 1 { i += 1; if i > 2 { break; } log(6); }
+    mut i := 0; while (see(&d(1)) catch @panic("no value")) == 1 { i += 1; if i > 2 { break; } log(6); }
     got(16161, "while");
     i = 0; while x! := see(&d(1)) { i += 1; if i > 2 { break; } log(6); }
     got(61611, "while binding");

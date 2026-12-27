@@ -907,12 +907,12 @@ bb7:
 fn catch_uses_up_its_operand() {
     lowers(
         "
-        fn f(r: String?String): String {
+        fn f(r: String!String): String {
             r catch |e| { keep(e); make() }
         }
         ",
-        r#"fn app::f(r: String?String): String {
-    let %2: String?String;
+        r#"fn app::f(r: String!String): String {
+    let %2: String!String;
     let %3: u8;
     let e: String;
     let %5: void;
@@ -1029,7 +1029,7 @@ fn payloads_as_optionals() {
         fn f(s: Shape, t: &mut Shape): f32 {
             n := s.name;
             c := &mut t.circle;
-            t.circle!
+            t.circle catch 0.0
         }
         ",
         r#"fn app::f(s: Shape, t: &mut Shape): f32 {
@@ -1039,7 +1039,9 @@ fn payloads_as_optionals() {
     let c: ?&mut f32;
     let %7: u32;
     let %8: &mut f32;
-    let %9: u32;
+    let %9: ?f32;
+    let %10: u32;
+    let %11: u8;
 
 bb0:
     %4 = move s;
@@ -1072,14 +1074,31 @@ bb5:
     goto bb6;
 
 bb6:
-    %9 = tag *t;
-    switch copy %9 { 0 => bb8, _ => bb7 };
+    %10 = tag *t;
+    switch copy %10 { 0 => bb7, _ => bb8 };
 
 bb7:
-    trap "no value";
+    %9 = .{ some: copy (*t).circle! };
+    goto bb9;
 
 bb8:
-    %0 = copy (*t).circle!;
+    %9 = .{ none: void };
+    goto bb9;
+
+bb9:
+    %11 = tag %9;
+    switch copy %11 { 1 => bb10, _ => bb11 };
+
+bb10:
+    %0 = copy %9.some!;
+    goto bb12;
+
+bb11:
+    %0 = 0.0f32;
+    goto bb12;
+
+bb12:
+    end %9;
     end c;
     drop n;
     end n;

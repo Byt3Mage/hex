@@ -184,8 +184,8 @@ fn fields_are_assigned_one_by_one() {
             &["`xs` has no value yet (xs[0] = 1)"],
         ),
         (
-            "fn f() { mut o: ?String; o! = make(); }",
-            &["`o` has no value yet (o!)"],
+            "fn f() { mut o: ?String; if s! := &mut o { *s = make(); } }",
+            &["`o` has no value yet (&mut o)"],
         ),
     ]);
 }

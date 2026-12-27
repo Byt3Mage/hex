@@ -52,15 +52,15 @@ comptime {
     need(K.len() == 11, "all of them");
     need(@decl(kinds, at("inner")) == kinds::inner, "a module");
     need(@decl(kinds, at("Point")) == kinds::Point, "a type");
-    need(at("Point").kind.type_decl!! == kinds::Point, "says which type it is");
-    need(not is_some(at("Box").kind.type_decl!), "and none when it takes arguments");
-    need(at("three").kind.constant!! == usize, "a constant");
-    need(not is_some(at("four").kind.constant!), "one that takes arguments");
-    need(at("five").kind.static_decl! == i32, "a static");
-    need(at("Plain").kind.trait_decl!! == type(kinds::Plain), "a trait");
-    need(not is_some(at("Of").kind.trait_decl!), "one that takes arguments");
-    abs := at("abs").kind.func!;
-    need(abs.is_unsafe and (abs.params[0].ty! == i32) and (*abs.params[0].name == *"x"), "a foreign function");
+    need(((at("Point").kind.type_decl catch @panic("no value")) catch @panic("no value")) == kinds::Point, "says which type it is");
+    need(not is_some(at("Box").kind.type_decl catch @panic("no value")), "and none when it takes arguments");
+    need(((at("three").kind.constant catch @panic("no value")) catch @panic("no value")) == usize, "a constant");
+    need(not is_some(at("four").kind.constant catch @panic("no value")), "one that takes arguments");
+    need((at("five").kind.static_decl catch @panic("no value")) == i32, "a static");
+    need(((at("Plain").kind.trait_decl catch @panic("no value")) catch @panic("no value")) == type(kinds::Plain), "a trait");
+    need(not is_some(at("Of").kind.trait_decl catch @panic("no value")), "one that takes arguments");
+    abs := at("abs").kind.func catch @panic("no value");
+    need(abs.is_unsafe and ((abs.params[0].ty catch @panic("no value")) == i32) and (*abs.params[0].name == *"x"), "a foreign function");
 }
 
 fn of_point(p: @decl(kinds, at("Point"))): @decl(kinds, at("Byte")) { p.x as u8 }
@@ -98,7 +98,7 @@ fn call_each<T: type(Reflect)>(x: &T): i32 {
     mut n: i32 = 0;
     comptime for d in @decls(T) {
         comptime match d.kind {
-            .{ func: f } if (not f.generic) and (f.params[0].ty! == &T) => { n += @decl(T, d)(x); }
+            .{ func: f } if (not f.generic) and ((f.params[0].ty catch @panic("no value")) == &T) => { n += @decl(T, d)(x); }
             _ => {}
         }
     }
@@ -137,10 +137,10 @@ const S: &'static [Decl] = @decls(type(Shape(i32)));
 
 comptime {
     need(S.len() == 5, "the items of a trait");
-    need(S[0].kind.constant!! == usize, "a type that is known");
-    need(not is_some(S[1].kind.constant!) and not is_some(S[2].kind.type_decl!), "those that `Self` tells");
-    need(S[3].kind.func!.generic and (S[3].kind.func!.params.len() == 2), "a method");
-    need(@typeinfo(type(Shape(i32))).type_type!.traits[0].decls.len() == 5, "in its description");
+    need(((S[0].kind.constant catch @panic("no value")) catch @panic("no value")) == usize, "a type that is known");
+    need(not is_some(S[1].kind.constant catch @panic("no value")) and not is_some(S[2].kind.type_decl catch @panic("no value")), "those that `Self` tells");
+    need((S[3].kind.func catch @panic("no value")).generic and ((S[3].kind.func catch @panic("no value")).params.len() == 2), "a method");
+    need((@typeinfo(type(Shape(i32))).type_type catch @panic("no value")).traits[0].decls.len() == 5, "in its description");
 }
 
 fn of_traits() {

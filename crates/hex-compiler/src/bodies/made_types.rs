@@ -1,6 +1,6 @@
-//! `?t`, `*own t`, `*t`, `*mut t`, and `[t; n]`, where `t` or `n` is a value that code
-//! computes while it runs at compile time (spec 7.5.9). One whose parts are all known where
-//! it is written is a type like any other, which `types::lower` reads.
+//! `?t`, `t!e`, `*own t`, `*t`, `*mut t`, and `[t; n]`, where `t`, `e`, or `n` is a value
+//! that code computes while it runs at compile time (spec 7.5.9). One whose parts are all
+//! known where it is written is a type like any other, which `types::lower` reads.
 
 use hex_syntax::{
     ast::{ExprId, UnOp},
@@ -38,6 +38,40 @@ impl Checker<'_> {
             _ => return self.not_a_value(expr),
         };
         self.make_type(name, vec![value], span)
+    }
+
+    /// `ok!error` where a value is written.
+    pub fn result_type(&mut self, expr: ExprId, ok: ExprId, error: ExprId) -> Node {
+        let span = self.span(expr);
+        let mut is_known = true;
+        for part in [ok, error] {
+            let is_written = self.lower(|lower| lower.is_type_expr(part));
+            if !is_written && !self.in_comptime {
+                return self.not_a_result(part);
+            }
+            is_known &= is_written && (!self.in_comptime || !self.names_local(part));
+        }
+        if is_known {
+            return self.type_value(expr);
+        }
+        let mut parts = Vec::with_capacity(2);
+        for part in [ok, error] {
+            let value = self.expr(part, Want::Nothing);
+            let ty = self.known(self.body[value].ty, self.span(part));
+            match self.kind(ty) {
+                TyKind::Error(_) => return self.node(Kind::Error, ty, span),
+                TyKind::Type(_) => parts.push(value),
+                _ => return self.not_a_result(part),
+            }
+        }
+        self.make_type("result_of", parts, span)
+    }
+
+    /// `part` is beside the `!` of a result type, and no type.
+    fn not_a_result(&mut self, part: ExprId) -> Node {
+        let span = self.span(part);
+        let name = self.source(span);
+        self.fail(span, BodyErrorKind::NotAResult { name })
     }
 
     /// `[elem; len]` where a value is written.

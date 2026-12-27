@@ -1,4 +1,4 @@
-// `?T` is `Option(T)`, and `T?E` is `Result(T, E)`.
+// `?T` is `Option(T)`, and `T!E` is `Result(T, E)`.
 
 pub union(u8) Option(T: type) { none, some: T }
 

@@ -16,6 +16,7 @@
 //! - `library`: the packages that come with the compiler, `core` first.
 //! - `diagnostics`: the one type every stage reports errors through.
 
+mod attributes;
 mod blocks;
 pub mod bodies;
 pub mod c;

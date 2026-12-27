@@ -65,7 +65,7 @@ use hex_syntax::{
     span::Span,
 };
 
-pub(crate) use comptime::{blocks, branch_of, computed, taken, within};
+pub(crate) use comptime::{attributes, blocks, branch_of, computed, taken, within};
 pub use errors::{BodyErrorKind, BodyWarningKind};
 
 use self::{

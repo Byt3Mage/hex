@@ -219,19 +219,22 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// result_expr = prefix_expr [ '?' prefix_expr ] .
+    /// result_expr = prefix_expr [ '!' prefix_expr ] .
     /// ```
-    /// A `?` with no type after it is the postfix operator Hexlang does not
-    /// have: reported, and the expression kept as it is.
+    /// There is no `?` here: it is reported, and read as the `!` of a result
+    /// when a type follows.
     pub(super) fn result_expr(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
         let mut ok = self.prefix_expr(r);
         let mut results = 0;
-        while self.at(tt![?]) {
+        while self.at(tt![!]) || self.at(tt![?]) {
+            let is_question = self.at(tt![?]);
             let mark = self.advance().span;
-            if !self.can_start_expr(r) {
+            if is_question {
                 self.error(ParseErrorKind::PostfixQuestion, mark);
-                break;
+            }
+            if !self.can_start_expr(r) {
+                return self.new_expr(ExprKind::Error, self.span_from(start));
             }
             let error = self.prefix_expr(r);
             results += 1;

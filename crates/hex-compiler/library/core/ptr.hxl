@@ -84,7 +84,7 @@
 // Blocks of their own, as `*own T` has them.
 
 /// `x` in a block of its own, or `x` again when there is no memory
-pub fn try_alloc<T>(x: T): *own T?T {
+pub fn try_alloc<T>(x: T): *own T!T {
     match package::alloc::room<T>() {
         // SAFETY: the place is new and has the layout of `T`, and nothing else has it.
         place! => unsafe {
