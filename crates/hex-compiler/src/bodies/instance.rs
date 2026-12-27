@@ -361,9 +361,15 @@ impl Checker<'_> {
             (Deciding::Again, _) => self.expr(varying.expr, want),
             // It depends on more of them, now that some are known.
             _ if !on.is_empty() => self.vary(varying.expr, deciding, on, want.ty(), span),
-            (_, ExprKind::Unary { operand, .. }) => self.taken(operand, deciding, want, span),
-            // An `else if`, which is `comptime` as the first one is.
-            _ => self.taken(varying.expr, deciding, want, span),
+            (_, kind) => {
+                // An `else if` is `comptime` as the first one is.
+                let own = match kind {
+                    ExprKind::Unary { operand, .. } => operand,
+                    _ => varying.expr,
+                };
+                self.skip_decided(own);
+                self.taken(own, deciding, want, span)
+            }
         };
         if varying.is_unused {
             node = self.unused(node);

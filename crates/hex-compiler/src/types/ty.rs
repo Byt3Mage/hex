@@ -97,6 +97,16 @@ pub enum Arg {
     Origin(Origin),
 }
 
+impl Arg {
+    /// The type that it is, if it is one.
+    pub fn as_ty(self) -> Option<TyId> {
+        match self {
+            Arg::Ty(ty) => Some(ty),
+            _ => None,
+        }
+    }
+}
+
 /// A set of places a type may borrow from, sorted. `'static` is in it only
 /// alone, since every origin holds it (spec 10.10.1).
 pub type Origin = List<OriginPart>;

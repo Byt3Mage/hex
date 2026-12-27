@@ -183,7 +183,7 @@ impl Collector<'_> {
                 None if entry.is_dir && !has_file(&entries, &entry.name) => &entry.name,
                 _ => continue,
             };
-            if !is_module_name(stem) {
+            if !is_name(stem) {
                 let name = stem.to_string();
                 self.error(file, Span::default(), ResolveErrorKind::BadModuleName { name });
                 continue;
@@ -312,9 +312,18 @@ impl Collector<'_> {
             self.member_defs.entry(place.parent).or_default().push(def);
         }
         let Some(name) = self.db.def(def).name else { return };
+        if matches!(ast[id].kind, ItemKind::Comptime(_)) {
+            return;
+        }
         if !self.is_builtin(ast, id) {
             self.bind(place.scope, def);
-        } else if self.db.builtins.insert(name.name, def).is_some() {
+            return;
+        }
+        let name = Ident {
+            name: self.builtin_name(ast, &ast[id]).unwrap_or(name.name),
+            ..name
+        };
+        if self.db.builtins.insert(name.name, def).is_some() {
             let name_text = self.text(name.name);
             self.error(place.file, name.span, ResolveErrorKind::Duplicate { name: name_text });
         }
@@ -322,6 +331,16 @@ impl Collector<'_> {
 
     fn is_builtin(&self, ast: &Ast, id: ItemId) -> bool {
         (self.package == Db::CORE) && self.has_attr(ast, &ast[id], "builtin")
+    }
+
+    /// The name that the attribute of the builtin `item` gives it, where that is not its own.
+    fn builtin_name(&self, ast: &Ast, item: &Item) -> Option<Symbol> {
+        let mut attrs = ast.list(item.attrs).iter();
+        let attr = attrs.find(|attr| self.db.text(attr.name.name) == "builtin")?;
+        match ast.list(attr.args) {
+            &[AttrArg::Lit { lit: Lit::Str(name), .. }] => Some(name),
+            _ => None,
+        }
     }
 
     fn has_attr(&self, ast: &Ast, item: &Item, name: &str) -> bool {
@@ -363,6 +382,11 @@ impl Collector<'_> {
             ItemKind::Static(decl) => (DefKind::Static, Some(decl.name)),
             ItemKind::ForeignType(name) => (DefKind::ForeignType, Some(*name)),
             ItemKind::Foreign(_) => (DefKind::Foreign, None),
+            // No path names it, since its name is a keyword.
+            ItemKind::Comptime(own) => {
+                let name = self.db.interner.intern("comptime");
+                (DefKind::Const, Some(Ident { name, span: own.keyword }))
+            }
             ItemKind::Use(_) | ItemKind::Mod(_) => {
                 let what = if matches!(item.kind, ItemKind::Use(_)) { "use" } else { "mod" };
                 self.error(place.file, item.span, ResolveErrorKind::ModuleLevelOnly { what });
@@ -420,6 +444,7 @@ impl Collector<'_> {
                     self.exprs(ast, inside, field.ty.as_slice());
                     self.exprs(ast, inside, field.value.as_slice());
                 }
+                self.exprs(ast, inside, ast.list(decl.blocks));
             }
             ItemKind::Trait(decl) => {
                 self.generics(ast, inside, decl.params);
@@ -451,6 +476,7 @@ impl Collector<'_> {
                 self.expr(ast, inside, decl.ty);
                 self.exprs(ast, inside, decl.value.as_slice());
             }
+            ItemKind::Comptime(own) => self.expr(ast, inside, own.block),
             ItemKind::Use(_) | ItemKind::Mod(_) | ItemKind::ForeignType(_) | ItemKind::Foreign(_) => {}
         }
         Some(def)
@@ -557,7 +583,7 @@ fn has_file(entries: &[DirEntry], stem: &str) -> bool {
 }
 
 /// Whether `text` is an identifier that is not a keyword (spec 4.1.4).
-fn is_module_name(text: &str) -> bool {
+pub(crate) fn is_name(text: &str) -> bool {
     let starts = text.starts_with(|c: char| c.is_ascii_alphabetic() || (c == '_'));
     let goes_on = text.chars().all(|c| c.is_ascii_alphanumeric() || (c == '_'));
     starts && goes_on && (text != "_") && token::keyword(text).is_none()

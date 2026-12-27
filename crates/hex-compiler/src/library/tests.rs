@@ -35,7 +35,25 @@ fn copies_and_descriptions() {
     is_right(include_str!("cases/reflect.hxl"));
 }
 
-// rule: 5.8.3, 7.4.6, 8.3.3, 8.4.1
+// rule: 5.6.6, 7.8.9, 7.8.10, 7.8.11, 7.8.12, 7.8.13
+#[test]
+fn items_that_are_listed() {
+    is_right(include_str!("cases/decls.hxl"));
+}
+
+// rule: 5.5.3, 7.5.9, 7.8.14
+#[test]
+fn types_that_code_makes() {
+    is_right(include_str!("cases/types.hxl"));
+}
+
+// rule: 7.5.8
+#[test]
+fn comptime_blocks() {
+    is_right(include_str!("cases/blocks.hxl"));
+}
+
+// rule: 5.8.3, 7.4.4, 8.3.3, 8.4.1
 #[test]
 fn objects_and_packed_structs() {
     is_right(include_str!("cases/parts.hxl"));

@@ -74,6 +74,7 @@ impl Db {
                 };
                 format!("{text:?}")
             }
+            TyKind::Module => self.canonical_path(self.module_at(data.into())),
             TyKind::Float { bits } => {
                 let bytes = u64::from(bits / 8) as usize;
                 match Float::of(block.number(0, bytes).unwrap_or(0), bytes as u64) {

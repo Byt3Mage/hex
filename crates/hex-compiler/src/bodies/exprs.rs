@@ -81,15 +81,15 @@ impl Checker<'_> {
                 ExprKind::Suffixed { lit, ty } => self.literal(lit, Some(ty), true, span),
                 _ => self.failed_earlier(expr),
             },
-            ExprKind::Name(_) | ExprKind::Path { .. } | ExprKind::SelfType => match self.path(expr) {
-                Item::Value(node) => node,
-                Item::Fn(callee) => self.fn_value(callee, None, span),
-            },
-            ExprKind::Instantiate { base, inferred } => match self.path(base) {
-                Item::Fn(callee) => self.fn_value(callee, Some(ast.list(inferred)), span),
-                Item::Value(node) if self.is_error(self.body[node].ty) => node,
-                Item::Value(_) => self.not_a_value(expr),
-            },
+            ExprKind::Name(_) | ExprKind::Path { .. } | ExprKind::SelfType => {
+                let item = self.path(expr);
+                self.item_value(item, span)
+            }
+            ExprKind::Instantiate { base, inferred } => self.once_known(expr, want, |this| match this.item(base) {
+                Item::Fn(callee) => this.fn_value(callee, Some(ast.list(inferred)), span),
+                Item::Value(node) if this.is_error(this.body[node].ty) || !this.depends.is_empty() => node,
+                Item::Value(_) | Item::Open(_) => this.not_a_value(expr),
+            }),
             ExprKind::Field { base, name } => {
                 let base = self.expr(base, Want::Nothing);
                 let (name, at) = match name {
@@ -132,11 +132,8 @@ impl Checker<'_> {
                 UnOp::Neg | UnOp::BitNot | UnOp::Not => self.unary(op, operand, want, span),
                 UnOp::Try => self.try_value(operand, span),
                 UnOp::Comptime => self.comptime(expr, operand, want, span),
-                UnOp::Deref if self.in_comptime && self.lower(|lower| lower.is_type_expr(operand)) => {
-                    self.type_value(expr)
-                }
-                UnOp::Deref => self.deref(operand, span),
-                UnOp::RawMut | UnOp::RawOwn | UnOp::Optional => self.type_value(expr),
+                UnOp::Deref if !self.in_comptime => self.deref(operand, span),
+                UnOp::Deref | UnOp::RawMut | UnOp::RawOwn | UnOp::Optional => self.derived_type(expr, op, operand),
             },
             ExprKind::Ref { mutable, operand, .. } => {
                 // `&` of a value is a value, however many there are.
@@ -274,16 +271,12 @@ impl Checker<'_> {
                 self.closure(expr, moves, ast.list(params), ret, want, span)
             }
             ExprKind::Error => self.failed_earlier(expr),
-            ExprKind::ArrayType { elem, len } if !self.lower(|lower| lower.is_type_expr(elem)) => {
-                let (elem, len) = (self.source(self.span(elem)), self.source(self.span(len)));
-                self.fail(span, BodyErrorKind::ArrayTypeValue { elem, len })
-            }
+            ExprKind::ArrayType { elem, len } => self.array_type(expr, elem, len),
             ExprKind::Spread(_) | ExprKind::Origin(_) => self.not_a_value(expr),
             ExprKind::Result { .. }
             | ExprKind::FnType { .. }
             | ExprKind::StructType { .. }
             | ExprKind::UnionType { .. }
-            | ExprKind::ArrayType { .. }
             | ExprKind::TypeType { .. } => self.type_value(expr),
         }
     }
@@ -344,8 +337,13 @@ impl Checker<'_> {
 
     /// `*operand` (spec 9.7.10).
     fn deref(&mut self, operand: ExprId, span: Span) -> Node {
-        let at = self.span(operand);
         let operand = self.expr(operand, Want::Nothing);
+        self.deref_value(operand, span)
+    }
+
+    /// `*operand`
+    pub fn deref_value(&mut self, operand: Node, span: Span) -> Node {
+        let at = self.body[operand].span;
         let ty = self.known(self.body[operand].ty, at);
         let place = match self.kind(ty) {
             TyKind::Error(_) => return self.node(Kind::Error, ty, span),

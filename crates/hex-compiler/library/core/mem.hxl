@@ -94,9 +94,21 @@ pub fn discard<T>(x: T) {}
 
 // Descriptions.
 #[builtin] fn typeinfo(comptime T: type(Reflect)): TypeInfo;
-#[builtin] fn reify();
 #[builtin] fn decls();
 #[builtin] fn decl();
+
+// Types that code makes while it runs at compile time. The name of a builtin that is a
+// keyword is a text.
+#[builtin] #[intrinsic(int_type)] fn int(signed: bool, bits: u32): type(Int);
+#[builtin("struct")] #[intrinsic(struct_type)] fn struct_type(fields: &[Field]): type(Sized);
+#[builtin("union")] #[intrinsic(union_type)] fn union_type(fields: &[Field]): type(Sized);
+#[builtin] #[intrinsic(tuple_type)] fn tuple(types: &[type]): type(Sized);
+// `?t`, `*own t`, `*t`, `*mut t`, and `[t; n]`, for a `t` that is computed. `T` is `type`.
+#[intrinsic(optional_of)] fn optional_of<T>(t: T): type;
+#[intrinsic(own_of)] fn own_of<T>(t: T): type;
+#[intrinsic(raw_of)] fn raw_of<T>(t: T): type;
+#[intrinsic(raw_mut_of)] fn raw_mut_of<T>(t: T): type;
+#[intrinsic(array_of)] fn array_of<T>(t: T, n: usize): type;
 
 // The compiler, and the processor.
 /// # Traps

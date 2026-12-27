@@ -142,6 +142,10 @@ pub enum ParseErrorKind {
     MixedFields,
     #[error("union fields must be named")]
     UnnamedUnionField,
+    #[error("only a named type has a `comptime` block; the function that gives this type can check the same")]
+    BlockInAnonymous,
+    #[error("a `comptime` block declares nothing, so it has no attributes and no `pub`")]
+    BlockMarks,
     #[error("a field needs a name, and `_` is not one")]
     UnderscoreField,
     #[error("{what} carry no user attributes")]

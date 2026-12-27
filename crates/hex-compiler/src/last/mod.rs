@@ -10,6 +10,7 @@
 //! - Every place holds a value when it is used (`values`).
 //! - Every value is of the type that is asked for (`mir::verify`), and so is what a call
 //!   gives to the function that it runs.
+//! - The `comptime` blocks of every type that a value has were run.
 //! - Only a `Copy` value is copied, everything meets its bounds, what every thread can
 //!   reach is `Sync`, and a value is taken for one of another type only when the two have
 //!   one size (`bounds`).
@@ -94,6 +95,12 @@ fn alone(db: &mut Db, instance: &Instance) -> Vec<Found> {
     // The others read the parts of the types, which are what they should be.
     if found.is_empty() {
         calls(db, instance, &mut found);
+        for &ty in &instance.tables.tys {
+            if db.waits_for_blocks(ty) {
+                let what = format!("no `comptime` block of `{}` was run", db.show(ty));
+                found.push(Found { span: None, what });
+            }
+        }
         found.extend(values::check(db, instance));
         let mut asked = std::mem::take(&mut db.asked);
         found.extend(bounds::check(db, instance, &mut asked));

@@ -83,9 +83,28 @@ impl Db {
                 let of = FnRef { def, args: List::EMPTY };
                 reached.add(self, Code::Fn(of), None, None, &mut waiting);
             }
+            // The blocks of a type without parameters run whether or not it is used.
+            if self.has_blocks(def) && self.member_args(def).is_empty() {
+                let ty = self.types.intern(TyKind::Named { def, args: List::EMPTY });
+                // One without a layout has an error, which is reported.
+                let _ = self.layout(ty);
+            }
         }
-        while let Some(index) = waiting.pop_front() {
+        loop {
+            let Some(index) = waiting.pop_front() else {
+                // No code tells where these are used.
+                for ty in self.all_waiting() {
+                    for code in self.blocks_for(ty, None) {
+                        reached.add(self, code, None, None, &mut waiting);
+                    }
+                }
+                if waiting.is_empty() {
+                    break;
+                }
+                continue;
+            };
             let Step { code, start, .. } = reached.steps[index];
+            self.compute_reached(code, start);
             let Some(instance) = self.instance(code) else {
                 // The value of a constant may be known without any.
                 let of = self.def_of(code).map(|def| self.def(def).kind);
@@ -98,7 +117,9 @@ impl Db {
             let around = self.used(code);
             let is_plain = self.def_of(code).is_some() && start.is_none();
             self.check_instance(&instance);
-            for (next, span) in uses(self, &instance) {
+            let mut used = uses(self, &instance);
+            used.extend(self.blocks_in(&instance, around));
+            for (next, span) in used {
                 let place = match self.def_of(code) {
                     Some(def) => Some((self.def(def).file, span)),
                     None => around,
@@ -111,6 +132,103 @@ impl Db {
             }
         }
         self.reached = reached;
+    }
+
+    /// Computes `code` if it is a value, so that what is wrong with it is told of also when
+    /// only a build needs it. `start` is where the way to it left code without parameters.
+    fn compute_reached(&mut self, code: Code, start: Option<Place>) {
+        let is_value = match code {
+            Code::Computed { .. } => true,
+            Code::Fn(of) => self.def(of.def).kind == DefKind::Const,
+            _ => false,
+        };
+        let before = self.late_count();
+        if !is_value || self.value_of(code).is_some() || !self.late_error_since(before) {
+            return;
+        }
+        // What is computed in a body is for the function that has the body.
+        let of = match code {
+            Code::Computed { of, .. } => Code::Fn(of),
+            _ => code,
+        };
+        if self.function_of(of).is_none_or(|of| of.args.is_empty()) {
+            return;
+        }
+        let used = self.used(of);
+        let Some((file, span)) = start.or(used) else { return };
+        let how = if used == Some((file, span)) { "which is used here" } else { "which this leads to" };
+        let block = self.function_of(of).and_then(|of| self.block_for(of));
+        let whose = match block {
+            Some(ty) => format!("`{}`", self.show(ty)),
+            None => self.show_code(of),
+        };
+        let what = format!("this is for {whose}, {how}");
+        self.note(file, span, what);
+    }
+
+    /// The blocks of the types that `instance` needs a layout of, but for those that are
+    /// known already. `around` is where it is used.
+    fn blocks_in(&mut self, instance: &Instance, around: Option<Place>) -> Vec<(Code, Span)> {
+        let (body, tables) = (instance.body(), &instance.tables);
+        let mut tys = self.sized_in(instance);
+        for &(ty, _) in &tys {
+            // One of no fixed size has no blocks, and any other error is reported.
+            let _ = self.layout(ty);
+        }
+        if !self.any_waits() {
+            return Vec::new();
+        }
+        tys.extend(body.locals.iter().map(|local| (tables[local.ty], local.span)));
+        let own = self.def_of(instance.code);
+        // What is only gone through on the way to a place has no span of its own.
+        let whole = own.map_or(Span::default(), |def| self.def_span(def));
+        tys.extend(tables.tys.iter().map(|&ty| (ty, whole)));
+        let file = own.map(|def| self.def(def).file);
+        let mut found = Vec::new();
+        for (ty, span) in tys {
+            for ty in self.waiting_in(ty) {
+                let place = file.map(|file| (file, span)).or(around);
+                found.extend(self.blocks_for(ty, place).into_iter().map(|code| (code, span)));
+            }
+        }
+        found
+    }
+
+    /// The types that `instance` needs the size of without a value of them.
+    fn sized_in(&mut self, instance: &Instance) -> Vec<(TyId, Span)> {
+        let (body, tables) = (instance.body(), &instance.tables);
+        let mut found = Vec::new();
+        for (&stmt, &span) in body.stmts.iter().zip(&body.spans) {
+            match stmt {
+                Stmt::Call { callee, .. } => match instance.target(callee) {
+                    // These ask nothing of the type.
+                    Target::Intrinsic(Intrinsic::TypeName | Intrinsic::TypeId | Intrinsic::Slice, _) => {}
+                    Target::Intrinsic(_, of) => {
+                        let args = self.types.list(of.args).iter();
+                        found.extend(args.filter_map(|arg| arg.as_ty()).map(|ty| (ty, span)));
+                    }
+                    _ => {}
+                },
+                // It is in the vtable.
+                Stmt::Set { value: Value::Convert(Convert::Object, a), .. } => {
+                    found.push((pointee(self, operand_ty(body, tables, a)), span));
+                }
+                // The heap is told how much is given back.
+                Stmt::Drop(parts) => {
+                    for &part in &body[parts] {
+                        let Part::Block(place) = part else { continue };
+                        let ty = pointee(self, tables[body[place].ty]);
+                        let ty = match self.types.kind(ty) {
+                            TyKind::Slice(elem) => elem,
+                            _ => ty,
+                        };
+                        found.push((ty, span));
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
     }
 }
 
@@ -254,11 +372,11 @@ impl Reached {
         if count < LONGEST {
             return false;
         }
-        let Some(def) = db.def_of(code) else { return false };
+        let Some(def) = declared_in(db, code) else { return false };
         let mut same = 0;
         let mut next = Some(index);
         while let Some(index) = next {
-            same += usize::from(db.def_of(self.steps[index].code) == Some(def));
+            same += usize::from(declared_in(db, self.steps[index].code) == Some(def));
             next = self.steps[index].from;
         }
         same > LONGEST
@@ -269,15 +387,10 @@ impl Reached {
         let args = match code {
             Code::Fn(of) | Code::Computed { of, .. } | Code::Glue(Glue::Method(of)) => of.args,
             Code::Closure { args, .. } => args,
-            Code::Glue(
-                Glue::Drop(ty)
-                | Glue::Compare { ty, .. }
-                | Glue::Call { ty, .. }
-                | Glue::Function(ty)
-                | Glue::Tag(ty)
-                | Glue::TagName(ty)
-                | Glue::Destruct(ty),
-            ) => return self.depth_of(db, ty),
+            Code::Glue(glue) => match glue.ty() {
+                Some(ty) => return self.depth_of(db, ty),
+                None => List::EMPTY,
+            },
         };
         let args = db.types.list(args).iter();
         args.map(|&arg| if let Arg::Ty(ty) = arg { self.depth_of(db, ty) } else { 0 })
@@ -299,6 +412,19 @@ impl Reached {
         let depth = deepest.map_or(0, |deepest| deepest + 1);
         self.depths.insert(ty, depth);
         depth
+    }
+}
+
+/// The declaration that `code` is an instance of: that of its type for what the compiler
+/// writes for one.
+fn declared_in(db: &Db, code: Code) -> Option<DefId> {
+    match code {
+        Code::Glue(Glue::Method(of)) => Some(of.def),
+        Code::Glue(glue) => match db.types.kind(glue.ty()?) {
+            TyKind::Named { def, .. } => Some(def),
+            _ => None,
+        },
+        _ => db.def_of(code),
     }
 }
 
@@ -380,12 +506,16 @@ pub(crate) fn uses(db: &mut Db, instance: &Instance) -> Vec<(Code, Span)> {
     found
 }
 
-/// What the vtable has when a `from` becomes a `to`, a pointer to an `any(...)`.
-fn methods(db: &mut Db, from: TyId, to: TyId) -> Vec<Code> {
-    let pointee = |db: &Db, ty: TyId| match db.types.kind(ty) {
+/// The type that a pointer of the type `ty` points at, or `ty`.
+fn pointee(db: &Db, ty: TyId) -> TyId {
+    match db.types.kind(ty) {
         TyKind::Ref { to, .. } | TyKind::Raw { to, .. } | TyKind::Own(to) => to,
         _ => ty,
-    };
+    }
+}
+
+/// What the vtable has when a `from` becomes a `to`, a pointer to an `any(...)`.
+fn methods(db: &mut Db, from: TyId, to: TyId) -> Vec<Code> {
     let (from, to) = (pointee(db, from), pointee(db, to));
     let mut found = Vec::new();
     if db.drops(from) {

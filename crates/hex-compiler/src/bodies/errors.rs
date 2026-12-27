@@ -226,6 +226,16 @@ pub enum BodyErrorKind {
     FieldOwner { name: String, owner: String, ty: String },
     #[error("this `Field` was changed after it was taken from a description of `{owner}`")]
     FieldChanged { owner: String },
+    #[error(
+        "`@decls` lists what a module, a declared type, or a `type(...)` of one trait declares, and this is {what}"
+    )]
+    NoDecls { what: String },
+    #[error("the `Decl` `{name}` was not listed from `{of}`")]
+    DeclOwner { name: String, of: String },
+    #[error("this `Decl` was changed after it was listed from `{of}`")]
+    DeclChanged { of: String },
+    #[error("`{name}` takes arguments, so it is no value without them")]
+    NeedsArgs { name: String },
     #[error("this `Field` gives `{name}` the type `{given}`, and that field is a `{ty}`")]
     FieldType { name: String, given: String, ty: String },
     #[error(

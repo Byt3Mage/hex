@@ -176,6 +176,9 @@ pub(crate) fn layout(db: &mut Db, ty: TyId) -> Result<Rc<Layout>, NoLayout> {
     if (found != Err(NoLayout::Failed)) || db.layouts.running.is_empty() {
         db.layouts.done.insert(ty, found.clone());
     }
+    if found.is_ok() {
+        db.needs_blocks(ty);
+    }
     found
 }
 
@@ -311,15 +314,12 @@ fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
             let chosen = db.member_subst(of.def, of.args).ty(db, None, chosen);
             Layout::clone(&*layout(db, chosen)?)
         }
-        // At compile time a type is a number, and at run time there is none.
-        TyKind::Type(_) => Layout::scalar(8),
+        // At compile time a type or a module is a number, and at run time there is none.
+        TyKind::Type(_) | TyKind::Module => Layout::scalar(8),
         TyKind::Str | TyKind::Slice(_) | TyKind::Any { .. } => return Err(NoLayout::Unsized(ty)),
-        TyKind::Param(_)
-        | TyKind::Assoc { .. }
-        | TyKind::Call { .. }
-        | TyKind::Var { .. }
-        | TyKind::Module
-        | TyKind::Carried(_) => return Err(NoLayout::Open(ty)),
+        TyKind::Param(_) | TyKind::Assoc { .. } | TyKind::Call { .. } | TyKind::Var { .. } | TyKind::Carried(_) => {
+            return Err(NoLayout::Open(ty));
+        }
         TyKind::Error(_) => return Err(NoLayout::Failed),
     })
 }

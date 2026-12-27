@@ -557,6 +557,7 @@ impl Printer<'_> {
             ItemKind::Mod(decl) => format!("mod {}", self.name(decl.name)),
             ItemKind::ForeignType(name) => format!("extern struct {}", self.name(*name)),
             ItemKind::Foreign(_) => "extern".to_string(),
+            ItemKind::Comptime(own) => format!("comptime {}", self.expr(own.block)),
         }
     }
 }
@@ -818,6 +819,21 @@ fn spreads_in_arguments_and_positional_fields() {
         expr_errors("...t"),
         [ParseErrorKind::Expected { expected: "expression", found: tt![...] }]
     );
+}
+
+// rule: 7.8.13
+#[test]
+fn a_decl_takes_arguments_as_a_path_does() {
+    for (written, as_path) in [
+        ("@decl(m, d)<i32>(x)", "f<i32>(x)"),
+        ("@decl(m, d)<i32>", "f<i32>"),
+        ("@decl(m, d)(x)", "f(x)"),
+        ("@decl(m, d) < x", "f < x"),
+    ] {
+        assert_eq!(expr(written).replace(&expr("@decl(m, d)"), "f"), expr(as_path));
+    }
+    // Any other gives a value, which takes none.
+    assert!(!expr_errors("@same(a, b)<i32>(x)").is_empty());
 }
 
 #[test]
@@ -1149,6 +1165,64 @@ fn structs_and_unions() {
     assert_eq!(errors("struct S { a: int, int }"), vec![ParseErrorKind::MixedFields]);
     assert!(errors("union U { int }").is_empty());
     assert_eq!(errors("union U { *T }"), vec![ParseErrorKind::UnnamedUnionField]);
+}
+
+// rule: 7.5.8
+#[test]
+fn comptime_blocks_on_their_own() {
+    let parsed = parse_ok(
+        "comptime { f(); }
+         struct Ring(N: usize) { comptime { a }, items: [u8; N], comptime { b } comptime { c }, last: u8 }
+         union(u8) Key { up, comptime { a } down, _ }
+         struct P { int, comptime { a } int }
+         mod m { comptime {} }",
+    );
+    let p = parsed.printer();
+    let ItemKind::Comptime(own) = &parsed.item(0).kind else { panic!() };
+    assert_eq!(p.expr(own.block), "{(call f);}");
+    let body = |index: usize| {
+        let (ItemKind::Struct(decl) | ItemKind::Union(decl)) = &parsed.item(index).kind else { panic!() };
+        let blocks = parsed.out.ast.list(decl.blocks).iter().map(|&block| p.expr(block));
+        let fields = p.fields(parsed.out.ast.list(decl.fields));
+        (fields, blocks.collect::<Vec<_>>().join(" "), decl.open)
+    };
+    assert_eq!(
+        body(1),
+        ("items: [u8; N], last: u8".to_string(), "{a} {b} {c}".to_string(), false)
+    );
+    assert_eq!(body(2), ("up, down".to_string(), "{a}".to_string(), true));
+    assert_eq!(body(3), ("int, int".to_string(), "{a}".to_string(), false));
+
+    let expected = |expected, found| vec![ParseErrorKind::Expected { expected, found }];
+    assert_eq!(errors("pub comptime {}"), [ParseErrorKind::BlockMarks]);
+    assert_eq!(
+        errors("#[inline(always)] comptime {} fn f() {}"),
+        [ParseErrorKind::BlockMarks]
+    );
+    assert_eq!(
+        errors("/// Nothing.\ncomptime {}"),
+        [ParseErrorKind::MisplacedDocComment]
+    );
+    assert_eq!(
+        errors("struct S { /// Nothing.\n comptime {}, a: u8 }"),
+        [ParseErrorKind::MisplacedDocComment]
+    );
+    assert_eq!(
+        errors("fn f(x: struct { a: u8, comptime {} }) {}"),
+        [ParseErrorKind::BlockInAnonymous]
+    );
+    assert_eq!(
+        errors("trait T { comptime {} }"),
+        expected("`fn` or `const`", tt![comptime])
+    );
+    assert_eq!(
+        errors("impl T { comptime {} }"),
+        expected("`fn` or `const`", tt![comptime])
+    );
+    assert_eq!(
+        errors("extern \"C\" { comptime {} }"),
+        expected("`fn` or `static`", tt![comptime])
+    );
 }
 
 #[test]

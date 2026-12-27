@@ -16,6 +16,7 @@ use super::{
     tree::{FnRef, Kind, Node, Stands},
 };
 use crate::{
+    db::Db,
     diagnostics::Reported,
     resolve::{DefId, DefKind, LocalId, Res},
     types::{
@@ -42,6 +43,9 @@ pub enum Item {
     /// A function, whose own `<...>` parameters are not given yet.
     Fn(Callee),
     Value(Node),
+    /// A type or a constant whose arguments are not given yet, which only a `Decl` names
+    /// here.
+    Open(DefId),
 }
 
 /// A function named somewhere, with what its name tells of its arguments.
@@ -209,10 +213,6 @@ impl Checker<'_> {
                 _ => Item::Value(self.failed_earlier(expr)),
             };
         };
-        let kind = match res {
-            Res::Def(def) => self.db.def(def).kind,
-            _ => DefKind::Module,
-        };
         let node = match res {
             Res::Local(local) => match self.stands_for(local) {
                 Stands::Value(value) => self.constant_use(value, span),
@@ -237,38 +237,56 @@ impl Checker<'_> {
                 }
             }
             Res::SelfType(_) | Res::Builtin(_) => self.type_value(expr),
-            Res::Def(def) if kind == DefKind::Fn => {
-                return Item::Fn(Callee {
+            Res::Def(def) => match self.def_item(def, span) {
+                Some(item) => return item,
+                None => self.type_value(expr),
+            },
+        };
+        Item::Value(node)
+    }
+
+    /// What a path that names `def` gives, which is written at `span`. `None` for what is
+    /// no function and no value.
+    pub fn def_item(&mut self, def: DefId, span: Span) -> Option<Item> {
+        let kind = self.db.def(def).kind;
+        let node = match kind {
+            DefKind::Fn => {
+                return Some(Item::Fn(Callee {
                     def,
                     outer: List::EMPTY,
                     self_ty: None,
                     written: None,
-                });
+                }));
             }
-            Res::Def(def) => match kind {
-                DefKind::Static if self.db.has_attr(def, "thread_local") => {
-                    let name = self.source(span);
-                    self.fail(span, BodyErrorKind::ThreadLocal { name })
+            DefKind::Static if self.db.has_attr(def, "thread_local") => {
+                let name = self.source(span);
+                self.fail(span, BodyErrorKind::ThreadLocal { name })
+            }
+            DefKind::Static => {
+                let ty = match self.db.const_item(def).kind {
+                    ConstKind::Value { ty, .. } => self.db.types.erase(ty),
+                    ConstKind::Failed(reported) => self.db.types.error(reported),
+                    _ => return None,
+                };
+                let node = self.node(Kind::Static(def), ty, span);
+                if self.is_foreign(def) && !self.in_unsafe {
+                    self.after.unsafe_places.push((node, Unsafe::ForeignStatic));
                 }
-                DefKind::Static => {
-                    let ty = match self.db.const_item(def).kind {
-                        ConstKind::Value { ty, .. } => self.db.types.erase(ty),
-                        ConstKind::Failed(reported) => self.db.types.error(reported),
-                        _ => return Item::Value(self.type_value(expr)),
-                    };
-                    let node = self.node(Kind::Static(def), ty, span);
-                    if self.is_foreign(def) && !self.in_unsafe {
-                        self.after.unsafe_places.push((node, Unsafe::ForeignStatic));
-                    }
-                    node
-                }
-                DefKind::Const if self.db.param_shapes(def).is_empty() => {
-                    self.constant_use(FnRef { def, args: List::EMPTY }, span)
-                }
-                _ => self.type_value(expr),
-            },
+                node
+            }
+            DefKind::Module if self.in_comptime => self.module_value(def, span),
+            DefKind::Const if self.db.param_shapes(def).is_empty() => {
+                self.constant_use(FnRef { def, args: List::EMPTY }, span)
+            }
+            _ => return None,
         };
-        Item::Value(node)
+        Some(Item::Value(node))
+    }
+
+    /// The module `def` as a value, which is the number of its definition.
+    fn module_value(&mut self, def: DefId, span: Span) -> Node {
+        let ty = self.intern(TyKind::Module);
+        self.node(Kind::Int(def.index() as i128), ty, span)
     }
 
     /// Whether the part that is checked on its own does not declare `name`.
@@ -427,6 +445,11 @@ impl Checker<'_> {
             let self_ty = self.fresh();
             return self.trait_item_path(def, args, self_ty, name, span);
         }
+        let is_module = |db: &Db, res: &Res| matches!(res, &Res::Def(def) if db.def(def).kind == DefKind::Module);
+        if self.res.names.get(&base).is_some_and(|res| is_module(self.db, res)) {
+            // What it does not have, or does not show, is reported.
+            return Item::Value(self.failed_earlier(whole));
+        }
         if !self.lower(|lower| lower.is_type_expr(base)) {
             // What parsing or name resolution did not find is reported.
             let failed = match self.res.names.contains_key(&base) || self.res.diagnostics.is_empty() {
@@ -498,6 +521,11 @@ impl Checker<'_> {
             };
             return Item::Value(self.fail(span, kind));
         };
+        self.trait_member(def, args, self_ty, member, span)
+    }
+
+    /// The function or constant `member` of a trait, for `self_ty`.
+    pub fn trait_member(&mut self, def: DefId, args: List<Arg>, self_ty: TyId, member: DefId, span: Span) -> Item {
         let callee = self.callee_of(Found::Trait { def, args, member }, self_ty);
         if self.db.def(member).kind == DefKind::Fn {
             return Item::Fn(callee);
@@ -510,7 +538,7 @@ impl Checker<'_> {
 
     /// The impl that the constant `member` is in, with the arguments `args`, has what it
     /// asks for.
-    fn require_impl(&mut self, member: DefId, args: List<Arg>, span: Span) {
+    pub fn require_impl(&mut self, member: DefId, args: List<Arg>, span: Span) {
         if let Some(parent) = self.db.impl_or_trait(member) {
             self.require(parent, args, &Subst::of(parent, args), span);
         }

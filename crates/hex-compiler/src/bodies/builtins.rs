@@ -105,9 +105,13 @@ impl Checker<'_> {
                 let &[_] = args else { return count(self, 1) };
                 self.type_info(def, args, want, span)
             }
-            "decl" | "decls" | "reify" => {
-                let what = self.source(span);
-                self.fail(span, BodyErrorKind::NotYet { what })
+            "decls" => {
+                let &[of] = args else { return count(self, 1) };
+                self.decls(of, span)
+            }
+            "decl" => {
+                let item = self.decl_item(expr);
+                self.item_value(item, span)
             }
             // Nothing says yet what it does.
             _ if !self.db.has_default(def) && self.db.attr_name(def, "intrinsic").is_none() => {

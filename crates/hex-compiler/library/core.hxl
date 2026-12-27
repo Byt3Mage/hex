@@ -28,7 +28,7 @@ pub use package::ops::{
 };
 pub use package::option::{Option, Result};
 pub use package::reflect::{
-    ArrayInfo, ConstraintInfo, Field, FnInfo, Primitive, RefInfo, StructInfo, StructKind, TraitInfo, TypeArg, TypeInfo,
-    UnionInfo, UnionKind,
+    ArrayInfo, ConstraintInfo, Decl, DeclKind, Field, FnDecl, FnInfo, Param, Primitive, RefInfo, StructInfo, StructKind,
+    TraitInfo, TypeArg, TypeInfo, UnionInfo, UnionKind,
 };
 pub use package::text::Chars;

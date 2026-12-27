@@ -27,8 +27,7 @@
 //!
 //! # Not here
 //!
-//! Whether an origin outlives another is the borrow checker's to tell. A `where`
-//! predicate is not run yet, and is an error until then (`TypeErrorKind::NotYet`).
+//! Whether an origin outlives another is the borrow checker's to tell.
 
 mod calls;
 pub mod carried;

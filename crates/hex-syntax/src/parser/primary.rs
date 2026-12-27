@@ -16,7 +16,12 @@ impl Parser<'_> {
         matches!(
             self.ast[expr].kind,
             ExprKind::Name(_) | ExprKind::Path { .. } | ExprKind::Field { .. }
-        )
+        ) || self.is_decl(expr)
+    }
+
+    /// Whether `expr` is a call of `@decl`, which stands for a path.
+    fn is_decl(&self, expr: ExprId) -> bool {
+        matches!(self.ast[expr].kind, ExprKind::Builtin { name, .. } if self.text(name.span) == "@decl")
     }
 
     pub(super) fn can_be_struct_ty(&self, expr: ExprId) -> bool {
@@ -52,7 +57,8 @@ impl Parser<'_> {
         // Finished before the check so a failed parse rewinds the list too.
         let args = self.ast.finish(at);
         let closed = (self.attempts == snap.attempts) && self.advance_gt();
-        let names_fn = matches!(self.ast[base].kind, ExprKind::Name(_) | ExprKind::Path { .. });
+        let is_path = matches!(self.ast[base].kind, ExprKind::Name(_) | ExprKind::Path { .. });
+        let names_fn = is_path || self.is_decl(base);
         match (closed, self.at(tt!['('])) {
             (true, true) => Some((args, true)),
             (true, false) if names_fn && self.ends_value() => Some((args, false)),
@@ -185,7 +191,7 @@ impl Parser<'_> {
     /// `'<' args '>' '(' args ')'`: a call with explicit inference
     /// arguments, after a name, a path or a field only; or `'<' args '>'`
     /// alone, a function value with them, after a name or a path only
-    /// (`try_inferred_args`). When the `<` does not start such arguments it
+    /// (`try_inferred_args`). An `@decl` counts as a path. When the `<` does not start such arguments it
     /// is a comparison, and the postfixes end.
     fn inferred_call(&mut self, at: Postfix) -> Option<ExprId> {
         if !self.can_take_inferred(at.base) {
@@ -563,7 +569,7 @@ impl Parser<'_> {
     fn struct_type(&mut self, _: Restrictions) -> ExprId {
         let start = self.start();
         self.advance();
-        let (fields, _) = self.field_decls(Fields::Struct, true);
+        let fields = self.field_decls(Fields::Struct, true).fields;
         self.new_expr(ExprKind::StructType { fields }, self.span_from(start))
     }
 
@@ -571,7 +577,7 @@ impl Parser<'_> {
     fn union_type(&mut self, _: Restrictions) -> ExprId {
         let start = self.start();
         self.advance();
-        let (fields, _) = self.field_decls(Fields::Union, true);
+        let fields = self.field_decls(Fields::Union, true).fields;
         self.new_expr(ExprKind::UnionType { fields }, self.span_from(start))
     }
 
@@ -582,7 +588,7 @@ impl Parser<'_> {
         let span = self.advance().span;
         self.error(ParseErrorKind::NoEnum, span);
         self.backing();
-        let (fields, _) = self.field_decls(Fields::Union, true);
+        let fields = self.field_decls(Fields::Union, true).fields;
         self.new_expr(ExprKind::UnionType { fields }, self.span_from(start))
     }
 

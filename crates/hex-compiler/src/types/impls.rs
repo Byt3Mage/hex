@@ -474,7 +474,7 @@ impl Check<'_> {
         false
     }
 
-    /// The facts of the trait's `where` hold for the type (spec 7.4.6).
+    /// The facts of the trait's `where` hold for the type (spec 7.4.4).
     fn trait_where(&mut self, trait_ref: TraitRef) {
         let env = self.env();
         let subst = Subst::of_trait(trait_ref.def, trait_ref.args, self.self_ty);
@@ -707,13 +707,6 @@ impl Check<'_> {
                 return;
             }
         }
-        if ours.preds.len() > theirs.preds.len() {
-            self.differs(
-                trait_ref,
-                given,
-                "its `where` asks for more than the trait's".to_string(),
-            );
-        }
     }
 
     fn same_fact(&mut self, a: Fact, b: Fact) -> bool {
@@ -911,7 +904,7 @@ impl Check<'_> {
             some.iter()
                 .all(|&fact| others.iter().any(|&other| check.same_fact(fact, other)))
         };
-        all_in(self, &known, &own) && all_in(self, &own, &known) && (theirs.preds.len() == ours.preds.len())
+        all_in(self, &known, &own) && all_in(self, &own, &known)
     }
 }
 

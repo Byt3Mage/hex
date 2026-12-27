@@ -94,14 +94,14 @@ impl Checker<'_> {
     }
 
     /// Runs `copy` for each of `items`, with the name that `pat` binds standing for
-    /// it. `around` is what declares the locals of a copy. After a copy with an error
-    /// the others would have it too.
-    fn each_copy(&mut self, items: Vec<FnRef>, pat: PatId, around: Span, mut copy: impl FnMut(&mut Self, usize)) {
+    /// it. `own` are the parts that declare the locals of a copy. After a copy with an
+    /// error the others would have it too.
+    fn each_copy(&mut self, items: Vec<FnRef>, pat: PatId, own: &[Span], mut copy: impl FnMut(&mut Self, usize)) {
         let name = match self.res.pats.get(&pat) {
             Some(&PatRes::Binding(name)) => Some(name),
             _ => None,
         };
-        let declared = self.names_in(around);
+        let declared: Vec<LocalId> = own.iter().flat_map(|&part| self.names_in(part)).collect();
         let names = self.names.clone();
         let count = |this: &Self| this.body.diagnostics.len();
         let before = count(self);
@@ -131,10 +131,11 @@ impl Checker<'_> {
         let spot = self.computed(item).map(Spot::from);
         let shown = match (spot, self.kind(ty)) {
             (Some(spot), TyKind::Type(_)) => format!("`{}`", self.db.show(self.db.type_at(spot))),
-            (Some(spot), TyKind::Named { def, .. }) if self.db.core_name(def) == Some("Field") => {
+            (Some(spot), TyKind::Module) => format!("`{}`", self.db.path(self.db.module_at(spot))),
+            (Some(spot), TyKind::Named { def, .. }) if matches!(self.db.core_name(def), Some("Field" | "Decl")) => {
                 let name = Field::Named(self.db.interner.intern("name"));
                 match self.db.part_at(spot, ty, name) {
-                    Some((name, _)) => format!("the `Field` `{}`", self.db.text_at(name)),
+                    Some((name, _)) => format!("the `{}` `{}`", self.db.name_of(def), self.db.text_at(name)),
                     None => return,
                 }
             }
@@ -301,13 +302,14 @@ impl Checker<'_> {
             self.skip(span);
             return self.failed_here(span);
         };
-        let around = Span::new(at.start, body.span.end);
+        // The items between the two were computed on their own.
+        let own = [at, body.span];
         if items.is_empty() {
-            self.skip(around);
+            own.into_iter().for_each(|part| self.skip(part));
         }
         let void = self.void();
         let mut copies = Vec::with_capacity(items.len());
-        self.each_copy(items, pat, around, |this, _| {
+        self.each_copy(items, pat, &own, |this, _| {
             this.loops.insert(id, Loop { values: None });
             let copy = this.block(body, false, Want::To(void));
             this.loops.remove(&id);
@@ -369,7 +371,7 @@ impl Checker<'_> {
         }
         let parts = self.parts(whole).map_or(Vec::new(), |parts| parts.fields);
         let count = out.len() + tags.len();
-        self.each_copy(items, copied.tag, around, |this, copy| {
+        self.each_copy(items, copied.tag, &[around], |this, copy| {
             let index = tags[copy].0;
             let pat = this.matched_by(value, |this| this.copied_pattern(copied, ty, index, &parts, at));
             let bool_ty = this.bool();

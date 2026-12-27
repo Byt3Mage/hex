@@ -34,6 +34,7 @@ use hex_syntax::{
 use thiserror::Error;
 
 use crate::{
+    blocks::{Blocks, BlocksOf},
     bodies::{self, tree::Body},
     diagnostics::{Diagnostic, DiagnosticKind, Reported, Severity},
     eval::Eval,
@@ -116,6 +117,9 @@ pub struct Db {
     pub(crate) impl_headers: Query<ImplHeader>,
     pub(crate) const_items: Query<ConstItem>,
     pub(crate) bodies: Query<Body>,
+    pub(crate) blocks: Query<Blocks>,
+    /// The types whose blocks are to be run.
+    pub(crate) blocks_of: BlocksOf,
     pub(crate) mirs: Query<Lowered>,
     /// What each closure of those needs of its origins.
     pub(crate) closure_needs: HashMap<ClosureId, Rc<Needs>>,
@@ -255,6 +259,8 @@ queries! {
     };
     /// The body of the function, constant, or static `def`, with its types.
     body in bodies: Body = bodies::body, cycle bodies::failed;
+    /// The `comptime` blocks of the type `def`, each as a value.
+    blocks in blocks: Blocks = bodies::blocks, cycle |_, _| Blocks::default();
     /// The body of `def` in the form that is checked, interpreted, and compiled.
     mir in mirs: Lowered = mir::checked, cycle |_, _| Lowered::default();
 }
@@ -292,6 +298,8 @@ impl Db {
             impl_headers: Query::default(),
             const_items: Query::default(),
             bodies: Query::default(),
+            blocks: Query::default(),
+            blocks_of: BlocksOf::default(),
             mirs: Query::default(),
             closure_needs: HashMap::default(),
             partial_generics: Vec::new(),
@@ -667,6 +675,14 @@ impl Db {
         }
     }
 
+    /// Whether `def` is a type that has `comptime` blocks.
+    pub(crate) fn has_blocks(&mut self, def: DefId) -> bool {
+        match self.decl(def) {
+            Some((_, ItemKind::Struct(decl) | ItemKind::Union(decl))) => !decl.blocks.is_empty(),
+            _ => false,
+        }
+    }
+
     /// Keeps an error that is not about what is being computed.
     pub(crate) fn late(&mut self, diagnostic: Diagnostic) -> Reported {
         Reported::report(&mut self.late, diagnostic)
@@ -752,6 +768,7 @@ impl Db {
         for &def in items.defs.iter().filter(|_| with_bodies) {
             all.extend_from_slice(&self.body(def).diagnostics);
             all.extend_from_slice(&self.mir(def).diagnostics);
+            all.extend_from_slice(&self.blocks(def).diagnostics);
             self.compute_all(def);
         }
         if with_bodies {

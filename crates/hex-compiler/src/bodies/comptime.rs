@@ -9,7 +9,7 @@
 //! since the code in a branch then sees what it is (spec 7.2.5).
 
 use hex_syntax::{
-    ast::{self, BinOp, Block, ExprId, ExprKind},
+    ast::{self, BinOp, Block, ExprId, ExprKind, ItemKind},
     index::Idx,
     list::List,
     span::Span,
@@ -21,6 +21,7 @@ use super::{
     tree::{Arm, Deciding, FnRef, Kind, Local, Names, Node, Stands, Varying},
 };
 use crate::{
+    blocks::Blocks,
     db::Db,
     diagnostics::{Diagnostic, Reported},
     eval::DataId,
@@ -138,6 +139,22 @@ impl Checker<'_> {
         let void = self.void();
         for local in self.declared_in(span) {
             self.body.locals[local.index()].ty = void;
+        }
+    }
+
+    /// What decides `expr` was computed on its own, with all that it declares.
+    pub fn skip_decided(&mut self, expr: ExprId) {
+        let parsed = self.parsed.clone();
+        match parsed.ast[expr].kind {
+            ExprKind::If { cond, .. } => {
+                for cond in parsed.ast.list(cond) {
+                    if let ast::Cond::Expr(cond) = *cond {
+                        self.skip(self.span(cond));
+                    }
+                }
+            }
+            ExprKind::Match { scrutinee: by, .. } | ExprKind::For { iter: by, .. } => self.skip(self.span(by)),
+            _ => {}
         }
     }
 
@@ -355,6 +372,8 @@ impl Checker<'_> {
             }
         }
         let arm = self.value_apart(span, |inner| {
+            // It is computed already, with what it declares.
+            inner.skip(at);
             let value = inner.constant_use(matched, at);
             let number = inner.usize();
             let mut out = Vec::with_capacity(arms.len());
@@ -546,11 +565,34 @@ fn only(block: &Block) -> Option<ExprId> {
 pub(crate) fn computed(db: &mut Db, def: DefId, expr: ExprId, ty: Option<TyId>) -> Result<Arg, Vec<Diagnostic>> {
     let env = Some(db.env_of(def));
     let around = db.solver.enter_body(env);
-    let mut checker = Checker::new(db, def);
+    let mut checker = Checker::with_names(db, def);
     let found = checker.computed_arg(expr, ty);
     let Checker { db, body, .. } = checker;
     db.solver.enter_body(around);
     found.map_err(|_| body.diagnostics)
+}
+
+/// The `comptime` blocks of the type `def`, each checked with its parameters.
+pub(crate) fn blocks(db: &mut Db, def: DefId) -> Blocks {
+    let Some((parsed, ItemKind::Struct(decl) | ItemKind::Union(decl))) = db.decl(def) else {
+        return Blocks::default();
+    };
+    if decl.blocks.is_empty() {
+        return Blocks::default();
+    }
+    let around = db.solver.enter_body(Some(def));
+    let mut checker = Checker::with_names(db, def);
+    let mut values = Vec::new();
+    for &block in parsed.ast.list(decl.blocks) {
+        let value = checker.value(parsed.ast[block].span, |inner| {
+            let ty = inner.void();
+            inner.expr(block, Want::To(ty))
+        });
+        values.extend(value.map(|value| checker.db.settled(value).0));
+    }
+    let Checker { db, body, .. } = checker;
+    db.solver.enter_body(around);
+    Blocks { values, diagnostics: body.diagnostics }
 }
 
 /// The branch or the arm that is taken of `expr`, an `if` or a `match` after a
@@ -559,7 +601,7 @@ pub(crate) fn computed(db: &mut Db, def: DefId, expr: ExprId, ty: Option<TyId>) 
 pub(crate) fn taken(db: &mut Db, def: DefId, expr: ExprId) -> Result<Option<ExprId>, Vec<Diagnostic>> {
     let env = Some(db.env_of(def));
     let around = db.solver.enter_body(env);
-    let mut checker = Checker::new(db, def);
+    let mut checker = Checker::with_names(db, def);
     let taken = checker.taken_type(expr);
     let Checker { db, body, .. } = checker;
     db.solver.enter_body(around);

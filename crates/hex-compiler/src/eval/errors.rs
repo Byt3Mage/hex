@@ -61,6 +61,9 @@ pub enum Why {
     #[error("the value of {0} depends on itself")]
     Cycle(String),
 
+    #[error("this makes no type: {0}")]
+    NoType(String),
+
     #[error("undefined behaviour: {0}")]
     Undefined(Undefined),
 }

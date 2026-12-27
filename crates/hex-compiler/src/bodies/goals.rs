@@ -609,12 +609,6 @@ impl Checker<'_> {
                 Fact::Outlives { .. } => {}
             }
         }
-        if let Some(&pred) = generics.preds.first() {
-            let file = self.db.def(owner).file;
-            let parsed = self.db.file_ast(file);
-            let what = self.db.sources.get(file).text[parsed.ast[pred].span.range()].to_string();
-            self.after.preds.push((args, what, span));
-        }
     }
 
     /// The associated type `name` of `ty`'s implementation of `trait_def`.

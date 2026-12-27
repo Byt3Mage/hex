@@ -102,6 +102,7 @@ impl Checker<'_> {
                 self.named_call(base, args, want, span)
             }
             ExprKind::Name(_) | ExprKind::Path { .. } => self.named_call(head, args, want, span),
+            ExprKind::Builtin { .. } if self.is_decl_call(head) => self.named_call(head, args, want, span),
             _ => {
                 let callee = self.expr(callee, Want::Nothing);
                 self.call_value(callee, args, want, span)
@@ -128,9 +129,12 @@ impl Checker<'_> {
                 }
             };
         }
-        match self.path(name) {
+        match self.item(name) {
             Item::Fn(callee) => self.call_fn(callee, args, want, span),
+            // It is known only in an instance.
+            Item::Value(node) if !self.depends.is_empty() => node,
             Item::Value(node) => self.call_value(node, args, want, span),
+            Item::Open(def) => self.applied_decl(name, def, args.written, span),
         }
     }
 

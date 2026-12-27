@@ -964,12 +964,12 @@ pub enum GenericKind {
     Origin { outlives: Option<Origin> },
 }
 
-/// One predicate of a `where`.
+/// One item of a `where`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WherePred {
     /// A `bool` expression.
     Expr(ExprId),
-    /// `P: K`: the associated type `P` has the type `K` (spec 7.4.4).
+    /// `P: K`: the associated type `P` has the type `K` (spec 7.4.2).
     Bound { subject: ExprId, bound: ExprId },
     /// `'a: 'b`
     Outlives { origin: Origin, bound: Origin },
@@ -1027,6 +1027,14 @@ pub struct FnDecl {
     pub body: Option<Block>,
 }
 
+/// `comptime { ... }` that stands on its own, in a module or a type. It gives `void`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ComptimeBlock {
+    /// Where the `comptime` is.
+    pub keyword: Span,
+    pub block: ExprId,
+}
+
 /// A named struct or union.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TypeDecl {
@@ -1038,6 +1046,8 @@ pub struct TypeDecl {
     pub params: List<GenericParam>,
     pub preds: List<WherePred>,
     pub fields: List<FieldDecl>,
+    /// Those between its fields, which are run for each set of arguments.
+    pub blocks: List<ExprId>,
     /// A union whose last entry is `_`: it may hold values not listed (spec
     /// 5.3.8).
     pub open: bool,
@@ -1130,6 +1140,8 @@ pub enum ItemKind {
     /// `extern struct Name;`: a type whose layout only other code knows.
     ForeignType(Ident),
     Foreign(ForeignBlock),
+    /// `comptime { ... }` in a module: a block that is run once.
+    Comptime(ComptimeBlock),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

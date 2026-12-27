@@ -146,7 +146,7 @@ pub enum ParamKind {
     },
 }
 
-/// What a `where` states, which holds inside the item (spec 7.4.6).
+/// What a `where` states, which holds inside the item (spec 7.4.4).
 #[derive(Clone, Copy, Debug)]
 pub enum Fact {
     /// `P: K`
@@ -161,9 +161,6 @@ pub enum Fact {
 pub struct Generics {
     pub params: Vec<GenericParam>,
     pub facts: Vec<Fact>,
-    /// The other predicates of the `where`, which are computed for each set
-    /// of arguments.
-    pub preds: Vec<ExprId>,
     pub notes: Notes,
 }
 
@@ -521,9 +518,12 @@ pub fn declared_params(kind: &ItemKind) -> (List<hex_syntax::ast::GenericParam>,
         ItemKind::Trait(decl) => (decl.params, decl.preds),
         ItemKind::Impl(decl) => (decl.generics, decl.preds),
         ItemKind::Const(decl) => (decl.params, List::EMPTY),
-        ItemKind::Static(_) | ItemKind::Use(_) | ItemKind::Mod(_) | ItemKind::ForeignType(_) | ItemKind::Foreign(_) => {
-            (List::EMPTY, List::EMPTY)
-        }
+        ItemKind::Static(_)
+        | ItemKind::Use(_)
+        | ItemKind::Mod(_)
+        | ItemKind::ForeignType(_)
+        | ItemKind::Foreign(_)
+        | ItemKind::Comptime(_) => (List::EMPTY, List::EMPTY),
     }
 }
 
@@ -706,6 +706,11 @@ pub(crate) fn const_item(db: &mut Db, def: DefId) -> ConstItem {
     let (ty, value) = match db.decl(def) {
         Some((_, ItemKind::Const(decl))) => (decl.ty, decl.value),
         Some((_, ItemKind::Static(decl))) => (Some(decl.ty), None),
+        Some((_, ItemKind::Comptime(_))) => {
+            let ty = db.types.intern(TyKind::Void);
+            let kind = ConstKind::Value { ty, value: None };
+            return ConstItem { kind, ..ConstItem::default() };
+        }
         _ => return ConstItem::default(),
     };
     let unwritten = match db.impl_or_trait(def) {

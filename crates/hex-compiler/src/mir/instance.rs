@@ -27,6 +27,7 @@ use super::{Body, CallSlot, Callee, Compare, Const, ConstKind, Lowered, Operand,
 use crate::{
     bodies::tree::FnRef,
     db::Db,
+    describe::What,
     made::Known,
     resolve::{DefId, DefKind},
     types::{
@@ -89,6 +90,22 @@ pub enum Glue {
     Destruct(TyId),
 }
 
+impl Glue {
+    /// The type that it is for. `None` for a method, which has arguments.
+    pub fn ty(self) -> Option<TyId> {
+        match self {
+            Glue::Drop(ty)
+            | Glue::Compare { ty, .. }
+            | Glue::Call { ty, .. }
+            | Glue::Function(ty)
+            | Glue::Tag(ty)
+            | Glue::TagName(ty)
+            | Glue::Destruct(ty) => Some(ty),
+            Glue::Method(_) => None,
+        }
+    }
+}
+
 /// What a call runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -133,6 +150,17 @@ intrinsics! {
     AlignOf = "alignof",
     TypeName = "typename",
     TypeId = "typeid",
+
+    // Types that are made, which only code that runs at compile time does.
+    IntType = "int_type",
+    StructType = "struct_type",
+    UnionType = "union_type",
+    TupleType = "tuple_type",
+    OptionalOf = "optional_of",
+    OwnOf = "own_of",
+    RawOf = "raw_of",
+    RawMutOf = "raw_mut_of",
+    ArrayOf = "array_of",
 
     // Values.
     /// Ends its argument without its `drop`.
@@ -318,6 +346,7 @@ impl Db {
     pub fn show_code(&self, code: Code) -> String {
         match code {
             Code::Fn(FnRef { def, .. }) if let Some(call) = self.made_for(def) => format!("`{}`", self.show_call(call)),
+            Code::Fn(of) if let Some(ty) = self.block_for(of) => format!("a `comptime` block of `{}`", self.show(ty)),
             Code::Fn(FnRef { def, .. }) if self.env_of(def) != def => {
                 format!("a value computed in `{}`", self.path(def))
             }
@@ -465,7 +494,10 @@ fn filled(db: &mut Db, subst: &Subst, tables: &Tables) -> Tables {
                 ConstKind::Type(own) => ConstKind::Type(asked(db, own)),
                 ConstKind::TypeInfo { ty: own, from } => {
                     let own = asked(db, own);
-                    ConstKind::Item { of: db.described(own, from), by_ref: false }
+                    ConstKind::Item {
+                        of: db.described(What::Type(own), from),
+                        by_ref: false,
+                    }
                 }
                 ConstKind::Offset { ty: own, part } => {
                     let own = ty(db, own);

@@ -1,0 +1,168 @@
+// The items that `@decls` lists, and what `@decl` makes of each.
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+
+mod tests {
+    pub fn one(): i32 { 1 }
+    pub fn add(a: i32, b: i32): i32 { a + b }
+    pub fn ten(): i32 { 10 }
+    fn hidden(): i32 { 1000 }
+    pub fn any_of<T>(x: T): T { x }
+    pub mod inner { pub fn hundred(): i32 { 100 } pub const X: i32 = 7; }
+    comptime { if @decls(super::tests).len() != 6 { @panic("a module sees all of itself"); } }
+}
+
+/// Runs each function that takes nothing, in the module and in those that it has.
+fn run_all(comptime m: module): i32 {
+    mut n: i32 = 0;
+    comptime for d in @decls(m) {
+        comptime match d.kind {
+            .{ func: f } if (not f.generic) and (f.params.len() == 0) => { n += @decl(m, d)(); }
+            .{ module_decl: inner } => { n += run_all(inner); }
+            _ => {}
+        }
+    }
+    n
+}
+
+mod kinds {
+    pub struct Point { pub x: i32 }
+    pub struct Box(T: type(Sized)) { pub x: T }
+    pub const Byte: type = u8;
+    pub const Ref(T: type): type = &'static i32;
+    pub const four(T: type): usize = 4;
+    pub static five: i32 = 5;
+    pub const three: usize = 3;
+    pub mod inner {}
+    pub trait Plain {}
+    pub trait Of(T: type) {}
+    extern "C" { pub fn abs(x: i32): i32; }
+}
+
+const K: &'static [Decl] = @decls(kinds);
+
+fn at(name: &str): Decl {
+    for d in K.iter() { if *d.name == *name { return *d; } }
+    @panic(name)
+}
+
+fn is_some(x: ?type): bool { match x { .none => false, _ => true } }
+
+comptime {
+    need(K.len() == 11, "all of them");
+    need(@decl(kinds, at("inner")) == kinds::inner, "a module");
+    need(@decl(kinds, at("Point")) == kinds::Point, "a type");
+    need(at("Point").kind.type_decl!! == kinds::Point, "says which type it is");
+    need(not is_some(at("Box").kind.type_decl!), "and none when it takes arguments");
+    need(at("three").kind.constant!! == usize, "a constant");
+    need(not is_some(at("four").kind.constant!), "one that takes arguments");
+    need(at("five").kind.static_decl! == i32, "a static");
+    need(at("Plain").kind.trait_decl!! == type(kinds::Plain), "a trait");
+    need(not is_some(at("Of").kind.trait_decl!), "one that takes arguments");
+    abs := at("abs").kind.func!;
+    need(abs.is_unsafe and (abs.params[0].ty! == i32) and (*abs.params[0].name == *"x"), "a foreign function");
+}
+
+fn of_point(p: @decl(kinds, at("Point"))): @decl(kinds, at("Byte")) { p.x as u8 }
+fn of_box(b: @decl(kinds, at("Box"))(i32)): i32 { b.x }
+
+fn paths() {
+    need(of_point(kinds::Point { x: 3 }) == 3, "types in a signature");
+    need(of_box(kinds::Box(i32) { x: 4 }) == 4, "one with an argument");
+    need(@decl(kinds, at("five")) == 5, "a static");
+    five: &i32 = &@decl(kinds, at("five"));
+    need(*five == 5, "a place");
+    need(@decl(kinds, at("three")) == 3, "a constant");
+    need(@decl(kinds, at("four"))(i32) == 4, "one with an argument");
+    r: @decl(kinds, at("Ref"))(u8) = five;
+    need(*r == 5, "a type with an argument");
+}
+
+struct Cell2(T: type(Sized)) { x: T }
+impl<T: type(Sized)> Cell2(T) {
+    const N: usize = 7;
+    const Elem: type = T;
+    fn pass<U>(x: U): U { x }
+    fn take(c: Self): T { c.x }
+}
+impl<T: type(Copy)> Cell2(T) { fn get(c: &Self): T { c.x } }
+
+struct NoCopy { a: *own u8 }
+
+const D: &'static [Decl] = @decls(Cell2(i32));
+
+fn count<T: type(Reflect)>(): usize { @decls(T).len() }
+
+/// Calls each function that takes only a reference to a `T`.
+fn call_each<T: type(Reflect)>(x: &T): i32 {
+    mut n: i32 = 0;
+    comptime for d in @decls(T) {
+        comptime match d.kind {
+            .{ func: f } if (not f.generic) and (f.params[0].ty! == &T) => { n += @decl(T, d)(x); }
+            _ => {}
+        }
+    }
+    n
+}
+
+fn of_types() {
+    c := Cell2(i32) { x: 8 };
+    need(@decl(Cell2(i32), D[0]) == 7, "a constant");
+    e: @decl(Cell2(i32), D[1]) = 5;
+    need(e == 5i32, "a type");
+    need((@decl(Cell2(i32), D[2])<u8>(4) == 4) and (@decl(Cell2(i32), D[2])('a') == 'a'), "a generic function");
+    f := @decl(Cell2(i32), D[2])<u16>;
+    need(f(4) == 4, "as a value");
+    need(@decl(Cell2(i32), D[3])(Cell2(i32) { x: 9 }) == 9, "by value");
+    need(@decl(Cell2(i32), D[4])(&c) == 8, "by reference");
+    need((count<Cell2(i32)>() == 5) and (count<Cell2(NoCopy)>() == 4), "the impls that apply");
+    need(call_each(&c) == 8, "each one");
+}
+
+trait Shape(T: type(Sized)) {
+    const sides: usize;
+    const unit: Self;
+    const Name: type;
+    fn area(x: &Self, by: T): T;
+    fn twice(x: &Self): i32 { 2 }
+}
+impl Shape(i32) for u8 {
+    const sides: usize = 2;
+    const unit: Self = 1;
+    const Name: type = u8;
+    fn area(x: &Self, by: i32): i32 { (*x as i32) * by }
+}
+
+const S: &'static [Decl] = @decls(type(Shape(i32)));
+
+comptime {
+    need(S.len() == 5, "the items of a trait");
+    need(S[0].kind.constant!! == usize, "a type that is known");
+    need(not is_some(S[1].kind.constant!) and not is_some(S[2].kind.type_decl!), "those that `Self` tells");
+    need(S[3].kind.func!.generic and (S[3].kind.func!.params.len() == 2), "a method");
+    need(@typeinfo(type(Shape(i32))).type_type!.traits[0].decls.len() == 5, "in its description");
+}
+
+fn of_traits() {
+    need(@decl(type(Shape(i32)), S[3])(&3u8, 5) == 15, "a method");
+    need(@decl(type(Shape(i32)), S[4])(&3u8) == 2, "one that the trait writes");
+}
+
+mod secret {
+    fn f(): i32 { 40 }
+    pub const L: &'static [Decl] = @decls(super::secret);
+}
+
+fn all(): i32 {
+    need(run_all(tests) == 111, "a module");
+    need(@decl(tests, @decls(tests)[1])(3, 4) == 7, "with arguments");
+    need((@decls(secret).len() == 1) and (@decl(secret, secret::L[0])() == 40), "it gives access");
+    paths();
+    of_types();
+    of_traits();
+    7
+}
+
+const EARLY: i32 = all();
+
+pub fn main(): i32 { if all() == EARLY { 0 } else { 1 } }

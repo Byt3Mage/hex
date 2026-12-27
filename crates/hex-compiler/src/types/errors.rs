@@ -61,6 +61,11 @@ pub enum TypeErrorKind {
     NotImplemented { ty: String, bound: Unmet },
     #[error("the `where` of `{owner}` does not hold: {fact}")]
     FactNotMet { owner: String, fact: String },
+    #[error(
+        "`{what}` tells the code nothing that it may rely on, so it is no part of a `where`; check it in a body, by \
+         a `comptime if` with an `@error`"
+    )]
+    NotAFact { what: String },
 
     // Values in types.
     #[error("`{value}` is not a value of `{ty}`")]

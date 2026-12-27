@@ -179,6 +179,7 @@ impl<'a> Resolver<'a> {
                 self.exprs(decl.backing.as_slice());
                 self.preds(decl.preds);
                 self.fields(decl.fields);
+                self.exprs(ast.list(decl.blocks));
             }
             ItemKind::Trait(decl) => {
                 self.push_generics(self.def, ast.list(decl.params).iter().map(|param| param.name));
@@ -209,6 +210,7 @@ impl<'a> Resolver<'a> {
                 self.expr(decl.ty);
                 self.exprs(decl.value.as_slice());
             }
+            ItemKind::Comptime(own) => self.expr(own.block),
             ItemKind::Mod(_) | ItemKind::ForeignType(_) | ItemKind::Foreign(_) => self.attrs(item),
             ItemKind::Use(_) => {}
         }

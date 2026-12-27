@@ -150,6 +150,11 @@ pub fn write(db: &mut Db, program: &Program) -> Result<String, Vec<Fault>> {
         let _ = writer.heap(program.allocator);
         writer.all_waiting();
     }
+    // The checks have asked for the layout of every type that the program needs one of.
+    for ty in writer.db.all_waiting() {
+        let what = format!("no `comptime` block of `{}` was run", writer.db.show(ty));
+        writer.fault(FaultKind::Mistake, what, "the program".to_string());
+    }
     if !writer.faults.is_empty() {
         return Err(writer.faults);
     }

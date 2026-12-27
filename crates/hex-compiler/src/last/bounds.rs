@@ -361,7 +361,7 @@ impl Asked {
             TyKind::Size { .. } | TyKind::Float { .. } => true,
             TyKind::Bool | TyKind::Char | TyKind::Void | TyKind::Never => mark != Mark::Bits,
             TyKind::Str => is_shared,
-            TyKind::Fn { .. } | TyKind::FnDef { .. } | TyKind::Type(_) => mark != Mark::Bits,
+            TyKind::Fn { .. } | TyKind::FnDef { .. } | TyKind::Type(_) | TyKind::Module => mark != Mark::Bits,
             TyKind::Raw { .. } => mark == Mark::Copy,
             TyKind::Ref { mutable, to, .. } => match mark {
                 Mark::Copy => !mutable,

@@ -1,5 +1,5 @@
-// Descriptions of types, which `@typeinfo` gives. The compiler fills in each field
-// by its name.
+// Descriptions of types and declarations, which `@typeinfo` and `@decls` give. The
+// compiler fills in each field by its name.
 //
 // A type that a description mentions is a type value, so a description exists only
 // at compile time.
@@ -158,8 +158,54 @@ pub struct TraitInfo {
     pub args: &'static [TypeArg],
     /// Each trait that it requires, as a `type(...)` of it alone
     pub supers: &'static [type],
-    /// `type(...)` of the trait alone
-    of: type,
+    /// Its items, as `@decls` lists them from a `type(...)` of it alone
+    pub decls: &'static [Decl],
+}
+
+/// An item of a module, a type, or a trait, which `@decls` lists.
+///
+/// One gives access to its item wherever it is passed, as `@decl(x, d)`.
+pub struct Decl {
+    pub name: &'static str,
+    pub kind: DeclKind,
+    /// What it was listed from
+    owner: Owner,
+    /// The number of the item in the compiler
+    item: usize,
+}
+
+union Owner { of_module: module, of_type: type }
+
+/// What a `Decl` declares. A type in it is `.none` where it depends on a parameter that is
+/// not known there, as the `Self` of a trait is not.
+pub union DeclKind {
+    func: FnDecl,
+    /// With its type
+    constant: ?type,
+    /// With its type
+    static_decl: type,
+    /// With the type, or `.none` for a type constructor
+    type_decl: ?type,
+    module_decl: module,
+    /// With the `type(K)` of the trait
+    trait_decl: ?type,
+}
+
+pub struct FnDecl {
+    /// Whether it has parameters that are known at compile time, or is a trait's, whose
+    /// `Self` is not known. The types of one are all `.none`.
+    pub generic: bool,
+    pub params: &'static [Param],
+    pub ret: ?type,
+    pub is_unsafe: bool,
+}
+
+/// A parameter in the `(...)` of a function
+pub struct Param {
+    /// Or `""` for a pattern that is no single name
+    pub name: &'static str,
+    pub is_comptime: bool,
+    pub ty: ?type,
 }
 
 impl Copy for TypeInfo {}
@@ -179,6 +225,11 @@ impl Copy for SimdInfo {}
 impl Copy for FnInfo {}
 impl Copy for ConstraintInfo {}
 impl Copy for TraitInfo {}
+impl Copy for Decl {}
+impl Copy for Owner {}
+impl Copy for DeclKind {}
+impl Copy for FnDecl {}
+impl Copy for Param {}
 
 impl Clone for TypeInfo { fn clone(x: &Self): Self { *x } }
 impl Clone for Primitive { fn clone(x: &Self): Self { *x } }
@@ -197,6 +248,11 @@ impl Clone for SimdInfo { fn clone(x: &Self): Self { *x } }
 impl Clone for FnInfo { fn clone(x: &Self): Self { *x } }
 impl Clone for ConstraintInfo { fn clone(x: &Self): Self { *x } }
 impl Clone for TraitInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for Decl { fn clone(x: &Self): Self { *x } }
+impl Clone for Owner { fn clone(x: &Self): Self { *x } }
+impl Clone for DeclKind { fn clone(x: &Self): Self { *x } }
+impl Clone for FnDecl { fn clone(x: &Self): Self { *x } }
+impl Clone for Param { fn clone(x: &Self): Self { *x } }
 
 impl Eq for StructKind { fn eq(a: &Self, b: &Self): bool { @tag(a) == @tag(b) } }
 impl Eq for UnionKind { fn eq(a: &Self, b: &Self): bool { @tag(a) == @tag(b) } }

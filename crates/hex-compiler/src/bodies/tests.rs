@@ -118,8 +118,15 @@ pub(crate) struct Program {
 }
 
 pub(crate) fn file(text: &str) -> Program {
+    files(&[("app.hxl", text)])
+}
+
+/// A program of several files, the first of which is its root.
+fn files(files: &[(&str, &str)]) -> Program {
     let mut fs = MemoryFileSystem::new();
-    fs.insert("app.hxl", text);
+    for &(path, text) in files {
+        fs.insert(path, text);
+    }
     let mut core = library::CORE.to_vec();
     let root = format!("{}{MORE}", core[0].1);
     core[0].1 = &root;
@@ -2175,7 +2182,7 @@ fn patterns() {
     );
 }
 
-// rule: 7.2.1, 7.4.4, 7.4.5, 6.5.5
+// rule: 7.2.1, 7.4.2, 7.4.3, 6.5.5
 #[test]
 fn generic_bodies() {
     each(
@@ -2412,7 +2419,7 @@ fn paths() {
     );
 }
 
-// rule: 7.6.6, 7.6.7, 5.6.1, 7.4.3
+// rule: 7.6.6, 7.6.7, 5.6.1
 #[test]
 fn constants() {
     each(
@@ -2421,7 +2428,7 @@ fn constants() {
             const B = A + 1;
             const G = "s";
             const Mk(T: type): ?T = .none;
-            fn even<N: usize>(x: [u8; N]) where N % 2 == 0 {}
+            fn even<N: usize>(x: [u8; N]) { comptime if N % 2 != 0 { @error("odd"); } }
         "#,
         &[
             (
@@ -2434,8 +2441,11 @@ fn constants() {
             ("static C: [u8; 2] = [1, 400];", &["`400` does not fit `u8` (400)"]),
             ("fn f() { x: ?i32 = Mk(i32); Mk; }", &["`Mk` is not a value (Mk)"]),
             (
-                "fn f() { even([1, 2]); } fn g<N: usize>(x: [u8; N]) { even(x); }",
-                &["`where N % 2 == 0` is not supported yet (even([1, 2]))"],
+                "fn f() { even([1, 2]); even([1]); } fn g<N: usize>(x: [u8; N]) { even(x); }",
+                &[
+                    "odd (@error(\"odd\"))",
+                    "this is for `app::even(1)`, which is used here (even([1]))",
+                ],
             ),
             (
                 "fn f() { x := i32; y := type(Copy); comptime if true {} z: i32 = comptime 1 + 2; comptime { return; }; }",
@@ -2721,6 +2731,54 @@ fn literals_of_optionals_and_results() {
             ("fn f(): ?i32 { .none }", ".0"),
             ("fn f(x: u8): i32?u8 { .{ err: x } }", ".{1: x}"),
         ],
+    );
+}
+
+// rule: 7.5.3, 7.5.4, 7.5.7, 9.12.16
+#[test]
+fn what_is_computed_on_its_own_may_declare_names() {
+    each(
+        "",
+        &[
+            (
+                "fn a<N: usize>(): i32 { comptime if ({ mut n := 0; comptime if N == 3 { n = 7; } n == 7 }) { 1 } else { 2 } } fn f() { a<3>(); }",
+                &[],
+            ),
+            (
+                "fn a<N: usize>(): i32 { comptime match { mut n := 0; comptime if N == 3 { n = 7; } n } { 7 => 1, _ => 2 } } fn f() { a<3>(); }",
+                &[],
+            ),
+            (
+                "fn a<N: usize>(): i32 { mut s := 0; comptime for x in ({ mut n := 0; comptime if N == 3 { n = 7; } [n, n] }) { s += x; } s } fn f() { a<3>(); }",
+                &[],
+            ),
+            (
+                "fn f(x: [u8; ({ mut n := 1; n += 1; n })]): usize { x.len() } fn g(): usize { f([1, 2]) }",
+                &[],
+            ),
+            (
+                "struct S { x: [u8; ({ mut n := 1; n += 1; n })] } fn g(s: S): usize { s.x.len() }",
+                &[],
+            ),
+            (
+                "const T: type = [u8; ({ mut n := 1; n += 1; n })]; static W: [u8; ({ mut n := 1; n += 1; n })] = [1, 2];",
+                &[],
+            ),
+        ],
+    );
+}
+
+// rule: 12.5.6
+#[test]
+fn a_drop_that_never_ends() {
+    each(
+        "",
+        &[(
+            "struct A(N: usize) { next: ?*own A(N + 1) } fn f(a: A(0)) {}",
+            &[
+                "the drop of a `A(0)` leads to itself with ever larger arguments: more than 512 times, or in types more than 64 deeper than here (})",
+            ],
+        )],
     );
 }
 
@@ -3214,18 +3272,194 @@ fn format_strings() {
     );
 }
 
-// rule: 7.5.3, 7.7.9, 14.8
+// rule: 5.6.6, 7.5.3, 7.8.10, 7.8.13
 #[test]
-fn not_supported_yet() {
+fn declarations_that_are_listed() {
+    let nothing = |what: &str| {
+        format!(
+            "`@decls` lists what a module, a declared type, or a `type(...)` of one trait declares, and this is {what}"
+        )
+    };
+    let [number, plain, bare, two] = [
+        nothing("a value of the type `i32`") + " (5)",
+        nothing("`i32`") + " (i32)",
+        nothing("`type`") + " (type)",
+        nothing("`type(Eq, Ord)`") + " (type(Eq, Ord))",
+    ];
     each(
-        "",
-        &[(
-            "fn f<T: type(Reflect)>(x: T) { @decls(T); @reify(@typeinfo(T)); }",
-            &[
-                "`@decls(T)` is not supported yet (@decls(T))",
-                "`@reify(@typeinfo(T))` is not supported yet (@reify(@typeinfo(T)))",
-            ],
-        )],
+        "mod m { pub fn f() {} pub const N: i32 = 1; pub struct Q(T: type) { x: *T } pub trait K {} pub mod inner {} }
+         mod o { pub fn f() {} }
+         const D: &'static [Decl] = @decls(m);
+         fn renamed(): Decl { mut d := D[0]; d.name = \"g\"; d }
+         fn retyped(): Decl { mut d := D[1]; d.kind = .{ constant: some(u8) }; d }
+         fn some(x: type): ?type { x }",
+        &[
+            (
+                "fn g() { @decl(m, D[0])(); x: i32 = @decl(m, D[1]); y: @decl(m, D[2])(i32); }",
+                &[],
+            ),
+            ("fn g(x: i32) { @decls(5); }", &[number.as_str()]),
+            ("fn g(x: i32) { @decls(i32); }", &[plain.as_str()]),
+            ("fn g(x: i32) { @decls(type); }", &[bare.as_str()]),
+            ("fn g(x: i32) { @decls(type(Eq, Ord)); }", &[two.as_str()]),
+            (
+                "fn g() { @decl(m)(); }",
+                &["this takes 2 arguments, and 1 are given (@decl(m))"],
+            ),
+            (
+                "fn g() { @decl(m, 5)(); }",
+                &["expected `Decl`, and this is `<integer>` (5)"],
+            ),
+            (
+                "fn g(d: Decl) { @decl(m, d)(); }",
+                &[
+                    "`d` is a run-time value, and this is computed before the program runs; a parameter written `comptime d` is known then (d)",
+                ],
+            ),
+            (
+                "fn g() { @decl(m, @decls(o)[0])(); }",
+                &["the `Decl` `f` was not listed from `m` (@decls(o)[0])"],
+            ),
+            (
+                "fn g() { @decl(m, renamed())(); }",
+                &["this `Decl` was changed after it was listed from `m` (renamed())"],
+            ),
+            (
+                "fn g() { @decl(m, retyped()); }",
+                &["this `Decl` was changed after it was listed from `m` (retyped())"],
+            ),
+            (
+                "fn g() { @decl(m, D[0])(3); }",
+                &["this takes 0 arguments, and 1 are given (@decl(m, D[0])(3))"],
+            ),
+            (
+                "fn g() { x := @decl(m, D[2]); }",
+                &["`Q` takes arguments, so it is no value without them (@decl(m, D[2]))"],
+            ),
+            (
+                "fn g() { x := @decl(m, D[3]); }",
+                &["`K` is not a value (@decl(m, D[3]))"],
+            ),
+            // What is listed exists only at compile time, and so does a module.
+            ("fn g() { x := m; }", &["`m` is not a value (m)"]),
+            (
+                "fn g() { x := @decls(m); }",
+                &[
+                    "a value of the type `&[Decl]` exists only at compile time; name it with a `const`, or in a \
+                   `comptime match` (@decls(m))",
+                ],
+            ),
+            // Listing looks at what a type is.
+            (
+                "fn g<T>(): usize { @decls(T).len() }",
+                &["`T` needs `Reflect` among its bounds, since this depends on what `T` is (@decls(T))"],
+            ),
+            (
+                "fn g<T: type(Reflect)>(): usize { @decls(T).len() } fn h() { g<i32>(); }",
+                &[
+                    &(nothing("`i32`") + " (T)"),
+                    "this is for `app::g(i32)`, which is used here (g<i32>())",
+                ],
+            ),
+            // The type of a constant may take its value to know.
+            ("const N = @decls(package).len();", &["`N` depends on itself (N)"]),
+            (
+                "const N: usize = @decls(package).len(); comptime { if N != 7 { @panic(\"no\"); } }",
+                &[],
+            ),
+        ],
+    );
+}
+
+// rule: 7.8.10
+#[test]
+fn modules_of_their_own_files_come_last() {
+    let mut p = files(&[
+        (
+            "app.hxl",
+            "comptime { comptime for d in @decls(package) { @note(d.name); } }
+             pub fn first() {} mod inside {} use physics::step; extern \"C\" { fn abs(x: i32): i32; } struct Last {}",
+        ),
+        ("app/physics.hxl", "pub fn step() {}"),
+        ("app/audio.hxl", ""),
+    ]);
+    let app = p.app;
+    let found = p.errors(app);
+    let names = ["first", "inside", "abs", "Last", "audio", "physics"];
+    assert_eq!(found, names.map(|name| format!("{name} (@note(d.name))")));
+}
+
+// rule: 5.4.2, 7.5.9, 7.8.14
+#[test]
+fn parts_that_no_type_has() {
+    let no = |what: &str, at: &str| format!("this makes no type: {what} ({at})");
+    let [twice, keyword, of_field, of_tuple] = [
+        no("two fields have the name `a`", "@struct(&F0)"),
+        no("`fn` is not a name that a field may have", "@struct(&F1)"),
+        no("the field `a` is held by value, and `str` has no size", "@union(&F2)"),
+        no("the field `0` is held by value, and `str` has no size", "@tuple(&T)"),
+    ];
+    let [wide, none, optional, element] = [
+        no("an integer has 1 to 64 bits, and not 65", "@int(true, 65)"),
+        no("an integer has 1 to 64 bits, and not 0", "@int(true, 0)"),
+        no(
+            "the value of an optional is held by value, and `str` has no size, while computing `f(<&[type]>)`",
+            "?t[0]",
+        ),
+        no(
+            "an element of an array is held by value, and `str` has no size, while computing `f(<&[type]>)`",
+            "[t[0]; 2]",
+        ),
+    ];
+    each(
+        "const F0: [Field; 2] = [Field::def(\"a\", i32), Field::def(\"a\", u8)];
+         const F1: [Field; 1] = [Field::def(\"fn\", i32)];
+         const F2: [Field; 1] = [Field::def(\"a\", str)];
+         const T: [type; 1] = [str];",
+        &[
+            ("const A: type = @struct(&F0);", &[twice.as_str()]),
+            ("const A: type = @struct(&F1);", &[keyword.as_str()]),
+            ("const A: type = @union(&F2);", &[of_field.as_str()]),
+            ("const A: type = @tuple(&T);", &[of_tuple.as_str()]),
+            ("const A: type = @int(true, 65);", &[wide.as_str()]),
+            ("const A: type = @int(true, 0);", &[none.as_str()]),
+            (
+                "fn f(t: &[type]): type { ?t[0] } const A: type = f(&T);",
+                &[optional.as_str(), "this is computed here (f(&T))"],
+            ),
+            (
+                "fn f(t: &[type]): type { [t[0]; 2] } const A: type = f(&T);",
+                &[element.as_str(), "this is computed here (f(&T))"],
+            ),
+            // Only a type is made one, and only at compile time.
+            (
+                "comptime { n := 5; x := ?n; y := [n; 3]; z := *n; w := [0; 3]; }",
+                &[
+                    "`?n` is not a value (?n)",
+                    "`[n; 3]` is a type; an array of `3` copies is `[n ** 3]` ([n; 3])",
+                    "`<integer>` cannot be dereferenced (n)",
+                    "`[0; 3]` is a type; an array of `3` copies is `[0 ** 3]` ([0; 3])",
+                ],
+            ),
+            (
+                "fn f(n: i32) { x := ?n; y := [n; 3]; z := ?i32; w := @int(true, 8); }",
+                &[
+                    "`?n` is not a value (?n)",
+                    "`[n; 3]` is a type; an array of `3` copies is `[n ** 3]` ([n; 3])",
+                    "`?i32` is not a value (?i32)",
+                    "a value of the type `type(Int)` exists only at compile time; name it with a `const`, or in a `comptime match` (@int(true, 8))",
+                ],
+            ),
+            // The width may be a parameter.
+            (
+                "fn f<N: u32>(x: @int(false, N)): @int(false, N) { x + x } fn g(): u8 { f<8>(1) }",
+                &[],
+            ),
+            (
+                "fn f<N: u32>(x: @int(false, N)) { y: bool = x; }",
+                &["expected `bool`, and this is `@int(false, N)` (x)"],
+            ),
+        ],
     );
 }
 
@@ -3390,6 +3624,179 @@ fn what_is_decided_at_compile_time() {
             (
                 "fn f<T: type(Reflect)>() { comptime if T == bool { @error(\"no\"); } } fn g() { x: fn() = f<bool>; }",
                 &["no (@error(\"no\"))", "this is for `app::f(bool)`, which is used here (f<bool>)"],
+            ),
+        ],
+    );
+}
+
+// rule: 7.0.5, 7.5.8
+#[test]
+fn comptime_blocks_on_their_own() {
+    let small = "panic: a ring needs two slots (@panic(\"a ring needs two slots\"))";
+    each(
+        "struct Ring(T: type(Sized), N: usize) {
+             items: [T; N],
+             comptime { if N < 2 { @panic(\"a ring needs two slots\"); } }
+         }
+         trait Speak { fn speak(x: &Self); }
+         impl<T: type(Sized), N: usize> Speak for Ring(T, N) { fn speak(x: &Self) {} }",
+        &[
+            // One in a module runs once, whatever uses it.
+            (
+                "struct H { a: u64, b: u32 } comptime { if @sizeof(H) != 16 { @panic(\"no\"); } }",
+                &[],
+            ),
+            (
+                "struct H { a: u64, b: u32 } comptime { if @sizeof(H) != 12 { @panic(\"no\"); } }",
+                &["panic: no (@panic(\"no\"))"],
+            ),
+            (
+                "mod m { comptime { @panic(\"no\"); } }",
+                &["panic: no (@panic(\"no\"))"],
+            ),
+            // One in a type runs for each set of arguments, and once when it has no parameters.
+            (
+                "struct A { a: u8, comptime { @panic(\"no\"); } }",
+                &["panic: no (@panic(\"no\"))"],
+            ),
+            (
+                "fn f() { struct A { a: u8, comptime { @panic(\"no\"); } } }",
+                &["panic: no (@panic(\"no\"))"],
+            ),
+            ("fn f(x: Ring(u8, 2), y: Ring(u16, 3)) {}", &[]),
+            (
+                "fn f(x: Ring(u8, 1)) {}",
+                &[small, "this is for `Ring(u8, 1)`, which is used here (x)"],
+            ),
+            (
+                "fn f(x: Ring(u8, 1), y: Ring(u8, 1)) {}",
+                &[small, "this is for `Ring(u8, 1)`, which is used here (x)"],
+            ),
+            (
+                "struct Two(N: usize) { r: [?Ring(u8, N); 3] }
+                 fn size<N: usize>(): usize { @sizeof(Two(N)) }
+                 fn f(): usize { size<2>() + size<1>() }",
+                &[small, "this is for `Ring(u8, 1)`, which this leads to (size<1>())"],
+            ),
+            // It does so when a layout is needed, and nothing needs one behind a pointer.
+            (
+                "fn f(x: *Ring(u8, 1), y: fn(Ring(u8, 1)), z: *[Ring(u8, 1)]): &'static str { @typename(Ring(u8, 1)) }",
+                &[],
+            ),
+            (
+                "fn f(x: *own Ring(u8, 1)) {}",
+                &[small, "this is for `Ring(u8, 1)`, which is used here (})"],
+            ),
+            (
+                "fn f(x: *own [Ring(u8, 1)]) {}",
+                &[small, "this is for `Ring(u8, 1)`, which is used here (})"],
+            ),
+            (
+                "fn f(x: &[Ring(u8, 1)]) { y := &x[0]; }",
+                &[small, "this is for `Ring(u8, 1)`, which is used here (f)"],
+            ),
+            (
+                "fn f(x: &Ring(u8, 1)) { y: &any(Speak) = x; }",
+                &[small, "this is for `Ring(u8, 1)`, which is used here (x)"],
+            ),
+            (
+                "fn f(x: *Ring(u8, 1)): *Ring(u8, 1) { unsafe { core::ptr::offset(x, 1) } }",
+                &[
+                    small,
+                    "this is for `Ring(u8, 1)`, which is used here (core::ptr::offset(x, 1))",
+                ],
+            ),
+            // The layout is known in it.
+            (
+                "struct A(T: type(Sized)) { a: T, comptime { x: Self; if @sizeof(Self) != 2 { @panic(\"no\"); } } } fn f(x: A(u16)) {}",
+                &[],
+            ),
+            (
+                "struct A(N: usize) { a: [u8; N], comptime { _ := @sizeof(B(N)); } }
+                 struct B(N: usize) { a: [u8; N], comptime { _ := @sizeof(A(N)); } }
+                 fn f(x: A(3)) {}",
+                &[],
+            ),
+            (
+                "struct A(N: usize) { a: u8, comptime { _ := @sizeof(A(N + 1)); } } fn f(): usize { @sizeof(A(1)) }",
+                &[
+                    "a `comptime` block of `A(1)` leads to itself with ever larger arguments: more than 512 times, or in types \
+                   more than 64 deeper than here (@sizeof(A(1)))",
+                ],
+            ),
+            // It is checked once, for all arguments.
+            (
+                "struct A(T: type(Sized)) { a: T, comptime { x: i32 = true; } } fn f(x: A(u8), y: A(u16)) {}",
+                &["expected `i32`, and this is `bool` (true)"],
+            ),
+            (
+                "struct A(T: type) { a: *T, comptime { comptime if T == i32 {} } }",
+                &["`T` does not implement `Reflect` (T)"],
+            ),
+            (
+                "struct A(T: type(Sized, Reflect)) { a: T, comptime { comptime if T == i32 { @error(\"no\"); } } }
+                 fn f(x: A(u8), y: A(i32)) {}",
+                &[
+                    "no (@error(\"no\"))",
+                    "this is for `app::A(i32)`, which is used here (y)",
+                ],
+            ),
+            // It gives nothing, and is no part of a function.
+            ("comptime { 1 == 1 }", &["expected `void`, and this is `bool` (1 == 1)"]),
+            (
+                "struct A { a: u8, comptime { 1 == 1 } }",
+                &["expected `void`, and this is `bool` (1 == 1)"],
+            ),
+            ("comptime { return; }", &["`return` outside of a function (return)"]),
+            (
+                "fn f(n: usize) { struct A { a: u8, comptime { if n == 1 {} } } }",
+                &["cannot find `n` in this scope (n)"],
+            ),
+        ],
+    );
+}
+
+// rule: 7.0.5, 12.5.1
+#[test]
+fn constants_that_have_no_value_for_some_arguments() {
+    each(
+        "struct V(N: usize) { a: [u8; N] }
+         impl<N: usize> V(N) {
+             const OK: void = if N < 2 { @panic(\"two\"); };
+             fn new(): Self { Self::OK; .{ a: [0 ** N] } }
+         }
+         trait Counted { const N: usize; const OK: void = if Self::N == 0 { @panic(\"none\"); }; fn go() { Self::OK; } }
+         impl Counted for u8 { const N: usize = 0; }
+         impl Counted for u16 { const N: usize = 1; }",
+        &[
+            (
+                "fn f<N: usize>() { comptime { if N < 2 { @panic(\"two\"); } } } fn g() { f<2>(); f<1>(); }",
+                &[
+                    "panic: two (@panic(\"two\"))",
+                    "this is for `app::f(1)`, which is used here (f<1>())",
+                ],
+            ),
+            (
+                "fn f<N: usize>(): usize { c := || { comptime { if N < 2 { @panic(\"two\"); } } 1 }; c() }
+                 fn g(): usize { f<2>() + f<1>() }",
+                &[
+                    "panic: two (@panic(\"two\"))",
+                    "this is for `app::f(1)`, which is used here (f<1>())",
+                ],
+            ),
+            (
+                "fn g() { x := V(2)::new(); y := V(1)::new(); }",
+                &[
+                    "panic: two (@panic(\"two\"))",
+                    "this is for `<impl V(N)>::OK(1)`, which this leads to (V(1)::new())",
+                ],
+            ),
+            (
+                "fn g() { u16::go(); u8::go(); }",
+                &[
+                    "panic: none (@panic(\"none\"))",
+                    "this is for `<u8 as Counted>::OK`, which this leads to (u8::go())",
+                ],
             ),
         ],
     );
@@ -3658,7 +4065,7 @@ fn what_is_inferred_late_meets_its_bounds() {
     );
 }
 
-// rule: 6.2.6, 7.4.6
+// rule: 6.2.6, 7.4.4
 #[test]
 fn what_an_impl_gives_needs_its_bounds() {
     let with = "

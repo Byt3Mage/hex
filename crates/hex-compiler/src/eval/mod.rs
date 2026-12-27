@@ -32,6 +32,7 @@ mod same;
 mod show;
 #[cfg(test)]
 mod tests;
+mod types;
 mod values;
 
 use std::rc::Rc;

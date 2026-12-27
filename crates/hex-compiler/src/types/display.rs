@@ -84,10 +84,10 @@ impl Db {
             };
             return format!("{own}::{}", self.name_of(call.def));
         }
-        let is_builtin = (self.def(call.def).package == Db::CORE) && self.builtins.values().any(|&own| own == call.def);
-        let mut out = String::from(if is_builtin { "@" } else { "" });
-        out.push_str(&self.name_of(call.def));
-        out.push('(');
+        let mut out = match self.builtins.iter().find(|&(_, &own)| own == call.def) {
+            Some((&name, _)) => format!("@{}(", self.text(name)),
+            None => format!("{}(", self.name_of(call.def)),
+        };
         let is_bool = |index: usize| {
             let generics = self.generics.done(call.def)?;
             let ty = match generics.params.get(index) {
@@ -211,23 +211,22 @@ impl Db {
                 out.push_str("): ");
                 self.write_ty(out, ret);
             }
-            TyKind::Named { def, args } | TyKind::Call { def, args } => {
-                match (self.core_name(def), self.types.list(args)) {
-                    (Some("Option"), &[Arg::Ty(some)]) => {
-                        out.push('?');
-                        self.write_operand(out, some);
-                    }
-                    (Some("Result"), &[Arg::Ty(ok), Arg::Ty(err)]) => {
-                        self.write_operand(out, ok);
-                        out.push('?');
-                        self.write_operand(out, err);
-                    }
-                    _ => {
-                        out.push_str(&self.name_of(def));
-                        self.write_args(out, self.types.list(args));
-                    }
+            TyKind::Call { def, args } => out.push_str(&self.show_call(Call { def, args })),
+            TyKind::Named { def, args } => match (self.core_name(def), self.types.list(args)) {
+                (Some("Option"), &[Arg::Ty(some)]) => {
+                    out.push('?');
+                    self.write_operand(out, some);
                 }
-            }
+                (Some("Result"), &[Arg::Ty(ok), Arg::Ty(err)]) => {
+                    self.write_operand(out, ok);
+                    out.push('?');
+                    self.write_operand(out, err);
+                }
+                _ => {
+                    out.push_str(&self.name_of(def));
+                    self.write_args(out, self.types.list(args));
+                }
+            },
             TyKind::Record { union, fields } => {
                 out.push_str(if union { "union { " } else { "struct { " });
                 self.write_all(out, self.types.list(fields), |out, &(name, ty)| {

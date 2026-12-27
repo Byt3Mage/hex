@@ -30,7 +30,7 @@ use hex_syntax::{
 use thiserror::Error;
 
 pub(crate) use body::resolution;
-pub(crate) use collect::package_items;
+pub(crate) use collect::{is_name, package_items};
 
 use crate::{diagnostics::Diagnostic, source::FileId};
 

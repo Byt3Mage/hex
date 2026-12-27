@@ -1,10 +1,13 @@
-//! The descriptions of types that `@typeinfo` gives (spec 7.8).
+//! The descriptions of types that `@typeinfo` gives, and those of declarations that
+//! `@decls` lists (spec 7.8).
 //!
 //! A description is a constant that the compiler writes, as a program could if the
 //! fields of `core::reflect` were all `pub`: its typed tree is made here, and then
 //! computed as that of any constant is. The shape of the types is declared in
 //! `core/reflect.hxl` alone, and each of their fields and variants is found by its
 //! name.
+
+mod decls;
 
 use hex_syntax::{fx::HashSet, list::List, span::Span};
 
@@ -33,6 +36,25 @@ enum Of {
     Ty(TyId),
 }
 
+/// What a description is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum What {
+    /// A `TypeInfo`
+    Type(TyId),
+    /// A `&'static [Decl]`
+    Decls(Owner),
+    /// The `Decl` of one item
+    Decl(Owner, DefId),
+}
+
+/// What declares the items that `@decls` lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Owner {
+    Module(DefId),
+    /// A declared type, or a `type(...)` of one trait. It has no parameters.
+    Ty(TyId),
+}
+
 struct Writer<'a> {
     db: &'a mut Db,
     /// The module that sees the type.
@@ -42,15 +64,19 @@ struct Writer<'a> {
 }
 
 impl Db {
-    /// The constant that describes `ty`, which has no parameters, with what the module
-    /// `from` sees of it.
-    pub(crate) fn described(&mut self, ty: TyId, from: DefId) -> FnRef {
-        // Any module sees all of any other type.
-        let from = match self.types.kind(ty) {
-            TyKind::Named { .. } => from,
-            _ => self.package_items(Self::CORE).root,
+    /// The constant that describes `what`, whose types have no parameters, with what the
+    /// module `from` sees of it.
+    pub(crate) fn described(&mut self, what: What, from: DefId) -> FnRef {
+        let sees_all = match what {
+            What::Type(ty) => !matches!(
+                self.types.kind(ty),
+                TyKind::Named { .. } | TyKind::Any { .. } | TyKind::Type(_) | TyKind::Opaque { .. }
+            ),
+            What::Decls(_) => false,
+            What::Decl(..) => true,
         };
-        if let Some(&known) = self.made.described.get(&(ty, from)) {
+        let from = if sees_all { self.package_items(Self::CORE).root } else { from };
+        if let Some(&known) = self.made.described.get(&(what, from)) {
             return known;
         }
         let around = self.core_path(&["reflect", "TypeInfo"]).unwrap_or(from);
@@ -58,14 +84,18 @@ impl Db {
         let def = self.make_value(around, span);
         let body = bodies::empty(self, def);
         let mut writer = Writer { db: self, from, body, span };
-        let root = writer.info(ty);
+        let root = match what {
+            What::Type(ty) => writer.info(ty),
+            What::Decls(owner) => writer.decls(owner),
+            What::Decl(owner, item) => writer.decl(owner, item),
+        };
         let mut body = writer.body;
         body.root = Some(root);
         body.ret = body[root].ty;
         body.result = body.ret;
         self.set_value(def, body);
         let of = FnRef { def, args: List::EMPTY };
-        self.made.described.insert((ty, from), of);
+        self.made.described.insert((what, from), of);
         of
     }
 }
@@ -528,7 +558,7 @@ impl Writer<'_> {
             ("name", self.text(&name)),
             ("args", self.args(of.args)),
             ("supers", self.slice(Of::Ty(type_ty), supers)),
-            ("of", self.ty(whole)),
+            ("decls", self.decls(Owner::Ty(whole))),
         ];
         self.structure("TraitInfo", &fields)
     }

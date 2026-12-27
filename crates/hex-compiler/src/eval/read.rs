@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     db::Db,
+    resolve::DefId,
     types::{
         ty::{Field, TyId, TyKind},
         values,
@@ -68,6 +69,11 @@ impl Db {
     /// The type at `spot`, a `type`.
     pub(crate) fn type_at(&self, spot: Spot) -> TyId {
         TyId::from_bits(self.number_at(spot, WORD))
+    }
+
+    /// The module at `spot`, a `module`.
+    pub(crate) fn module_at(&self, spot: Spot) -> DefId {
+        DefId::new(self.number_at(spot, WORD) as usize)
     }
 
     /// The value at `spot`, of the type `ty`, when it is one that types can hold.

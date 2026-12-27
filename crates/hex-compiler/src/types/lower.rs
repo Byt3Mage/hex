@@ -175,7 +175,11 @@ impl<'a> Lower<'a> {
         if self.names.is_none() && !self.leaves_code {
             return bodies::computed(self.db, self.def, expr, ty).map_err(|found| {
                 self.notes.diagnostics.extend(found);
-                Reported::earlier(&self.notes.diagnostics).expect("what has no value has an error")
+                // One of a name in it, or that its code met while it ran, is kept elsewhere.
+                let own = Reported::earlier(&self.notes.diagnostics);
+                let own = own.or_else(|| Reported::earlier(&self.res.diagnostics));
+                own.or_else(|| self.db.late_reported())
+                    .expect("what has no value has an error")
             });
         }
         self.wanted.push((expr, ty));
@@ -745,8 +749,11 @@ impl<'a> Lower<'a> {
         let kind = match ast[expr].kind {
             ExprKind::Paren(inner) => return self.ty(inner),
             ExprKind::Name(_) | ExprKind::SelfType | ExprKind::Path { .. } => return self.named(expr, expr, None),
+            ExprKind::Call { callee, inferred: None, .. } if matches!(ast[callee].kind, ExprKind::Builtin { .. }) => {
+                return self.computed_ty(expr);
+            }
             ExprKind::Call { callee, inferred: None, args } => return self.named(expr, callee, Some(ast.list(args))),
-            ExprKind::Call { .. } if self.calls_type(expr) => return self.call_ty(expr),
+            ExprKind::Call { .. } | ExprKind::Builtin { .. } if self.calls_type(expr) => return self.call_ty(expr),
             ExprKind::Ref { mutable, origin, operand } => {
                 let origin = match origin {
                     Some(origin) => self.origin(origin),
@@ -782,7 +789,10 @@ impl<'a> Lower<'a> {
                 // Calling any value of a type with a calling convention is
                 // `unsafe`, so that is not said twice (spec 10.10.3).
                 marks.is_unsafe &= marks.abi.is_none();
-                if marks.abi.is_some() {
+                if let Some(abi) = quals.abi {
+                    if let Some(kind) = self.db.unknown_abi(abi.name) {
+                        self.error(abi.span, kind);
+                    }
                     self.written(expr, Written::Foreign { params, ret });
                 }
                 TyKind::Fn { marks, params, ret }
@@ -1061,7 +1071,10 @@ impl<'a> Lower<'a> {
                     true => self.unwritten_origin(self.span(whole), true),
                     false => bounds.outlives,
                 };
-                TyKind::Any { traits: self.sorted_traits(bounds.traits), origin }
+                TyKind::Any {
+                    traits: self.db.sorted_traits(bounds.traits),
+                    origin,
+                }
             }
             Builtin::Some => {
                 let Some(args) = args else { return self.not_a_type(whole) };
@@ -1144,7 +1157,11 @@ impl<'a> Lower<'a> {
 
     /// Whether `expr` is a call of a function that gives types.
     pub fn calls_type(&mut self, expr: ExprId) -> bool {
-        let ExprKind::Call { callee, .. } = self.parsed.ast[expr].kind else { return false };
+        let callee = match self.parsed.ast[expr].kind {
+            ExprKind::Call { callee, .. } => callee,
+            ExprKind::Builtin { .. } => expr,
+            _ => return false,
+        };
         match self.res.names.get(&callee) {
             Some(&Res::Def(def)) => (self.db.def(def).kind == DefKind::Fn) && self.gives_type(def),
             _ => false,
@@ -1456,7 +1473,7 @@ impl<'a> Lower<'a> {
         let parsed = self.parsed.clone();
         if let ExprKind::TypeType { bounds } = parsed.ast[expr].kind {
             let mut bounds = self.bounds(expr, parsed.ast.list_or_empty(bounds));
-            bounds.traits = self.sorted_traits(bounds.traits);
+            bounds.traits = self.db.sorted_traits(bounds.traits);
             return Some(bounds);
         }
         let ty = self.ty(expr);
@@ -1469,20 +1486,6 @@ impl<'a> Lower<'a> {
                 None
             }
         }
-    }
-
-    /// `traits` in their one order, each once (spec 8.1.3).
-    fn sorted_traits(&mut self, traits: List<TraitRefId>) -> List<TraitRefId> {
-        let mut keyed: Vec<(String, TraitRefId)> = Vec::new();
-        for &id in self.db.types.list(traits) {
-            let def = self.db.types.trait_ref(id).def;
-            if !keyed.iter().any(|&(_, other)| other == id) {
-                keyed.push((self.db.path(def), id));
-            }
-        }
-        keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let ids: Vec<TraitRefId> = keyed.into_iter().map(|(_, id)| id).collect();
-        self.db.types.list_of(&ids)
     }
 
     /// What is listed in `whole`, a `type(...)`, `any(...)`, or `some(...)`.
@@ -1611,7 +1614,7 @@ impl<'a> Lower<'a> {
         Some(trait_ref)
     }
 
-    /// One predicate of a `where` (spec 7.4).
+    /// One fact of a `where` (spec 7.4).
     pub fn pred(&mut self, pred: WherePred, out: &mut Generics) {
         let parsed = self.parsed.clone();
         match pred {
@@ -1652,7 +1655,8 @@ impl<'a> Lower<'a> {
                         return;
                     }
                 }
-                out.preds.push(expr);
+                let what = self.source(expr);
+                self.error(self.span(expr), TypeErrorKind::NotAFact { what });
             }
         }
     }
@@ -1990,4 +1994,20 @@ pub fn plain(builtin: Builtin) -> Option<TyKind> {
         Builtin::Module => TyKind::Module,
         Builtin::Int { signed, bits } => TyKind::Int { signed, bits },
     })
+}
+
+impl Db {
+    /// `traits` in their one order, each once (spec 8.1.3).
+    pub(crate) fn sorted_traits(&mut self, traits: List<TraitRefId>) -> List<TraitRefId> {
+        let mut keyed: Vec<(String, TraitRefId)> = Vec::new();
+        for &id in self.types.list(traits) {
+            let def = self.types.trait_ref(id).def;
+            if !keyed.iter().any(|&(_, other)| other == id) {
+                keyed.push((self.path(def), id));
+            }
+        }
+        keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let ids: Vec<TraitRefId> = keyed.into_iter().map(|(_, id)| id).collect();
+        self.types.list_of(&ids)
+    }
 }

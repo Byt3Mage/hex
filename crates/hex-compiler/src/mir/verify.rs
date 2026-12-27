@@ -432,7 +432,7 @@ impl Verifier<'_> {
                 let is_one = is_number
                     || matches!(
                         self.kind(lane),
-                        TyKind::Bool | TyKind::Char | TyKind::Raw { .. } | TyKind::Type(_)
+                        TyKind::Bool | TyKind::Char | TyKind::Raw { .. } | TyKind::Type(_) | TyKind::Module
                     );
                 self.need(is_one, "only what is one value is compared at once");
             }

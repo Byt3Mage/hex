@@ -23,6 +23,7 @@ use crate::{
         tree::{Body, FnRef},
     },
     db::Db,
+    describe::What,
     eval::DataId,
     mir::instance::Code,
     resolve::{Def, DefId, DefKind},
@@ -75,8 +76,8 @@ pub(crate) struct AllMade {
     instances: HashMap<FnRef, DefId>,
     /// Where each thing that runs is first used.
     uses: HashMap<Code, (FileId, Span)>,
-    /// The description of each type as each module sees it (`describe`).
-    pub described: HashMap<(TyId, DefId), FnRef>,
+    /// Each description, as each module sees it (`describe`).
+    pub described: HashMap<(What, DefId), FnRef>,
     /// A constant for each value that is an argument (`Db::constant_of`).
     pub holding: HashMap<DataId, FnRef>,
     /// The constants that the type of a trait object fixes, by the trait's.
@@ -292,7 +293,7 @@ impl Db {
         def
     }
 
-    fn put_in(&mut self, subst: &Subst, args: List<Arg>) -> List<Arg> {
+    pub(crate) fn put_in(&mut self, subst: &Subst, args: List<Arg>) -> List<Arg> {
         let args = self.types.list(args).to_vec();
         let args: Vec<Arg> = args.into_iter().map(|arg| subst.arg(self, None, arg)).collect();
         self.types.list_of(&args)

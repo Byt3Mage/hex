@@ -1,0 +1,71 @@
+// `comptime` blocks in a file and in types, which leave nothing in the program.
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+
+struct Header { kind: u32, size: u32, at: u64 }
+
+comptime { if @sizeof(Header) != 16 { @panic("the header has 16 bytes"); } }
+
+struct Ring(T: type(Copy), N: usize) {
+    items: [T; N],
+    start: usize,
+
+    comptime {
+        if N < 2 { @panic("a ring needs two slots"); }
+        if @sizeof(Self) < @sizeof([T; N]) { @panic("it holds them all"); }
+    }
+
+    len: usize,
+}
+
+impl<T: type(Copy), N: usize> Ring(T, N) {
+    fn new(x: T): Self { .{ items: [x ** N], start: 0, len: 0 } }
+
+    fn push(r: &mut Self, x: T): bool {
+        if r.len == N { return false; }
+        r.items[(r.start + r.len) % N] = x;
+        r.len += 1;
+        true
+    }
+
+    fn pop(r: &mut Self): ?T {
+        if r.len == 0 { return .none; }
+        x := r.items[r.start];
+        r.start = (r.start + 1) % N;
+        r.len -= 1;
+        x
+    }
+}
+
+union(u8) Key {
+    up = 1,
+    down,
+    comptime { if @sizeof(Self) != 1 { @panic("a key has one byte"); } }
+    _,
+}
+
+trait Size { fn size(x: &Self): usize; }
+impl<T: type(Copy), N: usize> Size for Ring(T, N) { fn size(x: &Self): usize { @sizeof(Self) } }
+
+/// Only ever a pointer to a ring that could not be.
+struct Hidden { ring: ?*Ring(u8, 1) }
+
+fn all(): i32 {
+    mut r := Ring(u8, 2)::new(0);
+    need(r.push(1) and r.push(2) and not r.push(3), "two fit");
+    need((r.pop() == .{ some: 1 }) and r.push(3), "one goes, and one comes");
+    need((r.pop() == .{ some: 2 }) and (r.pop() == .{ some: 3 }) and (r.pop() == .none), "in order");
+    s: &any(Size) = &r;
+    need(s.size() == 24, "through a pointer");
+    b := @alloc(Ring(u64, 3)::new(5));
+    need(b.items[2] == 5, "on the heap");
+    h := Hidden { ring: .none };
+    need(h.ring == .none, "none");
+    k: Key = .down;
+    need(match k { .down => true, _ => false }, "a key");
+    7
+}
+
+const EARLY: i32 = all();
+
+pub fn main(): i32 { if all() == EARLY { 0 } else { 1 } }

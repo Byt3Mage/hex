@@ -209,6 +209,7 @@ impl Checker<'_> {
             | TyKind::Float { .. }
             | TyKind::Bool
             | TyKind::Char
+            | TyKind::Module
             | TyKind::Void
             | TyKind::Var { .. } => true,
             TyKind::Array(..) | TyKind::Slice(_) | TyKind::Record { .. } | TyKind::Raw { .. } => {

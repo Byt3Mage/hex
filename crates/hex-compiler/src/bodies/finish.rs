@@ -71,7 +71,6 @@ impl Checker<'_> {
         self.check_unsafe();
         self.check_foreign();
         self.check_thrown();
-        self.check_preds();
         self.check_written();
         self.keep_asked();
         self.check_fixed_values();
@@ -445,18 +444,6 @@ impl Checker<'_> {
                 Kind::Const(_) => return true,
                 _ => return false,
             };
-        }
-    }
-
-    /// A predicate is computed for arguments that depend on no parameter (spec
-    /// 7.4.3).
-    fn check_preds(&mut self) {
-        for (args, what, span) in std::mem::take(&mut self.after.preds) {
-            let args = self.resolve_args(args);
-            let is_open = |&arg: &Arg| self.db.types.has_params(arg) || self.db.types.has_error(arg);
-            if !self.db.types.list(args).iter().any(is_open) {
-                self.error(span, BodyErrorKind::NotYet { what: format!("where {what}") });
-            }
         }
     }
 

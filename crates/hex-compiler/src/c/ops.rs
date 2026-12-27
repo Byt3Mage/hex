@@ -412,12 +412,21 @@ impl Writer<'_> {
             Intrinsic::SizeOf => format!("{}ull", self.ty_arg(of)?.size),
             Intrinsic::AlignOf => format!("{}ull", self.ty_arg(of)?.align),
             Intrinsic::TypeName => {
-                let ty = self.ty_arg(of)?.ty;
+                let ty = self.named_ty(of)?;
                 let name = self.db.show(ty);
                 format!("(S){{{}, {}}}", self.text(&name), name.len())
             }
+            Intrinsic::IntType
+            | Intrinsic::StructType
+            | Intrinsic::UnionType
+            | Intrinsic::TupleType
+            | Intrinsic::OptionalOf
+            | Intrinsic::OwnOf
+            | Intrinsic::RawOf
+            | Intrinsic::RawMutOf
+            | Intrinsic::ArrayOf => return Err(self.failed("a type that is made when the program runs".to_string())),
             Intrinsic::TypeId => {
-                let ty = self.ty_arg(of)?.ty;
+                let ty = self.named_ty(of)?;
                 let id = self.db.type_id(ty);
                 match result.form {
                     Form::Struct => format!("({ty}){{{id}ull}}", ty = self.ty(result.ty)?),
@@ -638,15 +647,17 @@ impl Writer<'_> {
     }
 
     /// The first type among the arguments of `of`.
-    fn ty_arg(&mut self, of: FnRef) -> Result<Rc<Info>, Failed> {
-        let ty: Option<TyId> = self.db.types.list(of.args).iter().find_map(|arg| match arg {
-            &Arg::Ty(ty) => Some(ty),
-            _ => None,
-        });
-        match ty {
-            Some(ty) => self.info(ty),
+    fn named_ty(&mut self, of: FnRef) -> Result<TyId, Failed> {
+        let args = self.db.types.list(of.args).iter();
+        match args.copied().find_map(Arg::as_ty) {
+            Some(ty) => Ok(ty),
             None => Err(self.failed(format!("`{}` without a type", self.db.path(of.def)))),
         }
+    }
+
+    fn ty_arg(&mut self, of: FnRef) -> Result<Rc<Info>, Failed> {
+        let ty = self.named_ty(of)?;
+        self.info(ty)
     }
 }
 

@@ -1,7 +1,5 @@
 //! What `core` does through a builtin without a body.
 
-use hex_syntax::list::List;
-
 use super::{
     Base, Block, Pointer, Run, Stop, Undefined, Why,
     info::{Form, Info, Tags},
@@ -39,7 +37,7 @@ impl Machine<'_> {
             Intrinsic::SizeOf => word(self.ty_arg(of)?.size),
             Intrinsic::AlignOf => word(self.ty_arg(of)?.align),
             Intrinsic::TypeName => {
-                let ty = self.ty_arg(of)?.ty;
+                let ty = self.named_ty(of)?;
                 let name = self.db.show(ty);
                 let name = self.db.interner.intern(&name);
                 let id = self.db.text_data(name, false);
@@ -47,8 +45,21 @@ impl Machine<'_> {
                 Given::Two(Pointer::to(Base::Data(id)), Meta::Len(len))
             }
             Intrinsic::TypeId => {
-                let ty = self.ty_arg(of)?.ty;
+                let ty = self.named_ty(of)?;
                 word(self.db.type_id(ty))
+            }
+
+            Intrinsic::IntType
+            | Intrinsic::StructType
+            | Intrinsic::UnionType
+            | Intrinsic::TupleType
+            | Intrinsic::OptionalOf
+            | Intrinsic::OwnOf
+            | Intrinsic::RawOf
+            | Intrinsic::RawMutOf
+            | Intrinsic::ArrayOf => {
+                let second = infos.get(1).copied().unwrap_or(own(0));
+                word(self.made_type(intrinsic, [(a, own(0)), (b, second)])?.to_bits())
             }
 
             // What is moved into the call is gone.
@@ -199,7 +210,7 @@ impl Machine<'_> {
                 return self.give_optional(here, to, result, made);
             }
             Intrinsic::MakeStatic => {
-                let ty = self.ty_arg(of)?.ty;
+                let ty = self.named_ty(of)?;
                 if let Some(Base::Heap(index)) = pointer(a)?.base {
                     let block = &mut self.heap[index as usize];
                     match block.state {
@@ -382,14 +393,14 @@ impl Machine<'_> {
     // Arguments
 
     /// The first type among the arguments of `of`.
+    fn named_ty(&mut self, of: FnRef) -> Run<TyId> {
+        let args = self.db.types.list(of.args).iter();
+        args.copied().find_map(Arg::as_ty).ok_or(Stop::Failed)
+    }
+
     fn ty_arg(&mut self, of: FnRef) -> Run<std::rc::Rc<Info>> {
-        let args: List<Arg> = of.args;
-        let mut args = self.db.types.list(args).iter();
-        let ty: Option<TyId> = args.find_map(|arg| match arg {
-            &Arg::Ty(ty) => Some(ty),
-            _ => None,
-        });
-        self.info(ty.ok_or(Stop::Failed)?)
+        let ty = self.named_ty(of)?;
+        self.info(ty)
     }
 
     /// How many bytes so many elements of the type of `of` are.
@@ -419,7 +430,7 @@ impl Machine<'_> {
         Ok(word(f(x).bits()))
     }
 
-    fn text(&mut self, given: Given) -> Run<String> {
+    pub fn text(&mut self, given: Given) -> Run<String> {
         let Given::Two(pointer, Meta::Len(len)) = given else { return Err(Stop::Failed) };
         if len == 0 {
             return Ok(String::new());

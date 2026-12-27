@@ -7,7 +7,7 @@
 //! 10.13.3): what is compared is compared with them erased.
 //!
 //! What holds can depend on where it is asked, since a `where` states facts
-//! inside its item (spec 7.4.6). `Env` is the declaration the question is
+//! inside its item (spec 7.4.4). `Env` is the declaration the question is
 //! asked in.
 
 use std::fmt;

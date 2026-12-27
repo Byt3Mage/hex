@@ -453,7 +453,7 @@ fn a_field_of_a_packed_struct_has_no_drop() {
     );
 }
 
-// rule: 5.2.13, 6.2.3, 7.4.6, 10.22.3
+// rule: 5.2.13, 6.2.3, 7.4.4, 10.22.3
 #[test]
 fn each_place_asks() {
     let more =
@@ -474,10 +474,6 @@ fn each_place_asks() {
             ),
             (
                 "impl One for i32 { fn m<T: type(Has)>(x: T) where T::X == u8 {} }",
-                &more("One"),
-            ),
-            (
-                "impl One for i32 { fn m<T: type(Has)>(x: T) where 1 == 1 {} }",
                 &more("One"),
             ),
             (
@@ -857,7 +853,7 @@ fn packed_structs_and_tags() {
     );
 }
 
-// rule: 6.1.2, 6.1.6, 7.4.4, 7.4.5
+// rule: 6.1.2, 6.1.6, 7.4.2, 7.4.3
 #[test]
 fn associated_types() {
     let with = "struct V {}\nimpl Mul(f32) for V { const Output: type = V; fn mul(a: V, b: f32): V { a } }\n\
@@ -907,8 +903,16 @@ fn associated_types() {
                 "the `where` of `K` does not hold: `I::Item` is `&'static u8`, and not `u8` (K(ListIter(u8, 'static)))",
             ),
             (
-                "struct K(N: usize) where N % 2 == 0 {}\nfn f(x: K(3)) {}",
-                "`where N % 2 == 0` has to run at compile time, which is not supported yet (K(3))",
+                "struct K(N: usize) where N % 2 == 0 {}",
+                "`N % 2 == 0` tells the code nothing that it may rely on, so it is no part of a `where`; check it in a body, by a `comptime if` with an `@error` (N % 2 == 0)",
+            ),
+            (
+                "fn f<T: type>(x: T) where T == u8 {}",
+                "`T == u8` tells the code nothing that it may rely on, so it is no part of a `where`; check it in a body, by a `comptime if` with an `@error` (T == u8)",
+            ),
+            (
+                "fn f<T: type>(x: T) where T is type(Copy) {}",
+                "`T is type(Copy)` tells the code nothing that it may rely on, so it is no part of a `where`; check it in a body, by a `comptime if` with an `@error` (T is type(Copy))",
             ),
         ],
     );
@@ -1246,7 +1250,7 @@ fn drop_impls() {
             (&format!("impl<T: type(Ord, 'static)> Drop for S(T) {drop}"), &all("S")),
             (
                 &format!("impl<T: type(Ord)> Drop for S(T) where T == u8 {drop}"),
-                &all("S"),
+                "`T == u8` tells the code nothing that it may rely on, so it is no part of a `where`; check it in a body, by a `comptime if` with an `@error` (T == u8)",
             ),
             (&format!("impl<T: type('o), 'o> Drop for B(T, 'o) {drop}"), ""),
             (&format!("impl<T, 'o> Drop for B(T, 'o) {drop}"), &all("B")),

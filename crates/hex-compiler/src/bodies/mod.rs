@@ -36,6 +36,7 @@ mod captures;
 mod coerce;
 mod comptime;
 mod copies;
+mod decls;
 mod errors;
 mod exprs;
 mod finish;
@@ -43,6 +44,7 @@ mod goals;
 mod infer;
 mod instance;
 mod lookup;
+mod made_types;
 mod matches;
 mod ops;
 pub(crate) mod outcomes;
@@ -63,7 +65,7 @@ use hex_syntax::{
     span::Span,
 };
 
-pub(crate) use comptime::{branch_of, computed, taken, within};
+pub(crate) use comptime::{blocks, branch_of, computed, taken, within};
 pub use errors::{BodyErrorKind, BodyWarningKind};
 
 use self::{
@@ -274,8 +276,6 @@ struct After {
     bitcasts: Vec<(Node, bool)>,
     /// The places of the closures that are called.
     closure_calls: Vec<Node>,
-    /// What a `where` asks of these arguments, as it is written.
-    preds: Vec<(List<Arg>, String, Span)>,
     /// Patterns that must match every value.
     irrefutable: Vec<tree::PatNode>,
     /// Patterns that are a whole condition, with the value each matches.
@@ -325,6 +325,7 @@ fn has_body(db: &mut Db, def: DefId) -> bool {
         Some((_, ItemKind::Fn(decl))) => decl.body.is_some(),
         Some((_, ItemKind::Const(decl))) => decl.value.is_some(),
         Some((_, ItemKind::Static(decl))) => decl.value.is_some(),
+        Some((_, ItemKind::Comptime(_))) => true,
         _ => false,
     }
 }
@@ -370,16 +371,14 @@ pub(crate) fn body(db: &mut Db, def: DefId) -> Body {
         return empty(db, def);
     }
     let in_comptime = runs_at_comptime(db, def);
-    let mut checker = Checker::new(db, def);
+    let mut checker = Checker::with_names(db, def);
     checker.in_comptime = in_comptime;
     let around = checker.db.solver.enter_body(Some(def));
-    for index in 0..checker.res.locals.len() {
-        checker.declare(LocalId::from_index(index));
-    }
     match checker.db.decl(def) {
         Some((_, ItemKind::Fn(decl))) => checker.function(&decl),
         Some((_, ItemKind::Const(decl))) => checker.constant(decl.value),
         Some((_, ItemKind::Static(decl))) => checker.constant(decl.value),
+        Some((_, ItemKind::Comptime(own))) => checker.constant(Some(own.block)),
         _ => {}
     }
     checker.finish();
@@ -446,6 +445,15 @@ impl Checker<'_> {
         }
     }
 
+    /// The same, with a local for each name that the source declares in `def`.
+    fn with_names(db: &mut Db, def: DefId) -> Checker<'_> {
+        let mut checker = Checker::new(db, def);
+        for index in 0..checker.res.locals.len() {
+            checker.declare(LocalId::from_index(index));
+        }
+        checker
+    }
+
     /// Adds a local to the body for the one that `name` is in the source.
     fn declare(&mut self, name: LocalId) -> LocalId {
         let own = self.res.locals[name.index()];
@@ -474,6 +482,9 @@ impl Checker<'_> {
             self.after.irrefutable.push(pat);
             self.body.params.push((pat, declared));
         }
+        let params = decl.runtime_params(&parsed.ast).map(|param| parsed.ast[param.pat].span);
+        let own: Vec<Span> = params.chain(decl.body.as_ref().map(|block| block.span)).collect();
+        self.skip_outside(&own);
         self.body.ret = signature.ret;
         if self.db.has_attr(self.def, "naked") {
             self.naked(decl);
@@ -535,10 +546,24 @@ impl Checker<'_> {
         self.body.root = Some(self.node(kind, never, block.span));
     }
 
+    /// Only `own` is checked here. The code in the types that the declaration writes is of
+    /// values of their own.
+    fn skip_outside(&mut self, own: &[Span]) {
+        let names = self.res.locals.iter().map(|local| local.name.span);
+        let others: Vec<Span> = names
+            .filter(|&name| !own.iter().any(|&own| within(name, own)))
+            .collect();
+        others.into_iter().for_each(|name| self.skip(name));
+    }
+
     /// The value of a constant or a static.
     fn constant(&mut self, value: Option<ExprId>) {
         let Some(value) = value else { return };
         let kind = self.db.const_item(self.def).kind;
+        match kind {
+            ConstKind::Value { value: None, .. } | ConstKind::Inferred => self.skip_outside(&[self.span(value)]),
+            _ => self.skip_outside(&[]),
+        }
         let want = match kind {
             ConstKind::Type { .. } => return,
             ConstKind::Failed(reported) => {

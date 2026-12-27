@@ -6,6 +6,7 @@ use hex_syntax::{
     ast::{Ident, ItemKind},
     list::List,
     span::Span,
+    symbol::Symbol,
 };
 
 use super::{
@@ -167,7 +168,11 @@ impl Check<'_> {
                     self.error(span, TypeErrorKind::NotImplemented { ty, bound });
                 }
             }
-            Written::Bounds(traits) => self.fixed_once(span, traits),
+            Written::Bounds(traits) => {
+                if let Some(kind) = self.db.fixed_twice(self.env(), traits) {
+                    self.error(span, kind);
+                }
+            }
             Written::Foreign { params, ret } => {
                 for index in 0..params.len() {
                     let ty = self.db.types.at(params, index);
@@ -220,15 +225,6 @@ impl Check<'_> {
                 self.error(span, TypeErrorKind::FactNotMet { owner: self.db.name_of(def), fact });
             }
         }
-        let concrete = !(0..args.len()).any(|index| self.db.types.has_params(self.db.types.at(args, index)));
-        if concrete && let Some((parsed, _)) = self.db.decl(def) {
-            let file = self.db.def(def).file;
-            for &pred in &generics.preds {
-                let text = &self.db.sources.get(file).text[parsed.ast[pred].span.range()];
-                let what = format!("where {text}");
-                self.error(span, TypeErrorKind::NotYet { what });
-            }
-        }
     }
 
     fn names_self(&self, arg: Arg) -> bool {
@@ -278,52 +274,12 @@ impl Check<'_> {
         }
     }
 
-    /// Traits listed together, with those they require, fix each constant in
-    /// one way (spec 6.1.6).
-    fn fixed_once(&mut self, span: Span, traits: List<TraitRefId>) {
-        // What a trait says of the type that implements it is the same for
-        // each of them, whatever the type is.
-        let never = self.db.types.intern(TyKind::Never);
-        let mut fixed: Vec<(List<Arg>, DefId, Arg)> = Vec::new();
-        for bound in traits::elaborate(self.db, self.env(), traits, never) {
-            for index in 0..bound.fixed.len() {
-                let (item, arg) = self.db.types.at(bound.fixed, index);
-                let before = fixed.iter().find(|(args, other, _)| {
-                    (*other == item) && (Match::new(&mut self.db.types).args(*args, bound.args) == Fit::Yes)
-                });
-                match before.copied() {
-                    Some((_, _, first)) if Match::new(&mut self.db.types).arg(first, arg) == Fit::No => {
-                        let kind = TypeErrorKind::FixedTwice {
-                            name: self.db.name_of(item),
-                            first: self.show_arg(first),
-                            second: self.show_arg(arg),
-                        };
-                        self.error(span, kind);
-                    }
-                    Some(_) => {}
-                    None => fixed.push((bound.args, item, arg)),
-                }
-            }
-        }
-    }
-
-    fn show_arg(&self, arg: Arg) -> String {
-        match arg {
-            Arg::Ty(ty) => self.db.show(ty),
-            Arg::Value(value) => self.db.show_value(value),
-            Arg::Origin(_) => String::new(),
-        }
-    }
-
     // ---------------------------------------------------------------------
     // Foreign code
 
     fn abi(&mut self, abi: Ident) {
-        let name = self.db.text(abi.name);
-        // The parser reports one that is missing.
-        if !matches!(name, "C" | "<missing>") {
-            let abi_name = name.to_string();
-            self.error(abi.span, TypeErrorKind::UnknownAbi { abi: abi_name });
+        if let Some(kind) = self.db.unknown_abi(abi.name) {
+            self.error(abi.span, kind);
         }
     }
 
@@ -551,5 +507,50 @@ impl Check<'_> {
             }
             _ => {}
         }
+    }
+}
+
+impl Db {
+    /// The error for a calling convention that there is not.
+    pub(crate) fn unknown_abi(&self, abi: Symbol) -> Option<TypeErrorKind> {
+        // The parser reports one that is missing.
+        match self.text(abi) {
+            "C" | "<missing>" => None,
+            name => Some(TypeErrorKind::UnknownAbi { abi: name.to_string() }),
+        }
+    }
+
+    /// What is wrong with `traits`, which are listed together, when they fix a constant in
+    /// two ways, with those they require (spec 6.1.6).
+    pub(crate) fn fixed_twice(&mut self, env: Env, traits: List<TraitRefId>) -> Option<TypeErrorKind> {
+        let show = |db: &Db, arg: Arg| match arg {
+            Arg::Ty(ty) => db.show(ty),
+            Arg::Value(value) => db.show_value(value),
+            Arg::Origin(_) => String::new(),
+        };
+        // What a trait says of the type that implements it is the same for
+        // each of them, whatever the type is.
+        let never = self.types.intern(TyKind::Never);
+        let mut fixed: Vec<(List<Arg>, DefId, Arg)> = Vec::new();
+        for bound in traits::elaborate(self, env, traits, never) {
+            for index in 0..bound.fixed.len() {
+                let (item, arg) = self.types.at(bound.fixed, index);
+                let before = fixed.iter().find(|(args, other, _)| {
+                    (*other == item) && (Match::new(&mut self.types).args(*args, bound.args) == Fit::Yes)
+                });
+                match before.copied() {
+                    Some((_, _, first)) if Match::new(&mut self.types).arg(first, arg) == Fit::No => {
+                        return Some(TypeErrorKind::FixedTwice {
+                            name: self.name_of(item),
+                            first: show(self, first),
+                            second: show(self, arg),
+                        });
+                    }
+                    Some(_) => {}
+                    None => fixed.push((bound.args, item, arg)),
+                }
+            }
+        }
+        None
     }
 }

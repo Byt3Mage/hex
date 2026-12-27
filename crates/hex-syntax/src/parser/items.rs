@@ -11,6 +11,15 @@ use super::{
 };
 use crate::{ast::*, span::Span, token::TokenKind, tt};
 
+/// What is between the braces of a struct or union.
+#[derive(Default)]
+pub(super) struct FieldDecls {
+    pub fields: List<FieldDecl>,
+    pub blocks: List<ExprId>,
+    /// Whether it ends in the `_` of an open union.
+    pub open: bool,
+}
+
 impl Parser<'_> {
     /// ```text
     /// file     = { inner_attrs } { item } .
@@ -227,7 +236,7 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// item         = { DOC } { attrs | user_attrs } [ vis ] item_body .
+    /// item         = { DOC } { attrs | user_attrs } [ vis ] item_body | comptime_block .
     /// item_body    = fn_decl | const_decl | struct_decl | union_decl
     ///              | trait_decl | impl_decl | use_decl | mod_decl | static_decl | foreign_type
     ///              | foreign_block .
@@ -238,6 +247,18 @@ impl Parser<'_> {
     /// braces it may stand.
     pub(super) fn item(&mut self, ctx: ItemContext) -> Option<ItemId> {
         let start = self.start();
+        if (ctx == ItemContext::Module) && self.at_comptime_block() {
+            let keyword = self.token().span;
+            let block = self.comptime_block();
+            return Some(self.ast.alloc_item(Item {
+                docs: List::default(),
+                attrs: List::default(),
+                user_attrs: List::default(),
+                vis: Visibility::Private,
+                kind: ItemKind::Comptime(ComptimeBlock { keyword, block }),
+                span: self.span_from(start),
+            }));
+        }
         let docs_at = self.ast.begin::<Span>();
         self.push_docs();
         let user_start = self.start();
@@ -250,6 +271,12 @@ impl Parser<'_> {
         let kind = match rule {
             Some(rule) => (rule.parse)(self),
             _ if matches!(ctx, ItemContext::Module | ItemContext::Block) && self.at_raw_union(0) => self.type_decl(),
+            _ if (ctx == ItemContext::Module) && self.at_comptime_block() => {
+                let span = self.span_from(start);
+                self.error(ParseErrorKind::BlockMarks, span);
+                self.comptime_block();
+                return None;
+            }
             _ if (ctx == ItemContext::Module) && self.at_module_decl() => {
                 let span = self.token().span;
                 self.error(ParseErrorKind::DeclAtModuleLevel, span);
@@ -284,6 +311,20 @@ impl Parser<'_> {
             _ => user_attrs,
         };
         Some(self.ast.alloc_item(Item { docs, attrs, user_attrs, vis, kind, span }))
+    }
+
+    /// Whether a `comptime` block starts at the cursor.
+    fn at_comptime_block(&self) -> bool {
+        self.at(tt![comptime]) && (self.nth(1) == tt!['{'])
+    }
+
+    /// ```text
+    /// comptime_block = 'comptime' block .
+    /// ```
+    /// The block of one that stands on its own, at its `comptime`.
+    fn comptime_block(&mut self) -> ExprId {
+        self.advance();
+        self.primary(Restrictions::NONE)
     }
 
     /// Whether a declaration starts at the cursor, which is at module level.
@@ -710,25 +751,34 @@ impl Parser<'_> {
             (true, false) => Fields::Union,
             (true, true) => Fields::RawUnion,
         };
-        let (fields, open) = self.field_decls(kind, false);
-        let decl = TypeDecl { raw, backing, name, params, preds, fields, open };
+        let FieldDecls { fields, blocks, open } = self.field_decls(kind, false);
+        let decl = TypeDecl {
+            raw,
+            backing,
+            name,
+            params,
+            preds,
+            fields,
+            blocks,
+            open,
+        };
         Some(if is_union { ItemKind::Union(decl) } else { ItemKind::Struct(decl) })
     }
 
     /// ```text
-    /// field_decls = '{' [ field_decl { ',' field_decl } ] '}' .
+    /// field_decls = '{' { field_decl ( ',' | before '}' ) | comptime_block [ ',' ] } '}' .
     /// field_decl  = { DOC } { user_attrs } [ vis ] ( IDENT ':' type | IDENT [ '=' expr ] | '_' | type ) .
     /// ```
     ///
-    /// `{ fields }` of a struct or union, named or anonymous, and whether it
-    /// ends in the `_` of an open union.
-    pub(super) fn field_decls(&mut self, kind: Fields, anonymous: bool) -> (List<FieldDecl>, bool) {
+    /// `{ fields }` of a struct or union, named or anonymous.
+    pub(super) fn field_decls(&mut self, kind: Fields, anonymous: bool) -> FieldDecls {
         let is_union = kind != Fields::Struct;
         let body_start = self.start();
         if !self.expect(tt!['{']) {
-            return (List::default(), false);
+            return FieldDecls::default();
         }
         let at = self.ast.begin::<FieldDecl>();
+        let blocks_at = self.ast.begin::<ExprId>();
         let mut named = false;
         let mut positional = false;
         let mut payloads = false;
@@ -744,6 +794,17 @@ impl Parser<'_> {
                 continue;
             }
             let start = self.start();
+            if self.at_comptime_block() {
+                let block = self.comptime_block();
+                if anonymous {
+                    let span = self.span_from(start);
+                    self.error(ParseErrorKind::BlockInAnonymous, span);
+                } else {
+                    self.ast.push(block);
+                }
+                self.advance_if(tt![,]);
+                continue;
+            }
             let docs = self.take_docs();
             let user_attrs = self.user_attrs(starts_field, anonymous.then_some("fields of anonymous types"));
             let vis_start = self.start();
@@ -807,7 +868,12 @@ impl Parser<'_> {
         {
             self.error(ParseErrorKind::OpenUnion, span);
         }
-        (self.ast.finish(at), open.is_some())
+        let blocks = self.ast.finish(blocks_at);
+        FieldDecls {
+            fields: self.ast.finish(at),
+            blocks,
+            open: open.is_some(),
+        }
     }
 
     /// ```text
