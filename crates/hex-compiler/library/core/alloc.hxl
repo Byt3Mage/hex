@@ -17,6 +17,13 @@ pub union LayoutError {
     bad_align,
 }
 
+/// There was no memory for what was asked.
+pub struct AllocError {}
+
+impl Copy for AllocError {}
+impl Clone for AllocError { fn clone(x: &Self): Self { *x } }
+impl Eq for AllocError { fn eq(a: &Self, b: &Self): bool { true } }
+
 impl Copy for Layout {}
 impl Clone for Layout { fn clone(x: &Self): Self { *x } }
 impl Eq for Layout { fn eq(a: &Self, b: &Self): bool { (a.size == b.size) and (a.align == b.align) } }

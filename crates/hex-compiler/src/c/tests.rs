@@ -7,7 +7,7 @@ use std::{
 };
 
 use super::{FLAGS, Fault, Written, write};
-use crate::{bodies::tests::file, library};
+use crate::{bodies::tests::file, library::tests::add_libraries};
 
 /// What a program did: what it wrote to its output and its error stream, and its
 /// status, which is `None` when it ended at a trap.
@@ -20,10 +20,12 @@ pub(crate) struct Ran {
 fn written(text: &str) -> Result<Written, Vec<Fault>> {
     let mut p = file(text);
     let app = p.app;
-    let std = p.db.add_given("std", library::STD).expect("a new name");
-    p.db.add_dependency(app, std).expect("no cycle");
+    let libraries = add_libraries(&mut p.db);
+    for library in libraries {
+        p.db.add_dependency(app, library).expect("no cycle");
+    }
     let mut found = p.db.diagnostics(app);
-    found.extend(p.db.diagnostics(std));
+    found.extend(p.db.diagnostics(libraries[1]));
     assert!(
         found.is_empty(),
         "{:?}",

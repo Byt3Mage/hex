@@ -4,9 +4,9 @@
 
 ### 11.1 List(T)
 
-[11.1.1] `List(T)` is `ListIn(T, Global)` (10.20.5), a growable array: a struct whose fields only `base` can see, holding its buffer `buf`, whose length is the capacity, its length `len`, of which the first `len` elements are in use, and its allocator, which takes no space for `Global`. Dropping it drops the elements and frees the buffer.
+[11.1.1] `List(T)` is `ListIn(T, Global)` (10.20.5), a growable array: a struct whose fields only `base` can see, holding where its buffer is, its capacity, its length, and its allocator, which takes no space for `Global`. Dropping it drops the elements in order and frees the buffer.
 
-[11.1.2] `List(T)` implements `Deref` and `DerefMut` with target `[T]`, the elements in use (9.7.10). So indexing, slicing, and the methods of slices, `iter` and `iter_mut` among them, work on a list through its slice, and `&List(T)` coerces to `&[T]` (sections 9.6 to 9.11). Its debug output comes from its `Debug` impl, as `[1, 2, 3]`.
+[11.1.2] `List(T)` implements `Deref` and `DerefMut` with target `[T]`, the elements in use (9.7.10). So indexing, slicing, and the methods of slices, `iter` and `iter_mut` among them, work on a list through its slice, and `&List(T)` coerces to `&[T]` (sections 9.6 to 9.11). A list implements `Clone`, `Eq`, `Ord`, `Hash`, and `Debug` when its elements do, each as the slice of its elements does it, and it is `Send` and `Sync` when its elements and its allocator are. Its debug output is `[1, 2, 3]`.
 
 [11.1.3] `xs.iter()` and `xs.iter_mut()` borrow the elements in order, and `xs.into_iter()` takes the list and moves them out (section 11.7).
 
@@ -23,16 +23,16 @@
 | [11.1.12] `swap_remove(v: &mut Self, i: usize): T` | Remove at `i`, moving the last element into its place. |
 | [11.1.13] `truncate(v: &mut Self, n: usize)`, `clear(v: &mut Self)` | Keep the first `n` elements; keep none. |
 | [11.1.14] `append(v: &mut Self, other: &mut Self)` | Move every element of `other` to the end, leaving `other` empty. |
-| [11.1.15] `extend(v: &mut Self, other: Self)` | Move every element of `other` to the end, consuming it. |
+| [11.1.15] `extend(v: &mut Self, items: I)`, where `I: type(Iterator(Item = T))` | Add each item of `items` at the end. |
 | [11.1.16] `reserve(v: &mut Self, n: usize)` | Make room for `len + n` elements. |
 | [11.1.17] `shrink_to_fit(v: &mut Self)` | Make the capacity the length. |
-| [11.1.18] `leak(v: Self): &mut 'static [T]`, where `T: type('static)` | The elements in use as a slice, consuming the list and copying nothing. The buffer is never freed (10.6.1). |
+| [11.1.18] `leak(v: Self): &mut 'static [T]`, where `T: type('static)` | The elements in use as a slice, consuming the list and copying nothing. The buffer is never freed (10.6.1), so the allocator is `'static` too. |
 | [11.1.26] `freeze(v: Self): &'static [T]`, where `T: type(Sync, 'static)` | The elements in use as a slice, never to be changed or freed. At compile time it keeps the buffer for a constant or a static (10.18.7), which `leak` does not. |
 | [11.1.25] `try_push(v: &mut Self, x: T): void!T`, `try_reserve(v: &mut Self, n: usize): void!AllocError` | `push` and `reserve` that fail instead of trapping when there is no memory (10.20.6). |
 
 - [11.1.19] **Bounds:** `insert` with `i` outside `0..=len`, and `remove` and `swap_remove` with `i` outside `0..len`, trap with code 3. `truncate(n)` does nothing when `n >= len`.
 - [11.1.20] **Growth:** when a list needs room, its new capacity is the largest of twice the old capacity, the length needed, and 4. Growing allocates a new buffer and moves the elements into it.
-- [11.1.21] **Empty buffers** are at a non-null address and allocate nothing, so a slice made from one has a valid address, and every index into it is out of bounds.
+- [11.1.21] **Empty buffers** are at a non-null address and allocate nothing, so a slice made from one has a valid address, and every index into it is out of bounds. A list of a type that takes no memory never has a buffer, and its capacity counts as any other’s.
 - [11.1.22] **Element references.** `&v[i]` and `&v[a..b]` point into the current buffer. They borrow `v`, so the list cannot grow, shrink, or move while they live (10.11.6).
 - [11.1.23] **Removed elements** are moved out of their slots. No reference into the list can be live across a removal, since removing borrows the list mutably.
 - [11.1.24] **Pools** with stable handles are library code built on `List`, not part of `base`.

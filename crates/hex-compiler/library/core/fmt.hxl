@@ -431,6 +431,7 @@ impl<T: type(Debug)> Debug for RangeToInclusive(T) {
 
 impl Debug for RangeFull { fn debug(x: &Self, out: &mut Formatter): void!WriteError { out.write_str("RangeFull {}") } }
 impl Debug for Global { fn debug(x: &Self, out: &mut Formatter): void!WriteError { out.write_str("Global {}") } }
+impl Debug for AllocError { fn debug(x: &Self, out: &mut Formatter): void!WriteError { out.write_str("AllocError {}") } }
 impl Debug for WriteError { fn debug(x: &Self, out: &mut Formatter): void!WriteError { out.write_str("WriteError {}") } }
 
 impl Debug for Layout {

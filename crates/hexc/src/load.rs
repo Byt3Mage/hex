@@ -13,13 +13,7 @@ use hex_compiler::{
 };
 use hex_syntax::token::keyword;
 
-use crate::{
-    Failure,
-    manifest::{self, Dependency},
-};
-
-/// The libraries that come with the compiler, beside `core`
-const LIBRARIES: &[(&str, &[(&str, &str)])] = &[("std", library::STD)];
+use crate::{Failure, manifest};
 
 pub struct Loaded {
     pub db: Db,
@@ -41,8 +35,7 @@ pub fn program(root: &Path) -> Result<Loaded, Failure> {
 
 struct Loader {
     db: Db,
-    /// The packages so far, by the whole path of the root file, or the name of a
-    /// library
+    /// The packages so far, by the whole path of the root file
     known: HashMap<PathBuf, PackageId>,
     links: HashMap<String, String>,
 }
@@ -59,27 +52,10 @@ impl Loader {
         let manifest = manifest::of(root)?;
         self.links.extend(manifest.links);
         for dependency in &manifest.dependencies {
-            let on = match dependency {
-                Dependency::Package(path) => self.package(path)?,
-                Dependency::Library(name) => self.library(root, name)?,
-            };
+            let on = self.package(dependency)?;
             let added = self.db.add_dependency(id, on);
             added.map_err(|error| twice(&root.with_extension("toml"), error))?;
         }
-        Ok(id)
-    }
-
-    /// The library `name`, which the package of `root` uses.
-    fn library(&mut self, root: &Path, name: &str) -> Result<PackageId, Failure> {
-        if let Some(&known) = self.known.get(Path::new(name)) {
-            return Ok(known);
-        }
-        let Some((_, files)) = LIBRARIES.iter().find(|library| library.0 == name) else {
-            let reason = format!("no library `{name}` comes with the compiler; a package is named by its root file");
-            return Err(Failure::Manifest { path: root.with_extension("toml"), reason });
-        };
-        let id = self.db.add_given(name, files).map_err(|error| twice(root, error))?;
-        self.known.insert(PathBuf::from(name), id);
         Ok(id)
     }
 }

@@ -355,7 +355,7 @@ impl Db {
     }
 
     /// Adds a package whose files are given as path and text, `name.hxl` among
-    /// them, as those that come with the compiler are.
+    /// them, as those of `core` are.
     pub fn add_given(&mut self, name: &str, files: &[(&str, &str)]) -> Result<PackageId, PackageError> {
         let id = self.add_package(name, "")?;
         self.packages[id.index()].root = self.give_files(name, files);

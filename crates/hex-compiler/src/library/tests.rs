@@ -1,14 +1,53 @@
 //! Programs that use a library and check what it gives, in `cases/`. Each runs
 //! while it is compiled, for a constant, and again when it is built.
 
-use crate::{c::tests::is_right, db::Db, library, source::MemoryFileSystem};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use crate::{bodies::tests::file, c::tests::is_right, db::Db, library, resolve::PackageId, source::MemoryFileSystem};
+
+/// The files of the library `name`, as path and text.
+fn files_of(name: &str) -> Vec<(String, String)> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let mut waiting: Vec<PathBuf> = vec![PathBuf::from(format!("{name}.hxl")), PathBuf::from(name)];
+    let mut found = Vec::new();
+    while let Some(path) = waiting.pop() {
+        let whole = folder.join(&path);
+        if let Ok(entries) = fs::read_dir(&whole) {
+            let entries = entries.map(|entry| entry.expect("it can be read").file_name());
+            waiting.extend(entries.map(|name| path.join(name)));
+        } else if path.extension().is_some_and(|extension| extension == "hxl") {
+            let text = fs::read_to_string(&whole).expect("a file of a library can be read");
+            found.push((path.to_str().expect("a plain name").replace('\\', "/"), text));
+        }
+    }
+    found
+}
+
+/// Adds the libraries `base` and `std`, which depends on it.
+pub(crate) fn add_libraries(db: &mut Db) -> [PackageId; 2] {
+    let [base, std] = ["base", "std"].map(|name| add_library(db, name));
+    db.add_dependency(std, base).expect("no cycle");
+    [base, std]
+}
+
+fn add_library(db: &mut Db, name: &str) -> PackageId {
+    let files = files_of(name);
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    db.add_given(name, &files).expect("a new name")
+}
 
 // rule: 11.5.1, 11.5.8, 14.5.1
 #[test]
 fn the_libraries_have_no_errors() {
     let mut db = Db::new(Box::new(MemoryFileSystem::new()), library::CORE);
-    let std = db.add_given("std", library::STD).expect("a new name");
-    for package in [Db::CORE, std] {
+    let [base, std] = add_libraries(&mut db);
+    for package in [Db::CORE, base, std] {
         let found = db.diagnostics(package);
         let shown: Vec<String> = found.iter().map(|error| error.kind.to_string()).collect();
         assert_eq!(shown, [""; 0]);
@@ -63,6 +102,68 @@ fn a_field_of_a_computed_type() {
 #[test]
 fn literals_with_no_type_before_them() {
     is_right(include_str!("cases/literals.hxl"));
+}
+
+// rule: 10.18.7, 10.20.5, 10.20.6, 11.1.1, 11.1.2, 11.1.3, 11.1.4, 11.1.5, 11.1.6, 11.1.7, 11.1.8, 11.1.9, 11.1.10,
+// 11.1.11, 11.1.12, 11.1.13, 11.1.14, 11.1.15, 11.1.16, 11.1.17, 11.1.18, 11.1.19, 11.1.20, 11.1.21, 11.1.23, 11.1.25,
+// 11.1.26, 11.7.4, 11.7.11
+#[test]
+fn lists() {
+    is_right(include_str!("cases/list.hxl"));
+}
+
+/// What a list holds and where its memory is from decide what it can be used for.
+// rule: 10.16.3, 10.20.5, 10.20.10, 10.24.1, 11.1.22
+#[test]
+fn what_lists_refuse() {
+    let of = |text: &str| {
+        let mut p = file(&format!("use base::{{List, ListIn}};\n{text}"));
+        let [base, _] = add_libraries(&mut p.db);
+        p.db.add_dependency(p.app, base).expect("no cycle");
+        p.errors(p.app)
+    };
+    let right = "
+        fn outlived() { mut refs := List::new(); score := 10; refs.push(&score); }
+        fn shorter(list: List(&'static i32)) { x := 1; mut list: List(&i32) = list; list.push(&x); }
+        fn send<T: type(Send, Sync)>(x: T) {}
+        fn threads() { send(List::from([1])); send(List::from([1]).into_iter()); }
+        const EMPTY: List(u32) = List::new();
+    ";
+    assert_eq!(of(right), [""; 0]);
+    let refused = |text: &str, part: &str| {
+        let found = of(text);
+        assert!((found.len() == 1) && found[0].contains(part), "{text}: {found:?}");
+    };
+    refused(
+        "fn f(mut a: List(i32)) { for x in a.iter() { a.push(*x); } }",
+        "is still used",
+    );
+    refused(
+        "fn f(mut a: List(i32)): i32 { x := &a[0]; a.push(3); *x }",
+        "is still used",
+    );
+    refused(
+        "struct P('o) { r: &'o i32 } impl<'o> Drop for P('o) { fn drop(p: &mut Self) {} }
+         fn f() { mut a := List::new(); x := 1; a.push(P { r: &x }); }",
+        "`x` does not live long enough",
+    );
+    refused(
+        "fn f(): &'static [i32] { a := Global {}; ListIn::new_in(&a).leak() }",
+        "`a` does not live long enough",
+    );
+    refused(
+        "fn f() { x := 1; List::from([&x]).leak(); }",
+        "`x` does not live long enough",
+    );
+    refused(
+        "fn send<T: type(Send)>(x: T) {} fn f(p: *i32) { send(List::from([p])); }",
+        "does not implement `Send`",
+    );
+    refused("fn f(a: List(*own i32)): *own i32 { a[0] }", "cannot be moved out");
+    refused(
+        "static KEPT: List(u32) = List::from([1]);",
+        "a heap block that ends when it is computed",
+    );
 }
 
 // rule: 7.5.8
@@ -125,7 +226,9 @@ fn when_values_are_dropped() {
 #[test]
 fn what_is_unsafe_says_why() {
     let mut wrong = Vec::new();
-    for &(path, text) in library::CORE.iter().chain(library::STD) {
+    let others = [files_of("base"), files_of("std")].concat();
+    let others = others.iter().map(|(path, text)| (path.as_str(), text.as_str()));
+    for (path, text) in library::CORE.iter().copied().chain(others) {
         let lines: Vec<&str> = text.lines().collect();
         let mut in_impl = false;
         for (index, line) in lines.iter().enumerate() {

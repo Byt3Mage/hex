@@ -13,7 +13,7 @@
 //! - `eval`: runs the MIR at compile time, for constants and `comptime` code.
 //! - `c`: the back end that writes C.
 //! - `hooks`: what a program starts with and falls back on.
-//! - `library`: the packages that come with the compiler, `core` first.
+//! - `library`: the files of `core`.
 //! - `diagnostics`: the one type every stage reports errors through.
 
 mod attributes;

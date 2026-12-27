@@ -1,0 +1,251 @@
+// `base::List`: what each function does, when elements are dropped, and what it asks of
+// its allocator.
+
+use base::{List, ListIn};
+use core::atomic::Atomic;
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+fn same<T: type(Eq)>(a: &[T], b: &[T]): bool { *a == *b }
+
+// -------------------------------------------------------------------------
+// The elements
+
+fn elements() {
+    mut a: List(i32) = List::new();
+    need(a.is_empty() and (a.capacity() == 0) and (a.pop() == .none), "an empty one");
+    for i in 0..10 { a.push(i * i); }
+    need((a.len() == 10) and (a[9] == 81) and same(&a[2..5], &[4, 9, 16]), "push");
+    need(a.capacity() == 16, "twice the room each time, from 4 on");
+    need((a.pop() == .{ some: 81 }) and (a.len() == 9), "pop");
+
+    a.insert(0, -1);
+    a.insert(10, 99);
+    a.insert(5, 7);
+    need(same(&a, &[-1, 0, 1, 4, 9, 7, 16, 25, 36, 49, 64, 99]), "insert");
+    need((a.remove(0) == -1) and (a.remove(4) == 7) and (a.remove(9) == 99), "remove");
+    need(same(&a, &[0, 1, 4, 9, 16, 25, 36, 49, 64]), "what remove leaves");
+    need((a.swap_remove(1) == 1) and (a.swap_remove(7) == 49), "swap_remove");
+    need(same(&a, &[0, 64, 4, 9, 16, 25, 36]), "what swap_remove leaves");
+    a.truncate(20);
+    a.truncate(3);
+    need(same(&a, &[0, 64, 4]), "truncate");
+
+    a[1] += 1;
+    for x in a.iter_mut() { *x *= 2; }
+    need(same(&a, &[0, 130, 8]), "elements that are changed");
+    mut sum := 0;
+    for x in a.iter() { sum += *x; }
+    need(sum == 138, "iter");
+    a.clear();
+    need(a.is_empty() and (a.capacity() == 16), "clear");
+}
+
+fn many() {
+    mut a := List::from([1, 2, 3]);
+    need((a.capacity() == 3) and same(&a, &[1, 2, 3]), "from");
+    mut b := List::filled(2, 9);
+    need((b.capacity() == 2) and same(&b, &[9, 9]), "filled");
+    a.append(&mut b);
+    need(same(&a, &[1, 2, 3, 9, 9]) and b.is_empty() and (b.capacity() == 2), "append");
+    a.append(&mut b);
+    a.extend(0..3);
+    a.extend([5, 6].iter().map(|x| *x * 2));
+    need(same(&a, &[1, 2, 3, 9, 9, 0, 1, 2, 10, 12]), "extend");
+    c: List(i32) = a.into_iter().filter(|x| *x > 2).collect();
+    need(same(&c, &[3, 9, 9, 10, 12]), "collect");
+    d: List(u8) = List::with_capacity(7);
+    need((d.capacity() == 7) and d.is_empty(), "with_capacity");
+}
+
+fn room() {
+    mut a := List::from([1u8, 2]);
+    a.reserve(0);
+    need(a.capacity() == 2, "room for no more");
+    a.reserve(1);
+    need(a.capacity() == 4, "at least twice as much");
+    a.reserve(100);
+    need(a.capacity() == 102, "as much as is asked for");
+    a.shrink_to_fit();
+    need((a.capacity() == 2) and same(&a, &[1, 2]), "shrink_to_fit");
+    a.clear();
+    a.shrink_to_fit();
+    need(a.capacity() == 0, "no block");
+    a.push(3);
+    need(same(&a, &[3]), "a block again");
+    need(a.try_reserve(usize::MAX) == .{ err: AllocError {} }, "a length that is no usize");
+    need(a.try_reserve((isize::MAX as usize) + 1) == .{ err: AllocError {} }, "too large for a block");
+    need(same(&a, &[3]) and (a.capacity() == 4), "the list as it was");
+}
+
+/// A type that takes no memory needs no block, and one with a large alignment gets it.
+fn layouts() {
+    mut a: List(void) = List::new();
+    for _ in 0..1000 { a.push({}); }
+    need((a.len() == 1000) and (a.pop() == .{ some: {} }) and (a.into_iter().count() == 999), "void");
+    mut b: List(Wide) = List::new();
+    for i in 0..9 {
+        b.push(.{ x: i });
+        need(((@raw(b[0]) as usize) % 64) == 0, "alignment");
+    }
+    need((b[8].x == 8) and (@sizeof(List(Wide)) == (3 * @sizeof(usize))), "three words");
+}
+#[repr(align(64))] struct Wide { x: i32 }
+
+// -------------------------------------------------------------------------
+// Traits
+
+fn traits() {
+    a := List::from([1, 2, 3]);
+    b := a.clone();
+    need((a == b) and (b.capacity() == 3) and (@raw(a[0]) != @raw(b[0])), "clone");
+    need((a < List::from([1, 3])) and (List::from([1, 2]) < a), "order");
+    c: List(i32) = .{ ... };
+    need(c == List::new(), "default");
+    words := List::from(["a", "b\n"]);
+    mut out: List(u8) = List::new();
+    _ := write(&mut Text { to: &mut out }, @fmt("{a:?} {words:?}"));
+    need(out[..] == "[1, 2, 3] [\"a\", \"b\\n\"]".as_bytes()[..], "debug");
+    need(total(&a) == 6, "a list is a slice");
+}
+struct Text('o) { to: &mut 'o List(u8) }
+impl<'o> Write for Text('o) {
+    fn write_str(t: &mut Self, s: &str): void!WriteError { t.to.extend(s.as_bytes().iter().map(|b| *b)); }
+}
+fn total(xs: &[i32]): i32 { xs.iter().fold(0, |a, x| a + *x) }
+
+// -------------------------------------------------------------------------
+// Drops
+
+/// Adds its number to a text of digits when it is dropped.
+struct Noted { log: *mut i64, x: i64 }
+impl Drop for Noted {
+    fn drop(n: &mut Self) {
+        // SAFETY: each log outlives what notes in it.
+        unsafe { *n.log = (*n.log * 10) + n.x; }
+    }
+}
+
+fn noted(log: *mut i64, from: i64, to: i64): List(Noted) {
+    mut list := List::new();
+    for x in from..to { list.push(Noted { log, x }); }
+    list
+}
+
+fn drops() {
+    mut log: i64 = 0;
+    at := @raw_mut(log);
+    // SAFETY: nothing else uses the log while it is read.
+    read := || unsafe { @replace(&mut *at, 0) };
+
+    discard(noted(at, 1, 6));
+    need(read() == 12345, "in order");
+    mut a := noted(at, 1, 6);
+    a.truncate(3);
+    need(read() == 45, "truncate");
+    discard(a.remove(0));
+    need(read() == 1, "remove");
+    a.push(Noted { log: at, x: 9 });
+    discard(a.swap_remove(0));
+    need(read() == 2, "swap_remove");
+    a[0] = Noted { log: at, x: 7 };
+    need(read() == 9, "an element that is replaced");
+    mut b := noted(at, 5, 7);
+    a.append(&mut b);
+    discard(b);
+    need(read() == 0, "append takes them");
+    mut it := a.into_iter();
+    discard(it.next());
+    need(read() == 7, "one that is moved out");
+    discard(it);
+    need(read() == 356, "the rest of an iterator");
+    for x in noted(at, 1, 5).into_iter() { if x.x == 2 { break; } }
+    need(read() == 1234, "a loop that ends early");
+    c := noted(at, 1, 3).leak();
+    c[0].x = 4;
+    need((read() == 0) and (c.len() == 2), "leak");
+}
+
+// -------------------------------------------------------------------------
+// Allocators
+
+/// Passes on to the global allocator, counts the blocks, and has no more than `most`.
+struct Counted { blocks: Atomic(i32), most: Atomic(i32) }
+
+impl Counted {
+    fn new(most: i32): Self { Counted { blocks: Atomic::new(0), most: Atomic::new(most) } }
+    fn left(a: &Self): bool { a.most.fetch_sub(1, .relaxed) > 0 }
+}
+
+// SAFETY: each block is one of the global allocator's.
+unsafe impl Allocator for Counted {
+    fn alloc(a: &Self, layout: Layout): ?*mut u8 {
+        if not a.left() { return .none; }
+        _ := a.blocks.fetch_add(1, .relaxed);
+        Global {}.alloc(layout)
+    }
+    unsafe fn free(a: &Self, block: *mut u8, layout: Layout) {
+        _ := a.blocks.fetch_sub(1, .relaxed);
+        // SAFETY: the caller promises the same.
+        unsafe { Global {}.free(block, layout); }
+    }
+    unsafe fn resize(a: &Self, block: *mut u8, from: Layout, to: Layout): ?*mut u8 {
+        if not a.left() { return .none; }
+        // SAFETY: the caller promises the same.
+        unsafe { Global {}.resize(block, from, to) }
+    }
+}
+
+fn allocators() {
+    all := Counted::new(100);
+    {
+        mut a := ListIn::new_in(&all);
+        need(all.blocks.load(.relaxed) == 0, "new allocates nothing");
+        for i in 0..20 { a.push(@alloc(i)); }
+        mut b := ListIn::new_in(&all);
+        b.append(&mut a);
+        need(all.blocks.load(.relaxed) == 2, "one block for each");
+        c: i32 = b.into_iter().map(|x| *x).sum();
+        need((c == 190) and (all.blocks.load(.relaxed) == 1), "an iterator frees its block");
+        mut d: ListIn(void, &Counted) = ListIn::new_in(&all);
+        d.push({});
+        need(all.blocks.load(.relaxed) == 1, "no block for what takes no memory");
+    }
+    need(all.blocks.load(.relaxed) == 0, "all of them are freed");
+
+    few := Counted::new(2);
+    mut e := ListIn::new_in(&few);
+    for i in 0..8 { e.try_push(@alloc(i)) catch @panic("room for 4, and then for 8"); }
+    match e.try_push(@alloc(8)) {
+        .{ err: x } => need(*x == 8, "what does not fit comes back"),
+        _ => @panic("there is no memory"),
+    }
+    need((e.try_reserve(1) == .{ err: AllocError {} }) and (e.len() == 8) and (*e[7] == 7), "the list as it was");
+    e.truncate(1);
+    e.shrink_to_fit();
+    need((e.capacity() == 8) and (*e[0] == 0), "no smaller block to give");
+}
+
+fn all(): i32 {
+    elements();
+    many();
+    room();
+    traits();
+    drops();
+    3
+}
+
+/// Made while compiling, and kept in the program.
+const SQUARES: &'static [i32] = squares().freeze();
+const NOTHING: &'static [i32] = List(i32)::new().freeze();
+fn squares(): List(i32) { (1..5).map(|x| x * x).collect() }
+
+const EARLY: i32 = all();
+
+pub fn main(): i32 {
+    need(all() == EARLY, "while compiling and when it runs");
+    layouts();
+    allocators();
+    need(same(SQUARES, &[1, 4, 9, 16]) and (NOTHING.len() == 0), "a constant");
+    need(same(squares().freeze(), SQUARES), "freeze when it runs");
+    0
+}

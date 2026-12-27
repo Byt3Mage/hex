@@ -6,6 +6,9 @@
 //! [link.vulkan]
 //! windows = "vulkan-1"
 //! ```
+//!
+//! A dependency is the path of a root file, or the name of a library: that of a file in
+//! the folder `library`, which is found where this crate was built.
 
 use std::{
     collections::HashMap,
@@ -18,18 +21,34 @@ use crate::Failure;
 
 #[derive(Debug, Default)]
 pub struct Manifest {
-    pub dependencies: Vec<Dependency>,
+    /// The root file of each
+    pub dependencies: Vec<PathBuf>,
     /// What a linked library is called on this operating system, by its name in
     /// the source
     pub links: HashMap<String, String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Dependency {
-    /// One that comes with the compiler
-    Library(String),
-    /// By its root file
-    Package(PathBuf),
+/// The folder that has `base` and `std`.
+pub fn libraries() -> PathBuf {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repository = here.ancestors().nth(2).expect("the crate is in `crates/hexc`");
+    repository.join("library")
+}
+
+/// The root file of the library `name`, or why there is none.
+fn library(name: &str) -> Result<PathBuf, String> {
+    let folder = libraries();
+    let root = folder.join(format!("{name}.hxl"));
+    let folder_shown = folder.display();
+    match (folder.is_dir(), root.is_file()) {
+        (true, true) => Ok(root),
+        (true, false) => Err(format!(
+            "there is no library `{name}` in `{folder_shown}`; any other package is named by the path of its root file"
+        )),
+        (false, _) => Err(format!(
+            "the libraries were in `{folder_shown}`, which is gone; install `hexc` again from where they are now"
+        )),
+    }
 }
 
 /// The manifest of the package whose root file is `root`. A package needs none.
@@ -47,12 +66,12 @@ pub fn of(root: &Path) -> Result<Manifest, Failure> {
                 for own in all {
                     let Value::String(own) = own else {
                         return Err(wrong(
-                            "a dependency is a text: the path of a root file, or `std`".to_string(),
+                            "a dependency is a text: the path of a root file, or the name of a library".to_string(),
                         ));
                     };
                     manifest.dependencies.push(match own.ends_with(".hxl") {
-                        true => Dependency::Package(path.with_file_name("").join(own)),
-                        false => Dependency::Library(own.clone()),
+                        true => path.with_file_name("").join(own),
+                        false => library(own).map_err(&wrong)?,
                     });
                 }
             }

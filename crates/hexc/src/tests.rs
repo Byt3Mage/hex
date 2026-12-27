@@ -8,9 +8,7 @@ use std::{
 use crate::{
     Failure,
     args::{Command, parse},
-    build, discover, load,
-    manifest::{self, Dependency},
-    new, report,
+    build, discover, load, manifest, new, report,
 };
 
 /// A directory of its own, which goes when the test ends
@@ -90,17 +88,14 @@ fn manifests() {
     );
     let found = manifest::of(&root).expect("a right one");
     let math = dir.0.join("../math/math.hxl");
-    assert_eq!(
-        found.dependencies,
-        [Dependency::Library("std".to_string()), Dependency::Package(math)]
-    );
+    assert_eq!(found.dependencies, [manifest::libraries().join("std.hxl"), math]);
     assert_eq!(found.links.len(), 1);
     assert_eq!(found.links["z"], "zlib");
     for (text, wrong) in [
         ("dependencies = 1", "`dependencies` is a list"),
         (
             "dependencies = [1]",
-            "a dependency is a text: the path of a root file, or `std`",
+            "a dependency is a text: the path of a root file, or the name of a library",
         ),
         ("name = \"a\"", "there is no key `name`"),
         ("link.z = \"a\"", "`link.z` gives a name for each operating system"),
@@ -109,6 +104,30 @@ fn manifests() {
         let Err(Failure::Manifest { reason, .. }) = manifest::of(&root) else { panic!("{text}") };
         assert_eq!(reason, wrong);
     }
+    dir.write("game.toml", "dependencies = [\"math\"]");
+    let Err(Failure::Manifest { reason, .. }) = manifest::of(&root) else {
+        panic!("there is no such library")
+    };
+    assert!(reason.starts_with("there is no library `math` in `"), "{reason}");
+}
+
+/// A library that two packages use by its name and by its path is one package.
+// rule: 4.1.8
+#[test]
+fn a_library_is_a_package_like_any_other() {
+    let dir = Dir::new();
+    let std = manifest::libraries().join("std.hxl");
+    let root = dir.write(
+        "game.hxl",
+        "use loud::shout;\nuse std::print;\npub fn main() { print(\"a\"); shout(); }\n",
+    );
+    dir.write("game.toml", "dependencies = [\"std\", \"loud.hxl\"]");
+    dir.write("loud.hxl", "use std::print;\npub fn shout() { print(\"b\"); }\n");
+    dir.write("loud.toml", &format!("dependencies = ['{}']", std.display()));
+    let mut loaded = load::program(&root).expect("it can be read");
+    // `game`, `loud`, `std`, and `base`, which `std` uses
+    assert_eq!(loaded.all.len(), 4);
+    assert_eq!(report::checked(&mut loaded).expect("it has no errors"), "");
 }
 
 // rule: 4.1.1, 4.1.8, 4.1.9, 14.5.4

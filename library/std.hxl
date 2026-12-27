@@ -3,6 +3,11 @@
 // For now it reaches the system through the C library, and holds only what a
 // program needs to begin, to have a heap, and to be heard. Nothing outside this
 // file knows of the C library.
+//
+// It names everything in `base` as its own.
+
+pub use base::list;
+pub use base::{List, ListIn};
 
 use core::{c, ptr, trap::TrapInfo};
 

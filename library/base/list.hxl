@@ -1,0 +1,417 @@
+// A growable array (spec 11.1).
+
+use core::{ptr, trap};
+
+/// A growable array: elements beside each other in one block of `A`, with room for more.
+///
+/// It derefs to the slice of its elements, so what a slice can do, a list can: indexing,
+/// slicing, `iter`, and `iter_mut` among it.
+///
+/// A list that has room for nothing has no block. Nor has one of a type that takes no
+/// memory, whatever it has room for.
+pub struct ListIn(T: type(Sized), A: type(Allocator)) {
+    /// The first element, or `ptr::dangling` for a list without a block. It is a `*T`, so
+    /// that a list of `&'static T` can be used as one of `&'o T`.
+    data: *T,
+    /// How many elements the block has room for
+    room: usize,
+    /// How many are in use: those before this index are valid, and no other is.
+    len: usize,
+    from: A,
+}
+
+pub const List(T: type(Sized)): type = ListIn(T, Global);
+
+// SAFETY: the block belongs to the list alone, as the elements and the allocator do.
+unsafe impl<T: type(Sized, Send), A: type(Allocator, Send)> Send for ListIn(T, A) {}
+// SAFETY: a `&` to the list gives only a `&` to the elements.
+unsafe impl<T: type(Sized, Sync), A: type(Allocator, Sync)> Sync for ListIn(T, A) {}
+
+// ---------------------------------------------------------------------------
+// Making one
+
+impl<T: type(Sized), A: type(Allocator, Default)> ListIn(T, A) {
+    /// An empty list, which allocates nothing.
+    pub fn new(): Self { ListIn::new_in(A::default()) }
+
+    /// An empty list with room for exactly `n` elements.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn with_capacity(n: usize): Self {
+        mut list := Self::new();
+        list.set_room(n) catch trap::out_of_memory();
+        list
+    }
+
+    /// The elements of an array, with room for exactly them.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn from<N: usize>(items: [T; N]): Self {
+        mut list := Self::with_capacity(N);
+        // SAFETY: the block has room for `N` elements, and none is in use.
+        unsafe { ptr::write(list.data as *mut [T; N], items); }
+        list.len = N;
+        list
+    }
+}
+
+impl<T: type(Copy), A: type(Allocator, Default)> ListIn(T, A) {
+    /// `n` copies of `x`, with room for exactly them.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn filled(n: usize, x: T): Self {
+        mut list := Self::with_capacity(n);
+        for i in 0..n {
+            // SAFETY: the block has room for `n` elements.
+            unsafe { ptr::write(list.slot(i), x); }
+        }
+        list.len = n;
+        list
+    }
+}
+
+impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
+    /// An empty list whose memory is from `a`. It allocates nothing yet.
+    pub fn new_in(a: A): Self { ListIn { data: ptr::dangling(), room: 0, len: 0, from: a } }
+
+    // -----------------------------------------------------------------------
+    // How long it is
+
+    /// How many elements are in use
+    pub fn len(list: &Self): usize { list.len }
+    /// How many elements there is room for, those in use among them
+    pub fn capacity(list: &Self): usize { list.room }
+    pub fn is_empty(list: &Self): bool { list.len == 0 }
+
+    // -----------------------------------------------------------------------
+    // Adding elements
+
+    /// Adds `x` at the end.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn push(list: &mut Self, x: T) {
+        if list.len == list.room { list.reserve(1); }
+        // SAFETY: there is room for one more.
+        unsafe { list.add_last(x); }
+    }
+
+    /// Adds `x` at the end, or gives it back when there is no memory.
+    pub fn try_push(list: &mut Self, x: T): void!T {
+        if list.try_reserve(1) == .{ err: AllocError {} } { return .{ err: x }; }
+        // SAFETY: there is room for one more.
+        unsafe { list.add_last(x); }
+    }
+
+    /// Puts `x` at the index `i`, and those from there on one place further.
+    ///
+    /// # Traps
+    ///
+    /// With code 3, when `i` is more than the length, and with code 5, when there is no
+    /// memory.
+    pub fn insert(list: &mut Self, i: usize, x: T) {
+        if i > list.len { trap::out_of_bounds(); }
+        if list.len == list.room { list.reserve(1); }
+        // SAFETY: there is room for one more, so those from `i` on can move by one. The
+        // place at `i` then holds nothing that is still in use.
+        unsafe {
+            ptr::copy(list.slot(i), list.slot(i + 1), list.len - i);
+            ptr::write(list.slot(i), x);
+        }
+        list.len += 1;
+    }
+
+    /// Moves every element of `other` to the end, and leaves `other` empty.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn append(list: &mut Self, other: &mut Self) {
+        count := other.len;
+        list.reserve(count);
+        // SAFETY: there is room for them. Two lists have two blocks, and `other` gives up
+        // its elements before anything can use them again.
+        unsafe {
+            other.len = 0;
+            ptr::copy_nonoverlapping(other.data, list.slot(list.len), count);
+        }
+        list.len += count;
+    }
+
+    /// Adds each item of `items` at the end.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn extend<I: type(Iterator(Item = T))>(list: &mut Self, items: I) {
+        for x in items { list.push(x); }
+    }
+
+    // -----------------------------------------------------------------------
+    // Taking elements
+
+    /// Takes the last element, or gives `.none` for an empty list.
+    pub fn pop(list: &mut Self): ?T {
+        if list.len == 0 { return .none; }
+        list.len -= 1;
+        // SAFETY: the element was in use, and is not any more.
+        unsafe { ptr::read(list.slot(list.len)) }
+    }
+
+    /// Takes the element at `i`, and moves those after it one place back.
+    ///
+    /// # Traps
+    ///
+    /// With code 3, when `i` is not less than the length.
+    pub fn remove(list: &mut Self, i: usize): T {
+        if i >= list.len { trap::out_of_bounds(); }
+        list.len -= 1;
+        // SAFETY: the element was in use. Those after it take its place, and the one that
+        // was the last is not in use any more.
+        unsafe {
+            x := ptr::read(list.slot(i));
+            ptr::copy(list.slot(i + 1), list.slot(i), list.len - i);
+            x
+        }
+    }
+
+    /// Takes the element at `i`, and puts the last one in its place. It moves no other.
+    ///
+    /// # Traps
+    ///
+    /// With code 3, when `i` is not less than the length.
+    pub fn swap_remove(list: &mut Self, i: usize): T {
+        if i >= list.len { trap::out_of_bounds(); }
+        list.len -= 1;
+        // SAFETY: both elements were in use. The last one is read before it is written over
+        // the first, which was read before, and it is not in use at its old place.
+        unsafe {
+            x := ptr::read(list.slot(i));
+            ptr::copy(list.slot(list.len), list.slot(i), 1);
+            x
+        }
+    }
+
+    /// Drops the elements from the index `n` on. It does nothing to a shorter list.
+    pub fn truncate(list: &mut Self, n: usize) {
+        if n >= list.len { return; }
+        end := list.len;
+        // A `drop` may use the list no more, but an element must be dropped once at most.
+        list.len = n;
+        for i in n..end {
+            // SAFETY: the element was in use, and is not any more.
+            unsafe { discard(ptr::read(list.slot(i))); }
+        }
+    }
+
+    /// Drops every element, and keeps the block.
+    pub fn clear(list: &mut Self) { list.truncate(0); }
+
+    /// The elements, moved out in order.
+    pub fn into_iter(list: Self): ListIterIn(T, A) {
+        mut list := list;
+        end := @replace(&mut list.len, 0);
+        ListIterIn { list, at: 0, end }
+    }
+
+    // -----------------------------------------------------------------------
+    // Room
+
+    /// Makes room for `n` elements beyond those in use.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn reserve(list: &mut Self, n: usize) { list.try_reserve(n) catch trap::out_of_memory(); }
+
+    /// As `reserve`, or an error when there is no memory. The list is as it was then.
+    pub fn try_reserve(list: &mut Self, n: usize): void!AllocError {
+        if n <= (list.room - list.len) { return; }
+        needed := list.len.checked_add(n) catch return .{ err: AllocError {} };
+        // Twice the room each time, so that many pushes move each element only a few times.
+        list.set_room(larger(needed, larger(list.room *| 2, 4)))
+    }
+
+    /// Gives back the room that is not in use. When the allocator has no smaller block to
+    /// give, the list keeps the one it has.
+    pub fn shrink_to_fit(list: &mut Self) { _ := list.set_room(list.len); }
+
+    /// Makes the block one with room for exactly `room` elements, which is no less than
+    /// those in use. On an error, the list is as it was.
+    fn set_room(list: &mut Self, room: usize): void!AllocError {
+        old := Layout::array<T>(list.room);
+        match Layout::array<T>(room) {
+            new! => {
+                block := match old {
+                    // SAFETY: a list with a layout for its room has a block with that
+                    // layout, and `list.data` is replaced as soon as there is another.
+                    old! => unsafe { list.from.resize(list.data as *mut u8, old, new) },
+                    _ => list.from.alloc(new),
+                };
+                list.data = (block catch return .{ err: AllocError {} }) as *mut T;
+            }
+            .{ err: .empty } => if old! := old {
+                // SAFETY: as above, and nothing is in use.
+                unsafe { list.from.free(list.data as *mut u8, old); }
+                list.data = ptr::dangling();
+            },
+            _ => return .{ err: AllocError {} },
+        }
+        list.room = room;
+    }
+
+    /// Where the element `i` is, or would be
+    ///
+    /// # Safety
+    ///
+    /// `i` is no more than the room.
+    unsafe fn slot(list: &Self, i: usize): *mut T {
+        // SAFETY: the caller promises that it is in the block, or at its end.
+        unsafe { ptr::offset_mut(list.data as *mut T, i as isize) }
+    }
+
+    /// Adds `x` at the end.
+    ///
+    /// # Safety
+    ///
+    /// The list has room for it.
+    unsafe fn add_last(list: &mut Self, x: T) {
+        // SAFETY: the caller promises the room, and the place is not in use.
+        unsafe { ptr::write(list.slot(list.len), x); }
+        list.len += 1;
+    }
+}
+
+fn larger(a: usize, b: usize): usize { if a > b { a } else { b } }
+
+// ---------------------------------------------------------------------------
+// Keeping the block for good
+
+impl<T: type(Sized, 'static), A: type(Allocator, 'static)> ListIn(T, A) {
+    /// The elements, whose block is never freed. It copies nothing.
+    pub fn leak(list: Self): &mut 'static [T] {
+        elements := ptr::slice_mut(list.data as *mut T, list.len);
+        // The allocator is not dropped either, so the block stays.
+        @leak(list);
+        // SAFETY: the elements are in use, and nothing else can reach them.
+        unsafe { &mut *elements }
+    }
+}
+
+impl<T: type(Sized, Sync, 'static), A: type(Allocator, 'static)> ListIn(T, A) {
+    /// The elements, which are never changed or freed. At compile time, the block stays in
+    /// the program for a constant or a static.
+    pub fn freeze(list: Self): &'static [T] {
+        elements := list.leak();
+        // SAFETY: nothing frees the block, and from here on there are only `&` to it.
+        unsafe { ptr::make_static(elements as *mut [T]); }
+        elements
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a list does as its elements do
+
+impl<T: type(Sized), A: type(Allocator)> Drop for ListIn(T, A) {
+    fn drop(list: &mut Self) {
+        list.truncate(0);
+        if layout! := Layout::array<T>(list.room) {
+            // SAFETY: a list with a layout for its room has a block with that layout.
+            unsafe { list.from.free(list.data as *mut u8, layout); }
+        }
+    }
+}
+
+impl<T: type(Sized), A: type(Allocator)> Deref for ListIn(T, A) {
+    const Target: type = [T];
+
+    #[inline(always)]
+    fn deref(list: &Self): &[T] {
+        // SAFETY: the first `len` elements are in use, and stay as long as the list does.
+        unsafe { &*ptr::slice(list.data, list.len) }
+    }
+}
+
+impl<T: type(Sized), A: type(Allocator)> DerefMut for ListIn(T, A) {
+    #[inline(always)]
+    fn deref_mut(list: &mut Self): &mut [T] {
+        // SAFETY: as in `deref`, and nothing else refers to the list.
+        unsafe { &mut *ptr::slice_mut(list.data as *mut T, list.len) }
+    }
+}
+
+impl<T: type(Sized), A: type(Allocator, Default)> Default for ListIn(T, A) {
+    fn default(): Self { ListIn::new() }
+}
+
+/// The copy has room for exactly its elements.
+///
+/// # Traps
+///
+/// With code 5, when there is no memory.
+impl<T: type(Clone), A: type(Allocator, Clone)> Clone for ListIn(T, A) {
+    fn clone(list: &Self): Self {
+        mut copy := ListIn::new_in(list.from.clone());
+        copy.set_room(list.len) catch trap::out_of_memory();
+        for x in list.iter() { copy.push(x.clone()); }
+        copy
+    }
+}
+
+impl<T: type(Eq), A: type(Allocator, Reflect)> Eq for ListIn(T, A) {
+    fn eq(a: &Self, b: &Self): bool { a[..] == b[..] }
+}
+
+impl<T: type(Ord), A: type(Allocator, Reflect)> Ord for ListIn(T, A) {
+    fn cmp(a: &Self, b: &Self): Ordering { a[..].cmp(&b[..]) }
+}
+
+impl<T: type(Hash), A: type(Allocator, Reflect)> Hash for ListIn(T, A) {
+    fn hash<H: type(Hasher)>(list: &Self, h: &mut H) { list[..].hash(h); }
+}
+
+impl<T: type(Debug), A: type(Allocator, Reflect)> Debug for ListIn(T, A) {
+    fn debug(list: &Self, out: &mut Formatter): void!WriteError { out.debug_part(&list[..]) }
+}
+
+impl<T: type(Sized), A: type(Allocator, Default)> Collect(T) for ListIn(T, A) {
+    fn add(list: &mut Self, x: T) { list.push(x); }
+}
+
+// ---------------------------------------------------------------------------
+// Moving the elements out
+
+/// The elements of a list, moved out in order. Dropping it drops the rest, and frees the
+/// block.
+pub struct ListIterIn(T: type(Sized), A: type(Allocator)) {
+    /// The list says that nothing is in use. What is, is from `at` to `end`.
+    list: ListIn(T, A),
+    at: usize,
+    end: usize,
+}
+
+pub const ListIter(T: type(Sized)): type = ListIterIn(T, Global);
+
+impl<T: type(Sized), A: type(Allocator)> Iterator for ListIterIn(T, A) {
+    const Item: type = T;
+
+    #[inline(always)]
+    fn next(it: &mut Self): ?T {
+        if it.at == it.end { return .none; }
+        at := it.at;
+        it.at = at + 1;
+        // SAFETY: the element is in use, and `it.at` is past it, so nothing reads it again.
+        unsafe { ptr::read(it.list.slot(at)) }
+    }
+}
+
+impl<T: type(Sized), A: type(Allocator)> Drop for ListIterIn(T, A) {
+    fn drop(it: &mut Self) { while x! := it.next() { discard(x); } }
+}

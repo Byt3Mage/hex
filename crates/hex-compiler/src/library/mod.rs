@@ -1,7 +1,9 @@
-//! The packages that come with the compiler, as their files in `library/`.
+//! `core`, the one package that is a part of the compiler, as its files in `library/`.
+//! The other libraries are packages like any other, in the folder `library` of the
+//! repository.
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 macro_rules! files {
     ($($path:literal),* $(,)?) => {
@@ -33,5 +35,3 @@ pub const CORE: &[(&str, &str)] = files![
     "core/text.hxl",
     "core/trap.hxl",
 ];
-
-pub const STD: &[(&str, &str)] = files!["std.hxl"];
