@@ -34,6 +34,9 @@ impl Checker<'_> {
                 let &[place] = args else { return count(self, 1) };
                 let mutable = name == "raw_mut";
                 let place = self.expr(place, Want::Nothing);
+                if self.is_error(self.body[place].ty) {
+                    return self.node(Kind::Error, self.body[place].ty, span);
+                }
                 if !self.body.is_place(place) {
                     return self.fail(self.body[place].span, BodyErrorKind::NotAPlace);
                 }

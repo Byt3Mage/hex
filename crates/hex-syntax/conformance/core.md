@@ -158,6 +158,8 @@ impl Debug for User {
 | --- | --- |
 | [11.4.1] `len(s: &[T]): usize` | The length of a slice. |
 | [11.4.6] `as_ptr(s: &[T]): *T`, `as_mut_ptr(s: &mut [T]): *mut T` | The address of the first element, or an aligned, dangling pointer for an empty slice. |
+| [11.4.9] `get(s: &[T], i: I): ?&T`, `get_mut(s: &mut [T], i: I): ?&mut T`, where `I: type(Int)` | `&s[i]` and `&mut s[i]`, or `.none` where that would trap. |
+| [11.4.10] `slice(s: &[T], r: R): ?&[T]`, `slice_mut(s: &mut [T], r: R): ?&mut [T]`, where `R: type(core::slice::SliceRange)` | `&s[r]` and `&mut s[r]` for a range `r` of any integer type, or `.none` where that would trap. Every type of range (11.4.4) is a `SliceRange`, a `RangeFull` among them. |
 | [11.4.7] `copy_from(dst: &mut [T], src: &[T])`, where `T: type(Copy)` | Copies the elements of `src` over those of `dst`. Lengths that differ trap with code 3. |
 | [11.4.8] `copy_within(s: &mut [T], from: Range(usize), to: usize)`, where `T: type(Copy)` | Copies the elements of `s[from]` over those that start at `to`, as one copy, so the two may overlap. Either range out of bounds traps with code 3. |
 | [11.4.2] `char::from_u32(c: u32): ?char` | The character, or `.none` above `0x10FFFF` or for a surrogate. |

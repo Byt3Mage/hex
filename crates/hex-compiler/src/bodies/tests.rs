@@ -100,8 +100,6 @@ pub mod heap {
 }
 pub use package::cell::UnsafeCell;
 impl<T> [T] { pub fn first(s: &[T]): ?&T { match s { [x, ..] => x, [] => .none } } }
-impl<T> Index(i32) for [T] { const Output: type = T; fn index(x: &[T], i: i32): &T { &x[i as usize] } }
-impl<T> IndexMut(i32) for [T] { fn index_mut(x: &mut [T], i: i32): &mut T { &mut x[i as usize] } }
 pub fn larger<T: type(Ord)>(a: T, b: T): T { if a < b { b } else { a } }
 
 pub struct Rc(T: type) { ptr: *T }
@@ -243,7 +241,7 @@ fn verify(db: &mut Db, def: DefId) -> Vec<String> {
                 }
             }
             Kind::Try { value, failure } => {
-                same(db, "failure", ty(*failure), body.ret);
+                same(db, "failure", ty(*failure), body.result);
                 let TyKind::Named { args, .. } = db.types.kind(ty(*value)) else { panic!("not a `?T` or a `T!E`") };
                 if let Arg::Ty(own) = db.types.at(args, 0) {
                     same(db, "try", expr.ty, own);
@@ -749,10 +747,7 @@ fn what_is_not_written() {
                 "fn f(mut v: List(P)) { v[1].x = 2 }",
                 "*DerefMut::deref_mut(&mut v)[1].0 = 2",
             ),
-            (
-                "fn f(v: [i32; 2], i: i32): i32 { v[i] }",
-                "*Index::index(&*Deref::deref(&v), i)",
-            ),
+            ("fn f(v: [i32; 2], i: i32): i32 { v[i] }", "v[slice::position(i)]"),
             ("fn f(v: List(i32)): usize { v.len() }", "impl::len(Deref::deref(&v))"),
             ("fn f(v: &&List(i32)): usize { v.count() }", "impl::count(*v)"),
             ("fn f(x: &mut i32) { change(x) }", "app::change(&mut *x)"),
@@ -819,7 +814,29 @@ fn literals() {
             ("fn f() { a: [?i32; 2] = [1, .none]; b: [i64; 3] = [0 ** 3]; }", &[]),
             (
                 "fn f() { a := [String::new() ** 3]; }",
-                &["`String` does not implement `Copy` (String::new())"],
+                &["`[x ** N]` copies `x`, and `String` does not implement `Copy` (String::new())"],
+            ),
+            (
+                "fn f(): [List(i32); 3] { [List::new() ** 3] }",
+                &[
+                    "`[x ** N]` copies `x`, and `List(i32)` does not implement `Copy`; where the type of the array is expected, `.{ ... }` gives each element its default (List::new())",
+                ],
+            ),
+            ("fn f(): [List(i32); 3] { .{ ... } }", &[]),
+            // What is expected of a call tells its arguments, through a `?` too.
+            ("fn f(): ?*own [?i32; 4] { @alloc(.{ ... }) }", &[]),
+            ("fn f(): (*own ?i32)!i32 { @alloc(.none) }", &[]),
+            (
+                "fn f() { mut l: List(?*own ?i32) = List::new(); l.push(@alloc(.none)); }",
+                &[],
+            ),
+            (
+                "fn f(): ?*own i32 { @alloc(1.5) }",
+                &["expected `?*own i32`, and this is `*own <float>` (@alloc(1.5))"],
+            ),
+            (
+                "fn f<T: type(Default), N: usize>(): *own [T; N] { @alloc(.{ ... }) }",
+                &[],
             ),
         ],
     );
@@ -1488,9 +1505,42 @@ fn indexing() {
         "#,
         &[
             ("fn f(a: [i32; 3], i: i32): i32 { a[0] + a[i] }", &[]),
+            // Any integer is an index, and one that nothing else gives a type is a `usize`.
             (
-                "fn f(a: [i32; 3], i: u8) { a[i]; }",
-                &["there is no `[]` for `[i32]` and `u8` (a[i])"],
+                "fn f(a: [i32; 3], i: u8, j: isize, k: u5): i32 { a[i] + a[j] + a[k] }",
+                &[],
+            ),
+            ("fn f(a: [i32; 3]): usize { i := 0; a[i]; i }", &[]),
+            (
+                "fn f<I: type(Int)>(a: &[i32], i: I): &[i32] { x: &i32 = &a[i]; &a[i..] }",
+                &[],
+            ),
+            (
+                "fn f(mut v: List(i32), i: u32) { v[i] = 1; v[i] += 1; b := &mut v[i..=9]; }",
+                &[],
+            ),
+            (
+                "fn f(a: &[i32], s: &str, i: u32) { &a[..i]; &a[0..i]; &a[i..+2]; b: &str = &s[i..]; }",
+                &[],
+            ),
+            (
+                "fn f(a: &[i32], i: u32, n: usize) { &a[i..n]; }",
+                &["expected `u32`, and this is `usize` (n)"],
+            ),
+            (
+                "struct P {} fn f(a: &[i32]) { a[P {}]; &a[..true]; a[1.5]; a[missing]; }",
+                &[
+                    "cannot find `missing` in this scope (missing)",
+                    "an index is an integer, or a range that is written in the brackets, and this is `P` (P {})",
+                    "an index is an integer, or a range that is written in the brackets, and this is `bool` (true)",
+                    "an index is an integer, or a range that is written in the brackets, and this is `<float>` (1.5)",
+                ],
+            ),
+            (
+                "fn f(a: &[i32]) { r := 1..2; &a[r]; a.slice(r); }",
+                &[
+                    "an index is an integer, or a range that is written in the brackets, and this is `Range(<integer>)`; `.slice(r)` takes a range `r` that is a value (r)",
+                ],
             ),
             (
                 "fn f<'o>(a: &'o [i32], s: &str): &'o [i32] { b: &str = &s[1..]; &a[1..2] }",
@@ -3536,6 +3586,68 @@ fn mistakes_are_reported_once() {
             (
                 "fn f(x: Missing) { x.y; x.z(); x + 1; for a in x {} match x { .red => {} } }",
                 &["cannot find `Missing` in this scope (Missing)"],
+            ),
+            // The type that is missing would tell what a `.name` in the value is.
+            (
+                "fn f() { x: Missing = [.none ** 3]; }",
+                &["cannot find `Missing` in this scope (Missing)"],
+            ),
+            (
+                "fn f() { x: Missing = [.none, .none]; }",
+                &["cannot find `Missing` in this scope (Missing)"],
+            ),
+            (
+                "fn f() { x: Missing = [.none] ++ [.none]; }",
+                &["cannot find `Missing` in this scope (Missing)"],
+            ),
+            (
+                "fn f() { x: Missing = &.none; }",
+                &["cannot find `Missing` in this scope (Missing)"],
+            ),
+            (
+                "fn f() { x: Missing = @alloc(.none); }",
+                &["cannot find `Missing` in this scope (Missing)"],
+            ),
+            (
+                "fn f() { x: Missing = |a: i32| .none; }",
+                &["cannot find `Missing` in this scope (Missing)"],
+            ),
+            (
+                "fn f() { x: Missing = .{ a: [.none], b: .{ ... } }; }",
+                &["cannot find `Missing` in this scope (Missing)"],
+            ),
+            (
+                "impl<T> Default for Missing { fn default(): Self { Self { a: @alloc([.none ** 4]) } } }",
+                &["cannot find `Missing` in this scope (Missing)"],
+            ),
+            (
+                "fn f() { missing = .none; }",
+                &["cannot find `missing` in this scope (missing)"],
+            ),
+            (
+                "fn f() { missing += .none; }",
+                &["cannot find `missing` in this scope (missing)"],
+            ),
+            (
+                "fn f() { missing[.none]; }",
+                &["cannot find `missing` in this scope (missing)"],
+            ),
+            (
+                "fn f() { missing * .none; }",
+                &["cannot find `missing` in this scope (missing)"],
+            ),
+            (
+                "fn f() { @raw(missing); }",
+                &["cannot find `missing` in this scope (missing)"],
+            ),
+            ("fn f(x: bool) { x[.none]; }", &["`bool` cannot be indexed (x)"]),
+            (
+                "fn g(x: i32) {} fn f() { g(1, .none); }",
+                &["this takes 1 arguments, and 2 are given (g(1, .none))"],
+            ),
+            (
+                "fn f() { while true { break .none; } }",
+                &["`break` with a value is only allowed in a `loop` (break .none)"],
             ),
         ],
     );

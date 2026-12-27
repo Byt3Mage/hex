@@ -41,10 +41,38 @@ fn iteration() {
     for x in b.iter_mut() { *x *= *x; }
     b.copy_within(1..3, 2);
     need(b == [1, 4, 4, 9], "iter_mut, copy_within");
+    if x! := b.get_mut(3) { *x = 5; }
+    need((b.get(3) == .{ some: &5 }) and (b.get(4) == .none) and (b.get_mut(usize::MAX) == .none), "get");
+    need(b[4..].get(0) == .none, "get of an empty slice");
     mut it := 0..4;
     for x in &mut it { if x == 1 { break; } }
     need((it.next() catch @panic("no value")) == 2, "by reference");
 }
+
+/// Each integer type and each range is an index.
+fn indexes() {
+    mut b: [i32; 5] = [10, 11, 12, 13, 14];
+    i: u32 = 1; j: i8 = 3; k: u64 = 4; less: i8 = -1; much: u64 = u64::MAX;
+    b[i] += 10;
+    b[j] = b[k] + b[i];
+    need(b == [10, 21, 12, 35, 14], "elements");
+    need((b.get(i) == .{ some: &21 }) and (b.get(5u8) == .none), "get");
+    need((b.get(less) == .none) and (b.get(much) == .none) and (b.get_mut(less) == .none), "none before or after");
+
+    need(same(&b[i..3], &[21, 12]) and same(&b[..=i], &[10, 21]) and same(&b[j..], &[35, 14]), "ranges");
+    need(same(&b[j..+1], &[35]) and same(&b[i..+=1], &[21, 12]) and (&"hello"[i..3] == "el"), "counts, and text");
+    if s! := b.slice_mut(j..) { s[0] = 1; }
+    need(holds(b.slice(i..3), &[21, 12]) and holds(b.slice(i..=3), &[21, 12, 1]) and holds(b.slice(j..), &[1, 14]), "slice");
+    need(holds(b.slice(..i), &[10]) and holds(b.slice(..=i), &[10, 21]) and holds(b.slice(..), &b), "slice from the start");
+    need(holds(b.slice(5..), &[]) and holds(b.slice(5..5), &[]) and holds(b.slice(5..=4), &[]), "slice of nothing");
+    need((b.slice(3..2) == .none) and (b.slice(6..) == .none) and (b.slice(..6) == .none), "slice outside");
+    need((b.slice(..=5) == .none) and (b.slice(..=much) == .none) and (b.slice(less..) == .none), "slice far outside");
+    need((b.slice_mut(..less) == .none) and (b.slice_mut(less..=2) == .none), "slice_mut outside");
+    units := [{} ** usize::MAX];
+    need((units.get(-2) == .none) and (units.get(usize::MAX - 1) != .none), "elements without a size");
+}
+fn same(a: &[i32], b: &[i32]): bool { *a == *b }
+fn holds(a: ?&[i32], b: &[i32]): bool { a! := a else { return false; }; same(a, b) }
 
 fn numbers() {
     need((-128 as i8) == i8::MIN and i8::MAX == 127 and u5::MAX == 31 and i5::MIN == -16 and usize::BITS == 64, "limits");
@@ -152,6 +180,6 @@ fn text() {
 }
 fn c_named(comptime name: &str): &'static core::c::CStr { core::c::str(name) }
 
-fn all(): i32 { iteration(); numbers(); values(); memory(); text(); 5 }
+fn all(): i32 { iteration(); indexes(); numbers(); values(); memory(); text(); 5 }
 const EARLY: i32 = all();
 pub fn main(): i32 { need(all() == EARLY, "late"); 0 }

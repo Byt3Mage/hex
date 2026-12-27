@@ -418,12 +418,14 @@ impl Checker<'_> {
         for &param in &signature.params {
             params.push(self.put(&subst, param));
         }
+        // What is expected of an argument that has no parameter
+        let mut extra = Want::Nothing;
         if signature.variadic && (given.len() < total) {
             let kind = BodyErrorKind::TooFewArgs { least: total, found: given.len() };
             self.error(span, kind);
         } else if !signature.variadic && (given.len() != total) {
             let kind = BodyErrorKind::ArgCount { expected: total, found: given.len() };
-            self.error(span, kind);
+            extra = Want::Hint(self.error_ty(span, kind));
         }
         let hints = self.hints(ret, want, &params);
         for (index, given) in runtime.into_iter().enumerate() {
@@ -431,7 +433,7 @@ impl Checker<'_> {
                 Some(&param) => self.arg(given, param, hints.get(index).copied()),
                 None => {
                     let node = match given {
-                        Given::Written(expr) => self.expr(expr, Want::Nothing),
+                        Given::Written(expr) => self.expr(expr, extra),
                         Given::Ready(node) => node,
                     };
                     if signature.variadic {
@@ -457,18 +459,29 @@ impl Checker<'_> {
         node
     }
 
-    /// What the types of the parameters would be if the result were the type
-    /// that is wanted, which is not certain.
+    /// What the types of the parameters would be if the result were the type that is
+    /// wanted, or the success value of it, which is not certain. They are the error when
+    /// that is one.
     fn hints(&mut self, ret: TyId, want: Want, params: &[TyId]) -> Vec<TyId> {
         let Some(want) = want.ty() else { return Vec::new() };
+        let success = self.success_of(want);
+        if self.is_error(success) {
+            return vec![success; params.len()];
+        }
         let open = |this: &Self, ty| matches!(this.kind(ty), TyKind::Var { .. });
         if open(self, ret) || open(self, want) || !self.db.types.has_vars(Arg::Ty(ret)) {
             return Vec::new();
         }
-        self.probe(|this| match this.unify(ret, want) {
-            true => params.iter().map(|&param| this.resolve(param)).collect(),
-            false => Vec::new(),
-        })
+        for want in [want, success] {
+            let hints = self.probe(|this| {
+                let fits = this.unify(ret, want);
+                fits.then(|| params.iter().map(|&param| this.resolve(param)).collect())
+            });
+            if let Some(hints) = hints {
+                return hints;
+            }
+        }
+        Vec::new()
     }
 
     /// The arguments `written`, with each `...t` replaced by the elements of

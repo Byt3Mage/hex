@@ -16,9 +16,20 @@ pub enum Why {
     // Traps (spec 12.1).
     #[error("integer overflow")]
     Overflow,
-    #[error("the index is {index}, and there are {len} elements")]
+    /// `core::slice::position` makes a negative index the largest `usize`.
+    #[error(
+        "the index is {}, and there are {len} elements",
+        if *index == u64::MAX { "negative or too large".to_string() } else { index.to_string() }
+    )]
     Index { index: u64, len: u64 },
-    #[error("the range is {start}..{end}, and there are {len} elements")]
+    #[error(
+        "{}, and there are {len} elements",
+        if [*start, *end].contains(&u64::MAX) {
+            "a bound of the range is negative or too large".to_string()
+        } else {
+            format!("the range is {start}..{end}")
+        }
+    )]
     Range { start: u64, end: u64, len: u64 },
     #[error("an index or a length is out of bounds")]
     Bounds,

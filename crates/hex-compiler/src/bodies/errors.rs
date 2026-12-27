@@ -67,6 +67,16 @@ pub enum BodyErrorKind {
     AttributeStatic { ty: String },
     #[error("`[{elem}; {len}]` is a type; an array of `{len}` copies is `[{elem} ** {len}]`")]
     ArrayTypeValue { elem: String, len: String },
+    #[error(
+        "`[x ** N]` copies `x`, and `{ty}` does not implement `Copy`{}",
+        if *has_default { "; where the type of the array is expected, `.{ ... }` gives each element its default" } else { "" }
+    )]
+    RepeatCopies { ty: String, has_default: bool },
+    #[error(
+        "an index is an integer, or a range that is written in the brackets, and this is `{found}`{}",
+        if *is_range { "; `.slice(r)` takes a range `r` that is a value" } else { "" }
+    )]
+    NotAnIndex { found: String, is_range: bool },
     #[error("cannot find `{name}` in this scope")]
     UnresolvedName { name: String },
     #[error("`{value}` does not fit `{ty}`")]

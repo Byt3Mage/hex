@@ -25,8 +25,8 @@ use crate::{
 pub struct Goal {
     pub kind: GoalKind,
     pub span: Span,
-    /// The error when it does not hold, in place of the usual one.
-    pub cause: Option<BodyErrorKind>,
+    /// What it is for, when the error is not the usual one.
+    pub cause: Option<Cause>,
     /// How many goals led to this one.
     depth: u32,
     /// What the goal was when it was last tried, to try it again only when
@@ -34,6 +34,14 @@ pub struct Goal {
     tried: Option<(TyId, List<Arg>)>,
     /// Whether it was found to wait for its type.
     waited: bool,
+}
+
+/// What a goal is for, which tells the error when it does not hold.
+pub enum Cause {
+    /// This error.
+    Error(BodyErrorKind),
+    /// The value of `[value ** N]` is copied.
+    Repeated,
 }
 
 #[derive(Clone, Copy)]
@@ -380,7 +388,10 @@ impl Checker<'_> {
         let found = self.normalize(found);
         if !self.unify(to, found) {
             let (expected, found) = (self.show(to), self.show(found));
-            let kind = goal.cause.take().unwrap_or(BodyErrorKind::Mismatch { expected, found });
+            let kind = match goal.cause.take() {
+                Some(Cause::Error(kind)) => kind,
+                _ => BodyErrorKind::Mismatch { expected, found },
+            };
             self.error(goal.span, kind);
         }
         Step::Done
@@ -395,10 +406,27 @@ impl Checker<'_> {
     }
 
     fn not_implemented(&mut self, goal: &mut Goal, ty: TyId, def: DefId, args: List<Arg>) {
-        let ty = self.db.show(ty);
-        let bound = self.db.show_trait(TraitRef::new(def, args));
-        let kind = goal.cause.take().unwrap_or(BodyErrorKind::NotImplemented { ty, bound });
+        let shown = self.db.show(ty);
+        let kind = match goal.cause.take() {
+            Some(Cause::Error(kind)) => kind,
+            Some(Cause::Repeated) => BodyErrorKind::RepeatCopies {
+                ty: shown,
+                has_default: matches!(self.core_answer(ty, &["marker", "Default"]), Answer::Yes(_)),
+            },
+            None => BodyErrorKind::NotImplemented {
+                ty: shown,
+                bound: self.db.show_trait(TraitRef::new(def, args)),
+            },
+        };
         self.error(goal.span, kind);
+    }
+
+    /// Whether `ty` implements the trait of `core` at `path`, which takes no arguments.
+    pub fn core_answer(&mut self, ty: TyId, path: &[&str]) -> Answer {
+        match self.db.core_path(path) {
+            Some(def) => traits::solve(self.db, self.env, def, List::EMPTY, ty),
+            None => Answer::No,
+        }
     }
 
     /// Reports a goal that nothing decides.

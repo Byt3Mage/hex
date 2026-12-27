@@ -17,7 +17,7 @@ use super::{
     coerce::Join,
     comptime::within,
     copies::copied_arm,
-    goals::GoalKind,
+    goals::{Cause, Goal, GoalKind},
     is_untyped_literal,
     lookup::Item,
     places::{DEREFS, Part, Shape},
@@ -141,11 +141,11 @@ impl Checker<'_> {
                     return self.type_value(expr);
                 }
                 self.is_value = Some(operand);
-                let hint = match want.ty().map(|ty| self.kind(self.success_of(ty))) {
-                    Some(TyKind::Ref { to, .. }) => Want::Hint(to),
-                    _ => Want::Nothing,
-                };
-                let place = self.expr(operand, hint);
+                let to = self.part_wanted(want, |kind| match kind {
+                    TyKind::Ref { to, .. } => Some(to),
+                    _ => None,
+                });
+                let place = self.expr(operand, to.map_or(Want::Nothing, Want::Hint));
                 if self.is_error(self.body[place].ty) {
                     return self.node(Kind::Error, self.body[place].ty, span);
                 }
@@ -373,6 +373,25 @@ impl Checker<'_> {
         }
     }
 
+    /// The type of a part of what is expected, which `part` finds in the type of the
+    /// whole. An error is expected of its parts too, so that none of them is reported for
+    /// what the error hides.
+    fn part_wanted(&self, want: Want, part: impl FnOnce(TyKind) -> Option<TyId>) -> Option<TyId> {
+        let whole = self.success_of(want.ty()?);
+        match self.kind(whole) {
+            TyKind::Error(_) => Some(whole),
+            kind => part(kind),
+        }
+    }
+
+    /// The type of the elements of the array or the slice that is expected.
+    fn element_wanted(&self, want: Want) -> Option<TyId> {
+        self.part_wanted(want, |kind| match kind {
+            TyKind::Array(elem, _) | TyKind::Slice(elem) => Some(elem),
+            _ => None,
+        })
+    }
+
     /// `.name`, a `void` variant of the union that is expected.
     fn variant_named(&mut self, name: Ident, want: Want, span: Span) -> Node {
         let text = self.db.text(name.name).to_string();
@@ -398,11 +417,7 @@ impl Checker<'_> {
     }
 
     fn array(&mut self, elems: &[ExprId], want: Want, span: Span) -> Node {
-        let expected = want.ty().map(|ty| self.kind(self.success_of(ty)));
-        let elem = match expected {
-            Some(TyKind::Array(elem, _) | TyKind::Slice(elem)) => Some(elem),
-            _ => None,
-        };
+        let elem = self.element_wanted(want);
         // An element type that is not known yet only helps.
         let to = elem.filter(|&elem| !matches!(self.kind(elem), TyKind::Var { .. }));
         let want = match (to, elem) {
@@ -426,13 +441,10 @@ impl Checker<'_> {
     }
 
     fn repeat(&mut self, elem: ExprId, len: ExprId, want: Want, span: Span) -> Node {
-        let expected = want.ty().map(|ty| self.kind(self.success_of(ty)));
-        let want = match expected {
-            Some(TyKind::Array(elem, _) | TyKind::Slice(elem)) => match self.kind(elem) {
-                TyKind::Var { .. } => Want::Hint(elem),
-                _ => Want::To(elem),
-            },
-            _ => Want::Nothing,
+        let want = match self.element_wanted(want) {
+            Some(elem) if matches!(self.kind(elem), TyKind::Var { .. }) => Want::Hint(elem),
+            Some(elem) => Want::To(elem),
+            None => Want::Nothing,
         };
         let elem = self.expr(elem, want);
         let elem_ty = self.body[elem].ty;
@@ -445,7 +457,10 @@ impl Checker<'_> {
             }
         };
         if let Some(def) = self.db.core_def("Copy") {
-            self.implements(elem_ty, def, List::EMPTY, self.body[elem].span);
+            let kind = GoalKind::Trait { ty: elem_ty, def, args: List::EMPTY };
+            let mut goal = Goal::new(kind, self.body[elem].span);
+            goal.cause = Some(Cause::Repeated);
+            self.goals.push(goal);
         }
         let ty = self.intern(TyKind::Array(elem_ty, len));
         self.node(Kind::Repeat { elem, len }, ty, span)
@@ -1089,7 +1104,7 @@ impl Checker<'_> {
         let ty = self.body[place].ty;
         self.only_written(place);
         if self.is_error(ty) {
-            self.expr(rhs, Want::Nothing);
+            self.expr(rhs, Want::Hint(ty));
             return self.node(Kind::Error, ty, span);
         }
         if !self.body.is_place(place) {
@@ -1224,21 +1239,23 @@ impl Checker<'_> {
 
     fn break_loop(&mut self, expr: ExprId, value: Option<ExprId>, span: Span) -> Node {
         let Some(&target) = self.res.jumps.get(&expr) else {
+            let failed = self.failed_earlier(expr);
             if let Some(value) = value {
-                self.expr(value, Want::Nothing);
+                self.expr(value, Want::Hint(self.body[failed].ty));
             }
-            return self.failed_earlier(expr);
+            return failed;
         };
         let never = self.never();
         // The loop is taken out while its value is worked out, since `break`
         // may be in the value.
         let join = self.loops.get_mut(&target).and_then(|around| around.values.take());
         let Some(mut join) = join else {
-            let value = value.map(|value| self.expr(value, Want::Nothing));
             let is_loop = matches!(self.parsed.ast[target].kind, ExprKind::Loop { .. });
-            if value.is_some() && !is_loop {
-                self.error(span, BodyErrorKind::BreakValue);
-            }
+            let want = match value.is_some() && !is_loop {
+                true => Want::Hint(self.error_ty(span, BodyErrorKind::BreakValue)),
+                false => Want::Nothing,
+            };
+            let value = value.map(|value| self.expr(value, want));
             return self.node(Kind::Break { target, value }, never, span);
         };
         let want = join.want();
@@ -1311,7 +1328,7 @@ impl Checker<'_> {
         let ret_ty = match (ret, &expected) {
             (Some(ret), _) => self.written_ty(ret).0,
             (None, Some((_, Some(ret)))) if fits => *ret,
-            _ => self.fresh(),
+            _ => self.part_wanted(want, |_| None).unwrap_or_else(|| self.fresh()),
         };
         let id = ClosureId(self.db.closures.len() as u32);
         let params = self.db.types.list_of(&tys);

@@ -8,7 +8,7 @@
 // `#[intrinsic(name)]` has no body, since the compiler supplies what it does,
 // and one marked `#[builtin]` is called as `@name(...)`.
 
-pub use package::{atomic, c, cell, fields, fmt, marker, mem, num, ptr, reflect, target, trap};
+pub use package::{atomic, c, cell, fields, fmt, marker, mem, num, ptr, reflect, slice, target, trap};
 
 pub use package::alloc::{AllocError, Allocator, Global, Layout, LayoutError};
 pub use package::cmp::{Eq, Ord, Ordering};

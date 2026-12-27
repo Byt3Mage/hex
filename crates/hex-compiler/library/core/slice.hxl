@@ -1,6 +1,6 @@
 // Slices, and arrays, which stand for the slice of all their elements.
 
-use package::{mem, ptr, trap};
+use package::{mem, num, ptr, trap};
 
 impl<T> [T] {
     #[intrinsic(len)] pub fn len(s: &[T]): usize;
@@ -8,6 +8,28 @@ impl<T> [T] {
     /// Where the first element is, or would be.
     pub fn as_ptr(s: &[T]): *T { (s as *[T]) as *T }
     pub fn as_mut_ptr(s: &mut [T]): *mut T { (s as *mut [T]) as *mut T }
+
+    /// `&s[i]`, or `.none` where that would trap
+    pub fn get<I: type(Int)>(s: &[T], i: I): ?&T {
+        at := position(i);
+        if at < s.len() { &s[at] } else { .none }
+    }
+    /// `&mut s[i]`, or `.none` where that would trap
+    pub fn get_mut<I: type(Int)>(s: &mut [T], i: I): ?&mut T {
+        at := position(i);
+        if at < s.len() { &mut s[at] } else { .none }
+    }
+
+    /// `&s[r]` for a range `r`, or `.none` where that would trap
+    pub fn slice<R: type(SliceRange)>(s: &[T], r: R): ?&[T] {
+        .{ from, to } := try r.within(s.len());
+        &s[from..to]
+    }
+    /// `&mut s[r]` for a range `r`, or `.none` where that would trap
+    pub fn slice_mut<R: type(SliceRange)>(s: &mut [T], r: R): ?&mut [T] {
+        .{ from, to } := try r.within(s.len());
+        &mut s[from..to]
+    }
 
     /// `&s[i]`, without the check
     ///
@@ -94,4 +116,44 @@ impl<T: type(Default), N: usize> Default for [T; N] {
 
 impl<T: type(Clone), N: usize> Clone for [T; N] {
     fn clone(x: &Self): Self { build(|i| T::clone(&x[i])) }
+}
+
+// ---------------------------------------------------------------------------
+// What an index stands for (spec 9.7.4)
+
+/// The index `i` as a `usize`: what the compiler makes of one of another type in `s[i]`.
+/// One that is negative or too large is `usize::MAX`, where no slice has an element.
+#[inline(always)]
+pub fn position<I: type(Int)>(i: I): usize {
+    at := num::cast<I, usize>(i);
+    if (i < I::default()) or (num::cast<usize, I>(at) != i) { usize::MAX } else { at }
+}
+
+/// Every range of integers.
+pub trait SliceRange {
+    /// Where the range starts and ends in `len` elements, or `.none` when it is not inside.
+    fn within(r: Self, len: usize): ?struct { usize, usize };
+}
+
+fn checked(from: usize, to: usize, len: usize): ?struct { usize, usize } {
+    if (from <= to) and (to <= len) { .{ from, to } } else { .none }
+}
+
+impl<I: type(Int)> SliceRange for Range(I) {
+    fn within(r: Self, len: usize): ?struct { usize, usize } { checked(position(r.start), position(r.end), len) }
+}
+impl<I: type(Int)> SliceRange for RangeInclusive(I) {
+    fn within(r: Self, len: usize): ?struct { usize, usize } { checked(position(r.start), position(r.end) +| 1, len) }
+}
+impl<I: type(Int)> SliceRange for RangeFrom(I) {
+    fn within(r: Self, len: usize): ?struct { usize, usize } { checked(position(r.start), len, len) }
+}
+impl<I: type(Int)> SliceRange for RangeTo(I) {
+    fn within(r: Self, len: usize): ?struct { usize, usize } { checked(0, position(r.end), len) }
+}
+impl<I: type(Int)> SliceRange for RangeToInclusive(I) {
+    fn within(r: Self, len: usize): ?struct { usize, usize } { checked(0, position(r.end) +| 1, len) }
+}
+impl SliceRange for RangeFull {
+    fn within(r: Self, len: usize): ?struct { usize, usize } { .{ 0, len } }
 }

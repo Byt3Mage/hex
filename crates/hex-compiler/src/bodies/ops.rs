@@ -13,7 +13,7 @@ use hex_syntax::{
 
 use super::{
     BodyErrorKind, Checker, Want,
-    goals::{Goal, GoalKind},
+    goals::{Cause, Goal, GoalKind},
     places::DEREFS,
     tree::{Deciding, FnRef, Kind, Node},
 };
@@ -262,7 +262,7 @@ impl Checker<'_> {
     /// it does not.
     fn operator_goal(&mut self, ty: TyId, def: DefId, args: List<Arg>, cause: BodyErrorKind, span: Span) {
         let mut goal = Goal::new(GoalKind::Trait { ty, def, args }, span);
-        goal.cause = Some(cause);
+        goal.cause = Some(Cause::Error(cause));
         self.goals.push(goal);
         self.select();
     }
@@ -309,7 +309,7 @@ impl Checker<'_> {
         let lhs = self.expr(lhs, Want::Nothing);
         let ty = self.known(self.body[lhs].ty, at);
         if let Some(failed) = self.failed_operand(&[lhs], span) {
-            self.expr(rhs, Want::Nothing);
+            self.expr(rhs, Want::Hint(self.body[failed].ty));
             return failed;
         }
         if self.kind(ty) == TyKind::Never {
@@ -442,11 +442,12 @@ impl Checker<'_> {
 
     /// `a ++ b` of two arrays (spec 9.7.8).
     fn concat(&mut self, lhs: ExprId, rhs: ExprId, want: Want, span: Span) -> Node {
-        let hint = match want.ty().map(|ty| self.kind(ty)) {
-            Some(TyKind::Array(elem, _)) => {
+        let hint = match want.ty().map(|ty| (ty, self.kind(ty))) {
+            Some((_, TyKind::Array(elem, _))) => {
                 let len = self.fresh_value();
                 Want::Hint(self.intern(TyKind::Array(elem, len)))
             }
+            Some((error, TyKind::Error(_))) => Want::Hint(error),
             _ => Want::Nothing,
         };
         let at = self.span(lhs);
@@ -538,7 +539,7 @@ impl Checker<'_> {
         let place = self.expr(lhs, Want::Nothing);
         let ty = self.known(self.body[place].ty, at);
         if self.is_error(ty) {
-            self.expr(rhs, Want::Nothing);
+            self.expr(rhs, Want::Hint(ty));
             return self.node(Kind::Error, ty, span);
         }
         if !self.body.is_place(place) {
@@ -582,7 +583,7 @@ impl Checker<'_> {
         let base = self.peel(base, at);
         let ty = self.shallow(self.body[base].ty);
         if self.is_error(ty) {
-            self.expr(index, Want::Nothing);
+            self.expr(index, Want::Hint(ty));
             return self.node(Kind::Error, ty, span);
         }
         if let ExprKind::Range { start, end, is_count, inclusive } = parsed.ast[index].kind {
@@ -603,31 +604,14 @@ impl Checker<'_> {
         for _ in 0..=DEREFS {
             let ty = self.shallow(self.body[place].ty);
             if let TyKind::Array(elem, _) | TyKind::Slice(elem) | TyKind::Simd(elem, _) = self.db.types.kind(ty) {
-                let usize_ty = self.usize();
-                let at = self.span(index);
-                let index = self.expr(index, Want::Hint(usize_ty));
-                if matches!(self.kind_of(index), TyKind::Never) || self.unify(self.body[index].ty, usize_ty) {
-                    return self.node(Kind::Index { base: place, index }, elem, span);
-                }
-                if let Some(failed) = self.failed_operand(&[index], span) {
-                    return failed;
-                }
-                // Another integer type goes through the impls of `core`.
-                let is_int = has(self.kind_of(index), Needs::Int);
-                let mut slice = place;
-                if is_int
-                    && let TyKind::Array(..) = self.db.types.kind(ty)
-                    && let Some(target) = self.deref_target(place)
-                {
-                    slice = target;
-                }
-                if is_int && let Some(node) = self.index_through(slice, Err(index), span) {
-                    return node;
-                }
-                let (expected, found) = (self.show(usize_ty), self.show(self.body[index].ty));
-                return self.fail(at, BodyErrorKind::Mismatch { expected, found });
+                let hint = Want::Hint(self.usize());
+                let index = self.expr(index, hint);
+                return match self.position(index) {
+                    Ok(index) => self.node(Kind::Index { base: place, index }, elem, span),
+                    Err(failed) => failed,
+                };
             }
-            if let Some(node) = self.index_through(place, Ok(index), span) {
+            if let Some(node) = self.index_through(place, index, span) {
                 return node;
             }
             match self.target(place) {
@@ -642,20 +626,49 @@ impl Checker<'_> {
                 None => break,
             }
         }
-        self.expr(index, Want::Nothing);
         let ty = self.show(ty);
-        self.fail(at, BodyErrorKind::NotIndexable { ty })
+        let failed = self.fail(at, BodyErrorKind::NotIndexable { ty });
+        self.expr(index, Want::Hint(self.body[failed].ty));
+        failed
+    }
+
+    /// `index` as the `usize` it stands for: an index and a bound of a slice are of any
+    /// integer type, and of `usize` when nothing else says which (spec 9.7.4). `Err` for
+    /// one that is no integer, which is reported.
+    fn position(&mut self, index: Node) -> Result<Node, Node> {
+        let (ty, span) = (self.body[index].ty, self.body[index].span);
+        let usize_ty = self.usize();
+        if matches!(self.kind(ty), TyKind::Never) || self.unify(ty, usize_ty) {
+            return Ok(index);
+        }
+        if let Some(failed) = self.failed_operand(&[index], span) {
+            return Err(failed);
+        }
+        let ty = self.resolve(ty);
+        if !matches!(self.core_answer(ty, &["num", "Int"]), Answer::Yes(_)) {
+            let is_range = matches!(self.kind(ty), TyKind::Named { .. })
+                && (self.core_answer(ty, &["slice", "SliceRange"]) != Answer::No);
+            let found = self.show(ty);
+            return Err(self.fail(span, BodyErrorKind::NotAnIndex { found, is_range }));
+        }
+        let Some(def) = self.db.core_path(&["slice", "position"]) else {
+            let name = "slice::position".to_string();
+            return Err(self.fail(span, BodyErrorKind::MissingCore { name }));
+        };
+        let args = self.db.types.list_of(&[Arg::Ty(ty)]);
+        let callee = FnRef { def, args };
+        Ok(self.node(Kind::Call { callee, args: vec![index] }, usize_ty, span))
     }
 
     /// The place that the `Index` of the type of `base` gives, or `None` when
-    /// it has none. The index may be checked already.
-    fn index_through(&mut self, base: Node, index: Result<ExprId, Node>, span: Span) -> Option<Node> {
+    /// it has none.
+    fn index_through(&mut self, base: Node, index: ExprId, span: Span) -> Option<Node> {
         let ty = self.shallow(self.body[base].ty);
         let def = self.db.core_def("Index")?;
         if !self.may_implement(ty, def) {
             return None;
         }
-        let (args, index) = match self.operand("[]", def, ty, index, span) {
+        let (args, index) = match self.operand("[]", def, ty, Ok(index), span) {
             Ok(found) => found,
             Err(failed) => return Some(failed),
         };
@@ -706,10 +719,19 @@ impl Checker<'_> {
         if is_count && start.is_none() {
             return Some(self.fail(self.span(range), BodyErrorKind::CountWithoutStart));
         }
-        let usize_ty = self.usize();
-        let start = start.map(|start| self.expr(start, Want::To(usize_ty)));
-        let end = end.map(|end| self.expr(end, Want::To(usize_ty)));
-        Some(self.node(Kind::Slice { base: place, start, end, is_count, inclusive }, ty, span))
+        // Both bounds are of one type, as in any range.
+        let hint = Want::Hint(self.usize());
+        let start = start.map(|start| self.expr(start, hint));
+        let end = end.map(|end| self.expr(end, start.map_or(hint, |start| Want::Hint(self.body[start].ty))));
+        if let (Some(start), Some(end)) = (start, end) {
+            self.same(end, self.body[start].ty);
+        }
+        let start = start.map(|start| self.position(start)).transpose();
+        let end = end.map(|end| self.position(end)).transpose();
+        Some(match (start, end) {
+            (Ok(start), Ok(end)) => self.node(Kind::Slice { base: place, start, end, is_count, inclusive }, ty, span),
+            (Err(failed), _) | (_, Err(failed)) => failed,
+        })
     }
 
     /// `written`, a slice of a tuple, whose bounds are known (spec 9.7.9).

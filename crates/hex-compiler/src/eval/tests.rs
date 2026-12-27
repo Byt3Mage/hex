@@ -404,6 +404,14 @@ fn traps() {
                 "the range is 1..4, and there are 3 elements ([1, 2, 3][at(1)..at(4)])",
             ),
             (
+                "const A: i32 = [1, 2, 3][less()]; fn less(): i8 { -1 }",
+                "the index is negative or too large, and there are 3 elements ([1, 2, 3][less()])",
+            ),
+            (
+                "const A: i32 = [1, 2, 3][less()..][0]; fn less(): i8 { -1 }",
+                "a bound of the range is negative or too large, and there are 3 elements ([1, 2, 3][less()..])",
+            ),
+            (
                 "const A: &str = &\"héllo\"[0..at(2)];",
                 "a `str` is cut inside a character (\"héllo\"[0..at(2)])",
             ),

@@ -254,6 +254,14 @@ fn traps_say_where() {
         "app.hxl:1:36: index out of range",
     );
     traps(
+        "fn at(xs: &[i32], i: i8): i32 { xs[i] }\npub fn main() { at(&[1, 2], -1); }",
+        "app.hxl:1:33: index out of range",
+    );
+    traps(
+        "fn at(xs: &[i32], i: u32): &[i32] { &xs[i..] }\npub fn main() { at(&[1, 2], 3); }",
+        "app.hxl:1:38: index out of range",
+    );
+    traps(
         "fn div(a: i32, b: i32): i32 { a / b }\npub fn main() { div(1, 0); }",
         "app.hxl:1:31: division by zero",
     );
