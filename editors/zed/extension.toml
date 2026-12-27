@@ -1,0 +1,12 @@
+id = "hexlang"
+name = "Hexlang"
+version = "0.1.0"
+schema_version = 1
+authors = ["Ireoluwa"]
+description = "Colors, outline, and indentation for Hexlang"
+repository = "https://github.com/Byt3Mage/hex"
+
+[grammars.hexlang]
+repository = "https://github.com/Byt3Mage/hex"
+rev = "master"
+path = "editors/zed/grammar"

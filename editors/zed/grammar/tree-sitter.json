@@ -1,0 +1,4 @@
+{
+  "grammars": [{ "name": "hexlang", "scope": "source.hexlang", "path": ".", "file-types": ["hxl"] }],
+  "metadata": { "version": "0.1.0", "license": "MIT", "description": "Hexlang for editors", "links": { "repository": "https://github.com/Byt3Mage/hex" } }
+}
