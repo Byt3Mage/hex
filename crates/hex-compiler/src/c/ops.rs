@@ -494,6 +494,7 @@ impl Writer<'_> {
                 format!("(P)((u64){a} + ((u64){b} * {size}ull))")
             }
             Intrinsic::Slice => format!("(S){{{a}, {b}}}"),
+            Intrinsic::PtrFromAddr => format!("(P){a}"),
             Intrinsic::Dangling => format!("(P){}ull", self.ty_arg(of)?.align),
             Intrinsic::Prefetch => {
                 let own = given.first().map(|known| known.info.clone());

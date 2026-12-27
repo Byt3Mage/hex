@@ -203,6 +203,8 @@ intrinsics! {
     /// A pointer to the first element, and how many there are.
     Slice = "slice" | "slice_mut",
     Dangling = "dangling",
+    /// A pointer to an address, or none for 0.
+    PtrFromAddr = "ptr_from_addr",
     Prefetch = "prefetch",
     /// The heap: `(size, align)`, `(block, size, align)`, and
     /// `(block, size, align, new_size)`.

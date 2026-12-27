@@ -133,7 +133,7 @@ pub fn discard<T>(x: T) {}
 /// `cond` is true.
 #[builtin] #[intrinsic(assume)] unsafe fn assume(cond: bool);
 #[builtin] #[intrinsic(prefetch)] fn prefetch<T>(p: *T);
-#[builtin] fn ptr_from_addr<T>(addr: usize): ?*T;
+#[builtin] #[intrinsic(ptr_from_addr)] fn ptr_from_addr<T: type(Sized)>(addr: usize): ?*T;
 #[builtin] fn embed_file(path: &str): &'static [u8];
 
 /// Shows the text that is written to it while compiling, and nothing when the

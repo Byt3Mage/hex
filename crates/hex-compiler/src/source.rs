@@ -24,8 +24,13 @@ hex_syntax::idx!(FileId);
 /// Where source text comes from, so the compiler can run against the real
 /// file system or an in-memory one.
 pub trait FileSystem {
+    /// The contents of `path`, or `None` if it cannot be read.
+    fn bytes(&self, path: &Path) -> Option<Vec<u8>>;
+
     /// The contents of `path`, or `None` if it cannot be read as UTF-8 text.
-    fn read(&self, path: &Path) -> Option<String>;
+    fn read(&self, path: &Path) -> Option<String> {
+        String::from_utf8(self.bytes(path)?).ok()
+    }
 
     /// The files and directories directly in the directory `dir`, sorted by
     /// name; none when `dir` is not a directory.
@@ -43,8 +48,8 @@ pub struct DirEntry {
 pub struct OsFileSystem;
 
 impl FileSystem for OsFileSystem {
-    fn read(&self, path: &Path) -> Option<String> {
-        std::fs::read_to_string(path).ok()
+    fn bytes(&self, path: &Path) -> Option<Vec<u8>> {
+        std::fs::read(path).ok()
     }
 
     fn entries(&self, dir: &Path) -> Vec<DirEntry> {
@@ -64,7 +69,7 @@ impl FileSystem for OsFileSystem {
 
 #[derive(Clone, Debug, Default)]
 pub struct MemoryFileSystem {
-    files: HashMap<PathBuf, String>,
+    files: HashMap<PathBuf, Vec<u8>>,
 }
 
 impl MemoryFileSystem {
@@ -72,13 +77,13 @@ impl MemoryFileSystem {
         Self::default()
     }
 
-    pub fn insert(&mut self, path: impl Into<PathBuf>, text: impl Into<String>) {
-        self.files.insert(path.into(), text.into());
+    pub fn insert(&mut self, path: impl Into<PathBuf>, contents: impl Into<Vec<u8>>) {
+        self.files.insert(path.into(), contents.into());
     }
 }
 
 impl FileSystem for MemoryFileSystem {
-    fn read(&self, path: &Path) -> Option<String> {
+    fn bytes(&self, path: &Path) -> Option<Vec<u8>> {
         self.files.get(path).cloned()
     }
 

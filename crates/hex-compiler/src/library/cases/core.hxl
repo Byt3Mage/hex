@@ -148,7 +148,9 @@ fn text() {
     for b in bad.iter() { need(str::from_utf8(*b) == .none, "invalid"); }
     need(char::from_u32(0xD800) == .none and char::from_u32(0x110000) == .none and (char::from_u32(65) catch @panic("no value")) == 'A', "from_u32");
     need(c"abc".bytes().len() == 3, "CStr");
+    need(core::c::str("aé").bytes() == "aé".as_bytes() and c_named("").bytes().len() == 0, "c::str");
 }
+fn c_named(comptime name: &str): &'static core::c::CStr { core::c::str(name) }
 
 fn all(): i32 { iteration(); numbers(); values(); memory(); text(); 5 }
 const EARLY: i32 = all();

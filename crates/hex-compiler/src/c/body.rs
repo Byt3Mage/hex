@@ -204,6 +204,7 @@ impl Writer<'_> {
             params.join(", ")
         );
         self.foreign.insert(def, name.clone());
+        self.link(def);
         Ok(name)
     }
 

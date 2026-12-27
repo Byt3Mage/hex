@@ -107,6 +107,7 @@ struct Writer<'a> {
     data: HashMap<DataId, Rc<str>>,
     statics: HashMap<DefId, Rc<str>>,
     foreign: HashMap<DefId, Rc<str>>,
+    links: BTreeSet<String>,
     vtables: HashMap<Vtable, Rc<str>>,
     methods: HashMap<TraitRefId, Rc<[data::Method]>>,
     /// The `Place` of each byte of a file where a check may fail.
@@ -120,8 +121,16 @@ struct Writer<'a> {
     faults: Vec<Fault>,
 }
 
+/// A program as C.
+#[derive(Clone, Debug)]
+pub struct Written {
+    pub text: String,
+    /// The libraries that supply something it uses, by the names in the source.
+    pub links: BTreeSet<String>,
+}
+
 /// `program` as C. Its packages have no errors.
-pub fn write(db: &mut Db, program: &Program) -> Result<String, Vec<Fault>> {
+pub fn write(db: &mut Db, program: &Program) -> Result<Written, Vec<Fault>> {
     let mut writer = Writer {
         db,
         out: Out::default(),
@@ -132,6 +141,7 @@ pub fn write(db: &mut Db, program: &Program) -> Result<String, Vec<Fault>> {
         data: HashMap::default(),
         statics: HashMap::default(),
         foreign: HashMap::default(),
+        links: BTreeSet::new(),
         vtables: HashMap::default(),
         methods: HashMap::default(),
         places: HashMap::default(),
@@ -158,11 +168,13 @@ pub fn write(db: &mut Db, program: &Program) -> Result<String, Vec<Fault>> {
     if !writer.faults.is_empty() {
         return Err(writer.faults);
     }
-    let Out { types, declared, data, bodies } = writer.out;
+    let Writer { out, links, .. } = writer;
+    let Out { types, declared, data, bodies } = out;
     let start = start.and_then(Result::ok).unwrap_or_default();
-    Ok(format!(
+    let text = format!(
         "{PRELUDE}\n// Types\n{types}\n// Declarations\n{declared}\n// Data\n{data}\n// Functions\n{bodies}\n{start}"
-    ))
+    );
+    Ok(Written { text, links })
 }
 
 impl Writer<'_> {
@@ -211,6 +223,15 @@ impl Writer<'_> {
             if is_fn && self.db.member_args(def).is_empty() && self.symbol(def).is_some() {
                 self.code(Code::Fn(FnRef { def, args: List::EMPTY }));
             }
+        }
+    }
+
+    /// Links the library that supplies `def`, an item of an `extern` block (spec 10.22.13).
+    fn link(&mut self, def: DefId) {
+        if let Some(block) = self.db.def(def).parent
+            && let Some(name) = self.db.attr_text(block, "link")
+        {
+            self.links.insert(name);
         }
     }
 

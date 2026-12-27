@@ -94,6 +94,7 @@ impl Writer<'_> {
         let symbol = self.db.name_of(def);
         let _ = writeln!(self.out.declared, "extern {ty} {name} SYMBOL(\"{symbol}\");");
         self.statics.insert(def, name.clone());
+        self.link(def);
         Ok(name)
     }
 
@@ -115,9 +116,8 @@ impl Writer<'_> {
             match bytes.iter().all(|&byte| byte == 0) {
                 true => body.push_str("{0}, "),
                 false => {
-                    body.push('{');
-                    bytes.iter().for_each(|byte| _ = write!(body, "{byte},"));
-                    body.push_str("}, ");
+                    body.push_str(&quoted(bytes));
+                    body.push_str(", ");
                 }
             }
         };

@@ -24,7 +24,7 @@ const LIBRARIES: &[(&str, &[(&str, &str)])] = &[("std", library::STD)];
 pub struct Loaded {
     pub db: Db,
     pub package: PackageId,
-    /// Every package of the program
+    /// Every package of the program, its own first and then as they are found
     pub all: Vec<PackageId>,
     pub links: HashMap<String, String>,
 }
@@ -35,7 +35,7 @@ pub fn program(root: &Path) -> Result<Loaded, Failure> {
     let mut loader = Loader { db, known: HashMap::new(), links: HashMap::new() };
     let package = loader.package(root)?;
     let mut all: Vec<PackageId> = loader.known.into_values().collect();
-    all.sort_by_key(|id| std::cmp::Reverse(*id == package));
+    all.sort_by_key(|id| (*id != package, *id));
     Ok(Loaded { db: loader.db, package, all, links: loader.links })
 }
 

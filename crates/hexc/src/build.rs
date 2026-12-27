@@ -2,15 +2,13 @@
 //! the C compiler of this machine.
 
 use std::{
+    collections::{BTreeSet, HashMap},
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
 
-use hex_compiler::{
-    c::{self, Fault, FaultKind},
-    resolve::DefKind,
-};
+use hex_compiler::c::{self, Fault, FaultKind, Written};
 
 use crate::{
     Failure,
@@ -33,7 +31,7 @@ pub fn program(root: &Path, release: bool) -> Result<PathBuf, Failure> {
     if program.start.is_none() && !exports(&mut loaded, "main") {
         return Err(Failure::Library(root.to_path_buf()));
     }
-    let text = c::write(&mut loaded.db, &program).map_err(|faults| {
+    let Written { text, links } = c::write(&mut loaded.db, &program).map_err(|faults| {
         let lines: Vec<String> = faults.iter().map(shown).collect();
         Failure::Program(lines.join("\n"))
     })?;
@@ -49,7 +47,7 @@ pub fn program(root: &Path, release: bool) -> Result<PathBuf, Failure> {
 
     let mut flags: Vec<String> = c::FLAGS.iter().map(|flag| flag.to_string()).collect();
     flags.push(if release { "-O2" } else { "-O0" }.to_string());
-    let links = links(&mut loaded);
+    let links = self::links(&links, &loaded.links);
     // What the file was built from, to leave it when nothing changed
     let whole = format!("// {} {}\n{text}", flags.join(" "), links.join(" "));
     if built.exists() && fs::read_to_string(&source).is_ok_and(|old| old == whole) {
@@ -110,23 +108,12 @@ fn exports(loaded: &mut Loaded, name: &str) -> bool {
     names.any(|own| own.as_deref() == Some(name))
 }
 
-/// The libraries that the `extern` blocks of the program link, by the names that
-/// they have on this system.
-fn links(loaded: &mut Loaded) -> Vec<String> {
-    let mut links = Vec::new();
-    for &package in &loaded.all {
-        for &def in &loaded.db.package_items(package).defs {
-            if loaded.db.def(def).kind != DefKind::Foreign {
-                continue;
-            }
-            if let Some(name) = loaded.db.attr_text(def, "link") {
-                let name = loaded.links.get(&name).unwrap_or(&name);
-                links.push(format!("-l{name}"));
-            }
-        }
-    }
-    links.sort();
-    links.dedup();
+/// The libraries `used`, as the names that they have on this system.
+fn links(used: &BTreeSet<String>, names: &HashMap<String, String>) -> Vec<String> {
+    let mut links: Vec<String> = used
+        .iter()
+        .map(|name| format!("-l{}", names.get(name).unwrap_or(name)))
+        .collect();
     if cfg!(unix) {
         // The compiler of C may call it for `sqrt` and the like.
         links.push("-lm".to_string());

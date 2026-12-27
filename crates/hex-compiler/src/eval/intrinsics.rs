@@ -187,6 +187,7 @@ impl Machine<'_> {
                 let len = self.as_number(b, own(1))?;
                 Given::Two(pointer(a)?, Meta::Len(len))
             }
+            Intrinsic::PtrFromAddr => return Err(Why::Address.into()),
             Intrinsic::Dangling => word(self.ty_arg(of)?.align),
             Intrinsic::HeapAlloc => {
                 let (size, align) = (self.as_number(a, own(0))?, self.as_number(b, own(1))?);

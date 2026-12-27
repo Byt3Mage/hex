@@ -53,6 +53,12 @@ fn attributes_that_code_reads() {
     is_right(include_str!("cases/attributes.hxl"));
 }
 
+// rule: 5.5.1, 5.5.3, 9.9.6
+#[test]
+fn a_field_of_a_computed_type() {
+    is_right(include_str!("cases/inline_list.hxl"));
+}
+
 // rule: 7.5.8
 #[test]
 fn comptime_blocks() {

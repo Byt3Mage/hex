@@ -149,8 +149,15 @@ impl Checker<'_> {
 
     /// The function `callee` with an argument for each of its parameters that
     /// are known at compile time: what `inferred` writes, what is found
-    /// later, and, among `args`, what the call gives in its `(...)`.
-    fn instantiate(&mut self, callee: Callee, inferred: Option<&[ExprId]>, args: &[Given], span: Span) -> FnRef {
+    /// later, and, among `args`, what the call gives in its `(...)`. `None` when one that
+    /// is written has an error, since nothing stands for its value.
+    fn instantiate(
+        &mut self,
+        callee: Callee,
+        inferred: Option<&[ExprId]>,
+        args: &[Given],
+        span: Span,
+    ) -> Option<FnRef> {
         let Callee { def, outer, written: own_written, .. } = callee;
         if let Some(ty) = own_written {
             self.after.written.push((span, def, super::Written::Own(ty)));
@@ -159,6 +166,7 @@ impl Checker<'_> {
         let own = self.fresh_args(def);
         let mut all: Vec<Arg> = self.db.types.list(outer).to_vec();
         let start = all.len();
+        let mut is_right = true;
         all.extend_from_slice(self.db.types.list(own));
         let explicit: Vec<usize> = (0..generics.params.len())
             .filter(|&index| generics.params[index].position.is_none())
@@ -183,7 +191,7 @@ impl Checker<'_> {
             }
             for (&index, &expr) in explicit.iter().zip(written) {
                 let so_far = self.db.types.list_of(&all);
-                self.comptime_arg(FnRef { def, args: so_far }, index, expr, &mut all[start + index]);
+                is_right &= self.comptime_arg(FnRef { def, args: so_far }, index, expr, &mut all[start + index]);
                 let given = match generics.params[index].kind {
                     ParamKind::Type(_) => Arg::Ty(self.lower(|lower| lower.ty(expr))),
                     ParamKind::Origin { .. } if let ExprKind::Origin(origin) = self.parsed.ast[expr].kind => {
@@ -203,21 +211,23 @@ impl Checker<'_> {
             match args.get(position as usize) {
                 Some(&Given::Written(expr)) => {
                     let so_far = self.db.types.list_of(&all);
-                    self.comptime_arg(FnRef { def, args: so_far }, index, expr, &mut all[start + index]);
+                    is_right &= self.comptime_arg(FnRef { def, args: so_far }, index, expr, &mut all[start + index]);
                 }
                 Some(&Given::Ready(node)) => {
                     self.error(self.body[node].span, BodyErrorKind::SpreadComptime);
+                    is_right = false;
                 }
                 None => {}
             }
         }
-        FnRef { def, args: self.db.types.list_of(&all) }
+        is_right.then(|| FnRef { def, args: self.db.types.list_of(&all) })
     }
 
     /// Makes the unknown argument `slot`, for the `index`th parameter of the
-    /// function itself, what `expr` writes.
-    fn comptime_arg(&mut self, so_far: FnRef, index: usize, expr: ExprId, slot: &mut Arg) {
-        let Some(param) = self.db.generics(so_far.def).params.get(index).copied() else { return };
+    /// function itself, what `expr` writes. `false` when that has an error.
+    fn comptime_arg(&mut self, so_far: FnRef, index: usize, expr: ExprId, slot: &mut Arg) -> bool {
+        // Too many of them were reported.
+        let Some(param) = self.db.generics(so_far.def).params.get(index).copied() else { return true };
         let given = match param.kind {
             ParamKind::Type(_) => {
                 let ty = self.lower(|lower| lower.ty(expr));
@@ -227,18 +237,21 @@ impl Checker<'_> {
                 let subst = self.db.member_subst(so_far.def, so_far.args);
                 let ty = self.put(&subst, ty);
                 if self.is_error(ty) {
-                    return;
+                    return false;
                 }
+                let depends = self.depends.len();
                 match self.value_arg(expr, ty) {
                     Some(value) => Arg::Value(value),
-                    None => return,
+                    // One that depends on parameters is found in each instance.
+                    None => return self.depends.len() > depends,
                 }
             }
-            ParamKind::Origin { .. } => return,
+            ParamKind::Origin { .. } => return true,
         };
         let (own, given) = (self.db.types.list_of(&[*slot]), self.db.types.list_of(&[given]));
         self.unify_args(own, given);
         *slot = self.db.types.at(given, 0);
+        true
     }
 
     /// The value `expr` for a parameter of the type `ty` that is known at compile time.
@@ -362,7 +375,18 @@ impl Checker<'_> {
             return self.fail(span, BodyErrorKind::DropCall);
         }
         let depends = self.depends.len();
-        let of = self.instantiate(callee, args.inferred, &given, span);
+        let Some(of) = self.instantiate(callee, args.inferred, &given, span) else {
+            let generics = self.db.generics(def);
+            let known: Vec<u32> = generics.params.iter().filter_map(|param| param.position).collect();
+            let others = given.iter().enumerate().filter_map(|(index, given)| match *given {
+                Given::Written(expr) if !known.contains(&(index as u32)) => Some(expr),
+                _ => None,
+            });
+            let others: Vec<ExprId> = others.collect();
+            let reported = self.failed_already(span);
+            let ty = self.db.types.error(reported);
+            return self.failed_call(&others, ty, span);
+        };
         if self.depends.len() > depends {
             // The whole call is checked in each instance. What it gives is known here only
             // where the function says so for all arguments.
@@ -564,7 +588,9 @@ impl Checker<'_> {
         if signature.variadic {
             return self.fail(span, BodyErrorKind::VariadicValue);
         }
-        let of = self.instantiate(callee, inferred, &[], span);
+        let Some(of) = self.instantiate(callee, inferred, &[], span) else {
+            return self.failed_here(span);
+        };
         let subst = self.db.member_subst(def, of.args);
         self.require_all(callee, of, &subst, span);
         let ty = self.intern(TyKind::FnDef { def, args: of.args });

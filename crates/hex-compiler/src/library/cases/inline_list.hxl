@@ -1,0 +1,61 @@
+// A list of at most `N` elements, whose count is the smallest integer that holds `N`.
+
+use core::num::cast;
+
+fn Fits(comptime max: usize): type(Int, Default) {
+    mut bits := 1;
+    while bits < 64 and (max >> bits) > 0 { bits += 1; }
+    @int(false, bits)
+}
+
+struct InlineVec(T: type(Copy), N: usize) {
+    items: [T; N],
+    count: Fits(N),
+}
+
+impl <T: type(Copy, Default), N: usize> Default for InlineVec(T, N) {
+    fn default(): Self {
+        Self {
+            items: [.{...} ** N],
+            count: Fits(N)::default(),
+        }
+    }
+}
+
+impl <T: type(Copy, Debug), N: usize> Debug for InlineVec(T, N) {
+    fn debug(x: &Self, out: &mut Formatter): void!WriteError {
+        len: usize = cast(x.count);
+        out.debug(&x.items[..len], .{...})
+    }
+}
+
+impl<T: type(Copy), N: usize> InlineVec(T, N) {
+    fn push(s: &mut Self, x: T): bool {
+        at: usize = cast(s.count);
+        if at == N { return false; }
+        s.items[at] = x;
+        s.count = cast(at + 1);
+        true
+    }
+}
+
+/// The text that `x` is written as is `text`.
+fn shows(x: &InlineVec(u8, 3), text: &str): bool {
+    mut room := Text { bytes: [0 ** 64], len: 0 };
+    _ := write(&mut room, @fmt("{*x:?}"));
+    room.bytes[..room.len] == text.as_bytes()[..]
+}
+struct Text { bytes: [u8; 64], len: usize }
+impl Write for Text {
+    fn write_str(t: &mut Self, s: &str): void!WriteError {
+        for b in s.as_bytes().iter() { t.bytes[t.len] = *b; t.len += 1; }
+    }
+}
+
+pub fn main(): i32 {
+    mut vec: InlineVec(u8, 3) = .{...};
+    if not (vec.push(42) and vec.push(69) and vec.push(67)) or vec.push(1) { return 1; }
+    if not shows(&vec, "[42, 69, 67]") { return 2; }
+    if @sizeof(InlineVec(u8, 3)) != 4 { return 3; }
+    0
+}

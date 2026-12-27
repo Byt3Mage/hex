@@ -38,7 +38,7 @@ use crate::{
     blocks::{Blocks, BlocksOf},
     bodies::{self, tree::Body},
     diagnostics::{Diagnostic, DiagnosticKind, Reported, Severity},
-    eval::Eval,
+    eval::{DataId, Eval},
     hooks, last,
     made::AllMade,
     mir::{self, Lowered, borrows::Needs, instance::Instances, reach::Reached},
@@ -106,6 +106,8 @@ pub struct Db {
     pub(crate) builtins: HashMap<Symbol, DefId>,
 
     asts: IdMap<FileId, Rc<ParsedFile>>,
+    /// The files that `@embed_file` reads. `None` for one that cannot be read.
+    embedded: HashMap<PathBuf, Option<DataId>>,
     items: IdMap<PackageId, Rc<PackageItems>>,
     resolutions: IdMap<DefId, Rc<Resolution>>,
 
@@ -291,6 +293,7 @@ impl Db {
             module_scopes: IdMap::new(),
             builtins: HashMap::default(),
             asts: IdMap::new(),
+            embedded: HashMap::default(),
             items: IdMap::new(),
             resolutions: IdMap::new(),
             types: Types::default(),
@@ -420,6 +423,19 @@ impl Db {
         self.sources
             .load(&self.given, path)
             .or_else(|| self.sources.load(self.fs.as_ref(), path))
+    }
+
+    /// The bytes of the file at `path`, relative to the source file `from`, as the data of
+    /// a `&'static [u8]` of the type `ty`. It is read once.
+    pub(crate) fn embedded(&mut self, from: FileId, path: &str, ty: TyId) -> Option<DataId> {
+        let path = self.sources.get(from).path.with_file_name("").join(path);
+        if let Some(&known) = self.embedded.get(&path) {
+            return known;
+        }
+        let bytes = self.given.bytes(&path).or_else(|| self.fs.bytes(&path));
+        let data = bytes.map(|bytes| self.slice_data(&bytes, ty));
+        self.embedded.insert(path, data);
+        data
     }
 
     /// The files and directories directly in `dir`, sorted by name.
@@ -747,44 +763,31 @@ impl Db {
 
     /// Every error and warning in the files of `package`, stage by stage.
     pub fn diagnostics(&mut self, package: PackageId) -> Vec<Diagnostic> {
-        self.found_in(package, true)
+        self.found_in(&[package], true)
+    }
+
+    /// Those of each of `packages`, which are all that a program has.
+    pub fn all_diagnostics(&mut self, packages: &[PackageId]) -> Vec<Diagnostic> {
+        self.found_in(packages, true)
     }
 
     /// Those that need no look inside a body to find.
     pub fn declaration_diagnostics(&mut self, package: PackageId) -> Vec<Diagnostic> {
-        self.found_in(package, false)
+        self.found_in(&[package], false)
     }
 
-    fn found_in(&mut self, package: PackageId, with_bodies: bool) -> Vec<Diagnostic> {
-        let items = self.package_items(package);
+    fn found_in(&mut self, packages: &[PackageId], with_bodies: bool) -> Vec<Diagnostic> {
         let before = self.late.len();
         let mut all = Vec::new();
-        for &file in &items.files {
-            all.extend_from_slice(&self.file_ast(file).diagnostics);
+        let mut files: HashSet<FileId> = HashSet::default();
+        for &package in packages {
+            let items = self.package_items(package);
+            files.extend(&items.files);
+            self.found_in_items(package, &items, with_bodies, &mut all);
         }
-        all.extend_from_slice(&items.diagnostics);
-        for &def in &items.defs {
-            all.extend_from_slice(&self.resolution(def).diagnostics);
-        }
-        for &def in &items.defs {
-            all.extend(check::check(self, def));
-        }
-        all.extend(hooks::check(self, package));
-        for &def in items.defs.iter().filter(|_| with_bodies) {
-            all.extend_from_slice(&self.body(def).diagnostics);
-            all.extend_from_slice(&self.mir(def).diagnostics);
-            all.extend_from_slice(&self.blocks(def).diagnostics);
-            if self.has_attributes(def) {
-                all.extend_from_slice(&self.attributes(def).diagnostics);
-            }
-            self.compute_all(def);
-        }
-        if with_bodies {
-            self.reach(&items.defs);
-        }
-        // What this package uses may show an error in the files of another.
+        // What these packages use may show an error in the files of another.
         let late = self.late.iter().enumerate();
-        let late = late.filter(|(index, error)| (*index >= before) || items.files.contains(&error.file));
+        let late = late.filter(|(index, error)| (*index >= before) || files.contains(&error.file));
         all.extend(late.map(|(_, error)| error.clone()));
         let is_right = !all.iter().any(|error| error.severity() == Severity::Error);
         if cfg!(debug_assertions) && is_right {
@@ -794,9 +797,10 @@ impl Db {
         if is_right && let Some(code) = self.reached.without_code() {
             let what = self.show_code(code);
             let place = self.def_of(code).map(|def| (self.def(def).file, self.def_span(def)));
-            let (file, span) = place
-                .or_else(|| self.used(code))
-                .unwrap_or((items.files[0], Span::default()));
+            let (file, span) = place.or_else(|| self.used(code)).unwrap_or_else(|| {
+                let Place(file, span) = self.place_of(None);
+                (file, span)
+            });
             all.push(Diagnostic::mir(file, span, crate::mir::MirErrorKind::NoCode { what }));
         }
         // Two parts of a declaration may both lower one type in it.
@@ -815,5 +819,39 @@ impl Db {
             .collect();
         all.retain(|error| !is_nowhere(error) || !placed.contains(&error.kind.to_string()));
         all
+    }
+
+    /// Adds what is found in the declarations `items` of `package` to `all`.
+    fn found_in_items(
+        &mut self,
+        package: PackageId,
+        items: &PackageItems,
+        with_bodies: bool,
+        all: &mut Vec<Diagnostic>,
+    ) {
+        for &file in &items.files {
+            all.extend_from_slice(&self.file_ast(file).diagnostics);
+        }
+        all.extend_from_slice(&items.diagnostics);
+        for &def in &items.defs {
+            all.extend_from_slice(&self.resolution(def).diagnostics);
+        }
+        for &def in &items.defs {
+            all.extend(check::check(self, def));
+        }
+        all.extend(hooks::check(self, package));
+        if !with_bodies {
+            return;
+        }
+        for &def in &items.defs {
+            all.extend_from_slice(&self.body(def).diagnostics);
+            all.extend_from_slice(&self.mir(def).diagnostics);
+            all.extend_from_slice(&self.blocks(def).diagnostics);
+            if self.has_attributes(def) {
+                all.extend_from_slice(&self.attributes(def).diagnostics);
+            }
+            self.compute_all(def);
+        }
+        self.reach(&items.defs);
     }
 }

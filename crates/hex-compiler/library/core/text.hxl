@@ -1,5 +1,7 @@
 // Text: `str`, which is always valid UTF-8, and `char`, a Unicode scalar value.
 
+use package::c::CStr;
+
 impl str {
     /// The length in bytes.
     #[intrinsic(len)] pub fn len(s: &str): usize;
@@ -119,3 +121,23 @@ fn is_utf8(b: &[u8]): bool {
 
 /// Whether `byte` continues a character.
 fn goes_on(byte: u8): bool { (byte & 0xC0) == 0x80 }
+
+/// `s` as a C string, with a zero byte after it. A zero byte in `s` is a compile error.
+pub fn c_str(comptime s: &str): &'static CStr {
+    bytes: &'static [u8] = with_zero(s, s.len() + 1);
+    // SAFETY: the last byte is zero, no other is, and nothing changes them.
+    unsafe { &*(bytes.as_ptr() as *CStr) }
+}
+
+/// The bytes of `s` and a zero byte, which are `n` in all
+fn with_zero(comptime s: &str, comptime n: usize): &'static [u8; n] {
+    &comptime {
+        mut bytes := [0u8 ** n];
+        from := s.as_bytes();
+        for i in 0..from.len() {
+            if from[i] == 0 { @panic("a C string ends at its first zero byte, and this text has one in it"); }
+            bytes[i] = from[i];
+        }
+        bytes
+    }
+}

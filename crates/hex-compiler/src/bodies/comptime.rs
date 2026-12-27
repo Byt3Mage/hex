@@ -525,12 +525,7 @@ impl Checker<'_> {
     /// `@error(message)` (spec 7.7.24).
     pub fn error_call(&mut self, message: ExprId, span: Span) -> Node {
         let at = self.span(message);
-        let text = self.value(at, |inner| {
-            let ty = inner.intern(TyKind::Str);
-            let ty = inner.reference(false, ty);
-            inner.expr(message, Want::To(ty))
-        });
-        let Some(text) = text else { return self.failed_here(span) };
+        let Some(text) = self.known_text(message) else { return self.failed_here(span) };
         if self.is_open(text) {
             return self.fail(at, BodyErrorKind::ErrorDepends);
         }
@@ -542,6 +537,38 @@ impl Checker<'_> {
                 self.node(Kind::Error, never, span)
             }
             None => self.failed_here(span),
+        }
+    }
+
+    /// The text `expr`, which is known at compile time. `None` when it has an error.
+    fn known_text(&mut self, expr: ExprId) -> Option<FnRef> {
+        self.value(self.span(expr), |inner| {
+            let ty = inner.intern(TyKind::Str);
+            let ty = inner.reference(false, ty);
+            inner.expr(expr, Want::To(ty))
+        })
+    }
+
+    /// `@embed_file(path)`: the bytes of a file, whose path is relative to the one that the
+    /// call is in (spec 7.7.33).
+    pub fn embed_file(&mut self, expr: ExprId, path: ExprId, span: Span) -> Node {
+        let byte = self.intern(TyKind::Int { signed: false, bits: 8 });
+        let bytes = self.intern(TyKind::Slice(byte));
+        let ty = self.reference(false, bytes);
+        let Some(text) = self.known_text(path) else { return self.failed_here(span) };
+        if self.is_open(text) {
+            let on = self.db.settled(text).1;
+            return self.vary(expr, Deciding::Again, on, Some(ty), span);
+        }
+        let Some(text) = self.computed(text) else { return self.failed_here(span) };
+        let text = self.db.text_at(text.into());
+        let own = self.db.types.erase(ty);
+        match self.db.embedded(self.file, &text, own) {
+            Some(data) => {
+                let of = self.db.constant_of(data);
+                self.node(Kind::Const(of), ty, span)
+            }
+            None => self.fail(self.span(path), BodyErrorKind::NoFile { path: text }),
         }
     }
 }

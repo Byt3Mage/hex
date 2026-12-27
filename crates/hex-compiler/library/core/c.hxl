@@ -24,6 +24,9 @@ impl CStr {
     }
 }
 
+// `str` is a type in every other module, so what it names is written in one of those.
+pub use package::text::c_str as str;
+
 /// Signed or not as the platform has it.
 pub const char: type = comptime match target::OS {
     .windows! | .macos! => i8,

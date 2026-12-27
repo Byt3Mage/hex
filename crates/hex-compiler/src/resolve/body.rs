@@ -13,7 +13,7 @@ use super::{
     Builtin, Def, DefId, DefKind, Local, LocalId, OriginRes, PackageItems, PatRes, PathRoot, Res, Resolution,
     ResolveErrorKind, ScopeId, asm_bindings, error, for_each_asm_operand,
 };
-use crate::db::Db;
+use crate::{db::Db, diagnostics::DiagnosticKind};
 
 pub(crate) fn resolution(db: &mut Db, def: DefId) -> Resolution {
     let data = *db.def(def);
@@ -36,7 +36,60 @@ pub(crate) fn resolution(db: &mut Db, def: DefId) -> Resolution {
         out: Resolution::default(),
     };
     resolver.item(item);
-    resolver.out
+    let mut out = resolver.out;
+    for error in &mut out.diagnostics {
+        let DiagnosticKind::Resolve(kind) = &mut error.kind else { continue };
+        let name = match &*kind {
+            ResolveErrorKind::UnresolvedName { name } => name.clone(),
+            ResolveErrorKind::SelfOutsideType => "Self".to_string(),
+            _ => continue,
+        };
+        if is_from_around(db, data, &name) {
+            *kind = ResolveErrorKind::FromFunctionAround { name };
+        }
+    }
+    out
+}
+
+/// Whether a function around the item `data` has something named `name`, which the item
+/// does not see (spec 4.4.4).
+fn is_from_around(db: &mut Db, data: Def, name: &str) -> bool {
+    let mut around = data.parent;
+    let mut is_in_function = false;
+    while let Some(def) = around {
+        let own = *db.def(def);
+        around = own.parent;
+        let Some(item) = own.item else { continue };
+        let parsed = db.file_ast(own.file);
+        let ast = &parsed.ast;
+        let mut names: Vec<Ident> = Vec::new();
+        match &ast[item].kind {
+            ItemKind::Fn(decl) => {
+                is_in_function = true;
+                names.extend(ast.list(decl.generics).iter().map(|param| param.name));
+                let known = decl
+                    .comptime_params(ast)
+                    .filter_map(|(_, param)| match ast[param.pat].kind {
+                        PatKind::Bind { name, .. } => Some(name),
+                        _ => None,
+                    });
+                names.extend(known);
+                names.extend(db.resolution(def).locals.iter().map(|local| local.name));
+            }
+            ItemKind::Impl(decl) if is_in_function => {
+                names.extend(ast.list(decl.generics).iter().map(|param| param.name));
+            }
+            ItemKind::Trait(decl) if is_in_function => {
+                names.extend(ast.list(decl.params).iter().map(|param| param.name));
+            }
+            _ => {}
+        }
+        let has_self = is_in_function && matches!(ast[item].kind, ItemKind::Impl(_) | ItemKind::Trait(_));
+        if (has_self && (name == "Self")) || names.iter().any(|own| db.text(own.name) == name) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The names one construct puts in scope.

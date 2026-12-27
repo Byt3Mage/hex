@@ -28,6 +28,8 @@ pub enum BodyErrorKind {
     NeedsFailed { what: String },
     #[error("`core` has no `{name}`, which this needs")]
     MissingCore { name: String },
+    #[error("cannot read the file `{path}`, whose path is relative to this source file")]
+    NoFile { path: String },
     #[error("`{ty}` has no fixed size, so it cannot be a value; borrow it")]
     UnsizedValue { ty: String },
     #[error("a value of `{part}` is held here, and it may have no fixed size; ask for one with `type(Sized)`")]

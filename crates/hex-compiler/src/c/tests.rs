@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use super::{FLAGS, Fault, write};
+use super::{FLAGS, Fault, Written, write};
 use crate::{bodies::tests::file, library};
 
 /// What a program did: what it wrote to its output and its error stream, and its
@@ -17,7 +17,7 @@ pub(crate) struct Ran {
     pub status: Option<i32>,
 }
 
-fn written(text: &str) -> Result<String, Vec<Fault>> {
+fn written(text: &str) -> Result<Written, Vec<Fault>> {
     let mut p = file(text);
     let app = p.app;
     let std = p.db.add_given("std", library::STD).expect("a new name");
@@ -36,7 +36,7 @@ fn written(text: &str) -> Result<String, Vec<Fault>> {
 /// Builds and runs the program. `None` when there is no C compiler.
 pub(crate) fn run(text: &str, more: &str) -> Option<Ran> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
-    let text = written(text).unwrap_or_else(|faults| panic!("{faults:#?}"));
+    let Written { text, .. } = written(text).unwrap_or_else(|faults| panic!("{faults:#?}"));
     let number = COUNT.fetch_add(1, Ordering::Relaxed);
     let base = std::env::temp_dir().join(format!("hex_c_{}_{number}", std::process::id()));
     let source = base.with_extension("c");
@@ -344,12 +344,54 @@ fn where_the_code_is_placed() {
         #[unsafe(link_section(\"own_data\"))] static TWO: i32 = 2;
         pub fn main(): i32 { if (one() + TWO) == 3 { 0 } else { 1 } }
     ";
-    let text = written(placed).expect("it can be written");
+    let Written { text, .. } = written(placed).expect("it can be written");
     assert!(text.contains("section(\"own_code\")") && text.contains("section(\"own_data\")"));
     is_right(placed);
     // What the back end does not do is said, and not left out.
     let faults = written("#[target_feature(avx2)] fn f() {} pub fn main() { f(); }").expect_err("it is not done");
     assert_eq!(faults[0].what, "`#[target_feature]`");
+}
+
+// rule: 10.22.13
+#[test]
+fn libraries_are_linked_when_they_are_used() {
+    let links = |main: &str| {
+        let text = format!(
+            "#[link(\"one\")] extern \"C\" {{ fn first(); static second: i32; }}
+             #[link(\"two\")] extern \"C\" {{ fn third(); }}
+             fn through() {{ unsafe {{ third(); }} }}
+             pub fn main() {{ {main} }}"
+        );
+        let links = written(&text).expect("it can be written").links;
+        links.into_iter().collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(links(""), "");
+    assert_eq!(links("unsafe { first(); }"), "one");
+    assert_eq!(links("x := unsafe { second };"), "one");
+    assert_eq!(links("through();"), "two");
+    assert_eq!(links("f: extern \"C\" fn() = first; through();"), "one two");
+}
+
+// rule: 7.7.29, 7.7.33, 10.21.9
+#[test]
+fn addresses_and_the_bytes_of_files() {
+    is_right(
+        "
+        fn at(a: usize): ?*u32 { @ptr_from_addr(a) }
+        static ALL: &'static [u8] = @embed_file(\"app.hxl\");
+        const LEN: usize = comptime @embed_file(\"app.hxl\").len();
+        pub fn main(): i32 {
+            mut x: u32 = 7;
+            a := @raw_mut(x) as usize;
+            p: *u32 = match at(a) { p! => p, .none => return 1 };
+            unsafe { *(p as *mut u32) = 9; }
+            if x != 9 { return 2; }
+            if _! := at(a -% a) { return 3; }
+            if (ALL.len() != LEN) or (ALL[0] != 10) or (ALL[9] != 'f' as u8) { return 4; }
+            0
+        }
+        ",
+    );
 }
 
 // rule: 7.2.5, 7.5.3

@@ -330,6 +330,8 @@ pub enum ResolveErrorKind {
     // Paths.
     #[error("cannot find `{name}` in this scope")]
     UnresolvedName { name: String },
+    #[error("`{name}` is from the function around this item, and an item in a function sees only other items")]
+    FromFunctionAround { name: String },
     #[error("there is no builtin `@{name}`")]
     UnresolvedBuiltin { name: String },
     #[error("cannot find `{name}` in module `{module}`")]

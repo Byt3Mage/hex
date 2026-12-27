@@ -175,9 +175,11 @@ impl<'a> Lower<'a> {
         if self.names.is_none() && !self.leaves_code {
             return bodies::computed(self.db, self.def, expr, ty).map_err(|found| {
                 self.notes.diagnostics.extend(found);
-                // One of a name in it, or that its code met while it ran, is kept elsewhere.
+                // One of the syntax or of a name in it, or that its code met while it ran,
+                // is kept elsewhere.
                 let own = Reported::earlier(&self.notes.diagnostics);
                 let own = own.or_else(|| Reported::earlier(&self.res.diagnostics));
+                let own = own.or_else(|| Reported::earlier(&self.parsed.diagnostics));
                 own.or_else(|| self.db.late_reported())
                     .expect("what has no value has an error")
             });
@@ -284,7 +286,7 @@ impl<'a> Lower<'a> {
         let mut base = base;
         if let ExprKind::Paren(inner) = parsed.ast[base].kind
             && let ExprKind::Cast { expr, ty } = parsed.ast[inner].kind
-            && self.is_type_expr(expr)
+            && self.is_path_type(expr)
         {
             base = expr;
             from = self.trait_ref(ty);
@@ -292,7 +294,7 @@ impl<'a> Lower<'a> {
                 return Err(self.earlier(base));
             }
         }
-        if !self.is_type_expr(base) {
+        if !self.is_path_type(base) {
             return Ok(None);
         }
         let of = self.ty(base);
@@ -1155,9 +1157,16 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Whether `expr` before a `::` is a type: one that is written out, or a call of a
+    /// function that gives one (spec 5.5.1).
+    pub fn is_path_type(&mut self, expr: ExprId) -> bool {
+        self.is_type_expr(expr) || self.calls_type(expr)
+    }
+
     /// Whether `expr` is a call of a function that gives types.
     pub fn calls_type(&mut self, expr: ExprId) -> bool {
         let callee = match self.parsed.ast[expr].kind {
+            ExprKind::Paren(inner) => return self.calls_type(inner),
             ExprKind::Call { callee, .. } => callee,
             ExprKind::Builtin { .. } => expr,
             _ => return false,
@@ -1431,7 +1440,7 @@ impl<'a> Lower<'a> {
         {
             base = expr;
         }
-        if !self.is_type_expr(base) {
+        if !self.is_path_type(base) {
             return false;
         }
         let notes = self.notes.clone();
@@ -1929,7 +1938,7 @@ impl<'a> Lower<'a> {
                 let ExprKind::Path { base, name } = parsed.ast[expr].kind else {
                     return Err(self.earlier(expr));
                 };
-                if self.is_type_expr(base) {
+                if self.is_path_type(base) {
                     let ty = self.ty(base);
                     if let Some(reported) = self.db.types.error_in(ty) {
                         return Err(reported);

@@ -470,7 +470,7 @@ fn blocks_and_shadowing() {
     let mut p = file("fn g() {}\nfn f(x: u8) { g(); x; x := x; x; { fn g() { x; } g(); y := 1; } y; g := 1; g; }");
     p.check(&[
         "app.hxl: cannot find `y` in this scope (y)",
-        "app.hxl: cannot find `x` in this scope (x)",
+        "app.hxl: `x` is from the function around this item, and an item in a function sees only other items (x)",
     ]);
     assert_eq!(
         p.names("app::f")[1..],
@@ -485,6 +485,39 @@ fn blocks_and_shadowing() {
     );
 }
 
+// rule: 4.4.4
+#[test]
+fn what_an_item_in_a_function_does_not_see() {
+    let mut p = file(
+        "fn f<N: usize>(comptime k: usize, a: i32) {\n\
+             z := 1; const A: usize = N + k; fn g() { a; fn h() { z; } }\n\
+             struct S { x: [u8; N] }\n\
+             nope;\n\
+         }\n\
+         fn other() { a; z; const B: usize = N; }\n\
+         fn outside(x: Self) {}",
+    );
+    let around = |name: &str| {
+        format!(
+            "app.hxl: `{name}` is from the function around this item, and an item in a function sees only other items ({name})"
+        )
+    };
+    let nowhere = |name: &str| format!("app.hxl: cannot find `{name}` in this scope ({name})");
+    let found = [
+        nowhere("nope"),
+        around("N"),
+        around("k"),
+        around("a"),
+        around("z"),
+        around("N"),
+        nowhere("a"),
+        nowhere("z"),
+        nowhere("N"),
+        "app.hxl: `Self` is only available inside a type, trait, or impl (Self)".to_string(),
+    ];
+    p.check(&found.each_ref().map(String::as_str));
+}
+
 // rule: 4.4.4, 4.4.9
 #[test]
 fn parameters() {
@@ -495,8 +528,8 @@ fn parameters() {
          trait Tr(R: type) { fn t(a: Self): R; }",
     );
     p.check(&[
-        "app.hxl: cannot find `T` in this scope (T)",
-        "app.hxl: `Self` is only available inside a type, trait, or impl (Self)",
+        "app.hxl: `T` is from the function around this item, and an item in a function sees only other items (T)",
+        "app.hxl: `Self` is from the function around this item, and an item in a function sees only other items (Self)",
     ]);
     assert_eq!(
         p.names("app::f")[1..],

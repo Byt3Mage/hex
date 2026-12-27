@@ -8,7 +8,7 @@
 use hex_syntax::span::Span;
 
 use super::{
-    Base, DataId, Pointer, Run,
+    Base, Block, Data, DataId, Pointer, Run,
     info::{Form, Info},
     memory::WORD,
     ops::Float,
@@ -45,7 +45,20 @@ impl Db {
         Some(data)
     }
 
-    /// A constant that holds `data`, which `same_data` gave.
+    /// The data of a reference to `bytes`, which is of the type `ty`.
+    pub(crate) fn slice_data(&mut self, bytes: &[u8], ty: TyId) -> DataId {
+        let mut block = Block::new(bytes.len(), 1);
+        block.write(0, bytes);
+        let behind = self.new_data(Some(Data { block, changes: false }));
+        let mut block = Block::new(2 * WORD, WORD as u64);
+        block.write_pointer(0, Pointer::to(Base::Data(behind)));
+        block.write_number(WORD, WORD, bytes.len() as u64);
+        let data = self.new_data(Some(Data { block, changes: false }));
+        self.eval.arguments.insert(data, ty);
+        data
+    }
+
+    /// A constant that holds `data`, which `same_data` or `slice_data` gave.
     pub(crate) fn constant_of(&mut self, data: DataId) -> FnRef {
         if let Some(&known) = self.made.holding.get(&data) {
             return known;

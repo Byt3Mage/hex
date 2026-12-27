@@ -13,13 +13,7 @@ use crate::{Failure, load::Loaded};
 /// Checks every package of the program. The warnings and the notes are given, and
 /// where there is an error, all of it is the failure.
 pub fn checked(loaded: &mut Loaded) -> Result<String, Failure> {
-    let mut found = Vec::new();
-    for &package in &loaded.all {
-        // One in the files of a package may be found by another that uses it.
-        let mut own = loaded.db.diagnostics(package);
-        own.retain(|own| !found.contains(own));
-        found.append(&mut own);
-    }
+    let found = loaded.db.all_diagnostics(&loaded.all);
     let errors = found.iter().filter(|own| own.severity() == Severity::Error).count();
     let mut out = shown(&loaded.db, &found);
     if errors == 0 {

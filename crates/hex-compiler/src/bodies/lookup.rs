@@ -450,7 +450,7 @@ impl Checker<'_> {
             // What it does not have, or does not show, is reported.
             return Item::Value(self.failed_earlier(whole));
         }
-        if !self.lower(|lower| lower.is_type_expr(base)) {
+        if !self.lower(|lower| lower.is_path_type(base)) {
             // What parsing or name resolution did not find is reported.
             let failed = match self.res.names.contains_key(&base) || self.res.diagnostics.is_empty() {
                 true => self.not_a_value(base),
@@ -589,7 +589,7 @@ impl Checker<'_> {
     /// `State::idle` does.
     pub fn variant_path(&mut self, expr: ExprId) -> Option<(TyId, Ident)> {
         let ExprKind::Path { base, name } = self.parsed.ast[expr].kind else { return None };
-        if self.res.names.contains_key(&expr) || !self.lower(|lower| lower.is_type_expr(base)) {
+        if self.res.names.contains_key(&expr) || !self.lower(|lower| lower.is_path_type(base)) {
             return None;
         }
         // What the path is a mistake in is reported where it is read as one.

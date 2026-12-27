@@ -3877,7 +3877,7 @@ fn comptime_blocks_on_their_own() {
             ("comptime { return; }", &["`return` outside of a function (return)"]),
             (
                 "fn f(n: usize) { struct A { a: u8, comptime { if n == 1 {} } } }",
-                &["cannot find `n` in this scope (n)"],
+                &["`n` is from the function around this item, and an item in a function sees only other items (n)"],
             ),
         ],
     );
@@ -4937,6 +4937,137 @@ fn descriptions_given_to_core_fields() {
             ),
         ],
     );
+}
+
+// rule: 5.5.1, 6.1.2, 6.1.4
+#[test]
+fn items_of_a_type_that_a_call_gives() {
+    let with = "
+        fn Fits(comptime n: usize): type(Int, Default) { @int(false, n as u32) }
+        fn Pick(T: type): type { union { a: T, b } }
+        trait Has { const O: type; }
+        impl Has for u4 { const O: type = i32; }
+    ";
+    each(
+        with,
+        &[
+            ("fn f<N: usize>(): Fits(N) { Fits(N)::default() }", &[]),
+            ("fn f<N: usize>(): Fits(N) { (Fits(N) as Default)::default() }", &[]),
+            (
+                "fn f(comptime n: usize): Fits(n) { Fits(n)::default() } fn g(): u4 { f(4) }",
+                &[],
+            ),
+            (
+                "const M: u5 = Fits(5)::MAX; fn f(): u5 { (Fits(5))::MIN + @int(false, 5)::default() }",
+                &[],
+            ),
+            ("fn f(x: [u8; Fits(2)::MAX as usize]): [u8; 3] { x }", &[]),
+            ("fn f(x: Fits(4)::O): i32 { x }", &[]),
+            ("fn f(): Pick(i32) { Pick(i32)::b }", &[]),
+            (
+                "fn f() { Fits(5)::nope; }",
+                &["`u5` has no associated item `nope` (Fits(5)::nope)"],
+            ),
+            ("fn g(): i32 { 1 } fn f() { g()::x; }", &["`g()` is not a value (g())"]),
+        ],
+    );
+}
+
+// rule: 5.6.6, 7.6.9
+#[test]
+fn an_argument_with_an_error_is_the_only_error() {
+    let with = "
+        fn Fits(comptime n: usize): type(Int, Default) { @int(false, (n + 1) as u32) }
+        fn f(comptime n: usize, x: i32): i32 { x }
+        fn h<N: usize>(x: i32): i32 { x }
+    ";
+    let nope = "cannot find `nope` in this scope (nope)";
+    each(
+        with,
+        &[
+            (
+                "fn a() { const T: type = comptime Fits(nope); y: u16 = T::default(); }",
+                &[nope],
+            ),
+            ("const T: type = Fits(nope); fn a() { y: u16 = T::default(); }", &[nope]),
+            ("fn a() { y: u16 = Fits(nope)::default(); }", &[nope]),
+            ("fn a() { g: fn(i32): i32 = h<nope>; h<nope>(1); }", &[nope, nope]),
+            // The other arguments are still looked at.
+            (
+                "fn a() { f(nope, { y: bool = 1; 2 }); }",
+                &[nope, "expected `bool`, and this is `<integer>` (1)"],
+            ),
+        ],
+    );
+}
+
+// rule: 7.6.3, 7.7.29, 7.7.33
+#[test]
+fn addresses_and_files() {
+    each(
+        "",
+        &[
+            ("fn f(a: usize): ?*u32 { @ptr_from_addr(a) }", &[]),
+            (
+                "const P: ?*u32 = @ptr_from_addr(16);",
+                &["an address is not known at compile time (@ptr_from_addr(16))"],
+            ),
+            (
+                "fn f(a: usize): ?*[u8] { @ptr_from_addr(a) }",
+                &["`[u8]` does not implement `Sized` (@ptr_from_addr(a))"],
+            ),
+            ("fn f(): &'static [u8] { @embed_file(\"app.hxl\") }", &[]),
+            (
+                "fn f(comptime p: &str): &'static [u8] { @embed_file(p) } fn g() { f(\"app.hxl\"); }",
+                &[],
+            ),
+            (
+                "fn f() { @embed_file(\"nope\"); }",
+                &["cannot read the file `nope`, whose path is relative to this source file (\"nope\")"],
+            ),
+            (
+                "fn f(p: &str) { @embed_file(p); }",
+                &[
+                    "`p` is a run-time value, and this is computed before the program runs; a parameter written `comptime p` is known then (p)",
+                ],
+            ),
+            (
+                "fn f() { @embed_file(3); }",
+                &["expected `&str`, and this is `<integer>` (3)"],
+            ),
+        ],
+    );
+}
+
+/// The one in a module that is a directory is relative to its own file, and a program in
+/// which another package has no error shows only the error there is.
+#[test]
+fn files_of_a_program() {
+    let mut p = files(&[
+        (
+            "app.hxl",
+            "const A: usize = sub::ALL.len(); fn f(x: [u8; A]): [u8; 3] { x }",
+        ),
+        (
+            "app/sub.hxl",
+            "pub const ALL: &'static [u8] = @embed_file(\"sub/data.bin\");",
+        ),
+        ("app/sub/data.bin", "abc"),
+    ]);
+    assert_eq!(p.errors(p.app), [""; 0]);
+
+    // The error behind the length is one of the syntax.
+    let mut p = file("mod sub; const A: usize = sub::ALL.len(); fn f(x: [u8; A]) {}");
+    assert_eq!(p.errors(p.app).len(), 2);
+
+    let mut p = file("fn b(): i32 { y: i32 = true; 1 } pub fn main() { b(); }");
+    let other =
+        p.db.add_given("other", &[("other.hxl", "pub fn f() {}")])
+            .expect("a new name");
+    p.db.add_dependency(p.app, other).expect("no cycle");
+    let found = p.db.all_diagnostics(&[p.app, other]);
+    let shown: Vec<String> = found.iter().map(|error| error.kind.to_string()).collect();
+    assert_eq!(shown, ["expected `i32`, and this is `bool`"]);
 }
 
 // rule: 5.4.5, 5.5.1, 5.5.2, 5.5.3, 7.5.7, 7.6.9, 7.6.10, 7.6.11, 10.15.10
