@@ -336,6 +336,22 @@ fn static_data() {
     );
 }
 
+// rule: 4.6.20, 4.6.22
+#[test]
+fn where_the_code_is_placed() {
+    let placed = "
+        #[unsafe(link_section(\"own_code\"))] fn one(): i32 { 1 }
+        #[unsafe(link_section(\"own_data\"))] static TWO: i32 = 2;
+        pub fn main(): i32 { if (one() + TWO) == 3 { 0 } else { 1 } }
+    ";
+    let text = written(placed).expect("it can be written");
+    assert!(text.contains("section(\"own_code\")") && text.contains("section(\"own_data\")"));
+    is_right(placed);
+    // What the back end does not do is said, and not left out.
+    let faults = written("#[target_feature(avx2)] fn f() {} pub fn main() { f(); }").expect_err("it is not done");
+    assert_eq!(faults[0].what, "`#[target_feature]`");
+}
+
 // rule: 7.2.5, 7.5.3
 #[test]
 fn instances_of_a_body_that_is_decided_for_each_argument() {

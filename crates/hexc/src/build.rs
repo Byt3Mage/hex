@@ -30,6 +30,9 @@ pub fn program(root: &Path, release: bool) -> Result<PathBuf, Failure> {
         .db
         .program(loaded.package)
         .map_err(|errors| Failure::Program(report::shown(&loaded.db, &errors)))?;
+    if program.start.is_none() && !exports(&mut loaded, "main") {
+        return Err(Failure::Library(root.to_path_buf()));
+    }
     let text = c::write(&mut loaded.db, &program).map_err(|faults| {
         let lines: Vec<String> = faults.iter().map(shown).collect();
         Failure::Program(lines.join("\n"))
@@ -97,6 +100,14 @@ fn compile(flags: &[String], source: &Path, built: &Path, links: &[String]) -> R
         }
     }
     Err(Failure::NoCompiler)
+}
+
+/// Whether the root package gives something the symbol `name`, as one that begins without a
+/// library does.
+fn exports(loaded: &mut Loaded, name: &str) -> bool {
+    let items = loaded.db.package_items(loaded.package);
+    let mut names = items.defs.iter().map(|&def| loaded.db.attr_text(def, "export_name"));
+    names.any(|own| own.as_deref() == Some(name))
 }
 
 /// The libraries that the `extern` blocks of the program link, by the names that

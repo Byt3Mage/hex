@@ -47,6 +47,8 @@ pub enum Failure {
     Manifest { path: PathBuf, reason: String },
     #[error("`{}`: {reason}", path.display())]
     File { path: PathBuf, reason: String },
+    #[error("`{}` has no `pub fn main`, so it is a library: `hexc check` checks it, and a program lists it as a dependency", .0.display())]
+    Library(PathBuf),
     /// Errors in the program, as they are shown
     #[error("{0}")]
     Program(String),

@@ -146,6 +146,16 @@ fn a_program_of_two_packages() {
     assert_eq!(reason, "the dependency would make a cycle");
 }
 
+// rule: 4.1.8
+#[test]
+fn a_library_is_checked_and_not_run() {
+    let dir = Dir::new();
+    let root = dir.write("math/math.hxl", "pub fn twice(x: i32): i32 { x * 2 }\n");
+    let mut loaded = load::program(&root).expect("a package");
+    assert_eq!(report::checked(&mut loaded).expect("it has no errors"), "");
+    assert!(matches!(build::program(&root, false), Err(Failure::Library(_))));
+}
+
 #[test]
 fn errors_show_the_source() {
     let dir = Dir::new();

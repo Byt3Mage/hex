@@ -75,6 +75,11 @@ impl Writer<'_> {
         if self.db.has_attr(def, "thread_local") {
             place.push_str(" _Thread_local");
         }
+        let section = self.section(def);
+        if !section.is_empty() {
+            place.push(' ');
+            place.push_str(section.trim_end());
+        }
         self.object(&name, id, changes, &place)?;
         Ok(name)
     }

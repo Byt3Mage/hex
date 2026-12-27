@@ -100,7 +100,7 @@ impl Writer<'_> {
         let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
         let _ = write!(head, " {name}({params})");
         let (place, symbol) = match code {
-            Code::Fn(FnRef { def, .. }) => self.linkage(def),
+            Code::Fn(FnRef { def, .. }) => self.linkage(def)?,
             // A comparison or a sum of two numbers is no more than a call of it.
             Code::Glue(Glue::Method(of)) if self.is_of_number(of) => (format!("static {ALWAYS}"), String::new()),
             _ => ("static ".to_string(), String::new()),
@@ -134,7 +134,7 @@ impl Writer<'_> {
     }
 
     /// What is before and after the declaration of the function `def`.
-    fn linkage(&mut self, def: DefId) -> (String, String) {
+    fn linkage(&mut self, def: DefId) -> Result<(String, String), Failed> {
         let mut place = match self.symbol(def) {
             Some(_) => String::new(),
             None => "static ".to_string(),
@@ -152,10 +152,22 @@ impl Writer<'_> {
         if self.db.has_attr(def, "cold") {
             place.push_str("__attribute__((cold)) ");
         }
+        if self.db.has_attr(def, "target_feature") {
+            return Err(self.failed("`#[target_feature]`".to_string()));
+        }
+        place.push_str(&self.section(def));
         let symbol = self
             .symbol(def)
             .map_or(String::new(), |name| format!(" SYMBOL({})", quoted(name.as_bytes())));
-        (place, symbol)
+        Ok((place, symbol))
+    }
+
+    /// What puts the function or static `def` in the section that its attribute names.
+    pub(super) fn section(&mut self, def: DefId) -> String {
+        match self.db.attr_text(def, "link_section") {
+            Some(name) => format!("__attribute__((section({}))) ", quoted(name.as_bytes())),
+            None => String::new(),
+        }
     }
 
     /// Whether `of` is what an integer type has for a method of a trait.
