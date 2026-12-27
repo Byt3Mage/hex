@@ -1,0 +1,71 @@
+// Literals with no type before them: one that is expected, or the one that their values
+// make.
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+
+struct Text { bytes: [u8; 64], len: usize }
+impl Write for Text {
+    fn write_str(t: &mut Self, s: &str): void!WriteError {
+        for b in s.as_bytes().iter() { t.bytes[t.len] = *b; t.len += 1; }
+    }
+}
+
+// -------------------------------------------------------------------------
+// The type that the values make
+
+fn moved(): struct { x: i32, y: i32 } {
+    mut p := .{ x: 69, y: 67 };
+    p.x += 1;
+    p
+}
+
+/// The numbers stay without a type until something tells it.
+fn small(): struct { x: u8, y: i64 } {
+    mut p := .{ x: 69, y: 67 };
+    p.x += 1;
+    p
+}
+
+fn same<T>(x: T): T { x }
+
+fn made() {
+    need(moved() == .{ x: 70, y: 67 }, "a field that is changed");
+    need((small().x == 70) and (small().y == 67), "numbers of other types");
+    a := 5;
+    p := .{ a, b: same(.{ c: 1.5 }) };
+    need((p.a == 5) and (p.b.c == 1.5), "a literal in one, and a name alone");
+    all := [.{ x: 1 }, .{ x: 2 }];
+    need(all[1].x == 2, "an array of them");
+    mut t := Text { bytes: [0 ** 64], len: 0 };
+    _ := write(&mut t, @fmt("{.{ 1, true }:?} {p:?}"));
+    need(t.bytes[..t.len] == ".{ 1, true } .{ a: 5, b: .{ c: 1.5 } }".as_bytes()[..], "how they are shown");
+}
+
+// -------------------------------------------------------------------------
+// Arguments with names
+
+fn area(.{ width, height }: struct { width: i32, height: i32 }): i32 { (width * 10) + height }
+
+struct Window { width: i32, height: i32, is_full: bool }
+impl Default for Window {
+    fn default(): Self { .{ width: 4, height: 3, is_full: false } }
+}
+fn open(w: Window): i32 { if w.is_full { 0 } else { (w.width * 10) + w.height } }
+
+fn between<T: type(Ord, Copy)>(x: T, o: struct { least: T, most: T }): T {
+    if x < o.least { o.least } else if x > o.most { o.most } else { x }
+}
+
+fn named() {
+    need(area(.{ height: 2, width: 1 }) == 12, "in any order");
+    height := 7;
+    need(area(.{ height, width: 1 }) == 17, "a name alone");
+    need((open(.{ width: 9, ... }) == 93) and (open(.{ ... }) == 43), "the rest from the default");
+    need(between(12, .{ least: 0, most: 10 }) == 10, "in a generic function");
+}
+
+pub fn main(): i32 {
+    made();
+    named();
+    0
+}

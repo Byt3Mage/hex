@@ -114,11 +114,40 @@ impl Checker<'_> {
                 if let (TyKind::FnDef { def, args }, TyKind::Fn { .. }) = (self.kind(from), self.kind(to)) {
                     from = closures::declared_pointer(self.db, self.env, def, args);
                 }
-                let (expected, found) = (self.show(to), self.show(from));
-                self.error(span, BodyErrorKind::Mismatch { expected, found });
+                let kind = self
+                    .literal_type(node, to)
+                    .unwrap_or_else(|| BodyErrorKind::Mismatch { expected: self.show(to), found: self.show(from) });
+                self.error(span, kind);
             }
         }
         self.node(Kind::Error, to, span)
+    }
+
+    /// Why `node` is no `to`, when it is a local, or a reference to one, that a literal
+    /// gave its type, and the literal could be one of the struct or union that is wanted.
+    fn literal_type(&mut self, node: Node, to: TyId) -> Option<BodyErrorKind> {
+        let (place, wanted) = match (&self.body[node].kind, self.kind(to)) {
+            (&Kind::Borrow { place, .. }, TyKind::Ref { to, .. }) => (place, to),
+            _ => (node, to),
+        };
+        let wanted = self.success_of(wanted);
+        let Kind::Local(local) = self.body[place].kind else { return None };
+        let local = self.body.locals[local.index()];
+        let TyKind::Record { fields, .. } = self.kind(local.ty) else { return None };
+        if !local.from_literal || !matches!(self.kind(wanted), TyKind::Named { .. }) {
+            return None;
+        }
+        let parts = self.parts(wanted)?;
+        let has = |name: Field| parts.fields.iter().any(|part| part.name == name);
+        if !self.db.types.list(fields).iter().all(|&(name, _)| has(name)) {
+            return None;
+        }
+        Some(BodyErrorKind::LiteralType {
+            name: self.db.text(local.name.name).to_string(),
+            ty: self.show(wanted),
+            expected: self.show(to),
+            found: self.show(self.body[node].ty),
+        })
     }
 
     /// `node` as a value of the type `to`, when it can be one.

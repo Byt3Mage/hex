@@ -425,9 +425,9 @@ fn f() { mut a := [3, 1, 2]; bubble(&mut a); mut l: List(u8) = List::new(); bubb
 //# nested optionals and arrays
 fn f(x: ?&mut i32, y: ??i32) { if p! := x { *p = 1; } match y { .none => {}, .none! => {}, v!! => { z: i32 = v; } } a := [[1, 2], [3, 4]]; b: i64 = a[0][1]; }
 
-//# literals checked later
-fn f() { p := .{ 1, 2.0 }; .{ a, b } := p; q := .{ ...p, "x" }; s: &str = q.2; mut m := .{ x: 1, y: 2 }; take(m); n: ?P = .{ x: 1, y: 2 }; c := .{}; e(c); }
-struct P { x: i64, y: i64 } fn take(p: P) {} struct E {} fn e(e: E) {}
+//# literals with no type expected
+fn f() { p := .{ 1, 2.0 }; .{ a, b } := p; q := .{ ...p, "x" }; s: &str = q.2; mut m := .{ x: 1, y: 2 }; m.x += 1; take(m); n: ?P = .{ x: 1, y: 2 }; c := .{}; e(c); }
+struct P { x: i64, y: i64 } fn take(p: struct { x: i64, y: i64 }) {} fn e(e: struct {}) {}
 
 //# comparisons
 fn f(a: &[i32], b: &[i32]): bool { a == b or a[..2] == b[1..] or [1, 2] < [2, 3] or .{ 1, "a" } == .{ 1, "b" } }
@@ -640,7 +640,7 @@ fn what_closures_capture() {
             ),
             (
                 "fn f(mut n: i32) { call(|| { n += 1; }); }",
-                &["`<closure>` does not implement `Call(struct {  })` (call(|| { n += 1; }))"],
+                &["`<closure>` does not implement `Call(struct {})` (call(|| { n += 1; }))"],
             ),
         ],
     );
@@ -825,7 +825,7 @@ fn literals() {
     );
 }
 
-// rule: 7.2.3, 9.9.1, 9.9.2, 9.9.3, 9.9.4
+// rule: 9.6.10, 9.9.1, 9.9.2, 9.9.3, 9.9.4
 #[test]
 fn struct_literals() {
     each(
@@ -846,14 +846,40 @@ fn struct_literals() {
                 "fn f(): i32 { .{ x: 1 } }",
                 &["`i32` cannot be written as a literal with fields (.{ x: 1 })"],
             ),
-            ("fn f() { p := .{ x: 1, y: 2.0 }; g(p); } fn g(p: P) {}", &[]),
+            ("fn f(): f64 { p := .{ x: 1, y: 2.0 }; p.y }", &[]),
             (
-                "fn f() { p := .{ x: 1, y: 2.0 }; }",
-                &["cannot infer a type here; write it (.{ x: 1, y: 2.0 })"],
+                "fn f() { p := .{ x: 1, y: 2.0 }; g(p); } fn g(p: P) {}",
+                &[
+                    "expected `P`, and this is `struct { x: <integer>, y: <float> }`, the type that its literal gave `p`; declare it as `p: P = .{ … }` (p)",
+                ],
             ),
             (
-                "fn f() { p := .{ x: 1, y: 2.0 }; p.x; }",
-                &["the type of this must be known here; write it where the value is declared (p)"],
+                "fn f() { mut p := .{ x: 1, y: 2.0 }; g(&mut p); } fn g(p: &mut P) {}",
+                &[
+                    "expected `&mut P`, and this is `&mut struct { x: <integer>, y: <float> }`, the type that its literal gave `p`; declare it as `p: P = .{ … }` (&mut p)",
+                ],
+            ),
+            // One that could be no `P` is not said to be one.
+            (
+                "fn f() { p := .{ x: 1, z: 2 }; g(p); } fn g(p: P) {}",
+                &["expected `P`, and this is `struct { x: <integer>, z: <integer> }` (p)"],
+            ),
+            (
+                "fn f() { a: struct {} = .{}; b := .{}; c: i32 = b; }",
+                &["expected `i32`, and this is `struct {}` (b)"],
+            ),
+            (
+                "fn f(a: i32) { p := .{ a, b: 1, b: 2, 3 }; q: struct { a: i32, b: i32 } = .{ b: 1, a }; }",
+                &[
+                    "the field `b` is given twice (b)",
+                    "this has no name, and other fields of the literal have one (3)",
+                ],
+            ),
+            // The first that has a type sets what is expected of the rest.
+            (
+                "fn f(c: bool, p: P, q: P, r: P) { a := [p, .{ x: 1, y: 2.0 }]; b := if c { q } else { .{ x: 1, y: 2.0 } }; \
+                 d := match c { true => r, _ => .{ x: 1, y: 2.0 } }; }",
+                &[],
             ),
             (
                 "fn f() { t := .{ 1, true }; a: i32 = t.0; b: bool = t.1; t.2; }",
@@ -915,12 +941,18 @@ fn the_rest_of_a_struct() {
                 "fn f() { a: ?N = .{ ... }; b: [i32; 3] = .{ ... }; c: i32 = .{ ... }; }",
                 &[],
             ),
-            ("fn f() { p := .{ ... }; g(p); } fn g(p: P) {}", &[]),
-            ("fn f() { p := .{ y: 1.0, ... }; g(p); } fn g(p: P) {}", &[]),
+            (
+                "fn f() { p := .{ y: 1.0, ... }; }",
+                &["`...` takes fields of the type that is expected, and nothing here says which type that is (...)"],
+            ),
+            (
+                "fn f(a: P) { p := .{ y: 1.0, ...a }; }",
+                &["`...` takes fields of the type that is expected, and nothing here says which type that is (...a)"],
+            ),
             ("fn f(): G(i32) { a: G(i32) = .{ a: 1, b: 2 }; .{ b: 3, ...a } }", &[]),
             (
                 "fn f() { p := .{ ... }; }",
-                &["cannot infer a type here; write it (.{ ... })"],
+                &["`...` takes fields of the type that is expected, and nothing here says which type that is (...)"],
             ),
             (
                 "fn f(): N { .{ x: 1, ... } }",
@@ -2745,8 +2777,10 @@ fn literals_of_optionals_and_results() {
                 &["expected `?&[i32]`, and this is `&[i32; 1]` (&[1])"],
             ),
             (
-                "fn take(p: ?P) {} fn f() { p := .{ x: 1 }; take(p); q := .{ some: .{ x: 1 } }; take(q); }",
-                &[],
+                "fn take(p: ?P) {} fn f() { p: ?P = .{ x: 1 }; take(p); take(.{ some: .{ x: 1 } }); q := .{ x: 1 }; take(q); }",
+                &[
+                    "expected `?P`, and this is `struct { x: <integer> }`, the type that its literal gave `q`; declare it as `q: P = .{ … }` (q)",
+                ],
             ),
             ("fn f(): ?fn(i32): i32 { |x| x }", &[]),
         ],
@@ -3626,7 +3660,7 @@ fn what_is_decided_at_compile_time() {
                  fn f<T: type(Reflect)>(x: T): i32 { call(|| { comptime if T == i32 { y := x; 1 } else { y := x; 2 } }) }
                  fn g() { f(1); f(@alloc(1)); }",
                 &[
-                    "`<closure>` does not implement `Call(struct {  })` (call(|| { comptime if T == i32 { y := x; 1 } \
+                    "`<closure>` does not implement `Call(struct {})` (call(|| { comptime if T == i32 { y := x; 1 } \
                      else { y := x; 2 } }))",
                     "this is for `app::f(*own i32)`, which is used here (f(@alloc(1)))",
                 ],
@@ -4270,7 +4304,7 @@ fn what_a_branch_in_a_closure_changes_is_asked_again() {
         }
         impl<F: type(fn())> V(F) { const N: i32 = 1; }
     ";
-    let call = "`<closure>` does not implement `Call(struct {  })`";
+    let call = "`<closure>` does not implement `Call(struct {})`";
     let here = "this is for `app::f(0)`, which is used here (f(0))";
     // `USE` is what is done with `c`, a closure that takes `x` when `N` is 0.
     let cases = [
@@ -4296,12 +4330,12 @@ fn what_a_branch_in_a_closure_changes_is_asked_again() {
         ("c(); c();", "`c` was moved on line 16", "c()"),
         (
             "nothing<W(@typeof(c))>();",
-            "`<closure>` does not implement `Call(struct {  }, Output = void)`, which the parameter `F` of `W` asks for",
+            "`<closure>` does not implement `Call(struct {}, Output = void)`, which the parameter `F` of `W` asks for",
             "W(@typeof(c))",
         ),
         (
             "mut w: ?W(@typeof(c));",
-            "`<closure>` does not implement `Call(struct {  }, Output = void)`, which the parameter `F` of `W` asks for",
+            "`<closure>` does not implement `Call(struct {}, Output = void)`, which the parameter `F` of `W` asks for",
             "W(@typeof(c))",
         ),
     ];

@@ -59,6 +59,12 @@ fn a_field_of_a_computed_type() {
     is_right(include_str!("cases/inline_list.hxl"));
 }
 
+// rule: 9.9.1, 9.9.3, 9.9.6
+#[test]
+fn literals_with_no_type_before_them() {
+    is_right(include_str!("cases/literals.hxl"));
+}
+
 // rule: 7.5.8
 #[test]
 fn comptime_blocks() {

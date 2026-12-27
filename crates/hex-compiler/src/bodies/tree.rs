@@ -100,6 +100,8 @@ pub struct Local {
     pub mutable: bool,
     /// Declared with no value, so an assignment gives it its first.
     pub late: bool,
+    /// Whether a literal with no type before it gave it its type.
+    pub from_literal: bool,
     /// The closure that declares it, by its index in `Body::closures`.
     pub closure: Option<u32>,
 }

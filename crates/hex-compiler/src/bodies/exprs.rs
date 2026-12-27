@@ -13,14 +13,15 @@ use hex_syntax::{
 };
 
 use super::{
-    Around, BodyErrorKind, Checker, Deferred, DeferredKind, Loop, Number, Unsafe, Want, bare_name,
+    Around, BodyErrorKind, Checker, Deferred, Loop, Number, Unsafe, Want, bare_name,
     coerce::Join,
     comptime::within,
     copies::copied_arm,
     goals::GoalKind,
+    is_untyped_literal,
     lookup::Item,
     places::{DEREFS, Part, Shape},
-    tree::{Arm, ClosureBody, Coercion, Cond, Deciding, Kind, Node, Stmt},
+    tree::{Arm, ClosureBody, Cond, Deciding, Kind, Node, Stmt},
 };
 use crate::{
     resolve::DefId,
@@ -458,19 +459,6 @@ impl Checker<'_> {
         want: Want,
         span: Span,
     ) -> Node {
-        if let (None, &[FieldInit::Default(at)]) = (ty, fields) {
-            // `.{ ... }` is the default of whatever is expected, a `?T` or a
-            // `T!E` too (spec 9.9.6).
-            let known = want.ty().filter(|&ty| !matches!(self.kind(ty), TyKind::Var { .. }));
-            let ty = match (known, want.ty()) {
-                (Some(ty), _) => return self.default_of(ty, at, span),
-                (None, Some(ty)) => ty,
-                (None, None) => self.fresh(),
-            };
-            let node = self.node(Kind::Error, ty, span);
-            self.defer(DeferredKind::Literal { expr, node });
-            return node;
-        }
         if let Some(ty) = ty {
             self.written = None;
             let ty = self.open_ty(ty);
@@ -485,6 +473,19 @@ impl Checker<'_> {
             self.fill(node, ty, fields);
             return written.map_or(node, |written| self.stated(node, written));
         }
+        if let Some(ty) = want.ty()
+            && matches!(self.kind(ty), TyKind::Var { .. })
+        {
+            // What was found so far may tell it.
+            self.select();
+        }
+        if let &[FieldInit::Default(at)] = fields
+            && let Some(ty) = want.ty().filter(|&ty| !matches!(self.kind(ty), TyKind::Var { .. }))
+        {
+            // It is the default of whatever is expected, a `?T` or a `T!E` too (spec
+            // 9.9.6).
+            return self.default_of(ty, at, span);
+        }
         let named = self.only_name(fields);
         let ty = want.ty().map(|ty| self.filled(ty, named));
         if let Some(mut ty) = ty.filter(|&ty| !matches!(self.kind(ty), TyKind::Var { .. })) {
@@ -497,30 +498,61 @@ impl Checker<'_> {
             self.fill(node, ty, fields);
             return node;
         }
+        // Its values tell the type (spec 9.9.3).
         let is_named = |field: &FieldInit| !matches!(field, FieldInit::Positional(_));
-        if fields.is_empty() || fields.iter().any(is_named) {
-            // Its type comes from how it is used (spec 7.2.3).
-            let ty = match ty {
-                Some(ty) => ty,
-                None => self.fresh(),
-            };
-            let node = self.node(Kind::Error, ty, span);
-            self.defer(DeferredKind::Literal { expr, node });
-            return node;
-        }
-        let Some(nodes) = self.positional(fields, &[]) else {
-            return self.failed_earlier(expr);
+        let made: Option<Vec<(Field, Node)>> = match fields.iter().any(is_named) {
+            true => self.named_values(fields),
+            false => self.positional(fields, &[]).map(|nodes| {
+                let nodes = nodes.into_iter().enumerate();
+                nodes.map(|(index, node)| (Field::Index(index as u32), node)).collect()
+            }),
         };
-        let tys: Vec<(Field, TyId)> = nodes
-            .iter()
-            .enumerate()
-            .map(|(index, &node)| (Field::Index(index as u32), self.body[node].ty))
-            .collect();
+        let Some(made) = made else { return self.failed_earlier(expr) };
+        let tys: Vec<(Field, TyId)> = made.iter().map(|&(name, node)| (name, self.body[node].ty)).collect();
         let fields = self.db.types.list_of(&tys);
         let ty = self.intern(TyKind::Record { union: false, fields });
-        let nodes = nodes.into_iter().enumerate();
-        let kind = Kind::Struct(nodes.map(|(index, node)| (index as u32, node)).collect());
+        let nodes = made.into_iter().enumerate();
+        let kind = Kind::Struct(nodes.map(|(index, (_, node))| (index as u32, node)).collect());
         self.node(kind, ty, span)
+    }
+
+    /// The names and the values of a literal with names, when no type is expected.
+    /// `None` when it has an error, which is reported.
+    fn named_values(&mut self, fields: &[FieldInit]) -> Option<Vec<(Field, Node)>> {
+        let parsed = self.parsed.clone();
+        let mut made: Vec<(Field, Node)> = Vec::with_capacity(fields.len());
+        let mut is_right = true;
+        for field in fields {
+            let (name, value) = match *field {
+                FieldInit::Named { name, value } => (Some(name), value),
+                FieldInit::Positional(value) => (bare_name(&parsed.ast, value), value),
+                FieldInit::Default(at) => {
+                    self.error(at, BodyErrorKind::RestNeedsType);
+                    is_right = false;
+                    continue;
+                }
+            };
+            if let ExprKind::Spread(from) = parsed.ast[value].kind {
+                self.error(self.span(value), BodyErrorKind::RestNeedsType);
+                self.expr(from, Want::Nothing);
+                is_right = false;
+                continue;
+            }
+            let node = self.expr(value, Want::Nothing);
+            let Some(name) = name else {
+                self.error(self.span(value), BodyErrorKind::FieldUnnamed);
+                is_right = false;
+                continue;
+            };
+            let field = Field::Named(name.name);
+            if made.iter().any(|&(other, _)| other == field) {
+                self.error(name.span, BodyErrorKind::FieldTwice { name: self.db.show_field(field) });
+                is_right = false;
+                continue;
+            }
+            made.push((field, node));
+        }
+        is_right.then_some(made)
     }
 
     /// `node`, whose type is written as `written`.
@@ -626,41 +658,6 @@ impl Checker<'_> {
             [FieldInit::Named { name, .. }] => Some(name.name),
             [FieldInit::Positional(value)] => bare_name(&self.parsed.ast, value).map(|name| name.name),
             _ => None,
-        }
-    }
-
-    fn defer(&mut self, kind: DeferredKind) {
-        let deferred = Deferred {
-            kind,
-            scopes: self.scopes.clone(),
-            in_unsafe: self.in_unsafe,
-            in_comptime: self.in_comptime,
-            names: self.names.clone(),
-        };
-        self.deferred.push(deferred);
-    }
-
-    /// Checks the literal `node`, now that its type is known.
-    pub fn fill_literal(&mut self, expr: ExprId, node: Node) {
-        let parsed = self.parsed.clone();
-        let ExprKind::StructLit { fields, .. } = parsed.ast[expr].kind else { return };
-        let ty = self.shallow(self.body[node].ty);
-        let fields = parsed.ast.list(fields);
-        match *fields {
-            [FieldInit::Default(at)] => {
-                let default = self.default_of(ty, at, self.body[node].span);
-                self.body[node].kind = self.body[default].kind.clone();
-            }
-            _ => {
-                let filled = self.filled(ty, self.only_name(fields));
-                if filled == ty {
-                    self.fill(node, ty, fields);
-                    return;
-                }
-                let value = self.node(Kind::Error, filled, self.body[node].span);
-                self.fill(value, filled, fields);
-                self.body[node].kind = Kind::Coerce { how: Coercion::Success, value };
-            }
         }
     }
 
@@ -974,6 +971,7 @@ impl Checker<'_> {
             StmtKind::Decl { pat, ty, value, otherwise, .. } => {
                 let written = ty.map(|ty| self.written_ty(ty));
                 let want = written.map_or(Want::Nothing, |(ty, _)| Want::To(ty));
+                let init = value;
                 let mut value = value.map(|value| self.expr(value, want));
                 if written.is_none()
                     && let Some(own) = value
@@ -994,6 +992,9 @@ impl Checker<'_> {
                     }
                     node
                 });
+                let is_literal = written.is_none()
+                    && matches!(ast[pat].kind, ast::PatKind::Bind { .. })
+                    && init.is_some_and(|init| is_untyped_literal(ast, init));
                 let before = self.bound.len();
                 let pat = match value {
                     Some(value) => self.matched_as(pat, value, ty),
@@ -1002,6 +1003,7 @@ impl Checker<'_> {
                 for local in self.bound.split_off(before) {
                     let local = &mut self.body.locals[local.index()];
                     local.late = value.is_none();
+                    local.from_literal = is_literal;
                     if let (super::tree::PatKind::Bind { .. }, Some((_, declared))) =
                         (&self.body.pats[pat.0 as usize].kind, written)
                     {
@@ -1105,8 +1107,13 @@ impl Checker<'_> {
     // ---------------------------------------------------------------------
     // Control flow
 
-    /// A branch that gives its value to `join`.
+    /// A branch that gives its value to `join`. With no type expected of them all, the
+    /// first that has one sets what is expected of the rest (spec 9.6.10).
     pub fn branch(&mut self, join: &mut Join, expr: ExprId, want: Want) -> Node {
+        let want = match join.want() {
+            Want::Nothing => want,
+            own => own,
+        };
         let node = self.expr(expr, want);
         join.add(self, node)
     }
@@ -1333,7 +1340,13 @@ impl Checker<'_> {
         if tys.iter().all(|&ty| is_known(self, ty)) {
             self.close(index);
         } else {
-            self.defer(DeferredKind::Closure { index });
+            self.deferred.push(Deferred {
+                closure: index,
+                scopes: self.scopes.clone(),
+                in_unsafe: self.in_unsafe,
+                in_comptime: self.in_comptime,
+                names: self.names.clone(),
+            });
         }
         node
     }

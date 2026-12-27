@@ -7,6 +7,15 @@ pub enum BodyErrorKind {
     // Types.
     #[error("expected `{expected}`, and this is `{found}`")]
     Mismatch { expected: String, found: String },
+    #[error(
+        "expected `{expected}`, and this is `{found}`, the type that its literal gave `{name}`; declare it as `{name}: {ty} = .{{ … }}`"
+    )]
+    LiteralType {
+        name: String,
+        ty: String,
+        expected: String,
+        found: String,
+    },
     #[error("this does not become a `{to}`: its variant `{name}` holds a `{found}`, and not a `{expected}`")]
     WidenPayload {
         name: String,
@@ -72,6 +81,10 @@ pub enum BodyErrorKind {
     NoField { ty: String, name: String },
     #[error("the field `{name}` of `{ty}` is private")]
     PrivateField { ty: String, name: String },
+    #[error("`...` takes fields of the type that is expected, and nothing here says which type that is")]
+    RestNeedsType,
+    #[error("this has no name, and other fields of the literal have one")]
+    FieldUnnamed,
     #[error("the field `{name}` is given twice")]
     FieldTwice { name: String },
     #[error("missing in this `{ty}`: `{names}`")]

@@ -228,7 +228,14 @@ impl Db {
                 }
             },
             TyKind::Record { union, fields } => {
-                out.push_str(if union { "union { " } else { "struct { " });
+                let word = if union { "union" } else { "struct" };
+                if fields.is_empty() {
+                    out.push_str(word);
+                    out.push_str(" {}");
+                    return;
+                }
+                out.push_str(word);
+                out.push_str(" { ");
                 self.write_all(out, self.types.list(fields), |out, &(name, ty)| {
                     if let Field::Named(name) = name {
                         out.push_str(self.text(name));

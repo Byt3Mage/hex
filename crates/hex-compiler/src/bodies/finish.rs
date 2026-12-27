@@ -12,7 +12,7 @@ use hex_syntax::{
 };
 
 use super::{
-    BodyErrorKind, BodyWarningKind, Checker, DeferredKind, FixedValue, Number, Unsafe, Written,
+    BodyErrorKind, BodyWarningKind, Checker, FixedValue, Number, Unsafe, Written,
     comptime::within,
     pats::show_number,
     places::Part,
@@ -81,37 +81,24 @@ impl Checker<'_> {
         self.once_each();
     }
 
-    /// Checks each closure and literal that had to wait, the first whose types
-    /// are known first (spec 7.2.3).
+    /// Checks each closure that had to wait, the first whose types are known
+    /// first (spec 7.2.3).
     fn check_deferred(&mut self) {
         self.select();
         while !self.deferred.is_empty() {
-            let is_ready = |this: &Self, kind: DeferredKind| match kind {
-                DeferredKind::Literal { node, .. } => !matches!(this.kind_of(node), TyKind::Var { .. }),
-                DeferredKind::Closure { index } => {
-                    let id = this.body.closures[index as usize].id;
-                    let params = this.db.types.list(this.db.closures[id.0 as usize].params);
-                    let is_open = |&ty: &TyId| matches!(this.kind(ty), TyKind::Var { class: VarClass::Any, .. });
-                    !params.iter().any(is_open)
-                }
+            let is_ready = |this: &Self, index: u32| {
+                let id = this.body.closures[index as usize].id;
+                let params = this.db.types.list(this.db.closures[id.0 as usize].params);
+                let is_open = |&ty: &TyId| matches!(this.kind(ty), TyKind::Var { class: VarClass::Any, .. });
+                !params.iter().any(is_open)
             };
-            let ready = self.deferred.iter().position(|item| is_ready(self, item.kind));
+            let ready = self.deferred.iter().position(|item| is_ready(self, item.closure));
             let item = self.deferred.remove(ready.unwrap_or(0));
             let scopes = std::mem::replace(&mut self.scopes, item.scopes);
             let was_unsafe = std::mem::replace(&mut self.in_unsafe, item.in_unsafe);
             let in_comptime = std::mem::replace(&mut self.in_comptime, item.in_comptime);
             let names = std::mem::replace(&mut self.names, item.names);
-            match item.kind {
-                DeferredKind::Closure { index } => self.close(index),
-                DeferredKind::Literal { expr, node } if ready.is_some() => self.fill_literal(expr, node),
-                DeferredKind::Literal { node, .. } => {
-                    let error = match self.reported() {
-                        Some(reported) => self.db.types.error(reported),
-                        None => self.error_ty(self.body[node].span, BodyErrorKind::CannotInfer),
-                    };
-                    self.unify(self.body[node].ty, error);
-                }
-            }
+            self.close(item.closure);
             self.scopes = scopes;
             self.in_unsafe = was_unsafe;
             self.in_comptime = in_comptime;

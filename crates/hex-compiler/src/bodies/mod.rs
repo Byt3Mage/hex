@@ -127,22 +127,15 @@ struct Loop {
     values: Option<Join>,
 }
 
-/// Something checked only once its type is known (spec 7.2.3).
+/// A closure that is checked once the types of its parameters are known (spec 7.2.3).
 struct Deferred {
-    kind: DeferredKind,
+    /// Its index in `Body::closures`.
+    closure: u32,
     /// What was around it.
     scopes: Vec<ScopeId>,
     in_unsafe: bool,
     in_comptime: bool,
     names: Names,
-}
-
-#[derive(Clone, Copy)]
-enum DeferredKind {
-    /// The closure with this index, whose parameter types are not all known.
-    Closure { index: u32 },
-    /// A literal, whose expression is this node.
-    Literal { expr: ExprId, node: Node },
 }
 
 /// What the check of a body had come to when a part of it was checked on its own. Of
@@ -464,6 +457,7 @@ impl Checker<'_> {
             declared: None,
             mutable: own.mutable,
             late: false,
+            from_literal: false,
             closure: None,
         });
         LocalId::from_index(self.body.locals.len() - 1)
@@ -744,6 +738,15 @@ impl Checker<'_> {
 /// The last character of `span`, where a value that a block lacks would be.
 fn end_of(span: Span) -> Span {
     Span::new(span.end.saturating_sub(1).max(span.start), span.end)
+}
+
+/// Whether `expr` is a `.{ ... }`, with no type before it.
+fn is_untyped_literal(ast: &ast::Ast, expr: ExprId) -> bool {
+    match ast[expr].kind {
+        ast::ExprKind::Paren(inner) => is_untyped_literal(ast, inner),
+        ast::ExprKind::StructLit { ty, .. } => ty.is_none(),
+        _ => false,
+    }
 }
 
 /// The name an expression is, when it is one alone.
