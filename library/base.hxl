@@ -4,6 +4,6 @@
 // It is a package like any other. The compiler knows nothing of it, and it uses only
 // what `core` gives every package.
 
-pub use package::list;
+pub use package::{list, slice};
 
 pub use package::list::{List, ListIn};

@@ -112,6 +112,12 @@ fn lists() {
     is_right(include_str!("cases/list.hxl"));
 }
 
+// rule: 11.11.1, 11.11.2, 11.11.3, 11.11.4, 11.11.5, 11.11.6, 11.11.7
+#[test]
+fn slices() {
+    is_right(include_str!("cases/slice.hxl"));
+}
+
 /// What a list holds and where its memory is from decide what it can be used for.
 // rule: 10.16.3, 10.20.5, 10.20.10, 10.24.1, 11.1.22
 #[test]

@@ -1,0 +1,242 @@
+// Sorting, searching, and changing the elements of a slice (spec 11.11).
+
+use core::{ptr, slice, trap};
+
+/// What a slice can do beyond what `core` gives it. Arrays and lists have it through their
+/// slice. Nothing here allocates.
+pub trait Slice {
+    const Item: type(Sized);
+
+    fn elements(s: &Self): &[Self::Item];
+    fn elements_mut(s: &mut Self): &mut [Self::Item];
+
+    /// Sorts the elements, the least first. Equal ones may change places.
+    fn sort(s: &mut Self) where Self::Item: type(Ord) {
+        sort_all(s.elements_mut(), |a, b| a.cmp(b) == .less);
+    }
+
+    /// Sorts the elements in the order that `cmp` gives. Equal ones may change places. When
+    /// `cmp` is no order, they end in any order.
+    fn sort_by<C: type(mut fn(&Self::Item, &Self::Item): Ordering)>(s: &mut Self, cmp: C) {
+        mut cmp := cmp;
+        sort_all(s.elements_mut(), |a, b| cmp(a, b) == .less);
+    }
+
+    /// Where `x` is in a slice that is sorted. The error is where it would go. Of several
+    /// that are equal to it, it may be any.
+    fn search(s: &Self, x: &Self::Item): usize!usize where Self::Item: type(Ord) {
+        s.search_by(|y| y.cmp(x))
+    }
+
+    /// As `search`, for the element that `cmp` says is `.equal`. The slice begins with those
+    /// that it says are `.less`, and ends with those that are `.greater`.
+    fn search_by<C: type(mut fn(&Self::Item): Ordering)>(s: &Self, cmp: C): usize!usize {
+        s := s.elements();
+        mut cmp := cmp;
+        mut from := 0;
+        mut count := s.len();
+        if count == 0 { return .{ err: 0 }; }
+        // `.equal` ends nothing on the way. So which half is next is all that a step decides,
+        // and a C compiler can compute that without a branch, which would be hard to guess.
+        while count > 1 {
+            half := count / 2;
+            if cmp(&s[from + half]) != .greater { from += half; }
+            count -= half;
+        }
+        match cmp(&s[from]) {
+            .less => .{ err: from + 1 },
+            .equal => from,
+            .greater => .{ err: from },
+        }
+    }
+
+    /// Whether an element is equal to `x`
+    fn contains(s: &Self, x: &Self::Item): bool where Self::Item: type(Eq) {
+        s.elements().iter().any(|y| **y == *x)
+    }
+
+    /// Swaps the elements at `i` and `j`.
+    ///
+    /// # Traps
+    ///
+    /// With code 3, when either is not less than the length.
+    fn swap<I: type(Int), J: type(Int)>(s: &mut Self, i: I, j: J) {
+        s := s.elements_mut();
+        i := slice::position(i);
+        j := slice::position(j);
+        if (i >= s.len()) or (j >= s.len()) { trap::out_of_bounds(); }
+        // SAFETY: both were just checked.
+        unsafe { swap_in(s, i, j); }
+    }
+
+    /// Puts the elements in reverse order.
+    fn reverse(s: &mut Self) {
+        s := s.elements_mut();
+        count := s.len();
+        for i in 0..(count / 2) {
+            // SAFETY: both are less than `count`.
+            unsafe { swap_in(s, i, count - 1 - i); }
+        }
+    }
+
+    /// Makes every element `x`.
+    fn fill(s: &mut Self, x: Self::Item) where Self::Item: type(Copy) {
+        for y in s.elements_mut().iter_mut() { *y = x; }
+    }
+}
+
+impl<T: type(Sized)> Slice for [T] {
+    const Item: type(Sized) = T;
+
+    fn elements(s: &Self): &[T] { s }
+    fn elements_mut(s: &mut Self): &mut [T] { s }
+}
+
+/// Swaps two elements, which may be one.
+///
+/// # Safety
+///
+/// `i` and `j` are less than the length.
+#[inline(always)]
+unsafe fn swap_in<T: type(Sized)>(s: &mut [T], i: usize, j: usize) {
+    // SAFETY: both are elements, as the caller promises. Each of the two is read once and
+    // written once.
+    unsafe {
+        a := ptr::offset_mut(s.as_mut_ptr(), i as isize);
+        b := ptr::offset_mut(s.as_mut_ptr(), j as isize);
+        x := ptr::read(a);
+        ptr::copy(b, a, 1);
+        ptr::write(b, x);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sorting
+//
+// It is quicksort, which leaves small parts to insertion sort, and a part that it divides
+// badly to heapsort. So no order of the elements takes more than about `n * log(n)` steps.
+//
+// `less` is the caller's code, and may say anything. Elements are only ever swapped, and a
+// swap is done before `less` is called again. So each is in the slice once, whatever it says.
+
+/// The most elements that insertion sort is given
+const SMALL: usize = 20;
+
+fn sort_all<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], less: L) {
+    mut less := less;
+    count := s.len();
+    if count < 2 { return; }
+    // What is in order already, or the wrong way around, takes one pass.
+    falls := less(&s[1], &s[0]);
+    mut run := 2;
+    while (run < count) and (less(&s[run], &s[run - 1]) == falls) { run += 1; }
+    if run == count {
+        if falls { s.reverse(); }
+        return;
+    }
+    // Twice as often as halving it each time would divide it
+    most := 2 * (usize::BITS - count.leading_zeros());
+    quick(s, 0, count, most, &mut less);
+}
+
+/// Sorts `s[from..to]`. No element before `from` is greater than one in it. It divides the
+/// part `most` times at most.
+fn quick<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], from: usize, to: usize, most: u32, less: &mut L) {
+    mut from := from;
+    mut to := to;
+    mut most := most;
+    while (to - from) > SMALL {
+        if most == 0 { return heap(&mut s[from..to], less); }
+        most -= 1;
+        middle := median(s, from, to, less);
+        s.swap(from, middle);
+        // The one before the part is no greater than any in it. When it is no less than the
+        // pivot either, the pivot is the least, and those equal to it are in their places
+        // once they are beside each other. So many equal elements take one pass.
+        if (from > 0) and not less(&s[from - 1], &s[from]) {
+            from = divide(s, from, to, |x, pivot| not less(pivot, x)) + 1;
+            continue;
+        }
+        pivot := divide(s, from, to, |x, pivot| less(x, pivot));
+        // The larger side is next here, so the calls are never more than `log(n)` deep.
+        if (pivot - from) < (to - pivot) {
+            quick(s, from, pivot, most, less);
+            from = pivot + 1;
+        } else {
+            quick(s, pivot + 1, to, most, less);
+            to = pivot;
+        }
+    }
+    insertion(&mut s[from..to], less);
+}
+
+/// Where an element is that is likely near the middle of `s[from..to]` in order: the median
+/// of three, and in a large part, of three such medians.
+fn median<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &[T], from: usize, to: usize, less: &mut L): usize {
+    mut of_three := |a: usize, b: usize, c: usize| {
+        ab := less(&s[a], &s[b]);
+        if ab == less(&s[b], &s[c]) { b } else if ab == less(&s[a], &s[c]) { c } else { a }
+    };
+    step := (to - from) / 8;
+    middle := from + (4 * step);
+    last := to - 1;
+    if step < 16 { return of_three(from, middle, last); }
+    low := of_three(from, from + step, from + (2 * step));
+    high := of_three(last, last - step, last - (2 * step));
+    of_three(low, of_three(middle - step, middle, middle + step), high)
+}
+
+/// Puts the elements of `s[from..to]` that go left of the pivot, which is at `from`, before
+/// it, and the others after it. It gives the place of the pivot.
+fn divide<T: type(Sized), G: type(mut fn(&T, &T): bool)>(s: &mut [T], from: usize, to: usize, goes_left: G): usize {
+    mut goes_left := goes_left;
+    // Those that go left are up to `last`, and those that do not are from there to `i`.
+    mut last := from;
+    for i in (from + 1)..to {
+        is_left := goes_left(&s[i], &s[from]);
+        // Every element is swapped, so that no branch depends on what is hard to guess.
+        // SAFETY: `last` is less than `i`, which is in the slice, as `s[i]` checked.
+        unsafe { swap_in(s, last + 1, i); }
+        last += is_left as usize;
+    }
+    s.swap(from, last);
+    last
+}
+
+fn insertion<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], less: &mut L) {
+    for i in 1..s.len() {
+        mut at := i;
+        while (at > 0) and less(&s[at], &s[at - 1]) {
+            s.swap(at, at - 1);
+            at -= 1;
+        }
+    }
+}
+
+fn heap<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], less: &mut L) {
+    count := s.len();
+    // First no element is less than the two below it, then the greatest goes last each time.
+    mut i := count / 2;
+    while i > 0 {
+        i -= 1;
+        sink(s, i, less);
+    }
+    for i in 1..count {
+        end := count - i;
+        s.swap(0, end);
+        sink(&mut s[..end], 0, less);
+    }
+}
+
+/// Swaps the element at `i` down until it is no less than the two below it.
+fn sink<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], i: usize, less: &mut L) {
+    mut i := i;
+    loop {
+        mut below := (2 * i) + 1;
+        if below >= s.len() { return; }
+        if ((below + 1) < s.len()) and less(&s[below], &s[below + 1]) { below += 1; }
+        if not less(&s[i], &s[below]) { return; }
+        s.swap(i, below);
+        i = below;
+    }
+}

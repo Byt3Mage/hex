@@ -2509,7 +2509,7 @@ fn paths() {
             ),
             (
                 "fn f(x: i32) { x.hey(); m::T::hey(&x); }",
-                &["`i32` has no method `hey` (hey)"],
+                &["`i32` has no method `hey`; it is in the trait `T`, which has to be named with `use` (hey)"],
             ),
             (
                 "fn f() { i32::zero(); n: usize = i32::N; y: i32 = Z::zero(); m := (i32 as Z)::N; (u8 as Z)::zero(); Z::nope(); }",

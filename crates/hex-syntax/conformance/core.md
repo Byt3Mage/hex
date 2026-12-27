@@ -1,6 +1,6 @@
 [11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.10, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
 
-[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), and maps with their hashers (11.6) are in `base`, and so are the cells, `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8).
+[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), and maps with their hashers (11.6) are in `base`, and so are the cells, `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8).
 
 ### 11.1 List(T)
 
@@ -305,3 +305,16 @@ Vectors are postponed (section 5.9): these operations are checked, but no back e
 | [11.10.4] `fields::hash(x: &T, h: &mut H, comptime info: TypeInfo)` | Writes what `fields::eq` compares. |
 | [11.10.5] `fields::clone(x: &T, comptime info: TypeInfo): T` | A clone of each part. |
 | [11.10.6] `fields::debug(x: &T, out: &mut Formatter, comptime info: TypeInfo): void!WriteError` | The debug output of 11.3.22 and 11.3.23. |
+
+### 11.11 Sorting and searching
+
+[11.11.1] The trait `base::slice::Slice` gives these to every slice of a `T`, and so to arrays and lists. A file that calls them names the trait with `use`. None of them allocates.
+
+| Function | Meaning |
+| --- | --- |
+| [11.11.2] `sort(s: &mut Self)`, where `T: type(Ord)`; `sort_by(s: &mut Self, cmp: C)`, where `C: type(mut fn(&T, &T): Ordering)` | Sorts the elements, the least first, in the order of `Ord` or of `cmp`. Elements that are equal may change places. It takes about `n * log(n)` comparisons at most, and one pass for a slice that is sorted or the wrong way around. When `cmp` is no order, the elements end in any order, each still there once. |
+| [11.11.3] `search(s: &Self, x: &T): usize!usize`, where `T: type(Ord)`; `search_by(s: &Self, cmp: C): usize!usize`, where `C: type(mut fn(&T): Ordering)` | Where an element is in a sorted slice that is equal to `x`, or that `cmp` says is `.equal`. The error is where it would go. Of several, it may be any. |
+| [11.11.4] `contains(s: &Self, x: &T): bool`, where `T: type(Eq)` | Whether an element is equal to `x`. |
+| [11.11.5] `swap(s: &mut Self, i: I, j: J)`, where `I: type(Int)` and `J: type(Int)` | Swaps two elements. An index out of bounds traps with code 3. |
+| [11.11.6] `reverse(s: &mut Self)` | Puts the elements in reverse order. |
+| [11.11.7] `fill(s: &mut Self, x: T)`, where `T: type(Copy)` | Makes every element `x`. |

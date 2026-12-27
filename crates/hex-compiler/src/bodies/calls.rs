@@ -10,6 +10,7 @@ use hex_syntax::{
     ast::{ExprId, ExprKind, FieldName, Ident},
     list::List,
     span::Span,
+    symbol::Symbol,
 };
 
 use super::{
@@ -20,12 +21,12 @@ use super::{
 };
 use crate::{
     diagnostics::Reported,
-    resolve::{DefId, DefKind, Res},
+    resolve::{Def, DefId, DefKind, Res},
     types::{
         closures::{self, CallKind},
         items::{ConstKind, ParamKind},
         subst::Subst,
-        traits,
+        traits::{self, Answer},
         ty::{Arg, Field, TyId, TyKind, ValueId},
         value::Value,
         values,
@@ -826,6 +827,7 @@ impl Checker<'_> {
             return self.failed_call(args.written, ty, span);
         }
         let mut place = first;
+        let mut tried = Vec::new();
         self.hidden = false;
         for _ in 0..=DEREFS {
             let ty = self.shallow(self.body[place].ty);
@@ -839,6 +841,7 @@ impl Checker<'_> {
             if let Some(found) = found {
                 return self.call_method(found, place, args, want, span);
             }
+            tried.push(ty);
             if let TyKind::Any { .. } = self.db.types.kind(ty)
                 && let Some(node) = self.object_method(place, name, args, span)
             {
@@ -872,6 +875,9 @@ impl Checker<'_> {
                 format!("; the field is called as `(x.{text})(...)`")
             } else if free.is_some_and(|def| self.accepts(def, ty)) {
                 format!("; the function `{text}` takes it as an argument, as in `{text}(x)`")
+            } else if let Some(def) = self.trait_unused(&tried, name.name) {
+                let of = self.db.name_of(def);
+                format!("; it is in the trait `{of}`, which has to be named with `use`")
             } else {
                 String::new()
             };
@@ -879,6 +885,29 @@ impl Checker<'_> {
         };
         let failed = self.error_ty(name.span, kind);
         self.failed_call(args.written, failed, span)
+    }
+
+    /// The trait with a method `name` that one of `tys` implements, among those of this
+    /// package and of the packages it depends on.
+    fn trait_unused(&mut self, tys: &[TyId], name: Symbol) -> Option<DefId> {
+        let package = self.db.def(self.def).package;
+        for package in self.db.packages_of(package) {
+            for &def in &self.db.package_items(package).defs {
+                let Def { kind, vis, .. } = *self.db.def(def);
+                if (kind != DefKind::Trait)
+                    || !self.db.visible(vis, self.def)
+                    || !self.db.param_shapes(def).is_empty()
+                    || self.db.member(def, name, DefKind::Fn).is_none()
+                {
+                    continue;
+                }
+                let has = |&ty: &TyId| traits::solve(self.db, self.env, def, List::EMPTY, ty) != Answer::No;
+                if tys.iter().any(has) {
+                    return Some(def);
+                }
+            }
+        }
+        None
     }
 
     /// A call of something with the error `ty`. Its arguments are checked for

@@ -189,7 +189,7 @@ impl Db {
     }
 
     /// `package` and all that it depends on.
-    fn packages_of(&self, package: PackageId) -> Vec<PackageId> {
+    pub(crate) fn packages_of(&self, package: PackageId) -> Vec<PackageId> {
         let mut all = vec![package];
         let mut next = 0;
         while next < all.len() {
