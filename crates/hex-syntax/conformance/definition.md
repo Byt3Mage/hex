@@ -77,6 +77,7 @@ errdefer move extern asm own
 - [2.3.9] **Untyped numbers.** Integer and float literals without a suffix have no type until inference gives them one (section 9.3).
 - [2.3.10] **Tuple fields.** Digits right after `.` or `?.` are a field index, so `t.0.1` is two field accesses.
 - [2.3.11] **C strings.** `c` directly before a string literal, as in `c"main"`, makes it a `&'static CStr` (10.22.10): the same text and escapes, followed by a zero byte. A zero byte inside the text is an error.
+- [2.3.12] **Bytes.** `b` directly before a character literal, as in `b'a'`, makes it an integer literal with the suffix `u8`, whose value is that of the character, so `b'a'` is `97u8` and may stand wherever that may, patterns included. The character must be an ASCII one, at most `0x7F`.
 
 ### 2.4 Operators and punctuation
 

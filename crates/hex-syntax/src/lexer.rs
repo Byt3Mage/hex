@@ -32,6 +32,8 @@ pub enum LexErrorKind {
     EmptyChar,
     #[error("character literal must contain exactly one character")]
     CharTooLong,
+    #[error("a byte literal holds one ASCII character, and {0:?} is not one")]
+    ByteNotAscii(char),
     #[error("invalid escape sequence")]
     InvalidEscape,
     #[error("`\\x` escapes take exactly two hex digits")]
@@ -270,11 +272,15 @@ impl<'src> Lexer<'src> {
                 self.pos += 1;
                 self.lex_string(self.pos - 1, true)
             }
+            b'b' if self.peek_at(1) == Some(b'\'') => {
+                self.pos += 1;
+                self.lex_char(self.pos - 1, true)
+            }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident(),
             b'0'..=b'9' => self.lex_number(),
             b'"' => self.lex_string(self.pos, false),
             b'\'' if self.at_origin() => self.lex_origin(),
-            b'\'' => self.lex_char(),
+            b'\'' => self.lex_char(self.pos, false),
             b'@' => self.lex_builtin(),
             0x80..=0xFF => self.lex_unexpected_char(),
             _ => self.lex_punct(byte),
@@ -562,8 +568,10 @@ impl<'src> Lexer<'src> {
         tt![c_str_lit]
     }
 
-    fn lex_char(&mut self) -> TokenKind {
-        let start = self.pos;
+    /// A character literal, from its opening quote at the cursor, whose token
+    /// starts at `start`. A byte literal's `b` comes before the quote, and it
+    /// is the integer literal that its value and the suffix `u8` make.
+    fn lex_char(&mut self, start: usize, is_byte: bool) -> TokenKind {
         self.pos += 1;
         let mut ok = true;
         let mut value = None;
@@ -599,13 +607,20 @@ impl<'src> Lexer<'src> {
             self.error(LexErrorKind::CharTooLong, start, self.pos);
             return tt![error];
         }
-        match (ok, value) {
-            (true, Some(c)) => {
-                self.literal(start, Lit::Char(c), None);
-                tt![char_lit]
-            }
-            _ => tt![error],
+        let Some(c) = value.filter(|_| ok) else {
+            return tt![error];
+        };
+        if !is_byte {
+            self.literal(start, Lit::Char(c), None);
+            return tt![char_lit];
         }
+        if !c.is_ascii() {
+            self.error(LexErrorKind::ByteNotAscii(c), start, self.pos);
+            return tt![error];
+        }
+        let suffix = NumberType::Int { signed: false, bits: 8 };
+        self.literal(start, Lit::Int(u64::from(c)), Some(suffix));
+        tt![int_lit]
     }
 
     /// Reads one escape sequence starting at `\` and gives the character it
@@ -1521,6 +1536,36 @@ mod tests {
         );
         assert_eq!(error_kinds("'é\nb"), vec![LexErrorKind::UnterminatedChar]);
         assert_eq!(error_kinds(r"'\q'"), vec![LexErrorKind::InvalidEscape]);
+    }
+
+    // rule: 2.3.12
+    #[test]
+    fn bytes() {
+        assert_lexes(
+            r"b'a' b 'a' b'\'' ab'a'",
+            &[
+                tt![int_lit],
+                tt![ident],
+                tt![char_lit],
+                tt![int_lit],
+                tt![ident],
+                tt![char_lit],
+            ],
+        );
+        assert_eq!(texts(r"b'\n'")[0], r"b'\n'");
+        assert_eq!(value("b'a'"), "97 u8");
+        assert_eq!(value(r"b'\0'"), "0 u8");
+        assert_eq!(value(r"b'\x7F'"), "127 u8");
+        assert_eq!(value(r"b'\u{41}'"), "65 u8");
+        assert_eq!(error_kinds("b'é'"), [LexErrorKind::ByteNotAscii('é')]);
+        assert_eq!(error_kinds(r"b'\u{80}'"), [LexErrorKind::ByteNotAscii('\u{80}')]);
+        assert_eq!(error_kinds(r"b'\x80'"), [LexErrorKind::HexEscapeOutOfRange]);
+        assert_eq!(
+            error_kinds("b'' b'ab'"),
+            [LexErrorKind::EmptyChar, LexErrorKind::CharTooLong]
+        );
+        assert_eq!(error_kinds("b'a"), [LexErrorKind::UnterminatedChar]);
+        assert_eq!(kinds("b'ab' x"), [tt![error], tt![ident], tt![eof]]);
     }
 
     #[test]

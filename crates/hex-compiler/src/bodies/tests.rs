@@ -1069,6 +1069,34 @@ fn number_suffixes() {
     );
 }
 
+// rule: 2.3.12
+#[test]
+fn byte_literals() {
+    each(
+        "",
+        &[
+            (
+                "fn f(x: u8): i32 { match x { b',' => 1, b'0'..=b'9' => 2, _ => 3 } }",
+                &[],
+            ),
+            ("fn f() { x := b'a'; y: u8 = x; z: char = b'a' as char; }", &[]),
+            ("fn f(xs: &[i32]): i32 { xs[b'a'] }", &[]),
+            (
+                "fn f() { x: char = b'a'; }",
+                &["expected `char`, and this is `u8` (b'a')"],
+            ),
+            (
+                "fn f(x: char) { match x { b'a' => {}, _ => {} } }",
+                &["this pattern cannot match a `char` (b'a')"],
+            ),
+            (
+                "fn f(x: u8) { match x { b'a' => {}, 97 => {}, _ => {} } }",
+                &["the arms before this one match everything that it does, so it never runs (97)"],
+            ),
+        ],
+    );
+}
+
 // rule: 7.7.13, 7.7.14, 9.7.3, 9.9.2, 9.9.3
 #[test]
 fn unions() {

@@ -243,6 +243,7 @@ module.exports = grammar({
     escape: _ => token.immediate(seq('\\', choice(/x[0-9A-Fa-f]{0,2}/, /u\{[0-9A-Fa-f]*\}/, /[^\r]/))),
 
     char: _ => token(seq(
+      optional('b'),
       '\'',
       choice(/[^'\\\n]/, seq('\\', choice(/x[0-9A-Fa-f]{2}/, /u\{[0-9A-Fa-f]+\}/, /./))),
       '\'',
