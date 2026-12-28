@@ -373,6 +373,21 @@ impl<T: type(Sized, 'static), A: type(Allocator, 'static)> ListIn(T, A) {
     }
 }
 
+/// The elements of `list` in a block of their own, which is exactly as large as they are.
+///
+/// # Traps
+///
+/// With code 5, when there is no memory for the smaller block.
+pub fn into_slice<T: type(Sized)>(mut list: List(T)): *own [T] {
+    list.set_room(list.len) catch trap::out_of_memory();
+    elements := ptr::slice_mut(list.data as *mut T, list.len);
+    // The new owner has the block now, so the list must not free it.
+    @leak(list);
+    // SAFETY: the block is from `Global` and has room for exactly these elements, which are
+    // all in use, and nothing else owns it.
+    unsafe { ptr::from_raw(elements) }
+}
+
 impl<T: type(Sized, Sync, 'static), A: type(Allocator, 'static)> ListIn(T, A) {
     /// The elements, which are never changed or freed. At compile time, the block stays in
     /// the program for a constant or a static.
