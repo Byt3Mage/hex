@@ -1,6 +1,6 @@
 // A growable array (spec 11.1).
 
-use core::{ptr, trap};
+use core::{ptr, slice::SliceRange, trap};
 
 /// A growable array: elements beside each other in one block of `A`, with room for more.
 ///
@@ -226,6 +226,45 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
     /// Drops every element, and keeps the block.
     pub fn clear(list: &mut Self) { list.truncate(0); }
 
+    /// Drops each element that `keep` gives `false` for, and closes the gaps. The others
+    /// stay in their order.
+    pub fn retain<F: type(mut fn(&T): bool)>(list: &mut Self, keep: F) {
+        mut keep := keep;
+        mut kept := 0;
+        for i in 0..list.len {
+            // SAFETY: the element at `i` is in use, and was not moved yet. It is dropped, or
+            // moved to `kept`, which is no further than `i`. What was there is in use no more,
+            // or is this element itself.
+            unsafe {
+                x := list.slot(i);
+                if keep(&*x) {
+                    ptr::copy(x, list.slot(kept), 1);
+                    kept += 1;
+                } else {
+                    discard(ptr::read(x));
+                }
+            }
+        }
+        list.len = kept;
+    }
+
+    /// Takes the elements in the range `r`, and gives them in order. Dropping what this
+    /// returns drops those that were not asked for, and moves the ones after the range back
+    /// to where it started. The block stays.
+    ///
+    /// When it is never dropped, as with `@leak`, the list keeps only what was before `r`.
+    ///
+    /// # Traps
+    ///
+    /// With code 3, when `r` is not inside the list.
+    pub fn drain<'o, R: type(SliceRange)>(list: &mut 'o Self, r: R): DrainIn('o, T, A) {
+        .{ from, to } := r.within(list.len) catch trap::out_of_bounds();
+        // From here on the list has only the elements before the range, so none is in use
+        // twice, whatever happens to the drain.
+        count := @replace(&mut list.len, from);
+        DrainIn { list, at: from, to, count }
+    }
+
     /// The elements, moved out in order.
     pub fn into_iter(list: Self): ListIterIn(T, A) {
         mut list := list;
@@ -248,7 +287,7 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
         if n <= (list.room - list.len) { return; }
         needed := list.len.checked_add(n) catch return .{ err: AllocError {} };
         // Twice the room each time, so that many pushes move each element only a few times.
-        list.set_room(larger(needed, larger(list.room *| 2, 4)))
+        list.set_room(needed.max(list.room *| 2).max(4))
     }
 
     /// Gives back the room that is not in use. When the allocator has no smaller block to
@@ -319,8 +358,6 @@ impl<T: type(Copy), A: type(Allocator)> ListIn(T, A) {
         list.len = n;
     }
 }
-
-fn larger(a: usize, b: usize): usize { if a > b { a } else { b } }
 
 // ---------------------------------------------------------------------------
 // Keeping the block for good
@@ -445,4 +482,40 @@ impl<T: type(Sized), A: type(Allocator)> Iterator for ListIterIn(T, A) {
 
 impl<T: type(Sized), A: type(Allocator)> Drop for ListIterIn(T, A) {
     fn drop(it: &mut Self) { while x! := it.next() { discard(x); } }
+}
+
+/// The elements of a range of a list, moved out in order. Dropping it drops the rest, and
+/// closes the gap.
+pub struct DrainIn('o, T: type(Sized), A: type(Allocator)) {
+    /// The list says that only what is before the range is in use. What else is, is from
+    /// `at` to `to`, and from there to `count`.
+    list: &mut 'o ListIn(T, A),
+    at: usize,
+    to: usize,
+    count: usize,
+}
+
+impl<'o, T: type(Sized), A: type(Allocator)> Iterator for DrainIn('o, T, A) {
+    const Item: type = T;
+
+    #[inline(always)]
+    fn next(it: &mut Self): ?T {
+        if it.at == it.to { return .none; }
+        at := it.at;
+        it.at = at + 1;
+        // SAFETY: the element is in use, and `it.at` is past it, so nothing reads it again.
+        unsafe { ptr::read(it.list.slot(at)) }
+    }
+}
+
+impl<'o, T: type(Sized), A: type(Allocator)> Drop for DrainIn('o, T, A) {
+    fn drop(it: &mut Self) {
+        while x! := it.next() { discard(x); }
+        after := it.count - it.to;
+        from := it.list.len;
+        // SAFETY: those after the range are in use, and nothing from the length of the list
+        // to them is any more.
+        unsafe { ptr::copy(it.list.slot(it.to), it.list.slot(from), after); }
+        it.list.len = from + after;
+    }
 }

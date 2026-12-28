@@ -124,6 +124,15 @@ pub trait Int is type(
 
     /// The greater of two values
     fn max(a: Self, b: Self): Self { if a < b { b } else { a } }
+
+    /// `x as U`, or `.none` when `U` has no such value.
+    fn checked_cast<U: type(Int)>(x: Self): ?U {
+        y := cast<Self, U>(x);
+        // Between a signed and an unsigned type, a value can come back the same and still
+        // stand for another number.
+        same_sign := (x < Self::default()) == (y < U::default());
+        if (cast<U, Self>(y) == x) and same_sign { y } else { .none }
+    }
 }
 
 /// `x as U`, for generic code, where the two types are not known: a narrower type keeps the

@@ -22,16 +22,18 @@
 | [11.1.11] `remove(v: &mut Self, i: usize): T` | Remove at `i`, shifting the rest down. |
 | [11.1.12] `swap_remove(v: &mut Self, i: usize): T` | Remove at `i`, moving the last element into its place. |
 | [11.1.13] `truncate(v: &mut Self, n: usize)`, `clear(v: &mut Self)` | Keep the first `n` elements; keep none. |
+| [11.1.28] `retain(v: &mut Self, keep: F)`, where `F: type(mut fn(&T): bool)` | Drop each element that `keep` gives `false` for, asked once for each in order, and close the gaps. |
 | [11.1.27] `resize(v: &mut Self, n: usize, x: T)`, where `T: type(Copy)`; `resize_with(v: &mut Self, n: usize, make: F)`, where `F: type(mut fn(): T)` | Make the length `n`: drop the elements from `n` on, or add copies of `x`, or what each call of `make` gives, at the end. |
 | [11.1.14] `append(v: &mut Self, other: &mut Self)` | Move every element of `other` to the end, leaving `other` empty. |
 | [11.1.15] `extend(v: &mut Self, items: I)`, where `I: type(Iterator(Item = T))` | Add each item of `items` at the end. |
+| [11.1.29] `drain(v: &mut 'v Self, r: R): DrainIn('v, T, A)`, where `R: type(core::slice::SliceRange)` | An iterator that moves out the elements in the range `r`. Dropping it drops those that were not asked for and closes the gap; the buffer stays. The list is borrowed until then. When it is leaked, the list keeps only what is before `r`. |
 | [11.1.16] `reserve(v: &mut Self, n: usize)` | Make room for `len + n` elements. |
 | [11.1.17] `shrink_to_fit(v: &mut Self)` | Make the capacity the length. |
 | [11.1.18] `leak(v: Self): &mut 'static [T]`, where `T: type('static)` | The elements in use as a slice, consuming the list and copying nothing. The buffer is never freed (10.6.1), so the allocator is `'static` too. |
 | [11.1.26] `freeze(v: Self): &'static [T]`, where `T: type(Sync, 'static)` | The elements in use as a slice, never to be changed or freed. At compile time it keeps the buffer for a constant or a static (10.18.7), which `leak` does not. |
 | [11.1.25] `try_push(v: &mut Self, x: T): void!T`, `try_reserve(v: &mut Self, n: usize): void!AllocError` | `push` and `reserve` that fail instead of trapping when there is no memory (10.20.6). |
 
-- [11.1.19] **Bounds:** `insert` with `i` outside `0..=len`, and `remove` and `swap_remove` with `i` outside `0..len`, trap with code 3. `truncate(n)` does nothing when `n >= len`.
+- [11.1.19] **Bounds:** `insert` with `i` outside `0..=len`, `remove` and `swap_remove` with `i` outside `0..len`, and `drain` with a range that is not inside the list, trap with code 3. `truncate(n)` does nothing when `n >= len`.
 - [11.1.20] **Growth:** when a list needs room, its new capacity is the largest of twice the old capacity, the length needed, and 4. Growing allocates a new buffer and moves the elements into it.
 - [11.1.21] **Empty buffers** are at a non-null address and allocate nothing, so a slice made from one has a valid address, and every index into it is out of bounds. A list of a type that takes no memory never has a buffer, and its capacity counts as any other’s.
 - [11.1.22] **Element references.** `&v[i]` and `&v[a..b]` point into the current buffer. They borrow `v`, so the list cannot grow, shrink, or move while they live (10.11.6).
@@ -273,6 +275,8 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 | [11.8.6] `overflowing_add`, `overflowing_sub`, `overflowing_mul` | every integer type | `struct { T, bool }`: the wrapped result, and whether it overflowed |
 | [11.8.7] `widening_mul` | unsigned integer types | `struct { T, T }`: the low and high halves of the full product |
 | [11.8.13] `core::num::cast(x: T): U` | every two integer types | `x as U` (9.5.2), for generic code, where `T` or `U` is known only as an `Int` |
+| [11.8.14] `checked_cast<U>(x: T): ?U` | every two integer types | `x` as a `U`, or `.none` when `U` has no such value |
+| [11.8.15] `min`, `max` | every integer type | the lesser and the greater of two values |
 | [11.8.8] `abs`, `sqrt`, `floor`, `ceil`, `round`, `trunc` | `f32`, `f64` | IEEE 754 results; `sqrt` of a negative number is NaN, and `round` rounds half away from zero |
 | [11.8.9] `min`, `max`, `copysign` | `f32`, `f64` | IEEE 754 `minimumNumber` and `maximumNumber`, and the magnitude of the first with the sign of the second |
 | [11.8.10] `mul_add(a, b)` | `f32`, `f64` | `(x * a) + b` with one rounding |

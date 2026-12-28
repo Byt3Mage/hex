@@ -79,6 +79,29 @@ fn resizes() {
     need((b.len() == 2) and (b[0] == .none) and (b[1] != .none), "elements that are not copied");
 }
 
+fn taking() {
+    mut a := List::from([1, 2, 3, 4, 5, 6]);
+    a.retain(|x| (*x % 2) == 0);
+    need(same(&a, &[2, 4, 6]) and (a.capacity() == 6), "retain");
+    a.retain(|_| true);
+    need(same(&a, &[2, 4, 6]), "retain all");
+    mut seen := 0;
+    a.retain(|x| { seen = (seen * 10) + *x; false });
+    need(a.is_empty() and (seen == 246), "retain none, in order");
+    a.retain(|_| @panic("there is none"));
+
+    mut b := List::from([1, 2, 3, 4, 5, 6]);
+    middle: List(i32) = b.drain(1..3).collect();
+    need(same(&middle, &[2, 3]) and same(&b, &[1, 4, 5, 6]), "drain");
+    need(b.drain(3u8..).next() == .{ some: 6 }, "drain the end");
+    need(b.drain(1..1).next() == .none, "drain nothing");
+    need(same(&b, &[1, 4, 5]), "what drains leave");
+    for x in b.drain(..=1) { if x == 1 { break; } }
+    need(same(&b, &[5]), "a loop that ends early");
+    need(b.drain(..).count() == 1, "drain all");
+    need(b.is_empty() and (b.capacity() == 6), "the block stays");
+}
+
 fn room() {
     mut a := List::from([1u8, 2]);
     a.reserve(0);
@@ -185,6 +208,23 @@ fn drops() {
     need(read() == 356, "the rest of an iterator");
     for x in noted(at, 1, 5).into_iter() { if x.x == 2 { break; } }
     need(read() == 1234, "a loop that ends early");
+    mut d := noted(at, 1, 8);
+    d.retain(|n| (n.x % 3) != 0);
+    need(read() == 36, "retain");
+    discard(d.drain(1..3));
+    need(read() == 24, "a drain that is not used");
+    {
+        mut some := d.drain(..2);
+        first := some.next();
+    }
+    need((read() == 15) and (d.len() == 1), "a drain that is used in part");
+    discard(d);
+    need(read() == 7, "what a drain leaves");
+    mut e := noted(at, 1, 6);
+    @leak(e.drain(1..3));
+    need(e.len() == 1, "a drain that is leaked");
+    discard(e);
+    need(read() == 1, "nothing is dropped twice");
     c := noted(at, 1, 3).leak();
     c[0].x = 4;
     need((read() == 0) and (c.len() == 2), "leak");
@@ -254,6 +294,7 @@ fn all(): i32 {
     elements();
     many();
     resizes();
+    taking();
     room();
     traits();
     drops();

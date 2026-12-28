@@ -6,7 +6,7 @@
 //! may still be.
 
 use hex_syntax::{
-    ast::{BinOp, ExprId, ExprKind, UnOp},
+    ast::{BinOp, ExprId, ExprKind, Ident, UnOp},
     list::List,
     span::Span,
 };
@@ -174,7 +174,18 @@ impl Checker<'_> {
     /// A comparison (spec 9.4.1). The operands are of one type.
     fn compare(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, span: Span) -> Node {
         let at = self.span(lhs);
+        let is_eq = matches!(op, BinOp::Eq | BinOp::Ne);
+        let name = match self.parsed.ast[rhs].kind {
+            ExprKind::Variant(name) if is_eq => Some(name),
+            _ => None,
+        };
         let lhs = self.expr(lhs, Want::Nothing);
+        if let Some(name) = name
+            && let Some(error) = self.only_a_variant(self.body[lhs].ty, name)
+        {
+            let error = self.compared_variant(error, op, name);
+            return self.fail(self.span(rhs), error);
+        }
         let rhs = self.expr(rhs, Want::Hint(self.body[lhs].ty));
         if matches!(self.kind_of(lhs), TyKind::Never) || matches!(self.kind_of(rhs), TyKind::Never) {
             // An operand that does not finish.
@@ -193,12 +204,16 @@ impl Checker<'_> {
             return failed;
         }
         let bool_ty = self.bool();
-        let is_eq = matches!(op, BinOp::Eq | BinOp::Ne);
-        let cause = BodyErrorKind::NoOperator {
+        let mut cause = BodyErrorKind::NoOperator {
             op: symbol(op),
             lhs: self.show(ty),
             rhs: self.show(ty),
         };
+        if let Some(name) = name
+            && self.variant(ty, name.name).is_some()
+        {
+            cause = self.compared_variant(cause, op, name);
+        }
         let direct = match self.db.types.kind(ty) {
             TyKind::Simd(_, lanes) => {
                 let mask = self.intern(TyKind::Simd(bool_ty, lanes));
@@ -256,6 +271,28 @@ impl Checker<'_> {
         };
         let equal = self.node(Kind::Union { variant: equal, payload: None }, ordering, span);
         self.node(Kind::Binary { op, lhs: call, rhs: equal }, bool_ty, span)
+    }
+
+    /// Why `.name` cannot be compared with a `ty`, when it is a variant of `ty` or of what
+    /// `ty` refers to, and `@tag` could tell.
+    fn only_a_variant(&mut self, ty: TyId, name: Ident) -> Option<BodyErrorKind> {
+        let mut union = self.shallow(ty);
+        while let TyKind::Ref { to, .. } = self.kind(union) {
+            union = self.shallow(to);
+        }
+        let (_, part) = self.variant(union, name.name)?;
+        let text = self.db.text(name.name).to_string();
+        match self.kind(part.ty) {
+            TyKind::Error(_) => None,
+            _ if union != self.shallow(ty) => Some(BodyErrorKind::VariantNeedsType { name: text }),
+            TyKind::Void => None,
+            _ => Some(BodyErrorKind::PayloadNeeded { name: text, ty: self.show(part.ty) }),
+        }
+    }
+
+    fn compared_variant(&self, error: BodyErrorKind, op: BinOp, name: Ident) -> BodyErrorKind {
+        let name = self.db.text(name.name).to_string();
+        BodyErrorKind::ComparedVariant { error: Box::new(error), op: symbol(op), name }
     }
 
     /// `ty` must implement the trait of an operator; `cause` is the error when

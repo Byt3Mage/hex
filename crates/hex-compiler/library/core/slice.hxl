@@ -1,6 +1,6 @@
 // Slices, and arrays, which stand for the slice of all their elements.
 
-use package::{mem, num, ptr, trap};
+use package::{mem, ptr, trap};
 
 impl<T> [T] {
     #[intrinsic(len)] pub fn len(s: &[T]): usize;
@@ -124,10 +124,7 @@ impl<T: type(Clone), N: usize> Clone for [T; N] {
 /// The index `i` as a `usize`: what the compiler makes of one of another type in `s[i]`.
 /// One that is negative or too large is `usize::MAX`, where no slice has an element.
 #[inline(always)]
-pub fn position<I: type(Int)>(i: I): usize {
-    at := num::cast<I, usize>(i);
-    if (i < I::default()) or (num::cast<usize, I>(at) != i) { usize::MAX } else { at }
-}
+pub fn position<I: type(Int)>(i: I): usize { i.checked_cast<usize>() catch usize::MAX }
 
 /// Every range of integers.
 pub trait SliceRange {

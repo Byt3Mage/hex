@@ -75,6 +75,20 @@ fn same(a: &[i32], b: &[i32]): bool { *a == *b }
 fn holds(a: ?&[i32], b: &[i32]): bool { a! := a else { return false; }; same(a, b) }
 
 fn numbers() {
+    small: i32 = -5; much: u64 = u64::MAX; n: usize = 300;
+    need((small.checked_cast<i8>() == .{ some: -5 }) and (small.checked_cast<i64>() == .{ some: -5 }), "a value that fits");
+    need((small.checked_cast<u32>() == .none) and (small.checked_cast<u64>() == .none), "no negative one");
+    need((much.checked_cast<i64>() == .none) and (much.checked_cast<i32>() == .none), "too large for a sign");
+    need((n.checked_cast<u8>() == .none) and (n.checked_cast<u9>() == .{ some: 300 }), "too large for a width");
+    need((255u8.checked_cast<i8>() == .none) and ((-1i8).checked_cast<u8>() == .none), "one width, two signs");
+    told: ?u16 = n.checked_cast();
+    need(told == .{ some: 300 }, "the type that is expected");
+    need((small.min(2) == -5) and (small.max(2) == 2) and (n.min(300) == 300) and (much.max(0) == much), "min and max");
+    mut cell := UnsafeCell::new(1);
+    *cell.get_mut() += 1;
+    mut count: Atomic(i32) = Atomic::new(cell.into_inner());
+    *count.get_mut() *= 10;
+    need(count.fetch_add(1, .relaxed) == 20, "get_mut of a cell and an atomic");
     need((-128 as i8) == i8::MIN and i8::MAX == 127 and u5::MAX == 31 and i5::MIN == -16 and usize::BITS == 64, "limits");
     need((200 as u8).checked_add(100) == .none and ((200 as u8).checked_add(55) catch @panic("no value")) == 255, "checked_add");
     need((-128 as i8).checked_div(-1) == .none and (5 as i8).checked_div(0) == .none and ((0 as u8).checked_div(255) catch @panic("no value")) == 0, "checked_div");

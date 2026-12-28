@@ -119,6 +119,13 @@ pub enum BodyErrorKind {
     ArrayLength { ty: String, expected: String, found: usize },
 
     // Operators.
+    /// An error of a comparison with `.name`, for a value that `@tag` could look at.
+    #[error("{error}; `@tag(x) {op} .{name}` compares only the variant")]
+    ComparedVariant {
+        error: Box<BodyErrorKind>,
+        op: &'static str,
+        name: String,
+    },
     #[error("there is no `{op}` for `{lhs}` and `{rhs}`")]
     NoOperator { op: &'static str, lhs: String, rhs: String },
     #[error("the amount of `<<|` has an unsigned type, and this is `{ty}`")]
@@ -365,6 +372,8 @@ pub enum BodyErrorKind {
     // Patterns.
     #[error("this pattern cannot match a `{ty}`")]
     PatternType { ty: String },
+    #[error("this pattern cannot match a `{ty}`, but it can match its slice, as in `x[..]`")]
+    PatternNeedsSlice { ty: String },
     #[error("`{name}` is a type, and this matches a value of the type `{ty}`; a new name must be another one")]
     PatternIsType { name: String, ty: String },
     #[error(

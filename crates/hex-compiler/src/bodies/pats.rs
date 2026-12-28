@@ -613,6 +613,17 @@ impl Checker<'_> {
         self.pat(PatKind::Union { variant, payload }, ty, span)
     }
 
+    /// Whether `Deref` gives a slice for `ty`, as for a list.
+    fn is_list(&mut self, ty: TyId) -> bool {
+        let Some(deref) = self.db.core_def("Deref") else { return false };
+        if !self.may_implement(ty, deref) {
+            return false;
+        }
+        let target = self.assoc(ty, deref, List::EMPTY, "Target");
+        self.select();
+        matches!(self.kind(target), TyKind::Slice(_))
+    }
+
     fn slice_pattern(&mut self, elems: &[PatId], ty: TyId, mode: Mode, span: Span) -> PatNode {
         let ast = self.parsed.clone();
         let is_rest = |pat: &PatId| matches!(ast.ast[*pat].kind, ast::PatKind::Rest { .. });
@@ -641,6 +652,10 @@ impl Checker<'_> {
                     None => ty,
                 };
                 (elem, between)
+            }
+            _ if self.is_list(ty) => {
+                let ty = self.show(ty);
+                return self.pattern_error(span, BodyErrorKind::PatternNeedsSlice { ty });
             }
             _ => return self.wrong_type(ty, span),
         };

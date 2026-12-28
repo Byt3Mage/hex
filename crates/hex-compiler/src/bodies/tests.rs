@@ -1087,8 +1087,8 @@ fn unions() {
             (
                 "fn f(c: C): bool { c == .red } fn g(s: S): bool { s == .idle }",
                 &[
-                    "there is no `==` for `C` and `C` (c == .red)",
-                    "there is no `==` for `S` and `S` (s == .idle)",
+                    "there is no `==` for `C` and `C`; `@tag(x) == .red` compares only the variant (c == .red)",
+                    "there is no `==` for `S` and `S`; `@tag(x) == .idle` compares only the variant (s == .idle)",
                 ],
             ),
             (
@@ -1345,6 +1345,14 @@ fn comparisons() {
                 &[],
             ),
             ("fn f(a: P) { a == a; }", &["there is no `==` for `P` and `P` (a == a)"]),
+            (
+                "fn f(a: ?P, b: ?i32, c: &?i32) { a == .none; b != .some; c == .none; b == .none; b == .{ some: 1 }; }",
+                &[
+                    "there is no `==` for `?P` and `?P`; `@tag(x) == .none` compares only the variant (a == .none)",
+                    "the variant `some` holds a `i32`, so it is written `.{ some: value }`; `@tag(x) != .some` compares only the variant (.some)",
+                    "`.none` needs a union as the expected type; `@tag(x) == .none` compares only the variant (.none)",
+                ],
+            ),
             (
                 "fn f(a: ?P) { a == a; }",
                 &["there is no `==` for `?P` and `?P` (a == a)"],
@@ -2277,6 +2285,13 @@ fn patterns() {
             (
                 r#"fn f(x: i32) { match x { "a" => {}, _ => {} } }"#,
                 &[r#"this pattern cannot match a `i32` ("a")"#],
+            ),
+            (
+                "fn f(a: &List(i32), b: i32) { if [x, ..] := a {} if [x, ..] := &a[..] {} if [x] := b {} }",
+                &[
+                    "this pattern cannot match a `List(i32)`, but it can match its slice, as in `x[..]` ([x, ..])",
+                    "this pattern cannot match a `i32` ([x])",
+                ],
             ),
             (
                 "fn f(x: &?String) { match x { v! => { s: &String = v; } .none => {} } }",
