@@ -43,8 +43,13 @@ fn all(): i32 {
     ow := @alloc(mk(3));
     need(many(|| match *ow { P { y, .. } if y == limit => *ow.x, _ => 0 }) == 3, "own");
     need(once(|| { P { x, .. } := *ow; *x }) == 3, "own taken");
+    // A body that gives nothing can stand for any result, one that is told later too.
+    need(or_make(.{ some: 4 }, || @panic("not called")) == 4, "a panic for a result");
+    need(or_make(.none, || return 5) == 5, "a return for a result");
     7
 }
+
+fn or_make<T, F: type(mut fn(): T)>(x: ?T, make: F): T { mut make := make; x catch make() }
 
 const EARLY: i32 = all();
 

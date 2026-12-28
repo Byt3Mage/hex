@@ -22,6 +22,7 @@
 | [11.1.11] `remove(v: &mut Self, i: usize): T` | Remove at `i`, shifting the rest down. |
 | [11.1.12] `swap_remove(v: &mut Self, i: usize): T` | Remove at `i`, moving the last element into its place. |
 | [11.1.13] `truncate(v: &mut Self, n: usize)`, `clear(v: &mut Self)` | Keep the first `n` elements; keep none. |
+| [11.1.27] `resize(v: &mut Self, n: usize, x: T)`, where `T: type(Copy)`; `resize_with(v: &mut Self, n: usize, make: F)`, where `F: type(mut fn(): T)` | Make the length `n`: drop the elements from `n` on, or add copies of `x`, or what each call of `make` gives, at the end. |
 | [11.1.14] `append(v: &mut Self, other: &mut Self)` | Move every element of `other` to the end, leaving `other` empty. |
 | [11.1.15] `extend(v: &mut Self, items: I)`, where `I: type(Iterator(Item = T))` | Add each item of `items` at the end. |
 | [11.1.16] `reserve(v: &mut Self, n: usize)` | Make room for `len + n` elements. |

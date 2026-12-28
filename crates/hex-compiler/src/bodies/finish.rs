@@ -16,7 +16,7 @@ use super::{
     comptime::within,
     pats::show_number,
     places::Part,
-    tree::{AskedTrait, FnRef, Kind, Node},
+    tree::{AskedTrait, Coercion, FnRef, Kind, Node},
 };
 use crate::{
     resolve::{DefId, DefKind},
@@ -107,17 +107,23 @@ impl Checker<'_> {
         }
     }
 
-    /// The result of a closure that never gives one is `never`.
+    /// The result of a closure that never gives one is `never`, when nothing else says
+    /// what it is, and what is said otherwise.
     fn close_results(&mut self) {
         for index in 0..self.body.closures.len() {
             let closure = &self.body.closures[index];
             let ret = self.db.closures[closure.id.0 as usize].ret;
-            if let Some(body) = closure.body
-                && (self.kind_of(body) == TyKind::Never)
-                && matches!(self.kind(ret), TyKind::Var { .. })
-            {
-                let never = self.never();
-                self.unify(ret, never);
+            let Some(body) = closure.body.filter(|&body| self.kind_of(body) == TyKind::Never) else { continue };
+            match self.kind(ret) {
+                TyKind::Never => {}
+                TyKind::Var { class: VarClass::Any, .. } => {
+                    let never = self.never();
+                    self.unify(ret, never);
+                }
+                _ => {
+                    let body = self.coerced(Coercion::Never, body, ret);
+                    self.body.closures[index].body = Some(body);
+                }
             }
         }
     }

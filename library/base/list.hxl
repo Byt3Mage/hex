@@ -67,11 +67,7 @@ impl<T: type(Copy), A: type(Allocator, Default)> ListIn(T, A) {
     /// With code 5, when there is no memory.
     pub fn filled(n: usize, x: T): Self {
         mut list := Self::with_capacity(n);
-        for i in 0..n {
-            // SAFETY: the block has room for `n` elements.
-            unsafe { ptr::write(list.slot(i), x); }
-        }
-        list.len = n;
+        list.resize(n, x);
         list
     }
 }
@@ -152,6 +148,22 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
     /// With code 5, when there is no memory.
     pub fn extend<I: type(Iterator(Item = T))>(list: &mut Self, items: I) {
         for x in items { list.push(x); }
+    }
+
+    /// Makes the length `n`. It drops the elements from the index `n` on, or adds what
+    /// `make` gives at the end, one call for each.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn resize_with<F: type(mut fn(): T)>(list: &mut Self, n: usize, make: F) {
+        mut make := make;
+        list.truncate(n);
+        list.reserve(n - list.len);
+        while list.len < n {
+            // SAFETY: there is room for `n` elements, and fewer are in use.
+            unsafe { list.add_last(make()); }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -286,6 +298,25 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
         // SAFETY: the caller promises the room, and the place is not in use.
         unsafe { ptr::write(list.slot(list.len), x); }
         list.len += 1;
+    }
+}
+
+impl<T: type(Copy), A: type(Allocator)> ListIn(T, A) {
+    /// Makes the length `n`. It leaves out the elements from the index `n` on, or adds
+    /// copies of `x` at the end.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn resize(list: &mut Self, n: usize, x: T) {
+        list.truncate(n);
+        list.reserve(n - list.len);
+        for i in list.len..n {
+            // SAFETY: there is room for `n` elements, and those from the length on are not
+            // in use.
+            unsafe { ptr::write(list.slot(i), x); }
+        }
+        list.len = n;
     }
 }
 

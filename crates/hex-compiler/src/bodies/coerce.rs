@@ -227,7 +227,7 @@ impl Checker<'_> {
         }
     }
 
-    fn coerced(&mut self, how: Coercion, value: Node, to: TyId) -> Node {
+    pub fn coerced(&mut self, how: Coercion, value: Node, to: TyId) -> Node {
         let span = self.body[value].span;
         self.node(Kind::Coerce { how, value }, to, span)
     }
