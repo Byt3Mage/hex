@@ -42,6 +42,14 @@ fn add_library(db: &mut Db, name: &str) -> PackageId {
     db.add_given(name, &files).expect("a new name")
 }
 
+/// The errors of a package that depends on `base`
+fn with_base(text: &str) -> Vec<String> {
+    let mut p = file(text);
+    let [base, _] = add_libraries(&mut p.db);
+    p.db.add_dependency(p.app, base).expect("no cycle");
+    p.errors(p.app)
+}
+
 // rule: 11.5.1, 11.5.8, 14.5.1
 #[test]
 fn the_libraries_have_no_errors() {
@@ -122,12 +130,7 @@ fn slices() {
 // rule: 10.16.3, 10.20.5, 10.20.10, 10.24.1, 11.1.22
 #[test]
 fn what_lists_refuse() {
-    let of = |text: &str| {
-        let mut p = file(&format!("use base::{{List, ListIn}};\n{text}"));
-        let [base, _] = add_libraries(&mut p.db);
-        p.db.add_dependency(p.app, base).expect("no cycle");
-        p.errors(p.app)
-    };
+    let of = |text: &str| with_base(&format!("use base::{{List, ListIn}};\n{text}"));
     let right = "
         fn outlived() { mut refs := List::new(); score := 10; refs.push(&score); }
         fn shorter(list: List(&'static i32)) { x := 1; mut list: List(&i32) = list; list.push(&x); }
@@ -170,6 +173,46 @@ fn what_lists_refuse() {
         "static KEPT: List(u32) = List::from([1]);",
         "a heap block that ends when it is computed",
     );
+}
+
+// rule: 10.19.1, 10.19.2, 10.19.3, 10.19.8, 11.12.1, 11.12.2, 11.12.3, 11.12.4, 11.12.5, 11.12.6
+#[test]
+fn cells() {
+    is_right(include_str!("cases/cell.hxl"));
+}
+
+// rule: 10.18.2, 10.19.2, 10.19.3, 10.19.7, 10.24.1
+#[test]
+fn what_cells_refuse() {
+    let refused = |text: &str, part: &str| {
+        let found = with_base(&format!("use base::{{Cell, OnceCell, RefCell}};\n{text}"));
+        assert!((found.len() == 1) && found[0].contains(part), "{text}: {found:?}");
+    };
+    refused(
+        "fn f(c: &RefCell(i32)): &i32 { &*c.borrow() }",
+        "used after that value ends",
+    );
+    refused(
+        "fn f() { c := RefCell::new(1); r := c.borrow(); discard(c); _ := *r; }",
+        "is still used",
+    );
+    refused(
+        "fn f(c: &Cell(*own i32)): *own i32 { c.get() }",
+        "`*own i32` does not implement `Copy`",
+    );
+    refused(
+        "fn f(mut c: OnceCell(i32)): i32 { x := c.get(); _ := c.get_mut(); if x! := x { *x } else { 0 } }",
+        "is still used",
+    );
+    refused(
+        "fn f(c: &Cell(&'static i32)) { x := 1; c.set(&x); }",
+        "`x` does not live long enough",
+    );
+    refused(
+        "fn share<T: type(Sync)>(x: &T) {} fn f(c: &RefCell(i32)) { share(c); }",
+        "does not implement `Sync`",
+    );
+    refused("static KEPT: Cell(i32) = Cell::new(1);", "`Cell(i32)` is not `Sync`");
 }
 
 // rule: 7.5.8

@@ -1,0 +1,246 @@
+// Values that change behind a shared reference (spec 10.19).
+//
+// None of these is for two threads at once: `core::atomic` has what is. Only a
+// `SyncUnsafeCell` can be shared by them, and its user promises that they take turns.
+
+pub use core::cell::UnsafeCell;
+
+// ---------------------------------------------------------------------------
+// Cell
+
+/// A value that is copied or moved in and out. Nothing ever refers to it while it is in the
+/// cell, so nothing can go wrong when it changes.
+pub struct Cell(T: type(Sized)) { value: UnsafeCell(T) }
+
+impl<T: type(Sized)> Cell(T) {
+    pub fn new(x: T): Self { Cell { value: UnsafeCell::new(x) } }
+
+    /// Puts in `x`, and drops the value before.
+    pub fn set(c: &Self, x: T) { discard(c.replace(x)); }
+
+    /// Puts in `x`, and gives the value before.
+    pub fn replace(c: &Self, x: T): T {
+        // SAFETY: no reference to the value is ever given out through a `&`, no other thread
+        // can have the cell, and this runs none of the caller's code.
+        unsafe { @replace(&mut *c.value.get(), x) }
+    }
+
+    /// The value, which nothing else can reach while `c` is borrowed.
+    pub fn get_mut(c: &mut Self): &mut T { c.value.get_mut() }
+
+    pub fn into_inner(c: Self): T { c.value.into_inner() }
+}
+
+impl<T: type(Copy)> Cell(T) {
+    /// A copy of the value
+    pub fn get(c: &Self): T {
+        // SAFETY: as in `replace`.
+        unsafe { *c.value.get() }
+    }
+}
+
+impl<T: type(Default)> Cell(T) {
+    /// Takes the value, and leaves the default.
+    pub fn take(c: &Self): T { c.replace(T::default()) }
+}
+
+impl<T: type(Default)> Default for Cell(T) {
+    fn default(): Self { Cell::new(T::default()) }
+}
+
+impl<T: type(Copy, Debug)> Debug for Cell(T) {
+    fn debug(c: &Self, out: &mut Formatter): void!WriteError {
+        try out.write_str("Cell(");
+        try out.debug_part(&c.get());
+        out.write_str(")")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RefCell
+
+/// A value that is borrowed while the program runs: by many that read it, or by one that
+/// changes it. What borrows it is a guard, and dropping the guard ends the borrow.
+///
+/// A guard that is never dropped, as with `@leak`, leaves the cell borrowed.
+pub struct RefCell(T: type(Sized)) {
+    /// How many `Ref`s there are, or -1 for one `RefMut`
+    borrows: Cell(i32),
+    value: UnsafeCell(T),
+}
+
+/// A shared borrow of what is in a `RefCell`
+pub struct Ref('o, T: type(Sized)) { cell: &'o RefCell(T) }
+
+/// The one borrow of what is in a `RefCell` that may change it
+pub struct RefMut('o, T: type(Sized)) { cell: &'o RefCell(T) }
+
+impl<T: type(Sized)> RefCell(T) {
+    pub fn new(x: T): Self { RefCell { borrows: Cell::new(0), value: UnsafeCell::new(x) } }
+
+    /// Borrows the value to read it.
+    ///
+    /// # Traps
+    ///
+    /// It panics when the value is borrowed by a `RefMut`.
+    pub fn borrow<'o>(c: &'o Self): Ref('o, T) {
+        c.try_borrow() catch @panic("the `RefCell` is borrowed, by one that may change it")
+    }
+
+    /// Borrows the value to change it.
+    ///
+    /// # Traps
+    ///
+    /// It panics when the value is borrowed at all.
+    pub fn borrow_mut<'o>(c: &'o Self): RefMut('o, T) {
+        c.try_borrow_mut() catch @panic("the `RefCell` is borrowed already")
+    }
+
+    /// As `borrow`, or `.none` where that would panic.
+    pub fn try_borrow<'o>(c: &'o Self): ?Ref('o, T) {
+        count := c.borrows.get();
+        if count < 0 { return .none; }
+        c.borrows.set(count + 1);
+        Ref { cell: c }
+    }
+
+    /// As `borrow_mut`, or `.none` where that would panic.
+    pub fn try_borrow_mut<'o>(c: &'o Self): ?RefMut('o, T) {
+        if c.borrows.get() != 0 { return .none; }
+        c.borrows.set(-1);
+        RefMut { cell: c }
+    }
+
+    /// The value, which nothing else can reach while `c` is borrowed. It asks for no guard.
+    pub fn get_mut(c: &mut Self): &mut T { c.value.get_mut() }
+
+    pub fn into_inner(c: Self): T { c.value.into_inner() }
+}
+
+impl<'o, T: type(Sized)> Drop for Ref('o, T) {
+    fn drop(r: &mut Self) { r.cell.borrows.set(r.cell.borrows.get() - 1); }
+}
+
+impl<'o, T: type(Sized)> Drop for RefMut('o, T) {
+    fn drop(r: &mut Self) { r.cell.borrows.set(0); }
+}
+
+impl<'o, T: type(Sized)> Deref for Ref('o, T) {
+    const Target: type = T;
+
+    #[inline(always)]
+    fn deref(r: &Self): &T {
+        // SAFETY: while there is a `Ref`, there is no `RefMut`, so nothing changes the value.
+        unsafe { &*r.cell.value.get() }
+    }
+}
+
+impl<'o, T: type(Sized)> Deref for RefMut('o, T) {
+    const Target: type = T;
+
+    #[inline(always)]
+    fn deref(r: &Self): &T {
+        // SAFETY: only this guard leads to the value, and it is borrowed as long as the
+        // reference is.
+        unsafe { &*r.cell.value.get() }
+    }
+}
+
+impl<'o, T: type(Sized)> DerefMut for RefMut('o, T) {
+    #[inline(always)]
+    fn deref_mut(r: &mut Self): &mut T {
+        // SAFETY: as in `deref`, and the guard is borrowed `&mut`.
+        unsafe { &mut *r.cell.value.get() }
+    }
+}
+
+impl<T: type(Default)> Default for RefCell(T) {
+    fn default(): Self { RefCell::new(T::default()) }
+}
+
+impl<T: type(Debug)> Debug for RefCell(T) {
+    /// It shows no value that is borrowed by a `RefMut`.
+    fn debug(c: &Self, out: &mut Formatter): void!WriteError {
+        x! := c.try_borrow() else { return out.write_str("RefCell(borrowed)"); };
+        try out.write_str("RefCell(");
+        try out.debug_part(&*x);
+        out.write_str(")")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OnceCell
+
+/// A place for a value that is set once. From then on, it can be borrowed as long as the
+/// cell can.
+pub struct OnceCell(T: type(Sized)) {
+    /// It never changes through a `&` once it has a value.
+    value: UnsafeCell(?T),
+}
+
+impl<T: type(Sized)> OnceCell(T) {
+    /// A cell without a value
+    pub fn new(): Self { OnceCell { value: UnsafeCell::new(.none) } }
+
+    pub fn get(c: &Self): ?&T {
+        // SAFETY: the value changes only in `set`, while there is none to refer to.
+        unsafe { &(*c.value.get()).some }
+    }
+
+    /// Sets the value, or gives `x` back when there is one already.
+    pub fn set(c: &Self, x: T): void!T {
+        if @tag(c.get()) == .some { return err(x); }
+        // SAFETY: there is no value yet, so nothing refers to it.
+        unsafe { *c.value.get() = x; }
+    }
+
+    /// The value, which is what `make` gives when there is none yet. When `make` sets it
+    /// itself, that one stays.
+    pub fn get_or_init<F: type(move fn(): T)>(c: &Self, make: F): &T {
+        if x! := c.get() { return x; }
+        _ := c.set(make());
+        // SAFETY: `set` leaves a value, whether it is this one or another.
+        c.get() catch unsafe { @unreachable() }
+    }
+
+    pub fn get_mut(c: &mut Self): ?&mut T { &mut c.value.get_mut().some }
+
+    pub fn into_inner(c: Self): ?T { c.value.into_inner() }
+}
+
+impl<T: type(Sized)> Default for OnceCell(T) {
+    fn default(): Self { OnceCell::new() }
+}
+
+impl<T: type(Debug)> Debug for OnceCell(T) {
+    fn debug(c: &Self, out: &mut Formatter): void!WriteError {
+        x! := c.get() else { return out.write_str("OnceCell(empty)"); };
+        try out.write_str("OnceCell(");
+        try out.debug_part(x);
+        out.write_str(")")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SyncUnsafeCell
+
+/// An `UnsafeCell` that threads can share, so that it can be a static. It is for a value that
+/// the program keeps apart itself, as one that only an interrupt handler changes.
+pub struct SyncUnsafeCell(T: type(Sized)) { value: UnsafeCell(T) }
+
+// SAFETY: a `&` to it gives only a raw pointer, and whoever uses that promises that no two
+// threads use the value at once.
+unsafe impl<T: type(Sized, Sync)> Sync for SyncUnsafeCell(T) {}
+
+impl<T: type(Sized)> SyncUnsafeCell(T) {
+    pub fn new(x: T): Self { SyncUnsafeCell { value: UnsafeCell::new(x) } }
+
+    /// Where the value is. Whoever writes through the pointer promises that no reference to
+    /// the value is in use then, and whoever uses it at all, that no other thread writes.
+    pub fn get(c: &Self): *mut T { c.value.get() }
+
+    /// The value, which nothing else can reach while `c` is borrowed.
+    pub fn get_mut(c: &mut Self): &mut T { c.value.get_mut() }
+
+    pub fn into_inner(c: Self): T { c.value.into_inner() }
+}

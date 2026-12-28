@@ -1,6 +1,6 @@
 [11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.10, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
 
-[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), and maps with their hashers (11.6) are in `base`, and so are the cells, `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8).
+[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), and maps with their hashers (11.6) are in `base`, and so are the cells (section 11.12), `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8).
 
 ### 11.1 List(T)
 
@@ -323,3 +323,15 @@ Vectors are postponed (section 5.9): these operations are checked, but no back e
 | [11.11.5] `swap(s: &mut Self, i: I, j: J)`, where `I: type(Int)` and `J: type(Int)` | Swaps two elements. An index out of bounds traps with code 3. |
 | [11.11.6] `reverse(s: &mut Self)` | Puts the elements in reverse order. |
 | [11.11.7] `fill(s: &mut Self, x: T)`, where `T: type(Copy)` | Makes every element `x`. |
+
+### 11.12 Cells
+
+[11.12.1] The module `base::cell` has the types of 10.19.2 and 10.19.8, and names `UnsafeCell` too. Each has `new`, which `OnceCell` calls without a value, `get_mut(c: &mut Self)` for the value where nothing else reaches it, and `into_inner(c: Self)`. A `Cell`, a `RefCell`, and an `OnceCell` implement `Default`, and `Debug` when the value does; for a `Cell`, the value must be `Copy` too.
+
+| Function | Meaning |
+| --- | --- |
+| [11.12.2] `Cell::get(c: &Self): T`, where `T: type(Copy)`; `Cell::take(c: &Self): T`, where `T: type(Default)` | A copy of the value; the value itself, leaving the default. |
+| [11.12.3] `Cell::set(c: &Self, x: T)`, `Cell::replace(c: &Self, x: T): T` | Put in `x`, and drop the value before or give it. |
+| [11.12.4] `RefCell::borrow(c: &'c Self): Ref('c, T)`, `RefCell::borrow_mut(c: &'c Self): RefMut('c, T)` | A guard that derefs to the value (10.19.3). They panic where the value is borrowed in a way that does not allow it; `try_borrow` and `try_borrow_mut` give `.none` there. |
+| [11.12.5] `OnceCell::get(c: &Self): ?&T`, `OnceCell::set(c: &Self, x: T): void!T` | The value, when there is one; set it, or give `x` back when there is one already. |
+| [11.12.6] `OnceCell::get_or_init(c: &Self, make: F): &T`, where `F: type(move fn(): T)` | The value, set to what `make` gives when there is none. When `make` sets the cell itself, that value stays and the other is dropped. |

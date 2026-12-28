@@ -2049,7 +2049,7 @@ Mutation through a shared reference goes through exactly one primitive, `UnsafeC
 
 [10.19.1] **`UnsafeCell(T)`** is the only way to mutate data reachable through a shared reference. `core::cell::UnsafeCell::get(c: &UnsafeCell(T)): *mut T` returns a raw pointer to the contents; writing through it is allowed even while shared references to the cell exist, subject to the aliasing rules for the pointer (10.21.13). `get_mut(c: &mut UnsafeCell(T)): &mut T` needs no promise, since nothing else reaches the contents while the cell is borrowed `&mut`. The optimizer never assumes that memory inside an `UnsafeCell` is unchanged while a shared reference to it is live. `UnsafeCell(T)` is invariant in `T`, not `Sync`, and has the same layout as `T`.
 
-[10.19.2] **Library types on top**, all in `base`:
+[10.19.2] **Library types on top**, all in `base::cell` (section 11.12):
 
 | Type | Checking | Failure |
 | --- | --- | --- |

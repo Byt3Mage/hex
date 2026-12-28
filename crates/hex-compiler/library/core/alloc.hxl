@@ -7,7 +7,7 @@ use package::ptr;
 pub struct Layout { size: usize, align: usize }
 
 /// Why there is no such `Layout`
-pub union LayoutError {
+pub union(u8) LayoutError {
     /// The size is 0. What takes no memory has no block, and `ptr::dangling` is its
     /// address.
     empty,
@@ -77,7 +77,7 @@ pub unsafe trait Allocator {
     unsafe fn free(a: &Self, block: *mut u8, layout: Layout);
 
     /// Makes `block` larger or smaller, perhaps by moving it. The bytes that both
-    /// have stay. On `.none` the block is as it was.
+    /// have stay. On `.none` the `block` remains unchanged.
     ///
     /// # Safety
     ///

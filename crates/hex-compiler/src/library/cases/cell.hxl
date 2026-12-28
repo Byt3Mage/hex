@@ -1,0 +1,122 @@
+// `base::cell`: what each cell does, and what happens when the caller's code uses the cell
+// again in the middle of it.
+
+use base::{Cell, List, OnceCell, RefCell};
+use base::cell::SyncUnsafeCell;
+
+fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+
+/// What `Debug` writes for `x`
+fn shown<T: type(Debug)>(x: &T): List(u8) {
+    mut out: List(u8) = List::new();
+    _ := write(&mut Text { to: &mut out }, @fmt("{*x:?}"));
+    out
+}
+struct Text('o) { to: &mut 'o List(u8) }
+impl<'o> Write for Text('o) {
+    fn write_str(t: &mut Self, s: &str): void!WriteError { t.to.extend(s.as_bytes().iter().map(|b| *b)); }
+}
+fn shows<T: type(Debug)>(x: &T, text: &str): bool { shown(x)[..] == text.as_bytes()[..] }
+
+fn cells() {
+    c := Cell::new(3);
+    c.set(c.get() + 1);
+    need((c.replace(9) == 4) and (c.get() == 9), "set and replace");
+    need((c.take() == 9) and (c.get() == 0), "take");
+    need(shows(&c, "Cell(0)"), "debug of a cell");
+    mut d: Cell(?*own i32) = .{ ... };
+    need(d.replace(@alloc(5)) == .none, "default");
+    if x! := d.get_mut() { **x += 1; }
+    x! := d.take() else { @panic("there is one"); };
+    need((*x == 6) and (d.into_inner() == .none), "what is not copied");
+    need(@sizeof(Cell(u8)) == 1, "no more than the value");
+}
+
+/// Writes to the cell that it is in when it is dropped.
+struct Last('o) { of: ?&'o Cell(i32) }
+impl<'o> Drop for Last('o) {
+    fn drop(l: &mut Self) { if c! := l.of { c.set(c.get() + 1); } }
+}
+
+fn borrows() {
+    c := RefCell::new(List::from([1, 2]));
+    {
+        a := c.borrow();
+        b := c.borrow();
+        need((a.len() == 2) and (b[1] == 2), "two that read");
+        need(@tag(c.try_borrow_mut()) == .none, "none may change it then");
+    }
+    {
+        mut a := c.borrow_mut();
+        a.push(3);
+        a[0] = 7;
+        need((@tag(c.try_borrow()) == .none) and (@tag(c.try_borrow_mut()) == .none), "no other beside it");
+        need(shows(&c, "RefCell(borrowed)"), "debug of what is borrowed");
+    }
+    c.borrow_mut().push(4);
+    if mut a! := c.try_borrow_mut() { a.push(5); } else { @panic("the last one ended with its statement"); }
+    need((c.borrow().len() == 5) and shows(&c, "RefCell([7, 2, 3, 4, 5])"), "all that was changed");
+    need(@tag(c.try_borrow_mut()) == .some, "`debug` ends its borrow");
+
+    mut d: RefCell(i32) = .{ ... };
+    @leak(d.borrow());
+    need((@tag(d.try_borrow()) == .some) and (@tag(d.try_borrow_mut()) == .none), "a guard that is leaked");
+    *d.get_mut() += 1;
+    need(d.into_inner() == 1, "get_mut and into_inner ask for none");
+}
+
+fn once() {
+    c: OnceCell(List(i32)) = OnceCell::new();
+    need((@tag(c.get()) == .none) and shows(&c, "OnceCell(empty)"), "nothing yet");
+    a := c.get_or_init(|| List::from([1, 2]));
+    b := c.get_or_init(|| @panic("there is one"));
+    need((a.len() == 2) and @same(a, b), "one value for all");
+    match c.set(List::from([3])) {
+        .{ err: x } => need(x[0] == 3, "the one that comes back"),
+        _ => @panic("there is one"),
+    }
+    need((a[0] == 1) and shows(&c, "OnceCell([1, 2])"), "the first one stays");
+
+    drops := Cell::new(0);
+    {
+        d := OnceCell::new();
+        first := d.get_or_init(|| {
+            _ := d.set(Last { of: .none });
+            Last { of: &drops }
+        });
+        need((@tag(first.of) == .none) and (drops.get() == 1), "one that is set while another is made");
+    }
+    need(drops.get() == 1, "each is dropped once");
+
+    mut e: OnceCell(i32) = OnceCell::new();
+    need((e.set(4) == .{ ok: {} }) and (e.set(5) == .{ err: 5 }), "set");
+    if x! := e.get_mut() { *x += 1; }
+    need(e.into_inner() == .{ some: 5 }, "get_mut and into_inner");
+}
+
+static TICKS: SyncUnsafeCell(u32) = SyncUnsafeCell::new(40);
+
+fn ticks() {
+    // SAFETY: there is one thread, and no reference to the value.
+    unsafe {
+        *TICKS.get() += 2;
+        need(*TICKS.get() == 42, "a static");
+    }
+    mut c := SyncUnsafeCell::new(1);
+    *c.get_mut() += 1;
+    need(c.into_inner() == 2, "one that is not a static");
+}
+
+fn all(): i32 {
+    cells();
+    borrows();
+    once();
+    6
+}
+const EARLY: i32 = all();
+
+pub fn main(): i32 {
+    need(all() == EARLY, "while compiling and when it runs");
+    ticks();
+    0
+}
