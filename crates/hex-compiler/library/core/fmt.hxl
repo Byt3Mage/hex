@@ -85,6 +85,11 @@ const MAX_DEPTH: u32 = 16;
 pub struct Formatter('w) { out: &mut 'w any(Write, 'w), depth: u32 }
 
 impl<'w> Formatter('w) {
+    /// Shows `value`, as with `out.write(@fmt("{x}, {y}"))`.
+    pub fn write<A: type(Format)>(f: &mut Self, value: A): void!WriteError {
+        A::fmt(&value, f, &FormatSpec::default())
+    }
+
     pub fn write_str(f: &mut Self, s: &str): void!WriteError { f.out.write_str(s) }
 
     pub fn write_char(f: &mut Self, c: char): void!WriteError {
