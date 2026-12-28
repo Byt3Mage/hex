@@ -118,6 +118,12 @@ pub trait Int is type(
     ///
     /// `a >> n` does not trap.
     #[intrinsic(unchecked_shr)] unsafe fn unchecked_shr<N: type(Int)>(a: Self, n: N): Self;
+
+    /// The lesser of two values
+    fn min(a: Self, b: Self): Self { if b < a { b } else { a } }
+
+    /// The greater of two values
+    fn max(a: Self, b: Self): Self { if a < b { b } else { a } }
 }
 
 /// `x as U`, for generic code, where the two types are not known: a narrower type keeps the
