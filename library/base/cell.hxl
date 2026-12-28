@@ -83,7 +83,7 @@ impl<T: type(Sized)> RefCell(T) {
     /// # Traps
     ///
     /// It panics when the value is borrowed by a `RefMut`.
-    pub fn borrow<'o>(c: &'o Self): Ref('o, T) {
+    pub fn borrow(c: &Self): Ref('c, T) {
         c.try_borrow() catch @panic("the `RefCell` is borrowed, by one that may change it")
     }
 
@@ -92,12 +92,12 @@ impl<T: type(Sized)> RefCell(T) {
     /// # Traps
     ///
     /// It panics when the value is borrowed at all.
-    pub fn borrow_mut<'o>(c: &'o Self): RefMut('o, T) {
+    pub fn borrow_mut(c: &Self): RefMut('c, T) {
         c.try_borrow_mut() catch @panic("the `RefCell` is borrowed already")
     }
 
     /// As `borrow`, or `.none` where that would panic.
-    pub fn try_borrow<'o>(c: &'o Self): ?Ref('o, T) {
+    pub fn try_borrow(c: &Self): ?Ref('c, T) {
         count := c.borrows.get();
         if count < 0 { return .none; }
         c.borrows.set(count + 1);
@@ -105,7 +105,7 @@ impl<T: type(Sized)> RefCell(T) {
     }
 
     /// As `borrow_mut`, or `.none` where that would panic.
-    pub fn try_borrow_mut<'o>(c: &'o Self): ?RefMut('o, T) {
+    pub fn try_borrow_mut(c: &Self): ?RefMut('c, T) {
         if c.borrows.get() != 0 { return .none; }
         c.borrows.set(-1);
         RefMut { cell: c }

@@ -257,7 +257,7 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
     /// # Traps
     ///
     /// With code 3, when `r` is not inside the list.
-    pub fn drain<'o, R: type(SliceRange)>(list: &mut 'o Self, r: R): DrainIn('o, T, A) {
+    pub fn drain<R: type(SliceRange)>(list: &mut Self, r: R): DrainIn('list, T, A) {
         .{ from, to } := r.within(list.len) catch trap::out_of_bounds();
         // From here on the list has only the elements before the range, so none is in use
         // twice, whatever happens to the drain.

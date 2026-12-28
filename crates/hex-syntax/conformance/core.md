@@ -26,7 +26,7 @@
 | [11.1.27] `resize(v: &mut Self, n: usize, x: T)`, where `T: type(Copy)`; `resize_with(v: &mut Self, n: usize, make: F)`, where `F: type(mut fn(): T)` | Make the length `n`: drop the elements from `n` on, or add copies of `x`, or what each call of `make` gives, at the end. |
 | [11.1.14] `append(v: &mut Self, other: &mut Self)` | Move every element of `other` to the end, leaving `other` empty. |
 | [11.1.15] `extend(v: &mut Self, items: I)`, where `I: type(Iterator(Item = T))` | Add each item of `items` at the end. |
-| [11.1.29] `drain(v: &mut 'v Self, r: R): DrainIn('v, T, A)`, where `R: type(core::slice::SliceRange)` | An iterator that moves out the elements in the range `r`. Dropping it drops those that were not asked for and closes the gap; the buffer stays. The list is borrowed until then. When it is leaked, the list keeps only what is before `r`. |
+| [11.1.29] `drain(v: &mut Self, r: R): DrainIn('v, T, A)`, where `R: type(core::slice::SliceRange)` | An iterator that moves out the elements in the range `r`. Dropping it drops those that were not asked for and closes the gap; the buffer stays. The list is borrowed until then. When it is leaked, the list keeps only what is before `r`. |
 | [11.1.16] `reserve(v: &mut Self, n: usize)` | Make room for `len + n` elements. |
 | [11.1.17] `shrink_to_fit(v: &mut Self)` | Make the capacity the length. |
 | [11.1.18] `leak(v: Self): &mut 'static [T]`, where `T: type('static)` | The elements in use as a slice, consuming the list and copying nothing. The buffer is never freed (10.6.1), so the allocator is `'static` too. |
@@ -332,6 +332,6 @@ Vectors are postponed (section 5.9): these operations are checked, but no back e
 | --- | --- |
 | [11.12.2] `Cell::get(c: &Self): T`, where `T: type(Copy)`; `Cell::take(c: &Self): T`, where `T: type(Default)` | A copy of the value; the value itself, leaving the default. |
 | [11.12.3] `Cell::set(c: &Self, x: T)`, `Cell::replace(c: &Self, x: T): T` | Put in `x`, and drop the value before or give it. |
-| [11.12.4] `RefCell::borrow(c: &'c Self): Ref('c, T)`, `RefCell::borrow_mut(c: &'c Self): RefMut('c, T)` | A guard that derefs to the value (10.19.3). They panic where the value is borrowed in a way that does not allow it; `try_borrow` and `try_borrow_mut` give `.none` there. |
+| [11.12.4] `RefCell::borrow(c: &Self): Ref('c, T)`, `RefCell::borrow_mut(c: &Self): RefMut('c, T)` | A guard that derefs to the value (10.19.3). They panic where the value is borrowed in a way that does not allow it; `try_borrow` and `try_borrow_mut` give `.none` there. |
 | [11.12.5] `OnceCell::get(c: &Self): ?&T`, `OnceCell::set(c: &Self, x: T): void!T` | The value, when there is one; set it, or give `x` back when there is one already. |
 | [11.12.6] `OnceCell::get_or_init(c: &Self, make: F): &T`, where `F: type(move fn(): T)` | The value, set to what `make` gives when there is none. When `make` sets the cell itself, that value stays and the other is dropped. |
