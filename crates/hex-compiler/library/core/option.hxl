@@ -89,13 +89,3 @@ impl<T: type(Hash), E: type(Hash)> Hash for Result(T, E) {
         }
     }
 }
-
-impl<T: type> Option(T) {
-    #[inline(always)]
-    pub fn is_some(self: &Self): bool {
-        match self {
-            .some => true,
-            .none => false,
-        }
-    }
-}
