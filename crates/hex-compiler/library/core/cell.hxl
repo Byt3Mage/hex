@@ -11,5 +11,8 @@ impl<T> UnsafeCell(T) {
     /// reference to the value is in use then, and no other thread.
     pub fn get(c: &Self): *mut T { @raw(c.value) as *mut T }
 
+    /// The value, which nothing else can reach while `c` is borrowed.
+    pub fn get_mut(c: &mut Self): &mut T { &mut c.value }
+
     pub fn into_inner(c: Self): T { c.value }
 }

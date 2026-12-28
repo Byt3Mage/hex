@@ -64,6 +64,10 @@ impl<T: type(Word)> Atomic(T) {
         if stored { before } else { .{ err: before } }
     }
 
+    /// The value, which no other thread can reach while `a` is borrowed. So reading and
+    /// writing it needs no atomic operation.
+    pub fn get_mut(a: &mut Self): &mut T { a.value.get_mut() }
+
     /// The value, which nothing shares any more.
     pub fn into_inner(a: Self): T { a.value.into_inner() }
 }
