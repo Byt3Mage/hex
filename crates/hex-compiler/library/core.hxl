@@ -26,7 +26,7 @@ pub use package::ops::{
     Add, BitAnd, BitNot, BitOr, BitXor, Call, CallMut, CallOnce, Deref, DerefMut, Div, Index, IndexMut, Mul, Neg, Rem,
     Shl, Shr, Sub,
 };
-pub use package::option::{Option, Result};
+pub use package::option::{Option, Result, err};
 pub use package::reflect::{
     ArrayInfo, Attr, Attribute, Attrs, ConstraintInfo, Decl, DeclKind, Field, FnDecl, FnInfo, Param, Primitive,
     RefInfo, StructInfo, StructKind, TraitInfo, TypeArg, TypeInfo, UnionInfo, UnionKind,

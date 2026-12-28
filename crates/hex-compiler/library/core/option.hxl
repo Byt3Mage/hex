@@ -89,3 +89,8 @@ impl<T: type(Hash), E: type(Hash)> Hash for Result(T, E) {
         }
     }
 }
+
+#[inline(always)]
+pub fn err<T: type, E: type>(err: E): T!E {
+    .{ err }
+}
