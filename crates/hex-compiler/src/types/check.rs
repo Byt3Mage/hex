@@ -11,7 +11,7 @@ use hex_syntax::{
 
 use super::{
     TypeErrorKind, ffi, impls,
-    items::{ConstKind, Fields, Notes, ParamKind, Signature, Written},
+    items::{ConstKind, FieldTy, Fields, Notes, ParamKind, Signature, Written},
     kinds,
     layout::NoLayout,
     sized,
@@ -349,6 +349,7 @@ impl Check<'_> {
             self.error_here(TypeErrorKind::InfiniteSize { name, path });
             return;
         }
+        self.field_sizes(own, &fields.fields);
         if (kind == DefKind::Struct)
             && let Some(backing) = fields.backing
         {
@@ -363,6 +364,22 @@ impl Check<'_> {
             self.error(span, TypeErrorKind::ReprHere);
         } else if own_args.is_empty() {
             self.aligned(span, own);
+        }
+    }
+
+    /// What each of the fields of the type `own` holds by value has a size. That of a
+    /// parameter is asked for where the type is used, and that of what a function computes
+    /// from one has to be said by the function (spec 5.2.16).
+    fn field_sizes(&mut self, own: TyId, fields: &[FieldTy]) {
+        let before = self.out.len();
+        for (index, field) in fields.iter().enumerate() {
+            // What is wrong with the type as it is written comes after the name, and is said.
+            let end = fields.get(index + 1).map_or(u32::MAX, |next| next.span.start);
+            let is_reported =
+                (self.out[..before].iter()).any(|error| (field.span.start..end).contains(&error.span.start));
+            if !is_reported && !self.db.types.has_error(Arg::Ty(field.ty)) {
+                self.has_size(field.span, own, field.ty);
+            }
         }
     }
 
@@ -456,7 +473,12 @@ impl Check<'_> {
         if self.db.sized.contains(&ty) {
             return;
         }
-        if let Some(part) = sized::missing(self.db, self.env(), ty, true) {
+        self.has_size(span, ty, ty);
+    }
+
+    /// `held`, which `ty` holds, has a size, and so has all that it holds by value.
+    fn has_size(&mut self, span: Span, ty: TyId, held: TyId) {
+        if let Some(part) = sized::missing(self.db, self.env(), held, true) {
             let is_param = !kinds::is_unsized(self.db, part);
             let (ty, part) = (self.db.show(ty), self.db.show(part));
             self.error(

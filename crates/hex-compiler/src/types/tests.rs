@@ -214,6 +214,48 @@ fn what_a_declaration_needs_the_size_of() {
     each("", &cases);
 }
 
+// rule: 5.2.16, 7.6.9
+#[test]
+fn fields_of_computed_types() {
+    let needs = |ty: &str, at: &str| {
+        format!("`{ty}` needs the size of `F(T)`, which may have none; ask for one with `type(Sized)` ({at})")
+    };
+    let none = |ty: &str, at: &str| format!("`{ty}` holds `str` by value, which has no fixed size ({at})");
+    let cases = [
+        ("struct S(T: type(Reflect)) { x: F(T) }", needs("S(T)", "x")),
+        ("struct S(T: type(Reflect)) { x: [F(T); 3] }", needs("S(T)", "x")),
+        (
+            "struct S(T: type(Reflect)) { u8, struct { F(T), u8 } }",
+            needs("S(T)", "struct { F(T), u8 }"),
+        ),
+        ("union S(T: type(Reflect)) { none, some: F(T) }", needs("S(T)", "some")),
+        ("struct S(T: type(Reflect)) { x: Of(T) }", needs("S(T)", "x")),
+        // Each is told of once, where it is written.
+        (
+            "struct S(T: type(Reflect)) { x: ?F(T), y: &'static ?F(T) }",
+            [needs("?F(T)", "?F(T)"), needs("?F(T)", "?F(T)")].join("\n    "),
+        ),
+        // Something says it, or no value is held.
+        (
+            "struct S(T: type(Reflect)) { x: Sure(T), y: [?Sure(T); 2] }",
+            String::new(),
+        ),
+        (
+            "struct S(T: type(Reflect)) { x: *F(T), y: &'static F(T), z: *own F(T) }",
+            String::new(),
+        ),
+        // One that is known says it itself.
+        ("struct S { x: F(u8), y: Of(u8), z: *F(i32) }", String::new()),
+        ("struct S { x: Of(i32) }", none("S", "x")),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(text, error)| (*text, error.as_str())).collect();
+    each(
+        "fn F(T: type(Reflect)): type { if T == i32 { str } else { T } } \
+         fn Sure(T: type(Reflect)): type(Sized) { u8 } const Of(T: type(Reflect)): type = struct { x: F(T) };",
+        &cases,
+    );
+}
+
 // rule: 5.2.13, 5.2.14, 5.2.15
 #[test]
 fn unsized_types() {
