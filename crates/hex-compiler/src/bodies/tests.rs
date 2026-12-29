@@ -5303,23 +5303,23 @@ fn addresses_and_files() {
                 "fn f(a: usize): ?*[u8] { ptr_from_addr(a) }",
                 &["`[u8]` does not implement `Sized` (ptr_from_addr(a))"],
             ),
-            ("fn f(): &'static [u8] { @embed_file(\"app.hxl\") }", &[]),
+            ("fn f(): &'static [u8] { @embed(\"app.hxl\") }", &[]),
             (
-                "fn f(comptime p: &str): &'static [u8] { @embed_file(p) } fn g() { f(\"app.hxl\"); }",
+                "fn f(comptime p: &str): &'static [u8] { @embed(p) } fn g() { f(\"app.hxl\"); }",
                 &[],
             ),
             (
-                "fn f() { @embed_file(\"nope\"); }",
+                "fn f() { @embed(\"nope\"); }",
                 &["cannot read the file `nope`, whose path is relative to this source file (\"nope\")"],
             ),
             (
-                "fn f(p: &str) { @embed_file(p); }",
+                "fn f(p: &str) { @embed(p); }",
                 &[
                     "`p` has its value only when the code runs, and this is computed before; a parameter written `comptime p` is known then (p)",
                 ],
             ),
             (
-                "fn f() { @embed_file(3); }",
+                "fn f() { @embed(3); }",
                 &["expected `&str`, and this is `<integer>` (3)"],
             ),
         ],
@@ -5337,7 +5337,7 @@ fn files_of_a_program() {
         ),
         (
             "app/sub.hxl",
-            "pub const ALL: &'static [u8] = @embed_file(\"sub/data.bin\");",
+            "pub const ALL: &'static [u8] = @embed(\"sub/data.bin\");",
         ),
         ("app/sub/data.bin", "abc"),
     ]);

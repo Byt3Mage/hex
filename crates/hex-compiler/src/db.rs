@@ -110,7 +110,7 @@ pub struct Db {
     pub(crate) builtins: HashMap<Symbol, DefId>,
 
     asts: IdMap<FileId, Rc<ParsedFile>>,
-    /// The files that `@embed_file` reads. `None` for one that cannot be read.
+    /// The files that `@embed` reads. `None` for one that cannot be read.
     embedded: HashMap<PathBuf, Option<DataId>>,
     items: IdMap<PackageId, Rc<PackageItems>>,
     resolutions: IdMap<DefId, Rc<Resolution>>,

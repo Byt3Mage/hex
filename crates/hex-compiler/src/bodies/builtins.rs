@@ -84,7 +84,7 @@ impl Checker<'_> {
                 self.destruct(expr, def, value, want, span)
             }
             "error" if let &[message] = args => self.error_call(message, span),
-            "embed_file" => {
+            "embed" => {
                 let &[path] = args else { return count(self, 1) };
                 self.embed_file(expr, path, span)
             }

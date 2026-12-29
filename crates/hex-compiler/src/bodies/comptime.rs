@@ -646,7 +646,7 @@ impl Checker<'_> {
         })
     }
 
-    /// `@embed_file(path)`: the bytes of a file, whose path is relative to the one that the
+    /// `@embed(path)`: the bytes of a file, whose path is relative to the one that the
     /// call is in (spec 7.7.33).
     pub fn embed_file(&mut self, expr: ExprId, path: ExprId, span: Span) -> Node {
         let byte = self.intern(TyKind::Int { signed: false, bits: 8 });

@@ -395,8 +395,8 @@ fn addresses_and_the_bytes_of_files() {
     is_right(
         "
         fn at(a: usize): ?*u32 { ptr_from_addr(a) }
-        static ALL: &'static [u8] = @embed_file(\"app.hxl\");
-        const LEN: usize = comptime @embed_file(\"app.hxl\").len();
+        static ALL: &'static [u8] = @embed(\"app.hxl\");
+        const LEN: usize = comptime @embed(\"app.hxl\").len();
         pub fn main(): i32 {
             mut x: u32 = 7;
             a := @raw_mut(x) as usize;
