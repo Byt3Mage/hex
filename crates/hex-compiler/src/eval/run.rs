@@ -345,7 +345,7 @@ impl<'a> Machine<'a> {
     }
 
     /// Calls `target` with `first`, when there is one, and then `args`.
-    fn call_target(
+    pub fn call_target(
         &mut self,
         here: &Here,
         target: Target,
@@ -357,6 +357,7 @@ impl<'a> Machine<'a> {
             Target::Code(code) => self.call_code(here, code, first, args, to),
             Target::Intrinsic(intrinsic, of) => self.intrinsic(here, intrinsic, of, args, to),
             Target::Foreign(def) => Err(Why::Foreign(self.db.name_of(def)).into()),
+            Target::Later(what) => self.later(here, what, args, to),
             Target::Unknown(def) => Err(Why::NotYet(self.db.path(def)).into()),
             Target::Dynamic(of) => {
                 let Some((&own, rest)) = args.split_first() else { return Err(Stop::Failed) };

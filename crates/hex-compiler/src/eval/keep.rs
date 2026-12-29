@@ -7,6 +7,7 @@ use super::{
     Base, Block, Data, DataId, Pointer, Run, Stop, Why,
     info::{Form, Info},
     run::{HeapState, Machine},
+    values::Given,
 };
 use crate::{
     bodies::tree::FnRef,
@@ -14,7 +15,9 @@ use crate::{
     resolve::DefKind,
     types::{
         items::ConstKind,
-        ty::{Arg, TyKind},
+        ty::{Arg, TyKind, ValueId},
+        value::Value,
+        values,
     },
 };
 
@@ -104,6 +107,25 @@ impl Machine<'_> {
         }
     }
 
+    /// `given`, of the type `info`, as an argument that types and functions are told apart by:
+    /// a value that a constant could hold (spec 7.6.5).
+    pub fn argument(&mut self, given: Given, info: &Info) -> Run<ValueId> {
+        if values::kind_of(self.db, info.ty).is_some() {
+            let number = self.number_in(given, info)?;
+            return Ok(self.db.types.intern_value(Value::constant(number)));
+        }
+        let slot = self.new_slot(info)?;
+        let pointer = self.slot_pointer(slot);
+        self.store(pointer, info, given)?;
+        self.check(pointer, info)?;
+        let block = self.slots[slot].block.clone();
+        self.free_slots(slot);
+        let changes = self.changes(info);
+        let data = self.keep(block, changes)?;
+        let data = self.db.same_data(data, info.ty).ok_or(Stop::Failed)?;
+        Ok(self.db.types.intern_value(Value::data(data)))
+    }
+
     /// Makes static data of `block`, and of each block of the heap that it leads
     /// to, all of which `ptr::make_static` kept.
     fn keep(&mut self, block: Block, changes: bool) -> Run<DataId> {
@@ -128,7 +150,12 @@ impl Machine<'_> {
                 let info = self.info(ty)?;
                 let changes = self.changes(&info);
                 let own = self.db.new_data(None);
-                let block = std::mem::take(&mut self.heap[index as usize].block);
+                let block = &mut self.heap[index as usize].block;
+                // Code that still runs may use it too.
+                let block = match self.calls.is_empty() {
+                    true => std::mem::take(block),
+                    false => block.clone(),
+                };
                 waiting.push((own, block, changes));
                 kept.push((index, own));
                 *base = Base::Data(own);

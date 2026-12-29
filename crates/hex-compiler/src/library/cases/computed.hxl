@@ -1,0 +1,105 @@
+// Types and numbers that code computes while it runs at compile time, given to what is told
+// apart by them: type constructors, functions, `@typeinfo`, and `is`.
+
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
+
+struct P { x: i32, y: f32, z: u8 }
+struct Vector(T: type(Sized)) { first: ?*T, len: usize }
+struct Buf(T: type(Copy), N: usize) { items: [T; N] }
+union Kind { alone, shared }
+impl Copy for Kind {}
+struct Owned(how: Kind, T: type) { at: *T }
+union Either(A: type(Sized), B: type(Sized)) { a: A, b: B }
+const Two(A: type(Sized), B: type(Sized)): type = struct { a: A, b: B };
+const Shared(T: type): type = Owned(.shared, T);
+
+/// Each field of `T` in a vector of its own
+fn Soa(T: type(Reflect)): type {
+    comptime all := (@typeinfo(T).struct_type catch @panic("this takes a struct")).fields;
+    comptime n := all.len();
+    mut fields := [Field::def("", void) ** n];
+    for i in 0..n { fields[i] = Field::def(all[i].name, Vector(all[i].ty)); }
+    struct_of(&fields)
+}
+
+fn total(ts: &[type]): usize {
+    mut sum: usize = 0;
+    for t in ts.iter() { sum += sizeof(*t); }
+    sum
+}
+
+// What a type is, asked in an ordinary loop
+fn describe(ts: &[type]): usize {
+    mut found: usize = 0;
+    for t in ts.iter() {
+        if *t is type(Copy) { found += 1; }
+        if *t is type(Add(i32)) { found += 10; }
+        if s! := @typeinfo(*t).struct_type { found += 100 * s.fields.len(); }
+        if *t == Vector(ts[0]) { found += 1000; }
+    }
+    found
+}
+
+// Parts that are known are given with those that are not, each made of others.
+fn mixed(K: type(Sized), ts: &[type], n: usize): type {
+    m := n + 1;
+    kept := Two(Buf(ts[0], m), ?Vector(*own ts[1]));
+    Either(K, if n == 0 { kept } else { Two(kept, K) })
+}
+
+// A variant is one of the values that types hold.
+fn owned(ts: &[type], shares: bool): type {
+    how: Kind = if shares { .shared } else { .alone };
+    mut out: type = void;
+    for t in ts.iter() { out = Owned(how, struct_of(&[Field::def("item", *t), Field::def("rest", out)])); }
+    out
+}
+
+// A function takes any value that a constant could hold.
+fn measure(comptime name: &str, comptime by: i32, T: type(Sized), more: usize): usize {
+    comptime n := name.len() * sizeof(T);
+    n + more + ((by + 100) as usize)
+}
+
+fn measured(ts: &[type]): usize {
+    names := ["a", "bcd"];
+    mut sum: usize = 0;
+    for i in 0..2 { sum += measure(names[i], (i as i32) - 1, ts[i], i * 1000); }
+    sum
+}
+
+struct Scale(N: usize) {}
+
+impl<N: usize> Scale(N) {
+    fn size(x: &Self, T: type(Sized)): usize { N * sizeof(T) }
+    fn of(T: type(Sized)): usize { N + sizeof(T) }
+}
+
+fn scaled(ts: &[type]): usize { x := Scale(3) {}; x.size(ts[0]) + Scale(5)::of(ts[1]) }
+
+// A closure has them too.
+fn all(ts: &[type], asked: fn(type): bool): bool {
+    for t in ts.iter() { if not asked(*t) { return false; } }
+    true
+}
+
+fn smalls(ts: &[type]): bool { all(ts, |t| sizeof(t) <= 2) }
+
+comptime {
+    need(total(&[i32, u8, i64]) == 13, "sizes");
+    need(describe(&[i32, P, Vector(i32)]) == 1 + 10 + 300 + 200 + 1000, "asked");
+    need(mixed(u8, &[i32, P], 0) == Either(u8, Two(Buf(i32, 1), ?Vector(*own P))), "mixed");
+    need(mixed(u8, &[i32, P], 2) == Either(u8, Two(Two(Buf(i32, 3), ?Vector(*own P)), u8)), "mixed again");
+    need(owned(&[i32, u8], false) == Owned(.alone, struct { item: u8, rest: Owned(.alone, struct { item: i32, rest: void }) }), "a variant");
+    need(measured(&[u8, u16]) == (1 + 99) + (6 + 1000 + 100), "arguments");
+    need(scaled(&[u8, u16]) == 3 + 7, "methods");
+    need(smalls(&[u8, u16]) and not smalls(&[u8, u32]), "a closure");
+    t := P;
+    need(Shared(t) == Owned(.shared, P), "an alias");
+}
+
+pub fn main(): i32 {
+    soa: Soa(P) = .{ x: .{ first: .none, len: 1 }, y: .{ first: .none, len: 2 }, z: .{ first: .none, len: 4 } };
+    v: Vector(f32) = soa.y;
+    if (soa.x.len + v.len + soa.z.len) == 7 { 0 } else { 1 }
+}

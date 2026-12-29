@@ -70,7 +70,7 @@ pub fn check(db: &mut Db, instance: &Instance, asked: &mut Asked) -> Vec<Found> 
                     say(format!("`{}` is called as a `{kind:?}`, which it is not", db.show(ty)));
                 }
             }
-            Callee::Compare { .. } => {}
+            Callee::Later(_) | Callee::Compare { .. } => {}
         }
         match target {
             Target::Code(Code::Fn(of)) | Target::Dynamic(of) => asked.function(db, of, &mut say),

@@ -1,0 +1,150 @@
+// Names that `comptime` declares in a body, and what may use them.
+
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
+
+fn fields_of(T: type(Reflect)): &'static [Field] {
+    (@typeinfo(T).struct_type catch @panic("this takes a struct")).fields
+}
+
+fn count(T: type(Reflect)): usize { fields_of(T).len() }
+fn below(T: type(Sized)): i32 { 16 - (sizeof(T) as i32) }
+
+struct P { x: i32, y: f32, z: u8 }
+struct Wrap(T: type(Sized)) { x: T }
+
+// A name for what a type may hold is the same as that.
+fn same<T: type(Reflect)>(_: &T): [u8; count(T)] {
+    comptime n := count(T);
+    [7 ** n]
+}
+
+fn more<N: usize>(x: [i32; N]): [i32; N + 1] {
+    comptime m := N + 1;
+    mut y: [i32; m] = [0 ** m];
+    for i in 0..N { y[i] = x[i]; }
+    y
+}
+
+fn zeros(comptime n: usize): [u8; n] { [0 ** n] }
+
+fn passed<T: type(Reflect)>(_: &T): usize {
+    comptime n := count(T);
+    a: [u8; n] = zeros(n);
+    a.len()
+}
+
+// One of any integer type is a length, as a constant is.
+fn signed<T: type(Sized)>(_: &T): usize {
+    comptime n := below(T);
+    comptime k := 3;
+    [0 ** n].len() + [0 ** k].len()
+}
+
+fn total<T: type(Reflect)>(x: &T): i32 {
+    comptime fields := fields_of(T);
+    mut all := 0;
+    comptime for f in fields {
+        comptime name := f.name;
+        comptime is_int := f.ty == i32;
+        comptime if is_int { all += @field(x, name); } else { all += name.len() as i32; }
+    }
+    comptime last := fields[fields.len() - 1];
+    comptime match last.ty { u8 => { all += 100; } _ => {} }
+    all
+}
+
+fn is_small<T: type(Reflect, Sized)>(_: &T): bool {
+    comptime small := sizeof(T) <= 8;
+    comptime if small { true } else { false }
+}
+
+fn wrapped<T: type(Sized)>(x: T): ?Wrap(T) {
+    comptime U := Wrap(T);
+    y: ?U = U { x };
+    y
+}
+
+// The type of a field, in code that is checked once
+fn first<T: type(Reflect)>(_: &T): usize {
+    comptime F: type(Sized) = fields_of(T)[0].ty;
+    sizeof(F)
+}
+
+struct Buf(N: usize) { a: [u8; N] }
+
+impl<N: usize> Buf(N) {
+    fn twice(b: &Self): [u8; N * 2] {
+        comptime m := N * 2;
+        mut out: [u8; m] = [0 ** m];
+        out[0] = b.a[0];
+        out
+    }
+}
+
+fn scopes(): i32 {
+    comptime a := 3;
+    {
+        comptime a := a + 1;
+        need(a == 4, "the inner one");
+    }
+    need(a == 3, "the outer one");
+    comptime .{ b, c: .{ d, .. } } := .{ b: a * 2, c: .{ d: true, e: "x" } };
+    comptime [p, .., q] := [1, 2, 3];
+    f := |x: i32| x + b + a;
+    if d { f(p + q) } else { 0 }
+}
+
+// Each copy has its own, and none is there after the loop.
+fn copies(): usize {
+    comptime total: usize = 5;
+    mut sum: usize = 0;
+    comptime for i in 1..4 {
+        comptime total := total + 1;
+        comptime k := i * i;
+        a := [1 as u8 ** k];
+        sum += a.len() + total;
+    }
+    sum + total
+}
+
+fn of_variant(u: union { a: i32, b: bool }): usize {
+    match u {
+        .{ comptime t: x } => {
+            comptime S := @typeof(x);
+            sizeof(S)
+        }
+    }
+}
+
+fn double(x: Tokens): Tokens { quote { { comptime n := $x; n + n } } }
+
+comptime {
+    comptime n := 3;
+    if n != 3 { @panic("a block has them too"); }
+}
+
+const C: usize = { comptime k: usize = 4; k * k };
+
+fn all(): i32 {
+    v := P { x: 5, y: 1.0, z: 1 };
+    need(same(&v).len() == 3, "a length");
+    need(more([1, 2])[1] == 2, "a sum");
+    need(passed(&v) == 3, "an argument");
+    need(signed(&1i64) == 11, "an i32 as a length");
+    need(total(&v) == 107, "copies");
+    need(is_small(&3) and not is_small(&[0 ** 9]), "a choice");
+    need((wrapped("a") catch @panic("none")).x == "a", "a type");
+    need(first(&v) == 4, "the type of a field");
+    need(Buf(2) { a: [9, 1] }.twice()[0] == 9, "in an impl");
+    need(scopes() == 13, "scopes");
+    need(copies() == (14 + 18 + 5), "a loop");
+    need((of_variant(.{ a: 1 }) == 4) and (of_variant(.{ b: true }) == 1), "an arm");
+    n := 5;
+    need((@double(4) + n) == 13, "in a macro");
+    need(C == 16, "in a constant");
+    7
+}
+
+const EARLY: i32 = all();
+
+pub fn main(): i32 { if all() == EARLY { 0 } else { 1 } }

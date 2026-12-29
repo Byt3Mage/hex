@@ -847,6 +847,13 @@ pub enum StmtKind {
         value: Option<ExprId>,
         otherwise: Option<ExprId>,
     },
+    /// `comptime pat := value;` or `comptime pat: ty = value;`, whose names stand for what
+    /// is computed at compile time.
+    Comptime {
+        pat: PatId,
+        ty: Option<ExprId>,
+        value: ExprId,
+    },
     /// `semi` records whether the expression was followed by `;`.
     Expr {
         expr: ExprId,

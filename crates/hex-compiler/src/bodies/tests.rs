@@ -1660,7 +1660,7 @@ fn calls() {
             (
                 "fn f(n: usize) { zeros(n); }",
                 &[
-                    "`n` is a run-time value, and this is computed before the program runs; a parameter written `comptime n` is known then (n)",
+                    "`n` has its value only when the code runs, and this is computed before; a parameter written `comptime n` is known then (n)",
                 ],
             ),
             (
@@ -2201,6 +2201,205 @@ fn comptime_patterns() {
     );
 }
 
+// rule: 7.5.10
+#[test]
+fn comptime_declarations() {
+    let late = "and this is computed before";
+    each(
+        "struct P { x: i32 } fn count(T: type(Sized)): usize { sizeof(T) } fn below(T: type(Sized)): i32 { 3 - (sizeof(T) as i32) } \
+         fn fields_of(T: type(Reflect)): &'static [Field] { (@typeinfo(T).struct_type catch @panic(\"no struct\")).fields }",
+        &[
+            (
+                "fn f(n: i32) { m: i32 = 2; comptime T := @typeof(m); x: T = n; comptime .{ a, b } := .{ 1, 2 }; y: [u8; a + b] = [0 ** 3]; }",
+                &[],
+            ),
+            // The same as what a type may hold
+            (
+                "fn f<T: type(Sized)>(): [u8; count(T)] { comptime n := count(T); [0 ** n] }",
+                &[],
+            ),
+            (
+                "fn f<N: usize>(x: [u8; N + 1]) { comptime n := N + 1; y: [u8; n] = x; }",
+                &[],
+            ),
+            ("fn f<T: type(Sized)>(x: ?T) { comptime U := ?T; y: U = x; }", &[]),
+            // And any other only as itself
+            (
+                "fn f<T: type(Sized)>(x: [u8; count(T)]) { comptime n := { m := count(T); m }; y: [u8; n] = x; }",
+                &["expected `[u8; n]`, and this is `[u8; count(T)]` (x)"],
+            ),
+            (
+                "fn f<T: type(Reflect)>() { comptime F := fields_of(T)[0].ty; x: *F = null; }",
+                &["cannot find `null` in this scope (null)"],
+            ),
+            (
+                "fn f<T: type(Reflect)>(): usize { comptime F := fields_of(T)[0].ty; sizeof(F) }",
+                &["`F` does not implement `Sized` (sizeof(F))"],
+            ),
+            (
+                "fn f<T: type(Reflect)>(): usize { comptime F: type(Sized) = fields_of(T)[0].ty; sizeof(F) }",
+                &[],
+            ),
+            // What the program computes is not known, and nothing more is said of the name.
+            (
+                "fn f(n: i32) { comptime a := n; b: [u8; a] = [0 ** a]; c: a = 1; a(2); }",
+                &[&format!(
+                    "`n` has its value only when the code runs, {late}; a parameter written `comptime n` is known then (n)"
+                )],
+            ),
+            (
+                "fn f() { m := 2; comptime a := m; }",
+                &[&format!(
+                    "`m` has its value only when the code runs, {late}; one declared by `comptime m := ...` is known then (m)"
+                )],
+            ),
+            (
+                "fn f(): type { t := i32; comptime u := t; u }",
+                &[&format!(
+                    "`t` has its value only when the code runs, {late}; one declared by `comptime t := ...` is known then (t)"
+                )],
+            ),
+            // It never changes.
+            (
+                "fn f() { comptime a := 1; a = 2; }",
+                &["a constant cannot be changed (a)"],
+            ),
+            (
+                "fn f() { comptime 1 := 1; }",
+                &["the pattern does not match every value: `-2147483648..=0` is missing (1)"],
+            ),
+            // Each is computed, whether anything uses it or not.
+            (
+                "fn f() { comptime a := @panic(\"stop\"); }",
+                &["panic: stop (@panic(\"stop\"))"],
+            ),
+            (
+                "fn f() { comptime a := alloc(3); }",
+                &[
+                    "this value holds a pointer into a heap block that ends when it is computed; `ptr::make_static` keeps one (a)",
+                ],
+            ),
+            (
+                "fn f<T: type(Reflect)>(x: T) { comptime a := fields_of(T); } pub fn main() { f(P { x: 1 }); f(3); }",
+                &[
+                    "panic: no struct, while computing `a` in `app::f` (@panic(\"no struct\"))",
+                    "this is computed here (a)",
+                    "this is for `a` in `app::f`, which this leads to (f(3))",
+                ],
+            ),
+            // A length out of range is told of where the code is.
+            (
+                "fn f<T: type(Sized)>(x: T) { comptime n := below(T); y := [0 ** n]; } pub fn main() { f(1i64); }",
+                &["`-5` is not a value of `usize` (f)"],
+            ),
+            (
+                "fn f() { comptime n := true; y := [0 ** n]; }",
+                &["`n` is not a value of `usize` (n)"],
+            ),
+            // A copy of a loop has its own.
+            (
+                "fn f() { comptime for i in 0..2 { comptime j := i; } _ := [0 ** j]; }",
+                &["cannot find `j` in this scope (j)"],
+            ),
+        ],
+    );
+}
+
+// rule: 7.5.9, 7.6.4, 7.6.10
+#[test]
+fn computed_arguments() {
+    let late = "and this is computed before; one declared by";
+    let unknown =
+        "that has its value only when the code runs, and it has to be known before; one that `comptime` declares is";
+    each(
+        "struct Wrap(T: type(Sized)) { x: T } struct Hold(T: type) { x: T } struct Small(N: u8) {} \
+         fn bytes(T: type(Sized)): [u8; sizeof(T)] { [0 ** sizeof(T)] } fn same(T: type(Sized), x: T) {} \
+         fn dep(T: type, comptime x: *T): usize { 1 } fn copies(T: type(Copy)): bool { true } \
+         fn at(comptime x: &i32): i32 { *x }",
+        &[
+            (
+                "fn f(ts: &[type]): type { t := ts[0]; if t is type(Copy) { Wrap(?t) } else { Hold(*t) } }",
+                &[],
+            ),
+            // Each expression has a type before the code runs.
+            (
+                "fn f(ts: &[type]) { t := ts[0]; _ := bytes(t); }",
+                &[&format!(
+                    "the type of this depends on an argument of `bytes` {unknown} (bytes(t))"
+                )],
+            ),
+            (
+                "fn f(ts: &[type]) { t := ts[0]; same(t, 3); }",
+                &[&format!(
+                    "the type of this depends on an argument of `same` {unknown} (3)"
+                )],
+            ),
+            (
+                "fn f(ts: &[type], p: *i32) { dep(ts[0], p); }",
+                &[&format!(
+                    "the type of this depends on an argument of `dep` {unknown} (p)"
+                )],
+            ),
+            (
+                "fn f(ts: &[type]) { t := ts[0]; x: t = 1; }",
+                &[&format!(
+                    "`t` has its value only when the code runs, {late} `comptime t := ...` is known then (t)"
+                )],
+            ),
+            (
+                "fn f(ts: &[type]) { n := ts.len(); x: [u8; n]; }",
+                &[&format!(
+                    "`n` has its value only when the code runs, {late} `comptime n := ...` is known then (n)"
+                )],
+            ),
+            // `comptime` says the same in code that runs only at compile time.
+            (
+                "fn f(ts: &[type]): usize { t := ts[0]; comptime (sizeof(t)) }",
+                &[&format!(
+                    "`t` has its value only when the code runs, {late} `comptime t := ...` is known then (t)"
+                )],
+            ),
+            (
+                "fn f(ts: &[type]): type { n := 3; Wrap(n) }",
+                &["a type is needed here, and `n` is a value of `<integer>` (n)"],
+            ),
+            (
+                "fn f(ts: &[type]): type { Wrap(ts[0], ts[1]) }",
+                &["`Wrap` takes 1 arguments, and 2 are given (Wrap(ts[0], ts[1]))"],
+            ),
+            (
+                "fn f(ts: &[type], n: i32): type { Small(n) }",
+                &["expected `u8`, and this is `i32` (n)"],
+            ),
+            // What the parameters ask for is asked when the call runs.
+            (
+                "fn f(ts: &[type]): bool { copies(ts[1]) } comptime { f(&[i32, *own i32]); }",
+                &[
+                    "`copies` cannot take these arguments: `*own i32` does not implement `Copy`, while computing `app::comptime` (copies(ts[1]))",
+                ],
+            ),
+            (
+                "fn f(ts: &[type]): type { Wrap(ts[1]) } comptime { f(&[i32, str]); }",
+                &[
+                    "`Wrap` cannot take these arguments: `str` does not implement `Sized`, while computing `app::comptime` (Wrap(ts[1]))",
+                ],
+            ),
+            (
+                "fn f(ts: &[type]): type { Hold(ts[1]) } comptime { f(&[i32, str]); }",
+                &[
+                    "`Hold` cannot take these arguments: it holds a `str`, which has no fixed size, while computing `app::comptime` (Hold(ts[1]))",
+                ],
+            ),
+            (
+                "fn f(ts: &[type]): i32 { x := 5; at(&x) } comptime { f(&[i32, i32]); }",
+                &[
+                    "this value holds a pointer to a local, which ends when it is computed, while computing `app::comptime` (at(&x))",
+                ],
+            ),
+        ],
+    );
+}
+
 // rule: 9.11.10, 9.11.11, 9.11.12
 #[test]
 fn conditions() {
@@ -2610,8 +2809,8 @@ fn constants() {
             (
                 "fn f(a: i32) { b := 1; comptime (a + b); comptime { c := 1; comptime c; g := || comptime c; g() + c }; }",
                 &[
-                    "`a` is a run-time value, and this is computed before the program runs; a parameter written `comptime a` is known then (a)",
-                    "`b` is a run-time value, and this is computed before the program runs (b)",
+                    "`a` has its value only when the code runs, and this is computed before; a parameter written `comptime a` is known then (a)",
+                    "`b` has its value only when the code runs, and this is computed before; one declared by `comptime b := ...` is known then (b)",
                 ],
             ),
             (
@@ -3464,7 +3663,7 @@ fn declarations_that_are_listed() {
             (
                 "fn g(d: Decl) { @decl(m, d)(); }",
                 &[
-                    "`d` is a run-time value, and this is computed before the program runs; a parameter written `comptime d` is known then (d)",
+                    "`d` has its value only when the code runs, and this is computed before; a parameter written `comptime d` is known then (d)",
                 ],
             ),
             (
@@ -3496,8 +3695,7 @@ fn declarations_that_are_listed() {
             (
                 "fn g() { x := @decls(m); }",
                 &[
-                    "a value of the type `&[Decl]` exists only at compile time; name it with a `const`, or in a \
-                   `comptime match` (@decls(m))",
+                    "a value of the type `&[Decl]` exists only at compile time; give it a name by `comptime name := ...` (@decls(m))",
                 ],
             ),
             // Listing looks at what a type is.
@@ -3598,7 +3796,7 @@ fn parts_that_no_type_has() {
                     "`?n` is not a value (?n)",
                     "`[n; 3]` is a type; an array of `3` copies is `[n ** 3]` ([n; 3])",
                     "`?i32` is not a value (?i32)",
-                    "a value of the type `type(Int)` exists only at compile time; name it with a `const`, or in a `comptime match` (int_of(true, 8))",
+                    "a value of the type `type(Int)` exists only at compile time; give it a name by `comptime name := ...` (int_of(true, 8))",
                 ],
             ),
             // The width may be a parameter.
@@ -3718,7 +3916,7 @@ fn what_is_decided_at_compile_time() {
             // What decides.
             (
                 "fn f(x: i32) { comptime if x == 1 {} }",
-                &["`x` is a run-time value, and this is computed before the program runs; a parameter written `comptime x` is known then (x)"],
+                &["`x` has its value only when the code runs, and this is computed before; a parameter written `comptime x` is known then (x)"],
             ),
             ("fn f() { comptime if 1 {} }", &["expected `bool`, and this is `<integer>` (1)"]),
             (
@@ -4744,8 +4942,8 @@ fn copies_and_fields() {
             (
                 "pub fn main() { a := [1, 2]; comptime for x in a { } b: i32 = 5; comptime if b == 2 {} }",
                 &[
-                    "`a` is a run-time value, and this is computed before the program runs (a)",
-                    "`b` is a run-time value, and this is computed before the program runs (b)",
+                    "`a` has its value only when the code runs, and this is computed before; one declared by `comptime a := ...` is known then (a)",
+                    "`b` has its value only when the code runs, and this is computed before; one declared by `comptime b := ...` is known then (b)",
                 ],
             ),
             (
@@ -4768,20 +4966,20 @@ fn copies_and_fields() {
             (
                 "pub fn main() { x := comptime i32; f := comptime @typeinfo(i32); }",
                 &[
-                    "a value of the type `type` exists only at compile time; name it with a `const`, or in a `comptime match` (comptime i32)",
-                    "a value of the type `TypeInfo` exists only at compile time; name it with a `const`, or in a `comptime match` (comptime @typeinfo(i32))",
+                    "a value of the type `type` exists only at compile time; give it a name by `comptime name := ...` (comptime i32)",
+                    "a value of the type `TypeInfo` exists only at compile time; give it a name by `comptime name := ...` (comptime @typeinfo(i32))",
                 ],
             ),
             (
                 "struct P { a: i32 } pub fn main() { f := (@typeinfo(P).struct_type catch @panic(\"no struct\")).fields; }",
                 &[
-                    "a value of the type `&[Field]` exists only at compile time; name it with a `const`, or in a `comptime match` ((@typeinfo(P).struct_type catch @panic(\"no struct\")).fields)",
+                    "a value of the type `&[Field]` exists only at compile time; give it a name by `comptime name := ...` ((@typeinfo(P).struct_type catch @panic(\"no struct\")).fields)",
                 ],
             ),
             (
                 "struct P { a: i32 } fn n(i: usize): &'static str { (@typeinfo(P).struct_type catch @panic(\"no struct\")).fields[i].name }",
                 &[
-                    "`i` is a run-time value, and this is computed before the program runs; a parameter written `comptime i` is known then (i)",
+                    "`i` has its value only when the code runs, and this is computed before; a parameter written `comptime i` is known then (i)",
                 ],
             ),
             (
@@ -4794,7 +4992,7 @@ fn copies_and_fields() {
             (
                 "struct P { a: i32 } fn f(n: &str) { p := P { a: 1 }; x := @field(p, n); }",
                 &[
-                    "`n` is a run-time value, and this is computed before the program runs; a parameter written `comptime n` is known then (n)",
+                    "`n` has its value only when the code runs, and this is computed before; a parameter written `comptime n` is known then (n)",
                 ],
             ),
             (
@@ -4838,7 +5036,7 @@ fn copies_and_fields() {
             (
                 "fn f<T: type(Reflect)>(x: &T) { y: (@typeinfo(T).struct_type catch @panic(\"no struct\")).fields[0].ty; }",
                 &[
-                    "this type depends on the parameters of the declaration it is in, so it has to be a call of a function, which is known by its arguments; any other is known only in a `comptime if`, `comptime for`, or `comptime match` that depends on them too ((@typeinfo(T).struct_type catch @panic(\"no struct\")).fields[0].ty)",
+                    "this type depends on the parameters of the declaration it is in, so it has to be a call of a function, or a name that `comptime` declares, as in `comptime U := ...;` ((@typeinfo(T).struct_type catch @panic(\"no struct\")).fields[0].ty)",
                 ],
             ),
             (
@@ -4902,7 +5100,7 @@ fn copies_and_fields() {
             (
                 "fn pick(big: bool): type { if big { i64 } else { u8 } } fn f(b: bool) { x: pick(b) = 1; y: 5 = 1; }",
                 &[
-                    "`b` is a run-time value, and this is computed before the program runs; a parameter written `comptime b` is known then (b)",
+                    "`b` has its value only when the code runs, and this is computed before; a parameter written `comptime b` is known then (b)",
                     "`5` is not a type (5)",
                 ],
             ),
@@ -4977,7 +5175,7 @@ fn arguments_known_at_compile_time() {
             (
                 "fn g(x: i32): i32 { f(P { a: x }) }",
                 &[
-                    "`x` is a run-time value, and this is computed before the program runs; a parameter written `comptime x` is known then (x)",
+                    "`x` has its value only when the code runs, and this is computed before; a parameter written `comptime x` is known then (x)",
                 ],
             ),
             (
@@ -5105,7 +5303,7 @@ fn addresses_and_files() {
             (
                 "fn f(p: &str) { @embed_file(p); }",
                 &[
-                    "`p` is a run-time value, and this is computed before the program runs; a parameter written `comptime p` is known then (p)",
+                    "`p` has its value only when the code runs, and this is computed before; a parameter written `comptime p` is known then (p)",
                 ],
             ),
             (
@@ -5221,7 +5419,7 @@ fn calls_in_types() {
             (
                 "struct S(T: type(Reflect)) { a: [u8; (@typeinfo(T).struct_type catch @panic(\"no struct\")).fields.len()] }",
                 &[&format!(
-                    "`(@typeinfo(T).struct_type catch @panic(\"no struct\")).fields.len()` {needs_call} ((@typeinfo(T).struct_type catch @panic(\"no struct\")).fields.len())"
+                    "`(@typeinfo(T).struct_type catch @panic(\"no struct\")).fields.len()` {needs_call}, or a name that `comptime` declares, as in `comptime n := (@typeinfo(T).struct_type catch @panic(\"no struct\")).fields.len();` ((@typeinfo(T).struct_type catch @panic(\"no struct\")).fields.len())"
                 )],
             ),
             (

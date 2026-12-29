@@ -25,6 +25,7 @@ mod errors;
 pub(crate) mod info;
 mod intrinsics;
 mod keep;
+mod later;
 mod macros;
 mod memory;
 mod ops;
@@ -55,6 +56,7 @@ use crate::{
     types::{intern::Interner, ty::TyId, value::Place},
 };
 use info::{Info, Ready};
+use later::Applied;
 use run::Machine;
 
 /// How much one evaluation may take (spec 12.5.2).
@@ -103,6 +105,8 @@ pub(crate) struct Eval {
     ready: HashMap<Code, Rc<Ready>>,
     /// The method that each type has for one called through a trait object.
     dynamic: HashMap<(FnRef, TyId), Target>,
+    /// What each call gives or runs whose arguments the code computed (`later`).
+    applied: HashMap<FnRef, Applied>,
 }
 
 /// Why an evaluation has no value.

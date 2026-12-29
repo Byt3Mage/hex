@@ -124,7 +124,7 @@ pub fn marks(quals: FnQuals) -> FnMarks {
 }
 
 /// The operations a value in a type may have.
-fn op_of(op: BinOp) -> Option<Op> {
+pub(super) fn op_of(op: BinOp) -> Option<Op> {
     Some(match op {
         BinOp::Add => Op::Add,
         BinOp::Sub => Op::Sub,
@@ -202,13 +202,11 @@ impl<'a> Lower<'a> {
         };
         let Some(&Res::Def(def)) = self.res.names.get(&name) else { return Ok(None) };
         let Some((theirs, ItemKind::Fn(decl))) = self.db.decl(def) else { return Ok(None) };
-        // The compiler works out the others itself, or they are not in the program.
-        let has_code = decl.body.is_some() || self.db.attr_name(def, "intrinsic").is_some();
         let is_whole = ast
             .list(args)
             .iter()
             .all(|&arg| !matches!(ast[arg].kind, ExprKind::Spread(_)));
-        if !has_code || !is_whole || decl.quals.is_unsafe || self.db.impl_or_trait(def).is_some() {
+        if !is_whole || !self.db.may_be_in_type(def) {
             return Ok(None);
         }
         let at: Vec<usize> = decl.comptime_generics(&theirs.ast).map(|(at, ..)| at).collect();
@@ -978,8 +976,13 @@ impl<'a> Lower<'a> {
             Res::Def(def) => return self.def_ty(whole, def, args),
             Res::Local(local) => {
                 let is_type = |db: &Db, ty: TyId| matches!(db.types.kind(ty), TyKind::Type(_));
+                if let Some(&Stands::Failed(reported)) = self.names.as_ref().and_then(|names| names.get(&local)) {
+                    return self.db.types.error(reported);
+                }
                 return match self.value_of_local(local) {
                     Some((_, ty)) if args.is_none() && is_type(self.db, ty) => self.computed_ty(whole),
+                    // The body tells why.
+                    None if args.is_none() && self.names.is_some() => self.computed_ty(whole),
                     _ => self.not_a_type(whole),
                 };
             }

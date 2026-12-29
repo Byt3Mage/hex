@@ -156,10 +156,13 @@ pub enum BodyErrorKind {
     NotIndexable { ty: String },
     #[error("the bounds must be numbers from 0 to {len}, in order")]
     TupleBounds { len: usize },
-    #[error("`{name}` is a run-time value, and this is computed before the program runs")]
+    #[error(
+        "`{name}` has its value only when the code runs, and this is computed before; one declared by `comptime \
+         {name} := ...` is known then"
+    )]
     RunTimeName { name: String },
     #[error(
-        "`{name}` is a run-time value, and this is computed before the program runs; a parameter written \
+        "`{name}` has its value only when the code runs, and this is computed before; a parameter written \
          `comptime {name}` is known then"
     )]
     RunTimeParam { name: String },
@@ -188,9 +191,8 @@ pub enum BodyErrorKind {
     #[error("a value of the type `{ty}` exists only at compile time{hint}")]
     OnlyComptime { ty: String, hint: &'static str },
     #[error(
-        "this type depends on the parameters of the declaration it is in, so it has to be a call of a function, which \
-         is known by its arguments; any other is known only in a `comptime if`, `comptime for`, or `comptime match` that \
-         depends on them too"
+        "this type depends on the parameters of the declaration it is in, so it has to be a call of a function, or a \
+         name that `comptime` declares, as in `comptime U := ...;`"
     )]
     TypeDepends,
     #[error("no origin is known at compile time, so nothing can ask for one")]
@@ -203,7 +205,8 @@ pub enum BodyErrorKind {
     )]
     ErrorDepends,
     #[error(
-        "`{what}` depends on the parameters of the declaration it is in, so here it has to be a call of a function"
+        "`{what}` depends on the parameters of the declaration it is in, so here it has to be a call of a function, \
+         or a name that `comptime` declares, as in `comptime n := {what};`"
     )]
     ValueDepends { what: String },
     #[error("`{param}` needs `Reflect` among its bounds, since this depends on what `{param}` is")]
@@ -242,6 +245,19 @@ pub enum BodyErrorKind {
         expected: usize,
         found: usize,
     },
+    #[error("`{name}` takes {expected} arguments, and {found} are given")]
+    TypeArgCount {
+        name: String,
+        expected: usize,
+        found: usize,
+    },
+    #[error(
+        "the type of this depends on an argument of `{name}` that has its value only when the code runs, and it has to \
+         be known before; one that `comptime` declares is"
+    )]
+    LaterArgType { name: String },
+    #[error("a type is needed here, and `{what}` is a value of `{ty}`")]
+    NoTypeValue { what: String, ty: String },
     #[error("`{ty}` cannot be called")]
     NotCallable { ty: String },
     #[error("this takes at least {least} arguments, and {found} are given")]

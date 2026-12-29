@@ -565,6 +565,8 @@ impl Verifier<'_> {
                 self.passes(&params, args, false);
                 self.same(ret, to, "the result");
             }
+            // What it is of is found as it runs.
+            Callee::Later(_) => {}
             Callee::Compare { ty, .. } => {
                 self.need(args.len() == 2, "two are compared");
                 for &arg in args {

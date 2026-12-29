@@ -143,6 +143,29 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
     }
 }
 
+/// Calls `f` with every expression that a statement of `block`, or its end, is made of, in
+/// source order. The items declared in it are none of its code.
+pub fn for_each_in_block(ast: &Ast, block: &Block, mut f: impl FnMut(ExprId)) {
+    for &stmt in ast.list(block.stmts) {
+        match ast[stmt].kind {
+            StmtKind::Decl { ty, value, otherwise, .. } => {
+                [ty, value, otherwise].into_iter().flatten().for_each(&mut f);
+            }
+            StmtKind::Comptime { ty, value, .. } => ty.into_iter().chain([value]).for_each(&mut f),
+            StmtKind::Expr { expr, .. } | StmtKind::Defer { body: expr, .. } => f(expr),
+            StmtKind::Asm(asm) => {
+                for bind in ast.list(asm.binds) {
+                    if let AsmValue::In(value) | AsmValue::Out(value) = bind.value {
+                        f(value);
+                    }
+                }
+            }
+            StmtKind::Item(_) => {}
+        }
+    }
+    block.tail.into_iter().for_each(f);
+}
+
 /// Reports `expr` as a child when it is present.
 fn opt<'a>(f: &mut impl FnMut(Child<'a>), expr: Option<ExprId>) {
     if let Some(expr) = expr {

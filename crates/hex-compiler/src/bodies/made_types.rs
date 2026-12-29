@@ -1,20 +1,30 @@
 //! `?t`, `t!e`, `*own t`, `*t`, `*mut t`, and `[t; n]`, where `t`, `e`, or `n` is a value
 //! that code computes while it runs at compile time (spec 7.5.9). One whose parts are all
 //! known where it is written is a type like any other, which `types::lower` reads.
+//!
+//! In the same way it may compute the arguments of a type constructor, and those of a
+//! function that are otherwise known while a body is checked: `List(t)`, `sizeof(t)`.
+//! What the call is of is then found as it runs (`eval::later`).
 
 use hex_syntax::{
-    ast::{ExprId, UnOp},
+    ast::{ExprId, ExprKind, UnOp},
     span::Span,
-    visit::{Child, for_each_child},
+    visit::{Child, for_each_child, for_each_in_block},
 };
 
 use super::{
     BodyErrorKind, Checker, Want,
-    tree::{FnRef, Kind, Node, Stands},
+    comptime::within,
+    tree::{FnRef, Kind, Later, Node, Stands},
 };
 use crate::{
-    resolve::Res,
-    types::ty::{Arg, TyKind},
+    resolve::{DefId, DefKind, Res},
+    types::{
+        items::ParamKind,
+        subst::Subst,
+        ty::{Arg, TyId, TyKind},
+        value::Value,
+    },
 };
 
 impl Checker<'_> {
@@ -100,20 +110,156 @@ impl Checker<'_> {
         self.make_type("array_of", vec![value, len], span)
     }
 
-    /// Whether `expr` names a local that has its value only when the code runs.
-    fn names_local(&self, expr: ExprId) -> bool {
-        if let Some(&Res::Local(local)) = self.res.names.get(&expr) {
-            return matches!(self.stands_for(local), Stands::Local(_));
+    /// Whether `expr` names a local of the code around it, which has its value only when the
+    /// code runs. What `@typeof` asks about is not evaluated, and what a `comptime` is of
+    /// is computed on its own.
+    pub fn names_local(&self, expr: ExprId) -> bool {
+        self.uses_local(expr, self.span(expr))
+    }
+
+    fn uses_local(&self, expr: ExprId, whole: Span) -> bool {
+        let ast = &self.parsed.ast;
+        match (ast[expr].kind, self.res.names.get(&expr)) {
+            (_, Some(&Res::Local(local))) => {
+                let is_own = within(self.res.locals[local.index()].name.span, whole);
+                return !is_own && matches!(self.stands_for(local), Stands::Local(_)) && !self.is_outside(local);
+            }
+            (ExprKind::Builtin { .. }, Some(&Res::Def(def))) if self.db.name_of(def) == "typeof" => return false,
+            (ExprKind::Unary { op: UnOp::Comptime, .. }, _) => return false,
+            _ => {}
         }
         let mut found = false;
-        for_each_child(&self.parsed.ast, expr, |child| {
-            found |= match child {
-                Child::Expr(child) => self.names_local(child),
-                // It is code of its own.
-                Child::Block(_) => true,
-            };
+        for_each_child(ast, expr, |child| match child {
+            Child::Expr(child) => found |= self.uses_local(child, whole),
+            Child::Block(block) => for_each_in_block(ast, block, |child| found |= self.uses_local(child, whole)),
         });
         found
+    }
+
+    // ---------------------------------------------------------------------
+    // Arguments that the code computes
+
+    /// The type that a call of `callee` gives, a type constructor or an alias, when the code
+    /// computes some of its arguments. `None` for any other call.
+    pub fn applied_type(&mut self, callee: ExprId, args: &[ExprId], span: Span) -> Option<Node> {
+        let Some(&Res::Def(def)) = self.res.names.get(&callee) else { return None };
+        let is_type = matches!(self.db.def(def).kind, DefKind::Struct | DefKind::Union | DefKind::Const);
+        if !is_type || !args.iter().any(|&arg| self.is_later(arg)) {
+            return None;
+        }
+        Some(
+            self.apply_type(def, args, span)
+                .unwrap_or_else(|| self.failed_here(span)),
+        )
+    }
+
+    /// `None` when it has an error, or depends on parameters and is found in each instance.
+    fn apply_type(&mut self, def: DefId, args: &[ExprId], span: Span) -> Option<Node> {
+        let parsed = self.parsed.clone();
+        let shapes = self.db.param_shapes(def);
+        let is_origin = |shape: &ParamKind| matches!(shape, ParamKind::Origin { .. });
+        // The code sees no origins (spec 10.15.11).
+        let mut args = args
+            .iter()
+            .filter(|&&arg| !matches!(parsed.ast[arg].kind, ExprKind::Origin(_)));
+        let expected = shapes.iter().filter(|&shape| !is_origin(shape)).count();
+        let found = args.clone().count();
+        if expected != found {
+            let kind = BodyErrorKind::TypeArgCount { name: self.db.name_of(def), expected, found };
+            self.error(span, kind);
+            return None;
+        }
+        let mut later = Vec::new();
+        let mut all: Vec<Arg> = Vec::with_capacity(shapes.len());
+        for shape in shapes.iter() {
+            let arg = match *shape {
+                ParamKind::Origin { .. } => Arg::Origin(self.db.types.erased),
+                ParamKind::Type(_) => self.type_arg(*args.next()?, all.len(), &mut later)?,
+                ParamKind::Value(ty) => {
+                    let expr = *args.next()?;
+                    self.knows_type(def, ty, &later, self.span(expr))?;
+                    let own = self.db.types.list_of(&all);
+                    let ty = Subst::of(def, own).ty(self.db, self.env, ty);
+                    self.number_arg(expr, ty, all.len(), &mut later)?
+                }
+            };
+            all.push(arg);
+        }
+        let of = FnRef { def, args: self.db.types.list_of(&all) };
+        let ty = self.type_ty();
+        Some(self.apply(of, later, Vec::new(), ty, span))
+    }
+
+    /// Whether the code computes `expr`, an argument that is otherwise known while a body is
+    /// checked.
+    pub fn is_later(&self, expr: ExprId) -> bool {
+        self.in_comptime && self.names_local(expr)
+    }
+
+    /// The type `expr` for the parameter number `place`. One that the code computes is added to
+    /// `later`, and something stands in for it.
+    pub fn type_arg(&mut self, expr: ExprId, place: usize, later: &mut Vec<(u32, Node)>) -> Option<Arg> {
+        if !self.is_later(expr) {
+            let ty = self.lower(|lower| lower.ty(expr));
+            return Some(Arg::Ty(self.db.types.erase(ty)));
+        }
+        let node = self.expr(expr, Want::Nothing);
+        let span = self.span(expr);
+        let ty = self.known(self.body[node].ty, span);
+        match self.kind(ty) {
+            TyKind::Type(_) => {}
+            TyKind::Error(_) => return None,
+            _ => {
+                let (what, ty) = (self.source(span), self.show(ty));
+                self.error(span, BodyErrorKind::NoTypeValue { what, ty });
+                return None;
+            }
+        }
+        later.push((place as u32, node));
+        Some(Arg::Ty(self.void()))
+    }
+
+    /// The value `expr` for the parameter number `place`, of the type `ty`, as `type_arg`.
+    pub fn number_arg(&mut self, expr: ExprId, ty: TyId, place: usize, later: &mut Vec<(u32, Node)>) -> Option<Arg> {
+        if !self.is_later(expr) {
+            return self.value_arg(expr, ty).map(Arg::Value);
+        }
+        let node = self.expr(expr, Want::To(ty));
+        if self.is_error(self.body[node].ty) {
+            return None;
+        }
+        later.push((place as u32, node));
+        Some(Arg::Value(self.db.types.intern_value(Value::constant(0))))
+    }
+
+    /// Reports it at `at` when the type `ty` in the declaration `def` depends on an argument
+    /// in `later`, since each expression has a type before the code runs.
+    pub fn knows_type(&mut self, def: DefId, ty: TyId, later: &[(u32, Node)], at: Span) -> Option<()> {
+        match self.depends_on(def, ty, later) {
+            true => {
+                let name = self.db.name_of(def);
+                self.error(at, BodyErrorKind::LaterArgType { name });
+                None
+            }
+            false => Some(()),
+        }
+    }
+
+    /// Whether `ty`, in the declaration `def`, depends on an argument in `later`.
+    pub fn depends_on(&self, def: DefId, ty: TyId, later: &[(u32, Node)]) -> bool {
+        let mut found = false;
+        self.db.types.each_param_in(Arg::Ty(ty), &mut |param| {
+            found |= (param.owner == def) && later.iter().any(|&(place, _)| place == param.index);
+        });
+        found
+    }
+
+    /// The call of `of` whose arguments `later` the code computes, with `args` after them.
+    pub fn apply(&mut self, of: FnRef, later: Vec<(u32, Node)>, args: Vec<Node>, ty: TyId, span: Span) -> Node {
+        let (places, mut all): (Vec<u32>, Vec<Node>) = later.into_iter().unzip();
+        all.extend(args);
+        let what = Later::Apply { of, places: self.db.types.list_of(&places) };
+        self.node(Kind::Later { what, args: all }, ty, span)
     }
 
     /// A call of the function `name` of `core::mem` that makes a type of `args`.

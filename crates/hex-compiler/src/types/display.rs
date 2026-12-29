@@ -77,6 +77,10 @@ impl Db {
     /// `call` as it is written, or nearly so.
     pub fn show_call(&self, call: Call) -> String {
         let args = self.types.list(call.args);
+        if self.made(call.def).is_some() {
+            // What a `comptime` declaration gives has its name.
+            return self.name_of(call.def);
+        }
         if self.def(call.def).kind != DefKind::Fn {
             let own = match args.first() {
                 Some(&Arg::Ty(ty)) => self.show(ty),

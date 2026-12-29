@@ -16,7 +16,7 @@ use super::{
     comptime::within,
     pats::show_number,
     places::Part,
-    tree::{AskedTrait, Coercion, FnRef, Kind, Node},
+    tree::{AskedTrait, Coercion, FnRef, Kind, Later, Node},
 };
 use crate::{
     resolve::{DefId, DefKind},
@@ -171,6 +171,7 @@ impl Checker<'_> {
                 | Kind::TypeInfo { ty, .. }
                 | Kind::Offset { ty, .. }
                 | Kind::Stated { written: ty, .. } => *ty = self.closed(*ty, span),
+                Kind::Later { what: Later::Apply { of, .. }, .. } => self.close_fn(of, span),
                 Kind::Repeat { len, .. } => {
                     if let Arg::Value(value) = self.closed_arg(Arg::Value(*len), span) {
                         *len = value;
@@ -652,6 +653,7 @@ impl Checker<'_> {
             let mut taken: Vec<Node> = Vec::new();
             match &self.body.exprs[index].kind {
                 Kind::Call { args, .. }
+                | Kind::Later { args, .. }
                 | Kind::CallValue { args, .. }
                 | Kind::CallTrait { args, .. }
                 | Kind::Array(args) => taken.extend(args),

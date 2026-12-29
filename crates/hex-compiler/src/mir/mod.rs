@@ -58,7 +58,7 @@ pub use errors::MirErrorKind;
 use instance::Glue;
 
 use crate::{
-    bodies::tree::FnRef,
+    bodies::tree::{FnRef, Later},
     db::Db,
     diagnostics::Diagnostic,
     resolve::DefId,
@@ -513,6 +513,9 @@ pub enum Callee {
     /// Compares two arrays, slices, strings, or anonymous structs or unions part
     /// by part, each behind a `&` (spec 6.5.3).
     Compare { how: Compare, ty: TyId },
+    /// What only code that runs at compile time does, with types and values that it computes.
+    /// They are the first arguments.
+    Later(Later),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -587,6 +587,10 @@ impl Collector<'_> {
                         self.expr(ast, place, expr);
                     }
                 }
+                StmtKind::Comptime { ty, value, .. } => {
+                    self.exprs(ast, place, ty.as_slice());
+                    self.expr(ast, place, value);
+                }
                 StmtKind::Expr { expr, .. } | StmtKind::Defer { body: expr, .. } => self.expr(ast, place, expr),
                 StmtKind::Asm(asm) => {
                     for value in asm_bindings(ast, &asm) {

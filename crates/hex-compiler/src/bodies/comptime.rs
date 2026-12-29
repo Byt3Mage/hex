@@ -9,7 +9,7 @@
 //! since the code in a branch then sees what it is (spec 7.2.5).
 
 use hex_syntax::{
-    ast::{self, BinOp, Block, ExprId, ExprKind, ItemKind},
+    ast::{self, BinOp, Block, ExprId, ExprKind, ItemKind, PatId},
     fx::HashMap,
     index::Idx,
     list::List,
@@ -19,7 +19,7 @@ use hex_syntax::{
 use super::{
     BodyErrorKind, Checker, Outside, Want,
     copies::copied_arm,
-    tree::{Arm, Deciding, FnRef, Kind, Local, Names, Node, Stands, Varying},
+    tree::{Arm, Deciding, FnRef, Kind, Later, Local, Names, Node, Stands, Stmt, Varying},
 };
 use crate::{
     blocks::Blocks,
@@ -27,7 +27,7 @@ use crate::{
     diagnostics::{Diagnostic, Reported},
     eval::DataId,
     mir::{Callee, ConstKind, instance::Code},
-    resolve::{DefId, DefKind, LocalId},
+    resolve::{DefId, DefKind, LocalId, PatRes},
     types::{
         kinds, traits,
         ty::{Arg, Bounds, GenericId, TyId, TyKind},
@@ -164,7 +164,7 @@ impl Checker<'_> {
         let names = self.names_in(span).into_iter();
         let locals = names.filter_map(|name| match self.stands_for(name) {
             Stands::Local(local) => Some(local),
-            Stands::Value(_) => None,
+            Stands::Value(_) | Stands::Failed(_) => None,
         });
         locals.collect()
     }
@@ -413,30 +413,108 @@ impl Checker<'_> {
             }
         }
         let arm = arms[index];
-        let at = parsed.ast[arm.pat].span;
         let around = self.names.clone();
-        let mut names = around.clone();
+        let node = match self.stand_for(arm.pat, matched) {
+            true => self.expr(arm.body, want),
+            false => {
+                self.skip(parsed.ast[arm.body].span);
+                self.failed_here(span)
+            }
+        };
+        self.names = around;
+        node
+    }
+
+    /// Has each name in `pat`, which matches the value `matched`, stand for what it is bound to
+    /// in it. `false` when that has an error, which is reported.
+    fn stand_for(&mut self, pat: PatId, matched: FnRef) -> bool {
+        let at = self.parsed.ast[pat].span;
+        let mut names = self.names.clone();
         for name in self.names_in(at) {
-            // What the name is bound to in the value.
             let value = self.value(at, |inner| {
                 let value = inner.constant_use(matched, at);
-                let pat = inner.matched(arm.pat, value);
+                let pat = inner.matched(pat, value);
                 let local = inner.local(name);
                 let Local { ty, name, .. } = inner.body.locals[local.index()];
                 let body = inner.node(Kind::Local(local), ty, name.span);
                 let arms = vec![Arm { pat, guard: None, body }];
                 inner.node(Kind::Match { scrutinee: value, arms }, ty, at)
             });
-            let Some(value) = value else {
-                self.skip(parsed.ast[arm.body].span);
-                return self.failed_here(span);
-            };
-            Names::make_mut(&mut names).insert(name, Stands::Value(value));
+            let Some(value) = value else { return false };
+            self.name_value(&mut names, name, value);
         }
         self.names = names;
-        let node = self.expr(arm.body, want);
-        self.names = around;
-        node
+        true
+    }
+
+    /// Has `name` stand for `value` in `names`. The value is shown by the name where nothing
+    /// else is known of it.
+    fn name_value(&mut self, names: &mut Names, name: LocalId, value: FnRef) {
+        self.db.defs[value.def.index()].name = Some(self.res.locals[name.index()].name);
+        Names::make_mut(names).insert(name, Stands::Value(value));
+    }
+
+    // ---------------------------------------------------------------------
+    // `comptime` declarations
+
+    /// `comptime pat: ty = value;` (spec 7.5.10). From here on the names in `pat` stand for
+    /// what they are bound to. Gives a node for one with an error, and for one that depends
+    /// on parameters, since each instance computes it, whether or not a name is used.
+    pub fn comptime_decl(&mut self, pat: PatId, ty: Option<ExprId>, value: ExprId, span: Span) -> Option<Node> {
+        match self.declared_value(pat, ty, value) {
+            Some(found) if self.is_open(found) => {
+                let node = self.constant_use(found, span);
+                let void = self.void();
+                let kind = Kind::Block { stmts: vec![Stmt::Expr(node)], tail: None };
+                let node = self.node(kind, void, span);
+                Some(self.node(Kind::Comptime(node), void, span))
+            }
+            Some(found) if self.computed(found).is_some() => None,
+            _ => {
+                self.skip(span);
+                let reported = self.failed_already(span);
+                let mut names = self.names.clone();
+                for name in self.names_in(self.parsed.ast[pat].span) {
+                    Names::make_mut(&mut names).insert(name, Stands::Failed(reported));
+                }
+                self.names = names;
+                Some(self.failed_here(span))
+            }
+        }
+    }
+
+    fn declared_value(&mut self, pat: PatId, ty: Option<ExprId>, value: ExprId) -> Option<FnRef> {
+        let parsed = self.parsed.clone();
+        let (at, own) = (parsed.ast[pat].span, self.span(value));
+        if copied_arm(&parsed.ast, pat).is_some() {
+            self.error(at, BodyErrorKind::ComptimePatternHere);
+            return None;
+        }
+        let whole = ty.map_or(own, |ty| self.span(ty).to(own));
+        let found = self.value(whole, |inner| {
+            let want = ty.map_or(Want::Nothing, |ty| Want::To(inner.written_ty(ty).0));
+            inner.expr(value, want)
+        })?;
+        if let (ast::PatKind::Bind { .. }, Some(&PatRes::Binding(name))) =
+            (parsed.ast[pat].kind, self.res.pats.get(&pat))
+        {
+            self.skip(at);
+            let mut names = self.names.clone();
+            self.name_value(&mut names, name, found);
+            self.names = names;
+            return Some(found);
+        }
+        // It has to match whatever the value is, as that of any declaration does.
+        self.value(at, |inner| {
+            let value = inner.constant_use(found, at);
+            let pat = inner.matched(pat, value);
+            inner.after.irrefutable.push(pat);
+            let void = inner.void();
+            let stmts = vec![Stmt::Let { pat, value: Some(value), otherwise: None }];
+            inner.node(Kind::Block { stmts, tail: None }, void, at)
+        })?;
+        self.skip(at);
+        self.stand_for(pat, found).then_some(found)
     }
 
     // ---------------------------------------------------------------------
@@ -482,7 +560,15 @@ impl Checker<'_> {
 
     /// `subject is constraint` (spec 7.3.1).
     pub fn satisfies(&mut self, subject: ExprId, constraint: ExprId, span: Span) -> Node {
-        let ty = self.asked_ty(subject);
+        // A type that the code computes is asked about when it runs.
+        let mut later = Vec::new();
+        let ty = match self.is_later(subject) {
+            true => match self.type_arg(subject, 0, &mut later) {
+                Some(_) => self.void(),
+                None => return self.failed_here(span),
+            },
+            false => self.asked_ty(subject),
+        };
         let bounds = self.lower(|lower| lower.constraint(constraint));
         let Some(bounds) = bounds.filter(|_| !self.is_error(ty)) else { return self.failed_here(span) };
         if !bounds.outlives.is_empty() {
@@ -499,7 +585,14 @@ impl Checker<'_> {
             self.looks_at(part, self.span(constraint));
         }
         let bool_ty = self.bool();
-        self.node(Kind::Satisfies { ty, bounds }, bool_ty, span)
+        let kind = match later[..] {
+            [(_, node)] => Kind::Later {
+                what: Later::Satisfies { bounds },
+                args: vec![node],
+            },
+            _ => Kind::Satisfies { ty, bounds },
+        };
+        self.node(kind, bool_ty, span)
     }
 
     /// The type that `expr` is, for code that asks what it is. No value of it is had,
@@ -841,6 +934,9 @@ impl Db {
                 match callee {
                     Callee::Fn(callee) => of(&mut out, callee),
                     Callee::Value { ty: own, .. } | Callee::Compare { ty: own, .. } => out.push(ty(own)),
+                    Callee::Later(Later::Apply { of: own, .. }) => of(&mut out, own),
+                    Callee::Later(Later::Satisfies { bounds }) => out.push(ty(bounds)),
+                    Callee::Later(Later::TypeInfo { .. }) => {}
                 }
             }
             for constant in &tables.consts {

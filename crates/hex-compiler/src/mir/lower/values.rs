@@ -145,7 +145,11 @@ impl Lowering<'_, '_> {
                 }
             }
             Kind::Coerce { how: Coercion::Widen, value } => self.widen(value, ty, dest),
-            Kind::Call { .. } | Kind::CallValue { .. } | Kind::CallTrait { .. } | Kind::Special { .. } => {
+            Kind::Call { .. }
+            | Kind::Later { .. }
+            | Kind::CallValue { .. }
+            | Kind::CallTrait { .. }
+            | Kind::Special { .. } => {
                 self.call(node, dest);
             }
             Kind::Asm { stmt, ref binds } => {
@@ -187,6 +191,7 @@ impl Lowering<'_, '_> {
             Kind::Coerce { how, .. } => !matches!(how, Coercion::Never | Coercion::Widen),
             Kind::Borrow { .. }
             | Kind::Call { .. }
+            | Kind::Later { .. }
             | Kind::CallValue { .. }
             | Kind::CallTrait { .. }
             | Kind::Unary { .. }
@@ -1191,6 +1196,7 @@ impl Lowering<'_, '_> {
                     Callee::Fn(callee),
                 )
             }
+            Kind::Later { what, ref args } => (self.operands(values(args), Order::Call(&[])), Callee::Later(what)),
             Kind::CallValue { callee, ref args } => {
                 let start = self.operands(
                     std::iter::once(Taken::Value(callee)).chain(values(args)),

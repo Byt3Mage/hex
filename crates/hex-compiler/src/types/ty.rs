@@ -326,6 +326,7 @@ listed! {
     OriginPart => origin_parts,
     Field => names,
     List<Field> => paths,
+    u32 => places,
 }
 
 /// What a type holds, at any depth.

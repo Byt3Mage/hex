@@ -220,6 +220,10 @@ impl Checker<'_> {
         let node = match res {
             Res::Local(local) => match self.stands_for(local) {
                 Stands::Value(value) => self.constant_use(value, span),
+                Stands::Failed(reported) => {
+                    let ty = self.db.types.error(reported);
+                    self.node(Kind::Error, ty, span)
+                }
                 Stands::Local(_) if self.is_outside(local) => self.outside_local(local, span),
                 Stands::Local(local) => {
                     let ty = self.body.locals[local.index()].ty;
@@ -294,7 +298,7 @@ impl Checker<'_> {
     }
 
     /// Whether the part that is checked on its own does not declare `name`.
-    fn is_outside(&self, name: LocalId) -> bool {
+    pub fn is_outside(&self, name: LocalId) -> bool {
         let span = self.res.locals[name.index()].name.span;
         self.outside.as_ref().is_some_and(|outside| !within(span, outside.part))
     }
@@ -351,7 +355,7 @@ impl Checker<'_> {
         match self.stands_for(local) {
             Stands::Local(own) => own,
             // Only a pattern of what is not checked binds one that has a value.
-            Stands::Value(_) => local,
+            Stands::Value(_) | Stands::Failed(_) => local,
         }
     }
 

@@ -48,7 +48,8 @@ impl Parser<'_> {
 
     /// ```text
     /// block     = '{' { statement } [ expr ] '}' .
-    /// statement = ';' | item | decl_stmt | defer_stmt | asm_stmt | block_like [ ';' ] | expr ';' .
+    /// statement = ';' | item | decl_stmt | comptime_stmt | defer_stmt | asm_stmt
+    ///           | block_like [ ';' ] | expr ';' .
     /// ```
     pub(super) fn block(&mut self) -> Block {
         crate::stack::deep(|| {
@@ -95,7 +96,7 @@ impl Parser<'_> {
             } else if self.at(tt![asm]) {
                 let stmt = self.asm_stmt();
                 self.ast.push(stmt);
-            } else if let Some(stmt) = self.decl_stmt() {
+            } else if let Some(stmt) = self.comptime_stmt().or_else(|| self.decl_stmt()) {
                 self.ast.push(stmt);
             } else {
                 let is_block_like = self.at_block_like() && !self.at_whole_group();
@@ -217,6 +218,46 @@ impl Parser<'_> {
         }
         let kind = StmtKind::Decl { mutable, pat, ty, value, otherwise };
         Some(self.new_stmt(kind, self.span_from(start)))
+    }
+
+    /// ```text
+    /// comptime_stmt = 'comptime' pattern ( ':' type '=' expr | ':=' expr ) ';' .
+    /// ```
+    /// `None`, with nothing consumed, when no pattern is after the `comptime`, as before an
+    /// expression.
+    fn comptime_stmt(&mut self) -> Option<StmtId> {
+        if !self.at(tt![comptime]) || self.label_at(1) {
+            return None;
+        }
+        let snap = self.snapshot();
+        let start = self.start();
+        self.advance();
+        let mutable = self.advance_if(tt![mut]);
+        let pat = match mutable {
+            true => self.pattern(),
+            false => match self.try_pattern(&[tt![:], tt![:=]]) {
+                Some(pat) => pat,
+                None => {
+                    self.restore(snap);
+                    return None;
+                }
+            },
+        };
+        if mutable || self.pat_has_mut(pat) {
+            self.error(ParseErrorKind::ComptimeMutDecl, self.span_from(start));
+        }
+        let ty = self.advance_if(tt![:]).then(|| self.ty());
+        let value = match (ty.is_some(), self.peek()) {
+            (true, tt![=]) | (false, tt![:=]) => self.decl_value(),
+            (has_type, _) => {
+                self.error_expected(if has_type { "`=`" } else { "`:=` or `:`" });
+                self.new_expr(ExprKind::Error, self.span_from(start))
+            }
+        };
+        if !self.expect(tt![;]) {
+            self.recover_stmt();
+        }
+        Some(self.new_stmt(StmtKind::Comptime { pat, ty, value }, self.span_from(start)))
     }
 
     /// The value of a declaration, after its `=` or `:=`.

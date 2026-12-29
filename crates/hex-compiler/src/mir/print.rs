@@ -13,8 +13,8 @@ use std::fmt::Write;
 use hex_syntax::{fx::HashMap, index::Idx, list::List, stack, symbol::Symbol};
 
 use super::{
-    Asm, AsmBind, BinOp, BlockId, Body, Callee, Compare, Const, ConstKind, ConstSlot, Convert, Exit, LocalId, Mode,
-    Operand, Owner, Part, PlaceId, Step, Stmt, Tables, Trap, TySlot, UnOp, Value, instance::Code,
+    Asm, AsmBind, BinOp, BlockId, Body, Callee, Compare, Const, ConstKind, ConstSlot, Convert, Exit, Later, LocalId,
+    Mode, Operand, Owner, Part, PlaceId, Step, Stmt, Tables, Trap, TySlot, UnOp, Value, instance::Code,
 };
 use crate::{
     db::Db,
@@ -450,6 +450,13 @@ impl Printer<'_> {
                     CallKind::CallOnce => "",
                 };
                 put!(self, "{{value {how}{}}}", self.db.show(ty));
+            }
+            Callee::Later(Later::Apply { of, .. }) => {
+                put!(self, "{{apply {}}}", self.db.name_of(of.def));
+            }
+            Callee::Later(Later::TypeInfo { .. }) => self.out.push_str("{typeinfo}"),
+            Callee::Later(Later::Satisfies { bounds }) => {
+                put!(self, "{{is {}}}", self.db.show(bounds));
             }
             Callee::Compare { how, ty } => {
                 put!(self, "{{compare {} {}}}", compare(how), self.db.show(ty));

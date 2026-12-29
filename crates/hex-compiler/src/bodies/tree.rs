@@ -22,7 +22,7 @@ use hex_syntax::{
 };
 
 use crate::{
-    diagnostics::Diagnostic,
+    diagnostics::{Diagnostic, Reported},
     resolve::{DefId, LocalId, ScopeId},
     types::{
         closures::CallKind,
@@ -106,6 +106,20 @@ pub struct Local {
     pub closure: Option<u32>,
 }
 
+/// What code that runs at compile time does with types and values that it computes, and
+/// that a call elsewhere has to know while it is checked (spec 7.5.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Later {
+    /// A call of the function `of`, or the type that the type constructor or alias `of`
+    /// gives. The first arguments of the call are those for the parameters `places` of it,
+    /// and something stands in for them in `of`.
+    Apply { of: FnRef, places: List<u32> },
+    /// The description of a type as the module `from` sees it.
+    TypeInfo { from: DefId },
+    /// Whether a type implements what is in `bounds`, a `type(...)`.
+    Satisfies { bounds: TyId },
+}
+
 /// What a name of the source stands for, when that is not the local of its number.
 #[derive(Clone, Copy, Debug)]
 pub enum Stands {
@@ -113,6 +127,8 @@ pub enum Stands {
     Value(FnRef),
     /// The local of a further copy of the part of the source that declares it.
     Local(LocalId),
+    /// What a `comptime` declaration with an error would give, of which nothing more is said.
+    Failed(Reported),
 }
 
 pub type Names = Rc<HashMap<LocalId, Stands>>;
@@ -419,6 +435,12 @@ pub enum Kind {
         ty: TyId,
         bounds: TyId,
     },
+    /// What `what` does with types and numbers that the code computes. Each of those is
+    /// first among `args`.
+    Later {
+        what: Later,
+        args: Vec<Node>,
+    },
     /// The assembly block `stmt`, with the value or the place that each entry
     /// of its list binds, by the index of the entry.
     Asm {
@@ -698,6 +720,7 @@ impl Kind {
             Kind::Array(nodes)
             | Kind::Copies { copies: nodes, .. }
             | Kind::Call { args: nodes, .. }
+            | Kind::Later { args: nodes, .. }
             | Kind::Special { args: nodes, .. } => {
                 nodes.iter().for_each(|&node| f(node));
             }

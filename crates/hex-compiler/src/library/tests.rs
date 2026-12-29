@@ -226,6 +226,18 @@ fn comptime_blocks() {
     is_right(include_str!("cases/blocks.hxl"));
 }
 
+// rule: 7.5.10
+#[test]
+fn comptime_names() {
+    is_right(include_str!("cases/names.hxl"));
+}
+
+// rule: 7.5.9
+#[test]
+fn computed_arguments() {
+    is_right(include_str!("cases/computed.hxl"));
+}
+
 // rule: 5.8.3, 7.4.4, 8.3.3, 8.4.1
 #[test]
 fn objects_and_packed_structs() {

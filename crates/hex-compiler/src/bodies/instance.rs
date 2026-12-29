@@ -19,7 +19,7 @@ use super::{
     Around, BodyErrorKind, Checker, Loop, Want,
     coerce::Join,
     empty,
-    tree::{AskedTrait, Body, Coercion, Deciding, FnRef, Kind, Names, Node, PatKind, Stands, Stmt, Varying},
+    tree::{AskedTrait, Body, Coercion, Deciding, FnRef, Kind, Later, Names, Node, PatKind, Stands, Stmt, Varying},
 };
 use crate::{
     db::Db,
@@ -215,6 +215,11 @@ impl Checker<'_> {
                 }
                 Kind::Stated { written, .. } => *written = put.written(self.db, *written),
                 Kind::Type(ty) | Kind::TypeInfo { ty, .. } | Kind::Offset { ty, .. } => *ty = put.ty(self.db, *ty),
+                Kind::Later { what, .. } => match what {
+                    Later::Apply { of, .. } => *of = put.of(self.db, *of),
+                    Later::Satisfies { bounds } => *bounds = put.ty(self.db, *bounds),
+                    Later::TypeInfo { .. } => {}
+                },
                 Kind::Satisfies { ty, bounds } => {
                     *ty = put.ty(self.db, *ty);
                     *bounds = put.ty(self.db, *bounds);

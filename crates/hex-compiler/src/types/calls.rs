@@ -8,6 +8,7 @@
 //! of them.
 
 use hex_syntax::{
+    ast::ItemKind,
     fx::{HashMap, HashSet},
     list::List,
     span::Span,
@@ -16,7 +17,8 @@ use hex_syntax::{
 use super::{
     TypeErrorKind, carried,
     items::ConstKind,
-    subst::report_failed,
+    lower::op_of,
+    subst::{param_value, report_failed},
     traits::{self, Env},
     ty::{Arg, Bounds, TyId, TyKind, ValueId},
     value::{Atom, Call, Place, Value},
@@ -25,7 +27,7 @@ use super::{
 use crate::{
     bodies::{
         self,
-        tree::{Expr, FnRef, Kind, Node},
+        tree::{Body, Coercion, Expr, FnRef, Kind, Node},
     },
     db::Db,
     diagnostics::{Diagnostic, Reported},
@@ -126,6 +128,78 @@ impl Db {
         }
     }
 
+    /// What `of`, a value that depends on parameters, is in a type. One that is written as
+    /// what a type may hold is that, so a name for `count(T)` and `count(T)` are the same.
+    /// Any other is the same only as itself, as if a function with those parameters gave it.
+    pub(crate) fn open_arg(&mut self, of: FnRef) -> Arg {
+        let body = self.body(of.def);
+        if let Some(root) = body.root
+            && let Some(arg) = self.arg_of(&body, root)
+        {
+            let subst = self.member_subst(of.def, of.args);
+            return subst.arg(self, None, arg);
+        }
+        let ty = self.types.erase(body.ret);
+        let call = Call { def: of.def, args: of.args };
+        self.call_arg(call, ty)
+    }
+
+    /// Whether a type may hold a call of the function `def` (spec 7.6.11).
+    pub(crate) fn may_be_in_type(&mut self, def: DefId) -> bool {
+        let Some((_, ItemKind::Fn(decl))) = self.decl(def) else { return false };
+        // The compiler works out the others itself, or they are not in the program.
+        let has_code = decl.body.is_some() || self.attr_name(def, "intrinsic").is_some();
+        has_code && !decl.quals.is_unsafe && self.impl_or_trait(def).is_none()
+    }
+
+    /// `call`, which gives a value of the type `ty`, in a type.
+    fn call_arg(&mut self, call: Call, ty: TyId) -> Arg {
+        match self.types.kind(ty) {
+            TyKind::Type(_) => {
+                let Call { def, args } = call;
+                Arg::Ty(self.types.intern(TyKind::Call { def, args }))
+            }
+            _ => Arg::Value(self.types.intern_value(Value::call(call))),
+        }
+    }
+
+    /// `node` as an argument, when it is a type, or made of parameters, numbers, and calls
+    /// as a value in a type is.
+    fn arg_of(&mut self, body: &Body, node: Node) -> Option<Arg> {
+        let Expr { ref kind, ty, span } = body.exprs[node.0 as usize];
+        let is_number = |db: &mut Db, ty: TyId| values::kind_of(db, ty).is_some();
+        match *kind {
+            Kind::Type(ty) => Some(Arg::Ty(ty)),
+            Kind::Generic(id) => Some(Arg::Value(param_value(&mut self.types, id))),
+            Kind::Int(value) if is_number(self, ty) => {
+                Some(Arg::Value(self.types.intern_value(Value::constant(value))))
+            }
+            Kind::Const(of) if self.types.list(of.args).iter().any(|&arg| self.types.has_params(arg)) => {
+                Some(self.open_arg(of))
+            }
+            Kind::Comptime(node) | Kind::Coerce { how: Coercion::Constraint, value: node } => self.arg_of(body, node),
+            Kind::Binary { op, lhs, rhs } if is_number(self, ty) => {
+                let (Arg::Value(lhs), Arg::Value(rhs)) = (self.arg_of(body, lhs)?, self.arg_of(body, rhs)?) else {
+                    return None;
+                };
+                let (lhs, rhs) = (self.types.value(lhs).clone(), self.types.value(rhs).clone());
+                let at = Place(self.def(body.def).file, span);
+                let value = Value::op(op_of(op)?, &lhs, &rhs, at).ok()?;
+                Some(Arg::Value(self.types.intern_value(value)))
+            }
+            Kind::Call { callee, ref args } if self.may_be_in_type(callee.def) => {
+                let mut all = self.types.list(callee.args).to_vec();
+                for &arg in args {
+                    all.push(self.arg_of(body, arg)?);
+                }
+                let args = self.types.list_of(&all);
+                let ty = self.types.erase(ty);
+                Some(self.call_arg(Call { def: callee.def, args }, ty))
+            }
+            _ => None,
+        }
+    }
+
     /// The type of what `call` gives.
     pub(crate) fn result_of_call(&mut self, call: Call) -> TyId {
         let ty = match self.def(call.def).kind {
@@ -142,7 +216,10 @@ impl Db {
 
     /// What the function that `call` is of says of the types that it gives.
     pub(crate) fn bounds_of_call(&mut self, env: Env, call: Call) -> Bounds {
-        let ret = self.signature(call.def).ret;
+        let ret = match self.def(call.def).kind {
+            DefKind::Fn => self.signature(call.def).ret,
+            _ => self.result_of_call(call),
+        };
         let TyKind::Type(bounds) = self.types.kind(ret) else { return Bounds::default() };
         let (own, _) = self.split_call(call);
         self.member_subst(call.def, own).bounds(self, env, bounds)

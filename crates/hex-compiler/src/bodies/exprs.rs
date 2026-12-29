@@ -100,8 +100,13 @@ impl Checker<'_> {
                 self.field(base, name, at, span)
             }
             ExprKind::OptField { base, name } => self.chain(base, name, None, want, span),
-            ExprKind::Call { .. } if self.in_comptime && self.lower(|lower| lower.is_type_expr(expr)) => {
-                self.type_value(expr)
+            ExprKind::Call { callee, inferred: None, args }
+                if self.in_comptime && self.lower(|lower| lower.is_type_expr(expr)) =>
+            {
+                self.once_known(expr, want, |this| {
+                    let applied = this.applied_type(callee, ast.list(args), span);
+                    applied.unwrap_or_else(|| this.type_value(expr))
+                })
             }
             ExprKind::Call { callee, inferred, args } => {
                 let on = self.open_spreads(ast.list(args));
@@ -1036,6 +1041,10 @@ impl Checker<'_> {
                     self.after.irrefutable.push(pat);
                 }
                 Some((Stmt::Let { pat, value, otherwise }, leaves))
+            }
+            StmtKind::Comptime { pat, ty, value } => {
+                let node = self.comptime_decl(pat, ty, value, span)?;
+                Some((Stmt::Expr(node), false))
             }
             StmtKind::Expr { expr, semi } => {
                 let void = self.void();

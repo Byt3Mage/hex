@@ -566,6 +566,14 @@ impl<'a> Resolver<'a> {
                 let bound = self.bindings(pat, mutable);
                 self.add_locals(&bound);
             }
+            StmtKind::Comptime { pat, ty, value } => {
+                self.exprs(ty.as_slice());
+                self.inside(Exit::Barrier { what: "a `comptime` declaration" }, |this| {
+                    this.expr(value)
+                });
+                let bound = self.bindings(pat, false);
+                self.add_locals(&bound);
+            }
             StmtKind::Expr { expr, .. } => self.expr(expr),
             StmtKind::Item(_) => {}
             StmtKind::Defer { on_error: _, binding, body } => self.scoped(|this| {

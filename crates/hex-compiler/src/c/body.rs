@@ -917,6 +917,7 @@ impl Writer<'_> {
                 return self.intrinsic(here, out, intrinsic, of, &given, to, span);
             }
             Target::Unknown(def) => return Err(self.failed(format!("`{}`", self.db.path(def)))),
+            Target::Later(_) => return Err(self.failed("what only runs at compile time".to_string())),
             Target::Dynamic(of) => {
                 let own = given[0].clone();
                 let &Form::Object { to: hidden, .. } = &own.info.form else {

@@ -171,6 +171,8 @@ pub struct Db {
     pub(crate) macros: Macros,
     /// Errors found while something else was asked, each in its own file.
     late: Vec<Diagnostic>,
+    /// The declaration an instance is made of, which is where an error in its types is.
+    pub(crate) making: Option<DefId>,
 }
 
 /// The layouts of types, each worked out once.
@@ -339,6 +341,7 @@ impl Db {
             comptime_only: Vec::new(),
             macros: Macros::default(),
             late: Vec::new(),
+            making: None,
         };
         let root = db.give_files("core", core);
         let name = db.interner.intern("core");
@@ -835,9 +838,11 @@ impl Db {
         self.late(Diagnostic::ty(file, span, kind))
     }
 
-    /// Where the declaration `env` is.
+    /// Where the declaration `env` is, or with none the one an instance is made of.
     pub(crate) fn place_of(&mut self, env: Option<DefId>) -> Place {
-        let def = env.unwrap_or_else(|| self.package_items(Self::CORE).root);
+        let def = env
+            .or(self.making)
+            .unwrap_or_else(|| self.package_items(Self::CORE).root);
         Place(self.def(def).file, self.def_span(def))
     }
 

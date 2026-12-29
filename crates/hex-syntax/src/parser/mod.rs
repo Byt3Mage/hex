@@ -163,6 +163,8 @@ pub enum ParseErrorKind {
     ClosureReturnNeedsBlock,
     #[error("a comptime parameter cannot contain a `mut` binding")]
     ComptimeMutParam,
+    #[error("what `comptime` declares never changes; declare the name again to give it another value")]
+    ComptimeMutDecl,
     #[error("function parameters need a type")]
     MissingParamType,
     #[error("only a trait's constant may leave out its value")]

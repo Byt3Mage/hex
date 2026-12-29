@@ -77,6 +77,8 @@ pub enum Why {
 
     #[error("this makes no type: {0}")]
     NoType(String),
+    #[error("`{name}` cannot take these arguments: {what}")]
+    Refused { name: String, what: String },
 
     #[error("undefined behaviour: {0}")]
     Undefined(Undefined),

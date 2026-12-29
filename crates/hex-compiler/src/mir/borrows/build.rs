@@ -15,7 +15,7 @@ use super::{
     regions::{Kind, Outer, Region, Regions, STATIC, Scope},
 };
 use crate::{
-    bodies::tree::{Body as Tree, FnRef},
+    bodies::tree::{Body as Tree, FnRef, Later},
     made::Made,
     mir::{
         AsmBind, Body, Callee, ConstKind, ConstSlot, Exit, LocalId, Operand, Owner, Part, PlaceId, Step, Stmt, Value,
@@ -961,7 +961,12 @@ impl<'b, 'a> Builder<'b, 'a> {
                 };
                 self.call_value(own, env, &given[1..], target);
             }
-            Callee::Compare { .. } => {}
+            // What the code computes comes first, and holds no loans.
+            Callee::Later(Later::Apply { of, places }) if self.regions.db.def(of.def).kind == DefKind::Fn => {
+                let own = places.len();
+                self.call_fn(index, of, (&operands[own..], &given[own..]), target, used);
+            }
+            Callee::Later(_) | Callee::Compare { .. } => {}
         }
     }
 

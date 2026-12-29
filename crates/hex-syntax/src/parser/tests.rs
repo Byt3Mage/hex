@@ -529,6 +529,10 @@ impl Printer<'_> {
                 out.push(')');
                 out
             }
+            StmtKind::Comptime { pat, ty, value } => {
+                let ty = ty.map_or_else(String::new, |ty| format!(": {}", self.expr(ty)));
+                format!("(comptime {}{ty} = {})", self.pat(pat), self.expr(value))
+            }
             StmtKind::Expr { expr, semi } => {
                 if semi {
                     format!("{};", self.expr(expr))
@@ -1047,6 +1051,12 @@ fn statements() {
     assert_eq!(body("struct { a: int }"), "{(struct {a: int})}");
     assert_eq!(body("union(u8) E { a } union { b }"), "{(item union E) (union {b})}");
     assert_eq!(body("comptime { 1 } 2"), "{(comptime {1}) 2}");
+    assert_eq!(body("comptime a := 1; a"), "{(comptime a = 1) a}");
+    assert_eq!(body("comptime a: u8 = 1;"), "{(comptime a: u8 = 1)}");
+    assert_eq!(
+        errors("fn f() { comptime mut a := 1; comptime mut b: u8 = 1; }"),
+        vec![ParseErrorKind::ComptimeMutDecl; 2]
+    );
     assert_eq!(body("comptime for f in fs {} - 1"), "{(comptime (for f fs {})) (- 1)}");
     assert_eq!(
         errors("fn f() { a b }"),

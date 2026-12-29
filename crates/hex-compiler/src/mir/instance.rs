@@ -25,7 +25,7 @@ use hex_syntax::{fx::HashMap, index::Idx, list::List};
 
 use super::{Body, CallSlot, Callee, Compare, Const, ConstKind, Lowered, Operand, Owner, Stmt, Tables, glue, verify};
 use crate::{
-    bodies::tree::FnRef,
+    bodies::tree::{FnRef, Later},
     db::Db,
     describe::What,
     made::Known,
@@ -120,6 +120,8 @@ pub enum Target {
     Pointer {
         by_ref: bool,
     },
+    /// What is found as it runs, from the first arguments.
+    Later(Later),
     /// A builtin of `core` that nothing here knows.
     Unknown(DefId),
 }
@@ -348,9 +350,12 @@ impl Db {
         if let Some(done) = self.instances.done.get(&code) {
             return done.clone();
         }
+        let before = self.late_count();
         let made = make(self, code).map(Rc::new);
         self.instances.done.insert(code, made.clone());
+        // The arguments may have made a type that is none, which is reported.
         if cfg!(debug_assertions)
+            && !self.late_error_since(before)
             && let Some(instance) = &made
         {
             let wrong = verify::verify(self, None, instance.body(), &instance.tables);
@@ -372,7 +377,12 @@ impl Db {
             Code::Fn(FnRef { def, .. }) if let Some(call) = self.made_for(def) => format!("`{}`", self.show_call(call)),
             Code::Fn(of) if let Some(ty) = self.block_for(of) => format!("a `comptime` block of `{}`", self.show(ty)),
             Code::Fn(FnRef { def, .. }) if self.env_of(def) != def => {
-                format!("a value computed in `{}`", self.path(def))
+                // One that a `comptime` declaration names has a name of its own.
+                let [own, around] = [def, self.env_of(def)].map(|def| self.def(def).name.map(|name| name.name));
+                match own.filter(|_| own != around) {
+                    Some(name) => format!("`{}` in `{}`", self.text(name), self.path(def)),
+                    None => format!("a value computed in `{}`", self.path(def)),
+                }
             }
             Code::Fn(FnRef { def, args }) | Code::Glue(Glue::Method(FnRef { def, args })) => {
                 format!("`{}`", self.show_member(def, args))
@@ -447,7 +457,9 @@ fn make(db: &mut Db, code: Code) -> Option<Instance> {
         tables: Tables::default(),
         targets: Vec::new(),
     };
+    let around = db.making.replace(def);
     let tables = filled(db, &subst, &instance.body().tables);
+    db.making = around;
     // The checker finds it where the types come together (`types::sized`).
     debug_assert!(
         instance
@@ -492,6 +504,11 @@ fn filled(db: &mut Db, subst: &Subst, tables: &Tables) -> Tables {
             Callee::Fn(own) => Callee::Fn(of(db, own)),
             Callee::Value { ty: own, kind } => Callee::Value { ty: ty(db, own), kind },
             Callee::Compare { how, ty: own } => Callee::Compare { how, ty: ty(db, own) },
+            Callee::Later(what) => Callee::Later(match what {
+                Later::Apply { of: own, places } => Later::Apply { of: of(db, own), places },
+                Later::Satisfies { bounds } => Later::Satisfies { bounds: asked(db, bounds) },
+                Later::TypeInfo { .. } => what,
+            }),
         })
         .collect();
     let consts = tables
@@ -577,6 +594,7 @@ fn finish(db: &mut Db, code: Code, source: Written, tables: Tables) -> Instance 
         targets.push(match callee {
             Callee::Fn(of) => resolve(db, of),
             Callee::Compare { how, ty } => Target::Code(Code::Glue(Glue::Compare { how, ty })),
+            Callee::Later(what) => Target::Later(what),
             Callee::Value { ty, kind } => {
                 let args = &body[args];
                 let params: Vec<TyId> = args

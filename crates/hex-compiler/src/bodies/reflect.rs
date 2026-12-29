@@ -15,13 +15,14 @@ use super::{
     lookup::Callee,
     places::{Part, Shape},
     runs_at_comptime,
-    tree::{Deciding, FnRef, Kind, Node, Stands, Stmt},
+    tree::{Deciding, FnRef, Kind, Later, Node, Stands, Stmt},
 };
 use crate::{
-    diagnostics::Reported,
+    diagnostics::{Diagnostic, Reported},
     eval::Spot,
     resolve::{DefId, Res},
     types::{
+        TypeErrorKind,
         ty::{Arg, Field, TyId, TyKind},
         value::Value,
         values,
@@ -69,8 +70,21 @@ impl Checker<'_> {
             return Ok(Arg::Ty(self.body[operand].ty));
         }
         let named = match self.res.names.get(&expr) {
+            Some(&Res::Local(name)) if ty.is_none() && matches!(self.stands_for(name), Stands::Local(_)) => {
+                let local = self.local(name);
+                let is_type =
+                    !self.is_outside(name) && matches!(self.kind(self.body.locals[local.index()].ty), TyKind::Type(_));
+                if is_type {
+                    let text = self.res.locals[name.index()].name.name;
+                    let kind = self.run_time_name(name, text);
+                    return Err(self.error(span, kind));
+                }
+                let kind = TypeErrorKind::NotAType { what: self.source(span) };
+                return Err(self.type_error(span, kind));
+            }
             Some(&Res::Local(name)) => match self.stands_for(name) {
                 Stands::Value(of) => Some(of),
+                Stands::Failed(reported) => return Err(reported),
                 Stands::Local(_) => None,
             },
             _ => None,
@@ -81,6 +95,19 @@ impl Checker<'_> {
             None => self.value(span, |inner| inner.expr(expr, Want::To(want))),
         };
         let Some(of) = of else { return Err(self.failed_already(span)) };
+        // A name has a type of its own, and an integer of any stands for one of another.
+        let mut own_ty = want;
+        if named.is_some() && ty.is_some() {
+            own_ty = self.value_ty(of);
+            let kinds = [own_ty, want].map(|ty| values::kind_of(self.db, ty));
+            let are_ints = matches!(kinds, [Some(values::Kind::Int { .. }), Some(values::Kind::Int { .. })]);
+            if !are_ints && (self.db.types.erase(own_ty) != self.db.types.erase(want)) {
+                return Err(self.no_value_of(expr, want));
+            }
+        }
+        if named.is_some() && self.is_open(of) {
+            return Ok(self.db.open_arg(of));
+        }
         if self.is_open(of) {
             let what = self.source(span);
             let kind = match ty {
@@ -98,13 +125,24 @@ impl Checker<'_> {
         let Some(data) = self.computed(of) else { return Err(self.failed_already(span)) };
         let Some(ty) = ty else { return Ok(Arg::Ty(self.db.type_at(data.into()))) };
         let value = match values::kind_of(self.db, ty) {
-            Some(_) => self.db.known_at(data.into(), ty).map(Value::constant),
+            Some(_) => self.db.known_at(data.into(), own_ty).map(Value::constant),
             None => self.db.same_data(data, ty).map(Value::data),
         };
         match value {
             Some(value) => Ok(Arg::Value(self.db.types.intern_value(value))),
             None => Err(self.failed_already(span)),
         }
+    }
+
+    /// Reports that `expr` is not a value of the type `ty`.
+    fn no_value_of(&mut self, expr: ExprId, ty: TyId) -> Reported {
+        let span = self.span(expr);
+        let kind = TypeErrorKind::NotAValueOf { value: self.source(span), ty: self.show(ty) };
+        self.type_error(span, kind)
+    }
+
+    fn type_error(&mut self, span: Span, kind: TypeErrorKind) -> Reported {
+        Reported::report(&mut self.body.diagnostics, Diagnostic::ty(self.file, span, kind))
     }
 
     /// The proof that something at `span` has an error, which may be in another body.
@@ -135,6 +173,10 @@ impl Checker<'_> {
             && let Some(&Arg::Ty(ty)) = self.db.types.list(callee.args).first()
         {
             self.body[node].kind = Kind::TypeInfo { ty, from: self.module };
+        }
+        let from = self.module;
+        if let Kind::Later { what, .. } = &mut self.body[node].kind {
+            *what = Later::TypeInfo { from };
         }
         node
     }
@@ -484,7 +526,7 @@ impl Checker<'_> {
                 Kind::For { .. } => "; `comptime for` goes through an array or a slice of them",
                 Kind::Match { .. } => "; `comptime match` takes it apart",
                 Kind::Block { ref stmts, .. } if stmts.iter().any(|stmt| matches!(stmt, Stmt::Let { .. })) => {
-                    "; name it with a `const`, or in a `comptime match`"
+                    "; give it a name by `comptime name := ...`"
                 }
                 _ => "",
             };
