@@ -267,6 +267,7 @@ impl Checker<'_> {
     /// The field `name` of what `base` is or points at, or of what that stands
     /// for (spec 9.7.2).
     pub fn field(&mut self, base: Node, name: Field, at: Span, span: Span) -> Node {
+        self.see_from(at);
         self.field_named(base, &By::Name(name), at, span)
     }
 
@@ -334,7 +335,7 @@ impl Checker<'_> {
                 let part = Part {
                     name,
                     ty: self.put(&Subst::of(def, args), field.ty),
-                    visible: self.db.visible(field.vis, self.module),
+                    visible: self.is_visible(field.vis),
                 };
                 Some((shape, index as u32, part))
             }
@@ -374,7 +375,7 @@ impl Checker<'_> {
                     fields.push(Part {
                         name: field.name,
                         ty: self.put(&subst, field.ty),
-                        visible: self.db.visible(field.vis, self.module),
+                        visible: self.is_visible(field.vis),
                     });
                 }
                 Some(Parts { shape, fields })

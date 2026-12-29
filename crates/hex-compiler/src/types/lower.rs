@@ -321,7 +321,7 @@ impl<'a> Lower<'a> {
                 }
                 call
             }
-            Lookup::Constant { args, item } if self.db.visible(self.db.def(item).vis, self.db.def(self.def).module) => {
+            Lookup::Constant { args, item } if self.is_visible(self.db.def(item).vis, name.span) => {
                 Call { def: item, args }
             }
             _ => return Ok(None),
@@ -361,7 +361,7 @@ impl<'a> Lower<'a> {
 
     /// The source text of `expr`.
     fn source(&self, expr: ExprId) -> String {
-        self.db.sources.get(self.file).text[self.span(expr).range()].to_string()
+        self.db.source_text(self.file, self.span(expr))
     }
 
     /// Reports `kind` at `expr`, and gives the error type.
@@ -640,7 +640,7 @@ impl<'a> Lower<'a> {
     }
 
     fn source_of(&self, span: Span) -> String {
-        self.db.sources.get(self.file).text[span.range()].to_string()
+        self.db.source_text(self.file, span)
     }
 
     /// The only fields that each run-time parameter of `decl` is used for (spec
@@ -810,7 +810,7 @@ impl<'a> Lower<'a> {
                 Some(bounds) => TyKind::Type(bounds),
                 None => return self.failed_here(),
             },
-            ExprKind::Error => return self.failed_earlier(expr),
+            ExprKind::Macro { .. } | ExprKind::Error => return self.failed_earlier(expr),
             _ if self.is_unresolved(expr) => return self.failed_earlier(expr),
             ExprKind::Unary { op: UnOp::Comptime, operand } if bodies::branch_of(ast, operand).is_some() => {
                 return self.chosen_ty(expr, operand);
@@ -1776,7 +1776,7 @@ impl<'a> Lower<'a> {
                 None => Err(self.not_a_value(expr)),
             },
             ExprKind::Name(_) | ExprKind::Path { .. } => self.named_value(expr, wanted),
-            ExprKind::Error => Err(self.earlier(expr)),
+            ExprKind::Macro { .. } | ExprKind::Error => Err(self.earlier(expr)),
             _ if self.is_unresolved(expr) => Err(self.earlier(expr)),
             ExprKind::Lit(_)
             | ExprKind::Array(_)
@@ -1885,12 +1885,17 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn is_visible(&self, vis: Vis, span: Span) -> bool {
+        self.db
+            .visible_at(vis, self.file, span.start, self.db.def(self.def).module)
+    }
+
     /// The variant `name` of the all-void union `ty`, when it is one and has
     /// it.
     fn variant(&mut self, ty: TyId, name: Ident) -> Result<Option<Value>, Reported> {
         let tags = values::tags(self.db, ty).unwrap_or_default();
         let Some(tag) = tags.into_iter().find(|tag| tag.name == name.name) else { return Ok(None) };
-        if !self.db.visible(tag.vis, self.db.def(self.def).module) {
+        if !self.is_visible(tag.vis, name.span) {
             let (ty, name_text) = (self.db.show(ty), self.db.text(name.name).to_string());
             return Err(self.error(name.span, TypeErrorKind::PrivateVariant { ty, name: name_text }));
         }

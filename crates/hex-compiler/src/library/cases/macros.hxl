@@ -1,0 +1,382 @@
+// Macros: where they are called, what they make, and which names each sees.
+
+use core::macros::{ItemKind, Reader, fail, impl_for};
+
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
+
+mod lib {
+    use core::macros::{fail, impl_for};
+
+    const LIMIT: i32 = 10;
+    fn check(x: i32): bool { x < LIMIT }
+    fn text(s: &'static str): &'static str { s }
+    struct Secret { n: i32 }
+    impl Secret { fn read(s: &Self): i32 { s.n } }
+
+    pub trait Component { const Value: type; }
+    pub trait Named { fn name(): &'static str; }
+
+    /// `Named`, with the name that the type is declared by
+    pub fn named(d: Item): Tokens {
+        name := match d.kind {
+            .{ struct_item: s } => s.name,
+            .{ union_item: u } => u.name,
+            _ => fail("only a type has a name here"),
+        };
+        impl_for(quote { Named }, d, quote { fn name(): &'static str { text($(name.text)) } })
+    }
+
+    // The names in a `quote` are those here, whatever the caller has.
+    pub fn limited(x: Tokens): Tokens { quote { { value := $x; if check(value) { value } else { LIMIT } } } }
+    pub fn twice(x: Tokens): Tokens { quote { @limited($x) + @limited($x) } }
+    pub fn peek(): Tokens { quote { { s := Secret { n: 2 }; s.read() + s.n } } }
+
+    /// A name that the caller gives is the caller's.
+    pub fn square(name: Text, x: Tokens, of: Tokens): Tokens {
+        n := Name::new(name.raw);
+        quote { { $n := $x; $of * $of } }
+    }
+
+    pub fn component(value: Tokens, d: Item): Tokens {
+        s := match d.kind { .{ struct_item: s } => s, _ => fail("`@component` stands above a struct") };
+        quote { impl Component for $(s.name) { const Value: type = $value; } }
+    }
+
+    /// `Health: u32;`, any number of times
+    pub fn schema(s: Source): Tokens {
+        mut r := s.reader();
+        mut all := Tokens::new();
+        while not r.is_done() {
+            name := r.name();
+            if not r.take(":") { r.fail("expected `:`"); }
+            ty := r.expr();
+            if not r.take(";") { r.fail("expected `;`"); }
+            all = all.join(quote {
+                /// A component
+                @component($ty)
+                @derive([named, clone, copy])
+                pub struct $name {}
+            });
+        }
+        all
+    }
+
+    /// Items that others can use, and that this code uses itself
+    pub fn makes(): Tokens {
+        quote { struct Made { x: i32 } impl Made { fn one(): Made { Made { x: 1 } } } }
+    }
+}
+
+mod game {
+    use super::lib::{schema, component, makes, named};
+    struct Weapon { damage: u32 }
+    @schema { Health: u32; Speed: f32; Held: [u8; 4]; };
+    /// Each sees the struct alone.
+    @derive([named])
+    @component(Weapon)
+    pub struct Sword {}
+    @makes();
+    pub fn made(): i32 { Made::one().x }
+}
+
+use game::{Health, Speed as Velocity};
+use lib::{Component, Named, named};
+
+@derive([named, copy, clone])
+struct Weapon2 {}
+@derive([named])
+struct Grid('a, A: type(Copy), B: type, N: usize) { a: &'a A, b: B, c: [u8; N] }
+
+const LIMIT: i32 = 99;
+fn check(x: i32): bool { false }
+
+/// `x` and `y` added
+fn sum(x: Tokens, y: Tokens): Tokens { quote { { a := $x; b := $y; a + b } } }
+fn sum_called(): Tokens { quote { { a := 10; @sum(5, a) } } }
+fn sum_used(): Tokens { quote { { a := 10; $(sum(quote { 5 }, quote { a })) } } }
+
+/// `x` added twice, by two quotes that share a variable
+fn doubled(x: Tokens): Tokens {
+    total := Name::fresh("total");
+    quote { { mut $total := 0; $(add(total, x)); $(add(total, x)); $total } }
+}
+fn add(total: Name, x: Tokens): Tokens { quote { $total += $x } }
+
+fn thrice(x: Tokens): Tokens { more := quote { $x + 1 }; quote { $more * 3 } }
+fn either(a: Tokens, b: Tokens): Tokens { quote { $a * $b } }
+
+fn names() {
+    value := 4;
+    total := 5;
+    need(@lib::limited(value + 1) == 5, "a variable of the caller, and one of the macro with its name");
+    need(@lib::limited(LIMIT) == 10, "a constant of each");
+    need(@lib::twice(value) == 8, "a macro in what a macro gives");
+    need(@lib::peek() == 4, "what only the macro's module sees");
+    need(@lib::square("n", 3, n) == 9, "a name that the caller gives");
+    need((@sum_called() == 15) and (@sum_used() == 15), "each quote has its own variables");
+    need(@doubled(total) == 10, "a name that is no one else's");
+    need(@thrice(1) == 6, "what is put in stays whole");
+    need(@either(if value > 1 { 2 } else { 3 }, 1 + 1) == 4, "an `if` too");
+}
+
+fn items() {
+    h: Health::Value = 3;
+    s: Velocity::Value = 1.5;
+    need((h == 3) and (s == 1.5), "types that a source gives");
+    need((Health::name() == "Health") and (game::Sword::name() == "Sword"), "derived");
+    need(Grid(Health, Weapon2, 2)::name() == "Grid", "with every kind of parameter");
+    need(game::made() == 1, "an item that a macro made and uses");
+}
+
+// -------------------------------------------------------------------------
+// Where a call can stand
+
+fn getter(name: Tokens, ty: Tokens): Tokens {
+    vis := Tokens::new();
+    quote {
+        /// One field
+        $vis fn $name(p: &Self): $ty { p.$name }
+    }
+}
+fn needs(): Tokens { quote { fn extra(x: &Self): i32 { 9 } } }
+fn values(): Tokens {
+    f: f32 = -0.1;
+    n: i64 = -7;
+    c := '\'';
+    quote { .{ $f, 2 - $n, $c, $("a\"\n é"), $(true), $(255 as u8) } }
+}
+fn small(): Tokens { quote { 0..10 } }
+fn four(): Tokens { quote { 4 } }
+fn int(): Tokens { quote { i32 } }
+fn both(name: Text): Tokens { quote { $(Name::new(name.raw)) := 7; hidden := 8; } }
+
+struct Point { x: i32, y: i32 }
+impl Point {
+    @getter(x, i32);
+    fn sum(p: &Self): i32 { @total(p.x(), p.y) }
+}
+trait Extra { @needs(); }
+impl Extra for Point {}
+
+fn total(a: Tokens, b: Tokens): Tokens {
+    parts := [a, b];
+    quote { { mut all := 0; $for part in parts.iter() { all += $part; } all } }
+}
+fn repeat(n: usize, x: Tokens): Tokens {
+    quote { [$for i in 0..n { $x, } $if n == 2 { 100 } $else { 200 }] }
+}
+const TWO: usize = 2;
+
+fn kind(x: i32): i32 { match x { @small() => 1, _ => 2 } }
+fn array(): [@int(); @four()] { [1, 2, 3, 4] }
+
+fn places() {
+    p := Point { x: 3, y: 4 };
+    need((p.sum() == 7) and (p.extra() == 9), "in an impl and a trait");
+    need((@repeat(TWO, 1) == [1, 1, 100]) and (@repeat(1, 1) == [1, 200]), "`$if`, and values as arguments");
+    .{ f, n, c, s, t, b } := @values();
+    f: f32 = f;
+    need((f == -0.1) and (n == 9) and (c == '\'') and (s == "a\"\n é") and t and (b == 255), "values");
+    need((kind(3) == 1) and (kind(30) == 2), "a pattern");
+    need(array().len() == 4, "a type");
+    hidden := 1;
+    @both("seen");
+    need((seen == 7) and (hidden == 1), "statements");
+    @derive([eq, copy])
+    struct Local { x: i32 }
+    need(Local { x: 1 } == Local { x: 1 }, "above a declaration in a function");
+}
+
+/// The largest of `first` and what `rest` lists
+fn largest(first: Tokens, rest: Source): Tokens {
+    mut r := rest.reader();
+    mut all := first;
+    while not r.is_done() {
+        next := r.expr();
+        all = quote { { a := $all; b := $next; if a > b { a } else { b } } };
+        if not r.take(",") { break; }
+    }
+    if not r.is_done() { r.fail("expected `,`"); }
+    all
+}
+
+/// Whether `x` is what the braces say, as in a `match`
+fn matches(x: Tokens, s: Source): Tokens {
+    mut r := s.reader();
+    p := r.pattern();
+    guard := if r.take("if") { quote { if $(r.expr()) } } else { Tokens::new() };
+    quote { match $x { $p $guard => true, _ => false } }
+}
+
+/// The kinds of the tokens, as `n` for a name
+fn kinds(s: Source): Tokens {
+    mut out := Tokens::new();
+    mut r := s.reader();
+    while t! := r.next() {
+        out = out.join(match t.kind {
+            .name => quote { b'n', },
+            .keyword => quote { b'k', },
+            .literal => quote { b'l', },
+            .symbol => quote { b's', },
+            .{ group: inside } => quote { b'g', $(kinds(inside)) },
+        });
+    }
+    out
+}
+fn shown(s: Source): Tokens { quote { [$(kinds(s))] } }
+
+fn sources() {
+    b := 4;
+    need(@largest(1) { b * 2, 5 } == 8, "expressions");
+    x: ?i32 = 5;
+    need(@matches(x) { .{ some: n } if n > 3 } and not @matches(x) { .none }, "patterns");
+    need(@shown { a mut 1 -> ("x" 'y') { b } } == [b'n', b'k', b'l', b's', b'g', b'l', b'l', b'g', b'n'], "tokens");
+}
+
+// -------------------------------------------------------------------------
+// Declarations that are read, and put back
+
+/// What is in the braces, declaration by declaration
+fn again(s: Source): Tokens {
+    mut r := s.reader();
+    mut all := Tokens::new();
+    while not r.is_done() { all = all.join(quote { $(r.item()) }); }
+    all
+}
+
+@again {
+    /// A doc
+    ///   with two lines
+    #[inline(never)] #[cold]
+    [[Mark { n: 1 }]] [[Mark { n: 2 }]]
+    pub(package) unsafe fn whole<'a: 'static, I: type(Iterator, Sized), T: type(Copy, Sized, Eq), N: usize>(comptime n: usize, [[Mark { n: 3 }]] mut x: &'a T, .{ y, z }: struct { y: i32, z: i32 }): ?T where I::Item: type(Copy, Debug) {
+        if (y + z + (n as i32)) > 3 { *x } else { .none }
+    }
+    pub struct Every(T: type(Sized), N: usize) {
+        /// One
+        [[Mark { n: 4 }]] pub a: T,
+        b: [u8; N],
+        comptime { need(N < 100, "small"); }
+    }
+    @derive([eq, copy]) struct Two { i32, pub u8 }
+    @derive([eq]) struct(u32) Bits32 { low: u8, high: u24 }
+    union Any3 { a: i32, b, c: struct { u8, u8 } }
+    union(i8) Numbered { one = 1, [[Mark { n: 5 }]] less = -4, _ }
+    raw union Raw { a: u32, b: f32 }
+    unsafe trait Whole(T: type(Sized)) is type(Copy) {
+        const K: usize;
+        const L: usize = 3;
+        fn get(x: &Self): T;
+        fn twice(x: &Self): T { x.get() }
+    }
+    impl Copy for Kept {}
+    // SAFETY: it asks for nothing.
+    unsafe impl Whole(i32) for Kept { const K: usize = 1; fn get(x: &Self): i32 { x.n } }
+    impl<T: type(Copy), N: usize> Every(T, N) { pub fn first(e: &Self): T { e.a } }
+    struct Kept { n: i32 }
+    const PLAIN: i32 = -5;
+    const SIZED(T: type(Sized)): usize = sizeof(T);
+    static COUNT: i32 = 6;
+    mod inside { pub fn deep(): i32 { 1 } }
+    use inside::deep as shallow;
+    @again { fn nested(): i32 { 11 } };
+};
+
+/// What is above `d`: `d` for a line, `#` for an attribute, `[` for one that code reads, and
+/// `@` for a call
+fn above(d: Item): Tokens {
+    s := match d.kind { .{ struct_item: s } => s, _ => fail("a struct goes below") };
+    quote {
+        impl $(s.name) {
+            const ABOVE: [u8; 5] = [
+                $for l in d.docs.iter() { $(if l.len() == 5 { b'd' } else { b' ' }), }
+                $for a in d.attrs.iter() { b'#', }
+                $for a in d.user_attrs.iter() { b'[', }
+                $for c in d.calls.iter() { b'@', }
+            ];
+        }
+    }
+}
+/// first
+#[repr(C)]
+@above()
+/// other
+[[Mark { n: 1 }]]
+@derive([named])
+/// third
+struct Below {}
+
+struct Mark { n: i32 }
+impl<T> Attribute(T) for Mark {}
+use core::Attribute;
+
+/// How many `Mark`s the functions and their parameters have, and what is in two types
+const marks: usize = count_marks();
+fn count_marks(): usize {
+    mut n := 0;
+    comptime for d in @decls(package) {
+        comptime match d.kind {
+            .{ func: f } => { n += d.attrs.all.len(); comptime for p in f.params { n += p.attrs.all.len(); } }
+            _ => {}
+        }
+    }
+    comptime match @typeinfo(Every(i32, 2)) {
+        .{ struct_type: s } => comptime for f in s.fields { n += f.attrs.all.len(); },
+        _ => {}
+    }
+    comptime match @typeinfo(Numbered) {
+        .{ union_type: u } => comptime for f in u.fields { n += f.attrs.all.len(); },
+        _ => {}
+    }
+    n
+}
+
+fn put_back() {
+    need(Below::ABOVE == [b'd', b'd', b'd', b'#', b'['], "what is above a declaration");
+    // SAFETY: it asks for nothing.
+    got := unsafe { whole<core::Range(i32), i32, 1>(2, &7, .{ y: 1, z: 1 }) } catch 0;
+    need(got == 7, "a function");
+    need(Every(i32, 2) { a: 3, b: [0 ** 2] }.first() == 3, "a struct");
+    need((Two { 1, 2 } == Two { 1, 2 }) and (Two { 1, 2 }.0 == 1), "a tuple");
+    need(Bits32 { low: 1, high: 2 } != Bits32 { low: 1, high: 3 }, "a packed struct");
+    a: Any3 = .b;
+    need((@tag(a) == .b) and ((Numbered::less as i8) == -4), "unions");
+    raw: Raw = .{ a: 0 };
+    // SAFETY: a float of no bits is zero.
+    need(unsafe { raw.b } == 0.0, "a raw union");
+    need((Kept { n: 8 }.twice() == 8) and (Kept::L == 3), "a trait and an impl");
+    need((PLAIN == -5) and (SIZED(u64) == 8) and (COUNT == 6), "constants and statics");
+    need((shallow() == 1) and (nested() == 11), "what is kept whole");
+    need(marks == 5, "attributes");
+}
+
+/// The function in the braces, with a count of its calls
+static CALLS: core::atomic::Atomic(i32) = core::atomic::Atomic::new(0);
+fn counted(by: Tokens, s: Source): Tokens {
+    mut d := s.reader().item();
+    mut f := match d.kind { .{ fn_item: f } => f, _ => fail("a function goes in `@counted`") };
+    body := f.body catch fail("the function needs a body");
+    f.body = quote { { discard(CALLS.fetch_add($by, .relaxed)); $body } };
+    d.kind = .{ fn_item: f };
+    quote { $d }
+}
+@counted(2) { fn seven(x: i32): i32 { x + 7 } };
+
+fn changed() {
+    need((seven(1) == 8) and (seven(2) == 9) and (CALLS.load(.relaxed) == 4), "a function with another body");
+}
+
+// -------------------------------------------------------------------------
+// Derives by hand
+
+@derive([eq, debug])
+struct Last(I: type(Iterator, Sized)) { last: ?I::Item, all: [I::Item; 1] }
+
+fn derived() {
+    a := Last(core::Range(i32)) { last: 4, all: [5] };
+    need(a == Last { last: 4, all: [5] }, "with a bound on a type of a parameter");
+}
+
+fn all(): i32 { names(); items(); places(); sources(); derived(); 0 }
+const EARLY: i32 = all();
+pub fn main(): i32 { need(all() == EARLY, "late"); put_back(); changed(); 0 }

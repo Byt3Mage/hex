@@ -1,6 +1,6 @@
 // Tuples that are spread and sliced, of a known type and of the type of a parameter.
 
-fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 
 fn add(a: i32, b: i32): i32 { (a * 10) + b }
 fn one(x: i32): i32 { x }
@@ -14,7 +14,7 @@ fn pick<'a>(x: &'a i32): &'a i32 { x }
 struct Held { t: struct { i32, i32 }, o: struct { *own i32, *own i32 } }
 
 fn captured() {
-    h := Held { t: .{ 3, 4 }, o: .{ @alloc(1), @alloc(2) } };
+    h := Held { t: .{ 3, 4 }, o: .{ alloc(1), alloc(2) } };
     r := &h;
     a := || add(...h.t);
     b := || add(...r.t);
@@ -22,7 +22,7 @@ fn captured() {
     need((a() == 34) and (b() == 34) and (c() == 12), "captured by reference");
     d := || eat(...h.o);
     need(d() == 12, "captured by its parts");
-    u := .{ @alloc(5), @alloc(6) };
+    u := .{ alloc(5), alloc(6) };
     e := move || eat(...u);
     need(e() == 56, "moved in");
     xs := [.{ 1, 2 }, .{ 5, 6 }];
@@ -62,7 +62,7 @@ fn sum<T: type(Reflect)>(t: T): i32 {
 fn of_a_parameter() {
     need(all(.{ 1, 2 }) == 12, "all");
     need(after(.{ 5 }) == 75, "after another");
-    need(ends(.{ @alloc(1), @alloc(2), @alloc(4) }) == 24, "a slice");
+    need(ends(.{ alloc(1), alloc(2), alloc(4) }) == 24, "a slice");
     need(behind(&.{ 9, true }) == 9, "through a reference");
     as_statement(.{ 1, 2 });
     need(joined(.{ 1 }, .{ 2 }) == 12, "two");

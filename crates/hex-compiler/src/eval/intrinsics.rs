@@ -110,6 +110,26 @@ impl Machine<'_> {
             Intrinsic::TargetArch => word(self.db.target.arch as u64),
             Intrinsic::TargetOs => word(self.db.target.os as u64),
 
+            Intrinsic::QuoteScope
+            | Intrinsic::QuoteText
+            | Intrinsic::QuotePut
+            | Intrinsic::NewTokens
+            | Intrinsic::LiteralTokens
+            | Intrinsic::JoinTokens
+            | Intrinsic::HasTokens
+            | Intrinsic::NextToken
+            | Intrinsic::TokenText
+            | Intrinsic::TokensPart
+            | Intrinsic::ReadTokens
+            | Intrinsic::GivenItem
+            | Intrinsic::NameTokens
+            | Intrinsic::DocTokens
+            | Intrinsic::TextTokens
+            | Intrinsic::ShownTokens
+            | Intrinsic::FailAt
+            | Intrinsic::FailInText
+            | Intrinsic::FailAtCall => self.macro_intrinsic(here, intrinsic, given, &infos)?,
+
             Intrinsic::Panic => return Err(Why::Panic(self.text(a)?).into()),
             Intrinsic::OutOfBounds => return Err(Why::Bounds.into()),
             Intrinsic::CharBoundary => return Err(Why::CharBoundary.into()),

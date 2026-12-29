@@ -1,6 +1,6 @@
 # Hexlang Language Definition
 
-Dec 5, 2026
+Dec 24, 2026
 
 ## 1. Introduction
 
@@ -87,7 +87,7 @@ errdefer move extern asm own
 += -= *= /= %= &= |= ^= <<= >>= +%= -%= *%= +|= -|= *|= <<|=
 ```
 
-- [2.4.1] `@name` is one token: a builtin's name (section 7.7).
+- [2.4.1] `@name` is one token: the name of a builtin (section 7.7) or of a macro (section 7.10). `$` is one, which only a `quote` has (7.10.6).
 - [2.4.2] `#[` begins an attribute list, and `#![` a module attribute list (4.6.1).
 - [2.4.3] Inside an angle-bracket list, the parser splits `>>`, `>=` and `>>=` so that `>` can close it.
 - [2.4.4] `->` is lexed only so the parser can report that return types are written `: R`.
@@ -108,7 +108,8 @@ errdefer move extern asm own
 ```
 file          = { inner_attrs } { item | comptime_block } .
 inner_attrs   = '#' '!' '[' attr { ',' attr } ']' .
-item          = { DOC } { attrs | user_attrs } [ vis ] item_body .
+item          = { DOC } { attrs | user_attrs | macro_call } [ vis ] item_body
+              | macro_call ';' .
 attrs         = '#' '[' attr { ',' attr } ']' .
 attr          = IDENT [ '(' [ attr_arg { ',' attr_arg } ] ')' ] | 'unsafe' '(' attr ')' .
 attr_arg      = path [ '(' expr ')' ] | literal .
@@ -146,7 +147,7 @@ const_decl    = 'const' IDENT [ type_params ] [ ':' type ] [ '=' expr ] ';' .
 static_decl   = 'static' IDENT ':' type '=' expr ';' .
 foreign_type  = 'extern' 'struct' IDENT ';' .
 foreign_block = 'extern' STRING '{' { foreign_item } '}' .
-foreign_item  = { DOC } { attrs } [ vis ] ( foreign_fn | 'static' IDENT ':' type ';' ) .
+foreign_item  = { DOC } { attrs | user_attrs } [ vis ] ( foreign_fn | 'static' IDENT ':' type ';' ) .
 foreign_fn    = 'fn' IDENT [ generic_params ] '(' [ foreign_params ] ')'
                 [ ':' result_expr_ns ] ';' .
 foreign_params = param { ',' param } [ ',' [ '...' ] ] .
@@ -163,6 +164,7 @@ Restrictions the parser enforces on top of these rules:
 - [3.1.1] A `field_decl` that is a bare `IDENT` appears only in unions, where its type is `void`. A value after it, `= expr`, is allowed only in a named tagged union (5.3.2). A `_` is allowed only as the last entry of a named tagged union whose variants are all `void` (5.3.8). A positional field (a bare `type`) appears only in structs. One struct must not mix named and positional fields.
 - [3.1.2] A function body may be `;` only in a trait and on an intrinsic or a builtin of core (4.6.4, 4.6.5), which is checked after parsing. A `const_decl` may omit `= expr` only in a trait. A `const_decl` with `type_params` that are not all origins must have both `: type` and `= expr`, and must not be a member. A `decl_stmt` must not appear at module level.
 - [3.1.3] A parameter of a `fn` must have a type. A `comptime` parameter must not contain a `mut` binding. A `field_list` after a type appears only in the type of a parameter (10.12.1).
+- [3.1.4] A `macro_call` with a `;` after it is an item of its own, among the items of a file, a module, an impl, or a trait. One without a `;` belongs to the declaration after it, whether or not a `source` ends it.
 
 ### 3.2 Blocks and statements
 
@@ -224,12 +226,15 @@ primary       = literal | IDENT | 'Self' | 'package' | 'super' | '(' expr ')' | 
               | '.' lit_body | '.' IDENT
               | if_expr | match_expr | loop_expr | closure
               | 'return' [ expr ] | 'break' [ ':' IDENT ] [ expr ] | 'continue' [ ':' IDENT ]
-              | BUILTIN '(' args ')'
+              | macro_call | 'quote' source
               | [ 'mut' | 'move' ] fn_quals 'fn' '(' [ fn_type_param { ',' fn_type_param } ] ')'
                 [ ':' result_expr ]
               | 'struct' field_decls | 'union' field_decls
               | 'type' [ '(' args ')' ] .
 literal       = INT | FLOAT | STRING | C_STRING | CHAR | 'true' | 'false' .
+
+macro_call    = BUILTIN { '::' IDENT } ( '(' args ')' [ source ] | source ) .
+source        = '{' { TOKEN } '}' .
 
 if_expr       = 'if' condition block [ 'else' ( if_expr | block ) ] .
 condition     = cond_part { ',' cond_part } .
@@ -275,7 +280,7 @@ range_tail    = ( '..' | '..=' ) ( path | lit_pat ) .
 - [3.5.6] **Prefix operators** bind tighter than `as`: `-x as T` is `(-x) as T`. Type operators are prefix operators too: `&?T` is a reference to an optional, `?&T` an optional reference.
 - [3.5.7] **`!` before `=`.** The lexer reads `!=` greedily, so an arm for a present value has a space after its `!`: `v! => v`.
 - [3.5.8] **Values that do not exist.** `()` is not a value (the void value is `{}`) and `_` is only a pattern.
-- [3.5.9] **Match arms.** An arm whose body is a `block_like` expression (a block, `unsafe` block, `if`, `match`, loop or `comptime` form) needs no `,`, and that body ends at its closing brace, as a statement's does (3.2.1). Any other body needs a `,` unless its arm is the last. A builtin call is never block-like, even one that expands into a block. A closure with a return type must have a block body.
+- [3.5.9] **Match arms.** An arm whose body is a `block_like` expression (a block, `unsafe` block, `if`, `match`, loop or `comptime` form) needs no `,`, and that body ends at its closing brace, as a statement's does (3.2.1). Any other body needs a `,` unless its arm is the last. A call with `@` is never block-like, even one with a `source` after it or one that gives a block, so it needs its `,`, and its `;` as a statement. A closure with a return type must have a block body.
 - [3.5.10] **Origins after `&`.** An `ORIGIN` directly after `&` or `&mut` is the origin of a reference type, and each `.name` directly after it is part of its field path, since no type starts with `.name`: `&mut 'w.players Player` is a reference to a `Player` with the origin `'w.players`.
 - [3.5.11] **Pointer types.** `*mut` is always the mutable raw pointer type, since `mut` never starts an expression. `*T`, like `&T`, is a pointer type when `T` is a type and a dereference otherwise, decided when the operand is evaluated (section 5).
 - [3.5.12] **Declarations.** A statement is a `decl_stmt` when it starts with `mut`, which never starts an expression (3.5.11); when it starts with an identifier and `:` not followed by `while`, `for`, or `loop`, which would make a label (9.11.6); or when the longest pattern that can be read from its start is followed by : or `:=`, a label’s : aside, as in .{ a, b }: Pair = e;. Otherwise it is read as an expression. Each part of a `condition` is told apart the same way, so `if x` is a `bool` condition and `if x! := opt` a binding condition.
@@ -343,7 +348,8 @@ The prelude is every `pub` name bound at the root of `core` that is not a module
 - [4.5.3] the core traits `Int`, `Float`, `Lane`, `Allocator`, `Copy`, `Clone`, `Drop`, `Bits`, `Send`, `Sync`, `Reflect`, `Sized`, `Default`, `Eq`, `Ord`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `Shl`, `Shr`, `Index`, `IndexMut`, `Deref`, `DerefMut`, `Call`, `CallMut`, `CallOnce`, `Iterator`, `Collect`, `Hash`, `Hasher`, `Debug`, `Format`, and `Write`;
 - [4.5.4] the formatting types `FormatSpec`, `Align`, `FormatKind`, `Formatter`, and `WriteError`, and the functions `write` (section 11.3), `discard` (10.5.1), and `err` (9.6.4);
 - [4.5.5] the reflection types `TypeInfo`, `Primitive`, `StructInfo`, `StructKind`, `UnionInfo`, `UnionKind`, `TypeArg`, `Field`, `ArrayInfo`, `RefInfo`, `FnInfo`, `ConstraintInfo`, `TraitInfo`, `Decl`, `DeclKind`, `FnDecl`, `Param`, `Layout`, `LayoutError`, `AllocError`, `TypeId`, `Attrs`, and `Attr`, and the trait `Attribute` (section 7.8);
-- [4.5.6] the builtins, reached only as `@name(…)` (section 7.7).
+- [4.5.6] the functions of section 7.7 that are called without an `@`. The others there are reached only as `@name(…)`;
+- [4.5.7] the types `Tokens`, `Text`, `Source`, `Item`, and `Name`, and the macros `fmt`, `panic`, `derive`, and what `derive` is given: `copy`, `default`, `clone`, `eq`, `ord`, `hash`, and `debug` (section 7.10).
 
 ### 4.6 Attributes
 
@@ -352,7 +358,7 @@ The prelude is every `pub` name bound at the root of `core` that is not a module
 | Attribute | Applies to | Meaning |
 | --- | --- | --- |
 | [4.6.4] `#[intrinsic(name)]` | `fn`, `struct` in `core` | The compiler supplies the operation or type named `name`. |
-| [4.6.5] `#[builtin]` | `fn` in `core` | The function is called as `@name(…)`. |
+| [4.6.5] `#[builtin]` | `fn` in `core` | The function is called as `@name(…)`, and its name is bound nowhere (7.7.1). |
 | [4.6.6] `#[special(name)]` | builtin `fn` in `core` | The checker types the call itself (section 7.7). |
 | [4.6.13] `#[global_allocator]` | `static` | `Global` takes its memory from the static, whose type implements `Allocator` and `Sync` (10.20.4). It is one of the program’s hooks (14.5.1). |
 | [4.6.14] `#[repr(C)]`, `#[repr(align(N))]` | `struct`, all-`void` `union` (5.3.2) | `C` gives the type C’s layout, its fields in declaration order, so it is FFI-safe when its fields are (10.22.2). Without it, a struct’s fields may be reordered (5.3.7). `align(N)`, with `N` a compile-time power of two no smaller than the type’s natural alignment, raises the alignment to `N` and rounds the size up to a multiple of it. It combines with `C`, as `#[repr(C, align(64))]`, and `N` may name the type’s parameters. |
@@ -368,7 +374,7 @@ The prelude is every `pub` name bound at the root of `core` that is not a module
 | [4.6.25] `#[must_use]` | struct, union | An expression statement or a deferred statement that throws away a value of the type causes a warning. `_ := e;` says that it is meant. `Result` has it. |
 | [4.6.26] `#[link("name")]` | `extern "C"` block | The library supplies the items of the block (10.22.13). |
 
-[4.6.7] `#[intrinsic]`, `#[builtin]` and `#[special]` are allowed only in `core`. `#[builtin("name")]` names a builtin whose name is a keyword. User attributes are written `[[…]]` (4.6.8).
+[4.6.7] `#[intrinsic]`, `#[builtin]` and `#[special]` are allowed only in `core`. User attributes are written `[[…]]` (4.6.8).
 
 [4.6.8] **User attributes.** `[[e1, e2, …]]` before an item, a field, a union variant, or a parameter of a declared function attaches attributes to it. Several groups may come before one target; their attributes are taken in source order. An item may carry both `#[…]` and `[[…]]`. The parser reads `[[` and `]]` as two brackets each, and only in these positions. They are user attributes only when what they annotate follows them, so the parameter [[a, b]]: T is an array pattern.
 
@@ -423,7 +429,7 @@ The prelude is every `pub` name bound at the root of `core` that is not a module
 [5.2.13] Unsized types (`str`, `[T]`, `any`, and foreign types (10.22.9)) are never held by value, only behind references, raw pointers, and, except for foreign types, `*own`.
 
 - [5.2.14] A type **holds** an unsized type by value when it is one, or when one is a field, an element or the value of an optional inside it, at any depth: `[str; 2]`, `?any`, a struct with a field of type `str`, and `List(str)`, whose parameter asks for a size (5.2.16). What a reference points at may be unsized itself, as in `&str`, but its parts are held by value all the same, so `&[str]` holds `str`.
-- [5.2.15] A parameter, a return type, a field, a local, an element type and the type given to `@sizeof`, `@alignof` or `@layout` must not hold an unsized type. Each is an error where it is written, or, for a local whose type is inferred, as `x := *s;` gives, where it is bound.
+- [5.2.15] A parameter, a return type, a field, a local, an element type and the type given to `sizeof`, `alignof` or `layout` must not hold an unsized type. Each is an error where it is written, or, for a local whose type is inferred, as `x := *s;` gives, where it is bound.
 - [5.2.16] **`Sized`.** A type parameter may stand for an unsized type, as `T` does in `impl<T: type(Eq)> Eq for &T` for `&str`. Every other type has the marker trait `Sized`, and no impl gives it. A type parameter has it where its declaration holds a value of it: in a parameter, the result, a field, or a bound, as `A` and `B` in `F: type(fn(A): B)`. What implements a trait has it when a method without a default body holds a value of `Self`, as `Clone` does, and each of the trait’s associated types when such a method holds a value of that, as `next` does of `Self::Item`. Anything else that needs the size asks for it: `struct Vec(T: type(Sized)) { ptr: *T, len: usize }` holds only a pointer. So a generic body is checked once, and a type without a size is an error where it is given, as in `Vec(str)`.
 
 ### 5.3 Named types
@@ -499,7 +505,7 @@ struct(u32) Control {
 - [5.8.2] **Fields.** A field may be an integer of any width (5.1.11), `bool` as one bit, a named all-void union, which takes its tag type’s width, or another packed struct, which takes its backing type’s width. Its type has no `Drop` impl, since a `drop` borrows its value and a field cannot be borrowed (5.8.3). The widths must add up to exactly the width of `B`. A field named `_` is an error: bits a program does not use are named fields like any other, such as reserved0 above, and a literal gives them a value (9.9.1).
 - [5.8.3] **Access.** Reading a field extracts its bits; writing one changes only its bits, by reading and writing the whole value. A field is not a place of its own: `&r.mode`, `&mut r.mode`, and `@raw(r.mode)` are errors, and so is a pattern that would bind one by reference. Where the compiler borrows it, as for `r.mode == .fast`, a `&Self` call, or the guard of a `match`, it borrows a copy. The struct as a whole is an ordinary value that can be borrowed, compared when it implements `Eq`, and passed anywhere.
 - [5.8.4] **Kind.** A packed struct may implement `Copy` (6.3.2). It cannot implement `Drop`.
-- [5.8.5] **`Bits`.** A packed struct may implement `Bits` (10.17.9) when every pattern of each field’s bits is a valid value of the field: an integer, a `bool`, which is one bit here, an open union (5.3.8), an all-void union with a variant for every value of its tag, or a packed struct that is `Bits`. `@bitcast` between it and `B` is then safe (10.17.15); otherwise it requires `unsafe`, as for any type that is not `Bits`.
+- [5.8.5] **`Bits`.** A packed struct may implement `Bits` (10.17.9) when every pattern of each field’s bits is a valid value of the field: an integer, a `bool`, which is one bit here, an open union (5.3.8), an all-void union with a variant for every value of its tag, or a packed struct that is `Bits`. `bitcast` between it and `B` is then safe (10.17.15); otherwise it requires `unsafe`, as for any type that is not `Bits`.
 - [5.8.6] **Device registers.** `read_volatile` and `write_volatile` (10.21.6) on a packed struct read or write the whole backing integer once, so a register’s fields are updated by reading the value, changing fields, and writing it back.
 - [5.8.7] **Reflection.** `@typeinfo` describes a packed struct as a `struct_type` that records the backing type and each field’s bit offset and width.
 
@@ -509,7 +515,7 @@ struct(u32) Control {
 
 ```
 fn dot(a: &[f32], b: &[f32]): f32 {
-    mut acc: simd(f32, 8) = @splat(0.0);
+    mut acc: simd(f32, 8) = splat(0.0);
     mut i := 0;
     while (i + 8) <= len(a) {
         x := simd(f32, 8)::load(&a[i..(i + 8)]);
@@ -518,17 +524,17 @@ fn dot(a: &[f32], b: &[f32]): f32 {
         i += 8;
     }
     tail := simd(f32, 8)::load_partial(&a[i..]) * simd(f32, 8)::load_partial(&b[i..]);
-    return @reduce(.add, (acc + tail));
+    return reduce(.add, (acc + tail));
 }
 ```
 
 - [5.9.1] **`simd(T, N)`** is a built-in type constructor, the type of a vector of `N` lanes of `T`. `T` must implement the sealed core trait `Lane`, which exactly the integer types of 8, 16, 32, and 64 bits, `isize`, `usize`, `f32`, and `f64` implement; `N` is a compile-time power of two from 1 to 64. Generic code takes the two as parameters, as `T: type(Lane), N: usize`.
 - [5.9.2] **Layout.** A vector’s size is `N * size(T)` bytes, and its alignment is its size up to at most 64. The lanes are stored in order, lane 0 at the lowest address. The layout is the same on every target.
-- [5.9.3] **Kind.** A vector of numbers is `Copy` and `Bits`, so `@bitcast` converts between it and any `Bits` type of the same size (10.17.15), another vector included.
+- [5.9.3] **Kind.** A vector of numbers is `Copy` and `Bits`, so `bitcast` converts between it and any `Bits` type of the same size (10.17.15), another vector included.
 - [5.9.4] **Masks.** `simd(bool, N)` is the mask type, with the same range of `N`. Comparisons of vectors give masks. How a mask is stored is chosen by each target (a full lane per element, or one bit), so a mask is `Copy` but neither `Bits` nor FFI-safe, and its size is not specified. `to_bitmask` gives a `uN` with bit `i` set for each true lane `i` (5.1.11), and `from_bitmask` is its inverse. Masks support `&`, `|`, `^`, and `~` lane by lane.
-- [5.9.5] **Literals.** A struct literal of `N` elements, `.{ 1.0, 2.0, 3.0, 4.0 }`, builds a vector when a vector type is expected; it must have exactly `N` elements. `@splat(x)` gives every lane the value `x` (7.7.36). A scalar is never converted to a vector implicitly: `v * 2.0` is an error, and `v * @splat(2.0)` is written.
+- [5.9.5] **Literals.** A struct literal of `N` elements, `.{ 1.0, 2.0, 3.0, 4.0 }`, builds a vector when a vector type is expected; it must have exactly `N` elements. `splat(x)` gives every lane the value `x` (7.7.36). A scalar is never converted to a vector implicitly: `v * 2.0` is an error, and `v * splat(2.0)` is written.
 - [5.9.6] **Arithmetic** applies the scalar operator to each pair of lanes, with the scalar’s rules. Integer `+`, `-`, `*`, `/`, `%`, and shifts are checked, trapping when any lane would (section 13.2); the wrapping and saturating forms `+% -% *%` and `+| -| *| <<|` exist as for scalars; bitwise operators and unary `-` apply per lane. Float lanes follow IEEE 754, and no operation is fused unless `mul_add` is called. Both operands have the same type, except that a shift amount may be a vector of an unsigned type with the same `N`. These operators are implemented in `core` through the traits of section 6.4.
-- [5.9.7] **Comparisons.** `==`, `!=`, `<`, `<=`, `>`, and `>=` on two vectors of one type give the mask of the lanes where the comparison holds. They are compiler operations, not calls of `Eq` or `Ord`, and vectors implement neither trait. Whole vectors are compared with `@reduce(.all, (a == b))`.
+- [5.9.7] **Comparisons.** `==`, `!=`, `<`, `<=`, `>`, and `>=` on two vectors of one type give the mask of the lanes where the comparison holds. They are compiler operations, not calls of `Eq` or `Ord`, and vectors implement neither trait. Whole vectors are compared with `reduce(.all, (a == b))`.
 - [5.9.8] **Lanes.** `v[i]` reads lane `i`, and `v[i] = x` on a `mut` place writes it. A lane is not a place of its own: `&v[i]`, `&mut v[i]`, and `@raw(v[i])` are errors. A constant index is checked at compile time; an index computed at run time traps when it is not below `N`.
 - [5.9.9] **Conversions.** `as` converts between vectors with the same `N`, converting each lane as 9.5 says for scalars. A vector and `[T; N]` convert with `from_array` and `to_array`, which cost nothing.
 - [5.9.10] **FFI.** A vector or mask passed by value in a foreign signature is an error, because C ABIs pass vectors differently; a vector may cross behind a pointer, where its layout is 5.9.2’s.
@@ -586,7 +592,7 @@ trait Add(Rhs: type) { const Output: type; fn add(a: Self, b: Rhs): Self::Output
 | [6.4.4] `Eq` | `fn eq(a: &Self, b: &Self): bool` | `==`, `!=` |
 | [6.4.5] `Ord is type(Eq)` | `fn cmp(a: &Self, b: &Self): Ordering` | `<`, `<=`, `>`, `>=` |
 | [6.4.9] `Call(Args)`, `CallMut(Args)`, `CallOnce(Args)` | `const Output: type; fn call(f: &Self, args: Args): Self::Output`, with `call_mut(f: &mut Self, args: Args)` and `call_once(f: Self, args: Args)` (10.14.4) | `f(args)` on a value |
-| [6.4.10] `Default` | `fn default(): Self` | `@take`, and `...` in literals (9.9.6) |
+| [6.4.10] `Default` | `fn default(): Self` | `take`, and `...` in literals (9.9.6) |
 | [6.4.11] `Index(I) and IndexMut(I) is type(Index(I))` | `const Output: type; fn index(x: &Self, i: I): &Self::Output; fn index_mut(x: &mut Self, i: I): &mut Self::Output` | `a[i]` on types other than arrays and slices |
 | [6.4.12] `Deref and DerefMut is type(Deref)` | `const Target: type; fn deref(x: &Self): &Self::Target; fn deref_mut(x: &mut Self): &mut Self::Target` | using a type as the one it stands for: fields, method calls, indexing, `*x`, and coercing `&T` to `&T::Target` (9.7.10) |
 | [6.4.13] `Iterator` | `const Item: type; fn next(it: &mut Self): ?Self::Item` | `for` (9.11.5) |
@@ -597,9 +603,9 @@ trait Add(Rhs: type) { const Output: type; fn add(a: Self, b: Rhs): Self::Output
 
 [6.4.19] The method names are `add`, `sub`, `mul`, `div`, `rem`, `bit_and`, `bit_or`, `bit_xor`, `shl`, `shr`, `neg`, and `bit_not`. `Ordering` is `union Ordering { less, equal, greater }`.
 
-[6.4.22] **`Clone`** is `trait Clone is type(Reflect) { fn clone(x: &Self): Self; }`, for duplicating a value. No syntax calls it, and it has no link with `Copy`: a type that is `Copy` implements `Clone` only if an impl says so. `core` has impls for `Option(T)`, `Result(T, E)`, and `*own T` when their parts implement it. `base` has them for `String` and `Rc(T)`, and for `ListIn(T, A)` and `MapIn(K, V, S, A)` when their parts implement it.
+[6.4.22] **`Clone`** is `trait Clone is type(Sized) { fn clone(x: &Self): Self; }`, for duplicating a value. No syntax calls it, and it has no link with `Copy`: a type that is `Copy` implements `Clone` only if an impl says so. `core` has impls for `Option(T)`, `Result(T, E)`, and `*own T` when their parts implement it. `base` has them for `String` and `Rc(T)`, and for `ListIn(T, A)` and `MapIn(K, V, S, A)` when their parts implement it.
 
-[6.4.23] **Reflection in impls.** `Eq`, `Hash`, `Clone`, and `Debug` each require `Reflect` (7.2.7), and `Ord` does through `Eq`. So `impl<T: type(Debug)> Debug for Pair(T)` may describe a `Pair(T)`, and call `fields::debug` with the description (section 6.7).
+[6.4.23] **No core trait asks for `Reflect`** (7.2.7) but `Attribute`, so a bound such as `T: type(Eq)` gives `==` and says nothing else of `T`.
 
 ### 6.5 Implementations for built-in types
 
@@ -608,7 +614,7 @@ trait Add(Rhs: type) { const Output: type; fn add(a: Self, b: Rhs): Self::Output
 - [6.5.1] **Primitive arithmetic:** each integer and float type implements the arithmetic traits with itself as `Rhs` and `Output`, except that an unsigned integer type has no `Neg`; the integer types implement the bitwise traits the same way. A shift amount (`Shl`, `Shr`) may be any integer type, and the result has the left operand's type. `bool` implements `BitAnd`, `BitOr` and `BitXor`, but not `BitNot`.
 - [6.5.2] **Comparisons:** integers, floats, `bool`, `char`, `void`, and `never` implement `Eq` and `Ord`. The one value of `void` equals itself. The operators on floats use IEEE comparison, so a NaN is unequal to every value, itself included, and unordered. `Ord::cmp` on floats uses the IEEE total order. `str` is `Eq` and `Ord` by its bytes, lexicographically, and `base` implements both for `String` the same way, so a `String` can be a map key.
 - [6.5.3] **Comparisons by parts:** arrays, slices, and anonymous structs (tuples included) and unions implement `Eq` (and `Ord`) when their contents do. Arrays and anonymous structs compare in order, and slices by elements then length. Two anonymous unions are equal when they hold the same variant and equal payloads; between different variants the one listed first in the type is less, and between equal ones the payloads decide. The comparison operators on all of these compare part by part with the parts' own operators, so floats inside them compare by IEEE as above, while `Ord::cmp` on them uses the parts' `cmp`. Raw pointers implement `Eq` by every word: the address, and for a pointer to an unsized type the length or vtables after it too, so two pointers to one start with different lengths are unequal. `core` implements `Eq` and `Ord` for `Option` and `Result` in the same way, so `.none` is less than every present value.
-- [6.5.4] **References:** `core` declares `impl<T: type(Eq)> Eq for &T`, the same for `Ord`, and both for `&mut T` and `*own T`, so comparing references or owning pointers compares their targets. `@same` tells whether two references are to one place (7.7.17).
+- [6.5.4] **References:** `core` declares `impl<T: type(Eq)> Eq for &T`, the same for `Ord`, and both for `&mut T` and `*own T`, so comparing references or owning pointers compares their targets. `same` tells whether two references are to one place (7.7.17).
 - [6.5.5] **Calls:** function values whose calls are safe implement `Call`, `CallMut`, and `CallOnce`, and a closure implements the ones its body allows (10.14.4). In `type(…)` and `any(…)`, a function type stands for a call trait: `type(fn(A, B): R)` is `type(Call(struct { A, B }, Output = R))` (6.1.6), `type(mut fn(A): R)` the same with `CallMut`, and `type(move fn(A): R)` with `CallOnce`. A type of your own implements the strongest of the three that it can, and the compiler supplies the weaker ones. A bound that leaves `Output` open, as `F: type(Call(struct { T }))` does, is called like any other, and the call's type is `F::Output`. A parameter's bound may name an earlier parameter's associated type, as `F` names `I::Item` in `impl<I: type(Iterator), F: type(Call(struct { I::Item }))>`.
 - [6.5.6] **Default:** the integers and floats (`0`), `bool` (`false`), `char` (`'\0'`), `void`, and arrays, tuples, and other anonymous structs when their parts implement it, each part getting its own `Default::default()` in order. `core` also implements it for `Option(T)` (`.none`), and `base` for `ListIn(T, A)`, `String`, and `MapIn(K, V, S, A)` (empty). Anonymous unions do not implement it, and any other named type needs an impl.
 - [6.5.7] **Hash:** the integers, floats, `bool`, `char`, `void`, `never`, and arrays, slices, and anonymous structs and unions whose contents implement it. Each writes what its `Eq` compares: a number as its bits, with `-0.0` written as `0.0`; `void` as nothing; an array or anonymous struct as its parts in order; an anonymous union as its tag, then its payload; a slice as its length, then its elements. `core` also implements `Hash` for `Option`, `Result`, `str`, `&T`, `&mut T`, and `*own T`, and `base` for `String`.
@@ -631,21 +637,53 @@ A type implements a trait in one of four ways, tried in order:
 
 ### 6.7 Implementing a trait from a type’s fields
 
-[6.7.1] Every impl is written by hand; nothing derives one. Reflection lets a function do the repetitive part. `core::fields` has such functions, as `fields::eq`, `fields::cmp`, `fields::hash`, `fields::clone`, and `fields::debug`, each taking a description of the type:
+[6.7.1] The macro `derive` (section 7.10), above a struct or a union, writes an impl for each function in the list that it is given. Those of `core` go by the fields alone:
 
 ```
+@derive([eq, hash, debug])
 struct Extent { width: u32, height: u32 }
 
-impl Component for Extent {}
+@derive([clone, default])
+struct Pair(A: type, B: type) { a: A, b: B }
+```
 
-impl Eq for Extent {
-    fn eq(a: &Self, b: &Self): bool { fields::eq(a, b, @typeinfo(Self)) }
+[6.7.2] An impl has the parameters of the type, with their bounds, and each type parameter has the trait as a bound too, and so has each associated type of one that a field names, as the `I::Item` of an `I: type(Iterator)`. So `Pair(A, B)` is `Clone` when `A` and `B` are. The impl is code that a person could have written: it uses `!=`, `Ord::cmp`, `Clone::clone`, and the like on each field, and a field that lacks what it needs is an error at the `@derive`, which names what is missing.
+
+| Function | The impl that it gives |
+| --- | --- |
+| [6.7.4] `eq` | `Eq`: whether all fields are equal, or two unions hold the same variant with equal payloads. |
+| [6.7.5] `ord` | `Ord`: the order of the first fields that differ, in declaration order. Of two variants of a union, the one declared first is less. |
+| [6.7.6] `hash` | `Hash`: writes what the derived `Eq` compares. |
+| [6.7.7] `clone` | `Clone`: a clone of each field. |
+| [6.7.8] `copy` | `Copy`, which has no methods. It holds under the rules of 10.3.4. |
+| [6.7.9] `default` | `Default`: the default of each field. No union can derive it, since nothing tells which variant is its default. |
+| [6.7.10] `debug` | `Debug`: the output of 11.3.22 and 11.3.23. |
+
+[6.7.11] A field of a packed struct is read before anything refers to it, so its type is `Copy`. Two values of an open union (5.3.8) are compared, ordered, hashed, and copied as their numbers. A raw union can derive only `copy`, since nothing tells which of its fields is there.
+
+[6.7.13] **A clone of a raw pointer** is the same pointer. So a type that holds one, and frees what it points at in its `Drop`, must not derive `clone`: two values would free the same thing. Its `Clone` is written by hand. A `*own T` is no raw pointer, and its clone is a block of its own.
+
+[6.7.12] **Deriving a trait of one’s own.** `derive` takes any `fn(Item): Tokens`, so a package that has a trait can have a function that implements it. `core::macros::impl_for(of, d, body)` gives an impl of the trait `of` for the type `d`, with the parameters and bounds of 6.7.2 and with `body` in its braces:
+
+```
+use core::macros::{fail, impl_for};
+
+pub trait Component { fn name(): &'static str; }
+
+pub fn component(d: Item): Tokens {
+    name := match d.kind {
+        .{ struct_item: s } => s.name,
+        _ => fail("only a struct is a component"),
+    };
+    impl_for(quote { Component }, d, quote {
+        fn name(): &'static str { $(name.text) }
+    })
 }
 ```
 
-[6.7.2] A description covers the fields that are visible where `@typeinfo` is written, and gives access to them wherever it is passed (7.8.7). So a function sees a type’s private fields only when code that can see them hands over the description. A trait’s default method has no such access: it sees what is visible where the trait is written.
+After it, `@derive([component])` works in every package that can name the function. The trait itself is found where the function is, so the package at the call does not have to name it.
 
-[6.7.3] The impls that the compiler supplies (6.5.12) do what the same functions do.
+[6.7.3] The impls that the compiler supplies (6.5.12) do what the derived ones do.
 
 ## 7. Generics and compile-time evaluation
 
@@ -688,7 +726,7 @@ fn mul<R: usize, K: usize, C: usize>(a: &Matrix(R, K), b: &Matrix(K, C)): Matrix
 - [7.2.4] **Integer and float literals** take their type from inference. One that nothing constrains is `i32` or `f64`. A literal written directly before `as`, with its `-` if it has one, takes the target’s type when that is one the literal can have, and must fit it (9.3.2): `5000000000 as i64` is an `i64`, and `300 as u8` is an error.
 - [7.2.6] **Untyped numbers at a method call.** When a method is looked up on a value whose type is still an untyped integer or float literal's, the value first takes its default type, `i32` or `f64`, and lookup then runs on that type, its own functions and its traits alike: `m := 1.5; m.to_bits()` calls `f64::to_bits`, and `x := 21; x.twice()` uses `i32`'s impl of the trait. A method the default type lacks is an error, even when another integer or float type has it.
 - [7.2.5] **Filling in parameters.** Some code depends on what its generic parameters are, and is not checked at the definition: a `comptime if`, `comptime for` or `comptime match` whose condition, items or matched value names one, also as an argument of something it calls; and a `comptime` match arm (9.12.16), `@field`, `@offsetof`, `@tagoffset`, `@construct`, `@destruct`, a tuple slice (9.7.9) or a spread (9.8.5) on a type that is one, or with a `Field` or name that depends on one; and a call with a compile-time argument that depends on one (7.6.4). For each instantiation it is checked with the arguments for all parameters filled in, but for type parameters without `Reflect`, which stay what their bounds say. An error found there is reported where it is, followed by a note at the use that made the instantiation. **A type parameter that such code depends on needs `Reflect` among its bounds** (7.2.7).
-- [7.2.7] **Looking at a type parameter.** Every type has the marker trait `Reflect`, and no impl gives it. Generic code needs it among a parameter’s bounds, as in `T: type(Reflect)`, to look at the type itself: to describe it, name it, or compare it (`@typeinfo(T)`, `@typename(T)`, `@typeid(T)`, `@decls(T)`, `T == U`, and `T is K`), to match on it, or to reach into a value of it (`@field`, `@construct`, `@destruct`, and `@tag`; 7.8.7). So does code that depends on what the parameter is (7.2.5), as under a condition on its size. The same holds for a type that has the parameter in it, such as `List(T)`. A trait object tells what it hides only when it lists `Reflect` (8.6.2). Using `T` as a type needs nothing, and nor do the facts of a `where` (section 7.4). Its size and alignment need only what 5.2.16 says. So a function with a plain `T` can move, store, and drop one, and neither it nor any function it calls can find out what `T` is.
+- [7.2.7] **Looking at a type parameter.** Every type has the marker trait `Reflect`, and no impl gives it. Generic code needs it among a parameter’s bounds, as in `T: type(Reflect)`, to look at the type itself: to describe it, name it, or compare it (`@typeinfo(T)`, `typename(T)`, `typeid(T)`, `@decls(T)`, `T == U`, and `T is K`), to match on it, or to reach into a value of it (`@field`, `@construct`, `@destruct`, and `@tag`; 7.8.7). So does code that depends on what the parameter is (7.2.5), as under a condition on its size. The same holds for a type that has the parameter in it, such as `List(T)`. A trait object tells what it hides only when it lists `Reflect` (8.6.2). Using `T` as a type needs nothing, and nor do the facts of a `where` (section 7.4). Its size and alignment need only what 5.2.16 says. So a function with a plain `T` can move, store, and drop one, and neither it nor any function it calls can find out what `T` is.
 
 ### 7.3 The `is` test
 
@@ -726,19 +764,19 @@ struct Ring(T: type(Sized), N: usize) {
 - [7.5.9] **Types of computed types.** In code that runs at compile time, `?t`, `t!e`, `*t`, `*mut t`, `*own t` and `[t; n]` also make a type when `t`, `e`, or `n` is a value that the code computes, such as a local or `s.fields[i].ty`. A type that they hold by value must have a size. `&t` and `[t]` mean what they mean for any value: a reference to `t`, and an array with one element. So does `*t` when `t` is a pointer.
 - [7.5.8] **A `comptime` block on its own.** `comptime { … }` may also stand in a module, among its items, and in a named struct or union, among its fields. It is there to check something: when it traps or reaches an `@error`, the program does not compile. It gives `void`, declares nothing, and has no attributes and no `pub`. It is part of no signature, so code that uses the type may not rely on what it checks.
   - One in a module runs once.
-  - One in a type is checked once, with the type's parameters (section 7.2), and runs once for each set of arguments that the program needs a layout for, as it does for a value of the type and for an `@sizeof` of it. A pointer to the type needs none. The layout is known by then, so the block may use `@sizeof(Self)`. A type without parameters has one set of arguments, and its blocks run also when nothing uses it.
+  - One in a type is checked once, with the type's parameters (section 7.2), and runs once for each set of arguments that the program needs a layout for, as it does for a value of the type and for an `sizeof` of it. A pointer to the type needs none. The layout is known by then, so the block may use `sizeof(Self)`. A type without parameters has one set of arguments, and its blocks run also when nothing uses it.
 
 ```
 struct Header { kind: u32, size: u32, at: u64 }
 
-comptime { if @sizeof(Header) != 16 { @panic("the header has 16 bytes"); } }
+comptime { if sizeof(Header) != 16 { @panic("the header has 16 bytes"); } }
 ```
 
 ### 7.6 Compile-time evaluation
 
 - [7.6.1] Compile-time code runs under the same semantics and memory model as run-time code. A trap during compile-time evaluation is a compile error.
 - [7.6.2] Evaluation is limited in steps, nested calls and memory (section 12.5). Allocating past the memory limit traps with code 5, as running out of memory does at run time.
-- [7.6.3] Raw pointers work at compile time as at run time, with every use checked (10.25.4). An address is not known then, so converting a pointer to an integer and `@ptr_from_addr` are compile errors when evaluated. Foreign functions and assembly are not available at compile time, and calling or reaching one is an error there. So `print` is too, and compile-time code uses `@note` (7.7.43). Allocation is available, from the compiler's comptime heap (10.20.9).
+- [7.6.3] Raw pointers work at compile time as at run time, with every use checked (10.25.4). An address is not known then, so converting a pointer to an integer and `ptr_from_addr` are compile errors when evaluated. Foreign functions and assembly are not available at compile time, and calling or reaching one is an error there. So `print` is too, and compile-time code uses `note` (7.7.43). Allocation is available, from the compiler's comptime heap (10.20.9).
 - [7.6.4] **Comptime arguments** may depend on generic parameters, as in `count(@typeinfo(T))`, and are computed per instantiation. The call is then checked there too (7.2.5). Its type is the result type of the function when that names none of its parameters, and otherwise comes from context. A comptime argument written as a call, or the item of a `comptime for`, is computed at compile time even when its parameter is a number.
 - [7.6.5] **Comptime parameters of any type.** A `comptime` function parameter such as `fn Make(comptime info: TypeInfo): type` may have any type. Its argument must not use run-time values, and is a value that a constant could hold; each use of the parameter is a fresh copy of it, as a use of a constant is (10.18.5). Arguments are compared by what they hold, and through shared references by what those refer to, so two calls with equal values share one instance. What is reached through a `&mut` or a raw pointer, or may change behind a shared reference (10.19.1), is compared by where it is.
 - [7.6.6] **Constants.** `const NAME: T = e;` computes `e` once at compile time. Each use is a fresh copy of that value (10.18.5). Only a trait's constant may leave out `= e`, for its impls to give. A constant may name other constants, but not depend on itself.
@@ -746,54 +784,54 @@ comptime { if @sizeof(Header) != 16 { @panic("the header has 16 bytes"); } }
 - [7.6.8] **Aliases are transparent.** The value of an alias is substituted wherever it is used, in generic code too, so `Map(K, i32)` in a generic signature is `MapIn(K, i32, DefaultHasher, Global)` to inference, and `const W(T: type): type(Copy) = i32;` makes `W(T)` an `i32` there, not only a `Copy` type. A type expression is built only from primitives, parameters, named types applied to arguments, `&T`, `&mut T`, `*T`, `*mut T`, `*own T`, `?T`, `T!E`, `[T]`, `[T; N]`, `str`, `simd(T, N)`, `any(…)`, `fn(…)` types, anonymous `struct` and `union` types, `type(…)` constraints, associated types, calls of type functions, and other constants of type `type`. Used as a path without arguments, as in `Map::new()`, an alias takes inference variables for its parameters, as a generic type does. An impl head written through one must still come out as a type constructor applied to distinct parameters (section 6.2). An alias whose value is a `type(…)` names a set of bounds: with `const Number: type = type(Copy, Ord, Eq);` and `const Summable(R: type): type = type(Copy, Add(R));`, `T: Number` is `T: type(Copy, Ord, Eq)` and `T: Summable(T)` is `T: type(Copy, Add(T))`, the parameter being bounded among the arguments. Among the traits of `any(…)`, of `type(…)`, or of a supertrait list `is type(…)`, such a constant stands for its traits: `any(Number, Debug)` is `any(Copy, Ord, Eq, Debug)`. A constant whose value is not a `type(…)` is not a trait there.
 - [7.6.9] **Type functions** are run once per set of arguments, compared by what they hold. In generic code the result stays opaque until its arguments are known, or while one is hidden there, as the type behind a `some(…)` is (section 8.7). It implements the traits of its declared bound, as in `fn Wide(T: type): type(Copy) { … }`.
 - [7.6.10] **Declared bounds are checked.** A type value may go where a constraint `type(…)` is expected, as the value of an alias or type function declared with one. A type written directly there, including in each branch of an `if`, must satisfy the bound at the definition, in terms of the parameters' bounds: `const Plain(T: type): type(Copy) = T;` is an error. Any other is checked once it is computed, where it is used as a type: as the result of a function, the value of a constant, or the argument for a parameter. An unmet bound of a function is an error at its name, with a note at the use. The bound of a type function names no origin, since the code sees none (10.15.11).
-- [7.6.11] **Computed values in generic types.** A value in a type that depends on a parameter is made of parameters and constants with the integer operations (5.4.2, 5.4.3), of calls of functions, such as the `@sizeof(T)` in `[u8; @sizeof(T)]` or `round_up(N)`, and of associated constants, `T::N` or `Self::V`. Anything else goes in a function. A call gives a value for each parameter of its function, those in `<…>` included, and the function is neither `unsafe` nor foreign. In generic code a call and an associated constant stay opaque until their arguments are known. Two of them are the same when they are of one function or constant with the same arguments, wherever each is written: the `@sizeof(T)` in a function's return type is the one in its body, and the return type of `g<P(U)>` holds a caller's own `@sizeof(P(U))`. Two different functions give different values even when they always compute the same. At a call whose generic arguments are inferred, the value is computed once they are known, so `a: [u8; 4] = g(x)` with an `i64` `x` is an error.
+- [7.6.11] **Computed values in generic types.** A value in a type that depends on a parameter is made of parameters and constants with the integer operations (5.4.2, 5.4.3), of calls of functions, such as the `sizeof(T)` in `[u8; sizeof(T)]` or `round_up(N)`, and of associated constants, `T::N` or `Self::V`. Anything else goes in a function. A call gives a value for each parameter of its function, those in `<…>` included, and the function is neither `unsafe` nor foreign. In generic code a call and an associated constant stay opaque until their arguments are known. Two of them are the same when they are of one function or constant with the same arguments, wherever each is written: the `sizeof(T)` in a function's return type is the one in its body, and the return type of `g<P(U)>` holds a caller's own `sizeof(P(U))`. Two different functions give different values even when they always compute the same. At a call whose generic arguments are inferred, the value is computed once they are known, so `a: [u8; 4] = g(x)` with an `i64` `x` is an error.
 
-### 7.7 Builtins
+### 7.7 Functions that the compiler supplies
 
-[7.7.1] Builtins are written `@name(…)`, and only so. Each is declared in `core` with `#[builtin]` and checked as an ordinary call of that declaration, except those marked `#[special]`, which the checker types itself because they act like syntax. A builtin's plain name is not bound outside `core`: `swap(&mut a, &mut b)` is an error, and a program may declare its own `swap`. Builtins cannot be used as function values. `@fmt` is not declared: the parser expands it (section 11.3).
+[7.7.1] These functions are declared in `core`, which has the compiler supply what they do. Most are in the prelude, where they are functions as any other: they may be function values, and a program may declare its own `swap`. The rest do what no function can: they take a place, a declaration, or something that is not evaluated, or they look at where they are written. Those are called as `@name(…)`, and only so. Their names are bound nowhere, and they are no function values. The ones marked `#[special]` are typed by the checker itself.
 
-| Builtin | Meaning |
+| Function | Meaning |
 | --- | --- |
-| [7.7.3] `@replace(p, x)` | Stores `x` in `*p` and returns the old value. |
-| [7.7.4] `@swap(a, b)` | Exchanges `*a` and `*b`. |
-| [7.7.5] `@take(p)` | `@replace(p, T::default())`, for `T: type(Default)`. |
-| [7.7.8] `@sizeof(T)`, `@alignof(T)` | The size and alignment of `T` in bytes, as `usize`. |
+| [7.7.3] `replace(p, x)` | Stores `x` in `*p` and returns the old value. |
+| [7.7.4] `swap(a, b)` | Exchanges `*a` and `*b`. |
+| [7.7.5] `take(p)` | `replace(p, T::default())`, for `T: type(Default)`. |
+| [7.7.8] `sizeof(T)`, `alignof(T)` | The size and alignment of `T` in bytes, as `usize`. |
 | [7.7.9] `@typeinfo(T)` | The description of `T`, a `TypeInfo` value, as seen where it is written (section 7.8). |
-| [7.7.10] `@typename(T)` | The name of `T` as diagnostics write it, as `&str`. A type that an alias of its own module gives is written through the alias with the fewest arguments, so `ListIn(i64, Global)` is `List(i64)`. |
+| [7.7.10] `typename(T)` | The name of `T` as diagnostics write it, as `&str`. A type that an alias of its own module gives is written through the alias with the fewest arguments, so `ListIn(i64, Global)` is `List(i64)`. |
 | [7.7.11] `@field(x, f)` | Special. The field of `x` that the `Field` `f` describes, read exactly as `x.name` would be: through references, as a place, and as an optional for a union field, so `&@field(u, f)` is a `?&T` (9.7.3). For a union, `f` may also be a compile-time tag (7.8.19). Access follows 7.8.7. `f` may also be a compile-time `&str`: `@field(x, "pos")` is exactly `x.pos`, visibility included. |
 | [7.7.12] `@typeof(e)` | Special. The type of `e`, which is never evaluated. Usable wherever a body writes a type or a comptime value, but not in signatures. |
 | [7.7.13] `@tag(x)` | Special. Which variant of a union value is active, as a value of the union’s tag type: the anonymous union of the same variants in the same order, each `void`. For a `union { circle: f32, empty }` that is `union { circle, empty }`. The tag of an anonymous all-void union is the value itself. An open union (5.3.8) is an error, since its value may be no variant; `x as B` gives its number. |
 | [7.7.14] `@tagname(x)` | Special. The name of a union’s active variant, as a `&str` in static data. |
-| [7.7.15] `@fmt("…")` | A value that shows the text of a format string, for `write`, `format`, or `print` (section 11.3). |
-| [7.7.18] `@typeid(T)`, where `T: type('static)` | The `TypeId` of `T` (7.8.15). |
-| [7.7.19] `@layout(T)` | The size and alignment of `T`, as a `?Layout` (10.20.1), ready to pass to an allocator. It is `.none` when `T` takes no memory. |
+| [7.7.15] `@fmt("…")` | A macro of `core` (section 7.10). A value that shows the text of a format string, for `write`, `format`, or `print` (section 11.3). |
+| [7.7.18] `typeid(T)`, where `T: type('static)` | The `TypeId` of `T` (7.8.15). |
+| [7.7.19] `layout(T)` | The size and alignment of `T`, as a `?Layout` (10.20.1), ready to pass to an allocator. It is `.none` when `T` takes no memory. |
 | [7.7.20] `@offsetof(T, f)` | Special. The byte offset in `T` of the field `f` describes, as `usize`; for a union variant, the payload offset. Access follows 7.8.7. |
-| [7.7.21] `@int(signed, bits)`, `@struct(fields)`, `@union(fields)`, `@tuple(types)` | The integer type of that sign and width, and the anonymous struct, union, or tuple of those parts (7.8.14). |
+| [7.7.21] `int_of(signed, bits)`, `struct_of(fields)`, `union_of(fields)`, `tuple_of(types)` | The integer type of that sign and width, and the anonymous struct, union, or tuple of those parts (7.8.14). |
 | [7.7.22] `@decls(x)` | The declarations of a module, a named type or a single-trait constraint (7.8.10). |
 | [7.7.23] `@decl(x, d)` | Special. What the path `x::name` would be, for a `Decl` `d` of `x` (7.8.13). |
 | [7.7.24] `@error(msg)` | Special. A compile error with the compile-time `&str` `msg`, at the call, whenever the call is checked: never in a branch a `comptime if` does not take, and, inside code that is checked with parameters filled in (7.2.5), once for each instance that checks it, with a note at the use that made the instance. An instance computed at compile time reports it at that use. Its type is `never`. |
 | [7.7.25] `@construct(T, fields, values)` | A new `T` built from the tuple `values`, matched in order to the `Field`s in the compile-time `fields` (7.8.18). |
-| [7.7.26] `@leak(x)` | Ends `x` without running anything for it or anything inside it (10.6.1). |
+| [7.7.26] `leak(x)` | Ends `x` without running anything for it or anything inside it (10.6.1). |
 | [7.7.27] `@raw(p)`, `@raw_mut(p)` | Special. A `*T` or `*mut T` to the place p, made without creating a reference (10.21.5). |
-| [7.7.28] `@bitcast(T, x)` | The bytes of x as a T, which must have the same size; requires unsafe unless both types are Bits (10.17.15). |
-| [7.7.29] `@ptr_from_addr(a)` | A `?*T` for the address `a`, with the provenance of an exposed allocation, `.none` for 0 (10.21.9). |
-| [7.7.30] `@unreachable()`, `@assume(c)` | Unsafe. Reaching @unreachable, or @assume with c false, is undefined behaviour (10.21.14). |
+| [7.7.28] `bitcast(T, x)` | The bytes of x as a T, which must have the same size; requires unsafe unless both types are Bits (10.17.15). |
+| [7.7.29] `ptr_from_addr(a)` | A `?*T` for the address `a`, with the provenance of an exposed allocation, `.none` for 0 (10.21.9). |
+| [7.7.30] `unreachable()`, `assume(c)` | Unsafe. Reaching unreachable, or assume with c false, is undefined behaviour (10.21.14). |
 | [7.7.32] `@tagoffset(T)` | Special. The byte offset of the tag of the tagged union T, as usize. Access follows 7.8.7. |
 | [7.7.33] `@embed_file(path)` | The bytes of the file at the compile-time path, relative to the file that holds the call, as a `&'static [u8]` in static data. The file becomes an input of the package’s build. |
-| [7.7.34] `@expect(cond, value)` | cond, with the hint that it is usually the compile-time bool value; the code generator lays out branches for it. It changes no result. |
-| [7.7.35] `@prefetch(p)` | Asks the processor to bring the memory at the raw pointer p into cache. It never reads through p, so any address is allowed, and it does nothing on targets without a prefetch instruction. |
-| [7.7.36] `@splat(x)` | A vector whose every lane is x. Its type comes from the expected type, which must be a simd(T, N) or mask with x a T or bool. |
-| [7.7.37] `@select(m, a, b)` | For each lane, a’s lane where the mask m is true and b’s where it is false. a and b have one vector type, and m has its N. |
-| [7.7.38] `@shuffle(a, idx)`, `@shuffle(a, b, idx)` | A vector of M lanes, where idx is a compile-time [usize; M] and M is a power of two from 1 to 64. Lane i is lane idx[i] of a, or with two operands of the lanes of a followed by those of b. An index out of range is a compile error. Run-time indexes use lookup (11.9.4). |
-| [7.7.39] `@reduce(op, v)` | The lanes of v combined into one value. op is a ReduceOp: .add, .mul, .wrapping_add, .wrapping_mul, .min, .max, and, for integer vectors, .bit_and, .bit_or, .bit_xor; for masks, .any and .all. Lanes are combined in a fixed pairwise tree (lanes 0 and 1, 2 and 3, and so on, then the results in the same way), so float results are the same on every target. .add and .mul are checked like + and *. |
-| [7.7.40] `@panic(msg)` | Traps with code 6 and the message `msg`, a `&str`. Its type is `never`. It is how a program or a library traps on purpose; every other code belongs to a check of the language, or to a library that finds the same thing wrong (12.1.1). In code run at compile time, it is a compile error with the message. |
+| [7.7.34] `expect(cond, value)` | cond, with the hint that it is usually the compile-time bool value; the code generator lays out branches for it. It changes no result. |
+| [7.7.35] `prefetch(p)` | Asks the processor to bring the memory at the raw pointer p into cache. It never reads through p, so any address is allowed, and it does nothing on targets without a prefetch instruction. |
+| [7.7.36] `splat(x)` | A vector whose every lane is x. Its type comes from the expected type, which must be a simd(T, N) or mask with x a T or bool. |
+| [7.7.37] `select(m, a, b)` | For each lane, a’s lane where the mask m is true and b’s where it is false. a and b have one vector type, and m has its N. |
+| [7.7.38] `shuffle(a, idx)`, `shuffle(a, b, idx)` | A vector of M lanes, where idx is a compile-time [usize; M] and M is a power of two from 1 to 64. Lane i is lane idx[i] of a, or with two operands of the lanes of a followed by those of b. An index out of range is a compile error. Run-time indexes use lookup (11.9.4). |
+| [7.7.39] `reduce(op, v)` | The lanes of v combined into one value. op is a ReduceOp: .add, .mul, .wrapping_add, .wrapping_mul, .min, .max, and, for integer vectors, .bit_and, .bit_or, .bit_xor; for masks, .any and .all. Lanes are combined in a fixed pairwise tree (lanes 0 and 1, 2 and 3, and so on, then the results in the same way), so float results are the same on every target. .add and .mul are checked like + and *. |
+| [7.7.40] `@panic("…")` | A macro of `core` (section 7.10). It traps with code 6, and has as the message the text of the format string (11.3.1), as in `@panic("no player {id}")`. Of a text with a piece in it, the first 512 bytes are shown. Its type is `never`. It is how a program or a library traps on purpose; every other code belongs to a check of the language, or to a library that finds the same thing wrong (12.1.1). In code run at compile time, it is a compile error with the message. `core::trap::panic_with(message)` does the same with a `&str`. |
 | [7.7.41] `@destruct(x)` | Special. Ends `x` without running its type’s `drop`, and gives its fields as an anonymous struct, tuple, or union (10.5.9). |
-| [7.7.42] `@alloc(x)` | Moves `x` into a heap block of its own and gives the `*own T` that owns it (10.20.7). |
-| [7.7.43] `@note(value)` | Code that runs at compile time has the compiler show `value`, which may be of any type that implements `Format`, as a note that names the line of the call. At run time it evaluates `value` and shows nothing. |
+| [7.7.42] `alloc(x)` | Moves `x` into a heap block of its own and gives the `*own T` that owns it (10.20.7). |
+| [7.7.43] `note(value)` | Code that runs at compile time has the compiler show `value`, which may be of any type that implements `Format`, as a note that names the line of the call. At run time it evaluates `value` and shows nothing. |
 
 [7.7.16] `@tag` and `@tagname` look through any number of references.
 
-[7.7.17] `@same(a, b)` is whether the references `a` and `b`, of one type, refer to the same place: the same address, and for a slice or `str` also the same length. For a trait object it compares the data address alone, since the same object may carry different vtables. Values with no size may share an address, so `@same` of two references to them may be true. `==` on references compares what they refer to (section 6.5.4).
+[7.7.17] `same(a, b)` is whether the references `a` and `b`, of one type, refer to the same place: the same address, and for a slice or `str` also the same length. For a trait object it compares the data address alone, since the same object may carry different vtables. Values with no size may share an address, so `same` of two references to them may be true. `==` on references compares what they refer to (section 6.5.4).
 
 ### 7.8 Reflection
 
@@ -810,7 +848,7 @@ fn write_fields<T: type(Reflect)>(out: &mut Writer, x: &T) {
 - [7.8.2] A description covers `T` alone. Every type it mentions (a field's type, an element, a pointee, a parameter, a result) appears as a type value, not as another description. Sizes, alignments, and offsets are not part of a description (7.7.19, 7.7.20, 7.7.32), apart from the bit offsets and widths of a packed struct’s fields, which its declaration fixes (5.8.7). `TypeInfo` and the structs it holds are declared in `core`, the one place their shape is written down.
 - [7.8.3] **Privacy:** `@typeinfo` lists only the fields visible where it is written, and `@decls` only the declarations (7.8.10).
 - [7.8.5] `StructInfo.hidden` and `UnionInfo.hidden` count the fields a description leaves out under 7.8.3. For a tagged union `hidden` is always 0: its variants have no visibility of their own (4.3.9), so all are listed, also where the union itself cannot be named. A `UnionInfo` also gives the type the union stores its tag as, whether it is open (5.3.8), and for each of its fields the value of that variant’s tag.
-- [7.8.6] A named type’s `name` is the canonical path of its declaration, without arguments, as canonical names write it (12.3.1; an item of the prelude without its path): `Option`, `game::Health`. Its `args` list the arguments in parameter order: a type argument as `ty`, any other as `value`, holding its bits. Anonymous types, tuples and closures have the name `""` and no arguments. `@typename(T)` gives the name diagnostics use, with arguments (7.7.10).
+- [7.8.6] A named type’s `name` is the canonical path of its declaration, without arguments, as canonical names write it (12.3.1; an item of the prelude without its path): `Option`, `game::Health`. Its `args` list the arguments in parameter order: a type argument as `ty`, any other as `value`, holding its bits. Anonymous types, tuples and closures have the name `""` and no arguments. `typename(T)` gives the name diagnostics use, with arguments (7.7.10).
 - [7.8.7] **Field access.** Every `Field` records the type it belongs to and its position there. A `Field` taken from a description of `T` gives `@field`, `@offsetof` and `@construct` access to that field of `T` wherever it is passed, whatever the field's visibility. `Field::def(name, ty)` makes a `Field` that belongs to no type; used on a value, it names a field by name, with the visibility rules of `x.name`. Nothing else grants access to a field. A `Field` from a description whose name or type was changed no longer names a field, and one made by `Field::def` must give the field's type. A use whose `Field` depends on a generic parameter, or whose value is of a type parameter, is checked with that parameter filled in (7.2.5).
 - [7.8.8] `type_type` and `any_type` hold a `ConstraintInfo`, which lists one `TraitInfo` per trait in canonical order (8.1.3). A plain `type` and a bare `any` list none.
 - [7.8.9] A `TraitInfo` gives the trait’s canonical `name`, its `args`, its supertraits as constraint type values (`type(S)`) with the trait’s arguments in place of its parameters, as `decls` its items visible where the description is written, listed from the constraint `type(K(args))` as `@decls` lists them (7.8.10), and its `attrs`.
@@ -827,15 +865,91 @@ fn write_fields<T: type(Reflect)>(out: &mut Writer, x: &T) {
   - `trait_decl` holds `type(K)`, or `.none`.
 - [7.8.12] A `FnDecl` is `generic` when the function has `<…>` or comptime parameters, or is a trait method described through its trait, where `Self` is unknown. A generic `FnDecl` gives its parameters’ names, comptime markers, and attributes, with every `ty` and `ret` `.none`. `is_unsafe` says whether a call needs an `unsafe` block. Each parameter is a `Param`: its `name` (`""` for a pattern that is not a single name), `is_comptime`, `ty` and `attrs`. The `Decl` of a type constructor carries no `attrs`: each instance’s description lists them (7.8.16).
 - [7.8.13] `@decl(x, d)` requires `d` to be a `Decl` listed from `x` and not changed since; one is found by name among `@decls(x)`. A `Decl` listed from `x` gives access to its item wherever it is passed, as a `Field` does (7.8.7). The call stands for the path `x::name`: it is called and given arguments as the item is, `@decl(m, d)<i32>(x)` or `@decl(m, d)(u8)`, it is a place when the item is a static, and it stands where a type is written when the item is one. Only `::` and a struct literal's `{` do not go on from it; a `const` gives a type a name first. For a trait it is an error, since its constraint is in `trait_decl`.
-- [7.8.14] **Making types.** `@int(signed, bits)` is the integer type with `bits` bits, from 1 to 64. `@struct(fields)` and `@union(fields)` are the anonymous struct and union with the name and the type of each `Field` in `fields`, a `&[Field]`, in that order. `@tuple(types)` is the tuple of the types in `types`, a `&[type]`. They are ordinary functions, so code that runs at compile time may compute what it gives them. The result is structural: the same parts give one type, which is also the one written by hand.
+- [7.8.14] **Making types.** `int_of(signed, bits)` is the integer type with `bits` bits, from 1 to 64. `struct_of(fields)` and `union_of(fields)` are the anonymous struct and union with the name and the type of each `Field` in `fields`, a `&[Field]`, in that order. `tuple_of(types)` is the tuple of the types in `types`, a `&[type]`. They are ordinary functions, so code that runs at compile time may compute what it gives them. The result is structural: the same parts give one type, which is also the one written by hand.
   - It is an error when `bits` is out of range, when a name is no identifier or is listed twice, or when a part has no size.
   - Which type a `Field` belongs to is not looked at, so one of a description can be passed on, or changed first. The fields that a description hides (7.8.5) are not in its `fields`, so they are not in the result either.
-  - No builtin makes a named type, since only its declaration does. Every other type is written as one, of parts that may be computed (7.5.7, 7.5.9).
-- [7.8.15] `@typeid(T)` is the 64-bit hash of `T`’s canonical name (12.3.1), the same at compile time and at run time, and changes only when that name does. Two types of one program with one id are an error. `TypeId` implements `Copy`, `Eq`, `Ord`, `Hash` and `Debug`, and orders by its bits.
+  - No function makes a named type, since only its declaration does. Every other type is written as one, of parts that may be computed (7.5.7, 7.5.9).
+- [7.8.15] `typeid(T)` is the 64-bit hash of `T`’s canonical name (12.3.1), the same at compile time and at run time, and changes only when that name does. Two types of one program with one id are an error. `TypeId` implements `Copy`, `Eq`, `Ord`, `Hash` and `Debug`, and orders by its bits.
 - [7.8.16] **Attributes.** The `attrs` of a struct’s, a union’s, or a trait’s description, and of a `Field`, a `Decl`, or a `Param`, is an `Attrs`: its `all` lists one `Attr { ty, value }` for each attribute in source order, with the type of its value and a reference to the value as an `any(Reflect, Sync)`. `attrs.find(A)` gives the first attribute of the type `A` as a `?&'static A`, and `attrs.has(A)` tells whether there is one. A `Field` made by `Field::def` has none.
 - [7.8.17] A description, or a list of declarations, depends on where it is written, and as a compile-time argument it is compared by what it holds (7.6.5).
 - [7.8.18] `@construct(T, fields, values)`: for a struct `T`, `fields` lists each field of `T` exactly once, in any order; for a union `T`, exactly one field, which selects the variant built. Each element of `values` goes to the field at the same position, coerced to its type, so the lengths must match, and each `Field` must give access under 7.8.7. Elements are evaluated in order, as a struct literal’s fields are (9.1).
 - [7.8.19] **Naming a variant by its tag.** Where `@field`, `@offsetof` or `@construct` takes a `Field` of a union, it also takes a compile-time value of the union’s tag type (7.7.13), or of the union itself when it is an all-void union. The value names that variant, with the visibility rules of `x.name`: `&@field(u, t)`, and `@construct(U, .{ t }, .{ v })`.
+
+### 7.10 Macros
+
+[7.10.1] A **macro** is a function that writes code: its result is `Tokens`. It runs while the program is compiled, and what it gives takes the place of its call. Nothing marks one, so it is private, public, or in another package as any function is. `@name(…)`, or `@path::name(…)`, runs it there. Without the `@`, it is the call of any function, and gives the code as a value, so macros are made of functions. Calling a function that gives anything else with `@` is an error.
+
+```
+/// `x`, and no more than `top`
+fn limited(x: Tokens, top: Tokens): Tokens {
+    quote { { value := $x; if value > $top { $top } else { value } } }
+}
+
+fn damage(hits: i32): i32 { @limited(hits * 3, 100) }
+```
+
+[7.10.2] **Macros and reflection.** Reflection (section 7.8) reads types, which are there once the program is whole. A macro writes what the program is made of, so it comes first, and it reads code: it is given what is written, and no types of it.
+
+[7.10.3] **What a macro is given** goes by the type of each parameter, whatever its name or its place:
+
+| Type | What is given |
+| --- | --- |
+| `Tokens` | An argument as code: one expression or type. It is not evaluated, and each place it is put in evaluates it there. |
+| `Text` | An argument that is a string literal, as it is written. |
+| `Source` | What is between braces after the call, as in `@query { … }`: any tokens of Hexlang whose brackets match. |
+| `Item` | The declaration that the call stands above (7.10.5). |
+| any other | The value of an argument, computed at compile time. |
+
+A macro has at most one `Source` and one `Item`, which are no arguments. A call gives the others in their order.
+
+- [7.10.4] **Where a call stands.** A call may be an expression, a type, a pattern, a statement, or a declaration of a file, a module, an impl, or a trait, and what the macro gives is read as that. As a statement it may give any number of them, and they are then in the block that the call is in. As a declaration it may give any number of them, or none.
+- [7.10.5] **Above a declaration.** Among the declarations, a call with a `;` after it stands alone. One without is above the declaration that follows, among its attributes, and its macro has an `Item`. The declaration stays as it is written, and what the macro gives is added after it: a macro above a declaration only adds. Of several calls above one, each is given the declaration alone, without the others. A declaration in a function can have calls above it too.
+- [7.10.12] **Changing a declaration.** A macro that replaces one is given it in braces, and gives it back as it should be:
+
+```
+@counted { fn work(n: i32): i32 { n * 2 } };
+
+/// The function in the braces, which counts its calls
+fn counted(s: Source): Tokens {
+    mut d := s.reader().item();
+    mut f := match d.kind {
+        .{ fn_item: f } => f,
+        _ => fail("only a function can be counted"),
+    };
+    body := f.body catch fail("the function needs a body");
+    f.body = quote { { discard(CALLS.fetch_add(1, .relaxed)); $body } };
+    d.kind = .{ fn_item: f };
+    quote { $d }
+}
+```
+
+- [7.10.6] **`quote { … }`** gives the tokens in its braces as `Tokens`. They may be any tokens whose brackets match, since only what a call gives in the end has to be right where it stands. `quote` is an ordinary name anywhere but before a `{`. In it:
+
+| Form | Meaning |
+| --- | --- |
+| `$name`, `$(expr)` | Puts in the value of a variable of the macro, or of an expression, when the macro runs. |
+| `$for pattern in expr { … }` | An ordinary `for` of the macro. What is in the braces is given once for each item. |
+| `$if condition { … } $else { … }` | An ordinary `if` of the macro, whose condition may bind. `$else` may be left out. |
+
+- [7.10.7] **What can be put in:** a value of a type that implements `core::macros::Code`, as `Tokens`, `Name`, `Text`, `Source`, `Token`, `Item`, and `ItemKind` do; a `&str`, a `bool`, an integer, a float, or a `char`, as a literal; and a reference to any of these. Anything else is an error where the macro is called.
+- [7.10.13] **What is put in stays whole.** When what a `$` puts in is one expression, it stays one, whatever is around it: with `1 + 2` as `$x`, `$x * 3` is 9. So it is for a type. Anything else is just its tokens.
+- [7.10.8] **Names.** A name in a `quote` means what it means where the quote is written, private items among them. It is, in this order, what the quote itself declares, what a quote around it declares, and what the module of the quote has. It never means something at the call. What `$` puts in keeps the meaning that it has where it was written, so the `hits` in `@limited(hits * 3, 100)` is the caller’s, even if the quote declares a `hits` of its own.
+
+```
+/// `x` twice, where `x` is computed once
+fn twice(x: Tokens): Tokens { quote { { value := $x; value + value } } }
+
+fn f(value: i32): i32 { @twice(value + 1) }   // the `value` of `f`, and not that of the macro
+```
+
+- [7.10.14] **Names that are made.** `Name::new(text)` is a name as if it were written at the call, so it can declare what the caller then uses. `Name::fresh(text)` is a name that nothing else has. Two quotes that are to share a variable, where neither is in the other, both put in one fresh name. An item that a quote declares is an item of the module that the call is in, as any other there. A variable that it declares is seen only by that quote, and by those in it.
+- [7.10.15] **What can be used.** Code that a macro gives can use what is private to the module that the quote is written in, and to the one that it is put in.
+- [7.10.16] **Order.** The packages that a package depends on are finished first. Then all of its own macros run, those in what they gave after them, at most 64 deep, and only when none is left is anything else in it checked. So the macros of a package can use everything of the packages that it depends on, and in their own package what is written there: not what a macro declares, and not a declaration that has a call in its head or its fields. An impl that a macro gives, as `@derive` does, is one of the things that are not there for them.
+- [7.10.17] When a macro has used a name, and another macro of the package then declares that name nearer to it, the declaration is an error, since the first macro meant something else by it.
+- [7.10.10] **Errors.** `core::macros::fail(message)` ends a macro with an error at its call. A `Reader` and a `Text` have a `fail` that shows it at a token or a byte of what the macro was given (section 11.13). An error in the code that a macro gives is shown in what the caller wrote, when it is about that, and otherwise at the call, with a note of where the code is in the macro. It has no note when the macro is one of `core`. A trap in the macro itself is shown where it is, with a note of the call. A panic in code that a macro gave names the line of the call.
+- [7.10.11] A macro is a function, so it can do what code can at compile time (section 7.6), and no more. It opens no files but with `@embed_file`, keeps nothing from one call to the next, and gives the same code for the same call.
+- [7.10.18] **`unsafe` in a quote** covers all that is in its braces, what `$` puts in among it. So a macro puts an argument in outside of its `unsafe`, as `{ value := $x; unsafe { … } }`, when the caller should have to write `unsafe` for an argument that needs it.
+- [7.10.19] **Seeing what macros give.** `hexc expand` prints each file of a package that calls macros, with what the calls gave in their place, and `hexc expand --only game::Health` one declaration, with what the calls above it added. What is printed is for reading. It may not compile, since a name in it no longer knows where it was written. A variable of a macro has a number after its name, as `value_1`, where another in the function looks the same.
 
 ## 8. Trait objects
 
@@ -965,7 +1079,7 @@ fn evens(xs: &[i32]): some(Iterator(Item = &i32)) {
 | [9.5.13] `*T`, `*mut T` | usize | The address, for a T that is sized or a foreign type (10.22.9). Safe, and exposes the pointer’s provenance (10.21.9). |
 | [9.5.14] integer | open union (5.3.8) | The union with that tag value, converted to the tag type first as 9.5.2 says. |
 
-[9.5.12] `x as T` where `x` already has type `T` is allowed and does nothing. Integer to `char`, integer to any union that is not open, anonymous union to integer, and integer to raw pointer are not allowed. `@ptr_from_addr` makes a pointer from an address (7.7.29). In generic code, `core::num::cast` converts one integer type to another (11.8.13).
+[9.5.12] `x as T` where `x` already has type `T` is allowed and does nothing. Integer to `char`, integer to any union that is not open, anonymous union to integer, and integer to raw pointer are not allowed. `ptr_from_addr` makes a pointer from an address (7.7.29). In generic code, `core::num::cast` converts one integer type to another (11.8.13).
 
 ### 9.6 Coercions
 
@@ -991,7 +1105,7 @@ fn evens(xs: &[i32]): some(Iterator(Item = &i32)) {
 - [9.7.2] **Field access** looks through any number of references and `*own` pointers, and then through `Deref` (9.7.10): `b.x` on a `*own Point` is a field of the `Point`.
 - [9.7.3] **A tagged union’s field** `u.f`, read by value, is a match on that variant: it gives the payload as a `?T`, copied or moved. `&u.f` borrows the payload in place and is a `?&T`, and `&mut u.f` a `?&mut T`. A method call `u.f?.m()` borrows it in place as well (9.10.4, 9.10.5). Each is `.none` when another variant is active, and none of them traps (10.17.4). `u.f = v` is an error, since it would not say whether the variant changes: `u = .{ f: v }` changes it, and `if p! := &mut u.f { *p = v; }` writes the payload of the active one.
 - [9.7.4] **Indexing** `a[i]` works on arrays and slices, and on types implementing `Index` (section 6.4). A type with no `Index` of its own is indexed through its `Deref` target, as `List(T)` is through `[T]`, following targets up to 16 times; the place is `*Deref::deref(&a)`, or `*DerefMut::deref_mut(&mut a)` where it is written or borrowed `&mut`. The index of an array or slice is of any integer type, and its value is the index: one that is negative, or at or past the length, traps with code 3. An index whose type nothing else fixes, such as a literal, is a `usize`. The same holds for the bounds of a slice (9.7.6).
-- [9.7.5] **Indexing other types** goes through `Index` and `IndexMut`, and `a[i]` is always a place. It is `*Index::index(&a, i)`; where the place is assigned to, compound-assigned, borrowed `&mut` or passed as a `&mut` receiver, it is `*IndexMut::index_mut(&mut a, i)` instead, and `a` must be a mutable place. Reading it copies, and a value that is not `Copy` is taken out with `@take` or `@replace` (10.4.2). A type with exactly one `Index` impl gives the index its expected type, so `grid[.{ x: 1, y: 2 }]` needs no annotation. The impl's index type may be anything, including a reference, as in `m[&key]`.
+- [9.7.5] **Indexing other types** goes through `Index` and `IndexMut`, and `a[i]` is always a place. It is `*Index::index(&a, i)`; where the place is assigned to, compound-assigned, borrowed `&mut` or passed as a `&mut` receiver, it is `*IndexMut::index_mut(&mut a, i)` instead, and `a` must be a mutable place. Reading it copies, and a value that is not `Copy` is taken out with `take` or `replace` (10.4.2). A type with exactly one `Index` impl gives the index its expected type, so `grid[.{ x: 1, y: 2 }]` needs no annotation. The impl's index type may be anything, including a reference, as in `m[&key]`.
 - [9.7.6] **Slicing** `&a[lo..hi]` gives a `&[T]` (or `&mut [T]`), and `&s[lo..hi]` on a `str` gives a `&str`. The bounds are of one integer type, as in any range. Omitted ones are 0 and the length. `&a[lo..=hi]` includes `hi`, and `&a[lo..+n]` and `&a[lo..+=n]` are `&a[lo..lo+n]` and `&a[lo..=lo+n]`. A bound out of range, or `lo > hi`, traps with code 3; a `str` bound off a character boundary traps with code 4.
 - [9.7.7] **Counted ranges** `a..+n` and `a..+=n` are `a..(a + n)` and `a..=(a + n)`, except that `a` is evaluated once. The sum is typed and computed as `a + n` is, so it traps on overflow, and its type must be `a`'s. `a` is used twice, so its type must be `Copy`. `..+n` has no start and is an error (write `..n`), and counted ranges are not patterns.
 - [9.7.8] **Array concatenation:** `a ++ b` joins `[T; N]` and `[T; M]` into `[T; N + M]`, moving both operands. It applies only to arrays. There is no `++=`.
@@ -1248,7 +1362,7 @@ A type is `Copy`, or it moves. `Drop` says what else happens when a value that m
 
 [10.3.10] **Trait objects.** A value of any type may become an `any(…)` whose traits it implements. Dropping one drops the hidden value through its vtable (10.5.7).
 
-[10.3.11] **Reflection.** A type’s `TypeInfo` records whether it implements `Copy` or `Drop`.
+[10.3.11] **Asking.** `T is type(Copy)` tells whether a type is `Copy` (7.3). Its `TypeInfo` does not.
 
 ### 10.4 Moves, assignment, and dropping
 
@@ -1260,19 +1374,19 @@ A non-`Copy` value has exactly one owner, moving it transfers ownership, and the
 
 - A local, or any field path of a local held by value: a partial move. It takes the value apart: the fields that remain are values of their own, and each is dropped or moved as such. Allowed only where the fields are visible, and only if no type along the path has a `Drop` impl (10.5.6).
 - Out of `*p`, or a field path of it, where `p` is a `*own` held by value. The block is freed where `p` would have been dropped, after any fields that remain.
-- Never through a reference (`*r`), out of an index projection (`xs[i]`), or out of a static. Those use `@replace`, `@swap`, or `@take` (10.4.4), or a destructuring pattern on a value the code owns.
+- Never through a reference (`*r`), out of an index projection (`xs[i]`), or out of a static. Those use `replace`, `swap`, or `take` (10.4.4), or a destructuring pattern on a value the code owns.
 - An array is moved out of element by element only through a destructuring pattern such as `[a, b] := pair;`.
 
 [10.4.3] **Patterns.** Matching a place by value moves the parts it binds; a `_` in a pattern binds nothing and moves nothing. So `_ := x;` leaves `x` as it is, and `_ := f();` drops the result at the end of the statement, as an expression statement does. Matching through a reference binds references to the parts, with the origin of the scrutinee’s reference.
 
-[10.4.4] **Builtins.** These end, move, or exchange values:
+[10.4.4] **Functions of `core`.** These end, move, or exchange values:
 
-| Builtin | Effect |
+| Function | Effect |
 | --- | --- |
-| `@replace(p: &mut T, v: T): T` | Puts `v` in `*p` and returns the old value |
-| `@swap(a: &mut T, b: &mut T)` | Exchanges `*a` and `*b` |
-| `@take(p: &mut T): T` | Returns the old value and leaves `T::default()`; requires `T: type(Default)` |
-| `@leak(x: T)` | Ends `x` and runs nothing, for `x` or anything inside it (10.6.1) |
+| `replace(p: &mut T, v: T): T` | Puts `v` in `*p` and returns the old value |
+| `swap(a: &mut T, b: &mut T)` | Exchanges `*a` and `*b` |
+| `take(p: &mut T): T` | Returns the old value and leaves `T::default()`; requires `T: type(Default)` |
+| `leak(x: T)` | Ends `x` and runs nothing, for `x` or anything inside it (10.6.1) |
 | `@destruct(x)` | Ends `x` without its own `drop`, and gives its fields, which keep theirs (10.5.9) |
 
 [10.4.5] **Assignment.** `p = v` evaluates `v` before it finds `p` (9.1.2), then:
@@ -1318,14 +1432,14 @@ This drops `a` at the end of the first branch and `b` at the end of the second. 
 
 [10.5.1] **The trait.** `trait Drop { fn drop(x: &mut Self); }`. When a value is dropped (10.4.7), the compiler calls its `drop` and then drops its parts (10.4.9). Only the compiler calls `drop`: calling it, or taking it as a value, by name or through reflection, is an error, since the value would be dropped twice. `core::discard(x)` drops a value of any type now, whether or not it has a `Drop` impl.
 
-[10.5.2] **Inside `drop`.** `x` is an ordinary `&mut` reference to a whole value, which stays where it is until its parts are dropped. So nothing is moved out of it. A part that has to be moved is exchanged with `@take` or `@replace` (10.4.4), and a field with no empty value to leave behind is a `?T`:
+[10.5.2] **Inside `drop`.** `x` is an ordinary `&mut` reference to a whole value, which stays where it is until its parts are dropped. So nothing is moved out of it. A part that has to be moved is exchanged with `take` or `replace` (10.4.4), and a field with no empty value to leave behind is a `?T`:
 
 ```
 struct Worker { thread: ?JoinHandle(void) }
 
 impl Drop for Worker {
     fn drop(w: &mut Worker) {
-        if handle! := @take(&mut w.thread) {
+        if handle! := take(&mut w.thread) {
             handle.join();
         }
     }
@@ -1376,11 +1490,11 @@ impl Transaction {
 - Every field must be visible where it is written.
 - `x` is a struct, a tuple, or a tagged union. Any other type is an error, and so is an open union (5.3.8).
 - When the type of `x` is a type parameter, the call is checked with that parameter filled in (7.2.5), and its parts are reached through reflection: `@field(@destruct(x), f.name)`.
-- It is safe, as `@leak` is (10.6.1). What only the skipped `drop` would have released, such as a block behind a raw pointer, leaks unless the code releases it.
+- It is safe, as `leak` is (10.6.1). What only the skipped `drop` would have released, such as a block behind a raw pointer, leaks unless the code releases it.
 
 ### 10.6 Leaking
 
-[10.6.1] **`@leak(x)`** ends `x` without running `drop` for `x` or anything inside it. It is safe and usable anywhere, and a deliberate leak is visible in the source. A leaked `List(File)` leaks its files and its buffer.
+[10.6.1] **`leak(x)`** ends `x` without running `drop` for `x` or anything inside it. It is safe and usable anywhere, and a deliberate leak is visible in the source. A leaked `List(File)` leaks its files and its buffer.
 
 [10.6.2] **Leaks cannot be ruled out,** because a cycle of shared handles leaks what it points to (10.19.6). So a value’s `drop` is not guaranteed to run. **Unsafe code must never rely on a value’s destructor running.**
 
@@ -1750,7 +1864,7 @@ An associated constant written with no origin parameter that names a reference t
 | `Copy` | impl, or built in (10.3.3) | using a place copies it |
 | `Clone` | impl (6.4.22), or as 6.5.12 says | explicit duplication; never done by the language itself |
 | `Drop` | impl (section 10.5) | the destructor |
-| `Default` | compiler (6.5.6), or impl | `fn default(): Self`, used by `@take` and `...` (9.9.6) |
+| `Default` | compiler (6.5.6), or impl | `fn default(): Self`, used by `take` and `...` (9.9.6) |
 | `Bits` | impl, or built in (10.17.9) | every bit pattern is a valid value, no padding |
 | `Send`, `Sync` | compiler, or `unsafe impl` (10.24.1) | safe to move or share across threads |
 | `Call`, `CallMut`, `CallOnce` | compiler for closures and functions, or impl (10.14.4) | callable through `&Self`, `&mut Self`, or `Self` |
@@ -1997,7 +2111,7 @@ Writing is always safe: overwriting bytes cannot create an invalid value of the 
 
 **Bitcasts**
 
-[10.17.15] **`@bitcast(T, x)`** reinterprets the bytes of `x` as a `T` of the same size. The two sizes must be known to be equal where it is written, in `unsafe` code as well, and otherwise it is an error. So in generic code, both are the same for every argument, as those of `*T` and `*mut T` are, and those of `T` and `[u8; @sizeof(T)]`, or the parameters are filled in (7.2.5). It is safe when both types are `Bits`, and requires `unsafe` otherwise, where the bytes must form a valid `T`.
+[10.17.15] **`bitcast(T, x)`** reinterprets the bytes of `x` as a `T` of the same size. The two sizes must be known to be equal where it is written, in `unsafe` code as well, and otherwise it is an error. So in generic code, both are the same for every argument, as those of `*T` and `*mut T` are, and those of `T` and `[u8; sizeof(T)]`, or the parameters are filled in (7.2.5). It is safe when both types are `Bits`, and requires `unsafe` otherwise, where the bytes must form a valid `T`.
 
 ### 10.18 Static data and constants
 
@@ -2082,7 +2196,7 @@ fn tick() {
 
 Heap memory comes from allocators. `*own T` is the language’s one owning pointer, containers carry the allocator they use, and running out of memory is a returned value, with trapping wrappers for convenience.
 
-[10.20.1] **`Layout`.** `core::Layout` holds the size and the alignment of a block of memory. `Layout::new(size, align)` and `Layout::array<T>(n)` give a `Layout!LayoutError`, whose error says what is wrong: `bad_align` when the alignment is not a power of two, `empty` when the size is 0, and `too_large` when the size rounded up to the alignment is more than `isize::MAX`. So every `Layout` is one that an allocator can be asked for. What takes no memory has no block: `@layout(T)` is then `.none` (7.7.19), and its address is `ptr::dangling()`. `Layout` is the only layout type: a tagged union’s tag offset comes from `@tagoffset(T)` (7.7.32).
+[10.20.1] **`Layout`.** `core::Layout` holds the size and the alignment of a block of memory. `Layout::new(size, align)` and `Layout::array<T>(n)` give a `Layout!LayoutError`, whose error says what is wrong: `bad_align` when the alignment is not a power of two, `empty` when the size is 0, and `too_large` when the size rounded up to the alignment is more than `isize::MAX`. So every `Layout` is one that an allocator can be asked for. What takes no memory has no block: `layout(T)` is then `.none` (7.7.19), and its address is `ptr::dangling()`. `Layout` is the only layout type: a tagged union’s tag offset comes from `@tagoffset(T)` (7.7.32).
 
 [10.20.3] **The `Allocator` trait.**
 
@@ -2104,7 +2218,7 @@ pub unsafe trait Allocator {
 
 [10.20.7] **`*own T`** is a built-in type: a pointer to a `T` in a heap block of its own, owning both. The block came from `Global` with the layout of the value in it, and nothing else owns it; a value of size zero has no block. It is one pointer wide, or as wide as a reference to `T` when `T` is unsized, is never null, and has no origin.
 
-- `@alloc(v)` makes one, and traps with code 5 when there is no memory. `ptr::try_alloc(v): *own T!T` gives `v` back instead.
+- `alloc(v)` makes one, and traps with code 5 when there is no memory. `ptr::try_alloc(v): *own T!T` gives `v` back instead.
 - `*p` is a place of its own, under the same rules as a field of `p`: it is read, written, and borrowed safely, its fields are disjoint, and a value that moves may be moved out of it (10.4.2). Field accesses and method calls look through it (9.7.2).
 - It moves. Dropping one drops the value and frees the block, so nothing else has to, and `discard(p)` does it early.
 - `*own Circle` coerces to `*own any(Draw)`, and `*own [T; N]` to `*own [T]` (9.6.6). A `*own` of a closure is called as the closure is (10.14.4).
@@ -2116,7 +2230,7 @@ An owning pointer into any other allocator is a library type built on raw pointe
 
 [10.20.5] **Containers carry their allocator.** An allocating container is generic over its allocator and stores it: `ListIn(T, A)` and `MapIn(K, V, S, A)`. `base` names the usual forms with aliases, `const List(T: type): type = ListIn(T, Global);` and `const Map(K: type, V: type): type = MapIn(K, V, DefaultHasher, Global);`. A stored `Global` takes no space. What is said of `List(T)` and `Map(K, V)` holds with any allocator unless it says otherwise, and an impl for them is headed by `ListIn(T, A)` or `MapIn(K, V, S, A)`, since `Global` is not a parameter (6.2.2). A constructor that takes no allocator, such as `List::new()`, needs `A: type(Default)` and uses `A::default()`, which `Global` has; `ListIn::new_in(a)` takes the allocator to use.
 
-[10.20.6] **Failure is a value.** Every allocating operation has a fallible form that reports failure and gives back whatever it was handed, as `List::try_push(l: &mut List(T), v: T): void!T` does. What has nothing to give back fails with an `AllocError`, a type of `core` that says only that there was no memory. The convenient forms, `@alloc` and `List::push`, are thin wrappers that trap with code 5. Code that must survive running out of memory, as a kernel must, uses the fallible forms.
+[10.20.6] **Failure is a value.** Every allocating operation has a fallible form that reports failure and gives back whatever it was handed, as `List::try_push(l: &mut List(T), v: T): void!T` does. What has nothing to give back fails with an `AllocError`, a type of `core` that says only that there was no memory. The convenient forms, `alloc` and `List::push`, are thin wrappers that trap with code 5. Code that must survive running out of memory, as a kernel must, uses the fallible forms.
 
 [10.20.8] **Arenas** are library types. An arena hands out references with the arena’s origin, `fn alloc(a: &Arena, v: T): &mut 'a T`, and frees everything at once when it is dropped, without running the values’ destructors. That is a leak of those values, which is safe.
 
@@ -2137,7 +2251,7 @@ An owning pointer into any other allocator is a library type built on raw pointe
 - dereferencing a raw pointer: reading, writing, or creating a reference from `*p`;
 - calling an `unsafe fn`, including every foreign function (10.22.1), any value of an `extern "C" fn` type (10.22.17), and the unchecked operations (10.21.14), and using a foreign variable (10.22.15);
 - reading or borrowing a raw union field where 10.17.10 does not make that safe, or moving it out;
-- `@bitcast` between types that are not both `Bits` (10.17.15);
+- `bitcast` between types that are not both `Bits` (10.17.15);
 - implementing an `unsafe trait` (10.21.3);
 - assembly (section 14.8);
 - an attribute written `#[unsafe(…)]`, which stands outside any block (4.6.20, 4.6.21).
@@ -2173,7 +2287,7 @@ An owning pointer into any other allocator is a library type built on raw pointe
 
 - Accessing memory through a pointer requires the address to lie inside the provenance’s allocation, and that allocation to be live.
 - Pointer arithmetic keeps provenance.
-- Casting a pointer to an integer exposes its provenance. `@ptr_from_addr(a: usize): ?*T` produces `.none` for address 0, and otherwise a pointer whose provenance is that of a previously exposed allocation containing `a`, if there is one. This is the PNVI-ae-udi model proposed for C.
+- Casting a pointer to an integer exposes its provenance. `ptr_from_addr(a: usize): ?*T` produces `.none` for address 0, and otherwise a pointer whose provenance is that of a previously exposed allocation containing `a`, if there is one. This is the PNVI-ae-udi model proposed for C.
 - A pointer assembled from bytes that are not a whole pointer’s bytes, in order, has no provenance.
 
 [10.21.10] **Validity invariants.** A value produced at a type, by reading it at that type, passing it, returning it, or assigning it, must satisfy:
@@ -2194,7 +2308,7 @@ An owning pointer into any other allocator is a library type built on raw pointe
 
 [10.21.11] **`Uninit(T)`** has the layout of `T`, and its bytes may be uninitialized. Writing it is safe; `unsafe fn assume_init(u: Uninit(T)): T` requires that it holds a valid `T`. Dropping one drops nothing. Buffers that are filled before use are `[Uninit(T); N]` or raw memory from an allocator.
 
-[10.21.12] **Volatile access and devices.** Volatile reads and writes are never removed, duplicated, or reordered relative to each other. Volatile access to an address outside every allocation, such as a memory-mapped device register obtained with `@ptr_from_addr`, is defined when the target platform documents that address. Ordinary accesses to such addresses are undefined behaviour. Device memory at address 0, which no pointer can hold, is reached through assembly (14.8).
+[10.21.12] **Volatile access and devices.** Volatile reads and writes are never removed, duplicated, or reordered relative to each other. Volatile access to an address outside every allocation, such as a memory-mapped device register obtained with `ptr_from_addr`, is defined when the target platform documents that address. Ordinary accesses to such addresses are undefined behaviour. Device memory at address 0, which no pointer can hold, is reached through assembly (14.8).
 
 [10.21.16] **Devices that use memory.** A device that reads or writes memory by itself, as by DMA, is another thread (10.24.2), which may use every allocation whose address was exposed and given to it (10.21.9). The driver orders its accesses. A fence followed by the volatile write that starts the device puts everything before them ahead of the device’s work. A volatile read that finds the work done, followed by a fence, puts that work ahead of everything after them. Where the device does not see the processor’s caches, the driver flushes them as well.
 
@@ -2213,7 +2327,7 @@ The rules are the published model’s. Each reference gets a tag in its allocati
 
 **Changes to the model.** Removing undefined behaviour from the model may happen in any release, since no correct program breaks. Adding undefined behaviour happens only in a new edition, with a migration lint. The conformance suite holds programs the model must accept and programs that violate it, which keeps this text and the optimizer in agreement. The complete rule text is a chapter of its own, written from the published model with these adaptations.
 
-[10.21.14] **Unchecked operations** are `unsafe fn`s: `unchecked_add`, `unchecked_sub`, `unchecked_mul`, `unchecked_shl` and the others (overflow is undefined behaviour), `get_unchecked` and `get_unchecked_mut` (an out-of-range index is undefined behaviour), `@unreachable()` (reaching it is undefined behaviour), and `@assume(c)` (`c` false is undefined behaviour).
+[10.21.14] **Unchecked operations** are `unsafe fn`s: `unchecked_add`, `unchecked_sub`, `unchecked_mul`, `unchecked_shl` and the others (overflow is undefined behaviour), `get_unchecked` and `get_unchecked_mut` (an out-of-range index is undefined behaviour), `unreachable()` (reaching it is undefined behaviour), and `assume(c)` (`c` false is undefined behaviour).
 
 [10.21.15] **Undefined behaviour.** The complete list:
 
@@ -2273,7 +2387,7 @@ The `unsafe` call that hands the callback over promises that it is called with v
 
 [10.22.13] **Libraries.** `#[link("name")]` on an `extern "C"` block says that the library `name` supplies its items, and links the program with it when the program uses any of them. A block without one is supplied by whatever else the program is linked with. The manifest may say what a library is called on one operating system (4.1.8), so the source stays the same on all of them. A symbol that nothing supplies is an error when the program is linked, or keeps it from starting when the library is a shared one.
 
-[10.22.14] **Loading at run time.** A function that may be missing is looked up by name while the program runs, as `vkGetDeviceProcAddr` does, and `@bitcast` gives the pointer found its type. A library fills a whole struct of function pointers this way, taking the names from the struct’s fields, where a field of type `?extern "C" fn(…)` is a function that may be missing:
+[10.22.14] **Loading at run time.** A function that may be missing is looked up by name while the program runs, as `vkGetDeviceProcAddr` does, and `bitcast` gives the pointer found its type. A library fills a whole struct of function pointers this way, taking the names from the struct’s fields, where a field of type `?extern "C" fn(…)` is a function that may be missing:
 
 ```
 pub struct DeviceFns {
@@ -2287,10 +2401,10 @@ pub unsafe fn load<T: type(Reflect)>(device: VkDevice): T!&'static str {
         found := unsafe { vkGetDeviceProcAddr(device, core::c::str(f.name)) };
         comptime match @typeinfo(f.ty) {
             .{ optional_type: _ } => {
-                @field(fns, f.name) = unsafe { @bitcast(f.ty, found) };
+                @field(fns, f.name) = unsafe { bitcast(f.ty, found) };
             }
             _ => {
-                @field(fns, f.name) = unsafe { @bitcast(?f.ty, found) } catch return .{ err: f.name };
+                @field(fns, f.name) = unsafe { bitcast(?f.ty, found) } catch return .{ err: f.name };
             }
         }
     }
@@ -2401,7 +2515,7 @@ Each known class of soundness hole in Rust’s ownership and borrowing has a rul
 
 ## 11. Core library
 
-[11.0.1] `core` is a package written in Hexlang that comes with the compiler. It declares the prelude (section 4.5), the core traits (section 6.4), and the builtins (section 7.7). The language relies on it for these things, and for `Option` and `Result` (section 5.7), the range types that `a..b` and its other forms make, and the functions that `@fmt` expands to (section 11.3). It holds nothing that a library could hold as well (11.5.8), and nothing of an operating system.
+[11.0.1] `core` is a package written in Hexlang that comes with the compiler. It declares the prelude (section 4.5), the core traits (section 6.4), and the functions and macros of sections 7.7 and 7.10. The language relies on it for these things, and for `Option` and `Result` (section 5.7), the range types that `a..b` and its other forms make, and the types of `core::macros`, which calls of macros and `quote` are made of (section 7.10). It holds nothing that a library could hold as well (11.5.8), and nothing of an operating system.
 
 [11.0.2] The reference for everything in `core` and `base` is a document of its own, Hexlang Core Library: lists, strings, format strings, maps, iterators, and the numeric and vector operations. It is sections 11.1 to 11.10 of this definition, and rules named here as 11.x.y are found there.
 
@@ -2447,11 +2561,11 @@ A vtable belongs to one concrete type seen as one trait, or as the bare `any`, a
 [12.5.1] A well-formed program behaves the same on every implementation except in what this section lists. Each item says what is guaranteed, what is left to the implementation, and what hex does.
 
 - [12.5.2] **Compile-time limits.** One evaluation runs a limited number of steps and nested calls and allocates a limited amount of memory; going past a step or call limit is a compile error that names it, and past the memory limit, trap 5. A limit or a trap met inside `core`'s code is reported at the program's own statement that led there. hex allows 10 million steps, 512 nested calls and 256 MiB. A step is one statement or terminator of the compiler's mid-level form (MIR), counted on the body as lowered, before inlining. `hex run --comptime`, which runs a `main` without parameters in the interpreter and shows its notes (7.7.43), allows 1,000 million steps. A program that needs more than the limits is outside the guarantee of section 1.2.
-- [12.5.3] **Sizes and layout.** The sizes in section 5.1 are guaranteed. So are the sizes of `#[repr(C)]` types, of structs (5.3.7), and of optionals (5.7.3). The order of the fields of a struct without `#[repr(C)]` is hex's own and may change between versions. Within one version a type has one layout, on every target with the same pointer size and at compile time, which the compiler works out itself: `@sizeof`, `@alignof`, `@layout`, `@offsetof`, and `@tagoffset` report it, and generated code follows it. hex compiles for 64-bit targets only, for now.
+- [12.5.3] **Sizes and layout.** The sizes in section 5.1 are guaranteed. So are the sizes of `#[repr(C)]` types, of structs (5.3.7), and of optionals (5.7.3). The order of the fields of a struct without `#[repr(C)]` is hex's own and may change between versions. Within one version a type has one layout, on every target with the same pointer size and at compile time, which the compiler works out itself: `sizeof`, `alignof`, `layout`, `@offsetof`, and `@tagoffset` report it, and generated code follows it. hex compiles for 64-bit targets only, for now.
 - [12.5.4] **NaN bits.** Which NaN a float operation gives, its sign included, depends on the machine, as in WebAssembly: `0.0 / 0.0` gives the bits `0xfff8000000000000` on x86 and `0x7ff8000000000000` on ARM. Only `to_bits`, `Ord::cmp` and hashing can tell NaNs apart.
 - [12.5.5] **Hash values and map order.** The values `DefaultHasher` gives, and so the order a map's entries are visited in, are hex's own and may change between versions. Within one version they are the same on every run, on every machine, and at compile time.
 - [12.5.6] **Generic growth.** Generic code that uses itself with ever larger arguments, as `f<T>` calling `f<&T>` or `f<N>` calling `f<N + 1>` does, has no last instance. hex stops a chain of instances when its argument types nest more than 64 levels deeper than those of the instance made by the use, in code without generic arguments, that started the chain, or when an item is nested in instances of itself more than 512 times along it. Either is a compile error at the use that started it, naming the limit. Types written out are not limited: a type nested 70 levels deep is passed to generic code as any other.
-- [12.5.7] **Type sizes.** A type's size must be at most `isize::MAX` bytes. Every value a body holds or computes, every type given to `@sizeof`, `@alignof` or `@layout` is checked; a larger one is a compile error where it is written, with a note at the use that makes the instance when generic code makes it, as for values in types (5.4.5).
+- [12.5.7] **Type sizes.** A type's size must be at most `isize::MAX` bytes. Every value a body holds or computes, every type given to `sizeof`, `alignof` or `layout` is checked; a larger one is a compile error where it is written, with a note at the use that makes the instance when generic code makes it, as for values in types (5.4.5).
 - [12.5.8] **Unrolling.** One body makes at most 65,536 copies of `comptime for` bodies (7.5.4) and `comptime` match arms (9.12.16) in all: each loop makes one copy per item, each arm one per value or variant, and one inside another makes its copies once for each copy of the one around it. A loop or an arm that would go past the limit is a compile error there, found before any of its copies is made.
 
 ## 13. Traps and arithmetic
@@ -2473,7 +2587,7 @@ A vtable belongs to one concrete type seen as one trait, or as the bare `any`, a
 | Slicing a `str` | a bound is off a character boundary | 4 |
 | `copy_from`, `copy_within` | the lengths differ, or a range is out of bounds | 3 |
 | `@panic` | always | 6 |
-| Allocation through a trapping wrapper, as `@alloc` and `push` | there is no memory (10.20.6) | 5 |
+| Allocation through a trapping wrapper, as `alloc` and `push` | there is no memory (10.20.6) | 5 |
 
 [13.1.3] **Nothing else traps.** Casts (9.5.1), float arithmetic (9.3.6), comparisons of primitives, field access, union field reads (9.7.3), pattern matching, borrows, and moves never trap. A loop that never ends is not a trap. Running out of stack and hardware faults caused by `unsafe` code are failures of the environment, not traps (10.23.6).
 
@@ -2658,7 +2772,6 @@ Everything here is either deferred with its direction recorded or deliberately e
 | A whole-program trap report | A tool could name every trap that a function can reach, for interrupt handlers and control loops. It needs nothing from the language. |
 | Checked assembly | Tables of what each instruction reads and writes would let blocks that only compute be safe, one instruction set at a time. |
 | A trait for types that give iterators | An `Iterable` with `fn iter(x: &Self): Self::Iter('x)` would let generic code loop over one value more than once. It is an ordinary trait, in `core` or in any library, and `for` would not know of it. |
-| Macros | Not designed. Impls are written by hand until then (section 6.7). |
 | Field lists in traits | Excluded (10.12.6). |
 | Self-referential data | Excluded (10.9.3); revisited only with a concrete need. |
 | Contracts that a tool proves | Not designed. A tool that proves them would be separate from the compiler, and compiling would never depend on it (10.1.6). |

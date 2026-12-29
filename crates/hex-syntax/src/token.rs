@@ -27,6 +27,9 @@ macro_rules! tt {
     (c_str_lit) => {
         $crate::token::TokenKind::CStr
     };
+    (dollar) => {
+        $crate::token::TokenKind::Dollar
+    };
     (origin) => {
         $crate::token::TokenKind::Origin
     };
@@ -415,6 +418,8 @@ pub enum TokenKind {
     CStr,
     /// `@name`; the span covers the `@` and the name.
     Builtin,
+    /// `$`, which is only in a `quote`
+    Dollar,
     /// `'o`, an origin name; the span covers the quote and the name.
     Origin,
     /// A number followed directly by identifier characters, such as `4s`. It
@@ -672,6 +677,7 @@ impl TokenKind {
             tt![asm] => "`asm`",
             tt![own] => "`own`",
             tt![_] => "`_`",
+            tt![dollar] => "`$`",
             tt!['('] => "`(`",
             tt![')'] => "`)`",
             tt!['['] => "`[`",

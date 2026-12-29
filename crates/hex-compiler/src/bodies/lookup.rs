@@ -69,12 +69,15 @@ impl Checker<'_> {
     /// in its inherent impls, then in the traits in scope that it implements.
     /// `hidden` is set when one is not visible here.
     pub fn find(&mut self, ty: TyId, name: Symbol, methods: bool, span: Span) -> Result<Option<Found>, Reported> {
+        // The name is what `span` ends with.
+        let name_at = Span::new(span.end.saturating_sub(1), span.end);
+        self.see_from(name_at);
         let ty = self.resolve(ty);
         if let Some(head) = impls::head_of(&mut self.db.types, ty) {
             let table = self.db.impl_table();
             for &impl_def in table.inherent.get(&head).into_iter().flatten() {
                 let Some(member) = self.item_in(impl_def, name, methods) else { continue };
-                if !self.db.visible(self.db.def(member).vis, self.module) {
+                if !self.is_visible(self.db.def(member).vis) {
                     self.hidden = true;
                     continue;
                 }
@@ -100,6 +103,7 @@ impl Checker<'_> {
         }
         if declared.is_none() || matches!(self.db.types.kind(ty), TyKind::Any { .. }) {
             let scope = self.scopes.last().copied().unwrap_or(self.db.def(self.def).scope);
+            let scope = self.db.traits_from(self.file, name_at.start, scope, self.module);
             let in_scope: Vec<DefId> = self.db.traits_in_scope(scope).collect();
             for def in in_scope {
                 if found.iter().any(|&(other, ..)| other == def) {

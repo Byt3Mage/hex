@@ -42,8 +42,8 @@ impl Layout {
 
     /// `n` values of the type `T` beside each other, as a buffer has them
     pub fn array<T: type(Sized)>(n: usize): Self!LayoutError {
-        match @sizeof(T).checked_mul(n) {
-            size! => Layout::new(size, @alignof(T)),
+        match sizeof(T).checked_mul(n) {
+            size! => Layout::new(size, alignof(T)),
             .none => .{ err: .too_large },
         }
     }
@@ -52,10 +52,10 @@ impl Layout {
     pub fn align(l: &Self): usize { l.align }
 }
 
-/// `@layout(T)`
+/// `layout(T)`
 pub(package) fn of<T: type(Sized)>(): ?Layout {
     // The compiler has checked the size and the alignment of each type.
-    if @sizeof(T) == 0 { .none } else { Layout { size: @sizeof(T), align: @alignof(T) } }
+    if sizeof(T) == 0 { .none } else { Layout { size: sizeof(T), align: alignof(T) } }
 }
 
 /// Where blocks of memory come from.

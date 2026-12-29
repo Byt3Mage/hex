@@ -4,7 +4,7 @@
 use base::{List, ListIn};
 use core::atomic::Atomic;
 
-fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 fn same<T: type(Eq)>(a: &[T], b: &[T]): bool { *a == *b }
 
 // -------------------------------------------------------------------------
@@ -74,7 +74,7 @@ fn resizes() {
     need(a.is_empty(), "resize to none");
     mut b: List(?*own i32) = List::new();
     b.resize_with(3, || .none);
-    b[1] = @alloc(5);
+    b[1] = alloc(5);
     b.resize_with(2, || .none);
     need((b.len() == 2) and (b[0] == .none) and (b[1] != .none), "elements that are not copied");
 }
@@ -132,7 +132,7 @@ fn layouts() {
         b.push(.{ x: i });
         need(((@raw(b[0]) as usize) % 64) == 0, "alignment");
     }
-    need((b[8].x == 8) and (@sizeof(List(Wide)) == (3 * @sizeof(usize))), "three words");
+    need((b[8].x == 8) and (sizeof(List(Wide)) == (3 * sizeof(usize))), "three words");
 }
 #[repr(align(64))] struct Wide { x: i32 }
 
@@ -180,7 +180,7 @@ fn drops() {
     mut log: i64 = 0;
     at := @raw_mut(log);
     // SAFETY: nothing else uses the log while it is read.
-    read := || unsafe { @replace(&mut *at, 0) };
+    read := || unsafe { replace(&mut *at, 0) };
 
     discard(noted(at, 1, 6));
     need(read() == 12345, "in order");
@@ -221,7 +221,7 @@ fn drops() {
     discard(d);
     need(read() == 7, "what a drain leaves");
     mut e := noted(at, 1, 6);
-    @leak(e.drain(1..3));
+    leak(e.drain(1..3));
     need(e.len() == 1, "a drain that is leaked");
     discard(e);
     need(read() == 1, "nothing is dropped twice");
@@ -265,7 +265,7 @@ fn allocators() {
     {
         mut a := ListIn::new_in(&all);
         need(all.blocks.load(.relaxed) == 0, "new allocates nothing");
-        for i in 0..20 { a.push(@alloc(i)); }
+        for i in 0..20 { a.push(alloc(i)); }
         mut b := ListIn::new_in(&all);
         b.append(&mut a);
         need(all.blocks.load(.relaxed) == 2, "one block for each");
@@ -279,8 +279,8 @@ fn allocators() {
 
     few := Counted::new(2);
     mut e := ListIn::new_in(&few);
-    for i in 0..8 { e.try_push(@alloc(i)) catch @panic("room for 4, and then for 8"); }
-    match e.try_push(@alloc(8)) {
+    for i in 0..8 { e.try_push(alloc(i)) catch @panic("room for 4, and then for 8"); }
+    match e.try_push(alloc(8)) {
         .{ err: x } => need(*x == 8, "what does not fit comes back"),
         _ => @panic("there is no memory"),
     }

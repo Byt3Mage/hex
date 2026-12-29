@@ -44,6 +44,7 @@ pub(crate) fn package_items(db: &mut Db, package: PackageId) -> PackageItems {
         files: Vec::new(),
         block_scopes: HashMap::default(),
         member_defs: HashMap::default(),
+        calls: HashMap::default(),
         imports: Vec::new(),
         diagnostics: Vec::new(),
     };
@@ -53,6 +54,7 @@ pub(crate) fn package_items(db: &mut Db, package: PackageId) -> PackageItems {
         files,
         block_scopes,
         member_defs,
+        calls,
         imports,
         mut diagnostics,
         ..
@@ -74,6 +76,7 @@ pub(crate) fn package_items(db: &mut Db, package: PackageId) -> PackageItems {
         files,
         block_scopes,
         members: member_defs,
+        calls,
         diagnostics,
     }
 }
@@ -88,6 +91,7 @@ struct Collector<'db> {
     files: Vec<FileId>,
     block_scopes: HashMap<(FileId, ItemId), ScopeId>,
     member_defs: HashMap<DefId, Vec<DefId>>,
+    calls: HashMap<(FileId, ExprId), (ScopeId, DefId)>,
     /// Every `use`, one entry for each name it binds.
     imports: Vec<Import>,
     diagnostics: Vec<Diagnostic>,
@@ -127,7 +131,7 @@ impl Collector<'_> {
     fn root(&mut self) -> DefId {
         let package = self.db.package(self.package);
         let (name, path) = (package.name, package.root.clone());
-        let file = self.db.load_file(&path).unwrap_or_else(|| {
+        let file = self.load_file(&path).unwrap_or_else(|| {
             let file = self.db.sources.add_missing(&path);
             let kind = ResolveErrorKind::PackageRootNotFound {
                 package: self.text(name),
@@ -140,6 +144,12 @@ impl Collector<'_> {
         let root = self.module(name, file, None, None, Vis::Pub);
         self.file(root, file, &path.with_extension(""));
         root
+    }
+
+    /// The file at `path`, as it is once the macros of the package ran.
+    fn load_file(&mut self, path: &Path) -> Option<FileId> {
+        let file = self.db.load_file(path)?;
+        Some(self.db.expanded(self.package, file))
     }
 
     /// Makes a module and its scope, without its items.
@@ -190,7 +200,7 @@ impl Collector<'_> {
             }
             let path: Option<PathBuf> = (!entry.is_dir).then(|| dir.join(&entry.name));
             let own_file = match &path {
-                Some(path) => match self.db.load_file(path) {
+                Some(path) => match self.load_file(path) {
                     Some(own) => Some(own),
                     None => {
                         let path = path.display().to_string();
@@ -226,6 +236,9 @@ impl Collector<'_> {
         };
         for &id in ast.list(items) {
             let item = &ast[id];
+            if matches!(item.kind, ItemKind::Mod(_) | ItemKind::Use(_)) {
+                self.calls_above(ast, place, id);
+            }
             match &item.kind {
                 ItemKind::Mod(decl) => {
                     let vis = self.marked_vis(place, item.vis, decl.name.span);
@@ -281,7 +294,8 @@ impl Collector<'_> {
             self.error(file, name.span, ResolveErrorKind::Duplicate { name: name_text });
             return;
         }
-        self.db.bind(scope, name.name, Binding { def, vis });
+        let mark = self.db.mark_at(file, name.span.start);
+        self.db.bind(scope, name.name, Binding { def, vis, mark });
     }
 
     /// `vis`, for a mark written at `span`, where `pub(super)` needs a
@@ -299,6 +313,11 @@ impl Collector<'_> {
     /// Collects the item `id` and binds its name in its scope. A builtin of
     /// `core` is bound as `@name` instead (spec 4.5.6).
     fn scoped_item(&mut self, ast: &Ast, place: Place, id: ItemId, marks: Marks) {
+        self.calls_above(ast, place, id);
+        if let ItemKind::Macro(call) = ast[id].kind {
+            self.expr(ast, place, call);
+            return;
+        }
         let Some(def) = self.item(ast, place, id, marks) else { return };
         if let ItemKind::Foreign(block) = &ast[id].kind {
             // What it declares is named like the items around it.
@@ -319,10 +338,6 @@ impl Collector<'_> {
             self.bind(place.scope, def);
             return;
         }
-        let name = Ident {
-            name: self.builtin_name(ast, &ast[id]).unwrap_or(name.name),
-            ..name
-        };
         if self.db.builtins.insert(name.name, def).is_some() {
             let name_text = self.text(name.name);
             self.error(place.file, name.span, ResolveErrorKind::Duplicate { name: name_text });
@@ -331,16 +346,6 @@ impl Collector<'_> {
 
     fn is_builtin(&self, ast: &Ast, id: ItemId) -> bool {
         (self.package == Db::CORE) && self.has_attr(ast, &ast[id], "builtin")
-    }
-
-    /// The name that the attribute of the builtin `item` gives it, where that is not its own.
-    fn builtin_name(&self, ast: &Ast, item: &Item) -> Option<Symbol> {
-        let mut attrs = ast.list(item.attrs).iter();
-        let attr = attrs.find(|attr| self.db.text(attr.name.name) == "builtin")?;
-        match ast.list(attr.args) {
-            &[AttrArg::Lit { lit: Lit::Str(name), .. }] => Some(name),
-            _ => None,
-        }
     }
 
     fn has_attr(&self, ast: &Ast, item: &Item, name: &str) -> bool {
@@ -387,6 +392,8 @@ impl Collector<'_> {
                 let name = self.db.interner.intern("comptime");
                 (DefKind::Const, Some(Ident { name, span: own.keyword }))
             }
+            // A call that is not run yet, in a version of a package.
+            ItemKind::Macro(_) => return None,
             ItemKind::Use(_) | ItemKind::Mod(_) => {
                 let what = if matches!(item.kind, ItemKind::Use(_)) { "use" } else { "mod" };
                 self.error(place.file, item.span, ResolveErrorKind::ModuleLevelOnly { what });
@@ -477,7 +484,11 @@ impl Collector<'_> {
                 self.exprs(ast, inside, decl.value.as_slice());
             }
             ItemKind::Comptime(own) => self.expr(ast, inside, own.block),
-            ItemKind::Use(_) | ItemKind::Mod(_) | ItemKind::ForeignType(_) | ItemKind::Foreign(_) => {}
+            ItemKind::Use(_)
+            | ItemKind::Mod(_)
+            | ItemKind::ForeignType(_)
+            | ItemKind::Foreign(_)
+            | ItemKind::Macro(_) => {}
         }
         Some(def)
     }
@@ -487,6 +498,11 @@ impl Collector<'_> {
     fn members(&mut self, ast: &Ast, place: Place, members: List<ItemId>, marks: Marks) {
         let mut names: HashSet<Symbol> = HashSet::default();
         for &id in ast.list(members) {
+            self.calls_above(ast, place, id);
+            if let ItemKind::Macro(call) = ast[id].kind {
+                self.expr(ast, place, call);
+                continue;
+            }
             let Some(def) = self.item(ast, place, id, marks) else { continue };
             self.member_defs.entry(place.parent).or_default().push(def);
             let Some(name) = self.db.def(def).name else { continue };
@@ -524,7 +540,17 @@ impl Collector<'_> {
         }
     }
 
+    /// Keeps where the calls above the item `id` are.
+    fn calls_above(&mut self, ast: &Ast, place: Place, id: ItemId) {
+        for own in ast.calls.iter().filter(|own| own.stands == Stands::Above(id)) {
+            self.expr(ast, place, own.call);
+        }
+    }
+
     fn expr(&mut self, ast: &Ast, place: Place, expr: ExprId) {
+        if matches!(ast[expr].kind, ExprKind::Builtin { .. } | ExprKind::Macro { .. }) {
+            self.calls.insert((place.file, expr), (place.scope, place.module));
+        }
         stack::deep(|| {
             visit::for_each_child(ast, expr, |child| match child {
                 Child::Expr(expr) => self.expr(ast, place, expr),
@@ -573,6 +599,24 @@ impl Collector<'_> {
         }
         self.exprs(ast, place, block.tail.as_slice());
     }
+}
+
+/// Every file of `package`, as it is written.
+pub(crate) fn module_files(db: &mut Db, package: PackageId) -> Vec<FileId> {
+    let root = db.package(package).root.clone();
+    let mut files: Vec<FileId> = db.load_file(&root).into_iter().collect();
+    let mut dirs = vec![root.with_extension("")];
+    while let Some(dir) = dirs.pop() {
+        for entry in db.dir_entries(&dir) {
+            let path = dir.join(&entry.name);
+            if entry.is_dir {
+                dirs.push(path);
+            } else if entry.name.ends_with(".hxl") {
+                files.extend(db.load_file(&path));
+            }
+        }
+    }
+    files
 }
 
 /// Whether `entries` has the file `stem.hxl`.

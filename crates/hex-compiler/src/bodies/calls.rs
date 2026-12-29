@@ -446,7 +446,7 @@ impl Checker<'_> {
             nodes.push(node);
         }
         self.select();
-        let is_bitcast = self.db.name_of(def) == "bitcast" && self.is_builtin(def);
+        let is_bitcast = self.db.core_path(&["mem", "bitcast"]) == Some(def);
         let node = self.node(Kind::Call { callee: of, args: nodes }, ret, span);
         if is_bitcast {
             self.after.bitcasts.push((node, self.in_unsafe));

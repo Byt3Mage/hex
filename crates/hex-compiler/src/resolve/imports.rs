@@ -197,7 +197,8 @@ impl Resolver<'_> {
                 return;
             }
         };
-        self.db.bind(scope, name.name, Binding { def, vis });
+        let mark = self.db.mark_at(import.file, name.span.start);
+        self.db.bind(scope, name.name, Binding { def, vis, mark });
     }
 
     /// The wider of two visibilities given in one module, so that the module

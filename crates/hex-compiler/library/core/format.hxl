@@ -1,6 +1,5 @@
-// Formatting (spec 11.3). The parser turns `@fmt("...")` into a call of `args`
-// with a closure that makes one call of a `Formatter` for each run of text and
-// for each `{x:spec}`. Nothing else in the language knows of it.
+// Formatting (spec 11.3). The macro `@fmt("...")` gives a call of `args` with a closure that
+// makes one call of a `Formatter` for each run of text and for each `{x:spec}`.
 
 use package::float;
 use package::num::cast;
@@ -12,7 +11,7 @@ pub trait Format {
 
 /// How `{x:?}` shows a value. An impl writes the parts of the value with
 /// `Formatter::debug_part`.
-pub trait Debug is type(Reflect) {
+pub trait Debug {
     fn debug(x: &Self, out: &mut Formatter): void!WriteError;
 }
 
@@ -72,7 +71,7 @@ pub fn write<A: type(Format)>(w: &mut any(Write), value: A): void!WriteError {
 /// What `@fmt` gives: the values it names, and how to show them all.
 pub struct Args(T: type) { values: T, show: fn(values: &T, out: &mut Formatter): void!WriteError }
 
-pub fn args<T>(values: T, show: fn(values: &T, out: &mut Formatter): void!WriteError): Args(T) { Args { values, show } }
+fn args<T>(values: T, show: fn(values: &T, out: &mut Formatter): void!WriteError): Args(T) { Args { values, show } }
 
 impl<T> Format for Args(T) {
     fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void!WriteError { (x.show)(&x.values, out) }
@@ -331,8 +330,8 @@ fn deeper<T: type(Debug)>(x: &T, out: &mut Formatter): void!WriteError {
     done
 }
 
-impl<T: type(Reflect)> Debug for *T { fn debug(x: &Self, out: &mut Formatter): void!WriteError { out.write_str("<raw>") } }
-impl<T: type(Reflect)> Debug for *mut T { fn debug(x: &Self, out: &mut Formatter): void!WriteError { out.write_str("<raw>") } }
+impl<T> Debug for *T { fn debug(x: &Self, out: &mut Formatter): void!WriteError { out.write_str("<raw>") } }
+impl<T> Debug for *mut T { fn debug(x: &Self, out: &mut Formatter): void!WriteError { out.write_str("<raw>") } }
 
 impl<T: type(Debug)> Debug for [T] {
     fn debug(x: &Self, out: &mut Formatter): void!WriteError {
@@ -445,4 +444,196 @@ impl Debug for Layout {
         try part(", align: ", &x.align(), out);
         out.write_str(" }")
     }
+}
+
+// -------------------------------------------------------------------------
+// Format strings
+
+/// `@fmt("{name} has {hp + 1:>5}")`: a value that shows the text, with what each `{...}`
+/// computes. After a `:` in it is how that is shown:
+/// `[[fill]align][+][#][0][width][.precision][kind]`, where `align` is `<`, `^`, or `>`, and
+/// `kind` is `?`, `x`, `X`, `b`, `o`, or `e`. `{{` and `}}` stand for a bracket.
+pub fn fmt(text: Text): Tokens {
+    values := Name::fresh("values");
+    out := Name::fresh("out");
+    quote {
+        args(
+            .{ $for piece in Pieces::of(text) { $if value! := piece.value { &$(value.code()), } } },
+            |$values, $out| {
+                $for piece in Pieces::of(text) {
+                    $if value! := piece.value {
+                        try $(value.show(values, out));
+                    } $else {
+                        try $out.write_str($(piece.text));
+                    }
+                }
+            },
+        )
+    }
+}
+
+/// One part of a format string
+struct Piece { text: Tokens, value: ?Shown }
+
+/// `{code:spec}`, whose brackets are at `open` and `close`. `end` is where `code` ends.
+struct Shown { text: Text, open: usize, end: usize, close: usize, index: usize }
+
+impl Copy for Shown {}
+
+impl Shown {
+    fn code(s: &Self): Tokens { s.text.code(s.open + 1, s.end) }
+
+    /// The call of the formatter `out` that shows the value, which is in the tuple `values`.
+    fn show(s: &Self, values: Name, out: Name): Tokens {
+        .{ method, spec } := read_spec(&s.text, (s.end + 1).min(s.close), s.close);
+        s.text.shown(quote { $out.$method($values.$(s.index), $spec) }, s.open, s.close + 1)
+    }
+}
+
+/// Goes through the parts of a format string
+struct Pieces { text: Text, bytes: &'static [u8], at: usize, values: usize }
+
+impl Iterator for Pieces {
+    const Item: type = Piece;
+
+    fn next(it: &mut Self): ?Piece {
+        from := it.at;
+        while it.at < it.bytes.len() {
+            b := it.bytes[it.at];
+            match b {
+                b'{' | b'}' if it.has(it.at + 1, b) => {
+                    // The first of the two is the text that they stand for.
+                    it.at += 2;
+                    return it.text_piece(from, it.at - 1);
+                }
+                b'{' | b'}' if from < it.at => break,
+                b'}' => it.text.fail(it.at, "this `}` closes nothing; `}}` stands for a `}`"),
+                b'{' => return Piece { text: it.text.part(0, 0), value: it.shown() },
+                // The brackets of a `\u{...}` are no value's.
+                b'\\' if it.has(it.at + 1, b'u') => { while it.bytes[it.at] != b'}' { it.at += 1; } it.at += 1; }
+                b'\\' => it.at += 2,
+                _ => it.at += 1,
+            }
+        }
+        if from == it.at { .none } else { it.text_piece(from, it.at) }
+    }
+}
+
+impl Pieces {
+    fn of(text: Text): Self { Pieces { text, bytes: text.raw.as_bytes(), at: 0, values: 0 } }
+
+    fn has(it: &Self, at: usize, b: u8): bool { has(it.bytes, at, b) }
+
+    fn text_piece(it: &Self, from: usize, to: usize): Piece { Piece { text: it.text.part(from, to), value: .none } }
+
+    /// The `{code:spec}` at `at`, which it goes past
+    fn shown(it: &mut Self): Shown {
+        open := it.at;
+        mut depth: usize = 0;
+        mut colon: ?usize = .none;
+        loop {
+            it.at += 1;
+            if it.at >= it.bytes.len() { it.text.fail(open, "this `{` is never closed; `{{` stands for a `{`"); }
+            match it.bytes[it.at] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b'}' if depth == 0 => break,
+                b')' | b']' | b'}' => depth -|= 1,
+                b'"' | b'\\' => it.text.fail(it.at, "no `\"` or `\\` can stand in a `{...}`; give the value a name before"),
+                // A character of one byte, which may be a bracket
+                b'\'' if it.has(it.at + 2, b'\'') => it.at += 2,
+                b':' if (depth == 0) and (colon == .none) => {
+                    if it.has(it.at + 1, b':') { it.at += 1; } else { colon = it.at; }
+                }
+                _ => {}
+            }
+        }
+        close := it.at;
+        it.at += 1;
+        end := colon catch close;
+        if it.bytes[(open + 1)..end].iter().all(|b| **b == b' ') { it.text.fail(open, "this `{...}` has no value"); }
+        index := it.values;
+        it.values += 1;
+        Shown { text: it.text, open, end, close, index }
+    }
+}
+
+/// The method of `Formatter` that shows a value as what is between `from` and `to` says, and
+/// the `FormatSpec` for it
+fn read_spec(text: &Text, from: usize, to: usize): struct { Name, Tokens } {
+    if from == to { return .{ Name::new("value"), quote { PLAIN } }; }
+    s := &text.raw[from..to];
+    mut at: usize = 0;
+    mut fill: char = ' ';
+    mut align: &'static str = "default";
+    if c! := s.chars().next() {
+        mut room: [u8; 4] = [0 ** 4];
+        after := c.encode(&mut room).len();
+        if found! := align_at(s, after) { fill = c; align = found; at = after + 1; }
+        else if found! := align_at(s, 0) { align = found; at = 1; }
+    }
+    plus := flag(s, &mut at, b'+');
+    alternate := flag(s, &mut at, b'#');
+    zero := flag(s, &mut at, b'0');
+    width := number(text, from, s, &mut at) catch 0;
+    mut precision: ?usize = .none;
+    if flag(s, &mut at, b'.') {
+        precision = number(text, from, s, &mut at) catch text.fail(from + at, "the number of digits goes after the `.`");
+    }
+    mut kind: &'static str = "display";
+    mut method: &'static str = "value";
+    for known in KINDS.iter() {
+        if flag(s, &mut at, known.0) { kind = known.1; method = known.2; break; }
+    }
+    if at != s.len() { text.fail(from + at, "this says nothing about how a value is shown"); }
+    spec := quote {
+        FormatSpec {
+            fill: $fill, align: .$(Name::new(align)), width: $width,
+            precision: $if digits! := precision { $digits } $else { .none },
+            plus: $plus, alternate: $alternate, zero: $zero, kind: .$(Name::new(kind)),
+        }
+    };
+    .{ Name::new(method), spec }
+}
+
+/// What no spec says
+const PLAIN: FormatSpec = FormatSpec::default();
+
+/// The byte that ends a spec, the `FormatKind` that it stands for, and the method of
+/// `Formatter` that shows a value so
+const KINDS: &'static [struct { u8, &'static str, &'static str }] = &[
+    .{ b'?', "debug", "debug" }, .{ b'x', "lower_hex", "radix" }, .{ b'X', "upper_hex", "radix" },
+    .{ b'b', "binary", "radix" }, .{ b'o', "octal", "radix" }, .{ b'e', "exponent", "exponent" },
+];
+
+/// Whether the byte at `at` is `b`
+fn has(bytes: &[u8], at: usize, b: u8): bool { (at < bytes.len()) and (bytes[at] == b) }
+
+fn align_at(s: &str, at: usize): ?&'static str {
+    bytes := s.as_bytes();
+    if has(bytes, at, b'<') { "left" }
+    else if has(bytes, at, b'^') { "center" }
+    else if has(bytes, at, b'>') { "right" }
+    else { .none }
+}
+
+/// Goes past `wanted`, if it is at `at`
+fn flag(s: &str, at: &mut usize, wanted: u8): bool {
+    is_there := has(s.as_bytes(), *at, wanted);
+    if is_there { *at += 1; }
+    is_there
+}
+
+/// The number at `at` in `s`, which starts at the byte `from` of `text`, if there is one
+fn number(text: &Text, from: usize, s: &str, at: &mut usize): ?usize {
+    mut n: ?usize = .none;
+    bytes := s.as_bytes();
+    while *at < bytes.len() {
+        b := bytes[*at];
+        if (b < b'0') or (b > b'9') { break; }
+        next := ((n catch 0) * 10) + ((b - b'0') as usize);
+        if next > (u16::MAX as usize) { text.fail(from + *at, "this number is over 65535"); }
+        n = next;
+        *at += 1;
+    }
+    n
 }

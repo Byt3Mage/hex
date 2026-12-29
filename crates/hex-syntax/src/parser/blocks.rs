@@ -4,7 +4,7 @@
 //! tells these apart, and decides where a statement that starts with a
 //! block-like expression ends.
 
-use super::{ItemContext, ParseErrorKind, Parser, Restrictions};
+use super::{Holds, ItemContext, ParseErrorKind, Parser, Restrictions};
 use crate::{ast::*, token::TokenKind, tt};
 
 impl Parser<'_> {
@@ -39,11 +39,11 @@ impl Parser<'_> {
         if self.at(tt![comptime]) {
             let start = self.start();
             self.advance();
-            let operand = self.primary(Restrictions::NONE);
+            let operand = self.atom(Restrictions::NONE);
             let span = self.span_from(start);
             return self.new_expr(ExprKind::Unary { op: UnOp::Comptime, operand }, span);
         }
-        self.primary(Restrictions::NONE)
+        self.atom(Restrictions::NONE)
     }
 
     /// ```text
@@ -53,68 +53,84 @@ impl Parser<'_> {
     pub(super) fn block(&mut self) -> Block {
         crate::stack::deep(|| {
             let start = self.start();
-            let mut tail = None;
             if !self.expect(tt!['{']) {
                 return Block {
                     stmts: List::default(),
-                    tail,
+                    tail: None,
                     span: self.span_from(start),
                 };
             }
             let at = self.ast.begin::<StmtId>();
-            loop {
-                if self.at(tt!['}']) || self.at(tt![eof]) {
-                    break;
-                }
-                if self.advance_if(tt![;]) {
-                    continue;
-                }
-                let before = self.pos;
-                let stmt_start = self.start();
-                if self.at_block_item() {
-                    if let Some(item) = self.item(ItemContext::Block) {
-                        let span = self.span_from(stmt_start);
-                        let value = self.new_stmt(StmtKind::Item(item), span);
-                        self.ast.push(value);
-                    }
-                } else if self.at(tt![defer]) || self.at(tt![errdefer]) {
-                    let value = self.defer_stmt();
-                    self.ast.push(value);
-                } else if self.at(tt![asm]) {
-                    let value = self.asm_stmt();
-                    self.ast.push(value);
-                } else if let Some(value) = self.decl_stmt() {
-                    self.ast.push(value);
-                } else {
-                    let block_like = self.at_block_like();
-                    let expr = if block_like { self.block_like() } else { self.expr() };
-                    if self.advance_if(tt![;]) {
-                        let span = self.span_from(stmt_start);
-                        let value = self.new_stmt(StmtKind::Expr { expr, semi: true }, span);
-                        self.ast.push(value);
-                    } else if self.at(tt!['}']) {
-                        tail = Some(expr);
-                        break;
-                    } else {
-                        // Only an expression written as a block-like one ends at its
-                        // brace; a builtin call that expands into a block does not.
-                        if !block_like {
-                            self.error_expected("`;`");
-                            self.recover_stmt();
-                        }
-                        let span = self.span_from(stmt_start);
-                        let value = self.new_stmt(StmtKind::Expr { expr, semi: false }, span);
-                        self.ast.push(value);
-                    }
-                }
-                if self.pos == before {
-                    self.advance();
-                }
-            }
+            let tail = self.statements();
             let stmts = self.ast.finish(at);
             self.expect(tt!['}']);
             Block { stmts, tail, span: self.span_from(start) }
         })
+    }
+
+    /// The statements up to a `}` or the end, each pushed onto the `Stmt` list being built, and
+    /// the expression after the last of them.
+    fn statements(&mut self) -> Option<ExprId> {
+        while !self.at(tt!['}']) && !self.at(tt![eof]) {
+            if self.advance_if(tt![;]) {
+                continue;
+            }
+            let before = self.pos;
+            let start = self.start();
+            if let Some(end) = self.group(Holds::List) {
+                self.in_group(end, |p| {
+                    if let Some(expr) = p.statements() {
+                        let stmt = p.new_stmt(StmtKind::Expr { expr, semi: true }, p.span_from(start));
+                        p.ast.push(stmt);
+                    }
+                });
+            } else if self.at_block_item() {
+                if let Some(item) = self.item(ItemContext::Block) {
+                    let stmt = self.new_stmt(StmtKind::Item(item), self.span_from(start));
+                    self.ast.push(stmt);
+                }
+            } else if self.at(tt![defer]) || self.at(tt![errdefer]) {
+                let stmt = self.defer_stmt();
+                self.ast.push(stmt);
+            } else if self.at(tt![asm]) {
+                let stmt = self.asm_stmt();
+                self.ast.push(stmt);
+            } else if let Some(stmt) = self.decl_stmt() {
+                self.ast.push(stmt);
+            } else {
+                let is_block_like = self.at_block_like() && !self.at_whole_group();
+                let expr = if is_block_like { self.block_like() } else { self.expr() };
+                let semi = self.advance_if(tt![;]);
+                if !semi && (self.at(tt!['}']) || self.at(tt![eof])) {
+                    return Some(expr);
+                }
+                if semi {
+                    self.stands(expr, Stands::Stmt { end: self.last_end });
+                } else if !is_block_like {
+                    // Only an expression written as a block-like one ends at its brace.
+                    self.error_expected("`;`");
+                    self.recover_stmt();
+                }
+                let stmt = self.new_stmt(StmtKind::Expr { expr, semi }, self.span_from(start));
+                self.ast.push(stmt);
+            }
+            if self.pos == before {
+                self.advance();
+            }
+        }
+        None
+    }
+
+    /// Whether a group starts at the cursor, before what ends at a brace as a statement, and
+    /// is one expression here. Statements that a macro gave may look as one, as `{ f(); }`
+    /// and then `.none` do.
+    fn at_whole_group(&mut self) -> bool {
+        let Some(end) = self.group(Holds::Expr) else { return false };
+        let snap = self.snapshot();
+        self.block_like();
+        let is_whole = self.pos == end;
+        self.restore(snap);
+        is_whole
     }
 
     /// ```text

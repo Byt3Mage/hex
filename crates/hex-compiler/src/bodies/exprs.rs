@@ -270,7 +270,7 @@ impl Checker<'_> {
             ExprKind::Closure { moves, params, ret, .. } => {
                 self.closure(expr, moves, ast.list(params), ret, want, span)
             }
-            ExprKind::Error => self.failed_earlier(expr),
+            ExprKind::Macro { .. } | ExprKind::Error => self.failed_earlier(expr),
             ExprKind::ArrayType { elem, len } => self.array_type(expr, elem, len),
             ExprKind::Spread(_) | ExprKind::Origin(_) => self.not_a_value(expr),
             ExprKind::Result { ok, error } => self.result_type(expr, ok, error),
@@ -713,7 +713,14 @@ impl Checker<'_> {
         }
         let parts = match kind {
             TyKind::Error(_) => None,
-            _ => self.parts(ty),
+            _ => {
+                let named = fields.iter().find_map(|field| match field {
+                    FieldInit::Named { name, .. } => Some(name.span),
+                    _ => None,
+                });
+                self.see_from(named.unwrap_or(span));
+                self.parts(ty)
+            }
         };
         let Some(parts) = parts else {
             let error = match kind {

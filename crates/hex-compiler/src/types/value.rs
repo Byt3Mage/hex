@@ -9,7 +9,7 @@
 //! `[T; N + M]` and `[T; M + N]` one type (spec 5.4.2). An operation that a
 //! polynomial cannot hold, such as `N / 2`, is an atom of its own, equal only
 //! to the same operation on equal values (spec 5.4.3). So is a call, such as
-//! `@sizeof(T)`, of one function with equal arguments (`calls`).
+//! `sizeof(T)`, of one function with equal arguments (`calls`).
 //!
 //! Values are exact. Whether one is a value of the type it is used at is
 //! checked where it is used.

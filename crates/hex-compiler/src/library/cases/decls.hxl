@@ -1,6 +1,6 @@
 // The items that `@decls` lists, and what `@decl` makes of each.
 
-fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 
 mod tests {
     pub fn one(): i32 { 1 }
@@ -43,7 +43,7 @@ const K: &'static [Decl] = @decls(kinds);
 
 fn at(name: &str): Decl {
     for d in K.iter() { if *d.name == *name { return *d; } }
-    @panic(name)
+    @panic("{name}")
 }
 
 fn is_some(x: ?type): bool { match x { .none => false, _ => true } }

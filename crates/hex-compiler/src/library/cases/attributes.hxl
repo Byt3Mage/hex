@@ -2,7 +2,7 @@
 
 use std::print;
 
-fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 
 /// The name that something has outside the program.
 struct Rename { to: &'static str }

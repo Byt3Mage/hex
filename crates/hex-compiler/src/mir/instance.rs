@@ -260,6 +260,27 @@ intrinsics! {
     Abs = "abs",
     CopySign = "copysign",
     MulAdd = "mul_add",
+
+    // Macros (`core::macros`), which only code that runs at compile time has.
+    QuoteScope = "quote_scope",
+    QuoteText = "quote_text",
+    QuotePut = "quote_put",
+    NewTokens = "new_tokens",
+    LiteralTokens = "literal_tokens",
+    JoinTokens = "join_tokens",
+    HasTokens = "has_tokens",
+    NextToken = "next_token",
+    TokenText = "token_text",
+    TokensPart = "tokens_part",
+    ReadTokens = "read_tokens",
+    GivenItem = "given_item",
+    NameTokens = "name_tokens",
+    DocTokens = "doc_tokens",
+    TextTokens = "text_tokens",
+    ShownTokens = "shown_tokens",
+    FailAt = "fail_at",
+    FailInText = "fail_in_text",
+    FailAtCall = "fail_at_call",
 }
 
 /// One body to run.

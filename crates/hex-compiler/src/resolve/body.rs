@@ -11,9 +11,9 @@ use hex_syntax::{ast::*, fx::HashMap, span::Span, stack, symbol::Symbol};
 
 use super::{
     Builtin, Def, DefId, DefKind, Local, LocalId, OriginRes, PackageItems, PatRes, PathRoot, Res, Resolution,
-    ResolveErrorKind, ScopeId, asm_bindings, error, for_each_asm_operand,
+    ResolveErrorKind, ScopeId, Vis, asm_bindings, error, for_each_asm_operand,
 };
-use crate::{db::Db, diagnostics::DiagnosticKind};
+use crate::{db::Db, diagnostics::DiagnosticKind, macros::Marked};
 
 pub(crate) fn resolution(db: &mut Db, def: DefId) -> Resolution {
     let data = *db.def(def);
@@ -95,26 +95,26 @@ fn is_from_around(db: &mut Db, data: Def, name: &str) -> bool {
 /// The names one construct puts in scope.
 enum Frame {
     /// The bindings made so far in a block, a pattern, or a parameter list.
-    Locals(Vec<(Symbol, LocalId)>),
+    Locals(Vec<(Marked, LocalId)>),
     /// The items of a block.
     Items(ScopeId),
     /// The parameters of `owner` known at compile time, by index.
-    Generics { owner: DefId, names: Vec<Symbol> },
+    Generics { owner: DefId, names: Vec<Marked> },
     /// `Self`.
     SelfType(DefId),
     /// The run-time parameters declared by a plain name, in the signature
     /// they belong to. Only origins see them: a type sees the ones before
     /// it, which are in a `Locals` frame.
-    Signature(Vec<(Symbol, LocalId)>),
+    Signature(Vec<(Marked, LocalId)>),
     /// The parameters of the function type `ty`, which only origins see.
-    FnType { ty: ExprId, names: Vec<Option<Symbol>> },
+    FnType { ty: ExprId, names: Vec<Option<Marked>> },
 }
 
 /// What a `break` or `continue` may go to or must not leave.
 #[derive(Clone, Copy)]
 enum Exit {
     Loop {
-        label: Option<Symbol>,
+        label: Option<Marked>,
         expr: ExprId,
     },
     /// `what` runs on its own, so nothing in it can jump out.
@@ -146,6 +146,20 @@ impl<'a> Resolver<'a> {
         self.out.diagnostics.push(error(self.data.file, span, kind));
     }
 
+    /// `name`, with whose code it is in.
+    fn marked(&self, name: Ident) -> Marked {
+        self.db.marked(self.data.file, name)
+    }
+
+    fn is_visible(&self, vis: Vis, span: Span) -> bool {
+        self.db.visible_at(vis, self.data.file, span.start, self.data.module)
+    }
+
+    /// The module that the code at `span` is written in.
+    fn viewer(&self, span: Span) -> DefId {
+        self.db.viewer(self.data.file, span.start, self.data.module)
+    }
+
     fn text(&self, symbol: Symbol) -> String {
         self.db.text(symbol).to_string()
     }
@@ -167,42 +181,45 @@ impl<'a> Resolver<'a> {
     // ---------------------------------------------------------------------
     // Lookup
 
-    fn lookup(&self, name: Symbol) -> Option<Res> {
+    fn lookup(&self, name: Marked) -> Option<Res> {
         let framed = self.frames.iter().rev().find_map(|frame| match frame {
-            Frame::Locals(locals) => find(locals, name).map(Res::Local),
-            Frame::Items(scope) => self
-                .db
-                .scope(*scope)
-                .names
-                .get(&name)
-                .map(|binding| Res::Def(binding.def)),
-            Frame::Generics { owner, names } => {
-                position(names, name).map(|index| Res::Generic { owner: *owner, index })
+            Frame::Locals(locals) => self.find(locals, name).map(Res::Local),
+            Frame::Items(scope) => {
+                let binding = self.db.scope(*scope).names.get(&name.name)?;
+                self.db
+                    .sees_item(name.mark, binding.mark)
+                    .then_some(Res::Def(binding.def))
             }
+            Frame::Generics { owner, names } => self
+                .position(names, name)
+                .map(|index| Res::Generic { owner: *owner, index }),
             Frame::SelfType(_) | Frame::Signature(_) | Frame::FnType { .. } => None,
         });
         framed.or_else(|| self.lookup_outside(name))
     }
 
     /// Looks `name` up around the definition.
-    fn lookup_outside(&self, name: Symbol) -> Option<Res> {
-        std::iter::successors(Some(self.data.scope), |&scope| self.db.scope(scope).parent)
-            .find_map(|scope| self.db.scope(scope).names.get(&name))
-            .map(|binding| binding.def)
-            .or_else(|| {
-                self.items
-                    .deps
-                    .iter()
-                    .find(|(dep, _)| *dep == name)
-                    .map(|&(_, root)| root)
-            })
-            .or_else(|| self.db.scope(Db::PRELUDE).names.get(&name).map(|binding| binding.def))
+    fn lookup_outside(&self, name: Marked) -> Option<Res> {
+        self.db
+            .outside(name, self.data.scope, self.data.module)
             .map(Res::Def)
-            .or_else(|| Builtin::from_name(self.db.text(name)).map(Res::Builtin))
+            .or_else(|| Builtin::from_name(self.db.text(name.name)).map(Res::Builtin))
+    }
+
+    /// The innermost of `bound` that `name` is.
+    fn find(&self, bound: &[(Marked, LocalId)], name: Marked) -> Option<LocalId> {
+        let is_it = |own: Marked| (own.name == name.name) && self.db.sees(name.mark, own.mark);
+        bound.iter().rev().find(|(own, _)| is_it(*own)).map(|&(_, local)| local)
+    }
+
+    /// Which of `names` the name `name` is.
+    fn position(&self, names: &[Marked], name: Marked) -> Option<u32> {
+        let is_it = |own: &Marked| (own.name == name.name) && self.db.sees(name.mark, own.mark);
+        names.iter().position(is_it).map(|index| index as u32)
     }
 
     /// The definition of kind `kind` that `name` refers to, if it does.
-    fn lookup_def(&self, name: Symbol, kind: DefKind) -> Option<DefId> {
+    fn lookup_def(&self, name: Marked, kind: DefKind) -> Option<DefId> {
         match self.lookup(name)? {
             Res::Def(def) if self.db.def(def).kind == kind => Some(def),
             _ => None,
@@ -265,7 +282,7 @@ impl<'a> Resolver<'a> {
             }
             ItemKind::Comptime(own) => self.expr(own.block),
             ItemKind::Mod(_) | ItemKind::ForeignType(_) | ItemKind::Foreign(_) => self.attrs(item),
-            ItemKind::Use(_) => {}
+            ItemKind::Use(_) | ItemKind::Macro(_) => {}
         }
     }
 
@@ -273,13 +290,18 @@ impl<'a> Resolver<'a> {
     /// parameters and `Self`. An item in a function sees nothing of it.
     fn member_of(&mut self, parent: DefId) {
         let ast = self.ast;
-        let Some(item) = self.db.def(parent).item else { return };
+        let around = self.db.def(parent);
+        // A call of a macro is in a file of its own, in some module.
+        if around.kind == DefKind::Module {
+            return;
+        }
+        let Some(item) = around.item else { return };
         let params = match &ast[item].kind {
             ItemKind::Trait(decl) => decl.params,
             ItemKind::Impl(decl) => decl.generics,
             _ => return,
         };
-        let names = ast.list(params).iter().map(|param| param.name.name).collect();
+        let names = ast.list(params).iter().map(|param| self.marked(param.name)).collect();
         self.frames.push(Frame::Generics { owner: parent, names });
         self.frames.push(Frame::SelfType(parent));
     }
@@ -300,17 +322,18 @@ impl<'a> Resolver<'a> {
     /// Puts the parameters `names` of `owner` in scope, by index. One
     /// declared twice is reported, and the first keeps the name.
     fn push_generics(&mut self, owner: DefId, names: impl Iterator<Item = Ident>) {
-        let mut symbols: Vec<Symbol> = Vec::new();
+        let mut known: Vec<Marked> = Vec::new();
         for name in names {
+            let own = self.marked(name);
             let text = self.text(name.name);
             if text == "'static" {
                 self.error(name.span, ResolveErrorKind::StaticOriginDeclared);
-            } else if symbols.contains(&name.name) {
+            } else if known.contains(&own) {
                 self.error(name.span, ResolveErrorKind::DuplicateBinding { name: text });
             }
-            symbols.push(name.name);
+            known.push(own);
         }
-        self.frames.push(Frame::Generics { owner, names: symbols });
+        self.frames.push(Frame::Generics { owner, names: known });
     }
 
     /// Puts the parameters of a function known at compile time in scope:
@@ -432,7 +455,7 @@ impl<'a> Resolver<'a> {
     /// Reports each run-time parameter of a function with the name of one of
     /// its other parameters (spec 4.4.4), or with that of an origin
     /// parameter, which `'` and the name would both name (spec 10.8.2).
-    fn report_shared_names(&mut self, bound: &[(Symbol, LocalId)]) {
+    fn report_shared_names(&mut self, bound: &[(Marked, LocalId)]) {
         if self.closure.is_some() {
             return;
         }
@@ -443,13 +466,13 @@ impl<'a> Resolver<'a> {
         let Some(own) = own else { return };
         let mut errors = Vec::new();
         for &(name, local) in bound {
-            let text = self.text(name);
+            let text = self.text(name.name);
             let span = self.out.locals[local.index()].name.span;
             if own.contains(&name) {
                 errors.push((span, ResolveErrorKind::DuplicateBinding { name: text }));
             } else if own
                 .iter()
-                .any(|&own| self.db.text(own).strip_prefix('\'') == Some(&text))
+                .any(|&own| (own.mark == name.mark) && (self.db.text(own.name).strip_prefix('\'') == Some(&text)))
             {
                 errors.push((span, ResolveErrorKind::SharedOriginName { name: text }));
             }
@@ -465,24 +488,31 @@ impl<'a> Resolver<'a> {
     /// `'x` is the origin parameter `'x`, or the origin of the parameter `x`,
     /// whichever is innermost (spec 10.8.2).
     fn origin(&mut self, origin: Origin) {
-        let written = origin.name.name;
+        let written = self.marked(origin.name);
         let db = self.db;
-        let text = db.text(written);
+        let text = db.text(written.name);
         let bare = text.trim_start_matches('\'');
         // `None` when nothing in the program has the name.
-        let name = db.interner.get(bare);
+        let name = db.interner.get(bare).map(|name| Marked { name, ..written });
         let found = self.frames.iter().rev().find_map(|frame| match frame {
-            Frame::Generics { owner, names } => {
-                position(names, written).map(|index| OriginRes::Generic { owner: *owner, index })
-            }
-            Frame::Signature(params) => find(params, name?).map(OriginRes::Param),
+            Frame::Generics { owner, names } => self
+                .position(names, written)
+                .map(|index| OriginRes::Generic { owner: *owner, index }),
+            Frame::Signature(params) => self.find(params, name?).map(OriginRes::Param),
             Frame::Locals(locals) => {
-                let is_param =
-                    |&&(own, id): &&(Symbol, LocalId)| (Some(own) == name) && self.out.locals[id.index()].is_param;
+                let name = name?;
+                let is_param = |&&(own, id): &&(Marked, LocalId)| {
+                    (own.name == name.name) && self.db.sees(name.mark, own.mark) && self.out.locals[id.index()].is_param
+                };
                 locals.iter().rev().find(is_param).map(|&(_, id)| OriginRes::Param(id))
             }
             Frame::FnType { ty, names } => {
-                position(names, Some(name?)).map(|index| OriginRes::FnTypeParam { ty: *ty, index })
+                let name = name?;
+                let is_it = |own: &Option<Marked>| {
+                    own.is_some_and(|own| (own.name == name.name) && self.db.sees(name.mark, own.mark))
+                };
+                let index = names.iter().position(is_it)? as u32;
+                Some(OriginRes::FnTypeParam { ty: *ty, index })
             }
             Frame::Items(_) | Frame::SelfType(_) => None,
         });
@@ -557,7 +587,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// Puts more bindings in scope beside those of the innermost frame.
-    fn add_locals(&mut self, bound: &[(Symbol, LocalId)]) {
+    fn add_locals(&mut self, bound: &[(Marked, LocalId)]) {
         match self.frames.last_mut() {
             Some(Frame::Locals(locals)) => locals.extend_from_slice(bound),
             _ => self.frames.push(Frame::Locals(bound.to_vec())),
@@ -566,7 +596,7 @@ impl<'a> Resolver<'a> {
 
     /// Resolves a whole pattern, and gives the bindings it makes without
     /// putting them in scope. With `mutable`, a `mut` is before it.
-    fn bindings(&mut self, pat: PatId, mutable: bool) -> Vec<(Symbol, LocalId)> {
+    fn bindings(&mut self, pat: PatId, mutable: bool) -> Vec<(Marked, LocalId)> {
         let mut bound = Vec::new();
         self.pattern(pat, mutable, &mut bound, None);
         bound
@@ -579,15 +609,17 @@ impl<'a> Resolver<'a> {
         &mut self,
         pat: PatId,
         mutable: bool,
-        bound: &mut Vec<(Symbol, LocalId)>,
-        shared: Option<&HashMap<Symbol, LocalId>>,
+        bound: &mut Vec<(Marked, LocalId)>,
+        shared: Option<&HashMap<Marked, LocalId>>,
     ) {
         let ast = self.ast;
         stack::deep(|| match ast[pat].kind {
+            // A call that is not run yet is reported as one.
+            PatKind::Macro(call) => self.expr(call),
             PatKind::Wild | PatKind::Lit(_) | PatKind::Variant(_) | PatKind::Error => {}
             PatKind::Bind { name, mutable: own } => {
                 let mutable = mutable || own;
-                match self.lookup(name.name) {
+                match self.lookup(self.marked(name)) {
                     Some(res) if !mutable && self.is_known(res) => {
                         self.out.pats.insert(pat, PatRes::Named(res));
                     }
@@ -645,20 +677,20 @@ impl<'a> Resolver<'a> {
         &mut self,
         alternatives: &[PatId],
         mutable: bool,
-        bound: &mut Vec<(Symbol, LocalId)>,
-        shared: Option<&HashMap<Symbol, LocalId>>,
+        bound: &mut Vec<(Marked, LocalId)>,
+        shared: Option<&HashMap<Marked, LocalId>>,
     ) {
         let Some((&first, others)) = alternatives.split_first() else { return };
         let start = bound.len();
         self.pattern(first, mutable, bound, shared);
-        let made: Vec<(Symbol, LocalId)> = bound[start..].to_vec();
-        let first_made: HashMap<Symbol, LocalId> = made.iter().copied().collect();
+        let made: Vec<(Marked, LocalId)> = bound[start..].to_vec();
+        let first_made: HashMap<Marked, LocalId> = made.iter().copied().collect();
         for &other in others {
             let mut again = Vec::new();
             self.pattern(other, mutable, &mut again, Some(&first_made));
             for &(name, _) in &made {
-                if find(&again, name).is_none() {
-                    let kind = ResolveErrorKind::OrPatternMismatch { name: self.text(name) };
+                if exact(&again, name).is_none() {
+                    let kind = ResolveErrorKind::OrPatternMismatch { name: self.text(name.name) };
                     self.error(self.ast[other].span, kind);
                 }
             }
@@ -670,10 +702,11 @@ impl<'a> Resolver<'a> {
         pat: PatId,
         name: Ident,
         mutable: bool,
-        bound: &mut Vec<(Symbol, LocalId)>,
-        shared: Option<&HashMap<Symbol, LocalId>>,
+        bound: &mut Vec<(Marked, LocalId)>,
+        shared: Option<&HashMap<Marked, LocalId>>,
     ) {
-        if find(bound, name.name).is_some() {
+        let own = self.marked(name);
+        if exact(bound, own).is_some() {
             let kind = ResolveErrorKind::DuplicateBinding { name: self.text(name.name) };
             self.error(name.span, kind);
             return;
@@ -689,7 +722,7 @@ impl<'a> Resolver<'a> {
                 });
                 LocalId::new(self.out.locals.len() - 1)
             }
-            Some(shared) => match shared.get(&name.name) {
+            Some(shared) => match shared.get(&own) {
                 Some(&local) => {
                     self.out.locals[local.index()].mutable |= mutable;
                     local
@@ -702,7 +735,7 @@ impl<'a> Resolver<'a> {
             },
         };
         self.out.pats.insert(pat, PatRes::Binding(local));
-        bound.push((name.name, local));
+        bound.push((own, local));
     }
 
     // ---------------------------------------------------------------------
@@ -714,10 +747,13 @@ impl<'a> Resolver<'a> {
         let ast = self.ast;
         let res = stack::deep(|| match ast[expr].kind {
             ExprKind::Name(name) => match PathRoot::from_text(self.db.text(name.name)) {
-                Some(PathRoot::Package) => Some(Res::Def(self.items.root)),
-                Some(PathRoot::Super) => self.parent_of(self.data.module, name),
+                Some(PathRoot::Package) => {
+                    let from = self.db.def(self.viewer(name.span)).package;
+                    Some(Res::Def(self.db.items_root(from).unwrap_or(self.items.root)))
+                }
+                Some(PathRoot::Super) => self.parent_of(self.viewer(name.span), name),
                 None => {
-                    let res = self.lookup(name.name);
+                    let res = self.lookup(self.marked(name));
                     if res.is_none() && !self.in_asm {
                         let kind = ResolveErrorKind::UnresolvedName { name: self.text(name.name) };
                         self.error(name.span, kind);
@@ -745,6 +781,13 @@ impl<'a> Resolver<'a> {
                 None
             }
         })?;
+        if let Res::Def(def) = res
+            && self.db.is_generated(def)
+        {
+            let name = self.db.def(def).name.map_or(String::new(), |name| self.text(name.name));
+            self.error(ast[expr].span, ResolveErrorKind::Generated { name });
+            return None;
+        }
         self.out.names.insert(expr, res);
         Some(res)
     }
@@ -779,7 +822,9 @@ impl<'a> Resolver<'a> {
 
     fn module_member(&mut self, module: DefId, name: Ident) -> Option<Res> {
         let kind = match self.db.module_scope(module).names.get(&name.name) {
-            Some(binding) if self.db.visible(binding.vis, self.data.module) => return Some(Res::Def(binding.def)),
+            Some(binding) if self.is_visible(binding.vis, name.span) => {
+                return Some(Res::Def(binding.def));
+            }
             Some(_) => ResolveErrorKind::Private { name: self.text(name.name) },
             None => ResolveErrorKind::NotInModule {
                 name: self.text(name.name),
@@ -807,6 +852,16 @@ impl<'a> Resolver<'a> {
         stack::deep(|| self.expr_kind(expr));
     }
 
+    /// Reports a call of the macro `name` in code that is checked as if there was none.
+    fn not_run(&mut self, name: Ident) {
+        let text = self.text(name.name);
+        let kind = match self.db.is_version(self.data.package) {
+            true => ResolveErrorKind::NotRun { name: text },
+            false => ResolveErrorKind::UnresolvedMacro { name: text },
+        };
+        self.error(name.span, kind);
+    }
+
     fn expr_kind(&mut self, expr: ExprId) {
         let ast = self.ast;
         match ast[expr].kind {
@@ -831,12 +886,14 @@ impl<'a> Resolver<'a> {
                     Some(&def) => {
                         self.out.names.insert(expr, Res::Def(def));
                     }
-                    None => {
-                        let kind = ResolveErrorKind::UnresolvedBuiltin { name: self.text(name.name) };
-                        self.error(name.span, kind);
-                    }
+                    None => self.not_run(name),
                 }
                 self.exprs(ast.list(args));
+            }
+            ExprKind::Macro { path, .. } => {
+                if let Some(&name) = ast.list(path).last() {
+                    self.not_run(name);
+                }
             }
             ExprKind::Field { base, .. }
             | ExprKind::OptField { base, .. }
@@ -869,7 +926,7 @@ impl<'a> Resolver<'a> {
             ExprKind::Call { callee, inferred, args } => {
                 if let ExprKind::Field { name: FieldName::Named(name), .. }
                 | ExprKind::OptField { name: FieldName::Named(name), .. } = ast[callee].kind
-                    && let Some(def) = self.lookup_def(name.name, DefKind::Fn)
+                    && let Some(def) = self.lookup_def(self.marked(name), DefKind::Fn)
                 {
                     self.out.method_fns.insert(callee, def);
                 }
@@ -1005,7 +1062,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn loop_body(&mut self, expr: ExprId, label: Option<Ident>, body: &Block) {
-        let label = label.map(|label| label.name);
+        let label = label.map(|label| self.marked(label));
         self.inside(Exit::Loop { label, expr }, |this| this.block(body));
     }
 
@@ -1018,7 +1075,8 @@ impl<'a> Resolver<'a> {
             match *exit {
                 Exit::Barrier { what } => left = left.or(Some(what)),
                 Exit::Loop { label: own, expr } => {
-                    if label.is_none_or(|label| own == Some(label.name)) {
+                    let is_it = |label: Ident| own == Some(self.marked(label));
+                    if label.is_none_or(is_it) {
                         target = Some(expr);
                         break;
                     }
@@ -1042,9 +1100,9 @@ impl<'a> Resolver<'a> {
     /// `fn(x: A): R`, whose parameter names only origins in it see.
     fn fn_type(&mut self, expr: ExprId, params: List<FnTypeParam>, ret: Option<ExprId>) {
         let params = self.ast.list(params);
-        let mut names: Vec<Option<Symbol>> = Vec::new();
+        let mut names: Vec<Option<Marked>> = Vec::new();
         for param in params {
-            let name = param.name.map(|name| name.name);
+            let name = param.name.map(|name| self.marked(name));
             if let Some(ident) = param.name
                 && names.contains(&name)
             {
@@ -1062,14 +1120,7 @@ impl<'a> Resolver<'a> {
 }
 
 /// The latest binding of `name`, which shadows any before it.
-fn find(bound: &[(Symbol, LocalId)], name: Symbol) -> Option<LocalId> {
-    bound
-        .iter()
-        .rev()
-        .find(|(bound, _)| *bound == name)
-        .map(|&(_, local)| local)
-}
-
-fn position<T: PartialEq>(names: &[T], name: T) -> Option<u32> {
-    names.iter().position(|other| *other == name).map(|index| index as u32)
+/// The one of `bound` that is declared as `name`, by the same code.
+fn exact(bound: &[(Marked, LocalId)], name: Marked) -> Option<LocalId> {
+    bound.iter().find(|(own, _)| *own == name).map(|&(_, local)| local)
 }

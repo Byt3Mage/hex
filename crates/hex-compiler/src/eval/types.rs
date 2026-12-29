@@ -1,5 +1,5 @@
-//! The types that code makes while it runs at compile time: those of `@int`, `@struct`,
-//! `@union`, and `@tuple` (spec 7.8.14), and of `?t` and the like, where `t` is a type that
+//! The types that code makes while it runs at compile time: those of `int_of`, `struct_of`,
+//! `union_of`, and `tuple_of` (spec 7.8.14), and of `?t` and the like, where `t` is a type that
 //! the code computed (spec 7.5.9).
 //!
 //! Any code may have made what these are given, so what no type has is an error that names

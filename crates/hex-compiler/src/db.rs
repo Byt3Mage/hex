@@ -40,6 +40,7 @@ use crate::{
     diagnostics::{Diagnostic, DiagnosticKind, Reported, Severity},
     eval::{DataId, Eval},
     hooks, last,
+    macros::Macros,
     made::AllMade,
     mir::{self, Lowered, borrows::Needs, instance::Instances, reach::Reached},
     resolve::{self, Binding, Def, DefId, DefKind, PackageId, PackageItems, Resolution, Scope, ScopeId, Vis},
@@ -68,6 +69,9 @@ pub struct Package {
     /// The packages it lists. `core` is not listed, and every other package has
     /// it (spec 4.1.8).
     pub deps: Vec<PackageId>,
+    /// The package that it is as written, before its macros ran, when it is such a version of
+    /// one (`macros::expand`).
+    of: Option<PackageId>,
 }
 
 /// Why a package could not be added.
@@ -164,6 +168,7 @@ pub struct Db {
     pub(crate) sized: HashSet<TyId>,
     /// What `is_comptime_only` said, by the number of the type.
     pub(crate) comptime_only: Vec<Option<bool>>,
+    pub(crate) macros: Macros,
     /// Errors found while something else was asked, each in its own file.
     late: Vec<Diagnostic>,
 }
@@ -332,11 +337,12 @@ impl Db {
             trait_holds: HashMap::default(),
             sized: HashSet::default(),
             comptime_only: Vec::new(),
+            macros: Macros::default(),
             late: Vec::new(),
         };
         let root = db.give_files("core", core);
         let name = db.interner.intern("core");
-        db.packages.push(Package { name, root, deps: Vec::new() });
+        db.packages.push(Package { name, root, deps: Vec::new(), of: None });
         db
     }
 
@@ -349,9 +355,51 @@ impl Db {
         if self.packages.iter().any(|package| package.name == symbol) {
             return Err(PackageError::Duplicate(name.to_string()));
         }
-        self.packages
-            .push(Package { name: symbol, root: root.into(), deps: Vec::new() });
+        self.packages.push(Package {
+            name: symbol,
+            root: root.into(),
+            deps: Vec::new(),
+            of: None,
+        });
         Ok(PackageId::new(self.packages.len() - 1))
+    }
+
+    /// Adds a version of `package`, to run its macros in.
+    pub(crate) fn add_version(&mut self, package: PackageId) -> PackageId {
+        let Package { name, root, deps, .. } = &self.packages[package.index()];
+        let version = Package {
+            name: *name,
+            root: root.clone(),
+            deps: deps.clone(),
+            of: Some(package),
+        };
+        self.packages.push(version);
+        PackageId::new(self.packages.len() - 1)
+    }
+
+    /// The package that `package` is, or is a version of.
+    pub(crate) fn written_package(&self, package: PackageId) -> PackageId {
+        self.packages[package.index()].of.unwrap_or(package)
+    }
+
+    /// The packages that there are for code that is checked now.
+    fn present(&self) -> Vec<PackageId> {
+        let all = (0..self.packages.len()).map(PackageId::new);
+        match self.macros.version() {
+            Some(version) => all
+                .filter(|&package| self.depends_on(version, package) || (package == Self::CORE))
+                .collect(),
+            None => all
+                .filter(|&package| self.packages[package.index()].of.is_none())
+                .collect(),
+        }
+    }
+
+    /// Forgets which impls there are, and what followed from that.
+    pub(crate) fn forget_impls(&mut self) {
+        self.impls = None;
+        self.solver = Solver::default();
+        self.trait_holds.clear();
     }
 
     /// Adds a package whose files are given as path and text, `name.hxl` among
@@ -386,8 +434,8 @@ impl Db {
 
     /// A package that depends on `package` itself, if any does.
     pub fn user_of(&self, package: PackageId) -> Option<PackageId> {
-        (0..self.packages.len())
-            .map(PackageId::new)
+        self.present()
+            .into_iter()
             .find(|&user| self.visible_packages(user).contains(&package))
     }
 
@@ -453,6 +501,21 @@ impl Db {
         parsed
     }
 
+    /// The tree of `file`, when it is known.
+    pub(crate) fn ast_done(&self, file: FileId) -> Option<&Rc<ParsedFile>> {
+        self.asts.get(&file)
+    }
+
+    /// Whether anything asked for the names in `def`.
+    pub(crate) fn is_resolved(&self, def: DefId) -> bool {
+        self.resolutions.get(&def).is_some()
+    }
+
+    /// Makes `parsed` the tree of its file, which the compiler made.
+    pub(crate) fn set_ast(&mut self, file: FileId, parsed: ParsedFile) {
+        self.asts.insert(file, Rc::new(parsed));
+    }
+
     fn parse_file(&mut self, file: FileId) -> ParsedFile {
         let text = &self.sources.get(file).text;
         let at = |span: Span, kind| Diagnostic { file, span, kind };
@@ -488,12 +551,24 @@ impl Db {
         for dependency in self.visible_packages(package) {
             self.package_items(dependency);
         }
+        if (package != Self::CORE) && (self.macros.version() != Some(package)) {
+            self.expand(package);
+        }
         let items = Rc::new(resolve::package_items(self, package));
         self.items.insert(package, items.clone());
         if package == Self::CORE {
             self.fill_prelude(items.root);
         }
         items
+    }
+
+    /// The definitions of `package`, when they are known.
+    pub(crate) fn items_done(&self, package: PackageId) -> Option<&Rc<PackageItems>> {
+        self.items.get(&package)
+    }
+
+    pub(crate) fn items_root(&self, package: PackageId) -> Option<DefId> {
+        self.items_done(package).map(|items| items.root)
     }
 
     /// The prelude: every `pub` name at the root of `core` that is not a
@@ -613,17 +688,20 @@ impl Db {
         if self.impls_running {
             return Rc::default();
         }
+        // The macros of a package run as it is set up, which needs a table of its own.
+        let present = self.present();
+        for &package in &present {
+            self.package_items(package);
+        }
         self.impls_running = true;
         let mut all = Vec::new();
-        for index in 0..self.packages.len() {
-            let items = self.package_items(PackageId::new(index));
-            all.extend(
-                items
-                    .defs
-                    .iter()
-                    .copied()
-                    .filter(|&def| self.def(def).kind == DefKind::Impl),
-            );
+        for package in present {
+            let items = self.package_items(package);
+            for &def in &items.defs {
+                if (self.def(def).kind == DefKind::Impl) && !self.is_generated(def) {
+                    all.push(def);
+                }
+            }
         }
         all.sort();
         let table = Rc::new(impls::table(self, &all));
@@ -730,6 +808,11 @@ impl Db {
         self.late.len()
     }
 
+    /// Takes back those that were kept after the first `count`.
+    pub(crate) fn take_late(&mut self, count: usize) -> Vec<Diagnostic> {
+        self.late.split_off(count.min(self.late.len()))
+    }
+
     /// Whether an error was kept after the first `count`.
     pub(crate) fn late_error_since(&self, count: usize) -> bool {
         Reported::earlier(&self.late[count..]).is_some()
@@ -803,11 +886,23 @@ impl Db {
             });
             all.push(Diagnostic::mir(file, span, crate::mir::MirErrorKind::NoCode { what }));
         }
+        // What is in the code of a macro is shown where that is called.
+        let mut shown = Vec::with_capacity(all.len());
+        for mut error in all {
+            let note = self.show_written(&mut error);
+            shown.push(error);
+            shown.extend(note);
+        }
+        let mut all = shown;
         // Two parts of a declaration may both lower one type in it.
         let mut seen: HashSet<(FileId, Span, String)> = HashSet::default();
-        // A loop may show the same note each time around.
+        // The notes of one go with it. A loop may show the same note each time around.
+        let mut is_new = true;
         all.retain(|error| {
-            (error.severity() == Severity::Note) || seen.insert((error.file, error.span, error.kind.to_string()))
+            if error.severity() != Severity::Note {
+                is_new = seen.insert((error.file, error.span, error.kind.to_string()));
+            }
+            is_new
         });
         // One that was found where no place was known may have been found again where one is.
         let nowhere = self.place_of(None);
@@ -832,6 +927,11 @@ impl Db {
         for &file in &items.files {
             all.extend_from_slice(&self.file_ast(file).diagnostics);
         }
+        if self.macros.is_broken(package) {
+            // Much else would be wrong only because of what is missing.
+            return;
+        }
+        all.extend(self.check_missed(package));
         all.extend_from_slice(&items.diagnostics);
         for &def in &items.defs {
             all.extend_from_slice(&self.resolution(def).diagnostics);

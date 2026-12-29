@@ -186,7 +186,7 @@ fn calls() {
         fn count(): i32 { mut n := 0; mut add := |k| n += k; add(3); add(4); n }
         fn once(): usize { mut s := List::new(); s.push(1); f := || s; g := f(); g.count() }
         fn adder(n: i32): some(fn(i32): i32) { move |x| x + n }
-        fn boxed(n: i32): *own any(fn(i32): i32) { @alloc(move |x| x * n) }
+        fn boxed(n: i32): *own any(fn(i32): i32) { alloc(move |x| x * n) }
         fn double(x: i32): i32 { x * 2 }
         const CLOSURES: [i32; 6] = [
             apply(|x| x + 1, 5), count(), once() as i32, adder(10)(5), boxed(3)(4), apply(double, 3),
@@ -233,9 +233,9 @@ fn heap_and_drops() {
                 a := Log { items: p, id: 1 };
                 b := Log { items: p, id: 2 };
                 c := .{ Log { items: p, id: 3 }, Log { items: p, id: 4 } };
-                boxed := @alloc(Log { items: p, id: 5 });
+                boxed := alloc(Log { items: p, id: 5 });
                 array := [Log { items: p, id: 6 }, Log { items: p, id: 7 }];
-                object: *own any(Debugged) = @alloc(Log { items: p, id: 8 });
+                object: *own any(Debugged) = alloc(Log { items: p, id: 8 });
                 held := Some { log: Log { items: p, id: 9 } };
                 empty: Some = .none;
                 discard(b);
@@ -257,7 +257,7 @@ fn heap_and_drops() {
         }
         fn tree(n: i32): Tree {
             if n == 0 { return .{ leaf: 0 }; }
-            .{ node: .{ @alloc(tree(n - 1)), @alloc(tree(0)) } }
+            .{ node: .{ alloc(tree(n - 1)), alloc(tree(0)) } }
         }
         const DEPTH: i32 = depth(&tree(20));
 
@@ -419,6 +419,10 @@ fn traps() {
                 "const A: i32 = @panic(\"no way\");",
                 "panic: no way (@panic(\"no way\"))",
             ),
+            (
+                "const A: i32 = { x := 3; @panic(\"no {x}\") };",
+                "panic: no 3, while computing `app::A` (@panic(\"no {x}\"))",
+            ),
             // What fails in `core` is told where the program calls it.
             (
                 "const A: i32 = empty()[at(1)]; fn empty(): List(i32) { List::new() }",
@@ -560,20 +564,20 @@ fn undefined_behaviour() {
                 "undefined behaviour: a pointer that points at nothing is used (*ptr::dangling<i32>())",
             ),
             (
-                "const A: bool = unsafe { @bitcast(bool, 2 as u8) };",
-                "undefined behaviour: 2 is no value of `bool` (@bitcast(bool, 2 as u8))",
+                "const A: bool = unsafe { bitcast(bool, 2 as u8) };",
+                "undefined behaviour: 2 is no value of `bool` (bitcast(bool, 2 as u8))",
             ),
             (
-                "const A: char = unsafe { @bitcast(char, 0xD800 as u32) };",
-                "undefined behaviour: 55296 is no value of `char` (@bitcast(char, 0xD800 as u32))",
+                "const A: char = unsafe { bitcast(char, 0xD800 as u32) };",
+                "undefined behaviour: 55296 is no value of `char` (bitcast(char, 0xD800 as u32))",
             ),
             (
-                "const A: Ordering = unsafe { @bitcast(Ordering, 9 as u32) };",
+                "const A: Ordering = unsafe { bitcast(Ordering, 9 as u32) };",
                 "undefined behaviour: the tag 9 is no value of `Ordering` (A)",
             ),
             (
-                "const A: usize = unsafe { @bitcast(usize, &1) };",
-                "undefined behaviour: bytes of a pointer are read as a number (@bitcast(usize, &1))",
+                "const A: usize = unsafe { bitcast(usize, &1) };",
+                "undefined behaviour: bytes of a pointer are read as a number (bitcast(usize, &1))",
             ),
             (
                 "static S: i32 = 1; const A: void = unsafe { *(&S as *i32 as *mut i32) = 2; };",
@@ -592,7 +596,7 @@ fn declared_functions() {
         fn half(x: i32): i32 { x / 2 }
         fn id<T>(x: T): T { x }
         fn apply<F: type(fn(i32): i32)>(f: F, x: i32): i32 { f(x) }
-        fn size<F>(f: F): usize { @sizeof(F) }
+        fn size<F>(f: F): usize { sizeof(F) }
         const SIZE: usize = size(double);
         const R: i32 = apply(double, 4);
         const R2: i32 = apply(id, 5);
@@ -616,7 +620,7 @@ fn declared_functions() {
         extern \"C\" fn c_add(x: i32): i32 { x + 1 }
         const C1: i32 = apply(c_add, 1);
         struct Runner(F: type(fn(i32): i32)) { f: F }
-        const RUN: usize = @sizeof(Runner(fn(i32): i32));
+        const RUN: usize = sizeof(Runner(fn(i32): i32));
         fn runner(): usize { r := Runner { f: double }; size(r) }
         const RUN0: usize = runner();
         ",
@@ -644,13 +648,13 @@ fn notes() {
         "
         const A: i32 = f(3);
         fn f(n: i32): i32 {
-            for i in 0..n { @note(@fmt(\"at {i}\")); }
+            for i in 0..n { note(@fmt(\"at {i}\")); }
             n
         }
         ",
     );
     let app = p.app;
-    let shown = [0, 1, 2].map(|i| format!("at {i} (@note(@fmt(\"at {{i}}\")))"));
+    let shown = [0, 1, 2].map(|i| format!("at {i} (note(@fmt(\"at {{i}}\")))"));
     assert_eq!(p.errors(app), shown);
 }
 
@@ -703,7 +707,7 @@ fn branches_that_arguments_decide() {
 
         struct Pair(T: type) { a: T, b: T }
         impl<T: type(Reflect, Copy)> Pair(T) {
-            const WIDE: bool = comptime if @sizeof(T) > 4 { true } else { false };
+            const WIDE: bool = comptime if sizeof(T) > 4 { true } else { false };
             fn one(p: &Self): T { comptime if Self::WIDE { p.a } else { p.b } }
             fn each<F: type(fn(T): i32)>(p: &Self, f: F): i32 {
                 g := |x: T|: i32 { comptime if T == i32 { f(x) + 1000 } else { f(x) } };
@@ -758,9 +762,9 @@ fn branches_that_arguments_decide() {
         fn len<T: type(Reflect)>(x: &T): usize { comptime if T == str { x.len() } else { 0 } }
         const LENGTHS: [usize; 2] = [len(\"hello\"), len(&1)];
         fn has<T: type(Reflect)>(x: T): [bool; 3] { comptime [T is type(Copy), T is type(Add(T, Output = T)), T is type(Add(T, Output = bool))] }
-        const IS: [[bool; 3]; 2] = [has(1), has(@alloc(1))];
-        fn end<T: type(Reflect)>(x: T): i32 { comptime if T == *own i32 { y := x; *y } else { z := @alloc(x); 0 } }
-        const ENDED: [i32; 2] = [end(@alloc(3)), end(2)];
+        const IS: [[bool; 3]; 2] = [has(1), has(alloc(1))];
+        fn end<T: type(Reflect)>(x: T): i32 { comptime if T == *own i32 { y := x; *y } else { z := alloc(x); 0 } }
+        const ENDED: [i32; 2] = [end(alloc(3)), end(2)];
         ",
         &[
             ("KINDS", "[1, 2, 3]"),
@@ -788,7 +792,7 @@ fn types_that_the_target_decides() {
     let text = "
         use core::c;
         const Word: type = comptime if 1 == 2 { u16 } else if 2 == 2 { u32 } else { u64 };
-        const SIZES: [usize; 3] = [@sizeof(Word), @sizeof(c::long), @sizeof(c::ulong)];
+        const SIZES: [usize; 3] = [sizeof(Word), sizeof(c::long), sizeof(c::ulong)];
         const LEAST: c::char = c::char::MIN;
     ";
     let cases = [

@@ -14,7 +14,7 @@ impl Write for Text {
 fn same<A: type(Format)>(value: A, wanted: &str) {
     mut text := Text { room: [0 ** 700], len: 0 };
     _ := core::write(&mut text, value);
-    if text.room[..text.len] != *wanted.as_bytes() { @panic(wanted); }
+    if text.room[..text.len] != *wanted.as_bytes() { @panic("{wanted}"); }
 }
 
 struct Meters { x: f64 }
@@ -63,8 +63,8 @@ fn descriptions() {
     same(@fmt("{quoted:?} {line:?} {quote:?} {double:?}"), "\"a\\\"b\\\\\\t\\u{7}'\\u{85}é\" '\\n' '\\'' '\"'");
     same(@fmt("{.{ 1, true }:?} {nothing:?} {0..4:?} {..=4:?} {..:?} {1.cmp(&2):?}"), ".{ 1, true } {} Range { start: 0, end: 4 } RangeToInclusive { end: 4 } RangeFull {} Ordering::less");
     p := @raw(a);
-    b := @alloc(5 as u8);
-    same(@fmt("{&&a[0]:?} {p:?} {b:?} [{o:>3?}] {@layout(u32):?} {Layout::new(0, 1):?}"), "1 <raw> 5 [  4] Layout { size: 4, align: 4 } Result { err: LayoutError::empty }");
+    b := alloc(5 as u8);
+    same(@fmt("{&&a[0]:?} {p:?} {b:?} [{o:>3?}] {layout(u32):?} {Layout::new(0, 1):?}"), "1 <raw> 5 [  4] Layout { size: 4, align: 4 } Result { err: LayoutError::empty }");
 }
 
 fn all(): i32 {

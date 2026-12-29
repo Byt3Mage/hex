@@ -1,13 +1,13 @@
 // Types and values in types that functions give.
 
-fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 
 // -------------------------------------------------------------------------
 // Values
 
 /// The bytes of `x`
-fn bytes<T: type(Bits, Copy)>(x: &T): [u8; @sizeof(T)] { @bitcast([u8; @sizeof(T)], *x) }
-fn through<U: type(Bits, Copy)>(x: &U): [u8; @sizeof(U)] { bytes(x) }
+fn bytes<T: type(Bits, Copy)>(x: &T): [u8; sizeof(T)] { bitcast([u8; sizeof(T)], *x) }
+fn through<U: type(Bits, Copy)>(x: &U): [u8; sizeof(U)] { bytes(x) }
 
 fn round_up(n: usize): usize {
     mut size: usize = 1;
@@ -40,7 +40,7 @@ fn values() {
     need(size(&hidden()).len() == 2, "the size of what is behind `some`");
 }
 
-fn size<T: type(Sized)>(x: &T): [u8; @sizeof(T)] { [0 ** @sizeof(T)] }
+fn size<T: type(Sized)>(x: &T): [u8; sizeof(T)] { [0 ** sizeof(T)] }
 fn hidden(): some(Copy) { 5u16 }
 
 // -------------------------------------------------------------------------
@@ -86,7 +86,7 @@ fn constants() {
 
 fn Pair(T: type(Sized)): type(Sized) { struct { a: T, b: T } }
 fn Uint(bits: u32): type(Sized, Copy) { if bits > 32 { u64 } else if bits > 16 { u32 } else { u16 } }
-fn Small(T: type(Sized)): type(Sized) { if @sizeof(T) > 16 { *own T } else { T } }
+fn Small(T: type(Sized)): type(Sized) { if sizeof(T) > 16 { *own T } else { T } }
 fn Holder<'a>(T: type(Sized)): type(Sized) { struct { r: &'a T } }
 
 struct Slot(T: type(Sized)) { kept: Small(T), at: Uint(40) }
@@ -101,9 +101,9 @@ fn types() {
     need(total(p) == 3, "a computed type");
     q := given_back<u8>(.{ a: 3, b: 4 });
     need((q.a + q.b) == 7, "through generic code");
-    s := Slot([u8; 20]) { kept: @alloc([1 ** 20]), at: 5000000000 };
+    s := Slot([u8; 20]) { kept: alloc([1 ** 20]), at: 5000000000 };
     t := Slot(u8) { kept: 1, at: 1 };
-    need((s.kept[19] == 1) and (t.kept == 1) and (@sizeof(Uint(20)) == 4), "decided by a size");
+    need((s.kept[19] == 1) and (t.kept == 1) and (sizeof(Uint(20)) == 4), "decided by a size");
     x := 5;
     need(*hold(&x).r == 5, "with an origin");
 }

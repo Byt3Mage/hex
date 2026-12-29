@@ -8,7 +8,7 @@ use std::{
 use crate::{
     Failure,
     args::{Command, parse},
-    build, discover, load, manifest, new, report,
+    build, discover, expand, load, manifest, new, report,
 };
 
 /// A directory of its own, which goes when the test ends
@@ -61,12 +61,16 @@ fn command_lines() {
         Ok(Command::Build { path: path("a.toml"), release: true })
     );
     assert_eq!(parsed("check"), Ok(Command::Check { path: None }));
+    let expand = |path, only: Option<&str>| Ok(Command::Expand { path, only: only.map(str::to_string) });
+    assert_eq!(parsed("expand"), expand(None, None));
+    assert_eq!(parsed("expand --only game::At a"), expand(path("a"), Some("game::At")));
     for (line, wrong) in [
         ("foo", "there is no command `foo`"),
         ("new", "`new` needs the path of the new package"),
         ("run a b", "`b` is one argument too many"),
         ("run --fast", "there is no `--fast`"),
         ("check --release", "`check` has no `--release`"),
+        ("check --only a", "`check` has no `--only`"),
         ("build -- a", "only `run` has arguments for the program"),
     ] {
         assert_eq!(parsed(line), Err(wrong.to_string()), "{line}");
@@ -186,6 +190,37 @@ fn errors_show_the_source() {
         root.display()
     );
     assert_eq!(shown, wanted);
+}
+
+#[test]
+fn a_package_is_expanded() {
+    let dir = Dir::new();
+    let root = dir.write(
+        "game.hxl",
+        "fn twice(x: Tokens): Tokens { quote { $x * 2 } }\npub fn main(): i32 { art::size() }\n",
+    );
+    dir.write(
+        "art.hxl",
+        "pub fn size(): i32 { @super::twice(1 + 2) }\npub fn none() {}\n",
+    );
+    dir.write(
+        "game/art.hxl",
+        "pub fn size(): i32 { @super::twice(1 + 2) }\npub fn none() {}\n",
+    );
+    dir.write("game.toml", "");
+    let mut loaded = load::program(&root).expect("it can be read");
+    let size = "pub fn size(): i32 { (1 + 2) * 2 }\n";
+    let whole = expand(&mut loaded, None).expect("it has no errors");
+    // The path of the file is above it, and those without a call are left out.
+    let (path, text) = whole.split_once('\n').expect("it has lines");
+    assert!(path.starts_with("// ") && path.ends_with("art.hxl"), "{path}");
+    assert_eq!(text, format!("{size}pub fn none() {{}}\n"));
+    assert_eq!(
+        expand(&mut loaded, Some("art::size".to_string())).ok().as_deref(),
+        Some(size)
+    );
+    let missing = expand(&mut loaded, Some("art::other".to_string()));
+    assert!(matches!(missing, Err(Failure::NoDeclaration(name)) if name == "art::other"));
 }
 
 #[test]

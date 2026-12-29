@@ -1,6 +1,6 @@
 // Parameters that are known at compile time, of types that are more than a number.
 
-fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 
 struct Pair { a: i32, b: i32 }
 
@@ -72,7 +72,7 @@ struct Of(T: type) { a: T, b: T }
 
 fn parts<T: type(Reflect)>(x: &T): usize { count(@typeinfo(T)) }
 fn size(comptime N: usize): usize { N }
-fn size_of<T: type(Reflect, Sized)>(x: &T): usize { size(@sizeof(T)) }
+fn size_of<T: type(Reflect, Sized)>(x: &T): usize { size(sizeof(T)) }
 fn passed_on(comptime info: TypeInfo): usize { count(info) }
 fn has_parts<T: type(Reflect)>(x: &T): bool { not (count(@typeinfo(T)) == 0) }
 

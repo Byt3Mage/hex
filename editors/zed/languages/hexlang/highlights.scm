@@ -42,6 +42,7 @@
 (field name: (identifier) @function.method arguments: (_))
 (function name: (identifier) @function.definition)
 (builtin) @function.builtin
+(insert) @variable.special
 
 ; Items
 (struct name: (identifier) @type)
@@ -57,6 +58,9 @@
 ["fn" "struct" "union" "trait" "is" "impl" "mod" "const" "static"] @keyword
 ((identifier) @keyword . (union)
   (#eq? @keyword "raw"))
+
+((identifier) @keyword . (block)
+  (#eq? @keyword "quote"))
 
 ; Labels and origins
 (loop_label name: (identifier) @label)

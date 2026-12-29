@@ -52,6 +52,8 @@ pub enum Failure {
     /// Errors in the program, as they are shown
     #[error("{0}")]
     Program(String),
+    #[error("the package has no declaration `{0}`")]
+    NoDeclaration(String),
     #[error("there is no C compiler: install clang or gcc, or name one in the variable `CC`")]
     NoCompiler,
     /// An error of the back end, or in what the program says of C
@@ -81,12 +83,31 @@ fn main() -> ExitCode {
     }
 }
 
+/// The files of the package that call macros, after these ran, or only the declaration `only`.
+fn expand(loaded: &mut load::Loaded, only: Option<String>) -> Result<String, Failure> {
+    if let Some(name) = only {
+        let found = loaded.db.expanded_item(loaded.package, &name);
+        return found.map(|text| text + "\n").ok_or(Failure::NoDeclaration(name));
+    }
+    let files = loaded.db.expanded_files(loaded.package);
+    let shown = files
+        .iter()
+        .map(|(path, text)| format!("// {}\n{}\n", path.display(), text.trim_end()));
+    Ok(shown.collect::<Vec<_>>().join("\n"))
+}
+
 fn done(command: Command) -> Result<ExitCode, Failure> {
     match command {
         Command::Help => print!("{}", args::HELP),
         Command::New { path } => println!("made `{}`", new::package(&path)?.display()),
         Command::Check { path } => {
             let mut loaded = load::program(&discover::root(path.as_deref())?)?;
+            eprint!("{}", report::checked(&mut loaded)?);
+        }
+        Command::Expand { path, only } => {
+            let mut loaded = load::program(&discover::root(path.as_deref())?)?;
+            print!("{}", expand(&mut loaded, only)?);
+            // Errors are shown after it, since they may be in what was made.
             eprint!("{}", report::checked(&mut loaded)?);
         }
         Command::Build { path, release } => {

@@ -8,19 +8,26 @@
 // `#[intrinsic(name)]` has no body, since the compiler supplies what it does,
 // and one marked `#[builtin]` is called as `@name(...)`.
 
-pub use package::{atomic, c, cell, fields, fmt, marker, mem, num, ptr, reflect, slice, target, trap};
+pub use package::{atomic, c, cell, format, macros, marker, mem, num, ptr, reflect, slice, target, trap};
 
-pub use package::alloc::{AllocError, Allocator, Global, Layout, LayoutError};
+pub use package::allocator::{AllocError, Allocator, Global, Layout, LayoutError};
 pub use package::cmp::{Eq, Ord, Ordering};
-pub use package::fmt::{Align, Debug, Format, FormatKind, FormatSpec, Formatter, Write, WriteError, write};
-pub use package::hash::{Hash, Hasher};
+pub use package::derives::{clone, copy, debug, default, derive, eq, hash, ord};
+pub use package::format::{
+    Align, Debug, Format, FormatKind, FormatSpec, Formatter, Write, WriteError, fmt, write,
+};
+pub use package::hasher::{Hash, Hasher};
 pub use package::iter::{
     ArrayIter, Chained, Collect, Enumerated, FilterMapped, Filtered, Iterator, Mapped, Range, RangeFrom, RangeFull,
     RangeInclusive, RangeTo, RangeToInclusive, Skipped, SkippedWhile, SliceIter, SliceIterMut, Taken, TakenWhile,
     Zipped,
 };
+pub use package::macros::{Item, Name, Source, Text, Tokens};
 pub use package::marker::{Bits, Clone, Copy, Default, Drop, Reflect, Send, Sized, Sync};
-pub use package::mem::{TypeId, discard};
+pub use package::mem::{
+    TypeId, alignof, alloc, assume, bitcast, discard, expect, int_of, layout, leak, note, prefetch, ptr_from_addr,
+    replace, same, sizeof, struct_of, swap, take, tuple_of, typeid, typename, union_of, unreachable,
+};
 pub use package::num::{Float, Int, Lane};
 pub use package::ops::{
     Add, BitAnd, BitNot, BitOr, BitXor, Call, CallMut, CallOnce, Deref, DerefMut, Div, Index, IndexMut, Mul, Neg, Rem,
@@ -32,3 +39,4 @@ pub use package::reflect::{
     RefInfo, StructInfo, StructKind, TraitInfo, TypeArg, TypeInfo, UnionInfo, UnionKind,
 };
 pub use package::text::Chars;
+pub use package::trap::panic;

@@ -1,6 +1,6 @@
 // Patterns with a `|`, in each place where one can be.
 
-fn need(ok: bool, s: &str) { if not ok { @panic(s); } }
+fn need(ok: bool, s: &str) { if not ok { @panic("{s}"); } }
 union U { a: i32, b: i32 }
 impl Copy for U {}
 union V { a: i32, b: i32, c }

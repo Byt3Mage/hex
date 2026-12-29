@@ -4,7 +4,7 @@
 //! modules, traits, and impls hold their `ItemId`s in source order.
 
 use super::{
-    ItemContext, ParseErrorKind, Parser, Restrictions,
+    Holds, ItemContext, ParseErrorKind, Parser, Restrictions,
     dispatch::{self, Table},
     patterns::starts_pattern,
     primary::is_literal,
@@ -31,25 +31,29 @@ impl Parser<'_> {
     /// attributes before them.
     pub(super) fn items(&mut self, inside_braces: bool) -> List<ItemId> {
         let at = self.ast.begin::<ItemId>();
-        loop {
-            match self.peek() {
-                tt![eof] => break,
-                tt!['}'] if inside_braces => break,
-                tt![;] => {
-                    self.advance();
-                }
-                _ => {
-                    let before = self.pos;
-                    if let Some(item) = self.item(ItemContext::Module) {
-                        self.ast.push(item);
-                    }
-                    if self.pos == before {
-                        self.advance();
-                    }
-                }
+        self.item_list(ItemContext::Module, inside_braces);
+        self.ast.finish(at)
+    }
+
+    /// The items up to the end, or to a `}` when `inside_braces`, each pushed onto the `Item`
+    /// list being built.
+    fn item_list(&mut self, ctx: ItemContext, inside_braces: bool) {
+        while !self.at(tt![eof]) && !(inside_braces && self.at(tt!['}'])) {
+            if let Some(end) = self.group(Holds::List) {
+                self.in_group(end, |p| p.item_list(ctx, false));
+                continue;
+            }
+            if self.advance_if(tt![;]) {
+                continue;
+            }
+            let before = self.pos;
+            if let Some(item) = self.item(ctx) {
+                self.ast.push(item);
+            }
+            if self.pos == before {
+                self.advance();
             }
         }
-        self.ast.finish(at)
     }
 
     /// ```text
@@ -82,7 +86,9 @@ impl Parser<'_> {
     /// item, in any order. Doc comments between the groups belong to the
     /// item too, so they are pushed onto the item's `Span` list, which the
     /// caller has begun.
-    pub(super) fn attrs(&mut self) -> (List<Attr>, List<ExprId>) {
+    ///
+    /// Calls of macros may be among them, which are added to `calls`.
+    fn attrs(&mut self, calls: &mut Vec<ExprId>) -> (List<Attr>, List<ExprId>) {
         let at = self.ast.begin::<Attr>();
         let user_at = self.ast.begin::<ExprId>();
         loop {
@@ -95,6 +101,12 @@ impl Parser<'_> {
                 self.attr_group();
             } else if self.past_user_attrs(0).is_some() {
                 self.user_attr_group();
+            } else if self.at(tt![builtin]) {
+                calls.push(self.builtin(Restrictions::NONE));
+                // One by itself, which is above nothing
+                if self.at(tt![;]) {
+                    break;
+                }
             } else {
                 break;
             }
@@ -236,11 +248,13 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// item         = { DOC } { attrs | user_attrs } [ vis ] item_body | comptime_block .
+    /// item         = { DOC } { attrs | user_attrs | macro_call } [ vis ] item_body
+    ///              | comptime_block | macro_call ';' .
     /// item_body    = fn_decl | const_decl | struct_decl | union_decl
     ///              | trait_decl | impl_decl | use_decl | mod_decl | static_decl | foreign_type
     ///              | foreign_block .
-    /// member       = { DOC } { attrs | user_attrs } [ vis ] ( fn_decl | const_decl ) .
+    /// member       = { DOC } { attrs | user_attrs | macro_call } [ vis ] ( fn_decl | const_decl )
+    ///              | macro_call ';' .
     /// foreign_item = { DOC } { attrs | user_attrs } [ vis ] ( foreign_fn | 'static' IDENT ':' type ';' ) .
     /// ```
     /// The keyword picks the declaration from `ITEMS`, whose rows say in which
@@ -256,15 +270,53 @@ impl Parser<'_> {
                 user_attrs: List::default(),
                 vis: Visibility::Private,
                 kind: ItemKind::Comptime(ComptimeBlock { keyword, block }),
+                decl: start,
                 span: self.span_from(start),
             }));
         }
         let docs_at = self.ast.begin::<Span>();
         self.push_docs();
         let user_start = self.start();
-        let (attrs, user_attrs) = self.attrs();
+        let mut calls: Vec<ExprId> = Vec::new();
+        let (attrs, user_attrs) = self.attrs(&mut calls);
         let user_span = self.span_from(user_start);
         let docs = self.ast.finish(docs_at);
+        if let [call] = calls[..]
+            && self.at(tt![;])
+            && (self.ast[call].span.start == start)
+        {
+            self.advance();
+            let span = self.span_from(start);
+            self.stands(call, Stands::Alone { end: span.end });
+            return Some(self.ast.alloc_item(Item {
+                docs,
+                attrs,
+                user_attrs,
+                vis: Visibility::Private,
+                kind: ItemKind::Macro(call),
+                decl: start,
+                span,
+            }));
+        }
+        let item = self.declaration(ctx, start, user_span, (docs, attrs, user_attrs));
+        for call in calls {
+            match item {
+                Some(item) => self.stands(call, Stands::Above(item)),
+                None => self.ast.calls.retain(|own| own.call != call),
+            }
+        }
+        item
+    }
+
+    /// The declaration at the cursor, before which `docs` and the attributes stand, from
+    /// `start` on.
+    fn declaration(
+        &mut self,
+        ctx: ItemContext,
+        start: u32,
+        user_span: Span,
+        (docs, attrs, user_attrs): (List<Span>, List<Attr>, List<ExprId>),
+    ) -> Option<ItemId> {
         let vis = self.visibility();
         let decl_start = self.start();
         let rule = dispatch::rule(&ITEMS, self.peek()).filter(|rule| rule.stands_in(ctx));
@@ -310,7 +362,15 @@ impl Parser<'_> {
             }
             _ => user_attrs,
         };
-        Some(self.ast.alloc_item(Item { docs, attrs, user_attrs, vis, kind, span }))
+        Some(self.ast.alloc_item(Item {
+            docs,
+            attrs,
+            user_attrs,
+            vis,
+            kind,
+            decl: decl_start,
+            span,
+        }))
     }
 
     /// Whether a `comptime` block starts at the cursor.
@@ -377,10 +437,11 @@ impl Parser<'_> {
     /// Whether the statement at the cursor is an item rather than an
     /// expression or a declaration: attributes, `pub`, or a declaration
     /// keyword that `declares` one. User attributes count only before one of
-    /// these, since `[[a]]` is also an array.
+    /// these, since `[[a]]` is also an array, and so do calls of macros, since `@f(x)` is also
+    /// a value.
     pub(super) fn at_block_item(&self) -> bool {
         let mut n = 0;
-        while let Some(end) = self.past_user_attrs(n) {
+        while let Some(end) = self.past_user_attrs(n).or_else(|| self.past_call(n)) {
             n = end;
         }
         match self.nth(n) {
@@ -391,6 +452,22 @@ impl Parser<'_> {
                 None => false,
             },
         }
+    }
+
+    /// Where the `@` call `n` tokens after the cursor ends, if one is there: how far after the
+    /// cursor the token past it is.
+    fn past_call(&self, mut n: usize) -> Option<usize> {
+        if self.nth(n) != tt![builtin] {
+            return None;
+        }
+        n += 1;
+        while self.nth(n) == tt![::] {
+            n += 2;
+        }
+        if self.nth(n) == tt!['('] {
+            n = self.past_group(n)?;
+        }
+        if self.nth(n) == tt!['{'] { self.past_group(n) } else { Some(n) }
     }
 
     /// Whether `raw union` stands `n` tokens after the cursor. `raw` is a
@@ -537,12 +614,15 @@ impl Parser<'_> {
         self.expect(tt![')']);
         let ret = self.ret_type(Restrictions::NO_STRUCT);
         let preds = self.where_clause();
+        // What a function has in it is no part of a quote around it.
+        let around = self.in_quote.take();
         let body = if self.at(tt!['{']) {
             Some(self.block())
         } else {
             self.expect(tt![;]);
             None
         };
+        self.in_quote = around;
         FnDecl {
             quals,
             name,
@@ -898,18 +978,7 @@ impl Parser<'_> {
             return List::default();
         }
         let at = self.ast.begin::<ItemId>();
-        while !self.at(tt!['}']) && !self.at(tt![eof]) {
-            if self.advance_if(tt![;]) {
-                continue;
-            }
-            let before = self.pos;
-            if let Some(item) = self.item(ctx) {
-                self.ast.push(item);
-            }
-            if self.pos == before {
-                self.advance();
-            }
-        }
+        self.item_list(ctx, true);
         self.expect(tt!['}']);
         self.ast.finish(at)
     }

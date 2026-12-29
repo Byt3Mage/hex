@@ -2,7 +2,7 @@
 // structs and unions.
 
 /// `==` and `!=`
-pub trait Eq is type(Reflect) {
+pub trait Eq {
     fn eq(a: &Self, b: &Self): bool;
 }
 
@@ -28,8 +28,8 @@ impl Eq for str { fn eq(a: &Self, b: &Self): bool { *a.as_bytes() == *b.as_bytes
 impl<T: type(Eq)> Eq for &T { fn eq(a: &Self, b: &Self): bool { **a == **b } }
 impl<T: type(Eq)> Eq for &mut T { fn eq(a: &Self, b: &Self): bool { **a == **b } }
 impl<T: type(Eq)> Eq for *own T { fn eq(a: &Self, b: &Self): bool { **a == **b } }
-impl<T: type(Reflect)> Eq for *T { fn eq(a: &Self, b: &Self): bool { *a == *b } }
-impl<T: type(Reflect)> Eq for *mut T { fn eq(a: &Self, b: &Self): bool { *a == *b } }
+impl<T> Eq for *T { fn eq(a: &Self, b: &Self): bool { *a == *b } }
+impl<T> Eq for *mut T { fn eq(a: &Self, b: &Self): bool { *a == *b } }
 impl<T: type(Eq)> Eq for [T] { fn eq(a: &Self, b: &Self): bool { *a == *b } }
 impl<T: type(Eq), N: usize> Eq for [T; N] { fn eq(a: &Self, b: &Self): bool { *a == *b } }
 

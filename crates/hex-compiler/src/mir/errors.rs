@@ -91,12 +91,12 @@ pub enum Accessed {
 /// Where a value stays (spec 10.4.2, 10.5.6).
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum Stays {
-    #[error("what a reference points at; borrow it, or exchange it with `@take` or `@replace`")]
+    #[error("what a reference points at; borrow it, or exchange it with `take` or `replace`")]
     Reference,
     #[error("what a raw pointer points at; `ptr::read` copies its bytes out")]
     RawPointer,
     #[error(
-        "an array by an index; borrow it, exchange it with `@take` or `@replace`, or take the array apart by a pattern"
+        "an array by an index; borrow it, exchange it with `take` or `replace`, or take the array apart by a pattern"
     )]
     Index,
     #[error("a static")]

@@ -5,7 +5,7 @@
 //! is a table row rather than new parsing code.
 
 use super::{
-    ParseErrorKind, Parser, Restrictions,
+    Holds, ParseErrorKind, Parser, Restrictions,
     dispatch::{self, Table},
     ops::{self, Comparison},
 };
@@ -63,7 +63,9 @@ impl Parser<'_> {
     /// ```
     pub(super) fn range_expr(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
-        if let Some(range) = dispatch::rule(&ops::RANGE, self.peek()) {
+        if self.group(Holds::Expr).is_none()
+            && let Some(range) = dispatch::rule(&ops::RANGE, self.peek())
+        {
             return self.range(start, None, range, r);
         }
         let lhs = self.or_expr(r);
@@ -137,7 +139,7 @@ impl Parser<'_> {
     /// ```
     pub(super) fn not_expr(&mut self, r: Restrictions) -> ExprId {
         crate::stack::deep(|| {
-            if !self.at(tt![not]) {
+            if !self.at(tt![not]) || self.group(Holds::Expr).is_some() {
                 return self.cmp_expr(r);
             }
             let start = self.start();
@@ -254,6 +256,9 @@ impl Parser<'_> {
     /// The operators are the rows of `ops::PREFIX`, and `ref_expr` for `&`.
     pub(super) fn prefix_expr(&mut self, r: Restrictions) -> ExprId {
         crate::stack::deep(|| {
+            if self.group(Holds::Expr).is_some() {
+                return self.postfix_expr(r);
+            }
             let start = self.start();
             // `!x` is reported and read as `not x`, so the rest still checks.
             if self.at(tt![!]) {

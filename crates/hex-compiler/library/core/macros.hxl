@@ -1,0 +1,635 @@
+// Macros: functions that run while a program is compiled, and give code. One whose result is
+// `Tokens` is called as `@name(...)`, which puts what it gives where the call is, or as any
+// function is, which gives the code as a value.
+//
+// The type of each parameter says where its value comes from: `Tokens` is an argument as
+// code, `Text` a string literal, `Source` what is in braces after the call, and `Item` the
+// declaration below it. Any other is an argument that is computed.
+//
+// `core` itself has no calls of macros, since they are run with its help.
+
+/// Code: tokens, each of which knows where it is written, and whose names mean what they
+/// mean there.
+pub struct Tokens { list: u32 }
+
+/// A name, and where it was written, which says what it means.
+pub struct Name { pub text: &'static str, list: u32 }
+
+/// A string literal that a macro is given
+pub struct Text {
+    /// As it is written, without its quotes
+    pub raw: &'static str,
+    list: u32,
+}
+
+/// What is between the braces of a call, as in `@query { ... }`. Its brackets match.
+pub struct Source { pub tokens: Tokens }
+
+/// What a `Reader` finds: one token, or all that is in a pair of brackets
+pub struct Token {
+    pub kind: TokenKind,
+    /// As it is written. That of a group is its first bracket.
+    pub text: &'static str,
+    pub tokens: Tokens,
+}
+
+pub union TokenKind {
+    /// A name, as `Position`
+    name,
+    /// A word that Hexlang reserves, as `mut`
+    keyword,
+    /// A number, a string, or a character
+    literal,
+    /// Any other, as `->`, `'a`, or `@fmt`
+    symbol,
+    /// `(...)`, `[...]`, or `{...}`, with what is inside
+    group: Source,
+}
+
+/// Goes through tokens from the first. A copy of one goes on from the same place.
+pub struct Reader { list: u32, at: u32 }
+
+impl Copy for Tokens {}
+impl Copy for Name {}
+impl Copy for Text {}
+impl Copy for Source {}
+impl Copy for Token {}
+impl Copy for TokenKind {}
+impl Copy for Reader {}
+
+/// Ends the macro with an error at its call
+pub fn fail(message: &str): never { fail_at_call(message) }
+
+impl Tokens {
+    /// None
+    pub fn new(): Self { Tokens { list: 0 } }
+
+    /// Those of `a`, and then those of `b`
+    pub fn join(a: Self, b: Self): Self { Tokens { list: join_tokens(a.list, b.list) } }
+
+    pub fn is_empty(t: &Self): bool { not has_tokens(t.list) }
+
+    pub fn reader(t: Self): Reader { Reader { list: t.list, at: 0 } }
+}
+
+impl Name {
+    /// `text` as a name that is written where the macro is called. It is an error where that
+    /// is no name.
+    pub fn new(text: &str): Self { Name::of(text, false) }
+
+    /// A name that nothing else in the program has, which starts with `text`
+    pub fn fresh(text: &str): Self { Name::of(text, true) }
+
+    fn of(text: &str, is_fresh: bool): Self {
+        list := name_tokens(text, is_fresh);
+        Name { text: token_text(list, 0), list }
+    }
+}
+
+impl Text {
+    /// The expression that is written from the byte `from` to the byte `to`
+    pub fn code(t: &Self, from: usize, to: usize): Tokens {
+        Tokens { list: text_tokens(t.list, from as u32, to as u32, 0) }
+    }
+
+    /// What is written from the byte `from` to the byte `to`, as a string literal of its own
+    pub fn part(t: &Self, from: usize, to: usize): Tokens {
+        Tokens { list: text_tokens(t.list, from as u32, to as u32, 1) }
+    }
+
+    /// `code`, whose errors are shown at what is written from the byte `from` to the byte `to`
+    pub fn shown(t: &Self, code: Tokens, from: usize, to: usize): Tokens {
+        Tokens { list: shown_tokens(code.list, t.list, from as u32, to as u32) }
+    }
+
+    /// Ends the macro with an error at the byte `at`
+    pub fn fail(t: &Self, at: usize, message: &str): never { fail_in_text(t.list, at as u32, message) }
+}
+
+impl Source {
+    pub fn reader(s: Self): Reader { s.tokens.reader() }
+}
+
+// What `read_tokens` reads
+const EXPR: u32 = 0;
+const PATH: u32 = 1;
+const PATTERN: u32 = 2;
+const ITEM: u32 = 3;
+
+impl Reader {
+    /// The next token, which stays there
+    pub fn peek(r: &Self): ?Token {
+        mut ahead := *r;
+        ahead.next()
+    }
+
+    pub fn next(r: &mut Self): ?Token {
+        found := next_token(r.list, r.at);
+        kind := (found >> 60) as u32;
+        if kind == 0 { return .none; }
+        from := ((found >> 30) & 0x3fff_ffff) as u32;
+        to := (found & 0x3fff_ffff) as u32;
+        r.at = to;
+        what: TokenKind = match kind {
+            1 => .name,
+            2 => .keyword,
+            3 => .literal,
+            4 => .symbol,
+            _ => .{ group: Source { tokens: Tokens { list: tokens_part(r.list, from + 1, to - 1) } } },
+        };
+        Token { kind: what, text: token_text(r.list, from), tokens: Tokens { list: tokens_part(r.list, from, to) } }
+    }
+
+    /// Whether the next token is the word or the symbol `text`, which it then goes past
+    pub fn take(r: &mut Self, text: &str): bool {
+        mut ahead := *r;
+        found := ahead.next() catch { return false; };
+        is_group := match found.kind { .{ group: _ } => true, _ => false };
+        if is_group or (*found.text != *text) { return false; }
+        *r = ahead;
+        true
+    }
+
+    /// What is inside the group that `open` starts, when that is next
+    pub fn group(r: &mut Self, open: &str): ?Source {
+        mut ahead := *r;
+        found := ahead.next() catch { return .none; };
+        match found.kind {
+            .{ group: inside } if *found.text == *open => {
+                *r = ahead;
+                inside
+            }
+            _ => .none,
+        }
+    }
+
+    pub fn name(r: &mut Self): Name {
+        mut ahead := *r;
+        found := ahead.next() catch r.fail("expected a name");
+        if @tag(found.kind) != .name { r.fail("expected a name"); }
+        *r = ahead;
+        Name { text: found.text, list: found.tokens.list }
+    }
+
+    /// The longest expression from here. A type is one too.
+    pub fn expr(r: &mut Self): Tokens { Tokens { list: r.read(EXPR, "expected an expression") } }
+
+    /// The path that is next, as `Position` or `game::Position`
+    pub fn path(r: &mut Self): Tokens { Tokens { list: r.read(PATH, "expected a path") } }
+
+    pub fn pattern(r: &mut Self): Tokens { Tokens { list: r.read(PATTERN, "expected a pattern") } }
+
+    /// The declaration that is next, with what stands above it
+    pub fn item(r: &mut Self): Item { given_item(r.read(ITEM, "expected a declaration")) }
+
+    pub fn is_done(r: &Self): bool { next_token(r.list, r.at) == 0 }
+
+    /// Ends the macro with an error at the next token
+    pub fn fail(r: &Self, message: &str): never { fail_at(r.list, r.at, message) }
+
+    fn read(r: &mut Self, what: u32, wanted: &str): u32 {
+        if r.is_done() { r.fail(wanted); }
+        found := read_tokens(r.list, r.at, what);
+        r.at = (found & 0xffff_ffff) as u32;
+        (found >> 32) as u32
+    }
+}
+
+// -------------------------------------------------------------------------
+// Declarations
+
+/// A declaration, with all that is written of it
+pub struct Item {
+    /// The lines of its `///`
+    pub docs: &'static [&'static str],
+    /// Each that is in its `#[...]`, and in its `[[...]]`
+    pub attrs: &'static [Tokens],
+    pub user_attrs: &'static [Tokens],
+    /// The `@` calls above it, when it is read from a `Source`. A macro that stands above a
+    /// declaration is given none.
+    pub calls: &'static [Tokens],
+    /// `pub`, `pub(package)`, or nothing
+    pub vis: Tokens,
+    pub kind: ItemKind,
+}
+
+pub union ItemKind {
+    fn_item: FnItem,
+    struct_item: StructItem,
+    union_item: UnionItem,
+    trait_item: TraitItem,
+    impl_item: ImplItem,
+    const_item: ConstItem,
+    static_item: StaticItem,
+    /// A `mod`, a `use`, or something of an `extern`, whole
+    other: Tokens,
+}
+
+pub struct FnItem {
+    pub name: Name,
+    pub is_unsafe: bool,
+    /// The `"C"` of `extern "C"`
+    pub abi: ?Tokens,
+    pub generics: &'static [ParamItem],
+    pub params: &'static [ArgItem],
+    pub ret: ?Tokens,
+    /// What is after its `where`
+    pub preds: Tokens,
+    /// With its braces
+    pub body: ?Tokens,
+}
+
+/// A parameter in the `(...)` of a function
+pub struct ArgItem {
+    pub user_attrs: &'static [Tokens],
+    pub is_comptime: bool,
+    pub pattern: Tokens,
+    pub ty: Tokens,
+}
+
+/// A parameter in the `<...>` of a function or an impl, or in the `(...)` of a type
+pub struct ParamItem { pub name: Name, pub kind: ParamKind }
+
+pub union ParamKind {
+    /// `T: type(A, B)`, with the `A` and the `B`
+    of_type: &'static [Tokens],
+    /// `N: usize`, with the `usize`
+    of_value: Tokens,
+    /// `'a: 'b`, with the `'b` if it has one
+    of_origin: ?Tokens,
+}
+
+pub struct StructItem {
+    pub name: Name,
+    pub params: &'static [ParamItem],
+    pub preds: Tokens,
+    /// The `u32` of a packed `struct(u32)`
+    pub backing: ?Tokens,
+    pub fields: &'static [FieldItem],
+    /// The names of the fields are `0`, `1`, and so on.
+    pub is_tuple: bool,
+    /// What is after the `comptime` of each of its blocks
+    pub blocks: &'static [Tokens],
+}
+
+pub struct FieldItem {
+    pub docs: &'static [&'static str],
+    pub user_attrs: &'static [Tokens],
+    pub vis: Tokens,
+    pub name: Name,
+    pub ty: Tokens,
+}
+
+pub struct UnionItem {
+    pub name: Name,
+    pub params: &'static [ParamItem],
+    pub preds: Tokens,
+    pub is_raw: bool,
+    /// The `u8` of a `union(u8)`
+    pub tag: ?Tokens,
+    pub variants: &'static [VariantItem],
+    /// Its last entry is `_`.
+    pub is_open: bool,
+    pub blocks: &'static [Tokens],
+}
+
+pub struct VariantItem {
+    pub docs: &'static [&'static str],
+    pub user_attrs: &'static [Tokens],
+    pub name: Name,
+    pub payload: ?Tokens,
+    /// What is after its `=`
+    pub value: ?Tokens,
+}
+
+pub struct TraitItem {
+    pub name: Name,
+    pub is_unsafe: bool,
+    pub params: &'static [ParamItem],
+    /// What is after its `is`
+    pub supers: ?Tokens,
+    pub preds: Tokens,
+    pub items: &'static [Item],
+}
+
+pub struct ImplItem {
+    pub is_unsafe: bool,
+    pub generics: &'static [ParamItem],
+    /// The trait, or `.none` when it is an impl of the type itself
+    pub of: ?Tokens,
+    pub self_ty: Tokens,
+    pub preds: Tokens,
+    pub items: &'static [Item],
+}
+
+pub struct ConstItem {
+    pub name: Name,
+    pub params: &'static [ParamItem],
+    pub ty: ?Tokens,
+    pub value: ?Tokens,
+}
+
+pub struct StaticItem { pub name: Name, pub ty: Tokens, pub value: ?Tokens }
+
+impl Copy for Item {}
+impl Copy for ItemKind {}
+impl Copy for FnItem {}
+impl Copy for ArgItem {}
+impl Copy for ParamItem {}
+impl Copy for ParamKind {}
+impl Copy for StructItem {}
+impl Copy for FieldItem {}
+impl Copy for UnionItem {}
+impl Copy for VariantItem {}
+impl Copy for TraitItem {}
+impl Copy for ImplItem {}
+impl Copy for ConstItem {}
+impl Copy for StaticItem {}
+
+/// `Pair(A, N)` for a type declared as `Pair(A: type, N: usize)`, and `Pair` for one without
+/// parameters
+pub fn applied(name: Name, params: &[ParamItem]): Tokens {
+    quote { $name$if params.len() > 0 {($(listed(params.iter().map(|p| p.name))))} }
+}
+
+/// An impl of the trait `of` for the struct or the union `d`, which has `body` in its braces.
+/// Each type parameter has the trait as a bound, and so has each type of one that a field
+/// names, as the `I::Item` of an `I: type(Iterator)`.
+pub fn impl_for(of: Tokens, d: Item, body: Tokens): Tokens {
+    .{ name, params, preds } := match d.kind {
+        .{ struct_item: s } => .{ s.name, s.params, s.preds },
+        .{ union_item: u } => .{ u.name, u.params, u.preds },
+        _ => fail("only a struct and a union have fields"),
+    };
+    mut named := Tokens::new();
+    match d.kind {
+        .{ struct_item: s } => for f in s.fields.iter() { named = types_of_params(f.ty, params, named); },
+        .{ union_item: u } => for v in u.variants.iter() {
+            if ty! := v.payload { named = types_of_params(ty, params, named); }
+        },
+        _ => {}
+    }
+    mut each := named.reader();
+    mut wanted := Tokens::new();
+    while not each.is_done() {
+        path := each.path();
+        discard(each.take(","));
+        wanted = wanted.join(quote { $path: type($of), });
+    }
+    bounds := quote { $if params.len() > 0 {<$(listed(params.iter().map(|p| with_bound(p, of))))>} };
+    where_all := quote {
+        $if not (preds.is_empty() and wanted.is_empty()) { where $if not preds.is_empty() { $preds, } $wanted }
+    };
+    quote {
+        impl$bounds $of for $(applied(name, params)) $where_all {
+            $body
+        }
+    }
+}
+
+/// What `all` gives, with a `,` between each two
+fn listed<I: type(Iterator)>(all: I): Tokens where I::Item: type(Code, Reflect, Sized) {
+    mut out := Tokens::new();
+    mut is_first := true;
+    for one in all {
+        out = out.join(if is_first { quote {$one} } else { quote {, $one} });
+        is_first = false;
+    }
+    out
+}
+
+/// The parameter `p`, which has the bound `of` too when it is a type
+fn with_bound(p: &ParamItem, of: Tokens): Tokens {
+    bounds := match p.kind {
+        .{ of_type: bounds } => bounds,
+        _ => { return p.code(); }
+    };
+    quote { $(p.name): type($for b in bounds.iter() {$b, }$of) }
+}
+
+/// `named`, and each path in `ty` that goes on from a type parameter and is not there yet,
+/// with a `,` after it
+fn types_of_params(ty: Tokens, params: &[ParamItem], named: Tokens): Tokens {
+    mut out := named;
+    mut r := ty.reader();
+    while token! := r.peek() {
+        starts_one := (@tag(token.kind) == .name) and params.iter().any(|p| *p.name.text == *token.text);
+        if starts_one {
+            path := r.path();
+            if (path.len() > 1) and not has_path(out, path) { out = out.join(quote { $path, }); }
+            continue;
+        }
+        // What a path of something else goes on with is no parameter.
+        if @tag(token.kind) == .name { discard(r.path()); } else { discard(r.next()); }
+        if .{ group: inside } := token.kind { out = types_of_params(inside.tokens, params, out); }
+    }
+    out
+}
+
+fn has_path(all: Tokens, path: Tokens): bool {
+    mut each := all.reader();
+    while not each.is_done() {
+        if same_text(each.path(), path) { return true; }
+        discard(each.take(","));
+    }
+    false
+}
+
+fn same_text(a: Tokens, b: Tokens): bool {
+    mut x := a.reader();
+    mut y := b.reader();
+    loop {
+        one := x.next() catch { return y.is_done(); };
+        two := y.next() catch { return false; };
+        if *one.text != *two.text { return false; }
+    }
+}
+
+impl Tokens {
+    /// How many there are, where a group is one
+    fn len(t: &Self): usize {
+        mut r := t.reader();
+        mut n: usize = 0;
+        while _! := r.next() { n += 1; }
+        n
+    }
+}
+
+// -------------------------------------------------------------------------
+// Quotes
+
+/// What a `$` in a `quote` can put in, as code
+pub trait Code { fn code(x: &Self): Tokens; }
+
+impl Code for Tokens { fn code(x: &Self): Tokens { *x } }
+impl Code for Name { fn code(x: &Self): Tokens { Tokens { list: x.list } } }
+impl Code for Text { fn code(x: &Self): Tokens { Tokens { list: x.list } } }
+impl Code for Source { fn code(x: &Self): Tokens { x.tokens } }
+impl Code for Token { fn code(x: &Self): Tokens { x.tokens } }
+impl<T: type(Code)> Code for &T { fn code(x: &Self): Tokens { T::code(*x) } }
+
+/// `T: type(A, B)`, as it is declared
+impl Code for ParamItem {
+    fn code(p: &Self): Tokens {
+        match p.kind {
+            .{ of_type: bounds } => quote {
+                $(p.name): type$if bounds.len() > 0 {($(listed(bounds.iter())))}
+            },
+            .{ of_value: ty } => quote { $(p.name): $ty },
+            .{ of_origin: outlives } => quote { $(p.name) $if o! := outlives { : $o } },
+        }
+    }
+}
+
+impl Code for ArgItem {
+    fn code(a: &Self): Tokens {
+        quote { $(marks(a.user_attrs)) $if a.is_comptime { comptime } $(a.pattern): $(a.ty) }
+    }
+}
+
+/// The whole declaration, as it is after any change to what is in it
+impl Code for Item {
+    fn code(d: &Self): Tokens {
+        quote {
+            $(docs(d.docs)) $for a in d.attrs.iter() {
+                #[$a]
+            } $for a in d.user_attrs.iter() {
+                [[$a]]
+            } $for c in d.calls.iter() {
+                $c
+            }
+            $(d.vis) $(d.kind)
+        }
+    }
+}
+
+fn unsafe_if(is_marked: bool): Tokens { quote { $if is_marked { unsafe } } }
+
+fn marks(attrs: &[Tokens]): Tokens { quote { $for a in attrs.iter() { [[$a]] } } }
+
+fn docs(lines: &[&'static str]): Tokens {
+    mut out := Tokens::new();
+    for line in lines.iter() { out = out.join(Tokens { list: doc_tokens(*line) }); }
+    out
+}
+
+/// What is after the `where`, with it, if anything is
+fn where_of(preds: Tokens): Tokens { quote { $if not preds.is_empty() { where $preds } } }
+
+fn declared(params: &[ParamItem]): Tokens {
+    quote { $if params.len() > 0 {($(listed(params.iter())))} }
+}
+
+fn args(params: &[ArgItem]): Tokens { quote { ($(listed(params.iter()))) } }
+
+fn generics(params: &[ParamItem]): Tokens {
+    quote { $if params.len() > 0 {<$(listed(params.iter()))>} }
+}
+
+impl Code for ItemKind {
+    fn code(kind: &Self): Tokens {
+        match *kind {
+            .{ fn_item: f } => quote {
+                $(unsafe_if(f.is_unsafe)) $if abi! := f.abi { extern $abi } fn $(f.name)$(generics(f.generics))$(args(f.params))
+                $if ret! := f.ret { : $ret } $(where_of(f.preds)) $if body! := f.body { $body } $else {;}
+            },
+            .{ struct_item: s } => quote {
+                struct$if ty! := s.backing {($ty)} $(s.name)$(declared(s.params)) $(where_of(s.preds)) {
+                    $for f in s.fields.iter() {
+                        $(docs(f.docs)) $(marks(f.user_attrs)) $(f.vis) $if not s.is_tuple { $(f.name): } $(f.ty),
+                    }
+                    $for b in s.blocks.iter() {
+                        comptime $b
+                    }
+                }
+            },
+            .{ union_item: u } => quote {
+                $if u.is_raw { raw } union$if ty! := u.tag {($ty)} $(u.name)$(declared(u.params)) $(where_of(u.preds)) {
+                    $for v in u.variants.iter() {
+                        $(docs(v.docs)) $(marks(v.user_attrs)) $(v.name)$if ty! := v.payload {: $ty}$if value! := v.value { = $value},
+                    }
+                    $for b in u.blocks.iter() {
+                        comptime $b
+                    }
+                    $if u.is_open {
+                        _
+                    }
+                }
+            },
+            .{ trait_item: t } => quote {
+                $(unsafe_if(t.is_unsafe)) trait $(t.name)$(declared(t.params)) $if s! := t.supers { is $s } $(where_of(t.preds)) {
+                    $for d in t.items.iter() {
+                        $d
+                    }
+                }
+            },
+            .{ impl_item: i } => quote {
+                $(unsafe_if(i.is_unsafe)) impl$(generics(i.generics)) $if of! := i.of { $of for } $(i.self_ty) $(where_of(i.preds)) {
+                    $for d in i.items.iter() {
+                        $d
+                    }
+                }
+            },
+            .{ const_item: c } => quote {
+                const $(c.name)$(declared(c.params))$if ty! := c.ty {: $ty} $if value! := c.value { = $value };
+            },
+            .{ static_item: s } => quote {
+                static $(s.name): $(s.ty) $if value! := s.value { = $value };
+            },
+            .{ other: tokens } => tokens,
+        }
+    }
+}
+
+/// Code that a `quote` puts together. The parser makes the calls of what is here.
+pub struct Quote { list: u32, scope: u32 }
+
+impl Quote {
+    /// The number of a `quote`, whose names see what the one numbered `around` declares
+    #[intrinsic(quote_scope)] pub fn scope(around: u32): u32;
+
+    pub fn new(scope: u32): Self { Quote { list: new_tokens(), scope } }
+
+    /// Adds what is written from the byte `from` to the byte `to` of the file that the quote
+    /// is in
+    pub fn text(q: &mut Self, from: u32, to: u32) { quote_text(q.list, q.scope, from, to); }
+
+    /// Adds the code of `value` for the `$` that is there
+    pub fn put<T: type(Reflect, Sized)>(q: &mut Self, value: T, from: u32, to: u32) {
+        list: u32 = comptime if T is type(Code) { (T as Code)::code(&value).list } else { literal_tokens(value) };
+        quote_put(q.list, q.scope, list, from, to);
+    }
+
+    pub fn tokens(q: Self): Tokens { Tokens { list: q.list } }
+}
+
+// What the compiler gives a macro for what is written at its call.
+pub fn tokens_of(list: u32): Tokens { Tokens { list } }
+pub fn source_of(list: u32): Source { Source { tokens: Tokens { list } } }
+pub fn item_of(list: u32): Item { Reader { list, at: 0 }.item() }
+pub fn text_from(list: u32): Text {
+    whole := token_text(list, 0);
+    Text { raw: &whole[1..(whole.len() - 1)], list }
+}
+
+// Lists of tokens are numbers of the compiler. Of what `next_token` gives, 4 bits are the kind,
+// and 30 each are where the token is and where the one after it starts. `read_tokens` gives
+// the number of what it read, and where that ends, in 32 bits each.
+#[intrinsic(new_tokens)] fn new_tokens(): u32;
+#[intrinsic(join_tokens)] fn join_tokens(a: u32, b: u32): u32;
+#[intrinsic(has_tokens)] fn has_tokens(list: u32): bool;
+#[intrinsic(next_token)] fn next_token(list: u32, at: u32): u64;
+#[intrinsic(token_text)] fn token_text(list: u32, at: u32): &'static str;
+#[intrinsic(tokens_part)] fn tokens_part(list: u32, from: u32, to: u32): u32;
+#[intrinsic(read_tokens)] fn read_tokens(list: u32, at: u32, what: u32): u64;
+#[intrinsic(given_item)] fn given_item(number: u32): Item;
+#[intrinsic(name_tokens)] fn name_tokens(text: &str, is_fresh: bool): u32;
+#[intrinsic(doc_tokens)] fn doc_tokens(line: &str): u32;
+#[intrinsic(literal_tokens)] fn literal_tokens<T>(value: T): u32;
+#[intrinsic(text_tokens)] fn text_tokens(text: u32, from: u32, to: u32, what: u32): u32;
+#[intrinsic(shown_tokens)] fn shown_tokens(code: u32, text: u32, from: u32, to: u32): u32;
+#[intrinsic(quote_text)] fn quote_text(list: u32, scope: u32, from: u32, to: u32);
+#[intrinsic(quote_put)] fn quote_put(list: u32, scope: u32, put: u32, from: u32, to: u32);
+#[intrinsic(fail_at)] fn fail_at(list: u32, at: u32, message: &str): never;
+#[intrinsic(fail_in_text)] fn fail_in_text(text: u32, at: u32, message: &str): never;
+#[intrinsic(fail_at_call)] fn fail_at_call(message: &str): never;

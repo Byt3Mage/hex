@@ -14,8 +14,6 @@ use crate::db::Db;
 /// What an attribute is written with.
 enum Args {
     None,
-    /// None, or `("text")`
-    MaybeText,
     /// `("text")`
     Text,
     /// `(name)`
@@ -58,7 +56,7 @@ const PLAIN: Rule = Rule {
 #[rustfmt::skip]
 const ATTRS: &[Rule] = &[
     Rule { name: "intrinsic", kinds: &[DefKind::Fn, DefKind::Struct], on: "a function or a struct", args: Args::Name, form: "with the name of an operation, as in `intrinsic(add)`", in_core: true, ..PLAIN },
-    Rule { name: "builtin", in_core: true, args: Args::MaybeText, form: "alone, or as `builtin(\"name\")`", ..PLAIN },
+    Rule { name: "builtin", in_core: true, ..PLAIN },
     Rule { name: "special", args: Args::Name, form: "with the name of a builtin, as in `special(typeof)`", in_core: true, ..PLAIN },
     Rule { name: "global_allocator", kinds: STATICS, on: "a static", ..PLAIN },
     Rule { name: "repr", kinds: TYPES, on: "a struct or a union", args: Args::Any, ..PLAIN },
@@ -88,8 +86,8 @@ pub(super) fn check(db: &Db, ast: &Ast, attr: &Attr, kind: DefKind, in_core: boo
         _ => None,
     };
     let fits = match (&rule.args, args) {
-        (Args::None | Args::MaybeText, []) | (Args::Any, _) => true,
-        (Args::Text | Args::MaybeText, [AttrArg::Lit { lit: Lit::Str(_), .. }]) => true,
+        (Args::None, []) | (Args::Any, _) => true,
+        (Args::Text, [AttrArg::Lit { lit: Lit::Str(_), .. }]) => true,
         (Args::Name, [arg]) => word(arg).is_some(),
         (Args::OneOf(words), [arg]) => word(arg).is_some_and(|word| words.contains(&word)),
         (Args::Names, args) => !args.is_empty() && args.iter().all(|arg| word(arg).is_some()),

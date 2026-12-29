@@ -32,3 +32,48 @@ pub struct TrapInfo('i) {
 ///
 /// With code 5: there is no memory.
 #[intrinsic(out_of_memory)] pub fn out_of_memory(): never;
+
+/// # Traps
+///
+/// With code 6, and `message`.
+#[intrinsic(panic)] pub fn panic_with(message: &str): never;
+
+/// `@panic("no player {id}")`: ends the program with the text, which `@fmt` says how to write.
+/// Only its first 512 bytes are shown when it has a `{...}`.
+///
+/// # Traps
+///
+/// Always, with code 6.
+pub fn panic(text: Text): Tokens {
+    has_values := text.raw.as_bytes().iter().any(|b| (**b == b'{') or (**b == b'}'));
+    if not has_values { return quote { panic_with($text) }; }
+    quote { panic_args($(fmt(text)), |message| panic_with(message)) }
+}
+
+/// Calls `stop` with the text of `args`. It is a closure of the macro's so that the trap is
+/// where the macro is called, and this function is never inlined, so its room is no part of
+/// the caller's.
+#[cold]
+#[inline(never)]
+fn panic_args<T: type(Format)>(args: T, stop: fn(message: &str): never): never {
+    mut start := Start { room: [0 ** 512], len: 0 };
+    // An error is a text that is cut.
+    _ := write(&mut start, args);
+    // SAFETY: each `write_str` puts whole characters into it.
+    stop(unsafe { str::from_utf8_unchecked(&start.room[..start.len]) })
+}
+
+/// The start of a text, as much of it as there is room for
+struct Start { room: [u8; 512], len: usize }
+
+impl Write for Start {
+    fn write_str(s: &mut Self, text: &str): void!WriteError {
+        mut len := text.len().min(s.room.len() - s.len);
+        bytes := text.as_bytes();
+        // Not inside a character
+        while (len < bytes.len()) and ((bytes[len] & 0xC0) == 0x80) { len -= 1; }
+        s.room[s.len..+len].copy_from(&bytes[..len]);
+        s.len += len;
+        if len < text.len() { return .{ err: WriteError {} }; }
+    }
+}

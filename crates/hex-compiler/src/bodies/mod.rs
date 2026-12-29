@@ -78,7 +78,7 @@ use self::{
 use crate::{
     db::{Db, ParsedFile},
     diagnostics::{Diagnostic, Reported},
-    resolve::{DefId, DefKind, LocalId, Resolution, ScopeId},
+    resolve::{DefId, DefKind, LocalId, Resolution, ScopeId, Vis},
     source::FileId,
     types::{
         check as declarations,
@@ -157,6 +157,9 @@ struct Checker<'a> {
     env: Env,
     /// The module the body is in, for what it can see.
     module: DefId,
+    /// The module that what is read now is written in, which for the code of a macro is the
+    /// macro's own.
+    viewer: DefId,
     file: FileId,
     parsed: Rc<ParsedFile>,
     res: Rc<Resolution>,
@@ -265,7 +268,7 @@ struct After {
     fn_values: Vec<(ClosureId, Span)>,
     /// The constants that bounds fix to a value.
     fixed_values: Vec<FixedValue>,
-    /// Calls of `@bitcast`, and whether each is in `unsafe`.
+    /// Calls of `bitcast`, and whether each is in `unsafe`.
     bitcasts: Vec<(Node, bool)>,
     /// The places of the closures that are called.
     closure_calls: Vec<Node>,
@@ -405,6 +408,7 @@ impl Checker<'_> {
             called_as: HashMap::default(),
             captured: HashMap::default(),
             module: data.module,
+            viewer: data.module,
             file: data.file,
             parsed,
             res,
@@ -661,8 +665,18 @@ impl Checker<'_> {
         self.parsed.ast[expr].span
     }
 
+    /// What is named at `span` is seen from where that is written.
+    pub fn see_from(&mut self, span: Span) {
+        self.viewer = self.db.viewer(self.file, span.start, self.module);
+    }
+
+    /// Whether something of the visibility `vis` can be named by what is read now.
+    pub fn is_visible(&self, vis: Vis) -> bool {
+        self.db.visible(vis, self.module) || self.db.visible(vis, self.viewer)
+    }
+
     fn source(&self, span: Span) -> String {
-        self.db.sources.get(self.file).text[span.range()].to_string()
+        self.db.source_text(self.file, span)
     }
 
     /// The kind of the type of `node`, as far as it is known.

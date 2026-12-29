@@ -72,6 +72,10 @@
           "named": true
         },
         {
+          "type": "insert",
+          "named": true
+        },
+        {
           "type": "jump",
           "named": true
         },
@@ -149,6 +153,10 @@
           {
             "type": "identifier",
             "named": true
+          },
+          {
+            "type": "insert",
+            "named": true
           }
         ]
       }
@@ -224,6 +232,10 @@
         },
         {
           "type": "impl",
+          "named": true
+        },
+        {
+          "type": "insert",
           "named": true
         },
         {
@@ -371,6 +383,10 @@
           "named": true
         },
         {
+          "type": "insert",
+          "named": true
+        },
+        {
           "type": "jump",
           "named": true
         },
@@ -484,6 +500,10 @@
           {
             "type": "identifier",
             "named": true
+          },
+          {
+            "type": "insert",
+            "named": true
           }
         ]
       }
@@ -499,6 +519,10 @@
         "types": [
           {
             "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "insert",
             "named": true
           }
         ]
@@ -535,6 +559,10 @@
         "types": [
           {
             "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "insert",
             "named": true
           },
           {
@@ -615,6 +643,10 @@
         },
         {
           "type": "impl",
+          "named": true
+        },
+        {
+          "type": "insert",
           "named": true
         },
         {
@@ -736,6 +768,10 @@
           {
             "type": "identifier",
             "named": true
+          },
+          {
+            "type": "insert",
+            "named": true
           }
         ]
       },
@@ -829,6 +865,10 @@
           "named": true
         },
         {
+          "type": "insert",
+          "named": true
+        },
+        {
           "type": "keyword",
           "named": true
         },
@@ -901,6 +941,10 @@
         },
         {
           "type": "identifier",
+          "named": true
+        },
+        {
+          "type": "insert",
           "named": true
         },
         {
@@ -1082,6 +1126,10 @@
           "named": true
         },
         {
+          "type": "insert",
+          "named": true
+        },
+        {
           "type": "jump",
           "named": true
         },
@@ -1159,6 +1207,10 @@
           {
             "type": "identifier",
             "named": true
+          },
+          {
+            "type": "insert",
+            "named": true
           }
         ]
       }
@@ -1194,6 +1246,10 @@
         "types": [
           {
             "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "insert",
             "named": true
           }
         ]
@@ -1275,6 +1331,10 @@
         },
         {
           "type": "impl",
+          "named": true
+        },
+        {
+          "type": "insert",
           "named": true
         },
         {
@@ -1417,6 +1477,10 @@
           "named": true
         },
         {
+          "type": "insert",
+          "named": true
+        },
+        {
           "type": "jump",
           "named": true
         },
@@ -1556,6 +1620,10 @@
           "named": true
         },
         {
+          "type": "insert",
+          "named": true
+        },
+        {
           "type": "jump",
           "named": true
         },
@@ -1692,6 +1760,10 @@
           "named": true
         },
         {
+          "type": "insert",
+          "named": true
+        },
+        {
           "type": "jump",
           "named": true
         },
@@ -1769,6 +1841,10 @@
           {
             "type": "identifier",
             "named": true
+          },
+          {
+            "type": "insert",
+            "named": true
           }
         ]
       }
@@ -1824,6 +1900,10 @@
           {
             "type": "identifier",
             "named": true
+          },
+          {
+            "type": "insert",
+            "named": true
           }
         ]
       }
@@ -1859,6 +1939,10 @@
         "types": [
           {
             "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "insert",
             "named": true
           }
         ]
@@ -1916,6 +2000,10 @@
           {
             "type": "identifier",
             "named": true
+          },
+          {
+            "type": "insert",
+            "named": true
           }
         ]
       }
@@ -1941,6 +2029,10 @@
         "types": [
           {
             "type": "identifier",
+            "named": true
+          },
+          {
+            "type": "insert",
             "named": true
           }
         ]
@@ -2317,6 +2409,10 @@
   {
     "type": "in",
     "named": false
+  },
+  {
+    "type": "insert",
+    "named": true
   },
   {
     "type": "is",

@@ -1,7 +1,7 @@
 // Literals with no type before them: one that is expected, or the one that their values
 // make.
 
-fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 
 struct Text { bytes: [u8; 64], len: usize }
 impl Write for Text {

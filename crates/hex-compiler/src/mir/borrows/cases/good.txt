@@ -167,11 +167,11 @@ struct Two('a, 'b) { x: &'a i32, y: &'b i32 } fn g(t: Two): ?&i32 { mut o: ?&i32
 ### either_u17
 struct Two('a, 'b) { x: &mut 'a i32, y: &mut 'b i32 } fn g(t: Two): &mut i32 { t.x } fn f() { mut n := 1; mut m := 1; r := g(Two { x: &mut n, y: &mut m }); *r = 1; m = 2; }
 ### object_cast3
-fn f(x: &any(Debug, 'static)): i32 { y := x.cast(i32); 1 }
+fn f(x: &any(Reflect, 'static)): i32 { y := x.cast(i32); 1 }
 ### object_cast5
-fn f(x: &any(Debug, 'static)): i32 { y := x.typeid(); 1 }
+fn f(x: &any(Reflect, 'static)): i32 { y := x.typeid(); 1 }
 ### object_cast9
-fn f(): i32 { n := 1; x: &any(Debug) = &n; y := x.cast(i32); 1 }
+fn f(): i32 { n := 1; x: &any(Reflect) = &n; y := x.cast(i32); 1 }
 ### part_p1
 struct Two { a: i32, b: i32 } fn g(p: &Two, q: &'p.b i32): &'p i32 { q }
 ### part_p4
@@ -183,7 +183,7 @@ fn late<F: type(CallMut(struct {}))>(mut f: F): F::Output { a := f(); b := f(); 
 ### open_result_o5
 fn ap<A, F: type(CallMut(struct { A }))>(mut f: F, a: A): F::Output { f(a) } fn g(): i32 { buf := 1; p := ap(|x: &i32| x, &buf); *p }
 ### lent_part_l5
-struct Pair(T: type) { a: T, b: T } fn part<T>(p: &mut Pair(T)): &mut 'p.b T { &mut p.b } fn f(): i32 { mut p := Pair { a: @alloc(1), b: @alloc(2) }; z := part(&mut p); p.a = @alloc(3); **z }
+struct Pair(T: type) { a: T, b: T } fn part<T>(p: &mut Pair(T)): &mut 'p.b T { &mut p.b } fn f(): i32 { mut p := Pair { a: alloc(1), b: alloc(2) }; z := part(&mut p); p.a = alloc(3); **z }
 ### asked_t2
 trait Tr('o) { fn go(s: &Self): &'o i32; } fn need<'b, T: type(Tr('b))>(x: T): &'b i32 { x.go() } fn f<'a, T: type(Tr('a))>(x: T): &'a i32 { need(x) }
 ### asked_k2

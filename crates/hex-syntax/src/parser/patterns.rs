@@ -4,7 +4,7 @@
 //! or-patterns, and the present-value pattern `p!`. Paths in patterns are
 //! stored as expressions so name resolution treats them like any other path.
 
-use super::{ParseErrorKind, Parser, primary::is_literal};
+use super::{Holds, ParseErrorKind, Parser, Restrictions, primary::is_literal};
 use crate::{ast::*, span::Span, token::TokenKind, tt};
 
 impl Parser<'_> {
@@ -64,6 +64,7 @@ impl Parser<'_> {
             | PatKind::Range { .. }
             | PatKind::Variant(_)
             | PatKind::Comptime(_)
+            | PatKind::Macro(_)
             | PatKind::Error => false,
         })
     }
@@ -131,11 +132,15 @@ impl Parser<'_> {
     ///              | '.' IDENT | '.' pat_body
     ///              | path [ pat_body | range_tail ]
     ///              | lit_pat [ range_tail ]
-    ///              | '[' [ elem_pat { ',' elem_pat } ] ']' .
+    ///              | '[' [ elem_pat { ',' elem_pat } ] ']'
+    ///              | macro_call .
     /// ```
     pub(super) fn pattern_atom(&mut self) -> PatId {
         let start = self.start();
         let whole_arm = std::mem::take(&mut self.arm_pattern);
+        if let Some(end) = self.group(Holds::Pattern) {
+            return self.in_group(end, |p| p.pattern());
+        }
         match self.peek() {
             tt![comptime] => {
                 let word = self.advance().span;
@@ -170,6 +175,11 @@ impl Parser<'_> {
                 }
             }
             tt!['['] => self.slice_pattern(),
+            tt![builtin] => {
+                let call = self.builtin(Restrictions::NO_STRUCT);
+                self.stands(call, Stands::Pattern);
+                self.new_pat(PatKind::Macro(call), self.span_from(start))
+            }
             tt![Self] => {
                 self.advance();
                 let ty = self.new_expr(ExprKind::SelfType, self.span_from(start));
@@ -380,6 +390,16 @@ impl Parser<'_> {
 pub(super) fn starts_pattern(token: TokenKind) -> bool {
     matches!(
         token,
-        tt![_] | tt![mut] | tt!['('] | tt!['['] | tt![.] | tt![ident] | tt![Self] | tt![package] | tt![super] | tt![-]
+        tt![_]
+            | tt![mut]
+            | tt!['(']
+            | tt!['[']
+            | tt![.]
+            | tt![ident]
+            | tt![Self]
+            | tt![package]
+            | tt![super]
+            | tt![-]
+            | tt![builtin]
     ) || is_literal(token)
 }

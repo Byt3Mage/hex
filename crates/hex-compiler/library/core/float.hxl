@@ -5,7 +5,7 @@
 // digit of the text is what the one divided by the other gives, and the rest is
 // ten times as large for the next. That needs no tables and rounds only once.
 
-use package::fmt::ascii;
+use package::format::ascii;
 
 /// What the bits of a float say.
 pub(package) struct Parts {

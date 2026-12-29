@@ -2,7 +2,7 @@
 
 static LOG: core::atomic::Atomic(i64) = core::atomic::Atomic::new(0);
 fn log(x: i64) { LOG.store((LOG.load(.relaxed) * 10) + x, .relaxed); }
-fn got(wanted: i64, s: &str) { x := LOG.swap(0, .relaxed); if x != wanted { @panic(s); } }
+fn got(wanted: i64, s: &str) { x := LOG.swap(0, .relaxed); if x != wanted { @panic("{s}"); } }
 struct D { n: i64 }
 impl Drop for D { fn drop(d: &mut Self) { log(d.n); } }
 fn d(n: i64): D { D { n: n } }
@@ -99,9 +99,9 @@ pub fn main() {
     got(65132, "back");
     { mut x := d(1); x = { log(4); d(2) }; log(6); }
     got(4162, "assign order");
-    { x := @alloc(d(1)); y := *x; log(6); }
+    { x := alloc(d(1)); y := *x; log(6); }
     got(61, "out of a box");
-    { x := @alloc(two(1, 2)); y := x.a; log(6); }
+    { x := alloc(two(1, 2)); y := x.a; log(6); }
     got(612, "part of a box");
     { c := move || { log(6); }; x := d(1); e := move || { y := &x; log(5); }; e(); c(); }
     got(561, "closure");
@@ -109,7 +109,7 @@ pub fn main() {
     got(516, "closure once");
     { x := d(1); e := move || { y := x; log(5); }; log(6); }
     got(61, "closure never");
-    { x := @replace(&mut two(1, 2).a, d(3)); log(6); }
+    { x := replace(&mut two(1, 2).a, d(3)); log(6); }
     got(3261, "replace");
     { x := &wrap(&d(1), d(2)); log(6); }
     got(8162, "kept and not kept");

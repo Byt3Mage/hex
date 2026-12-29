@@ -505,11 +505,11 @@ fn what_flows_between_origins_is_stated() {
         ),
         ("fn f<T>(x: &T): &T { x }", &[]),
         (
-            "trait Show { fn show(x: &Self); }\nfn f<T: type(Show)>(x: T): *own any(Show, 'static) { @alloc(x) }",
+            "trait Show { fn show(x: &Self); }\nfn f<T: type(Show)>(x: T): *own any(Show, 'static) { alloc(x) }",
             &["what `T` borrows must last for the whole program here, and nothing states that it does (})"],
         ),
         (
-            "trait Show { fn show(x: &Self); }\nfn f<T: type(Show, 'static)>(x: T): *own any(Show, 'static) { @alloc(x) }",
+            "trait Show { fn show(x: &Self); }\nfn f<T: type(Show, 'static)>(x: T): *own any(Show, 'static) { alloc(x) }",
             &[],
         ),
         (
@@ -851,7 +851,7 @@ fn origins_go_through_types() {
             &[],
         ),
         (
-            "fn f(p: &mut Pair) { s := @replace(&mut p.a, make()); t := &mut p.a; keep_mut(t); }",
+            "fn f(p: &mut Pair) { s := replace(&mut p.a, make()); t := &mut p.a; keep_mut(t); }",
             &[],
         ),
         (
@@ -875,15 +875,15 @@ fn origins_go_through_types() {
             &["`s` does not live long enough: it ends on line 1, and this borrow of it is used on line 1 (&s)"],
         ),
         (
-            "fn g(f: *own any(mut fn(): i32)) {}\nfn f() { mut n := 1; g(@alloc(|| { n += 1; n })); }",
+            "fn g(f: *own any(mut fn(): i32)) {}\nfn f() { mut n := 1; g(alloc(|| { n += 1; n })); }",
             &[],
         ),
         (
-            "fn g(f: *own any(mut fn(): i32, 'static)) {}\nfn f() { mut n := 1; g(@alloc(|| { n += 1; n })); }",
+            "fn g(f: *own any(mut fn(): i32, 'static)) {}\nfn f() { mut n := 1; g(alloc(|| { n += 1; n })); }",
             &["`n` does not live long enough: this borrow of it goes to what lasts longer (|| { n += 1; n })"],
         ),
         (
-            "fn g(f: *own any(mut fn(): i32, 'static)) {}\nfn f() { mut n := 1; g(@alloc(move || { n += 1; n })); }",
+            "fn g(f: *own any(mut fn(): i32, 'static)) {}\nfn f() { mut n := 1; g(alloc(move || { n += 1; n })); }",
             &[],
         ),
         ("fn f(a: &i32): i32 { b := *a; c := &b; d := &c; **d }", &[]),

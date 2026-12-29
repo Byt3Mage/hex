@@ -542,7 +542,7 @@ impl Checker<'_> {
         }
     }
 
-    /// The two types of a `@bitcast` have one size, and without `unsafe` both are `Bits`
+    /// The two types of a `bitcast` have one size, and without `unsafe` both are `Bits`
     /// (spec 10.17.15).
     fn check_bitcast(&mut self, node: Node, in_unsafe: bool) {
         let span = self.body[node].span;
@@ -553,7 +553,7 @@ impl Checker<'_> {
             return;
         }
         if !in_unsafe && !(self.is_core(from, "Bits") && self.is_core(to, "Bits")) {
-            let what = "`@bitcast` between types that are not both `Bits`";
+            let what = "`bitcast` between types that are not both `Bits`";
             self.error(span, BodyErrorKind::NeedsUnsafe { what });
         }
         if from == to {

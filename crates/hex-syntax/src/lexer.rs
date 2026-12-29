@@ -282,6 +282,10 @@ impl<'src> Lexer<'src> {
             b'\'' if self.at_origin() => self.lex_origin(),
             b'\'' => self.lex_char(self.pos, false),
             b'@' => self.lex_builtin(),
+            b'$' => {
+                self.pos += 1;
+                tt![dollar]
+            }
             0x80..=0xFF => self.lex_unexpected_char(),
             _ => self.lex_punct(byte),
         }
@@ -1595,13 +1599,13 @@ mod tests {
     #[test]
     fn unexpected_characters() {
         assert_eq!(
-            kinds("a $ é ` \\"),
+            kinds("a ° é ` \\"),
             vec![tt![ident], tt![error], tt![error], tt![error], tt![error], tt![eof]]
         );
         assert_eq!(
-            error_kinds("a $ é ` \\"),
+            error_kinds("a ° é ` \\"),
             vec![
-                LexErrorKind::UnexpectedChar('$'),
+                LexErrorKind::UnexpectedChar('°'),
                 LexErrorKind::UnexpectedChar('é'),
                 LexErrorKind::UnexpectedChar('`'),
                 LexErrorKind::UnexpectedChar('\\'),

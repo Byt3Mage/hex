@@ -291,7 +291,7 @@ pub enum BodyErrorKind {
     )]
     PackedByRef,
     #[error(
-        "`@bitcast` is between types of one size, and `{from}` has {} bytes and `{to}` has {}", sizes.0, sizes.1
+        "`bitcast` is between types of one size, and `{from}` has {} bytes and `{to}` has {}", sizes.0, sizes.1
     )]
     BitcastSize {
         from: String,
@@ -299,7 +299,7 @@ pub enum BodyErrorKind {
         sizes: (u64, u64),
     },
     #[error(
-        "the size of `{ty}` is not known here, so nothing tells that `@bitcast` keeps every byte; a `comptime if` on it \
+        "the size of `{ty}` is not known here, so nothing tells that `bitcast` keeps every byte; a `comptime if` on it \
          fills in what it depends on"
     )]
     BitcastOpen { ty: String },

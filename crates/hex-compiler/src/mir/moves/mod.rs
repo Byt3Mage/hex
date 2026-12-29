@@ -878,7 +878,7 @@ impl Reporter<'_> {
     }
 
     fn line(&self, span: Span) -> u32 {
-        self.db.sources.get(self.file).line(span.start)
+        self.db.line_at(self.file, span)
     }
 
     /// A move of `leaf` on some way to the statement `at`, the nearest one.

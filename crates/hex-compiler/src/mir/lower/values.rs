@@ -284,7 +284,7 @@ impl Lowering<'_, '_> {
             && let Some(from) = self.never_moved(place)
         {
             let file = self.cx.parsed.file;
-            let what = self.cx.db.sources.get(file).text[self.at.range()].to_string();
+            let what = self.cx.db.source_text(file, self.at);
             let error = Diagnostic::mir(file, self.at, MirErrorKind::CannotMove { what, from });
             self.cx.diagnostics.push(error);
             // It stays, so nothing else is wrong because of it.

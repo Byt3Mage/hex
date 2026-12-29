@@ -145,7 +145,7 @@ fn everything_meets_its_bounds() {
             "`i32` is not `Has(N = 3)`",
         ),
         (
-            "fn eat(x: *own i32) {} fn make_one(comptime N: i32): some(Copy) { x := @alloc(1); move || { comptime if N == 0 { y := &x; } } } \
+            "fn eat(x: *own i32) {} fn make_one(comptime N: i32): some(Copy) { x := alloc(1); move || { comptime if N == 0 { y := &x; } } } \
              fn ask<T: type(Copy)>(x: T) { a := x; b := x; } fn f() { ask(make_one(0)); }",
             "is not `Copy`",
         ),
@@ -154,12 +154,12 @@ fn everything_meets_its_bounds() {
             "`*i32` is not `Sync`, and becomes a `any(Sync)`",
         ),
         (
-            "struct S { p: *i32 } static ONE: S = S { p: @bitcast(*i32, 8usize) }; fn f() { x := &ONE; }",
+            "struct S { p: *i32 } static ONE: S = S { p: bitcast(*i32, 8usize) }; fn f() { x := &ONE; }",
             "the static `app::ONE`, which is not `Sync`",
         ),
-        ("fn f(): u64 { @bitcast(u64, 1u8) }", "another size"),
+        ("fn f(): u64 { bitcast(u64, 1u8) }", "another size"),
         (
-            "const N: u64 = @bitcast(u64, 1u8); fn f(): u64 { N }",
+            "const N: u64 = bitcast(u64, 1u8); fn f(): u64 { N }",
             "another size, in",
         ),
     ]);

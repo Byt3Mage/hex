@@ -7,7 +7,8 @@
 //! speculation (snapshots and rewinds), and error recovery. The grammar is
 //! split by concern: `items`, `blocks`, `patterns`, `exprs` (operators),
 //! `primary` (postfix and atoms), `control` (control flow and closures),
-//! `format` (format strings), and `asm`.
+//! `quote` (the code of macros), `groups` (what holds such code together), and
+//! `asm`.
 //!
 //! The grammar itself is section 3 of the language definition. Each rule
 //! is parsed by the method of the same name (`fn_decl`, `range_expr`,
@@ -41,11 +42,12 @@ mod blocks;
 mod control;
 mod dispatch;
 mod exprs;
-mod format;
+mod groups;
 mod items;
 mod ops;
 mod patterns;
 mod primary;
+mod quote;
 
 use thiserror::Error;
 
@@ -58,7 +60,10 @@ use super::{
 };
 use crate::tt;
 
-pub use format::CORE;
+pub use groups::{Group, Holds};
+pub use quote::CORE;
+
+use groups::Groups;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum ParseErrorKind {
@@ -172,20 +177,12 @@ pub enum ParseErrorKind {
         "`mod name;` is not needed: a module's file is found by its path, as `name.hxl` in the directory named after this module's file"
     )]
     ModWithoutBody,
-    #[error("unmatched `}}` in a format string; write `}}}}` for a brace")]
-    UnmatchedFormatBrace,
-    #[error("this `{{` in a format string is never closed; write `{{{{` for a brace")]
-    UnclosedFormatPiece,
-    #[error("a `{{}}` in a format string cannot hold `\"` or `\\`; compute the value in a variable first")]
-    QuoteInFormatPiece,
-    #[error("a `{{}}` in a format string needs an expression")]
-    EmptyFormatPiece,
-    #[error(
-        "invalid format spec; a spec is `[[fill]align][+][#][0][width][.precision][kind]`, where the kind is one of `?`, `x`, `X`, `b`, `o`, and `e`"
-    )]
-    InvalidFormatSpec,
-    #[error("{0}")]
-    InFormatPiece(crate::lexer::LexErrorKind),
+    #[error("this bracket is never closed")]
+    NeverClosed,
+    #[error("`$` is only allowed in a `quote`, where it puts in something that the macro has")]
+    InsertOutsideQuote,
+    #[error("expected a name, `(`, `for`, or `if` after `$`")]
+    ExpectedInsert,
     /// A state the parser believes cannot happen (see `diagnostics`).
     #[error("internal compiler error: {what}")]
     Internal { what: &'static str },
@@ -207,11 +204,63 @@ pub struct ParseOutput {
 /// Parses one file. `lexed` must come from `lexer::tokenize(src)`; lexer
 /// errors are not repeated here, and `Error` tokens parse as error nodes.
 pub fn parse(src: &str, lexed: LexOutput, interner: &mut Interner) -> ParseOutput {
-    let mut parser = Parser::new(src, lexed, interner);
+    parse_grouped(src, lexed, Vec::new(), interner)
+}
+
+/// `parse`, for tokens that `groups` hold together.
+pub fn parse_grouped(src: &str, lexed: LexOutput, groups: Vec<Group>, interner: &mut Interner) -> ParseOutput {
+    let mut parser = Parser::new(src, lexed, groups, interner);
     parser.ast.attrs = parser.inner_attrs();
     parser.ast.root = parser.items(false);
     parser.report_unused_docs();
     ParseOutput { ast: parser.ast, errors: parser.errors }
+}
+
+/// What a macro may read of the tokens that it is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The longest expression, or type
+    Expr,
+    Path,
+    Pattern,
+    /// A declaration, with what stands above it
+    Item,
+}
+
+/// The `part` that the token of `lexed` numbered `from` starts. Gives the number of the token
+/// after it, and the tree, whose `root` is the declaration when that is what was asked for.
+pub fn parse_part(
+    src: &str,
+    lexed: &mut LexOutput,
+    groups: Vec<Group>,
+    from: usize,
+    part: Part,
+    interner: &mut Interner,
+) -> Result<(usize, Ast), ParseError> {
+    let mut parser = Parser::new(src, std::mem::take(lexed), groups, interner);
+    parser.pos = from;
+    match part {
+        Part::Expr => _ = parser.expr(),
+        Part::Path => _ = parser.path(),
+        Part::Pattern => _ = parser.pattern(),
+        Part::Item => {
+            let at = parser.ast.begin::<ItemId>();
+            if let Some(item) = parser.item(ItemContext::Module) {
+                parser.ast.push(item);
+            }
+            parser.ast.root = parser.ast.finish(at);
+        }
+    }
+    while let Some((index, token)) = parser.split_log.pop() {
+        parser.tokens[index] = token;
+    }
+    lexed.tokens = parser.tokens;
+    lexed.docs = parser.docs;
+    lexed.literals = parser.literals;
+    match parser.errors.first() {
+        Some(&error) => Err(error),
+        None => Ok((parser.pos, parser.ast)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -279,10 +328,13 @@ struct Parser<'a> {
     /// The pattern about to be read is a whole match arm's, where `comptime`
     /// may stand.
     arm_pattern: bool,
+    /// The brace that opens the innermost `quote` that the cursor is in what puts in.
+    in_quote: Option<Span>,
+    groups: Groups,
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str, lexed: LexOutput, interner: &'a mut Interner) -> Self {
+    fn new(src: &'a str, lexed: LexOutput, groups: Vec<Group>, interner: &'a mut Interner) -> Self {
         let missing = interner.intern("");
         Self {
             src,
@@ -300,21 +352,31 @@ impl<'a> Parser<'a> {
             missing,
             in_asm: false,
             arm_pattern: false,
+            in_quote: None,
+            groups: Groups::new(groups),
         }
     }
 
+    /// The token at the cursor. What a group holds ends as a file does.
+    #[inline]
     fn token(&self) -> Token {
-        self.tokens[self.pos]
+        let token = self.tokens[self.pos];
+        if self.pos == self.groups.limit() {
+            let at = token.span.start;
+            return Token { kind: tt![eof], span: Span::new(at, at) };
+        }
+        token
     }
 
+    #[inline]
     fn peek(&self) -> TokenKind {
-        self.tokens[self.pos].kind
+        if self.pos == self.groups.limit() { tt![eof] } else { self.tokens[self.pos].kind }
     }
 
     /// The kind of the token `n` after the cursor, or `Eof` past the end.
     fn nth(&self, n: usize) -> TokenKind {
-        let last = self.tokens.len() - 1;
-        self.tokens[(self.pos + n).min(last)].kind
+        let (at, last) = (self.pos + n, self.tokens.len() - 1);
+        if at >= self.groups.limit() { tt![eof] } else { self.tokens[at.min(last)].kind }
     }
 
     /// Where the bracket `n` tokens after the cursor is closed: how far after

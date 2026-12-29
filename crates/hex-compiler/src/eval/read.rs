@@ -66,6 +66,11 @@ impl Db {
         String::from_utf8_lossy(&bytes[..(len as usize)]).into_owned()
     }
 
+    /// The `u32` at `spot`.
+    pub(crate) fn word_at(&self, spot: Spot) -> u32 {
+        self.number_at(spot, 4) as u32
+    }
+
     /// The type at `spot`, a `type`.
     pub(crate) fn type_at(&self, spot: Spot) -> TyId {
         TyId::from_bits(self.number_at(spot, WORD))

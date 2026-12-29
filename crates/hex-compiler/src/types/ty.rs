@@ -796,7 +796,7 @@ impl Types {
     }
 
     /// Calls `f` with each type that `kind` is made of, and with those that a value in it
-    /// is computed from, as the `T` in `[u8; @sizeof(T)]`.
+    /// is computed from, as the `T` in `[u8; sizeof(T)]`.
     pub fn each_ty_part(&self, kind: TyKind, f: &mut dyn FnMut(TyId)) {
         self.each_part(kind, &mut |part| self.each_ty_of(part, f));
     }

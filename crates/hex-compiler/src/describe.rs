@@ -36,9 +36,9 @@ use crate::{
     },
 };
 
-/// The type of a part, by its name in `core::reflect` when it has one there.
+/// The type of a part, by its name in the module of the description when it has one there.
 #[derive(Clone, Copy)]
-enum Of {
+pub(crate) enum Of {
     Core(&'static str),
     Ty(TyId),
 }
@@ -52,6 +52,19 @@ pub enum What {
     Decls(Owner),
     /// The `Decl` of one item
     Decl(Owner, DefId),
+    /// The `Item` of the declaration that macros are given under this number
+    Item(u32),
+}
+
+impl What {
+    /// The module of `core` that declares the types of the description, and the name of its
+    /// own.
+    fn declared(self) -> [&'static str; 2] {
+        match self {
+            What::Item(_) => ["macros", "Item"],
+            _ => ["reflect", "TypeInfo"],
+        }
+    }
 }
 
 /// What declares the items that `@decls` lists.
@@ -62,9 +75,11 @@ pub enum Owner {
     Ty(TyId),
 }
 
-struct Writer<'a> {
-    db: &'a mut Db,
+pub(crate) struct Writer<'a> {
+    pub db: &'a mut Db,
     what: What,
+    /// The module of `core` that declares the types of the parts.
+    module: &'static str,
     /// The module that sees the type.
     from: DefId,
     body: Body,
@@ -81,21 +96,30 @@ impl Db {
                 TyKind::Named { .. } | TyKind::Any { .. } | TyKind::Type(_) | TyKind::Opaque { .. }
             ),
             What::Decls(_) => false,
-            What::Decl(..) => true,
+            What::Decl(..) | What::Item(_) => true,
         };
         let from = if sees_all { self.package_items(Self::CORE).root } else { from };
         if let Some(&known) = self.made.described.get(&(what, from)) {
             return known;
         }
-        let around = self.core_path(&["reflect", "TypeInfo"]).unwrap_or(from);
+        let declared = what.declared();
+        let around = self.core_path(&declared).unwrap_or(from);
         let span = self.def_span(around);
         let def = self.make_value(around, span);
         let body = bodies::empty(self, def);
-        let mut writer = Writer { db: self, what, from, body, span };
+        let mut writer = Writer {
+            db: self,
+            what,
+            module: declared[0],
+            from,
+            body,
+            span,
+        };
         let root = match what {
             What::Type(ty) => writer.info(ty),
             What::Decls(owner) => writer.decls(owner),
             What::Decl(owner, item) => writer.decl(owner, item),
+            What::Item(given) => writer.item(given),
         };
         let mut body = writer.body;
         body.root = Some(root);
@@ -133,39 +157,39 @@ impl Writer<'_> {
     fn ty_of(&mut self, of: Of) -> TyId {
         match of {
             Of::Ty(ty) => ty,
-            Of::Core(name) => match self.db.core_path(&["reflect", name]) {
+            Of::Core(name) => match self.db.core_path(&[self.module, name]) {
                 Some(def) => self.intern(TyKind::Named { def, args: List::EMPTY }),
                 None => self.intern(TyKind::Void),
             },
         }
     }
 
-    /// The index of the field or variant `name` of the type `of` in `core::reflect`.
+    /// The index of the field or variant `name` of the type `of`.
     fn index(&mut self, of: &'static str, name: &str) -> Option<u32> {
-        let def = self.db.core_path(&["reflect", of])?;
+        let def = self.db.core_path(&[self.module, of])?;
         let name = Field::Named(self.db.interner.intern(name));
         let fields = self.db.fields(def);
         let index = fields.fields.iter().position(|field| field.name == name)?;
         Some(index as u32)
     }
 
-    fn structure(&mut self, of: &'static str, fields: &[(&str, Node)]) -> Node {
+    pub fn structure(&mut self, of: &'static str, fields: &[(&str, Node)]) -> Node {
         let ty = self.ty_of(Of::Core(of));
         let mut parts = Vec::with_capacity(fields.len());
         for &(name, value) in fields {
             match self.index(of, name) {
                 Some(index) => parts.push((index, value)),
-                None => return self.missing(format!("reflect::{of}::{name}")),
+                None => return self.missing(format!("{}::{of}::{name}", self.module)),
             }
         }
         self.node(Kind::Struct(parts), ty)
     }
 
-    fn variant(&mut self, of: &'static str, name: &str, payload: Option<Node>) -> Node {
+    pub fn variant(&mut self, of: &'static str, name: &str, payload: Option<Node>) -> Node {
         let ty = self.ty_of(Of::Core(of));
         match self.index(of, name) {
             Some(variant) => self.node(Kind::Union { variant, payload }, ty),
-            None => self.missing(format!("reflect::{of}::{name}")),
+            None => self.missing(format!("{}::{of}::{name}", self.module)),
         }
     }
 
@@ -174,16 +198,21 @@ impl Writer<'_> {
         self.variant("TypeInfo", name, Some(payload))
     }
 
-    fn text(&mut self, text: &str) -> Node {
+    pub fn text(&mut self, text: &str) -> Node {
         let symbol = self.db.interner.intern(text);
-        let str_ty = self.intern(TyKind::Str);
-        let ty = self.reference(str_ty);
+        let ty = self.text_ty();
         self.node(Kind::Str(symbol), ty)
     }
 
     fn reference(&mut self, to: TyId) -> TyId {
         let origin = self.db.types.erased;
         self.intern(TyKind::Ref { mutable: false, origin, to })
+    }
+
+    /// `&str`
+    pub fn text_ty(&mut self) -> TyId {
+        let text = self.intern(TyKind::Str);
+        self.reference(text)
     }
 
     fn type_ty(&mut self) -> TyId {
@@ -201,7 +230,7 @@ impl Writer<'_> {
         self.node(Kind::Int(value), ty)
     }
 
-    fn small(&mut self, value: u32) -> Node {
+    pub fn small(&mut self, value: u32) -> Node {
         self.number(value.into(), TyKind::Int { signed: false, bits: 32 })
     }
 
@@ -214,13 +243,13 @@ impl Writer<'_> {
         self.number((value as i64).into(), TyKind::Int { signed: true, bits: 64 })
     }
 
-    fn flag(&mut self, value: bool) -> Node {
+    pub fn flag(&mut self, value: bool) -> Node {
         let ty = self.intern(TyKind::Bool);
         self.node(Kind::Bool(value), ty)
     }
 
     /// `&[elems]` as a slice, whose elements are each an `of`.
-    fn slice(&mut self, of: Of, elems: Vec<Node>) -> Node {
+    pub fn slice(&mut self, of: Of, elems: Vec<Node>) -> Node {
         let of = self.ty_of(of);
         let len = self.db.types.intern_value(Value::constant(elems.len() as i128));
         let array_ty = self.intern(TyKind::Array(of, len));
@@ -295,7 +324,7 @@ impl Writer<'_> {
     }
 
     /// An `Option` of an `of`.
-    fn optional(&mut self, of: Of, value: Option<Node>) -> Node {
+    pub fn optional(&mut self, of: Of, value: Option<Node>) -> Node {
         let of = self.ty_of(of);
         let Some(def) = self.db.core_def("Option") else { return self.missing("Option".to_string()) };
         let args = self.db.types.list_of(&[Arg::Ty(of)]);

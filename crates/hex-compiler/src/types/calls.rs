@@ -1,5 +1,5 @@
 //! Calls inside types (spec 5.5, 7.6.11): of a function that gives a type, as `Pair(T)`
-//! does in a field, or a value, as `@sizeof(T)` does in `[u8; @sizeof(T)]`. A constant of
+//! does in a field, or a value, as `sizeof(T)` does in `[u8; sizeof(T)]`. A constant of
 //! a trait, as `T::N`, is like one.
 //!
 //! A call is kept as it is written while an argument is not known. Two are the same when

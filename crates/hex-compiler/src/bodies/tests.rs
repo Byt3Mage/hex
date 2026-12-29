@@ -42,11 +42,11 @@ impl<T> List(T) {
     fn hidden(v: &Self) {}
     fn grow(v: &mut Self) {
         room := if v.room == 0 { 4 } else { v.room * 2 };
-        if @sizeof(T) > 0 {
+        if sizeof(T) > 0 {
             old := v.data as *mut u8;
-            to := Layout::array<T>(room) catch @panic("no value");
+            to := Layout::array<T>(room) catch package::trap::panic_with("no value");
             made := unsafe {
-                if v.room == 0 { Global {}.alloc(to) } else { Global {}.resize(old, (Layout::array<T>(v.room) catch @panic("no value")), to) }
+                if v.room == 0 { Global {}.alloc(to) } else { Global {}.resize(old, (Layout::array<T>(v.room) catch package::trap::panic_with("no value")), to) }
             };
             match made {
                 block! => v.data = block as *mut T,
@@ -61,8 +61,8 @@ impl<T: type(Sized)> Drop for List(T) {
         for i in 0..x.used {
             unsafe { discard(ptr::read(ptr::offset(x.data, i as isize))); }
         }
-        if x.room > 0 and @sizeof(T) > 0 {
-            unsafe { Global {}.free(x.data as *mut u8, (Layout::array<T>(x.room) catch @panic("no value"))); }
+        if x.room > 0 and sizeof(T) > 0 {
+            unsafe { Global {}.free(x.data as *mut u8, (Layout::array<T>(x.room) catch package::trap::panic_with("no value"))); }
         }
     }
 }
@@ -81,7 +81,7 @@ pub struct ListIter(T: type) { v: List(T) }
 impl<T> Iterator for ListIter(T) { const Item: type = T; fn next(it: &mut Self): ?T { it.v.pop() } }
 
 pub struct String { bytes: List(u8) }
-impl Deref for String { const Target: type = str; fn deref(x: &Self): &str { unsafe { @bitcast(&str, &x.bytes[..]) } } }
+impl Deref for String { const Target: type = str; fn deref(x: &Self): &str { unsafe { bitcast(&str, &x.bytes[..]) } } }
 impl String { pub fn new(): String { String { bytes: List::new() } } }
 impl Write for String {
     fn write_str(w: &mut Self, s: &str): void!WriteError {
@@ -93,9 +93,9 @@ impl Write for String {
 /// As `heap` of a C library
 pub mod heap {
     use package::ptr;
-    pub fn alloc(size: usize, align: usize): ?*mut u8 { Global {}.alloc(Layout::new(size, align) catch @panic("no value")) }
+    pub fn alloc(size: usize, align: usize): ?*mut u8 { Global {}.alloc(Layout::new(size, align) catch package::trap::panic_with("no value")) }
     pub unsafe fn free(block: *mut u8, size: usize, align: usize) {
-        unsafe { Global {}.free(block, (Layout::new(size, align) catch @panic("no value"))) }
+        unsafe { Global {}.free(block, (Layout::new(size, align) catch package::trap::panic_with("no value"))) }
     }
 }
 pub use package::cell::UnsafeCell;
@@ -103,11 +103,11 @@ impl<T> [T] { pub fn first(s: &[T]): ?&T { match s { [x, ..] => x, [] => .none }
 pub fn larger<T: type(Ord)>(a: T, b: T): T { if a < b { b } else { a } }
 
 pub struct Rc(T: type) { ptr: *T }
-impl<T> Rc(T) { pub fn new(x: T): Rc(T) { Rc { ptr: ptr::into_raw(@alloc(x)) } } }
+impl<T> Rc(T) { pub fn new(x: T): Rc(T) { Rc { ptr: ptr::into_raw(alloc(x)) } } }
 impl<T> Deref for Rc(T) { const Target: type = T; fn deref(x: &Self): &T { unsafe { &*x.ptr } } }
 
-pub fn owned<T>(x: T): *own T { @alloc(x) }
-#[builtin] pub fn trap(): never { @panic("trap") }
+pub fn owned<T>(x: T): *own T { alloc(x) }
+#[builtin] pub fn trap(): never { package::trap::panic_with("trap") }
 "#;
 
 pub(crate) struct Program {
@@ -407,7 +407,7 @@ fn read(): i32!String { .{ err: String::new() } }
 fn both(): i32!Bad { errdefer |r| { s: &(i32!Bad) = r; } b := read() catch |s| return .{ err: .{ parse: s } }; b + try eval(&.{ num: b }) }
 
 //# sorting and grids
-fn swap<T: type(Sized)>(a: &mut T, b: &mut T) { t := @replace(a, @replace(b, loop {})); }
+fn swap<T: type(Sized)>(a: &mut T, b: &mut T) { t := replace(a, replace(b, loop {})); }
 fn bubble<T: type(Ord, Copy)>(xs: &mut [T]) {
     mut done := false;
     while not done {
@@ -824,18 +824,18 @@ fn literals() {
             ),
             ("fn f(): [List(i32); 3] { .{ ... } }", &[]),
             // What is expected of a call tells its arguments, through a `?` too.
-            ("fn f(): ?*own [?i32; 4] { @alloc(.{ ... }) }", &[]),
-            ("fn f(): (*own ?i32)!i32 { @alloc(.none) }", &[]),
+            ("fn f(): ?*own [?i32; 4] { alloc(.{ ... }) }", &[]),
+            ("fn f(): (*own ?i32)!i32 { alloc(.none) }", &[]),
             (
-                "fn f() { mut l: List(?*own ?i32) = List::new(); l.push(@alloc(.none)); }",
+                "fn f() { mut l: List(?*own ?i32) = List::new(); l.push(alloc(.none)); }",
                 &[],
             ),
             (
-                "fn f(): ?*own i32 { @alloc(1.5) }",
-                &["expected `?*own i32`, and this is `*own <float>` (@alloc(1.5))"],
+                "fn f(): ?*own i32 { alloc(1.5) }",
+                &["expected `?*own i32`, and this is `*own <float>` (alloc(1.5))"],
             ),
             (
-                "fn f<T: type(Default), N: usize>(): *own [T; N] { @alloc(.{ ... }) }",
+                "fn f<T: type(Default), N: usize>(): *own [T; N] { alloc(.{ ... }) }",
                 &[],
             ),
         ],
@@ -1713,7 +1713,7 @@ fn methods() {
                 &["`twice` cannot be called on a trait object: its signature names `Self` again (d.twice())"],
             ),
             (
-                "trait W is type(Sized) { fn all(x: &Self): [u8; @sizeof(Self)]; } fn f(w: &any(W)) { x := w.all(); }",
+                "trait W is type(Sized) { fn all(x: &Self): [u8; sizeof(Self)]; } fn f(w: &any(W)) { x := w.all(); }",
                 &["`all` cannot be called on a trait object: its signature names `Self` again (w.all())"],
             ),
             (
@@ -1722,8 +1722,8 @@ fn methods() {
                 &["`all` cannot be called on a trait object: its signature names `Self` again (w.all())"],
             ),
             (
-                "fn f<T: type(Sized)>(): &str { @typename([u8; @sizeof(T)]) }",
-                &["`[u8; @sizeof(T)]` does not implement `Reflect` (@typename([u8; @sizeof(T)]))"],
+                "fn f<T: type(Sized)>(): &str { typename([u8; sizeof(T)]) }",
+                &["`[u8; sizeof(T)]` does not implement `Reflect` (typename([u8; sizeof(T)]))"],
             ),
             (
                 "fn f(d: &any(Draw, Reflect, 'static)) { x: ?&C = d.cast(C); t: TypeId = d.typeid(); }",
@@ -2402,11 +2402,11 @@ fn which_types_have_a_size() {
             vec![],
         ),
         (
-            "struct S(T: type(Sized)) { p: *T } fn f<T>(x: &S(T)) { @sizeof(T); }",
+            "struct S(T: type(Sized)) { p: *T } fn f<T>(x: &S(T)) { sizeof(T); }",
             vec![],
         ),
         (
-            "struct S(T: type(Sized)) { p: *T } impl<T> S(T) { fn f() { @sizeof(T); } }",
+            "struct S(T: type(Sized)) { p: *T } impl<T> S(T) { fn f() { sizeof(T); } }",
             vec![],
         ),
         (
@@ -2425,7 +2425,7 @@ fn which_types_have_a_size() {
             vec![],
         ),
         // Nothing does.
-        ("fn f<T>(x: &T) { @sizeof(T); }", vec![none("T", "@sizeof(T)")]),
+        ("fn f<T>(x: &T) { sizeof(T); }", vec![none("T", "sizeof(T)")]),
         ("fn f<T>(x: &T) { y := loop {} as T; }", vec![held("T", "y")]),
         (
             "fn f<T>(x: *T) { y := unsafe { core::ptr::read(x) }; }",
@@ -2436,15 +2436,15 @@ fn which_types_have_a_size() {
             vec![held("T", "y")],
         ),
         (
-            "fn f<T: type(Index(i32))>(x: &T) { @sizeof(T::Output); }",
-            vec![none("T::Output", "@sizeof(T::Output)")],
+            "fn f<T: type(Index(i32))>(x: &T) { sizeof(T::Output); }",
+            vec![none("T::Output", "sizeof(T::Output)")],
         ),
         // What has none is behind a pointer.
         (
-            "fn f<T>(x: &T): usize { @sizeof(&T) } fn g() { f<str>(\"a\"); f(&[1][..]); }",
+            "fn f<T>(x: &T): usize { sizeof(&T) } fn g() { f<str>(\"a\"); f(&[1][..]); }",
             vec![],
         ),
-        ("fn f() { @sizeof(str); }", vec![none("str", "@sizeof(str)")]),
+        ("fn f() { sizeof(str); }", vec![none("str", "sizeof(str)")]),
         (
             "fn f() { _ := Layout::array<[u8]>(1); }",
             vec![none("[u8]", "Layout::array<[u8]>(1)")],
@@ -2701,10 +2701,8 @@ fn unsafe_code() {
                 &["this pattern cannot match a `W` (.{ bits })"],
             ),
             (
-                "fn f() { @bitcast(f32, 1 as u32); @bitcast(bool, 1 as u8); unsafe { @bitcast(bool, 1 as u8); } }",
-                &[
-                    "`@bitcast` between types that are not both `Bits` needs an `unsafe` block (@bitcast(bool, 1 as u8))",
-                ],
+                "fn f() { bitcast(f32, 1 as u32); bitcast(bool, 1 as u8); unsafe { bitcast(bool, 1 as u8); } }",
+                &["`bitcast` between types that are not both `Bits` needs an `unsafe` block (bitcast(bool, 1 as u8))"],
             ),
         ],
     );
@@ -2965,8 +2963,8 @@ fn a_tuple_of_a_type_that_is_a_parameter() {
             (
                 "fn f<T: type(Reflect)>(t: &T) { eat(...t); } fn g(q: struct { *own i32, i32 }) { f(&q); }",
                 &[
-                    "`t` cannot be moved out of what a reference points at; borrow it, or exchange it with `@take` or \
-                     `@replace` (t)",
+                    "`t` cannot be moved out of what a reference points at; borrow it, or exchange it with `take` or \
+                     `replace` (t)",
                     &used("f(struct { *own i32, i32 })", "f(&q)"),
                 ],
             ),
@@ -3416,9 +3414,9 @@ fn format_strings() {
             (
                 r#"fn f(p: &P) { x := @fmt("{*p} {p.name:x} {p.hq}"); }"#,
                 &[
+                    "`P` has no field `hq` (hq)",
                     "`P` does not implement `Format` ({*p})",
                     "`&str` does not implement `Int` ({p.name:x})",
-                    "`P` has no field `hq` (hq)",
                 ],
             ),
         ],
@@ -3530,7 +3528,7 @@ fn modules_of_their_own_files_come_last() {
     let mut p = files(&[
         (
             "app.hxl",
-            "comptime { comptime for d in @decls(package) { @note(d.name); } }
+            "comptime { comptime for d in @decls(package) { note(d.name); } }
              pub fn first() {} mod inside {} use physics::step; extern \"C\" { fn abs(x: i32): i32; } struct Last {}",
         ),
         ("app/physics.hxl", "pub fn step() {}"),
@@ -3539,7 +3537,7 @@ fn modules_of_their_own_files_come_last() {
     let app = p.app;
     let found = p.errors(app);
     let names = ["first", "inside", "abs", "Last", "audio", "physics"];
-    assert_eq!(found, names.map(|name| format!("{name} (@note(d.name))")));
+    assert_eq!(found, names.map(|name| format!("{name} (note(d.name))")));
 }
 
 // rule: 5.4.2, 7.5.9, 7.8.14
@@ -3547,14 +3545,14 @@ fn modules_of_their_own_files_come_last() {
 fn parts_that_no_type_has() {
     let no = |what: &str, at: &str| format!("this makes no type: {what} ({at})");
     let [twice, keyword, of_field, of_tuple] = [
-        no("two fields have the name `a`", "@struct(&F0)"),
-        no("`fn` is not a name that a field may have", "@struct(&F1)"),
-        no("the field `a` is held by value, and `str` has no size", "@union(&F2)"),
-        no("the field `0` is held by value, and `str` has no size", "@tuple(&T)"),
+        no("two fields have the name `a`", "struct_of(&F0)"),
+        no("`fn` is not a name that a field may have", "struct_of(&F1)"),
+        no("the field `a` is held by value, and `str` has no size", "union_of(&F2)"),
+        no("the field `0` is held by value, and `str` has no size", "tuple_of(&T)"),
     ];
     let [wide, none, optional, element] = [
-        no("an integer has 1 to 64 bits, and not 65", "@int(true, 65)"),
-        no("an integer has 1 to 64 bits, and not 0", "@int(true, 0)"),
+        no("an integer has 1 to 64 bits, and not 65", "int_of(true, 65)"),
+        no("an integer has 1 to 64 bits, and not 0", "int_of(true, 0)"),
         no(
             "the value of an optional is held by value, and `str` has no size, while computing `f(<&[type]>)`",
             "?t[0]",
@@ -3570,12 +3568,12 @@ fn parts_that_no_type_has() {
          const F2: [Field; 1] = [Field::def(\"a\", str)];
          const T: [type; 1] = [str];",
         &[
-            ("const A: type = @struct(&F0);", &[twice.as_str()]),
-            ("const A: type = @struct(&F1);", &[keyword.as_str()]),
-            ("const A: type = @union(&F2);", &[of_field.as_str()]),
-            ("const A: type = @tuple(&T);", &[of_tuple.as_str()]),
-            ("const A: type = @int(true, 65);", &[wide.as_str()]),
-            ("const A: type = @int(true, 0);", &[none.as_str()]),
+            ("const A: type = struct_of(&F0);", &[twice.as_str()]),
+            ("const A: type = struct_of(&F1);", &[keyword.as_str()]),
+            ("const A: type = union_of(&F2);", &[of_field.as_str()]),
+            ("const A: type = tuple_of(&T);", &[of_tuple.as_str()]),
+            ("const A: type = int_of(true, 65);", &[wide.as_str()]),
+            ("const A: type = int_of(true, 0);", &[none.as_str()]),
             (
                 "fn f(t: &[type]): type { ?t[0] } const A: type = f(&T);",
                 &[optional.as_str(), "this is computed here (f(&T))"],
@@ -3595,22 +3593,22 @@ fn parts_that_no_type_has() {
                 ],
             ),
             (
-                "fn f(n: i32) { x := ?n; y := [n; 3]; z := ?i32; w := @int(true, 8); }",
+                "fn f(n: i32) { x := ?n; y := [n; 3]; z := ?i32; w := int_of(true, 8); }",
                 &[
                     "`?n` is not a value (?n)",
                     "`[n; 3]` is a type; an array of `3` copies is `[n ** 3]` ([n; 3])",
                     "`?i32` is not a value (?i32)",
-                    "a value of the type `type(Int)` exists only at compile time; name it with a `const`, or in a `comptime match` (@int(true, 8))",
+                    "a value of the type `type(Int)` exists only at compile time; name it with a `const`, or in a `comptime match` (int_of(true, 8))",
                 ],
             ),
             // The width may be a parameter.
             (
-                "fn f<N: u32>(x: @int(false, N)): @int(false, N) { x + x } fn g(): u8 { f<8>(1) }",
+                "fn f<N: u32>(x: int_of(false, N)): int_of(false, N) { x + x } fn g(): u8 { f<8>(1) }",
                 &[],
             ),
             (
-                "fn f<N: u32>(x: @int(false, N)) { y: bool = x; }",
-                &["expected `bool`, and this is `@int(false, N)` (x)"],
+                "fn f<N: u32>(x: int_of(false, N)) { y: bool = x; }",
+                &["expected `bool`, and this is `int_of(false, N)` (x)"],
             ),
         ],
     );
@@ -3648,7 +3646,7 @@ fn mistakes_are_reported_once() {
                 &["cannot find `Missing` in this scope (Missing)"],
             ),
             (
-                "fn f() { x: Missing = @alloc(.none); }",
+                "fn f() { x: Missing = alloc(.none); }",
                 &["cannot find `Missing` in this scope (Missing)"],
             ),
             (
@@ -3660,7 +3658,7 @@ fn mistakes_are_reported_once() {
                 &["cannot find `Missing` in this scope (Missing)"],
             ),
             (
-                "impl<T> Default for Missing { fn default(): Self { Self { a: @alloc([.none ** 4]) } } }",
+                "impl<T> Default for Missing { fn default(): Self { Self { a: alloc([.none ** 4]) } } }",
                 &["cannot find `Missing` in this scope (Missing)"],
             ),
             (
@@ -3748,7 +3746,7 @@ fn what_is_decided_at_compile_time() {
             ),
             // So does what asks a trait object what it hides.
             (
-                "fn f<T: type('static)>(x: &T): bool { a: &any('static) = x; a.typeid() == @typeid(i32) }",
+                "fn f<T: type('static)>(x: &T): bool { a: &any('static) = x; a.typeid() == typeid(i32) }",
                 &["`any` does not tell what it hides; that needs `Reflect` among its traits, as in `any(Reflect)` (a.typeid())"],
             ),
             (
@@ -3763,7 +3761,7 @@ fn what_is_decided_at_compile_time() {
                 "fn f<T: type('static)>(): bool { n: i32 = 1; a: &any(Reflect) = &n; if t! := a.cast(T) { true } else { false } }",
                 &["`T` does not implement `Reflect` (T)"],
             ),
-            ("fn f(a: &any(Reflect, 'static), b: &any(Debug, 'static)): bool { a.typeid() == b.typeid() }", &[]),
+            ("fn f(a: &any(Reflect, 'static), b: &any(Debug, Reflect, 'static)): bool { a.typeid() == b.typeid() }", &[]),
             // Nothing is said of a branch until it is taken, and then of each.
             ("fn f<T: type(Reflect)>(x: T): i32 { comptime if T == i32 { x } else { 1 } }", &[]),
             (
@@ -3774,7 +3772,7 @@ fn what_is_decided_at_compile_time() {
                 ],
             ),
             (
-                "fn f<T: type(Reflect)>(x: T): i32 { y: i32 = \"a\"; comptime if @sizeof(T) == 4 { 1 } else { 2 } } fn g() { f(1); }",
+                "fn f<T: type(Reflect)>(x: T): i32 { y: i32 = \"a\"; comptime if sizeof(T) == 4 { 1 } else { 2 } } fn g() { f(1); }",
                 &["expected `i32`, and this is `&str` (\"a\")"],
             ),
             (
@@ -3801,23 +3799,23 @@ fn what_is_decided_at_compile_time() {
             ("fn f() { @error(\"no\"); }", &["no (@error(\"no\"))"]),
             ("fn f() { comptime if false { @error(\"no\"); } }", &[]),
             (
-                "fn f<T: type(Reflect)>(x: T) { comptime if T != i32 { @error(@typename(T)); } } fn g() { f(1); f(true); }",
-                &["bool (@error(@typename(T)))", "this is for `app::f(bool)`, which is used here (f(true))"],
+                "fn f<T: type(Reflect)>(x: T) { comptime if T != i32 { @error(typename(T)); } } fn g() { f(1); f(true); }",
+                &["bool (@error(typename(T)))", "this is for `app::f(bool)`, which is used here (f(true))"],
             ),
             (
-                "fn f<T: type(Reflect)>(x: T) { @error(@typename(T)); }",
+                "fn f<T: type(Reflect)>(x: T) { @error(typename(T)); }",
                 &["this message depends on a parameter of the declaration it is in, and the call is reached for every \
-                   one; put it in a `comptime if` (@typename(T))"],
+                   one; put it in a `comptime if` (typename(T))"],
             ),
             // A closure is what its branch makes it.
             (
                 "fn call<F: type(fn(): i32)>(f: F): i32 { f() }
                  fn f<T: type(Reflect)>(x: T): i32 { call(|| { comptime if T == i32 { y := x; 1 } else { y := x; 2 } }) }
-                 fn g() { f(1); f(@alloc(1)); }",
+                 fn g() { f(1); f(alloc(1)); }",
                 &[
                     "`<closure>` does not implement `Call(struct {})` (call(|| { comptime if T == i32 { y := x; 1 } \
                      else { y := x; 2 } }))",
-                    "this is for `app::f(*own i32)`, which is used here (f(@alloc(1)))",
+                    "this is for `app::f(*own i32)`, which is used here (f(alloc(1)))",
                 ],
             ),
             // A method that only a vtable names, a drop, and a function value
@@ -3894,8 +3892,8 @@ fn user_attributes() {
                 &["cannot find `a` in this scope (a)"],
             ),
             (
-                "[[Name { to: @typename(T) }]] fn f<T: type(Reflect)>(x: T) {}",
-                &[&depends("Name { to: @typename(T) }")],
+                "[[Name { to: typename(T) }]] fn f<T: type(Reflect)>(x: T) {}",
+                &[&depends("Name { to: typename(T) }")],
             ),
             (
                 "struct L(N: usize) { x: i32 } impl<N: usize> L(N) { fn a([[Min { value: N }]] n: usize) {} [[Table {}]] fn b(x: &Self) {} }",
@@ -3959,11 +3957,11 @@ fn comptime_blocks_on_their_own() {
         &[
             // One in a module runs once, whatever uses it.
             (
-                "struct H { a: u64, b: u32 } comptime { if @sizeof(H) != 16 { @panic(\"no\"); } }",
+                "struct H { a: u64, b: u32 } comptime { if sizeof(H) != 16 { @panic(\"no\"); } }",
                 &[],
             ),
             (
-                "struct H { a: u64, b: u32 } comptime { if @sizeof(H) != 12 { @panic(\"no\"); } }",
+                "struct H { a: u64, b: u32 } comptime { if sizeof(H) != 12 { @panic(\"no\"); } }",
                 &["panic: no (@panic(\"no\"))"],
             ),
             (
@@ -3990,13 +3988,13 @@ fn comptime_blocks_on_their_own() {
             ),
             (
                 "struct Two(N: usize) { r: [?Ring(u8, N); 3] }
-                 fn size<N: usize>(): usize { @sizeof(Two(N)) }
+                 fn size<N: usize>(): usize { sizeof(Two(N)) }
                  fn f(): usize { size<2>() + size<1>() }",
                 &[small, "this is for `Ring(u8, 1)`, which this leads to (size<1>())"],
             ),
             // It does so when a layout is needed, and nothing needs one behind a pointer.
             (
-                "fn f(x: *Ring(u8, 1), y: fn(Ring(u8, 1)), z: *[Ring(u8, 1)]): &'static str { @typename(Ring(u8, 1)) }",
+                "fn f(x: *Ring(u8, 1), y: fn(Ring(u8, 1)), z: *[Ring(u8, 1)]): &'static str { typename(Ring(u8, 1)) }",
                 &[],
             ),
             (
@@ -4024,20 +4022,20 @@ fn comptime_blocks_on_their_own() {
             ),
             // The layout is known in it.
             (
-                "struct A(T: type(Sized)) { a: T, comptime { x: Self; if @sizeof(Self) != 2 { @panic(\"no\"); } } } fn f(x: A(u16)) {}",
+                "struct A(T: type(Sized)) { a: T, comptime { x: Self; if sizeof(Self) != 2 { @panic(\"no\"); } } } fn f(x: A(u16)) {}",
                 &[],
             ),
             (
-                "struct A(N: usize) { a: [u8; N], comptime { _ := @sizeof(B(N)); } }
-                 struct B(N: usize) { a: [u8; N], comptime { _ := @sizeof(A(N)); } }
+                "struct A(N: usize) { a: [u8; N], comptime { _ := sizeof(B(N)); } }
+                 struct B(N: usize) { a: [u8; N], comptime { _ := sizeof(A(N)); } }
                  fn f(x: A(3)) {}",
                 &[],
             ),
             (
-                "struct A(N: usize) { a: u8, comptime { _ := @sizeof(A(N + 1)); } } fn f(): usize { @sizeof(A(1)) }",
+                "struct A(N: usize) { a: u8, comptime { _ := sizeof(A(N + 1)); } } fn f(): usize { sizeof(A(1)) }",
                 &[
                     "a `comptime` block of `A(1)` leads to itself with ever larger arguments: more than 512 times, or in types \
-                   more than 64 deeper than here (@sizeof(A(1)))",
+                   more than 64 deeper than here (sizeof(A(1)))",
                 ],
             ),
             // It is checked once, for all arguments.
@@ -4162,8 +4160,8 @@ fn only_what_decides_is_filled_in() {
             (
                 "fn f<T, N: usize>(x: &T): T { comptime if N == 0 { *x } else { loop {} } } fn g() { f<i32, 0>(&1); }",
                 &[
-                    "`*x` cannot be moved out of what a reference points at; borrow it, or exchange it with `@take` or \
-                     `@replace` (*x)",
+                    "`*x` cannot be moved out of what a reference points at; borrow it, or exchange it with `take` or \
+                     `replace` (*x)",
                     "this is for `app::f(i32, 0)`, which is used here (f<i32, 0>(&1))",
                 ],
             ),
@@ -4174,16 +4172,16 @@ fn only_what_decides_is_filled_in() {
             ("fn f<T>(): T { @construct(T, .{ \"a\" }, .{ 1 }) }", &[&needs("@construct(T, .{ \"a\" }, .{ 1 })")]),
             ("fn f<T>(x: T): i32 { match x { comptime t => 1 } }", &[&needs("match x { comptime t => 1 }")]),
             (
-                "fn f<T: type(Sized)>(): i32 { comptime if @sizeof(T) == 4 { 1 } else { 2 } }",
-                &[&needs("@sizeof(T) == 4")],
+                "fn f<T: type(Sized)>(): i32 { comptime if sizeof(T) == 4 { 1 } else { 2 } }",
+                &[&needs("sizeof(T) == 4")],
             ),
             (
-                "fn f<T: type(Sized)>(): i32 { comptime match @alignof(T) { 4 => 1, _ => 2 } }",
-                &[&needs("@alignof(T)")],
+                "fn f<T: type(Sized)>(): i32 { comptime match alignof(T) { 4 => 1, _ => 2 } }",
+                &[&needs("alignof(T)")],
             ),
-            ("fn f<T: type(Sized)>() { comptime for i in 0..@sizeof(T) {} }", &[&needs("0..@sizeof(T)")]),
+            ("fn f<T: type(Sized)>() { comptime for i in 0..sizeof(T) {} }", &[&needs("0..sizeof(T)")]),
             (
-                "fn size<T: type(Sized)>(): usize { @sizeof(T) }
+                "fn size<T: type(Sized)>(): usize { sizeof(T) }
                  fn f<T: type(Sized)>(): i32 { comptime if size<T>() == 4 { 1 } else { 2 } }",
                 &[&needs("size<T>() == 4")],
             ),
@@ -4193,10 +4191,10 @@ fn only_what_decides_is_filled_in() {
             ),
             // What decides may depend on more once some of it is known.
             (
-                "fn f<T: type(Sized), N: usize>(): i32 { comptime if { comptime if N == 0 { true } else { @sizeof(T) == 4 } } { 1 } else { 2 } }
+                "fn f<T: type(Sized), N: usize>(): i32 { comptime if { comptime if N == 0 { true } else { sizeof(T) == 4 } } { 1 } else { 2 } }
                  fn g() { f<u8, 0>(); f<u8, 1>(); }",
                 &[
-                    &needs("{ comptime if N == 0 { true } else { @sizeof(T) == 4 } }"),
+                    &needs("{ comptime if N == 0 { true } else { sizeof(T) == 4 } }"),
                     "this is for `app::f(u8, 1)`, which is used here (f<u8, 1>())",
                 ],
             ),
@@ -4258,7 +4256,7 @@ fn a_field_of_a_packed_struct_has_no_address() {
 fn a_bitcast_keeps_every_byte() {
     let open = |ty: &str, at: &str| {
         format!(
-            "the size of `{ty}` is not known here, so nothing tells that `@bitcast` keeps every byte; a `comptime if` \
+            "the size of `{ty}` is not known here, so nothing tells that `bitcast` keeps every byte; a `comptime if` \
              on it fills in what it depends on ({at})"
         )
     };
@@ -4266,37 +4264,37 @@ fn a_bitcast_keeps_every_byte() {
         "",
         &[
             (
-                "fn f(): u64 { @bitcast(u64, 1u8) }",
-                &["`@bitcast` is between types of one size, and `u8` has 1 bytes and `u64` has 8 (@bitcast(u64, 1u8))"],
+                "fn f(): u64 { bitcast(u64, 1u8) }",
+                &["`bitcast` is between types of one size, and `u8` has 1 bytes and `u64` has 8 (bitcast(u64, 1u8))"],
             ),
             (
-                "fn f(s: &str): &i32 { unsafe { @bitcast(&i32, s) } }",
+                "fn f(s: &str): &i32 { unsafe { bitcast(&i32, s) } }",
                 &[
-                    "`@bitcast` is between types of one size, and `&str` has 16 bytes and `&i32` has 8 (@bitcast(&i32, s))",
+                    "`bitcast` is between types of one size, and `&str` has 16 bytes and `&i32` has 8 (bitcast(&i32, s))",
                 ],
             ),
             (
-                "fn f<T: type(Bits), U: type(Bits)>(x: T): U { @bitcast(U, x) }",
-                &[&open("T", "@bitcast(U, x)")],
+                "fn f<T: type(Bits), U: type(Bits)>(x: T): U { bitcast(U, x) }",
+                &[&open("T", "bitcast(U, x)")],
             ),
             (
-                "fn f<T>(p: *T): *u8 { unsafe { @bitcast(*u8, p) } }",
-                &[&open("*T", "@bitcast(*u8, p)")],
+                "fn f<T>(p: *T): *u8 { unsafe { bitcast(*u8, p) } }",
+                &[&open("*T", "bitcast(*u8, p)")],
             ),
             (
-                "fn mk(): some(fn()) { || {} } fn f() { unsafe { @bitcast(void, mk()); } }",
-                &[&open("some(...) from mk", "@bitcast(void, mk())")],
+                "fn mk(): some(fn()) { || {} } fn f() { unsafe { bitcast(void, mk()); } }",
+                &[&open("some(...) from mk", "bitcast(void, mk())")],
             ),
-            ("fn f<T: type(Sized)>(p: *T): *u8 { unsafe { @bitcast(*u8, p) } }", &[]),
-            ("fn f<T>(p: *T): *mut T { unsafe { @bitcast(*mut T, p) } }", &[]),
-            ("fn f<T>(p: ?*own T): *T { unsafe { @bitcast(*T, p) } }", &[]),
-            ("fn f<T: type(Bits)>(x: T): T { @bitcast(T, x) }", &[]),
+            ("fn f<T: type(Sized)>(p: *T): *u8 { unsafe { bitcast(*u8, p) } }", &[]),
+            ("fn f<T>(p: *T): *mut T { unsafe { bitcast(*mut T, p) } }", &[]),
+            ("fn f<T>(p: ?*own T): *T { unsafe { bitcast(*T, p) } }", &[]),
+            ("fn f<T: type(Bits)>(x: T): T { bitcast(T, x) }", &[]),
             (
-                "fn f<T: type(Bits, Reflect)>(x: T): u32 { comptime if @sizeof(T) == 4 { @bitcast(u32, x) } else { 0 } }",
+                "fn f<T: type(Bits, Reflect)>(x: T): u32 { comptime if sizeof(T) == 4 { bitcast(u32, x) } else { 0 } }",
                 &[],
             ),
             (
-                "fn f(): u32 { @bitcast(u32, 1) } fn g(): f64 { @bitcast(f64, 1u64) }",
+                "fn f(): u32 { bitcast(u32, 1) } fn g(): f64 { bitcast(f64, 1u64) }",
                 &[],
             ),
         ],
@@ -4464,7 +4462,7 @@ fn what_a_branch_in_a_closure_changes_is_asked_again() {
     // `USE` is what is done with `c`, a closure that takes `x` when `N` is 0.
     let cases = [
         ("twice(c);", call, "twice(c)"),
-        ("d: *own any(fn()) = @alloc(c);", call, "@alloc(c)"),
+        ("d: *own any(fn()) = alloc(c);", call, "alloc(c)"),
         ("d: &any(fn()) = &c;", call, "&c"),
         (
             "d: fn() = c;",
@@ -4479,7 +4477,7 @@ fn what_a_branch_in_a_closure_changes_is_asked_again() {
         ("a := [c ** 2];", "`<closure>` does not implement `Copy`", "c"),
         (
             "twice(|| c());",
-            "`c` cannot be moved out of what a reference points at; borrow it, or exchange it with `@take` or `@replace`",
+            "`c` cannot be moved out of what a reference points at; borrow it, or exchange it with `take` or `replace`",
             "c",
         ),
         ("c(); c();", "`c` was moved on line 16", "c()"),
@@ -4497,7 +4495,7 @@ fn what_a_branch_in_a_closure_changes_is_asked_again() {
     let mut wrong = String::new();
     for (code, error, at) in cases {
         let text = format!(
-            "{with}fn f(comptime N: i32) {{ x := @alloc(1); c := || {{ comptime if N == 0 {{ eat(x); }} }}; {code} }}\n\
+            "{with}fn f(comptime N: i32) {{ x := alloc(1); c := || {{ comptime if N == 0 {{ eat(x); }} }}; {code} }}\n\
              fn g() {{ f(1); f(0); }}"
         );
         let mut p = file(&text);
@@ -4513,12 +4511,12 @@ fn what_a_branch_in_a_closure_changes_is_asked_again() {
         &[
             // A caller knows only what `some(...)` says.
             (
-                "fn f(comptime N: i32): some(fn()) { x := @alloc(1); move || { comptime if N == 0 { eat(x); } } }\n\
+                "fn f(comptime N: i32): some(fn()) { x := alloc(1); move || { comptime if N == 0 { eat(x); } } }\n\
                  fn g() { f(1); f(0); }",
                 &[&format!("{call} (f)"), "this is for `app::f(0)` (f)"],
             ),
             (
-                "fn f(comptime N: i32): some(Copy) { x := @alloc(1); move || { comptime if N == 0 { y := &x; } } }\n\
+                "fn f(comptime N: i32): some(Copy) { x := alloc(1); move || { comptime if N == 0 { y := &x; } } }\n\
                  fn g() { f(1); f(0); }",
                 &[
                     "`<closure>` does not implement `Copy` (f)",
@@ -4528,7 +4526,7 @@ fn what_a_branch_in_a_closure_changes_is_asked_again() {
             // The second parameter is filled in after the first.
             (
                 "fn f(comptime N: i32, comptime M: i32) {\n\
-                     x := @alloc(1);\n\
+                     x := alloc(1);\n\
                      comptime if M == 1 { twice(|| { comptime if N == 0 { eat(x); } }); }\n\
                  }\n\
                  fn g() { f(1, 1); f(0, 2); f(0, 1); }",
@@ -4570,7 +4568,7 @@ fn bounds_of_what_is_found_later() {
         &[
             // The only impl that can fit has a bound of its own.
             (
-                "fn f() { mut s := S { t: .none }; wants(&s); s.t = @alloc(1 as i32); }",
+                "fn f() { mut s := S { t: .none }; wants(&s); s.t = alloc(1 as i32); }",
                 &[&not("*own i32", "Copy", "wants(&s)")],
             ),
             ("fn f() { mut s := S { t: .none }; wants(&s); s.t = 1 as i32; }", &[]),
@@ -4591,7 +4589,7 @@ fn bounds_of_what_is_found_later() {
                 ],
             ),
             (
-                "fn f(mut a: At(i32), mut b: At(*own i32)) { a[0] = 1; b[0] = @alloc(1); }",
+                "fn f(mut a: At(i32), mut b: At(*own i32)) { a[0] = 1; b[0] = alloc(1); }",
                 &["`At(*own i32)` does not implement `IndexMut`, so what it gives cannot be changed (b[0])"],
             ),
             (
@@ -4646,8 +4644,8 @@ fn borrows_in_what_is_decided_for_each_argument() {
             ),
             // What is moved depends on what it is.
             (
-                "fn f<T: type(Reflect)>(x: T): T { y := x; comptime if T == i32 { x } else { x } } fn g() { f(1); f(@alloc(1)); }",
-                &["`x` was moved on line 2 (x)", "this is for `app::f(*own i32)`, which is used here (f(@alloc(1)))"],
+                "fn f<T: type(Reflect)>(x: T): T { y := x; comptime if T == i32 { x } else { x } } fn g() { f(1); f(alloc(1)); }",
+                &["`x` was moved on line 2 (x)", "this is for `app::f(*own i32)`, which is used here (f(alloc(1)))"],
             ),
         ],
     );
@@ -5018,121 +5016,11 @@ fn arguments_known_at_compile_time() {
     );
 }
 
-/// A description is a value like any other, so `core::fields` counts on nothing in one that
-/// it did not check.
-// rule: 11.10.1, 6.7.2, 7.8.7
-#[test]
-fn descriptions_given_to_core_fields() {
-    let used = |of: &str, at: &str| format!("this is for `core::fields::{of}`, which is used here ({at})");
-    let not_whole = |what: &str| format!("panic: {what} (whole(info, @typeinfo(T)))");
-    let hides = not_whole("the description leaves out fields; pass one from where they are visible");
-    each(
-        "
-            use core::fields;
-            mod m { pub struct Shut { a: *own i32, pub b: i32 } }
-            struct No { a: i32 }
-            struct S { a: No, b: i32 }
-            struct P { a: i32, b: i32 }
-            struct Q { a: i32, b: i32 }
-            union U { a: i32, b: i32 }
-            raw union R { a: i32, b: f32 }
-            const P_INFO: StructInfo = @typeinfo(P).struct_type catch @panic(\"no struct\");
-            fn with(fields: &'static [Field]): TypeInfo { mut s := P_INFO; s.fields = fields; .{ struct_type: s } }
-            const TWICE: [Field; 2] = [P_INFO.fields[0], P_INFO.fields[0]];
-            fn renamed(): Field { mut f := P_INFO.fields[1]; f.name = \"a\"; f }
-            const RENAMED: [Field; 2] = [P_INFO.fields[0], renamed()];
-            fn copy(x: &P, comptime info: TypeInfo): P { fields::clone(x, info) }
-        ",
-        &[
-            ("fn f(x: &P): P { copy(x, @typeinfo(P)) }", &[]),
-            (
-                "fn f(x: &m::Shut): bool { fields::eq(x, x, @typeinfo(m::Shut)) }",
-                &[
-                    &hides,
-                    &used("eq(Shut, <TypeInfo>)", "fields::eq(x, x, @typeinfo(m::Shut))"),
-                ],
-            ),
-            (
-                "fn f(x: &P): P { fields::clone(x, with(&P_INFO.fields[1..])) }",
-                &[
-                    &hides,
-                    &used("clone(P, <TypeInfo>)", "fields::clone(x, with(&P_INFO.fields[1..]))"),
-                ],
-            ),
-            (
-                "fn f(x: &P): P { fields::clone(x, with(&TWICE)) }",
-                &[
-                    &not_whole("the description does not have each field once, in order"),
-                    &used("clone(P, <TypeInfo>)", "fields::clone(x, with(&TWICE))"),
-                ],
-            ),
-            // One of no type has no place, and may name any field.
-            (
-                "const MADE: [Field; 2] = [Field::def(\"b\", i32), P_INFO.fields[1]]; \
-                 fn f(x: &P): P { fields::clone(x, with(&MADE)) }",
-                &[
-                    &not_whole("the description does not have each field once, in order"),
-                    &used("clone(P, <TypeInfo>)", "fields::clone(x, with(&MADE))"),
-                ],
-            ),
-            (
-                "fn f(x: &P): bool { fields::eq(x, x, @typeinfo(Q)) }",
-                &[
-                    "the `Field` `a` belongs to `Q`, and not to `P` (f)",
-                    "here `f` is the `Field` `a` (f)",
-                    "the `Field` `a` belongs to `Q`, and not to `P` (f)",
-                    "here `f` is the `Field` `a` (f)",
-                    &used("eq(P, <TypeInfo>)", "fields::eq(x, x, @typeinfo(Q))"),
-                ],
-            ),
-            (
-                "fn f(x: &P): bool { fields::eq(x, x, with(&RENAMED)) }",
-                &[
-                    "this `Field` was changed after it was taken from a description of `P` (f)",
-                    "here `f` is the `Field` `a` (f)",
-                    "this `Field` was changed after it was taken from a description of `P` (f)",
-                    "here `f` is the `Field` `a` (f)",
-                    &used("eq(P, <TypeInfo>)", "fields::eq(x, x, with(&RENAMED))"),
-                ],
-            ),
-            (
-                "fn f(x: &P): P { fields::clone(x, @typeinfo(U)) }",
-                &[
-                    &not_whole("this describes another type"),
-                    &used("clone(P, <TypeInfo>)", "fields::clone(x, @typeinfo(U))"),
-                ],
-            ),
-            (
-                "fn f(x: &R): bool { fields::eq(x, x, @typeinfo(R)) }",
-                &[
-                    "nothing tells which variant a raw union holds (@error(RAW))",
-                    &used("eq(R, <TypeInfo>)", "fields::eq(x, x, @typeinfo(R))"),
-                ],
-            ),
-            (
-                "fn f(x: &i32): bool { fields::eq(x, x, @typeinfo(i32)) }",
-                &[
-                    "only a struct and a union have fields (@error(OTHER))",
-                    &used("eq(i32, <TypeInfo>)", "fields::eq(x, x, @typeinfo(i32))"),
-                ],
-            ),
-            (
-                "fn f(x: &S): bool { fields::eq(x, x, @typeinfo(S)) }",
-                &[
-                    "there is no `!=` for `No` and `No` (@field(a, f) != @field(b, f))",
-                    "here `f` is the `Field` `a` (@field(a, f) != @field(b, f))",
-                    &used("eq(S, <TypeInfo>)", "fields::eq(x, x, @typeinfo(S))"),
-                ],
-            ),
-        ],
-    );
-}
-
 // rule: 5.5.1, 6.1.2, 6.1.4
 #[test]
 fn items_of_a_type_that_a_call_gives() {
     let with = "
-        fn Fits(comptime n: usize): type(Int, Default) { @int(false, n as u32) }
+        fn Fits(comptime n: usize): type(Int, Default) { int_of(false, n as u32) }
         fn Pick(T: type): type { union { a: T, b } }
         trait Has { const O: type; }
         impl Has for u4 { const O: type = i32; }
@@ -5147,7 +5035,7 @@ fn items_of_a_type_that_a_call_gives() {
                 &[],
             ),
             (
-                "const M: u5 = Fits(5)::MAX; fn f(): u5 { (Fits(5))::MIN + @int(false, 5)::default() }",
+                "const M: u5 = Fits(5)::MAX; fn f(): u5 { (Fits(5))::MIN + int_of(false, 5)::default() }",
                 &[],
             ),
             ("fn f(x: [u8; Fits(2)::MAX as usize]): [u8; 3] { x }", &[]),
@@ -5166,7 +5054,7 @@ fn items_of_a_type_that_a_call_gives() {
 #[test]
 fn an_argument_with_an_error_is_the_only_error() {
     let with = "
-        fn Fits(comptime n: usize): type(Int, Default) { @int(false, (n + 1) as u32) }
+        fn Fits(comptime n: usize): type(Int, Default) { int_of(false, (n + 1) as u32) }
         fn f(comptime n: usize, x: i32): i32 { x }
         fn h<N: usize>(x: i32): i32 { x }
     ";
@@ -5196,14 +5084,14 @@ fn addresses_and_files() {
     each(
         "",
         &[
-            ("fn f(a: usize): ?*u32 { @ptr_from_addr(a) }", &[]),
+            ("fn f(a: usize): ?*u32 { ptr_from_addr(a) }", &[]),
             (
-                "const P: ?*u32 = @ptr_from_addr(16);",
-                &["an address is not known at compile time (@ptr_from_addr(16))"],
+                "const P: ?*u32 = ptr_from_addr(16);",
+                &["an address is not known at compile time (ptr_from_addr(16))"],
             ),
             (
-                "fn f(a: usize): ?*[u8] { @ptr_from_addr(a) }",
-                &["`[u8]` does not implement `Sized` (@ptr_from_addr(a))"],
+                "fn f(a: usize): ?*[u8] { ptr_from_addr(a) }",
+                &["`[u8]` does not implement `Sized` (ptr_from_addr(a))"],
             ),
             ("fn f(): &'static [u8] { @embed_file(\"app.hxl\") }", &[]),
             (
@@ -5264,7 +5152,7 @@ fn files_of_a_program() {
 fn calls_in_types() {
     let needs_call = "depends on the parameters of the declaration it is in, so here it has to be a call of a function";
     each(
-        "fn pack<T: type(Sized)>(x: &T): [u8; @sizeof(T)] { [7 ** @sizeof(T)] } \
+        "fn pack<T: type(Sized)>(x: &T): [u8; sizeof(T)] { [7 ** sizeof(T)] } \
          trait A { const N: usize; } trait B { const N: usize; } fn div(x: usize): usize { 10 / x } \
          fn Id(T: type(Sized)): type(Sized) { T } fn Any(T: type): type { T }",
         &[
@@ -5274,14 +5162,14 @@ fn calls_in_types() {
                 &["expected `[u8; 4]`, and this is `[u8; 8]` (pack(&1i64))"],
             ),
             // Two calls are the same when their functions and arguments are.
-            ("fn f<U: type(Sized)>(x: &U): [u8; @sizeof(U)] { pack(x) }", &[]),
+            ("fn f<U: type(Sized)>(x: &U): [u8; sizeof(U)] { pack(x) }", &[]),
             (
-                "fn f<U: type(Sized)>(x: &U): [u8; @sizeof(?U)] { pack(x) }",
-                &["expected `[u8; @sizeof(?U)]`, and this is `[u8; @sizeof(U)]` (pack(x))"],
+                "fn f<U: type(Sized)>(x: &U): [u8; sizeof(?U)] { pack(x) }",
+                &["expected `[u8; sizeof(?U)]`, and this is `[u8; sizeof(U)]` (pack(x))"],
             ),
             (
-                "fn f<T: type(Sized)>(): [u8; @sizeof(T)] { [7 ** 4] }",
-                &["expected `[u8; @sizeof(T)]`, and this is `[u8; 4]` ([7 ** 4])"],
+                "fn f<T: type(Sized)>(): [u8; sizeof(T)] { [7 ** 4] }",
+                &["expected `[u8; sizeof(T)]`, and this is `[u8; 4]` ([7 ** 4])"],
             ),
             // So the constants of two traits differ, whatever their names are.
             (
@@ -5355,7 +5243,7 @@ fn calls_in_types() {
                     "this is computed here (div(0))",
                 ],
             ),
-            ("struct S { a: [u8; @sizeof(S)] }", &["`S` depends on itself (S)"]),
+            ("struct S { a: [u8; sizeof(S)] }", &["`S` depends on itself (S)"]),
             (
                 "fn G(n: usize): type { G(n + 1) } fn f(x: G(3)) {}",
                 &[

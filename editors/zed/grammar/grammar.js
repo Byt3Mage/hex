@@ -19,6 +19,8 @@ module.exports = grammar({
 
   word: $ => $.identifier,
 
+  inline: $ => [$._name],
+
   rules: {
     source_file: $ => repeat($._token),
 
@@ -38,6 +40,7 @@ module.exports = grammar({
       $.static,
       $.jump,
       $.keyword,
+      alias(choice('$for', '$if', '$else'), $.keyword),
       $.variant,
       $.literal,
       $.block,
@@ -48,12 +51,15 @@ module.exports = grammar({
       '<', '>', ',', ';', '::', '#',
     ),
 
+    // A name that a `quote` may put in.
+    _name: $ => choice($.identifier, $.insert),
+
     // -----------------------------------------------------------------------
     // Items
 
     function: $ => prec.right(seq(
       'fn',
-      field('name', $.identifier),
+      field('name', $._name),
       optional($.generics),
       optional(seq(
         $.parameters,
@@ -69,7 +75,7 @@ module.exports = grammar({
       optional(choice(
         seq(
           optional(field('backing', $.parens)),
-          field('name', $.identifier),
+          field('name', $._name),
           optional($.parameters),
           optional(field('body', $.fields)),
         ),
@@ -82,7 +88,7 @@ module.exports = grammar({
       optional(choice(
         seq(
           optional(field('backing', $.parens)),
-          field('name', $.identifier),
+          field('name', $._name),
           optional($.parameters),
           optional(field('body', $.fields)),
         ),
@@ -94,7 +100,7 @@ module.exports = grammar({
 
     trait: $ => prec.right(seq(
       'trait',
-      field('name', $.identifier),
+      field('name', $._name),
       optional($.parameters),
       optional(seq('is', field('supertraits', $.head))),
       optional(field('body', $.block)),
@@ -109,17 +115,17 @@ module.exports = grammar({
 
     module: $ => prec.right(seq(
       'mod',
-      field('name', $.identifier),
+      field('name', $._name),
       optional(field('body', $.block)),
     )),
 
     constant: $ => prec.right(seq(
       'const',
-      field('name', $.identifier),
+      field('name', $._name),
       optional($.parameters),
     )),
 
-    static: $ => seq('static', field('name', $.identifier)),
+    static: $ => seq('static', field('name', $._name)),
 
     // What comes before the `{` of a body, where no `{` starts a struct literal.
     head: $ => prec.right(repeat1(choice(
@@ -153,10 +159,10 @@ module.exports = grammar({
     // Expressions
 
     // `name:`, which is a field, a parameter, or a local by where it is.
-    binding: $ => prec(1, seq(field('name', $.identifier), ':')),
+    binding: $ => prec(1, seq(field('name', $._name), ':')),
 
     loop_label: $ => prec(2, seq(
-      field('name', $.identifier),
+      field('name', $._name),
       ':',
       alias(choice('for', 'while', 'loop'), $.keyword),
     )),
@@ -170,6 +176,7 @@ module.exports = grammar({
     _operand: $ => prec.right(seq(
       choice(
         $.identifier,
+        $.insert,
         $.self_type,
         $.call,
         $.parens,
@@ -187,18 +194,18 @@ module.exports = grammar({
     field: $ => prec.right(seq(
       choice('.', '?.'),
       field('name', choice(
-        $.identifier,
+        $._name,
         alias(token.immediate(/[0-9]+/), $.number),
       )),
       optional(field('arguments', $.parens)),
     )),
 
-    call: $ => prec(1, seq(field('function', $.identifier), field('arguments', $.parens))),
+    call: $ => prec(1, seq(field('function', $._name), field('arguments', $.parens))),
 
     builtin_call: $ => prec(1, seq(field('function', $.builtin), field('arguments', $.parens))),
 
     format_call: $ => prec(2, seq(
-      field('function', alias('@fmt', $.builtin)),
+      field('function', alias(choice('@fmt', '@panic'), $.builtin)),
       '(',
       alias($.format_string, $.string),
       optional(','),
@@ -206,7 +213,7 @@ module.exports = grammar({
     )),
 
     // `.name`, a variant of the union that is expected.
-    variant: $ => seq('.', field('name', $.identifier)),
+    variant: $ => seq('.', field('name', $._name)),
 
     // `.{ ... }`
     literal: $ => around($, '.{', '}'),
@@ -263,7 +270,10 @@ module.exports = grammar({
     boolean: _ => choice('true', 'false'),
 
     identifier: _ => /[A-Za-z_][A-Za-z0-9_]*/,
-    builtin: _ => /@[A-Za-z_][A-Za-z0-9_]*/,
+    // Of a macro in another module, as `@lib::log`, with its path.
+    builtin: _ => /@[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*/,
+    // What a `quote` puts in: `$name`, or `$(...)`, whose brackets come after.
+    insert: _ => /\$([A-Za-z_][A-Za-z0-9_]*)?/,
     origin: _ => /'[A-Za-z_][A-Za-z0-9_]*/,
 
     // With its suffix, as in `5u3`.

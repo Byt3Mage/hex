@@ -198,7 +198,7 @@ fn trait_objects_and_closures() {
         fn thrice<F: type(fn(i32): i32)>(f: F): i32 { f(f(f(1))) }
         fn double(x: i32): i32 { x * 2 }
         pub fn main(): i32 {
-            all: [*own any(Speaks); 2] = [@alloc(Dog { age: 3 }), @alloc(Cat { lives: @alloc(9) })];
+            all: [*own any(Speaks); 2] = [alloc(Dog { age: 3 }), alloc(Cat { lives: alloc(9) })];
             mut sum := 0;
             for i in 0..2 { s: &any(Speaks) = &*all[i]; sum += s.say(2) + named(s); }
             if sum != 317 { return 1; }
@@ -231,7 +231,7 @@ fn drops_run_in_order() {
             mut b := give(98);
             b = give(99);
             { t := Two { a: give(100), b: give(101) }; moved := t.b; }
-            boxed: *own any(Debug) = @alloc(1);
+            boxed: *own any(Debug) = alloc(1);
             c: [Loud; 2] = [give(102), give(103)];
         }
         ",
@@ -270,6 +270,13 @@ fn traps_say_where() {
         "app.hxl:1:32: no value",
     );
     traps("pub fn main() { @panic(\"the end\"); }", "app.hxl:1:17: the end");
+    traps(
+        "fn find(id: u32) { what := \"player\";\n@panic(\"{{no}} {what} {id:>4}\"); }\npub fn main() { find(7); }",
+        "app.hxl:2:1: {no} player    7",
+    );
+    // What has a value in it is cut after 512 bytes, before a character that is not all there.
+    let cut = format!("app.hxl:1:27: {}", "a".repeat(511));
+    traps("pub fn main() { e := 'é'; @panic(\"{e:a>512}\"); }", &cut);
 }
 
 // rule: 12.1.2, 12.1.3, 12.1.4, 12.1.5, 12.1.6, 12.1.8
@@ -387,7 +394,7 @@ fn libraries_are_linked_when_they_are_used() {
 fn addresses_and_the_bytes_of_files() {
     is_right(
         "
-        fn at(a: usize): ?*u32 { @ptr_from_addr(a) }
+        fn at(a: usize): ?*u32 { ptr_from_addr(a) }
         static ALL: &'static [u8] = @embed_file(\"app.hxl\");
         const LEN: usize = comptime @embed_file(\"app.hxl\").len();
         pub fn main(): i32 {
@@ -414,7 +421,7 @@ fn instances_of_a_body_that_is_decided_for_each_argument() {
             fn drop(h: &mut Self) { comptime if T == bool { unsafe { *h.count += 10; } } else { unsafe { *h.count += 1; } } }
         }
         trait Size { fn size(x: &Self): usize; }
-        impl<T: type(Reflect)> Size for ?T { fn size(x: &Self): usize { comptime if T == i32 { 100 } else { @sizeof(T) } } }
+        impl<T: type(Reflect)> Size for ?T { fn size(x: &Self): usize { comptime if T == i32 { 100 } else { sizeof(T) } } }
         fn sizes(a: &any(Size), b: &any(Size)): usize { a.size() + b.size() }
         fn pick<T: type(Reflect)>(x: T): fn(i32): i32 { comptime if T == i32 { |n| n + 1 } else { |n| n * 5 } }
         fn hold<T: type(Reflect)>(x: T): some(fn(): i32) { move || comptime if T == *own i32 { *x } else { 2 } }
@@ -423,9 +430,9 @@ fn instances_of_a_body_that_is_decided_for_each_argument() {
             if sizes(&a, &b) != 102 { return 1; }
             if (pick(1)(4) != 5) or (pick(true)(4) != 20) { return 2; }
             mut count: i32 = 0;
-            { x := Held { x: true, count: &mut count }; y := Held { x: @alloc(1), count: &mut count }; z := x; }
+            { x := Held { x: true, count: &mut count }; y := Held { x: alloc(1), count: &mut count }; z := x; }
             if count != 11 { return 4; }
-            if (hold(@alloc(7))() != 7) or (hold('a')() != 2) { return 3; }
+            if (hold(alloc(7))() != 7) or (hold('a')() != 2) { return 3; }
             0
         }
         ",

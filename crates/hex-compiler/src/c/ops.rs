@@ -434,6 +434,26 @@ impl Writer<'_> {
                     _ => format!("{id}ull"),
                 }
             }
+            // Only code that is never compiled has these.
+            Intrinsic::QuoteScope
+            | Intrinsic::QuoteText
+            | Intrinsic::QuotePut
+            | Intrinsic::NewTokens
+            | Intrinsic::LiteralTokens
+            | Intrinsic::JoinTokens
+            | Intrinsic::HasTokens
+            | Intrinsic::NextToken
+            | Intrinsic::TokenText
+            | Intrinsic::TokensPart
+            | Intrinsic::ReadTokens
+            | Intrinsic::GivenItem
+            | Intrinsic::NameTokens
+            | Intrinsic::DocTokens
+            | Intrinsic::TextTokens
+            | Intrinsic::ShownTokens
+            | Intrinsic::FailAt
+            | Intrinsic::FailInText
+            | Intrinsic::FailAtCall => return self.act(out, "__builtin_unreachable();"),
             Intrinsic::Leak | Intrinsic::NoteText | Intrinsic::NoteEnd | Intrinsic::MakeStatic => return Ok(()),
             Intrinsic::TargetArch => format!("{}", self.db.target.arch as u32),
             Intrinsic::TargetOs => format!("{}", self.db.target.os as u32),

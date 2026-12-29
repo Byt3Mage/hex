@@ -14,6 +14,9 @@ use hex_syntax::fx::HashMap;
 pub struct FileId(u32);
 
 impl FileId {
+    /// The root file of `core`
+    pub const FIRST: FileId = FileId(0);
+
     pub fn index(self) -> usize {
         self.0 as usize
     }
@@ -164,6 +167,18 @@ impl SourceMap {
             return id;
         }
         self.insert(path, String::new(), true)
+    }
+
+    /// Adds a file that the compiler made, which stands for the one at `path`.
+    pub(crate) fn add_made(&mut self, path: &Path, text: String) -> FileId {
+        let id = FileId(self.files.len() as u32);
+        self.files.push(SourceFile {
+            path: path.to_path_buf(),
+            text,
+            missing: false,
+            breaks: OnceCell::new(),
+        });
+        id
     }
 
     pub fn get(&self, id: FileId) -> &SourceFile {

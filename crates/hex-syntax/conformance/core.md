@@ -1,4 +1,4 @@
-[11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.10, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
+[11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.13, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
 
 [11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), and maps with their hashers (11.6) are in `base`, and so are the cells (section 11.12), `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8).
 
@@ -66,7 +66,7 @@
 
 ### 11.3 Formatting
 
-[11.3.1] `@fmt` takes a **format string**: a string literal, written directly as its only argument, whose braces hold expressions. It writes nothing itself. It gives a value that implements `Format` and shows the text.
+[11.3.1] The macro `@fmt` takes a **format string**: a string literal, written directly as its only argument, whose braces hold expressions. It writes nothing itself. It gives a value that implements `Format` and shows the text.
 
 ```
 print(@fmt("{p.name} has {(hp * 100) / max}% health\n"));
@@ -87,8 +87,8 @@ A spec is `[[fill]align][+][#][0][width][.precision][kind]`, with `width` and `p
 | [11.3.7] `+` | Numbers show a sign when not negative too. |
 | [11.3.8] `#` | `0x`, `0b` and `0o` before `x` and `X`, `b` and `o`. |
 | [11.3.9] `0` | Numbers pad with zeros after the sign and prefix; `fill` and `align` are ignored. |
-| [11.3.10] `width` | The fewest characters (Unicode scalar values) the piece takes. |
-| [11.3.11] `precision` | Digits after the decimal point of a float. Other built-in types ignore it. |
+| [11.3.10] `width` | The fewest characters (Unicode scalar values) the piece takes, at most 65535. |
+| [11.3.11] `precision` | Digits after the decimal point of a float, at most 65535. Other built-in types ignore it. |
 | [11.3.12] `kind` | None: the value's `Format`. `?`: its `Debug`. `x`, `X`, `b`, `o`: lower and upper hexadecimal, binary and octal, for types implementing `Int`. `e`: exponent form, for types implementing `Float`. |
 
 [11.3.13] A negative integer in `x`, `X`, `b` or `o` shows its two's complement at its type's width, so `{(-1 as i8):x}` is `ff`.
@@ -109,18 +109,7 @@ pub union FormatKind { display, debug, lower_hex, upper_hex, binary, octal, expo
 - [11.3.16] **`Int` and `Float`** are core traits the compiler implements for the integer and the float primitives. Neither can be implemented.
 - [11.3.17] **`Formatter`** is what `fmt` and `debug` write to. It holds the writer, as a `&mut any(Write)`, so no impl depends on which writer it is, and how deep the debug output is (11.3.25). Each of its methods returns a `void!WriteError`. `write_str(f: &mut Self, s: &str)` and `write_char(f: &mut Self, c: char)` add text. `value(f: &mut Self, x: &T, spec: FormatSpec)` with `T: type(Format)` shows a value with the spec applied; `radix` does the same for `x`, `X`, `b` and `o` with `T: type(Int, Format)`, `exponent` for `e` with `T: type(Float, Format)`, and `debug` for `?` with `T: type(Debug)`.
 - [11.3.18] **Padding.** The numbers apply the whole spec in their own `fmt`. For every other type, `value` and `debug` first write to a writer that only counts characters, and then pad to `width`, so an implementation never handles `fill`, `align` or `width` itself.
-- [11.3.19] **Expansion.** The parser turns `@fmt("…")` into a call of the ordinary function `fmt::args`. It is given a tuple of the `&expr` of each piece, and a closure with no captures that makes one call for each run of text and each piece, in order. The names in the closure are ones no program can write. Nothing else in the language knows of formatting.
-
-```
-fmt::args(.{ &p.name, &((hp * 100) / max) }, |v, out| {
-    try out.value(v.0, FormatSpec { ... });
-    try out.write_str(" has ");
-    try out.value(v.1, FormatSpec { ... });
-    out.write_str("% health\n")
-})
-```
-
-`fmt::args` gives an `Args(T)`, a struct that holds the tuple and the function, and implements `Format` by calling it.
+- [11.3.19] **`fmt` is a macro** of `core` (section 7.10), so nothing else in the language knows of formatting. It gives an `Args(T)`, which implements `Format`. It holds a tuple of the `&expr` of each piece, so each is computed once, where the format string is, and a closure with no captures that makes one call for each run of text and each piece, in order.
 
 [11.3.28] **Writers.** A type that text can be written to implements `Write`:
 
@@ -134,17 +123,14 @@ pub fn format<A: type(Format)>(value: A): String { … }
 
 `write`, in `core`, shows a value on a writer. `format`, in `base`, shows it on a new `String`, and traps with code 5 when there is no memory. `String` implements `Write`, so `write(&mut text, value)` appends to one and gives the error back instead. A `WriteError` says only that writing failed, since every writer behind an `any(Write)` has the same error type; a writer that knows more, such as the error code of a file, keeps it.
 
-[11.3.20] **The `Debug` trait.** `{x:?}` calls the `Debug` impl of the type of `x`, and is an error when it has none. An impl writes its parts with `Formatter::debug_part(f: &mut Self, x: &T)`, for `T: type(Debug)`, which keeps the depth count that ends a cycle. A named type’s impl is usually one call:
+[11.3.20] **The `Debug` trait.** `{x:?}` calls the `Debug` impl of the type of `x`, and is an error when it has none. An impl writes its parts with `Formatter::debug_part(f: &mut Self, x: &T)`, for `T: type(Debug)`, which keeps the depth count that ends a cycle. A named type usually derives it (section 6.7):
 
 ```
-struct User { name: String, age: u32 }
-
-impl Debug for User {
-    fn debug(x: &Self, out: &mut Formatter): void!WriteError { fields::debug(x, out, @typeinfo(Self)) }
-}
+@derive([debug])
+struct Player { id: u32, health: f32 }
 ```
 
-`core` implements `Debug` for its own types and the built-in ones, `base` does for its own, and the compiler supplies it for the types no impl can name (6.5.12). They, and `fields::debug`, show:
+`core` implements `Debug` for its own types and the built-in ones, `base` does for its own, and the compiler supplies it for the types no impl can name (6.5.12). They, and derived impls, show:
 
 - [11.3.21] integers, floats and `bool` as with `Format`; a `char` quoted as `'c'` and a `str` or `String` as `"text"`, with `\n`, `\r`, `\t`, `\\`, the quote that encloses it (`\'` in a `char`, `\"` in a `str`; the other quote is written as it is), and `\u{…}` for other control characters (U+0000 to U+001F and U+007F to U+009F);
 - [11.3.22] a struct as `Name { a: 1, b: 2 }`, a tuple as `.{ 1, true }`, a closure as `<closure>`;
@@ -153,7 +139,7 @@ impl Debug for User {
 - [11.3.25] a reference as what it refers to, with `...` past 16 references deep, so a cycle ends;
 - [11.3.26] a raw pointer as `<raw>`, and a function value as `<fn>`. A trait object that lists `Debug` shows the value it holds.
 
-[11.3.27] **Printing.** `core` has no output of its own. `print(value)` is a function of `std` that writes to the standard output, and traps if that fails. It does not run at compile time. Compile-time code shows text with `@note` (7.7.43), whose notes the compiler keeps with the result, so that a build that reuses the result shows them again.
+[11.3.27] **Printing.** `core` has no output of its own. `print(value)` is a function of `std` that writes to the standard output, and traps if that fails. It does not run at compile time. Compile-time code shows text with `note` (7.7.43), whose notes the compiler keeps with the result, so that a build that reuses the result shows them again.
 
 ### 11.4 Other functions
 
@@ -172,18 +158,18 @@ impl Debug for User {
 
 ### 11.5 How core is built
 
-[11.5.8] **What is in `core`.** `core` holds an item only when the language names it, as it names `Option`, `Iterator`, and what `@fmt` expands to; when no other package may write it, as the methods of built-in types (6.2.5) and the default methods of a core trait; or when it needs an operation that the compiler supplies (4.6.4). Everything else is in a library. So a library can do all that `base` and `std` do, and replace either.
+[11.5.8] **What is in `core`.** `core` holds an item only when the language names it, as it names `Option`, `Iterator`, and `Tokens`; when no other package may write it, as the methods of built-in types (6.2.5) and the default methods of a core trait; or when it needs an operation that the compiler supplies (4.6.4). Everything else is in a library. So a library can do all that `base` and `std` do, and replace either.
 
-[11.5.1] **Modules.** `core` is a package like any other (section 4.1): `core.hxl` and one module per area beside it in `core/`, such as `cmp`, `hash`, `ops`, `text`, `fmt`, and `mem`. The root binds its modules and the names of the prelude (section 4.5), and nothing else. Every other public item is reached by its path, such as `core::ptr::read`, so two modules may use one name, as `core::target::has` and the prelude's `has` do. A module of `core` sees the prelude as other packages do, and names the rest of `core` with `use`. In diagnostics and canonical names (12.3.1), an item of the prelude is written by its name alone, and any other item of `core` by its path.
+[11.5.1] **Modules.** `core` is a package like any other (section 4.1): `core.hxl` and one module per area beside it in `core/`, such as `cmp`, `hash`, `ops`, `text`, `format`, and `mem`. The root binds its modules and the names of the prelude (section 4.5), and nothing else. Every other public item is reached by its path, such as `core::ptr::read`, so two modules may use one name, as `core::target::has` and the prelude's `has` do. A module of `core` sees the prelude as other packages do, and names the rest of `core` with `use`. In diagnostics and canonical names (12.3.1), an item of the prelude is written by its name alone, and any other item of `core` by its path.
 
 The containers of `base` are written in Hexlang over their allocator (section 10.20), `unsafe` code (section 10.21), and a few primitives of `core`, all of them public:
 
 - [11.5.2] buffers are raw memory from the container’s allocator, holding `Uninit(T)` elements (10.21.11), and an empty buffer allocates nothing;
 - [11.5.3] `core::ptr::read` and `write` (10.21.6) move values out of and into buffer slots, `ptr::copy` shifts elements within a buffer, `ptr::copy_nonoverlapping` moves them to another, and `get_unchecked(s, i)` and `get_unchecked_mut(s, i)` give `&s[i]` and `&mut s[i]` without the bounds check, for an index the caller has already checked;
-- [11.5.5] `@bitcast` (10.17.15) reinterprets bytes, inside `unsafe` where the two types are not both `Bits`, such as `&str` and `&[u8]` or `char` and `u32`;
+- [11.5.5] `bitcast` (10.17.15) reinterprets bytes, inside `unsafe` where the two types are not both `Bits`, such as `&str` and `&[u8]` or `char` and `u32`;
 - [11.5.6] `core::trap` has `out_of_bounds()`, `char_boundary()`, `out_of_memory()`, and `overflow()`, which trap with codes 3, 4, 5, and 1. They are safe, since they only end the program. A library calls one when it finds what that check of the language would (12.1.1), and `@panic` for everything else.
 
-[11.5.7] Everything else is Hexlang: lengths and capacities are field reads, `str::as_bytes` and `f32::to_bits` are bitcasts, `char::from_u32` is a range check and then a bitcast, and `@replace` and `@swap` are reads and writes. They are small enough for a back end to inline.
+[11.5.7] Everything else is Hexlang: lengths and capacities are field reads, `str::as_bytes` and `f32::to_bits` are bitcasts, `char::from_u32` is a range check and then a bitcast, and `replace` and `swap` are reads and writes. They are small enough for a back end to inline.
 
 ### 11.6 Maps and hashing
 
@@ -299,18 +285,6 @@ Vectors are postponed (section 5.9): these operations are checked, but no back e
 
 [11.9.7] **Not provided.** Vectors whose length is chosen at run time, as on SVE and RVV, are not part of the language, and automatic vectorization of scalar loops is an optimization, never a guarantee.
 
-### 11.10 Implementing traits from fields
-
-[11.10.1] The functions of `core::fields` do the repetitive part of an impl. Each takes a description of the type, which the impl passes as `@typeinfo(Self)`, so it sees the fields that the impl can see (section 6.7). `T` needs `Reflect` (7.2.7), which each of these traits requires. The description must have every field of the type once, in their order, or it is a compile error. A field of a packed struct is read before it is ordered, hashed, cloned, or shown, so its type must be `Copy`. Two values of an open union (5.3.8) are compared by their numbers.
-
-| Function | Meaning |
-| --- | --- |
-| [11.10.2] `fields::eq(a: &T, b: &T, comptime info: TypeInfo): bool` | Whether all fields are equal, or two unions hold the same variant with equal payloads. |
-| [11.10.3] `fields::cmp(a: &T, b: &T, comptime info: TypeInfo): Ordering` | The order of the first fields that differ, in declaration order. Of two variants of a union, the one declared first is less. |
-| [11.10.4] `fields::hash(x: &T, h: &mut H, comptime info: TypeInfo)` | Writes what `fields::eq` compares. |
-| [11.10.5] `fields::clone(x: &T, comptime info: TypeInfo): T` | A clone of each part. |
-| [11.10.6] `fields::debug(x: &T, out: &mut Formatter, comptime info: TypeInfo): void!WriteError` | The debug output of 11.3.22 and 11.3.23. |
-
 ### 11.11 Sorting and searching
 
 [11.11.1] The trait `base::slice::Slice` gives these to every slice of a `T`, and so to arrays and lists. A file that calls them names the trait with `use`. None of them allocates.
@@ -335,3 +309,85 @@ Vectors are postponed (section 5.9): these operations are checked, but no back e
 | [11.12.4] `RefCell::borrow(c: &Self): Ref('c, T)`, `RefCell::borrow_mut(c: &Self): RefMut('c, T)` | A guard that derefs to the value (10.19.3). They panic where the value is borrowed in a way that does not allow it; `try_borrow` and `try_borrow_mut` give `.none` there. |
 | [11.12.5] `OnceCell::get(c: &Self): ?&T`, `OnceCell::set(c: &Self, x: T): void!T` | The value, when there is one; set it, or give `x` back when there is one already. |
 | [11.12.6] `OnceCell::get_or_init(c: &Self, make: F): &T`, where `F: type(move fn(): T)` | The value, set to what `make` gives when there is none. When `make` sets the cell itself, that value stays and the other is dropped. |
+
+### 11.13 Reading and writing code
+
+[11.13.1] `core::macros` has the types that code is held in while a program is compiled (section 7.10). All of them are `Copy`, and each remembers where it was written, so what is made of it, and what is said about it, is shown there.
+
+| Function | Meaning |
+| --- | --- |
+| [11.13.2] `Tokens::new(): Self`, `join(a: Self, b: Self): Self`, `is_empty(t: &Self): bool`, `reader(t: Self): Reader` | No tokens; those of `a`, and then those of `b`; whether there are none; and what reads them. |
+| [11.13.3] `Name::new(text: &str): Self`, `Name::fresh(text: &str): Self` | A name as if it were written at the call, and one that nothing else has, which starts with `text`. It is an error when `text` is no name. A `Name` has its `text`. |
+| [11.13.4] `fail(message: &str): never` | Ends the macro that runs with an error at its call. |
+
+[11.13.5] **A `Text`** has as `raw` what stands between the quotes, with its escapes as they are written. Its methods take bytes of `raw`:
+
+| Method | Meaning |
+| --- | --- |
+| [11.13.6] `code(t: &Self, from: usize, to: usize): Tokens` | The expression that is written there. |
+| [11.13.7] `part(t: &Self, from: usize, to: usize): Tokens` | What is written there, as a string literal of its own. |
+| [11.13.8] `shown(t: &Self, code: Tokens, from: usize, to: usize): Tokens` | `code`, with its errors shown at what is written there. |
+| [11.13.9] `fail(t: &Self, at: usize, message: &str): never` | Ends the macro with an error at the byte `at`. |
+
+[11.13.10] **A `Reader`** goes through the tokens of a `Tokens`, or of the `tokens` that a `Source` has, from the first. A copy of one goes on from the same place, so trying something and going back is `mut other := r;`.
+
+| Method | Meaning |
+| --- | --- |
+| [11.13.11] `peek(r: &Self): ?Token`, `next(r: &mut Self): ?Token` | The next token; `next` goes past it. A `Token` has a `text`, its `tokens`, and a `kind`: a `name`, a `keyword`, a `literal`, a `symbol`, or a `group` of brackets with what is inside as a `Source`. Comments are no tokens. |
+| [11.13.12] `take(r: &mut Self, text: &str): bool` | Whether the next token is the word or the symbol `text`, which it then goes past. |
+| [11.13.13] `group(r: &mut Self, open: &str): ?Source` | The inside of the group that starts with `open`, when that is next. |
+| [11.13.14] `name(r: &mut Self): Name` | The name that is next. |
+| [11.13.15] `path(r: &mut Self): Tokens`, `expr(r: &mut Self): Tokens`, `pattern(r: &mut Self): Tokens` | The path, the longest expression or type, or the pattern that is next. |
+| [11.13.18] `item(r: &mut Self): Item` | The declaration that is next, with what stands above it. |
+| [11.13.16] `is_done(r: &Self): bool` | Whether nothing is left. |
+| [11.13.17] `fail(r: &Self, message: &str): never` | Ends the macro with an error at the next token. |
+
+Each that reads something particular, as `name`, `expr`, and `item` do, ends the macro with an error at the next token when that is not there.
+
+```
+@components { Health: u32, Speed: f32 };
+
+/// A type for each `Name: Value`, which stands for a value of the type `Value`
+fn components(source: Source): Tokens {
+    mut r := source.reader();
+    mut all := Tokens::new();
+    while not r.is_done() {
+        name := r.name();
+        if not r.take(":") { r.fail("expected `:` and a type"); }
+        value := r.expr();
+        all = all.join(quote { pub struct $name {} impl $name { pub const Value: type = $value; } });
+        if not r.take(",") { break; }
+    }
+    if not r.is_done() { r.fail("expected `,`"); }
+    all
+}
+```
+
+[11.13.19] **An `Item`** is a declaration with all that is written of it, so `quote { $d }` gives the declaration back. Each field can be read and changed:
+
+| Field | What it has |
+| --- | --- |
+| [11.13.20] `docs: &[&str]` | The lines of its `///`. |
+| [11.13.21] `attrs: &[Tokens]`, `user_attrs: &[Tokens]` | Each that is in its `#[…]`, and each that is in its `[[…]]`. |
+| [11.13.22] `calls: &[Tokens]` | The `@` calls above it. A macro that stands above a declaration is given none (7.10.5). |
+| [11.13.23] `vis: Tokens` | `pub`, `pub(package)`, or nothing. |
+| [11.13.24] `kind: ItemKind` | What it declares, which is one of the following. |
+
+| Kind | What it has |
+| --- | --- |
+| [11.13.25] `fn_item: FnItem` | `name`, `is_unsafe`, `abi`, `generics`, `params`, `ret`, `preds`, and `body`. Each of the `params` is an `ArgItem`, with `user_attrs`, `is_comptime`, a `pattern`, and a `ty`. |
+| [11.13.26] `struct_item: StructItem` | `name`, `params`, `preds`, `backing`, `fields`, `is_tuple`, and `blocks`. Each of the `fields` is a `FieldItem`, with `docs`, `user_attrs`, `vis`, a `name`, and a `ty`. Those of a tuple have the names `0`, `1`, and so on. |
+| [11.13.27] `union_item: UnionItem` | `name`, `params`, `preds`, `is_raw`, `tag`, `variants`, `is_open`, and `blocks`. Each of the `variants` is a `VariantItem`, with `docs`, `user_attrs`, a `name`, a `payload`, and a `value`. |
+| [11.13.28] `trait_item: TraitItem` | `name`, `is_unsafe`, `params`, `supers`, `preds`, and as `items` an `Item` for each thing in it. |
+| [11.13.29] `impl_item: ImplItem` | `is_unsafe`, `generics`, the trait as `of`, `self_ty`, `preds`, and `items`. |
+| [11.13.30] `const_item: ConstItem`, `static_item: StaticItem` | `name`, `ty`, and `value`, and `params` for a constant. |
+| [11.13.31] `other: Tokens` | A `mod`, a `use`, or something of an `extern`, as it is written. |
+
+[11.13.32] A `name` is a `Name`, and every other part is `Tokens`, or a `?Tokens` when it may be left out. `preds` is what is after a `where`, and is empty without one. Each parameter in the `generics` of a function or an impl, and in the `params` of a type or a constant, is a `ParamItem`, with a `name` and a `kind`: `of_type` with each of its bounds, `of_value` with its type, or `of_origin` with what it outlives. `backing` and `tag` are what is in the `(…)` of `struct(u32)` and `union(u8)`, and `blocks` has the block of each `comptime { … }` in a type.
+
+| Function | Meaning |
+| --- | --- |
+| [11.13.33] `applied(name: Name, params: &[ParamItem]): Tokens` | The type with its own parameters as arguments, as `Pair(A, B)`. |
+| [11.13.34] `impl_for(of: Tokens, d: Item, body: Tokens): Tokens` | An impl of the trait `of` for the struct or the union `d`, with `body` in its braces, and the bounds of 6.7.2. |
+
+[11.13.35] **`Code`** is the trait of what a `$` can put in (7.10.7): `trait Code { fn code(x: &Self): Tokens; }`. A type of a program’s own can implement it.

@@ -17,12 +17,12 @@ const CORE: &[(&str, &str)] = &[
     (
         "core.hxl",
         "pub use package::list::List;\npub use package::list::Iterator;\npub use package::list::Len as Sized;\n\
-         pub use package::list;\nuse package::list::hidden;\npub use List as Array;",
+         pub use package::list;\npub use package::list::sizeof;\nuse package::list::hidden;\npub use List as Array;",
     ),
     (
         "core/list.hxl",
         "pub struct List(T: type) {}\npub trait Iterator {}\npub trait Len {}\npub fn only_by_path() {}\npub fn hidden() {}\n\
-         #[builtin]\npub fn sizeof(comptime T: type): usize;",
+         #[intrinsic(sizeof)]\npub fn sizeof(comptime T: type): usize;",
     ),
 ];
 
@@ -364,7 +364,7 @@ fn other_packages() {
 #[test]
 fn prelude_and_builtins() {
     let mut p = file(
-        "fn f(a: List(u12), b: Array, c: Sized) { core::list::only_by_path(); @sizeof(bool); }\n\
+        "fn f(a: List(u12), b: Array, c: Sized) { core::list::only_by_path(); sizeof(bool); }\n\
          mod m { struct List {} fn g(a: List, u8: any) { u8; } }",
     );
     p.check(&[]);
@@ -379,17 +379,17 @@ fn prelude_and_builtins() {
             "core::list::only_by_path -> core::list::only_by_path",
             "core::list -> core::list",
             "core -> core",
-            "@sizeof(bool) -> core::list::sizeof",
+            "sizeof -> core::list::sizeof",
             "bool -> Bool",
         ]
     );
     assert_eq!(p.names("app::m::g")[..2], ["List -> app::m::List", "any -> Any"]);
-    file("fn f() { hidden; list; sizeof; only_by_path; @nope(); int; u65; u0; i08; core::hidden; }").check(&[
+    file("fn f() { hidden; list; @sizeof(u8); only_by_path; @nope(); int; u65; u0; i08; core::hidden; }").check(&[
+        "app.hxl: `sizeof` is a plain function, which is called without `@` (@sizeof)",
+        "app.hxl: cannot find the macro `nope` (@nope)",
         "app.hxl: cannot find `hidden` in this scope (hidden)",
         "app.hxl: cannot find `list` in this scope (list)",
-        "app.hxl: cannot find `sizeof` in this scope (sizeof)",
         "app.hxl: cannot find `only_by_path` in this scope (only_by_path)",
-        "app.hxl: there is no builtin `@nope` (@nope)",
         "app.hxl: cannot find `int` in this scope (int)",
         "app.hxl: cannot find `u65` in this scope (u65)",
         "app.hxl: cannot find `u0` in this scope (u0)",
@@ -522,7 +522,7 @@ fn what_an_item_in_a_function_does_not_see() {
 #[test]
 fn parameters() {
     let mut p = file(
-        "fn f<T: type(Iterator), N: usize>(comptime K: usize, a: [T; N], b: @sizeof(a)): [T; K] { K; b; }\n\
+        "fn f<T: type(Iterator), N: usize>(comptime K: usize, a: [T; N], b: sizeof(a)): [T; K] { K; b; }\n\
          impl<T> List(T) { fn m<U>(x: T, y: U): Self { fn n() { T; Self; } } }\n\
          struct S(T: type, N: usize) { next: Self, data: [T; N] }\nunion E { a = Self::b }\n\
          trait Tr(R: type) { fn t(a: Self): R; }",
@@ -538,7 +538,7 @@ fn parameters() {
             "usize -> Usize",
             "T -> app::f#0",
             "N -> app::f#1",
-            "@sizeof(a) -> core::list::sizeof",
+            "sizeof -> core::list::sizeof",
             "a -> a#0",
             "T -> app::f#0",
             "K -> app::f#2",
@@ -567,7 +567,7 @@ fn parameters() {
 fn parameter_errors() {
     file(
         "fn a<T, T>() {}\nfn b<T>(T: u8, x: u8, .{ x, y }: T) {}\nfn c(comptime .{ n }: u8) {}\n\
-         fn d(a: @sizeof(z), z: u8) {}\nfn e() { |x, x| x; |x| |x| x; }\nstruct S('static) {}\n\
+         fn d(a: sizeof(z), z: u8) {}\nfn e() { |x, x| x; |x| |x| x; }\nstruct S('static) {}\n\
          fn g(f: fn(a: u8, a: u8)) {}\nfn h(comptime N: usize, N: usize) {}",
     )
     .check(&[
@@ -867,16 +867,6 @@ fn foreign_blocks() {
             "count -> app::<impl>::count"
         ]
     );
-}
-
-/// What `@fmt` stands for finds `core` whatever its names mean where it is
-/// written.
-#[test]
-fn the_name_of_core_in_a_format() {
-    let mut p = file("fn f(core: u8) { @fmt(\"{core}\"); }");
-    let names = p.names("app::f");
-    let core = names.iter().filter(|name| name.ends_with("-> core")).count();
-    assert_eq!(core, 1, "{names:?}");
 }
 
 /// Nesting is limited only by memory (spec 1.2).

@@ -4,7 +4,7 @@
 //! builtins, closures and type expressions.
 
 use super::{
-    Literal, ParseErrorKind, Parser, Restrictions,
+    Holds, Literal, ParseErrorKind, Parser, Restrictions,
     dispatch::{self, Table},
     items::Fields,
     ops,
@@ -366,7 +366,7 @@ impl Parser<'_> {
     ///         | '.' lit_body | '.' IDENT
     ///         | if_expr | match_expr | loop_expr | closure
     ///         | 'return' [ expr ] | 'break' [ ':' IDENT ] [ expr ] | 'continue' [ ':' IDENT ]
-    ///         | BUILTIN '(' args ')'
+    ///         | macro_call | quote
     ///         | [ 'mut' | 'move' ] fn_quals 'fn' '(' [ fn_type_param { ',' fn_type_param } ] ')'
     ///           [ ':' result_expr ]
     ///         | 'struct' field_decls | 'union' field_decls
@@ -374,6 +374,14 @@ impl Parser<'_> {
     /// ```
     /// The first token picks the alternative from `PRIMARY`.
     pub(super) fn primary(&mut self, r: Restrictions) -> ExprId {
+        if let Some(end) = self.group(Holds::Expr) {
+            return self.in_group(end, |p| p.expr());
+        }
+        self.atom(r)
+    }
+
+    /// `primary`, whatever group starts there.
+    pub(super) fn atom(&mut self, r: Restrictions) -> ExprId {
         if let Some(rule) = dispatch::rule(&PRIMARY, self.peek()) {
             return rule(self, r);
         }
@@ -404,12 +412,15 @@ impl Parser<'_> {
     }
 
     /// `IDENT`, or a labelled loop `IDENT ':' loop_expr`.
-    fn name(&mut self, _: Restrictions) -> ExprId {
+    fn name(&mut self, r: Restrictions) -> ExprId {
         if self.at_label() {
             let start = self.start();
             let label = self.ident();
             self.advance();
             return self.loop_expr(start, Some(label));
+        }
+        if !r.no_struct && (self.nth(1) == tt!['{']) && (self.text(self.token().span) == "quote") {
+            return self.quote();
         }
         let name = self.ident();
         self.new_expr(ExprKind::Name(name), name.span)
@@ -536,20 +547,68 @@ impl Parser<'_> {
         self.new_expr(ExprKind::Continue { label }, self.span_from(start))
     }
 
-    /// `BUILTIN '(' args ')'`.
-    fn builtin(&mut self, _: Restrictions) -> ExprId {
+    /// ```text
+    /// macro_call = BUILTIN { '::' IDENT } ( '(' args ')' [ source ] | source ) .
+    /// source     = '{' { TOKEN } '}' .
+    /// ```
+    ///
+    /// The brackets in a source match. Where a `{` opens a body, it is no source.
+    pub(super) fn builtin(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
-        let token = self.advance();
-        let text = self.text(token.span);
-        if text == "@fmt" {
-            return self.fmt_call(start);
+        let span = self.advance().span;
+        let name = self.interner.intern(&self.text(span)[1..]);
+        let first = Ident { name, span };
+        let path = self.ast.begin::<Ident>();
+        self.ast.push(first);
+        while self.advance_if(tt![::]) {
+            let segment = self.path_ident();
+            self.ast.push(segment);
         }
-        let name = Ident {
-            name: self.interner.intern(&text[1..]),
-            span: token.span,
+        let path = self.ast.finish(path);
+        let may_have_source = !r.no_struct;
+        let args = match self.at(tt!['{']) && may_have_source {
+            true => List::default(),
+            false => self.args(false),
         };
-        let args = self.args(false);
-        self.new_expr(ExprKind::Builtin { name, args }, self.span_from(start))
+        let source = match self.at(tt!['{']) && may_have_source {
+            true => self.source(),
+            false => None,
+        };
+        let kind = match (self.ast.list(path), source) {
+            (&[name], None) => ExprKind::Builtin { name, args },
+            _ => ExprKind::Macro { path, args, source },
+        };
+        let call = self.new_expr(kind, self.span_from(start));
+        self.ast.calls.push(MacroCall { call, stands: Stands::Expr });
+        call
+    }
+
+    /// What is between the braces at the cursor.
+    fn source(&mut self) -> Option<Span> {
+        let open = self.token().span;
+        let Some(end) = self.bracketed() else {
+            self.skip_to(self.tokens.len() - 1);
+            return None;
+        };
+        self.skip_to(end);
+        let close = self.advance().span;
+        Some(Span::new(open.end, close.start))
+    }
+
+    /// Notes what the call `call` stands as, if it is one.
+    pub(super) fn stands(&mut self, call: ExprId, stands: Stands) {
+        let mut calls = self.ast.calls.iter_mut().rev();
+        if let Some(own) = calls.find(|own| own.call <= call).filter(|own| own.call == call) {
+            own.stands = stands;
+        }
+    }
+
+    /// A `$` outside a quote.
+    fn insert_outside(&mut self, _: Restrictions) -> ExprId {
+        let span = self.advance().span;
+        self.error(ParseErrorKind::InsertOutsideQuote, span);
+        self.advance_if(tt![ident]);
+        self.new_expr(ExprKind::Error, span)
     }
 
     /// ```text
@@ -654,6 +713,7 @@ type PostfixRule = fn(&mut Parser<'_>, Postfix) -> Option<ExprId>;
 /// starts with a token of its own, write its rule above and add a row.
 #[rustfmt::skip]
 const PRIMARY: Table<PrimaryRule> = dispatch::table(&[
+    (tt![dollar],    |p, r| p.insert_outside(r)),
     (tt![int_lit],   |p, _| p.literal()),
     (tt![float_lit], |p, _| p.literal()),
     (tt![str_lit],   |p, _| p.literal()),

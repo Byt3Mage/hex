@@ -523,6 +523,7 @@ pub fn declared_params(kind: &ItemKind) -> (List<hex_syntax::ast::GenericParam>,
         | ItemKind::Mod(_)
         | ItemKind::ForeignType(_)
         | ItemKind::Foreign(_)
+        | ItemKind::Macro(_)
         | ItemKind::Comptime(_) => (List::EMPTY, List::EMPTY),
     }
 }

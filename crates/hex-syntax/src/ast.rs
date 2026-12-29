@@ -37,6 +37,33 @@ pub struct Ast {
     pub attrs: List<Attr>,
     /// Top-level items of the file, in source order.
     pub root: List<ItemId>,
+    /// Every `@` call, in the order that they end in.
+    pub calls: Vec<MacroCall>,
+}
+
+/// An `@` call, and what it stands as. Which are calls of macros, and not of what the
+/// compiler has, only the names tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacroCall {
+    pub call: ExprId,
+    pub stands: Stands,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stands {
+    /// An expression, or a type
+    Expr,
+    Pattern,
+    /// A statement, which ends with the `;` that ends here
+    Stmt {
+        end: u32,
+    },
+    /// By itself among declarations, with the `;` that ends here
+    Alone {
+        end: u32,
+    },
+    /// Above this declaration
+    Above(ItemId),
 }
 
 /// Arena lengths at one point in time, used to discard nodes built by a
@@ -47,6 +74,7 @@ pub struct AstMark {
     pats: usize,
     stmts: usize,
     items: usize,
+    calls: usize,
     lists: ListsMark,
 }
 
@@ -57,6 +85,7 @@ impl Ast {
             pats: self.pats.len(),
             stmts: self.stmts.len(),
             items: self.items.len(),
+            calls: self.calls.len(),
             lists: self.lists.mark(),
         }
     }
@@ -67,6 +96,7 @@ impl Ast {
         self.pats.truncate(mark.pats);
         self.stmts.truncate(mark.stmts);
         self.items.truncate(mark.items);
+        self.calls.truncate(mark.calls);
         self.lists.truncate(mark.lists);
     }
 
@@ -573,6 +603,13 @@ pub enum ExprKind {
         name: Ident,
         args: List<ExprId>,
     },
+    /// `@path(args) { source }`: a call that has a path or a source, so only a macro's.
+    /// `source` is what is between the braces.
+    Macro {
+        path: List<Ident>,
+        args: List<ExprId>,
+        source: Option<Span>,
+    },
     Index {
         base: ExprId,
         index: ExprId,
@@ -771,6 +808,8 @@ pub enum PatKind {
     },
     /// `.name`: a variant of the matched union, by its tag alone.
     Variant(Ident),
+    /// `@name(...)`: the pattern that a macro gives.
+    Macro(ExprId),
     /// `comptime name`, only as the whole pattern of a match arm: every
     /// value of a `bool` or an all-void union (spec 9.12.16); or the tag of a
     /// `FieldPat::Comptime`.
@@ -1141,6 +1180,8 @@ pub enum ItemKind {
     Foreign(ForeignBlock),
     /// `comptime { ... }` in a module: a block that is run once.
     Comptime(ComptimeBlock),
+    /// `@name(...);`: the declarations that a macro gives.
+    Macro(ExprId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1152,6 +1193,8 @@ pub struct Item {
     pub user_attrs: List<ExprId>,
     pub vis: Visibility,
     pub kind: ItemKind,
+    /// Where the declaration itself starts, after its attributes and its `pub`.
+    pub decl: u32,
     pub span: Span,
 }
 
@@ -1165,7 +1208,7 @@ mod tests {
         assert_eq!(size_of::<Expr>(), 56);
         assert_eq!(size_of::<Pat>(), 24);
         assert_eq!(size_of::<Stmt>(), 48);
-        assert_eq!(size_of::<Item>(), 120);
+        assert_eq!(size_of::<Item>(), 124);
         assert_eq!(size_of::<Option<ExprId>>(), 4);
         assert_eq!(size_of::<Option<Ident>>(), 12);
     }

@@ -196,6 +196,7 @@ impl Writer<'_> {
         for last::Found { span, what } in last::check(self.db, instance) {
             let within = match (file, span) {
                 (Some(file), Some(span)) => {
+                    let (file, span) = self.db.shown_at(file, span);
                     let source = self.db.sources.get(file);
                     let (path, line) = (source.path.display(), source.line(span.start));
                     format!("{} at {path}:{line}", self.within)

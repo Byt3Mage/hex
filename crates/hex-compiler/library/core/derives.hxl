@@ -1,0 +1,249 @@
+// `@derive([eq, clone])` above a struct or a union: an impl of a trait for each function in
+// the list, by the fields alone. Any function that takes an `Item` and gives `Tokens` can be in
+// it, so every package can have its own.
+//
+// An impl has the parameters of the type, and each type parameter has the trait as a bound too
+// (`macros::impl_for`).
+
+use package::{
+    macros::{FieldItem, Item, StructItem, Tokens, UnionItem, fail, impl_for},
+    marker::{Reflect, Sized},
+    ptr,
+};
+
+/// What each of `makers` gives for the declaration below the call
+pub fn derive<N: usize>(makers: [fn(Item): Tokens; N], d: Item): Tokens {
+    mut all := Tokens::new();
+    for make in makers.iter() { all = all.join(make(d)); }
+    all
+}
+
+/// What the fields of a type are
+union Shape {
+    of_struct: StructItem,
+    of_union: UnionItem,
+}
+
+/// The number of the variants of an open union says what it is, and not which it has, so
+/// each of its impls ends with what to do for a number that has none.
+fn shape(d: Item): Shape {
+    match d.kind {
+        .{ struct_item: s } => .{ of_struct: s },
+        .{ union_item: u } if not u.is_raw => .{ of_union: u },
+        .{ union_item: _ } => fail("nothing tells which variant a raw union holds, so nothing can be derived for one"),
+        _ => fail("this can only be derived for a struct or a union"),
+    }
+}
+
+/// `Copy`
+pub fn copy(d: Item): Tokens { impl_for(quote { Copy }, d, Tokens::new()) }
+
+/// `Default`, with that of each field
+pub fn default(d: Item): Tokens {
+    s := match shape(d) {
+        .{ of_struct: s } => s,
+        _ => fail("nothing tells which variant is the default of a union"),
+    };
+    impl_for(quote { Default }, d, quote {
+        fn default(): Self {
+            Self { $for f in s.fields.iter() { $if not s.is_tuple { $(f.name): } Default::default(), } }
+        }
+    })
+}
+
+/// `Clone`, with a clone of each field. A type that holds raw pointers, or does something
+/// about them in its `Drop`, needs one of its own.
+pub fn clone(d: Item): Tokens {
+    impl_for(quote { Clone }, d, quote {
+        fn clone(x: &Self): Self {
+            $(match shape(d) {
+                .{ of_struct: s } => quote {
+                    Self {
+                        $for f in s.fields.iter() {
+                            // A field of a packed struct is some bits, and no place to refer to.
+                            $if not s.is_tuple { $(f.name): } $if is_packed(s) {
+                                { part := x.$(f.name); Clone::clone(&part) },
+                            } $else { Clone::clone(&x.$(f.name)), }
+                        }
+                    }
+                },
+                .{ of_union: u } if u.is_open => quote { copied(x) },
+                .{ of_union: u } => quote {
+                    match x {
+                        $for v in u.variants.iter() {
+                            $if _! := v.payload {
+                                .{ $(v.name): part } => .{ $(v.name): Clone::clone(part) },
+                            } $else {
+                                .$(v.name) => .$(v.name),
+                            }
+                        }
+                    }
+                },
+            })
+        }
+    })
+}
+
+/// `Eq`: every field is equal, or two unions hold the same variant with equal payloads.
+pub fn eq(d: Item): Tokens {
+    impl_for(quote { Eq }, d, quote {
+        fn eq(a: &Self, b: &Self): bool {
+            $(match shape(d) {
+                .{ of_struct: s } => quote {
+                    $for f in s.fields.iter() {
+                        if a.$(f.name) != b.$(f.name) { return false; }
+                    }
+                    true
+                },
+                .{ of_union: u } if u.is_open => quote { same_number(a, b) },
+                .{ of_union: u } => quote {
+                    $for v in u.variants.iter() {
+                        if x! := &a.$(v.name) { return if y! := &b.$(v.name) { *x == *y } else { false }; }
+                    }
+                    false
+                },
+            })
+        }
+    })
+}
+
+/// `Ord`: the first fields that differ decide. Of two variants of a union, the one that is
+/// declared first is less, and those of an open union compare as their numbers.
+pub fn ord(d: Item): Tokens {
+    impl_for(quote { Ord }, d, quote {
+        fn cmp(a: &Self, b: &Self): Ordering {
+            $(match shape(d) {
+                .{ of_struct: s } => quote {
+                    $for f in s.fields.iter() {
+                        $if is_packed(s) {
+                            {
+                                x := a.$(f.name);
+                                y := b.$(f.name);
+                                order := Ord::cmp(&x, &y);
+                                if order != .equal { return order; }
+                            }
+                        } $else {
+                            { order := Ord::cmp(&a.$(f.name), &b.$(f.name)); if order != .equal { return order; } }
+                        }
+                    }
+                    .equal
+                },
+                .{ of_union: u } if u.is_open => quote { order_numbers(a, b) },
+                .{ of_union: u } => quote {
+                    $for v in u.variants.iter() {
+                        if x! := &a.$(v.name) { return if y! := &b.$(v.name) { Ord::cmp(x, y) } else { .less }; }
+                        if _! := &b.$(v.name) { return .greater; }
+                    }
+                    .equal
+                },
+            })
+        }
+    })
+}
+
+/// `Hash`, of what `Eq` compares: each field, and for a union the number of the variant and
+/// then its payload
+pub fn hash(d: Item): Tokens {
+    impl_for(quote { Hash }, d, quote {
+        fn hash<H: type(Hasher)>(x: &Self, h: &mut H) {
+            $(match shape(d) {
+                .{ of_struct: s } => quote {
+                    $for f in s.fields.iter() {
+                        $if is_packed(s) {
+                            { part := x.$(f.name); Hash::hash(&part, h); }
+                        } $else {
+                            Hash::hash(&x.$(f.name), h);
+                        }
+                    }
+                },
+                .{ of_union: u } if u.is_open => quote { h.write(number(x) as u64); },
+                .{ of_union: u } => quote {
+                    $for i in 0..u.variants.len() {
+                        if part! := &x.$(u.variants[i].name) { h.write($i); Hash::hash(part, h); }
+                    }
+                },
+            })
+        }
+    })
+}
+
+/// `Debug`: the value as it is written in the source, `Name { a: 1 }`, and for a union
+/// `Name { variant: payload }`, or `Name::variant` without a payload
+pub fn debug(d: Item): Tokens {
+    impl_for(quote { Debug }, d, quote {
+        fn debug(x: &Self, out: &mut Formatter): void!WriteError {
+            $(match shape(d) {
+                .{ of_struct: s } => quote {
+                    try out.write_str($(s.name.text));
+                    $for i in 0..s.fields.len() {
+                        try out.write_str($(if i == 0 { " { " } else { ", " }));
+                        $if not s.is_tuple {
+                            try out.write_str($(s.fields[i].name.text));
+                            try out.write_str(": ");
+                        }
+                        $if is_packed(s) {
+                            { part := x.$(s.fields[i].name); try out.debug_part(&part); }
+                        } $else {
+                            try out.debug_part(&x.$(s.fields[i].name));
+                        }
+                    }
+                    out.write_str($(if s.fields.len() == 0 { " {}" } else { " }" }))
+                },
+                .{ of_union: u } => quote {
+                    try out.write_str($(u.name.text));
+                    $for v in u.variants.iter() {
+                        $if _! := v.payload {
+                            if part! := &x.$(v.name) {
+                                try out.write_str(" { ");
+                                try out.write_str($(v.name.text));
+                                try out.write_str(": ");
+                                try out.debug_part(part);
+                                return out.write_str(" }");
+                            }
+                        } $else {
+                            if _! := &x.$(v.name) { try out.write_str("::"); return out.write_str($(v.name.text)); }
+                        }
+                    }
+                    $if u.is_open {
+                        try out.write_str("(");
+                        try out.debug_part(&number(x));
+                        out.write_str(")")
+                    }
+                },
+            })
+        }
+    })
+}
+
+fn is_packed(s: StructItem): bool { if _! := s.backing { true } else { false } }
+
+/// The number that the open union `x` is, in the bits of an `i64`
+fn number<T: type(Reflect, Sized)>(x: &T): i64 {
+    comptime match @typeinfo(T) {
+        .{ union_type: u } => comptime match u.tag {
+            // SAFETY: an open union is stored as its number and nothing else.
+            N! => unsafe { ptr::read(@raw(*x) as *N) as i64 },
+            .none => @error("only an open union is a number"),
+        },
+        _ => @error("only an open union is a number"),
+    }
+}
+
+/// The open union `x` again
+fn copied<T: type(Sized)>(x: &T): T {
+    // SAFETY: an open union is a number, so nothing is lost when there are two.
+    unsafe { ptr::read(x) }
+}
+
+fn same_number<T: type(Reflect, Sized)>(a: &T, b: &T): bool { number(a) == number(b) }
+
+fn order_numbers<T: type(Reflect, Sized)>(a: &T, b: &T): Ordering {
+    comptime match @typeinfo(T) {
+        .{ union_type: u } => comptime match u.tag {
+            // SAFETY: as in `number`
+            N! => unsafe { ptr::read(@raw(*a) as *N).cmp(&ptr::read(@raw(*b) as *N)) },
+            .none => @error("only an open union is a number"),
+        },
+        _ => @error("only an open union is a number"),
+    }
+}

@@ -252,7 +252,7 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
     /// returns drops those that were not asked for, and moves the ones after the range back
     /// to where it started. The block stays.
     ///
-    /// When it is never dropped, as with `@leak`, the list keeps only what was before `r`.
+    /// When it is never dropped, as with `leak`, the list keeps only what was before `r`.
     ///
     /// # Traps
     ///
@@ -261,14 +261,14 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
         .{ from, to } := r.within(list.len) catch trap::out_of_bounds();
         // From here on the list has only the elements before the range, so none is in use
         // twice, whatever happens to the drain.
-        count := @replace(&mut list.len, from);
+        count := replace(&mut list.len, from);
         DrainIn { list, at: from, to, count }
     }
 
     /// The elements, moved out in order.
     pub fn into_iter(list: Self): ListIterIn(T, A) {
         mut list := list;
-        end := @replace(&mut list.len, 0);
+        end := replace(&mut list.len, 0);
         ListIterIn { list, at: 0, end }
     }
 
@@ -367,7 +367,7 @@ impl<T: type(Sized, 'static), A: type(Allocator, 'static)> ListIn(T, A) {
     pub fn leak(list: Self): &mut 'static [T] {
         elements := ptr::slice_mut(list.data as *mut T, list.len);
         // The allocator is not dropped either, so the block stays.
-        @leak(list);
+        leak(list);
         // SAFETY: the elements are in use, and nothing else can reach them.
         unsafe { &mut *elements }
     }
@@ -382,7 +382,7 @@ pub fn into_slice<T: type(Sized)>(mut list: List(T)): *own [T] {
     list.set_room(list.len) catch trap::out_of_memory();
     elements := ptr::slice_mut(list.data as *mut T, list.len);
     // The new owner has the block now, so the list must not free it.
-    @leak(list);
+    leak(list);
     // SAFETY: the block is from `Global` and has room for exactly these elements, which are
     // all in use, and nothing else owns it.
     unsafe { ptr::from_raw(elements) }

@@ -85,7 +85,7 @@
 
 /// `x` in a block of its own, or `x` again when there is no memory
 pub fn try_alloc<T>(x: T): *own T!T {
-    match package::alloc::room<T>() {
+    match package::allocator::room<T>() {
         // SAFETY: the place is new and has the layout of `T`, and nothing else has it.
         place! => unsafe {
             write(place, x);
@@ -98,7 +98,7 @@ pub fn try_alloc<T>(x: T): *own T!T {
 /// Gives up `p`, whose block nothing frees until `from_raw` takes it back.
 pub fn into_raw<T>(p: *own T): *mut T {
     // SAFETY: the two have the same bytes, and an owned pointer is a valid one.
-    unsafe { @bitcast(*mut T, p) }
+    unsafe { bitcast(*mut T, p) }
 }
 
 /// The block at `p`, owned
@@ -110,7 +110,7 @@ pub fn into_raw<T>(p: *own T): *mut T {
 /// else owns the block.
 pub unsafe fn from_raw<T>(p: *mut T): *own T {
     // SAFETY: the two have the same bytes, and the caller promises the rest.
-    unsafe { @bitcast(*own T, p) }
+    unsafe { bitcast(*own T, p) }
 }
 
 /// Keeps the block of `p` for good.

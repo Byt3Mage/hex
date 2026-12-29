@@ -1,7 +1,7 @@
 // What a vtable has, what a trait object fixes, the fields of packed structs, and
 // patterns with a `|`.
 
-fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 
 // -------------------------------------------------------------------------
 // Trait objects
@@ -91,12 +91,12 @@ fn deferred(early: bool): i32 {
 }
 
 fn alternatives() {
-    need((taken(Either { a: @alloc(3) }) + taken(Either { b: @alloc(4) })) == 7, "moved");
-    need(*seen(&Either { b: @alloc(5) }) == 5, "borrowed");
+    need((taken(Either { a: alloc(3) }) + taken(Either { b: alloc(4) })) == 7, "moved");
+    need(*seen(&Either { b: alloc(5) }) == 5, "borrowed");
     mut n := 0;
     for .{ 1, y } | .{ _, y } in [.{ 1, 5 }, .{ 2, 6 }].into_iter() { n += y; }
     need(n == 11, "in a loop");
-    [.{ a: x } | .{ b: x }, .{ a: y } | .{ b: y }] := [Either { a: @alloc(1) }, Either { b: @alloc(2) }];
+    [.{ a: x } | .{ b: x }, .{ a: y } | .{ b: y }] := [Either { a: alloc(1) }, Either { b: alloc(2) }];
     need((*x == 1) and (*y == 2), "inside another");
     need((deferred(false) == 13) and (deferred(true) == 3), "in a `defer`");
 }

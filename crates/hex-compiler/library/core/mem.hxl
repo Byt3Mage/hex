@@ -1,4 +1,4 @@
-// Values as bytes in memory, and the builtins about them.
+// Values as bytes in memory, and what the compiler knows of them.
 
 use package::{ptr, trap};
 
@@ -37,14 +37,14 @@ impl Hash for TypeId { fn hash<H: type(Hasher)>(x: &Self, h: &mut H) { h.write(x
 pub fn discard<T>(x: T) {}
 
 // Types.
-#[builtin] #[intrinsic(sizeof)] fn sizeof(comptime T: type(Sized)): usize;
-#[builtin] #[intrinsic(alignof)] fn alignof(comptime T: type(Sized)): usize;
-#[builtin] fn layout(comptime T: type(Sized)): ?Layout { package::alloc::of<T>() }
-#[builtin] #[intrinsic(typename)] fn typename(comptime T: type(Reflect)): &'static str;
-#[builtin] #[intrinsic(typeid)] fn typeid(comptime T: type(Reflect, 'static)): TypeId;
+#[intrinsic(sizeof)] pub fn sizeof(comptime T: type(Sized)): usize;
+#[intrinsic(alignof)] pub fn alignof(comptime T: type(Sized)): usize;
+pub fn layout(comptime T: type(Sized)): ?Layout { package::allocator::of<T>() }
+#[intrinsic(typename)] pub fn typename(comptime T: type(Reflect)): &'static str;
+#[intrinsic(typeid)] pub fn typeid(comptime T: type(Reflect, 'static)): TypeId;
 
 // Places.
-#[builtin] fn replace<T>(p: &mut T, x: T): T {
+pub fn replace<T>(p: &mut T, x: T): T {
     // SAFETY: both pointers are those of references. The value is read once, and `p`
     // holds another before anything can read it again.
     unsafe {
@@ -53,8 +53,8 @@ pub fn discard<T>(x: T) {}
         old
     }
 }
-#[builtin] fn take<T: type(Default)>(p: &mut T): T { @replace(p, T::default()) }
-#[builtin] fn swap<T: type(Sized)>(a: &mut T, b: &mut T) {
+pub fn take<T: type(Default)>(p: &mut T): T { replace(p, T::default()) }
+pub fn swap<T: type(Sized)>(a: &mut T, b: &mut T) {
     // SAFETY: two `&mut` never lead to one place. Each value is read once, and after
     // that each place holds the other.
     unsafe {
@@ -67,14 +67,14 @@ pub fn discard<T>(x: T) {}
 #[builtin] fn raw_mut<T>(place: T): *mut T;
 
 // Values.
-#[builtin] #[intrinsic(same)] fn same<T>(a: &T, b: &T): bool;
-#[builtin] #[intrinsic(leak)] fn leak<T>(x: T);
-#[builtin] #[intrinsic(bitcast)] fn bitcast<U>(comptime T: type, x: U): T;
+#[intrinsic(same)] pub fn same<T>(a: &T, b: &T): bool;
+#[intrinsic(leak)] pub fn leak<T>(x: T);
+#[intrinsic(bitcast)] pub fn bitcast<U>(comptime T: type, x: U): T;
 /// # Traps
 ///
 /// With code 5, when there is no memory. `ptr::try_alloc` gives the value back instead.
-#[builtin] fn alloc<T>(x: T): *own T {
-    match package::alloc::room<T>() {
+pub fn alloc<T>(x: T): *own T {
+    match package::allocator::room<T>() {
         // SAFETY: the place is new and has the layout of `T`, and nothing else has it.
         place! => unsafe {
             ptr::write(place, x);
@@ -97,12 +97,11 @@ pub fn discard<T>(x: T) {}
 #[builtin] fn decls();
 #[builtin] fn decl();
 
-// Types that code makes while it runs at compile time. The name of a builtin that is a
-// keyword is a text.
-#[builtin] #[intrinsic(int_type)] fn int(signed: bool, bits: u32): type(Int);
-#[builtin("struct")] #[intrinsic(struct_type)] fn struct_type(fields: &[Field]): type(Sized);
-#[builtin("union")] #[intrinsic(union_type)] fn union_type(fields: &[Field]): type(Sized);
-#[builtin] #[intrinsic(tuple_type)] fn tuple(types: &[type]): type(Sized);
+// Types that code makes while it runs at compile time.
+#[intrinsic(int_type)] pub fn int_of(signed: bool, bits: u32): type(Int);
+#[intrinsic(struct_type)] pub fn struct_of(fields: &[Field]): type(Sized);
+#[intrinsic(union_type)] pub fn union_of(fields: &[Field]): type(Sized);
+#[intrinsic(tuple_type)] pub fn tuple_of(types: &[type]): type(Sized);
 // `?t`, `t!e`, `*own t`, `*t`, `*mut t`, and `[t; n]`, for a `t` that is computed. `T` is
 // `type`.
 #[intrinsic(optional_of)] fn optional_of<T>(t: T): type;
@@ -113,27 +112,23 @@ pub fn discard<T>(x: T) {}
 #[intrinsic(array_of)] fn array_of<T>(t: T, n: usize): type;
 
 // The compiler, and the processor.
-/// # Traps
-///
-/// Always, with code 6.
-#[builtin] #[intrinsic(panic)] fn panic(message: &str): never;
 #[builtin] fn error(message: &str): never;
-#[builtin] fn note<T: type(Format)>(value: T) {
+pub fn note<T: type(Format)>(value: T) {
     mut notes: Notes = .{};
     _ := write(&mut notes, value);
     note_end();
 }
-#[builtin] #[intrinsic(expect)] fn expect(cond: bool, comptime value: bool): bool;
+#[intrinsic(expect)] pub fn expect(cond: bool, comptime value: bool): bool;
 /// # Safety
 ///
 /// It is never reached.
-#[builtin] #[intrinsic(unreachable)] unsafe fn unreachable(): never;
+#[intrinsic(unreachable)] pub unsafe fn unreachable(): never;
 /// # Safety
 ///
 /// `cond` is true.
-#[builtin] #[intrinsic(assume)] unsafe fn assume(cond: bool);
-#[builtin] #[intrinsic(prefetch)] fn prefetch<T>(p: *T);
-#[builtin] #[intrinsic(ptr_from_addr)] fn ptr_from_addr<T: type(Sized)>(addr: usize): ?*T;
+#[intrinsic(assume)] pub unsafe fn assume(cond: bool);
+#[intrinsic(prefetch)] pub fn prefetch<T>(p: *T);
+#[intrinsic(ptr_from_addr)] pub fn ptr_from_addr<T: type(Sized)>(addr: usize): ?*T;
 #[builtin] fn embed_file(path: &str): &'static [u8];
 
 /// Shows the text that is written to it while compiling, and nothing when the

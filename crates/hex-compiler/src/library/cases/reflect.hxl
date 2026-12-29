@@ -1,7 +1,7 @@
 // What is computed from types and written out in copies, at compile time and at run
 // time.
 
-fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 
 struct Text { room: [u8; 900], len: usize }
 
@@ -17,7 +17,7 @@ impl Write for Text {
 impl Text {
     fn new(): Self { Text { room: [0 ** 900], len: 0 } }
     fn add<A: type(Format)>(w: &mut Self, value: A) { _ := core::write(w, value); }
-    fn holds(w: &Self, wanted: &str) { if w.room[..w.len] != *wanted.as_bytes() { @panic(wanted); } }
+    fn holds(w: &Self, wanted: &str) { if w.room[..w.len] != *wanted.as_bytes() { @panic("{wanted}"); } }
 }
 
 // -------------------------------------------------------------------------
@@ -87,10 +87,10 @@ fn drops() {
 fn closures<T: type(Copy, Reflect)>(x: T): usize {
     mut n: usize = 0;
     comptime for i in 0usize..3 {
-        f := |k: usize| (k + i) * @sizeof(T);
+        f := |k: usize| (k + i) * sizeof(T);
         n += f(1);
         comptime for j in 0..i {
-            comptime if @sizeof(T) == j { continue; }
+            comptime if sizeof(T) == j { continue; }
             y := x;
             mut g := |z: &T| { q := y; n += 1; };
             g(&y);
@@ -112,7 +112,7 @@ fn inner<T: type(Reflect, Copy), N: usize>(x: &T): i32 {
 }
 
 fn either<T: type(Reflect), N: usize>(): i32 {
-    comptime if { comptime if N == 0 { true } else { @typename(T).len() == 3 } } { 1 } else { 2 }
+    comptime if { comptime if N == 0 { true } else { typename(T).len() == 3 } } { 1 } else { 2 }
 }
 
 fn called<F: type(fn(i32): i32)>(f: F): i32 { f(1) }
@@ -307,7 +307,7 @@ struct Room(T: type, N: usize) { x: T, y: [u8; N] }
 extern struct File;
 trait Draw { fn draw(x: &Self): i32; }
 trait Big is type(Draw) { fn big(x: &Self): i32; }
-fn opaque(): some(Debug, 'static) { 5i32 }
+fn opaque(): some(Debug, Reflect, 'static) { 5i32 }
 
 /// The name of `T` as its description tells it.
 fn describe<T: type(Reflect)>(t: &mut Text) {
@@ -359,7 +359,7 @@ fn describe<T: type(Reflect)>(t: &mut Text) {
             comptime for k in c.traits {
                 t.add(" ");
                 t.add(k.name);
-                comptime for s in k.supers { t.add("<"); t.add(@typename(s)); }
+                comptime for s in k.supers { t.add("<"); t.add(typename(s)); }
             }
         }
         TypeInfo { some_type: c } => t.add("some"),
@@ -402,7 +402,7 @@ const PAIR: struct { type, usize } = .{ bool, 3 };
 
 fn rooms<T: type(Reflect)>(): usize {
     mut n: usize = 0;
-    comptime for t in [T, bool] { room := core::mem::Uninit(Next(t))::new(); n = (n * 10) + @sizeof(@typeof(room)); }
+    comptime for t in [T, bool] { room := core::mem::Uninit(Next(t))::new(); n = (n * 10) + sizeof(@typeof(room)); }
     n
 }
 
@@ -423,7 +423,7 @@ impl Debug for Two {
 trait Total is type(Reflect) {
     fn total(x: &Self): usize {
         mut n: usize = 0;
-        comptime for f in (@typeinfo(Self).struct_type catch @panic("no struct")).fields { n += @sizeof(f.ty); }
+        comptime for f in (@typeinfo(Self).struct_type catch @panic("no struct")).fields { n += sizeof(f.ty); }
         n
     }
 }
@@ -435,7 +435,7 @@ fn nested<T: type(Reflect, Copy)>(x: T): usize {
     mut last := x;
     comptime for i in 0usize..4 {
         mut g := |k: usize| {
-            comptime if @sizeof(T) == i {
+            comptime if sizeof(T) == i {
                 n += 10 * k;
                 mut h := || { comptime if i == 2 { last = x; 5usize } else { 7 } };
                 n += h();
@@ -465,14 +465,14 @@ fn computed() {
     b: Opt(i32) = .none;
     c: Next(Next(u8)) = 7;
     d: [PAIR.0; PAIR.1] = [true ** 3];
-    need((@sizeof(@typeof(a)) == 8) and (b == .none) and (@sizeof(@typeof(c)) == 4) and (d.len() == 3), "types");
+    need((sizeof(@typeof(a)) == 8) and (b == .none) and (sizeof(@typeof(c)) == 4) and (d.len() == 3), "types");
     need((rooms<u8>() == 21) and (rooms<u64>() == 81), "types for each argument");
     // What `@typeof` gives may be known only later.
     e := 1;
     f: @typeof(e) = 2;
     g := |x: @typeof(e)|: @typeof(f) { x + f };
     h: u8 = e;
-    need((@sizeof(@typeof(f)) == 1) and (g(h) == 3) and (@typename(?@typeof(f)) == "?u8"), "typeof");
+    need((sizeof(@typeof(f)) == 1) and (g(h) == 3) and (typename(?@typeof(f)) == "?u8"), "typeof");
     mut t := Text::new();
     comptime for side in [Left, Right] { t.add(side::name()); }
     t.add(@fmt("{Two { n: 1, on: true }:?}"));
@@ -491,7 +491,7 @@ impl Pair for i32 { const Other: type = u8; }
 impl Pair for u8 { const Other: type = i32; }
 impl<T> Held(T) { const Behind: type = ?*T; }
 struct Held(T: type) { t: T }
-fn other<T: type(Pair)>(): i32 { comptime if T::Other == i32 { 1 } else { @sizeof(T::Other) as i32 + 1 } }
+fn other<T: type(Pair)>(): i32 { comptime if T::Other == i32 { 1 } else { sizeof(T::Other) as i32 + 1 } }
 
 fn associated() {
     need((other<i32>() == 2) and (other<u8>() == 1), "an associated type");
@@ -523,7 +523,7 @@ fn number_of<T: type(Reflect)>(x: &T): i32 {
 
 fn is_same<T: type(Reflect), U: type(Reflect)>(x: &T, y: &U): bool { comptime match T { U => true, _ => false } }
 fn is_other<T: type(Reflect), U: type(Pair)>(x: &T, y: &U): bool { comptime match T { U::Other => true, _ => false } }
-fn by_guard<T: type(Reflect)>(x: &T): i32 { comptime match T { t if t == ?i32 => 1, t => @sizeof(t) as i32 } }
+fn by_guard<T: type(Reflect)>(x: &T): i32 { comptime match T { t if t == ?i32 => 1, t => sizeof(t) as i32 } }
 impl Player { fn is_one<T: type(Reflect)>(x: &T): bool { comptime match T { Self => true, _ => false } } }
 
 fn total<T: type(Reflect)>(x: &T): i32 {

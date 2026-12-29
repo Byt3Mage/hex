@@ -225,7 +225,7 @@ pub fn extent(db: &mut Db, env: Env, ty: TyId) -> Option<Extent> {
     })
 }
 
-/// The size of `ty` as a value that a type can hold, with the `@sizeof(T)` of each part
+/// The size of `ty` as a value that a type can hold, with the `sizeof(T)` of each part
 /// that is not known, so that two types of equal values have one size. `None` when it has
 /// none.
 pub fn size_value(db: &mut Db, env: Env, ty: TyId) -> Option<Value> {
@@ -239,8 +239,7 @@ pub fn size_value(db: &mut Db, env: Env, ty: TyId) -> Option<Value> {
         let at = db.place_of(env);
         return Value::op(Op::Mul, &elem, &db.types.value(len).clone(), at).ok();
     }
-    let name = db.interner.intern("sizeof");
-    let def = *db.builtins.get(&name)?;
+    let def = db.core_path(&["mem", "sizeof"])?;
     let ty = db.types.erase(ty);
     let args = db.types.list_of(&[Arg::Ty(ty)]);
     Some(Value::call(Call { def, args }))

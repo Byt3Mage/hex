@@ -31,7 +31,7 @@ fn need<T: type(Copy)>(x: T) {} fn f(x: &mut i32) { need(|| { *x = 1; }) }
 ### cannot be `Bits`
 struct S(T: type) { x: T } impl<T> Bits for S(T) {}
 ### does not implement `Reflect`
-fn f<T>(x: T): *own any(Reflect, 'static) { @alloc(x) }
+fn f<T>(x: T): *own any(Reflect, 'static) { alloc(x) }
 ### behind a `&`
 fn f(x: &&mut i32) { **x = 1; }
 ### behind a `&`

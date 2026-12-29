@@ -2,7 +2,7 @@
 
 use core::num::cast;
 
-fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 
 struct Point { x: i32, y: f32, name: &'static str }
 
@@ -14,18 +14,18 @@ fn Partial(comptime T: type(Reflect)): type(Sized) {
         fields[i] = s.fields[i];
         fields[i].ty = ?s.fields[i].ty;
     }
-    @struct(&fields[..s.fields.len()])
+    struct_of(&fields[..s.fields.len()])
 }
 
 /// One of the fields of `T`.
-fn OneOf(comptime T: type(Reflect)): type(Sized) { @union((@typeinfo(T).struct_type catch @panic("no struct")).fields) }
+fn OneOf(comptime T: type(Reflect)): type(Sized) { union_of((@typeinfo(T).struct_type catch @panic("no struct")).fields) }
 
 /// An array for each field of `T`, with `n` elements.
 fn Columns(comptime T: type(Reflect), comptime n: usize): type(Sized) {
     s := @typeinfo(T).struct_type catch @panic("no struct");
     mut types: [type; 8] = [void ** 8];
     for i in 0..s.fields.len() { types[i] = [s.fields[i].ty; n]; }
-    @tuple(&types[..s.fields.len()])
+    tuple_of(&types[..s.fields.len()])
 }
 
 /// What each operator makes of a type that is computed.
@@ -53,21 +53,21 @@ comptime {
     need(*first == i32, "what a pointer to a type points at");
 
     // Two types with the same parts are one.
-    need(@struct((@typeinfo(Point).struct_type catch @panic("no struct")).fields) == struct { x: i32, y: f32, name: &'static str }, "a struct");
+    need(struct_of((@typeinfo(Point).struct_type catch @panic("no struct")).fields) == struct { x: i32, y: f32, name: &'static str }, "a struct");
     need(OneOf(Point) == union { x: i32, y: f32, name: &'static str }, "a union");
-    need(@tuple(&ONE) == struct { i32 }, "a tuple");
-    need((@struct(&[]) == struct {}) and (@tuple(&[]) == struct {}), "of nothing");
-    need((@int(true, 8 * 2) == i16) and (@int(false, 7) == u7), "integers");
+    need(tuple_of(&ONE) == struct { i32 }, "a tuple");
+    need((struct_of(&[]) == struct {}) and (tuple_of(&[]) == struct {}), "of nothing");
+    need((int_of(true, 8 * 2) == i16) and (int_of(false, 7) == u7), "integers");
 }
 
 /// Integers whose width is a parameter, which are integers for any that there is.
-fn total<N: u32>(a: @int(false, N), b: @int(false, N)): @int(false, N) { (a + b) * b }
+fn total<N: u32>(a: int_of(false, N), b: int_of(false, N)): int_of(false, N) { (a + b) * b }
 
 /// The smallest unsigned integer that holds `max`.
 fn Fits(comptime max: usize): type(Int) {
     mut bits: u32 = 1;
     while (bits < 64) and ((max >> bits) > 0) { bits += 1; }
-    @int(false, bits)
+    int_of(false, bits)
 }
 
 /// Up to `N` values, whose count takes only the bits that it needs.
@@ -101,7 +101,7 @@ fn all(): i32 {
     need(((one.y catch @panic("no value")) == 2.5) and (one.x == .none), "one of them");
     c: Columns(Point, 2) = .{ [1, 2], [0.5, 1.0], ["a", "b"] };
     need((c.0[1] == 2) and (c.1[0] == 0.5) and (*c.2[1] == *"b"), "columns");
-    need((@sizeof(SmallList(u8, 15)) == 16) and (@sizeof(SmallList(u8, 1000)) == 1002), "a count of its own size");
+    need((sizeof(SmallList(u8, 15)) == 16) and (sizeof(SmallList(u8, 1000)) == 1002), "a count of its own size");
     need((filled([0 ** 15]) == 15) and (filled([0 ** 300]) == 300), "conversions in generic code");
     need((cast<i8, u16>(-1) == 65535) and (cast<u16, u4>(0x123) == 3), "as `as` converts");
     need((total<8>(3, 10) == 130u8) and (total<12>(3, 60) == 3780), "integers");

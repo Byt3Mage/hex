@@ -41,8 +41,8 @@ pub(super) fn method(db: &mut Db, of: FnRef) -> Target {
     let counted = format!("int_{}", db.name_of(of.def));
     let path = match name {
         "Eq" => return Target::Code(Code::Glue(Glue::Compare { how: Compare::Eq, ty })),
-        "Format" if is_int => ["fmt", "int"],
-        "Debug" if is_int => ["fmt", "debug_int"],
+        "Format" if is_int => ["format", "int"],
+        "Debug" if is_int => ["format", "debug_int"],
         "Step" if is_int => ["iter", counted.as_str()],
         _ => return Target::Code(Code::Glue(Glue::Method(of))),
     };
@@ -906,7 +906,7 @@ impl<'a> Writer<'a> {
     // ---------------------------------------------------------------------
     // Debug
 
-    /// The text that `core::fmt` is given to write (spec 11.3.22 to 11.3.26).
+    /// The text that `core::format` is given to write (spec 11.3.22 to 11.3.26).
     fn debug(mut self, ty: TyId) -> Body {
         let own = self.param(0);
         let own = self.part(own, Step::Deref, ty);
@@ -950,11 +950,11 @@ impl<'a> Writer<'a> {
         self.finish_return()
     }
 
-    /// Calls the function `name` of `core::fmt` with `given` and the formatter,
+    /// Calls the function `name` of `core::format` with `given` and the formatter,
     /// and goes on where it succeeds.
     fn debug_call(&mut self, name: &str, args: List<Arg>, given: Operand) {
         let result = self.result();
-        let Some(def) = self.db.core_path(&["fmt", name]) else {
+        let Some(def) = self.db.core_path(&["format", name]) else {
             return self.exit(Exit::Unreachable);
         };
         let out = self.lend(1);

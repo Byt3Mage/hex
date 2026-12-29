@@ -30,7 +30,7 @@ pub trait Hasher {
     }
 }
 
-pub trait Hash is type(Reflect) {
+pub trait Hash {
     fn hash<H: type(Hasher)>(x: &Self, h: &mut H);
 }
 

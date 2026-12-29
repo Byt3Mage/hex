@@ -75,6 +75,11 @@ fn formatted_text() {
     is_right(include_str!("cases/fmt.hxl"));
 }
 
+#[test]
+fn macros() {
+    is_right(include_str!("cases/macros.hxl"));
+}
+
 // rule: 5.6.3, 5.6.4, 5.6.5, 7.5.2, 7.5.4, 7.5.6, 7.5.7, 7.7.9, 7.7.11, 7.7.12, 7.7.20, 7.7.25, 7.7.32, 7.8.1, 7.8.2,
 // 7.8.3, 7.8.5, 7.8.6, 7.8.7, 7.8.8, 7.8.18, 7.8.19, 8.7.6, 9.12.16
 #[test]
@@ -404,7 +409,7 @@ fn std_begins_and_ends_a_program() {
         struct Loud {}
         impl Drop for Loud { fn drop(x: &mut Self) { print(\"dropped\\n\"); } }
         pub fn main(): void!i32 {
-            x := @alloc(Loud {});
+            x := alloc(Loud {});
             print(@fmt(\"{1 + 1} and {1.5}\\n\"));
             .{ err: 3 }
         }";
@@ -419,7 +424,7 @@ fn std_begins_and_ends_a_program() {
         #[repr(align(256))] struct Wide { x: u8 }
         fn long(): [u8; 2000] { [97 ** 2000] }
         pub fn main(): i32 {
-            all := [@alloc(Wide { x: 1 }), @alloc(Wide { x: 2 }), @alloc(Wide { x: 3 })];
+            all := [alloc(Wide { x: 1 }), alloc(Wide { x: 2 }), alloc(Wide { x: 3 })];
             for x in all.iter() { if (@raw(**x) as usize) % 256 != 0 { return 1; } }
             text := long();
             print(str::from_utf8(&text) catch @panic(\"no value\"));

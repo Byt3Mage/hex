@@ -251,8 +251,8 @@ fn some_values_stay_where_they_are() {
         (
             "fn f(r: &String, m: &mut Pair) { s := *r; t := m.a; }",
             &[
-                "`*r` cannot be moved out of what a reference points at; borrow it, or exchange it with `@take` or `@replace` (*r)",
-                "`m.a` cannot be moved out of what a reference points at; borrow it, or exchange it with `@take` or `@replace` (m.a)",
+                "`*r` cannot be moved out of what a reference points at; borrow it, or exchange it with `take` or `replace` (*r)",
+                "`m.a` cannot be moved out of what a reference points at; borrow it, or exchange it with `take` or `replace` (m.a)",
             ],
         ),
         (
@@ -262,8 +262,8 @@ fn some_values_stay_where_they_are() {
         (
             "fn f(xs: [String; 3], i: usize) { a := xs[i]; b := xs[0]; }",
             &[
-                "`xs[i]` cannot be moved out of an array by an index; borrow it, exchange it with `@take` or `@replace`, or take the array apart by a pattern (xs[i])",
-                "`xs[0]` cannot be moved out of an array by an index; borrow it, exchange it with `@take` or `@replace`, or take the array apart by a pattern (xs[0])",
+                "`xs[i]` cannot be moved out of an array by an index; borrow it, exchange it with `take` or `replace`, or take the array apart by a pattern (xs[i])",
+                "`xs[0]` cannot be moved out of an array by an index; borrow it, exchange it with `take` or `replace`, or take the array apart by a pattern (xs[0])",
             ],
         ),
         ("fn f(xs: &[String; 3]) { [a, ..] := xs; see(a); }", &[]),
@@ -285,7 +285,7 @@ fn some_values_stay_where_they_are() {
             "static NAMES: struct { a: ?*own i32 } = .{ a: .none };\nfn f() { n := NAMES.a; }",
             &["`NAMES.a` cannot be moved out of a static (NAMES.a)"],
         ),
-        ("fn f(m: &mut Pair) { s := @replace(&mut m.a, make()); }", &[]),
+        ("fn f(m: &mut Pair) { s := replace(&mut m.a, make()); }", &[]),
     ]);
 }
 

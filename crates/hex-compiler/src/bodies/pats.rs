@@ -140,7 +140,7 @@ impl Checker<'_> {
                 None => this.wrong_type(ty, span),
             }),
             // The parser puts one only among the elements of an array.
-            ast::PatKind::Rest { .. } | ast::PatKind::Error => self.pattern_failed(pat, ty),
+            ast::PatKind::Rest { .. } | ast::PatKind::Macro(_) | ast::PatKind::Error => self.pattern_failed(pat, ty),
         }
     }
 
@@ -504,6 +504,11 @@ impl Checker<'_> {
     }
 
     fn struct_pattern(&mut self, fields: &[FieldPat], rest: bool, ty: TyId, mode: Mode, span: Span) -> PatNode {
+        let named = fields.iter().find_map(|field| match field {
+            FieldPat::Named { name, .. } => Some(name.span),
+            _ => None,
+        });
+        self.see_from(named.unwrap_or(span));
         let Some(parts) = self.parts(ty) else { return self.wrong_type(ty, span) };
         match parts.shape {
             Shape::Raw => return self.wrong_type(ty, span),

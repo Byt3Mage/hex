@@ -13,6 +13,11 @@ pub struct EvalErrorKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum Why {
+    /// What a macro says is wrong.
+    #[error("{0}")]
+    Macro(String),
+    #[error("a `quote` cannot put in a value of the type `{0}`")]
+    NotPut(String),
     // Traps (spec 12.1).
     #[error("integer overflow")]
     Overflow,
@@ -116,7 +121,7 @@ pub enum Undefined {
     Unchecked,
     #[error("code that is marked as never reached is reached")]
     Unreachable,
-    #[error("what `@assume` is given is false")]
+    #[error("what `assume` is given is false")]
     Assumed,
 }
 

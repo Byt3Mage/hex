@@ -345,12 +345,7 @@ impl Checker<'_, '_, '_> {
     }
 
     fn line(&self, point: Point) -> u32 {
-        self.builder
-            .regions
-            .db
-            .sources
-            .get(self.file)
-            .line(self.span(point).start)
+        self.builder.regions.db.line_at(self.file, self.span(point))
     }
 
     // ---------------------------------------------------------------------

@@ -4,7 +4,7 @@
 use base::List;
 use base::slice::Slice;
 
-fn need(ok: bool, what: &str) { if not ok { @panic(what); } }
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 fn same<T: type(Eq)>(a: &[T], b: &[T]): bool { *a == *b }
 
 fn small() {
@@ -148,7 +148,7 @@ fn lies() {
         {
             mut r: u32 = 99;
             mut a: List(Noted) = List::new();
-            for i in 0..500u32 { a.push(.{ sum: @raw_mut(dropped), x: @alloc(i *% 977) }); }
+            for i in 0..500u32 { a.push(.{ sum: @raw_mut(dropped), x: alloc(i *% 977) }); }
             for x in a.iter() { expected +%= *x.x; }
             a.sort_by(|x, y| match lie {
                 0 => .less,

@@ -140,7 +140,8 @@ fn the_samples_of_the_definition() {
             ResolveErrorKind::UnresolvedName { .. }
                 | ResolveErrorKind::NotInModule { .. }
                 | ResolveErrorKind::UnresolvedOrigin { .. }
-                | ResolveErrorKind::UnresolvedBuiltin { .. }
+                | ResolveErrorKind::UnresolvedMacro { .. }
+                | ResolveErrorKind::PlainFn { .. }
                 // A sample may show a signature alone.
                 | ResolveErrorKind::NoBody
                 | ResolveErrorKind::VisibilityHere { .. }

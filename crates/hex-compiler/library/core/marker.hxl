@@ -46,7 +46,7 @@ pub trait Default {
 }
 
 /// Types whose values can be duplicated. No syntax calls it.
-pub trait Clone is type(Reflect) {
+pub trait Clone is type(Sized) {
     fn clone(x: &Self): Self;
 }
 
@@ -79,7 +79,7 @@ impl Clone for bool { fn clone(x: &Self): Self { *x } }
 impl Clone for char { fn clone(x: &Self): Self { *x } }
 impl Clone for void { fn clone(x: &Self): Self {} }
 impl Clone for never { fn clone(x: &Self): Self { *x } }
-impl<T: type(Reflect)> Clone for &T { fn clone(x: &Self): Self { *x } }
-impl<T: type(Reflect)> Clone for *T { fn clone(x: &Self): Self { *x } }
-impl<T: type(Reflect)> Clone for *mut T { fn clone(x: &Self): Self { *x } }
-impl<T: type(Clone)> Clone for *own T { fn clone(x: &Self): Self { @alloc(T::clone(&**x)) } }
+impl<T> Clone for &T { fn clone(x: &Self): Self { *x } }
+impl<T> Clone for *T { fn clone(x: &Self): Self { *x } }
+impl<T> Clone for *mut T { fn clone(x: &Self): Self { *x } }
+impl<T: type(Clone)> Clone for *own T { fn clone(x: &Self): Self { alloc(T::clone(&**x)) } }

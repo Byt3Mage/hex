@@ -30,9 +30,9 @@ use hex_syntax::{
 use thiserror::Error;
 
 pub(crate) use body::resolution;
-pub(crate) use collect::{is_name, package_items};
+pub(crate) use collect::{is_name, module_files, package_items};
 
-use crate::{diagnostics::Diagnostic, source::FileId};
+use crate::{diagnostics::Diagnostic, macros::Mark, source::FileId};
 
 macro_rules! index_id {
     ($($(#[$meta:meta])* $id:ident,)*) => {
@@ -133,6 +133,8 @@ pub struct Binding {
     pub def: DefId,
     /// The visibility of the name, which for an import is the `use`'s.
     pub vis: Vis,
+    /// Whose code declares it.
+    pub mark: Mark,
 }
 
 /// Every definition of one package.
@@ -141,7 +143,7 @@ pub struct PackageItems {
     /// The root module.
     pub root: DefId,
     /// The packages this one can name, as root modules, and `core` under the
-    /// name that what `@fmt` stands for gives it.
+    /// name that what a `quote` stands for gives it.
     pub deps: Vec<(Symbol, DefId)>,
     /// Every definition, modules included, in source order within a file.
     pub defs: Vec<DefId>,
@@ -152,6 +154,8 @@ pub struct PackageItems {
     /// The members of each trait, impl, and `extern` block that has any, in
     /// source order.
     pub members: HashMap<DefId, Vec<DefId>>,
+    /// Where each `@` call is: the scope that its names are looked up in, and the module.
+    pub calls: HashMap<(FileId, ExprId), (ScopeId, DefId)>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -291,6 +295,10 @@ impl Builtin {
     }
 }
 
+fn args(count: usize) -> &'static str {
+    if count == 1 { "argument" } else { "arguments" }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ResolveErrorKind {
     // Modules and items.
@@ -332,8 +340,39 @@ pub enum ResolveErrorKind {
     UnresolvedName { name: String },
     #[error("`{name}` is from the function around this item, and an item in a function sees only other items")]
     FromFunctionAround { name: String },
-    #[error("there is no builtin `@{name}`")]
-    UnresolvedBuiltin { name: String },
+    #[error("cannot find the macro `{name}`")]
+    UnresolvedMacro { name: String },
+
+    // Macros.
+    #[error("`{name}` is made by a macro, and the code of a macro of the same package can only use what is written")]
+    Generated { name: String },
+    #[error("the code of a macro used another `{name}` before this one was made")]
+    MeantOther { name: String },
+    #[error("the call of `@{name}` is in the code of a macro that has to run before it")]
+    NotRun { name: String },
+    #[error("`@{name}` cannot be run")]
+    MacroFailed { name: String },
+    #[error("`@{name}` is called again and again in what macros give")]
+    MacroDepth { name: String },
+    #[error("`@{name}` gives nothing, and something has to be here")]
+    GaveNothing { name: String },
+    #[error("`{name}` takes a `{what}` twice, and a call has only one")]
+    MacroTakesTwo { name: String, what: &'static str },
+    #[error("`@{name}` takes what is in braces after it, as in `@{name}(...) {{ ... }}`")]
+    NeedsSource { name: String },
+    #[error("`@{name}` takes nothing in braces")]
+    TakesNoSource { name: String },
+    #[error("`@{name}` takes a declaration, so it stands above one, without a `;`")]
+    NeedsItem { name: String },
+    #[error("`@{name}` takes no declaration, so it ends with a `;`")]
+    TakesNoItem { name: String },
+    #[error("`@{name}` takes {wanted} {} in parentheses, and {given} {} given", args(*.wanted), if *.given == 1 { "is" } else { "are" })]
+    MacroArgs { name: String, wanted: usize, given: usize },
+    #[error("this argument is a `Text`, which is written as a string literal")]
+    NoText,
+
+    #[error("`{name}` is a plain function, which is called without `@`")]
+    PlainFn { name: String },
     #[error("cannot find `{name}` in module `{module}`")]
     NotInModule { name: String, module: String },
     #[error("`{name}` is private")]
@@ -375,13 +414,13 @@ pub enum ResolveErrorKind {
 /// A keyword that starts a path. The parser gives it as an identifier
 /// spelled like the keyword.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PathRoot {
+pub(crate) enum PathRoot {
     Package,
     Super,
 }
 
 impl PathRoot {
-    fn from_text(text: &str) -> Option<PathRoot> {
+    pub(crate) fn from_text(text: &str) -> Option<PathRoot> {
         match text {
             "package" => Some(PathRoot::Package),
             "super" => Some(PathRoot::Super),
@@ -423,6 +462,6 @@ fn for_each_asm_operand(ast: &Ast, asm: &AsmBlock, mut f: impl FnMut(ExprId)) {
 }
 
 /// A resolution error in `file`.
-fn error(file: FileId, span: Span, kind: ResolveErrorKind) -> Diagnostic {
+pub(crate) fn error(file: FileId, span: Span, kind: ResolveErrorKind) -> Diagnostic {
     Diagnostic::resolve(file, span, kind)
 }

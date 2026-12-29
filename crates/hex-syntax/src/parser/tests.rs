@@ -1,5 +1,5 @@
 use super::*;
-use crate::lexer::{LexErrorKind, tokenize};
+use crate::lexer::tokenize;
 
 /// Renders AST nodes as S-expressions so tests can state tree shape compactly.
 struct Printer<'a> {
@@ -290,6 +290,7 @@ impl Printer<'_> {
             ExprKind::Instantiate { base, inferred } => {
                 format!("(inst {} <{}>)", self.expr(*base), self.list(self.ast.list(*inferred)))
             }
+            ExprKind::Macro { .. } => "(macro)".to_string(),
             ExprKind::Builtin { name, args } => {
                 let mut out = format!("(@{}", self.name(*name));
                 for &arg in self.ast.list(*args) {
@@ -452,6 +453,7 @@ impl Printer<'_> {
 
     fn pat(&self, id: PatId) -> String {
         match &self.ast[id].kind {
+            PatKind::Macro(call) => self.expr(*call),
             PatKind::Wild => "_".to_string(),
             PatKind::Bind { name, mutable } => {
                 format!("{}{}", mutability(*mutable), self.name(*name))
@@ -546,6 +548,7 @@ impl Printer<'_> {
 
     fn item_name(&self, id: ItemId) -> String {
         match &self.ast[id].kind {
+            ItemKind::Macro(call) => self.expr(*call),
             ItemKind::Fn(decl) => format!("fn {}", self.name(decl.name)),
             ItemKind::Struct(decl) => format!("struct {}", self.name(decl.name)),
             ItemKind::Union(decl) => format!("union {}", self.name(decl.name)),
@@ -1595,80 +1598,197 @@ fn visibility_and_path_roots() {
     assert_eq!(errors("mod physics;"), [ParseErrorKind::ModWithoutBody]);
 }
 
-// rule: 11.3.2, 11.3.19
+/// The calls in `src`, each with what it stands as.
+fn calls(src: &str) -> Vec<String> {
+    let parsed = parse_ok(src);
+    let ast = &parsed.out.ast;
+    let shown = ast.calls.iter().map(|own| {
+        let text = &src[ast[own.call].span.range()];
+        match own.stands {
+            Stands::Expr => format!("{text} expr"),
+            Stands::Pattern => format!("{text} pattern"),
+            Stands::Stmt { end } => format!("{text} stmt {:?}", &src[ast[own.call].span.end as usize..end as usize]),
+            Stands::Alone { end } => format!("{text} alone {:?}", &src[ast[own.call].span.end as usize..end as usize]),
+            Stands::Above(item) => {
+                let text = &src[ast[item].span.range()];
+                format!("above {}", text.split(' ').rev().take(2).collect::<Vec<_>>().join(" "))
+            }
+        }
+    });
+    shown.collect()
+}
+
+// rule: 7.10.4, 7.10.12, 7.10.13
 #[test]
-fn format_strings() {
-    let body_errors = |src: &str| errors(&format!("fn f() {{ {src} }}"));
-    let args = |values: &str, calls: &str| {
-        format!("(call (:: (:: core# fmt) args) (lit . {{{values}}}) (|values#, out#| {{{calls}}}))")
-    };
-    let spec = |rest: &str| format!("(lit . {{fill: ' ', align: .default, {rest}}})");
-    let plain = spec("width: 0, precision: .none, plus: false, alternate: false, zero: false, kind: .display");
-    let text = |text: &str| format!("(call (. out# write_str) {text:?})");
-    assert_eq!(expr(r#"@fmt("")"#), args("", &text("")));
-    assert_eq!(expr(r#"@fmt("a\n{{}}")"#), args("", &text("a\n{}")));
+fn macro_calls_stand_in_every_place() {
+    assert_eq!(calls("@a(1) ;"), ["@a(1) alone \" ;\""]);
+    assert_eq!(calls("@m::a(1) { x, ( ) } ;"), ["@m::a(1) { x, ( ) } alone \" ;\""]);
+    assert_eq!(calls("@a() @b { } pub struct S {}"), ["above {} S", "above {} S"]);
+    assert_eq!(calls("/// Doc.\n#[inline] @a() [[x]] fn f() {}"), ["above {} f()"]);
     assert_eq!(
-        expr(r#"@fmt("{a + 1}, {b}",)"#),
-        args(
-            "(& (+ a 1)), (& b)",
+        calls("impl T { @a(); @b() fn f() {} }"),
+        ["@a() alone \";\"", "above {} f()"]
+    );
+    assert_eq!(
+        calls("trait T { @a(); @b() fn f(); }"),
+        ["@a() alone \";\"", "above f(); fn"]
+    );
+    assert_eq!(
+        calls("fn f(): @t() { @a(1); x := @b(@c()); @d() struct S {} match x { @p() => 1, _ => @e { 2 } } }"),
+        [
+            "@t() expr",
+            "@a(1) stmt \";\"",
+            "@c() expr",
+            "@b(@c()) expr",
+            "above {} S",
+            "@p() pattern",
+            "@e { 2 } expr"
+        ]
+    );
+    // Part of a larger value, and the value of a block
+    assert_eq!(calls("fn f() { @a().b(); @c() }"), ["@a() expr", "@c() expr"]);
+    assert_eq!(calls("fn f() { @p(1) := x; }"), ["@p(1) pattern"]);
+    // A `{` that opens a body is no source.
+    assert_eq!(calls("fn f() { if @a() { } }"), ["@a() expr"]);
+
+    let body_errors = |src: &str| errors(&format!("fn f() {{ {src} }}"));
+    let wrong = |expected, found| ParseErrorKind::Expected { expected, found };
+    assert_eq!(body_errors("@a { (] };")[0], wrong("`)`", tt![']']));
+    assert_eq!(body_errors("x = $y;"), [ParseErrorKind::InsertOutsideQuote]);
+    assert_eq!(errors("@a() ").len(), 1);
+}
+
+// rule: 7.10.6
+#[test]
+fn quotes_become_calls() {
+    let quote = |inner: &str, scope: &str| {
+        let core = |name: &str, arg: &str| format!("(call (:: (:: (:: core# macros) Quote) {name}) {arg})");
+        let end = if inner.is_empty() { "" } else { " " };
+        format!(
+            "{{(decl scope# = {}) (decl mut quote# = {}) {inner}{end}(call (. quote# tokens))}}",
+            core("scope", scope),
+            core("new", "scope#")
+        )
+    };
+    let text = |from: usize, to: usize| format!("(call (. quote# text) {from} {to});");
+    let put = |what: &str, from: usize, to: usize| format!("(call (. quote# put) {what} {from} {to});");
+    let src = |src: &str| expr(src);
+    let at = |src: &str, what: &str| "const X = ".len() + src.find(what).unwrap();
+    assert_eq!(src("quote { }"), quote("", "0"));
+    let own = "quote { a $b }";
+    assert_eq!(
+        src(own),
+        quote(
             &format!(
-                "(try (call (. out# value) (. values# 0) {plain})); (try {}); (call (. out# value) (. values# 1) {plain})",
-                text(", ")
-            )
+                "{} {}",
+                text(at(own, " a"), at(own, "a") + 1),
+                put("b", at(own, "$b"), at(own, "$b") + 2)
+            ),
+            "0"
         )
     );
-    let shown = spec("width: 5, precision: 2, plus: true, alternate: true, zero: true, kind: .lower_hex");
+    let own = "quote { $(quote { x }) }";
+    let inner = quote(&text(at(own, " x"), at(own, "x") + 1), "scope#");
+    assert_eq!(src(own), quote(&put(&inner, at(own, "$"), at(own, ") }") + 1), "0"));
+    let own = "quote { $for i in s { a, } $if c { b } $else { d } }";
+    let one = |what: &str, len: usize| text(at(own, what), at(own, what) + len);
     assert_eq!(
-        expr(r#"@fmt("{x:+#05.2x}")"#),
-        args("(& x)", &format!("(call (. out# radix) (. values# 0) {shown})"))
+        src(own),
+        quote(
+            &format!(
+                "(for i s {{{}}}); (if c {{{}}} {{{}}});",
+                one(" a,", 3),
+                one(" b }", 2),
+                one(" d }", 2)
+            ),
+            "0"
+        )
     );
-    for src in [
-        r#"@fmt("{a::b} {f(1, 2):08.3} {'}'} {.{ a: 1 }.a:<4}");"#,
-        r#"@fmt("{x:*^+#012.3x}");"#,
-    ] {
-        assert_eq!(body_errors(src), [], "{src}");
+    // What is said of a declaration goes with it, also where a `$` is next.
+    let own = "quote { /// doc\n $vis }";
+    let doc = text(at(own, " /"), at(own, "c\n") + 1);
+    assert_eq!(
+        src(own),
+        quote(&format!("{doc} {}", put("vis", at(own, "$"), at(own, "$") + 4)), "0")
+    );
+    let errors = |src: &str| errors(&format!("fn f() {{ {src}; }}"));
+    assert_eq!(errors("quote { $1 }"), [ParseErrorKind::ExpectedInsert]);
+    let wrong = |expected, found| ParseErrorKind::Expected { expected, found };
+    assert_eq!(errors("quote { ( }")[0], wrong("`)`", tt!['}']));
+    // The name is one as any other where it is no quote.
+    assert_eq!(expr("quote + 1"), "(+ quote 1)");
+}
+
+/// `src`, where `«` and `»` are around what one group holds, and what is wrong with it.
+fn grouped(src: &str, holds: Holds) -> (String, Vec<ParseErrorKind>) {
+    let src = format!("fn f() {{ {src} }}");
+    let mut interner = Interner::new();
+    let (mut lexed, mut text) = (LexOutput::default(), String::new());
+    let (mut groups, mut open): (Vec<Group>, Vec<u32>) = (Vec::new(), Vec::new());
+    for part in src.split_inclusive(['«', '»']) {
+        let own = part.trim_end_matches(['«', '»']);
+        let by = text.len() as u32;
+        let read = tokenize(own, &mut interner).unwrap();
+        let moved = |span: Span| Span::new(span.start + by, span.end + by);
+        let tokens = read.tokens.iter().filter(|token| token.kind != tt![eof]);
+        lexed
+            .tokens
+            .extend(tokens.map(|token| Token { kind: token.kind, span: moved(token.span) }));
+        lexed.literals.extend(read.literals.iter().map(|own| {
+            let start = own.start + by;
+            crate::lexer::Literal { start, ..*own }
+        }));
+        text.push_str(own);
+        let at = lexed.tokens.len() as u32;
+        match part.chars().next_back() {
+            Some('«') => open.push(at),
+            Some('»') => groups.push(Group { start: open.pop().unwrap(), end: at, holds }),
+            _ => {}
+        }
     }
-    assert_eq!(body_errors(r#"@fmt("a } b");"#), [ParseErrorKind::UnmatchedFormatBrace]);
-    assert_eq!(body_errors(r#"@fmt("a { b");"#), [ParseErrorKind::UnclosedFormatPiece]);
-    assert_eq!(body_errors(r#"@fmt("{}");"#), [ParseErrorKind::EmptyFormatPiece]);
-    assert_eq!(
-        body_errors(r#"@fmt("{f(\"a\")}");"#),
-        [ParseErrorKind::QuoteInFormatPiece]
-    );
-    for spec in [
-        "{x:q}",
-        "{x:5.}",
-        "{x:>>>}",
-        "{x:5x?}",
-        "{x:99999999999999999999}",
-        "{x:.99999999999999999999}",
+    let end = text.len() as u32;
+    lexed.tokens.push(Token { kind: tt![eof], span: Span::new(end, end) });
+    let out = parse_grouped(&text, lexed, groups, &mut interner);
+    let errors = out.errors.iter().map(|error| error.kind).collect();
+    let printer = Printer { ast: &out.ast, interner: &interner };
+    let ItemKind::Fn(decl) = &out.ast[out.ast.list(out.ast.root)[0]].kind else { panic!() };
+    (printer.block(decl.body.as_ref().unwrap()), errors)
+}
+
+// rule: 7.10.7
+#[test]
+fn a_group_stays_one_expression() {
+    for (src, wanted) in [
+        ("«a + 1» * 3", "(* (+ a 1) 3)"),
+        ("-«a + 1»", "(- (+ a 1))"),
+        ("««a + 1» * 2» * 3", "(* (* (+ a 1) 2) 3)"),
+        ("«a or b» and c", "(and (or a b) c)"),
+        ("«not a» == b", "(== (not a) b)"),
+        ("«-1».abs()", "(call (. (- 1) abs))"),
+        ("«|x| x + 1»(2)", "(call (|x| (+ x 1)) 2)"),
+        ("«List(u8)»::new()", "(call (:: (call List u8) new))"),
+        ("«if a { 1 } else { 2 }» * 3", "(* (if a {1} {2}) 3)"),
+        ("f(«a < b», «c > d»)", "(call f (< a b) (> c d))"),
+        // Statements that look like one expression are not one where statements are.
+        ("«{ f(); } .none»", "{(call f);} .none"),
+        // Nothing sees one where no expression could start.
+        ("x «- 1»", "(- x 1)"),
+        ("«f»«(1)»", "(call f 1)"),
     ] {
-        assert_eq!(
-            body_errors(&format!(r#"@fmt("{spec}");"#)),
-            [ParseErrorKind::InvalidFormatSpec],
-            "{spec}"
-        );
+        assert_eq!(grouped(src, Holds::Expr), (format!("{{{wanted}}}"), vec![]), "{src}");
     }
+    let end = "the end of what the macro gives";
+    let left = |found| vec![ParseErrorKind::Expected { expected: end, found }];
     assert_eq!(
-        body_errors(r#"@fmt("{x y}");"#),
-        [ParseErrorKind::Expected { expected: "`:` or `}`", found: tt![ident] }]
+        grouped("«a b» * 3", Holds::Expr),
+        ("{(* a 3)}".to_string(), left(tt![ident]))
     );
     assert_eq!(
-        body_errors(r#"@fmt(x);"#),
-        [ParseErrorKind::Expected {
-            expected: "a format string literal",
-            found: tt![ident]
-        }]
+        grouped("«a := 1; b(a)»", Holds::List),
+        ("{(decl a = 1) (call b a);}".to_string(), vec![])
     );
-    assert_eq!(
-        body_errors(r#"@fmt("{x $ y}");"#),
-        [ParseErrorKind::InFormatPiece(LexErrorKind::UnexpectedChar('$'))]
-    );
-    // A piece splits its own tokens: the `&&` split in the piece is not
-    // put back into the file's tokens when the `<` before the format
-    // string turns out to be a comparison.
-    let parsed = body(r#"a < @fmt("{((((((((((&&x))))))))))}") + 1;"#);
-    assert!(parsed.contains("(& (& x))"), "{parsed}");
+    assert_eq!(grouped("match x { «a | b» if c => 1 }", Holds::Pattern).1, []);
+    assert_eq!(grouped("match x { «a if c» => 1 }", Holds::Pattern).1, left(tt![if]));
 }
 
 #[test]
@@ -2363,9 +2483,10 @@ fn every_prefix_of_the_new_syntax_terminates() {
     let src = "#![a]\nstatic S: T = 1; struct F('o, T: type('o)) where 'o.x: 'static { a: &'o T } union E { a, _ }\n\
                extern struct W; extern \"C\" { fn p(a: *own T, ...); static N: i32; }\n\
                #[unsafe(a(b))] unsafe fn f<'a: 'b>([[k]] x: &mut 'x.y T::{a, b.c}): some(I(J = K), 'x)!type(mut fn(A)) {\n\
-               [a, ..mut r] := e else { return; }; errdefer |r| g(move |x| x +% 1); if mut v! := o {} @fmt(\"a{b:>4}{{\");\n\
+               [a, ..mut r] := e else { return; }; errdefer |r| g(move |x| x +% 1); if mut v! := o {} @fmt(\"a\") { ( ) };\n\
                asm x86_64 [rax: mut b, rcx: _] { l: lock add fs:[rdi + 8]: u32, zmm1{k1}{z}, {rn-sae}; }\n\
-               asm aarch64 { ld1 {v0.4s - v3.4s}[1], [x0 + 8]!; add x0, x1, lsl 2; } }";
+               asm aarch64 { ld1 {v0.4s - v3.4s}[1], [x0 + 8]!; add x0, x1, lsl 2; }\n\
+               quote { a $b $(c) $for d in e { f, } $if g { h } $else { i } } } @j() [[k]] fn l() {} @m::n { o };";
     parse_ok(src);
     for end in 0..=src.len() {
         let prefix = &src[..end];

@@ -76,7 +76,7 @@ pub(crate) fn attributes(db: &mut Db, def: DefId) -> Attributes {
 
 /// The type of each field, variant, or parameter of `def`, in the order of the source.
 /// `None` for one with an error.
-fn part_tys(db: &mut Db, def: DefId, kind: &ItemKind) -> Vec<Option<TyId>> {
+pub(crate) fn part_tys(db: &mut Db, def: DefId, kind: &ItemKind) -> Vec<Option<TyId>> {
     match kind {
         ItemKind::Struct(_) | ItemKind::Union(_) => {
             let fields = db.fields(def);

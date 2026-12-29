@@ -57,7 +57,7 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
                 f(Child::Expr(arg));
             }
         }
-        ExprKind::Builtin { args, .. } | ExprKind::Array(args) => {
+        ExprKind::Builtin { args, .. } | ExprKind::Macro { args, .. } | ExprKind::Array(args) => {
             for &arg in ast.list(*args) {
                 f(Child::Expr(arg));
             }

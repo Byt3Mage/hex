@@ -122,7 +122,7 @@ fn ap<F: type(fn(&i32))>(f: F) { n := 1; f(&n) }
 fn stat(x: &'static i32) {}
 fn f() { ap(stat) }
 ### closure_escape
-fn f(): *own any(fn(): i32) { n := 1; @alloc(|| n) }
+fn f(): *own any(fn(): i32) { n := 1; alloc(|| n) }
 ### closure_keeps_out
 fn ap<F: type(mut fn(&i32))>(mut f: F) { n := 1; f(&n) }
 fn f() { mut keep: ?&i32 = .none; ap(|x| { keep = x; }); keep; }
@@ -139,18 +139,18 @@ fn g(): some(Debug) { n := 1; f(&n) }
 fn f(x: &i32): some(Debug, 'x) { x }
 fn g() { mut n := 1; o := f(&n); n = 2; o; }
 ### any_static
-fn f(x: &i32): *own any(Debug, 'static) { @alloc(x) }
+fn f(x: &i32): *own any(Debug, 'static) { alloc(x) }
 ### any_static_generic
-fn f<T: type(Debug)>(x: T): *own any(Debug, 'static) { @alloc(x) }
+fn f<T: type(Debug)>(x: T): *own any(Debug, 'static) { alloc(x) }
 ### any_cast
-fn f(x: &any(Debug)): ?&&'static i32 { x.cast(&'static i32) }
+fn f(x: &any(Reflect)): ?&&'static i32 { x.cast(&'static i32) }
 ### any_cast2
-fn f<T: type(Reflect)>(x: &any(Debug, 'static)): ?&T { x.cast(T) }
+fn f<T: type(Reflect)>(x: &any(Reflect, 'static)): ?&T { x.cast(T) }
 ### any_upcast
 trait A { fn a(x: &Self) {} } trait B is type(A) {}
 fn f<'o>(x: *own any(B, 'o)): *own any(A, 'static) { x }
 ### any_mut_shrink
-fn put<'o>(d: &mut *own any(Debug, 'o), x: &'o i32) { *d = @alloc(x); }
+fn put<'o>(d: &mut *own any(Debug, 'o), x: &'o i32) { *d = alloc(x); }
 fn f(d: &mut *own any(Debug, 'static)) { n := 1; put(d, &n); }
 ### mut_invariant
 fn put<'o>(d: &mut &'o i32, x: &'o i32) { *d = x; }
@@ -198,7 +198,7 @@ fn f<T>(x: &'static T) {} fn g<T>(x: T) { f(&'static x); }
 ### loop_ref
 fn f() { mut r := &0; loop { n := 1; if *r == 2 { break; } r = &n; } }
 ### replace_static
-fn f(a: &mut &'static i32) { n := 1; @replace(a, &n); }
+fn f(a: &mut &'static i32) { n := 1; replace(a, &n); }
 ### option_nested
 fn f(a: &mut ?&'static i32) { n := 1; *a = &n; }
 ### array_static
@@ -242,7 +242,7 @@ fn f(a: &i32): &'a i32 { n := 1; g := mk(); g(a, &n) }
 fn f(g: &any(fn(a: &i32, b: &i32): &'b i32), a: &i32): &'a i32 { n := 1; g(a, &n) }
 ### own_any_ret
 fn f(g: *own any(fn(): &'static i32)): &'static i32 { g() }
-fn h(): *own any(fn(): &'static i32) { n := 1; @alloc(move || &n) }
+fn h(): *own any(fn(): &'static i32) { n := 1; alloc(move || &n) }
 ### match_overwrite
 union U { a: i32, b }
 fn f(mut u: U): i32 { match &mut u { .{ a: x } => { u = .b; *x }, .b => 0 } }
@@ -252,13 +252,13 @@ fn f(a: &mut [i32; 4], i: usize, j: usize) { x := &mut a[i]; y := &mut a[j]; *x 
 fn eat(x: *own i32) {}
 fn f(x: *own i32) { r := &*x; eat(x); *r; }
 ### box_ref
-fn f(): &i32 { x := @alloc(1); &*x }
+fn f(): &i32 { x := alloc(1); &*x }
 ### drop_reads
 struct Look('o) { x: &'o i32 } impl<'o> Drop for Look('o) { fn drop(x: &mut Self) {} }
 fn f() { mut l: ?Look = .none; n := 1; l = Look { x: &n }; }
 ### drop_in_any
 struct Look('o) { x: &'o i32 } impl<'o> Debug for Look('o) { fn debug(x: &Self, out: &mut Formatter): void!WriteError { .{ ok: {} } } }
-fn f() { mut l: ?*own any(Debug) = .none; n := 1; b: *own any(Debug) = @alloc(Look { x: &n }); l = b; }
+fn f() { mut l: ?*own any(Debug) = .none; n := 1; b: *own any(Debug) = alloc(Look { x: &n }); l = b; }
 ### static_borrow_param
 static N: i32 = 1;
 fn f(x: &i32): &'static i32 { mut r := &N; r = x; r }
@@ -290,7 +290,7 @@ trait L { fn g(x: &Self, y: &i32): &'x i32 { y } }
 fn f<T>(x: &T): T { *x }
 ### open_out
 fn ap<F: type(Call(struct { &'static i32 }))>(f: F): F::Output { f(&3) }
-fn f(): *own i32 { g := ap(|x: &i32| x); mut n := 1; r := ap2(|x: &i32| x, &n); n = 2; r; @alloc(1) }
+fn f(): *own i32 { g := ap(|x: &i32| x); mut n := 1; r := ap2(|x: &i32| x, &n); n = 2; r; alloc(1) }
 fn ap2<'o, F: type(Call(struct { &'o i32 }))>(f: F, x: &'o i32): F::Output { f(x) }
 ### open_out3
 fn ap2<'o, F: type(Call(struct { &'o i32 }))>(f: F, x: &'o i32): F::Output { f(x) }
@@ -342,12 +342,12 @@ impl<T: type(Copy)> Get for R(T) { const O: type = S(T); fn get(x: &Self): S(T) 
 struct It(T: type, 'o) { rest: *T, k: &'o i32 } impl<T, 'o> Iterator for It(T, 'o) { const Item: type = &'o T; fn next(it: &mut Self): ?&'o T { .none } }
 ### self_arg_wf
 struct A(T: type('static)) { x: ?T }
-impl<T> A(T) { fn hide(x: T): *own any('static) { @alloc(x) } }
+impl<T> A(T) { fn hide(x: T): *own any('static) { alloc(x) } }
 fn f(v: &i32) { A::hide(v); }
 ### self_arg_wf2
 struct A(T: type('static)) { x: ?T }
 trait H(T: type) { fn hide(x: T): *own any('static); }
-impl<T> H(T) for A(T) { fn hide(x: T): *own any('static) { @alloc(x) } }
+impl<T> H(T) for A(T) { fn hide(x: T): *own any('static) { alloc(x) } }
 fn g<T, S: type(H(T))>(s: ?S, x: T): *own any('static) { S::hide(x) }
 fn f(v: &i32) { g<&i32, A(&i32)>(.none, v); }
 ### ex1
@@ -385,7 +385,7 @@ raw union R { a: i32, b: i32 }
 fn f(r: &mut R) { x := &mut r.a; y := &mut r.b; *x = 1; *y = 2; }
 ### destruct_ref
 struct Q { a: *own i32, b: i32 }
-fn f(): &'static i32 { p := Q { a: @alloc(1), b: 1 }; q := @destruct(p); &*q.a }
+fn f(): &'static i32 { p := Q { a: alloc(1), b: 1 }; q := @destruct(p); &*q.a }
 ### slice_split
 fn f(a: &mut [i32]) { x := &mut a[0..2]; y := &mut a[1..3]; x[0] = 1; y[0] = 2; }
 ### self1
@@ -512,25 +512,25 @@ struct Two('a, 'b) { x: &mut 'a i32, y: &mut 'b i32 } fn g(t: Two): &mut i32 { t
 ### either_u18
 struct Two('a, 'b) { x: &mut 'a &'b i32, y: &'b i32 } fn g<'c>(t: &mut Two, z: &'c i32) { *t.x = z; }
 ### object_cast1
-struct L('o) { r: &'o i32 } fn f(x: &any(Debug)): i32 { y := x.cast(L('static)); 1 }
+struct L('o) { r: &'o i32 } fn f(x: &any(Reflect)): i32 { y := x.cast(L('static)); 1 }
 ### object_cast2
-fn f(x: &any(Debug)): i32 { y := x.cast(i32); 1 }
+fn f(x: &any(Reflect)): i32 { y := x.cast(i32); 1 }
 ### object_cast4
-fn f(x: &any(Debug)): i32 { y := x.typeid(); 1 }
+fn f(x: &any(Reflect)): i32 { y := x.typeid(); 1 }
 ### object_cast6
-fn f(x: &mut any(Debug)): i32 { y := x.cast(i32); 1 }
+fn f(x: &mut any(Reflect)): i32 { y := x.cast(i32); 1 }
 ### object_cast7
-fn f<'o>(x: *own any(Debug, 'o)): i32 { y := x.cast(i32); 1 }
+fn f<'o>(x: *own any(Reflect, 'o)): i32 { y := x.cast(i32); 1 }
 ### object_cast8
-fn f(): i32 { n := 1; r := &n; x: &any(Debug) = &r; y := x.cast(&'static i32); 1 }
+fn f(): i32 { n := 1; r := &n; x: &any(Reflect) = &r; y := x.cast(&'static i32); 1 }
 ### object_cast10
-fn f(): i32 { n := 1; r := &n; x: &any(Debug) = &r; y := x.typeid(); 1 }
+fn f(): i32 { n := 1; r := &n; x: &any(Reflect) = &r; y := x.typeid(); 1 }
 ### hidden_d1
-fn f(): i32 { n := 1; r := &n; x: &any(Debug) = &r; y := x.typeid(); 1 }
+fn f(): i32 { n := 1; r := &n; x: &any(Reflect) = &r; y := x.typeid(); 1 }
 ### hidden_d2
-fn f(): TypeId { n := 1; r := &n; x: &any(Debug) = &r; x.typeid() }
+fn f(): TypeId { n := 1; r := &n; x: &any(Reflect) = &r; x.typeid() }
 ### hidden_d3
-fn f(): i32 { n := 1; r := &n; x: &any(Debug) = &r; y := x.cast(i32); 1 }
+fn f(): i32 { n := 1; r := &n; x: &any(Reflect) = &r; y := x.cast(i32); 1 }
 ### hidden_d4
 fn need<T: type('static)>(x: T) {} fn f() { n := 1; need(&n); }
 ### hidden_d5
@@ -554,13 +554,13 @@ fn late<F: type(CallMut(struct {}))>(mut f: F): F::Output { a := f(); b := f(); 
 ### open_result_o4
 fn ap<A, F: type(CallMut(struct { A }))>(mut f: F, a: A): F::Output { f(a) } fn g(): i32 { zero := 0; mut p := &zero; { buf := 1; p = ap(|x: &i32| x, &buf); } *p }
 ### lent_part_l1
-struct Pair(T: type) { a: T, b: T } struct Duo(T: type, 'b) { b: &mut 'b T } fn part<T>(p: &mut Pair(T)): &mut 'p.b T { &mut p.b } fn f(): i32 { mut p := Pair { a: @alloc(1), b: @alloc(2) }; v := Duo { b: &mut p }; z := part(v.b); p = Pair { a: @alloc(3), b: @alloc(4) }; **z }
+struct Pair(T: type) { a: T, b: T } struct Duo(T: type, 'b) { b: &mut 'b T } fn part<T>(p: &mut Pair(T)): &mut 'p.b T { &mut p.b } fn f(): i32 { mut p := Pair { a: alloc(1), b: alloc(2) }; v := Duo { b: &mut p }; z := part(v.b); p = Pair { a: alloc(3), b: alloc(4) }; **z }
 ### lent_part_l2
-struct Pair(T: type) { a: T, b: T } fn part<T>(p: &mut Pair(T)): &mut 'p.b T { &mut p.b } fn f(): i32 { mut p := Pair { a: @alloc(1), b: @alloc(2) }; v := &mut p; z := part(v); p = Pair { a: @alloc(3), b: @alloc(4) }; **z }
+struct Pair(T: type) { a: T, b: T } fn part<T>(p: &mut Pair(T)): &mut 'p.b T { &mut p.b } fn f(): i32 { mut p := Pair { a: alloc(1), b: alloc(2) }; v := &mut p; z := part(v); p = Pair { a: alloc(3), b: alloc(4) }; **z }
 ### lent_part_l3
-struct Pair(T: type) { a: T, b: T } fn part<T>(p: &mut Pair(T)): &mut 'p.b T { &mut p.b } fn f(): i32 { mut p := Pair { a: @alloc(1), b: @alloc(2) }; v := &mut p; z := part(&mut *v); p = Pair { a: @alloc(3), b: @alloc(4) }; **z }
+struct Pair(T: type) { a: T, b: T } fn part<T>(p: &mut Pair(T)): &mut 'p.b T { &mut p.b } fn f(): i32 { mut p := Pair { a: alloc(1), b: alloc(2) }; v := &mut p; z := part(&mut *v); p = Pair { a: alloc(3), b: alloc(4) }; **z }
 ### lent_part_l4
-struct Pair(T: type) { a: T, b: T } fn part<T>(p: &Pair(T)): &'p.b T { &p.b } fn f(): i32 { mut p := Pair { a: @alloc(1), b: @alloc(2) }; v := &p; z := part(&*v); p = Pair { a: @alloc(3), b: @alloc(4) }; **z }
+struct Pair(T: type) { a: T, b: T } fn part<T>(p: &Pair(T)): &'p.b T { &p.b } fn f(): i32 { mut p := Pair { a: alloc(1), b: alloc(2) }; v := &p; z := part(&*v); p = Pair { a: alloc(3), b: alloc(4) }; **z }
 ### asked_t1
 trait Tr('o) { fn go(s: &Self): &'o i32; } fn need<T: type(Tr('static))>(x: T): &'static i32 { x.go() } fn f<'a, T: type(Tr('a))>(x: T): &'static i32 { need(x) }
 ### asked_t3
@@ -620,12 +620,12 @@ struct Ref(T: type, 'o) { x: &'o T } struct Two(T: type, 'o) { r: ?Ref(T, 'o) } 
 ### field_implies_5
 struct Lim(T: type('o), 'o) { x: ?T, y: ?&'o i32 } struct Two(T: type, 'o) { r: Lim(T, 'o) }
 ### plain_where
-trait Sink { const In: type; fn put(u: &mut Self, x: Self::In); } struct Show('o) { n: ?&'o i32 } impl<'o> Sink for Show('o) { const In: type = &'o *own i32; fn put(u: &mut Self, x: &'o *own i32) { y := **x; } } struct Keep(T: type, U: type(Sink)) where U::In == T { t: ?T, u: U } impl<T, U: type(Sink)> Drop for Keep(T, U) where U::In == T { fn drop(k: &mut Self) { if t! := @replace(&mut k.t, .none) { k.u.put(t); } } } fn f() { mut k: ?Keep(&*own i32, Show) = .none; s := @alloc(7); k = Keep { t: &s, u: Show { n: .none } }; }
+trait Sink { const In: type; fn put(u: &mut Self, x: Self::In); } struct Show('o) { n: ?&'o i32 } impl<'o> Sink for Show('o) { const In: type = &'o *own i32; fn put(u: &mut Self, x: &'o *own i32) { y := **x; } } struct Keep(T: type, U: type(Sink)) where U::In == T { t: ?T, u: U } impl<T, U: type(Sink)> Drop for Keep(T, U) where U::In == T { fn drop(k: &mut Self) { if t! := replace(&mut k.t, .none) { k.u.put(t); } } } fn f() { mut k: ?Keep(&*own i32, Show) = .none; s := alloc(7); k = Keep { t: &s, u: Show { n: .none } }; }
 ### plain_fixed
-trait Sink { const In: type; fn put(u: &mut Self, x: Self::In); } struct Show('o) { n: ?&'o i32 } impl<'o> Sink for Show('o) { const In: type = &'o *own i32; fn put(u: &mut Self, x: &'o *own i32) { y := **x; } } struct Keep(T: type, U: type(Sink(In = T))) { t: ?T, u: U } impl<T, U: type(Sink(In = T))> Drop for Keep(T, U) { fn drop(k: &mut Self) { if t! := @replace(&mut k.t, .none) { k.u.put(t); } } } fn f() { mut k: ?Keep(&*own i32, Show) = .none; s := @alloc(7); k = Keep { t: &s, u: Show { n: .none } }; }
+trait Sink { const In: type; fn put(u: &mut Self, x: Self::In); } struct Show('o) { n: ?&'o i32 } impl<'o> Sink for Show('o) { const In: type = &'o *own i32; fn put(u: &mut Self, x: &'o *own i32) { y := **x; } } struct Keep(T: type, U: type(Sink(In = T))) { t: ?T, u: U } impl<T, U: type(Sink(In = T))> Drop for Keep(T, U) { fn drop(k: &mut Self) { if t! := replace(&mut k.t, .none) { k.u.put(t); } } } fn f() { mut k: ?Keep(&*own i32, Show) = .none; s := alloc(7); k = Keep { t: &s, u: Show { n: .none } }; }
 ### closure_needs_made_1
 fn run<F: type(CallOnce(struct {}, Output = void))>(f: F) { f(); } fn f(slot: &mut &'static i32, x: &i32) { run(|| { *slot = x; }); }
 ### closure_needs_made_2
 fn run<F: type(CallOnce(struct {}, Output = void))>(f: F) { f(); } fn f(): i32 { zero := 0; mut slot := &zero; { n := 1; r := &n; run(|| { slot = r; }); } *slot }
 ### closure_needs_made_3
-fn f(): i32 { zero := 0; mut slot := &zero; { n := 1; r := &n; mut c: *own any(CallMut(struct {}, Output = void)) = @alloc(|| { slot = r; }); c(); } *slot }
+fn f(): i32 { zero := 0; mut slot := &zero; { n := 1; r := &n; mut c: *own any(CallMut(struct {}, Output = void)) = alloc(|| { slot = r; }); c(); } *slot }

@@ -10,6 +10,7 @@
 //! - `values`: reads and writes of values.
 //! - `ops`: arithmetic and conversions.
 //! - `intrinsics`: what `core` does through a builtin.
+//! - `macros`: what `core::macros` does.
 //! - `keep`: the checks of a finished value, which is then static data.
 //! - `read`: what the compiler reads of a finished value.
 //! - `errors`: the messages.
@@ -24,6 +25,7 @@ mod errors;
 pub(crate) mod info;
 mod intrinsics;
 mod keep;
+mod macros;
 mod memory;
 mod ops;
 mod read;
@@ -200,9 +202,17 @@ impl Db {
             let (file, span) = self.place_of_code(code);
             (file, span, true)
         });
-        let within = (!is_own).then(|| self.show_code(code));
+        let call = self.def_of(code).and_then(|def| self.call_of(def));
+        let within = match &call {
+            Some((name, ..)) => Some(name.clone()),
+            None => (!is_own).then(|| self.show_code(code)),
+        };
         let kind = DiagnosticKind::Eval(EvalErrorKind { why, within });
         self.late(Diagnostic { file, span, kind });
+        if let Some((_, file, span)) = call {
+            self.note(file, span, "this is the call".to_string());
+            return;
+        }
         // No name tells where a value is that a body needs while it is checked.
         if let Some(def) = self.def_of(code).filter(|&def| !is_own && self.is_made_value(def)) {
             let (file, span) = (self.def(def).file, self.def_span(def));

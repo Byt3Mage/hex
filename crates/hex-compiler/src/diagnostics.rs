@@ -48,7 +48,7 @@ pub enum DiagnosticKind {
     Eval(EvalErrorKind),
     #[error(transparent)]
     Hook(HookErrorKind),
-    /// What `@note` shows (spec 7.7.43).
+    /// What `note` shows (spec 7.7.43).
     #[error("{0}")]
     Note(String),
     #[error("source file is larger than 4 GiB")]

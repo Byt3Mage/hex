@@ -22,7 +22,7 @@ impl<T: type(Sized)> Cell(T) {
     pub fn replace(c: &Self, x: T): T {
         // SAFETY: no reference to the value is ever given out through a `&`, no other thread
         // can have the cell, and this runs none of the caller's code.
-        unsafe { @replace(&mut *c.value.get(), x) }
+        unsafe { replace(&mut *c.value.get(), x) }
     }
 
     /// The value, which nothing else can reach while `c` is borrowed.
@@ -62,7 +62,7 @@ impl<T: type(Copy, Debug)> Debug for Cell(T) {
 /// A value that is borrowed while the program runs: by many that read it, or by one that
 /// changes it. What borrows it is a guard, and dropping the guard ends the borrow.
 ///
-/// A guard that is never dropped, as with `@leak`, leaves the cell borrowed.
+/// A guard that is never dropped, as with `leak`, leaves the cell borrowed.
 pub struct RefCell(T: type(Sized)) {
     /// How many `Ref`s there are, or -1 for one `RefMut`
     borrows: Cell(i32),
@@ -200,7 +200,7 @@ impl<T: type(Sized)> OnceCell(T) {
         if x! := c.get() { return x; }
         _ := c.set(make());
         // SAFETY: `set` leaves a value, whether it is this one or another.
-        c.get() catch unsafe { @unreachable() }
+        c.get() catch unsafe { unreachable() }
     }
 
     pub fn get_mut(c: &mut Self): ?&mut T { &mut c.value.get_mut().some }

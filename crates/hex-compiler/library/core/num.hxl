@@ -178,13 +178,13 @@ pub trait Float is type(
 
 impl f32 {
     /// The bits of the value as IEEE 754 has them.
-    pub fn to_bits(x: f32): u32 { @bitcast(u32, x) }
-    pub fn from_bits(bits: u32): f32 { @bitcast(f32, bits) }
+    pub fn to_bits(x: f32): u32 { bitcast(u32, x) }
+    pub fn from_bits(bits: u32): f32 { bitcast(f32, bits) }
 }
 
 impl f64 {
-    pub fn to_bits(x: f64): u64 { @bitcast(u64, x) }
-    pub fn from_bits(bits: u64): f64 { @bitcast(f64, bits) }
+    pub fn to_bits(x: f64): u64 { bitcast(u64, x) }
+    pub fn from_bits(bits: u64): f64 { bitcast(f64, bits) }
 }
 
 /// What one lane of a vector may hold.
