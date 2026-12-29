@@ -138,7 +138,7 @@ impl Checker<'_> {
                 self.node(Kind::Binary { op, lhs, rhs }, ty, span)
             }
             BinOp::Eq | BinOp::Ne if self.compares_types(lhs) || self.compares_types(rhs) => match self.in_comptime {
-                true => self.same_type(lhs, rhs, op == BinOp::Ne, span),
+                true => self.same_type(op, lhs, rhs, span),
                 false => self.fail(span, BodyErrorKind::TypeAtRunTime),
             },
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => self.compare(op, lhs, rhs, span),
@@ -194,6 +194,14 @@ impl Checker<'_> {
         }
         if let Some(failed) = self.failed_operand(&[lhs, rhs], span) {
             return failed;
+        }
+        // Two types that are computed. `binary` tells one that is written.
+        let is_type = |node: Node| matches!(self.kind_of(node), TyKind::Type(_));
+        if is_eq && is_type(lhs) && is_type(rhs) {
+            return match self.in_comptime {
+                true => self.compared_types(op, lhs, rhs, span),
+                false => self.fail(span, BodyErrorKind::TypeAtRunTime),
+            };
         }
         let ty = self.body[lhs].ty;
         if !self.unify(ty, self.body[rhs].ty) {

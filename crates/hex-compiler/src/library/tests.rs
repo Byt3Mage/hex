@@ -232,7 +232,7 @@ fn comptime_names() {
     is_right(include_str!("cases/names.hxl"));
 }
 
-// rule: 7.5.9
+// rule: 7.5.9, 9.4.2
 #[test]
 fn computed_arguments() {
     is_right(include_str!("cases/computed.hxl"));

@@ -520,21 +520,25 @@ impl Checker<'_> {
     // ---------------------------------------------------------------------
     // Types
 
-    /// `lhs == rhs` for two types, or with `is_not`, `lhs != rhs` (spec 9.4.2).
-    pub fn same_type(&mut self, lhs: ExprId, rhs: ExprId, is_not: bool, span: Span) -> Node {
+    /// `lhs == rhs` or `lhs != rhs` for two types (spec 9.4.2).
+    pub fn same_type(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, span: Span) -> Node {
         let type_ty = self.type_ty();
         let lhs = self.expr(lhs, Want::To(type_ty));
         let rhs = self.expr(rhs, Want::To(type_ty));
         if let Some(failed) = self.failed_operand(&[lhs, rhs], span) {
             return failed;
         }
+        self.compared_types(op, lhs, rhs, span)
+    }
+
+    /// `op` on the types `lhs` and `rhs`.
+    pub fn compared_types(&mut self, op: BinOp, lhs: Node, rhs: Node, span: Span) -> Node {
         for operand in [lhs, rhs] {
             if let Kind::Type(ty) = self.body[operand].kind {
                 self.looks_at(ty, self.body[operand].span);
             }
         }
         let ty = self.bool();
-        let op = if is_not { BinOp::Ne } else { BinOp::Eq };
         self.node(Kind::Binary { op, lhs, rhs }, ty, span)
     }
 

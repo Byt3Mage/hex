@@ -1402,6 +1402,18 @@ fn comparisons() {
                 "fn f() { i32 == i32; }",
                 &["types are compared only in code that runs at compile time (i32 == i32)"],
             ),
+            ("fn f(a: &[type]): bool { a[0] == a[1] or a[0] != a[1] }", &[]),
+            (
+                "fn f() { comptime a := [i32, u8]; a[0] == a[1]; }",
+                &["types are compared only in code that runs at compile time (a[0] == a[1])"],
+            ),
+            (
+                "fn f(a: &[type]) { a[0] < a[1]; a[0] == 1; }",
+                &[
+                    "there is no `<` for `type` and `type` (a[0] < a[1])",
+                    "there is no `==` for `type` and `<integer>` (a[0] == 1)",
+                ],
+            ),
             (
                 "fn f(x: i32) { x is type(Copy); }",
                 &["types are compared only in code that runs at compile time (x is type(Copy))"],

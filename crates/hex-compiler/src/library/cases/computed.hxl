@@ -40,6 +40,25 @@ fn describe(ts: &[type]): usize {
     found
 }
 
+fn first(ts: &[type]): type { ts[0] }
+fn copied(ts: &[type]): type(Copy) { if ts[0] == ts[1] { i32 } else { u8 } }
+
+// Two types that are both computed are compared as any others.
+fn distinct(ts: &[type]): usize {
+    mut found: usize = 0;
+    for i in 0..ts.len() {
+        mut is_new := true;
+        for j in 0..i { if ts[i] == ts[j] { is_new = false; } }
+        if is_new { found += 1; }
+    }
+    found
+}
+
+fn ends_alike<T: type(Reflect)>(_: &T): bool {
+    comptime fields := (@typeinfo(T).struct_type catch @panic("this takes a struct")).fields;
+    comptime if fields[0].ty == fields[fields.len() - 1].ty { true } else { false }
+}
+
 // Parts that are known are given with those that are not, each made of others.
 fn mixed(K: type(Sized), ts: &[type], n: usize): type {
     m := n + 1;
@@ -94,6 +113,10 @@ comptime {
     need(measured(&[u8, u16]) == (1 + 99) + (6 + 1000 + 100), "arguments");
     need(scaled(&[u8, u16]) == 3 + 7, "methods");
     need(smalls(&[u8, u16]) and not smalls(&[u8, u32]), "a closure");
+    list := [i32, ?u8, i32, u8, ?u8];
+    need(distinct(&list) == 3, "distinct");
+    need((list[1] != list[3]) and (first(&list) == first(&list)), "compared");
+    need(copied(&[u8, u8]) == first(&list), "bounds play no part");
     t := P;
     need(Shared(t) == Owned(.shared, P), "an alias");
 }
@@ -101,5 +124,6 @@ comptime {
 pub fn main(): i32 {
     soa: Soa(P) = .{ x: .{ first: .none, len: 1 }, y: .{ first: .none, len: 2 }, z: .{ first: .none, len: 4 } };
     v: Vector(f32) = soa.y;
+    if not ends_alike(&.{ x: 1, y: true, z: 2 }) or ends_alike(&P { x: 1, y: 1.0, z: 1 }) { return 2; }
     if (soa.x.len + v.len + soa.z.len) == 7 { 0 } else { 1 }
 }
