@@ -1,7 +1,7 @@
 // Windows, by the functions of `kernel32` (spec 14.4.2). Its system calls have no numbers that
 // stay the same.
 
-use core::{ptr, target::ARCH};
+use core::{ptr, target::{ARCH, Features}};
 
 const Handle: type = ?*mut u8;
 
@@ -14,6 +14,7 @@ extern "C" {
     fn VirtualAlloc(at: ?*u8, size: usize, kind: u32, access: u32): ?*mut u8;
     fn VirtualFree(at: *mut u8, size: usize, kind: u32): i32;
     fn SwitchToThread(): i32;
+    fn IsProcessorFeaturePresent(which: u32): i32;
     fn ExitProcess(status: u32): never;
 }
 
@@ -115,6 +116,25 @@ pub unsafe fn resize_pages(_: *mut u8, _: usize, _: usize): ?*mut u8 { .none }
 pub unsafe fn free_pages(block: *mut u8, _: usize) {
     // SAFETY: the caller promises that nothing uses it. Its size is what was reserved.
     unsafe { _ := VirtualFree(block, 0, RELEASE); }
+}
+
+// ---------------------------------------------------------------------------
+// The processor
+
+/// On `aarch64` only the system may ask the processor.
+pub fn features(): Features {
+    // SAFETY: any number may be asked for.
+    is_there := |which: u32| unsafe { IsProcessorFeaturePresent(which) } != 0;
+    comptime if ARCH == .aarch64 {
+        Features::none()
+            .with(.aes, is_there(30))
+            .with(.sha2, is_there(30))
+            .with(.crc, is_there(31))
+            .with(.lse, is_there(34))
+            .with(.dotprod, is_there(43))
+    } else {
+        Features::none()
+    }
 }
 
 // ---------------------------------------------------------------------------

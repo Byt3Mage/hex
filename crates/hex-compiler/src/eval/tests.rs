@@ -835,7 +835,7 @@ fn types_that_the_target_decides() {
     ];
     for (arch, os, sizes, least) in cases {
         let mut p = file(text);
-        p.db.target = Target { arch, os };
+        p.db.target = Target::new(arch, os);
         let app = p.app;
         assert_eq!(p.errors(app), Vec::<String>::new());
         for (name, value) in [("SIZES", sizes), ("LEAST", least)] {

@@ -10,11 +10,12 @@
 //! - `data`: static data and vtables.
 //! - `body`: functions, statements, and places.
 //! - `ops`: arithmetic, conversions, and intrinsics.
+//! - `flags`: what the C compiler is told.
 //! - `hooks`: what the program begins with, its heap, and its trap handler.
 //!
 //! # What C may not assume
 //!
-//! The file is compiled with `FLAGS`. Memory has no type in Hexlang, so C must
+//! The file is compiled with `flags`. Memory has no type in Hexlang, so C must
 //! not infer from two types that two pointers differ. Every operation on
 //! integers is written so that none overflows, unless that is undefined in the
 //! program too.
@@ -28,11 +29,14 @@
 mod asm;
 mod body;
 mod data;
+mod flags;
 mod hooks;
 mod ops;
 #[cfg(test)]
 pub(crate) mod tests;
 mod types;
+
+pub use flags::{ROUTINE_FLAGS, entry, flags, link_flags};
 
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -51,53 +55,8 @@ use crate::{
     mir::instance::{Code, Instance},
     resolve::{DefId, DefKind, PackageId},
     source::FileId,
-    target::{Arch, Os, Target},
     types::ty::{TraitRefId, TyId},
 };
-
-/// What the C compiler must be told, beside how much to optimize.
-///
-/// There is no library of C (spec 14.3), so nothing may be left to one: no check of the stack
-/// by a function of it, and no loop that becomes a call of one of its functions. Those that C
-/// calls anyway are in `Written::routines`. A large frame touches each page of the stack in
-/// turn, so that none is beyond the one that ends the program.
-///
-/// It is for `Written::routines` as for the program. That is always to be optimized, and is
-/// also told `ROUTINE_FLAGS`.
-pub const FLAGS: &[&str] = &[
-    "-std=gnu11",
-    "-fno-strict-aliasing",
-    "-ffp-contract=off",
-    "-fno-math-errno",
-    "-fno-stack-protector",
-    "-fstack-clash-protection",
-    "-fno-builtin-bcmp",
-    "-fno-builtin-strlen",
-    "-fno-builtin-wcslen",
-    "-fno-builtin-rawmemchr",
-    "-w",
-];
-
-/// What it must be told to make a whole program for `target` that uses the libraries `links`.
-pub fn program_flags(target: Target, links: &BTreeSet<String>) -> Vec<&'static str> {
-    let mut flags = vec!["-nostdlib"];
-    // With no library, a program for Linux needs nothing but the kernel.
-    if (target.os == Os::Linux) && links.is_empty() {
-        flags.extend(["-static", "-no-pie"]);
-    }
-    // gcc would call functions of its own for atomics.
-    if (target.arch == Arch::Aarch64) && (target.os == Os::Linux) {
-        flags.push("-mno-outline-atomics");
-    }
-    flags
-}
-
-/// The symbol that a program for `target` begins at.
-pub fn entry(target: Target) -> &'static str {
-    if target.os == Os::Windows { "mainCRTStartup" } else { "_start" }
-}
-
-pub const ROUTINE_FLAGS: &[&str] = &["-O2", "-ffreestanding"];
 
 /// gcc is not to see a call of `memset` in what `memset` does. clang does not where C has no
 /// library, as `-ffreestanding` says.

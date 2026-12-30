@@ -839,6 +839,27 @@ fn functions_that_have_no_caller() {
     ]);
 }
 
+// rule: 4.6.22, 14.1.4, 14.1.8
+#[test]
+fn functions_for_no_processor() {
+    let mut p = file(
+        "#[target_feature(avx2, avx3)] fn a() {}\n#[target_feature(avx2), inline(always)] fn b() {}\n\
+         #[target_feature(avx2), inline(never)] fn c() {}\n#[target_feature()] fn d() {}\n\
+         trait T { #[target_feature(fma)] fn e(); #[target_feature(sse3)] unsafe fn f(); }\nstruct S {}\n\
+         impl T for S { #[target_feature(bmi1)] fn e() {} #[target_feature(sse3)] unsafe fn f() {} }\n\
+         impl S { #[target_feature(avx)] fn g() {} }\n#[target_feature(avx), trap_handler] fn h() {}",
+    );
+    let of_trait = "a safe method of a trait, as code that knows only the trait may call it on any processor";
+    p.check(&[
+        "app.hxl: there is no processor feature `avx3` (target_feature(avx2, avx3))",
+        "app.hxl: `target_feature` cannot go on a function that is `inline(always)`, as a caller for any processor cannot hold its code (target_feature(avx2))",
+        "app.hxl: `target_feature` is written with processor features, as in `target_feature(avx2)` (target_feature())",
+        &format!("app.hxl: `target_feature` cannot go on {of_trait} (target_feature(fma))"),
+        &format!("app.hxl: `target_feature` cannot go on {of_trait} (target_feature(bmi1))"),
+        "app.hxl: a trap handler is a `fn(info: &TrapInfo): never`, and this is a `unsafe fn(): void` (h)",
+    ]);
+}
+
 // rule: 4.6.1, 4.6.4, 4.6.5, 4.6.7, 4.6.14, 4.6.15, 4.6.18, 4.6.20, 4.6.21, 4.6.22, 4.6.25, 4.6.26
 #[test]
 fn attributes() {

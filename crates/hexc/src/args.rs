@@ -15,10 +15,23 @@ that of the current directory, or of the nearest one above it. `--release` has t
 C compiler optimize, which takes longer. The program is put in the directory
 `.hex` beside its root file.
 
+Each command but `new` takes `--cpu name`, for what every processor has that the program is to
+run on. `--cpu native` is for this machine, and `--cpu x86-64-v3` for any with AVX2 and FMA.
+Without it, a program runs on every processor with the instruction set. With it, one that lacks
+something may end it at any point.
+
 `hexc expand` prints each file of the package that calls a macro, with what the calls gave
 in their place. With `--only game::Health` it is that declaration alone, with what was made
 for it. It is to be read: macros may use names that the package cannot.
 ";
+
+/// A package, and what it is for
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Package {
+    pub path: Option<PathBuf>,
+    /// The name of a processor
+    pub cpu: Option<String>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -26,25 +39,48 @@ pub enum Command {
     New {
         path: PathBuf,
     },
-    Check {
-        path: Option<PathBuf>,
-    },
+    Check(Package),
     Expand {
-        path: Option<PathBuf>,
+        package: Package,
         /// The one declaration to print
         only: Option<String>,
     },
     Build {
-        path: Option<PathBuf>,
+        package: Package,
         release: bool,
     },
     Run {
-        path: Option<PathBuf>,
+        package: Package,
         release: bool,
         /// Those of the program
         args: Vec<String>,
     },
 }
+
+struct Flag {
+    name: &'static str,
+    /// What comes after it, for a message
+    value: Option<&'static str>,
+    commands: &'static [&'static str],
+}
+
+const FLAGS: &[Flag] = &[
+    Flag {
+        name: "--release",
+        value: None,
+        commands: &["run", "build"],
+    },
+    Flag {
+        name: "--only",
+        value: Some("the name of a declaration, as `game::Health`"),
+        commands: &["expand"],
+    },
+    Flag {
+        name: "--cpu",
+        value: Some("the name of a processor, as `native`"),
+        commands: &["run", "build", "check", "expand"],
+    },
+];
 
 /// The command that `given` says, or what is wrong with it.
 pub fn parse(given: &[String]) -> Result<Command, String> {
@@ -52,50 +88,64 @@ pub fn parse(given: &[String]) -> Result<Command, String> {
         Some(at) => (&given[..at], given[(at + 1)..].to_vec()),
         None => (given, Vec::new()),
     };
-    let release = own.iter().any(|arg| arg == "--release");
-    let mut own: Vec<&String> = own.iter().filter(|arg| *arg != "--release").collect();
-    let is_empty = own.is_empty() && !release;
-    let mut only = None;
-    if let Some(at) = own.iter().position(|arg| *arg == "--only") {
-        if at + 1 == own.len() {
-            return Err("`--only` needs the name of a declaration, as `game::Health`".to_string());
-        }
-        only = Some(own.remove(at + 1).clone());
-        own.remove(at);
-    }
-    let mut words = own.into_iter().peekable();
-    let is_command = |word: &&String| !word.ends_with(".hxl") && !word.ends_with(".toml");
-    let name = words.next_if(|word| is_command(word)).map_or("run", String::as_str);
-    if is_empty || matches!(name, "help" | "--help" | "-h") {
+    if own.is_empty() || own.iter().any(|arg| arg == "--help" || arg == "-h") {
         return Ok(Command::Help);
     }
+
+    let mut words = Vec::new();
+    let mut flags: Vec<(&Flag, Option<String>)> = Vec::new();
+    let mut rest = own.iter();
+    while let Some(word) = rest.next() {
+        if !word.starts_with('-') {
+            words.push(word.as_str());
+            continue;
+        }
+        let flag = FLAGS.iter().find(|flag| flag.name == word);
+        let flag = flag.ok_or_else(|| format!("there is no `{word}`"))?;
+        if flags.iter().any(|(other, _)| other.name == flag.name) {
+            return Err(format!("`{word}` is there twice"));
+        }
+        let value = match flag.value {
+            Some(what) => Some(rest.next().ok_or_else(|| format!("`{word}` needs {what}"))?.clone()),
+            None => None,
+        };
+        flags.push((flag, value));
+    }
+
+    let mut words = words.into_iter().peekable();
+    let is_command = |word: &&str| !word.ends_with(".hxl") && !word.ends_with(".toml");
+    let name = words.next_if(is_command).unwrap_or("run");
     let path = words.next().map(PathBuf::from);
     if let Some(more) = words.next() {
         return Err(format!("`{more}` is one argument too many"));
     }
-    if let Some(flag) = path
-        .as_ref()
-        .and_then(|path| path.to_str())
-        .filter(|path| path.starts_with('-'))
-    {
-        return Err(format!("there is no `{flag}`"));
-    }
     if !args.is_empty() && (name != "run") {
         return Err("only `run` has arguments for the program".to_string());
     }
-    if release && !matches!(name, "run" | "build") {
-        return Err(format!("`{name}` has no `--release`"));
+    let is_known = matches!(name, "help" | "new" | "check" | "expand" | "build" | "run");
+    if !is_known {
+        return Err(format!("there is no command `{name}`"));
     }
-    if only.is_some() && (name != "expand") {
-        return Err(format!("`{name}` has no `--only`"));
+    if let Some((flag, _)) = flags.iter().find(|(flag, _)| !flag.commands.contains(&name)) {
+        return Err(format!("`{name}` has no `{}`", flag.name));
     }
-    match (name, path) {
-        ("run", path) => Ok(Command::Run { path, release, args }),
-        ("build", path) => Ok(Command::Build { path, release }),
-        ("check", path) => Ok(Command::Check { path }),
-        ("expand", path) => Ok(Command::Expand { path, only }),
-        ("new", Some(path)) => Ok(Command::New { path }),
-        ("new", None) => Err("`new` needs the path of the new package".to_string()),
-        (other, _) => Err(format!("there is no command `{other}`")),
-    }
+
+    let release = flags.iter().any(|(flag, _)| flag.name == "--release");
+    let mut value = |name: &str| {
+        let (_, value) = flags.iter_mut().find(|(flag, _)| flag.name == name)?;
+        value.take()
+    };
+    let only = value("--only");
+    let package = Package { cpu: value("--cpu"), path };
+    Ok(match name {
+        "check" => Command::Check(package),
+        "expand" => Command::Expand { package, only },
+        "build" => Command::Build { package, release },
+        "run" => Command::Run { package, release, args },
+        "new" => {
+            let path = package.path.ok_or("`new` needs the path of the new package")?;
+            Command::New { path }
+        }
+        _ => Command::Help,
+    })
 }

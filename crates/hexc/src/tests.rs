@@ -5,9 +5,11 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+use hex_compiler::target::Target;
+
 use crate::{
     Failure,
-    args::{Command, parse},
+    args::{Command, Package, parse},
     build, discover, expand, load, manifest, new, report,
 };
 
@@ -42,12 +44,18 @@ fn parsed(line: &str) -> Result<Command, String> {
     parse(&words)
 }
 
+/// The program with this root file, built for any processor
+fn build_for_any(root: &Path, release: bool) -> Result<PathBuf, Failure> {
+    build::program(root, load::program(root, Target::HOST)?, release)
+}
+
 #[test]
 fn command_lines() {
     let path = |path: &str| Some(PathBuf::from(path));
+    let package = |path| Package { path, cpu: None };
     let run = |path, release, args: &[&str]| {
         let args = args.iter().map(|arg| arg.to_string()).collect();
-        Ok(Command::Run { path, release, args })
+        Ok(Command::Run { package: package(path), release, args })
     };
     assert_eq!(parsed(""), Ok(Command::Help));
     assert_eq!(parsed("run"), run(None, false, &[]));
@@ -58,10 +66,18 @@ fn command_lines() {
     );
     assert_eq!(
         parsed("build a.toml --release"),
-        Ok(Command::Build { path: path("a.toml"), release: true })
+        Ok(Command::Build { package: package(path("a.toml")), release: true })
     );
-    assert_eq!(parsed("check"), Ok(Command::Check { path: None }));
-    let expand = |path, only: Option<&str>| Ok(Command::Expand { path, only: only.map(str::to_string) });
+    assert_eq!(parsed("check"), Ok(Command::Check(package(None))));
+    let native = Package { path: path("a"), cpu: Some("native".to_string()) };
+    assert_eq!(
+        parsed("build --cpu native a --release"),
+        Ok(Command::Build { package: native, release: true })
+    );
+    let expand = |path, only: Option<&str>| {
+        let only = only.map(str::to_string);
+        Ok(Command::Expand { package: package(path), only })
+    };
     assert_eq!(parsed("expand"), expand(None, None));
     assert_eq!(parsed("expand --only game::At a"), expand(path("a"), Some("game::At")));
     for (line, wrong) in [
@@ -71,6 +87,9 @@ fn command_lines() {
         ("run --fast", "there is no `--fast`"),
         ("check --release", "`check` has no `--release`"),
         ("check --only a", "`check` has no `--only`"),
+        ("new a --cpu native", "`new` has no `--cpu`"),
+        ("run a --cpu", "`--cpu` needs the name of a processor, as `native`"),
+        ("run --release a --release", "`--release` is there twice"),
         ("build -- a", "only `run` has arguments for the program"),
     ] {
         assert_eq!(parsed(line), Err(wrong.to_string()), "{line}");
@@ -128,7 +147,7 @@ fn a_library_is_a_package_like_any_other() {
     dir.write("game.toml", "dependencies = [\"std\", \"loud.hxl\"]");
     dir.write("loud.hxl", "use std::print;\npub fn shout() { print(\"b\"); }\n");
     dir.write("loud.toml", &format!("dependencies = ['{}']", std.display()));
-    let mut loaded = load::program(&root).expect("it can be read");
+    let mut loaded = load::program(&root, Target::HOST).expect("it can be read");
     // `game`, `loud`, `std`, and `base`, which `std` uses
     assert_eq!(loaded.all.len(), 4);
     assert_eq!(report::checked(&mut loaded).expect("it has no errors"), "");
@@ -145,7 +164,7 @@ fn a_program_of_two_packages() {
     fs::create_dir_all(&sub).expect("a directory can be made");
     let found = discover::root(Some(&sub)).expect("it is above");
     assert_eq!(found.file_name(), root.file_name());
-    match build::program(&root, false) {
+    match build_for_any(&root, false) {
         Ok(built) => {
             let status = Process::new(&built).status().expect("what is built can run");
             assert_eq!(status.code(), Some(42));
@@ -156,16 +175,15 @@ fn a_program_of_two_packages() {
                     .expect("it is there")
             };
             let before = time(&built);
-            assert_eq!(
-                time(&build::program(&root, false).expect("it was built before")),
-                before
-            );
+            assert_eq!(time(&build_for_any(&root, false).expect("it was built before")), before);
         }
         Err(Failure::NoCompiler) => {}
         Err(failure) => panic!("{failure}"),
     }
     dir.write("math/math.toml", "dependencies = [\"../game/game.hxl\"]");
-    let Err(Failure::File { reason, .. }) = load::program(&root).map(|_| ()) else { panic!("a cycle") };
+    let Err(Failure::File { reason, .. }) = load::program(&root, Target::HOST).map(|_| ()) else {
+        panic!("a cycle")
+    };
     assert_eq!(reason, "the dependency would make a cycle");
 }
 
@@ -174,16 +192,16 @@ fn a_program_of_two_packages() {
 fn a_library_is_checked_and_not_run() {
     let dir = Dir::new();
     let root = dir.write("math/math.hxl", "pub fn twice(x: i32): i32 { x * 2 }\n");
-    let mut loaded = load::program(&root).expect("a package");
+    let mut loaded = load::program(&root, Target::HOST).expect("a package");
     assert_eq!(report::checked(&mut loaded).expect("it has no errors"), "");
-    assert!(matches!(build::program(&root, false), Err(Failure::Library(_))));
+    assert!(matches!(build_for_any(&root, false), Err(Failure::Library(_))));
 }
 
 #[test]
 fn errors_show_the_source() {
     let dir = Dir::new();
     let root = dir.write("a.hxl", "fn f() {\n\tx: i32 = true;\n}\n");
-    let mut loaded = load::program(&root).expect("a package");
+    let mut loaded = load::program(&root, Target::HOST).expect("a package");
     let Err(Failure::Program(shown)) = report::checked(&mut loaded) else { panic!("it has an error") };
     let wanted = format!(
         "error: expected `i32`, and this is `bool`\n --> {}:2:11\n  |\n2 | \tx: i32 = true;\n  | \t         ^^^^\n\n1 error",
@@ -208,7 +226,7 @@ fn a_package_is_expanded() {
         "pub fn size(): i32 { @super::twice(1 + 2) }\npub fn none() {}\n",
     );
     dir.write("game.toml", "");
-    let mut loaded = load::program(&root).expect("it can be read");
+    let mut loaded = load::program(&root, Target::HOST).expect("it can be read");
     let size = "pub fn size(): i32 { (1 + 2) * 2 }\n";
     let whole = expand(&mut loaded, None).expect("it has no errors");
     // The path of the file is above it, and those without a call are left out.
@@ -227,7 +245,7 @@ fn a_package_is_expanded() {
 fn a_new_package_builds() {
     let dir = Dir::new();
     let root = new::package(&dir.0.join("game")).expect("a new directory");
-    let mut loaded = load::program(&root).expect("a package");
+    let mut loaded = load::program(&root, Target::HOST).expect("a package");
     assert_eq!(report::checked(&mut loaded).expect("it has no errors"), "");
     assert!(loaded.db.program(loaded.package).is_ok());
     assert!(matches!(new::package(&dir.0.join("game")), Err(Failure::Exists(_))));
@@ -247,13 +265,20 @@ fn routines_are_compiled_once() {
             .and_then(|data| data.modified())
             .expect("it is there")
     };
-    match build::program(&root, false) {
+    match build_for_any(&root, false) {
         Err(Failure::NoCompiler) => return,
         built => _ = built.expect("it can be built"),
     }
     let first = when();
-    build::program(&root, true).expect("it can be built");
+    build_for_any(&root, true).expect("it can be built");
     assert_eq!(when(), first);
+
+    // For other processors they are not the same.
+    let native = Target::HOST.for_processor("native").expect("there is one");
+    let loaded = load::program(&root, native).expect("it can be read");
+    build::program(&root, loaded, true).expect("it can be built");
+    let is_same = native == Target::HOST;
+    assert_eq!(when() == first, is_same);
 }
 
 // rule: 14.8.1
@@ -264,7 +289,7 @@ fn the_assembler_is_heard_at_the_source() {
     let text = "pub fn main(): i32 {\n    unsafe {\n        asm x86_64 {\n            nop;\n\n            bogus eax, 1;\n        }\n    }\n    0\n}\n";
     let root = dir.write("a.hxl", text);
     dir.write("a.toml", "dependencies = [\"std\"]\n");
-    let said = match build::program(&root, false) {
+    let said = match build_for_any(&root, false) {
         Err(Failure::NoCompiler) => return,
         Err(failure) => failure.to_string(),
         Ok(_) => panic!("there is no such instruction"),

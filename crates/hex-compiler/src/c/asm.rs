@@ -393,7 +393,7 @@ fn bits_of(ty: &str) -> &'static str {
 fn lines_start(writer: &mut Writer, file: Option<FileId>, at: Option<Span>) -> Option<(String, u32)> {
     let (file, span) = writer.db.shown_at(file?, at?);
     let source = writer.db.sources.get(file);
-    Some((source.path.display().to_string(), source.line(span.start) as u32))
+    Some((source.path.display().to_string(), source.line(span.start)))
 }
 
 /// `text` in an `__asm__` with operands, where `%` starts one. On x86, braces have a choice

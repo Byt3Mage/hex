@@ -19,6 +19,7 @@ use crate::{
     db::Db,
     diagnostics::{Diagnostic, Reported},
     resolve::{DefId, DefKind, Vis},
+    target::Features,
 };
 
 /// Something written with arguments, to be checked against what is asked of
@@ -173,7 +174,11 @@ pub struct PartialGenerics {
 
 #[derive(Clone, Debug)]
 pub struct Signature {
+    /// Those of the function as a value.
     pub marks: FnMarks,
+    /// Why it is `unsafe` though it is not written so: it is for processors with these. Code
+    /// that is for them too may call it (spec 14.1.7).
+    pub needs: Features,
     /// The types of the run-time parameters.
     pub params: Vec<TyId>,
     /// For each run-time parameter, the paths of the only fields it is used
@@ -271,6 +276,7 @@ impl Signature {
     pub(crate) fn failed(db: &mut Db, reported: Reported) -> Signature {
         Signature {
             marks: FnMarks::default(),
+            needs: Features::NONE,
             params: Vec::new(),
             used: Vec::new(),
             variadic: false,
@@ -475,6 +481,23 @@ impl Db {
         }
     }
 
+    /// The features that `#[target_feature]` says the function `def` is for. A name that is none
+    /// has an error of its own.
+    pub(crate) fn target_features(&mut self, def: DefId) -> Features {
+        let def = *self.def(def);
+        let Some(item) = def.item else { return Features::NONE };
+        let parsed = self.file_ast(def.file);
+        let attrs = parsed.ast.list(parsed.ast[item].attrs).iter();
+        let own = attrs.filter(|attr| self.text(attr.name.name) == "target_feature");
+        let names = own
+            .flat_map(|attr| parsed.ast.list(attr.args))
+            .filter_map(|arg| match arg {
+                AttrArg::Name { name, .. } => Features::named(self.text(name.name)),
+                AttrArg::Lit { .. } | AttrArg::Path(_) => None,
+            });
+        names.fold(Features::NONE, Features::and)
+    }
+
     /// The calling convention of the `extern` block that declares `def`, when
     /// one does.
     pub fn foreign_abi(&mut self, def: DefId) -> Option<Symbol> {
@@ -628,8 +651,11 @@ pub(crate) fn signature(db: &mut Db, def: DefId) -> Signature {
     if let Some(abi) = lower.db.foreign_abi(def) {
         marks = FnMarks { is_unsafe: true, abi: Some(abi) };
     }
+    let needs = if marks.is_unsafe { Features::NONE } else { lower.db.target_features(def) };
+    marks.is_unsafe |= !needs.is_empty();
     Signature {
         marks,
+        needs,
         params,
         used,
         variadic: decl.variadic,

@@ -29,9 +29,66 @@ pub const OS: ?Os = match os() {
     _ => .none,
 };
 
+/// What only some processors of an instruction set have (spec 14.1.4). What two of them have by
+/// one name, as `aes`, is one feature, and what each does for it is its own.
+pub union(u8) Feature {
+    // x86_64
+    sse3, ssse3, sse4_1, sse4_2, popcnt, lzcnt, bmi1, bmi2, movbe, pclmulqdq,
+    // x86_64 and aarch64
+    aes,
+    // x86_64
+    avx, f16c, fma, avx2, avx512f, avx512cd, avx512bw, avx512dq, avx512vl,
+    // aarch64
+    sha2, crc, lse, dotprod,
+}
+
+impl Copy for Feature {}
+impl Clone for Feature { fn clone(x: &Self): Self { *x } }
+impl Eq for Feature { fn eq(a: &Self, b: &Self): bool { @tag(a) == @tag(b) } }
+
+/// Any number of features
+pub struct Features { bits: u64 }
+
+impl Copy for Features {}
+impl Clone for Features { fn clone(x: &Self): Self { *x } }
+impl Eq for Features { fn eq(a: &Self, b: &Self): bool { a.bits == b.bits } }
+
+impl Features {
+    pub fn none(): Self { Features { bits: 0 } }
+
+    pub fn has(s: &Self, f: Feature): bool { (s.bits & bit_of(f)) != 0 }
+
+    /// The same, with `f` too when `is_there`
+    pub fn with(s: Self, f: Feature, is_there: bool): Self {
+        if is_there { Features { bits: s.bits | bit_of(f) } } else { s }
+    }
+
+    /// A number for the same features, to keep in an atomic. The highest bit is always 0.
+    pub fn to_bits(s: Self): u64 { s.bits }
+
+    /// The features that `to_bits` gave `bits` for. It does not look at the highest bit.
+    pub fn from_bits(bits: u64): Self { Features { bits: bits & ANY } }
+}
+
+const ANY: u64 = u64::MAX >> 1;
+
+fn bit_of(f: Feature): u64 {
+    // SAFETY: there are fewer than 63 features.
+    unsafe { 1u64.unchecked_shl(f as u8) }
+}
+
+/// What every processor has that the program is built for, beside what all with this
+/// instruction set have. `hex build --cpu` says which processors these are.
+pub const FEATURES: Features = Features { bits: features() };
+
+/// Whether every processor has `f` that the program is built for. What the one has that it
+/// runs on is what `std::cpu::has` tells.
+pub fn has(f: Feature): bool { FEATURES.has(f) }
+
 pub const POINTER_BITS: u32 = usize::BITS;
 pub const ENDIAN: Endian = .little;
 
 // The numbers above, for the target that the compiler is given.
 #[intrinsic(target_arch)] fn arch(): u32;
 #[intrinsic(target_os)] fn os(): u32;
+#[intrinsic(target_features)] fn features(): u64;

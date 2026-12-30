@@ -22,6 +22,7 @@ mod tests;
 use std::{path::PathBuf, process::ExitCode};
 
 use args::Command;
+use hex_compiler::target::Target;
 
 /// Why `hexc` stopped.
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +54,8 @@ pub enum Failure {
     Program(String),
     #[error("the package has no declaration `{0}`")]
     NoDeclaration(String),
+    #[error("there is no processor `{name}` to build for; there are `{known}`")]
+    NoProcessor { name: String, known: String },
     #[error("there is no C compiler: install clang or gcc, or name one in the variable `CC`")]
     NoCompiler,
     /// An error of the back end, or in what the program says of C
@@ -95,28 +98,40 @@ fn expand(loaded: &mut load::Loaded, only: Option<String>) -> Result<String, Fai
     Ok(shown.collect::<Vec<_>>().join("\n"))
 }
 
+/// The root file that `package` names, and the program of it.
+fn load(package: &args::Package) -> Result<(PathBuf, load::Loaded), Failure> {
+    let root = discover::root(package.path.as_deref())?;
+    let target = match &package.cpu {
+        Some(name) => Target::HOST
+            .for_processor(name)
+            .map_err(|known| Failure::NoProcessor { name: name.clone(), known: known.join("`, `") })?,
+        None => Target::HOST,
+    };
+    let loaded = load::program(&root, target)?;
+    Ok((root, loaded))
+}
+
 fn done(command: Command) -> Result<ExitCode, Failure> {
     match command {
         Command::Help => print!("{}", args::HELP),
         Command::New { path } => println!("made `{}`", new::package(&path)?.display()),
-        Command::Check { path } => {
-            let mut loaded = load::program(&discover::root(path.as_deref())?)?;
+        Command::Check(package) => {
+            let (_, mut loaded) = load(&package)?;
             eprint!("{}", report::checked(&mut loaded)?);
         }
-        Command::Expand { path, only } => {
-            let mut loaded = load::program(&discover::root(path.as_deref())?)?;
+        Command::Expand { package, only } => {
+            let (_, mut loaded) = load(&package)?;
             print!("{}", expand(&mut loaded, only)?);
             // Errors are shown after it, since they may be in what was made.
             eprint!("{}", report::checked(&mut loaded)?);
         }
-        Command::Build { path, release } => {
-            println!(
-                "built `{}`",
-                build::program(&discover::root(path.as_deref())?, release)?.display()
-            );
+        Command::Build { package, release } => {
+            let (root, loaded) = load(&package)?;
+            println!("built `{}`", build::program(&root, loaded, release)?.display());
         }
-        Command::Run { path, release, args } => {
-            let built = build::program(&discover::root(path.as_deref())?, release)?;
+        Command::Run { package, release, args } => {
+            let (root, loaded) = load(&package)?;
+            let built = build::program(&root, loaded, release)?;
             let status = std::process::Command::new(&built).args(args).status();
             let status = status.map_err(|error| Failure::File { path: built, reason: error.to_string() })?;
             // A program that a trap ended has no status of its own.

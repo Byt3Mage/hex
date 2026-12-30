@@ -182,6 +182,8 @@ intrinsics! {
     /// The number of the one that the program is for (`target`).
     TargetArch = "target_arch",
     TargetOs = "target_os",
+    /// A bit for each feature that every processor has that the program is for
+    TargetFeatures = "target_features",
 
     // Traps, each with its code (spec 12.1).
     Panic = "panic",

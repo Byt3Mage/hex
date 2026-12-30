@@ -347,6 +347,10 @@ pub enum ResolveErrorKind {
     AtCallerNoBody,
     #[error("`at_caller` cannot go on {what}, which is called from outside of Hexlang")]
     AtCallerOutside { what: &'static str },
+    #[error("there is no processor feature `{name}`")]
+    NoFeature { name: String },
+    #[error("`target_feature` cannot go on {why}")]
+    FeaturesHere { why: &'static str },
 
     // Paths.
     #[error("cannot find `{name}` in this scope")]

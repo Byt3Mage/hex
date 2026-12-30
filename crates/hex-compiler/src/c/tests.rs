@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use super::{FLAGS, Fault, ROUTINE_FLAGS, Written, program_flags, write};
+use super::{Fault, ROUTINE_FLAGS, Written, flags, link_flags, write};
 use crate::{
     asm,
     bodies::tests::file,
@@ -53,12 +53,12 @@ fn compiler() -> String {
     std::env::var("CC").unwrap_or("cc".to_string())
 }
 
-/// The object file of `Written::routines`. `None` when there is no C compiler. Next to every
+/// The object file of `Written::routines` for `target`. `None` when there is no C compiler. Next to every
 /// program has the same, which is compiled once.
-fn routines_object(text: &str) -> Option<PathBuf> {
-    static KNOWN: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+fn routines_object(target: Target, text: &str) -> Option<PathBuf> {
+    static KNOWN: Mutex<Vec<(Target, String, PathBuf)>> = Mutex::new(Vec::new());
     let mut known = KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, object)) = known.iter().find(|(own, _)| own == text) {
+    if let Some((.., object)) = known.iter().find(|(own, known, _)| (*own == target) && (known == text)) {
         return Some(object.clone());
     }
     let base = std::env::temp_dir().join(format!("hex_routines_{}_{}", std::process::id(), known.len()));
@@ -66,28 +66,33 @@ fn routines_object(text: &str) -> Option<PathBuf> {
     std::fs::write(&source, text).expect("a file can be written");
     let mut command = Command::new(compiler());
     command
-        .args(FLAGS)
+        .args(flags(target))
         .args(ROUTINE_FLAGS)
-        .args(["-c", "-o"])
+        .arg("-o")
         .args([&object, &source]);
     let built = command.output().ok()?;
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-    known.push((text.to_string(), object.clone()));
+    known.push((target, text.to_string(), object.clone()));
     Some(object)
 }
 
 /// Builds and runs the program. `None` when there is no C compiler.
 pub(crate) fn run(text: &str, more: &str) -> Option<Ran> {
+    run_for(Target::HOST, text, more)
+}
+
+/// The same, for the processors that `target` says, which this one has to be one of.
+fn run_for(target: Target, text: &str, more: &str) -> Option<Ran> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
-    let Written { text, links, routines } = written(text).unwrap_or_else(|faults| panic!("{faults:#?}"));
+    let Written { text, links, routines } = written_for(target, text).unwrap_or_else(|faults| panic!("{faults:#?}"));
     let number = COUNT.fetch_add(1, Ordering::Relaxed);
     let base = std::env::temp_dir().join(format!("hex_c_{}_{number}", std::process::id()));
     let source = base.with_extension("c");
     std::fs::write(&source, format!("{text}\n{more}")).expect("a file can be written");
-    let object = routines_object(&routines)?;
+    let object = routines_object(target, &routines)?;
     let built = Command::new(compiler())
-        .args(FLAGS)
-        .args(program_flags(Target::HOST, &links))
+        .args(flags(target))
+        .args(link_flags(target, &links))
         .args(["-O1", "-o"])
         .args([&base, &source, &object])
         .args(links.iter().map(|name| format!("-l{name}")))
@@ -770,9 +775,77 @@ fn where_the_code_is_placed() {
     let Written { text, .. } = written(placed).expect("it can be written");
     assert!(text.contains("section(\"own_code\")") && text.contains("section(\"own_data\")"));
     is_right(placed);
-    // What the back end does not do is said, and not left out.
-    let faults = written("#[target_feature(avx2)] fn f() {} pub fn main() { f(); }").expect_err("it is not done");
-    assert_eq!(faults[0].what, "`#[target_feature]`");
+}
+
+// rule: 4.6.22, 14.1.4, 14.1.5, 14.1.6, 14.1.7, 14.1.8
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn functions_for_some_processors() {
+    let source = "
+        use std::cpu;
+        fn add(to: &mut [f32], from: &[f32], by: f32) {
+            if cpu::has(.avx2) and cpu::has(.fma) {
+                // SAFETY: the processor has both.
+                unsafe { wide(to, from, by); }
+            } else {
+                for i in 0..to.len() { to[i] = from[i].mul_add(by, to[i]); }
+            }
+        }
+        #[target_feature(avx2, fma)] fn wide(to: &mut [f32], from: &[f32], by: f32) {
+            sum := |a: f32, b: f32| product(a, b, by);
+            for i in 0..to.len() { to[i] = sum(from[i], to[i]); }
+        }
+        #[target_feature(fma)] fn product(a: f32, b: f32, by: f32): f32 { a.mul_add(by, b) }
+        pub fn main(): i32 {
+            mut to := [1.0f32 ** 37];
+            from := [2.0f32 ** 37];
+            add(&mut to, &from, 3.0);
+            for x in to.iter() { if *x != 7.0 { return 1; } }
+            std::print(cpu::features().to_bits());
+            0
+        }";
+    let native = Target::HOST.for_processor("native").expect("there is one");
+    for target in [Target::HOST, native] {
+        let Some(ran) = run_for(target, source, "") else { return };
+        assert_eq!(ran.status, Some(0), "{}", ran.err);
+        assert_eq!(ran.out, native.features.bits().to_string());
+    }
+    let text = written(source).expect("it can be written").text;
+    let marked = "__attribute__((target(\"sse3,ssse3,sse4.1,sse4.2,avx,fma,avx2\"))) ";
+    let of_wide = text.lines().filter(|line| line.contains(marked)).count();
+    // The closure is for the same processors.
+    assert_eq!(of_wide, 2);
+
+    let faults = written("#[target_feature(crc)] fn f() {} pub fn main() { unsafe { f(); } }");
+    assert_eq!(
+        faults
+            .expect_err("no such processor is for this")
+            .first()
+            .map(|fault| fault.what.as_str()),
+        Some(
+            "a function for processors with `crc` is reached in a program for `x86_64`, which has no such; \
+             choose one with `comptime if` on `core::target::ARCH`"
+        )
+    );
+}
+
+// rule: 14.1.5, 14.1.6
+#[test]
+fn functions_for_some_processors_of_arm() {
+    let source = "
+        #[target_feature(crc, lse)] fn next(x: &core::atomic::Atomic(u32)): u32 { x.fetch_add(1, .relaxed) }
+        pub fn main(): i32 {
+            if not std::cpu::has(.crc) or not std::cpu::has(.lse) { return 1; }
+            x := core::atomic::Atomic(u32)::new(5);
+            // SAFETY: the processor has both.
+            unsafe { (next(&x) as i32) - 5 }
+        }";
+    let own = Target::new(Arch::Aarch64, Os::Linux);
+    for name in ["armv8-a", "armv8.4-a"] {
+        let target = own.for_processor(name).expect("it is one");
+        let Written { text, routines, .. } = written_for(target, source).unwrap_or_else(|faults| panic!("{faults:#?}"));
+        asm::tests::runs(target, name, &text, &routines);
+    }
 }
 
 // rule: 10.22.13
@@ -853,9 +926,9 @@ fn a_program_needs_only_the_system() {
     assert_eq!((ran.out.as_str(), ran.status), ("done\n", Some(0)), "{}", ran.err);
     for arch in [Arch::X86_64, Arch::Aarch64, Arch::Riscv64] {
         let Written { text, links, routines } =
-            written_for(Target { arch, os: Os::Linux }, source).unwrap_or_else(|faults| panic!("{faults:#?}"));
+            written_for(Target::new(arch, Os::Linux), source).unwrap_or_else(|faults| panic!("{faults:#?}"));
         assert!(links.is_empty(), "{links:?}");
-        asm::tests::runs(arch, "system", &text, &routines);
+        asm::tests::runs(Target::new(arch, Os::Linux), "system", &text, &routines);
     }
 }
 
@@ -869,7 +942,7 @@ fn programs_for_windows() {
         pub fn main(): i32 { std::println(\"é\"); (large(6) as i32) + (N.with(|n| n.load(.relaxed)) as i32) }";
     let without =
         &source[source.find("#[inline").expect("it is there")..].replace("(N.with(|n| n.load(.relaxed)) as i32)", "0");
-    let target = Target { arch: Arch::X86_64, os: Os::Windows };
+    let target = Target::new(Arch::X86_64, Os::Windows);
     let clang: &[&str] = &["clang", "--target=x86_64-w64-mingw32", "-fuse-ld=lld"];
     let gcc: &[&str] = &["x86_64-w64-mingw32-gcc"];
     for (index, (tool, source)) in [(gcc, without), (clang, &source.to_string())].into_iter().enumerate() {
@@ -884,11 +957,11 @@ fn programs_for_windows() {
         // The library of `kernel32` is the compiler's for Windows, which clang uses too.
         let is_there = Command::new(gcc[0]).arg("--version").output().is_ok()
             && Command::new(tool[0]).arg("--version").output().is_ok();
-        let says = |flags: &[&str], files: &[&PathBuf]| {
+        let says = |own: &[&str], files: &[&PathBuf]| {
             let made = Command::new(tool[0])
                 .args(&tool[1..])
-                .args(FLAGS)
-                .args(flags)
+                .args(flags(target))
+                .args(own)
                 .args(files)
                 .arg("-lkernel32")
                 .output()
@@ -900,9 +973,11 @@ fn programs_for_windows() {
             );
         };
         if is_there {
-            says(&[ROUTINE_FLAGS, &["-c", "-o"]].concat(), &[object, apart]);
-            let flags = program_flags(target, &links);
-            says(&[&flags, &["-O2", "-o"][..]].concat(), &[built, own, object]);
+            says(&[ROUTINE_FLAGS, &["-o"]].concat(), &[object, apart]);
+            says(
+                &[link_flags(target, &links), &["-O2", "-o"]].concat(),
+                &[built, own, object],
+            );
         }
         for file in &files {
             let _ = std::fs::remove_file(file);

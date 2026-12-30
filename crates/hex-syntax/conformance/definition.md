@@ -371,7 +371,7 @@ The prelude is every `pub` name bound at the root of `core` that is not a module
 | [4.6.28] `#[at_caller]` | `fn` | A trap in the function’s own body is reported where the function is called (4.6.29). |
 | [4.6.20] `#[unsafe(link_section("name"))]` | `fn`, `static` | Places the item in that object-file section, as vector tables and boot code need. The author promises that the item is what the section must hold. |
 | [4.6.21] `#[unsafe(export_name("name"))]` | `fn`, `static` | Gives the item that linker symbol. Two items with one symbol are an error. The author promises that whatever else uses the symbol, in any library, expects this item. |
-| [4.6.22] `#[target_feature(f, …)]` | `fn` | The function is compiled with those processor features enabled (14.1.4). |
+| [4.6.22] `#[target_feature(f, …)]` | `fn` | The function is for processors with those features (14.1.7). |
 | [4.6.23] `#[naked]` | `fn` | The function is only its assembly, with no frame set up or torn down by the compiler (14.8.8). |
 | [4.6.25] `#[must_use]` | struct, union | An expression statement or a deferred statement that throws away a value of the type causes a warning. `_ := e;` says that it is meant. `Result` has it. |
 | [4.6.26] `#[link("name")]` | `extern "C"` block | The library supplies the items of the block (10.22.13). |
@@ -2698,7 +2698,30 @@ Only the checked form can trap.
 
 [14.1.3] **The target description.** `core::target` declares compile-time constants that describe the target: `ARCH`, an `Arch`, such as `Arch::X86_64`; `OS`, a `?Os`, `.none` for freestanding targets; `POINTER_BITS`, a `u32`; and `ENDIAN`, an `Endian`. Code chooses target-specific paths with `comptime if` on them (section 7.5).
 
-[14.1.4] **Processor features.** `core::target::has(f)` tells at compile time whether the feature `f`, such as `Feature::Avx2` or `Feature::Neon`, is enabled for the whole build, so `comptime if` chooses code for it. `std::cpu::has(f)` tells the same at run time. A function marked `#[target_feature(f)]` (4.6.22) is compiled with `f` enabled. Calling it from code compiled without `f` requires `unsafe`, because running it on a processor without the feature is undefined behaviour (10.21.15); the usual pattern checks `std::cpu::has(f)` first. Used as a value, such a function is an `unsafe fn`. A function marked with a feature is inlined only into callers compiled with that feature.
+[14.1.4] **Processor features.** A variant of `core::target::Feature` is what only some processors of an instruction set have, as `avx2` and `fma` on `x86_64`, and `crc` on `aarch64`. One that every processor with another has comes with it, as `avx` with `avx2`. Two questions may be asked about one:
+
+- [14.1.5] **At compile time,** `core::target::has(f)` tells whether every processor has `f` that the program is built for, so `comptime if` chooses code for it. `hex build --cpu x86-64-v3` builds for any with at least what that name stands for, and `--cpu native` for the machine that builds it. Without `--cpu` a program is for every processor with the instruction set. On a processor with less than it is built for, a program has undefined behaviour.
+- [14.1.6] **At run time,** `std::cpu::has(f)` tells whether the processor has `f` that the program runs on. It is asked once.
+
+[14.1.7] **Functions for some processors.** A function marked `#[target_feature(f, …)]` (4.6.22), and each closure in it, is compiled for processors that have these features too. To run it on another is undefined behaviour (10.21.15), so a call of it needs an `unsafe` block, except in a function marked with features that include or bring all of them. What the program is built for does not change that, so the same code is right with and without `--cpu`. The usual pattern asks first:
+
+```
+fn add_scaled(to: &mut [f32], from: &[f32], by: f32) {
+    if cpu::has(.avx2) and cpu::has(.fma) {
+        // SAFETY: the processor has both.
+        unsafe { add_scaled_wide(to, from, by); }
+    } else {
+        for i in 0..to.len() { to[i] = from[i].mul_add(by, to[i]); }
+    }
+}
+
+#[target_feature(avx2, fma)]
+fn add_scaled_wide(to: &mut [f32], from: &[f32], by: f32) {
+    for i in 0..to.len() { to[i] = from[i].mul_add(by, to[i]); }
+}
+```
+
+[14.1.8] **What follows from that.** As a value, such a function is an `unsafe fn`, so it is no `main`, no start function, and no trap handler. A method of a trait has the attribute only if it is an `unsafe fn`, since code that knows only the trait may call it. The function is inlined only into code for the same features, so it is not `inline(always)`. Reaching one in a program for an instruction set without its features is an error, so code chooses it with `comptime if` on `core::target::ARCH`, as it does an assembly block (14.8.2).
 
 ### 14.2 Pointer-sized integers
 
@@ -2710,7 +2733,7 @@ Only the checked form can trap.
 
 [14.3.1] **The rule.** None of `core`, `base`, and `std` uses a C library on any target. A program may still link one through its own `extern "C"` declarations (section 10.22); nothing in Hexlang requires it. It names the library that has a function of C, as with `#[link("c")]` (10.22.13), since no program is linked with one by itself. The end of the process runs nothing of that library, so what C keeps to write later is lost, unless the program calls `fflush` before.
 
-[14.3.2] **Code-generator helpers.** The routines a code generator calls on its own are defined in `core`, in Hexlang, under the names the code generator expects. They are `memcpy`, `memmove`, `memset`, and `memcmp`; and `floor`, `ceil`, `trunc`, `round`, `fmod` for `%`, and `fma` for `mul_add`, each also with an `f` at its end for `f32`, for processors without an instruction that does the same. `__popcountdi2`, `__clzdi2`, `__ctzdi2`, and `__bswapdi2` do the same for the bits of an integer. Processors without integer division get that too. On `x86_64` they ask the processor once what it has, and use AVX2 and FMA where it has them. They are always optimized, never trap, and are seen by no library that the program is linked with. A program that gives a function of its own one of these names (4.6.21) has that one instead.
+[14.3.2] **Code-generator helpers.** The routines a code generator calls on its own are defined in `core`, in Hexlang, under the names the code generator expects. They are `memcpy`, `memmove`, `memset`, and `memcmp`; and `floor`, `ceil`, `trunc`, `round`, `fmod` for `%`, and `fma` for `mul_add`, each also with an `f` at its end for `f32`, for processors without an instruction that does the same. `__popcountdi2`, `__clzdi2`, `__ctzdi2`, and `__bswapdi2` do the same for the bits of an integer. Processors without integer division get that too. On `x86_64` they ask the processor once what it has, unless the program is built for that (14.1.5), and use AVX2 and FMA where it has them. They are always optimized, never trap, and are seen by no library that the program is linked with. A program that gives a function of its own one of these names (4.6.21) has that one instead.
 
 [14.3.3] **The C back end** includes only the freestanding headers `stdint.h`, `stddef.h`, and `stdatomic.h`, and its output is compiled with `-ffreestanding -nostdlib` or the equivalent.
 

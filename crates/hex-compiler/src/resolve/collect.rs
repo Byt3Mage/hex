@@ -30,6 +30,7 @@ use crate::{
     db::Db,
     diagnostics::Diagnostic,
     source::{DirEntry, FileId},
+    target::Features,
 };
 
 /// Collects the definitions of `package` and resolves its imports. The
@@ -368,6 +369,7 @@ impl Collector<'_> {
             let wrong = attrs::check(self.db, ast, attr, kind, self.package == Db::CORE);
             let wrong = wrong.or_else(|| match self.db.text(attr.name.name) {
                 "at_caller" => self.not_at_caller(ast, item),
+                "target_feature" => self.not_for_features(ast, place, item, attr),
                 _ => None,
             });
             if let Some(wrong) = wrong {
@@ -389,6 +391,37 @@ impl Collector<'_> {
             _ => return None,
         };
         Some(ResolveErrorKind::AtCallerOutside { what })
+    }
+
+    /// Why the function `item` cannot be for processors with what `attr` names (spec 14.1.4, 14.1.8).
+    fn not_for_features(&self, ast: &Ast, place: Place, item: &Item, attr: &Attr) -> Option<ResolveErrorKind> {
+        let ItemKind::Fn(decl) = &item.kind else { return None };
+        for arg in ast.list(attr.args) {
+            if let AttrArg::Name { name, .. } = arg
+                && Features::named(self.db.text(name.name)).is_none()
+            {
+                return Some(ResolveErrorKind::NoFeature { name: self.db.text(name.name).to_string() });
+            }
+        }
+        let parent = self.db.def(place.parent);
+        let is_of_trait = match parent.item.map(|item| &ast[item].kind) {
+            Some(ItemKind::Trait(_)) => true,
+            Some(ItemKind::Impl(decl)) => decl.trait_ref.is_some(),
+            _ => false,
+        };
+        let is_always = ast.list(item.attrs).iter().any(|attr| {
+            let args = ast.list(attr.args);
+            (self.db.text(attr.name.name) == "inline")
+                && matches!(args, [AttrArg::Name { name, .. }] if self.db.text(name.name) == "always")
+        });
+        let why = match () {
+            _ if is_of_trait && !decl.quals.is_unsafe => {
+                "a safe method of a trait, as code that knows only the trait may call it on any processor"
+            }
+            _ if is_always => "a function that is `inline(always)`, as a caller for any processor cannot hold its code",
+            _ => return None,
+        };
+        Some(ResolveErrorKind::FeaturesHere { why })
     }
 
     /// Makes the definition of an item other than a module's `use` or `mod`,

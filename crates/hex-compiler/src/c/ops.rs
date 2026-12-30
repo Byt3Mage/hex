@@ -458,6 +458,7 @@ impl Writer<'_> {
             Intrinsic::Leak | Intrinsic::NoteText | Intrinsic::NoteEnd | Intrinsic::MakeStatic => return Ok(()),
             Intrinsic::TargetArch => format!("{}", self.db.target.arch as u32),
             Intrinsic::TargetOs => format!("{}", self.db.target.os as u32),
+            Intrinsic::TargetFeatures => format!("{}ull", self.db.target.features.bits()),
             Intrinsic::Expect => format!("({ty})__builtin_expect({a}, {b})"),
             Intrinsic::Unreachable => return self.act(out, "__builtin_unreachable();"),
             Intrinsic::Assume => return self.act(out, &format!("if (!{a}) __builtin_unreachable();")),

@@ -7,13 +7,12 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Command,
 };
 
 use hex_compiler::{
     c::{self, Fault, FaultKind, Written},
     db::Db,
-    target::Target,
 };
 
 use crate::{
@@ -25,16 +24,16 @@ use crate::{
 /// Clang comes first: it makes more of the code that checks indexes and sums.
 const COMPILERS: &[&str] = &["clang", "gcc", "cc"];
 
-/// Builds the program whose root file is `root`, and gives the file to run. Its
+/// Builds the program `loaded`, whose root file is `root`, and gives the file to run. Its
 /// warnings and notes are shown.
-pub fn program(root: &Path, release: bool) -> Result<PathBuf, Failure> {
-    let mut loaded = load::program(root)?;
+pub fn program(root: &Path, mut loaded: Loaded, release: bool) -> Result<PathBuf, Failure> {
     eprint!("{}", report::checked(&mut loaded)?);
     let program = loaded
         .db
         .program(loaded.package)
         .map_err(|errors| Failure::Program(report::shown(&loaded.db, &errors)))?;
-    if program.start.is_none() && !exports(&mut loaded, c::entry(Target::HOST)) {
+    let target = loaded.db.target;
+    if program.start.is_none() && !exports(&mut loaded, c::entry(target)) {
         return Err(Failure::Library(root.to_path_buf()));
     }
     let Written { text, links, routines } = c::write(&mut loaded.db, &program).map_err(|faults| {
@@ -46,57 +45,103 @@ pub fn program(root: &Path, release: bool) -> Result<PathBuf, Failure> {
     let all = root.with_file_name("").join(".hex");
     let dir = all.join(if release { "release" } else { "debug" });
     fs::create_dir_all(&dir).map_err(|error| failed(&dir, &error))?;
-    let built = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    let program_flags = c::program_flags(Target::HOST, &links);
-    let links = self::links(&links, &loaded.links);
+    let compiler = Compiler { path: compiler()?, flags: c::flags(target) };
 
     let object = all.join("routines.o");
-    let flags = [c::FLAGS, c::ROUTINE_FLAGS, &["-c"]].concat();
-    let is_new = made(&loaded.db, &routines, &all.join("routines.c"), &object, &flags, &[])?;
+    let is_new = compiler.made(
+        &loaded.db,
+        &Made {
+            text: &routines,
+            source: &all.join("routines.c"),
+            built: &object,
+            flags: c::ROUTINE_FLAGS,
+            others: &[],
+        },
+    )?;
+    let built = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     if is_new {
         let _ = fs::remove_file(&built);
     }
     let level = if release { "-O2" } else { "-O0" };
-    let flags = [c::FLAGS, &program_flags, &[level]].concat();
     let mut others = vec![object.into_os_string()];
-    others.extend(links.into_iter().map(OsString::from));
-    made(
+    others.extend(self::links(&links, &loaded.links).into_iter().map(OsString::from));
+    compiler.made(
         &loaded.db,
-        &text,
-        &dir.join(format!("{name}.c")),
-        &built,
-        &flags,
-        &others,
+        &Made {
+            text: &text,
+            source: &dir.join(format!("{name}.c")),
+            built: &built,
+            flags: &[c::link_flags(target, &links), &[level]].concat(),
+            others: &others,
+        },
     )?;
     Ok(built)
 }
 
-/// Compiles `text` as the file `source` to `built`, with `others` on the command line after
-/// it. When `built` is from the same already, it stays, and this gives `false`.
-fn made(
-    db: &Db,
-    text: &str,
-    source: &Path,
-    built: &Path,
-    flags: &[&str],
-    others: &[OsString],
-) -> Result<bool, Failure> {
-    let shown: Vec<_> = others.iter().map(|other| other.to_string_lossy()).collect();
-    let whole = format!("// {} {}\n{text}", flags.join(" "), shown.join(" "));
-    if built.exists() && fs::read_to_string(source).is_ok_and(|old| old == whole) {
-        return Ok(false);
+/// The C compiler, and what it is told for every file
+struct Compiler {
+    path: PathBuf,
+    flags: Vec<String>,
+}
+
+/// One file of C, and what is made from it
+struct Made<'a> {
+    text: &'a str,
+    /// Where the text goes.
+    source: &'a Path,
+    built: &'a Path,
+    flags: &'a [&'a str],
+    /// What is after the source on the command line
+    others: &'a [OsString],
+}
+
+impl Compiler {
+    /// Makes `made`. When it is from the same already, it stays, and this gives `false`. The first
+    /// line of the source says how it was made.
+    fn made(&self, db: &Db, made: &Made) -> Result<bool, Failure> {
+        let mut command = Command::new(&self.path);
+        command.args(&self.flags).args(made.flags).arg(made.source);
+        command.arg("-o").arg(made.built).args(made.others);
+        let whole = format!("// {}\n{}", format!("{command:?}").replace('\n', " "), made.text);
+        if made.built.exists() && fs::read_to_string(made.source).is_ok_and(|old| old == whole) {
+            return Ok(false);
+        }
+        let _ = fs::remove_file(made.built);
+        fs::write(made.source, whole).map_err(|error| failed(made.source, &error))?;
+        let output = command.output().map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => Failure::NoCompiler,
+            _ => failed(&self.path, &error),
+        })?;
+        if output.status.success() {
+            return Ok(true);
+        }
+        let output = String::from_utf8_lossy(&output.stderr).into_owned();
+        Err(match report::of_assembler(db, &output) {
+            Some(shown) => Failure::Program(shown),
+            None => Failure::Refused {
+                compiler: self.path.display().to_string(),
+                file: made.source.to_path_buf(),
+                output,
+            },
+        })
     }
-    let _ = fs::remove_file(built);
-    fs::write(source, whole).map_err(|error| failed(source, &error))?;
-    let (compiler, output) = compile(flags, source, built, others)?;
-    if output.status.success() {
-        return Ok(true);
+}
+
+/// The compiler that `CC` names, or the first of `COMPILERS` that is there.
+fn compiler() -> Result<PathBuf, Failure> {
+    if let Some(named) = std::env::var_os("CC").filter(|name| !name.is_empty()) {
+        return Ok(PathBuf::from(named));
     }
-    let output = String::from_utf8_lossy(&output.stderr).into_owned();
-    match report::of_assembler(db, &output) {
-        Some(shown) => Err(Failure::Program(shown)),
-        None => Err(Failure::Refused { compiler, file: source.to_path_buf(), output }),
-    }
+    let folders = std::env::var_os("PATH").unwrap_or_default();
+    let folders: Vec<PathBuf> = std::env::split_paths(&folders).collect();
+    let of_name = |name: &&str| {
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        folders
+            .iter()
+            .map(|folder| folder.join(&file))
+            .find(|path| path.is_file())
+    };
+    COMPILERS.iter().find_map(of_name).ok_or(Failure::NoCompiler)
 }
 
 fn shown(Fault { kind, what, within }: &Fault) -> String {
@@ -108,30 +153,6 @@ fn shown(Fault { kind, what, within }: &Fault) -> String {
              The last check found this, and the program is not built. Your code may be right."
         ),
     }
-}
-
-/// Runs the compiler that `CC` names, or the first of `COMPILERS` that is there.
-fn compile(flags: &[&str], source: &Path, built: &Path, others: &[OsString]) -> Result<(String, Output), Failure> {
-    let named = std::env::var("CC").ok();
-    let tried: Vec<&str> = match &named {
-        Some(name) => vec![name],
-        None => COMPILERS.to_vec(),
-    };
-    for compiler in tried {
-        let output = Command::new(compiler)
-            .args(flags)
-            .arg(source)
-            .arg("-o")
-            .arg(built)
-            .args(others)
-            .output();
-        match output {
-            Ok(output) => return Ok((compiler.to_string(), output)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(failed(Path::new(compiler), &error)),
-        }
-    }
-    Err(Failure::NoCompiler)
 }
 
 /// Whether the root package gives something the symbol `name`, as one that begins without a

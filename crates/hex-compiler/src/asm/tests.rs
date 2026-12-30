@@ -6,14 +6,14 @@ use std::{collections::BTreeSet, process::Command};
 use super::{Bank, isa};
 use crate::{
     bodies::tests::file,
-    c::{self, FLAGS, Fault, ROUTINE_FLAGS, Written, program_flags},
+    c::{self, Fault, ROUTINE_FLAGS, Written, flags, link_flags},
     target::{Arch, Os, Target},
 };
 
 /// The program `text`, which uses no library, as C for `arch`.
 fn written(arch: Arch, text: &str) -> Result<Written, Vec<Fault>> {
     let mut p = file(text);
-    p.db.target = Target { arch, os: Os::Linux };
+    p.db.target = Target::new(arch, Os::Linux);
     let found = p.db.diagnostics(p.app);
     let found: Vec<String> = found.iter().map(|error| error.kind.to_string()).collect();
     assert!(found.is_empty(), "{found:?}");
@@ -169,9 +169,10 @@ fn riscv_is_written() {
     }
 }
 
-/// Whether the text of `source`, which is C, can be a program for `arch` that gives 0, with
+/// Whether the text of `source`, which is C, can be a program for `own` that gives 0, with
 /// what C calls on its own in `routines`. It is not asked where a tool for that is missing.
-pub(crate) fn runs(arch: Arch, name: &str, source: &str, routines: &str) {
+pub(crate) fn runs(own: Target, name: &str, source: &str, routines: &str) {
+    let arch = own.arch;
     let (target, more, emulator): (&str, &[&str], &str) = match arch {
         Arch::X86_64 => ("x86_64-linux-gnu", &[], ""),
         Arch::Aarch64 => ("aarch64-linux-gnu", &[], "qemu-aarch64"),
@@ -195,10 +196,10 @@ pub(crate) fn runs(arch: Arch, name: &str, source: &str, routines: &str) {
     let mut command = Command::new("clang");
     command
         .arg(format!("--target={target}"))
-        .args(FLAGS)
+        .args(flags(own))
         .args(more)
         .args(ROUTINE_FLAGS);
-    let built = command.args(["-c", "-o"]).args([&object, &apart]).output();
+    let built = command.arg("-o").args([&object, &apart]).output();
     let has_routines = built.is_ok_and(|built| {
         let said = String::from_utf8_lossy(&built.stderr);
         assert!(
@@ -211,8 +212,8 @@ pub(crate) fn runs(arch: Arch, name: &str, source: &str, routines: &str) {
     for level in ["-O0", "-O2"] {
         let clang = |last: &[&str]| {
             let mut command = Command::new("clang");
-            command.arg(format!("--target={target}")).args(FLAGS).args(more);
-            command.args(program_flags(Target { arch, os: Os::Linux }, &BTreeSet::new()));
+            command.arg(format!("--target={target}")).args(flags(own)).args(more);
+            command.args(link_flags(own, &BTreeSet::new()));
             command.args([level, "-fuse-ld=lld", "-o"]);
             command.args([&base, &file]).args(last).output().ok()
         };
@@ -338,13 +339,18 @@ fn blocks_run_for_each_instruction_set() {
         let text = format!("{text}\n{check}");
         let source = written(arch, &text).expect("it can be written").text;
         match arch {
-            Arch::Arm => runs(arch, "all", &for_small_pointers(&source), ""),
-            _ => runs(arch, "all", &source, ""),
+            Arch::Arm => runs(Target::new(arch, Os::Linux), "all", &for_small_pointers(&source), ""),
+            _ => runs(Target::new(arch, Os::Linux), "all", &source, ""),
         }
         if arch == Arch::Riscv64 {
             let text = text.replace("asm riscv64", "asm riscv32");
             let source = written(Arch::Riscv32, &text).expect("it can be written").text;
-            runs(Arch::Riscv32, "all", &for_small_pointers(&source), "");
+            runs(
+                Target::new(Arch::Riscv32, Os::Linux),
+                "all",
+                &for_small_pointers(&source),
+                "",
+            );
         }
     }
 }
@@ -376,7 +382,7 @@ fn routines_for_each_64_bit_target() {
         }";
     for &(arch, text) in PROGRAMS.iter().filter(|(arch, _)| *arch != Arch::Arm) {
         let Written { text, routines, .. } = written(arch, &format!("{text}\n{check}")).expect("it can be written");
-        runs(arch, "routines", &text, &routines);
+        runs(Target::new(arch, Os::Linux), "routines", &text, &routines);
     }
 }
 

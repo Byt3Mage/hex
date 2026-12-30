@@ -490,13 +490,30 @@ impl Checker<'_> {
         if is_bitcast {
             self.after.bitcasts.push((node, self.in_unsafe));
         }
-        if !self.in_unsafe && signature.marks.is_unsafe {
-            self.error(
-                span,
-                BodyErrorKind::NeedsUnsafe { what: "a call of an `unsafe` function" },
-            );
-        }
+        self.may_call(def, span);
         node
+    }
+
+    /// Reports a call of the function `def` that is not in an `unsafe` block and has to be.
+    fn may_call(&mut self, def: DefId, span: Span) {
+        let signature = self.db.signature(def);
+        if self.in_unsafe || !signature.marks.is_unsafe {
+            return;
+        }
+        // The code of a closure is for the same processors as that around it.
+        let missing = signature.needs.without(self.db.target_features(self.def));
+        let kind = if signature.needs.is_empty() {
+            BodyErrorKind::NeedsUnsafe { what: "a call of an `unsafe` function" }
+        } else if missing.is_empty() {
+            return;
+        } else {
+            let features: Vec<String> = missing.names().map(|name| format!("`{name}`")).collect();
+            BodyErrorKind::NeedsFeatures {
+                name: self.db.name_of(def),
+                features: features.join(" and "),
+            }
+        };
+        self.error(span, kind);
     }
 
     /// What the types of the parameters would be if the result were the type that is
@@ -682,9 +699,9 @@ impl Checker<'_> {
             TyKind::Fn { .. } | TyKind::FnDef { .. } => {
                 let (params, ret, needs_unsafe) = match kind {
                     TyKind::FnDef { def, args } => {
+                        self.may_call(def, span);
                         let (params, ret) = closures::declared(self.db, self.env, def, args);
-                        let is_unsafe = self.db.signature(def).marks.is_unsafe;
-                        (params, ret, is_unsafe.then_some("a call of an `unsafe` function"))
+                        (params, ret, None)
                     }
                     TyKind::Fn { marks, params, ret } if marks.abi.is_some() => {
                         (params, ret, Some("a call of a value of an `extern` function type"))

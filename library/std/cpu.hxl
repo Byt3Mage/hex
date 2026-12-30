@@ -1,0 +1,29 @@
+// The processor that the program runs on (spec 14.1.4).
+
+pub use core::target::{Feature, Features};
+use core::{cpu, target};
+use package::sys;
+
+static FOUND: cpu::Cache = cpu::Cache::new();
+
+/// Whether the processor has `f`. So this comes before a call of a function that is marked with
+/// `#[target_feature]`:
+///
+/// ```
+/// if cpu::has(.avx2) {
+///     // SAFETY: the processor has the feature.
+///     unsafe { add_wide(to, from); }
+/// } else {
+///     add(to, from);
+/// }
+/// ```
+///
+/// The processor is asked once. It is not asked at all for what the program is built for, and
+/// then only one branch is left.
+#[inline(always)]
+pub fn has(f: Feature): bool { target::has(f) or features().has(f) }
+
+/// All that the processor has, of what has a name in `Feature`
+pub fn features(): Features { FOUND.get(asked) }
+
+fn asked(): Features { cpu::ask() catch sys::features() }

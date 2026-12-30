@@ -350,6 +350,10 @@ pub enum BodyErrorKind {
     // Unsafe code.
     #[error("{what} needs an `unsafe` block")]
     NeedsUnsafe { what: &'static str },
+    #[error(
+        "`{name}` is for processors with {features}, which this function is not marked with: ask `std::cpu::has`, and call it in an `unsafe` block"
+    )]
+    NeedsFeatures { name: String, features: String },
 
     // Control flow.
     #[error("`break` with a value is only allowed in a `loop`")]

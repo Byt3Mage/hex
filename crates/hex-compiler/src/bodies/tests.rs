@@ -3282,6 +3282,48 @@ fn special_builtins() {
     );
 }
 
+// rule: 4.6.22, 14.1.7, 14.1.8
+#[test]
+fn calls_of_functions_for_some_processors() {
+    let needs = |name: &str, features: &str, call: &str| {
+        format!(
+            "`{name}` is for processors with {features}, which this function is not marked with: \
+             ask `std::cpu::has`, and call it in an `unsafe` block ({call})"
+        )
+    };
+    let (wide, other) = (
+        needs("wide", "`fma` and `avx2`", "wide()"),
+        needs("wide", "`fma`", "wide()"),
+    );
+    each(
+        "#[target_feature(avx2, fma)] fn wide() {} #[target_feature(avx)] fn older() {}\n\
+         struct S {} impl S { #[target_feature(avx2)] fn m(x: &Self) {} }\n\
+         unsafe trait T { #[target_feature(avx2)] unsafe fn t(x: &Self); }",
+        &[
+            ("fn f() { wide(); unsafe { wide(); } }", &[&wide]),
+            // Those with a feature have what it implies.
+            (
+                "#[target_feature(avx2)] fn f(s: S) { older(); s.m(); g := || s.m(); g(); wide(); }",
+                &[&other],
+            ),
+            ("fn f(s: S) { s.m(); }", &[&needs("m", "`avx2`", "s.m()")]),
+            // As a value it is `unsafe`, and its own type still says which it is.
+            ("fn f() { p: unsafe fn() = wide; unsafe { p(); } }", &[]),
+            (
+                "fn f() { p: fn() = wide; }",
+                &["expected `fn(): void`, and this is `unsafe fn(): void` (wide)"],
+            ),
+            ("fn f() { p := older; p(); }", &[&needs("older", "`avx`", "p()")]),
+            ("#[target_feature(avx2)] fn f() { p := older; p(); }", &[]),
+            // The impl may be for more.
+            (
+                "#[target_feature(avx2)] fn f<X: type(T)>(x: &X) { x.t(); }",
+                &["a call of an `unsafe` function needs an `unsafe` block (x.t())"],
+            ),
+        ],
+    );
+}
+
 // rule: 10.24.7
 #[test]
 fn thread_local_statics() {

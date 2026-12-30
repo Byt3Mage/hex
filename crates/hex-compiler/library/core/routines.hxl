@@ -6,69 +6,26 @@
 // have only operations that cannot fail. None is called from here, since a program may have its
 // own in place of one, and nothing here is large enough to be copied by a call.
 
-use package::{atomic::Atomic, ptr, target::ARCH};
+use package::{cpu, ptr, target, target::{ARCH, Feature, Features}};
 
 // ---------------------------------------------------------------------------
 // What the processor has
-//
-// Every processor of `x86_64` has registers of 16 bytes, and all but the oldest have more.
-// The first call that something depends on asks, and the answer is kept.
 
-/// The bits of what was found, or 0 as long as nothing has asked
-static FOUND: Atomic(u32) = Atomic::new(0);
+static FOUND: cpu::Cache = cpu::Cache::new();
 
-/// Always set in an answer
-const ASKED: u32 = 1;
-/// AVX2, with registers of 32 bytes
-const WIDE: u32 = 2;
-/// FMA, a product and a sum in one instruction
-const FUSED: u32 = 4;
-
-fn has(what: u32): bool {
-    comptime if ARCH == .x86_64 {
-        known := FOUND.load(.relaxed);
-        // Two threads that ask at once find the same.
-        found := if known != 0 { known } else { ask() };
-        (found & what) != 0
+/// Whether the processor has `f`. It is asked only when the program is for some that lack it.
+#[inline(always)]
+fn has(comptime f: Feature): bool {
+    comptime if target::has(f) {
+        true
+    } else if ARCH == .x86_64 {
+        FOUND.get(asked).has(f)
     } else {
         false
     }
 }
 
-#[cold]
-#[inline(never)]
-fn ask(): u32 {
-    mut found := ASKED;
-    if cpuid(0).a >= 7 {
-        first := cpuid(1).c;
-        // The system has to keep the large registers too, which bits 1 and 2 of its answer say.
-        is_kept := ((first & 0x8000000) != 0) and ((kept_registers() & 6) == 6);
-        if is_kept and ((first & 0x10000000) != 0) {
-            if (cpuid(7).b & 0x20) != 0 { found |= WIDE; }
-            if (first & 0x1000) != 0 { found |= FUSED; }
-        }
-    }
-    FOUND.store(found, .relaxed);
-    found
-}
-
-struct Cpuid { a: u32, b: u32, c: u32 }
-
-fn cpuid(leaf: u32): Cpuid {
-    mut a := leaf;
-    b: u32;
-    mut c: u32 = 0;
-    // SAFETY: every processor of `x86_64` has the instruction, and it changes only these.
-    unsafe { asm x86_64 [eax: mut a, ebx: mut b, ecx: mut c, edx: _] { cpuid; } }
-    .{ a, b, c }
-}
-
-fn kept_registers(): u32 {
-    low: u32;
-    // SAFETY: it is asked only where `cpuid` says that there is such an instruction.
-    unsafe { asm x86_64 [eax: mut low, ecx: 0u32, edx: _] { xgetbv; } }
-    low
-}
+fn asked(): Features { cpu::ask() catch Features::none() }
 
 // ---------------------------------------------------------------------------
 // Memory
@@ -183,7 +140,7 @@ unsafe fn copy_many(to: *mut u8, from: *u8, n: usize) {
     // which it destroys nothing that it still reads, and reads a round before it writes one.
     unsafe {
         comptime if ARCH == .x86_64 {
-            is_wide := has(WIDE);
+            is_wide := has(.avx2);
             if (n >= (if is_wide { LARGER } else { LARGE })) and (after >= n) and (before >= n) {
                 asm x86_64 [rdi: to, rsi: from, rcx: n] { rep movsb; }
                 return;
@@ -228,7 +185,7 @@ unsafe fn copy_many(to: *mut u8, from: *u8, n: usize) {
 ///
 /// # Safety
 ///
-/// As for `copy_many`. The processor has `WIDE`, and `to` is not in the range it copies from.
+/// As for `copy_many`. The processor has `avx2`, and `to` is not in the range it copies from.
 unsafe fn copy_wide_up(to: *mut u8, from: *u8, n: usize) {
     // SAFETY: as `copy_many` says of its own.
     unsafe {
@@ -267,7 +224,7 @@ unsafe fn copy_wide_up(to: *mut u8, from: *u8, n: usize) {
 ///
 /// # Safety
 ///
-/// As for `copy_many`. The processor has `WIDE`.
+/// As for `copy_many`. The processor has `avx2`.
 unsafe fn copy_wide_down(to: *mut u8, from: *u8, n: usize) {
     // SAFETY: as `copy_many` says of its own.
     unsafe {
@@ -356,11 +313,11 @@ unsafe fn fill(to: *mut u8, byte: u8, n: usize) {
         put(to, n -% 64, block);
         put(to, n -% 48, block);
         comptime if ARCH == .x86_64 {
-            if n >= (if has(WIDE) { LARGE_FILL } else { LARGE }) {
+            if n >= (if has(.avx2) { LARGE_FILL } else { LARGE }) {
                 asm x86_64 [rdi: to, al: byte, rcx: n] { rep stosb; }
                 return;
             }
-            if (n > 160) and has(WIDE) { return fill_wide(to, word, n); }
+            if (n > 160) and has(.avx2) { return fill_wide(to, word, n); }
         }
         mut at := 32 -% ((to as usize) & 15);
         while (at +% 64) < n {
@@ -377,7 +334,7 @@ unsafe fn fill(to: *mut u8, byte: u8, n: usize) {
 ///
 /// # Safety
 ///
-/// As for `fill`. The processor has `WIDE`, and `n` is more than 160.
+/// As for `fill`. The processor has `avx2`, and `n` is more than 160.
 unsafe fn fill_wide(to: *mut u8, word: u64, n: usize) {
     // SAFETY: each part is within the `n` bytes.
     unsafe {
@@ -413,7 +370,7 @@ unsafe fn compare(a: *u8, b: *u8, n: usize): i32 {
     // SAFETY: each part is within the `n` bytes.
     unsafe {
         comptime if ARCH == .x86_64 {
-            if (n >= 128) and has(WIDE) { at = same_wide(a, b, n); }
+            if (n >= 128) and has(.avx2) { at = same_wide(a, b, n); }
         }
         while (at +% 32) <= n {
             x := get<Block>(a, at);
@@ -459,7 +416,7 @@ fn order(x: u64, y: u64): i32 {
 ///
 /// # Safety
 ///
-/// As for `compare`. The processor has `WIDE`.
+/// As for `compare`. The processor has `avx2`.
 unsafe fn same_wide(a: *u8, b: *u8, n: usize): usize {
     mut at := 0usize;
     // SAFETY: each part is within the `n` bytes.
@@ -666,29 +623,12 @@ extern "C" fn fmodf(x: f32, y: f32): f32 { remainder(x as f64, y as f64) as f32 
 // ---------------------------------------------------------------------------
 // A product and a sum, rounded once
 
-/// `(x * y) + z` by the processor's own instruction
-///
-/// # Safety
-///
-/// The processor has `FUSED`.
-unsafe fn fused(x: f64, y: f64, z: f64): f64 {
-    mut x := x;
-    // SAFETY: the caller promises that there is such an instruction.
-    unsafe { asm x86_64 [x: mut x, y: y, z: z] { vfmadd213sd x, y, z; } }
-    x
-}
+/// `(x * y) + z` by the processor's own instruction, which `mul_add` is where there is one
+#[target_feature(fma)]
+fn fused(x: f64, y: f64, z: f64): f64 { x.mul_add(y, z) }
 
-/// `fused`, for an `f32`
-///
-/// # Safety
-///
-/// The processor has `FUSED`.
-unsafe fn fused_small(x: f32, y: f32, z: f32): f32 {
-    mut x := x;
-    // SAFETY: the caller promises that there is such an instruction.
-    unsafe { asm x86_64 [x: mut x, y: y, z: z] { vfmadd213ss x, y, z; } }
-    x
-}
+#[target_feature(fma)]
+fn fused_small(x: f32, y: f32, z: f32): f32 { x.mul_add(y, z) }
 
 /// The product of two `f32` is exact as an `f64`. The sum is rounded there, and once more to
 /// an `f32`, which could go wrong only where it seems to be in the middle of two. So the last
@@ -697,8 +637,8 @@ unsafe fn fused_small(x: f32, y: f32, z: f32): f32 {
 #[unsafe(export_name("fmaf"))]
 extern "C" fn fmaf(x: f32, y: f32, z: f32): f32 {
     comptime if ARCH == .x86_64 {
-        // SAFETY: it was asked for.
-        if has(FUSED) { return unsafe { fused_small(x, y, z) }; }
+        // SAFETY: the processor has the feature.
+        if has(.fma) { return unsafe { fused_small(x, y, z) }; }
     }
     product := (x as f64) * (y as f64);
     sum := product + (z as f64);
@@ -723,8 +663,8 @@ impl Copy for Wide {}
 #[unsafe(export_name("fma"))]
 extern "C" fn fma(x: f64, y: f64, z: f64): f64 {
     comptime if ARCH == .x86_64 {
-        // SAFETY: it was asked for.
-        if has(FUSED) { return unsafe { fused(x, y, z) }; }
+        // SAFETY: the processor has the feature.
+        if has(.fma) { return unsafe { fused(x, y, z) }; }
     }
     // The rules for an infinity, a NaN, and the sign of a 0 are those of the operators.
     if not is_finite(x) or not is_finite(y) or (x == 0.0) or (y == 0.0) { return (x * y) + z; }

@@ -18,6 +18,7 @@ pub const CORE: &[(&str, &str)] = files![
     "core/c.hxl",
     "core/cell.hxl",
     "core/cmp.hxl",
+    "core/cpu.hxl",
     "core/derives.hxl",
     "core/float.hxl",
     "core/format.hxl",

@@ -34,17 +34,170 @@ impl Arch {
     }
 }
 
+/// What only some processors of an instruction set have (spec 14.1.4).
+struct Known {
+    /// As the source writes it, and as C does
+    name: &'static str,
+    in_c: &'static str,
+    archs: &'static [Arch],
+    /// What every processor with it has too, by name. Each is a row before it.
+    implies: &'static [&'static str],
+}
+
+const X86: &[Arch] = &[Arch::X86_64];
+const ARM: &[Arch] = &[Arch::Aarch64];
+
+const fn known(
+    name: &'static str,
+    in_c: &'static str,
+    archs: &'static [Arch],
+    implies: &'static [&'static str],
+) -> Known {
+    Known { name, in_c, archs, implies }
+}
+
+/// The number of each row is that of the variant of `core::target::Feature` with its name.
+///
+/// # How to add a feature
+///
+/// Add a row at the end, a variant there, and how it is found: in `native` for the machine of
+/// the compiler, and for that of a program in `core::cpu` or in each `std::sys`.
+#[rustfmt::skip]
+const KNOWN: &[Known] = &[
+    known("sse3", "sse3", X86, &[]),
+    known("ssse3", "ssse3", X86, &["sse3"]),
+    known("sse4_1", "sse4.1", X86, &["ssse3"]),
+    known("sse4_2", "sse4.2", X86, &["sse4_1"]),
+    known("popcnt", "popcnt", X86, &[]),
+    known("lzcnt", "lzcnt", X86, &[]),
+    known("bmi1", "bmi", X86, &[]),
+    known("bmi2", "bmi2", X86, &[]),
+    known("movbe", "movbe", X86, &[]),
+    known("pclmulqdq", "pclmul", X86, &[]),
+    known("aes", "aes", &[Arch::X86_64, Arch::Aarch64], &[]),
+    known("avx", "avx", X86, &["sse4_2"]),
+    known("f16c", "f16c", X86, &["avx"]),
+    known("fma", "fma", X86, &["avx"]),
+    known("avx2", "avx2", X86, &["avx"]),
+    known("avx512f", "avx512f", X86, &["avx2", "f16c", "fma"]),
+    known("avx512cd", "avx512cd", X86, &["avx512f"]),
+    known("avx512bw", "avx512bw", X86, &["avx512f"]),
+    known("avx512dq", "avx512dq", X86, &["avx512f"]),
+    known("avx512vl", "avx512vl", X86, &["avx512f"]),
+    known("sha2", "sha2", ARM, &[]),
+    known("crc", "crc", ARM, &[]),
+    known("lse", "lse", ARM, &[]),
+    known("dotprod", "dotprod", ARM, &[]),
+];
+
+/// The processors that a program can be for, and what each has at least. The first of each
+/// instruction set is what all its processors have.
+const PROCESSORS: &[(&str, Arch, &[&str])] = &[
+    ("x86-64", Arch::X86_64, &[]),
+    ("x86-64-v2", Arch::X86_64, &["sse4_2", "popcnt"]),
+    (
+        "x86-64-v3",
+        Arch::X86_64,
+        &["avx2", "fma", "f16c", "bmi1", "bmi2", "lzcnt", "movbe", "popcnt"],
+    ),
+    (
+        "x86-64-v4",
+        Arch::X86_64,
+        &[
+            "avx512cd", "avx512bw", "avx512dq", "avx512vl", "bmi1", "bmi2", "lzcnt", "movbe", "popcnt",
+        ],
+    ),
+    ("armv8-a", Arch::Aarch64, &[]),
+    ("armv8.1-a", Arch::Aarch64, &["crc", "lse"]),
+    ("armv8.4-a", Arch::Aarch64, &["crc", "lse", "dotprod"]),
+];
+
+/// Features of a processor, each with all that it implies
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Features(u64);
+
+impl Features {
+    pub const NONE: Features = Features(0);
+
+    /// The feature `name`, or `None` when there is none
+    pub fn named(name: &str) -> Option<Features> {
+        let at = KNOWN.iter().position(|known| known.name == name)?;
+        let implied = KNOWN[at].implies.iter().filter_map(|name| Features::named(name));
+        Some(implied.fold(Features(1 << at), Features::and))
+    }
+
+    fn all_named<'a>(names: impl IntoIterator<Item = &'a str>) -> Features {
+        names
+            .into_iter()
+            .filter_map(Features::named)
+            .fold(Features::NONE, Features::and)
+    }
+
+    pub fn and(self, other: Features) -> Features {
+        Features(self.0 | other.0)
+    }
+
+    /// Those that `other` lacks
+    pub fn without(self, other: Features) -> Features {
+        Features(self.0 & !other.0)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// A bit for each, by its number
+    pub fn bits(self) -> u64 {
+        self.0
+    }
+
+    fn rows(self) -> impl Iterator<Item = &'static Known> {
+        KNOWN
+            .iter()
+            .enumerate()
+            .filter(move |(at, _)| (self.0 >> at) & 1 == 1)
+            .map(|(_, known)| known)
+    }
+
+    /// As the source writes them, without those that another one of them implies
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        let is_implied = move |name| self.rows().any(|known| known.implies.contains(&name));
+        self.rows()
+            .map(|known| known.name)
+            .filter(move |name| !is_implied(name))
+    }
+
+    /// As C writes them
+    pub fn names_in_c(self) -> impl Iterator<Item = &'static str> {
+        self.rows().map(|known| known.in_c)
+    }
+
+    /// Those that no processor with this instruction set has
+    pub fn not_of(self, arch: Arch) -> Features {
+        let foreign = self.rows().filter(|known| !known.archs.contains(&arch));
+        Features::all_named(foreign.map(|known| known.name))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
     pub arch: Arch,
     pub os: Os,
+    /// What every processor has that the program runs on, beside what all with this instruction
+    /// set have
+    pub features: Features,
 }
 
 impl Target {
+    /// Any processor with this instruction set
+    pub const fn new(arch: Arch, os: Os) -> Target {
+        Target { arch, os, features: Features::NONE }
+    }
+
     /// What the compiler itself runs on
-    pub const HOST: Target = Target {
-        arch: if cfg!(target_arch = "aarch64") { Arch::Aarch64 } else { Arch::X86_64 },
-        os: if cfg!(windows) {
+    pub const HOST: Target = Target::new(
+        if cfg!(target_arch = "aarch64") { Arch::Aarch64 } else { Arch::X86_64 },
+        if cfg!(windows) {
             Os::Windows
         } else if cfg!(target_os = "macos") {
             Os::Macos
@@ -53,5 +206,129 @@ impl Target {
         } else {
             Os::Linux
         },
-    };
+    );
+
+    /// The same for the processor `name`, where `native` is that of this machine. Otherwise the
+    /// names that there are.
+    pub fn for_processor(self, name: &str) -> Result<Target, Vec<&'static str>> {
+        if (name == "native") && (self.arch == Target::HOST.arch) {
+            return Ok(Target { features: native(), ..self });
+        }
+        let own = || PROCESSORS.iter().filter(|(_, arch, _)| *arch == self.arch);
+        match own().find(|(known, ..)| *known == name) {
+            Some((.., features)) => {
+                let features = Features::all_named(features.iter().copied());
+                Ok(Target { features, ..self })
+            }
+            None => Err(own().map(|(name, ..)| *name).chain(["native"]).collect()),
+        }
+    }
+}
+
+/// The features of this machine
+fn native() -> Features {
+    let found = found();
+    Features::all_named(found.iter().filter(|(_, is_there)| *is_there).map(|(name, _)| *name))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn found() -> [(&'static str, bool); 20] {
+    use std::arch::is_x86_feature_detected;
+    [
+        ("sse3", is_x86_feature_detected!("sse3")),
+        ("ssse3", is_x86_feature_detected!("ssse3")),
+        ("sse4_1", is_x86_feature_detected!("sse4.1")),
+        ("sse4_2", is_x86_feature_detected!("sse4.2")),
+        ("popcnt", is_x86_feature_detected!("popcnt")),
+        ("lzcnt", is_x86_feature_detected!("lzcnt")),
+        ("bmi1", is_x86_feature_detected!("bmi1")),
+        ("bmi2", is_x86_feature_detected!("bmi2")),
+        ("movbe", is_x86_feature_detected!("movbe")),
+        ("pclmulqdq", is_x86_feature_detected!("pclmulqdq")),
+        ("aes", is_x86_feature_detected!("aes")),
+        ("avx", is_x86_feature_detected!("avx")),
+        ("f16c", is_x86_feature_detected!("f16c")),
+        ("fma", is_x86_feature_detected!("fma")),
+        ("avx2", is_x86_feature_detected!("avx2")),
+        ("avx512f", is_x86_feature_detected!("avx512f")),
+        ("avx512cd", is_x86_feature_detected!("avx512cd")),
+        ("avx512bw", is_x86_feature_detected!("avx512bw")),
+        ("avx512dq", is_x86_feature_detected!("avx512dq")),
+        ("avx512vl", is_x86_feature_detected!("avx512vl")),
+    ]
+}
+
+#[cfg(target_arch = "aarch64")]
+fn found() -> [(&'static str, bool); 5] {
+    use std::arch::is_aarch64_feature_detected;
+    [
+        ("aes", is_aarch64_feature_detected!("aes")),
+        ("sha2", is_aarch64_feature_detected!("sha2")),
+        ("crc", is_aarch64_feature_detected!("crc")),
+        ("lse", is_aarch64_feature_detected!("lse")),
+        ("dotprod", is_aarch64_feature_detected!("dotprod")),
+    ]
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn found() -> [(&'static str, bool); 0] {
+    []
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{bodies::tests::file, types::ty::Field};
+
+    // rule: 14.1.4
+    #[test]
+    fn features_are_numbered_as_in_core() {
+        let mut p = file("");
+        let target = p.db.core_path(&["target", "Feature"]).expect("`core` has it");
+        let fields = p.db.fields(target).fields.clone();
+        let names: Vec<&str> = fields
+            .iter()
+            .map(|field| match field.name {
+                Field::Named(name) => p.db.text(name),
+                Field::Index(_) => "",
+            })
+            .collect();
+        assert_eq!(names, KNOWN.iter().map(|known| known.name).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_feature_has_what_it_implies() {
+        let named = |name| Features::named(name).expect("it is one");
+        assert!(named("sse3").and(named("avx")).without(named("fma")).is_empty());
+        assert!(!named("fma").without(named("avx2")).is_empty());
+        assert_eq!(named("avx512bw").names().collect::<Vec<_>>(), ["avx512bw"]);
+        assert_eq!(named("aes").and(named("crc")).not_of(Arch::X86_64), named("crc"));
+        for (at, known) in KNOWN.iter().enumerate() {
+            for implied in known.implies {
+                assert!(KNOWN[..at].iter().any(|before| before.name == *implied), "{implied}");
+            }
+        }
+    }
+
+    #[test]
+    fn processors() {
+        let host = Target::new(Arch::X86_64, Os::Linux);
+        let third = host.for_processor("x86-64-v3").expect("it is one");
+        assert!(
+            Features::named("fma")
+                .expect("it is one")
+                .without(third.features)
+                .is_empty()
+        );
+        assert_eq!(host.for_processor("x86-64"), Ok(host));
+        let names = ["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4", "native"];
+        assert_eq!(host.for_processor("armv8-a"), Err(names.to_vec()));
+        for (name, arch, features) in PROCESSORS {
+            assert!(features.iter().all(|name| Features::named(name).is_some()), "{name}");
+            assert!(
+                Features::all_named(features.iter().copied()).not_of(*arch).is_empty(),
+                "{name}"
+            );
+        }
+    }
 }

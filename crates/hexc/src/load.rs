@@ -10,6 +10,7 @@ use hex_compiler::{
     library,
     resolve::PackageId,
     source::OsFileSystem,
+    target::Target,
 };
 use hex_syntax::token::keyword;
 
@@ -23,9 +24,10 @@ pub struct Loaded {
     pub links: HashMap<String, String>,
 }
 
-/// The program whose root file is `root`.
-pub fn program(root: &Path) -> Result<Loaded, Failure> {
-    let db = Db::new(Box::new(OsFileSystem), library::CORE);
+/// The program for `target` whose root file is `root`
+pub fn program(root: &Path, target: Target) -> Result<Loaded, Failure> {
+    let mut db = Db::new(Box::new(OsFileSystem), library::CORE);
+    db.target = target;
     let mut loader = Loader { db, known: HashMap::new(), links: HashMap::new() };
     let package = loader.package(root)?;
     let mut all: Vec<PackageId> = loader.known.into_values().collect();

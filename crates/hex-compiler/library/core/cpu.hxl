@@ -1,0 +1,89 @@
+// The processor that the program runs on, as far as it tells programs itself (spec 14.1.4).
+// What only the system knows of it is for a library.
+//
+// `core::routines` is among those that ask, so nothing here traps.
+
+use package::{atomic::Atomic, target::{ARCH, Features}};
+
+/// The features that were found, once something has asked for them. Two threads that ask at once
+/// find the same.
+pub struct Cache { bits: Atomic(u64) }
+
+/// Set in the bits of a cache that has an answer. No feature has this number.
+const ASKED: u64 = 0x8000000000000000;
+
+impl Cache {
+    pub fn new(): Self { Cache { bits: Atomic::new(0) } }
+
+    /// What `ask` gives, which is called only the first time.
+    pub fn get(c: &Self, ask: fn(): Features): Features {
+        known := c.bits.load(.relaxed);
+        if known != 0 { return Features::from_bits(known); }
+        found := ask();
+        c.bits.store(found.to_bits() | ASKED, .relaxed);
+        found
+    }
+}
+
+/// What the processor says it has, and the system keeps the registers for. `.none` where a
+/// processor does not tell a program.
+#[cold]
+#[inline(never)]
+pub fn ask(): ?Features {
+    comptime if ARCH == .x86_64 { of_x86() } else { .none }
+}
+
+// ---------------------------------------------------------------------------
+// x86_64
+
+fn of_x86(): Features {
+    // Every processor has these two, and the next only if the first says so.
+    first := cpuid(1).c;
+    more := cpuid(0x80000001).c;
+    later := if cpuid(0).a >= 7 { cpuid(7).b } else { 0 };
+    // The system has to keep the larger registers for each thread too.
+    kept := if bit(first, 27) { kept_registers() } else { 0 };
+    avx := (kept & 0x06) == 0x06;
+    avx512 := (kept & 0xE6) == 0xE6;
+    Features::none()
+        .with(.sse3, bit(first, 0))
+        .with(.pclmulqdq, bit(first, 1))
+        .with(.ssse3, bit(first, 9))
+        .with(.sse4_1, bit(first, 19))
+        .with(.sse4_2, bit(first, 20))
+        .with(.movbe, bit(first, 22))
+        .with(.popcnt, bit(first, 23))
+        .with(.aes, bit(first, 25))
+        .with(.lzcnt, bit(more, 5))
+        .with(.bmi1, bit(later, 3))
+        .with(.bmi2, bit(later, 8))
+        .with(.fma, avx and bit(first, 12))
+        .with(.avx, avx and bit(first, 28))
+        .with(.f16c, avx and bit(first, 29))
+        .with(.avx2, avx and bit(later, 5))
+        .with(.avx512f, avx512 and bit(later, 16))
+        .with(.avx512dq, avx512 and bit(later, 17))
+        .with(.avx512cd, avx512 and bit(later, 28))
+        .with(.avx512bw, avx512 and bit(later, 30))
+        .with(.avx512vl, avx512 and bit(later, 31))
+}
+
+fn bit(word: u32, comptime at: u32): bool { (word & comptime { 1u32 << at }) != 0 }
+
+struct Cpuid { a: u32, b: u32, c: u32 }
+
+fn cpuid(leaf: u32): Cpuid {
+    mut a := leaf;
+    b: u32;
+    mut c: u32 = 0;
+    // SAFETY: every processor of `x86_64` has the instruction, and it changes only these.
+    unsafe { asm x86_64 [eax: mut a, ebx: mut b, ecx: mut c, edx: _] { cpuid; } }
+    .{ a, b, c }
+}
+
+fn kept_registers(): u32 {
+    low: u32;
+    // SAFETY: it is asked only where `cpuid` says that there is such an instruction.
+    unsafe { asm x86_64 [eax: mut low, ecx: 0u32, edx: _] { xgetbv; } }
+    low
+}

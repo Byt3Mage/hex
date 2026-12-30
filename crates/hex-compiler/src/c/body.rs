@@ -8,7 +8,8 @@ use std::{fmt::Write, rc::Rc};
 use hex_syntax::{index::Idx, span::Span};
 
 use super::{
-    Failed, Writer,
+    Failed, FaultKind, Writer,
+    flags::for_features,
     ops::Known,
     quoted,
     types::{Told, int, told},
@@ -111,6 +112,10 @@ impl Writer<'_> {
             Code::Glue(Glue::Method(of)) if self.is_of_number(of) => (format!("static {ALWAYS}"), String::new()),
             _ => ("static ".to_string(), String::new()),
         };
+        let place = match of {
+            Some(def) => place + &self.features(def)?,
+            None => place,
+        };
         let _ = writeln!(self.out.declared, "{place}{head}{symbol};");
 
         let mut out = String::new();
@@ -210,9 +215,6 @@ impl Writer<'_> {
         if self.db.has_attr(def, "cold") {
             place.push_str("__attribute__((cold)) ");
         }
-        if self.db.has_attr(def, "target_feature") {
-            return Err(self.failed("`#[target_feature]`".to_string()));
-        }
         if self.is_apart {
             // A library that the program is linked with keeps its own.
             place.push_str("__attribute__((visibility(\"hidden\"))) ");
@@ -224,6 +226,27 @@ impl Writer<'_> {
             written
         });
         Ok((place, symbol))
+    }
+
+    /// What says that code in the function `def`, that of its closures included, is for
+    /// processors with more than all that the program is for.
+    fn features(&mut self, def: DefId) -> Result<String, Failed> {
+        let features = self.db.target_features(def);
+        let arch = self.db.target.arch;
+        let foreign = features.not_of(arch);
+        if !foreign.is_empty() {
+            let names: Vec<&str> = foreign.names().collect();
+            let what = format!(
+                "a function for processors with `{}` is reached in a program for `{}`, which has no such; \
+                 choose one with `comptime if` on `core::target::ARCH`",
+                names.join("` and `"),
+                arch.name()
+            );
+            let within = self.within.clone();
+            return Err(self.fault(FaultKind::Wrong, what, within));
+        }
+        let more = features.without(self.db.target.features);
+        Ok(if more.is_empty() { String::new() } else { for_features(arch, more) })
     }
 
     /// What puts the function or static `def` in the section that its attribute names.

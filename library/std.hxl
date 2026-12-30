@@ -6,6 +6,7 @@
 // It names everything in `base` as its own.
 
 pub use base::{cell, list, slice};
+pub use package::cpu;
 pub use base::{Cell, List, ListIn, OnceCell, RefCell};
 
 use core::trap::TrapInfo;

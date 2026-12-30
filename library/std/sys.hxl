@@ -2,7 +2,7 @@
 // module knows which one it is. Each function is the one of the same name in the module of the
 // system that the program is for. All of them are checked on every one.
 
-use core::target::OS;
+use core::target::{Features, OS};
 
 /// The two open files that a program is told by number.
 pub const OUTPUT: i32 = 1;
@@ -69,6 +69,15 @@ pub fn rest() {
     comptime match OS {
         .linux! => linux::rest(),
         .windows! => windows::rest(),
+        _ => comptime { missing() },
+    }
+}
+
+/// What the system knows of the processor, where that does not tell a program itself.
+pub fn features(): Features {
+    comptime match OS {
+        .linux! => linux::features(),
+        .windows! => windows::features(),
         _ => comptime { missing() },
     }
 }
