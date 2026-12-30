@@ -70,6 +70,19 @@ impl<T: type(Copy), A: type(Allocator, Default)> ListIn(T, A) {
         list.resize(n, x);
         list
     }
+
+    pub fn extend_from_slice(list: &mut Self, s: &[T]) {
+        count := s.len();
+        list.reserve(count);
+        // SAFETY: there is room for them, and s holds Copy types.
+        unsafe {
+            src := s.as_ptr();
+            dst := list.slot(list.len);
+            ptr::copy_nonoverlapping(src, dst, count);
+        }
+        list.len += count;
+    }
+
 }
 
 impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
