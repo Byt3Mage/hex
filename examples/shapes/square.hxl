@@ -1,5 +1,0 @@
-// Squares, measured by their side. A square is a rectangle with equal
-// sides, so this asks the sibling module `rect`.
-pub fn area(side: int): int {
-    super::rect::area(side, side)
-}

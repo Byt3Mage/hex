@@ -46,26 +46,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
-name = "hex-bench"
-version = "0.1.0"
-dependencies = [
- "hex-lang",
- "hex-link",
- "hex-runtime",
-]
-
-[[package]]
-name = "hex-cli"
-version = "0.1.0"
-dependencies = [
- "hex-lang",
- "hex-link",
- "hex-runtime",
- "thiserror",
- "toml",
-]
-
-[[package]]
 name = "hex-compiler"
 version = "0.1.0"
 dependencies = [
@@ -74,64 +54,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "hex-derive"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "hex-fuzz"
-version = "0.1.0"
-dependencies = [
- "hex-lang",
- "hex-link",
- "hex-runtime",
-]
-
-[[package]]
-name = "hex-lang"
-version = "0.1.0"
-dependencies = [
- "hex-link",
- "hex-runtime",
- "hex-vm",
- "stacker",
- "thiserror",
-]
-
-[[package]]
-name = "hex-link"
-version = "0.1.0"
-dependencies = [
- "hex-vm",
- "thiserror",
-]
-
-[[package]]
-name = "hex-runtime"
-version = "0.1.0"
-dependencies = [
- "hex-derive",
- "hex-link",
- "hex-vm",
- "thiserror",
-]
-
-[[package]]
 name = "hex-syntax"
 version = "0.1.0"
 dependencies = [
  "stacker",
- "thiserror",
-]
-
-[[package]]
-name = "hex-vm"
-version = "0.1.0"
-dependencies = [
  "thiserror",
 ]
 
@@ -221,7 +147,7 @@ checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn",
 ]
 
 [[package]]
@@ -254,17 +180,6 @@ dependencies = [
 
 [[package]]
 name = "syn"
-version = "2.0.119"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
-
-[[package]]
-name = "syn"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
@@ -291,7 +206,7 @@ checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn",
 ]
 
 [[package]]

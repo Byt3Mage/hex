@@ -77,8 +77,6 @@ pub enum BodyErrorKind {
         if *is_range { "; `.slice(r)` takes a range `r` that is a value" } else { "" }
     )]
     NotAnIndex { found: String, is_range: bool },
-    #[error("cannot find `{name}` in this scope")]
-    UnresolvedName { name: String },
     #[error("`{value}` does not fit `{ty}`")]
     LiteralRange { value: String, ty: String },
     #[error("`{ty}` has no variant `{name}`")]
@@ -341,8 +339,6 @@ pub enum BodyErrorKind {
     VariadicValue,
     #[error("each thread has its own `{name}`, which only `{name}.with(|v| ...)` reaches")]
     ThreadLocal { name: String },
-    #[error("this calls the closure as `{needed}`, which it is not: it {why}")]
-    ClosureKind { needed: &'static str, why: &'static str },
     #[error("only a closure with no captures is a function value")]
     CapturesInFn,
 
@@ -427,8 +423,6 @@ pub enum BodyErrorKind {
     ConstantPattern { name: String },
     #[error("the range is empty")]
     EmptyRange,
-    #[error("a counted range is not a pattern")]
-    CountedPattern,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]

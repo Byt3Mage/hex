@@ -435,7 +435,7 @@ impl Lowering<'_, '_> {
                 }
                 Value::Build(self.given_from(from))
             }
-            Kind::Range { start, end, is_count, add, inclusive: _ } => {
+            Kind::Range { start, end, is_count, add } => {
                 self.range((start, end), is_count, add);
                 let from = self.given.len() - usize::from(start.is_some()) - usize::from(end.is_some());
                 Value::Build(self.given_from(from))

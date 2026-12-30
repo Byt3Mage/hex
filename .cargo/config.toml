@@ -1,2 +1,2 @@
 [alias]
-hex = "run --quiet --package hex-cli --"
+hex = "run --quiet --package hexc --"

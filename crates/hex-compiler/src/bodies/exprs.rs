@@ -946,7 +946,7 @@ impl Checker<'_> {
         let of = start.or(end).map(|node| Arg::Ty(self.body[node].ty));
         let args = self.db.types.list_of(of.as_slice());
         let ty = self.intern(TyKind::Named { def, args });
-        self.node(Kind::Range { start, end, is_count, add, inclusive }, ty, span)
+        self.node(Kind::Range { start, end, is_count, add }, ty, span)
     }
 
     // ---------------------------------------------------------------------
@@ -1350,7 +1350,6 @@ impl Checker<'_> {
         let params = self.db.types.list_of(&tys);
         self.db.closures.push(Closure {
             def: self.def,
-            expr,
             params,
             ret: ret_ty,
             kind: None,

@@ -266,7 +266,6 @@ impl Checker<'_> {
                 // What a branch in it does is not known yet.
                 kind: kind.filter(|_| !is_varied),
                 captures: captures.filter(|_| !is_varied),
-                ..self.db.closures[own]
             };
             // One that moves takes each whole place, whatever is done with it.
             if is_varied && !closure.moves {

@@ -1,27 +1,3 @@
-
 [workspace]
-members = [
-    "crates/hex-runtime",
-    "crates/hex-vm",
-    "crates/hex-link",
-    "crates/hex-lang",
-    "crates/hex-syntax",
-    "crates/hex-compiler",
-    "crates/hexc",
-    "crates/hex-derive",
-    "crates/hex-cli",
-    "crates/hex-fuzz",
-    "crates/hex-bench",
-]
+members = ["crates/hex-syntax", "crates/hex-compiler", "crates/hexc"]
 resolver = "2"
-
-[workspace.dependencies]
-hex-vm = { path = "crates/hex-vm" }
-
-# The fuzzer's build (`cargo build --profile fuzz -p hex-fuzz`): optimized,
-# with integer overflow and debug assertions checked, so an overflow a
-# release build would wrap is found as a crash.
-[profile.fuzz]
-inherits = "release"
-overflow-checks = true
-debug-assertions = true

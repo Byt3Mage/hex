@@ -14,7 +14,7 @@ use hex_syntax::{fx::HashMap, index::Idx, list::List, stack, symbol::Symbol};
 
 use super::{
     Asm, AsmBind, BinOp, BlockId, Body, Callee, Compare, Const, ConstKind, ConstSlot, Convert, Exit, Later, LocalId,
-    Mode, Operand, Owner, Part, PlaceId, Step, Stmt, Tables, Trap, TySlot, UnOp, Value, instance::Code,
+    Mode, Operand, Owner, Part, PlaceId, Step, Stmt, Tables, TySlot, UnOp, Value, instance::Code,
 };
 use crate::{
     db::Db,
@@ -223,17 +223,6 @@ impl Printer<'_> {
                 self.out.push_str(" }");
             }
             Exit::Return => self.out.push_str("return"),
-            Exit::Trap(trap) => {
-                let why = match trap {
-                    Trap::Overflow => "overflow",
-                    Trap::Bounds => "bounds",
-                    Trap::CharBoundary => "char boundary",
-                    Trap::OutOfMemory => "out of memory",
-                    Trap::DivideByZero => "divide by zero",
-                    Trap::Panic => "panic",
-                };
-                put!(self, "trap \"{why}\"");
-            }
             Exit::Unreachable => self.out.push_str("unreachable"),
         }
     }

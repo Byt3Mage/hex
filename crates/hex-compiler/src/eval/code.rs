@@ -28,7 +28,7 @@ use super::{
 };
 use crate::{
     bodies::tree::{FnRef, Later},
-    mir::{BinOp, Compare, Trap, UnOp, instance},
+    mir::{BinOp, Compare, UnOp, instance},
     types::ty::TyId,
 };
 
@@ -596,7 +596,6 @@ pub enum Op {
         index: u32,
     },
     Return,
-    Trap(Trap),
     /// One of `fails`.
     Fail(u32),
 }

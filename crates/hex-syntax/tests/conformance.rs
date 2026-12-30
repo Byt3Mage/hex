@@ -15,7 +15,7 @@
 
 use std::path::Path;
 
-use hex_syntax::{lexer::tokenize, parser::parse, span::LineIndex, symbol::Interner};
+use hex_syntax::{lexer::tokenize, parser::parse, symbol::Interner};
 
 mod samples;
 
@@ -23,10 +23,11 @@ use samples::{Sample, forms, samples};
 
 /// Every error in `src`, as `line:column message`.
 fn errors(src: &str) -> Vec<String> {
-    let lines = LineIndex::new(src);
     let place = |offset: u32| {
-        let at = lines.line_col(offset);
-        format!("{}:{}", at.line, at.column)
+        let before = &src.as_bytes()[..(offset as usize)];
+        let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
+        let start = before.iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
+        format!("{line}:{}", before.len() - start + 1)
     };
     let mut interner = Interner::new();
     let lexed = tokenize(src, &mut interner).expect("a sample is small");

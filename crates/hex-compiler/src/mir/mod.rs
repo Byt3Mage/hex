@@ -455,7 +455,6 @@ pub enum Exit {
     },
     /// Gives the value in the first local back to the caller.
     Return,
-    Trap(Trap),
     /// Never reached, as after a call that does not return.
     Unreachable,
 }
@@ -600,7 +599,7 @@ impl Exit {
         let (cases, last) = match self {
             Exit::Goto(to) => (List::EMPTY, Some(to)),
             Exit::Switch { on: _, cases, otherwise } => (cases, Some(otherwise)),
-            Exit::Return | Exit::Trap(_) | Exit::Unreachable => (List::EMPTY, None),
+            Exit::Return | Exit::Unreachable => (List::EMPTY, None),
         };
         lists.cases.get(cases).iter().map(|&(_, to)| to).chain(last)
     }

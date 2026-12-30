@@ -34,7 +34,7 @@ impl Printer<'_> {
     fn lit(&self, lit: Lit) -> String {
         match lit {
             Lit::Int(value) => value.to_string(),
-            Lit::Float(_) => format!("{:?}", lit.float_value().expect("float")),
+            Lit::Float(bits) => format!("{:?}", f64::from_bits(bits)),
             Lit::Str(symbol) => format!("{:?}", self.interner.resolve(symbol)),
             Lit::Char(c) => format!("{c:?}"),
             Lit::Bool(b) => b.to_string(),

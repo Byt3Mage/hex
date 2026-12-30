@@ -126,7 +126,7 @@ impl Writer<'_> {
             for index in block.stmts.range() {
                 self.stmt(&here, &mut out, body.stmts[index], body.spans[index])?;
             }
-            self.exit(&here, &mut out, block.exit, block.span, index)?;
+            self.exit(&here, &mut out, block.exit, index)?;
         }
         out.push_str("}\n");
         self.out.bodies.push_str(&out);
@@ -271,7 +271,7 @@ impl Writer<'_> {
         }
     }
 
-    fn exit(&mut self, here: &Here, out: &mut String, exit: Exit, span: Span, index: usize) -> Result<(), Failed> {
+    fn exit(&mut self, here: &Here, out: &mut String, exit: Exit, index: usize) -> Result<(), Failed> {
         let goto = |to: BlockId| match to.index() == (index + 1) {
             true => String::new(),
             false => format!("goto b{};", to.index()),
@@ -305,10 +305,6 @@ impl Writer<'_> {
             Exit::Return => {
                 let result = if here.local(0).size > 0 { " l0" } else { "" };
                 let _ = writeln!(out, "    return{result};");
-            }
-            Exit::Trap(trap) => {
-                let at = self.place_of(here, span);
-                let _ = writeln!(out, "    trap({}, {at});", trap.code());
             }
             Exit::Unreachable => out.push_str("    __builtin_unreachable();\n"),
         }

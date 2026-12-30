@@ -45,14 +45,6 @@ impl Interner {
     pub fn resolve(&self, symbol: Symbol) -> &str {
         &self.strings[symbol.index()]
     }
-
-    pub fn len(&self) -> usize {
-        self.strings.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.strings.is_empty()
-    }
 }
 
 #[cfg(test)]
@@ -70,6 +62,6 @@ mod tests {
         assert_eq!(interner.resolve(c), "List");
         assert_eq!(interner.get("vec"), Some(a));
         assert_eq!(interner.get("Map"), None);
-        assert_eq!(interner.len(), 2);
+        assert_eq!(interner.strings.len(), 2);
     }
 }

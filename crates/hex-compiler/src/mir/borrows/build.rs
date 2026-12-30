@@ -938,7 +938,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 self.regions.regions_in(ty, used);
                 self.relate(ty, self.ret, false);
             }
-            Exit::Goto(_) | Exit::Trap(_) | Exit::Unreachable => {}
+            Exit::Goto(_) | Exit::Unreachable => {}
         }
     }
 

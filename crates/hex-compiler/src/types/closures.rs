@@ -5,7 +5,7 @@
 //! a type of its own as well (spec 10.14.11), whose signature is the declared
 //! one.
 
-use hex_syntax::{ast::ExprId, list::List};
+use hex_syntax::list::List;
 
 use super::{
     carried,
@@ -46,7 +46,6 @@ impl CallKind {
 pub struct Closure {
     /// The declaration whose body it is in.
     pub def: DefId,
-    pub expr: ExprId,
     pub params: List<TyId>,
     pub ret: TyId,
     /// `None` until its captures are known.

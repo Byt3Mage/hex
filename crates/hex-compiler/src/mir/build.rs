@@ -243,7 +243,7 @@ impl Builder {
                     cases.iter_mut().for_each(|(_, to)| renumber(to));
                     renumber(otherwise);
                 }
-                Exit::Return | Exit::Trap(_) | Exit::Unreachable => {}
+                Exit::Return | Exit::Unreachable => {}
             }
         }
         self.body.blocks = blocks;

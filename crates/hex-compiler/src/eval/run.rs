@@ -19,7 +19,7 @@ use crate::{
     bodies::tree::FnRef,
     db::Db,
     mir::{
-        BinOp, Compare, Trap,
+        BinOp, Compare,
         instance::{self, Code, Glue, Target},
     },
     resolve::DefId,
@@ -848,17 +848,6 @@ impl<'a> Machine<'a> {
                         _ => return Ok(()),
                     }
                     resume!();
-                }
-                Op::Trap(trap) => {
-                    pause!();
-                    return Err(Stop::Why(match trap {
-                        Trap::Overflow => Why::Overflow,
-                        Trap::Bounds => Why::Bounds,
-                        Trap::CharBoundary => Why::CharBoundary,
-                        Trap::OutOfMemory => Why::OutOfMemory,
-                        Trap::DivideByZero => Why::DivideByZero,
-                        Trap::Panic => Why::Panic(String::new()),
-                    }));
                 }
                 Op::Fail(index) => {
                     pause!();

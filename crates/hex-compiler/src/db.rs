@@ -407,6 +407,7 @@ impl Db {
 
     /// Adds a package whose files are given as path and text, `name.hxl` among
     /// them, as those of `core` are.
+    #[cfg(test)]
     pub fn add_given(&mut self, name: &str, files: &[(&str, &str)]) -> Result<PackageId, PackageError> {
         let id = self.add_package(name, "")?;
         self.packages[id.index()].root = self.give_files(name, files);
@@ -850,6 +851,7 @@ impl Db {
     // Diagnostics
 
     /// Every error and warning in the files of `package`, stage by stage.
+    #[cfg(test)]
     pub fn diagnostics(&mut self, package: PackageId) -> Vec<Diagnostic> {
         self.found_in(&[package], true)
     }
@@ -860,6 +862,7 @@ impl Db {
     }
 
     /// Those that need no look inside a body to find.
+    #[cfg(test)]
     pub fn declaration_diagnostics(&mut self, package: PackageId) -> Vec<Diagnostic> {
         self.found_in(&[package], false)
     }

@@ -39,39 +39,3 @@ impl Span {
         &src[self.range()]
     }
 }
-
-/// One-based line and byte column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LineCol {
-    pub line: u32,
-    pub column: u32,
-}
-
-/// Maps byte offsets to line/column positions for diagnostics.
-#[derive(Clone, Debug)]
-pub struct LineIndex {
-    line_starts: Vec<u32>,
-}
-
-impl LineIndex {
-    pub fn new(src: &str) -> Self {
-        let mut line_starts = vec![0];
-        for (offset, byte) in src.bytes().enumerate() {
-            if byte == b'\n' {
-                line_starts.push((offset + 1) as u32);
-            }
-        }
-        Self { line_starts }
-    }
-
-    pub fn line_col(&self, offset: u32) -> LineCol {
-        let line = match self.line_starts.binary_search(&offset) {
-            Ok(index) => index,
-            Err(index) => index - 1,
-        };
-        LineCol {
-            line: (line as u32) + 1,
-            column: (offset - self.line_starts[line]) + 1,
-        }
-    }
-}

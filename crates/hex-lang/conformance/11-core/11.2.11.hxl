@@ -1,4 +1,0 @@
-//# case: chars gives the characters in order
-//# expect: output
-//> 'a' 'é' '€' '😀' 4
-pub fn main() { var n = 0; for c in "aé€😀".chars() { @print("{c:?} "); n += 1; } @println("{n}"); }

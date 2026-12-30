@@ -424,7 +424,7 @@ impl Values<'_> {
                     self.say(block.span, "what was dropped behind a pointer has no new value");
                 }
             }
-            Exit::Goto(_) | Exit::Trap(_) | Exit::Unreachable => {}
+            Exit::Goto(_) | Exit::Unreachable => {}
         }
     }
 

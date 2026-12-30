@@ -370,7 +370,7 @@ fn every_statement_has_a_text() {
     b.asm(Asm { stmt: StmtId::from_index(0), binds }, AT);
     let last = local_of(&b, record);
     b.stmt(Stmt::End(last), AT);
-    b.exit(Exit::Trap(Trap::Bounds), AT);
+    b.exit(Exit::Unreachable, AT);
     p.check(
         &b.finish(),
         "\
@@ -412,7 +412,7 @@ bb0:
     drop;
     asm [0: copy x, 2: in out %0, 3: out %0];
     end %9;
-    trap \"bounds\";
+    unreachable;
 }
 ",
     );

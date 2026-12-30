@@ -11,7 +11,7 @@ use thiserror::Error;
 use super::{
     ast::{Lit, NumberType},
     span::Span,
-    symbol::{Interner, Symbol},
+    symbol::Interner,
     token::{Token, TokenKind, keyword},
 };
 use crate::tt;
@@ -118,18 +118,6 @@ pub fn tokenize(src: &str, interner: &mut Interner) -> Result<LexOutput, SourceT
     lexer.out.tokens.reserve((src.len() / 4) + 1);
     lexer.run();
     Ok(lexer.out)
-}
-
-/// `text` with its escapes resolved, by the rules of a string literal's
-/// body, or `None` when it holds an invalid escape. For text taken from a
-/// literal already lexed, such as the runs of a format string.
-pub fn unescape(text: &str, interner: &mut Interner) -> Option<Symbol> {
-    let mut lexer = Lexer::new(text, interner);
-    while let Some(byte) = lexer.peek() {
-        let c = if byte == b'\\' { lexer.lex_escape()? } else { lexer.bump_char()? };
-        lexer.text.push(c);
-    }
-    Some(lexer.interner.intern(&lexer.text))
 }
 
 struct Lexer<'src> {
@@ -1459,7 +1447,7 @@ mod tests {
         assert_eq!(start, 0);
         let lit = match lit {
             Lit::Int(value) => value.to_string(),
-            Lit::Float(_) => format!("{:?}", lit.float_value().expect("a float")),
+            Lit::Float(bits) => format!("{:?}", f64::from_bits(bits)),
             Lit::Str(text) | Lit::CStr(text) => interner.resolve(text).to_string(),
             Lit::Char(c) => c.to_string(),
             Lit::Bool(_) => unreachable!("the parser reads these"),
@@ -1477,10 +1465,6 @@ mod tests {
         assert_eq!(value(r#""a\n\x41\u{1F600}é""#), "a\nA😀é");
         assert_eq!(value(r"'\''"), "'");
         assert_eq!(value("'€'"), "€");
-        let mut interner = Interner::new();
-        let text = unescape(r"a\tb\u{41}", &mut interner).expect("valid escapes");
-        assert_eq!(interner.resolve(text), "a\tbA");
-        assert_eq!(unescape(r"\q", &mut interner), None);
     }
 
     // rule: 2.3.11

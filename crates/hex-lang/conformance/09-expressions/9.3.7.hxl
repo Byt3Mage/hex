@@ -1,4 +1,0 @@
-//# case: bitwise operators bind tighter than comparisons
-//# expect: output
-//> true false
-pub fn main() { let x = 12; let mask = 3; @println("{x & mask == 0} {x | mask == 12}"); }

@@ -335,7 +335,6 @@ pub enum Kind {
         /// The method of `Add` that a count is added with; `None` for an
         /// addition of the built-in types.
         add: Option<FnRef>,
-        inclusive: bool,
     },
 
     Assign {

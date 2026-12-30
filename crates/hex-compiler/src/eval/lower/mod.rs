@@ -476,7 +476,6 @@ impl<'a> Lower<'a> {
                 }
                 self.emit(Op::Return);
             }
-            Exit::Trap(trap) => self.emit(Op::Trap(trap)),
             Exit::Unreachable => return Err(Undefined::Unreachable.into()),
         }
         Ok(())

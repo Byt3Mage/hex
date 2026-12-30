@@ -1,5 +1,4 @@
-//! `hexc`: the command line of the compiler that writes C. It takes the name
-//! `hex` once nothing needs the one for hex-vm.
+//! `hexc`: the command line of the compiler, which writes C.
 //!
 //! - `args`: what was asked for.
 //! - `discover`: the package that a command works on.

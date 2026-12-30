@@ -42,6 +42,7 @@ mod pointer;
 mod read;
 mod run;
 mod same;
+#[cfg(test)]
 mod show;
 #[cfg(test)]
 mod tests;
@@ -138,6 +139,7 @@ pub(crate) type Run<T> = Result<T, Stop>;
 
 impl Db {
     /// Changes how much each evaluation from here on may take.
+    #[cfg(test)]
     pub fn set_limits(&mut self, limits: Limits) {
         self.eval.limits = limits;
     }

@@ -286,13 +286,6 @@ impl Lit {
     pub fn float(value: f64) -> Lit {
         Lit::Float(value.to_bits())
     }
-
-    pub fn float_value(self) -> Option<f64> {
-        match self {
-            Lit::Float(bits) => Some(f64::from_bits(bits)),
-            _ => None,
-        }
-    }
 }
 
 /// The type a number's suffix names, as `u8` in `0xFFu8` (spec 2.3.8). It is
