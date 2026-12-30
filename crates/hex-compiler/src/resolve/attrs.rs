@@ -65,6 +65,7 @@ const ATTRS: &[Rule] = &[
     Rule { name: "start", is_unsafe: true, ..PLAIN },
     Rule { name: "inline", args: Args::OneOf(&["always", "never"]), form: "as `inline(always)` or `inline(never)`", ..PLAIN },
     Rule { name: "cold", ..PLAIN },
+    Rule { name: "at_caller", ..PLAIN },
     Rule { name: "link_section", kinds: PLACED, on: "a function or a static", args: Args::Text, form: "with the name of a section, as in `link_section(\".text\")`", is_unsafe: true, ..PLAIN },
     Rule { name: "export_name", kinds: PLACED, on: "a function or a static", args: Args::Text, form: "with the name of a symbol, as in `export_name(\"start\")`", is_unsafe: true, ..PLAIN },
     Rule { name: "target_feature", args: Args::Names, form: "with processor features, as in `target_feature(avx2)`", ..PLAIN },

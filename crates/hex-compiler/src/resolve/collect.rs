@@ -365,10 +365,30 @@ impl Collector<'_> {
     fn attrs(&mut self, ast: &Ast, place: Place, item: &Item, def: DefId) {
         let kind = self.db.def(def).kind;
         for attr in ast.list(item.attrs) {
-            if let Some(wrong) = attrs::check(self.db, ast, attr, kind, self.package == Db::CORE) {
+            let wrong = attrs::check(self.db, ast, attr, kind, self.package == Db::CORE);
+            let wrong = wrong.or_else(|| match self.db.text(attr.name.name) {
+                "at_caller" => self.not_at_caller(ast, item),
+                _ => None,
+            });
+            if let Some(wrong) = wrong {
                 self.error(place.file, attr.span, wrong);
             }
         }
+    }
+
+    /// Why the function `item` cannot be given the place of its call (spec 4.6.29).
+    fn not_at_caller(&self, ast: &Ast, item: &Item) -> Option<ResolveErrorKind> {
+        let ItemKind::Fn(decl) = &item.kind else { return None };
+        let has = |name: &str| self.has_attr(ast, item, name);
+        let what = match () {
+            _ if decl.body.is_none() => return Some(ResolveErrorKind::AtCallerNoBody),
+            _ if decl.quals.abi.is_some() => "an `extern` function",
+            _ if has("export_name") => "a function with an `export_name`",
+            _ if has("start") => "a start function",
+            _ if has("trap_handler") => "a trap handler",
+            _ => return None,
+        };
+        Some(ResolveErrorKind::AtCallerOutside { what })
     }
 
     /// Makes the definition of an item other than a module's `use` or `mod`,

@@ -334,6 +334,10 @@ pub enum ResolveErrorKind {
     AttrNoUnsafe { name: String },
     #[error("only `core` may use `{name}`")]
     AttrInCore { name: String },
+    #[error("`at_caller` goes on a function with a body, as that of an impl")]
+    AtCallerNoBody,
+    #[error("`at_caller` cannot go on {what}, which is called from outside of Hexlang")]
+    AtCallerOutside { what: &'static str },
 
     // Paths.
     #[error("cannot find `{name}` in this scope")]

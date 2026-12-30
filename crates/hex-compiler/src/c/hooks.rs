@@ -22,7 +22,7 @@ impl Writer<'_> {
     /// are, on some systems, where the stack begins, after their number.
     pub(super) fn start(&mut self, start: Start) -> Result<String, Failed> {
         let begin = self.code(Code::Fn(start.function));
-        let main = self.code(Code::Fn(FnRef { def: start.main, args: List::EMPTY }));
+        let main = self.value_of_code(Code::Fn(FnRef { def: start.main, args: List::EMPTY }))?;
         Ok(format!(
             "int main(int count, char **args) {{ {begin}((P)((u64 *)args - 1), (P){main}); }}\n"
         ))
@@ -99,7 +99,7 @@ static inline P heap_resize(P block, u64 size, u64 align, u64 new_size) {{
         let args = self.db.types.list_of(&[Arg::Ty(ty)]);
         let target = method.map(|def| instance::resolve(self.db, FnRef { def, args }));
         match target {
-            Some(Target::Code(code)) => Ok(self.code(code)),
+            Some(Target::Code(code)) => self.value_of_code(code),
             _ => Err(self.failed(format!("`{name}` of the global allocator"))),
         }
     }

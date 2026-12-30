@@ -61,6 +61,7 @@ impl<T: type(Copy)> [T] {
     /// # Traps
     ///
     /// With code 3, when the lengths differ.
+    #[at_caller]
     pub fn copy_from(dst: &mut [T], src: &[T]) {
         if dst.len() != src.len() { trap::out_of_bounds(); }
         // SAFETY: the lengths are equal, and nothing else refers to what is behind a
@@ -74,6 +75,7 @@ impl<T: type(Copy)> [T] {
     /// # Traps
     ///
     /// With code 3, when either range is out of bounds.
+    #[at_caller]
     pub fn copy_within(s: &mut [T], from: Range(usize), to: usize) {
         count := s[from.start..from.end].len();
         if (to > s.len()) or (count > (s.len() - to)) { trap::out_of_bounds(); }

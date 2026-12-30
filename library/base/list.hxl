@@ -112,6 +112,7 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
     ///
     /// With code 3, when `i` is more than the length, and with code 5, when there is no
     /// memory.
+    #[at_caller]
     pub fn insert(list: &mut Self, i: usize, x: T) {
         if i > list.len { trap::out_of_bounds(); }
         if list.len == list.room { list.reserve(1); }
@@ -182,6 +183,7 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
     /// # Traps
     ///
     /// With code 3, when `i` is not less than the length.
+    #[at_caller]
     pub fn remove(list: &mut Self, i: usize): T {
         if i >= list.len { trap::out_of_bounds(); }
         list.len -= 1;
@@ -199,6 +201,7 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
     /// # Traps
     ///
     /// With code 3, when `i` is not less than the length.
+    #[at_caller]
     pub fn swap_remove(list: &mut Self, i: usize): T {
         if i >= list.len { trap::out_of_bounds(); }
         list.len -= 1;
@@ -257,6 +260,7 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
     /// # Traps
     ///
     /// With code 3, when `r` is not inside the list.
+    #[at_caller]
     pub fn drain<R: type(SliceRange)>(list: &mut Self, r: R): DrainIn('list, T, A) {
         .{ from, to } := r.within(list.len) catch trap::out_of_bounds();
         // From here on the list has only the elements before the range, so none is in use

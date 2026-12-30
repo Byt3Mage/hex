@@ -817,6 +817,28 @@ fn assembly() {
     );
 }
 
+// rule: 4.6.28, 4.6.29
+#[test]
+fn functions_that_have_no_caller() {
+    let mut p = file(
+        "#[at_caller] fn a() {}\n#[at_caller] extern \"C\" fn b() {}\n#[at_caller, unsafe(export_name(\"x\"))] fn c() {}\n\
+         #[at_caller, trap_handler] fn d() {}\n#[at_caller, unsafe(start)] fn e(stack: *usize, main: fn()): never { loop {} }\n\
+         trait T { #[at_caller] fn f(); #[at_caller] fn g() {} }\nextern \"C\" { #[at_caller] fn h(); }\n\
+         #[at_caller] struct I {}\n#[at_caller(3)] fn j() {}",
+    );
+    p.check(&[
+        "app.hxl: `at_caller` cannot go on an `extern` function, which is called from outside of Hexlang (at_caller)",
+        "app.hxl: `at_caller` cannot go on a function with an `export_name`, which is called from outside of Hexlang (at_caller)",
+        "app.hxl: `at_caller` cannot go on a trap handler, which is called from outside of Hexlang (at_caller)",
+        "app.hxl: `at_caller` cannot go on a start function, which is called from outside of Hexlang (at_caller)",
+        "app.hxl: `at_caller` goes on a function with a body, as that of an impl (at_caller)",
+        "app.hxl: `at_caller` goes on a function with a body, as that of an impl (at_caller)",
+        "app.hxl: `at_caller` goes on a function (at_caller)",
+        "app.hxl: `at_caller` is written alone (at_caller(3))",
+        "app.hxl: a trap handler is a `fn(info: &TrapInfo): never`, and this is a `fn(): void` (d)",
+    ]);
+}
+
 // rule: 4.6.1, 4.6.4, 4.6.5, 4.6.7, 4.6.14, 4.6.15, 4.6.18, 4.6.20, 4.6.21, 4.6.22, 4.6.25, 4.6.26
 #[test]
 fn attributes() {

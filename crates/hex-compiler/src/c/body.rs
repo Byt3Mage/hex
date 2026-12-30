@@ -53,6 +53,8 @@ pub struct Here {
     /// By the slot of the type.
     pub infos: Vec<Rc<Info>>,
     file: Option<FileId>,
+    /// Whether it is given the place of its call (`Writer::takes_place`).
+    takes_place: bool,
 }
 
 impl Here {
@@ -85,17 +87,21 @@ impl Writer<'_> {
         for &ty in &instance.tables.tys {
             infos.push(self.info(ty)?);
         }
-        let here = Here { instance, infos, file };
+        let takes_place = self.takes_place(code);
+        let here = Here { instance, infos, file, takes_place };
         let body = here.instance.body();
         let mut head = match here.local(0).size {
             0 => "void".to_string(),
             _ => self.ty(here.local(0).ty)?.to_string(),
         };
-        let mut params = Vec::with_capacity(body.params);
+        let mut params = Vec::with_capacity(body.params + 1);
         for param in 1..=body.params {
             if here.local(param).size > 0 {
                 params.push(format!("{} l{param}", self.ty(here.local(param).ty)?));
             }
+        }
+        if takes_place {
+            params.push("const Place *at".to_string());
         }
         let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
         let _ = write!(head, " {name}({params})");
@@ -131,6 +137,47 @@ impl Writer<'_> {
         out.push_str("}\n");
         self.out.bodies.push_str(&out);
         Ok(())
+    }
+
+    /// Whether the function of C for `code` has one more parameter: where it is called, or 0
+    /// when that is not known. What it traps for is then shown there (spec 4.6.29).
+    fn takes_place(&mut self, code: Code) -> bool {
+        matches!(code, Code::Fn(of) if self.db.has_attr(of.def, "at_caller"))
+    }
+
+    /// The function of C for `code` as a value, which has only the parameters that its type
+    /// says.
+    pub fn value_of_code(&mut self, code: Code) -> Result<Rc<str>, Failed> {
+        let name = self.code(code);
+        if !self.takes_place(code) {
+            return Ok(name);
+        }
+        if let Some(known) = self.placeless.get(&code) {
+            return Ok(known.clone());
+        }
+        let Some(instance) = self.db.instance(code) else {
+            return Err(self.failed("a function with an error".to_string()));
+        };
+        let locals = &instance.body().locals;
+        let mut tys = Vec::with_capacity(instance.body().params + 1);
+        for local in &locals[..=instance.body().params] {
+            tys.push(self.info(instance.tables[local.ty])?);
+        }
+        let ret = self.result(tys[0].ty)?;
+        let (mut params, mut given) = (Vec::new(), Vec::new());
+        for (index, info) in tys.iter().enumerate().skip(1).filter(|(_, info)| info.size > 0) {
+            params.push(format!("{} l{index}", self.ty(info.ty)?));
+            given.push(format!("l{index}"));
+        }
+        given.push("0".to_string());
+        let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
+        let head = format!("static {ret} {name}_value({params})");
+        let back = if tys[0].size > 0 { "return " } else { "" };
+        let _ = writeln!(self.out.declared, "{head};");
+        let _ = writeln!(self.out.bodies, "\n{head} {{ {back}{name}({}); }}", given.join(", "));
+        let value: Rc<str> = format!("{name}_value").into();
+        self.placeless.insert(code, value.clone());
+        Ok(value)
     }
 
     /// What is before and after the declaration of the function `def`.
@@ -216,8 +263,18 @@ impl Writer<'_> {
         }
     }
 
-    /// Where `span` is, for a check that may fail there: the address of a `Place`.
-    pub fn place_of(&mut self, here: &Here, span: Span) -> Rc<str> {
+    /// Where a check at `span` that fails is shown: where the function was called, when it is
+    /// given that, and otherwise at `span`.
+    pub fn shown_place(&mut self, here: &Here, span: Span) -> String {
+        let own = self.place_of(here, span);
+        match here.takes_place {
+            true => format!("(at ? at : {own})"),
+            false => own.to_string(),
+        }
+    }
+
+    /// Where `span` is: the address of a `Place`.
+    fn place_of(&mut self, here: &Here, span: Span) -> Rc<str> {
         let key = here.file.map(|file| (file, span.start));
         if let Some(known) = self.places.get(&key) {
             return known.clone();
@@ -316,7 +373,7 @@ impl Writer<'_> {
         let own = here.instance.body()[place];
         let Some(parent) = own.parent else { return Ok(()) };
         let len = self.len(here, parent)?;
-        let at = self.place_of(here, span);
+        let at = self.shown_place(here, span);
         let test = match own.step {
             Step::Index(index) => format!("l{} >= {len}", index.index()),
             Step::FromStart(index) => format!("{index}ull >= {len}"),
@@ -661,7 +718,7 @@ impl Writer<'_> {
                 self.computed(Code::Computed { of, index }, by_ref, info)?
             }
             ConstKind::Fn(of) => match instance::resolve(self.db, of) {
-                Target::Code(code) => format!("(P){}", self.code(code)),
+                Target::Code(code) => format!("(P){}", self.value_of_code(code)?),
                 Target::Foreign(def) => format!("(P){}", self.foreign(def)?),
                 _ => return Err(self.failed(format!("`{}` as a value", self.db.path(of.def)))),
             },
@@ -907,7 +964,18 @@ impl Writer<'_> {
             values.join(", ")
         };
         let made = match target {
-            Target::Code(code) => format!("{}({})", self.code(code), list(&given)),
+            Target::Code(code) => {
+                let mut all = list(&given);
+                if self.takes_place(code) {
+                    // A call that the compiler wrote is nowhere in the source.
+                    let at = match here.file {
+                        Some(_) => self.shown_place(here, span),
+                        None => "0".to_string(),
+                    };
+                    all = if all.is_empty() { at } else { format!("{all}, {at}") };
+                }
+                format!("{}({all})", self.code(code))
+            }
             Target::Foreign(def) => format!("{}({})", self.foreign(def)?, list(&given)),
             Target::Intrinsic(intrinsic, of) => {
                 return self.intrinsic(here, out, intrinsic, of, &given, to, span);

@@ -47,20 +47,20 @@ pub struct TrapInfo('i) {
 pub fn panic(text: Text): Tokens {
     has_values := text.raw.as_bytes().iter().any(|b| (**b == b'{') or (**b == b'}'));
     if not has_values { return quote { panic_with($text) }; }
-    quote { panic_args($(fmt(text)), |message| panic_with(message)) }
+    quote { panic_args($(fmt(text))) }
 }
 
-/// Calls `stop` with the text of `args`. It is a closure of the macro's so that the trap is
-/// where the macro is called, and this function is never inlined, so its room is no part of
-/// the caller's.
+/// `panic_with` the text of `args`. It is never inlined, so its room is no part of the
+/// caller's.
+#[at_caller]
 #[cold]
 #[inline(never)]
-fn panic_args<T: type(Format)>(args: T, stop: fn(message: &str): never): never {
+fn panic_args<T: type(Format)>(args: T): never {
     mut start := Start { room: [0 ** 512], len: 0 };
     // An error is a text that is cut.
     _ := write(&mut start, args);
     // SAFETY: each `write_str` puts whole characters into it.
-    stop(unsafe { str::from_utf8_unchecked(&start.room[..start.len]) })
+    panic_with(unsafe { str::from_utf8_unchecked(&start.room[..start.len]) })
 }
 
 /// The start of a text, as much of it as there is room for

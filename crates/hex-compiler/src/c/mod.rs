@@ -107,6 +107,8 @@ struct Writer<'a> {
     data: HashMap<DataId, Rc<str>>,
     statics: HashMap<DefId, Rc<str>>,
     foreign: HashMap<DefId, Rc<str>>,
+    /// The functions as values that differ from the functions themselves (`value_of_code`).
+    placeless: HashMap<Code, Rc<str>>,
     links: BTreeSet<String>,
     vtables: HashMap<Vtable, Rc<str>>,
     methods: HashMap<TraitRefId, Rc<[data::Method]>>,
@@ -141,6 +143,7 @@ pub fn write(db: &mut Db, program: &Program) -> Result<Written, Vec<Fault>> {
         data: HashMap::default(),
         statics: HashMap::default(),
         foreign: HashMap::default(),
+        placeless: HashMap::default(),
         links: BTreeSet::new(),
         vtables: HashMap::default(),
         methods: HashMap::default(),

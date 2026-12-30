@@ -370,6 +370,38 @@ fn what_the_compiler_implements() {
     );
 }
 
+// rule: 4.6.29, 12.5.2
+#[test]
+fn traps_are_shown_at_the_caller() {
+    fails(
+        "#[at_caller] fn get(i: usize): i32 { [1][i] }
+         #[at_caller] fn next(i: usize): i32 { get(i + 1) }
+         #[at_caller] fn stop(x: i32): i32 { @panic(\"no {x}\") }
+         fn call(f: fn(usize): i32): i32 { f(1) }
+         fn within(): i32 { get(4) }",
+        &[
+            (
+                "const A: i32 = get(2);",
+                "the index is 2, and there are 1 elements (get(2))",
+            ),
+            (
+                "const A: i32 = next(2);",
+                "the index is 3, and there are 1 elements (next(2))",
+            ),
+            ("const A: i32 = stop(2);", "panic: no 2 (stop(2))"),
+            (
+                "const A: i32 = within();",
+                "the index is 4, and there are 1 elements, while computing `app::A` (get(4))",
+            ),
+            // As a value, it has no caller.
+            (
+                "const A: i32 = call(get);",
+                "the index is 1, and there are 1 elements, while computing `app::A` ([1][i])",
+            ),
+        ],
+    );
+}
+
 // rule: 12.1.2, 12.1.3, 12.1.4, 12.1.5, 12.1.7, 12.1.8, 13.1.1, 7.7.40
 #[test]
 fn traps() {
@@ -421,7 +453,7 @@ fn traps() {
             ),
             (
                 "const A: i32 = { x := 3; @panic(\"no {x}\") };",
-                "panic: no 3, while computing `app::A` (@panic(\"no {x}\"))",
+                "panic: no 3 (@panic(\"no {x}\"))",
             ),
             // What fails in `core` is told where the program calls it.
             (

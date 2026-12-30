@@ -279,6 +279,69 @@ fn traps_say_where() {
     traps("pub fn main() { e := 'é'; @panic(\"{e:a>512}\"); }", &cut);
 }
 
+// rule: 4.6.28, 4.6.29
+#[test]
+fn traps_are_shown_at_the_caller() {
+    let get = "#[at_caller] fn get(xs: &[i32], i: usize): i32 {\n    xs[i]\n}\n";
+    let at = |text: &str, place: &str| traps(&format!("{get}{text}"), &format!("app.hxl:{place}"));
+    at(
+        "pub fn main() { _ := get(&[1], 0); _ := get(&[1], 1); }",
+        "4:41: index out of range",
+    );
+    // Through one that has a caller's place itself, and one that has not
+    at(
+        "#[at_caller] fn next(i: usize): i32 { get(&[1], i + 1) }\npub fn main() { _ := next(2); }",
+        "5:22: index out of range",
+    );
+    at(
+        "fn next(i: usize): i32 { get(&[1], i + 1) }\npub fn main() { _ := next(2); }",
+        "4:26: index out of range",
+    );
+    // Any check in it, and no more than its own
+    at(
+        "#[at_caller] fn sum(a: i32, b: i32): i32 { a + b }\npub fn main() { _ := sum(i32::MAX, 1); }",
+        "5:22: integer overflow",
+    );
+    at(
+        "#[at_caller] fn stop() { f := || { @panic(\"in it\"); }; f(); }\npub fn main() { stop(); }",
+        "4:36: in it",
+    );
+    at(
+        "#[at_caller] fn stop() { @panic(\"no {1 + 1}\"); }\npub fn main() { stop(); }",
+        "5:17: no 2",
+    );
+    // An operator, a method for a parameter, and one of a macro
+    at(
+        "struct N { x: i32 }
+         impl Add(N) for N { const Output: type = N; #[at_caller] fn add(a: N, b: N): N { @panic(\"full\") } }
+         pub fn main() { _ := N { x: 1 } + N { x: 2 }; }",
+        "6:31: full",
+    );
+    let method = "struct P { x: [i32; 2] } trait At { fn at(s: &Self, i: usize): i32; }
+         impl At for P { #[at_caller] fn at(s: &Self, i: usize): i32 {\n s.x[i] } }\n";
+    at(
+        &format!(
+            "{method}fn f<T: type(At)>(x: &T): i32 {{ x.at(5) }}\npub fn main() {{ _ := f(&P {{ x: [1, 2] }}); }}"
+        ),
+        "7:33: index out of range",
+    );
+    // As a value, it has no caller.
+    at(
+        "pub fn main() { f: fn(&[i32], usize): i32 = get; _ := f(&[1], 1); }",
+        "2:5: index out of range",
+    );
+    at(
+        "fn f<F: type(Call(struct { usize }, Output = i32))>(f: F): i32 { f(7) }
+         #[at_caller] fn one(i: usize): i32 {\n get(&[1], i) }
+         pub fn main() { _ := f(one); }",
+        "6:2: index out of range",
+    );
+    at(
+        &format!("{method}pub fn main() {{ x: &any(At) = &P {{ x: [1, 2] }}; _ := x.at(5); }}"),
+        "6:2: index out of range",
+    );
+}
+
 // rule: 12.1.2, 12.1.3, 12.1.4, 12.1.5, 12.1.6, 12.1.8
 #[test]
 fn each_trap_has_its_code() {

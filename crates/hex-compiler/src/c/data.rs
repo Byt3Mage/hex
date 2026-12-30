@@ -149,7 +149,7 @@ impl Writer<'_> {
             To::Static(def) => format!("&{}", self.static_data(def)?),
             To::Fn(code) => {
                 let code = self.db.code(code);
-                self.code(code).to_string()
+                self.value_of_code(code)?.to_string()
             }
             To::Foreign(def) => self.foreign(def)?.to_string(),
             To::Vtable(id) => {
@@ -316,7 +316,7 @@ impl Writer<'_> {
             return Ok("0".to_string());
         }
         match instance::resolve(self.db, of) {
-            Target::Code(code) => Ok(format!("(P){}", self.code(code))),
+            Target::Code(code) => Ok(format!("(P){}", self.value_of_code(code)?)),
             _ => Err(self.failed(format!("`{}` in a vtable", self.db.path(method.def)))),
         }
     }

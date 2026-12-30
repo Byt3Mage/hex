@@ -176,13 +176,34 @@ impl<'a> Machine<'a> {
 
     /// Where in the program the innermost call is, and whether that is in the
     /// code that was to be run. What is in `core` counts as its caller's (spec
-    /// 12.5.2).
-    pub fn at(&self) -> Option<(FileId, Span, bool)> {
-        self.frames.iter().enumerate().rev().find_map(|(index, frame)| {
-            let def = self.db.def(self.db.def_of(frame.code.code)?);
-            let counts = (index == 0) || (def.package != Db::CORE);
-            counts.then(|| (def.file, frame.code.span_before(frame.next), index == 0))
-        })
+    /// 12.5.2), and so does a function that says so (spec 4.6.29).
+    pub fn at(&mut self) -> Option<(FileId, Span, bool)> {
+        for index in (0..self.frames.len()).rev() {
+            let frame = &self.frames[index];
+            let (code, span) = (frame.code.code, frame.code.span_before(frame.next));
+            let Some(own) = self.db.def_of(code) else { continue };
+            let def = *self.db.def(own);
+            if index > 0 {
+                let is_callers =
+                    matches!(code, Code::Fn(_)) && self.has_caller(index) && self.db.has_attr(own, "at_caller");
+                if is_callers || (def.package == Db::CORE) {
+                    continue;
+                }
+            }
+            return Some((def.file, span, index == 0));
+        }
+        None
+    }
+
+    /// Whether the call that the frame `index` runs is written in the source, and names what
+    /// it calls.
+    fn has_caller(&self, index: usize) -> bool {
+        let caller = &self.frames[index - 1];
+        let is_by_value = matches!(
+            caller.code.ops[caller.next - 1],
+            Op::CallPointer { .. } | Op::CallMethod { .. }
+        );
+        !is_by_value && self.db.def_of(caller.code.code).is_some()
     }
 
     /// The function that runs, as the place where a `comptime` expression is.

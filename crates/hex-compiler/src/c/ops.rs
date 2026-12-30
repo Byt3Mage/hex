@@ -208,7 +208,7 @@ impl Writer<'_> {
     }
 
     fn trap_if(&mut self, here: &Here, out: &mut String, test: &str, trap: Trap, span: Span) {
-        let at = self.place_of(here, span);
+        let at = self.shown_place(here, span);
         let _ = writeln!(out, "    if (UNLIKELY({test})) trap({}, {at});", trap.code());
     }
 
@@ -472,7 +472,7 @@ impl Writer<'_> {
             },
 
             Intrinsic::Panic => {
-                let at = self.place_of(here, span);
+                let at = self.shown_place(here, span);
                 return self.act(out, &format!("trap_with({}, {a}, {at});", Trap::Panic.code()));
             }
             Intrinsic::OutOfBounds => return self.trap_now(here, out, Trap::Bounds, span),
@@ -664,7 +664,7 @@ impl Writer<'_> {
     }
 
     fn trap_now(&mut self, here: &Here, out: &mut String, trap: Trap, span: Span) -> Result<(), Failed> {
-        let at = self.place_of(here, span);
+        let at = self.shown_place(here, span);
         self.act(out, &format!("trap({}, {at});", trap.code()))
     }
 

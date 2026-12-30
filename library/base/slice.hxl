@@ -60,6 +60,7 @@ pub trait Slice {
     /// # Traps
     ///
     /// With code 3, when either is not less than the length.
+    #[at_caller]
     fn swap<I: type(Int), J: type(Int)>(s: &mut Self, i: I, j: J) {
         s := s.elements_mut();
         i := slice::position(i);
