@@ -16,16 +16,13 @@ use super::{
     traits::{self, Env},
     ty::{Arg, TyId, TyKind, ValueId},
     value::{Call, Op, Value},
-    values::{POINTER_BYTES, TAG_BITS},
+    values::TAG_BITS,
 };
 use crate::{
     bodies::tree::FnRef,
     db::Db,
     resolve::{DefId, DefKind},
 };
-
-/// The most bytes a type may take (spec 12.8.9).
-pub const MOST_BYTES: u64 = i64::MAX as u64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -70,7 +67,7 @@ pub enum NoLayout {
     Unsized(TyId),
     /// It depends on this type, which is not known yet.
     Open(TyId),
-    /// This type takes more than `MOST_BYTES`.
+    /// This type takes more than `Target::most_bytes`.
     TooLarge(TyId),
     /// This type is declared with an alignment that is not a power of two.
     NotAPower { ty: TyId, align: u64 },
@@ -168,7 +165,7 @@ pub(crate) fn layout(db: &mut Db, ty: TyId) -> Result<Rc<Layout>, NoLayout> {
     let found = stack::deep(|| find(db, ty));
     db.layouts.running.pop();
     let found = match found {
-        Ok(layout) if layout.size > MOST_BYTES => Err(NoLayout::TooLarge(ty)),
+        Ok(layout) if layout.size > db.target().most_bytes() => Err(NoLayout::TooLarge(ty)),
         found => found.map(Rc::new),
     };
     // An answer found while a type around it was being laid out may only stand
@@ -220,7 +217,7 @@ pub fn extent(db: &mut Db, env: Env, ty: TyId) -> Option<Extent> {
         answer.truth() == Some(true)
     });
     Some(match is_sized {
-        true => Extent::Bytes(POINTER_BYTES),
+        true => Extent::Bytes(db.target().word_bytes()),
         false => Extent::PointerTo(to),
     })
 }
@@ -268,9 +265,9 @@ fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
                 Layout::with_unused(bytes, first, count)
             }
         }
-        TyKind::Size { .. } => Layout::scalar(POINTER_BYTES),
+        TyKind::Size { .. } => Layout::scalar(db.target().word_bytes()),
         // No function is at address 0.
-        TyKind::Fn { .. } => Layout::with_unused(POINTER_BYTES, 0, 1),
+        TyKind::Fn { .. } => Layout::with_unused(db.target().word_bytes(), 0, 1),
         TyKind::Float { bits } => Layout::scalar(u64::from(bits) / 8),
         TyKind::Ref { to, .. } | TyKind::Raw { to, .. } | TyKind::Own(to) => pointer(db, to)?,
         TyKind::Array(elem, len) => {
@@ -345,9 +342,10 @@ fn pointer(db: &mut Db, to: TyId) -> Result<Layout, NoLayout> {
         }
         _ => 1,
     };
+    let word = db.target().word_bytes();
     Ok(Layout {
-        size: POINTER_BYTES * words,
-        ..Layout::with_unused(POINTER_BYTES, 0, 1)
+        size: word * words,
+        ..Layout::with_unused(word, 0, 1)
     })
 }
 

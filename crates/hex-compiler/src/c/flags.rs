@@ -40,7 +40,9 @@ pub fn flags(target: Target) -> Vec<String> {
                 flags.push("-mno-outline-atomics".to_string());
             }
         }
-        Arch::Arm | Arch::Riscv32 | Arch::Riscv64 => {}
+        Arch::Arm => flags.extend(arm(target).iter().map(|flag| flag.to_string())),
+        Arch::Riscv32 => flags.extend(riscv32(target).iter().map(|flag| flag.to_string())),
+        Arch::Riscv64 => {}
     }
     match (target.arch, target.os) {
         // An interrupt would write over what a function keeps below the stack pointer.
@@ -50,6 +52,37 @@ pub fn flags(target: Target) -> Vec<String> {
         _ => {}
     }
     flags
+}
+
+/// The least processor of the kind Cortex-M that has the features, whose code all others run
+/// too, and the registers that floats are given in. The frame would have `r7`, which an assembly
+/// block may use.
+fn arm(target: Target) -> &'static [&'static str] {
+    match (target.has_float(8), target.has_float(4)) {
+        (true, _) => &[
+            "-mthumb",
+            "-fomit-frame-pointer",
+            "-mcpu=cortex-m7",
+            "-mfpu=fpv5-d16",
+            "-mfloat-abi=hard",
+        ],
+        (_, true) => &[
+            "-mthumb",
+            "-fomit-frame-pointer",
+            "-mcpu=cortex-m4",
+            "-mfpu=fpv4-sp-d16",
+            "-mfloat-abi=hard",
+        ],
+        _ => &["-mthumb", "-fomit-frame-pointer", "-mcpu=cortex-m3", "-mfloat-abi=soft"],
+    }
+}
+
+fn riscv32(target: Target) -> &'static [&'static str] {
+    match (target.has_float(8), target.has_float(4)) {
+        (true, _) => &["-march=rv32imafdc_zicsr_zifencei", "-mabi=ilp32d"],
+        (_, true) => &["-march=rv32imafc_zicsr_zifencei", "-mabi=ilp32f"],
+        _ => &["-march=rv32imac_zicsr_zifencei", "-mabi=ilp32"],
+    }
 }
 
 /// For a program that uses the libraries `links`, when its files become one.
@@ -65,8 +98,8 @@ pub fn link_flags(target: Target, links: &BTreeSet<String>) -> &'static [&'stati
 pub fn triple(target: Target) -> String {
     let arch = target.arch.name();
     match (target.arch, target.os) {
-        // These processors have a name of their own for their only instruction set.
-        (Arch::Arm, _) => "thumbv7em-none-eabihf".to_string(),
+        // The functions that code for it calls have the names of C's library only so.
+        (Arch::Arm, _) => "thumbv7em-unknown-linux-gnueabihf".to_string(),
         // Its libraries are those of Microsoft on Windows itself, and of mingw elsewhere.
         (_, Os::Windows) if Target::HOST.os == Os::Windows => format!("{arch}-pc-windows-msvc"),
         (_, Os::Windows) => format!("{arch}-w64-windows-gnu"),

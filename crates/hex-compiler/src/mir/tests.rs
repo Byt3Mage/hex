@@ -29,7 +29,7 @@ struct Program {
 fn file(text: &str) -> Program {
     let mut fs = MemoryFileSystem::new();
     fs.insert("app.hxl", text);
-    let mut db = Db::new(Box::new(fs), &[("core.hxl", CORE)]);
+    let mut db = Db::new(Box::new(fs), &[("core.hxl", CORE)], crate::target::Target::HOST);
     let app = db.add_package("app", "app.hxl").expect("a new name");
     let errors = db.declaration_diagnostics(app);
     assert!(errors.is_empty(), "{errors:?}");

@@ -5,15 +5,21 @@ use std::{collections::BTreeSet, process::Command};
 
 use super::{Bank, isa};
 use crate::{
-    bodies::tests::file,
+    bodies::tests::file_for,
     c::{self, Fault, ROUTINE_FLAGS, Written, flags, link_flags, triple},
+    library::tests::add_library,
     target::{Arch, Os, Target},
 };
 
-/// The program `text`, which uses no library, as C for `arch`.
+/// The program `text`, which uses no library, as C for any processor of `arch`.
 fn written(arch: Arch, text: &str) -> Result<Written, Vec<Fault>> {
-    let mut p = file(text);
-    p.db.target = Target::new(arch, Os::Linux);
+    written_for(Target::new(arch, Os::Linux), text)
+}
+
+fn written_for(target: Target, text: &str) -> Result<Written, Vec<Fault>> {
+    let mut p = file_for(target, text);
+    let base = add_library(&mut p.db, "base");
+    p.db.add_dependency(p.app, base).expect("no cycle");
     let found = p.db.diagnostics(p.app);
     let found: Vec<String> = found.iter().map(|error| error.kind.to_string()).collect();
     assert!(found.is_empty(), "{found:?}");
@@ -174,12 +180,12 @@ fn riscv_is_written() {
 pub(crate) fn runs(own: Target, name: &str, source: &str, routines: &str) {
     let arch = own.arch;
     let target = triple(own);
-    let (more, emulator): (&[&str], &str) = match arch {
-        Arch::X86_64 => (&[], ""),
-        Arch::Aarch64 => (&[], "qemu-aarch64"),
-        Arch::Arm => (&["-mcpu=cortex-m7", "-fomit-frame-pointer"], "qemu-arm"),
-        Arch::Riscv32 => (&["-march=rv32gc", "-mabi=ilp32d"], "qemu-riscv32"),
-        Arch::Riscv64 => (&[], "qemu-riscv64"),
+    let emulator: &[&str] = match arch {
+        Arch::X86_64 => &[],
+        Arch::Aarch64 => &["qemu-aarch64"],
+        Arch::Arm => &["qemu-arm", "-cpu", "cortex-m7"],
+        Arch::Riscv32 => &["qemu-riscv32"],
+        Arch::Riscv64 => &["qemu-riscv64"],
     };
     let base = std::env::temp_dir().join(format!("hex_asm_{}_{name}_{}", std::process::id(), arch.name()));
     let file = base.with_extension("c");
@@ -190,7 +196,6 @@ pub(crate) fn runs(own: Target, name: &str, source: &str, routines: &str) {
     command
         .arg(format!("--target={target}"))
         .args(flags(own))
-        .args(more)
         .args(ROUTINE_FLAGS);
     let built = command.arg("-o").args([&object, &apart]).output();
     let has_routines = built.is_ok_and(|built| {
@@ -205,7 +210,7 @@ pub(crate) fn runs(own: Target, name: &str, source: &str, routines: &str) {
     for level in ["-O0", "-O2"] {
         let clang = |last: &[&str]| {
             let mut command = Command::new("clang");
-            command.arg(format!("--target={target}")).args(flags(own)).args(more);
+            command.arg(format!("--target={target}")).args(flags(own));
             command.args(link_flags(own, &BTreeSet::new()));
             command.args([level, "-fuse-ld=lld", "-o"]);
             command.args([&base, &file]).args(last).output().ok()
@@ -221,14 +226,16 @@ pub(crate) fn runs(own: Target, name: &str, source: &str, routines: &str) {
         if !has_routines {
             continue;
         }
-        let linked = clang(&[&object]);
-        if linked.is_none_or(|linked| !linked.status.success()) {
+        let Some(linked) = clang(&[&object]) else { continue };
+        let said = String::from_utf8_lossy(&linked.stderr);
+        if said.contains("invalid linker name") {
             continue;
         }
+        assert!(linked.status.success(), "{} {level}: {said}", arch.name());
         let ran = match emulator {
-            "" if cfg!(all(target_arch = "x86_64", target_os = "linux")) => Command::new(&base).status(),
-            "" => continue,
-            _ => Command::new(emulator).arg(&base).status(),
+            [] if cfg!(all(target_arch = "x86_64", target_os = "linux")) => Command::new(&base).status(),
+            [] => continue,
+            [emulator, more @ ..] => Command::new(emulator).args(more).arg(&base).status(),
         };
         if let Ok(status) = ran {
             assert_eq!(status.code(), Some(0), "{} {level}", arch.name());
@@ -237,13 +244,6 @@ pub(crate) fn runs(own: Target, name: &str, source: &str, routines: &str) {
     for file in [&file, &base, &apart, &object] {
         let _ = std::fs::remove_file(file);
     }
-}
-
-/// What the C back end gives for a target with pointers of 4 bytes, which it does not know
-/// yet. It is right for a program with nothing that depends on their size.
-fn for_small_pointers(source: &str) -> String {
-    let source = source.replace("__int128", "long long");
-    source.replace("static_assert(sizeof(P) == 8", "static_assert(sizeof(P) == 4")
 }
 
 /// A program for each instruction set. Each `main_part` gives 0 when all is right, and what
@@ -317,6 +317,35 @@ const PROGRAMS: &[(Arch, &str)] = &[
     ),
 ];
 
+/// Runs the program `text` for `arch` on each kind of processor, or only on those with an `f64`.
+/// One for `riscv64` is one for `riscv32` too.
+fn runs_everywhere(arch: Arch, name: &str, needs_f64: bool, text: &str) {
+    let processors: &[&str] = match arch {
+        Arch::X86_64 => &["x86-64"],
+        Arch::Aarch64 => &["armv8-a"],
+        Arch::Riscv64 => &["rv64gc"],
+        Arch::Arm => &["cortex-m3", "cortex-m4", "cortex-m7"],
+        Arch::Riscv32 => &["rv32imac", "rv32imafc", "rv32gc"],
+    };
+    for processor in processors {
+        let target = Target::new(arch, Os::Linux);
+        let target = target.for_processor(processor).expect("there is one");
+        if needs_f64 && !target.has_float(8) {
+            continue;
+        }
+        let Written { text, routines, .. } = written_for(target, text).unwrap_or_else(|faults| panic!("{faults:#?}"));
+        runs(target, &format!("{name}_{processor}"), &text, &routines);
+    }
+    if arch == Arch::Riscv64 {
+        runs_everywhere(
+            Arch::Riscv32,
+            name,
+            needs_f64,
+            &text.replace("asm riscv64", "asm riscv32"),
+        );
+    }
+}
+
 // rule: 14.8.4, 14.8.5, 14.8.6, 14.8.8
 #[test]
 fn blocks_run_for_each_instruction_set() {
@@ -329,29 +358,34 @@ fn blocks_run_for_each_instruction_set() {
             0
         }";
     for &(arch, text) in PROGRAMS {
-        let text = format!("{text}\n{check}");
-        let source = written(arch, &text).expect("it can be written").text;
-        match arch {
-            Arch::Arm => runs(Target::new(arch, Os::Linux), "all", &for_small_pointers(&source), ""),
-            _ => runs(Target::new(arch, Os::Linux), "all", &source, ""),
-        }
-        if arch == Arch::Riscv64 {
-            let text = text.replace("asm riscv64", "asm riscv32");
-            let source = written(Arch::Riscv32, &text).expect("it can be written").text;
-            runs(
-                Target::new(Arch::Riscv32, Os::Linux),
-                "all",
-                &for_small_pointers(&source),
-                "",
-            );
-        }
+        runs_everywhere(arch, "all", true, &format!("{text}\n{check}"));
+    }
+}
+
+/// What the compiler computes is what each processor does, with instructions of its own or with
+/// `Written::routines`.
+// rule: 14.2.1, 14.3.2, 12.4.2
+#[test]
+fn numbers_and_pointers_on_each_processor() {
+    let check = include_str!("../c/cases/numbers.hxl");
+    for &(arch, text) in PROGRAMS {
+        runs_everywhere(arch, "numbers", false, &format!("{text}\n{check}"));
+    }
+}
+
+// rule: 11.5.8, 14.1.13
+#[test]
+fn lists_on_each_processor() {
+    let check = include_str!("../library/cases/own_memory.hxl");
+    for &(arch, text) in PROGRAMS {
+        runs_everywhere(arch, "lists", false, &format!("{text}\n{check}"));
     }
 }
 
 /// A program without any library asks for them, by large copies and by floats.
 // rule: 14.3.2
 #[test]
-fn routines_for_each_64_bit_target() {
+fn routines_for_each_instruction_set() {
     let check = "
         struct Large { a: [u64; 300], b: [u8; 77] }
         impl Copy for Large {}
@@ -373,9 +407,8 @@ fn routines_for_each_64_bit_target() {
             if small(1234.5, -3.7) != SMALL { return 3; }
             0
         }";
-    for &(arch, text) in PROGRAMS.iter().filter(|(arch, _)| *arch != Arch::Arm) {
-        let Written { text, routines, .. } = written(arch, &format!("{text}\n{check}")).expect("it can be written");
-        runs(Target::new(arch, Os::Linux), "routines", &text, &routines);
+    for &(arch, text) in PROGRAMS {
+        runs_everywhere(arch, "routines", true, &format!("{text}\n{check}"));
     }
 }
 
@@ -446,7 +479,7 @@ fn how_a_naked_function_ends() {
             "#[naked] pub extern \"C\" fn f() {{ unsafe {{ asm {} {{ top: {inst}; }} }} }}",
             arch.name()
         );
-        let mut p = file(&text);
+        let mut p = file_for(Target::HOST, &text);
         p.db.diagnostics(p.app).is_empty()
     };
     let cases: [(Arch, &[&str], &[&str]); 4] = [

@@ -16,7 +16,7 @@ use hex_syntax::fx::HashMap;
 
 use super::{
     Run, Stop, Undefined, Why,
-    bytes::{Bytes, Unreadable, WORD},
+    bytes::{Bytes, NUMBER, Unreadable},
     pointer::{Base, DataId, Pointer, To},
 };
 
@@ -152,7 +152,6 @@ pub struct Before {
     taken: usize,
 }
 
-#[derive(Default)]
 pub struct Memory {
     spaces: [Bytes; 3],
     /// All blocks that the stack had at once. Only the first `used` are live. The
@@ -175,6 +174,29 @@ pub struct Memory {
 }
 
 impl Memory {
+    /// Nothing yet, for pointers of `size` bytes
+    pub fn for_pointers(size: usize) -> Memory {
+        Memory {
+            spaces: [(); 3].map(|()| Bytes::for_pointers(size)),
+            stack: Vec::new(),
+            used: 0,
+            stack_end: 0,
+            floor: 0,
+            heap: Vec::new(),
+            heap_end: 0,
+            free: HashMap::default(),
+            data: Vec::new(),
+            limit: 0,
+            taken: 0,
+        }
+    }
+
+    /// The size of a pointer
+    #[inline(always)]
+    pub fn word(&self) -> usize {
+        self.spaces[0].word()
+    }
+
     // ---------------------------------------------------------------------
     // Evaluations
 
@@ -230,7 +252,7 @@ impl Memory {
     pub fn push(&mut self, size: u64, align: u64) -> Run<Pointer> {
         let size = usize::try_from(size).unwrap_or(usize::MAX);
         let start = self.stack_end;
-        self.enter(start, [size.min(isize::MAX as usize).next_multiple_of(WORD), 0], 0..0)?;
+        self.enter(start, [size.min(isize::MAX as usize).next_multiple_of(NUMBER), 0], 0..0)?;
         Ok(self.block(start, size, align))
     }
 
@@ -444,7 +466,7 @@ impl Memory {
 
     /// The pointer that the eight bytes there are.
     pub fn pointer(&self, at: At) -> Run<Pointer> {
-        readable(self.space(at.space).pointer(at.part(0, WORD).at))
+        readable(self.space(at.space).pointer(at.part(0, self.word()).at))
     }
 
     /// The bytes there, none of which is of a pointer.
@@ -461,7 +483,7 @@ impl Memory {
     }
 
     pub fn set_pointer(&mut self, at: AtMut, pointer: Pointer) {
-        let AtMut(at) = at.part(0, WORD);
+        let AtMut(at) = at.part(0, self.word());
         self.space_mut(at.space).set_pointer(at.at, pointer);
     }
 
@@ -488,7 +510,8 @@ impl Memory {
             return;
         }
         // It is taken out, so that the other can be read beside it.
-        let mut target = std::mem::take(self.space_mut(to.space));
+        let nothing = Bytes::for_pointers(self.word());
+        let mut target = std::mem::replace(self.space_mut(to.space), nothing);
         target.copy_from(to.at, self.space(from.space), from.at, from.size);
         *self.space_mut(to.space) = target;
     }
@@ -517,10 +540,11 @@ impl Memory {
     /// Static data that holds a reference to `bytes`, a slice.
     pub fn new_slice(&mut self, bytes: &[u8]) -> DataId {
         let behind = Pointer::to(To::Data(self.new_bytes(bytes)));
-        let (id, at) = self.new_data(2 * WORD, WORD as u64, false);
+        let word = self.word();
+        let (id, at) = self.new_data(2 * word, word as u64, false);
         let data = self.space_mut(Space::Data);
         data.set_pointer(at.at, behind);
-        data.set_number(at.at + WORD, WORD, bytes.len() as u64);
+        data.set_number(at.at + word, word, bytes.len() as u64);
         id
     }
 
@@ -614,9 +638,9 @@ impl<'a> Data<'a> {
         is_in.then(|| self.space.number(self.block.start + at, size).ok())?
     }
 
-    /// The pointer, or the number, in the eight bytes at `at`.
+    /// The pointer, or the number, in the word at `at`.
     pub fn pointer(self, at: usize) -> Option<Pointer> {
-        let is_in = (at + WORD) <= self.block.size;
+        let is_in = (at + self.space.word()) <= self.block.size;
         is_in.then(|| self.space.pointer(self.block.start + at).ok())?
     }
 
@@ -631,7 +655,7 @@ impl<'a> Data<'a> {
 /// How many bytes there is room for in a block of the heap of `size` bytes: a few
 /// more, so that a later one of nearly the same size fits.
 fn room_of(size: usize) -> usize {
-    size.next_multiple_of((size.next_power_of_two() / 8).max(WORD))
+    size.next_multiple_of((size.next_power_of_two() / 8).max(NUMBER))
 }
 
 fn readable<T>(found: Result<T, Unreadable>) -> Run<T> {
@@ -649,7 +673,7 @@ mod tests {
     use super::*;
 
     fn new() -> (Memory, Before) {
-        let mut memory = Memory::default();
+        let mut memory = Memory::for_pointers(8);
         let before = memory.begin(1 << 20);
         (memory, before)
     }

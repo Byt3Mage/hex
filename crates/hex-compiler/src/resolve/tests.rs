@@ -37,7 +37,7 @@ fn program(files: &[(&str, &str)]) -> Program {
     for (path, text) in files {
         fs.insert(*path, *text);
     }
-    let mut db = Db::new(Box::new(fs), CORE);
+    let mut db = Db::new(Box::new(fs), CORE, crate::target::Target::HOST);
     let app = db.add_package("app", "app.hxl").expect("a new name");
     Program { db, app }
 }

@@ -1,31 +1,67 @@
 //! Bytes of memory that know what they hold (spec 10.21.8).
 //!
 //! Beside each byte is a mark: whether it has no value, has one, or is part of
-//! a pointer. A pointer is eight bytes that hold its offset in its block, and the
-//! block is beside them. So a pointer is never a number while compiling, and its
-//! bytes one at a time have no value that can be read.
+//! a pointer. A pointer is a word, four or eight bytes as on the target, that holds
+//! its offset in its block, and the block is beside it. So a pointer is never a number
+//! while compiling, and its bytes one at a time have no value that can be read.
 //!
-//! Nearly all pointers are at a multiple of eight, so `bases` has one place for
-//! each eight bytes. Those that `write_unaligned` puts elsewhere are in `odd`.
+//! Nearly all pointers are at a multiple of their size, so `bases` has one place for
+//! each word. Those that `write_unaligned` puts elsewhere are in `odd`.
 
 use std::{collections::BTreeMap, ops::Range};
 
 use super::pointer::{Base, Pointer};
 
-/// The size of a pointer.
-pub const WORD: usize = 8;
+/// The most bytes that a number has. There are always whole multiples of it, whatever the
+/// size of a word.
+pub const NUMBER: usize = 8;
+
+/// The size of a pointer. It is a power of two, so nothing has to be divided.
+#[derive(Clone, Copy, Debug)]
+struct Word {
+    shift: u32,
+}
+
+impl Word {
+    fn of(bytes: usize) -> Word {
+        Word { shift: bytes.trailing_zeros() }
+    }
+
+    #[inline(always)]
+    fn bytes(self) -> usize {
+        1 << self.shift
+    }
+
+    /// Whether a word starts at `at`.
+    #[inline(always)]
+    fn starts_at(self, at: usize) -> bool {
+        (at & (self.bytes() - 1)) == 0
+    }
+
+    /// Which word the byte `at` is in.
+    #[inline(always)]
+    fn index(self, at: usize) -> usize {
+        at >> self.shift
+    }
+
+    /// Where the word starts that the byte `at` is in.
+    #[inline(always)]
+    fn start(self, at: usize) -> usize {
+        self.index(at) << self.shift
+    }
+}
 
 // The marks.
 const NONE: u8 = 0;
 const VALUE: u8 = 1;
-/// Part of a pointer that is at a multiple of eight.
+/// Part of a pointer that is at a multiple of its size.
 const POINTER: u8 = 2;
 /// Part of a pointer that is in `odd`.
 const ODD: u8 = 3;
 
 /// The bit that both kinds of pointers have, in the marks of eight bytes.
-const ANY_POINTER: u64 = u64::from_le_bytes([POINTER & ODD; WORD]);
-const ALL_VALUES: u64 = u64::from_le_bytes([VALUE; WORD]);
+const ANY_POINTER: u64 = u64::from_le_bytes([POINTER & ODD; NUMBER]);
+const ALL_VALUES: u64 = u64::from_le_bytes([VALUE; NUMBER]);
 
 /// What a read of some bytes finds wrong.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,9 +72,10 @@ pub enum Unreadable {
     Pointer,
 }
 
-/// There are always whole words of them.
-#[derive(Debug, Default)]
+/// There are always whole multiples of `NUMBER` of them.
+#[derive(Debug)]
 pub struct Bytes {
+    word: Word,
     bytes: Vec<u8>,
     marks: Vec<u8>,
     /// The block of the pointer in each word, when the marks there say that it is
@@ -49,6 +86,23 @@ pub struct Bytes {
 }
 
 impl Bytes {
+    /// None yet, for pointers of `size` bytes
+    pub fn for_pointers(size: usize) -> Bytes {
+        Bytes {
+            word: Word::of(size),
+            bytes: Vec::new(),
+            marks: Vec::new(),
+            bases: Vec::new(),
+            odd: BTreeMap::new(),
+        }
+    }
+
+    /// The size of a pointer
+    #[inline(always)]
+    pub fn word(&self) -> usize {
+        self.word.bytes()
+    }
+
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
@@ -56,10 +110,10 @@ impl Bytes {
     /// Makes room for all bytes before `end`. New ones are 0, and have no value.
     pub fn reserve(&mut self, end: usize) {
         if end > self.bytes.len() {
-            let len = end.next_multiple_of(WORD);
+            let len = end.next_multiple_of(NUMBER);
             self.bytes.resize(len, 0);
             self.marks.resize(len, NONE);
-            self.bases.resize(len / WORD, Base::NONE);
+            self.bases.resize(self.word.index(len), Base::NONE);
         }
     }
 
@@ -68,20 +122,20 @@ impl Bytes {
         if !self.odd.is_empty() {
             self.odd.split_off(&end);
         }
-        let len = (end + room).next_multiple_of(WORD);
+        let len = (end + room).next_multiple_of(NUMBER);
         if self.bytes.len() > len {
             self.bytes.truncate(len);
             self.bytes.shrink_to_fit();
             self.marks.truncate(len);
             self.marks.shrink_to_fit();
-            self.bases.truncate(len / WORD);
+            self.bases.truncate(self.word.index(len));
             self.bases.shrink_to_fit();
         }
     }
 
-    /// Takes the values of a whole block away, which starts at the word `at`.
+    /// Takes the values of a whole block away, which starts at `at`, a multiple of `NUMBER`.
     pub fn clear(&mut self, at: usize, size: usize) {
-        let end = (at + size).next_multiple_of(WORD);
+        let end = (at + size).next_multiple_of(NUMBER);
         self.marks[at..end].fill(NONE);
         if !self.odd.is_empty() {
             self.odd.retain(|start, _| !(at..end).contains(start));
@@ -107,7 +161,7 @@ impl Bytes {
     /// Whether a pointer starts at `at`.
     fn starts(&self, at: usize) -> bool {
         match self.marks[at] {
-            POINTER => at.is_multiple_of(WORD),
+            POINTER => self.word.starts_at(at),
             ODD => self.odd.contains_key(&at),
             _ => false,
         }
@@ -115,17 +169,17 @@ impl Bytes {
 
     /// The pointers that start in the range, in order.
     pub fn pointers(&self, range: Range<usize>) -> impl Iterator<Item = usize> + '_ {
-        let words = (range.start / WORD)..range.end.div_ceil(WORD);
-        words
-            .filter(|word| (eight(&self.marks, word * WORD) & ANY_POINTER) != 0)
-            .flat_map(|word| (word * WORD)..((word + 1) * WORD))
+        let parts = (range.start / NUMBER)..range.end.div_ceil(NUMBER);
+        parts
+            .filter(|part| (low(&self.marks, part * NUMBER, NUMBER) & ANY_POINTER) != 0)
+            .flat_map(|part| (part * NUMBER)..((part + 1) * NUMBER))
             .filter(move |&at| range.contains(&at) && self.starts(at))
     }
 
     /// Changes the block of the pointer that starts at `at`.
     pub fn set_base(&mut self, at: usize, base: Base) {
-        match at.is_multiple_of(WORD) {
-            true => self.bases[at / WORD] = base,
+        match self.word.starts_at(at) {
+            true => self.bases[self.word.index(at)] = base,
             false => {
                 self.odd.insert(at, base);
             }
@@ -133,8 +187,8 @@ impl Bytes {
     }
 
     fn base(&self, at: usize) -> Base {
-        match at.is_multiple_of(WORD) {
-            true => self.bases[at / WORD],
+        match self.word.starts_at(at) {
+            true => self.bases[self.word.index(at)],
             false => self.odd.get(&at).copied().unwrap_or(Base::NONE),
         }
     }
@@ -145,8 +199,8 @@ impl Bytes {
     fn is_plain(&self, at: usize, size: usize) -> bool {
         let end = at + size;
         self.odd.is_empty()
-            && (at.is_multiple_of(WORD) || (self.marks[at] != POINTER))
-            && (end.is_multiple_of(WORD) || (self.marks[end - 1] != POINTER))
+            && (self.word.starts_at(at) || (self.marks[at] != POINTER))
+            && (self.word.starts_at(end) || (self.marks[end - 1] != POINTER))
     }
 
     /// Where the pointers start that have a byte in the range, which is not empty.
@@ -155,7 +209,7 @@ impl Bytes {
         let end = at + size;
         let mut found = Vec::new();
         let before = match self.marks[at] {
-            POINTER => Some((at / WORD) * WORD),
+            POINTER => Some(self.word.start(at)),
             ODD => self.odd.range(..=at).next_back().map(|(&start, _)| start),
             _ => None,
         };
@@ -165,7 +219,7 @@ impl Bytes {
             return found;
         }
         found.extend(self.odd.range(at..end).map(|(&start, _)| start));
-        let last = (end / WORD) * WORD;
+        let last = self.word.start(end);
         if (last >= at) && (last < end) && (self.marks[last] == POINTER) {
             found.push(last);
         }
@@ -179,7 +233,7 @@ impl Bytes {
     fn cut(&mut self, at: usize, size: usize) {
         if (size > 0) && !self.is_plain(at, size) {
             for start in self.touched(at, size, false) {
-                self.marks[start..(start + WORD)].fill(NONE);
+                self.marks[start..(start + self.word.bytes())].fill(NONE);
                 self.odd.remove(&start);
             }
         }
@@ -204,7 +258,7 @@ impl Bytes {
     #[inline]
     pub fn number(&self, at: usize, size: usize) -> Result<u64, Unreadable> {
         let marks = low(&self.marks, at, size);
-        if marks != ALL_VALUES.unbounded_shr(((WORD - size) * 8) as u32) {
+        if marks != ALL_VALUES.unbounded_shr(((NUMBER - size) * 8) as u32) {
             self.check(at, size)?;
         }
         Ok(low(&self.bytes, at, size))
@@ -212,10 +266,10 @@ impl Bytes {
 
     pub fn pointer(&self, at: usize) -> Result<Pointer, Unreadable> {
         if self.starts(at) {
-            let offset = eight(&self.bytes, at);
+            let offset = low(&self.bytes, at, self.word());
             return Ok(Pointer { base: self.base(at), at: offset });
         }
-        self.number(at, WORD).map(Pointer::number)
+        self.number(at, self.word()).map(Pointer::number)
     }
 
     // ---------------------------------------------------------------------
@@ -237,7 +291,7 @@ impl Bytes {
     }
 
     pub fn set_pointer(&mut self, at: usize, pointer: Pointer) {
-        self.set_number(at, WORD, pointer.at);
+        self.set_number(at, self.word(), pointer.at);
         if !pointer.base.is_none() {
             self.link(at, pointer.base);
         }
@@ -255,10 +309,10 @@ impl Bytes {
         self.marks[at..(at + size)].fill(VALUE);
     }
 
-    /// Makes the eight bytes at `at` a pointer into `base`.
+    /// Makes the word at `at` a pointer into `base`.
     fn link(&mut self, at: usize, base: Base) {
-        let mark = if at.is_multiple_of(WORD) { POINTER } else { ODD };
-        self.marks[at..(at + WORD)].fill(mark);
+        let mark = if self.word.starts_at(at) { POINTER } else { ODD };
+        self.marks[at..(at + self.word.bytes())].fill(mark);
         self.set_base(at, base);
     }
 
@@ -283,7 +337,8 @@ impl Bytes {
         let end = from + size;
         // Whole pointers of `bases` are copied with their word when they are at the
         // same place in it. All others are put in one by one.
-        let same = (to % WORD) == (from % WORD);
+        let word = self.word;
+        let same = word.starts_at(to ^ from);
         let source = other.unwrap_or(self);
         let mut apart = Vec::new();
         if !same || !source.is_plain(from, size) {
@@ -294,9 +349,9 @@ impl Bytes {
             true => Vec::new(),
             false => self.touched(to, size, false),
         };
-        let (first, last) = (from.div_ceil(WORD), end / WORD);
+        let (first, last) = (word.index(from + word.bytes() - 1), word.index(end));
         let words = if same && (first < last) { first..last } else { 0..0 };
-        let to_word = to.div_ceil(WORD);
+        let to_word = word.index(to + word.bytes() - 1);
         match other {
             Some(other) => {
                 self.bytes[to..(to + size)].copy_from_slice(&other.bytes[from..end]);
@@ -319,27 +374,19 @@ impl Bytes {
             if start < to {
                 self.marks[start..to].fill(NONE);
             }
-            if (start + WORD) > (to + size) {
-                self.marks[(to + size)..(start + WORD)].fill(NONE);
+            if (start + word.bytes()) > (to + size) {
+                self.marks[(to + size)..(start + word.bytes())].fill(NONE);
             }
         }
         for (start, base) in apart {
-            if (start >= from) && ((start + WORD) <= end) {
+            if (start >= from) && ((start + word.bytes()) <= end) {
                 self.link((start - from) + to, base);
                 continue;
             }
-            let (first, last) = (start.max(from), (start + WORD).min(end));
+            let (first, last) = (start.max(from), (start + word.bytes()).min(end));
             self.marks[((first - from) + to)..((last - from) + to)].fill(NONE);
         }
     }
-}
-
-/// The eight bytes at `at` as a number.
-#[inline(always)]
-fn eight(bytes: &[u8], at: usize) -> u64 {
-    let mut word = [0; WORD];
-    word.copy_from_slice(&bytes[at..(at + WORD)]);
-    u64::from_le_bytes(word)
 }
 
 /// The `size` bytes at `at` as a number. Each size that a number usually has is
@@ -353,7 +400,7 @@ fn low(bytes: &[u8], at: usize, size: usize) -> u64 {
         [a, b, c, d] => u32::from_le_bytes([a, b, c, d]).into(),
         [a, b, c, d, e, f, g, h] => u64::from_le_bytes([a, b, c, d, e, f, g, h]),
         _ => {
-            let mut word = [0; WORD];
+            let mut word = [0; NUMBER];
             word[..size].copy_from_slice(bytes);
             u64::from_le_bytes(word)
         }
@@ -391,6 +438,7 @@ mod tests {
 
     /// The same as `Bytes`, with nothing done to make it fast.
     struct Model {
+        word: usize,
         cells: Vec<Cell>,
         pointers: Vec<Pointer>,
     }
@@ -398,7 +446,8 @@ mod tests {
     impl Model {
         fn whole(&self, at: usize) -> Option<Pointer> {
             let Cell::Part { id, at: 0 } = *self.cells.get(at)? else { return None };
-            let is_whole = (0..WORD).all(|index| self.cells.get(at + index) == Some(&Cell::Part { id, at: index }));
+            let is_whole =
+                (0..self.word).all(|index| self.cells.get(at + index) == Some(&Cell::Part { id, at: index }));
             is_whole.then(|| self.pointers[id])
         }
 
@@ -425,7 +474,7 @@ mod tests {
         fn set_pointer(&mut self, at: usize, pointer: Pointer) {
             let id = self.pointers.len();
             self.pointers.push(pointer);
-            let cells: Vec<Cell> = (0..WORD).map(|at| Cell::Part { id, at }).collect();
+            let cells: Vec<Cell> = (0..self.word).map(|at| Cell::Part { id, at }).collect();
             self.write(at, &cells);
         }
 
@@ -434,18 +483,18 @@ mod tests {
             let mut cells = self.cells[from..(from + size)].to_vec();
             for index in 0..size {
                 if let Some(pointer) = self.whole(from + index)
-                    && ((index + WORD) <= size)
+                    && ((index + self.word) <= size)
                 {
                     let id = self.pointers.len();
                     self.pointers.push(pointer);
-                    for (at, cell) in cells[index..(index + WORD)].iter_mut().enumerate() {
+                    for (at, cell) in cells[index..(index + self.word)].iter_mut().enumerate() {
                         *cell = Cell::Part { id, at };
                     }
                 }
             }
             for (index, cell) in cells.iter_mut().enumerate() {
                 if let Cell::Part { at, .. } = *cell
-                    && ((index < at) || ((index - at + WORD) > size))
+                    && ((index < at) || ((index - at + self.word) > size))
                 {
                     *cell = Cell::Nothing;
                 }
@@ -467,7 +516,7 @@ mod tests {
         fn pointer(&self, at: usize) -> Result<Pointer, Unreadable> {
             match self.whole(at) {
                 Some(pointer) => Ok(pointer),
-                None => self.number(at, WORD).map(Pointer::number),
+                None => self.number(at, self.word).map(Pointer::number),
             }
         }
     }
@@ -491,7 +540,7 @@ mod tests {
                 assert_eq!(bytes.number(at, size), model.number(at, size));
             }
         }
-        for at in 0..=(len - WORD) {
+        for at in 0..=(len - model.word) {
             assert_eq!(bytes.pointer(at), model.pointer(at));
         }
         let starts: Vec<usize> = (0..len).filter(|&at| model.whole(at).is_some()).collect();
@@ -500,17 +549,23 @@ mod tests {
 
     #[test]
     fn it_does_what_the_model_does() {
+        does_what_the_model_does(4);
+        does_what_the_model_does(8);
+    }
+
+    fn does_what_the_model_does(word: usize) {
         const LEN: usize = 48;
         for seed in 1..=300_u64 {
             let mut random = Random(0x9e37_79b9_7f4a_7c15 ^ seed);
-            let mut bytes = Bytes::default();
+            let mut bytes = Bytes::for_pointers(word);
             bytes.reserve(LEN);
             let mut model = Model {
+                word,
                 cells: vec![Cell::Nothing; LEN],
                 pointers: Vec::new(),
             };
             // Half of them have no pointer at an odd place, as nearly all programs.
-            let step = if (seed % 2) == 0 { WORD } else { 1 };
+            let step = if (seed % 2) == 0 { word } else { 1 };
             for _ in 0..40 {
                 let size = [1, 2, 4, 8, 3, 8, 24, 13][random.below(8)];
                 let at = random.below(LEN - size + 1);
@@ -518,12 +573,12 @@ mod tests {
                     0 | 1 => {
                         let to = To::Heap(random.below(4) as u32);
                         let pointer = Pointer::to(to).plus(random.below(100) as u64);
-                        let at = (random.below(LEN - WORD + 1) / step) * step;
+                        let at = (random.below(LEN - word + 1) / step) * step;
                         bytes.set_pointer(at, pointer);
                         model.set_pointer(at, pointer);
                     }
                     2 => {
-                        let (number, size) = (random.below(usize::MAX) as u64, size.min(WORD));
+                        let (number, size) = (random.below(usize::MAX) as u64, size.min(NUMBER));
                         bytes.set_number(at, size, number);
                         model.set_number(at, size, number);
                     }
@@ -533,12 +588,12 @@ mod tests {
                     }
                     _ => {
                         let mut from = random.below(LEN - size + 1);
-                        if step == WORD {
-                            from = ((from / WORD) * WORD) + (at % WORD);
+                        if step == word {
+                            from = ((from / word) * word) + (at % word);
                             from = if (from + size) > LEN { at } else { from };
                         }
                         if random.below(2) == 0 {
-                            let mut other = Bytes::default();
+                            let mut other = Bytes::for_pointers(word);
                             other.reserve(LEN);
                             other.copy_from(0, &bytes, 0, LEN);
                             bytes.copy_from(at, &other, from, size);

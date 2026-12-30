@@ -96,9 +96,9 @@ pub struct Db {
     pub interner: Interner,
     /// Where files are read from, after `given`.
     fs: Box<dyn FileSystem>,
-    /// What the program is for. It is set before anything is computed.
-    pub target: Target,
-    /// What the build sets of it, too before anything is computed (`config`).
+    /// What the program is for. Sizes and values depend on it, so it never changes.
+    target: Target,
+    /// What the build sets of it, before anything is computed (`config`).
     pub settings: Settings,
     /// The files of packages given as text, `core` among them. A package's
     /// files are under the directory `<name>`.
@@ -288,14 +288,14 @@ impl Db {
     /// The names of the prelude, empty until `core` is collected.
     pub(crate) const PRELUDE: ScopeId = ScopeId::new(0);
 
-    /// A database holding only `core`, whose files are given as path and
-    /// text, `core.hxl` among them.
-    pub fn new(fs: Box<dyn FileSystem>, core: &[(&str, &str)]) -> Db {
+    /// A database for programs for `target`, holding only `core`, whose files are given as path
+    /// and text, `core.hxl` among them.
+    pub fn new(fs: Box<dyn FileSystem>, core: &[(&str, &str)], target: Target) -> Db {
         let mut db = Db {
             sources: SourceMap::default(),
             interner: Interner::new(),
             fs,
-            target: Target::HOST,
+            target,
             settings: Settings::new(),
             given: MemoryFileSystem::new(),
             packages: Vec::new(),
@@ -334,7 +334,7 @@ impl Db {
             solver: Solver::default(),
             layouts: Layouts::default(),
             instances: Instances::default(),
-            eval: Eval::default(),
+            eval: Eval::for_target(target),
             made: AllMade::default(),
             calls: Calls::default(),
             reached: Reached::default(),
@@ -351,6 +351,11 @@ impl Db {
         let name = db.interner.intern("core");
         db.packages.push(Package { name, root, deps: Vec::new(), of: None });
         db
+    }
+
+    /// What the program is for
+    pub fn target(&self) -> Target {
+        self.target
     }
 
     // ---------------------------------------------------------------------

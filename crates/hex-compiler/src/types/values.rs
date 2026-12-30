@@ -13,10 +13,6 @@ use crate::{
     resolve::{DefId, DefKind, Vis},
 };
 
-/// The size of a pointer, and so of `usize`, in bytes, on the one target
-/// there is so far.
-pub const POINTER_BYTES: u64 = 8;
-
 /// The bits of a union's tag when no type is written for it (spec 5.3.2).
 pub const TAG_BITS: u32 = 32;
 
@@ -92,7 +88,7 @@ pub fn kind_of(db: &mut Db, ty: TyId) -> Option<Kind> {
     };
     match db.types.kind(ty) {
         TyKind::Int { signed, bits } => Some(int(signed, bits.into())),
-        TyKind::Size { signed } => Some(int(signed, (POINTER_BYTES * 8) as u32)),
+        TyKind::Size { signed } => Some(int(signed, db.target().word_bits())),
         TyKind::Bool => Some(Kind::Bool),
         TyKind::Char => Some(Kind::Char),
         _ => tags(db, ty).map(|_| Kind::Tag),

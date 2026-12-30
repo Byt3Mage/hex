@@ -40,6 +40,8 @@ pub union(u8) Feature {
     avx, f16c, fma, avx2, avx512f, avx512cd, avx512bw, avx512dq, avx512vl,
     // aarch64
     sha2, crc, lse, dotprod,
+    // arm and riscv32: instructions for `f32`, and for `f64` too. The others always have both.
+    fp32, fp64,
 }
 
 impl Copy for Feature {}
@@ -78,7 +80,7 @@ fn bit_of(f: Feature): u64 {
 }
 
 /// What every processor has that the program is built for, beside what all with this
-/// instruction set have. `hex build --cpu` says which processors these are.
+/// instruction set have. `hexc build --cpu` says which processors these are.
 pub const FEATURES: Features = Features { bits: features() };
 
 /// Whether every processor has `f` that the program is built for. What the one has that it

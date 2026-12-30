@@ -1,7 +1,12 @@
 //! Tests of code that runs at compile time. A test names the rules it covers
 //! in a `// rule: <id>` comment, after the language definition.
 
-use crate::{bodies::tests::file, eval::Limits, resolve::DefKind, types::items::ConstKind};
+use crate::{
+    bodies::tests::{file, file_for},
+    eval::Limits,
+    resolve::DefKind,
+    types::items::ConstKind,
+};
 
 /// Each constant and static of `text` has the value given for it.
 #[track_caller]
@@ -834,8 +839,7 @@ fn types_that_the_target_decides() {
         (Arch::Aarch64, Os::Macos, "[4, 8, 8]", "-128"),
     ];
     for (arch, os, sizes, least) in cases {
-        let mut p = file(text);
-        p.db.target = Target::new(arch, os);
+        let mut p = file_for(Target::new(arch, os), text);
         let app = p.app;
         assert_eq!(p.errors(app), Vec::<String>::new());
         for (name, value) in [("SIZES", sizes), ("LEAST", least)] {

@@ -21,32 +21,39 @@ use crate::{
 /// Linux jumps to `_start`, and so does what loads a program for no system, with nothing on the
 /// stack that anything returns to. The frame register is 0, which ends a list of calls. Linux
 /// aligns the stack already, and this does it for whoever calls `_start` otherwise.
-fn entry_of(arch: Arch) -> Option<&'static str> {
+fn entry_of(arch: Arch) -> &'static str {
     match arch {
-        Arch::X86_64 => Some(
+        Arch::X86_64 => {
             "\
 __attribute__((used, visibility(\"hidden\"))) void hex_begin(P stack) { begin(stack); }
 __asm__(\".text\\n.globl _start\\n.type _start, @function\\n_start:\\n\"
         \"xorl %ebp, %ebp\\nmovq %rsp, %rdi\\nandq $-16, %rsp\\ncall hex_begin\\nud2\\n\");
-",
-        ),
-        Arch::Aarch64 => Some(
+"
+        }
+        Arch::Aarch64 => {
             "\
 __attribute__((used, visibility(\"hidden\"))) void hex_begin(P stack) { begin(stack); }
 __asm__(\".text\\n.globl _start\\n.type _start, %function\\n.p2align 2\\n_start:\\n\"
         \"mov x29, xzr\\nmov x30, xzr\\nmov x0, sp\\nand sp, x0, #-16\\nbl hex_begin\\nbrk #1\\n\");
-",
-        ),
+"
+        }
+        // The first bit of an address says that there is Thumb code, and `sp` takes no mask.
+        Arch::Arm => {
+            "\
+__attribute__((used, visibility(\"hidden\"))) void hex_begin(P stack) { begin(stack); }
+__asm__(\".text\\n.syntax unified\\n.globl _start\\n.type _start, %function\\n.p2align 2\\n.thumb_func\\n_start:\\n\"
+        \"movs r7, #0\\nmov lr, r7\\nmov r0, sp\\nbic r1, r0, #7\\nmov sp, r1\\nbl hex_begin\\nudf #0\\n\");
+"
+        }
         // The linker shortens addresses near where `gp` points, once it does.
-        Arch::Riscv64 => Some(
+        Arch::Riscv32 | Arch::Riscv64 => {
             "\
 __attribute__((used, visibility(\"hidden\"))) void hex_begin(P stack) { begin(stack); }
 __asm__(\".text\\n.globl _start\\n.type _start, @function\\n_start:\\n\"
         \".option push\\n.option norelax\\nlla gp, __global_pointer$\\n.option pop\\n\"
         \"mv s0, zero\\nmv a0, sp\\nandi sp, sp, -16\\ncall hex_begin\\nunimp\\n\");
-",
-        ),
-        Arch::Arm | Arch::Riscv32 => None,
+"
+        }
     }
 }
 
@@ -100,8 +107,8 @@ impl Writer<'_> {
     pub(super) fn start(&mut self, start: Start) -> Result<String, Failed> {
         let begin = self.code(Code::Fn(start.function));
         let main = self.value_of_code(Code::Fn(FnRef { def: start.main, args: List::EMPTY }))?;
-        let entry = match self.db.target.os {
-            Os::Linux | Os::Freestanding => entry_of(self.db.target.arch),
+        let entry = match self.db.target().os {
+            Os::Linux | Os::Freestanding => Some(entry_of(self.db.target().arch)),
             Os::Windows => Some(WINDOWS_ENTRY),
             _ => None,
         };
@@ -115,7 +122,7 @@ impl Writer<'_> {
 
     /// What the system needs of a program, however that begins.
     pub(super) fn system_parts(&self) -> String {
-        if self.db.target.os != Os::Windows {
+        if self.db.target().os != Os::Windows {
             return String::new();
         }
         let locals = if self.has_thread_locals { WINDOWS_THREAD_LOCALS } else { "" };
@@ -169,15 +176,15 @@ impl Writer<'_> {
         let _ = writeln!(
             self.out.bodies,
             "
-static inline P heap_alloc(u64 size, u64 align) {{
+static inline P heap_alloc(W size, W align) {{
     return {alloc}({own}, ({layout}){{ .f0 = size, .f1 = align }});
 }}
 
-static inline void heap_free(P block, u64 size, u64 align) {{
+static inline void heap_free(P block, W size, W align) {{
     {free}({own}, block, ({layout}){{ .f0 = size, .f1 = align }});
 }}
 
-static inline P heap_resize(P block, u64 size, u64 align, u64 new_size) {{
+static inline P heap_resize(P block, W size, W align, W new_size) {{
     return {resize}({own}, block, ({layout}){{ .f0 = size, .f1 = align }}, ({layout}){{ .f0 = new_size, .f1 = align }});
 }}"
         );

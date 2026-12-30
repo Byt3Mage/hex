@@ -1,0 +1,52 @@
+// Lists, cells, sorting, and trait objects, for a processor with no operating system: the
+// memory is in a static.
+
+use base::{List, RefCell, slice::Slice};
+use core::{Allocator, Layout, atomic::Atomic, cell::UnsafeCell, ptr, trap::TrapInfo};
+
+/// Memory that is given out from start to end, and given back never
+struct Row { used: Atomic(usize), room: UnsafeCell([u64; 4096]) }
+unsafe impl Sync for Row {}
+unsafe impl Allocator for Row {
+    fn alloc(r: &Self, layout: Layout): ?*mut u8 {
+        size := (layout.size() + 7) & ~7usize;
+        at := r.used.fetch_add(size, .relaxed);
+        if (at + size) > (4096 * 8) { return .none; }
+        unsafe { ptr::offset_mut(r.room.get() as *mut u8, at as isize) }
+    }
+    unsafe fn free(r: &Self, block: *mut u8, layout: Layout) {}
+    unsafe fn resize(r: &Self, block: *mut u8, from: Layout, to: Layout): ?*mut u8 {
+        made := try r.alloc(to);
+        unsafe { ptr::copy_nonoverlapping(block, made, if from.size() < to.size() { from.size() } else { to.size() }); }
+        made
+    }
+}
+#[global_allocator] static HEAP: Row = Row { used: Atomic::new(0), room: UnsafeCell::new([0 ** 4096]) };
+
+trait Shape { fn area(x: &Self): u32; }
+struct Square { side: u32 }
+struct Wide { a: u32, b: u32 }
+impl Shape for Square { fn area(x: &Self): u32 { x.side * x.side } }
+impl Shape for Wide { fn area(x: &Self): u32 { x.a * x.b } }
+
+#[unsafe(export_name("main_part"))] pub extern "C" fn main_part(): i32 {
+    mut xs: List(u32) = List::new();
+    for i in 0..200u32 { xs.push(i * 3); }
+    xs.retain(|x| (*x % 2) == 0);
+    mut sum := 0u32;
+    for x in xs.iter() { sum += *x; }
+    if sum != 29700 { return 1; }
+    mut shapes: List(*own any(Shape)) = List::new();
+    shapes.push(alloc(Square { side: 5 }));
+    shapes.push(alloc(Wide { a: 3, b: 4 }));
+    mut area := 0;
+    for s in shapes.iter() { area += s.area(); }
+    if area != 37 { return 2; }
+    c := RefCell::new(xs);
+    c.borrow_mut().truncate(3);
+    if c.borrow().len() != 3 { return 3; }
+    mut words: List(&'static str) = List::from(["pear", "fig", "apple"]);
+    words.sort();
+    if words[0].len() != 5 { return 4; }
+    0
+}

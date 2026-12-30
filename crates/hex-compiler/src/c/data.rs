@@ -4,9 +4,10 @@
 //! # A vtable
 //!
 //! It is a row of words: the drop of the type, or 0, its size, its alignment, and
-//! the id of the type (`DROP` to `TYPE_ID` in the prelude), then the methods of
-//! the trait and of each trait that it requires (`Writer::methods`), then the
-//! vtable for each of those traits, for a pointer that goes to fewer traits.
+//! the id of the type (`DROP` to `TYPE_ID` in the prelude), which is two words where
+//! one has 32 bits. Then come the methods of the trait and of each trait that it
+//! requires (`Writer::methods`), then the vtable for each of those traits, for a
+//! pointer that goes to fewer traits.
 
 use std::{fmt::Write, rc::Rc};
 
@@ -24,9 +25,6 @@ use crate::{
         ty::{Arg, TraitRefId, TyId, TyKind},
     },
 };
-
-/// How many words a vtable has before its methods.
-const METHODS: usize = 4;
 
 /// One method in the vtable of a trait: of this trait, itself or one that it
 /// requires, with these arguments.
@@ -132,7 +130,7 @@ impl Writer<'_> {
             add_bytes(&mut body, &mut fields, done, at);
             let _ = write!(fields, "P l{at}; ");
             let _ = write!(body, "{value}, ");
-            done = at + 8;
+            done = at + (self.db.target().word_bytes() as usize);
         }
         add_bytes(&mut body, &mut fields, done, data.bytes().len());
         let ty = format!("struct __attribute__((packed, aligned({align}))) D_{name}");
@@ -148,7 +146,7 @@ impl Writer<'_> {
     /// `pointer`, which stays when the evaluation ends, as a constant of C.
     fn pointer(&mut self, pointer: Pointer) -> Result<String, Failed> {
         let base = match pointer.base.to() {
-            To::Nothing => return Ok(format!("(P){}ull", pointer.at)),
+            To::Nothing => return Ok(format!("(P)(W){}ull", pointer.at)),
             To::Data(id) => format!("&{}", self.data(id)?),
             To::Static(def) => format!("&{}", self.static_data(def)?),
             To::Fn(code) => {
@@ -208,6 +206,11 @@ impl Writer<'_> {
         all
     }
 
+    /// How many words a vtable has before its methods
+    fn first_method(&self) -> usize {
+        3 + ((8 / self.db.target().word_bytes()) as usize)
+    }
+
     /// The place of the method `of` of an `any(...)` of the type `ty`: which of
     /// its vtables, and which word.
     pub fn slot(&mut self, of: FnRef, ty: TyId) -> Result<(usize, usize), Failed> {
@@ -223,7 +226,7 @@ impl Writer<'_> {
                 (method.def == of.def) && (Some(method.of) == parent) && args.starts_with(own)
             });
             if let Some(found) = found {
-                return Ok((index, METHODS + found));
+                return Ok((index, self.first_method() + found));
             }
         }
         Err(self.failed(format!(
@@ -258,7 +261,7 @@ impl Writer<'_> {
                 if at == 0 {
                     return Some((index, None));
                 }
-                return Some((index, Some(METHODS + self.methods(own, ty).len() + at)));
+                return Some((index, Some(self.first_method() + self.methods(own, ty).len() + at)));
             }
         }
         None
@@ -279,10 +282,13 @@ impl Writer<'_> {
         let id = self.db.type_id(ty);
         let mut words = vec![
             format!("(P){drop}"),
-            format!("(P){}ull", info.size),
-            format!("(P){}ull", info.align),
+            format!("(P)(W){}ull", info.size),
+            format!("(P)(W){}ull", info.align),
+            format!("(P)(W){id}ull"),
         ];
-        words.push(format!("(P){id}ull"));
+        if words.len() < self.first_method() {
+            words.push(format!("(P)(W){}ull", id >> 32));
+        }
         if let Some(of) = of {
             for method in self.methods(of, ty).iter() {
                 words.push(self.method(*method, ty)?);

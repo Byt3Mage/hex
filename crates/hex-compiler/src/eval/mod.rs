@@ -88,7 +88,6 @@ impl Default for Limits {
 }
 
 /// What was computed so far, and what is known of the code that did.
-#[derive(Default)]
 pub(crate) struct Eval {
     pub limits: Limits,
     memory: Memory,
@@ -113,6 +112,28 @@ pub(crate) struct Eval {
     dynamic: HashMap<(FnRef, TyId), Target>,
     /// What each call gives or runs whose arguments the code computed (`later`).
     applied: HashMap<FnRef, Applied>,
+}
+
+impl Eval {
+    /// Nothing yet, for a program for `target`
+    pub fn for_target(target: crate::target::Target) -> Eval {
+        Eval {
+            limits: Limits::default(),
+            memory: Memory::for_pointers(target.word_bytes() as usize),
+            values: HashMap::default(),
+            running: Vec::new(),
+            texts: HashMap::default(),
+            same: HashMap::default(),
+            arguments: HashMap::default(),
+            codes: Interner::default(),
+            vtables: Interner::default(),
+            infos: HashMap::default(),
+            compiled: Vec::new(),
+            numbers: HashMap::default(),
+            dynamic: HashMap::default(),
+            applied: HashMap::default(),
+        }
+    }
 }
 
 /// Why an evaluation has no value.

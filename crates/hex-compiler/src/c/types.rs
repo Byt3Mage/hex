@@ -14,7 +14,7 @@
 
 use std::{fmt::Write, rc::Rc};
 
-use super::{Failed, Writer};
+use super::{Failed, FaultKind, Writer};
 use crate::{
     eval::info::{self, Form, Info, Tags},
     types::{layout::Tag, ty::TyId},
@@ -87,15 +87,26 @@ impl Writer<'_> {
             &Form::Int { signed, .. } => int(signed, info.size).to_string(),
             Form::Bool => "u8".to_string(),
             Form::Char => "u32".to_string(),
-            Form::Float => if info.size == 4 { "f32" } else { "f64" }.to_string(),
+            Form::Float => {
+                let name = if info.size == 4 { "f32" } else { "f64" };
+                if !self.db.target().has_float(info.size) {
+                    let arch = self.db.target().arch.name();
+                    let what = format!(
+                        "`{name}` is reached in a program for `{arch}` processors that may have no instructions \
+                         for it; `--cpu` names one that has"
+                    );
+                    return Err(self.fault(FaultKind::Wrong, what, self.within.clone()));
+                }
+                name.to_string()
+            }
             Form::Thin(_) | Form::Fn => "P".to_string(),
             Form::Wide(_) => "S".to_string(),
             Form::Object { .. } => {
-                let count = (info.size / 8) - 1;
+                let count = (info.size / self.db.target().word_bytes()) - 1;
                 if self.objects.insert(count) {
                     let _ = writeln!(
                         self.out.types,
-                        "typedef struct {{ P p; const u64 *v[{count}]; }} O{count};"
+                        "typedef struct {{ P p; const W *v[{count}]; }} O{count};"
                     );
                 }
                 format!("O{count}")

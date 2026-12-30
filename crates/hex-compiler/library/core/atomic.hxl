@@ -1,6 +1,6 @@
 // Values that several threads may read and write at once (spec 10.24.5).
 
-use package::cell::UnsafeCell;
+use package::{cell::UnsafeCell, trap};
 
 // What an operation orders beside itself, as the C++20 memory model says. Each kind
 // of operation takes the orders that it can have. Each number is the one that C
@@ -31,15 +31,22 @@ impl Copy for Order {}
 impl Copy for LoadOrder {}
 impl Copy for StoreOrder {}
 
-/// What an `Atomic` can hold: `bool`, a raw pointer, or an integer type of 8, 16,
-/// 32, or 64 bits. No other type can be made one.
+/// What an `Atomic` can hold: `bool`, a raw pointer, or an integer type of 8, 16, 32, or, with
+/// pointers as large, 64 bits. No other type can be made one.
 trait Word is type(Copy) {}
 impl Word for bool {}
 impl<T: type(Sized)> Word for *T {}
 impl<T: type(Sized)> Word for *mut T {}
 
-/// A `T` that threads share.
-pub struct Atomic(T: type) { value: UnsafeCell(T) }
+/// A `T` that threads share. It is no larger than a pointer, since no processor with pointers of
+/// 32 bits here changes 64 bits in one step.
+pub struct Atomic(T: type) {
+    value: UnsafeCell(T),
+
+    comptime {
+        if sizeof(T) > sizeof(usize) { trap::panic_with("an `Atomic` on this processor has 32 bits at most"); }
+    }
+}
 
 // SAFETY: every access of the value through a `&` is atomic, and a `Word` belongs to
 // no thread.

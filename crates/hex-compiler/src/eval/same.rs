@@ -9,7 +9,6 @@ use hex_syntax::span::Span;
 
 use super::{
     DataId, Pointer, Run, Stop, To,
-    bytes::WORD,
     info::{Form, Info},
     ops::Float,
     run::Machine,
@@ -77,7 +76,8 @@ impl Db {
         let own = self.data(data);
         match self.types.kind(ty) {
             TyKind::Ref { to, .. } if self.types.kind(to) == TyKind::Str => {
-                let len = own.number(WORD, WORD).unwrap_or(0) as usize;
+                let word = self.eval.memory.word();
+                let len = own.number(word, word).unwrap_or(0) as usize;
                 let text = match own.pointer(0).map(|pointer| (pointer.base.to(), pointer.at as usize)) {
                     Some((To::Data(text), from)) => {
                         String::from_utf8_lossy(&self.data(text).bytes()[from..(from + len)]).into_owned()

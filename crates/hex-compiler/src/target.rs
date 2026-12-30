@@ -22,6 +22,14 @@ pub enum Os {
 }
 
 impl Arch {
+    /// The size of a pointer, and so of `usize`
+    pub const fn word_bytes(self) -> u64 {
+        match self {
+            Arch::X86_64 | Arch::Aarch64 | Arch::Riscv64 => 8,
+            Arch::Arm | Arch::Riscv32 => 4,
+        }
+    }
+
     /// As the source writes it
     pub fn name(self) -> &'static str {
         match self {
@@ -55,7 +63,7 @@ impl Os {
 }
 
 /// What a program can be built for (spec 14.1.12).
-const TARGETS: [Target; 8] = [
+const TARGETS: [Target; 10] = [
     Target::new(Arch::X86_64, Os::Linux),
     Target::new(Arch::Aarch64, Os::Linux),
     Target::new(Arch::Riscv64, Os::Linux),
@@ -64,6 +72,8 @@ const TARGETS: [Target; 8] = [
     Target::new(Arch::X86_64, Os::Freestanding),
     Target::new(Arch::Aarch64, Os::Freestanding),
     Target::new(Arch::Riscv64, Os::Freestanding),
+    Target::new(Arch::Arm, Os::Freestanding),
+    Target::new(Arch::Riscv32, Os::Freestanding),
 ];
 
 /// What only some processors of an instruction set have (spec 14.1.4).
@@ -74,10 +84,14 @@ struct Known {
     archs: &'static [Arch],
     /// What every processor with it has too, by name. Each is a row before it.
     implies: &'static [&'static str],
+    /// Whether it decides how functions are called, so that all of a program is for it or none
+    is_whole: bool,
 }
 
 const X86: &[Arch] = &[Arch::X86_64];
 const ARM: &[Arch] = &[Arch::Aarch64];
+/// Those that only some of their processors have floats for
+const SMALL: &[Arch] = &[Arch::Arm, Arch::Riscv32];
 
 const fn known(
     name: &'static str,
@@ -85,7 +99,20 @@ const fn known(
     archs: &'static [Arch],
     implies: &'static [&'static str],
 ) -> Known {
-    Known { name, in_c, archs, implies }
+    Known { name, in_c, archs, implies, is_whole: false }
+}
+
+/// One that all of a program is for or none
+const fn whole(
+    name: &'static str,
+    in_c: &'static str,
+    archs: &'static [Arch],
+    implies: &'static [&'static str],
+) -> Known {
+    Known {
+        is_whole: true,
+        ..known(name, in_c, archs, implies)
+    }
 }
 
 /// The number of each row is that of the variant of `core::target::Feature` with its name.
@@ -120,6 +147,8 @@ const KNOWN: &[Known] = &[
     known("crc", "crc", ARM, &[]),
     known("lse", "lse", ARM, &[]),
     known("dotprod", "dotprod", ARM, &[]),
+    whole("fp32", "fp32", SMALL, &[]),
+    whole("fp64", "fp64", SMALL, &["fp32"]),
 ];
 
 /// The processors that a program can be for, and what each has at least. The first of each
@@ -143,6 +172,13 @@ const PROCESSORS: &[(&str, Arch, &[&str])] = &[
     ("armv8.1-a", Arch::Aarch64, &["crc", "lse"]),
     ("armv8.4-a", Arch::Aarch64, &["crc", "lse", "dotprod"]),
     ("rv64gc", Arch::Riscv64, &[]),
+    ("cortex-m3", Arch::Arm, &[]),
+    ("cortex-m4", Arch::Arm, &["fp32"]),
+    ("cortex-m33", Arch::Arm, &["fp32"]),
+    ("cortex-m7", Arch::Arm, &["fp64"]),
+    ("rv32imac", Arch::Riscv32, &[]),
+    ("rv32imafc", Arch::Riscv32, &["fp32"]),
+    ("rv32gc", Arch::Riscv32, &["fp64"]),
 ];
 
 /// Features of a processor, each with all that it implies
@@ -205,6 +241,11 @@ impl Features {
         self.rows().map(|known| known.in_c)
     }
 
+    /// The first that decides how functions are called
+    pub fn whole(self) -> Option<&'static str> {
+        self.rows().find(|known| known.is_whole).map(|known| known.name)
+    }
+
     /// Those that no processor with this instruction set has
     pub fn not_of(self, arch: Arch) -> Features {
         let foreign = self.rows().filter(|known| !known.archs.contains(&arch));
@@ -251,6 +292,27 @@ impl Target {
     /// The instruction set and the system, whatever the processor
     pub fn name(self) -> String {
         format!("{}-{}", self.arch.name(), self.os.name())
+    }
+
+    /// The size of a pointer, and so of `usize`
+    pub const fn word_bytes(self) -> u64 {
+        self.arch.word_bytes()
+    }
+
+    pub const fn word_bits(self) -> u32 {
+        (self.word_bytes() as u32) * 8
+    }
+
+    /// Whether every processor that the program is for has instructions for a float of `bytes`
+    /// bytes. The others leave it to a library, which there is none of.
+    pub fn has_float(self, bytes: u64) -> bool {
+        let needs = Features::named(if bytes == 4 { "fp32" } else { "fp64" }).unwrap_or(Features::NONE);
+        !needs.not_of(self.arch).is_empty() || needs.without(self.features).is_empty()
+    }
+
+    /// The most bytes that a type may take (spec 12.5.4)
+    pub const fn most_bytes(self) -> u64 {
+        u64::MAX >> (65 - self.word_bits())
     }
 
     /// Whether it is this machine, or another with the same instruction set and system.

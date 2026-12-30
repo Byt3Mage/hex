@@ -6,7 +6,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{bodies::tests::file, c::tests::is_right, db::Db, library, resolve::PackageId, source::MemoryFileSystem};
+use crate::{
+    bodies::tests::{file, file_for},
+    c::tests::is_right,
+    db::Db,
+    diagnostics::Severity,
+    library,
+    resolve::PackageId,
+    source::MemoryFileSystem,
+    target::{Arch, Os, Target},
+};
 
 /// The files of the library `name`, as path and text.
 fn files_of(name: &str) -> Vec<(String, String)> {
@@ -33,7 +42,7 @@ pub(crate) fn add_libraries(db: &mut Db) -> [PackageId; 2] {
     [base, std]
 }
 
-fn add_library(db: &mut Db, name: &str) -> PackageId {
+pub(crate) fn add_library(db: &mut Db, name: &str) -> PackageId {
     let files = files_of(name);
     let files: Vec<(&str, &str)> = files
         .iter()
@@ -53,7 +62,7 @@ fn with_base(text: &str) -> Vec<String> {
 // rule: 11.5.1, 11.5.8, 14.5.1
 #[test]
 fn the_libraries_have_no_errors() {
-    let mut db = Db::new(Box::new(MemoryFileSystem::new()), library::CORE);
+    let mut db = Db::new(Box::new(MemoryFileSystem::new()), library::CORE, Target::HOST);
     let [base, std] = add_libraries(&mut db);
     for package in [Db::CORE, base, std] {
         let found = db.diagnostics(package);
@@ -409,6 +418,49 @@ fn what_core_refuses() {
     ] {
         let wanted: &[&str] = if error.is_empty() { &[] } else { &[error] };
         assert_eq!(of(text), wanted, "{text}");
+    }
+}
+
+// rule: 10.24.5, 14.1.13, 14.5.5
+#[test]
+fn what_small_processors_refuse() {
+    for arch in [Arch::Arm, Arch::Riscv32] {
+        let of = |text: &str, library: Option<&str>| {
+            let mut p = file_for(Target::new(arch, Os::Freestanding), text);
+            if let Some(name) = library {
+                let library = add_library(&mut p.db, name);
+                p.db.add_dependency(p.app, library).expect("no cycle");
+            }
+            let mut found = p.db.diagnostics(p.app);
+            found.retain(|own| own.severity() == Severity::Error);
+            found.iter().map(|error| error.kind.to_string()).collect::<Vec<_>>()
+        };
+        for (text, error) in [
+            (
+                "static N: core::atomic::Atomic(u32) = core::atomic::Atomic::new(0);",
+                "",
+            ),
+            (
+                "static N: core::atomic::Atomic(u64) = core::atomic::Atomic::new(0);",
+                "panic: an `Atomic` on this processor has 32 bits at most",
+            ),
+            (
+                "#[target_feature(fp32)] fn f() {}",
+                "`fp32` decides how floats are given to functions, so it is for a whole program, which `--cpu` says",
+            ),
+            (
+                "const N: usize = 1 << 31; const P: usize = sizeof(*u8) + sizeof(&str);",
+                "",
+            ),
+            (
+                "const N: usize = 5_000_000_000;",
+                "`5000000000` is not a value of `usize`",
+            ),
+        ] {
+            let wanted: &[&str] = if error.is_empty() { &[] } else { &[error] };
+            assert_eq!(of(text, None), wanted, "{text}");
+        }
+        assert_eq!(of("pub fn f(xs: base::List(u8)) {}", Some("base")), [""; 0]);
     }
 }
 

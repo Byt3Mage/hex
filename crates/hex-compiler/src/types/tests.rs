@@ -13,6 +13,7 @@ use crate::{
     resolve::{PackageId, ResolveErrorKind},
     samples,
     source::MemoryFileSystem,
+    target::{Arch, Os, Target},
 };
 
 /// Enough of `core` for the tests, with what the definition gives it.
@@ -78,9 +79,13 @@ struct Program {
 }
 
 fn file(text: &str) -> Program {
+    file_for(Target::HOST, text)
+}
+
+fn file_for(target: Target, text: &str) -> Program {
     let mut fs = MemoryFileSystem::new();
     fs.insert("app.hxl", text);
-    let mut db = Db::new(Box::new(fs), &[("core.hxl", CORE)]);
+    let mut db = Db::new(Box::new(fs), &[("core.hxl", CORE)], target);
     let app = db.add_package("app", "app.hxl").expect("a new name");
     Program { db, app }
 }
@@ -623,9 +628,14 @@ fn bounds_of_arguments() {
 /// values it leaves unused.
 #[track_caller]
 fn layouts(with: &str, cases: &[(&str, &str)]) {
+    layouts_for(Target::HOST, with, cases);
+}
+
+#[track_caller]
+fn layouts_for(target: Target, with: &str, cases: &[(&str, &str)]) {
     let mut wrong = String::new();
     for (ty, expected) in cases {
-        let mut p = file(&format!("{with}\nfn f(x: {ty}) {{}}"));
+        let mut p = file_for(target, &format!("{with}\nfn f(x: {ty}) {{}}"));
         let errors = p.errors();
         assert!(errors.is_empty(), "{ty}: {errors:?}");
         let name = p.db.interner.intern("f");
@@ -709,6 +719,29 @@ fn layouts_of_unions() {
             ("union { a: u8, b }", "8/4 [4, 4] tag 4: [0, 1] free 0+4: 2 x4294967294"),
         ],
     );
+}
+
+// rule: 4.6.14, 5.3.7, 5.7.3, 12.4.2, 14.1.13
+#[test]
+fn layouts_with_32_bits() {
+    for arch in [Arch::Arm, Arch::Riscv32] {
+        layouts_for(
+            Target::new(arch, Os::Freestanding),
+            "trait X {}\ntrait Y {}\nstruct A { a: u8, b: usize, c: u8 }",
+            &[
+                ("usize", "4/4"),
+                ("isize", "4/4"),
+                ("A", "8/4 [4, 0, 5]"),
+                ("struct { u8, u64 }", "16/8 [8, 0]"),
+                ("fn(u8): u8", "4/4 free 0+4: 0 x1"),
+                ("?&'static u8", "4/4 [0, 0] none 0+4: 0"),
+                ("?&'static str", "8/4 [0, 0] none 0+4: 0"),
+                ("&'static any", "8/4 free 0+4: 0 x1"),
+                ("&'static any(X, Y)", "12/4 free 0+4: 0 x1"),
+                ("??&'static u8", "8/4 [1, 4] tag 1: [0, 1] free 0+1: 2 x254"),
+            ],
+        );
+    }
 }
 
 // rule: 5.7.2, 5.7.3, 10.17.2
@@ -1358,7 +1391,7 @@ fn who_may_write_an_impl() {
         "app.hxl",
         "struct Adds(T: type(Add(lib::A))) {}\nfn f(x: Adds(char)) {}",
     );
-    let mut db = Db::new(Box::new(fs), &[("core.hxl", CORE)]);
+    let mut db = Db::new(Box::new(fs), &[("core.hxl", CORE)], Target::HOST);
     let lib = db.add_package("lib", "lib.hxl").expect("a new name");
     let app = db.add_package("app", "app.hxl").expect("a new name");
     db.add_dependency(app, lib).expect("no cycle");
@@ -1382,7 +1415,7 @@ fn an_orphan_impl_is_seen_by_its_package_alone() {
         format!("{uses}\nimpl Eq for char {{ fn eq(a: &char, b: &char): bool {{ true }} }}"),
     );
     fs.insert("two.hxl", uses);
-    let mut db = Db::new(Box::new(fs), &[("core.hxl", CORE)]);
+    let mut db = Db::new(Box::new(fs), &[("core.hxl", CORE)], Target::HOST);
     let one = db.add_package("one", "one.hxl").expect("a new name");
     let two = db.add_package("two", "two.hxl").expect("a new name");
     let error = "`char` does not implement `Eq`, which the parameter `T` of `Eqs` asks for";
@@ -1833,7 +1866,7 @@ fn traits_of_types_with_no_declaration() {
 #[test]
 fn an_impl_of_core_conflicts_with_the_compiler() {
     let core = format!("{CORE}\nimpl Clone for i32 {{ fn clone(x: &i32): i32 {{ }} }}");
-    let mut db = Db::new(Box::new(MemoryFileSystem::new()), &[("core.hxl", &core)]);
+    let mut db = Db::new(Box::new(MemoryFileSystem::new()), &[("core.hxl", &core)], Target::HOST);
     let found: Vec<String> = db
         .declaration_diagnostics(Db::CORE)
         .iter()
@@ -1847,7 +1880,7 @@ fn an_impl_of_core_conflicts_with_the_compiler() {
 fn a_core_without_its_unions() {
     let mut fs = MemoryFileSystem::new();
     fs.insert("app.hxl", "fn f(x: ?u8): u8!u8 { }");
-    let mut db = Db::new(Box::new(fs), &[("core.hxl", "")]);
+    let mut db = Db::new(Box::new(fs), &[("core.hxl", "")], Target::HOST);
     let app = db.add_package("app", "app.hxl").expect("a new name");
     let found: Vec<String> = db
         .declaration_diagnostics(app)

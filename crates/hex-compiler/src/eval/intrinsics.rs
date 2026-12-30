@@ -97,9 +97,9 @@ impl Machine<'_> {
                 }
                 Given::Nothing
             }
-            Intrinsic::TargetArch => word(self.db.target.arch as u64),
-            Intrinsic::TargetOs => word(self.db.target.os as u64),
-            Intrinsic::TargetFeatures => word(self.db.target.features.bits()),
+            Intrinsic::TargetArch => word(self.db.target().arch as u64),
+            Intrinsic::TargetOs => word(self.db.target().os as u64),
+            Intrinsic::TargetFeatures => word(self.db.target().features.bits()),
 
             Intrinsic::QuoteScope
             | Intrinsic::QuoteText

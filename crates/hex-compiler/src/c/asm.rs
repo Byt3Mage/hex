@@ -178,7 +178,7 @@ impl Writer<'_> {
     }
 
     fn for_this_target(&mut self, here: &Here, asm: &Asm, span: Span) -> Result<(), Failed> {
-        let own = self.db.target.arch;
+        let own = self.db.target().arch;
         if block_is_for(asm, own) {
             return Ok(());
         }

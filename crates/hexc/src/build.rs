@@ -34,7 +34,7 @@ pub fn program(root: &Path, mut loaded: Loaded, release: bool) -> Result<PathBuf
         .db
         .program(loaded.package)
         .map_err(|errors| Failure::Program(report::shown(&loaded.db, &errors)))?;
-    let target = loaded.db.target;
+    let target = loaded.db.target();
     if program.start.is_none() && !exports(&mut loaded, c::entry(target)) {
         return Err(Failure::Library(root.to_path_buf()));
     }

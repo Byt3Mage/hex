@@ -15,6 +15,7 @@ use crate::{
     resolve::{DefId, DefKind, PackageId},
     samples,
     source::MemoryFileSystem,
+    target::Target,
     types::{
         closures::CallKind,
         ty::{Arg, TyId, TyKind},
@@ -119,8 +120,16 @@ pub(crate) fn file(text: &str) -> Program {
     files(&[("app.hxl", text)])
 }
 
+pub(crate) fn file_for(target: Target, text: &str) -> Program {
+    files_for(target, &[("app.hxl", text)])
+}
+
 /// A program of several files, the first of which is its root.
 fn files(files: &[(&str, &str)]) -> Program {
+    files_for(Target::HOST, files)
+}
+
+fn files_for(target: Target, files: &[(&str, &str)]) -> Program {
     let mut fs = MemoryFileSystem::new();
     for &(path, text) in files {
         fs.insert(path, text);
@@ -128,7 +137,7 @@ fn files(files: &[(&str, &str)]) -> Program {
     let mut core = library::CORE.to_vec();
     let root = format!("{}{MORE}", core[0].1);
     core[0].1 = &root;
-    let mut db = Db::new(Box::new(fs), &core);
+    let mut db = Db::new(Box::new(fs), &core, target);
     let app = db.add_package("app", "app.hxl").expect("a new name");
     Program { db, app }
 }

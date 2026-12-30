@@ -232,7 +232,7 @@ impl Writer<'_> {
     /// processors with more than all that the program is for.
     fn features(&mut self, def: DefId) -> Result<String, Failed> {
         let features = self.db.target_features(def);
-        let arch = self.db.target.arch;
+        let arch = self.db.target().arch;
         let foreign = features.not_of(arch);
         if !foreign.is_empty() {
             let names: Vec<&str> = foreign.names().collect();
@@ -245,7 +245,7 @@ impl Writer<'_> {
             let within = self.within.clone();
             return Err(self.fault(FaultKind::Wrong, what, within));
         }
-        let more = features.without(self.db.target.features);
+        let more = features.without(self.db.target().features);
         Ok(if more.is_empty() { String::new() } else { for_features(arch, more) })
     }
 
@@ -513,7 +513,7 @@ impl Writer<'_> {
         let Some(parent) = own.parent else {
             return Ok(At::Value(match own.step {
                 // What takes no memory still has a place, for its address.
-                Step::Local(_) if info.size == 0 => format!("(*(Z *){}ull)", info.align),
+                Step::Local(_) if info.size == 0 => format!("(*(Z *)(W){}ull)", info.align),
                 Step::Local(local) => format!("l{}", local.index()),
                 Step::Static(def) => {
                     let name = self.static_data(def)?;
@@ -848,7 +848,7 @@ impl Writer<'_> {
                 let (ty, elem) = (self.ty(info.ty)?, self.ty(own.ty)?);
                 let _ = writeln!(
                     out,
-                    "    {{ {ty} made; {elem} each = {value}; for (u64 i = 0; i < {len}ull; i++) made.e[i] = each;"
+                    "    {{ {ty} made; {elem} each = {value}; for (W i = 0; i < {len}ull; i++) made.e[i] = each;"
                 );
                 self.store(here, out, to, "made")?;
                 out.push_str("    }\n");
@@ -860,7 +860,7 @@ impl Writer<'_> {
                 let At::Unsized { whole: Some(whole), .. } = self.at(here, place)? else {
                     return Err(self.failed("the type of what is no `any(...)`".to_string()));
                 };
-                format!("WORD({whole}.v[0], TYPE_ID)")
+                format!("ID({whole}.v[0])")
             }
         };
         self.store(here, out, to, &made)

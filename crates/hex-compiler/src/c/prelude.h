@@ -9,23 +9,27 @@ typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
-typedef unsigned __int128 u128;
 typedef signed char i8;
 typedef short i16;
 typedef int i32;
 typedef long long i64;
-typedef __int128 i128;
 typedef float f32;
 typedef double f64;
 
+// An integer as large as a pointer, whose size comes before this.
+#if WORD_BYTES == 4
+typedef u32 W;
+#else
+typedef u64 W;
+#endif
 // Every pointer, and every function as a value.
 typedef void *P;
 // A value that takes no memory.
 typedef struct {} Z;
 // A pointer to a slice or a `str`, and how many elements it has.
-typedef struct { P p; u64 n; } S;
-// The words of a vtable before the methods.
-enum { DROP, SIZE, ALIGN, TYPE_ID, METHODS };
+typedef struct { P p; W n; } S;
+// The first words of a vtable. The methods come after the id, which has 64 bits everywhere.
+enum { DROP, SIZE, ALIGN, TYPE_ID };
 // A name as the linker has it.
 #define TEXT_(x) #x
 #define TEXT(x) TEXT_(x)
@@ -36,9 +40,9 @@ typedef struct { S file; u32 line, column; } Place;
 // These call what the program declares for them: its trap handler, and its global
 // allocator.
 static NEVER void trap_with(u32 code, S message, const Place *at);
-static inline P heap_alloc(u64 size, u64 align);
-static inline void heap_free(P block, u64 size, u64 align);
-static inline P heap_resize(P block, u64 size, u64 align, u64 new_size);
+static inline P heap_alloc(W size, W align);
+static inline void heap_free(P block, W size, W align);
+static inline P heap_resize(P block, W size, W align, W new_size);
 
 static NEVER void trap(u32 code, const Place *at) {
 #define MESSAGE(text) {(P)text, sizeof text - 1}
@@ -49,20 +53,33 @@ static NEVER void trap(u32 code, const Place *at) {
     trap_with(code, messages[(code < 6) ? code : 0], at);
 }
 
-static_assert(sizeof(P) == 8, "a pointer has 8 bytes");
+static_assert(sizeof(P) == WORD_BYTES, "a pointer is as large as on the target");
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the lowest byte comes first");
 
 // The bytes of `x` as a value of the type `T`, which is as large.
 #define BITS(T, x) ({ __typeof__(x) from_ = (x); T to_; __builtin_memcpy(&to_, &from_, sizeof to_); to_; })
 #define AT(T, p, at) (*(T *)((u8 *)(p) + (at)))
 // The word `index` of the vtable `table`.
-#define WORD(table, index) (((const u64 *)(table))[index])
+#define WORD(table, index) (((const W *)(table))[index])
+#define ID(table) (*(const u64 __attribute__((aligned(sizeof(W)))) *)&WORD(table, TYPE_ID))
 
 // A float as an integer: 0 for a NaN, and else the nearest. `least` and `past`
 // are the least value and the one after the largest.
 #define TO_INT(T, x, least, past, low, high) ({ \
     __typeof__(x) x_ = (x); \
     (x_ != x_) ? (T)0 : (x_ <= (least)) ? (low) : (x_ >= (past)) ? (high) : (T)x_; })
+
+// The upper half of a product.
+static inline u64 upper_half(u64 a, u64 b) {
+#ifdef __SIZEOF_INT128__
+    return (u64)(((unsigned __int128)a * b) >> 64);
+#else
+    u64 low = (u64)(u32)a * (u32)b;
+    u64 first = ((a >> 32) * (u32)b) + (low >> 32);
+    u64 second = ((u64)(u32)a * (b >> 32)) + (u32)first;
+    return ((a >> 32) * (b >> 32)) + (first >> 32) + (second >> 32);
+#endif
+}
 
 static inline u64 reverse_bits(u64 x) {
     x = ((x >> 1) & 0x5555555555555555ull) | ((x & 0x5555555555555555ull) << 1);

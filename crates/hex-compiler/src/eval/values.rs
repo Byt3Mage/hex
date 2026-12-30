@@ -3,7 +3,6 @@
 
 use super::{
     Pointer, Run, Stop, To, Undefined, Vtable, Why,
-    bytes::WORD,
     info::{Form, Info, Tags},
     memory::{At, AtMut},
     run::Machine,
@@ -164,14 +163,15 @@ impl Machine<'_> {
             self.check_number(number, info)?;
             return Ok(Given::One(Pointer::number(number)));
         }
+        let word = memory.word();
         let to = memory.pointer(at)?;
         let given = match info.form {
             Form::Fn => {
                 self.check_function(to, info)?;
                 return Ok(Given::One(to));
             }
-            Form::Wide(_) => Given::Two(to, Meta::Len(memory.number(at.part(WORD, WORD))?)),
-            Form::Object { .. } => match memory.pointer(at.part(WORD, WORD))?.base.to() {
+            Form::Wide(_) => Given::Two(to, Meta::Len(memory.number(at.part(word, word))?)),
+            Form::Object { .. } => match memory.pointer(at.part(word, word))?.base.to() {
                 To::Vtable(id) => Given::Two(to, Meta::Object(self.db.vtable(id).ty)),
                 _ => return Err(self.invalid("a pointer without a vtable", info)),
             },
@@ -247,15 +247,16 @@ impl Machine<'_> {
             Given::Two(pointer, meta) => (pointer, meta),
             Given::Nothing | Given::Memory { .. } => return,
         };
+        let word = self.db.eval.memory.word();
         self.db.eval.memory.set_pointer(at, pointer);
         match (meta, &info.form) {
-            (Meta::Len(len), _) => self.db.eval.memory.set_number(at.part(WORD, WORD), len),
+            (Meta::Len(len), _) => self.db.eval.memory.set_number(at.part(word, word), len),
             (Meta::Object(ty), &Form::Object { traits, .. }) => {
                 // That of a bare `any` is for no trait.
                 for index in 0..traits.len().max(1) {
                     let of: Option<TraitRefId> = self.db.types.list(traits).get(index).copied();
                     let vtable = self.db.pointer_to_vtable(Vtable { ty, of });
-                    let at = at.part(WORD * (index + 1), WORD);
+                    let at = at.part(word * (index + 1), word);
                     self.db.eval.memory.set_pointer(at, vtable);
                 }
             }
@@ -318,10 +319,10 @@ impl Machine<'_> {
             // The tag of an `Option` may be a value that its payload never has.
             Tag::Unused { offset, bytes, none } => {
                 let at = at.part(offset as usize, bytes as usize);
-                let is_none = match bytes as usize {
-                    // A pointer into a block is never `.none`.
-                    WORD => memory.pointer(at)? == Pointer::number(none),
-                    _ => memory.number(at)? == none,
+                // A pointer into a block is never `.none`.
+                let is_none = match (bytes as usize) == memory.word() {
+                    true => memory.pointer(at)? == Pointer::number(none),
+                    false => memory.number(at)? == none,
                 };
                 let variant = if is_none { tags.none } else { tags.some };
                 Ok((tags.values[variant as usize], Some(variant)))

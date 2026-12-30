@@ -14,7 +14,7 @@ use super::{
     subst::{Fit, Match, Subst},
     traits::{self, Answer, Env, all, solve},
     ty::{Arg, Field, FnMarks, TyId, TyKind, ValueId},
-    values::{self, POINTER_BYTES},
+    values,
 };
 use crate::{
     db::Db,
@@ -202,7 +202,7 @@ pub fn packed_width(db: &mut Db, ty: TyId) -> Option<u32> {
     match db.types.kind(ty) {
         TyKind::Bool => Some(1),
         TyKind::Int { bits, .. } => Some(bits.into()),
-        TyKind::Size { .. } => Some((POINTER_BYTES * 8) as u32),
+        TyKind::Size { .. } => Some(db.target().word_bits()),
         TyKind::Named { def, .. } => {
             let backing = db.fields(def).backing;
             let kind = db.def(def).kind;
@@ -351,7 +351,7 @@ fn extent_of(db: &mut Db, env: Env, def: DefId, ty: TyId, seen: &mut Extents) ->
     let whole = |bytes: u64| Some(Some(Extent::of(bytes, bytes)));
     match db.types.kind(ty) {
         TyKind::Int { bits, .. } if matches!(bits, 8 | 16 | 32 | 64) => whole(u64::from(bits) / 8),
-        TyKind::Size { .. } => whole(POINTER_BYTES),
+        TyKind::Size { .. } => whole(db.target().word_bytes()),
         TyKind::Float { bits } => whole(u64::from(bits) / 8),
         TyKind::Array(elem, len) => {
             let Some(elem) = bits(db, env, def, elem, seen)? else { return Some(None) };

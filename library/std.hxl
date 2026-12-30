@@ -9,7 +9,16 @@ pub use base::{cell, list, slice};
 pub use package::cpu;
 pub use base::{Cell, List, ListIn, OnceCell, RefCell};
 
-use core::trap::TrapInfo;
+use core::{target, trap::TrapInfo};
+
+// What is below has more errors without a system, and this says why.
+comptime {
+    match target::OS {
+        .linux! => {}
+        .windows! => {}
+        _ => @panic("`std` is there for Linux and Windows; a program for another target has `core` and `base`"),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The start and the end

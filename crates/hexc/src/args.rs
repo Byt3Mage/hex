@@ -19,15 +19,16 @@ C compiler optimize, which takes longer. The program is put in the directory
 
 Each command but `new` takes `--target name`, for the machine that the program is to run on:
 `x86_64-linux`, `aarch64-linux`, `riscv64-linux`, `x86_64-windows`, `aarch64-windows`, or the
-same instruction sets with `none`, for a program without a system. Without it, that is this
-machine. For any other, clang and lld are needed, and for Windows the library `kernel32` as
+three instruction sets, `arm`, or `riscv32` with `none`, for a program without a system.
+Without it, that is this machine. For any other, clang and lld are needed, and for Windows the library `kernel32` as
 mingw-w64 has it. Such a program is put in a directory of the target's name in `.hex`. `run` is
 only for this machine.
 
 They also take `--cpu name`, for what every processor has that the program is to run on.
 `--cpu native` is for this machine, and `--cpu x86-64-v3` for any with AVX2 and FMA.
 Without it, a program runs on every processor with the instruction set. With it, one that lacks
-something may end it at any point.
+something may end it at any point. For `arm` and `riscv32` it also says which floats there are:
+`cortex-m3` has none, `cortex-m4` has `f32`, and `cortex-m7` has `f64` too.
 
 And they take `--set game::NUM_THREADS=8`, any number of times. It gives a value to a constant
 that is marked `#[config]`, before what the manifest of the package gives it.

@@ -351,6 +351,8 @@ pub enum ResolveErrorKind {
     ConfigHere,
     #[error("there is no processor feature `{name}`")]
     NoFeature { name: String },
+    #[error("`{name}` decides how floats are given to functions, so it is for a whole program, which `--cpu` says")]
+    WholeFeature { name: String },
     #[error("`target_feature` cannot go on {why}")]
     FeaturesHere { why: &'static str },
 

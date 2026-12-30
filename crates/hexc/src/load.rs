@@ -29,8 +29,7 @@ pub struct Loaded {
 /// The program for `target` whose root file is `root`. What `settings` gives a constant comes
 /// before what the manifest of the root package does.
 pub fn program(root: &Path, target: Target, settings: &Settings) -> Result<Loaded, Failure> {
-    let mut db = Db::new(Box::new(OsFileSystem), library::CORE);
-    db.target = target;
+    let mut db = Db::new(Box::new(OsFileSystem), library::CORE, target);
     db.settings = manifest::of(root)?.settings;
     db.settings.extend(settings.clone());
     let mut loader = Loader { db, known: HashMap::new(), links: HashMap::new() };
@@ -62,7 +61,7 @@ impl Loader {
         let id = self.db.add_package(&name, root).map_err(|error| twice(root, error))?;
         self.known.insert(whole, id);
         let manifest = manifest::of(root)?;
-        let os = self.db.target.os;
+        let os = self.db.target().os;
         let own = manifest.links.into_iter().filter(|((on, _), _)| *on == os);
         self.links.extend(own.map(|((_, library), name)| (library, name)));
         for dependency in &manifest.dependencies {

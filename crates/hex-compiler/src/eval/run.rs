@@ -381,6 +381,8 @@ impl<'a> Machine<'a> {
 
     /// Runs the innermost call, and all that it calls, up to the end of the outermost.
     fn run(&mut self) -> Run<()> {
+        // The size of a pointer
+        let word = self.db.eval.memory.word() as u64;
         let mut code: Rc<Compiled>;
         let (mut next, mut base, mut memory);
         macro_rules! resume {
@@ -655,12 +657,12 @@ impl<'a> Machine<'a> {
                 Op::Load2S { to, pointer, at } => load!(to, pointer, at, 2, i16),
                 Op::Load4S { to, pointer, at } => load!(to, pointer, at, 4, i32),
                 Op::LoadPair { to, pointer, at } => {
-                    let at = get!(self.reach(pointer!(pointer).plus(at.into()), 8, 8));
+                    let at = get!(self.reach(pointer!(pointer).plus(at.into()), word, word));
                     take_pointer!(to, at);
                 }
                 Op::LoadTriple { to, pointer, at } => {
-                    let at = get!(self.reach(pointer!(pointer).plus(at.into()), 16, 8));
-                    let len = get!(self.db.eval.memory.number(at.part(8, 8)));
+                    let at = get!(self.reach(pointer!(pointer).plus(at.into()), 2 * word, word));
+                    let len = get!(self.db.eval.memory.number(at.part(word as usize, word as usize)));
                     take_pointer!(to, at);
                     r!(to + 2) = len;
                 }
@@ -669,13 +671,16 @@ impl<'a> Machine<'a> {
                 Op::Store4 { value, pointer, at } => store!(value, pointer, at, 4),
                 Op::Store8 { value, pointer, at } => store!(value, pointer, at, 8),
                 Op::StorePair { value, pointer, at } => {
-                    let at = get!(self.reach_mut(pointer!(pointer).plus(at.into()), 8, 8));
+                    let at = get!(self.reach_mut(pointer!(pointer).plus(at.into()), word, word));
                     self.db.eval.memory.set_pointer(at, pointer!(value));
                 }
                 Op::StoreTriple { value, pointer, at } => {
-                    let at = get!(self.reach_mut(pointer!(pointer).plus(at.into()), 16, 8));
+                    let at = get!(self.reach_mut(pointer!(pointer).plus(at.into()), 2 * word, word));
                     self.db.eval.memory.set_pointer(at, pointer!(value));
-                    self.db.eval.memory.set_number(at.part(8, 8), r!(value + 2));
+                    self.db
+                        .eval
+                        .memory
+                        .set_number(at.part(word as usize, word as usize), r!(value + 2));
                 }
 
                 Op::LoadOwn1 { to, at } => load_own!(to, at, 1, u64),
@@ -686,11 +691,11 @@ impl<'a> Machine<'a> {
                 Op::LoadOwn2S { to, at } => load_own!(to, at, 2, i16),
                 Op::LoadOwn4S { to, at } => load_own!(to, at, 4, i32),
                 Op::LoadOwnPair { to, at } => {
-                    take_pointer!(to, Memory::own(memory + (at as usize), 8).read());
+                    take_pointer!(to, Memory::own(memory + (at as usize), word as usize).read());
                 }
                 Op::LoadOwnTriple { to, at } => {
-                    let at = Memory::own(memory + (at as usize), 16).read();
-                    let len = get!(self.db.eval.memory.number(at.part(8, 8)));
+                    let at = Memory::own(memory + (at as usize), 2 * (word as usize)).read();
+                    let len = get!(self.db.eval.memory.number(at.part(word as usize, word as usize)));
                     take_pointer!(to, at);
                     r!(to + 2) = len;
                 }
@@ -699,13 +704,16 @@ impl<'a> Machine<'a> {
                 Op::StoreOwn4 { value, at } => store_own!(value, at, 4),
                 Op::StoreOwn8 { value, at } => store_own!(value, at, 8),
                 Op::StoreOwnPair { value, at } => {
-                    let at = Memory::own(memory + (at as usize), 8);
+                    let at = Memory::own(memory + (at as usize), word as usize);
                     self.db.eval.memory.set_pointer(at, pointer!(value));
                 }
                 Op::StoreOwnTriple { value, at } => {
-                    let at = Memory::own(memory + (at as usize), 16);
+                    let at = Memory::own(memory + (at as usize), 2 * (word as usize));
                     self.db.eval.memory.set_pointer(at, pointer!(value));
-                    self.db.eval.memory.set_number(at.part(8, 8), r!(value + 2));
+                    self.db
+                        .eval
+                        .memory
+                        .set_number(at.part(word as usize, word as usize), r!(value + 2));
                 }
 
                 Op::LoadAny { to, index } => {

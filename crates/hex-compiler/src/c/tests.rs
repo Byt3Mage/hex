@@ -2,6 +2,7 @@
 //! one, only what is written is checked.
 
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     process::Command,
     sync::{
@@ -10,10 +11,10 @@ use std::{
     },
 };
 
-use super::{Fault, ROUTINE_FLAGS, Written, flags, link_flags, write};
+use super::{Fault, ROUTINE_FLAGS, Written, flags, link_flags, routines::called, write};
 use crate::{
     asm,
-    bodies::tests::file,
+    bodies::tests::file_for,
     library::tests::add_libraries,
     target::{Arch, Os, Target},
 };
@@ -31,8 +32,7 @@ fn written(text: &str) -> Result<Written, Vec<Fault>> {
 }
 
 fn written_for(target: Target, text: &str) -> Result<Written, Vec<Fault>> {
-    let mut p = file(text);
-    p.db.target = target;
+    let mut p = file_for(target, text);
     let app = p.app;
     let libraries = add_libraries(&mut p.db);
     for library in libraries {
@@ -504,6 +504,54 @@ fn routines_stand_alone() {
     let text = written(own).expect("it can be written").routines;
     assert!(!text.contains("SYMBOL(\"fmod\")") && text.contains("SYMBOL(\"fmodf\")"));
     is_right(own);
+}
+
+/// `core` has each that a C compiler may call, and none that no target calls.
+// rule: 14.3.2
+#[test]
+fn routines_are_called_on_some_target() {
+    let wide = [Arch::X86_64, Arch::Aarch64, Arch::Riscv64].map(|arch| Target::new(arch, Os::Freestanding));
+    let small = [(Arch::Arm, "cortex-m7"), (Arch::Riscv32, "rv32gc")].map(|(arch, name)| {
+        Target::new(arch, Os::Freestanding)
+            .for_processor(name)
+            .expect("it is one")
+    });
+    let called: BTreeSet<&str> = wide.into_iter().chain(small).flat_map(called).collect();
+    let source = include_str!("../../library/core/routines.hxl");
+    let named = source.split("export_name(\"").skip(1);
+    let named: BTreeSet<&str> = named.map(|rest| rest.split('"').next().unwrap_or_default()).collect();
+    assert_eq!(called, named);
+}
+
+// rule: 14.1.13
+#[test]
+fn floats_need_a_processor_with_them() {
+    let with = "#[trap_handler] fn trapped(info: &core::trap::TrapInfo): never { loop {} }
+        #[unsafe(start)] fn begin(stack: *usize, main: fn(): i32): never { _ := main(); loop {} }
+        fn half(x: f64): f64 { x * 0.5 } fn third(x: f32): f32 { x / 3.0 }";
+    let half = "pub fn main(): i32 { half(3.0) as i32 }";
+    let third = "pub fn main(): i32 { third(3.0) as i32 }";
+    let none = "const N: i32 = half(3.0) as i32; pub fn main(): i32 { N }";
+    for (arch, processor, main, missing) in [
+        (Arch::Arm, "cortex-m3", none, None),
+        (Arch::Arm, "cortex-m3", third, Some("`f32`")),
+        (Arch::Arm, "cortex-m4", third, None),
+        (Arch::Arm, "cortex-m4", half, Some("`f64`")),
+        (Arch::Arm, "cortex-m7", half, None),
+        (Arch::Riscv32, "rv32imac", third, Some("`f32`")),
+        (Arch::Riscv32, "rv32imafc", half, Some("`f64`")),
+        (Arch::Riscv32, "rv32gc", half, None),
+    ] {
+        let target = Target::new(arch, Os::Freestanding).for_processor(processor);
+        let mut p = file_for(target.expect("it is one"), &format!("{with}\n{main}"));
+        assert_eq!(p.errors(p.app), [""; 0]);
+        let program = p.db.program(p.app).expect("a start and a `main`");
+        match (write(&mut p.db, &program), missing) {
+            (Ok(_), None) => {}
+            (Err(faults), Some(name)) => assert!(faults[0].what.starts_with(name), "{faults:#?}"),
+            (result, _) => panic!("{processor}, {main}: {:?}", result.err()),
+        }
+    }
 }
 
 // rule: 14.8.3, 14.8.4, 14.8.5, 14.8.6, 14.8.7, 14.8.8

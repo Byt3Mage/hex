@@ -146,7 +146,7 @@ fn form(db: &mut Db, ty: TyId) -> Run<Form> {
         TyKind::Bool => Form::Bool,
         TyKind::Char => Form::Char,
         TyKind::Int { signed, bits } => Form::Int { signed, bits: bits.into() },
-        TyKind::Size { signed } => Form::Int { signed, bits: 64 },
+        TyKind::Size { signed } => Form::Int { signed, bits: db.target().word_bits() },
         // The number of its `TyId`, or of the `DefId` of the module.
         TyKind::Type(_) | TyKind::Module => Form::Int { signed: false, bits: 64 },
         TyKind::Float { .. } => Form::Float,

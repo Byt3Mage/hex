@@ -3,7 +3,6 @@
 
 use super::{
     DataId, Pointer, To,
-    bytes::WORD,
     info::{Form, info},
     run::Machine,
     values::widen,
@@ -16,6 +15,10 @@ use crate::{
         values,
     },
 };
+
+/// The size of a `type` and of a `module`, on every target, since they are there only while
+/// compiling (`types::layout`).
+const NAME: usize = 8;
 
 /// Where in static data a value is. What has no bytes may be in none.
 #[derive(Clone, Copy, Debug)]
@@ -52,10 +55,11 @@ impl Db {
             _ => None,
         };
         let at = pointer.map_or(0, |pointer| pointer.at as usize);
+        let word = self.eval.memory.word();
         let has_more = spot
             .data
-            .is_some_and(|data| self.data(data).bytes().len() >= (spot.at + (2 * WORD)));
-        let len = if has_more { self.number_at(spot.plus(WORD as u64), WORD) } else { 0 };
+            .is_some_and(|data| self.data(data).bytes().len() >= (spot.at + (2 * word)));
+        let len = if has_more { self.number_at(spot.plus(word as u64), word) } else { 0 };
         (Spot { data, at }, len)
     }
 
@@ -73,13 +77,13 @@ impl Db {
 
     /// The type at `spot`, a `type`.
     pub(crate) fn type_at(&mut self, spot: Spot) -> TyId {
-        let ty = TyId::from_bits(self.number_at(spot, WORD));
+        let ty = TyId::from_bits(self.number_at(spot, NAME));
         self.types.from_value(ty)
     }
 
     /// The module at `spot`, a `module`.
     pub(crate) fn module_at(&self, spot: Spot) -> DefId {
-        DefId::new(self.number_at(spot, WORD) as usize)
+        DefId::new(self.number_at(spot, NAME) as usize)
     }
 
     /// The value at `spot`, of the type `ty`, when it is one that types can hold.

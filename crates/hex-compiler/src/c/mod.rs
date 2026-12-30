@@ -11,6 +11,7 @@
 //! - `body`: functions, statements, and places.
 //! - `ops`: arithmetic, conversions, and intrinsics.
 //! - `flags`: what the C compiler is told.
+//! - `routines`: which functions it calls on its own.
 //! - `hooks`: what the program begins with, its heap, and its trap handler.
 //!
 //! # What C may not assume
@@ -32,6 +33,7 @@ mod data;
 mod flags;
 mod hooks;
 mod ops;
+mod routines;
 #[cfg(test)]
 pub(crate) mod tests;
 mod types;
@@ -153,7 +155,9 @@ pub fn write(db: &mut Db, program: &Program) -> Result<Written, Vec<Fault>> {
     // Each fault is kept, and the rest is still looked at.
     let start = program.start.map(|start| writer.start(start));
     let _ = writer.trap_handler(program.trap_handler);
-    writer.exported(program.package);
+    for def in writer.exported(program.package) {
+        writer.code(Code::Fn(FnRef { def, args: List::EMPTY }));
+    }
     writer.all_waiting();
     if writer.uses_heap {
         writer.within = "the program".to_string();
@@ -181,9 +185,18 @@ pub fn write(db: &mut Db, program: &Program) -> Result<Written, Vec<Fault>> {
 fn routines(db: &mut Db, others: &BTreeSet<String>) -> Result<String, Vec<Fault>> {
     let mut writer = Writer::new(db);
     writer.is_apart = true;
-    writer.symbols.clone_from(others);
     let _ = writer.trap_handler(None);
-    writer.exported(Db::CORE);
+    let called = routines::called(writer.db.target());
+    let mut own = writer.exported(Db::CORE);
+    own.retain(|&def| {
+        let name = writer.symbol(def).unwrap_or_default();
+        called.contains(&name.as_str()) && !others.contains(&name)
+    });
+    // The program does not lead to them, so nothing has looked at what they use.
+    writer.db.reach(&own);
+    for def in own {
+        writer.code(Code::Fn(FnRef { def, args: List::EMPTY }));
+    }
     writer.all_waiting();
     if !writer.faults.is_empty() {
         return Err(writer.faults);
@@ -221,6 +234,7 @@ impl<'a> Writer<'a> {
 
     /// The whole file, with `start` at its end.
     fn whole(self, start: &str) -> String {
+        let word = self.db.target().word_bytes();
         let Out { types, declared, data, bodies } = self.out;
         let kept: Vec<String> = self.kept.into_iter().collect();
         let kept = match kept.is_empty() {
@@ -231,7 +245,7 @@ impl<'a> Writer<'a> {
             ),
         };
         format!(
-            "{PRELUDE}\n// Types\n{types}\n// Declarations\n{declared}\n// Data\n{data}\n// Functions\n{bodies}\n{kept}{start}"
+            "#define WORD_BYTES {word}\n{PRELUDE}\n// Types\n{types}\n// Declarations\n{declared}\n// Data\n{data}\n// Functions\n{bodies}\n{kept}{start}"
         )
     }
 }
@@ -277,20 +291,14 @@ impl Writer<'_> {
         }
     }
 
-    /// The functions that something outside the program may call.
-    fn exported(&mut self, package: PackageId) {
-        for &def in &self.db.package_items(package).defs.clone() {
+    /// The functions of `package` that something outside the program may call.
+    fn exported(&mut self, package: PackageId) -> Vec<DefId> {
+        let mut found = self.db.package_items(package).defs.clone();
+        found.retain(|&def| {
             let is_fn = (self.db.def(def).kind == DefKind::Fn) && self.db.has_default(def);
-            if !is_fn || !self.db.member_args(def).is_empty() {
-                continue;
-            }
-            // One of `core` that the program has too is left to the program.
-            if let Some(name) = self.symbol(def)
-                && !(self.is_apart && self.symbols.contains(&name))
-            {
-                self.code(Code::Fn(FnRef { def, args: List::EMPTY }));
-            }
-        }
+            is_fn && self.db.member_args(def).is_empty() && self.symbol(def).is_some()
+        });
+        found
     }
 
     /// Links the library that supplies `def`, an item of an `extern` block (spec 10.22.13).

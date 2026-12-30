@@ -1,10 +1,11 @@
 // What a C compiler, or another code generator, calls on its own (spec 14.3.2): a copy of
 // something large may become a call of `memcpy`, and `x.floor()` one of `floor` where the
 // processor has no instruction for it. Each has the name and the signature that C gives it.
+// A program has those that may be called on its target, which the compiler has a list of.
 //
 // They are compiled apart from the program and always optimized. None of them traps, so they
-// have only operations that cannot fail. None is called from here, since a program may have its
-// own in place of one, and nothing here is large enough to be copied by a call.
+// have only operations that cannot fail. None is called from here by its name, since a program
+// may have its own in place of one, and nothing here is large enough to be copied by a call.
 
 use package::{cpu, ptr, target, target::{ARCH, Feature, Features}};
 
@@ -33,7 +34,7 @@ fn asked(): Features { cpu::ask() catch Features::none() }
 // Each part of a range is read or written at once with the largest type that fits, and the
 // last one overlaps the one before it, so that no byte is left over.
 
-/// What a loop reads and writes at once, which every 64-bit processor has registers for
+/// What a loop reads and writes at once, which a 64-bit processor has registers for
 const Block: type = [u64; 2];
 
 /// The size from which one instruction of `x86_64` for the whole range is faster than a loop
@@ -487,9 +488,12 @@ extern "C" fn memcmp(a: *u8, b: *u8, n: usize): i32 {
 /// two that are as near, to the even one. That is what is left without it.
 const ALL_WHOLE: f64 = 4503599627370496.0;
 
+/// The same for an `f32`
+const ALL_WHOLE_SMALL: f32 = 8388608.0;
+
 // Each gives a NaN, an infinity, and what is whole by its size back as it is. The sign is put
-// on at the end, for a result that is `-0.0`. An `f64` has every `f32`, and what a function
-// here gives for one is an `f32` too.
+// on at the end, for a result that is `-0.0`. Those for an `f32` use no `f64`, which some
+// processors with an `f32` lack.
 
 fn floor_of(x: f64): f64 {
     if not (x.abs() < ALL_WHOLE) { return x; }
@@ -497,12 +501,10 @@ fn floor_of(x: f64): f64 {
     (if near > x { near - 1.0 } else { near }).copysign(x)
 }
 
-fn trunc_of(x: f64): f64 { floor_of(x.abs()).copysign(x) }
-
-fn round_of(x: f64): f64 {
-    if not (x.abs() < ALL_WHOLE) { return x; }
-    low := floor_of(x.abs());
-    (if (x.abs() - low) >= 0.5 { low + 1.0 } else { low }).copysign(x)
+fn floor_of_small(x: f32): f32 {
+    if not (x.abs() < ALL_WHOLE_SMALL) { return x; }
+    near := ((x.abs() + ALL_WHOLE_SMALL) - ALL_WHOLE_SMALL).copysign(x);
+    (if near > x { near - 1.0 } else { near }).copysign(x)
 }
 
 // SAFETY: this is what C has under the name.
@@ -510,44 +512,64 @@ fn round_of(x: f64): f64 {
 extern "C" fn floor(x: f64): f64 { floor_of(x) }
 
 // SAFETY: this is what C has under the name.
+#[unsafe(export_name("floorf"))]
+extern "C" fn floorf(x: f32): f32 { floor_of_small(x) }
+
+// SAFETY: this is what C has under the name.
 #[unsafe(export_name("ceil"))]
 extern "C" fn ceil(x: f64): f64 { -floor_of(-x) }
 
 // SAFETY: this is what C has under the name.
-#[unsafe(export_name("trunc"))]
-extern "C" fn trunc(x: f64): f64 { trunc_of(x) }
-
-// SAFETY: this is what C has under the name.
-#[unsafe(export_name("round"))]
-extern "C" fn round(x: f64): f64 { round_of(x) }
-
-// SAFETY: this is what C has under the name.
-#[unsafe(export_name("floorf"))]
-extern "C" fn floorf(x: f32): f32 { floor_of(x as f64) as f32 }
-
-// SAFETY: this is what C has under the name.
 #[unsafe(export_name("ceilf"))]
-extern "C" fn ceilf(x: f32): f32 { -(floor_of(-(x as f64)) as f32) }
+extern "C" fn ceilf(x: f32): f32 { -floor_of_small(-x) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("trunc"))]
+extern "C" fn trunc(x: f64): f64 { floor_of(x.abs()).copysign(x) }
 
 // SAFETY: this is what C has under the name.
 #[unsafe(export_name("truncf"))]
-extern "C" fn truncf(x: f32): f32 { trunc_of(x as f64) as f32 }
+extern "C" fn truncf(x: f32): f32 { floor_of_small(x.abs()).copysign(x) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("round"))]
+extern "C" fn round(x: f64): f64 {
+    if not (x.abs() < ALL_WHOLE) { return x; }
+    low := floor_of(x.abs());
+    (if (x.abs() - low) >= 0.5 { low + 1.0 } else { low }).copysign(x)
+}
 
 // SAFETY: this is what C has under the name.
 #[unsafe(export_name("roundf"))]
-extern "C" fn roundf(x: f32): f32 { round_of(x as f64) as f32 }
+extern "C" fn roundf(x: f32): f32 {
+    if not (x.abs() < ALL_WHOLE_SMALL) { return x; }
+    low := floor_of_small(x.abs());
+    (if (x.abs() - low) >= 0.5 { low + 1.0 } else { low }).copysign(x)
+}
 
 // ---------------------------------------------------------------------------
 // The digits of a float
 
-/// How many bits come after the first one of an `f64`
+/// How the bits of a float are divided, from the lowest: its digits without the first, which is
+/// always 1, its power, and its sign
+struct Shape {
+    digits: i32,
+    /// What is added to the power of a number whose last digit stands for 1
+    bias: i32,
+    /// The bits of the power
+    powers: u64,
+}
+
+impl Copy for Shape {}
+
+const LARGE_FLOAT: Shape = Shape { digits: DIGITS, bias: BIAS, powers: INFINITE };
+const SMALL_FLOAT: Shape = Shape { digits: 23, bias: 150, powers: 0xFF << 23 };
+
+// The parts of an `f64`
 const DIGITS: i32 = 52;
-/// The first bit, which its form leaves out
-const HIDDEN: u64 = 1 << 52;
-const SIGN: u64 = 1 << 63;
-const INFINITE: u64 = 0x7FF << 52;
-/// What is added to the power of an `f64` whose last bit stands for 1
 const BIAS: i32 = 1075;
+const INFINITE: u64 = 0x7FF << 52;
+const SIGN: u64 = 1 << 63;
 
 /// `x << n`, and 0 when `n` is no amount for it
 fn up(x: u64, n: i32): u64 {
@@ -565,25 +587,43 @@ fn down(x: u64, n: i32): u64 {
 struct Parts { digits: u64, power: i32 }
 
 /// The parts of a finite number that is not 0, without its sign. The first of its digits is
-/// always `HIDDEN`.
-fn parts(x: f64): Parts {
-    bits := x.to_bits() & ~SIGN;
-    digits := bits & (HIDDEN -% 1);
-    power := down(bits, DIGITS) as i32;
-    if power != 0 { return .{ digits: digits | HIDDEN, power: power -% BIAS }; }
+/// always 1, in the bit after those of `shape`.
+#[inline(always)]
+fn parts_of(bits: u64, shape: Shape): Parts {
+    hidden := up(1, shape.digits);
+    digits := bits & (hidden -% 1);
+    power := down(bits & shape.powers, shape.digits) as i32;
+    if power != 0 { return .{ digits: digits | hidden, power: power -% shape.bias }; }
     // It is so small that its first digits are 0.
-    zeros := (digits.leading_zeros() as i32) -% 11;
-    .{ digits: up(digits, zeros), power: (1 -% BIAS) -% zeros }
+    zeros := (digits.leading_zeros() as i32) -% (63 -% shape.digits);
+    .{ digits: up(digits, zeros), power: (1 -% shape.bias) -% zeros }
+}
+
+fn parts(x: f64): Parts { parts_of(x.to_bits(), LARGE_FLOAT) }
+
+/// The bits of `digits * 2^power`, which a float of this shape has a value for
+#[inline(always)]
+fn exact(digits: u64, power: i32, shape: Shape): u64 {
+    if digits == 0 { return 0; }
+    zeros := (digits.leading_zeros() as i32) -% (63 -% shape.digits);
+    whole := up(digits, zeros);
+    field := (power -% zeros) +% shape.bias;
+    if field > 0 { return (whole & (up(1, shape.digits) -% 1)) | up(field as u64, shape.digits); }
+    // It is one of the smallest, whose first digits are 0.
+    down(whole, 1 -% field)
 }
 
 fn is_finite(x: f64): bool { (x.to_bits() & INFINITE) != INFINITE }
 
 // ---------------------------------------------------------------------------
 // The remainder
+//
+// It is exact: as in a division by hand, some more digits of the first number come to what is
+// left so far, which is then divided again.
 
-/// The remainder is exact: as in a division by hand, some more digits of `x` come to what
-/// is left so far, which is then divided again.
-fn remainder(x: f64, y: f64): f64 {
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("fmod"))]
+extern "C" fn fmod(x: f64, y: f64): f64 {
     if not is_finite(x) or (y == 0.0) or (y != y) { return (x * y) / (x * y); }
     if x.abs() < y.abs() { return x; }
     a := parts(x);
@@ -598,27 +638,30 @@ fn remainder(x: f64, y: f64): f64 {
         left = unsafe { up(left, step).unchecked_rem(b.digits) };
         more = more -% step;
     }
-    exact(left, b.power).copysign(x)
+    f64::from_bits(exact(left, b.power, LARGE_FLOAT)).copysign(x)
 }
-
-/// `digits * 2^power`, which an `f64` has a value for
-fn exact(digits: u64, power: i32): f64 {
-    if digits == 0 { return 0.0; }
-    zeros := (digits.leading_zeros() as i32) -% 11;
-    whole := up(digits, zeros);
-    field := (power -% zeros) +% BIAS;
-    if field > 0 { return f64::from_bits((whole & (HIDDEN -% 1)) | up(field as u64, DIGITS)); }
-    // It is one of the smallest, whose first digits are 0.
-    f64::from_bits(down(whole, 1 -% field))
-}
-
-// SAFETY: this is what C has under the name.
-#[unsafe(export_name("fmod"))]
-extern "C" fn fmod(x: f64, y: f64): f64 { remainder(x, y) }
 
 // SAFETY: this is what C has under the name.
 #[unsafe(export_name("fmodf"))]
-extern "C" fn fmodf(x: f32, y: f32): f32 { remainder(x as f64, y as f64) as f32 }
+extern "C" fn fmodf(x: f32, y: f32): f32 {
+    is_endless := (x.to_bits() & 0x7F800000) == 0x7F800000;
+    if is_endless or (y == 0.0) or (y != y) { return (x * y) / (x * y); }
+    if x.abs() < y.abs() { return x; }
+    a := parts_of(x.to_bits() as u64, SMALL_FLOAT);
+    b := parts_of(y.to_bits() as u64, SMALL_FLOAT);
+    by := b.digits as u32;
+    // SAFETY: the digits of a number are never 0.
+    mut left := unsafe { (a.digits as u32).unchecked_rem(by) };
+    mut more := a.power -% b.power;
+    while (more > 0) and (left != 0) {
+        // What is left has 24 bits at most, so there is room for 8 more.
+        step := if more < 8 { more } else { 8 };
+        // SAFETY: the digits of a number are never 0, and `step` is less than 32.
+        left = unsafe { left.unchecked_shl(step).unchecked_rem(by) };
+        more = more -% step;
+    }
+    f32::from_bits(exact(left as u64, b.power, SMALL_FLOAT) as u32).copysign(x)
+}
 
 // ---------------------------------------------------------------------------
 // A product and a sum, rounded once
@@ -799,3 +842,311 @@ extern "C" fn swap_bytes(x: u64): u64 {
     pairs := (down(halves, 16) & 0x0000FFFF0000FFFF) | up(halves & 0x0000FFFF0000FFFF, 16);
     (down(pairs, 8) & 0x00FF00FF00FF00FF) | up(pairs & 0x00FF00FF00FF00FF, 8)
 }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__popcountsi2"))]
+extern "C" fn count_ones_32(x: u32): i32 { count_ones(x as u64) }
+
+// SAFETY: this is what C has under the name. It is not asked about 0.
+#[unsafe(export_name("__clzsi2"))]
+extern "C" fn leading_zeros_32(x: u32): i32 { leading_zeros(x as u64) -% 32 }
+
+// SAFETY: this is what C has under the name. It is not asked about 0.
+#[unsafe(export_name("__ctzsi2"))]
+extern "C" fn trailing_zeros_32(x: u32): i32 { trailing_zeros(x as u64) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__bswapsi2"))]
+extern "C" fn swap_bytes_32(x: u32): u32 { down(swap_bytes(x as u64), 32) as u32 }
+
+// ---------------------------------------------------------------------------
+// A shift of 64 bits, for processors that shift only 32
+//
+// It must not become a call of itself, so only its halves are shifted by an amount that is not
+// known. C asks for an amount less than 64.
+
+fn low_half(x: u64): u32 { x as u32 }
+fn high_half(x: u64): u32 { down(x, 32) as u32 }
+fn of_halves(high: u32, low: u32): u64 { up(high as u64, 32) | (low as u64) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__ashldi3"))]
+extern "C" fn shift_up(x: u64, n: i32): u64 {
+    // SAFETY: each amount is less than 32. The bits that go from half to half are moved by 1 and
+    // then the rest, since that could be 32.
+    unsafe {
+        if n >= 32 { return of_halves(low_half(x).unchecked_shl(n -% 32), 0); }
+        over := (low_half(x) >> 1).unchecked_shr(31 -% n);
+        of_halves(high_half(x).unchecked_shl(n) | over, low_half(x).unchecked_shl(n))
+    }
+}
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__lshrdi3"))]
+extern "C" fn shift_down(x: u64, n: i32): u64 {
+    // SAFETY: as in `shift_up`.
+    unsafe {
+        if n >= 32 { return of_halves(0, high_half(x).unchecked_shr(n -% 32)); }
+        over := (high_half(x) << 1).unchecked_shl(31 -% n);
+        of_halves(high_half(x).unchecked_shr(n), low_half(x).unchecked_shr(n) | over)
+    }
+}
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__ashrdi3"))]
+extern "C" fn shift_down_signed(x: i64, n: i32): i64 {
+    high := high_half(x as u64) as i32;
+    // SAFETY: as in `shift_up`.
+    unsafe {
+        if n >= 32 { return of_halves((high >> 31) as u32, high.unchecked_shr(n -% 32) as u32) as i64; }
+        over := ((high as u32) << 1).unchecked_shl(31 -% n);
+        of_halves(high.unchecked_shr(n) as u32, low_half(x as u64).unchecked_shr(n) | over) as i64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A division of 64 bits, for processors that divide only 32
+//
+// It must not become a call of itself, so it divides only numbers of 32 bits.
+
+struct Divided { quotient: u64, rest: u64 }
+
+/// `x / by` and what is left, where `by` is more than the upper half of `x`, so that the quotient
+/// has 32 bits at most. It is found by its upper and its lower 16 bits.
+fn divide_long(x: u64, by: u32): Divided {
+    // The first bit of `by` becomes 1, so that 16 bits that are guessed from its upper half are
+    // too large by 2 at most.
+    zeros := by.leading_zeros() as i32;
+    by := up(by as u64, zeros) as u32;
+    x := up(x, zeros);
+    first := half_of(high_half(x), down(low_half(x) as u64, 16) as u32, by);
+    last := half_of(first.rest as u32, low_half(x) & 0xFFFF, by);
+    Divided { quotient: up(first.quotient, 16) | last.quotient, rest: down(last.rest, zeros) }
+}
+
+/// `((high * 2^16) + low) / by` and what is left. `high` is less than `by`, whose first bit is 1,
+/// and `low` has 16 bits, so the quotient has 16 too.
+fn half_of(high: u32, low: u32, by: u32): Divided {
+    upper := down(by as u64, 16) as u32;
+    lower := by & 0xFFFF;
+    // SAFETY: the first bit of `upper` is 1.
+    mut guess := unsafe { high.unchecked_div(upper) };
+    mut rest := high -% (guess *% upper);
+    // Once `rest` has more than 16 bits, the guess is right too.
+    while (rest <= 0xFFFF) and ((guess > 0xFFFF) or ((guess *% lower) > ((rest *% 0x10000) | low))) {
+        guess = guess -% 1;
+        rest = rest +% upper;
+    }
+    whole := (high *% 0x10000) | low;
+    Divided { quotient: guess as u64, rest: (whole -% (guess *% by)) as u64 }
+}
+
+/// `by` is not 0, which C promises.
+fn divide(x: u64, by: u64): Divided {
+    if high_half(x | by) == 0 {
+        .{ x, by } := .{ low_half(x), low_half(by) };
+        // SAFETY: `by` is not 0.
+        quotient := unsafe { x.unchecked_div(by) };
+        return Divided { quotient: quotient as u64, rest: (x -% (quotient *% by)) as u64 };
+    }
+    if high_half(by) == 0 {
+        by := low_half(by);
+        // SAFETY: `by` is not 0.
+        upper := unsafe { high_half(x).unchecked_div(by) };
+        rest := high_half(x) -% (upper *% by);
+        lower := divide_long(up(rest as u64, 32) | (low_half(x) as u64), by);
+        return Divided { quotient: up(upper as u64, 32) | lower.quotient, rest: lower.rest };
+    }
+    // Half of `x` by the first 32 bits of `by`, so that the quotient has 32 bits. It is right or
+    // too large by 1, so 1 less is right or too small by 1.
+    zeros := high_half(by).leading_zeros() as i32;
+    near := divide_long(down(x, 1), high_half(up(by, zeros)));
+    guess := down(up(near.quotient, zeros), 31);
+    quotient := if guess == 0 { 0 } else { guess -% 1 };
+    rest := x -% (quotient *% by);
+    if rest < by { return Divided { quotient, rest }; }
+    Divided { quotient: quotient +% 1, rest: rest -% by }
+}
+
+/// The same for numbers with a sign. The rest has that of `x`.
+fn divide_signed(x: i64, by: i64): Divided {
+    whole := divide(without_sign(x), without_sign(by));
+    Divided {
+        quotient: with_sign(whole.quotient, (x < 0) != (by < 0)),
+        rest: with_sign(whole.rest, x < 0),
+    }
+}
+
+fn without_sign(x: i64): u64 { with_sign(x as u64, x < 0) }
+fn with_sign(x: u64, is_minus: bool): u64 { if is_minus { 0 -% x } else { x } }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__udivdi3"))]
+extern "C" fn quotient_of(x: u64, by: u64): u64 { divide(x, by).quotient }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__umoddi3"))]
+extern "C" fn rest_of(x: u64, by: u64): u64 { divide(x, by).rest }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__divdi3"))]
+extern "C" fn signed_quotient_of(x: i64, by: i64): i64 { divide_signed(x, by).quotient as i64 }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__moddi3"))]
+extern "C" fn signed_rest_of(x: i64, by: i64): i64 { divide_signed(x, by).rest as i64 }
+
+// On `arm` one function gives both, in four registers, which no type of C is given in. So each of
+// these calls one that gives the quotient, and puts the rest on the stack.
+
+extern "C" fn divide_into(x: u64, by: u64, rest: &mut u64): u64 {
+    whole := divide(x, by);
+    *rest = whole.rest;
+    whole.quotient
+}
+
+extern "C" fn divide_signed_into(x: i64, by: i64, rest: &mut u64): u64 {
+    whole := divide_signed(x, by);
+    *rest = whole.rest;
+    whole.quotient
+}
+
+// SAFETY: this is what C has under the name.
+#[naked, unsafe(export_name("__aeabi_uldivmod"))]
+extern "C" fn divide_arm(x: u64, by: u64) {
+    // SAFETY: the numbers stay where they were given. The address of the rest is the first word
+    // on the stack, which is still at a multiple of 8, and is given back as it was.
+    unsafe {
+        asm arm {
+            push {r6, lr};
+            sub sp, sp, 16;
+            add r6, sp, 8;
+            str r6, [sp];
+            bl divide_into;
+            ldrd r2, r3, [sp + 8];
+            add sp, sp, 16;
+            pop {r6, pc};
+        }
+    }
+}
+
+// SAFETY: this is what C has under the name.
+#[naked, unsafe(export_name("__aeabi_ldivmod"))]
+extern "C" fn divide_signed_arm(x: i64, by: i64) {
+    // SAFETY: the numbers stay where they were given. The address of the rest is the first word
+    // on the stack, which is still at a multiple of 8, and is given back as it was.
+    unsafe {
+        asm arm {
+            push {r6, lr};
+            sub sp, sp, 16;
+            add r6, sp, 8;
+            str r6, [sp];
+            bl divide_signed_into;
+            ldrd r2, r3, [sp + 8];
+            add sp, sp, 16;
+            pop {r6, pc};
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 64 bits as a float and back, for processors that do so only with 32
+
+// Both halves are exact, so only the sum is rounded.
+fn to_f64(x: u64): f64 { ((high_half(x) as f64) * 4294967296.0) + (low_half(x) as f64) }
+fn signed_to_f64(x: i64): f64 { ((high_half(x as u64) as i32 as f64) * 4294967296.0) + (low_half(x as u64) as f64) }
+
+fn to_f32(x: u64): f32 {
+    if high_half(x) == 0 { return low_half(x) as f32; }
+    // The first 32 bits, with the last one 1 when there is more after them. That is more than an
+    // `f32` keeps, so it is rounded once.
+    zeros := high_half(x).leading_zeros() as i32;
+    all := up(x, zeros);
+    first := high_half(all) | ((low_half(all) != 0) as u32);
+    // By 2 to the power of how many bits were left out
+    (first as f32) * f32::from_bits(((159 -% zeros) as u32) *% 0x800000)
+}
+
+fn signed_to_f32(x: i64): f32 {
+    size := to_f32(without_sign(x));
+    if x < 0 { -size } else { size }
+}
+
+/// The whole part of a float with these bits, without its sign. C asks for none that does not
+/// fit.
+fn whole_of(bits: u64, shape: Shape): u64 {
+    // What is smaller than any with a first digit of 1 is less than 1.
+    if (bits & shape.powers) == 0 { return 0; }
+    x := parts_of(bits, shape);
+    if x.power >= 0 { up(x.digits, x.power) } else { down(x.digits, 0 -% x.power) }
+}
+
+fn from_f64(x: f64): u64 { with_sign(whole_of(x.to_bits(), LARGE_FLOAT), x < 0.0) }
+fn from_f32(x: f32): u64 { with_sign(whole_of(x.to_bits() as u64, SMALL_FLOAT), x < 0.0) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__floatundidf"))]
+extern "C" fn riscv_to_f64(x: u64): f64 { to_f64(x) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__floatdidf"))]
+extern "C" fn riscv_signed_to_f64(x: i64): f64 { signed_to_f64(x) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__floatundisf"))]
+extern "C" fn riscv_to_f32(x: u64): f32 { to_f32(x) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__floatdisf"))]
+extern "C" fn riscv_signed_to_f32(x: i64): f32 { signed_to_f32(x) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__fixunsdfdi"))]
+extern "C" fn riscv_from_f64(x: f64): u64 { from_f64(x) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__fixdfdi"))]
+extern "C" fn riscv_signed_from_f64(x: f64): i64 { from_f64(x) as i64 }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__fixunssfdi"))]
+extern "C" fn riscv_from_f32(x: f32): u64 { from_f32(x) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__fixsfdi"))]
+extern "C" fn riscv_signed_from_f32(x: f32): i64 { from_f32(x) as i64 }
+
+// Those of `arm` have floats in the registers of integers, even where all other functions have
+// them in those of floats. So they are given the bits of one, and give them.
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__aeabi_ul2d"))]
+extern "C" fn arm_to_f64(x: u64): u64 { to_f64(x).to_bits() }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__aeabi_l2d"))]
+extern "C" fn arm_signed_to_f64(x: i64): u64 { signed_to_f64(x).to_bits() }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__aeabi_ul2f"))]
+extern "C" fn arm_to_f32(x: u64): u32 { to_f32(x).to_bits() }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__aeabi_l2f"))]
+extern "C" fn arm_signed_to_f32(x: i64): u32 { signed_to_f32(x).to_bits() }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__aeabi_d2ulz"))]
+extern "C" fn arm_from_f64(bits: u64): u64 { from_f64(f64::from_bits(bits)) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__aeabi_d2lz"))]
+extern "C" fn arm_signed_from_f64(bits: u64): i64 { from_f64(f64::from_bits(bits)) as i64 }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__aeabi_f2ulz"))]
+extern "C" fn arm_from_f32(bits: u32): u64 { from_f32(f32::from_bits(bits)) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__aeabi_f2lz"))]
+extern "C" fn arm_signed_from_f32(bits: u32): i64 { from_f32(f32::from_bits(bits)) as i64 }

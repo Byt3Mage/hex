@@ -7,7 +7,7 @@ use std::{fmt::Write, rc::Rc};
 
 use hex_syntax::span::Span;
 
-use super::{Failed, Writer, body::Here, types::int};
+use super::{Failed, Writer, body::Here, types, types::int};
 use crate::{
     bodies::tree::FnRef,
     eval::info::{Form, Info},
@@ -245,7 +245,7 @@ impl Writer<'_> {
                 self.trap_if(here, out, &test, Trap::Overflow, span);
                 made
             }
-            Mode::Saturating if int.is_whole() => {
+            Mode::Saturating => {
                 let low = match (int.signed, name) {
                     (false, "sub") => "1".to_string(),
                     (false, _) => "0".to_string(),
@@ -253,16 +253,12 @@ impl Writer<'_> {
                     (true, "sub") => format!("{y} > 0"),
                     (true, _) => format!("({x} < 0) != ({y} < 0)"),
                 };
-                format!(
-                    "({{ {ty} made; {} ? (({low}) ? {least} : {most}) : made; }})",
-                    builtin("made")
-                )
+                let mut test = builtin("made");
+                if !int.is_whole() {
+                    let _ = write!(test, " || (made < {least}) || (made > {most})");
+                }
+                format!("({{ {ty} made; ({test}) ? (({low}) ? {least} : {most}) : made; }})")
             }
-            // Nothing here has more than 126 bits.
-            Mode::Saturating => format!(
-                "({{ i128 made = (i128){x} {op} (i128){y}; \
-                 ({ty})((made < {least}) ? {least} : (made > {most}) ? {most} : made); }})"
-            ),
         })
     }
 
@@ -282,7 +278,7 @@ impl Writer<'_> {
                 format!("(u8)(({x}.p {sign} {y}.p) {join} ({x}.n {sign} {y}.n))")
             }
             (Form::Object { .. }, Compare::Eq | Compare::Ne) => {
-                format!("(u8)(({x}.p {sign} {y}.p) {join} (WORD({x}.v[0], TYPE_ID) {sign} WORD({y}.v[0], TYPE_ID)))")
+                format!("(u8)(({x}.p {sign} {y}.p) {join} (ID({x}.v[0]) {sign} ID({y}.v[0])))")
             }
             (Form::Wide(_) | Form::Object { .. }, _) => return Err(self.no_operator(&a.info)),
             _ => format!("(u8)({x} {sign} {y})"),
@@ -301,8 +297,8 @@ impl Writer<'_> {
                 _ => value.clone(),
             },
             Convert::Expose => match own.info.form {
-                Form::Wide(_) | Form::Object { .. } => format!("(u64){value}.p"),
-                _ => format!("(u64){value}"),
+                Form::Wide(_) | Form::Object { .. } => format!("(W){value}.p"),
+                _ => format!("(W){value}"),
             },
             Convert::Slice => {
                 let &Form::Thin(array) = &own.info.form else { return Err(self.no_operator(&own.info)) };
@@ -318,7 +314,7 @@ impl Writer<'_> {
                 let mut tables = Vec::new();
                 for of in self.listed(traits) {
                     let table = self.vtable(crate::eval::Vtable { ty, of })?;
-                    tables.push(format!("(const u64 *){table}"));
+                    tables.push(format!("(const W *){table}"));
                 }
                 format!("({}){{{value}, {{{}}}}}", self.ty(to.ty)?, tables.join(", "))
             }
@@ -338,7 +334,7 @@ impl Writer<'_> {
                     };
                     tables.push(match word {
                         None => format!("from.v[{index}]"),
-                        Some(word) => format!("(const u64 *)WORD(from.v[{index}], {word})"),
+                        Some(word) => format!("(const W *)WORD(from.v[{index}], {word})"),
                     });
                 }
                 format!(
@@ -371,8 +367,9 @@ impl Writer<'_> {
         if let Form::Float = own.info.form {
             // Both are powers of two, or 0, so they are the same as floats.
             let (least, past) = (int.least() as f64, (int.most() + 1) as f64);
+            let small = if own.info.size == 4 { "f" } else { "" };
             return Ok(format!(
-                "TO_INT({ty}, {value}, {least:e}, {past:e}, {}, {})",
+                "TO_INT({ty}, {value}, {least:e}{small}, {past:e}{small}, {}, {})",
                 int.number(int.least()),
                 int.number(int.most())
             ));
@@ -407,6 +404,7 @@ impl Writer<'_> {
         };
         // The bits of an integer without its sign.
         let bits = |int: Int, value: &str| format!("((u64)({value}) & {}ull)", u64::MAX >> (64 - int.bits));
+        let signed = types::int(true, self.db.target().word_bytes());
         let need = |this: &mut Self| int.ok_or_else(|| this.failed("an intrinsic on what is no integer".to_string()));
         let made = match intrinsic {
             Intrinsic::SizeOf => format!("{}ull", self.ty_arg(of)?.size),
@@ -456,9 +454,9 @@ impl Writer<'_> {
             | Intrinsic::FailInText
             | Intrinsic::FailAtCall => return self.act(out, "__builtin_unreachable();"),
             Intrinsic::Leak | Intrinsic::NoteText | Intrinsic::NoteEnd | Intrinsic::MakeStatic => return Ok(()),
-            Intrinsic::TargetArch => format!("{}", self.db.target.arch as u32),
-            Intrinsic::TargetOs => format!("{}", self.db.target.os as u32),
-            Intrinsic::TargetFeatures => format!("{}ull", self.db.target.features.bits()),
+            Intrinsic::TargetArch => format!("{}", self.db.target().arch as u32),
+            Intrinsic::TargetOs => format!("{}", self.db.target().os as u32),
+            Intrinsic::TargetFeatures => format!("{}ull", self.db.target().features.bits()),
             Intrinsic::Expect => format!("({ty})__builtin_expect({a}, {b})"),
             Intrinsic::Unreachable => return self.act(out, "__builtin_unreachable();"),
             Intrinsic::Assume => return self.act(out, &format!("if (!{a}) __builtin_unreachable();")),
@@ -509,18 +507,18 @@ impl Writer<'_> {
             }
             Intrinsic::Offset => match self.ty_arg(of)?.size {
                 0 => a.to_string(),
-                size => format!("(P)((u8 *){a} + ((i64){b} * {size}ll))"),
+                size => format!("(P)((u8 *){a} + ({b} * ({signed}){size}))"),
             },
             Intrinsic::WrappingOffset => {
                 let size = self.ty_arg(of)?.size;
-                format!("(P)((u64){a} + ((u64){b} * {size}ull))")
+                format!("(P)((W){a} + ((W){b} * (W){size}ull))")
             }
             Intrinsic::Slice => format!("(S){{{a}, {b}}}"),
-            Intrinsic::PtrFromAddr => format!("(P){a}"),
-            Intrinsic::Dangling => format!("(P){}ull", self.ty_arg(of)?.align),
+            Intrinsic::PtrFromAddr => format!("(P)(W){a}"),
+            Intrinsic::Dangling => format!("(P)(W){}ull", self.ty_arg(of)?.align),
             Intrinsic::Prefetch => {
                 let own = given.first().map(|known| known.info.clone());
-                let start = if own.is_some_and(|own| own.size > 8) { ".p" } else { "" };
+                let start = if own.is_some_and(|own| own.size > self.db.target().word_bytes()) { ".p" } else { "" };
                 return self.act(out, &format!("__builtin_prefetch({a}{start});"));
             }
             Intrinsic::HeapAlloc | Intrinsic::HeapFree | Intrinsic::HeapResize => {
@@ -596,32 +594,33 @@ impl Writer<'_> {
             }
             Intrinsic::OverflowingAdd | Intrinsic::OverflowingSub | Intrinsic::OverflowingMul => {
                 let int = need(self)?;
-                let (name, op) = match intrinsic {
-                    Intrinsic::OverflowingAdd => ("add", "+"),
-                    Intrinsic::OverflowingSub => ("sub", "-"),
-                    _ => ("mul", "*"),
+                let name = match intrinsic {
+                    Intrinsic::OverflowingAdd => "add",
+                    Intrinsic::OverflowingSub => "sub",
+                    _ => "mul",
                 };
                 let own = int.ty();
+                let test = format!("__builtin_{name}_overflow({a}, {b}, &made)");
                 match int.is_whole() {
-                    true => format!(
-                        "({{ {own} made; u8 over = __builtin_{name}_overflow({a}, {b}, &made); \
-                         ({ty}){{ .f0 = made, .f1 = over }}; }})"
-                    ),
+                    true => format!("({{ {own} made; u8 over = {test}; ({ty}){{ .f0 = made, .f1 = over }}; }})"),
                     false => format!(
-                        "({{ i128 whole = (i128){a} {op} (i128){b}; {own} made = {}; \
-                         ({ty}){{ .f0 = made, .f1 = made != whole }}; }})",
-                        int.cut("whole")
+                        "({{ {own} made; u8 over = {test}; {own} cut = {}; \
+                         ({ty}){{ .f0 = cut, .f1 = over | (cut != made) }}; }})",
+                        int.cut("made")
                     ),
                 }
             }
             Intrinsic::WideningMul => {
                 let int = need(self)?;
+                let (low, up) = (int.cut("low"), 64 - int.bits);
+                let high = match up {
+                    0 => int.cut("high"),
+                    _ => int.cut(&format!("(high << {up}) | (low >> {})", int.bits)),
+                };
                 format!(
-                    "({{ u128 whole = (u128){} * {}; ({ty}){{ .f0 = {}, .f1 = {} }}; }})",
+                    "({{ u64 a = {}, b = {}, low = a * b, high = upper_half(a, b); ({ty}){{ .f0 = {low}, .f1 = {high} }}; }})",
                     bits(int, a),
-                    bits(int, b),
-                    int.cut("whole"),
-                    int.cut(&format!("whole >> {}", int.bits))
+                    bits(int, b)
                 )
             }
             Intrinsic::UncheckedNeg => self.unary(here, out, UnOp::Neg(Mode::Unchecked), &given[0], &result, span)?,

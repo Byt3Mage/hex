@@ -405,10 +405,12 @@ impl Collector<'_> {
     fn not_for_features(&self, ast: &Ast, place: Place, item: &Item, attr: &Attr) -> Option<ResolveErrorKind> {
         let ItemKind::Fn(decl) = &item.kind else { return None };
         for arg in ast.list(attr.args) {
-            if let AttrArg::Name { name, .. } = arg
-                && Features::named(self.db.text(name.name)).is_none()
-            {
-                return Some(ResolveErrorKind::NoFeature { name: self.db.text(name.name).to_string() });
+            let AttrArg::Name { name, .. } = arg else { continue };
+            let name = self.db.text(name.name).to_string();
+            match Features::named(&name) {
+                None => return Some(ResolveErrorKind::NoFeature { name }),
+                Some(own) if own.whole().is_some() => return Some(ResolveErrorKind::WholeFeature { name }),
+                Some(_) => {}
             }
         }
         let parent = self.db.def(place.parent);

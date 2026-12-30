@@ -154,7 +154,7 @@ fn done(command: Command) -> Result<ExitCode, Failure> {
         }
         Command::Run { package, release, args } => {
             let (root, loaded) = load(&package)?;
-            let target = loaded.db.target;
+            let target = loaded.db.target();
             if !target.is_host() {
                 return Err(Failure::Elsewhere(target.name()));
             }
