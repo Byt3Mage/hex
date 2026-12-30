@@ -213,10 +213,16 @@ impl Writer<'_> {
         if self.db.has_attr(def, "target_feature") {
             return Err(self.failed("`#[target_feature]`".to_string()));
         }
+        if self.is_apart {
+            // A library that the program is linked with keeps its own.
+            place.push_str("__attribute__((visibility(\"hidden\"))) ");
+        }
         place.push_str(&self.section(def));
-        let symbol = self
-            .symbol(def)
-            .map_or(String::new(), |name| format!(" SYMBOL({})", quoted(name.as_bytes())));
+        let symbol = self.symbol(def).map_or(String::new(), |name| {
+            let written = format!(" SYMBOL({})", quoted(name.as_bytes()));
+            self.symbols.insert(name);
+            written
+        });
         Ok((place, symbol))
     }
 

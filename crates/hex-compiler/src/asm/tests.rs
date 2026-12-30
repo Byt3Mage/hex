@@ -1,24 +1,24 @@
 //! What each instruction set knows, and blocks for all of them, through the C back end. Where
 //! clang is installed, its assembler reads them, and where qemu is too, they run.
 
-use std::process::Command;
+use std::{collections::BTreeSet, process::Command};
 
 use super::{Bank, isa};
 use crate::{
     bodies::tests::file,
-    c::{self, FLAGS, Fault},
+    c::{self, FLAGS, Fault, ROUTINE_FLAGS, Written, program_flags},
     target::{Arch, Os, Target},
 };
 
 /// The program `text`, which uses no library, as C for `arch`.
-fn written(arch: Arch, text: &str) -> Result<String, Vec<Fault>> {
+fn written(arch: Arch, text: &str) -> Result<Written, Vec<Fault>> {
     let mut p = file(text);
     p.db.target = Target { arch, os: Os::Linux };
     let found = p.db.diagnostics(p.app);
     let found: Vec<String> = found.iter().map(|error| error.kind.to_string()).collect();
     assert!(found.is_empty(), "{found:?}");
     let program = p.db.program(p.app).expect("it has no errors");
-    c::write(&mut p.db, &program).map(|written| written.text)
+    c::write(&mut p.db, &program)
 }
 
 /// The instructions of `block` as the assembler reads them, each on a line.
@@ -28,7 +28,7 @@ fn assembled(arch: Arch, block: &str) -> Vec<String> {
          #[naked] pub extern \"C\" fn named() {{ unsafe {{ asm {} {{\n{block}\n}} }} }}",
         arch.name()
     );
-    let text = written(arch, &text).expect("it can be written");
+    let text = written(arch, &text).expect("it can be written").text;
     let start = text.find("    __asm__(").expect("the block is there");
     let end = start + text[start..].find(");\n#line").expect("it ends");
     let mut out = String::new();
@@ -169,9 +169,9 @@ fn riscv_is_written() {
     }
 }
 
-/// Whether the text of `source`, which is C, can be a program for `arch` that gives 0. It is
-/// not asked where a tool for that is missing.
-fn runs(arch: Arch, name: &str, source: &str) {
+/// Whether the text of `source`, which is C, can be a program for `arch` that gives 0, with
+/// what C calls on its own in `routines`. It is not asked where a tool for that is missing.
+pub(crate) fn runs(arch: Arch, name: &str, source: &str, routines: &str) {
     let (target, more, emulator): (&str, &[&str], &str) = match arch {
         Arch::X86_64 => ("x86_64-linux-gnu", &[], ""),
         Arch::Aarch64 => ("aarch64-linux-gnu", &[], "qemu-aarch64"),
@@ -190,11 +190,30 @@ fn runs(arch: Arch, name: &str, source: &str) {
     let base = std::env::temp_dir().join(format!("hex_asm_{}_{name}_{}", std::process::id(), arch.name()));
     let file = base.with_extension("c");
     std::fs::write(&file, source).expect("a file can be written");
+    let (apart, object) = (base.with_extension("r.c"), base.with_extension("o"));
+    std::fs::write(&apart, routines).expect("a file can be written");
+    let mut command = Command::new("clang");
+    command
+        .arg(format!("--target={target}"))
+        .args(FLAGS)
+        .args(more)
+        .args(ROUTINE_FLAGS);
+    let built = command.args(["-c", "-o"]).args([&object, &apart]).output();
+    let has_routines = built.is_ok_and(|built| {
+        let said = String::from_utf8_lossy(&built.stderr);
+        assert!(
+            built.status.success() || said.contains("unable to create target"),
+            "{}: {said}",
+            arch.name()
+        );
+        built.status.success()
+    });
     for level in ["-O0", "-O2"] {
         let clang = |last: &[&str]| {
             let mut command = Command::new("clang");
             command.arg(format!("--target={target}")).args(FLAGS).args(more);
-            command.args(["-ffreestanding", "-fno-stack-protector", level, "-o"]);
+            command.args(program_flags(Target { arch, os: Os::Linux }, &BTreeSet::new()));
+            command.args([level, "-fuse-ld=lld", "-o"]);
             command.args([&base, &file]).args(last).output().ok()
         };
         let Some(built) = clang(&["-c"]) else { break };
@@ -204,7 +223,11 @@ fn runs(arch: Arch, name: &str, source: &str) {
             break;
         }
         assert!(built.status.success(), "{}: {said}", arch.name());
-        let linked = clang(&["-fuse-ld=lld", "-nostdlib", "-static"]);
+        let object = object.to_string_lossy();
+        if !has_routines {
+            continue;
+        }
+        let linked = clang(&[&object]);
         if linked.is_none_or(|linked| !linked.status.success()) {
             continue;
         }
@@ -217,8 +240,9 @@ fn runs(arch: Arch, name: &str, source: &str) {
             assert_eq!(status.code(), Some(0), "{} {level}", arch.name());
         }
     }
-    let _ = std::fs::remove_file(&file);
-    let _ = std::fs::remove_file(&base);
+    for file in [&file, &base, &apart, &object] {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 /// What the C back end gives for a target with pointers of 4 bytes, which it does not know
@@ -312,16 +336,47 @@ fn blocks_run_for_each_instruction_set() {
         }";
     for &(arch, text) in PROGRAMS {
         let text = format!("{text}\n{check}");
-        let source = written(arch, &text).expect("it can be written");
+        let source = written(arch, &text).expect("it can be written").text;
         match arch {
-            Arch::Arm => runs(arch, "all", &for_small_pointers(&source)),
-            _ => runs(arch, "all", &source),
+            Arch::Arm => runs(arch, "all", &for_small_pointers(&source), ""),
+            _ => runs(arch, "all", &source, ""),
         }
         if arch == Arch::Riscv64 {
             let text = text.replace("asm riscv64", "asm riscv32");
-            let source = written(Arch::Riscv32, &text).expect("it can be written");
-            runs(Arch::Riscv32, "all", &for_small_pointers(&source));
+            let source = written(Arch::Riscv32, &text).expect("it can be written").text;
+            runs(Arch::Riscv32, "all", &for_small_pointers(&source), "");
         }
+    }
+}
+
+/// A program without any library asks for them, by large copies and by floats.
+// rule: 14.3.2
+#[test]
+fn routines_for_each_64_bit_target() {
+    let check = "
+        struct Large { a: [u64; 300], b: [u8; 77] }
+        impl Copy for Large {}
+        #[inline(never)] fn turned(x: &mut Large, y: &Large, at: usize) { *x = *y; x.a[at] += 1; x.b[at] = 9; }
+        #[inline(never)] fn floats(x: f64, y: f64): [f64; 7] {
+            [x.floor(), x.ceil(), x.trunc(), x.round(), x % y, x.mul_add(y, 0.1), x.sqrt()]
+        }
+        #[inline(never)] fn small(x: f32, y: f32): [f32; 7] {
+            [x.floor(), x.ceil(), x.trunc(), x.round(), x % y, x.mul_add(y, 0.1), x.sqrt()]
+        }
+        const FLOATS: [f64; 7] = floats(1234.5678, -3.7);
+        const SMALL: [f32; 7] = small(1234.5, -3.7);
+        #[unsafe(export_name(\"main_part\"))] pub extern \"C\" fn main_part(): i32 {
+            mut one := Large { a: [7 ** 300], b: [8 ** 77] };
+            mut two := Large { a: [0 ** 300], b: [0 ** 77] };
+            for i in 0usize..70 { turned(&mut two, &one, i); turned(&mut one, &two, i + 1); }
+            if (one.a[5] != 9) or (one.a[299] != 7) or (one.b[70] != 9) or (one.b[76] != 8) { return 1; }
+            if floats(1234.5678, -3.7) != FLOATS { return 2; }
+            if small(1234.5, -3.7) != SMALL { return 3; }
+            0
+        }";
+    for &(arch, text) in PROGRAMS.iter().filter(|(arch, _)| *arch != Arch::Arm) {
+        let Written { text, routines, .. } = written(arch, &format!("{text}\n{check}")).expect("it can be written");
+        runs(arch, "routines", &text, &routines);
     }
 }
 

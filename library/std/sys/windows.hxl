@@ -1,0 +1,146 @@
+// Windows, by the functions of `kernel32` (spec 14.4.2). Its system calls have no numbers that
+// stay the same.
+
+use core::{ptr, target::ARCH};
+
+const Handle: type = ?*mut u8;
+
+#[link("kernel32")]
+extern "C" {
+    fn GetStdHandle(which: u32): Handle;
+    fn GetConsoleMode(console: Handle, mode: *mut u32): i32;
+    fn WriteConsoleW(console: Handle, text: *u16, count: u32, written: *mut u32, reserved: ?*u8): i32;
+    fn WriteFile(file: Handle, bytes: *u8, count: u32, written: *mut u32, overlapped: ?*mut u8): i32;
+    fn VirtualAlloc(at: ?*u8, size: usize, kind: u32, access: u32): ?*mut u8;
+    fn VirtualFree(at: *mut u8, size: usize, kind: u32): i32;
+    fn SwitchToThread(): i32;
+    fn ExitProcess(status: u32): never;
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+pub fn write(file: i32, bytes: &[u8]): ?usize {
+    // The standard output is -11, and the standard error stream is -12.
+    // SAFETY: any number may be asked for, and `mode` is there to be written.
+    .{handle, is_console} := unsafe {
+        handle := GetStdHandle((-10 -% file) as u32);
+        mut mode := 0u32;
+        .{handle, GetConsoleMode(handle, &mut mode) != 0}
+    };
+    if is_console { if text! := str::from_utf8(bytes) { return to_console(handle, text); } }
+    count := if bytes.len() > MOST { MOST } else { bytes.len() };
+    mut written := 0u32;
+    // SAFETY: `bytes` has at least `count` bytes.
+    done := unsafe { WriteFile(handle, bytes.as_ptr(), count as u32, &mut written, .none) };
+    if (done == 0) or (written == 0) { .none } else { written as usize }
+}
+
+/// What is written at once, so that a `u32` holds its length
+const MOST: usize = 1 << 30;
+
+/// A console takes text as UTF-16. This writes all of it.
+fn to_console(console: Handle, text: &str): ?usize {
+    mut room := [0u16 ** 512];
+    mut used := 0usize;
+    for c in text.chars() {
+        if (used + 2) > room.len() {
+            if not show(console, &room[..used]) { return .none; }
+            used = 0;
+        }
+        c := c as u32;
+        if c < 0x10000 {
+            room[used] = c as u16;
+            used += 1;
+        } else {
+            above := c - 0x10000;
+            room[used] = (0xD800 + (above >> 10)) as u16;
+            room[used + 1] = (0xDC00 + (above & 0x3FF)) as u16;
+            used += 2;
+        }
+    }
+    if show(console, &room[..used]) { text.len() } else { .none }
+}
+
+fn show(console: Handle, units: &[u16]): bool {
+    mut rest := units;
+    while rest.len() > 0 {
+        mut written := 0u32;
+        // SAFETY: `rest` has as many units as it says.
+        done := unsafe { WriteConsoleW(console, rest.as_ptr(), rest.len() as u32, &mut written, .none) };
+        if (done == 0) or (written == 0) { return false; }
+        rest = &rest[(written as usize)..];
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+
+const RESERVE: u32 = 0x2000;
+const COMMIT: u32 = 0x1000;
+const RELEASE: u32 = 0x8000;
+const READ_WRITE: u32 = 4;
+
+/// The alignment of what the system gives
+const ALIGNED: usize = 64 * 1024;
+
+pub fn pages(size: usize, align: usize): ?*mut u8 {
+    // SAFETY: this asks for memory where none is yet, and gives back only what it got.
+    unsafe {
+        if align <= ALIGNED { return VirtualAlloc(.none, size, RESERVE | COMMIT, READ_WRITE); }
+        // A part of what was reserved cannot be given back. So this finds a place that has
+        // room for an aligned block, and asks for the block there. Another thread may take
+        // the place first.
+        more := try size.checked_add(align);
+        for _ in 0..16 {
+            place := try VirtualAlloc(.none, more, RESERVE, READ_WRITE);
+            before := (0 -% (place as usize)) & (align - 1);
+            free_pages(place, more);
+            block := VirtualAlloc(ptr::offset(place, before as isize), size, RESERVE | COMMIT, READ_WRITE);
+            if found! := block { return found; }
+        }
+        .none
+    }
+}
+
+/// # Safety
+///
+/// As for `sys::resize_pages`.
+pub unsafe fn resize_pages(_: *mut u8, _: usize, _: usize): ?*mut u8 { .none }
+
+/// # Safety
+///
+/// As for `sys::free_pages`.
+pub unsafe fn free_pages(block: *mut u8, _: usize) {
+    // SAFETY: the caller promises that nothing uses it. Its size is what was reserved.
+    unsafe { _ := VirtualFree(block, 0, RELEASE); }
+}
+
+// ---------------------------------------------------------------------------
+// Threads and the process
+
+pub fn rest() {
+    // SAFETY: it only lets others run.
+    unsafe { _ := SwitchToThread(); }
+}
+
+pub fn exit(status: i32): never {
+    // SAFETY: a process may end at any time.
+    unsafe { ExitProcess(status as u32) }
+}
+
+/// The process ends at once, as a crash that a debugger or an error report shows.
+pub fn abort(): never {
+    /// The program itself asks for it.
+    const FATAL_EXIT: u32 = 7;
+    // SAFETY: neither instruction ever comes back.
+    unsafe {
+        comptime match ARCH {
+            .x86_64 => { asm x86_64 [ecx: FATAL_EXIT] { int 0x29; } }
+            .aarch64 => { asm aarch64 [w0: FATAL_EXIT] { brk 0xF003; } }
+            _ => {}
+        }
+        exit(3)
+    }
+}

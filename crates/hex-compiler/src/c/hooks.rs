@@ -11,21 +11,115 @@ use crate::{
     hooks::Start,
     mir::instance::{self, Code, Target},
     resolve::{DefId, DefKind},
+    target::{Arch, Os},
     types::{
         items::ConstKind,
         ty::{Arg, TyId, TyKind},
     },
 };
 
+/// Linux jumps to `_start`, with nothing on the stack that anything returns to. The frame
+/// register is 0, which ends a list of calls. The kernel aligns the stack already, and this does
+/// it for whoever calls `_start` otherwise.
+fn linux_entry(arch: Arch) -> Option<&'static str> {
+    match arch {
+        Arch::X86_64 => Some(
+            "\
+__attribute__((used, visibility(\"hidden\"))) void hex_begin(P stack) { begin(stack); }
+__asm__(\".text\\n.globl _start\\n.type _start, @function\\n_start:\\n\"
+        \"xorl %ebp, %ebp\\nmovq %rsp, %rdi\\nandq $-16, %rsp\\ncall hex_begin\\nud2\\n\");
+",
+        ),
+        Arch::Aarch64 => Some(
+            "\
+__attribute__((used, visibility(\"hidden\"))) void hex_begin(P stack) { begin(stack); }
+__asm__(\".text\\n.globl _start\\n.type _start, %function\\n.p2align 2\\n_start:\\n\"
+        \"mov x29, xzr\\nmov x30, xzr\\nmov x0, sp\\nand sp, x0, #-16\\nbl hex_begin\\nbrk #1\\n\");
+",
+        ),
+        // The linker shortens addresses near where `gp` points, once it does.
+        Arch::Riscv64 => Some(
+            "\
+__attribute__((used, visibility(\"hidden\"))) void hex_begin(P stack) { begin(stack); }
+__asm__(\".text\\n.globl _start\\n.type _start, @function\\n_start:\\n\"
+        \".option push\\n.option norelax\\nlla gp, __global_pointer$\\n.option pop\\n\"
+        \"mv s0, zero\\nmv a0, sp\\nandi sp, sp, -16\\ncall hex_begin\\nunimp\\n\");
+",
+        ),
+        Arch::Arm | Arch::Riscv32 => None,
+    }
+}
+
+/// Windows calls `mainCRTStartup`, as it does what a library of C has by this name.
+const WINDOWS_ENTRY: &str = "\
+__attribute__((used)) void mainCRTStartup(void) { begin(__builtin_frame_address(0)); }
+#ifdef _MSC_VER
+#pragma comment(linker, \"/subsystem:console /entry:mainCRTStartup\")
+#endif
+";
+
+/// What compilers for Windows expect of any program.
+///
+/// A function with a large frame calls one that touches each page of it in turn, so that the
+/// stack grows. The size is in `rax`, or in `x15` in units of 16 bytes, and nothing else may
+/// change that the caller does not expect. The compiler of Microsoft also looks for a number
+/// that says that there are floats.
+const WINDOWS_PARTS: &str = "\
+#ifdef _MSC_VER
+__attribute__((used)) int _fltused = 0;
+#endif
+#ifdef __x86_64__
+__asm__(\".text\\n.globl __chkstk\\n.globl ___chkstk_ms\\n__chkstk:\\n___chkstk_ms:\\n\"
+        \"pushq %rcx\\npushq %rax\\nleaq 24(%rsp), %rcx\\n\"
+        \"1: cmpq $4096, %rax\\njb 2f\\nsubq $4096, %rcx\\ntestl %eax, (%rcx)\\nsubq $4096, %rax\\njmp 1b\\n\"
+        \"2: subq %rax, %rcx\\ntestl %eax, (%rcx)\\npopq %rax\\npopq %rcx\\nret\\n\");
+#endif
+#ifdef __aarch64__
+__asm__(\".text\\n.globl __chkstk\\n.p2align 2\\n__chkstk:\\n\"
+        \"lsl x16, x15, #4\\nmov x17, sp\\n\"
+        \"1: sub x17, x17, #4096\\nsubs x16, x16, #4096\\nldr xzr, [x17]\\nb.gt 1b\\nret\\n\");
+#endif
+";
+
+/// Where Windows finds what thread-local statics start with. It gives each thread its own, and
+/// the number of the program among all that have some.
+const WINDOWS_THREAD_LOCALS: &str = "\
+#ifndef __clang__
+#error thread-local statics on Windows need clang, as gcc has them only with its own library
+#endif
+unsigned int _tls_index;
+__attribute__((section(\".tls\"))) char _tls_start = 0;
+__attribute__((section(\".tls$ZZZ\"))) char _tls_end = 0;
+__attribute__((section(\".rdata$T\"), used)) const struct { P start, end, index, calls; u32 zeros, flags; } _tls_used =
+    {(P)&_tls_start, (P)&_tls_end, (P)&_tls_index, 0, 0, 0};
+";
+
 impl Writer<'_> {
-    /// The function that C begins with. What C calls the arguments of the program
-    /// are, on some systems, where the stack begins, after their number.
+    /// What the system begins with: a few instructions that give the start function where the
+    /// stack was, or on Windows only its call.
     pub(super) fn start(&mut self, start: Start) -> Result<String, Failed> {
         let begin = self.code(Code::Fn(start.function));
         let main = self.value_of_code(Code::Fn(FnRef { def: start.main, args: List::EMPTY }))?;
+        let entry = match self.db.target.os {
+            Os::Linux => linux_entry(self.db.target.arch),
+            Os::Windows => Some(WINDOWS_ENTRY),
+            _ => None,
+        };
+        let Some(entry) = entry else {
+            return Err(self.failed("a program for this system".to_string()));
+        };
         Ok(format!(
-            "int main(int count, char **args) {{ {begin}((P)((u64 *)args - 1), (P){main}); }}\n"
+            "\nstatic void begin(P stack) {{ {begin}(stack, (P){main}); }}\n{entry}"
         ))
+    }
+
+    /// What the system needs of a program, however that begins.
+    pub(super) fn system_parts(&self) -> String {
+        if self.db.target.os != Os::Windows {
+            return String::new();
+        }
+        let locals = if self.has_thread_locals { WINDOWS_THREAD_LOCALS } else { "" };
+        format!("{WINDOWS_PARTS}{locals}")
     }
 
     /// `trap_with`

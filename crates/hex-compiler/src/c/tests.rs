@@ -2,12 +2,21 @@
 //! one, only what is written is checked.
 
 use std::{
+    path::PathBuf,
     process::Command,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
-use super::{FLAGS, Fault, Written, write};
-use crate::{bodies::tests::file, library::tests::add_libraries};
+use super::{FLAGS, Fault, ROUTINE_FLAGS, Written, program_flags, write};
+use crate::{
+    asm,
+    bodies::tests::file,
+    library::tests::add_libraries,
+    target::{Arch, Os, Target},
+};
 
 /// What a program did: what it wrote to its output and its error stream, and its
 /// status, which is `None` when it ended at a trap.
@@ -18,7 +27,12 @@ pub(crate) struct Ran {
 }
 
 fn written(text: &str) -> Result<Written, Vec<Fault>> {
+    written_for(Target::HOST, text)
+}
+
+fn written_for(target: Target, text: &str) -> Result<Written, Vec<Fault>> {
     let mut p = file(text);
+    p.db.target = target;
     let app = p.app;
     let libraries = add_libraries(&mut p.db);
     for library in libraries {
@@ -35,20 +49,48 @@ fn written(text: &str) -> Result<Written, Vec<Fault>> {
     write(&mut p.db, &program)
 }
 
+fn compiler() -> String {
+    std::env::var("CC").unwrap_or("cc".to_string())
+}
+
+/// The object file of `Written::routines`. `None` when there is no C compiler. Next to every
+/// program has the same, which is compiled once.
+fn routines_object(text: &str) -> Option<PathBuf> {
+    static KNOWN: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, object)) = known.iter().find(|(own, _)| own == text) {
+        return Some(object.clone());
+    }
+    let base = std::env::temp_dir().join(format!("hex_routines_{}_{}", std::process::id(), known.len()));
+    let (source, object) = (base.with_extension("c"), base.with_extension("o"));
+    std::fs::write(&source, text).expect("a file can be written");
+    let mut command = Command::new(compiler());
+    command
+        .args(FLAGS)
+        .args(ROUTINE_FLAGS)
+        .args(["-c", "-o"])
+        .args([&object, &source]);
+    let built = command.output().ok()?;
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    known.push((text.to_string(), object.clone()));
+    Some(object)
+}
+
 /// Builds and runs the program. `None` when there is no C compiler.
 pub(crate) fn run(text: &str, more: &str) -> Option<Ran> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
-    let Written { text, .. } = written(text).unwrap_or_else(|faults| panic!("{faults:#?}"));
+    let Written { text, links, routines } = written(text).unwrap_or_else(|faults| panic!("{faults:#?}"));
     let number = COUNT.fetch_add(1, Ordering::Relaxed);
     let base = std::env::temp_dir().join(format!("hex_c_{}_{number}", std::process::id()));
     let source = base.with_extension("c");
     std::fs::write(&source, format!("{text}\n{more}")).expect("a file can be written");
-    let compiler = std::env::var("CC").unwrap_or("cc".to_string());
-    let built = Command::new(compiler)
+    let object = routines_object(&routines)?;
+    let built = Command::new(compiler())
         .args(FLAGS)
+        .args(program_flags(Target::HOST, &links))
         .args(["-O1", "-o"])
-        .args([&base, &source])
-        .arg("-lm")
+        .args([&base, &source, &object])
+        .args(links.iter().map(|name| format!("-l{name}")))
         .output();
     let ran = built.ok().map(|built| {
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
@@ -221,9 +263,8 @@ fn trait_objects_and_closures() {
 fn drops_run_in_order() {
     let ran = run(
         "
-        extern \"C\" { fn putchar(c: i32): i32; }
         struct Loud { c: i32 }
-        impl Drop for Loud { fn drop(x: &mut Self) { unsafe { putchar(x.c); } } }
+        impl Drop for Loud { fn drop(x: &mut Self) { std::print(char::from_u32(x.c as u32) catch 'X'); } }
         struct Two { a: Loud, b: Loud }
         fn give(c: i32): Loud { Loud { c } }
         pub fn main() {
@@ -277,6 +318,187 @@ fn traps_say_where() {
     // What has a value in it is cut after 512 bytes, before a character that is not all there.
     let cut = format!("app.hxl:1:27: {}", "a".repeat(511));
     traps("pub fn main() { e := 'é'; @panic(\"{e:a>512}\"); }", &cut);
+}
+
+/// What C calls on its own is asked by name, and compared with what the interpreter has for
+/// the same, which is from another library, or with loops over single bytes.
+// rule: 14.3.2, 14.3.4
+#[test]
+fn routines() {
+    is_right(
+        r#"
+        extern "C" {
+            fn memcpy(to: *mut u8, from: *u8, n: usize): *mut u8;
+            fn memmove(to: *mut u8, from: *u8, n: usize): *mut u8;
+            fn memset(to: *mut u8, value: i32, n: usize): *mut u8;
+            fn memcmp(a: *u8, b: *u8, n: usize): i32;
+            fn floor(x: f64): f64; fn ceil(x: f64): f64; fn trunc(x: f64): f64; fn round(x: f64): f64;
+            fn floorf(x: f32): f32; fn ceilf(x: f32): f32; fn truncf(x: f32): f32; fn roundf(x: f32): f32;
+            fn fmod(x: f64, y: f64): f64; fn fmodf(x: f32, y: f32): f32;
+            fn fma(x: f64, y: f64, z: f64): f64; fn fmaf(x: f32, y: f32, z: f32): f32;
+        }
+
+        fn next(state: &mut u64): u64 {
+            *state ^= *state << 13; *state ^= *state >> 7; *state ^= *state << 17;
+            *state *% 0x2545_F491_4F6C_DD1D
+        }
+
+        // ---- Floats
+
+        const ODD: [f64; 16] = [
+            0.0, -0.0, 0.5, -0.5, 1.5, 2.5, -2.5, 0.49999999999999994, 4503599627370495.5, 4503599627370497.0,
+            5e-324, 2.2250738585072014e-308, 1.7976931348623157e308, 9.0, -3.0, 1e16,
+        ];
+        /// One of many kinds: any bits, near 1, very small, with few digits, or an odd one
+        fn long(state: &mut u64): f64 {
+            bits := next(state);
+            x := match (next(state) >> 60) as u32 {
+                0..6 => bits,
+                6..10 => (bits & 0x800F_FFFF_FFFF_FFFF) | ((1000 + ((bits >> 52) & 63)) << 52),
+                10 => bits & 0x800F_FFFF_FFFF_FFFF,
+                11 | 12 => bits & 0xFFFE_0000_0000_0003,
+                13 => (0x7FFu64 + ((bits >> 63) << 11)) << 52,
+                _ => ODD[bits & 15].to_bits(),
+            };
+            f64::from_bits(x)
+        }
+        fn short(state: &mut u64): f32 {
+            bits := next(state) as u32;
+            x := match (next(state) >> 61) as u32 {
+                0..3 => bits,
+                3 | 4 => (bits & 0x807F_FFFF) | ((120 + ((bits >> 23) & 31)) << 23),
+                5 => bits & 0x807F_FFFF,
+                6 => bits & 0xFFF0_0003,
+                _ => (ODD[bits & 7] as f32).to_bits(),
+            };
+            f32::from_bits(x)
+        }
+        /// Often about what makes the whole sum small
+        fn third(state: &mut u64, product: f64): f64 {
+            match (next(state) >> 62) as u32 {
+                0 => -product,
+                1 => f64::from_bits((-product).to_bits() ^ 1),
+                _ => long(state),
+            }
+        }
+
+        const MANY: usize = 3000;
+        const LONGS: [[u64; 6]; MANY] = {
+            mut all: [[u64; 6]; MANY] = [[0 ** 6] ** MANY];
+            mut state := 88172645463325252u64;
+            for i in 0..MANY {
+                x := long(&mut state); y := long(&mut state); z := third(&mut state, x * y);
+                all[i] = [of(x.floor()), of(x.ceil()), of(x.trunc()), of(x.round()), of(x % y), of(x.mul_add(y, z))];
+            }
+            all
+        };
+        const SHORTS: [[u32; 6]; MANY] = {
+            mut all: [[u32; 6]; MANY] = [[0 ** 6] ** MANY];
+            mut state := 1234567u64;
+            for i in 0..MANY {
+                x := short(&mut state); y := short(&mut state); z := third(&mut state, (x * y) as f64) as f32;
+                all[i] = [off(x.floor()), off(x.ceil()), off(x.trunc()), off(x.round()), off(x % y), off(x.mul_add(y, z))];
+            }
+            all
+        };
+        /// Every NaN is one.
+        fn of(x: f64): u64 { if x == x { x.to_bits() } else { 1 << 63 | 1 << 62 } }
+        fn off(x: f32): u32 { if x == x { x.to_bits() } else { 1 << 31 | 1 << 30 } }
+
+        fn floats(): i32 {
+            mut state := 88172645463325252u64;
+            for i in 0..MANY {
+                x := long(&mut state); y := long(&mut state); z := third(&mut state, x * y);
+                // SAFETY: they take any floats.
+                got := unsafe { [of(floor(x)), of(ceil(x)), of(trunc(x)), of(round(x)), of(fmod(x, y)), of(fma(x, y, z))] };
+                for j in 0..6 { if got[j] != LONGS[i][j] { return 10 + (j as i32); } }
+            }
+            state = 1234567;
+            for i in 0..MANY {
+                x := short(&mut state); y := short(&mut state); z := third(&mut state, (x * y) as f64) as f32;
+                // SAFETY: they take any floats.
+                got := unsafe { [off(floorf(x)), off(ceilf(x)), off(truncf(x)), off(roundf(x)), off(fmodf(x, y)), off(fmaf(x, y, z))] };
+                for j in 0..6 { if got[j] != SHORTS[i][j] { return 20 + (j as i32); } }
+            }
+            0
+        }
+
+        // ---- Memory
+
+        const ROOM: usize = 5000;
+        /// The sizes at which something else is done, and those beside them
+        const SIZES: [usize; 12] = [0, 2, 4, 8, 16, 32, 64, 128, 200, 1000, 1536, 2100];
+
+        fn memory(): i32 {
+            mut state := 99u64;
+            mut a: [u8; ROOM] = [0 ** ROOM];
+            for i in 0..ROOM { a[i] = next(&mut state) as u8; }
+            mut b := a;
+            for at in SIZES.iter() {
+                size := *at;
+                for more in 0usize..4 {
+                    n := (size + more) -| 1;
+                    for ends in [[0usize, 2500], [3, 2505], [2500, 1], [100, 101], [101, 100], [100, 117], [130, 100], [7, 7 + (n / 2)], [20 + n, 20]].iter() {
+                        from := ends[0]; to := ends[1];
+                        // One byte after the other, in the way that destroys nothing
+                        if to < from { for i in 0..n { a[to + i] = a[from + i]; } } else { for i in 0..n { a[(to + n) - (i + 1)] = a[(from + n) - (i + 1)]; } }
+                        // SAFETY: both ranges are in the array.
+                        unsafe {
+                            p := b.as_mut_ptr();
+                            start := core::ptr::offset(p as *u8, from as isize);
+                            end := core::ptr::offset_mut(p, to as isize);
+                            is_apart := ((from + n) <= to) or ((to + n) <= from);
+                            got := if is_apart { memcpy(end, start, n) } else { memmove(end, start, n) };
+                            if got != end { return 30; }
+                        }
+                        for i in 0..ROOM { if a[i] != b[i] { return 31; } }
+                    }
+                    at := 40 + more;
+                    for i in 0..n { a[at + i] = size as u8; }
+                    // SAFETY: the range is in the array.
+                    unsafe { _ := memset(core::ptr::offset_mut(b.as_mut_ptr(), at as isize), (size as i32) | 0x700, n); }
+                    for i in 0..ROOM { if a[i] != b[i] { return 32; } }
+                    // SAFETY: both ranges are in the arrays.
+                    if unsafe { memcmp(a.as_ptr(), b.as_ptr(), n) } != 0 { return 33; }
+                    for near_end in 0usize..3 {
+                        if n <= near_end { continue; }
+                        place := (n - 1) - near_end;
+                        old := b[place];
+                        b[place] ^= 0x80;
+                        // SAFETY: both ranges are in the arrays.
+                        order := unsafe { memcmp(a.as_ptr(), b.as_ptr(), n) };
+                        if (order == 0) or ((order < 0) != (old < 0x80)) { return 34; }
+                        b[place] = old;
+                    }
+                }
+            }
+            0
+        }
+
+        pub fn main(): i32 { wrong := floats(); if wrong != 0 { return wrong; } memory() }
+        "#,
+    );
+}
+
+/// They cannot trap, since the program's handler is not in their file, and C is told what it
+/// needs of them once.
+// rule: 14.3.2
+#[test]
+fn routines_stand_alone() {
+    let plain = "pub fn main() {}";
+    let first = written(plain).expect("it can be written").routines;
+    assert!(!first.contains("static const Place"), "one says where it traps");
+    assert_eq!(first.matches("SYMBOL(\"").count(), 20);
+    let other = "static N: i32 = 5; pub fn main(): i32 { x := 2.5f64; (x % 2.0) as i32 }";
+    assert_eq!(written(other).expect("it can be written").routines, first);
+
+    // One that the program has is the one. C knows what it should give, and may compute it.
+    let own = "#[unsafe(export_name(\"fmod\"))] pub extern \"C\" fn mine(x: f64, y: f64): f64 { x }
+               extern \"C\" { fn fmod(x: f64, y: f64): f64; }
+               pub fn main(): i32 { unsafe { (fmod(1.0, 2.0) as i32) - 1 } }";
+    let text = written(own).expect("it can be written").routines;
+    assert!(!text.contains("SYMBOL(\"fmod\")") && text.contains("SYMBOL(\"fmodf\")"));
+    is_right(own);
 }
 
 // rule: 14.8.3, 14.8.4, 14.8.5, 14.8.6, 14.8.7, 14.8.8
@@ -468,8 +690,7 @@ fn traps_are_shown_at_the_caller() {
 #[test]
 fn each_trap_has_its_code() {
     let handler = "
-        extern \"C\" { fn exit(status: i32): never; }
-        #[trap_handler] fn trapped(info: &core::trap::TrapInfo): never { unsafe { exit(info.code as i32) } }
+        #[trap_handler] fn trapped(info: &core::trap::TrapInfo): never { std::exit(info.code as i32) }
         fn add(a: i32): i32 { a + 1 }
         fn div(a: i32, b: i32): i32 { a / b }
         fn at(xs: &[i32], i: usize): i32 { xs[i] }
@@ -622,4 +843,69 @@ fn instances_of_a_body_that_is_decided_for_each_argument() {
         }
         ",
     );
+}
+
+// rule: 14.3.1, 14.4.1, 14.4.2, 14.4.3, 14.5.3
+#[test]
+fn a_program_needs_only_the_system() {
+    let source = include_str!("cases/system.hxl");
+    let Some(ran) = run(source, "") else { return };
+    assert_eq!((ran.out.as_str(), ran.status), ("done\n", Some(0)), "{}", ran.err);
+    for arch in [Arch::X86_64, Arch::Aarch64, Arch::Riscv64] {
+        let Written { text, links, routines } =
+            written_for(Target { arch, os: Os::Linux }, source).unwrap_or_else(|faults| panic!("{faults:#?}"));
+        assert!(links.is_empty(), "{links:?}");
+        asm::tests::runs(arch, "system", &text, &routines);
+    }
+}
+
+/// Such a program is made, where there is a compiler for it. It cannot run here.
+#[test]
+fn programs_for_windows() {
+    // A frame of more than a page, and a thread-local static, are what C needs help for.
+    let source = "
+        #[thread_local] static N: core::atomic::Atomic(u32) = core::atomic::Atomic::new(1);
+        #[inline(never)] fn large(n: usize): u8 { mut room := [0u8 ** 20000]; room[n] = 1; room[n / 2] }
+        pub fn main(): i32 { std::println(\"é\"); (large(6) as i32) + (N.with(|n| n.load(.relaxed)) as i32) }";
+    let without =
+        &source[source.find("#[inline").expect("it is there")..].replace("(N.with(|n| n.load(.relaxed)) as i32)", "0");
+    let target = Target { arch: Arch::X86_64, os: Os::Windows };
+    let clang: &[&str] = &["clang", "--target=x86_64-w64-mingw32", "-fuse-ld=lld"];
+    let gcc: &[&str] = &["x86_64-w64-mingw32-gcc"];
+    for (index, (tool, source)) in [(gcc, without), (clang, &source.to_string())].into_iter().enumerate() {
+        let Written { text, links, routines } =
+            written_for(target, source).unwrap_or_else(|faults| panic!("{faults:#?}"));
+        assert_eq!(links.iter().collect::<Vec<_>>(), ["kernel32"]);
+        let base = std::env::temp_dir().join(format!("hex_windows_{}_{index}", std::process::id()));
+        let files = ["c", "r.c", "o", "exe"].map(|end| base.with_extension(end));
+        let [own, apart, object, built] = &files;
+        std::fs::write(own, text).expect("a file can be written");
+        std::fs::write(apart, routines).expect("a file can be written");
+        // The library of `kernel32` is the compiler's for Windows, which clang uses too.
+        let is_there = Command::new(gcc[0]).arg("--version").output().is_ok()
+            && Command::new(tool[0]).arg("--version").output().is_ok();
+        let says = |flags: &[&str], files: &[&PathBuf]| {
+            let made = Command::new(tool[0])
+                .args(&tool[1..])
+                .args(FLAGS)
+                .args(flags)
+                .args(files)
+                .arg("-lkernel32")
+                .output()
+                .expect("it runs");
+            assert!(
+                made.status.success(),
+                "{tool:?}: {}",
+                String::from_utf8_lossy(&made.stderr)
+            );
+        };
+        if is_there {
+            says(&[ROUTINE_FLAGS, &["-c", "-o"]].concat(), &[object, apart]);
+            let flags = program_flags(target, &links);
+            says(&[&flags, &["-O2", "-o"][..]].concat(), &[built, own, object]);
+        }
+        for file in &files {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }

@@ -51,17 +51,61 @@ use crate::{
     mir::instance::{Code, Instance},
     resolve::{DefId, DefKind, PackageId},
     source::FileId,
+    target::{Arch, Os, Target},
     types::ty::{TraitRefId, TyId},
 };
 
 /// What the C compiler must be told, beside how much to optimize.
+///
+/// There is no library of C (spec 14.3), so nothing may be left to one: no check of the stack
+/// by a function of it, and no loop that becomes a call of one of its functions. Those that C
+/// calls anyway are in `Written::routines`. A large frame touches each page of the stack in
+/// turn, so that none is beyond the one that ends the program.
+///
+/// It is for `Written::routines` as for the program. That is always to be optimized, and is
+/// also told `ROUTINE_FLAGS`.
 pub const FLAGS: &[&str] = &[
     "-std=gnu11",
     "-fno-strict-aliasing",
     "-ffp-contract=off",
     "-fno-math-errno",
+    "-fno-stack-protector",
+    "-fstack-clash-protection",
+    "-fno-builtin-bcmp",
+    "-fno-builtin-strlen",
+    "-fno-builtin-wcslen",
+    "-fno-builtin-rawmemchr",
     "-w",
 ];
+
+/// What it must be told to make a whole program for `target` that uses the libraries `links`.
+pub fn program_flags(target: Target, links: &BTreeSet<String>) -> Vec<&'static str> {
+    let mut flags = vec!["-nostdlib"];
+    // With no library, a program for Linux needs nothing but the kernel.
+    if (target.os == Os::Linux) && links.is_empty() {
+        flags.extend(["-static", "-no-pie"]);
+    }
+    // gcc would call functions of its own for atomics.
+    if (target.arch == Arch::Aarch64) && (target.os == Os::Linux) {
+        flags.push("-mno-outline-atomics");
+    }
+    flags
+}
+
+/// The symbol that a program for `target` begins at.
+pub fn entry(target: Target) -> &'static str {
+    if target.os == Os::Windows { "mainCRTStartup" } else { "_start" }
+}
+
+pub const ROUTINE_FLAGS: &[&str] = &["-O2", "-ffreestanding"];
+
+/// gcc is not to see a call of `memset` in what `memset` does. clang does not where C has no
+/// library, as `-ffreestanding` says.
+const ROUTINE_PRELUDE: &str = "\
+#ifndef __clang__
+#pragma GCC optimize (\"no-tree-loop-distribute-patterns\")
+#endif
+";
 
 const PRELUDE: &str = include_str!("prelude.h");
 
@@ -113,6 +157,10 @@ struct Writer<'a> {
     /// The functions as values that differ from the functions themselves (`value_of_code`).
     placeless: HashMap<Code, Rc<str>>,
     links: BTreeSet<String>,
+    /// Each that something of the program is given for the linker.
+    symbols: BTreeSet<String>,
+    /// Whether this is `Written::routines`, whose functions are for this program alone.
+    is_apart: bool,
     vtables: HashMap<Vtable, Rc<str>>,
     methods: HashMap<TraitRefId, Rc<[data::Method]>>,
     /// The `Place` of each byte of a file where a check may fail.
@@ -121,6 +169,7 @@ struct Writer<'a> {
     kept: BTreeSet<String>,
     /// Whether something was written that uses the heap.
     uses_heap: bool,
+    has_thread_locals: bool,
     /// How many temporaries the checks have.
     temps: u32,
     /// What `faults` is about.
@@ -134,31 +183,14 @@ pub struct Written {
     pub text: String,
     /// The libraries that supply something it uses, by the names in the source.
     pub links: BTreeSet<String>,
+    /// Another file of C, with what a C compiler may call on its own (spec 14.3.2). It is the
+    /// same for every program that has none of these functions itself.
+    pub routines: String,
 }
 
 /// `program` as C. Its packages have no errors.
 pub fn write(db: &mut Db, program: &Program) -> Result<Written, Vec<Fault>> {
-    let mut writer = Writer {
-        db,
-        out: Out::default(),
-        tys: HashMap::default(),
-        objects: BTreeSet::new(),
-        codes: HashMap::default(),
-        waiting: VecDeque::new(),
-        data: HashMap::default(),
-        statics: HashMap::default(),
-        foreign: HashMap::default(),
-        placeless: HashMap::default(),
-        links: BTreeSet::new(),
-        vtables: HashMap::default(),
-        methods: HashMap::default(),
-        places: HashMap::default(),
-        kept: BTreeSet::new(),
-        uses_heap: false,
-        temps: 0,
-        within: "the program".to_string(),
-        faults: Vec::new(),
-    };
+    let mut writer = Writer::new(db);
     // Each fault is kept, and the rest is still looked at.
     let start = program.start.map(|start| writer.start(start));
     let _ = writer.trap_handler(program.trap_handler);
@@ -177,21 +209,72 @@ pub fn write(db: &mut Db, program: &Program) -> Result<Written, Vec<Fault>> {
     if !writer.faults.is_empty() {
         return Err(writer.faults);
     }
-    let Writer { out, links, kept, .. } = writer;
-    let Out { types, declared, data, bodies } = out;
     let start = start.and_then(Result::ok).unwrap_or_default();
-    let kept: Vec<String> = kept.into_iter().collect();
-    let kept = match kept.is_empty() {
-        true => String::new(),
-        false => format!(
-            "static const P kept[] __attribute__((used)) = {{{}}};\n",
-            kept.join(", ")
-        ),
-    };
-    let text = format!(
-        "{PRELUDE}\n// Types\n{types}\n// Declarations\n{declared}\n// Data\n{data}\n// Functions\n{bodies}\n{kept}{start}"
-    );
-    Ok(Written { text, links })
+    let start = format!("{start}{}", writer.system_parts());
+    let (symbols, links) = (std::mem::take(&mut writer.symbols), std::mem::take(&mut writer.links));
+    let text = writer.whole(&start);
+    let routines = routines(db, &symbols)?;
+    Ok(Written { text, links, routines })
+}
+
+/// The functions of `core` that C calls by their names, but for those in `others`, which the
+/// program has.
+fn routines(db: &mut Db, others: &BTreeSet<String>) -> Result<String, Vec<Fault>> {
+    let mut writer = Writer::new(db);
+    writer.is_apart = true;
+    writer.symbols.clone_from(others);
+    let _ = writer.trap_handler(None);
+    writer.exported(Db::CORE);
+    writer.all_waiting();
+    if !writer.faults.is_empty() {
+        return Err(writer.faults);
+    }
+    Ok(format!("{ROUTINE_PRELUDE}{}", writer.whole("")))
+}
+
+impl<'a> Writer<'a> {
+    fn new(db: &'a mut Db) -> Writer<'a> {
+        Writer {
+            db,
+            out: Out::default(),
+            tys: HashMap::default(),
+            objects: BTreeSet::new(),
+            codes: HashMap::default(),
+            waiting: VecDeque::new(),
+            data: HashMap::default(),
+            statics: HashMap::default(),
+            foreign: HashMap::default(),
+            placeless: HashMap::default(),
+            links: BTreeSet::new(),
+            symbols: BTreeSet::new(),
+            is_apart: false,
+            vtables: HashMap::default(),
+            methods: HashMap::default(),
+            places: HashMap::default(),
+            kept: BTreeSet::new(),
+            uses_heap: false,
+            has_thread_locals: false,
+            temps: 0,
+            within: "the program".to_string(),
+            faults: Vec::new(),
+        }
+    }
+
+    /// The whole file, with `start` at its end.
+    fn whole(self, start: &str) -> String {
+        let Out { types, declared, data, bodies } = self.out;
+        let kept: Vec<String> = self.kept.into_iter().collect();
+        let kept = match kept.is_empty() {
+            true => String::new(),
+            false => format!(
+                "static const P kept[] __attribute__((used)) = {{{}}};\n",
+                kept.join(", ")
+            ),
+        };
+        format!(
+            "{PRELUDE}\n// Types\n{types}\n// Declarations\n{declared}\n// Data\n{data}\n// Functions\n{bodies}\n{kept}{start}"
+        )
+    }
 }
 
 impl Writer<'_> {
@@ -239,7 +322,13 @@ impl Writer<'_> {
     fn exported(&mut self, package: PackageId) {
         for &def in &self.db.package_items(package).defs.clone() {
             let is_fn = (self.db.def(def).kind == DefKind::Fn) && self.db.has_default(def);
-            if is_fn && self.db.member_args(def).is_empty() && self.symbol(def).is_some() {
+            if !is_fn || !self.db.member_args(def).is_empty() {
+                continue;
+            }
+            // One of `core` that the program has too is left to the program.
+            if let Some(name) = self.symbol(def)
+                && !(self.is_apart && self.symbols.contains(&name))
+            {
                 self.code(Code::Fn(FnRef { def, args: List::EMPTY }));
             }
         }

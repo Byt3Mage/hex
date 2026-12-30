@@ -161,7 +161,8 @@ pub trait Float is type(
     #[intrinsic(trunc)] fn trunc(x: Self): Self;
     /// The magnitude of `x`, with the sign of `sign`.
     #[intrinsic(copysign)] fn copysign(x: Self, sign: Self): Self;
-    /// `(x * a) + b`, rounded once.
+    /// `(x * a) + b`, rounded once. Where the processor has no instruction for it, this takes
+    /// several times as long as the two operators.
     #[intrinsic(mul_add)] fn mul_add(x: Self, a: Self, b: Self): Self;
 
     /// The lesser number, where `-0.0` is less than `0.0`. A NaN counts only

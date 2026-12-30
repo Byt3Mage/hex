@@ -1,0 +1,110 @@
+// The operating system, as the rest of `std` needs it (spec 14.4). Nothing outside of this
+// module knows which one it is. Each function is the one of the same name in the module of the
+// system that the program is for. All of them are checked on every one.
+
+use core::target::OS;
+
+/// The two open files that a program is told by number.
+pub const OUTPUT: i32 = 1;
+pub const ERRORS: i32 = 2;
+
+/// Writes some of `bytes`, which are whole characters, and gives how many. `.none` when it
+/// could write nothing.
+pub fn write(file: i32, bytes: &[u8]): ?usize {
+    comptime match OS {
+        .linux! => linux::write(file, bytes),
+        .windows! => windows::write(file, bytes),
+        _ => comptime { missing() },
+    }
+}
+
+/// Memory of its own, whose bytes are 0. `align` is a power of two.
+pub fn pages(size: usize, align: usize): ?*mut u8 {
+    comptime match OS {
+        .linux! => linux::pages(size, align),
+        .windows! => windows::pages(size, align),
+        _ => comptime { missing() },
+    }
+}
+
+/// Makes what `pages` gave larger or smaller, and perhaps moves it. `.none` when the system
+/// has no way to, and then nothing has changed.
+///
+/// # Safety
+///
+/// `block` has `from` bytes, and its alignment was at most `PAGE`. When this gives a block, the
+/// old one is not used again.
+pub unsafe fn resize_pages(block: *mut u8, from: usize, to: usize): ?*mut u8 {
+    // SAFETY: the caller promises the same.
+    unsafe {
+        comptime match OS {
+            .linux! => linux::resize_pages(block, from, to),
+            .windows! => windows::resize_pages(block, from, to),
+            _ => comptime { missing() },
+        }
+    }
+}
+
+/// Gives back what `pages` or `resize_pages` gave.
+///
+/// # Safety
+///
+/// `block` has `size` bytes, and is not used again.
+pub unsafe fn free_pages(block: *mut u8, size: usize) {
+    // SAFETY: the caller promises the same.
+    unsafe {
+        comptime match OS {
+            .linux! => linux::free_pages(block, size),
+            .windows! => windows::free_pages(block, size),
+            _ => comptime { missing() },
+        }
+    }
+}
+
+/// The alignment that every page has
+pub const PAGE: usize = 4096;
+
+/// Lets another thread run, for one that waits for it.
+pub fn rest() {
+    comptime match OS {
+        .linux! => linux::rest(),
+        .windows! => windows::rest(),
+        _ => comptime { missing() },
+    }
+}
+
+/// What a program does first. `stack` is where the stack was when it began.
+///
+/// # Safety
+///
+/// Nothing of the program has run, and no other thread is there.
+pub unsafe fn begin(stack: *usize) {
+    // SAFETY: the caller promises the same.
+    unsafe {
+        comptime match OS {
+            .linux! => linux::begin(stack),
+            .windows! => {}
+            _ => comptime { missing() },
+        }
+    }
+}
+
+/// Ends the process with this status.
+pub fn exit(status: i32): never {
+    comptime match OS {
+        .linux! => linux::exit(status),
+        .windows! => windows::exit(status),
+        _ => comptime { missing() },
+    }
+}
+
+/// Ends the process in the way that tells of a failure in it.
+pub fn abort(): never {
+    comptime match OS {
+        .linux! => linux::abort(),
+        .windows! => windows::abort(),
+        _ => comptime { missing() },
+    }
+}
+
+fn missing(): never { @panic("`std` is there for Linux and Windows") }

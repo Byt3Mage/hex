@@ -16,7 +16,7 @@
 mod arm;
 mod riscv;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod text;
 mod x86;
 

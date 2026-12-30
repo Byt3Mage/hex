@@ -234,6 +234,28 @@ fn a_new_package_builds() {
     assert!(matches!(new::package(&dir.0.join("fn")), Err(Failure::BadName(_))));
 }
 
+/// What C calls on its own is compiled once, for builds of both kinds.
+// rule: 14.3.2
+#[test]
+fn routines_are_compiled_once() {
+    let dir = Dir::new();
+    let root = dir.write("a.hxl", "pub fn main(): i32 { 0 }\n");
+    dir.write("a.toml", "dependencies = [\"std\"]\n");
+    let object = dir.0.join(".hex/routines.o");
+    let when = || {
+        std::fs::metadata(&object)
+            .and_then(|data| data.modified())
+            .expect("it is there")
+    };
+    match build::program(&root, false) {
+        Err(Failure::NoCompiler) => return,
+        built => _ = built.expect("it can be built"),
+    }
+    let first = when();
+    build::program(&root, true).expect("it can be built");
+    assert_eq!(when(), first);
+}
+
 // rule: 14.8.1
 #[test]
 #[cfg(target_arch = "x86_64")]

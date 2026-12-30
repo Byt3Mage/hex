@@ -1,0 +1,266 @@
+// Linux, by its system calls alone (spec 14.4.2). The numbers of the calls are part of what the
+// kernel promises never to change.
+
+use core::{ptr, target::ARCH};
+
+/// The number of a call: `x86_64` has its own, and later processors share theirs.
+fn number(comptime of_x86: usize, comptime of_others: usize): usize {
+    comptime if ARCH == .x86_64 { of_x86 } else { of_others }
+}
+
+/// Asks the kernel. A result from -4095 to -1 is an error, by its number.
+///
+/// # Safety
+///
+/// What the call does with its arguments is right.
+#[inline(always)]
+unsafe fn call(number: usize, args: [usize; 6]): isize {
+    mut result: isize;
+    // SAFETY: the kernel changes only the register for the result, and on `x86_64` the two that
+    // the instruction itself uses.
+    unsafe {
+        comptime match ARCH {
+            .x86_64 => {
+                result = number as isize;
+                asm x86_64 [
+                    rax: mut result, rdi: args[0], rsi: args[1], rdx: args[2], r10: args[3], r8: args[4], r9: args[5],
+                    rcx: _, r11: _,
+                ] {
+                    syscall;
+                }
+            }
+            .aarch64 => {
+                result = args[0] as isize;
+                asm aarch64 [
+                    x8: number, x0: mut result, x1: args[1], x2: args[2], x3: args[3], x4: args[4], x5: args[5],
+                ] {
+                    svc 0;
+                }
+            }
+            .riscv64 => {
+                result = args[0] as isize;
+                asm riscv64 [
+                    a7: number, a0: mut result, a1: args[1], a2: args[2], a3: args[3], a4: args[4], a5: args[5],
+                ] {
+                    ecall;
+                }
+            }
+            _ => comptime { @panic("`std` for Linux is there for `x86_64`, `aarch64`, and `riscv64`") },
+        }
+    }
+    result
+}
+
+fn is_error(result: isize): bool { (result < 0) and (result >= -4095) }
+
+// ---------------------------------------------------------------------------
+// Files
+
+/// A signal came before anything was written.
+const INTERRUPTED: isize = -4;
+
+pub fn write(file: i32, bytes: &[u8]): ?usize {
+    loop {
+        // SAFETY: the kernel reads as many bytes as `bytes` has.
+        count := unsafe { call(number(1, 64), [file as usize, bytes.as_ptr() as usize, bytes.len(), 0, 0, 0]) };
+        if count == INTERRUPTED { continue; }
+        if count <= 0 { return .none; }
+        return count as usize;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+
+const READ_WRITE: usize = 1 | 2;
+/// Of this process alone, and of no file
+const PRIVATE: usize = 2 | 0x20;
+const MAY_MOVE: usize = 1;
+
+/// Every kernel has pages of this size or of a part of it. All sizes are rounded up to it, which
+/// costs addresses and no memory, as a page that nothing touches takes none.
+const LARGEST_PAGE: usize = 64 * 1024;
+
+fn whole(size: usize): usize { (size + (LARGEST_PAGE - 1)) & ~(LARGEST_PAGE - 1) }
+
+pub fn pages(size: usize, align: usize): ?*mut u8 {
+    size := whole(size);
+    if align <= super::PAGE { return map(size); }
+    // Of enough for an aligned part wherever it starts, the rest goes back.
+    align := whole(align);
+    start := try map(try size.checked_add(align));
+    before := (0 -% (start as usize)) & (align - 1);
+    // SAFETY: `before` is less than `align`, so the parts are all in what was given, and nothing
+    // uses them yet.
+    unsafe {
+        block := ptr::offset_mut(start, before as isize);
+        if before > 0 { unmap(start, before); }
+        unmap(ptr::offset_mut(block, size as isize), align - before);
+        block
+    }
+}
+
+fn map(size: usize): ?*mut u8 {
+    // SAFETY: this asks for memory where none is yet.
+    at := unsafe { call(number(9, 222), [0, size, READ_WRITE, PRIVATE, usize::MAX, 0]) };
+    block_at(at)
+}
+
+/// The block that a call gave
+fn block_at(result: isize): ?*mut u8 {
+    if is_error(result) { .none } else { (try ptr_from_addr<u8>(result as usize)) as *mut u8 }
+}
+
+/// # Safety
+///
+/// Nothing uses these bytes, and they are whole pages.
+unsafe fn unmap(start: *mut u8, size: usize) {
+    // SAFETY: the caller promises it. It cannot fail for what was given.
+    unsafe { _ := call(number(11, 215), [start as usize, size, 0, 0, 0, 0]); }
+}
+
+/// # Safety
+///
+/// As for `sys::resize_pages`.
+pub unsafe fn resize_pages(block: *mut u8, from: usize, to: usize): ?*mut u8 {
+    // SAFETY: the caller gives up the block when there is another.
+    at := unsafe { call(number(25, 216), [block as usize, whole(from), whole(to), MAY_MOVE, 0, 0]) };
+    block_at(at)
+}
+
+/// # Safety
+///
+/// As for `sys::free_pages`.
+pub unsafe fn free_pages(block: *mut u8, size: usize) {
+    // SAFETY: the caller promises that nothing uses it.
+    unsafe { unmap(block, whole(size)); }
+}
+
+// ---------------------------------------------------------------------------
+// Threads and the process
+
+pub fn rest() {
+    // SAFETY: it only lets others run.
+    unsafe { _ := call(number(24, 124), [0 ** 6]); }
+}
+
+pub fn exit(status: i32): never {
+    loop {
+        // SAFETY: a process may end at any time. This never comes back.
+        unsafe { _ := call(number(231, 94), [status as usize, 0, 0, 0, 0, 0]); }
+    }
+}
+
+const SIGABRT: usize = 6;
+
+pub fn abort(): never {
+    // SAFETY: the signal is for this thread alone.
+    unsafe {
+        process := call(number(39, 172), [0 ** 6]) as usize;
+        thread := call(number(186, 178), [0 ** 6]) as usize;
+        _ := call(number(234, 131), [process, thread, SIGABRT, 0, 0, 0]);
+    }
+    // The program has the signal blocked, or does something else for it.
+    exit(128 + (SIGABRT as i32))
+}
+
+// ---------------------------------------------------------------------------
+// The start
+
+// What the kernel tells a program of itself, beside its arguments
+const HEADERS: usize = 3;
+const HEADER_COUNT: usize = 5;
+const LOADER: usize = 7;
+
+/// The kind of a header that says where thread-local statics start out
+const THREAD_LOCALS: u32 = 7;
+
+/// A part of the program's file, as its own header says
+#[repr(C)]
+struct Header {
+    kind: u32,
+    flags: u32,
+    offset: usize,
+    at: usize,
+    physical: usize,
+    size_in_file: usize,
+    size: usize,
+    align: usize,
+}
+
+/// Gives the first thread its thread-local statics. A program that is linked with a shared
+/// library has a loader, which has done it.
+///
+/// # Safety
+///
+/// As for `sys::begin`.
+pub unsafe fn begin(stack: *usize) {
+    // SAFETY: on the stack are the number of the arguments, each argument, and a 0, then each
+    // variable of the environment, and a 0, and then pairs up to one that starts with a 0.
+    unsafe {
+        mut at := ptr::offset(stack, (*stack as isize) + 2);
+        while *at != 0 { at = ptr::offset(at, 1); }
+        at = ptr::offset(at, 1);
+        mut headers: ?*Header = .none;
+        mut count := 0usize;
+        while *at != 0 {
+            value := *ptr::offset(at, 1);
+            match *at {
+                HEADERS => { headers = ptr_from_addr(value); }
+                HEADER_COUNT => { count = value; }
+                LOADER => { if value != 0 { return; } }
+                _ => {}
+            }
+            at = ptr::offset(at, 2);
+        }
+        first := headers catch return;
+        for index in 0..count {
+            header := &*ptr::offset(first, index as isize);
+            if header.kind == THREAD_LOCALS { return give_locals(header); }
+        }
+    }
+}
+
+/// Every thread-local static is at a fixed distance from where one register points. On `x86_64`
+/// they are right before it, and it points at its own address. On the others they are after it,
+/// on `aarch64` with room for two words between.
+///
+/// # Safety
+///
+/// `tls` is about the thread-local statics of a program at a fixed address, and no thread has any
+/// yet.
+unsafe fn give_locals(tls: &Header) {
+    align := if tls.align < 16 { 16 } else { tls.align };
+    // The first static is this far from a multiple of the alignment.
+    of_first := |at: usize| at & (tls.align -% 1);
+    WORDS: usize = 16;
+    // SAFETY: the block has room for the statics and what is beside them, and starts at their
+    // alignment, so each one gets its own.
+    unsafe {
+        block := pages(tls.size + (3 * align), align) catch abort();
+        comptime match ARCH {
+            .x86_64 => {
+                size := tls.size + of_first(0 -% tls.at -% tls.size);
+                end := ptr::offset_mut(block, ((size + (align - 1)) & ~(align - 1)) as isize);
+                ptr::copy_nonoverlapping(first_of(tls), ptr::offset_mut(end, -(size as isize)), tls.size_in_file);
+                *(end as *mut usize) = end as usize;
+                SET_FS: usize = 0x1002;
+                _ := call(158, [SET_FS, end as usize, 0, 0, 0, 0]);
+            }
+            .aarch64 => {
+                start := ptr::offset_mut(block, (WORDS + of_first(tls.at -% WORDS)) as isize);
+                ptr::copy_nonoverlapping(first_of(tls), start, tls.size_in_file);
+                asm aarch64 [at: block as usize] { msr tpidr_el0, at; }
+            }
+            .riscv64 => {
+                start := ptr::offset_mut(block, of_first(tls.at) as isize);
+                ptr::copy_nonoverlapping(first_of(tls), start, tls.size_in_file);
+                asm riscv64 [at: block as usize] { mv tp, at; }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where the values are that the statics start with.
+fn first_of(tls: &Header): *u8 { ptr_from_addr(tls.at) catch ptr::dangling() }

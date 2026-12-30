@@ -69,10 +69,14 @@ impl Writer<'_> {
         };
         let changes = self.db.data(id).changes();
         let mut place = match self.symbol(def) {
-            Some(_) => String::new(),
+            Some(name) => {
+                self.symbols.insert(name);
+                String::new()
+            }
             None => "static".to_string(),
         };
         if self.db.has_attr(def, "thread_local") {
+            self.has_thread_locals = true;
             place.push_str(" _Thread_local");
         }
         let section = self.section(def);

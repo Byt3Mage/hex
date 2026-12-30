@@ -1,0 +1,861 @@
+// What a C compiler, or another code generator, calls on its own (spec 14.3.2): a copy of
+// something large may become a call of `memcpy`, and `x.floor()` one of `floor` where the
+// processor has no instruction for it. Each has the name and the signature that C gives it.
+//
+// They are compiled apart from the program and always optimized. None of them traps, so they
+// have only operations that cannot fail. None is called from here, since a program may have its
+// own in place of one, and nothing here is large enough to be copied by a call.
+
+use package::{atomic::Atomic, ptr, target::ARCH};
+
+// ---------------------------------------------------------------------------
+// What the processor has
+//
+// Every processor of `x86_64` has registers of 16 bytes, and all but the oldest have more.
+// The first call that something depends on asks, and the answer is kept.
+
+/// The bits of what was found, or 0 as long as nothing has asked
+static FOUND: Atomic(u32) = Atomic::new(0);
+
+/// Always set in an answer
+const ASKED: u32 = 1;
+/// AVX2, with registers of 32 bytes
+const WIDE: u32 = 2;
+/// FMA, a product and a sum in one instruction
+const FUSED: u32 = 4;
+
+fn has(what: u32): bool {
+    comptime if ARCH == .x86_64 {
+        known := FOUND.load(.relaxed);
+        // Two threads that ask at once find the same.
+        found := if known != 0 { known } else { ask() };
+        (found & what) != 0
+    } else {
+        false
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn ask(): u32 {
+    mut found := ASKED;
+    if cpuid(0).a >= 7 {
+        first := cpuid(1).c;
+        // The system has to keep the large registers too, which bits 1 and 2 of its answer say.
+        is_kept := ((first & 0x8000000) != 0) and ((kept_registers() & 6) == 6);
+        if is_kept and ((first & 0x10000000) != 0) {
+            if (cpuid(7).b & 0x20) != 0 { found |= WIDE; }
+            if (first & 0x1000) != 0 { found |= FUSED; }
+        }
+    }
+    FOUND.store(found, .relaxed);
+    found
+}
+
+struct Cpuid { a: u32, b: u32, c: u32 }
+
+fn cpuid(leaf: u32): Cpuid {
+    mut a := leaf;
+    b: u32;
+    mut c: u32 = 0;
+    // SAFETY: every processor of `x86_64` has the instruction, and it changes only these.
+    unsafe { asm x86_64 [eax: mut a, ebx: mut b, ecx: mut c, edx: _] { cpuid; } }
+    .{ a, b, c }
+}
+
+fn kept_registers(): u32 {
+    low: u32;
+    // SAFETY: it is asked only where `cpuid` says that there is such an instruction.
+    unsafe { asm x86_64 [eax: mut low, ecx: 0u32, edx: _] { xgetbv; } }
+    low
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+//
+// Each part of a range is read or written at once with the largest type that fits, and the
+// last one overlaps the one before it, so that no byte is left over.
+
+/// What a loop reads and writes at once, which every 64-bit processor has registers for
+const Block: type = [u64; 2];
+
+/// The size from which one instruction of `x86_64` for the whole range is faster than a loop
+/// over parts of 16 bytes, and over larger ones
+const LARGE: usize = 1536;
+const LARGER: usize = 4096;
+/// The same for a range that is filled in larger parts
+const LARGE_FILL: usize = 2048;
+
+/// The `T` that is `at` bytes after `p`
+///
+/// # Safety
+///
+/// It can be read, at any alignment.
+unsafe fn get<T: type(Copy)>(p: *u8, at: usize): T {
+    // SAFETY: the caller promises it.
+    unsafe { ptr::read_unaligned(ptr::offset(p, at as isize) as *T) }
+}
+
+/// Stores `x` `at` bytes after `p`
+///
+/// # Safety
+///
+/// The memory there can be written, at any alignment.
+unsafe fn put<T: type(Copy)>(p: *mut u8, at: usize, x: T) {
+    // SAFETY: the caller promises it.
+    unsafe { ptr::write_unaligned(ptr::offset_mut(p, at as isize) as *mut T, x); }
+}
+
+/// Copies `n` bytes as their first `T` and their last. Both are read before one is written.
+///
+/// # Safety
+///
+/// As for `memmove`, and `n` is from the size of a `T` to twice that.
+unsafe fn copy_ends<T: type(Copy, Sized)>(to: *mut u8, from: *u8, n: usize) {
+    // SAFETY: both are in the ranges.
+    unsafe {
+        last := n -% sizeof(T);
+        a := get<T>(from, 0);
+        b := get<T>(from, last);
+        put(to, 0, a);
+        put(to, last, b);
+    }
+}
+
+/// Copies `n` bytes. The two ranges may overlap.
+///
+/// # Safety
+///
+/// The first range can be written, and the second read.
+#[inline(always)]
+unsafe fn copy_bytes(to: *mut u8, from: *u8, n: usize) {
+    // SAFETY: each part is within the `n` bytes, by the size that is asked for before it.
+    unsafe {
+        if n <= 16 {
+            if n >= 8 {
+                copy_ends<u64>(to, from, n);
+            } else if n >= 4 {
+                copy_ends<u32>(to, from, n);
+            } else if n >= 2 {
+                copy_ends<u16>(to, from, n);
+            } else if n == 1 {
+                put(to, 0, get<u8>(from, 0));
+            }
+            return;
+        }
+        if n <= 32 { return copy_ends<Block>(to, from, n); }
+        if n > 128 { return copy_many(to, from, n); }
+
+        // The ends are read before anything is written, and written after everything else is.
+        a0 := get<Block>(from, 0);
+        a1 := get<Block>(from, 16);
+        b2 := get<Block>(from, n -% 32);
+        b3 := get<Block>(from, n -% 16);
+        if n > 64 {
+            a2 := get<Block>(from, 32);
+            a3 := get<Block>(from, 48);
+            b0 := get<Block>(from, n -% 64);
+            b1 := get<Block>(from, n -% 48);
+            put(to, 32, a2);
+            put(to, 48, a3);
+            put(to, n -% 64, b0);
+            put(to, n -% 48, b1);
+        }
+        put(to, 0, a0);
+        put(to, 16, a1);
+        put(to, n -% 32, b2);
+        put(to, n -% 16, b3);
+    }
+}
+
+/// As `copy_bytes`.
+///
+/// # Safety
+///
+/// As for `copy_bytes`, and `n` is more than 128.
+#[inline(never)]
+unsafe fn copy_many(to: *mut u8, from: *u8, n: usize) {
+    // How far each start is after the other. One that is before it counts as very far.
+    after := (to as usize) -% (from as usize);
+    before := (from as usize) -% (to as usize);
+    // SAFETY: each part is within the `n` bytes. The ends are read before anything is written,
+    // and written after everything else is. Where the ranges overlap, the loop goes the way in
+    // which it destroys nothing that it still reads, and reads a round before it writes one.
+    unsafe {
+        comptime if ARCH == .x86_64 {
+            is_wide := has(WIDE);
+            if (n >= (if is_wide { LARGER } else { LARGE })) and (after >= n) and (before >= n) {
+                asm x86_64 [rdi: to, rsi: from, rcx: n] { rep movsb; }
+                return;
+            }
+            if is_wide and (after >= n) { return copy_wide_up(to, from, n); }
+            if is_wide { return copy_wide_down(to, from, n); }
+        }
+        a0 := get<Block>(from, 0);
+        a1 := get<Block>(from, 16);
+        a2 := get<Block>(from, 32);
+        a3 := get<Block>(from, 48);
+        b0 := get<Block>(from, n -% 64);
+        b1 := get<Block>(from, n -% 48);
+        b2 := get<Block>(from, n -% 32);
+        b3 := get<Block>(from, n -% 16);
+        if after >= n {
+            // Writes at multiples of 16 are never in two lines of the cache.
+            mut at := 64 -% ((to as usize) & 15);
+            while (at +% 64) < n {
+                copy_round(to, from, at);
+                at = at +% 64;
+            }
+        } else {
+            mut at := n -% (((to as usize) +% n) & 15);
+            while at > 64 {
+                at = at -% 64;
+                copy_round(to, from, at);
+            }
+        }
+        put(to, 0, a0);
+        put(to, 16, a1);
+        put(to, 32, a2);
+        put(to, 48, a3);
+        put(to, n -% 64, b0);
+        put(to, n -% 48, b1);
+        put(to, n -% 32, b2);
+        put(to, n -% 16, b3);
+    }
+}
+
+/// Copies from the first byte on, by 128 at once.
+///
+/// # Safety
+///
+/// As for `copy_many`. The processor has `WIDE`, and `to` is not in the range it copies from.
+unsafe fn copy_wide_up(to: *mut u8, from: *u8, n: usize) {
+    // SAFETY: as `copy_many` says of its own.
+    unsafe {
+        asm x86_64 [to: to, from: from, at: 32 -% ((to as usize) & 31), last: n -% 128] {
+            vmovdqu ymm4, [from];
+            vmovdqu ymm5, [from + last];
+            vmovdqu ymm6, [from + last + 32];
+            vmovdqu ymm7, [from + last + 64];
+            vmovdqu ymm8, [from + last + 96];
+            cmp at, last;
+            jae done;
+            next:
+                vmovdqu ymm0, [from + at];
+                vmovdqu ymm1, [from + at + 32];
+                vmovdqu ymm2, [from + at + 64];
+                vmovdqu ymm3, [from + at + 96];
+                vmovdqa [to + at], ymm0;
+                vmovdqa [to + at + 32], ymm1;
+                vmovdqa [to + at + 64], ymm2;
+                vmovdqa [to + at + 96], ymm3;
+                sub at, -128;
+                cmp at, last;
+                jb next;
+            done:
+            vmovdqu [to + last], ymm5;
+            vmovdqu [to + last + 32], ymm6;
+            vmovdqu [to + last + 64], ymm7;
+            vmovdqu [to + last + 96], ymm8;
+            vmovdqu [to], ymm4;
+            vzeroupper;
+        }
+    }
+}
+
+/// Copies from the last byte on, by 128 at once.
+///
+/// # Safety
+///
+/// As for `copy_many`. The processor has `WIDE`.
+unsafe fn copy_wide_down(to: *mut u8, from: *u8, n: usize) {
+    // SAFETY: as `copy_many` says of its own.
+    unsafe {
+        asm x86_64 [to: to, from: from, at: n -% (((to as usize) +% n) & 31), n: n] {
+            vmovdqu ymm4, [from + n - 32];
+            vmovdqu ymm5, [from];
+            vmovdqu ymm6, [from + 32];
+            vmovdqu ymm7, [from + 64];
+            vmovdqu ymm8, [from + 96];
+            cmp at, 128;
+            jbe done;
+            next:
+                vmovdqu ymm0, [from + at - 32];
+                vmovdqu ymm1, [from + at - 64];
+                vmovdqu ymm2, [from + at - 96];
+                vmovdqu ymm3, [from + at - 128];
+                vmovdqa [to + at - 32], ymm0;
+                vmovdqa [to + at - 64], ymm1;
+                vmovdqa [to + at - 96], ymm2;
+                vmovdqa [to + at - 128], ymm3;
+                add at, -128;
+                cmp at, 128;
+                ja next;
+            done:
+            vmovdqu [to], ymm5;
+            vmovdqu [to + 32], ymm6;
+            vmovdqu [to + 64], ymm7;
+            vmovdqu [to + 96], ymm8;
+            vmovdqu [to + n - 32], ymm4;
+            vzeroupper;
+        }
+    }
+}
+
+/// Copies the 64 bytes that are `at` bytes after both.
+///
+/// # Safety
+///
+/// They are in the ranges.
+#[inline(always)]
+unsafe fn copy_round(to: *mut u8, from: *u8, at: usize) {
+    // SAFETY: the caller promises it.
+    unsafe {
+        a := get<Block>(from, at);
+        b := get<Block>(from, at +% 16);
+        c := get<Block>(from, at +% 32);
+        d := get<Block>(from, at +% 48);
+        put(to, at, a);
+        put(to, at +% 16, b);
+        put(to, at +% 32, c);
+        put(to, at +% 48, d);
+    }
+}
+
+/// Stores `byte` `n` times.
+///
+/// # Safety
+///
+/// The range can be written.
+unsafe fn fill(to: *mut u8, byte: u8, n: usize) {
+    word := (byte as u64) *% 0x0101_0101_0101_0101;
+    // SAFETY: each part is within the `n` bytes, by the size that is asked for before it.
+    unsafe {
+        if n < 16 {
+            if n >= 8 {
+                put(to, 0, word);
+                put(to, n -% 8, word);
+            } else if n >= 4 {
+                put(to, 0, word as u32);
+                put(to, n -% 4, word as u32);
+            } else if n >= 2 {
+                put(to, 0, word as u16);
+                put(to, n -% 2, word as u16);
+            } else if n == 1 {
+                put(to, 0, byte);
+            }
+            return;
+        }
+        block: Block = [word, word];
+        put(to, 0, block);
+        put(to, n -% 16, block);
+        if n <= 32 { return; }
+        put(to, 16, block);
+        put(to, n -% 32, block);
+        if n <= 64 { return; }
+        put(to, n -% 64, block);
+        put(to, n -% 48, block);
+        comptime if ARCH == .x86_64 {
+            if n >= (if has(WIDE) { LARGE_FILL } else { LARGE }) {
+                asm x86_64 [rdi: to, al: byte, rcx: n] { rep stosb; }
+                return;
+            }
+            if (n > 160) and has(WIDE) { return fill_wide(to, word, n); }
+        }
+        mut at := 32 -% ((to as usize) & 15);
+        while (at +% 64) < n {
+            put(to, at, block);
+            put(to, at +% 16, block);
+            put(to, at +% 32, block);
+            put(to, at +% 48, block);
+            at = at +% 64;
+        }
+    }
+}
+
+/// Stores `word` over and over, by 128 bytes at once.
+///
+/// # Safety
+///
+/// As for `fill`. The processor has `WIDE`, and `n` is more than 160.
+unsafe fn fill_wide(to: *mut u8, word: u64, n: usize) {
+    // SAFETY: each part is within the `n` bytes.
+    unsafe {
+        asm x86_64 [to: to, word: word, at: 32 -% ((to as usize) & 31), last: n -% 128] {
+            vmovq xmm0, word;
+            vpbroadcastq ymm0, xmm0;
+            vmovdqu [to], ymm0;
+            next:
+                vmovdqa [to + at], ymm0;
+                vmovdqa [to + at + 32], ymm0;
+                vmovdqa [to + at + 64], ymm0;
+                vmovdqa [to + at + 96], ymm0;
+                sub at, -128;
+                cmp at, last;
+                jb next;
+            vmovdqu [to + last], ymm0;
+            vmovdqu [to + last + 32], ymm0;
+            vmovdqu [to + last + 64], ymm0;
+            vmovdqu [to + last + 96], ymm0;
+            vzeroupper;
+        }
+    }
+}
+
+/// Less than 0, 0, or more than 0, as the first byte that differs is less, or none is, or it
+/// is more.
+///
+/// # Safety
+///
+/// Both ranges can be read.
+unsafe fn compare(a: *u8, b: *u8, n: usize): i32 {
+    mut at := 0usize;
+    // SAFETY: each part is within the `n` bytes.
+    unsafe {
+        comptime if ARCH == .x86_64 {
+            if (n >= 128) and has(WIDE) { at = same_wide(a, b, n); }
+        }
+        while (at +% 32) <= n {
+            x := get<Block>(a, at);
+            y := get<Block>(b, at);
+            z := get<Block>(a, at +% 16);
+            w := get<Block>(b, at +% 16);
+            if ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (z[0] ^ w[0]) | (z[1] ^ w[1])) != 0 { break; }
+            at = at +% 32;
+        }
+        while (at +% 8) < n {
+            x := get<u64>(a, at);
+            y := get<u64>(b, at);
+            if x != y { return order(x, y); }
+            at = at +% 8;
+        }
+        if n >= 8 { return order(get<u64>(a, n -% 8), get<u64>(b, n -% 8)); }
+        // Both ends of what is shorter are in one word, the first in its low half.
+        if n >= 4 {
+            return order(
+                (get<u32>(a, 0) as u64) | up(get<u32>(a, n -% 4) as u64, 32),
+                (get<u32>(b, 0) as u64) | up(get<u32>(b, n -% 4) as u64, 32),
+            );
+        }
+        if n == 0 { return 0; }
+        // The first byte, the middle one, and the last are all that there are.
+        middle := down(n as u64, 1) as usize;
+        x := up(get<u8>(a, 0) as u64, 16) | up(get<u8>(a, middle) as u64, 8) | (get<u8>(a, n -% 1) as u64);
+        y := up(get<u8>(b, 0) as u64, 16) | up(get<u8>(b, middle) as u64, 8) | (get<u8>(b, n -% 1) as u64);
+        (x as i32) -% (y as i32)
+    }
+}
+
+/// How the bytes of two words compare. The first in memory is the lowest of a word, and the
+/// highest of what is compared.
+fn order(x: u64, y: u64): i32 {
+    a := x.swap_bytes();
+    b := y.swap_bytes();
+    ((a > b) as i32) -% ((a < b) as i32)
+}
+
+/// How many bytes are the same at least. After them, fewer than 128 are left, or one of the
+/// next 128 differs.
+///
+/// # Safety
+///
+/// As for `compare`. The processor has `WIDE`.
+unsafe fn same_wide(a: *u8, b: *u8, n: usize): usize {
+    mut at := 0usize;
+    // SAFETY: each part is within the `n` bytes.
+    unsafe {
+        asm x86_64 [a: a, b: b, at: mut at, end: n, all: _] {
+            next:
+                lea all, [at + 128];
+                cmp all, end;
+                ja done;
+                vmovdqu ymm0, [a + at];
+                vmovdqu ymm1, [a + at + 32];
+                vmovdqu ymm2, [a + at + 64];
+                vmovdqu ymm3, [a + at + 96];
+                vpcmpeqb ymm0, ymm0, [b + at];
+                vpcmpeqb ymm1, ymm1, [b + at + 32];
+                vpcmpeqb ymm2, ymm2, [b + at + 64];
+                vpcmpeqb ymm3, ymm3, [b + at + 96];
+                vpand ymm0, ymm0, ymm1;
+                vpand ymm2, ymm2, ymm3;
+                vpand ymm0, ymm0, ymm2;
+                vpmovmskb eax, ymm0;
+                cmp eax, -1;
+                jne done;
+                sub at, -128;
+                jmp next;
+            done:
+            vzeroupper;
+        }
+    }
+    at
+}
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("memcpy"))]
+extern "C" fn memcpy(to: *mut u8, from: *u8, n: usize): *mut u8 {
+    // SAFETY: C asks for what `copy_bytes` does.
+    unsafe { copy_bytes(to, from, n); }
+    to
+}
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("memmove"))]
+extern "C" fn memmove(to: *mut u8, from: *u8, n: usize): *mut u8 {
+    // SAFETY: C asks for what `copy_bytes` does.
+    unsafe { copy_bytes(to, from, n); }
+    to
+}
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("memset"))]
+extern "C" fn memset(to: *mut u8, value: i32, n: usize): *mut u8 {
+    // SAFETY: C asks for what `fill` does.
+    unsafe { fill(to, value as u8, n); }
+    to
+}
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("memcmp"))]
+extern "C" fn memcmp(a: *u8, b: *u8, n: usize): i32 {
+    // SAFETY: C asks for what `compare` does.
+    unsafe { compare(a, b, n) }
+}
+
+// ---------------------------------------------------------------------------
+// Whole numbers
+
+/// From this one on, every number is whole. A sum with it is rounded to a whole number, and of
+/// two that are as near, to the even one. That is what is left without it.
+const ALL_WHOLE: f64 = 4503599627370496.0;
+
+// Each gives a NaN, an infinity, and what is whole by its size back as it is. The sign is put
+// on at the end, for a result that is `-0.0`. An `f64` has every `f32`, and what a function
+// here gives for one is an `f32` too.
+
+fn floor_of(x: f64): f64 {
+    if not (x.abs() < ALL_WHOLE) { return x; }
+    near := ((x.abs() + ALL_WHOLE) - ALL_WHOLE).copysign(x);
+    (if near > x { near - 1.0 } else { near }).copysign(x)
+}
+
+fn trunc_of(x: f64): f64 { floor_of(x.abs()).copysign(x) }
+
+fn round_of(x: f64): f64 {
+    if not (x.abs() < ALL_WHOLE) { return x; }
+    low := floor_of(x.abs());
+    (if (x.abs() - low) >= 0.5 { low + 1.0 } else { low }).copysign(x)
+}
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("floor"))]
+extern "C" fn floor(x: f64): f64 { floor_of(x) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("ceil"))]
+extern "C" fn ceil(x: f64): f64 { -floor_of(-x) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("trunc"))]
+extern "C" fn trunc(x: f64): f64 { trunc_of(x) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("round"))]
+extern "C" fn round(x: f64): f64 { round_of(x) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("floorf"))]
+extern "C" fn floorf(x: f32): f32 { floor_of(x as f64) as f32 }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("ceilf"))]
+extern "C" fn ceilf(x: f32): f32 { -(floor_of(-(x as f64)) as f32) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("truncf"))]
+extern "C" fn truncf(x: f32): f32 { trunc_of(x as f64) as f32 }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("roundf"))]
+extern "C" fn roundf(x: f32): f32 { round_of(x as f64) as f32 }
+
+// ---------------------------------------------------------------------------
+// The digits of a float
+
+/// How many bits come after the first one of an `f64`
+const DIGITS: i32 = 52;
+/// The first bit, which its form leaves out
+const HIDDEN: u64 = 1 << 52;
+const SIGN: u64 = 1 << 63;
+const INFINITE: u64 = 0x7FF << 52;
+/// What is added to the power of an `f64` whose last bit stands for 1
+const BIAS: i32 = 1075;
+
+/// `x << n`, and 0 when `n` is no amount for it
+fn up(x: u64, n: i32): u64 {
+    // SAFETY: the amount is less than 64.
+    if (n as u32) < 64 { unsafe { x.unchecked_shl(n) } } else { 0 }
+}
+
+/// `x >> n`, and 0 when `n` is no amount for it
+fn down(x: u64, n: i32): u64 {
+    // SAFETY: the amount is less than 64.
+    if (n as u32) < 64 { unsafe { x.unchecked_shr(n) } } else { 0 }
+}
+
+/// `digits * 2^power`
+struct Parts { digits: u64, power: i32 }
+
+/// The parts of a finite number that is not 0, without its sign. The first of its digits is
+/// always `HIDDEN`.
+fn parts(x: f64): Parts {
+    bits := x.to_bits() & ~SIGN;
+    digits := bits & (HIDDEN -% 1);
+    power := down(bits, DIGITS) as i32;
+    if power != 0 { return .{ digits: digits | HIDDEN, power: power -% BIAS }; }
+    // It is so small that its first digits are 0.
+    zeros := (digits.leading_zeros() as i32) -% 11;
+    .{ digits: up(digits, zeros), power: (1 -% BIAS) -% zeros }
+}
+
+fn is_finite(x: f64): bool { (x.to_bits() & INFINITE) != INFINITE }
+
+// ---------------------------------------------------------------------------
+// The remainder
+
+/// The remainder is exact: as in a division by hand, some more digits of `x` come to what
+/// is left so far, which is then divided again.
+fn remainder(x: f64, y: f64): f64 {
+    if not is_finite(x) or (y == 0.0) or (y != y) { return (x * y) / (x * y); }
+    if x.abs() < y.abs() { return x; }
+    a := parts(x);
+    b := parts(y);
+    // SAFETY: the digits of a number are never 0.
+    mut left := unsafe { a.digits.unchecked_rem(b.digits) };
+    mut more := a.power -% b.power;
+    while (more > 0) and (left != 0) {
+        // What is left has 53 bits at most, so there is room for 11 more.
+        step := if more < 11 { more } else { 11 };
+        // SAFETY: the digits of a number are never 0.
+        left = unsafe { up(left, step).unchecked_rem(b.digits) };
+        more = more -% step;
+    }
+    exact(left, b.power).copysign(x)
+}
+
+/// `digits * 2^power`, which an `f64` has a value for
+fn exact(digits: u64, power: i32): f64 {
+    if digits == 0 { return 0.0; }
+    zeros := (digits.leading_zeros() as i32) -% 11;
+    whole := up(digits, zeros);
+    field := (power -% zeros) +% BIAS;
+    if field > 0 { return f64::from_bits((whole & (HIDDEN -% 1)) | up(field as u64, DIGITS)); }
+    // It is one of the smallest, whose first digits are 0.
+    f64::from_bits(down(whole, 1 -% field))
+}
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("fmod"))]
+extern "C" fn fmod(x: f64, y: f64): f64 { remainder(x, y) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("fmodf"))]
+extern "C" fn fmodf(x: f32, y: f32): f32 { remainder(x as f64, y as f64) as f32 }
+
+// ---------------------------------------------------------------------------
+// A product and a sum, rounded once
+
+/// `(x * y) + z` by the processor's own instruction
+///
+/// # Safety
+///
+/// The processor has `FUSED`.
+unsafe fn fused(x: f64, y: f64, z: f64): f64 {
+    mut x := x;
+    // SAFETY: the caller promises that there is such an instruction.
+    unsafe { asm x86_64 [x: mut x, y: y, z: z] { vfmadd213sd x, y, z; } }
+    x
+}
+
+/// `fused`, for an `f32`
+///
+/// # Safety
+///
+/// The processor has `FUSED`.
+unsafe fn fused_small(x: f32, y: f32, z: f32): f32 {
+    mut x := x;
+    // SAFETY: the caller promises that there is such an instruction.
+    unsafe { asm x86_64 [x: mut x, y: y, z: z] { vfmadd213ss x, y, z; } }
+    x
+}
+
+/// The product of two `f32` is exact as an `f64`. The sum is rounded there, and once more to
+/// an `f32`, which could go wrong only where it seems to be in the middle of two. So the last
+/// bit of a sum that is not exact is made 1.
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("fmaf"))]
+extern "C" fn fmaf(x: f32, y: f32, z: f32): f32 {
+    comptime if ARCH == .x86_64 {
+        // SAFETY: it was asked for.
+        if has(FUSED) { return unsafe { fused_small(x, y, z) }; }
+    }
+    product := (x as f64) * (y as f64);
+    sum := product + (z as f64);
+    // What the sum left out, exactly
+    added := sum - product;
+    lost := (product - (sum - added)) + ((z as f64) - added);
+    bits := sum.to_bits();
+    // It is a NaN where something is not finite.
+    if not (lost.abs() > 0.0) or ((bits & 1) == 1) { return sum as f32; }
+    // Toward 0 first, where the sum was rounded away from it
+    down := if (lost > 0.0) == (sum > 0.0) { bits } else { bits -% 1 };
+    f64::from_bits(down | 1) as f32
+}
+
+/// A number with more digits than a float, `(high * 2^64 + low) * 2^power`. `high` is less
+/// than 2^127.
+struct Wide { high: u64, low: u64, power: i32, is_minus: bool }
+
+impl Copy for Wide {}
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("fma"))]
+extern "C" fn fma(x: f64, y: f64, z: f64): f64 {
+    comptime if ARCH == .x86_64 {
+        // SAFETY: it was asked for.
+        if has(FUSED) { return unsafe { fused(x, y, z) }; }
+    }
+    // The rules for an infinity, a NaN, and the sign of a 0 are those of the operators.
+    if not is_finite(x) or not is_finite(y) or (x == 0.0) or (y == 0.0) { return (x * y) + z; }
+    if not is_finite(z) { return z; }
+    a := parts(x);
+    b := parts(y);
+    // 53 bits each, moved up so that the first of the product is bit 125 or 126
+    whole := up(a.digits, 10).widening_mul(up(b.digits, 11));
+    product := Wide {
+        high: whole.1,
+        low: whole.0,
+        power: (a.power +% b.power) -% 21,
+        is_minus: (x < 0.0) != (y < 0.0),
+    };
+    if z == 0.0 { return rounded(product); }
+    c := parts(z);
+    // Its first is bit 125.
+    other := Wide { high: up(c.digits, 9), low: 0, power: c.power -% 73, is_minus: z < 0.0 };
+    match product.power < other.power {
+        true => rounded(sum_of(other, product)),
+        false => rounded(sum_of(product, other)),
+    }
+}
+
+/// The sum of two numbers, of which `b` has no greater power. Some of its last digits may be
+/// lost, and then the last one that is kept is 1.
+fn sum_of(a: Wide, b: Wide): Wide {
+    b := lowered(b, a.power -% b.power);
+    if a.is_minus == b.is_minus {
+        low := a.low.overflowing_add(b.low);
+        return Wide { high: (a.high +% b.high) +% (low.1 as u64), low: low.0, ...a };
+    }
+    low := a.low.overflowing_sub(b.low);
+    high := (a.high -% b.high) -% (low.1 as u64);
+    if (high & SIGN) == 0 {
+        // Of two that are equal, the sum is `0.0`.
+        return Wide { high, low: low.0, is_minus: a.is_minus and ((high | low.0) != 0), ...a };
+    }
+    // `b` was the greater, so this is what is missing to 0.
+    low_again := 0 -% low.0;
+    Wide { high: (~high) +% ((low_again == 0) as u64), low: low_again, is_minus: b.is_minus, ...a }
+}
+
+/// `x`, which is not 0, with a power that is `by` more. When a digit that is lost is not 0,
+/// the last one is 1.
+fn lowered(x: Wide, by: i32): Wide {
+    power := x.power +% by;
+    if by == 0 { return x; }
+    if by < 64 {
+        lost := up(x.low, 64 -% by) != 0;
+        low := down(x.low, by) | up(x.high, 64 -% by) | (lost as u64);
+        return Wide { high: down(x.high, by), low, power, ...x };
+    }
+    if by < 128 {
+        lost := (x.low | up(x.high, 128 -% by)) != 0;
+        return Wide { high: 0, low: down(x.high, by -% 64) | (lost as u64), power, ...x };
+    }
+    Wide { high: 0, low: 1, power, ...x }
+}
+
+/// The nearest `f64`, and of two, the one whose last bit is 0.
+fn rounded(x: Wide): f64 {
+    sign := if x.is_minus { SIGN } else { 0 };
+    if (x.high | x.low) == 0 { return f64::from_bits(sign); }
+    // The first 64 digits, with the last one 1 when there is more after them
+    mut word := x.low;
+    mut power := x.power;
+    if x.high != 0 {
+        zeros := x.high.leading_zeros() as i32;
+        word = up(x.high, zeros) | down(x.low, 64 -% zeros) | ((up(x.low, zeros) != 0) as u64);
+        power = (power +% 64) -% zeros;
+    } else {
+        zeros := x.low.leading_zeros() as i32;
+        word = up(x.low, zeros);
+        power = power -% zeros;
+    }
+    // An `f64` keeps 53 of them, and fewer when it is one of the smallest.
+    mut field := (power +% 11) +% BIAS;
+    mut extra := 11;
+    if field <= 0 {
+        extra = 12 -% field;
+        field = 0;
+    }
+    if field >= 2047 { return f64::from_bits(sign | INFINITE); }
+    kept := down(word, extra);
+    middle := up(1, extra -% 1);
+    rest := word & (up(middle, 1) -% 1);
+    is_up := (extra <= 64) and ((rest > middle) or ((rest == middle) and ((kept & 1) == 1)));
+    // The first digit adds 1 to the field of the power, as does a carry.
+    base := if field == 0 { kept } else { up((field -% 1) as u64, DIGITS) +% kept };
+    f64::from_bits(sign | (base +% (is_up as u64)))
+}
+
+// ---------------------------------------------------------------------------
+// The bits of an integer
+//
+// gcc calls these where the processor may have no instruction. The methods of the integers may
+// become the same calls, so none is used here.
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__popcountdi2"))]
+extern "C" fn count_ones(x: u64): i32 {
+    // The sums of 2, 4, and then 8 bits each, side by side
+    pairs := x -% (down(x, 1) & 0x5555555555555555);
+    fours := (pairs & 0x3333333333333333) +% (down(pairs, 2) & 0x3333333333333333);
+    bytes := (fours +% down(fours, 4)) & 0x0F0F0F0F0F0F0F0F;
+    down(bytes *% 0x0101010101010101, 56) as i32
+}
+
+// SAFETY: this is what C has under the name. It is not asked about 0.
+#[unsafe(export_name("__clzdi2"))]
+extern "C" fn leading_zeros(x: u64): i32 {
+    // Every bit below the highest becomes 1.
+    mut x := x;
+    x |= down(x, 1);
+    x |= down(x, 2);
+    x |= down(x, 4);
+    x |= down(x, 8);
+    x |= down(x, 16);
+    x |= down(x, 32);
+    count_ones(~x)
+}
+
+// SAFETY: this is what C has under the name. It is not asked about 0.
+#[unsafe(export_name("__ctzdi2"))]
+extern "C" fn trailing_zeros(x: u64): i32 { count_ones(~x & (x -% 1)) }
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__bswapdi2"))]
+extern "C" fn swap_bytes(x: u64): u64 {
+    halves := down(x, 32) | up(x, 32);
+    pairs := (down(halves, 16) & 0x0000FFFF0000FFFF) | up(halves & 0x0000FFFF0000FFFF, 16);
+    (down(pairs, 8) & 0x00FF00FF00FF00FF) | up(pairs & 0x00FF00FF00FF00FF, 8)
+}

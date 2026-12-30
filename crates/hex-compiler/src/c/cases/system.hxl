@@ -1,0 +1,98 @@
+// What a program needs of the system: its start, its thread-local statics, text, and the heap,
+// which gives blocks of many sizes and alignments and takes them back in no order.
+use std::println;
+use core::{Allocator, Global, Layout, atomic::Atomic, ptr};
+
+#[thread_local] static SMALL: Atomic(u8) = Atomic::new(3);
+#[thread_local] static LARGE: Atomic(u64) = Atomic::new(1 << 40);
+#[thread_local] static ZERO: Atomic(u64) = Atomic::new(0);
+
+/// A block, and what it was filled with
+@derive([copy, clone])
+struct Held { block: *mut u8, layout: Layout, fill: u8 }
+
+struct Random { state: u64 }
+
+impl Random {
+    fn next(r: &mut Self, below: u64): u64 {
+        r.state = (r.state *% 6364136223846793005) +% 1442695040888963407;
+        (r.state >> 33) % below
+    }
+}
+
+fn layout_from(random: &mut Random): Layout {
+    most := match random.next(16) {
+        0 => 6_000_000,
+        1 | 2 => 300_000,
+        3 | 4 | 5 => 10_000,
+        _ => 300,
+    };
+    align := match random.next(8) { 0 => 1usize << (random.next(14) as usize), _ => 8 };
+    size := (random.next(most) as usize) + 1;
+    Layout::new(size, align) catch @panic("it is a layout")
+}
+
+/// Bytes near both ends, and one of each page, are enough to see two blocks that overlap.
+fn next(at: usize, size: usize): usize {
+    if at < 40 or (at + 40) >= size { return at + 1; }
+    if (at + 4096) < (size - 40) { at + 4096 } else { size - 40 }
+}
+
+fn fill(held: &Held) {
+    mut at := 0usize;
+    while at < held.layout.size() {
+        unsafe { *ptr::offset_mut(held.block, at as isize) = held.fill; }
+        at = next(at, held.layout.size());
+    }
+}
+
+/// Whether the first `kept` bytes are still there.
+fn is_whole(held: &Held, kept: usize): bool {
+    mut at := 0usize;
+    while at < kept {
+        if unsafe { *ptr::offset_mut(held.block, at as isize) } != held.fill { return false; }
+        at = next(at, held.layout.size());
+    }
+    true
+}
+
+pub fn main(): i32 {
+    _ := ZERO.with(|x| x.fetch_add(1, .relaxed));
+    if SMALL.with(|x| x.load(.relaxed)) != 3 { return 8; }
+    if LARGE.with(|x| x.load(.relaxed)) != (1 << 40) { return 9; }
+    if ZERO.with(|x| x.load(.relaxed)) != 1 { return 10; }
+
+    mut random := Random { state: 9 };
+    mut all: [?Held; 500] = [.none ** 500];
+    for step in 0..40_000 {
+        place := random.next(500) as usize;
+        held := match replace(&mut all[place], .none) {
+            held! => held,
+            .none => {
+                layout := layout_from(&mut random);
+                block := (Global {}).alloc(layout) catch return 1;
+                if ((block as usize) % layout.align()) != 0 { return 2; }
+                held := Held { block, layout, fill: step as u8 };
+                fill(&held);
+                all[place] = held;
+                continue;
+            }
+        };
+        if not is_whole(&held, held.layout.size()) { return 3; }
+        if random.next(2) == 0 {
+            unsafe { (Global {}).free(held.block, held.layout); }
+            continue;
+        }
+        other := layout_from(&mut random);
+        to := Layout::new(other.size(), held.layout.align()) catch return 4;
+        block := unsafe { (Global {}).resize(held.block, held.layout, to) } catch return 5;
+        if ((block as usize) % to.align()) != 0 { return 6; }
+        kept := if to.size() < held.layout.size() { to.size() } else { held.layout.size() };
+        if not is_whole(&Held { block, ...held }, kept) { return 7; }
+        held := Held { block, layout: to, fill: step as u8 };
+        fill(&held);
+        all[place] = held;
+    }
+    println("done");
+    0
+}

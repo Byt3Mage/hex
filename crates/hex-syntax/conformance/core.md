@@ -265,7 +265,7 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 | [11.8.15] `min`, `max` | every integer type | the lesser and the greater of two values |
 | [11.8.8] `abs`, `sqrt`, `floor`, `ceil`, `round`, `trunc` | `f32`, `f64` | IEEE 754 results; `sqrt` of a negative number is NaN, and `round` rounds half away from zero |
 | [11.8.9] `min`, `max`, `copysign` | `f32`, `f64` | IEEE 754 `minimumNumber` and `maximumNumber`, and the magnitude of the first with the sign of the second |
-| [11.8.10] `mul_add(a, b)` | `f32`, `f64` | `(x * a) + b` with one rounding |
+| [11.8.10] `mul_add(a, b)` | `f32`, `f64` | `(x * a) + b` with one rounding. Without an instruction for it, it takes several times as long as the two operators |
 
 [11.8.11] Other mathematical functions, such as `sin`, `exp`, and `ln`, are ordinary Hexlang functions in `base::math`.
 

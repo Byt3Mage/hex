@@ -1,0 +1,448 @@
+// The heap that a program has when it declares no other (spec 14.4.3).
+//
+// Memory comes from the system in chunks of 4 MiB, each divided into 64 units of 64 KiB. The
+// first unit of a chunk is about the others. They are used in one of two ways:
+//
+// - A page is one unit or a few, for blocks that all have the same size. A size is rounded up to
+//   the next of 44, so at most a fifth of a block is wasted. A page knows which of its blocks are
+//   free, so taking one and giving it back are a few steps each, whatever else there is.
+// - A run is as many units as one block needs that is too large for a page.
+//
+// What is larger than half a chunk comes from the system by itself.
+//
+// A block has nothing of the heap's beside it. `free` is told the layout, which says what kind
+// of block it is, and the chunk is at the multiple of 4 MiB before it.
+//
+// A page with no blocks left goes back to its chunk, and a chunk with nothing left back to the
+// system. The heap keeps one of each, so that a program does not get and give back the same one
+// again and again.
+
+use core::{atomic::Atomic, cell::UnsafeCell, ptr};
+use package::sys;
+
+const UNIT: usize = 64 * 1024;
+const CHUNK: usize = 4 * 1024 * 1024;
+const UNITS: usize = CHUNK / UNIT;
+
+/// The largest block of a page of one unit, and of a page of `WIDE` units
+const LARGEST_NARROW: usize = 8 * 1024;
+const LARGEST: usize = 64 * 1024;
+const WIDE: usize = 8;
+
+/// The largest block that is a run
+const LARGEST_RUN: usize = CHUNK / 2;
+
+/// Every block has this alignment.
+const ALIGNED: usize = 16;
+
+const CLASSES: usize = 44;
+
+/// What a free block holds.
+struct Block { next: ?*mut Block }
+
+/// Blocks of one size. It is in the first unit of its chunk.
+struct Page {
+    /// The blocks that were given back
+    free: ?*mut Block,
+    /// Where those begin that were never used
+    fresh: *mut u8,
+    /// How many of them there are
+    unused: u32,
+    /// How many blocks the program has.
+    used: u32,
+    class: u8,
+    /// Whether it is in the list of its class. It is not when the program has every block.
+    is_listed: bool,
+    /// The unit that it begins with
+    first: u8,
+    links: Links(Page),
+}
+
+struct Chunk {
+    /// A bit for each unit that is used, from the lowest. The first always is.
+    used: u64,
+    links: Links(Chunk),
+    /// For each unit, the page that begins there. For the other units of a page, only `first` is
+    /// right.
+    pages: [Page; UNITS],
+}
+
+struct State {
+    /// For each size, the pages that have a free block
+    pages: [?*mut Page; CLASSES],
+    /// The chunks that have a free unit, but for `spare`
+    chunks: ?*mut Chunk,
+    /// One with nothing in it
+    spare: ?*mut Chunk,
+}
+
+pub struct Heap { is_taken: Atomic(bool), state: UnsafeCell(State) }
+
+// SAFETY: only the thread that has set `is_taken` reaches the state.
+unsafe impl Sync for Heap {}
+// SAFETY: none of it is about one thread.
+unsafe impl Send for Heap {}
+
+/// What a block is, which only its layout says.
+union Kind {
+    /// One of a page, of the size with this number
+    class: usize,
+    /// This many units
+    run: usize,
+    /// Memory of its own from the system
+    apart,
+}
+
+impl Kind {
+    #[inline(always)]
+    fn of(layout: Layout): Self {
+        mut size := layout.size();
+        align := layout.align();
+        if align > ALIGNED {
+            if align > UNIT { return .apart; }
+            if size < align { size = align; }
+            // A page begins at a multiple of `UNIT`, so each block of a power of two is at a
+            // multiple of its own size.
+            if size <= LARGEST { size = 1 << (usize::BITS - (size - 1).leading_zeros()); }
+        }
+        if size <= LARGEST { return .{ class: class_of(size) }; }
+        if size <= LARGEST_RUN { return .{ run: (size + (UNIT - 1)) / UNIT }; }
+        .apart
+    }
+}
+
+/// The number of the smallest size that holds `size` bytes. The sizes are the multiples of 16 up
+/// to 128, and then four for each doubling, as 160, 192, 224, and 256.
+fn class_of(size: usize): usize {
+    if size <= 128 { return (size - 1) / 16; }
+    last := size - 1;
+    // Of the highest bit of `last`, and then the two below it
+    doubling := (usize::BITS - 1) - last.leading_zeros();
+    8 + (((doubling as usize) - 7) * 4) + ((last >> (doubling - 2)) & 3)
+}
+
+fn size_of_class(class: usize): usize {
+    if class < 8 { return (class + 1) * 16; }
+    ((class % 4) + 5) << ((class / 4) + 3)
+}
+
+impl Heap {
+    pub fn new(): Self {
+        Heap {
+            is_taken: Atomic::new(false),
+            state: UnsafeCell::new(State { pages: [.none ** CLASSES], chunks: .none, spare: .none }),
+        }
+    }
+
+    /// Waits until no other thread has the state, and takes it.
+    ///
+    /// # Safety
+    ///
+    /// The caller calls `give`, and does not use the state after it.
+    #[inline(always)]
+    unsafe fn take(h: &Self): &mut State {
+        while h.is_taken.swap(true, .acquire) { h.wait(); }
+        // SAFETY: this thread has set `is_taken`, and no other does until it gives it up.
+        unsafe { &mut *h.state.get() }
+    }
+
+    #[inline(always)]
+    fn give(h: &Self) { h.is_taken.store(false, .release); }
+
+    /// Whoever has the state has it for a few steps, unless its thread was stopped.
+    #[cold]
+    fn wait(h: &Self) {
+        mut tries := 0;
+        while h.is_taken.load(.relaxed) {
+            if tries < 100 { tries += 1; } else { sys::rest(); }
+        }
+    }
+}
+
+// SAFETY: a block is one of a page's, whole units, or memory of its own, which is no other's
+// until it is given back. `Kind::of` chooses one that has the size and the alignment.
+unsafe impl Allocator for Heap {
+    fn alloc(h: &Self, layout: Layout): ?*mut u8 {
+        // SAFETY: each state is given up right after its only use.
+        unsafe {
+            match Kind::of(layout) {
+                .{ class } => {
+                    block := h.take().block(class);
+                    h.give();
+                    block
+                }
+                .{ run } => {
+                    block := h.take().units(run);
+                    h.give();
+                    block
+                }
+                .apart => sys::pages(layout.size(), layout.align()),
+            }
+        }
+    }
+
+    unsafe fn free(h: &Self, block: *mut u8, layout: Layout) {
+        // SAFETY: the caller promises that `alloc` gave the block for this layout, so it is of
+        // this kind. Each state is given up right after its only use.
+        unsafe {
+            match Kind::of(layout) {
+                .{ class: _ } => {
+                    h.take().free_block(block);
+                    h.give();
+                }
+                .{ run } => {
+                    h.take().free_units(block, run);
+                    h.give();
+                }
+                .apart => sys::free_pages(block, layout.size()),
+            }
+        }
+    }
+
+    unsafe fn resize(h: &Self, block: *mut u8, from: Layout, to: Layout): ?*mut u8 {
+        // SAFETY: the caller promises that `alloc` gave the block for `from`, so it is of this
+        // kind. Both blocks have at least `kept` bytes, and the new one is no part of any other.
+        unsafe {
+            match .{Kind::of(from), Kind::of(to)} {
+                .{.{ class: old }, .{ class: new }} => { if old == new { return block; } }
+                .{.{ run: old }, .{ run: new }} => {
+                    fits := h.take().resize_units(block, old, new);
+                    h.give();
+                    if fits { return block; }
+                }
+                .{.apart, .apart} => {
+                    if to.align() <= sys::PAGE {
+                        if moved! := sys::resize_pages(block, from.size(), to.size()) { return moved; }
+                    }
+                }
+                _ => {}
+            }
+            made := try h.alloc(to);
+            kept := if from.size() < to.size() { from.size() } else { to.size() };
+            ptr::copy_nonoverlapping(block, made, kept);
+            h.free(block, from);
+            made
+        }
+    }
+}
+
+// Every pointer in the state, and in what it leads to, is to a page or a chunk that the heap
+// has. The header of a chunk is in its first unit, which no block is in.
+impl State {
+    fn block(s: &mut Self, class: usize): ?*mut u8 {
+        // SAFETY: see above. Each block of a page has room for a `Block`, and is only one of
+        // free, never used, and the program's.
+        unsafe {
+            loop {
+                page := &mut *(s.pages[class] catch try s.new_page(class));
+                if block! := page.free {
+                    page.free = (*block).next;
+                    page.used += 1;
+                    return block as *mut u8;
+                }
+                if page.unused > 0 {
+                    block := page.fresh;
+                    page.fresh = ptr::offset_mut(block, size_of_class(class) as isize);
+                    page.unused -= 1;
+                    page.used += 1;
+                    return block;
+                }
+                page.is_listed = false;
+                remove(&mut s.pages[class], page);
+            }
+        }
+    }
+
+    /// A page with all its blocks free, in the list of its class
+    #[cold]
+    fn new_page(s: &mut Self, class: usize): ?*mut Page {
+        size := size_of_class(class);
+        count := if size <= LARGEST_NARROW { 1 } else { WIDE };
+        start := try s.units(count);
+        // SAFETY: the units are the page's alone, and so are their places in the header.
+        unsafe {
+            chunk := chunk_of(start);
+            first := unit_of(start);
+            for unit in first..+count { (*chunk).pages[unit].first = first as u8; }
+            page: *mut Page = &mut (*chunk).pages[first];
+            *page = Page {
+                free: .none,
+                fresh: start,
+                unused: ((count * UNIT) / size) as u32,
+                used: 0,
+                class: class as u8,
+                is_listed: true,
+                first: first as u8,
+                links: Links { next: .none, previous: .none },
+            };
+            add(&mut s.pages[class], page);
+            page
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The block is one of a page's, and nothing uses it any more.
+    unsafe fn free_block(s: &mut Self, block: *mut u8) {
+        // SAFETY: see above.
+        unsafe {
+            chunk := chunk_of(block);
+            page := &mut (*chunk).pages[(*chunk).pages[unit_of(block)].first as usize];
+            class := page.class as usize;
+            free := block as *mut Block;
+            *free = Block { next: page.free };
+            page.free = free;
+            page.used -= 1;
+            if not page.is_listed {
+                page.is_listed = true;
+                add(&mut s.pages[class], page);
+            } else if page.used == 0 and not page.links.is_alone() {
+                remove(&mut s.pages[class], page);
+                count := if class_of(LARGEST_NARROW) >= class { 1 } else { WIDE };
+                s.free_units(unit(chunk, page.first as usize), count);
+            }
+        }
+    }
+
+    /// `count` units in a row, at most half a chunk
+    fn units(s: &mut Self, count: usize): ?*mut u8 {
+        // SAFETY: see above. The units are free, so they are nobody's.
+        unsafe {
+            mut next := s.chunks;
+            while chunk! := next {
+                if first! := room_for((*chunk).used, count) {
+                    (*chunk).used |= units_at(first, count);
+                    if (*chunk).used == u64::MAX { remove(&mut s.chunks, chunk); }
+                    return unit(chunk, first);
+                }
+                next = (*chunk).links.next;
+            }
+            chunk := match s.spare {
+                chunk! => chunk,
+                .none => (try sys::pages(CHUNK, CHUNK)) as *mut Chunk,
+            };
+            s.spare = .none;
+            (*chunk).used = 1 | units_at(1, count);
+            add(&mut s.chunks, chunk);
+            unit(chunk, 1)
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The units from `start` are used, and nothing uses them any more.
+    unsafe fn free_units(s: &mut Self, start: *mut u8, count: usize) {
+        // SAFETY: see above.
+        unsafe {
+            chunk := chunk_of(start);
+            was_full := (*chunk).used == u64::MAX;
+            (*chunk).used &= ~units_at(unit_of(start), count);
+            if was_full { add(&mut s.chunks, chunk); }
+            if (*chunk).used != 1 { return; }
+            remove(&mut s.chunks, chunk);
+            if s.spare == .none { s.spare = chunk; } else { sys::free_pages(chunk as *mut u8, CHUNK); }
+        }
+    }
+
+    /// Makes a run longer or shorter where it is, and gives whether it could.
+    ///
+    /// # Safety
+    ///
+    /// The `old` units from `start` are used, and nothing uses those after the first `new`.
+    unsafe fn resize_units(s: &mut Self, start: *mut u8, old: usize, new: usize): bool {
+        // SAFETY: see above.
+        unsafe {
+            chunk := chunk_of(start);
+            first := unit_of(start);
+            if new < old { s.free_units(unit(chunk, first + new), old - new); }
+            if new <= old { return true; }
+            if (first + new) > UNITS { return false; }
+            more := units_at(first + old, new - old);
+            if ((*chunk).used & more) != 0 { return false; }
+            (*chunk).used |= more;
+            if (*chunk).used == u64::MAX { remove(&mut s.chunks, chunk); }
+            true
+        }
+    }
+}
+
+/// The bits of `count` units from `first`. `count` is at most half of them.
+fn units_at(first: usize, count: usize): u64 { ((1 << count) - 1) << first }
+
+/// The first of `count` units in a row whose bits are 0 in `used`
+fn room_for(used: u64, count: usize): ?usize {
+    // A bit of `starts` is 1 where at least `length` free units begin.
+    mut starts := ~used;
+    mut length := 1usize;
+    while length < count {
+        more := if length < (count - length) { length } else { count - length };
+        starts &= starts >> more;
+        length += more;
+    }
+    if starts == 0 { .none } else { starts.trailing_zeros() as usize }
+}
+
+/// # Safety
+///
+/// `block` is in a chunk.
+unsafe fn chunk_of(block: *mut u8): *mut Chunk {
+    // SAFETY: a chunk begins at a multiple of its size.
+    unsafe { ptr::offset_mut(block, -(((block as usize) % CHUNK) as isize)) as *mut Chunk }
+}
+
+fn unit_of(block: *mut u8): usize { ((block as usize) % CHUNK) / UNIT }
+
+/// # Safety
+///
+/// `chunk` is one, and `index` is less than `UNITS`.
+unsafe fn unit(chunk: *mut Chunk, index: usize): *mut u8 {
+    // SAFETY: it is in the chunk.
+    unsafe { ptr::offset_mut(chunk as *mut u8, (index * UNIT) as isize) }
+}
+
+// ---------------------------------------------------------------------------
+// Lists through what is in them
+
+struct Links(T: type) { next: ?*mut T, previous: ?*mut T }
+
+impl<T> Links(T) {
+    fn is_alone(l: &Self): bool { (l.next == .none) and (l.previous == .none) }
+}
+
+trait Linked {
+    fn links(x: &mut Self): &mut Links(Self);
+}
+
+impl Linked for Page { fn links(x: &mut Self): &mut Links(Self) { &mut x.links } }
+impl Linked for Chunk { fn links(x: &mut Self): &mut Links(Self) { &mut x.links } }
+
+/// Puts `x` first in a list.
+///
+/// # Safety
+///
+/// `x` and all in the list are there, and `x` is not in a list.
+unsafe fn add<T: type(Sized, Linked)>(list: &mut ?*mut T, x: *mut T) {
+    // SAFETY: the caller promises it.
+    unsafe {
+        *(*x).links() = Links { next: *list, previous: .none };
+        if next! := *list { (*next).links().previous = x; }
+    }
+    *list = x;
+}
+
+/// # Safety
+///
+/// `x` is in this list, and all in it are there.
+unsafe fn remove<T: type(Sized, Linked)>(list: &mut ?*mut T, x: *mut T) {
+    // SAFETY: the caller promises it.
+    unsafe {
+        next := (*x).links().next;
+        previous := (*x).links().previous;
+        if next! := next { (*next).links().previous = previous; }
+        match previous {
+            before! => { (*before).links().next = next; }
+            .none => { *list = next; }
+        }
+        *(*x).links() = Links { next: .none, previous: .none };
+    }
+}

@@ -2708,9 +2708,9 @@ Only the checked form can trap.
 
 ### 14.3 No C library
 
-[14.3.1] **The rule.** None of `core`, `base`, and `std` uses a C library on any target. A program may still link one through its own `extern "C"` declarations (section 10.22); nothing in Hexlang requires it.
+[14.3.1] **The rule.** None of `core`, `base`, and `std` uses a C library on any target. A program may still link one through its own `extern "C"` declarations (section 10.22); nothing in Hexlang requires it. It names the library that has a function of C, as with `#[link("c")]` (10.22.13), since no program is linked with one by itself. The end of the process runs nothing of that library, so what C keeps to write later is lost, unless the program calls `fflush` before.
 
-[14.3.2] **Code-generator helpers.** The routines a code generator calls on its own are defined in `core`, in Hexlang, under the names the code generator expects: `memcpy`, `memmove`, `memset`, and `memcmp`, plus integer division and floating-point routines on processors without those instructions.
+[14.3.2] **Code-generator helpers.** The routines a code generator calls on its own are defined in `core`, in Hexlang, under the names the code generator expects. They are `memcpy`, `memmove`, `memset`, and `memcmp`; and `floor`, `ceil`, `trunc`, `round`, `fmod` for `%`, and `fma` for `mul_add`, each also with an `f` at its end for `f32`, for processors without an instruction that does the same. `__popcountdi2`, `__clzdi2`, `__ctzdi2`, and `__bswapdi2` do the same for the bits of an integer. Processors without integer division get that too. On `x86_64` they ask the processor once what it has, and use AVX2 and FMA where it has them. They are always optimized, never trap, and are seen by no library that the program is linked with. A program that gives a function of its own one of these names (4.6.21) has that one instead.
 
 [14.3.3] **The C back end** includes only the freestanding headers `stdint.h`, `stddef.h`, and `stdatomic.h`, and its output is compiled with `-ffreestanding -nostdlib` or the equivalent.
 
@@ -2723,13 +2723,13 @@ Only the checked form can trap.
 | Target | Interface |
 | --- | --- |
 | Linux | raw system calls |
-| Windows | `ntdll` and `kernel32`, which are system libraries rather than a C library; Windows keeps no stable system-call numbers |
-| macOS, OpenBSD | the system library, `libSystem` or OpenBSD’s `libc`, used only as a table of system calls, since these platforms support no other way into the kernel; `std` uses none of its other functionality |
+| Windows | `kernel32`, which is a system library rather than a C library; Windows keeps no stable system-call numbers |
+| macOS, OpenBSD | none yet, and `std` says so when it is compiled for one of them. It will be the system library, `libSystem` or OpenBSD’s `libc`, used only as a table of system calls, since these platforms support no other way into the kernel; `std` uses none of its other functionality |
 | Freestanding | none: `core` and `base` are available, and not `std` |
 
 [14.4.2] **System-call stubs.** Raw system calls are made with assembly (section 14.8): each stub in `std` is an ordinary function holding one block that binds the call’s number and arguments to the registers the platform uses.
 
-[14.4.3] **The default allocator.** `std` declares a global allocator (10.20.4) that uses this interface on each target: `mmap` on Linux, macOS, and OpenBSD, and `VirtualAlloc` on Windows.
+[14.4.3] **The default allocator.** `std` declares a global allocator (10.20.4). It gets 4 MiB at a time from the system, with `mmap` on Linux and `VirtualAlloc` on Windows, and divides them into pages whose blocks all have one size. A block of more than 64 KiB has whole units of 64 KiB, and one of more than 2 MiB is from the system by itself. What is empty goes back to the system, but for one page of each size and one part of 4 MiB. Threads take turns.
 
 ### 14.5 Hooks and entry points
 
@@ -2737,7 +2737,7 @@ Only the checked form can trap.
 
 [14.5.2] **Which one is used.** When several packages of a program declare the same hook, the one used is that of the package that depends, directly or not, on all the others. If there is no such package, that is an error, which the root package ends by declaring its own.
 
-[14.5.3] **The start function.** `#[unsafe(start)]` marks the function that a program begins with. Its first parameter is a `*usize`, its second is of a function type, and its result is `never`. It may be generic. A program begins with a few instructions that the compiler supplies for each instruction set, which align the stack and call the start function. The first argument is the address that the stack had at that moment, where some systems leave the command-line arguments, and the second is the root package’s `main`. The call is checked as if it were written in the root package, so the start function’s signature says what `main` takes and gives. Nothing of the program runs before the start function, so it must set up what the rest relies on, such as thread-local statics (10.24.7). The compiler cannot check that it does, so the attribute is `unsafe` (4.6.1).
+[14.5.3] **The start function.** `#[unsafe(start)]` marks the function that a program begins with. Its first parameter is a `*usize`, its second is of a function type, and its result is `never`. It may be generic. A program begins with a few instructions that the compiler supplies for each instruction set, which align the stack and call the start function. On Windows, where the system calls a program, they are a function. The first argument is the address that the stack had at that moment, where some systems leave the command-line arguments, and the second is the root package’s `main`. The call is checked as if it were written in the root package, so the start function’s signature says what `main` takes and gives. Nothing of the program runs before the start function, so it must set up what the rest relies on, such as thread-local statics (10.24.7). The compiler cannot check that it does, so the attribute is `unsafe` (4.6.1).
 
 [14.5.4] **`main`** is a `pub fn` at the root of the root package. Its name is the only thing about it that the language fixes. A program that has a start function and no `main`, or a `main` and no start function, is an error, and so is a `main` that the start function cannot be called with. `std`’s start function takes a `main` without parameters whose result implements `std::Exit`, which gives the process’s exit status:
 
@@ -2753,7 +2753,7 @@ fn begin<T: type(Exit)>(stack: *usize, main: fn(): T): never {
 
 `void` gives 0, an `i32` itself, and a `T!E` what its value gives, or 1 after its error is written to the standard error stream. A library that wants another `main`, such as an engine whose programs are given a world, declares a start function whose second parameter says so.
 
-[14.5.5] **An entry point of your own.** A program may have neither a start function nor a `main`, and supply its own entry point: a `#[naked]` function (14.8.8), which the linker finds by the symbol that `export_name` gives it (4.6.21), or which a table that the processor reads names, such as a Cortex-M vector table, a `static` that `link_section` places in its own section (4.6.20).
+[14.5.5] **An entry point of your own.** A program may have neither a start function nor a `main`, and supply its own entry point: a `#[naked]` function (14.8.8), which the linker finds by the symbol that `export_name` gives it (4.6.21), `_start` on Linux and `mainCRTStartup` on Windows, or which a table that the processor reads names, such as a Cortex-M vector table, a `static` that `link_section` places in its own section (4.6.20).
 
 [14.5.6] **A library for C** (10.22.18) uses the allocator and the trap handler that 14.5.2 finds, and no start function.
 
