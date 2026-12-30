@@ -22,6 +22,7 @@ pub struct Loaded {
     pub package: PackageId,
     /// Every package of the program, its own first and then as they are found
     pub all: Vec<PackageId>,
+    /// What each linked library is called on the system of the target, by its name in the source
     pub links: HashMap<String, String>,
 }
 
@@ -61,7 +62,9 @@ impl Loader {
         let id = self.db.add_package(&name, root).map_err(|error| twice(root, error))?;
         self.known.insert(whole, id);
         let manifest = manifest::of(root)?;
-        self.links.extend(manifest.links);
+        let os = self.db.target.os;
+        let own = manifest.links.into_iter().filter(|((on, _), _)| *on == os);
+        self.links.extend(own.map(|((_, library), name)| (library, name)));
         for dependency in &manifest.dependencies {
             let on = self.package(dependency)?;
             let added = self.db.add_dependency(id, on);

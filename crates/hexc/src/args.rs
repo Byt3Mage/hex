@@ -17,12 +17,19 @@ that of the current directory, or of the nearest one above it. `--release` has t
 C compiler optimize, which takes longer. The program is put in the directory
 `.hex` beside its root file.
 
-Each command but `new` takes `--cpu name`, for what every processor has that the program is to
-run on. `--cpu native` is for this machine, and `--cpu x86-64-v3` for any with AVX2 and FMA.
+Each command but `new` takes `--target name`, for the machine that the program is to run on:
+`x86_64-linux`, `aarch64-linux`, `riscv64-linux`, `x86_64-windows`, `aarch64-windows`, or the
+same instruction sets with `none`, for a program without a system. Without it, that is this
+machine. For any other, clang and lld are needed, and for Windows the library `kernel32` as
+mingw-w64 has it. Such a program is put in a directory of the target's name in `.hex`. `run` is
+only for this machine.
+
+They also take `--cpu name`, for what every processor has that the program is to run on.
+`--cpu native` is for this machine, and `--cpu x86-64-v3` for any with AVX2 and FMA.
 Without it, a program runs on every processor with the instruction set. With it, one that lacks
 something may end it at any point.
 
-They also take `--set game::NUM_THREADS=8`, any number of times. It gives a value to a constant
+And they take `--set game::NUM_THREADS=8`, any number of times. It gives a value to a constant
 that is marked `#[config]`, before what the manifest of the package gives it.
 
 `hexc expand` prints each file of the package that calls a macro, with what the calls gave
@@ -34,6 +41,8 @@ for it. It is to be read: macros may use names that the package cannot.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Package {
     pub path: Option<PathBuf>,
+    /// The name of a target
+    pub target: Option<String>,
     /// The name of a processor
     pub cpu: Option<String>,
     /// What each constant is to be
@@ -85,6 +94,12 @@ const FLAGS: &[Flag] = &[
         repeats: false,
         value: Some("the name of a declaration, as `game::Health`"),
         commands: &["expand"],
+    },
+    Flag {
+        name: "--target",
+        repeats: false,
+        value: Some("the name of a target, as `x86_64-linux`"),
+        commands: &["run", "build", "check", "expand"],
     },
     Flag {
         name: "--cpu",
@@ -163,7 +178,12 @@ pub fn parse(given: &[String]) -> Result<Command, String> {
         value.take()
     };
     let only = value("--only");
-    let package = Package { cpu: value("--cpu"), settings, path };
+    let package = Package {
+        path,
+        target: value("--target"),
+        cpu: value("--cpu"),
+        settings,
+    };
     Ok(match name {
         "check" => Command::Check(package),
         "expand" => Command::Expand { package, only },

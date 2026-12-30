@@ -36,7 +36,7 @@ mod ops;
 pub(crate) mod tests;
 mod types;
 
-pub use flags::{ROUTINE_FLAGS, entry, flags, link_flags};
+pub use flags::{ROUTINE_FLAGS, entry, flags, link_flags, triple};
 
 use std::{
     collections::{BTreeSet, VecDeque},

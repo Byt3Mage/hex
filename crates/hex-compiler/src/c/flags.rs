@@ -36,11 +36,18 @@ pub fn flags(target: Target) -> Vec<String> {
         Arch::Aarch64 => {
             flags.push(features.fold("-march=armv8-a".to_string(), |all, name| format!("{all}+{name}")));
             // gcc would call functions of its own for atomics.
-            if target.os == Os::Linux {
+            if target.os != Os::Windows {
                 flags.push("-mno-outline-atomics".to_string());
             }
         }
         Arch::Arm | Arch::Riscv32 | Arch::Riscv64 => {}
+    }
+    match (target.arch, target.os) {
+        // An interrupt would write over what a function keeps below the stack pointer.
+        (Arch::X86_64, Os::Freestanding) => flags.push("-mno-red-zone".to_string()),
+        // The program may be at any address, and not only near 0.
+        (Arch::Riscv64, Os::Freestanding) => flags.push("-mcmodel=medany".to_string()),
+        _ => {}
     }
     flags
 }
@@ -49,8 +56,25 @@ pub fn flags(target: Target) -> Vec<String> {
 pub fn link_flags(target: Target, links: &BTreeSet<String>) -> &'static [&'static str] {
     match (target.os, links.is_empty()) {
         // It needs nothing but the kernel, and is always at the same address.
-        (Os::Linux, true) => &["-nostdlib", "-static", "-no-pie"],
+        (Os::Linux, true) | (Os::Freestanding, _) => &["-nostdlib", "-static", "-no-pie"],
         _ => &["-nostdlib"],
+    }
+}
+
+/// What clang calls `target`, to make a program for it on any machine.
+pub fn triple(target: Target) -> String {
+    let arch = target.arch.name();
+    match (target.arch, target.os) {
+        // These processors have a name of their own for their only instruction set.
+        (Arch::Arm, _) => "thumbv7em-none-eabihf".to_string(),
+        // Its libraries are those of Microsoft on Windows itself, and of mingw elsewhere.
+        (_, Os::Windows) if Target::HOST.os == Os::Windows => format!("{arch}-pc-windows-msvc"),
+        (_, Os::Windows) => format!("{arch}-w64-windows-gnu"),
+        (_, Os::Macos) => format!("{arch}-apple-macos"),
+        (_, Os::Openbsd) => format!("{arch}-unknown-openbsd"),
+        // Without a system it is a file of the same kind. For `none` clang would leave some to
+        // the linker of gcc.
+        (_, Os::Linux | Os::Freestanding) => format!("{arch}-unknown-linux-gnu"),
     }
 }
 

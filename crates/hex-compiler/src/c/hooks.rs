@@ -18,10 +18,10 @@ use crate::{
     },
 };
 
-/// Linux jumps to `_start`, with nothing on the stack that anything returns to. The frame
-/// register is 0, which ends a list of calls. The kernel aligns the stack already, and this does
-/// it for whoever calls `_start` otherwise.
-fn linux_entry(arch: Arch) -> Option<&'static str> {
+/// Linux jumps to `_start`, and so does what loads a program for no system, with nothing on the
+/// stack that anything returns to. The frame register is 0, which ends a list of calls. Linux
+/// aligns the stack already, and this does it for whoever calls `_start` otherwise.
+fn entry_of(arch: Arch) -> Option<&'static str> {
     match arch {
         Arch::X86_64 => Some(
             "\
@@ -101,7 +101,7 @@ impl Writer<'_> {
         let begin = self.code(Code::Fn(start.function));
         let main = self.value_of_code(Code::Fn(FnRef { def: start.main, args: List::EMPTY }))?;
         let entry = match self.db.target.os {
-            Os::Linux => linux_entry(self.db.target.arch),
+            Os::Linux | Os::Freestanding => entry_of(self.db.target.arch),
             Os::Windows => Some(WINDOWS_ENTRY),
             _ => None,
         };

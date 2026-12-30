@@ -2,6 +2,8 @@
 //!
 //! ```toml
 //! dependencies = ["std", "../math/math.hxl"]
+//! target = "x86_64-linux"
+//! cpu = "x86-64-v3"
 //!
 //! [link.vulkan]
 //! windows = "vulkan-1"
@@ -14,8 +16,9 @@
 //! A dependency is the path of a root file, or the name of a library: that of a file in
 //! the folder `library`, which is found where this crate was built.
 //!
-//! What `set` gives is for a program of which the package is the root (spec 14.1.9). Each table
-//! is a package or a module, and each value is for the constant with its path.
+//! `target`, `cpu`, and `set` are for a program of which the package is the root (spec 14.1.9 and
+//! 14.1.12). Each table in `set` is a package or a module, and each value is for the constant with
+//! its path.
 
 use std::{
     collections::HashMap,
@@ -24,7 +27,7 @@ use std::{
 
 use toml::{Table, Value};
 
-use hex_compiler::config::Settings;
+use hex_compiler::{config::Settings, target::Os};
 
 use crate::Failure;
 
@@ -32,9 +35,11 @@ use crate::Failure;
 pub struct Manifest {
     /// The root file of each
     pub dependencies: Vec<PathBuf>,
-    /// What a linked library is called on this operating system, by its name in
-    /// the source
-    pub links: HashMap<String, String>,
+    /// The names of a target and of a processor
+    pub target: Option<String>,
+    pub cpu: Option<String>,
+    /// What a linked library is called on an operating system, by that and its name in the source
+    pub links: HashMap<(Os, String), String>,
     pub settings: Settings,
 }
 
@@ -85,21 +90,31 @@ pub fn of(root: &Path) -> Result<Manifest, Failure> {
                     });
                 }
             }
+            ("target", Value::String(name)) => manifest.target = Some(name.clone()),
+            ("cpu", Value::String(name)) => manifest.cpu = Some(name.clone()),
             ("link", Value::Table(all)) => {
-                for (name, names) in all {
-                    match names.get(std::env::consts::OS) {
-                        Some(Value::String(own)) => _ = manifest.links.insert(name.clone(), own.clone()),
-                        None if names.is_table() => {}
-                        _ => return Err(wrong(format!("`link.{name}` gives a name for each operating system"))),
-                    }
+                for (library, names) in all {
+                    links(library, names, &mut manifest.links).map_err(&wrong)?;
                 }
             }
             ("set", Value::Table(all)) => settings(all, "", &mut manifest.settings).map_err(&wrong)?,
+            ("target" | "cpu", _) => return Err(wrong(format!("`{key}` is a name"))),
             ("dependencies", _) => return Err(wrong("`dependencies` is a list".to_string())),
             _ => return Err(wrong(format!("there is no key `{key}`"))),
         }
     }
     Ok(manifest)
+}
+
+/// Adds to `found` what `names` calls `library` on each operating system.
+fn links(library: &str, names: &Value, found: &mut HashMap<(Os, String), String>) -> Result<(), String> {
+    let wrong = || format!("`link.{library}` gives a name for each operating system, as `windows = \"vulkan-1\"`");
+    for (os, name) in names.as_table().ok_or_else(wrong)? {
+        let os = Os::named(os).ok_or_else(|| format!("`link.{library}`: there is no operating system `{os}`"))?;
+        let name = name.as_str().ok_or_else(wrong)?;
+        found.insert((os, library.to_string()), name.to_string());
+    }
+    Ok(())
 }
 
 /// Adds each value in `table` to `found`, by the path that is after `path`.

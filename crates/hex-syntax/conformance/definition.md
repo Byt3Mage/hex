@@ -300,7 +300,7 @@ range_tail    = ( '..' | '..=' ) ( path | lit_pat ) .
 - [4.1.5] `mod name { items }` declares a module inline. An inline module has no files of its own, so a file module and an inline module of the same name in one module are a duplicate.
 - [4.1.6] `use` and `mod` are module-level items only.
 - [4.1.7] Module level holds items only. Data at module level is a `const` or a `static` (section 10.18), and a static is mutable only through a `Sync` type.
-- [4.1.8] **Dependencies.** A package with dependencies has a manifest beside its root file, named after it: `game.toml` for `game.hxl`. It lists each dependency by the path of its root file, relative to the manifest: `dependencies = ["../math/math.hxl"]`. A package without a manifest depends only on `core`, which every package depends on. A dependency may also be the name of a library, as in `dependencies = ["std"]`, which stands for the path of that library’s root file in the folder of libraries that comes with the compiler. `base` and `std` are there. They are packages like any other, and nothing in the language or in `core` refers to either. `base` needs an allocator and no operating system, and holds the containers, shared ownership, and mathematics. `std` holds what needs an operating system, and names everything in `base` as its own, so that `use std::{List, String};` works. A manifest may also give the name of a linked library (10.22.13) on an operating system, as `link.vulkan = { windows = "vulkan-1" }` does; on any other, the library keeps the name it has in the source. What it says under `set` gives constants their values (14.1.11).
+- [4.1.8] **Dependencies.** A package with dependencies has a manifest beside its root file, named after it: `game.toml` for `game.hxl`. It lists each dependency by the path of its root file, relative to the manifest: `dependencies = ["../math/math.hxl"]`. A package without a manifest depends only on `core`, which every package depends on. A dependency may also be the name of a library, as in `dependencies = ["std"]`, which stands for the path of that library’s root file in the folder of libraries that comes with the compiler. `base` and `std` are there. They are packages like any other, and nothing in the language or in `core` refers to either. `base` needs an allocator and no operating system, and holds the containers, shared ownership, and mathematics. `std` holds what needs an operating system, and names everything in `base` as its own, so that `use std::{List, String};` works. A manifest may also give the name of a linked library (10.22.13) on an operating system, as `link.vulkan = { windows = "vulkan-1" }` does; on any other, the library keeps the name it has in the source. What it says under `set` gives constants their values (14.1.11), and `target` and `cpu` say what the program is for (14.1.12).
 - [4.1.9] Dependencies must not form a cycle, and a package that implements a trait it does not own for a type it does not own cannot be one (6.2.5). A program is a package and all its dependencies, and no two of its packages may have the same name.
 
 ### 4.2 Use and paths
@@ -2745,6 +2745,10 @@ sound.VOICES = 64
 
 What `--set` gives comes before that. What the manifest of a dependency sets is only for builds in which that is the root package.
 
+[14.1.12] **Choosing a target.** `hex build --target aarch64-linux` builds a program for another machine than this one. A target is named by its instruction set and its operating system, as `core::target` names them, with `none` for a program without a system. There are `x86_64`, `aarch64`, and `riscv64` for `linux` and for `none`, and `x86_64` and `aarch64` for `windows`. Without `--target` a program is for the machine that builds it. The manifest of the root package may name the target and the processor (14.1.5) that the program is always for, as `target = "aarch64-none"` and `cpu = "armv8.1-a"` do.
+
+`--target` comes before both, since that processor belongs to that target, and `--cpu` before `cpu`.
+
 ### 14.2 Pointer-sized integers
 
 [14.2.1] `isize` and `usize` are signed and unsigned integers as wide as a pointer on the target: 8 bytes on 64-bit targets, and 4 on 32-bit ones. They are types of their own, distinct from the fixed-width integers even where the sizes match, so code that compiles for one target compiles for every target.
@@ -2757,7 +2761,7 @@ What `--set` gives comes before that. What the manifest of a dependency sets is 
 
 [14.3.2] **Code-generator helpers.** The routines a code generator calls on its own are defined in `core`, in Hexlang, under the names the code generator expects. They are `memcpy`, `memmove`, `memset`, and `memcmp`; and `floor`, `ceil`, `trunc`, `round`, `fmod` for `%`, and `fma` for `mul_add`, each also with an `f` at its end for `f32`, for processors without an instruction that does the same. `__popcountdi2`, `__clzdi2`, `__ctzdi2`, and `__bswapdi2` do the same for the bits of an integer. Processors without integer division get that too. On `x86_64` they ask the processor once what it has, unless the program is built for that (14.1.5), and use AVX2 and FMA where it has them. They are always optimized, never trap, and are seen by no library that the program is linked with. A program that gives a function of its own one of these names (4.6.21) has that one instead.
 
-[14.3.3] **The C back end** includes only the freestanding headers `stdint.h`, `stddef.h`, and `stdatomic.h`, and its output is compiled with `-ffreestanding -nostdlib` or the equivalent.
+[14.3.3] **The C back end** includes no header, and links what it makes with `-nostdlib` or the equivalent.
 
 [14.3.4] **Mathematics and text.** Floating-point functions such as `sqrt` and `sin`, float parsing, and float formatting are written in Hexlang, with no `libm` and no `printf`.
 
@@ -2798,7 +2802,7 @@ fn begin<T: type(Exit)>(stack: *usize, main: fn(): T): never {
 
 `void` gives 0, an `i32` itself, and a `T!E` what its value gives, or 1 after its error is written to the standard error stream. A library that wants another `main`, such as an engine whose programs are given a world, declares a start function whose second parameter says so.
 
-[14.5.5] **An entry point of your own.** A program may have neither a start function nor a `main`, and supply its own entry point: a `#[naked]` function (14.8.8), which the linker finds by the symbol that `export_name` gives it (4.6.21), `_start` on Linux and `mainCRTStartup` on Windows, or which a table that the processor reads names, such as a Cortex-M vector table, a `static` that `link_section` places in its own section (4.6.20).
+[14.5.5] **An entry point of your own.** A program may have neither a start function nor a `main`, and supply its own entry point: a `#[naked]` function (14.8.8), which the linker finds by the symbol that `export_name` gives it (4.6.21), `_start` on Linux and without a system, and `mainCRTStartup` on Windows, or which a table that the processor reads names, such as a Cortex-M vector table, a `static` that `link_section` places in its own section (4.6.20).
 
 [14.5.6] **A library for C** (10.22.18) uses the allocator and the trap handler that 14.5.2 finds, and no start function.
 

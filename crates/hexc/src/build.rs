@@ -1,5 +1,5 @@
 //! Building a program: C from the compiler, and from that a file that runs, through
-//! the C compiler of this machine. What C calls on its own (`Written::routines`) is always
+//! a C compiler on this machine. What C calls on its own (`Written::routines`) is always
 //! optimized, so it is a file for itself, and is there for builds of both kinds.
 
 use std::{
@@ -13,6 +13,7 @@ use std::{
 use hex_compiler::{
     c::{self, Fault, FaultKind, Written},
     db::Db,
+    target::{Os, Target},
 };
 
 use crate::{
@@ -21,7 +22,8 @@ use crate::{
     report,
 };
 
-/// Clang comes first: it makes more of the code that checks indexes and sums.
+/// Clang comes first: it makes more of the code that checks indexes and sums. It is also the only
+/// one that makes programs for other machines.
 const COMPILERS: &[&str] = &["clang", "gcc", "cc"];
 
 /// Builds the program `loaded`, whose root file is `root`, and gives the file to run. Its
@@ -43,9 +45,10 @@ pub fn program(root: &Path, mut loaded: Loaded, release: bool) -> Result<PathBuf
 
     let name = load::name(root)?;
     let all = root.with_file_name("").join(".hex");
+    let all = if target.is_host() { all } else { all.join(target.name()) };
     let dir = all.join(if release { "release" } else { "debug" });
     fs::create_dir_all(&dir).map_err(|error| failed(&dir, &error))?;
-    let compiler = Compiler { path: compiler()?, flags: c::flags(target) };
+    let compiler = compiler(target)?;
 
     let object = all.join("routines.o");
     let is_new = compiler.made(
@@ -58,7 +61,7 @@ pub fn program(root: &Path, mut loaded: Loaded, release: bool) -> Result<PathBuf
             others: &[],
         },
     )?;
-    let built = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let built = dir.join(if target.os == Os::Windows { format!("{name}.exe") } else { name });
     if is_new {
         let _ = fs::remove_file(&built);
     }
@@ -69,19 +72,21 @@ pub fn program(root: &Path, mut loaded: Loaded, release: bool) -> Result<PathBuf
         &loaded.db,
         &Made {
             text: &text,
-            source: &dir.join(format!("{name}.c")),
+            source: &built.with_extension("c"),
             built: &built,
-            flags: &[c::link_flags(target, &links), &[level]].concat(),
+            flags: &[c::link_flags(target, &links), compiler.link_flags, &[level]].concat(),
             others: &others,
         },
     )?;
     Ok(built)
 }
 
-/// The C compiler, and what it is told for every file
 struct Compiler {
     path: PathBuf,
+    /// What it is told for every file
     flags: Vec<String>,
+    /// What it is told too when it links, beside what every compiler is
+    link_flags: &'static [&'static str],
 }
 
 /// One file of C, and what is made from it
@@ -127,11 +132,30 @@ impl Compiler {
     }
 }
 
-/// The compiler that `CC` names, or the first of `COMPILERS` that is there.
-fn compiler() -> Result<PathBuf, Failure> {
-    if let Some(named) = std::env::var_os("CC").filter(|name| !name.is_empty()) {
-        return Ok(PathBuf::from(named));
+/// The compiler that `CC` names, or the first of `COMPILERS` that is there and makes programs for
+/// `target`.
+fn compiler(target: Target) -> Result<Compiler, Failure> {
+    let named = std::env::var_os("CC").filter(|name| !name.is_empty());
+    let path = match named {
+        Some(named) => PathBuf::from(named),
+        None if target.is_host() => found(COMPILERS).ok_or(Failure::NoCompiler)?,
+        None => found(&["clang"]).ok_or_else(|| Failure::NoClang(target.name()))?,
+    };
+    let mut flags = c::flags(target);
+    // A gcc is made for one target, which nothing has to tell it.
+    let is_clang = path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains("clang"));
+    let is_told = is_clang && !target.is_host();
+    if is_told {
+        flags.push(format!("--target={}", c::triple(target)));
     }
+    let link_flags: &[&str] = if is_told { &["-fuse-ld=lld"] } else { &[] };
+    Ok(Compiler { path, flags, link_flags })
+}
+
+/// The first of the programs `names` that is there
+fn found(names: &[&str]) -> Option<PathBuf> {
     let folders = std::env::var_os("PATH").unwrap_or_default();
     let folders: Vec<PathBuf> = std::env::split_paths(&folders).collect();
     let of_name = |name: &&str| {
@@ -141,7 +165,7 @@ fn compiler() -> Result<PathBuf, Failure> {
             .map(|folder| folder.join(&file))
             .find(|path| path.is_file())
     };
-    COMPILERS.iter().find_map(of_name).ok_or(Failure::NoCompiler)
+    names.iter().find_map(of_name)
 }
 
 fn shown(Fault { kind, what, within }: &Fault) -> String {

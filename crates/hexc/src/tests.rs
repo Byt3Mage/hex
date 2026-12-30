@@ -5,12 +5,17 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use hex_compiler::{config::Settings, target::Target};
+use hex_compiler::{
+    config::Settings,
+    target::{Arch, Os, Target},
+};
 
 use crate::{
     Failure,
     args::{Command, Package, parse},
-    build, discover, expand, load, manifest, new, report,
+    build, discover, expand, load, manifest,
+    manifest::Manifest,
+    new, report,
 };
 
 /// A directory of its own, which goes when the test ends
@@ -72,7 +77,7 @@ fn command_lines() {
     let native = Package {
         path: path("a"),
         cpu: Some("native".to_string()),
-        settings: Settings::new(),
+        ..Package::default()
     };
     assert_eq!(
         parsed("build --cpu native a --release"),
@@ -112,6 +117,10 @@ fn command_lines() {
             "`=1` is no constant and its value, as `game::NUM_THREADS=8` is",
         ),
         ("new a --cpu native", "`new` has no `--cpu`"),
+        (
+            "check --target",
+            "`--target` needs the name of a target, as `x86_64-linux`",
+        ),
         ("run a --cpu", "`--cpu` needs the name of a processor, as `native`"),
         ("run --release a --release", "`--release` is there twice"),
         ("build -- a", "only `run` has arguments for the program"),
@@ -126,18 +135,20 @@ fn manifests() {
     let dir = Dir::new();
     let root = dir.write("game.hxl", "");
     assert!(manifest::of(&root).expect("none is needed").dependencies.is_empty());
-    let os = std::env::consts::OS;
     dir.write(
         "game.toml",
-        &format!(
-            "dependencies = [\"std\", \"../math/math.hxl\"]\n[link]\nz = {{ {os} = \"zlib\" }}\ny = {{ none = \"x\" }}"
-        ),
+        "dependencies = [\"std\", \"../math/math.hxl\"]\ntarget = \"arm-none\"\ncpu = \"cortex-m7\"\n\
+         [link]\nz = { windows = \"zlib\", linux = \"z1\" }\ny = {}",
     );
     let found = manifest::of(&root).expect("a right one");
     let math = dir.0.join("../math/math.hxl");
     assert_eq!(found.dependencies, [manifest::libraries().join("std.hxl"), math]);
-    assert_eq!(found.links.len(), 1);
-    assert_eq!(found.links["z"], "zlib");
+    assert_eq!(found.links.len(), 2);
+    assert_eq!(found.links[&(Os::Windows, "z".to_string())], "zlib");
+    assert_eq!(
+        (found.target.as_deref(), found.cpu.as_deref()),
+        (Some("arm-none"), Some("cortex-m7"))
+    );
     for (text, wrong) in [
         ("dependencies = 1", "`dependencies` is a list"),
         (
@@ -149,7 +160,12 @@ fn manifests() {
             "set.a.N = [1]",
             "the value of `a::N` is a number, a text, `true`, or `false`",
         ),
-        ("link.z = \"a\"", "`link.z` gives a name for each operating system"),
+        ("target = 1", "`target` is a name"),
+        (
+            "link.z = \"a\"",
+            "`link.z` gives a name for each operating system, as `windows = \"vulkan-1\"`",
+        ),
+        ("link.z.win = \"a\"", "`link.z`: there is no operating system `win`"),
     ] {
         dir.write("game.toml", text);
         let Err(Failure::Manifest { reason, .. }) = manifest::of(&root) else { panic!("{text}") };
@@ -307,6 +323,77 @@ fn routines_are_compiled_once() {
     build::program(&root, loaded, true).expect("it can be built");
     let is_same = native == Target::HOST;
     assert_eq!(when() == first, is_same);
+}
+
+// rule: 14.1.12
+#[test]
+fn what_a_program_is_for() {
+    let for_what = |command: [Option<&str>; 2], manifest: [Option<&str>; 2]| {
+        let [target, cpu] = command.map(|name| name.map(str::to_string));
+        let package = Package { target, cpu, ..Package::default() };
+        let [target, cpu] = manifest.map(|name| name.map(str::to_string));
+        super::target(&package, Manifest { target, cpu, ..Manifest::default() })
+    };
+    let arm = Target::new(Arch::Aarch64, Os::Freestanding);
+    let later = arm.for_processor("armv8.1-a").expect("it is one");
+    let own = [Some("aarch64-none"), Some("armv8.1-a")];
+    assert_eq!(for_what([None; 2], [None; 2]).ok(), Some(Target::HOST));
+    assert_eq!(for_what([None; 2], own).ok(), Some(later));
+    assert_eq!(for_what([None, Some("armv8-a")], own).ok(), Some(arm));
+    // The processor in the manifest is one of the target there.
+    let riscv = Target::new(Arch::Riscv64, Os::Linux);
+    assert_eq!(for_what([Some("riscv64-linux"), None], own).ok(), Some(riscv));
+    assert!(matches!(
+        for_what([Some("riscv"), None], own),
+        Err(Failure::NoTarget { .. })
+    ));
+    assert!(matches!(
+        for_what([Some("riscv64-linux"), Some("a")], own),
+        Err(Failure::NoProcessor { .. })
+    ));
+}
+
+/// Each target has a directory of its own, and what is there is for its instruction set.
+// rule: 14.1.12, 14.5.5
+#[test]
+fn programs_for_other_machines() {
+    // It may name a compiler for this machine alone.
+    if std::env::var_os("CC").is_some() {
+        return;
+    }
+    let dir = Dir::new();
+    let root = dir.write("a.hxl", "pub fn main(): i32 { 0 }\n");
+    dir.write("a.toml", "dependencies = [\"std\"]\n");
+    let alone = dir.write(
+        "b.hxl",
+        "#[naked, unsafe(export_name(\"_start\"))] pub extern \"C\" fn start(): never { unsafe { asm aarch64 { again: b again; } } }\n",
+    );
+    for (root, name, machine) in [
+        (&root, "riscv64-linux", 243),
+        (&root, "aarch64-linux", 183),
+        (&alone, "aarch64-none", 183),
+    ] {
+        let target = Target::named(name).expect("it is one");
+        if target.is_host() {
+            continue;
+        }
+        let loaded = load::program(root, target, &Settings::new()).expect("it can be read");
+        let built = match build::program(root, loaded, true) {
+            // Some builds of clang are for few targets, and lld is not always there.
+            Err(Failure::NoClang(_)) => return,
+            Err(Failure::Refused { output, .. })
+                if ["unable to create target", "invalid linker"]
+                    .iter()
+                    .any(|said| output.contains(said)) =>
+            {
+                return;
+            }
+            built => built.expect("it can be built"),
+        };
+        assert!(built.starts_with(dir.0.join(".hex").join(name)), "{}", built.display());
+        let whole = fs::read(&built).expect("it is there");
+        assert_eq!((&whole[..4], whole[18]), (b"\x7fELF".as_slice(), machine));
+    }
 }
 
 // rule: 14.1.9, 14.1.11

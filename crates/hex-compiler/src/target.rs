@@ -11,7 +11,7 @@ pub enum Arch {
 }
 
 /// The number of each is the one that `core::target` reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Os {
     Linux,
     Windows,
@@ -33,6 +33,38 @@ impl Arch {
         }
     }
 }
+
+impl Os {
+    const ALL: [Os; 5] = [Os::Linux, Os::Windows, Os::Macos, Os::Openbsd, Os::Freestanding];
+
+    /// As the source, the manifest, and the command write it
+    pub fn name(self) -> &'static str {
+        match self {
+            Os::Linux => "linux",
+            Os::Windows => "windows",
+            Os::Macos => "macos",
+            Os::Openbsd => "openbsd",
+            Os::Freestanding => "none",
+        }
+    }
+
+    /// The system `name`, or `None` when there is none
+    pub fn named(name: &str) -> Option<Os> {
+        Os::ALL.into_iter().find(|os| os.name() == name)
+    }
+}
+
+/// What a program can be built for (spec 14.1.12).
+const TARGETS: [Target; 8] = [
+    Target::new(Arch::X86_64, Os::Linux),
+    Target::new(Arch::Aarch64, Os::Linux),
+    Target::new(Arch::Riscv64, Os::Linux),
+    Target::new(Arch::X86_64, Os::Windows),
+    Target::new(Arch::Aarch64, Os::Windows),
+    Target::new(Arch::X86_64, Os::Freestanding),
+    Target::new(Arch::Aarch64, Os::Freestanding),
+    Target::new(Arch::Riscv64, Os::Freestanding),
+];
 
 /// What only some processors of an instruction set have (spec 14.1.4).
 struct Known {
@@ -110,6 +142,7 @@ const PROCESSORS: &[(&str, Arch, &[&str])] = &[
     ("armv8-a", Arch::Aarch64, &[]),
     ("armv8.1-a", Arch::Aarch64, &["crc", "lse"]),
     ("armv8.4-a", Arch::Aarch64, &["crc", "lse", "dotprod"]),
+    ("rv64gc", Arch::Riscv64, &[]),
 ];
 
 /// Features of a processor, each with all that it implies
@@ -208,10 +241,28 @@ impl Target {
         },
     );
 
+    /// The target `name`, as `x86_64-linux`, for any processor. Otherwise the names that there
+    /// are.
+    pub fn named(name: &str) -> Result<Target, Vec<String>> {
+        let found = TARGETS.into_iter().find(|target| target.name() == name);
+        found.ok_or_else(|| TARGETS.map(Target::name).to_vec())
+    }
+
+    /// The instruction set and the system, whatever the processor
+    pub fn name(self) -> String {
+        format!("{}-{}", self.arch.name(), self.os.name())
+    }
+
+    /// Whether it is this machine, or another with the same instruction set and system.
+    pub fn is_host(self) -> bool {
+        (self.arch == Target::HOST.arch) && (self.os == Target::HOST.os)
+    }
+
     /// The same for the processor `name`, where `native` is that of this machine. Otherwise the
     /// names that there are.
     pub fn for_processor(self, name: &str) -> Result<Target, Vec<&'static str>> {
-        if (name == "native") && (self.arch == Target::HOST.arch) {
+        let is_native = self.arch == Target::HOST.arch;
+        if (name == "native") && is_native {
             return Ok(Target { features: native(), ..self });
         }
         let own = || PROCESSORS.iter().filter(|(_, arch, _)| *arch == self.arch);
@@ -220,7 +271,10 @@ impl Target {
                 let features = Features::all_named(features.iter().copied());
                 Ok(Target { features, ..self })
             }
-            None => Err(own().map(|(name, ..)| *name).chain(["native"]).collect()),
+            None => {
+                let native = is_native.then_some("native");
+                Err(own().map(|(name, ..)| *name).chain(native).collect())
+            }
         }
     }
 }
@@ -310,6 +364,43 @@ mod tests {
         }
     }
 
+    // rule: 14.1.12
+    #[test]
+    fn targets() {
+        for target in TARGETS {
+            assert_eq!(Target::named(&target.name()), Ok(target));
+        }
+        assert_eq!(
+            Target::named("aarch64-none"),
+            Ok(Target::new(Arch::Aarch64, Os::Freestanding))
+        );
+        assert_eq!(Target::named("arm64").expect_err("it is none").len(), TARGETS.len());
+        assert!(Target::HOST.is_host() && !Target::new(Arch::Riscv32, Os::Linux).is_host());
+
+        // They are numbered and named as in `core`, which has no name for none.
+        let mut p = file("");
+        for (path, own) in [
+            (
+                "Arch",
+                [Arch::X86_64, Arch::Aarch64, Arch::Arm, Arch::Riscv32, Arch::Riscv64]
+                    .map(|arch| arch.name())
+                    .to_vec(),
+            ),
+            ("Os", Os::ALL[..4].iter().map(|os| os.name()).collect()),
+        ] {
+            let def = p.db.core_path(&["target", path]).expect("`core` has it");
+            let fields = p.db.fields(def).fields.clone();
+            let names: Vec<Option<&str>> = fields
+                .iter()
+                .map(|field| match field.name {
+                    Field::Named(name) => Some(p.db.text(name)),
+                    Field::Index(_) => None,
+                })
+                .collect();
+            assert_eq!(names, own.into_iter().map(Some).collect::<Vec<_>>());
+        }
+    }
+
     #[test]
     fn processors() {
         let host = Target::new(Arch::X86_64, Os::Linux);
@@ -322,7 +413,12 @@ mod tests {
         );
         assert_eq!(host.for_processor("x86-64"), Ok(host));
         let names = ["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4", "native"];
-        assert_eq!(host.for_processor("armv8-a"), Err(names.to_vec()));
+        if Target::HOST.arch == Arch::X86_64 {
+            assert_eq!(host.for_processor("armv8-a"), Err(names.to_vec()));
+        }
+        // No machine that the compiler runs on is one of these.
+        let other = Target::new(Arch::Riscv64, Os::Linux);
+        assert_eq!(other.for_processor("native"), Err(vec!["rv64gc"]));
         for (name, arch, features) in PROCESSORS {
             assert!(features.iter().all(|name| Features::named(name).is_some()), "{name}");
             assert!(

@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, process::Command};
 use super::{Bank, isa};
 use crate::{
     bodies::tests::file,
-    c::{self, Fault, ROUTINE_FLAGS, Written, flags, link_flags},
+    c::{self, Fault, ROUTINE_FLAGS, Written, flags, link_flags, triple},
     target::{Arch, Os, Target},
 };
 
@@ -173,20 +173,13 @@ fn riscv_is_written() {
 /// what C calls on its own in `routines`. It is not asked where a tool for that is missing.
 pub(crate) fn runs(own: Target, name: &str, source: &str, routines: &str) {
     let arch = own.arch;
-    let (target, more, emulator): (&str, &[&str], &str) = match arch {
-        Arch::X86_64 => ("x86_64-linux-gnu", &[], ""),
-        Arch::Aarch64 => ("aarch64-linux-gnu", &[], "qemu-aarch64"),
-        Arch::Arm => (
-            "thumbv7em-none-eabihf",
-            &["-mcpu=cortex-m7", "-fomit-frame-pointer"],
-            "qemu-arm",
-        ),
-        Arch::Riscv32 => (
-            "riscv32-unknown-linux-gnu",
-            &["-march=rv32gc", "-mabi=ilp32d"],
-            "qemu-riscv32",
-        ),
-        Arch::Riscv64 => ("riscv64-linux-gnu", &["-march=rv64gc", "-mabi=lp64d"], "qemu-riscv64"),
+    let target = triple(own);
+    let (more, emulator): (&[&str], &str) = match arch {
+        Arch::X86_64 => (&[], ""),
+        Arch::Aarch64 => (&[], "qemu-aarch64"),
+        Arch::Arm => (&["-mcpu=cortex-m7", "-fomit-frame-pointer"], "qemu-arm"),
+        Arch::Riscv32 => (&["-march=rv32gc", "-mabi=ilp32d"], "qemu-riscv32"),
+        Arch::Riscv64 => (&[], "qemu-riscv64"),
     };
     let base = std::env::temp_dir().join(format!("hex_asm_{}_{name}_{}", std::process::id(), arch.name()));
     let file = base.with_extension("c");

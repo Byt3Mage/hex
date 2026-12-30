@@ -56,6 +56,14 @@ pub enum Failure {
     NoDeclaration(String),
     #[error("there is no processor `{name}` to build for; there are `{known}`")]
     NoProcessor { name: String, known: String },
+    #[error("there is no target `{name}`; there are `{known}`")]
+    NoTarget { name: String, known: String },
+    #[error("a program for `{0}` cannot run on this machine; `hexc build` makes it")]
+    Elsewhere(String),
+    #[error(
+        "a program for `{0}` needs clang and lld, which make programs for any target; install both, or name another compiler for it in the variable `CC`"
+    )]
+    NoClang(String),
     #[error("there is no C compiler: install clang or gcc, or name one in the variable `CC`")]
     NoCompiler,
     /// An error of the back end, or in what the program says of C
@@ -101,14 +109,29 @@ fn expand(loaded: &mut load::Loaded, only: Option<String>) -> Result<String, Fai
 /// The root file that `package` names, and the program of it.
 fn load(package: &args::Package) -> Result<(PathBuf, load::Loaded), Failure> {
     let root = discover::root(package.path.as_deref())?;
-    let target = match &package.cpu {
-        Some(name) => Target::HOST
-            .for_processor(name)
-            .map_err(|known| Failure::NoProcessor { name: name.clone(), known: known.join("`, `") })?,
-        None => Target::HOST,
-    };
+    let target = target(package, manifest::of(&root)?)?;
     let loaded = load::program(&root, target, &package.settings)?;
     Ok((root, loaded))
+}
+
+/// What the program is for. A target that the command names comes before the target and the
+/// processor in the manifest, since that processor is one of the other target.
+fn target(package: &args::Package, manifest: manifest::Manifest) -> Result<Target, Failure> {
+    let (name, cpu) = match &package.target {
+        Some(name) => (Some(name.clone()), None),
+        None => (manifest.target, manifest.cpu),
+    };
+    let target = match name {
+        Some(name) => Target::named(&name).map_err(|known| Failure::NoTarget { name, known: known.join("`, `") })?,
+        None => Target::HOST,
+    };
+    match package.cpu.clone().or(cpu) {
+        Some(name) => {
+            let found = target.for_processor(&name);
+            found.map_err(|known| Failure::NoProcessor { name, known: known.join("`, `") })
+        }
+        None => Ok(target),
+    }
 }
 
 fn done(command: Command) -> Result<ExitCode, Failure> {
@@ -131,6 +154,10 @@ fn done(command: Command) -> Result<ExitCode, Failure> {
         }
         Command::Run { package, release, args } => {
             let (root, loaded) = load(&package)?;
+            let target = loaded.db.target;
+            if !target.is_host() {
+                return Err(Failure::Elsewhere(target.name()));
+            }
             let built = build::program(&root, loaded, release)?;
             let status = std::process::Command::new(&built).args(args).status();
             let status = status.map_err(|error| Failure::File { path: built, reason: error.to_string() })?;
