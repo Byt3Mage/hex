@@ -70,19 +70,6 @@ impl<T: type(Copy), A: type(Allocator, Default)> ListIn(T, A) {
         list.resize(n, x);
         list
     }
-
-    pub fn extend_from_slice(list: &mut Self, s: &[T]) {
-        count := s.len();
-        list.reserve(count);
-        // SAFETY: there is room for them, and s holds Copy types.
-        unsafe {
-            src := s.as_ptr();
-            dst := list.slot(list.len);
-            ptr::copy_nonoverlapping(src, dst, count);
-        }
-        list.len += count;
-    }
-
 }
 
 impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
@@ -369,6 +356,16 @@ impl<T: type(Copy), A: type(Allocator)> ListIn(T, A) {
             unsafe { ptr::write(list.slot(i), x); }
         }
         list.len = n;
+    }
+
+    pub fn extend_from_slice(list: &mut Self, s: &[T]) {
+        count := s.len();
+        list.reserve(count);
+        // SAFETY: there is room for them. `s` is not in the block,
+        // which nothing else can refer to while there is a `&mut`
+        // to the list.
+        unsafe { ptr::copy_nonoverlapping(s.as_ptr(), list.slot(list.len), count); }
+        list.len += count;
     }
 }
 
