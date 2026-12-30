@@ -1,0 +1,59 @@
+// Lists that go through what is in them, so that taking one out of the middle is a few steps.
+
+pub struct Links(T: type) { next: ?*mut T, previous: ?*mut T }
+
+pub trait Linked {
+    fn links(x: &mut Self): &mut Links(Self);
+}
+
+impl<T> Links(T) {
+    pub fn none(): Self { Links { next: .none, previous: .none } }
+    pub fn next(l: &Self): ?*mut T { l.next }
+    pub fn is_alone(l: &Self): bool { (l.next == .none) and (l.previous == .none) }
+}
+
+/// Puts `x` first in a list.
+///
+/// # Safety
+///
+/// `x` and all in the list are there, and `x` is not in a list.
+pub unsafe fn add<T: type(Sized, Linked)>(list: &mut ?*mut T, x: *mut T) {
+    // SAFETY: the caller promises it.
+    unsafe {
+        *(*x).links() = Links { next: *list, previous: .none };
+        if next! := *list { (*next).links().previous = x; }
+    }
+    *list = x;
+}
+
+/// Puts `x` after `first`, which is in a list.
+///
+/// # Safety
+///
+/// As for `add`.
+pub unsafe fn add_after<T: type(Sized, Linked)>(first: *mut T, x: *mut T) {
+    // SAFETY: the caller promises it.
+    unsafe {
+        next := (*first).links().next;
+        *(*x).links() = Links { next, previous: first };
+        (*first).links().next = x;
+        if next! := next { (*next).links().previous = x; }
+    }
+}
+
+/// # Safety
+///
+/// `x` is in this list, and all in it are there.
+pub unsafe fn remove<T: type(Sized, Linked)>(list: &mut ?*mut T, x: *mut T) {
+    // SAFETY: the caller promises it.
+    unsafe {
+        next := (*x).links().next;
+        previous := (*x).links().previous;
+        if next! := next { (*next).links().previous = previous; }
+        match previous {
+            before! => { (*before).links().next = next; }
+            .none => { *list = next; }
+        }
+        *(*x).links() = Links::none();
+    }
+}

@@ -1,0 +1,169 @@
+// The heap with many threads: each gives back blocks of the others, and most end while others
+// still have blocks of theirs. A block says its size at its start and in its last byte, so one
+// that two threads had at once, or that the heap changed, is found out.
+
+use core::{Allocator, Global, Layout, atomic::Atomic, cell::UnsafeCell, ptr, target::OS};
+
+/// What the systems have for threads. What a thread runs gives a number, which nobody asks for.
+const Run: type = extern "C" fn(usize): usize;
+
+mod unix {
+    use super::Run;
+
+    #[link("c")]
+    extern "C" {
+        fn pthread_create(id: *mut usize, settings: ?*u8, run: Run, with: usize): i32;
+        fn pthread_join(id: usize, result: ?*mut usize): i32;
+    }
+
+    pub fn start(run: Run, with: usize): usize {
+        mut id := 0usize;
+        // SAFETY: `id` has room for the number of the thread.
+        if unsafe { pthread_create(&mut id, .none, run, with) } != 0 { @panic("no thread"); }
+        id
+    }
+
+    pub fn wait_for(id: usize) {
+        // SAFETY: `start` gave `id`, and this is called once for it.
+        if unsafe { pthread_join(id, .none) } != 0 { @panic("no such thread"); }
+    }
+}
+
+mod windows {
+    use super::Run;
+
+    #[link("kernel32")]
+    extern "C" {
+        fn CreateThread(security: ?*u8, stack: usize, run: Run, with: usize, how: u32, id: ?*mut u32): usize;
+        fn WaitForSingleObject(object: usize, most: u32): u32;
+        fn CloseHandle(object: usize): i32;
+    }
+
+    pub fn start(run: Run, with: usize): usize {
+        // SAFETY: nothing is asked for but a thread that runs `run`.
+        object := unsafe { CreateThread(.none, 0, run, with, 0, .none) };
+        if object == 0 { @panic("no thread"); }
+        object
+    }
+
+    pub fn wait_for(object: usize) {
+        // SAFETY: `start` gave `object`, and this is called once for it.
+        unsafe {
+            if WaitForSingleObject(object, u32::MAX) != 0 { @panic("no such thread"); }
+            _ := CloseHandle(object);
+        }
+    }
+}
+
+fn start(run: Run, with: usize): usize {
+    comptime match OS {
+        .windows! => windows::start(run, with),
+        _ => unix::start(run, with),
+    }
+}
+
+fn wait_for(thread: usize) {
+    comptime match OS {
+        .windows! => windows::wait_for(thread),
+        _ => unix::wait_for(thread),
+    }
+}
+
+fn layout_of(size: usize): Layout { Layout::new(size, 16) catch @panic("a size was changed") }
+
+fn take(size: usize): *mut u8 {
+    block := (Global {}).alloc(layout_of(size)) catch @panic("no memory");
+    // SAFETY: the block has `size` bytes, which are at least 17.
+    unsafe {
+        *(block as *mut usize) = size;
+        *ptr::offset_mut(block, (size as isize) - 1) = size as u8;
+    }
+    block
+}
+
+/// # Safety
+///
+/// `take` gave `block`, and nothing uses it any more.
+unsafe fn give(block: *mut u8) {
+    // SAFETY: the caller promises it, and `take` has written the size.
+    unsafe {
+        size := *(block as *mut usize);
+        if *ptr::offset_mut(block, (size as isize) - 1) != (size as u8) { @panic("a block was changed"); }
+        (Global {}).free(block, layout_of(size));
+    }
+}
+
+const PLACES: usize = 1024;
+
+/// Where threads leave blocks for each other. A dangling pointer says that there is none.
+struct Places { blocks: UnsafeCell([*mut u8; PLACES]) }
+
+// SAFETY: only `swap` uses it, by atomic steps.
+unsafe impl Sync for Places {}
+// SAFETY: it is of no thread.
+unsafe impl Send for Places {}
+
+static ALL: Places = Places { blocks: UnsafeCell::new([ptr::dangling() ** PLACES]) };
+
+/// Puts `block` into a place, and gives back what was there. Whoever swaps a block out has it.
+fn swap(place: usize, block: *mut u8) {
+    // SAFETY: an `Atomic` is laid out as what it holds. What was there is from `take`, and no
+    // other thread has it after this.
+    unsafe {
+        first := ALL.blocks.get() as *mut Atomic(*mut u8);
+        place := &*ptr::offset_mut(first, place as isize);
+        old := place.swap(block, .acq_rel);
+        if old != ptr::dangling() { give(old); }
+    }
+}
+
+struct Random { x: u64 }
+
+impl Random {
+    fn below(r: &mut Self, count: usize): usize {
+        r.x = (r.x *% 6364136223846793005) +% 1442695040888963407;
+        ((r.x >> 33) as usize) % count
+    }
+}
+
+/// Mostly small, some of a page of many units, and a few whole units
+fn some_size(r: &mut Random): usize {
+    match r.below(256) {
+        0 => 17 + r.below(200_000),
+        1..=16 => 17 + r.below(20_000),
+        _ => 17 + r.below(600),
+    }
+}
+
+/// What thread `with` does, which has `with % 65536` blocks to take
+extern "C" fn work(with: usize): usize {
+    mut r := Random { x: with as u64 };
+    mut held: [?*mut u8; 64] = [.none ** 64];
+    for _ in 0..(with % 65536) {
+        place := r.below(PLACES);
+        swap(place, take(some_size(&mut r)));
+        mine := r.below(64);
+        // SAFETY: only this thread has the blocks of `held`.
+        if old! := held[mine] { unsafe { give(old); } }
+        held[mine] = take(some_size(&mut r));
+    }
+    // SAFETY: as before.
+    for block in held.iter() { if block! := *block { unsafe { give(block); } } }
+    0
+}
+
+const THREADS: usize = 6;
+
+/// Runs `THREADS` at once, each of which takes `count` blocks.
+fn together(round: usize, count: usize) {
+    mut threads := [0usize ** THREADS];
+    for i in 0..THREADS { threads[i] = start(work, (((round * THREADS) + i + 1) * 65536) + count); }
+    for thread in threads.iter() { wait_for(*thread); }
+}
+
+pub fn main(): i32 {
+    together(0, 50_000);
+    for round in 1..100 { together(round, 300); }
+    for place in 0..PLACES { swap(place, ptr::dangling()); }
+    0
+}

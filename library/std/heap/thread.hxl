@@ -1,0 +1,426 @@
+// The heap of one thread: the pages that only it takes blocks from.
+//
+// The blocks of each size that a thread gave back last are at hand (`Size::recent`): the next to
+// be taken is the last of them, which the processor most likely has in its cache still. They may
+// be of any thread's pages, and count as used there. When as many are at hand as may be, there are
+// two ways for one more:
+//
+// - The owner of its page puts it into the list there, and no other thread is told.
+// - Another thread gives back all that it has at hand, so that it has to do with the owners less
+//   often. Those of one page that follow each other go into a second list of the page together,
+//   `ForOthers::returned`. If they are the first there, the thread also puts the page into a list
+//   of the owner, `Local::arrived`. The owner looks there when it has no block left of some size.
+//   Only a page in that list has its returned blocks taken over, so whoever puts a page there is
+//   done with it before the owner sees it. The blocks count as used until then, so such a page
+//   never goes away.
+//
+// A heap outlives its thread, since others may still have blocks of it. The next thread that
+// needs a heap takes it over (`shared::join`).
+
+use core::{atomic::Atomic, ptr};
+use package::sys;
+use super::{CHUNK, CLASSES, FIRST_WIDE, UNIT, WIDE, lists, lists::{Linked, Links}, shared, size_of_class};
+
+/// What a free block holds. Every block has room for it.
+struct Block {
+    next: ?*mut Block,
+    /// Used only of blocks in `ForOthers::returned`
+    group: Group,
+}
+
+/// Blocks that were returned together. The first leads to the last, and the last has their
+/// number, so that the owner has to look at no other. Most of them are in the cache of the other
+/// thread's processor.
+raw union Group {
+    last: *mut Block,
+    count: usize,
+    /// The block is the first and the last.
+    alone: usize,
+}
+
+/// Blocks of one size. There is one for each unit of a chunk, in its first unit.
+pub struct Page {
+    /// The free blocks
+    free: ?*mut Block,
+    /// How many blocks are to be given back until `settle` has something to do: the number that
+    /// is used, or 1 when no block is free.
+    left: u32,
+    /// How many blocks there are
+    count: u32,
+    /// Where those begin that were never free yet, and how many of them there are
+    fresh: *mut u8,
+    unused: u32,
+    class: u8,
+    /// Whether it is in the list of its class, which it is not when no block is free.
+    is_listed: bool,
+    links: Links(Page),
+    others: ForOthers,
+}
+
+/// What other threads use of a page. It is apart in the cache, so that they do not slow the owner
+/// down.
+#[repr(align(64))]
+struct ForOthers {
+    owner: *mut Local,
+    /// The blocks that they gave back, or `nothing`
+    returned: Atomic(*mut Block),
+    /// The next in `Local::arrived`
+    next: *mut Page,
+}
+
+impl Linked for Page { fn links(x: &mut Self): &mut Links(Self) { &mut x.links } }
+
+/// What a heap has of one size. It is all in one line of the cache.
+#[repr(align(32))]
+struct Size {
+    /// The blocks that were given back last
+    recent: ?*mut Block,
+    /// How many more there may be
+    room: u32,
+    /// The pages that may have a free block. Blocks are taken from the first.
+    pages: ?*mut Page,
+}
+
+impl Copy for Size {}
+
+/// How many blocks of a size are at hand at most, and how many bytes, when that is more than two
+/// blocks
+const MOST_RECENT: usize = 64;
+const MOST_RECENT_BYTES: usize = 64 * 1024;
+
+fn most_recent(class: usize): u32 {
+    fits := MOST_RECENT_BYTES / size_of_class(class);
+    (if fits > MOST_RECENT { MOST_RECENT } else if fits < 2 { 2 } else { fits }) as u32
+}
+
+/// What a new heap has
+const SIZES: [Size; CLASSES] = {
+    mut sizes := [Size { recent: .none, room: 0, pages: .none } ** CLASSES];
+    for class in 0..CLASSES { sizes[class].room = most_recent(class); }
+    sizes
+};
+
+pub struct Local {
+    sizes: [Size; CLASSES],
+    /// The pages that have blocks which other threads gave back, or `nothing`
+    arrived: Atomic(*mut Page),
+    /// Whose it is, or was the last time
+    pub(super) thread: u64,
+    /// The next of all heaps
+    pub(super) next: ?*mut Local,
+}
+
+impl Local {
+    pub(super) fn new(thread: u64, next: ?*mut Local): Self {
+        Local { sizes: SIZES, arrived: Atomic::new(nothing()), thread, next }
+    }
+}
+
+/// Stands for the end of a list that threads share.
+fn nothing<T: type(Sized)>(): *mut T { ptr::dangling() }
+
+// ---------------------------------------------------------------------------
+// What is done for each block
+
+/// A block of the size `class`
+#[inline(always)]
+pub fn take(class: usize): ?*mut u8 {
+    // SAFETY: a heap and its pages are there as long as the program runs or the heap has them.
+    // Nothing but this thread uses them. `class` is one of the sizes. A free block holds a
+    // `Block`.
+    unsafe {
+        if local! := heap() {
+            size := (*local).sizes.get_unchecked_mut(class);
+            if block! := size.recent {
+                size.recent = (*block).next;
+                size.room = size.room +% 1;
+                return block as *mut u8;
+            }
+            if page! := size.pages {
+                if block! := (*page).free {
+                    (*page).free = (*block).next;
+                    (*page).left = (*page).left +% 1;
+                    return block as *mut u8;
+                }
+            }
+        }
+    }
+    take_slowly(class)
+}
+
+/// # Safety
+///
+/// `take(class)` gave `block`, and nothing uses it any more.
+#[inline(always)]
+pub unsafe fn give(block: *mut u8, class: usize) {
+    // SAFETY: as in `take`. A page is there as long as a block of it is used.
+    unsafe {
+        local := heap() catch return give_to_other(page_of(block, class), block as *mut Block, block as *mut Block, 1);
+        size := (*local).sizes.get_unchecked_mut(class);
+        block := block as *mut Block;
+        if size.room != 0 {
+            (*block).next = size.recent;
+            size.recent = block;
+            size.room = size.room -% 1;
+            return;
+        }
+        page := page_of(block as *mut u8, class);
+        if (*page).others.owner != local { return give_all(size, block, class); }
+        give_to_own(page, block);
+    }
+}
+
+/// # Safety
+///
+/// The page is this thread's, and `block` is one of it that nothing uses any more.
+#[inline(always)]
+unsafe fn give_to_own(page: *mut Page, block: *mut Block) {
+    // SAFETY: as in `take`.
+    unsafe {
+        (*block).next = (*page).free;
+        (*page).free = block;
+        (*page).left = (*page).left -% 1;
+        if (*page).left == 0 { settle(page); }
+    }
+}
+
+/// The heap of this thread
+#[inline(always)]
+fn heap(): ?*mut Local { (try sys::slot()) as *mut Local }
+
+/// # Safety
+///
+/// `block` is one of a page's of this class.
+#[inline(always)]
+unsafe fn page_of(block: *mut u8, class: usize): *mut Page {
+    within := (block as usize) % CHUNK;
+    unit := within / UNIT;
+    // SAFETY: a chunk begins at a multiple of its size, with a `Page` for each unit. A wide page
+    // begins at a multiple of its size too.
+    unsafe {
+        chunk := ptr::offset_mut(block, -(within as isize)) as *mut Page;
+        ptr::offset_mut(chunk, (if class < FIRST_WIDE { unit } else { unit - (unit % WIDE) }) as isize)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What is done for some
+
+#[cold]
+#[inline(never)]
+fn take_slowly(class: usize): ?*mut u8 {
+    // SAFETY: as in `take`.
+    unsafe {
+        local := heap() catch try shared::join();
+        loop {
+            while page! := (*local).sizes[class].pages {
+                if (*page).free == .none { make_free(page); }
+                if block! := (*page).free {
+                    (*page).free = (*block).next;
+                    (*page).left += 1;
+                    return block as *mut u8;
+                }
+                // Each is used. The next to be given back brings the page into the list again.
+                (*page).is_listed = false;
+                (*page).left = 1;
+                lists::remove(&mut (*local).sizes[class].pages, page);
+            }
+            if not collect(local) { try add_page(local, class); }
+        }
+    }
+}
+
+/// Makes blocks free that never were, as many as one page of the system holds.
+///
+/// # Safety
+///
+/// The page is this thread's, and it has no free block.
+unsafe fn make_free(page: *mut Page) {
+    // SAFETY: the blocks are in the page, and nobody has them.
+    unsafe {
+        size := size_of_class((*page).class as usize);
+        most := if size < sys::PAGE { sys::PAGE / size } else { 1 };
+        count := if ((*page).unused as usize) < most { (*page).unused as usize } else { most };
+        mut next: ?*mut Block = .none;
+        // The first is the first to be taken.
+        for index in 0..count {
+            block := ptr::offset_mut((*page).fresh, (((count - 1) - index) * size) as isize) as *mut Block;
+            (*block).next = next;
+            next = block;
+        }
+        (*page).free = next;
+        (*page).fresh = ptr::offset_mut((*page).fresh, (count * size) as isize);
+        (*page).unused -= count as u32;
+    }
+}
+
+/// A new page for blocks of the size `class`, first in its list
+fn add_page(local: *mut Local, class: usize): ?void {
+    is_wide := class >= FIRST_WIDE;
+    units := if is_wide { WIDE } else { 1 };
+    start := try shared::take_page(is_wide);
+    // SAFETY: the units are this page's alone, and so is its place in the header.
+    unsafe {
+        page := page_of(start, class);
+        ptr::write(page, Page {
+            free: .none,
+            left: 0,
+            count: ((units * UNIT) / size_of_class(class)) as u32,
+            fresh: start,
+            unused: ((units * UNIT) / size_of_class(class)) as u32,
+            class: class as u8,
+            is_listed: true,
+            links: Links::none(),
+            others: ForOthers { owner: local, returned: Atomic::new(nothing()), next: nothing() },
+        });
+        lists::add(&mut (*local).sizes[class].pages, page);
+    }
+    .{ some: {} }
+}
+
+/// Every block that was used is free now, or the first is since none was.
+///
+/// # Safety
+///
+/// The page is this thread's.
+#[cold]
+#[inline(never)]
+unsafe fn settle(page: *mut Page) {
+    // SAFETY: as in `take`. A page without used blocks is nobody's but the heap's.
+    unsafe {
+        list := &mut (*(*page).others.owner).sizes[(*page).class as usize].pages;
+        if not (*page).is_listed {
+            (*page).is_listed = true;
+            (*page).left = (*page).count - 1;
+            // The first stays, so that blocks go on being taken from one page.
+            match *list {
+                first! => lists::add_after(first, page),
+                .none => lists::add(list, page),
+            }
+        } else if (*page).links.is_alone() {
+            // It is kept, and does not come here again for each block that is taken and given
+            // back.
+            (*page).left = 1;
+        } else {
+            lists::remove(list, page);
+            shared::give_page(page, ((*page).class as usize) >= FIRST_WIDE);
+        }
+    }
+}
+
+/// Takes over the blocks that other threads gave back, and gives whether there were any.
+///
+/// # Safety
+///
+/// The heap is this thread's.
+unsafe fn collect(local: *mut Local): bool {
+    // SAFETY: a page in the list has blocks that count as used, so it is there. Whoever put it
+    // there is done with it.
+    unsafe {
+        mut next := (*local).arrived.swap(nothing(), .acquire);
+        if next == nothing() { return false; }
+        while next != nothing() {
+            page := next;
+            next = (*page).others.next;
+            // From here on another thread may put the page into the list again, and change its
+            // `next`, which was read before.
+            first := (*page).others.returned.swap(nothing(), .acq_rel);
+            mut last := first;
+            mut count := 0u32;
+            loop {
+                group := last;
+                if (*group).group.alone == 0 {
+                    count += 1;
+                } else {
+                    last = (*group).group.last;
+                    count += (*last).group.count as u32;
+                }
+                last = (*last).next catch break;
+            }
+            (*last).next = (*page).free;
+            (*page).free = first;
+            // One that is in no list comes into it, with all but one of its blocks still used.
+            if not (*page).is_listed {
+                settle(page);
+                count -= 1;
+            }
+            (*page).left -= count;
+            if (*page).left == 0 { settle(page); }
+        }
+        true
+    }
+}
+
+/// Gives back every block of this class that is at hand, and has `block` at hand instead.
+///
+/// # Safety
+///
+/// `size` is that of `class` in the heap of this thread. Nothing uses `block` any more.
+#[inline(never)]
+unsafe fn give_all(size: &mut Size, block: *mut Block, class: usize) {
+    // SAFETY: a block at hand is one that was given back, and is in no page's list.
+    unsafe {
+        local := heap() catch return;
+        mut next := size.recent;
+        size.recent = block;
+        size.room = most_recent(class) - 1;
+        (*block).next = .none;
+        while first! := next {
+            page := page_of(first as *mut u8, class);
+            next = (*first).next;
+            if (*page).others.owner == local {
+                give_to_own(page, first);
+                continue;
+            }
+            mut last := first;
+            mut count := 1usize;
+            while more! := next {
+                if page_of(more as *mut u8, class) != page { break; }
+                last = more;
+                next = (*more).next;
+                count += 1;
+            }
+            give_to_other(page, first, last, count);
+        }
+    }
+}
+
+/// Gives back `count` blocks of another thread's page, each of which leads to the next, from
+/// `first` to `last`.
+///
+/// # Safety
+///
+/// As for `give`. `page` is that of the blocks.
+#[inline(never)]
+unsafe fn give_to_other(page: *mut Page, first: *mut Block, last: *mut Block, count: usize) {
+    // SAFETY: the page is there until its owner takes these blocks over. That is not before the
+    // page is in the list of the owner, which is the last that is done here.
+    unsafe {
+        if first == last {
+            (*first).group.alone = 0;
+        } else {
+            (*first).group.last = last;
+            (*last).group.count = count;
+        }
+        others := &(*page).others;
+        mut before := others.returned.load(.relaxed);
+        loop {
+            (*last).next = if before == nothing() { .none } else { before };
+            match others.returned.compare_exchange(before, first, .acq_rel, .relaxed) {
+                _! => break,
+                .{ err: now } => { before = now; }
+            }
+        }
+        // Whoever was before this has put the page there, or is about to.
+        if before != nothing() { return; }
+        owner := (*page).others.owner;
+        mut next := (*owner).arrived.load(.relaxed);
+        loop {
+            (*page).others.next = next;
+            match (*owner).arrived.compare_exchange(next, page, .release, .relaxed) {
+                _! => break,
+                .{ err: now } => { next = now; }
+            }
+        }
+    }
+}
