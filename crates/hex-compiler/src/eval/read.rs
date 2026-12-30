@@ -2,9 +2,9 @@
 //! if`, the items of a `comptime for`, a type, or a `Field`.
 
 use super::{
-    Base, Block, Data, DataId, Pointer,
+    DataId, Pointer, To,
+    bytes::WORD,
     info::{Form, info},
-    memory::WORD,
     run::Machine,
     values::widen,
 };
@@ -38,23 +38,23 @@ impl Spot {
 
 impl Db {
     fn number_at(&self, spot: Spot, size: usize) -> u64 {
-        let block = spot.data.map(|data| &self.data(data).block);
-        block.and_then(|block| block.number(spot.at, size).ok()).unwrap_or(0)
+        let number = spot.data.and_then(|data| self.data(data).number(spot.at, size));
+        number.unwrap_or(0)
     }
 
     /// What the pointer at `spot` points at, and the word after the pointer, which is
     /// the length for a slice or a `str`.
     pub(crate) fn behind(&mut self, spot: Spot) -> (Spot, u64) {
-        let pointer = spot.data.and_then(|data| self.data(data).block.pointer(spot.at).ok());
-        let data = match pointer.and_then(|pointer| pointer.base) {
-            Some(Base::Data(id)) => Some(id),
-            Some(Base::Static(def)) => self.const_data(def),
+        let pointer = spot.data.and_then(|data| self.data(data).pointer(spot.at));
+        let data = match pointer.map(|pointer| pointer.base.to()) {
+            Some(To::Data(id)) => Some(id),
+            Some(To::Static(def)) => self.const_data(def),
             _ => None,
         };
         let at = pointer.map_or(0, |pointer| pointer.at as usize);
         let has_more = spot
             .data
-            .is_some_and(|data| self.data(data).block.bytes.len() >= (spot.at + (2 * WORD)));
+            .is_some_and(|data| self.data(data).bytes().len() >= (spot.at + (2 * WORD)));
         let len = if has_more { self.number_at(spot.plus(WORD as u64), WORD) } else { 0 };
         (Spot { data, at }, len)
     }
@@ -62,7 +62,7 @@ impl Db {
     /// The text at `spot`, a `&str`.
     pub(crate) fn text_at(&mut self, spot: Spot) -> String {
         let (Spot { data: Some(data), at }, len) = self.behind(spot) else { return String::new() };
-        let bytes = &self.data(data).block.bytes[at..];
+        let bytes = &self.data(data).bytes()[at..];
         String::from_utf8_lossy(&bytes[..(len as usize)]).into_owned()
     }
 
@@ -130,10 +130,8 @@ impl Db {
     /// of that. `None` for a value of an open union that is none.
     pub(crate) fn variant_at(&mut self, spot: Spot, ty: TyId) -> Option<(u32, Spot, TyId)> {
         let own = info(self, ty).ok()?;
-        let base = spot.data.map(Base::Data);
-        let (_, variant) = Machine::new(self)
-            .tag_at(Pointer { base, at: spot.at as u64 }, &own)
-            .ok()?;
+        let own_data = Pointer::to(spot.data.map_or(To::Nothing, To::Data));
+        let (_, variant) = Machine::new(self).tag_at(own_data.plus(spot.at as u64), &own).ok()?;
         let variant = variant?;
         let part = self.held(ty)[variant as usize];
         Some((variant, spot.plus(own.offset(variant)), part))
@@ -150,10 +148,7 @@ impl Db {
     pub(crate) fn data_at(&mut self, spot: Spot, ty: TyId) -> Option<DataId> {
         let layout = self.layout(ty).ok()?;
         let size = layout.size as usize;
-        let mut block = Block::new(size, layout.align);
-        if let (Some(data), true) = (spot.data, size > 0) {
-            block.copy(0, &self.data(data).clone().block, spot.at, size);
-        }
-        Some(self.new_data(Some(Data { block, changes: false })))
+        let memory = &mut self.eval.memory;
+        Some(memory.new_part(spot.data, spot.at, size, layout.align))
     }
 }

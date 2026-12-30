@@ -1,12 +1,11 @@
 //! What `core` does through a builtin without a body.
 
 use super::{
-    Base, Block, Pointer, Run, Stop, Undefined, Why,
+    Pointer, Run, Stop, To, Undefined, Why,
     info::{Form, Info, Tags},
-    memory::WORD,
     ops::{Float, each_float},
-    run::{HeapBlock, HeapState, Here, Machine},
-    values::{Given, Meta, cut, unreadable, widen},
+    run::{Here, Machine},
+    values::{Given, Meta, cut, widen},
 };
 use crate::{
     bodies::tree::FnRef,
@@ -41,8 +40,8 @@ impl Machine<'_> {
                 let name = self.db.show(ty);
                 let name = self.db.interner.intern(&name);
                 let id = self.db.text_data(name, false);
-                let len = self.db.data(id).block.bytes.len() as u64;
-                Given::Two(Pointer::to(Base::Data(id)), Meta::Len(len))
+                let len = self.db.data(id).bytes().len() as u64;
+                Given::Two(Pointer::to(To::Data(id)), Meta::Len(len))
             }
             Intrinsic::TypeId => {
                 let ty = self.named_ty(of)?;
@@ -76,16 +75,15 @@ impl Machine<'_> {
                     return Err(Undefined::Unchecked.into());
                 }
                 // It may be aligned otherwise.
-                let slot = self.new_slot(own(0))?;
-                let from = self.slot_pointer(slot);
+                let top = self.db.eval.memory.top();
+                let from = self.push(own(0))?;
                 self.store(from, own(0), a)?;
-                let beside = self.new_slot(result)?;
-                let target = self.slot_pointer(beside);
+                let target = self.push(result)?;
                 self.copy(from, target, result.size, 1)?;
                 let value = self.load(target, result)?;
                 let to = self.place(here, to)?;
                 self.store_in(to, result, value)?;
-                self.free_slots(slot);
+                self.db.eval.memory.pop(top);
                 return Ok(());
             }
             Intrinsic::Same => word(
@@ -146,13 +144,13 @@ impl Machine<'_> {
                 value
             }
             Intrinsic::ReadUnaligned => {
-                let slot = self.new_slot(result)?;
-                let beside = self.slot_pointer(slot);
+                let top = self.db.eval.memory.top();
+                let beside = self.push(result)?;
                 self.copy(pointer(a)?, beside, result.size, 1)?;
                 let value = self.load(beside, result)?;
                 let to = self.place(here, to)?;
                 self.store_in(to, result, value)?;
-                self.free_slots(slot);
+                self.db.eval.memory.pop(top);
                 return Ok(());
             }
             Intrinsic::Write | Intrinsic::WriteVolatile => {
@@ -161,11 +159,11 @@ impl Machine<'_> {
                 Given::Nothing
             }
             Intrinsic::WriteUnaligned => {
-                let slot = self.new_slot(own(1))?;
-                let beside = self.slot_pointer(slot);
+                let top = self.db.eval.memory.top();
+                let beside = self.push(own(1))?;
                 self.store(beside, own(1), b)?;
                 self.copy(beside, pointer(a)?, own(1).size, 1)?;
-                self.free_slots(slot);
+                self.db.eval.memory.pop(top);
                 Given::Nothing
             }
             Intrinsic::Copy | Intrinsic::CopyApart => {
@@ -183,13 +181,13 @@ impl Machine<'_> {
             Intrinsic::Offset => {
                 let by = self.offset_by(of, b, own(1))?;
                 let from = pointer(a)?;
-                let len = match from.base {
-                    None if by == 0 => return self.give(here, to, result, a),
-                    None | Some(Base::Fn(_) | Base::Vtable(_) | Base::Foreign(_)) => 0,
-                    Some(_) if by == 0 => return self.give(here, to, result, a),
-                    Some(_) => {
-                        let (at, _) = self.reach(Pointer { at: 0, ..from }, 0, 1)?;
-                        self.block(at).bytes.len() as u64
+                let len = match from.base.to() {
+                    To::Fn(_) | To::Vtable(_) | To::Foreign(_) => 0,
+                    _ if by == 0 => return self.give(here, to, result, a),
+                    To::Nothing => 0,
+                    _ => {
+                        let from = self.with_data(from)?;
+                        self.db.eval.memory.size_of(from)?
                     }
                 };
                 let moved = from.plus(by as u64);
@@ -211,35 +209,30 @@ impl Machine<'_> {
             Intrinsic::Dangling => word(self.ty_arg(of)?.align),
             Intrinsic::HeapAlloc => {
                 let (size, align) = (self.as_number(a, own(0))?, self.as_number(b, own(1))?);
-                let made = self.alloc(size, align)?;
+                let made = self.db.eval.memory.alloc(size, align)?;
                 return self.give_optional(here, to, result, made);
             }
             Intrinsic::HeapFree => {
                 let (size, align) = (self.as_number(b, own(1))?, self.as_number(c, own(2))?);
-                self.free(pointer(a)?, size, align)?;
+                self.db.eval.memory.free(pointer(a)?, size, align)?;
                 Given::Nothing
             }
             Intrinsic::HeapResize => {
                 let (size, align) = (self.as_number(b, own(1))?, self.as_number(c, own(2))?);
                 let new = self.as_number(d, own(3))?;
                 let from = pointer(a)?;
-                self.check_block(from, size, align)?;
-                let made = self.alloc(new, align)?;
+                self.db.eval.memory.check_freed(from, size, align)?;
+                let made = self.db.eval.memory.alloc(new, align)?;
                 if let Some(made) = made {
                     self.copy(from, made, size.min(new), 1)?;
-                    self.free(from, size, align)?;
+                    self.db.eval.memory.free(from, size, align)?;
                 }
                 return self.give_optional(here, to, result, made);
             }
             Intrinsic::MakeStatic => {
-                let ty = self.named_ty(of)?;
-                if let Some(Base::Heap(index)) = pointer(a)?.base {
-                    let block = &mut self.heap[index as usize];
-                    match block.state {
-                        HeapState::Freed => return Err(Undefined::Freed.into()),
-                        HeapState::Live | HeapState::Kept(_) => block.state = HeapState::Kept(ty),
-                    }
-                }
+                let info = self.ty_arg(of)?;
+                let changes = self.changes(&info);
+                self.db.eval.memory.make_static(pointer(a)?, changes)?;
                 Given::Nothing
             }
 
@@ -457,13 +450,8 @@ impl Machine<'_> {
         if len == 0 {
             return Ok(String::new());
         }
-        let (at, offset) = self.reach(pointer, len, 1)?;
-        let block = self.block(at);
-        let end = offset + (len as usize);
-        if !block.is_known(offset, len as usize) {
-            return unreadable(Err(super::memory::Unreadable::Unknown));
-        }
-        Ok(String::from_utf8_lossy(&block.bytes[offset..end]).into_owned())
+        let at = self.reach(pointer, len, 1)?;
+        Ok(String::from_utf8_lossy(self.db.eval.memory.bytes(at)?).into_owned())
     }
 
     fn check_aligned(&mut self, given: Given, info: &Info) -> Run<()> {
@@ -472,53 +460,6 @@ impl Machine<'_> {
             true => Ok(()),
             false => Err(Undefined::Misaligned(info.align).into()),
         }
-    }
-
-    // ---------------------------------------------------------------------
-    // The heap
-
-    /// A block of the heap. `None` when there is not so much memory.
-    fn alloc(&mut self, size: u64, align: u64) -> Run<Option<Pointer>> {
-        if (size == 0) || !align.is_power_of_two() {
-            return Err(Undefined::WrongLayout.into());
-        }
-        let size = usize::try_from(size).unwrap_or(usize::MAX);
-        if !self.take_bytes(size) {
-            return Ok(None);
-        }
-        self.heap.push(HeapBlock {
-            block: Block::new(size, align),
-            state: HeapState::Live,
-        });
-        Ok(Some(Pointer::to(Base::Heap(self.heap.len() as u32 - 1))))
-    }
-
-    /// The live block that `pointer` is the start of, which was made with this
-    /// size and alignment.
-    fn check_block(&mut self, pointer: Pointer, size: u64, align: u64) -> Run<usize> {
-        let Some(Base::Heap(index)) = pointer.base else { return Err(Undefined::NotABlock.into()) };
-        if pointer.at != 0 {
-            return Err(Undefined::NotABlock.into());
-        }
-        let own = &self.heap[index as usize];
-        match own.state {
-            HeapState::Freed => return Err(Undefined::Freed.into()),
-            HeapState::Kept(_) => return Err(Undefined::KeptBlock.into()),
-            HeapState::Live => {}
-        }
-        match (own.block.bytes.len() as u64 == size) && (own.block.align == align) {
-            true => Ok(index as usize),
-            false => Err(Undefined::WrongLayout.into()),
-        }
-    }
-
-    pub fn free(&mut self, pointer: Pointer, size: u64, align: u64) -> Run<()> {
-        let index = self.check_block(pointer, size, align)?;
-        let own = &mut self.heap[index];
-        own.state = HeapState::Freed;
-        self.taken.bytes -= own.block.bytes.len();
-        own.block = Block::default();
-        Ok(())
     }
 }
 
@@ -532,5 +473,3 @@ fn pointer(given: Given) -> Run<Pointer> {
         _ => Err(Stop::Failed),
     }
 }
-
-const _: () = assert!(WORD == 8);

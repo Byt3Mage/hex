@@ -185,7 +185,7 @@ impl Machine<'_> {
                 Compare::Ne => Ok((a != b) || (a_meta != b_meta)),
                 _ => Err(Why::PointerOrder.into()),
             },
-            (Given::One(a), Given::One(b)) if a.base.is_some() || b.base.is_some() => {
+            (Given::One(a), Given::One(b)) if !(a.base.is_none() && b.base.is_none()) => {
                 let order = match a.base == b.base {
                     true => a.at.cmp(&b.at),
                     // They differ, and nothing says which one is lower.

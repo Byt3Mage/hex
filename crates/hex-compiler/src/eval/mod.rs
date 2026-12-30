@@ -4,7 +4,9 @@
 //! undefined behaviour at run time is an error here.
 //!
 //! - `mod`: what is computed, and what is kept of it.
-//! - `memory`: blocks of bytes, and pointers.
+//! - `pointer`: pointers, and what they are to.
+//! - `bytes`: bytes that know whether they have a value or are of a pointer.
+//! - `memory`: the stack, the heap, and static data, made of those.
 //! - `info`: what the interpreter needs to know of each type and each place.
 //! - `run`: statements and calls.
 //! - `values`: reads and writes of values.
@@ -21,6 +23,7 @@
 //! The aliasing model (spec 10.25.4). Everything else in 10.21.15 that can
 //! happen here is found where it happens.
 
+mod bytes;
 mod errors;
 pub(crate) mod info;
 mod intrinsics;
@@ -29,6 +32,7 @@ mod later;
 mod macros;
 mod memory;
 mod ops;
+mod pointer;
 mod read;
 mod run;
 mod same;
@@ -43,7 +47,8 @@ use std::rc::Rc;
 use hex_syntax::{fx::HashMap, list::List, span::Span, symbol::Symbol};
 
 pub use errors::{EvalErrorKind, Undefined, Why};
-pub use memory::{Base, Block, CodeId, DataId, Pointer, Vtable, VtableId};
+pub use memory::Data;
+pub use pointer::{CodeId, DataId, Pointer, To, Vtable, VtableId};
 pub(crate) use read::Spot;
 
 use crate::{
@@ -57,6 +62,7 @@ use crate::{
 };
 use info::{Info, Ready};
 use later::Applied;
+use memory::Memory;
 use run::Machine;
 
 /// How much one evaluation may take (spec 12.5.2).
@@ -73,21 +79,11 @@ impl Default for Limits {
     }
 }
 
-/// Static data: a value computed at compile time, with what its pointers point
-/// into.
-#[derive(Debug)]
-pub struct Data {
-    pub block: Block,
-    /// It has an `UnsafeCell`, so it is in memory that can be written.
-    pub changes: bool,
-}
-
 /// What was computed so far, and what is known of the code that did.
 #[derive(Default)]
 pub(crate) struct Eval {
     pub limits: Limits,
-    /// All static data, by its `DataId`. One is `None` while it is being made.
-    data: Vec<Option<Rc<Data>>>,
+    memory: Memory,
     /// The value that each constant, static, and `comptime` expression has.
     /// `None` for one with an error.
     values: HashMap<Code, Option<DataId>>,
@@ -138,10 +134,8 @@ impl Db {
     }
 
     /// The data that `id` names.
-    pub fn data(&self, id: DataId) -> &Rc<Data> {
-        self.eval.data[id.0 as usize]
-            .as_ref()
-            .expect("data is read once it is made")
+    pub fn data(&self, id: DataId) -> Data<'_> {
+        self.eval.memory.data(id)
     }
 
     /// The function that a pointer points at.
@@ -153,12 +147,12 @@ impl Db {
         *self.eval.vtables.get(id.0)
     }
 
-    fn code_base(&mut self, code: Code) -> Base {
-        Base::Fn(CodeId(self.eval.codes.intern(code)))
+    fn pointer_to_code(&mut self, code: Code) -> Pointer {
+        Pointer::to(To::Fn(CodeId(self.eval.codes.intern(code))))
     }
 
-    fn vtable_base(&mut self, vtable: Vtable) -> Base {
-        Base::Vtable(VtableId(self.eval.vtables.intern(vtable)))
+    fn pointer_to_vtable(&mut self, vtable: Vtable) -> Pointer {
+        Pointer::to(To::Vtable(VtableId(self.eval.vtables.intern(vtable))))
     }
 
     /// The value that `code`, which has no parameters, gives. It is computed
@@ -173,9 +167,12 @@ impl Db {
             return None;
         }
         self.eval.running.push(code);
+        let limit = self.eval.limits.bytes;
+        let before = self.eval.memory.begin(limit);
         let mut machine = Machine::new(self);
         let found = machine.value(code);
         let at = machine.at();
+        self.eval.memory.finish(before);
         self.eval.running.pop();
         let found = match found {
             Ok(id) => Some(id),
@@ -267,16 +264,6 @@ impl Db {
         }
     }
 
-    /// Keeps static data, which `None` stands for until it is made.
-    fn new_data(&mut self, data: Option<Data>) -> DataId {
-        self.eval.data.push(data.map(Rc::new));
-        DataId(self.eval.data.len() as u32 - 1)
-    }
-
-    fn set_data(&mut self, id: DataId, data: Rc<Data>) {
-        self.eval.data[id.0 as usize] = Some(data);
-    }
-
     /// The bytes of a string literal, which a zero ends for a C string.
     fn text_data(&mut self, text: Symbol, is_c: bool) -> DataId {
         if let Some(&id) = self.eval.texts.get(&(text, is_c)) {
@@ -286,9 +273,7 @@ impl Db {
         if is_c {
             bytes.push(0);
         }
-        let mut block = Block::new(bytes.len(), 1);
-        block.write(0, &bytes);
-        let id = self.new_data(Some(Data { block, changes: false }));
+        let id = self.eval.memory.new_bytes(&bytes);
         self.eval.texts.insert((text, is_c), id);
         id
     }

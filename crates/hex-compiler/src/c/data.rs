@@ -16,7 +16,7 @@ use super::{Failed, Writer, quoted};
 use crate::{
     bodies::tree::FnRef,
     db::Db,
-    eval::{Base, DataId, Pointer, Vtable},
+    eval::{DataId, Pointer, To, Vtable},
     mir::instance::{self, Code, Glue, Target},
     resolve::{DefId, DefKind},
     types::{
@@ -48,7 +48,7 @@ impl Writer<'_> {
         }
         let name: Rc<str> = format!("d{}", self.data.len()).into();
         self.data.insert(id, name.clone());
-        let changes = self.db.data(id).changes;
+        let changes = self.db.data(id).changes();
         self.object(&name, id, changes, "static")?;
         Ok(name)
     }
@@ -67,7 +67,7 @@ impl Writer<'_> {
         let Some(id) = self.db.const_data(def) else {
             return Err(self.failed(format!("the value of `{}`", self.db.path(def))));
         };
-        let changes = self.db.data(id).changes;
+        let changes = self.db.data(id).changes();
         let mut place = match self.symbol(def) {
             Some(_) => String::new(),
             None => "static".to_string(),
@@ -100,10 +100,13 @@ impl Writer<'_> {
 
     /// Writes the static data `id` as the variable `name`.
     fn object(&mut self, name: &str, id: DataId, changes: bool, place: &str) -> Result<(), Failed> {
-        let data = self.db.data(id).clone();
-        let block = &data.block;
+        let mut pointers = Vec::new();
+        for (at, pointer) in self.db.data(id).pointers().collect::<Vec<_>>() {
+            pointers.push((at, self.pointer(pointer)?));
+        }
+        let data = self.db.data(id);
         let constant = if changes { "" } else { "const " };
-        let align = block.align.max(1);
+        let align = data.align().max(1);
         let mut body = String::new();
         let mut fields = String::new();
         let mut done = 0;
@@ -112,7 +115,7 @@ impl Writer<'_> {
                 return;
             }
             let _ = write!(fields, "u8 b{from}[{}]; ", to - from);
-            let bytes = &block.bytes[from..to];
+            let bytes = &data.bytes()[from..to];
             match bytes.iter().all(|&byte| byte == 0) {
                 true => body.push_str("{0}, "),
                 false => {
@@ -121,15 +124,13 @@ impl Writer<'_> {
                 }
             }
         };
-        for (&at, &base) in &block.links {
+        for (at, value) in pointers {
             add_bytes(&mut body, &mut fields, done, at);
-            let pointer = block.pointer(at).unwrap_or(Pointer::number(0));
-            let value = self.pointer(Pointer { base: Some(base), at: pointer.at })?;
             let _ = write!(fields, "P l{at}; ");
             let _ = write!(body, "{value}, ");
             done = at + 8;
         }
-        add_bytes(&mut body, &mut fields, done, block.bytes.len());
+        add_bytes(&mut body, &mut fields, done, data.bytes().len());
         let ty = format!("struct __attribute__((packed, aligned({align}))) D_{name}");
         let _ = writeln!(self.out.declared, "{ty} {{ {fields} }};");
         let ty = format!("struct D_{name}");
@@ -142,20 +143,20 @@ impl Writer<'_> {
 
     /// `pointer`, which stays when the evaluation ends, as a constant of C.
     fn pointer(&mut self, pointer: Pointer) -> Result<String, Failed> {
-        let base = match pointer.base {
-            None => return Ok(format!("(P){}ull", pointer.at)),
-            Some(Base::Data(id)) => format!("&{}", self.data(id)?),
-            Some(Base::Static(def)) => format!("&{}", self.static_data(def)?),
-            Some(Base::Fn(code)) => {
+        let base = match pointer.base.to() {
+            To::Nothing => return Ok(format!("(P){}ull", pointer.at)),
+            To::Data(id) => format!("&{}", self.data(id)?),
+            To::Static(def) => format!("&{}", self.static_data(def)?),
+            To::Fn(code) => {
                 let code = self.db.code(code);
                 self.code(code).to_string()
             }
-            Some(Base::Foreign(def)) => self.foreign(def)?.to_string(),
-            Some(Base::Vtable(id)) => {
+            To::Foreign(def) => self.foreign(def)?.to_string(),
+            To::Vtable(id) => {
                 let vtable = self.db.vtable(id);
                 self.vtable(vtable)?.to_string()
             }
-            Some(Base::Local { .. } | Base::Heap(_)) => {
+            To::Stack(_) | To::Heap(_) => {
                 return Err(self.failed("a pointer to memory that ended".to_string()));
             }
         };

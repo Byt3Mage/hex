@@ -4,7 +4,7 @@
 use hex_syntax::{lexer::tokenize, parser::Part, span::Span, token::TokenKind, tt};
 
 use super::{
-    Base, Pointer, Run, Stop, Why,
+    Pointer, Run, Stop, To, Why,
     info::{Form, Info},
     run::{Here, Machine},
     values::{Given, Meta},
@@ -98,10 +98,7 @@ impl Machine<'_> {
                 let root = self.db.package_items(Db::CORE).root;
                 let of = self.db.described(What::Item(a), root);
                 let data = self.db.value_of(Code::Fn(of)).ok_or(Stop::Failed)?;
-                Given::Memory {
-                    pointer: Pointer::to(Base::Data(data)),
-                    moved: false,
-                }
+                Given::Memory { pointer: Pointer::to(To::Data(data)), moved: false }
             }
             Intrinsic::NameTokens => {
                 let text = self.text(given[0])?;
@@ -157,7 +154,7 @@ impl Machine<'_> {
     fn given_text(&mut self, text: &str) -> Given {
         let symbol = self.db.interner.intern(text);
         let id = self.db.text_data(symbol, false);
-        Given::Two(Pointer::to(Base::Data(id)), Meta::Len(text.len() as u64))
+        Given::Two(Pointer::to(To::Data(id)), Meta::Len(text.len() as u64))
     }
 
     /// Ends the macro with `message`, which is shown at `span` of `file`.

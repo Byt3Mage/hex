@@ -41,7 +41,7 @@ impl<T: type(Exit), E: type(Debug)> Exit for Result(T, E) {
         match x {
             value! => value.code(),
             .{ err: error } => {
-                _ := show(2, @fmt("error: {error:?}\n"));
+                _ := eprintln(@fmt("error: {error:?}"));
                 1
             }
         }
@@ -60,7 +60,7 @@ pub fn exit(status: i32): never {
 
 #[trap_handler]
 fn trapped(info: &TrapInfo): never {
-    _ := show(2, @fmt("{info.file}:{info.line}:{info.column}: {info.message}\n"));
+    _ := eprintln(@fmt("{info.file}:{info.line}:{info.column}: {info.message}"));
     // SAFETY: it may be called at any time.
     unsafe { system::abort() }
 }
@@ -142,15 +142,29 @@ unsafe fn whole_of(block: *mut u8): *mut *mut u8 {
 ///
 /// With code 6, when it cannot be written.
 pub fn print<A: type(Format)>(value: A) {
-    show(1, value) catch @panic("the standard output cannot be written");
+    show(1, value, "") catch @panic("the standard output cannot be written");
+}
+
+/// Writes `value` and the end of a line to the standard output, as `print` does.
+///
+/// # Traps
+///
+/// With code 6, when it cannot be written.
+pub fn println<A: type(Format)>(value: A) {
+    show(1, value, "\n") catch @panic("the standard output cannot be written");
 }
 
 /// Writes `value` to the standard error stream, whether that works or not.
-pub fn eprint<A: type(Format)>(value: A) { _ := show(2, value); }
+pub fn eprint<A: type(Format)>(value: A) { _ := show(2, value, ""); }
 
-fn show<A: type(Format)>(file: c::int, value: A): void!WriteError {
+/// Writes `value` and the end of a line to the standard error stream, as `eprint` does.
+pub fn eprintln<A: type(Format)>(value: A) { _ := show(2, value, "\n"); }
+
+/// Writes `value` and then `end` to an open file, in one piece when they fit.
+fn show<A: type(Format)>(file: c::int, value: A, end: &str): void!WriteError {
     mut stream := Stream { file, room: [0 ** 512], used: 0 };
     try core::write(&mut stream, value);
+    try stream.write_str(end);
     stream.flush()
 }
 

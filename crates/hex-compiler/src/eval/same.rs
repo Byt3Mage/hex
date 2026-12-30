@@ -8,9 +8,9 @@
 use hex_syntax::span::Span;
 
 use super::{
-    Base, Block, Data, DataId, Pointer, Run,
+    DataId, Pointer, Run, Stop, To,
+    bytes::WORD,
     info::{Form, Info},
-    memory::WORD,
     ops::Float,
     run::Machine,
     values::{Given, Meta},
@@ -35,25 +35,25 @@ impl Db {
         let mut key = vec![ty.to_bits()];
         let mut machine = Machine::new(self);
         let info = machine.info(ty).ok()?;
-        machine.key(Pointer::to(Base::Data(data)), &info, 0, &mut key).ok()?;
-        let key: Box<[u64]> = key.into();
-        if let Some(&known) = self.eval.same.get(&key) {
-            return Some(known);
+        match machine.key(Pointer::to(To::Data(data)), &info, 0, &mut key) {
+            Ok(()) => {
+                let key: Box<[u64]> = key.into();
+                if let Some(&known) = self.eval.same.get(&key) {
+                    return Some(known);
+                }
+                self.eval.same.insert(key, data);
+            }
+            Err(Stop::Failed) => return None,
+            // It refers to bytes without a value, so it is the same as no other.
+            Err(Stop::Why(_)) => {}
         }
-        self.eval.same.insert(key, data);
         self.eval.arguments.insert(data, ty);
         Some(data)
     }
 
     /// The data of a reference to `bytes`, which is of the type `ty`.
     pub(crate) fn slice_data(&mut self, bytes: &[u8], ty: TyId) -> DataId {
-        let mut block = Block::new(bytes.len(), 1);
-        block.write(0, bytes);
-        let behind = self.new_data(Some(Data { block, changes: false }));
-        let mut block = Block::new(2 * WORD, WORD as u64);
-        block.write_pointer(0, Pointer::to(Base::Data(behind)));
-        block.write_number(WORD, WORD, bytes.len() as u64);
-        let data = self.new_data(Some(Data { block, changes: false }));
+        let data = self.eval.memory.new_slice(bytes);
         self.eval.arguments.insert(data, ty);
         data
     }
@@ -74,14 +74,13 @@ impl Db {
     /// written, and anything else by its type.
     pub(crate) fn name_of_data(&self, data: DataId) -> String {
         let ty = self.eval.arguments[&data];
-        let block = &self.data(data).block;
+        let own = self.data(data);
         match self.types.kind(ty) {
             TyKind::Ref { to, .. } if self.types.kind(to) == TyKind::Str => {
-                let len = block.number(WORD, WORD).unwrap_or(0) as usize;
-                let text = match block.pointer(0) {
-                    Ok(Pointer { base: Some(Base::Data(text)), at }) => {
-                        let from = at as usize;
-                        String::from_utf8_lossy(&self.data(text).block.bytes[from..(from + len)]).into_owned()
+                let len = own.number(WORD, WORD).unwrap_or(0) as usize;
+                let text = match own.pointer(0).map(|pointer| (pointer.base.to(), pointer.at as usize)) {
+                    Some((To::Data(text), from)) => {
+                        String::from_utf8_lossy(&self.data(text).bytes()[from..(from + len)]).into_owned()
                     }
                     _ => String::new(),
                 };
@@ -90,7 +89,7 @@ impl Db {
             TyKind::Module => self.canonical_path(self.module_at(data.into())),
             TyKind::Float { bits } => {
                 let bytes = u64::from(bits / 8) as usize;
-                match Float::of(block.number(0, bytes).unwrap_or(0), bytes as u64) {
+                match Float::of(own.number(0, bytes).unwrap_or(0), bytes as u64) {
                     Float::F32(x) => format!("{x:?}"),
                     Float::F64(x) => format!("{x:?}"),
                 }
@@ -126,12 +125,12 @@ impl Machine<'_> {
             }
             Form::Array { elem, len } => self.key_of_all(pointer, elem, *len, depth, key)?,
             // Nothing tells what the bytes are, so each is one of its own.
-            Form::Raw => self.key_of_pointer(pointer, key),
+            Form::Raw => key.extend([pointer.base.bits(), pointer.at]),
             _ => match self.load(pointer, info)? {
                 Given::One(to) => self.key_behind(to, Meta::None, info, depth, key)?,
                 Given::Two(to, meta) => self.key_behind(to, meta, info, depth, key)?,
                 Given::Nothing => {}
-                Given::Memory { pointer, .. } => self.key_of_pointer(pointer, key),
+                Given::Memory { pointer, .. } => key.extend([pointer.base.bits(), pointer.at]),
             },
         }
         Ok(())
@@ -152,13 +151,13 @@ impl Machine<'_> {
             (TyKind::Ref { mutable: false, to, .. }, _) => Some(to),
             _ => None,
         };
-        let is_kept = matches!(to.base, Some(Base::Data(_)) | None);
+        let is_kept = matches!(to.base.to(), To::Data(_) | To::Nothing);
         let behind = behind.filter(|&ty| is_kept && (depth < DEEPEST) && !kinds::holds_cell(self.db, None, ty));
         let Some(ty) = behind else {
             if let Meta::Len(len) = meta {
                 key.push(len);
             }
-            self.key_of_pointer(to, key);
+            key.extend([to.base.bits(), to.at]);
             return Ok(());
         };
         let own = self.info(ty)?;
@@ -170,8 +169,8 @@ impl Machine<'_> {
             (_, Meta::Len(len)) => {
                 key.push(len);
                 if len > 0 {
-                    let (at, from) = self.reach(to, len, 1)?;
-                    let bytes = &self.block(at).bytes[from..(from + (len as usize))];
+                    let at = self.reach(to, len, 1)?;
+                    let bytes = self.db.eval.memory.bytes(at)?;
                     key.extend(bytes.chunks(8).map(|bytes| {
                         let mut word = [0; 8];
                         word[..bytes.len()].copy_from_slice(bytes);
@@ -187,22 +186,5 @@ impl Machine<'_> {
                 self.key(to, &own, depth + 1, key)
             }
         }
-    }
-
-    fn key_of_pointer(&mut self, pointer: Pointer, key: &mut Vec<u64>) {
-        let (kind, number) = match pointer.base {
-            None => (0, 0),
-            Some(Base::Data(id)) => (1, id.0),
-            Some(Base::Static(def)) => (2, def.index() as u32),
-            Some(Base::Fn(code)) => (3, code.0),
-            Some(Base::Foreign(def)) => (4, def.index() as u32),
-            Some(Base::Vtable(table)) => (5, table.0),
-            Some(Base::Local { slot, uses }) => {
-                key.push(uses.into());
-                (6, slot)
-            }
-            Some(Base::Heap(index)) => (7, index),
-        };
-        key.extend([kind, number.into(), pointer.at]);
     }
 }

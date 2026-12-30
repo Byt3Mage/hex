@@ -1,7 +1,7 @@
 //! A computed value as text, for tests and for looking into problems.
 
 use super::{
-    Base, DataId, Pointer, Stop, Undefined,
+    DataId, Pointer, Stop, To, Undefined,
     info::{Form, Info},
     ops::Float,
     run::Machine,
@@ -17,7 +17,7 @@ impl Db {
     /// to.
     pub fn show_data(&mut self, id: DataId, ty: TyId) -> String {
         let mut machine = Machine::new(self);
-        let pointer = Pointer::to(Base::Data(id));
+        let pointer = Pointer::to(To::Data(id));
         let shown = match machine.info(ty) {
             Ok(info) => machine.show(pointer, &info, 0),
             Err(stop) => Err(stop),
@@ -86,9 +86,8 @@ impl Machine<'_> {
                         Form::Slice(elem) => format!("&{}", self.show_all(to, elem, len, depth + 1)?),
                         _ if len == 0 => "\"\"".to_string(),
                         _ => {
-                            let (at, from) = self.reach(to, len, 1)?;
-                            let bytes = &self.block(at).bytes[from..(from + (len as usize))];
-                            format!("{:?}", String::from_utf8_lossy(bytes))
+                            let at = self.reach(to, len, 1)?;
+                            format!("{:?}", String::from_utf8_lossy(self.db.eval.memory.bytes(at)?))
                         }
                     }
                 }
@@ -115,8 +114,8 @@ impl Machine<'_> {
                 let to = self.info(to)?;
                 format!("&{}", self.show(value, &to, depth + 1)?)
             }
-            Form::Fn => match value.base {
-                Some(Base::Fn(code)) => self.db.show_code(self.db.code(code)),
+            Form::Fn => match value.base.to() {
+                To::Fn(code) => self.db.show_code(self.db.code(code)),
                 _ => "<fn>".to_string(),
             },
             _ => "<pointer>".to_string(),

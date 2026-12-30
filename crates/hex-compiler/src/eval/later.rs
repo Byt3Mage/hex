@@ -4,7 +4,7 @@
 use hex_syntax::list::List;
 
 use super::{
-    Base, Pointer, Run, Stop, Why,
+    Pointer, Run, Stop, To, Why,
     run::{Here, Machine},
     values::Given,
 };
@@ -48,7 +48,7 @@ impl Machine<'_> {
                 let ty = self.type_operand(here, args)?;
                 let of = self.db.described(What::Type(ty), from);
                 let id = self.db.value_of(Code::Fn(of)).ok_or(Stop::Failed)?;
-                self.load(Pointer::to(Base::Data(id)), here.info(to))?
+                self.load(Pointer::to(To::Data(id)), here.info(to))?
             }
             Later::Satisfies { bounds } => {
                 let ty = self.type_operand(here, args)?;

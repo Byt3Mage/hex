@@ -5,8 +5,9 @@ use std::rc::Rc;
 use hex_syntax::{index::Idx, list::List, span::Span, stack};
 
 use super::{
-    Base, Block, Limits, Pointer, Run, Stop, Undefined, Why,
+    Limits, Pointer, Run, Stop, To, Undefined, Why,
     info::{self, Info, Ready},
+    memory::Top,
     values::{Given, Meta},
 };
 use crate::{
@@ -23,15 +24,11 @@ use crate::{
 
 pub struct Machine<'a> {
     pub db: &'a mut Db,
-    /// The locals of every call that runs, those of the innermost last.
-    pub slots: Vec<Slot>,
-    /// How many of `slots` are used. The others keep their memory for the next
-    /// call.
-    pub used: usize,
-    pub heap: Vec<HeapBlock>,
+    /// Where the locals of every call that runs are, those of the innermost last.
+    pub locals: Vec<Pointer>,
     pub limits: Limits,
-    /// How much of the limits is taken.
-    pub taken: Limits,
+    /// How many steps were taken.
+    steps: u64,
     /// The code of each call that runs, outermost first, and the statement that
     /// it is at. They stay as they are when one stops.
     pub calls: Vec<(Code, Span)>,
@@ -39,31 +36,13 @@ pub struct Machine<'a> {
     pub note: String,
 }
 
-#[derive(Default)]
-pub struct Slot {
-    pub block: Block,
-    /// How many locals it was for that have ended.
-    pub uses: u32,
-}
-
-pub struct HeapBlock {
-    pub block: Block,
-    pub state: HeapState,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum HeapState {
-    Live,
-    Freed,
-    /// It becomes static data that holds a value of this type.
-    Kept(TyId),
-}
-
 /// The call that runs.
 pub struct Here {
     pub ready: Rc<Ready>,
-    /// The slot of its first local, its result.
+    /// Which of `Machine::locals` is its first one, its result.
     pub base: usize,
+    /// The stack before its locals
+    top: Top,
 }
 
 impl Here {
@@ -77,11 +56,9 @@ impl<'a> Machine<'a> {
         let limits = db.eval.limits;
         Machine {
             db,
-            slots: Vec::new(),
-            used: 0,
-            heap: Vec::new(),
+            locals: Vec::new(),
             limits,
-            taken: Limits { steps: 0, calls: 0, bytes: 0 },
+            steps: 0,
             calls: Vec::new(),
             note: String::new(),
         }
@@ -92,76 +69,42 @@ impl<'a> Machine<'a> {
     }
 
     /// Runs `code`, which takes nothing, and leaves its result in the first
-    /// slot of what is given back.
+    /// local of what is given back.
     pub fn run_whole(&mut self, code: Code) -> Run<Here> {
         let ready = info::ready(self.db, code)?;
-        let base = self.enter(&ready)?;
-        let here = Here { ready, base };
+        let here = self.enter(ready)?;
         self.run(&here)?;
         Ok(here)
-    }
-
-    // ---------------------------------------------------------------------
-    // Memory
-
-    /// Counts `bytes` more that are used, when there are so many left.
-    pub fn take_bytes(&mut self, bytes: usize) -> bool {
-        let fits = bytes <= (self.limits.bytes - self.taken.bytes);
-        if fits {
-            self.taken.bytes += bytes;
-        }
-        fits
-    }
-
-    /// A slot for a value of the type.
-    pub fn new_slot(&mut self, info: &Info) -> Run<usize> {
-        let size = usize::try_from(info.size).unwrap_or(usize::MAX);
-        if !self.take_bytes(size) {
-            return Err(Why::OutOfMemory.into());
-        }
-        if self.used == self.slots.len() {
-            self.slots.push(Slot::default());
-        }
-        self.slots[self.used].block.reset(size, info.align);
-        self.used += 1;
-        Ok(self.used - 1)
-    }
-
-    /// Ends every slot from `base` on.
-    pub fn free_slots(&mut self, base: usize) {
-        for slot in &mut self.slots[base..self.used] {
-            slot.uses += 1;
-            self.taken.bytes -= slot.block.bytes.len();
-        }
-        self.used = base;
-    }
-
-    pub fn slot_pointer(&self, slot: usize) -> Pointer {
-        Pointer::to(Base::Local { slot: slot as u32, uses: self.slots[slot].uses })
     }
 
     // ---------------------------------------------------------------------
     // Bodies
 
     /// Makes the locals of a call of `ready`.
-    fn enter(&mut self, ready: &Ready) -> Run<usize> {
-        let base = self.used;
+    fn enter(&mut self, ready: Rc<Ready>) -> Run<Here> {
+        let base = self.locals.len();
+        let top = self.db.eval.memory.top();
         for local in 0..ready.instance.body().locals.len() {
-            self.new_slot(ready.local(local))?;
+            let own = self.push(ready.local(local))?;
+            self.locals.push(own);
         }
-        Ok(base)
+        Ok(Here { ready, base, top })
     }
 
-    /// Runs the call `here`, whose arguments are in their slots, up to its end.
+    /// Ends the locals of the innermost call.
+    fn leave(&mut self, here: &Here) {
+        self.locals.truncate(here.base);
+        self.db.eval.memory.pop(here.top);
+    }
+
+    /// Runs the call `here`, whose arguments are in their locals, up to its end.
     fn run(&mut self, here: &Here) -> Run<()> {
-        if self.taken.calls >= self.limits.calls {
+        if self.calls.len() >= self.limits.calls {
             return Err(Why::Calls(self.limits.calls).into());
         }
-        self.taken.calls += 1;
         self.calls.push((here.ready.instance.code, Span::default()));
         stack::deep(|| self.blocks(here))?;
         self.calls.pop();
-        self.taken.calls -= 1;
         Ok(())
     }
 
@@ -186,8 +129,8 @@ impl<'a> Machine<'a> {
         if let Some((_, at)) = self.calls.last_mut() {
             *at = span;
         }
-        self.taken.steps += 1;
-        match self.taken.steps > self.limits.steps {
+        self.steps += 1;
+        match self.steps > self.limits.steps {
             true => Err(Why::Steps(self.limits.steps).into()),
             false => Ok(()),
         }
@@ -240,10 +183,8 @@ impl<'a> Machine<'a> {
             }
             Stmt::Bounds(place) => self.bounds(here, place),
             Stmt::End(local) => {
-                let slot = &mut self.slots[here.base + local.index()];
-                slot.uses += 1;
-                let size = slot.block.bytes.len();
-                slot.block.forget(0, size);
+                let own = &mut self.locals[here.base + local.index()];
+                *own = self.db.eval.memory.end(*own);
                 Ok(())
             }
             // The checkers are done.
@@ -319,7 +260,7 @@ impl<'a> Machine<'a> {
                 let (size, align) = self.size_of(info, meta)?;
                 match size {
                     0 => Ok(()),
-                    _ => self.free(pointer, size, align),
+                    _ => self.db.eval.memory.free(pointer, size, align),
                 }
             }
         }
@@ -327,11 +268,10 @@ impl<'a> Machine<'a> {
 
     fn run_glue(&mut self, glue: Glue, given: Given) -> Run<()> {
         let ready = info::ready(self.db, Code::Glue(glue))?;
-        let base = self.enter(&ready)?;
-        let to = self.slot_pointer(base + 1);
-        self.store(to, ready.local(1), given)?;
-        self.run(&Here { ready, base })?;
-        self.free_slots(base);
+        let call = self.enter(ready)?;
+        self.store(self.locals[call.base + 1], call.ready.local(1), given)?;
+        self.run(&call)?;
+        self.leave(&call);
         Ok(())
     }
 
@@ -373,12 +313,12 @@ impl<'a> Machine<'a> {
                 if by_ref {
                     pointer = self.read_pointer(pointer)?;
                 }
-                match pointer.base {
-                    Some(Base::Fn(code)) if pointer.at == 0 => {
+                match pointer.base.to() {
+                    To::Fn(code) if pointer.at == 0 => {
                         let code = self.db.code(code);
                         self.call_code(here, code, None, rest, to)
                     }
-                    Some(Base::Foreign(def)) => Err(Why::Foreign(self.db.name_of(def)).into()),
+                    To::Foreign(def) => Err(Why::Foreign(self.db.name_of(def)).into()),
                     _ => Err(Undefined::WrongFunction.into()),
                 }
             }
@@ -405,36 +345,35 @@ impl<'a> Machine<'a> {
             self.db.use_at(code, (file, span));
         }
         let ready = info::ready(self.db, code)?;
-        let base = self.enter(&ready)?;
-        let params = ready.instance.body().params;
+        let call = self.enter(ready)?;
+        let params = call.ready.instance.body().params;
         let from = usize::from(first.is_some());
         if params != (from + args.len()) {
             return Err(Undefined::WrongFunction.into());
         }
         if let Some(first) = first {
-            self.store(self.slot_pointer(base + 1), ready.local(1), first)?;
+            self.store(self.locals[call.base + 1], call.ready.local(1), first)?;
         }
         for (index, &arg) in args.iter().enumerate() {
             let param = index + from + 1;
             let (given, info) = self.operand(here, arg)?;
-            let own = ready.local(param);
+            let own = call.ready.local(param);
             if own.size != info.size {
                 return Err(Undefined::WrongFunction.into());
             }
-            self.store(self.slot_pointer(base + param), own, given)?;
+            self.store(self.locals[call.base + param], own, given)?;
         }
-        let call = Here { ready, base };
         self.run(&call)?;
         let info = call.ready.local(LocalId::RESULT.index());
         if info.size > 0 {
             if here.info(to).size != info.size {
                 return Err(Undefined::WrongFunction.into());
             }
-            let given = self.load(self.slot_pointer(base), info)?;
+            let given = self.load(self.locals[call.base], info)?;
             let to = self.place(here, to)?;
             self.store_in(to, info, given)?;
         }
-        self.free_slots(base);
+        self.leave(&call);
         Ok(())
     }
 

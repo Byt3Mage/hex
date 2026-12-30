@@ -684,16 +684,16 @@ impl Writer<'_> {
         let Some(id) = self.db.value_of(code) else {
             return Err(self.failed("a constant with an error".to_string()));
         };
-        if !by_ref && info.is_number() {
-            let data = self.db.data(id).clone();
-            if let Ok(bits) = data.block.number(0, info.size as usize) {
-                let ty = self.ty(info.ty)?;
-                return Ok(match info.form {
-                    Form::Float if info.size == 4 => float(f32::from_bits(bits as u32).into(), 4),
-                    Form::Float => float(f64::from_bits(bits), 8),
-                    _ => format!("({ty}){bits}ull"),
-                });
-            }
+        if !by_ref
+            && info.is_number()
+            && let Some(bits) = self.db.data(id).number(0, info.size as usize)
+        {
+            let ty = self.ty(info.ty)?;
+            return Ok(match info.form {
+                Form::Float if info.size == 4 => float(f32::from_bits(bits as u32).into(), 4),
+                Form::Float => float(f64::from_bits(bits), 8),
+                _ => format!("({ty}){bits}ull"),
+            });
         }
         let name = self.data(id)?;
         Ok(match by_ref {

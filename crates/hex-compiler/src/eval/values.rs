@@ -3,10 +3,11 @@
 use hex_syntax::index::Idx;
 
 use super::{
-    Base, Block, DataId, Pointer, Run, Stop, Undefined, Vtable, Why,
+    Pointer, Run, Stop, To, Undefined, Vtable, Why,
+    bytes::WORD,
     info::{Bits, Form, Info, Route, Tags},
-    memory::{Unreadable, WORD},
-    run::{HeapState, Here, Machine},
+    memory::{At, AtMut},
+    run::{Here, Machine},
 };
 use crate::{
     mir::{
@@ -52,14 +53,6 @@ pub enum Given {
     },
 }
 
-/// The block that a pointer is used for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum At {
-    Slot(usize),
-    Heap(usize),
-    Data(DataId),
-}
-
 /// The value of a constant that needs nothing else.
 pub fn written(kind: ConstKind, info: &Info) -> Option<Given> {
     let number = |number: u64| Some(Given::One(Pointer::number(cut(number, info.size))));
@@ -95,95 +88,52 @@ impl Machine<'_> {
     // ---------------------------------------------------------------------
     // Memory
 
-    /// The block that `pointer` is into, and the offset there, for a use of
-    /// `size` bytes, which are not 0.
-    pub fn reach(&mut self, pointer: Pointer, size: u64, align: u64) -> Run<(At, usize)> {
-        let at = match pointer.base.ok_or(Undefined::Dangling)? {
-            Base::Local { slot, uses } => {
-                let slot = slot as usize;
-                if (slot >= self.used) || (self.slots[slot].uses != uses) {
-                    return Err(Undefined::EndedLocal.into());
-                }
-                At::Slot(slot)
-            }
-            Base::Heap(index) => {
-                let index = index as usize;
-                if self.heap[index].state == HeapState::Freed {
-                    return Err(Undefined::Freed.into());
-                }
-                At::Heap(index)
-            }
-            Base::Data(id) => At::Data(id),
-            Base::Static(def) => At::Data(self.static_data(def)?),
-            Base::Fn(_) | Base::Foreign(_) | Base::Vtable(_) => return Err(Undefined::NoData.into()),
-        };
-        let block = self.block(at);
-        let len = block.bytes.len() as u64;
-        if (pointer.at > len) || (size > (len - pointer.at)) {
-            return Err(Undefined::OutOfBlock {
-                start: pointer.at,
-                end: pointer.at.wrapping_add(size),
-                size: len,
-            }
-            .into());
-        }
-        if (block.align < align) || !pointer.at.is_multiple_of(align) {
-            return Err(Undefined::Misaligned(align).into());
-        }
-        if let At::Data(id) = at
-            && self.db.data(id).changes
-        {
-            let name = match pointer.base {
-                Some(Base::Static(def)) => self.db.path(def),
-                _ => "static data".to_string(),
-            };
-            return Err(Why::ChangingStatic(name).into());
-        }
-        Ok((at, pointer.at as usize))
+    /// A block for a value of the type.
+    pub fn push(&mut self, info: &Info) -> Run<Pointer> {
+        self.db.eval.memory.push(info.size, info.align)
     }
 
-    pub fn block(&self, at: At) -> &Block {
-        match at {
-            At::Slot(slot) => &self.slots[slot].block,
-            At::Heap(index) => &self.heap[index].block,
-            At::Data(id) => &self.db.data(id).block,
+    /// `pointer`, but one to a static is to the data that the static is.
+    pub fn with_data(&mut self, pointer: Pointer) -> Run<Pointer> {
+        let To::Static(def) = pointer.base.to() else { return Ok(pointer) };
+        let id = self.static_data(def)?;
+        if self.db.data(id).changes() {
+            return Err(Why::ChangingStatic(self.db.path(def)).into());
         }
+        Ok(Pointer { base: To::Data(id).into(), ..pointer })
     }
 
-    /// The block to write to.
-    fn block_mut(&mut self, at: At) -> Run<&mut Block> {
-        match at {
-            At::Slot(slot) => Ok(&mut self.slots[slot].block),
-            At::Heap(index) if self.heap[index].state == HeapState::Live => Ok(&mut self.heap[index].block),
-            At::Heap(_) | At::Data(_) => Err(Undefined::WritesStatic.into()),
-        }
+    /// Where `pointer` is to, for a read of `size` bytes, which are not 0.
+    pub fn reach(&mut self, pointer: Pointer, size: u64, align: u64) -> Run<At> {
+        let pointer = self.with_data(pointer)?;
+        self.db.eval.memory.reach(pointer, size, align)
     }
 
-    /// The block to write to for `pointer`, and the offset there.
-    pub fn reach_mut(&mut self, pointer: Pointer, size: u64, align: u64) -> Run<(&mut Block, usize)> {
-        let (at, offset) = self.reach(pointer, size, align)?;
-        Ok((self.block_mut(at)?, offset))
+    /// Where `pointer` is to, for a write of `size` bytes, which are not 0.
+    pub fn reach_mut(&mut self, pointer: Pointer, size: u64, align: u64) -> Run<AtMut> {
+        let pointer = self.with_data(pointer)?;
+        self.db.eval.memory.reach_mut(pointer, size, align)
     }
 
     pub fn read_number(&mut self, pointer: Pointer, size: u64, align: u64) -> Run<u64> {
-        let (at, offset) = self.reach(pointer, size, align)?;
-        unreadable(self.block(at).number(offset, size as usize))
+        let at = self.reach(pointer, size, align)?;
+        self.db.eval.memory.number(at)
     }
 
     pub fn read_pointer(&mut self, pointer: Pointer) -> Run<Pointer> {
-        let (at, offset) = self.reach(pointer, WORD as u64, WORD as u64)?;
-        unreadable(self.block(at).pointer(offset))
+        let at = self.reach(pointer, WORD as u64, WORD as u64)?;
+        self.db.eval.memory.pointer(at)
     }
 
     /// The pointer of the type that is at `pointer`, with its meta.
     pub fn read_wide(&mut self, pointer: Pointer, info: &Info) -> Run<(Pointer, Meta)> {
-        let (at, offset) = self.reach(pointer, info.size, info.align)?;
-        let block = self.block(at);
-        let to = unreadable(block.pointer(offset))?;
+        let at = self.reach(pointer, info.size, info.align)?;
+        let memory = &self.db.eval.memory;
+        let to = memory.pointer(at)?;
         let meta = match info.form {
-            Form::Wide(_) => Meta::Len(unreadable(block.number(offset + WORD, WORD))?),
-            Form::Object { .. } => match unreadable(block.pointer(offset + WORD))?.base {
-                Some(Base::Vtable(id)) => Meta::Object(self.db.vtable(id).ty),
+            Form::Wide(_) => Meta::Len(memory.number(at.part(WORD, WORD))?),
+            Form::Object { .. } => match memory.pointer(at.part(WORD, WORD))?.base.to() {
+                To::Vtable(id) => Meta::Object(self.db.vtable(id).ty),
                 _ => return Err(self.invalid("a pointer without a vtable", info)),
             },
             _ => Meta::None,
@@ -204,17 +154,9 @@ impl Machine<'_> {
         if size == 0 {
             return Ok(());
         }
-        let (source, from) = self.reach(from, size, align)?;
-        let (target, at) = self.reach(to, size, align)?;
-        let size = size as usize;
-        if source == target {
-            self.block_mut(target)?.copy_within(at, from, size);
-            return Ok(());
-        }
-        // The block is taken out, so that the other can be read beside it.
-        let mut block = std::mem::take(self.block_mut(target)?);
-        block.copy(at, self.block(source), from, size);
-        *self.block_mut(target)? = block;
+        let from = self.reach(from, size, align)?;
+        let to = self.reach_mut(to, size, align)?;
+        self.db.eval.memory.copy(to, from);
         Ok(())
     }
 
@@ -222,7 +164,7 @@ impl Machine<'_> {
     // Places
 
     pub fn local_pointer(&self, here: &Here, local: LocalId) -> Pointer {
-        self.slot_pointer(here.base + local.index())
+        self.locals[here.base + local.index()]
     }
 
     /// The `usize` in the local.
@@ -234,7 +176,7 @@ impl Machine<'_> {
         let whole = |pointer| Found { pointer, meta: Meta::None, bits: None };
         Ok(match here.ready.routes[place.index()] {
             Route::Local { local, at } => whole(self.local_pointer(here, local).plus(at)),
-            Route::Static(def) => whole(Pointer::to(Base::Static(def))),
+            Route::Static(def) => whole(Pointer::to(To::Static(def))),
             Route::Part { parent, at } => whole(self.place(here, parent)?.pointer.plus(at)),
             Route::Bits { parent, bits } => {
                 let above = self.place(here, parent)?;
@@ -354,8 +296,8 @@ impl Machine<'_> {
     }
 
     pub fn check_function(&self, found: Pointer, info: &Info) -> Run<()> {
-        match found.base {
-            Some(Base::Fn(_) | Base::Foreign(_)) if found.at == 0 => Ok(()),
+        match found.base.to() {
+            To::Fn(_) | To::Foreign(_) if found.at == 0 => Ok(()),
             _ => Err(self.invalid("what is no pointer to a function", info)),
         }
     }
@@ -397,8 +339,9 @@ impl Machine<'_> {
         }
         // Most operands are a number in a local.
         if let (Route::Local { local, at }, true, false) = (here.ready.routes[place.index()], info.is_number(), moved) {
-            let block = &self.slots[here.base + local.index()].block;
-            let number = unreadable(block.number(at as usize, info.size as usize))?;
+            let own = self.local_pointer(here, local).plus(at);
+            let at = self.db.eval.memory.reach(own, info.size, 1)?;
+            let number = self.db.eval.memory.number(at)?;
             self.check_number(number, info)?;
             return Ok((Given::One(Pointer::number(number)), info));
         }
@@ -415,8 +358,8 @@ impl Machine<'_> {
 
     /// Takes the value away that is moved out of `pointer`.
     fn forget(&mut self, pointer: Pointer, size: u64) -> Run<()> {
-        let (block, at) = self.reach_mut(pointer, size, 1)?;
-        block.forget(at, size as usize);
+        let at = self.reach_mut(pointer, size, 1)?;
+        self.db.eval.memory.forget(at);
         Ok(())
     }
 
@@ -428,10 +371,10 @@ impl Machine<'_> {
         match given {
             Given::Nothing => Err(Stop::Failed),
             Given::One(pointer) => {
-                let (block, at) = self.reach_mut(to, info.size, info.align)?;
-                match pointer.base {
-                    Some(_) => block.write_pointer(at, pointer),
-                    None => block.write_number(at, info.size as usize, pointer.at),
+                let at = self.reach_mut(to, info.size, info.align)?;
+                match pointer.base.is_none() {
+                    true => self.db.eval.memory.set_number(at, pointer.at),
+                    false => self.db.eval.memory.set_pointer(at, pointer),
                 }
                 Ok(())
             }
@@ -450,7 +393,7 @@ impl Machine<'_> {
     }
 
     fn store_wide(&mut self, to: Pointer, info: &Info, pointer: Pointer, meta: Meta) -> Run<()> {
-        let vtables: Vec<Base> = match (meta, &info.form) {
+        let vtables: Vec<Pointer> = match (meta, &info.form) {
             (Meta::Object(ty), &Form::Object { traits, .. }) => {
                 let traits = self.db.types.list(traits);
                 let mut of: Vec<Option<TraitRefId>> = traits.iter().copied().map(Some).collect();
@@ -459,18 +402,19 @@ impl Machine<'_> {
                     of.push(None);
                 }
                 of.into_iter()
-                    .map(|of| self.db.vtable_base(Vtable { ty, of }))
+                    .map(|of| self.db.pointer_to_vtable(Vtable { ty, of }))
                     .collect()
             }
             _ => Vec::new(),
         };
-        let (block, at) = self.reach_mut(to, info.size, info.align)?;
-        block.write_pointer(at, pointer);
+        let at = self.reach_mut(to, info.size, info.align)?;
+        let memory = &mut self.db.eval.memory;
+        memory.set_pointer(at, pointer);
         if let Meta::Len(len) = meta {
-            block.write_number(at + WORD, WORD, len);
+            memory.set_number(at.part(WORD, WORD), len);
         }
         for (index, vtable) in vtables.into_iter().enumerate() {
-            block.write_pointer(at + (WORD * (index + 1)), Pointer::to(vtable));
+            memory.set_pointer(at.part(WORD * (index + 1), WORD), vtable);
         }
         Ok(())
     }
@@ -482,8 +426,8 @@ impl Machine<'_> {
         let whole = self.read_number(to.pointer, size, size)?;
         let mask = (u64::MAX >> (64 - bits.width.clamp(1, 64))) << bits.from;
         let whole = (whole & !mask) | ((number << bits.from) & mask);
-        let (block, at) = self.reach_mut(to.pointer, size, size)?;
-        block.write_number(at, size as usize, whole);
+        let at = self.reach_mut(to.pointer, size, size)?;
+        self.db.eval.memory.set_number(at, whole);
         Ok(())
     }
 
@@ -491,7 +435,7 @@ impl Machine<'_> {
     pub fn as_number(&mut self, given: Given, info: &Info) -> Run<u64> {
         match given {
             Given::Nothing => Ok(0),
-            Given::One(Pointer { base: None, at }) => Ok(at),
+            Given::One(Pointer { base, at }) if base.is_none() => Ok(at),
             Given::Memory { pointer, .. } => self.read_number(pointer, info.size, info.align),
             _ => Err(Undefined::PointerBytes.into()),
         }
@@ -526,13 +470,13 @@ impl Machine<'_> {
             ConstKind::Void | ConstKind::Int(_) | ConstKind::Float(_) => return Err(Stop::Failed),
             ConstKind::Str(text) => {
                 let id = self.db.text_data(text, false);
-                let len = self.db.data(id).block.bytes.len() as u64;
+                let len = self.db.data(id).bytes().len() as u64;
                 // An empty one has no bytes to point at, and is not 0.
-                Given::Two(Pointer::to(Base::Data(id)), Meta::Len(len))
+                Given::Two(Pointer::to(To::Data(id)), Meta::Len(len))
             }
             ConstKind::CStr(text) => {
                 let id = self.db.text_data(text, true);
-                Given::One(Pointer::to(Base::Data(id)))
+                Given::One(Pointer::to(To::Data(id)))
             }
             ConstKind::Item { of, by_ref } => {
                 let Target::Code(code) = instance::resolve(self.db, of) else { return Err(Stop::Failed) };
@@ -546,13 +490,13 @@ impl Machine<'_> {
             ConstKind::Type(ty) => Given::One(Pointer::number(ty.to_bits())),
             ConstKind::Fn(_) if info.size == 0 => Given::Nothing,
             ConstKind::Fn(of) => Given::One(match instance::resolve(self.db, of) {
-                Target::Code(code) => Pointer::to(self.db.code_base(code)),
-                Target::Foreign(def) => Pointer::to(Base::Foreign(def)),
+                Target::Code(code) => self.db.pointer_to_code(code),
+                Target::Foreign(def) => Pointer::to(To::Foreign(def)),
                 _ => return Err(Why::NotYet(self.db.path(of.def)).into()),
             }),
             ConstKind::Closure(ty) => {
                 let code = Code::Glue(instance::Glue::Function(ty));
-                Given::One(Pointer::to(self.db.code_base(code)))
+                Given::One(self.db.pointer_to_code(code))
             }
             ConstKind::Value(value) => return Err(Why::NotYet(self.db.show_value(value)).into()),
             ConstKind::TypeInfo { .. } | ConstKind::Offset { .. } | ConstKind::Satisfies { .. } => {
@@ -565,7 +509,7 @@ impl Machine<'_> {
     /// The value that `code` gives, or a reference to it.
     fn computed(&mut self, code: Code, by_ref: bool, info: &Info) -> Run<Given> {
         let id = self.db.value_of(code).ok_or(Stop::Failed)?;
-        let pointer = Pointer::to(Base::Data(id));
+        let pointer = Pointer::to(To::Data(id));
         match by_ref {
             true => Ok(Given::One(pointer)),
             false => self.load(pointer, info),
@@ -594,12 +538,11 @@ impl Machine<'_> {
             }
             // The tag of an `Option` may be a value that its payload never has.
             Tag::Unused { offset, bytes, none } => {
-                let (at, offset) = self.reach(pointer.plus(offset), bytes, 1)?;
-                let block = self.block(at);
+                let at = self.reach(pointer.plus(offset), bytes, 1)?;
                 let is_none = match bytes as usize {
                     // A pointer into a block is never `.none`.
-                    WORD => unreadable(block.pointer(offset))? == Pointer::number(none),
-                    bytes => unreadable(block.number(offset, bytes))? == none,
+                    WORD => self.db.eval.memory.pointer(at)? == Pointer::number(none),
+                    _ => self.db.eval.memory.number(at)? == none,
                 };
                 let variant = if is_none { tags.none } else { tags.some };
                 Ok((tags.values[variant as usize], Some(variant)))
@@ -614,22 +557,23 @@ impl Machine<'_> {
         }
         if let Form::Raw = info.form {
             // Every other byte is set to zero (spec 10.17.8).
-            let (block, at) = self.reach_mut(to, info.size, info.align)?;
-            block.write(at, &vec![0; info.size as usize]);
+            let at = self.reach_mut(to, info.size, info.align)?;
+            self.db.eval.memory.set_zero(at);
             return self.store(to, own, payload);
         }
-        let (block, at) = self.reach_mut(to, info.size, info.align)?;
-        block.forget(at, info.size as usize);
+        let at = self.reach_mut(to, info.size, info.align)?;
+        self.db.eval.memory.forget(at);
         match info.layout.as_ref().and_then(|layout| layout.tag.as_ref()) {
             Some(&Tag::Stored { bytes, ref values }) => {
-                block.write_number(at, bytes as usize, values[index as usize]);
+                let tag = at.part(0, bytes as usize);
+                self.db.eval.memory.set_number(tag, values[index as usize]);
                 self.store(to.plus(info.offset(index)), own, payload)
             }
             Some(&Tag::Unused { offset, bytes, none }) => {
                 match matches!(info.form, Form::Union(Tags { none, .. }) if none == index) {
                     true => {
-                        let (block, at) = self.reach_mut(to.plus(offset), bytes, 1)?;
-                        block.write_number(at, bytes as usize, none);
+                        let tag = at.part(offset as usize, bytes as usize);
+                        self.db.eval.memory.set_number(tag, none);
                         Ok(())
                     }
                     false => self.store(to, own, payload),
@@ -665,11 +609,11 @@ impl Machine<'_> {
         if to.bits.is_none() && !self.may_overlap(here, to.pointer, operands)? {
             return write(self, to.pointer);
         }
-        let slot = self.new_slot(info)?;
-        let beside = self.slot_pointer(slot);
+        let top = self.db.eval.memory.top();
+        let beside = self.push(info)?;
         write(self, beside)?;
         self.store_in(to, info, Given::Memory { pointer: beside, moved: false })?;
-        self.free_slots(slot);
+        self.db.eval.memory.pop(top);
         Ok(())
     }
 
@@ -748,8 +692,9 @@ impl Machine<'_> {
         if let (Route::Local { local, at }, Given::One(value)) = (here.ready.routes[to.index()], given)
             && value.base.is_none()
         {
-            let block = &mut self.slots[here.base + local.index()].block;
-            block.write_number(at as usize, info.size as usize, value.at);
+            let own = self.local_pointer(here, local).plus(at);
+            let at = self.db.eval.memory.reach_mut(own, info.size, 1)?;
+            self.db.eval.memory.set_number(at, value.at);
             return Ok(());
         }
         let to = self.place(here, to)?;
@@ -767,8 +712,8 @@ impl Machine<'_> {
             return self.store(to, info, Given::One(Pointer::number(whole)));
         }
         if info.size > 0 {
-            let (block, at) = self.reach_mut(to, info.size, info.align)?;
-            block.forget(at, info.size as usize);
+            let at = self.reach_mut(to, info.size, info.align)?;
+            self.db.eval.memory.forget(at);
         }
         for (index, &part) in parts.iter().enumerate() {
             let (given, own) = self.operand(here, part)?;
@@ -820,22 +765,13 @@ impl Machine<'_> {
                 false => Err(Undefined::Misaligned(align).into()),
             };
         }
-        match pointer.base {
+        match pointer.base.to() {
             // What is in a static is not looked at.
-            Some(Base::Static(_)) => Ok(()),
+            To::Static(_) => Ok(()),
             _ => match self.reach(pointer, size, align) {
                 Err(Stop::Why(Why::ChangingStatic(_))) => Ok(()),
                 found => found.map(|_| ()),
             },
         }
     }
-}
-
-pub fn unreadable<T>(found: Result<T, Unreadable>) -> Run<T> {
-    found.map_err(|what| {
-        Stop::from(match what {
-            Unreadable::Unknown => Undefined::NoValue,
-            Unreadable::Pointer => Undefined::PointerBytes,
-        })
-    })
 }

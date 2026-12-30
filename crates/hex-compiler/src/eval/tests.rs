@@ -825,6 +825,11 @@ fn arguments_that_are_the_same() {
             "struct P {{ x: f64, s: &'static str }} union U {{ a: i32, b: i32, c }}
              fn text(): &'static str {{ \"none\" }} const TWO: &'static [i32] = &[1, 2];
              fn f<T>(comptime x: T) {{}}
+             fn unset(): &'static [u8] {{
+                 layout := core::mem::layout([u8; 4]) catch @panic(\"no layout\");
+                 room := core::Global {{}}.alloc(layout) catch @panic(\"no memory\");
+                 unsafe {{ core::ptr::make_static(room); &(*(room as *mut [u8; 4]))[..] }}
+             }}
              pub fn main() {{ {calls} }}"
         ));
         let app = p.app;
@@ -840,6 +845,8 @@ fn arguments_that_are_the_same() {
         ("f(TWO); f(comptime &TWO[..]); f(comptime &TWO[1..]);", 2),
         ("f(@typeinfo(P)); f(@typeinfo(P)); f(@typeinfo(U));", 2),
         ("f(1.5f32); f(1.5f64);", 2),
+        // Bytes without a value are the same as no others.
+        ("f(unset()); f(unset());", 2),
     ] {
         assert_eq!(count(calls), expected, "{calls}");
     }
