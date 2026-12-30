@@ -285,12 +285,15 @@ impl Isa for Arm {
 
     fn leaves(&self, inst: &Inst) -> bool {
         let name = inst.mnemonic.as_str();
-        let compares =
-            matches!(name, "cmp" | "cmn" | "tst" | "teq") || name.starts_with("push") || name.starts_with("st");
-        matches!(
-            name,
-            "b" | "b.n" | "b.w" | "bx" | "bxj" | "eret" | "rfeia" | "rfedb" | "udf" | "udf.n" | "udf.w"
-        ) || (!compares && inst.sets(PC))
+        let name = name.strip_suffix(".n").or(name.strip_suffix(".w")).unwrap_or(name);
+        // One with a condition, as `popeq` has, may go on to what comes after it.
+        match name {
+            "b" | "bx" | "bxj" | "eret" | "rfeia" | "rfedb" | "udf" => true,
+            "pop" | "ldr" | "mov" | "movs" | "add" | "sub" | "subs" | "ldm" | "ldmia" | "ldmfd" | "ldmdb" | "ldmea" => {
+                inst.sets(PC)
+            }
+            _ => false,
+        }
     }
 
     fn takes_name(&self, _: &Inst) -> bool {

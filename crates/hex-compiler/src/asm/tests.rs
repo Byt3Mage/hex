@@ -383,3 +383,64 @@ fn registers_have_parts() {
         }
     }
 }
+
+// rule: 14.8.8
+#[test]
+fn how_a_naked_function_ends() {
+    let leaves = |arch: Arch, inst: &str| {
+        let text = format!(
+            "#[naked] pub extern \"C\" fn f() {{ unsafe {{ asm {} {{ top: {inst}; }} }} }}",
+            arch.name()
+        );
+        let mut p = file(&text);
+        p.db.diagnostics(p.app).is_empty()
+    };
+    let cases: [(Arch, &[&str], &[&str]); 4] = [
+        (
+            Arch::X86_64,
+            &["ret", "jmp top", "jmp rax", "iretq", "ud2"],
+            &["nop", "je top", "call rax", "syscall", "hlt"],
+        ),
+        (
+            Arch::Aarch64,
+            &["ret", "b top", "br x3", "eret"],
+            &["nop", "b.eq top", "bl 4", "cbz x0, top", "svc 0"],
+        ),
+        (
+            Arch::Arm,
+            &[
+                "bx lr",
+                "b.n top",
+                "pop {r4, pc}",
+                "mov pc, lr",
+                "ldr pc, [r0]",
+                "subs pc, lr, 4",
+                "ldmia sp!, {r4, pc}",
+            ],
+            &[
+                "nop",
+                "bxeq lr",
+                "beq top",
+                "popeq {r4, pc}",
+                "moveq pc, lr",
+                "ldrne pc, [r0]",
+                "push {r4, lr}",
+                "cmp pc, r0",
+                "pop {r4}",
+            ],
+        ),
+        (
+            Arch::Riscv64,
+            &["ret", "j top", "jal zero, top", "mret"],
+            &["nop", "jal ra, top", "bnez a0, top", "ecall"],
+        ),
+    ];
+    for (arch, ends, goes_on) in cases {
+        for inst in ends {
+            assert!(leaves(arch, inst), "{inst}");
+        }
+        for inst in goes_on {
+            assert!(!leaves(arch, inst), "{inst}");
+        }
+    }
+}
