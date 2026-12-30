@@ -1,7 +1,7 @@
 // Linux, by its system calls alone (spec 14.4.2). The numbers of the calls are part of what the
 // kernel promises never to change.
 
-use core::{atomic::Atomic, ptr, target::{ARCH, Features}};
+use core::{atomic::Atomic, cell::UnsafeCell, ptr, target::{ARCH, Features}};
 
 /// The number of a call: `x86_64` has its own, and later processors share theirs.
 fn number(comptime of_x86: usize, comptime of_others: usize): usize {
@@ -138,6 +138,44 @@ pub unsafe fn free_pages(block: *mut u8, size: usize) {
 
 // ---------------------------------------------------------------------------
 // Threads and the process
+
+#[thread_local]
+static SLOT: UnsafeCell(?*mut u8) = UnsafeCell::new(.none);
+
+#[inline(always)]
+pub fn slot(): ?*mut u8 {
+    // SAFETY: only this thread has it, and nothing keeps a reference to it.
+    SLOT.with(|slot| unsafe { *slot.get() })
+}
+
+pub fn set_slot(x: *mut u8): bool {
+    // SAFETY: as in `slot`.
+    SLOT.with(|slot| unsafe { *slot.get() = x; });
+    true
+}
+
+/// The number of the process, and then that of the thread
+pub fn thread(): u64 {
+    // SAFETY: both only tell a number.
+    unsafe {
+        process := call(number(39, 172), [0 ** 6]) as u64;
+        thread := call(number(186, 178), [0 ** 6]) as u64;
+        (process << 32) | thread
+    }
+}
+
+const NO_SUCH: isize = -3;
+
+pub fn is_running(thread: u64): bool {
+    process := thread >> 32;
+    // A process that was made from another has its memory, and none of its threads. The one that
+    // made it goes on in both, and has another number in the new one.
+    // SAFETY: this only tells a number, and no signal is sent.
+    unsafe {
+        if process != (call(number(39, 172), [0 ** 6]) as u64) { return true; }
+        call(number(234, 131), [process as usize, (thread as u32) as usize, 0, 0, 0, 0]) != NO_SUCH
+    }
+}
 
 pub fn rest() {
     // SAFETY: it only lets others run.

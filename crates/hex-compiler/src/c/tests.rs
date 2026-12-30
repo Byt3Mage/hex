@@ -932,6 +932,12 @@ fn a_program_needs_only_the_system() {
     }
 }
 
+// rule: 14.4.3
+#[test]
+fn threads_share_the_heap() {
+    is_right(include_str!("cases/threads.hxl"));
+}
+
 /// Such a program is made, where there is a compiler for it. It cannot run here.
 #[test]
 fn programs_for_windows() {

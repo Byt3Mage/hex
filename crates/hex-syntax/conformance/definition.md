@@ -2774,7 +2774,7 @@ What `--set` gives comes before that. What the manifest of a dependency sets is 
 
 [14.4.2] **System-call stubs.** Raw system calls are made with assembly (section 14.8): each stub in `std` is an ordinary function holding one block that binds the call’s number and arguments to the registers the platform uses.
 
-[14.4.3] **The default allocator.** `std` declares a global allocator (10.20.4). It gets 4 MiB at a time from the system, with `mmap` on Linux and `VirtualAlloc` on Windows, and divides them into pages whose blocks all have one size. A block of more than 64 KiB has whole units of 64 KiB, and one of more than 2 MiB is from the system by itself. What is empty goes back to the system, but for one page of each size and one part of 4 MiB. Threads take turns.
+[14.4.3] **The default allocator.** `std` declares a global allocator (10.20.4). It gets 4 MiB at a time from the system, with `mmap` on Linux and `VirtualAlloc` on Windows, and divides them into pages whose blocks all have one size. Each page belongs to one thread. So a thread takes blocks and gives them back, its own or another’s, mostly without waiting for another. The pages of a thread that has ended go to the next one that begins to use the heap. A block of more than 64 KiB has whole units of 64 KiB, and one of more than 2 MiB is from the system by itself. For both, threads take turns. Some of what is given back is kept for later blocks: a page of each size for each thread, 64 MiB of empty parts, and 8 of the largest blocks, with at most 64 MiB together. The rest goes back to the system.
 
 ### 14.5 Hooks and entry points
 

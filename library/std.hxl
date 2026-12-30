@@ -58,7 +58,7 @@ fn trapped(info: &TrapInfo): never {
 // The heap
 
 #[global_allocator]
-static HEAP: heap::Heap = heap::Heap::new();
+static HEAP: heap::Heap = heap::Heap {};
 
 // ---------------------------------------------------------------------------
 // The standard streams

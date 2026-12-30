@@ -64,6 +64,44 @@ pub unsafe fn free_pages(block: *mut u8, size: usize) {
 /// The alignment that every page has
 pub const PAGE: usize = 4096;
 
+/// The pointer that this thread has kept with `set_slot`
+#[inline(always)]
+pub fn slot(): ?*mut u8 {
+    comptime match OS {
+        .linux! => linux::slot(),
+        .windows! => windows::slot(),
+        _ => comptime { missing() },
+    }
+}
+
+/// Keeps a pointer for this thread alone. `false` when there is no memory for it.
+pub fn set_slot(x: *mut u8): bool {
+    comptime match OS {
+        .linux! => linux::set_slot(x),
+        .windows! => windows::set_slot(x),
+        _ => comptime { missing() },
+    }
+}
+
+/// A number for this thread, which no other has while it runs, not even in another process
+pub fn thread(): u64 {
+    comptime match OS {
+        .linux! => linux::thread(),
+        .windows! => windows::thread(),
+        _ => comptime { missing() },
+    }
+}
+
+/// Whether the thread runs that `thread` gave this number. It is also `true` when that has ended
+/// and another has its number, and for a thread of a process that this one was made from.
+pub fn is_running(thread: u64): bool {
+    comptime match OS {
+        .linux! => linux::is_running(thread),
+        .windows! => windows::is_running(thread),
+        _ => comptime { missing() },
+    }
+}
+
 /// Lets another thread run, for one that waits for it.
 pub fn rest() {
     comptime match OS {
