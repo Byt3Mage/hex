@@ -369,6 +369,7 @@ impl Collector<'_> {
             let wrong = attrs::check(self.db, ast, attr, kind, self.package == Db::CORE);
             let wrong = wrong.or_else(|| match self.db.text(attr.name.name) {
                 "at_caller" => self.not_at_caller(ast, item),
+                "config" => self.not_set_by_builds(place, item),
                 "target_feature" => self.not_for_features(ast, place, item, attr),
                 _ => None,
             });
@@ -391,6 +392,13 @@ impl Collector<'_> {
             _ => return None,
         };
         Some(ResolveErrorKind::AtCallerOutside { what })
+    }
+
+    /// Why no build can name the constant `item` (spec 14.1.9).
+    fn not_set_by_builds(&self, place: Place, item: &Item) -> Option<ResolveErrorKind> {
+        let ItemKind::Const(decl) = &item.kind else { return None };
+        let is_plain = (self.db.def(place.parent).kind == DefKind::Module) && decl.params.is_empty();
+        (!is_plain).then_some(ResolveErrorKind::ConfigHere)
     }
 
     /// Why the function `item` cannot be for processors with what `attr` names (spec 14.1.4, 14.1.8).

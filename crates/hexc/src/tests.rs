@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use hex_compiler::target::Target;
+use hex_compiler::{config::Settings, target::Target};
 
 use crate::{
     Failure,
@@ -46,13 +46,13 @@ fn parsed(line: &str) -> Result<Command, String> {
 
 /// The program with this root file, built for any processor
 fn build_for_any(root: &Path, release: bool) -> Result<PathBuf, Failure> {
-    build::program(root, load::program(root, Target::HOST)?, release)
+    build::program(root, load::program(root, Target::HOST, &Settings::new())?, release)
 }
 
 #[test]
 fn command_lines() {
     let path = |path: &str| Some(PathBuf::from(path));
-    let package = |path| Package { path, cpu: None };
+    let package = |path| Package { path, ..Package::default() };
     let run = |path, release, args: &[&str]| {
         let args = args.iter().map(|arg| arg.to_string()).collect();
         Ok(Command::Run { package: package(path), release, args })
@@ -69,10 +69,22 @@ fn command_lines() {
         Ok(Command::Build { package: package(path("a.toml")), release: true })
     );
     assert_eq!(parsed("check"), Ok(Command::Check(package(None))));
-    let native = Package { path: path("a"), cpu: Some("native".to_string()) };
+    let native = Package {
+        path: path("a"),
+        cpu: Some("native".to_string()),
+        settings: Settings::new(),
+    };
     assert_eq!(
         parsed("build --cpu native a --release"),
         Ok(Command::Build { package: native, release: true })
+    );
+    let settings = [("a::N", "2"), ("a::T", "b=c")].map(|(name, text)| (name.to_string(), text.to_string()));
+    assert_eq!(
+        parsed("check --set a::N=1 --set a::T=b=c --set a::N=2"),
+        Ok(Command::Check(Package {
+            settings: settings.into(),
+            ..Package::default()
+        }))
     );
     let expand = |path, only: Option<&str>| {
         let only = only.map(str::to_string);
@@ -87,6 +99,18 @@ fn command_lines() {
         ("run --fast", "there is no `--fast`"),
         ("check --release", "`check` has no `--release`"),
         ("check --only a", "`check` has no `--only`"),
+        (
+            "run --set",
+            "`--set` needs a constant and its value, as `game::NUM_THREADS=8`",
+        ),
+        (
+            "run --set a",
+            "`a` is no constant and its value, as `game::NUM_THREADS=8` is",
+        ),
+        (
+            "run --set =1",
+            "`=1` is no constant and its value, as `game::NUM_THREADS=8` is",
+        ),
         ("new a --cpu native", "`new` has no `--cpu`"),
         ("run a --cpu", "`--cpu` needs the name of a processor, as `native`"),
         ("run --release a --release", "`--release` is there twice"),
@@ -121,6 +145,10 @@ fn manifests() {
             "a dependency is a text: the path of a root file, or the name of a library",
         ),
         ("name = \"a\"", "there is no key `name`"),
+        (
+            "set.a.N = [1]",
+            "the value of `a::N` is a number, a text, `true`, or `false`",
+        ),
         ("link.z = \"a\"", "`link.z` gives a name for each operating system"),
     ] {
         dir.write("game.toml", text);
@@ -147,7 +175,7 @@ fn a_library_is_a_package_like_any_other() {
     dir.write("game.toml", "dependencies = [\"std\", \"loud.hxl\"]");
     dir.write("loud.hxl", "use std::print;\npub fn shout() { print(\"b\"); }\n");
     dir.write("loud.toml", &format!("dependencies = ['{}']", std.display()));
-    let mut loaded = load::program(&root, Target::HOST).expect("it can be read");
+    let mut loaded = load::program(&root, Target::HOST, &Settings::new()).expect("it can be read");
     // `game`, `loud`, `std`, and `base`, which `std` uses
     assert_eq!(loaded.all.len(), 4);
     assert_eq!(report::checked(&mut loaded).expect("it has no errors"), "");
@@ -181,7 +209,7 @@ fn a_program_of_two_packages() {
         Err(failure) => panic!("{failure}"),
     }
     dir.write("math/math.toml", "dependencies = [\"../game/game.hxl\"]");
-    let Err(Failure::File { reason, .. }) = load::program(&root, Target::HOST).map(|_| ()) else {
+    let Err(Failure::File { reason, .. }) = load::program(&root, Target::HOST, &Settings::new()).map(|_| ()) else {
         panic!("a cycle")
     };
     assert_eq!(reason, "the dependency would make a cycle");
@@ -192,7 +220,7 @@ fn a_program_of_two_packages() {
 fn a_library_is_checked_and_not_run() {
     let dir = Dir::new();
     let root = dir.write("math/math.hxl", "pub fn twice(x: i32): i32 { x * 2 }\n");
-    let mut loaded = load::program(&root, Target::HOST).expect("a package");
+    let mut loaded = load::program(&root, Target::HOST, &Settings::new()).expect("a package");
     assert_eq!(report::checked(&mut loaded).expect("it has no errors"), "");
     assert!(matches!(build_for_any(&root, false), Err(Failure::Library(_))));
 }
@@ -201,7 +229,7 @@ fn a_library_is_checked_and_not_run() {
 fn errors_show_the_source() {
     let dir = Dir::new();
     let root = dir.write("a.hxl", "fn f() {\n\tx: i32 = true;\n}\n");
-    let mut loaded = load::program(&root, Target::HOST).expect("a package");
+    let mut loaded = load::program(&root, Target::HOST, &Settings::new()).expect("a package");
     let Err(Failure::Program(shown)) = report::checked(&mut loaded) else { panic!("it has an error") };
     let wanted = format!(
         "error: expected `i32`, and this is `bool`\n --> {}:2:11\n  |\n2 | \tx: i32 = true;\n  | \t         ^^^^\n\n1 error",
@@ -226,7 +254,7 @@ fn a_package_is_expanded() {
         "pub fn size(): i32 { @super::twice(1 + 2) }\npub fn none() {}\n",
     );
     dir.write("game.toml", "");
-    let mut loaded = load::program(&root, Target::HOST).expect("it can be read");
+    let mut loaded = load::program(&root, Target::HOST, &Settings::new()).expect("it can be read");
     let size = "pub fn size(): i32 { (1 + 2) * 2 }\n";
     let whole = expand(&mut loaded, None).expect("it has no errors");
     // The path of the file is above it, and those without a call are left out.
@@ -245,7 +273,7 @@ fn a_package_is_expanded() {
 fn a_new_package_builds() {
     let dir = Dir::new();
     let root = new::package(&dir.0.join("game")).expect("a new directory");
-    let mut loaded = load::program(&root, Target::HOST).expect("a package");
+    let mut loaded = load::program(&root, Target::HOST, &Settings::new()).expect("a package");
     assert_eq!(report::checked(&mut loaded).expect("it has no errors"), "");
     assert!(loaded.db.program(loaded.package).is_ok());
     assert!(matches!(new::package(&dir.0.join("game")), Err(Failure::Exists(_))));
@@ -275,10 +303,53 @@ fn routines_are_compiled_once() {
 
     // For other processors they are not the same.
     let native = Target::HOST.for_processor("native").expect("there is one");
-    let loaded = load::program(&root, native).expect("it can be read");
+    let loaded = load::program(&root, native, &Settings::new()).expect("it can be read");
     build::program(&root, loaded, true).expect("it can be built");
     let is_same = native == Target::HOST;
     assert_eq!(when() == first, is_same);
+}
+
+// rule: 14.1.9, 14.1.11
+#[test]
+fn constants_are_set() {
+    let dir = Dir::new();
+    dir.write("math.hxl", "#[config] pub const PLACES: i32 = 1;\n");
+    dir.write("math.toml", "[set.math]\nPLACES = 100\n");
+    let root = dir.write(
+        "a.hxl",
+        "#[config] const N: i32 = 1;\npub fn main(): i32 { (N * 10) + math::PLACES }\n",
+    );
+    let status = |manifest: &str, settings: &[(&str, &str)]| {
+        dir.write("a.toml", &format!("dependencies = [\"std\", \"math.hxl\"]\n{manifest}"));
+        let settings: Settings = settings
+            .iter()
+            .map(|(name, text)| (name.to_string(), text.to_string()))
+            .collect();
+        let built = match load::program(&root, Target::HOST, &settings) {
+            Ok(loaded) => build::program(&root, loaded, false),
+            Err(Failure::Program(said)) => return Err(said),
+            Err(failure) => panic!("{failure}"),
+        };
+        match built {
+            Err(Failure::NoCompiler) => Ok(None),
+            built => {
+                let ran = Process::new(built.expect("it can be built")).status();
+                Ok(Some(ran.expect("it can run").code().expect("it ends")))
+            }
+        }
+    };
+    let Ok(Some(first)) = status("", &[]) else { return };
+    // What the manifest of `math` sets is for when it is the program.
+    assert_eq!(first, 11);
+    let manifest = "[set]\na.N = 2\nmath.PLACES = 3\n";
+    assert_eq!(status(manifest, &[]), Ok(Some(23)));
+    assert_eq!(status(manifest, &[("a::N", "4")]), Ok(Some(43)));
+    assert_eq!(
+        status(manifest, &[("a::M", "4"), ("math::PLACES", "x")]),
+        Err("error: there is no constant `a::M`\n\
+             error: `x` is not a value of `i32`, the type of `math::PLACES`"
+            .to_string())
+    );
 }
 
 // rule: 14.8.1

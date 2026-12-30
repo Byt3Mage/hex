@@ -9,12 +9,13 @@ use super::{
 };
 use crate::{
     bodies::tree::FnRef,
+    config::Setting,
     mir::instance::{Code, known},
-    resolve::DefKind,
+    resolve::{DefId, DefKind},
     types::{
         items::ConstKind,
         kinds,
-        ty::{Arg, TyKind, ValueId},
+        ty::{Arg, TyId, TyKind, ValueId},
         value::Value,
         values,
     },
@@ -23,10 +24,13 @@ use crate::{
 impl Machine<'_> {
     /// Runs `code`, and keeps the value that it gives.
     pub fn value(&mut self, code: Code) -> Run<DataId> {
-        if let Code::Fn(of) = code
-            && let Some(done) = self.known_number(of)?
-        {
-            return Ok(done);
+        if let Code::Fn(of) = code {
+            if let Some(set) = self.set_value(of.def)? {
+                return Ok(set);
+            }
+            if let Some(done) = self.known_number(of)? {
+                return Ok(done);
+            }
         }
         let (result, info) = self.run_whole(code)?;
         self.keep(result, &info)
@@ -35,6 +39,27 @@ impl Machine<'_> {
     /// Whether the type may change behind a shared reference.
     pub fn changes(&mut self, info: &Info) -> bool {
         !matches!(self.db.types.kind(info.ty), TyKind::Fn { .. }) && kinds::holds_cell(self.db, None, info.ty)
+    }
+
+    /// The value that the build gives a constant (`config`). One that is wrong is reported
+    /// where all are checked.
+    fn set_value(&mut self, def: DefId) -> Run<Option<DataId>> {
+        let Some(text) = self.db.setting(def) else { return Ok(None) };
+        let ConstKind::Value { ty, .. } = self.db.const_item(def).kind else { return Err(Stop::Failed) };
+        let ty = known(self.db, ty);
+        match self.db.read_setting(&text, ty) {
+            Some(Setting::Number(number)) => self.keep_number(number, ty).map(Some),
+            Some(Setting::Text(text)) => Ok(Some(self.db.slice_data(text.as_bytes(), ty))),
+            None => Err(Stop::Failed),
+        }
+    }
+
+    /// Static data that holds `number`, of the type `ty`
+    fn keep_number(&mut self, number: u64, ty: TyId) -> Run<DataId> {
+        let info = self.info(ty)?;
+        let own = self.push(&info)?;
+        self.store(own, &info, Given::One(Pointer::number(number)))?;
+        self.keep(own, &info)
     }
 
     /// The value of a constant that the types know already, which has no body.
@@ -52,10 +77,7 @@ impl Machine<'_> {
             return Err(Stop::Failed);
         };
         let value = self.db.types.value(value).as_constant().ok_or(Stop::Failed)?;
-        let info = self.info(ty)?;
-        let own = self.push(&info)?;
-        self.store(own, &info, Given::One(Pointer::number(value as u64)))?;
-        Ok(Some(self.keep(own, &info)?))
+        self.keep_number(value as u64, ty).map(Some)
     }
 
     /// Makes static data of the value of the type that `pointer` is to, which is a

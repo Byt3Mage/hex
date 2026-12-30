@@ -40,12 +40,7 @@ impl Db {
         let mut names = path.split("::").peekable();
         let root = self.def(items.root).name.map(|name| self.text(name.name).to_string());
         names.next_if(|&name| Some(name) == root.as_deref());
-        let mut found = items.root;
-        for name in names {
-            let name = self.interner.get(name)?;
-            let scope = *self.module_scopes.get(&found)?;
-            found = self.scope(scope).names.get(&name)?.def;
-        }
+        let found = self.declared_at(package, names)?;
         let own = *self.def(found);
         let parsed = self.file_ast(own.file);
         let item = &parsed.ast[own.item?];

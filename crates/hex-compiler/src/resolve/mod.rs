@@ -347,6 +347,8 @@ pub enum ResolveErrorKind {
     AtCallerNoBody,
     #[error("`at_caller` cannot go on {what}, which is called from outside of Hexlang")]
     AtCallerOutside { what: &'static str },
+    #[error("`config` goes on a constant of a module, without parameters, so that a build can name it")]
+    ConfigHere,
     #[error("there is no processor feature `{name}`")]
     NoFeature { name: String },
     #[error("`target_feature` cannot go on {why}")]

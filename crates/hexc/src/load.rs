@@ -6,6 +6,7 @@ use std::{
 };
 
 use hex_compiler::{
+    config::Settings,
     db::{Db, PackageError},
     library,
     resolve::PackageId,
@@ -24,12 +25,20 @@ pub struct Loaded {
     pub links: HashMap<String, String>,
 }
 
-/// The program for `target` whose root file is `root`
-pub fn program(root: &Path, target: Target) -> Result<Loaded, Failure> {
+/// The program for `target` whose root file is `root`. What `settings` gives a constant comes
+/// before what the manifest of the root package does.
+pub fn program(root: &Path, target: Target, settings: &Settings) -> Result<Loaded, Failure> {
     let mut db = Db::new(Box::new(OsFileSystem), library::CORE);
     db.target = target;
+    db.settings = manifest::of(root)?.settings;
+    db.settings.extend(settings.clone());
     let mut loader = Loader { db, known: HashMap::new(), links: HashMap::new() };
     let package = loader.package(root)?;
+    let wrong = loader.db.check_settings();
+    if !wrong.is_empty() {
+        let wrong: Vec<String> = wrong.iter().map(|error| format!("error: {error}")).collect();
+        return Err(Failure::Program(wrong.join("\n")));
+    }
     let mut all: Vec<PackageId> = loader.known.into_values().collect();
     all.sort_by_key(|id| (*id != package, *id));
     Ok(Loaded { db: loader.db, package, all, links: loader.links })

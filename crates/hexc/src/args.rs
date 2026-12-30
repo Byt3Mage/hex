@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use hex_compiler::config::Settings;
+
 pub const HELP: &str = "\
 hexc run [path] [--release] [-- arguments]   builds a program and runs it
 hexc build [path] [--release]                builds a program
@@ -20,6 +22,9 @@ run on. `--cpu native` is for this machine, and `--cpu x86-64-v3` for any with A
 Without it, a program runs on every processor with the instruction set. With it, one that lacks
 something may end it at any point.
 
+They also take `--set game::NUM_THREADS=8`, any number of times. It gives a value to a constant
+that is marked `#[config]`, before what the manifest of the package gives it.
+
 `hexc expand` prints each file of the package that calls a macro, with what the calls gave
 in their place. With `--only game::Health` it is that declaration alone, with what was made
 for it. It is to be read: macros may use names that the package cannot.
@@ -31,6 +36,8 @@ pub struct Package {
     pub path: Option<PathBuf>,
     /// The name of a processor
     pub cpu: Option<String>,
+    /// What each constant is to be
+    pub settings: Settings,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,6 +66,8 @@ pub enum Command {
 
 struct Flag {
     name: &'static str,
+    /// Whether it may be there again, with another value.
+    repeats: bool,
     /// What comes after it, for a message
     value: Option<&'static str>,
     commands: &'static [&'static str],
@@ -67,17 +76,26 @@ struct Flag {
 const FLAGS: &[Flag] = &[
     Flag {
         name: "--release",
+        repeats: false,
         value: None,
         commands: &["run", "build"],
     },
     Flag {
         name: "--only",
+        repeats: false,
         value: Some("the name of a declaration, as `game::Health`"),
         commands: &["expand"],
     },
     Flag {
         name: "--cpu",
+        repeats: false,
         value: Some("the name of a processor, as `native`"),
+        commands: &["run", "build", "check", "expand"],
+    },
+    Flag {
+        name: "--set",
+        repeats: true,
+        value: Some("a constant and its value, as `game::NUM_THREADS=8`"),
         commands: &["run", "build", "check", "expand"],
     },
 ];
@@ -102,7 +120,7 @@ pub fn parse(given: &[String]) -> Result<Command, String> {
         }
         let flag = FLAGS.iter().find(|flag| flag.name == word);
         let flag = flag.ok_or_else(|| format!("there is no `{word}`"))?;
-        if flags.iter().any(|(other, _)| other.name == flag.name) {
+        if !flag.repeats && flags.iter().any(|(other, _)| other.name == flag.name) {
             return Err(format!("`{word}` is there twice"));
         }
         let value = match flag.value {
@@ -130,13 +148,22 @@ pub fn parse(given: &[String]) -> Result<Command, String> {
         return Err(format!("`{name}` has no `{}`", flag.name));
     }
 
+    let mut settings = Settings::new();
+    for (flag, value) in &flags {
+        if let ("--set", Some(value)) = (flag.name, value) {
+            let set = value.split_once('=').filter(|(name, _)| !name.is_empty());
+            let (name, value) =
+                set.ok_or_else(|| format!("`{value}` is no constant and its value, as `game::NUM_THREADS=8` is"))?;
+            settings.insert(name.to_string(), value.to_string());
+        }
+    }
     let release = flags.iter().any(|(flag, _)| flag.name == "--release");
     let mut value = |name: &str| {
         let (_, value) = flags.iter_mut().find(|(flag, _)| flag.name == name)?;
         value.take()
     };
     let only = value("--only");
-    let package = Package { cpu: value("--cpu"), path };
+    let package = Package { cpu: value("--cpu"), settings, path };
     Ok(match name {
         "check" => Command::Check(package),
         "expand" => Command::Expand { package, only },

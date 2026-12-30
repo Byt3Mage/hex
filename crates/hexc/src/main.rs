@@ -107,7 +107,7 @@ fn load(package: &args::Package) -> Result<(PathBuf, load::Loaded), Failure> {
             .map_err(|known| Failure::NoProcessor { name: name.clone(), known: known.join("`, `") })?,
         None => Target::HOST,
     };
-    let loaded = load::program(&root, target)?;
+    let loaded = load::program(&root, target, &package.settings)?;
     Ok((root, loaded))
 }
 

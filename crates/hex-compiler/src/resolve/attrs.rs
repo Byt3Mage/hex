@@ -58,6 +58,7 @@ const ATTRS: &[Rule] = &[
     Rule { name: "intrinsic", kinds: &[DefKind::Fn, DefKind::Struct], on: "a function or a struct", args: Args::Name, form: "with the name of an operation, as in `intrinsic(add)`", in_core: true, ..PLAIN },
     Rule { name: "builtin", in_core: true, ..PLAIN },
     Rule { name: "special", args: Args::Name, form: "with the name of a builtin, as in `special(typeof)`", in_core: true, ..PLAIN },
+    Rule { name: "config", kinds: &[DefKind::Const], on: "a constant", ..PLAIN },
     Rule { name: "global_allocator", kinds: STATICS, on: "a static", ..PLAIN },
     Rule { name: "repr", kinds: TYPES, on: "a struct or a union", args: Args::Any, ..PLAIN },
     Rule { name: "thread_local", kinds: STATICS, on: "a static", ..PLAIN },

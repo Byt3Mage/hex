@@ -185,6 +185,10 @@ pub enum TypeErrorKind {
     TooLarge { ty: String },
     #[error("a static is there while the program runs, and a value of the type `{ty}` exists only at compile time")]
     StaticComptime { ty: String },
+    #[error(
+        "`config` goes on a constant whose type is written and is an integer, a float, `bool`, `char`, `&str`, or a union without values"
+    )]
+    NotSettable,
     #[error("a static is shared by every thread, and `{ty}` is not `Sync`")]
     StaticNotSync { ty: String },
 

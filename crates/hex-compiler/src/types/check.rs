@@ -496,6 +496,16 @@ impl Check<'_> {
 
     fn constant(&mut self, kind: DefKind, item: ConstKind) {
         let env = self.env();
+        if self.db.has_attr(self.def, "config") {
+            let is_right = match item {
+                ConstKind::Value { ty, .. } => self.db.types.error_in(ty).is_some() || self.db.is_settable(ty),
+                ConstKind::Failed(_) => true,
+                ConstKind::Type { .. } | ConstKind::Inferred => false,
+            };
+            if !is_right {
+                self.error_here(TypeErrorKind::NotSettable);
+            }
+        }
         match item {
             ConstKind::Type { bounds, value: Some(value), .. } => {
                 if let Some(bound) = traits::unsatisfied(self.db, env, bounds, value) {

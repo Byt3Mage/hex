@@ -37,6 +37,7 @@ use crate::{
     attributes::{self, Attributes},
     blocks::{Blocks, BlocksOf},
     bodies::{self, tree::Body},
+    config::Settings,
     diagnostics::{Diagnostic, DiagnosticKind, Reported, Severity},
     eval::{DataId, Eval},
     hooks, last,
@@ -97,6 +98,8 @@ pub struct Db {
     fs: Box<dyn FileSystem>,
     /// What the program is for. It is set before anything is computed.
     pub target: Target,
+    /// What the build sets of it, too before anything is computed (`config`).
+    pub settings: Settings,
     /// The files of packages given as text, `core` among them. A package's
     /// files are under the directory `<name>`.
     given: MemoryFileSystem,
@@ -293,6 +296,7 @@ impl Db {
             interner: Interner::new(),
             fs,
             target: Target::HOST,
+            settings: Settings::new(),
             given: MemoryFileSystem::new(),
             packages: Vec::new(),
             defs: Vec::new(),
@@ -365,6 +369,27 @@ impl Db {
             of: None,
         });
         Ok(PackageId::new(self.packages.len() - 1))
+    }
+
+    /// The package `name`, as it is written
+    pub(crate) fn package_named(&self, name: &str) -> Option<PackageId> {
+        let is_it = |package: &Package| package.of.is_none() && (self.text(package.name) == name);
+        self.packages.iter().position(is_it).map(PackageId::new)
+    }
+
+    /// The declaration in `package` that the names lead to from its root, one inside another.
+    pub(crate) fn declared_at<'a>(
+        &mut self,
+        package: PackageId,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Option<DefId> {
+        let mut found = self.package_items(package).root;
+        for name in names {
+            let name = self.interner.get(name)?;
+            let scope = *self.module_scopes.get(&found)?;
+            found = self.scope(scope).names.get(&name)?.def;
+        }
+        Some(found)
     }
 
     /// Adds a version of `package`, to run its macros in.

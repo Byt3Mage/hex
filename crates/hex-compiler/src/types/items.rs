@@ -758,6 +758,8 @@ pub(crate) fn const_item(db: &mut Db, def: DefId) -> ConstItem {
             let value = value.map(|value| lower.ty(value));
             ConstKind::Type { bounds, value }
         }
+        // A build may give it another, which is looked for where code computes one.
+        Some(ParamKind::Value(ty)) if lower.db.has_attr(def, "config") => ConstKind::Value { ty, value: None },
         Some(ParamKind::Value(ty)) => match value.map(|value| lower.known_value(value, ty)) {
             Some(Ok(value)) => ConstKind::Value { ty, value },
             Some(Err(reported)) => ConstKind::Failed(reported),

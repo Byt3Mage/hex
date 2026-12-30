@@ -23,6 +23,7 @@ mod attributes;
 mod blocks;
 pub mod bodies;
 pub mod c;
+pub mod config;
 pub mod db;
 mod describe;
 pub mod diagnostics;

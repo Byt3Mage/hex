@@ -300,7 +300,7 @@ range_tail    = ( '..' | '..=' ) ( path | lit_pat ) .
 - [4.1.5] `mod name { items }` declares a module inline. An inline module has no files of its own, so a file module and an inline module of the same name in one module are a duplicate.
 - [4.1.6] `use` and `mod` are module-level items only.
 - [4.1.7] Module level holds items only. Data at module level is a `const` or a `static` (section 10.18), and a static is mutable only through a `Sync` type.
-- [4.1.8] **Dependencies.** A package with dependencies has a manifest beside its root file, named after it: `game.toml` for `game.hxl`. It lists each dependency by the path of its root file, relative to the manifest: `dependencies = ["../math/math.hxl"]`. A package without a manifest depends only on `core`, which every package depends on. A dependency may also be the name of a library, as in `dependencies = ["std"]`, which stands for the path of that library’s root file in the folder of libraries that comes with the compiler. `base` and `std` are there. They are packages like any other, and nothing in the language or in `core` refers to either. `base` needs an allocator and no operating system, and holds the containers, shared ownership, and mathematics. `std` holds what needs an operating system, and names everything in `base` as its own, so that `use std::{List, String};` works. A manifest may also give the name of a linked library (10.22.13) on an operating system, as `link.vulkan = { windows = "vulkan-1" }` does; on any other, the library keeps the name it has in the source.
+- [4.1.8] **Dependencies.** A package with dependencies has a manifest beside its root file, named after it: `game.toml` for `game.hxl`. It lists each dependency by the path of its root file, relative to the manifest: `dependencies = ["../math/math.hxl"]`. A package without a manifest depends only on `core`, which every package depends on. A dependency may also be the name of a library, as in `dependencies = ["std"]`, which stands for the path of that library’s root file in the folder of libraries that comes with the compiler. `base` and `std` are there. They are packages like any other, and nothing in the language or in `core` refers to either. `base` needs an allocator and no operating system, and holds the containers, shared ownership, and mathematics. `std` holds what needs an operating system, and names everything in `base` as its own, so that `use std::{List, String};` works. A manifest may also give the name of a linked library (10.22.13) on an operating system, as `link.vulkan = { windows = "vulkan-1" }` does; on any other, the library keeps the name it has in the source. What it says under `set` gives constants their values (14.1.11).
 - [4.1.9] Dependencies must not form a cycle, and a package that implements a trait it does not own for a type it does not own cannot be one (6.2.5). A program is a package and all its dependencies, and no two of its packages may have the same name.
 
 ### 4.2 Use and paths
@@ -371,6 +371,7 @@ The prelude is every `pub` name bound at the root of `core` that is not a module
 | [4.6.28] `#[at_caller]` | `fn` | A trap in the function’s own body is reported where the function is called (4.6.29). |
 | [4.6.20] `#[unsafe(link_section("name"))]` | `fn`, `static` | Places the item in that object-file section, as vector tables and boot code need. The author promises that the item is what the section must hold. |
 | [4.6.21] `#[unsafe(export_name("name"))]` | `fn`, `static` | Gives the item that linker symbol. Two items with one symbol are an error. The author promises that whatever else uses the symbol, in any library, expects this item. |
+| [4.6.30] `#[config]` | `const` | A build may give the constant another value (14.1.9). |
 | [4.6.22] `#[target_feature(f, …)]` | `fn` | The function is for processors with those features (14.1.7). |
 | [4.6.23] `#[naked]` | `fn` | The function is only its assembly, with no frame set up or torn down by the compiler (14.8.8). |
 | [4.6.25] `#[must_use]` | struct, union | An expression statement or a deferred statement that throws away a value of the type causes a warning. `_ := e;` says that it is meant. `Result` has it. |
@@ -2722,6 +2723,27 @@ fn add_scaled_wide(to: &mut [f32], from: &[f32], by: f32) {
 ```
 
 [14.1.8] **What follows from that.** As a value, such a function is an `unsafe fn`, so it is no `main`, no start function, and no trap handler. A method of a trait has the attribute only if it is an `unsafe fn`, since code that knows only the trait may call it. The function is inlined only into code for the same features, so it is not `inline(always)`. Reaching one in a program for an instruction set without its features is an error, so code chooses it with `comptime if` on `core::target::ARCH`, as it does an assembly block (14.8.2).
+
+[14.1.9] **Constants that a build sets.** `#[config]` (4.6.30) marks a constant of a module that a build may give another value:
+
+```
+#[config]
+pub const NUM_THREADS: u32 = 4;
+```
+
+`hex build --set game::NUM_THREADS=8` makes it 8. Its name is the path where it is declared, from the name of its package, so no two are the same, and a build may set one of any package of the program. It has no parameters, and its type is written: an integer, a float, `bool`, `char`, `&str`, or a union without values. It has one value in the whole program, in the lengths of arrays and in code that runs at compile time too. The value in the source is checked in every build, and computed only in one that sets no other, so `@panic("set game::KEY")` there makes the constant one that every build must set.
+
+[14.1.10] **How a value is written.** A number and a `bool` are as in the source, with a `-` before the number where it needs one. A text is all that comes after the `=`, a `char` is that character, and a variant is its name, all without quotes, escapes, or a dot. A name that is no constant with the attribute is an error, and so is a value that is not one of its type. Code cannot read the environment that it is built in. So what a program is made from is in its source, its manifest, and the command, which may pass on a variable, as `--set game::COMMIT=$COMMIT` does.
+
+[14.1.11] **Values in the manifest.** The manifest of the root package may set constants too (4.1.8). Each table in `set` is a package or a module:
+
+```
+[set.game]
+NUM_THREADS = 8
+sound.VOICES = 64
+```
+
+What `--set` gives comes before that. What the manifest of a dependency sets is only for builds in which that is the root package.
 
 ### 14.2 Pointer-sized integers
 
