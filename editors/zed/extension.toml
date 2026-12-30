@@ -8,5 +8,5 @@ repository = "https://github.com/Byt3Mage/hex"
 
 [grammars.hexlang]
 repository = "https://github.com/Byt3Mage/hex"
-rev = "master"
+rev = "1b488141e5c99913915fe2df7de07468b005a7b0"
 path = "editors/zed/grammar"
