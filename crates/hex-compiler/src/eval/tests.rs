@@ -457,7 +457,7 @@ fn limits() {
     let mut p = file("const A: i32 = f(); fn f(): i32 { mut n := 0; while n < 100 { n += 1; } n }");
     p.db.set_limits(Limits { steps: 50, ..Limits::default() });
     let app = p.app;
-    let error = "this takes more than 50 steps to compute, while computing `app::A` (while n < 100 { n += 1; })";
+    let error = "this takes more than 50 steps to compute, while computing `app::A` (n += 1)";
     assert_eq!(p.errors(app), [error]);
 }
 
@@ -850,4 +850,51 @@ fn arguments_that_are_the_same() {
     ] {
         assert_eq!(count(calls), expected, "{calls}");
     }
+}
+
+// rule: 7.6.1, 12.5.2
+#[test]
+fn what_does_not_fit_in_an_instruction() {
+    gives(
+        "struct Far { pad: [u8; 70000], n: i32, s: &'static str, inner: struct { i8, f32 } }
+         fn change(f: &mut Far): i32 { f.n *= 2; f.inner.0 -= 1; f.s = \"new\"; f.n + (f.inner.0 as i32) + (f.pad[69999] as i32) }
+         fn far(): Far { Far { pad: [1u8 ** 70000], n: 21, s: \"old\", inner: .{ -127, 0.5 } } }
+         const FAR: i32 = { mut f := far(); change(&mut f) };
+         const TEXT: &'static str = { mut f := far(); _ := change(&mut f); f.s };
+
+         struct Wide { xs: [u64; 40], id: u16 }
+         impl Copy for Wide {}
+         impl Clone for Wide { fn clone(x: &Self): Self { *x } }
+         fn pick(ws: &[Wide], i: usize, j: usize): u64 { ws[i].xs[j] + (ws[i].id as u64) }
+         const PICKED: u64 = { mut ws := [Wide { xs: [3u64 ** 40], id: 0 } ** 5]; ws[4].id = 7; ws[4].xs[39] = 100; pick(&ws, 4, 39) };",
+        &[("FAR", "-85"), ("TEXT", "\"new\""), ("PICKED", "107")],
+    );
+    // Each takes three registers, and those past the last one are in memory.
+    let mut text = "const A: usize = f(\"four\"); fn f(a0: &str): usize { ".to_string();
+    for index in 1..17_000 {
+        text.push_str(&format!("a{index} := a{}; ", index - 1));
+    }
+    text.push_str("a16999.len() + a1.len() }");
+    gives(&text, &[("A", "8")]);
+}
+
+// rule: 5.2.14, 9.2.1
+#[test]
+fn values_made_of_what_was_there() {
+    gives(
+        "const SWAPPED: struct { i32, i32 } = { mut t := .{ 1, 2 }; t = .{ t.1, t.0 }; t };
+         const OPTIONAL: ?struct { i32, i32 } = { mut t: ?struct { i32, i32 } = .{ 1, 2 }; if v! := t { t = .{ v.1 + 1, v.0 }; } t };
+         const ROWS: [[i32; 3]; 2] = { mut a := [[1, 2, 3], [4, 5, 6]]; a[0] = a[1]; a[1][2] = a[0][0]; a };
+         struct(u8) Low { a: u3, b: bool, c: i4 }
+         struct(u16) High { low: Low, x: i8 }
+         const HIGH: High = { mut h := High { low: Low { a: 7, b: true, c: -8 }, x: -1 }; h.low.c += 3; h.x -= 1; h };
+         const LOW: Low = HIGH.low;",
+        &[
+            ("SWAPPED", "{2, 1}"),
+            ("OPTIONAL", ".some({3, 1})"),
+            ("ROWS", "[[4, 5, 6], [4, 5, 4]]"),
+            ("HIGH", "{low: 191, x: -2}"),
+            ("LOW", "{a: 7, b: 1, c: -5}"),
+        ],
+    );
 }

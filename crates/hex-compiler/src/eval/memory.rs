@@ -2,11 +2,15 @@
 //! static data, each one long row of bytes.
 //!
 //! A block is a part of one of them, and a pointer knows the block it came from.
-//! `reach` checks a pointer, and only what it gives can be read or written.
+//! `reach` checks a pointer, and only what it gives can be read or written. A call
+//! also uses its own memory through `own`, which needs no check: that is a part of
+//! the stack, and has a block only where a pointer is to it.
 //!
 //! There is one memory for all evaluations. One may start another, whose blocks
 //! come after those of the first and are gone when it ends. What is in static data
 //! stays, so it points at nothing but static data, functions, and vtables.
+
+use std::ops::Range;
 
 use hex_syntax::fx::HashMap;
 
@@ -45,12 +49,22 @@ impl At {
         assert!((offset + size) <= self.size, "a part is in what it is of");
         At { at: self.at + offset, size, ..self }
     }
+
+    pub fn overlaps(self, other: At) -> bool {
+        (self.space == other.space) && (self.at < (other.at + other.size)) && (other.at < (self.at + self.size))
+    }
 }
 
 impl AtMut {
     #[inline]
     pub fn part(self, offset: usize, size: usize) -> AtMut {
         AtMut(self.0.part(offset, size))
+    }
+
+    /// The same, for a read
+    #[inline]
+    pub fn read(self) -> At {
+        self.0
     }
 }
 
@@ -121,9 +135,16 @@ pub struct Top {
     end: usize,
 }
 
+impl Top {
+    pub fn end(self) -> usize {
+        self.end
+    }
+}
+
 /// What there was before an evaluation
 pub struct Before {
     top: Top,
+    floor: usize,
     heap: usize,
     heap_end: usize,
     free: HashMap<usize, Vec<u32>>,
@@ -139,6 +160,8 @@ pub struct Memory {
     stack: Vec<Block>,
     used: usize,
     stack_end: usize,
+    /// Where the stack of the evaluation starts
+    floor: usize,
     heap: Vec<Block>,
     heap_end: usize,
     /// The blocks of the heap that ended, by how many bytes there is room for.
@@ -147,6 +170,7 @@ pub struct Memory {
     data: Vec<Block>,
     /// How many bytes the evaluation may use at once.
     limit: usize,
+    /// How many it uses of the heap.
     taken: usize,
 }
 
@@ -158,6 +182,7 @@ impl Memory {
     pub fn begin(&mut self, limit: usize) -> Before {
         Before {
             top: self.top(),
+            floor: std::mem::replace(&mut self.floor, self.stack_end),
             heap: self.heap.len(),
             heap_end: self.heap_end,
             free: std::mem::take(&mut self.free),
@@ -170,6 +195,7 @@ impl Memory {
     pub fn finish(&mut self, before: Before) {
         self.used = before.top.blocks;
         self.stack_end = before.top.end;
+        self.floor = before.floor;
         self.heap.truncate(before.heap);
         self.heap_end = before.heap_end;
         self.free = before.free;
@@ -187,13 +213,10 @@ impl Memory {
         &mut self.spaces[space as usize]
     }
 
-    /// Counts `bytes` more that are used, when there are so many left.
-    fn take(&mut self, bytes: usize) -> bool {
-        let fits = bytes <= (self.limit - self.taken);
-        if fits {
-            self.taken += bytes;
-        }
-        fits
+    /// Whether the evaluation may use so many bytes more.
+    fn has_room(&self, bytes: usize) -> bool {
+        let used = self.taken + (self.stack_end - self.floor);
+        bytes <= self.limit.saturating_sub(used)
     }
 
     // ---------------------------------------------------------------------
@@ -206,20 +229,40 @@ impl Memory {
     /// Adds a block that has no value yet.
     pub fn push(&mut self, size: u64, align: u64) -> Run<Pointer> {
         let size = usize::try_from(size).unwrap_or(usize::MAX);
-        if !self.take(size) {
-            return Err(Why::OutOfMemory.into());
-        }
         let start = self.stack_end;
-        self.stack_end = (start + size).next_multiple_of(WORD);
-        let end = self.stack_end;
-        let bytes = self.space_mut(Space::Stack);
-        bytes.reserve(end);
-        bytes.clear(start, size);
-        Ok(self.push_block(start, size, align))
+        self.enter(start, [size.min(isize::MAX as usize).next_multiple_of(WORD), 0], 0..0)?;
+        Ok(self.block(start, size, align))
     }
 
-    /// Gives the block a number that can still be told apart from its last uses.
-    fn push_block(&mut self, start: usize, size: usize, align: u64) -> Pointer {
+    /// Makes room for a call. Its own memory starts at `start`, and has `own` bytes, all
+    /// without a value but those of `given`. After them are `next` bytes for what it gives
+    /// to the calls that it makes, whose own memory starts there. All of these are whole
+    /// words.
+    pub fn enter(&mut self, start: usize, [own, next]: [usize; 2], given: Range<usize>) -> Run<()> {
+        let end = start.saturating_add(own).saturating_add(next);
+        if !self.has_room(end.saturating_sub(self.stack_end)) {
+            return Err(Why::OutOfMemory.into());
+        }
+        self.stack_end = end;
+        if end > start {
+            let bytes = self.space_mut(Space::Stack);
+            bytes.reserve(end);
+            bytes.clear(start, given.start);
+            bytes.clear(start + given.end, own - given.end);
+        }
+        Ok(())
+    }
+
+    /// The `size` bytes of the stack from `at` on, which are of a call that runs or of one
+    /// that ended last.
+    #[inline]
+    pub fn own(at: usize, size: usize) -> AtMut {
+        AtMut(At { space: Space::Stack, at, size })
+    }
+
+    /// Makes a block of `size` bytes of the stack from `start` on, so that a pointer can be
+    /// to it. Its number can still be told apart from its last uses.
+    pub fn block(&mut self, start: usize, size: usize, align: u64) -> Pointer {
         let base = loop {
             let number = self.used;
             self.used += 1;
@@ -239,11 +282,13 @@ impl Memory {
         Pointer { base, at: 0 }
     }
 
+    /// `block` of what `own` gave.
+    pub fn block_of(&mut self, own: AtMut, align: u64) -> Pointer {
+        self.block(own.0.at, own.0.size, align)
+    }
+
     /// Ends every block from `to` on.
     pub fn pop(&mut self, to: Top) {
-        for block in &self.stack[to.blocks..self.used] {
-            self.taken -= block.size;
-        }
         self.used = to.blocks;
         self.stack_end = to.end;
     }
@@ -264,7 +309,7 @@ impl Memory {
         self.space_mut(Space::Stack).clear(start, size);
         match next {
             Some(base) => Pointer { base, at: 0 },
-            None => self.push_block(start, size, align),
+            None => self.block(start, size, align),
         }
     }
 
@@ -277,9 +322,10 @@ impl Memory {
             return Err(Undefined::WrongLayout.into());
         }
         let size = usize::try_from(size).unwrap_or(usize::MAX);
-        if !self.take(size) {
+        if !self.has_room(size) {
             return Ok(None);
         }
+        self.taken += size;
         let room = room_of(size);
         let block = match self.free.get_mut(&room).and_then(Vec::pop) {
             Some(number) => &mut self.heap[number as usize],
@@ -308,7 +354,7 @@ impl Memory {
         let (To::Heap(_), 0) = (pointer.base.to(), pointer.at) else {
             return Err(Undefined::NotABlock.into());
         };
-        let block = self.block(pointer.base)?;
+        let block = self.find(pointer.base)?;
         if block.kept.is_some() {
             return Err(Undefined::KeptBlock.into());
         }
@@ -336,7 +382,7 @@ impl Memory {
     /// kept. Nothing writes to it from now on.
     pub fn make_static(&mut self, pointer: Pointer, changes: bool) -> Run<()> {
         if let To::Heap(number) = pointer.base.to() {
-            self.block(pointer.base)?;
+            self.find(pointer.base)?;
             self.heap[number as usize].kept = Some(Kept { changes, data: None });
         }
         Ok(())
@@ -347,7 +393,7 @@ impl Memory {
 
     /// The block that a pointer with `base` is into.
     #[inline]
-    fn block(&self, base: Base) -> Run<&Block> {
+    fn find(&self, base: Base) -> Run<&Block> {
         let block = match base.to() {
             To::Stack(number) => self.stack[..self.used].get(number as usize),
             To::Heap(number) => self.heap.get(number as usize),
@@ -363,13 +409,13 @@ impl Memory {
 
     /// The size of the block that `pointer` is into.
     pub fn size_of(&self, pointer: Pointer) -> Run<u64> {
-        Ok(self.block(pointer.base)?.size as u64)
+        Ok(self.find(pointer.base)?.size as u64)
     }
 
     /// Where `pointer` is to, for a read of `size` bytes.
     #[inline]
     pub fn reach(&self, pointer: Pointer, size: u64, align: u64) -> Run<At> {
-        let block = self.block(pointer.base)?;
+        let block = self.find(pointer.base)?;
         let at = block.part(pointer.at, size, align)?;
         match (block.space, block.kept) {
             (Space::Data, Some(Kept { changes: true, .. })) => {
@@ -382,7 +428,7 @@ impl Memory {
     /// Where `pointer` is to, for a write of `size` bytes.
     #[inline]
     pub fn reach_mut(&self, pointer: Pointer, size: u64, align: u64) -> Run<AtMut> {
-        let block = self.block(pointer.base)?;
+        let block = self.find(pointer.base)?;
         let at = block.part(pointer.at, size, align)?;
         match block.kept {
             None => Ok(AtMut(at)),
@@ -521,7 +567,7 @@ impl Memory {
     }
 
     fn keep_block(&mut self, base: Base, changes: bool) -> Run<DataId> {
-        let &Block { space, start, size, align, .. } = self.block(base)?;
+        let &Block { space, start, size, align, .. } = self.find(base)?;
         let (id, at) = self.new_data(size, align, changes);
         self.copy_to(at, At { space, at: start, size });
         self.space_mut(Space::Data).blank(at.at..(at.at + size));

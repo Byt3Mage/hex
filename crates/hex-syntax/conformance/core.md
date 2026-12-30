@@ -139,7 +139,7 @@ struct Player { id: u32, health: f32 }
 - [11.3.25] a reference as what it refers to, with `...` past 16 references deep, so a cycle ends;
 - [11.3.26] a raw pointer as `<raw>`, and a function value as `<fn>`. A trait object that lists `Debug` shows the value it holds.
 
-[11.3.27] **Printing.** `core` has no output of its own. `print(value)` is a function of `std` that writes to the standard output, and traps if that fails. It does not run at compile time. Compile-time code shows text with `note` (7.7.43), whose notes the compiler keeps with the result, so that a build that reuses the result shows them again.
+[11.3.27] **Printing.** `core` has no output of its own. `std` has four functions that write a value, and none runs at compile time: `print(value)` writes to the standard output, and `println(value)` writes the end of a line after it. `eprint(value)` and `eprintln(value)` do the same to the standard error stream. The first two trap with code 6 when they cannot write, and the other two do nothing then. Compile-time code shows text with `note` (7.7.43), whose notes the compiler keeps with the result, so that a build that reuses the result shows them again.
 
 ### 11.4 Other functions
 

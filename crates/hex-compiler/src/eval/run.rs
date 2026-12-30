@@ -1,20 +1,25 @@
-//! Statements and calls.
+//! Runs the code that `lower` makes.
 
 use std::rc::Rc;
 
-use hex_syntax::{index::Idx, list::List, span::Span, stack};
+use hex_syntax::{span::Span, stack};
 
 use super::{
     Limits, Pointer, Run, Stop, To, Undefined, Why,
-    info::{self, Info, Ready},
-    memory::Top,
+    code::{Argument, CallSite, Callee, Class, Compiled, Failure, Kind, LaterCall, Op, Place, R, Side},
+    info::{self, Form, Info},
+    later::Done,
+    lower::lower,
+    memory::{At, AtMut, Memory, Top},
+    ops,
+    pointer::Base,
     values::{Given, Meta},
 };
 use crate::{
     bodies::tree::FnRef,
     db::Db,
     mir::{
-        CallSlot, Exit, LocalId, Operand, Part, PlaceId, Step, Stmt, Trap,
+        BinOp, Compare, Trap,
         instance::{self, Code, Glue, Target},
     },
     resolve::DefId,
@@ -24,31 +29,29 @@ use crate::{
 
 pub struct Machine<'a> {
     pub db: &'a mut Db,
-    /// Where the locals of every call that runs are, those of the innermost last.
-    pub locals: Vec<Pointer>,
+    /// Those of every call that runs. The arguments of a call are in the registers of its
+    /// caller too.
+    pub registers: Vec<u64>,
+    /// Every call that runs, outermost first. They stay as they are when one stops.
+    pub frames: Vec<Frame>,
     pub limits: Limits,
     /// How many steps were taken.
-    steps: u64,
-    /// The code of each call that runs, outermost first, and the statement that
-    /// it is at. They stay as they are when one stops.
-    pub calls: Vec<(Code, Span)>,
+    pub steps: u64,
     /// The text of the note that is being written.
     pub note: String,
 }
 
-/// The call that runs.
-pub struct Here {
-    pub ready: Rc<Ready>,
-    /// Which of `Machine::locals` is its first one, its result.
-    pub base: usize,
-    /// The stack before its locals
+/// A call that runs
+pub struct Frame {
+    pub code: Rc<Compiled>,
+    /// The instruction after the one that it is at
+    next: usize,
+    /// Its first register
+    base: usize,
+    /// Where its own memory starts.
+    memory: usize,
+    /// The stack before it
     top: Top,
-}
-
-impl Here {
-    pub fn info(&self, place: PlaceId) -> &Info {
-        &self.ready.infos[self.ready.instance.body()[place].ty.index()]
-    }
 }
 
 impl<'a> Machine<'a> {
@@ -56,10 +59,10 @@ impl<'a> Machine<'a> {
         let limits = db.eval.limits;
         Machine {
             db,
-            locals: Vec::new(),
+            registers: Vec::new(),
+            frames: Vec::new(),
             limits,
             steps: 0,
-            calls: Vec::new(),
             note: String::new(),
         }
     }
@@ -68,261 +71,78 @@ impl<'a> Machine<'a> {
         info::info(self.db, ty)
     }
 
-    /// Runs `code`, which takes nothing, and leaves its result in the first
-    /// local of what is given back.
-    pub fn run_whole(&mut self, code: Code) -> Run<Here> {
-        let ready = info::ready(self.db, code)?;
-        let here = self.enter(ready)?;
-        self.run(&here)?;
-        Ok(here)
+    /// Runs `code`, which takes nothing. Gives a pointer to a block that has its result.
+    pub fn run_whole(&mut self, code: Code) -> Run<(Pointer, Rc<Info>)> {
+        let compiled = self.compiled(code)?;
+        let compiled = self.db.eval.compiled[compiled as usize].clone();
+        let info = compiled.result.clone();
+        let memory = self.db.eval.memory.top().end();
+        self.enter(compiled, 0, memory)?;
+        stack::deep(|| self.run())?;
+        let result = match Class::of(&info) {
+            Class::Memory(_) => self.db.eval.memory.block(memory, info.size as usize, info.align),
+            _ => {
+                let own = self.push(&info)?;
+                let given = self.given(0, &info);
+                self.store(own, &info, given)?;
+                own
+            }
+        };
+        Ok((result, info))
     }
 
-    // ---------------------------------------------------------------------
-    // Bodies
-
-    /// Makes the locals of a call of `ready`.
-    fn enter(&mut self, ready: Rc<Ready>) -> Run<Here> {
-        let base = self.locals.len();
-        let top = self.db.eval.memory.top();
-        for local in 0..ready.instance.body().locals.len() {
-            let own = self.push(ready.local(local))?;
-            self.locals.push(own);
+    /// The number of the code of `code`, which is made when nothing ran it before.
+    fn compiled(&mut self, code: Code) -> Run<u32> {
+        if let Some(&known) = self.db.eval.numbers.get(&code) {
+            return Ok(known);
         }
-        Ok(Here { ready, base, top })
-    }
-
-    /// Ends the locals of the innermost call.
-    fn leave(&mut self, here: &Here) {
-        self.locals.truncate(here.base);
-        self.db.eval.memory.pop(here.top);
-    }
-
-    /// Runs the call `here`, whose arguments are in their locals, up to its end.
-    fn run(&mut self, here: &Here) -> Run<()> {
-        if self.calls.len() >= self.limits.calls {
-            return Err(Why::Calls(self.limits.calls).into());
+        if let Some((file, span, _)) = self.at() {
+            self.db.use_at(code, (file, span));
         }
-        self.calls.push((here.ready.instance.code, Span::default()));
-        stack::deep(|| self.blocks(here))?;
-        self.calls.pop();
-        Ok(())
-    }
-
-    fn blocks(&mut self, here: &Here) -> Run<()> {
-        let body = here.ready.instance.body();
-        let mut block = &body.blocks[0];
-        loop {
-            for index in block.stmts.range() {
-                self.step(body.spans[index])?;
-                self.stmt(here, body.stmts[index])?;
-            }
-            self.step(block.span)?;
-            match self.exit(here, block.exit)? {
-                Some(to) => block = &body[to],
-                None => return Ok(()),
-            }
-        }
-    }
-
-    /// Counts the step at `span`.
-    fn step(&mut self, span: Span) -> Run<()> {
-        if let Some((_, at)) = self.calls.last_mut() {
-            *at = span;
-        }
-        self.steps += 1;
-        match self.steps > self.limits.steps {
-            true => Err(Why::Steps(self.limits.steps).into()),
-            false => Ok(()),
-        }
-    }
-
-    /// Where in the program the innermost call is, and whether that is in the
-    /// code that was to be run. What is in `core` counts as its caller's (spec
-    /// 12.5.2).
-    pub fn at(&self) -> Option<(FileId, Span, bool)> {
-        self.calls.iter().enumerate().rev().find_map(|(index, &(code, span))| {
-            let def = self.db.def(self.db.def_of(code)?);
-            let counts = (index == 0) || (def.package != Db::CORE);
-            counts.then_some((def.file, span, index == 0))
-        })
-    }
-
-    fn exit(&mut self, here: &Here, exit: Exit) -> Run<Option<crate::mir::BlockId>> {
-        Ok(match exit {
-            Exit::Goto(to) => Some(to),
-            Exit::Switch { on, cases, otherwise } => {
-                let value = self.number_of(here, on)?;
-                let cases = &here.ready.instance.body()[cases];
-                let found = cases.iter().find(|&&(case, _)| case == value);
-                Some(found.map_or(otherwise, |&(_, to)| to))
-            }
-            Exit::Return => None,
-            Exit::Trap(trap) => {
-                return Err(Stop::Why(match trap {
-                    Trap::Overflow => Why::Overflow,
-                    Trap::Bounds => Why::Bounds,
-                    Trap::CharBoundary => Why::CharBoundary,
-                    Trap::OutOfMemory => Why::OutOfMemory,
-                    Trap::DivideByZero => Why::DivideByZero,
-                    Trap::Panic => Why::Panic(String::new()),
-                }));
-            }
-            Exit::Unreachable => return Err(Undefined::Unreachable.into()),
-        })
-    }
-
-    fn stmt(&mut self, here: &Here, stmt: Stmt) -> Run<()> {
-        match stmt {
-            Stmt::Set { to, value } => self.set(here, to, value),
-            Stmt::Call { to, callee, args } => self.call(here, to, callee, args),
-            Stmt::Drop(parts) => {
-                for &part in &here.ready.instance.body()[parts] {
-                    self.drop_part(here, part)?;
-                }
-                Ok(())
-            }
-            Stmt::Bounds(place) => self.bounds(here, place),
-            Stmt::End(local) => {
-                let own = &mut self.locals[here.base + local.index()];
-                *own = self.db.eval.memory.end(*own);
-                Ok(())
-            }
-            // The checkers are done.
-            Stmt::Use(_) => Ok(()),
-            Stmt::Asm(_) => Err(Why::Assembly.into()),
-        }
-    }
-
-    /// Checks the last step of `place`.
-    fn bounds(&mut self, here: &Here, place: PlaceId) -> Run<()> {
-        let body = here.ready.instance.body();
-        let Some(parent) = body[place].parent else { return Ok(()) };
-        let len = self.len(here, parent)?;
-        match body[place].step {
-            Step::Index(index) => {
-                let index = self.index(here, index)?;
-                match index < len {
-                    true => Ok(()),
-                    false => Err(Why::Index { index, len }.into()),
-                }
-            }
-            Step::FromStart(index) => match u64::from(index) < len {
-                true => Ok(()),
-                false => Err(Why::Index { index: index.into(), len }.into()),
-            },
-            Step::Range { start, end } => {
-                let (start, end) = (self.index(here, start)?, self.index(here, end)?);
-                if (start > end) || (end > len) {
-                    return Err(Why::Range { start, end, len }.into());
-                }
-                if let info::Form::Str = here.info(parent).form {
-                    let whole = self.place(here, parent)?;
-                    for at in [start, end] {
-                        if at < len {
-                            let byte = self.read_number(whole.pointer.plus(at), 1, 1)?;
-                            // Every byte of a character but its first starts so.
-                            if (byte & 0xc0) == 0x80 {
-                                return Err(Why::CharBoundary.into());
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // Drops
-
-    fn drop_part(&mut self, here: &Here, part: Part) -> Run<()> {
-        match part {
-            Part::Value(place) => {
-                let info = here.info(place);
-                if !self.db.drops(info.ty) {
-                    return Ok(());
-                }
-                let found = self.place(here, place)?;
-                match found.meta {
-                    Meta::Object(ty) => match self.db.drops(ty) {
-                        true => self.run_glue(Glue::Drop(ty), Given::One(found.pointer)),
-                        false => Ok(()),
-                    },
-                    Meta::Len(_) => self.run_glue(Glue::Drop(info.ty), Given::Two(found.pointer, found.meta)),
-                    Meta::None => self.run_glue(Glue::Drop(info.ty), Given::One(found.pointer)),
-                }
-            }
-            Part::Block(place) => {
-                let info = here.info(place);
-                let own = self.place(here, place)?;
-                let (pointer, meta) = self.read_wide(own.pointer, info)?;
-                let (size, align) = self.size_of(info, meta)?;
-                match size {
-                    0 => Ok(()),
-                    _ => self.db.eval.memory.free(pointer, size, align),
-                }
-            }
-        }
-    }
-
-    fn run_glue(&mut self, glue: Glue, given: Given) -> Run<()> {
-        let ready = info::ready(self.db, Code::Glue(glue))?;
-        let call = self.enter(ready)?;
-        self.store(self.locals[call.base + 1], call.ready.local(1), given)?;
-        self.run(&call)?;
-        self.leave(&call);
-        Ok(())
+        let made = lower(self.db, code)?;
+        self.db.eval.compiled.push(Rc::new(made));
+        let number = self.db.eval.compiled.len() as u32 - 1;
+        self.db.eval.numbers.insert(code, number);
+        Ok(number)
     }
 
     // ---------------------------------------------------------------------
     // Calls
 
-    fn call(&mut self, here: &Here, to: PlaceId, callee: CallSlot, args: List<Operand>) -> Run<()> {
-        let args = &here.ready.instance.body()[args];
-        let target = here.ready.instance.target(callee);
-        self.call_target(here, target, None, args, to)
+    /// Starts a call whose registers start at `base`, and its own memory at `memory`.
+    fn enter(&mut self, code: Rc<Compiled>, base: usize, memory: usize) -> Run<()> {
+        let top = self.db.eval.memory.top();
+        if code.room != [0, 0] {
+            self.db.eval.memory.enter(memory, code.room, code.given.clone())?;
+        }
+        if self.frames.len() >= self.limits.calls {
+            return Err(Why::Calls(self.limits.calls).into());
+        }
+        let end = base + code.registers;
+        if end > self.registers.len() {
+            self.registers.resize(end.next_power_of_two().max(256), 0);
+        }
+        if !code.blocks.is_empty() {
+            let first = base + (code.first_block as usize);
+            self.registers[first..(first + code.blocks.len())].fill(0);
+        }
+        self.frames.push(Frame { code, next: 0, base, memory, top });
+        Ok(())
     }
 
-    /// Calls `target` with `first`, when there is one, and then `args`.
-    pub fn call_target(
-        &mut self,
-        here: &Here,
-        target: Target,
-        first: Option<Given>,
-        args: &[Operand],
-        to: PlaceId,
-    ) -> Run<()> {
-        match target {
-            Target::Code(code) => self.call_code(here, code, first, args, to),
-            Target::Intrinsic(intrinsic, of) => self.intrinsic(here, intrinsic, of, args, to),
-            Target::Foreign(def) => Err(Why::Foreign(self.db.name_of(def)).into()),
-            Target::Later(what) => self.later(here, what, args, to),
-            Target::Unknown(def) => Err(Why::NotYet(self.db.path(def)).into()),
-            Target::Dynamic(of) => {
-                let Some((&own, rest)) = args.split_first() else { return Err(Stop::Failed) };
-                let Given::Two(pointer, Meta::Object(ty)) = self.operand(here, own)?.0 else {
-                    return Err(Why::NotYet(self.db.path(of.def)).into());
-                };
-                let target = self.method_of(of, ty);
-                self.call_target(here, target, Some(Given::One(pointer)), rest, to)
-            }
-            Target::Pointer { by_ref } => {
-                let Some((&own, rest)) = args.split_first() else { return Err(Stop::Failed) };
-                let Given::One(mut pointer) = self.operand(here, own)?.0 else { return Err(Stop::Failed) };
-                if by_ref {
-                    pointer = self.read_pointer(pointer)?;
-                }
-                match pointer.base.to() {
-                    To::Fn(code) if pointer.at == 0 => {
-                        let code = self.db.code(code);
-                        self.call_code(here, code, None, rest, to)
-                    }
-                    To::Foreign(def) => Err(Why::Foreign(self.db.name_of(def)).into()),
-                    _ => Err(Undefined::WrongFunction.into()),
-                }
-            }
+    /// The code that a call runs, once it is found that it takes what the call gives.
+    fn linked(&mut self, site: &CallSite, code: Code) -> Run<Rc<Compiled>> {
+        let number = self.compiled(code)?;
+        let compiled = self.db.eval.compiled[number as usize].clone();
+        let (own, given) = (&compiled.shape, &site.shape);
+        let gives = (own[0] == given[0]) || (own[0] == Class::Nothing);
+        if !gives || (own[1..] != given[1..]) {
+            return Err(Undefined::WrongFunction.into());
         }
+        if let Callee::Code(_) = site.callee {
+            site.link.set(Some(number));
+        }
+        Ok(compiled)
     }
 
     /// What `of`, a method of an `any(...)`, is for the type `ty` that it hides.
@@ -338,53 +158,770 @@ impl<'a> Machine<'a> {
         target
     }
 
-    fn call_code(&mut self, here: &Here, code: Code, first: Option<Given>, args: &[Operand], to: PlaceId) -> Run<()> {
-        if !self.db.eval.ready.contains_key(&code)
-            && let Some((file, span, _)) = self.at()
-        {
-            self.db.use_at(code, (file, span));
-        }
-        let ready = info::ready(self.db, code)?;
-        let call = self.enter(ready)?;
-        let params = call.ready.instance.body().params;
-        let from = usize::from(first.is_some());
-        if params != (from + args.len()) {
-            return Err(Undefined::WrongFunction.into());
-        }
-        if let Some(first) = first {
-            self.store(self.locals[call.base + 1], call.ready.local(1), first)?;
-        }
-        for (index, &arg) in args.iter().enumerate() {
-            let param = index + from + 1;
-            let (given, info) = self.operand(here, arg)?;
-            let own = call.ready.local(param);
-            if own.size != info.size {
-                return Err(Undefined::WrongFunction.into());
+    /// What `target` runs, when that is written in Hexlang.
+    fn code_of(&mut self, target: Target) -> Run<Code> {
+        Err(match target {
+            Target::Code(code) => return Ok(code),
+            Target::Foreign(def) => Why::Foreign(self.db.name_of(def)),
+            Target::Unknown(def) | Target::Intrinsic(_, FnRef { def, .. }) | Target::Dynamic(FnRef { def, .. }) => {
+                Why::NotYet(self.db.path(def))
             }
-            self.store(self.locals[call.base + param], own, given)?;
+            Target::Pointer { .. } | Target::Later(_) => return Err(Stop::Failed),
         }
-        self.run(&call)?;
-        let info = call.ready.local(LocalId::RESULT.index());
-        if info.size > 0 {
-            if here.info(to).size != info.size {
-                return Err(Undefined::WrongFunction.into());
-            }
-            let given = self.load(self.locals[call.base], info)?;
-            let to = self.place(here, to)?;
-            self.store_in(to, info, given)?;
-        }
-        self.leave(&call);
-        Ok(())
+        .into())
     }
 
-    /// The code of the function that `here` is of, as the place where a
-    /// `comptime` expression is.
-    pub fn around(&self, here: &Here) -> FnRef {
-        let of = self.db.function_of(here.ready.instance.code);
-        of.expect("the compiler writes no `comptime`")
+    // ---------------------------------------------------------------------
+    // Where it is
+
+    /// Where in the program the innermost call is, and whether that is in the
+    /// code that was to be run. What is in `core` counts as its caller's (spec
+    /// 12.5.2).
+    pub fn at(&self) -> Option<(FileId, Span, bool)> {
+        self.frames.iter().enumerate().rev().find_map(|(index, frame)| {
+            let def = self.db.def(self.db.def_of(frame.code.code)?);
+            let counts = (index == 0) || (def.package != Db::CORE);
+            counts.then(|| (def.file, frame.code.span_before(frame.next), index == 0))
+        })
+    }
+
+    /// The function that runs, as the place where a `comptime` expression is.
+    pub fn around(&self) -> Run<FnRef> {
+        let code = self.frames.last().map(|frame| frame.code.code);
+        code.and_then(|code| self.db.function_of(code)).ok_or(Stop::Failed)
     }
 
     pub fn static_data(&mut self, def: DefId) -> Run<super::DataId> {
         self.db.const_data(def).ok_or(Stop::Failed)
+    }
+
+    // ---------------------------------------------------------------------
+    // Registers and memory
+
+    fn pointer_in(&self, register: usize) -> Pointer {
+        Pointer {
+            at: self.registers[register],
+            base: Base::from_bits(self.registers[register + 1]),
+        }
+    }
+
+    fn set_pointer(&mut self, register: usize, pointer: Pointer) {
+        self.registers[register] = pointer.at;
+        self.registers[register + 1] = pointer.base.bits();
+    }
+
+    /// The value of the type `info` in the registers from `first` on.
+    fn given(&self, first: usize, info: &Info) -> Given {
+        match Class::of(info) {
+            Class::Nothing => Given::Nothing,
+            Class::Number(kind) => Given::One(Pointer::number(kind.stored(self.registers[first]))),
+            Class::Memory(_) => Given::One(Pointer::number(self.registers[first])),
+            Class::Pair => Given::One(self.pointer_in(first)),
+            Class::Triple => {
+                let third = self.registers[first + 2];
+                let meta = match info.form {
+                    Form::Object { .. } => Meta::Object(TyId::from_bits(third)),
+                    _ => Meta::Len(third),
+                };
+                Given::Two(self.pointer_in(first), meta)
+            }
+        }
+    }
+
+    fn set_given(&mut self, first: usize, info: &Info, given: Given) -> Run<()> {
+        match given {
+            Given::One(pointer) => match Kind::of(info) {
+                Some(kind) => self.registers[first] = kind.widen(pointer.at),
+                None => self.set_pointer(first, pointer),
+            },
+            Given::Two(pointer, meta) => {
+                self.set_pointer(first, pointer);
+                self.registers[first + 2] = match meta {
+                    Meta::None => 0,
+                    Meta::Len(len) => len,
+                    Meta::Object(ty) => ty.to_bits(),
+                };
+            }
+            Given::Nothing | Given::Memory { .. } => return Err(Stop::Failed),
+        }
+        Ok(())
+    }
+
+    /// The memory of the innermost call that `side` is.
+    fn side(&mut self, side: Side, size: u64, align: u64) -> Run<At> {
+        match self.own(side, size) {
+            Ok(own) => Ok(own.read()),
+            Err(pointer) => self.reach(pointer, size, align),
+        }
+    }
+
+    fn side_mut(&mut self, side: Side, size: u64, align: u64) -> Run<AtMut> {
+        match self.own(side, size) {
+            Ok(own) => Ok(own),
+            Err(pointer) => self.reach_mut(pointer, size, align),
+        }
+    }
+
+    /// The memory of the innermost call that `side` is, or the pointer that it is behind.
+    #[inline]
+    fn own(&self, side: Side, size: u64) -> Result<AtMut, Pointer> {
+        let frame = &self.frames[self.frames.len() - 1];
+        let start = match side {
+            Side::Own(at) => frame.memory + (at as usize),
+            Side::Next(at) => frame.memory + frame.code.room[0] + (at as usize),
+            Side::At { pointer, at } => {
+                return Err(self.pointer_in(frame.base + (pointer as usize)).plus(at.into()));
+            }
+        };
+        Ok(Memory::own(start, size as usize))
+    }
+
+    /// A pointer to what `side` is. The block that it may need for that goes with the next
+    /// `pop`.
+    fn pointer_to(&mut self, side: Side, info: &Info) -> Pointer {
+        match self.own(side, info.size) {
+            Ok(own) => self.db.eval.memory.block_of(own, info.align),
+            Err(pointer) => pointer,
+        }
+    }
+
+    /// What a rare operation takes. `core` ends the block that it may need.
+    pub fn value_of(&mut self, own: &Argument) -> Given {
+        match own.at {
+            Place::Nothing => Given::Nothing,
+            Place::Registers(first) => {
+                let base = self.frames[self.frames.len() - 1].base;
+                self.given(base + (first as usize), &own.info)
+            }
+            Place::Memory(side) => Given::Memory {
+                pointer: self.pointer_to(side, &own.info),
+                moved: own.moved,
+            },
+        }
+    }
+
+    /// Puts what an operation gives where `result` is.
+    fn set_result(&mut self, result: &Argument, to: Option<Pointer>, given: Given) -> Run<()> {
+        match (result.at, given) {
+            // It is there already.
+            (_, Given::Nothing) | (Place::Nothing, _) => Ok(()),
+            (Place::Registers(first), _) => {
+                let base = self.frames[self.frames.len() - 1].base;
+                self.set_given(base + (first as usize), &result.info, given)
+            }
+            (Place::Memory(_), _) => self.store(to.ok_or(Stop::Failed)?, &result.info, given),
+        }
+    }
+
+    /// Does an operation of `core` that has no instructions of its own.
+    fn core(&mut self, which: instance::Intrinsic, of: FnRef, args: &[Argument], result: &Argument) -> Run<()> {
+        let top = self.db.eval.memory.top();
+        let mut given = [Given::Nothing; 5];
+        for (given, own) in given.iter_mut().zip(args) {
+            *given = self.value_of(own);
+        }
+        let to = match result.at {
+            Place::Memory(side) => Some(self.pointer_to(side, &result.info)),
+            Place::Nothing | Place::Registers(_) => None,
+        };
+        let done = self.intrinsic(which, of, given, args, &result.info, to)?;
+        self.set_result(result, to, done)?;
+        self.db.eval.memory.pop(top);
+        Ok(())
+    }
+
+    /// Does what a call of computed types does. Gives the code that it runs, if any.
+    fn later(&mut self, call: &LaterCall) -> Run<Option<Rc<Compiled>>> {
+        let top = self.db.eval.memory.top();
+        let to = match call.result.at {
+            Place::Memory(side) => Some(self.pointer_to(side, &call.result.info)),
+            Place::Nothing | Place::Registers(_) => None,
+        };
+        let code = match self.done(call)? {
+            Done::Gives(given) => {
+                self.set_result(&call.result, to, given)?;
+                None
+            }
+            Done::Runs(Target::Intrinsic(which, of)) => {
+                self.core(which, of, &call.args, &call.result)?;
+                None
+            }
+            Done::Runs(target) => {
+                let code = self.code_of(target)?;
+                Some(self.linked(&call.site, code)?)
+            }
+        };
+        self.db.eval.memory.pop(top);
+        Ok(code)
+    }
+
+    // ---------------------------------------------------------------------
+    // Instructions
+
+    /// Runs the innermost call, and all that it calls, up to the end of the outermost.
+    fn run(&mut self) -> Run<()> {
+        let mut code: Rc<Compiled>;
+        let (mut next, mut base, mut memory);
+        macro_rules! resume {
+            () => {
+                let frame = &self.frames[self.frames.len() - 1];
+                (next, base, memory) = (frame.next, frame.base, frame.memory);
+                code = frame.code.clone();
+            };
+        }
+        macro_rules! pause {
+            () => {
+                let last = self.frames.len() - 1;
+                self.frames[last].next = next;
+            };
+        }
+        // The value of a result, which stops this when it has none.
+        macro_rules! get {
+            ($found:expr) => {
+                match $found {
+                    Ok(found) => found,
+                    Err(why) => {
+                        pause!();
+                        return Err(why.into());
+                    }
+                }
+            };
+        }
+        macro_rules! need {
+            ($holds:expr, $why:expr) => {
+                if !$holds {
+                    pause!();
+                    return Err($why.into());
+                }
+            };
+        }
+        macro_rules! r {
+            ($register:expr) => {
+                self.registers[base + ($register as usize)]
+            };
+        }
+        macro_rules! pointer {
+            ($register:expr) => {
+                self.pointer_in(base + ($register as usize))
+            };
+        }
+        macro_rules! arithmetic {
+            ($ty:ty, $op:ident, $to:expr, $a:expr, $b:expr) => {
+                match (r!($a) as $ty).$op(r!($b) as $ty) {
+                    Some(found) => r!($to) = found as i64 as u64,
+                    None => need!(false, Why::Overflow),
+                }
+            };
+        }
+        // For unsigned types, whose numbers are never below zero.
+        macro_rules! plain {
+            ($ty:ty, $op:ident, $to:expr, $a:expr, $b:expr) => {
+                match (r!($a) as $ty).$op(r!($b) as $ty) {
+                    Some(found) => r!($to) = u64::from(found),
+                    None => need!(false, Why::Overflow),
+                }
+            };
+        }
+        macro_rules! load {
+            ($to:expr, $pointer:expr, $at:expr, $size:expr, $as:ty) => {{
+                let at = get!(self.reach(pointer!($pointer).plus($at.into()), $size, $size));
+                r!($to) = get!(self.db.eval.memory.number(at)) as $as as i64 as u64;
+            }};
+        }
+        macro_rules! load_own {
+            ($to:expr, $at:expr, $size:expr, $as:ty) => {{
+                let at = Memory::own(memory + ($at as usize), $size).read();
+                r!($to) = get!(self.db.eval.memory.number(at)) as $as as i64 as u64;
+            }};
+        }
+        macro_rules! store {
+            ($value:expr, $pointer:expr, $at:expr, $size:expr) => {{
+                let at = get!(self.reach_mut(pointer!($pointer).plus($at.into()), $size, $size));
+                self.db.eval.memory.set_number(at, r!($value));
+            }};
+        }
+        macro_rules! store_own {
+            ($value:expr, $at:expr, $size:expr) => {
+                self.db
+                    .eval
+                    .memory
+                    .set_number(Memory::own(memory + ($at as usize), $size), r!($value))
+            };
+        }
+        // A pointer that is read is not 0.
+        macro_rules! take_pointer {
+            ($to:expr, $at:expr) => {{
+                let found = get!(self.db.eval.memory.pointer($at));
+                if found == Pointer::number(0) {
+                    pause!();
+                    return Err(self.no_value(0));
+                }
+                self.set_pointer(base + ($to as usize), found);
+            }};
+        }
+        macro_rules! call {
+            ($code:expr, $at:expr) => {{
+                let called = $code;
+                pause!();
+                self.enter(called, base + ($at as usize), memory + code.room[0])?;
+                resume!();
+            }};
+        }
+
+        resume!();
+        loop {
+            let op = code.ops[next];
+            next += 1;
+            match op {
+                Op::Move(to, from) => r!(to) = r!(from),
+                Op::Move2(to, from) => {
+                    (r!(to), r!(to + 1)) = (r!(from), r!(from + 1));
+                }
+                Op::Move3(to, from) => {
+                    (r!(to), r!(to + 1), r!(to + 2)) = (r!(from), r!(from + 1), r!(from + 2));
+                }
+                Op::Small(to, number) => r!(to) = i64::from(number) as u64,
+                Op::Word { to, index } => r!(to) = code.words[index as usize],
+                Op::Computed { to, index } => {
+                    let own = &code.computed[index as usize];
+                    let id = match own.known.get() {
+                        Some(known) => known,
+                        None => {
+                            let id = get!(self.db.value_of(own.code).ok_or(Stop::Failed));
+                            own.known.set(Some(id));
+                            id
+                        }
+                    };
+                    self.set_pointer(base + (to as usize), Pointer::to(To::Data(id)));
+                }
+
+                Op::AddI32(to, a, b) => arithmetic!(i32, checked_add, to, a, b),
+                Op::SubI32(to, a, b) => arithmetic!(i32, checked_sub, to, a, b),
+                Op::MulI32(to, a, b) => arithmetic!(i32, checked_mul, to, a, b),
+                Op::AddU32(to, a, b) => plain!(u32, checked_add, to, a, b),
+                Op::SubU32(to, a, b) => plain!(u32, checked_sub, to, a, b),
+                Op::MulU32(to, a, b) => plain!(u32, checked_mul, to, a, b),
+                Op::AddI64(to, a, b) => arithmetic!(i64, checked_add, to, a, b),
+                Op::SubI64(to, a, b) => arithmetic!(i64, checked_sub, to, a, b),
+                Op::MulI64(to, a, b) => arithmetic!(i64, checked_mul, to, a, b),
+                Op::AddU64(to, a, b) => plain!(u64, checked_add, to, a, b),
+                Op::SubU64(to, a, b) => plain!(u64, checked_sub, to, a, b),
+                Op::MulU64(to, a, b) => plain!(u64, checked_mul, to, a, b),
+                Op::WrapAdd32(to, a, b) => r!(to) = (r!(a) as u32).wrapping_add(r!(b) as u32).into(),
+                Op::WrapSub32(to, a, b) => r!(to) = (r!(a) as u32).wrapping_sub(r!(b) as u32).into(),
+                Op::WrapMul32(to, a, b) => r!(to) = (r!(a) as u32).wrapping_mul(r!(b) as u32).into(),
+                Op::WrapAdd64(to, a, b) => r!(to) = r!(a).wrapping_add(r!(b)),
+                Op::WrapSub64(to, a, b) => r!(to) = r!(a).wrapping_sub(r!(b)),
+                Op::WrapMul64(to, a, b) => r!(to) = r!(a).wrapping_mul(r!(b)),
+                Op::And(to, a, b) => r!(to) = r!(a) & r!(b),
+                Op::Or(to, a, b) => r!(to) = r!(a) | r!(b),
+                Op::Xor(to, a, b) => r!(to) = r!(a) ^ r!(b),
+                Op::Math { op, kind, to, by } => r!(to) = get!(ops::binary(op, kind, r!(to), r!(by))),
+                Op::Unary { op, kind, to } => r!(to) = get!(ops::unary(op, kind, r!(to))),
+                Op::Widen { kind, to, value } => r!(to) = kind.widen(r!(value)),
+                Op::Convert { from, kind, to, value } => r!(to) = ops::convert(from, kind, r!(value)),
+                Op::Equal(to, a, b) => r!(to) = (r!(a) == r!(b)).into(),
+                Op::NotEqual(to, a, b) => r!(to) = (r!(a) != r!(b)).into(),
+                Op::LessS(to, a, b) => r!(to) = ((r!(a) as i64) < (r!(b) as i64)).into(),
+                Op::LessU(to, a, b) => r!(to) = (r!(a) < r!(b)).into(),
+                Op::LessEqualS(to, a, b) => r!(to) = ((r!(a) as i64) <= (r!(b) as i64)).into(),
+                Op::LessEqualU(to, a, b) => r!(to) = (r!(a) <= r!(b)).into(),
+                Op::ComparePointers { how, to, a, b } => {
+                    r!(to) = get!(ops::compare_pointers(how, pointer!(a), pointer!(b))).into();
+                }
+                Op::CompareWide { how, to, a, b } => {
+                    let is_same = (pointer!(a) == pointer!(b)) && (r!(a + 2) == r!(b + 2));
+                    r!(to) = match how {
+                        Compare::Eq => is_same.into(),
+                        Compare::Ne => (!is_same).into(),
+                        _ => get!(Err(Stop::from(Why::PointerOrder))),
+                    };
+                }
+
+                Op::Local { to, index } => {
+                    let register = code.first_block + (index as R);
+                    if r!(register) == 0 {
+                        let own = code.blocks[index as usize];
+                        let start = memory + (own.at as usize);
+                        r!(register) = self.db.eval.memory.block(start, own.size, own.align).base.bits();
+                    }
+                    (r!(to), r!(to + 1)) = (0, r!(register));
+                }
+                Op::Add { to, pointer, by } => {
+                    self.set_pointer(base + (to as usize), pointer!(pointer).plus(by.into()));
+                }
+                Op::Index { size, to, pointer, index } => {
+                    let by = r!(index).wrapping_mul(size.into());
+                    self.set_pointer(base + (to as usize), pointer!(pointer).plus(by));
+                }
+                Op::Offset { size, to, pointer, index } => {
+                    let by = (r!(index) as i64).checked_mul(size.into());
+                    let moved = get!(self.offset(pointer!(pointer), by));
+                    self.set_pointer(base + (to as usize), moved);
+                }
+                Op::CheckRef { align, pointer, size } => {
+                    get!(self.check_reference(pointer!(pointer), size.into(), 1 << align));
+                }
+                Op::CheckSlice { align, pointer, size } => {
+                    let size = u64::from(size).saturating_mul(r!(pointer + 2));
+                    get!(self.check_reference(pointer!(pointer), size, 1 << align));
+                }
+                Op::CheckAny { pointer, index } => {
+                    let info = &code.memory[index as usize].info;
+                    let (size, align) = match &info.form {
+                        Form::Any => {
+                            let own = get!(self.info(TyId::from_bits(r!(pointer + 2))));
+                            (own.size, own.align)
+                        }
+                        Form::Slice(elem) => (elem.size.saturating_mul(r!(pointer + 2)), elem.align),
+                        _ => (info.size, info.align),
+                    };
+                    get!(self.check_reference(pointer!(pointer), size, align));
+                }
+                Op::TypeIdOf(to, ty) => r!(to) = self.db.type_id(TyId::from_bits(r!(ty))),
+
+                Op::Bounds { index, len } => {
+                    let (index, len) = (r!(index), r!(len));
+                    need!(index < len, Why::Index { index, len });
+                }
+                Op::BoundsRange { start, end, len } => {
+                    let (start, end, len) = (r!(start), r!(end), r!(len));
+                    need!((start <= end) && (end <= len), Why::Range { start, end, len });
+                }
+                Op::Within { index, len } => need!(r!(index) < r!(len), Undefined::Unchecked),
+                Op::WithinRange { start, end, len } => {
+                    need!((r!(start) <= r!(end)) && (r!(end) <= r!(len)), Undefined::Unchecked);
+                }
+                Op::CutAt { text, at } => {
+                    let at = r!(at);
+                    if at < r!(text + 2) {
+                        let byte = get!(self.read_number(pointer!(text).plus(at), 1, 1));
+                        // Every byte of a character but its first starts so.
+                        need!((byte & 0xc0) != 0x80, Why::CharBoundary);
+                    }
+                }
+                Op::Check { kind, to, value } => {
+                    let stored = r!(value);
+                    if !kind.has(stored) {
+                        pause!();
+                        return Err(self.no_value(stored));
+                    }
+                    r!(to) = kind.widen(stored);
+                }
+                Op::Variant { tag, count } => {
+                    let tag = r!(tag);
+                    if tag >= u64::from(count) {
+                        pause!();
+                        return Err(self.no_variant(tag));
+                    }
+                }
+                Op::VariantAny { tag, index } => {
+                    let info = &code.memory[index as usize].info;
+                    let tag = r!(tag);
+                    let is_one = matches!(&info.form, Form::Union(tags) if tags.values.contains(&tag));
+                    if !is_one {
+                        pause!();
+                        return Err(self.invalid(format!("the tag {tag}"), info));
+                    }
+                }
+
+                Op::Load1 { to, pointer, at } => load!(to, pointer, at, 1, u64),
+                Op::Load2 { to, pointer, at } => load!(to, pointer, at, 2, u64),
+                Op::Load4 { to, pointer, at } => load!(to, pointer, at, 4, u64),
+                Op::Load8 { to, pointer, at } => load!(to, pointer, at, 8, u64),
+                Op::Load1S { to, pointer, at } => load!(to, pointer, at, 1, i8),
+                Op::Load2S { to, pointer, at } => load!(to, pointer, at, 2, i16),
+                Op::Load4S { to, pointer, at } => load!(to, pointer, at, 4, i32),
+                Op::LoadPair { to, pointer, at } => {
+                    let at = get!(self.reach(pointer!(pointer).plus(at.into()), 8, 8));
+                    take_pointer!(to, at);
+                }
+                Op::LoadTriple { to, pointer, at } => {
+                    let at = get!(self.reach(pointer!(pointer).plus(at.into()), 16, 8));
+                    let len = get!(self.db.eval.memory.number(at.part(8, 8)));
+                    take_pointer!(to, at);
+                    r!(to + 2) = len;
+                }
+                Op::Store1 { value, pointer, at } => store!(value, pointer, at, 1),
+                Op::Store2 { value, pointer, at } => store!(value, pointer, at, 2),
+                Op::Store4 { value, pointer, at } => store!(value, pointer, at, 4),
+                Op::Store8 { value, pointer, at } => store!(value, pointer, at, 8),
+                Op::StorePair { value, pointer, at } => {
+                    let at = get!(self.reach_mut(pointer!(pointer).plus(at.into()), 8, 8));
+                    self.db.eval.memory.set_pointer(at, pointer!(value));
+                }
+                Op::StoreTriple { value, pointer, at } => {
+                    let at = get!(self.reach_mut(pointer!(pointer).plus(at.into()), 16, 8));
+                    self.db.eval.memory.set_pointer(at, pointer!(value));
+                    self.db.eval.memory.set_number(at.part(8, 8), r!(value + 2));
+                }
+
+                Op::LoadOwn1 { to, at } => load_own!(to, at, 1, u64),
+                Op::LoadOwn2 { to, at } => load_own!(to, at, 2, u64),
+                Op::LoadOwn4 { to, at } => load_own!(to, at, 4, u64),
+                Op::LoadOwn8 { to, at } => load_own!(to, at, 8, u64),
+                Op::LoadOwn1S { to, at } => load_own!(to, at, 1, i8),
+                Op::LoadOwn2S { to, at } => load_own!(to, at, 2, i16),
+                Op::LoadOwn4S { to, at } => load_own!(to, at, 4, i32),
+                Op::LoadOwnPair { to, at } => {
+                    take_pointer!(to, Memory::own(memory + (at as usize), 8).read());
+                }
+                Op::LoadOwnTriple { to, at } => {
+                    let at = Memory::own(memory + (at as usize), 16).read();
+                    let len = get!(self.db.eval.memory.number(at.part(8, 8)));
+                    take_pointer!(to, at);
+                    r!(to + 2) = len;
+                }
+                Op::StoreOwn1 { value, at } => store_own!(value, at, 1),
+                Op::StoreOwn2 { value, at } => store_own!(value, at, 2),
+                Op::StoreOwn4 { value, at } => store_own!(value, at, 4),
+                Op::StoreOwn8 { value, at } => store_own!(value, at, 8),
+                Op::StoreOwnPair { value, at } => {
+                    let at = Memory::own(memory + (at as usize), 8);
+                    self.db.eval.memory.set_pointer(at, pointer!(value));
+                }
+                Op::StoreOwnTriple { value, at } => {
+                    let at = Memory::own(memory + (at as usize), 16);
+                    self.db.eval.memory.set_pointer(at, pointer!(value));
+                    self.db.eval.memory.set_number(at.part(8, 8), r!(value + 2));
+                }
+
+                Op::LoadAny { to, index } => {
+                    let own = &code.memory[index as usize];
+                    let at = get!(self.side(own.at, own.info.size, own.info.align));
+                    let given = get!(self.words_at(at, &own.info));
+                    get!(self.set_given(base + (to as usize), &own.info, given));
+                }
+                Op::StoreAny { value, index } => {
+                    let own = &code.memory[index as usize];
+                    let at = get!(self.side_mut(own.at, own.info.size, own.info.align));
+                    let given = self.given(base + (value as usize), &own.info);
+                    self.set_words_at(at, &own.info, given);
+                }
+                Op::TagAny { to, index } => {
+                    let own = &code.memory[index as usize];
+                    let at = get!(self.side(own.at, own.info.size, own.info.align));
+                    r!(to) = get!(self.tag_in(at, &own.info)).0;
+                }
+                Op::Clear(index) => {
+                    let own = &code.memory[index as usize];
+                    let at = get!(self.side_mut(own.at, own.info.size, 1));
+                    self.db.eval.memory.forget(at);
+                }
+                Op::Zero(index) => {
+                    let own = &code.memory[index as usize];
+                    let at = get!(self.side_mut(own.at, own.info.size, own.info.align));
+                    self.db.eval.memory.set_zero(at);
+                }
+                Op::Copy(index) => {
+                    let own = code.copies[index as usize];
+                    let from = get!(self.side(own.from, own.size, own.align));
+                    let to = get!(self.side_mut(own.to, own.size, own.align));
+                    self.db.eval.memory.copy(to, from);
+                    if own.moved && !to.read().overlaps(from) {
+                        let from = get!(self.side_mut(own.from, own.size, 1));
+                        self.db.eval.memory.forget(from);
+                    }
+                }
+                Op::Repeat(index) => {
+                    let own = code.repeats[index as usize];
+                    let at = get!(self.side_mut(own.at, own.size, 1));
+                    // What is written so far is copied behind itself.
+                    let (mut done, size) = (own.elem as usize, own.size as usize);
+                    while (done < size) && (done > 0) {
+                        let more = done.min(size - done);
+                        self.db.eval.memory.copy(at.part(done, more), at.read().part(0, more));
+                        done += more;
+                    }
+                }
+                Op::End(index) => {
+                    let register = code.first_block + (index as R);
+                    let own = code.blocks[index as usize];
+                    let ended = Base::from_bits(r!(register));
+                    if !ended.is_none() {
+                        let next = self.db.eval.memory.end(Pointer { base: ended, at: 0 });
+                        r!(register) = next.base.bits();
+                    } else if own.size > 0 {
+                        let at = Memory::own(memory + (own.at as usize), own.size);
+                        self.db.eval.memory.forget(at);
+                    }
+                }
+
+                Op::GetBits { from, to, whole, width } => r!(to) = width.widen(r!(whole) >> from),
+                Op::SetBits { from, whole, value, width } => {
+                    let mask = (u64::MAX >> (64 - width.bits())) << from;
+                    r!(whole) = (r!(whole) & !mask) | ((r!(value) << from) & mask);
+                }
+
+                Op::Steps(count) => {
+                    self.steps += u64::from(count);
+                    need!(self.steps <= self.limits.steps, Why::Steps(self.limits.steps));
+                }
+                Op::Goto(to) => next = to as usize,
+                Op::If(on, to) => {
+                    if r!(on) != 0 {
+                        next = to as usize;
+                    }
+                }
+                Op::IfNot(on, to) => {
+                    if r!(on) == 0 {
+                        next = to as usize;
+                    }
+                }
+                Op::Switch { on, index } => {
+                    let (own, on) = (&code.switches[index as usize], r!(on));
+                    let found = own.cases.binary_search_by_key(&on, |&(case, _)| case);
+                    next = found.map_or(own.otherwise, |at| own.cases[at].1) as usize;
+                }
+                Op::Call { at, index } => {
+                    let site = &code.calls[index as usize];
+                    let called = match (site.link.get(), site.callee) {
+                        (Some(number), _) => self.db.eval.compiled[number as usize].clone(),
+                        (None, Callee::Code(own)) => {
+                            pause!();
+                            self.linked(site, own)?
+                        }
+                        _ => get!(Err(Stop::Failed)),
+                    };
+                    call!(called, at);
+                }
+                Op::CallPointer { at, callee, index } => {
+                    let site = &code.calls[index as usize];
+                    let callee = pointer!(callee);
+                    pause!();
+                    let own = match callee.base.to() {
+                        To::Fn(own) if callee.at == 0 => self.db.code(own),
+                        To::Foreign(def) => return Err(Why::Foreign(self.db.name_of(def)).into()),
+                        _ => return Err(Undefined::WrongFunction.into()),
+                    };
+                    let called = self.linked(site, own)?;
+                    call!(called, at);
+                }
+                Op::CallMethod { at, ty, index } => {
+                    let site = &code.calls[index as usize];
+                    let ty = TyId::from_bits(r!(ty));
+                    pause!();
+                    let Callee::Method(of) = site.callee else { return Err(Stop::Failed) };
+                    let target = self.method_of(of, ty);
+                    let own = self.code_of(target)?;
+                    let called = self.linked(site, own)?;
+                    call!(called, at);
+                }
+                Op::DropObject { at } => {
+                    let ty = TyId::from_bits(r!(at + 2));
+                    if self.db.drops(ty) {
+                        pause!();
+                        let number = self.compiled(Code::Glue(Glue::Drop(ty)))?;
+                        let called = self.db.eval.compiled[number as usize].clone();
+                        call!(called, at);
+                    }
+                }
+                Op::Later { at, index } => {
+                    pause!();
+                    if let Some(called) = self.later(&code.laters[index as usize])? {
+                        call!(called, at);
+                    }
+                }
+                Op::Core(index) => {
+                    let own = &code.cores[index as usize];
+                    pause!();
+                    self.core(own.which, own.of, &own.args, &own.result)?;
+                }
+                Op::Free { pointer, index } => {
+                    let info = &code.memory[index as usize].info;
+                    let given = self.given(base + (pointer as usize), info);
+                    let (own, meta) = match given {
+                        Given::Two(own, meta) => (own, meta),
+                        _ => (pointer!(pointer), Meta::None),
+                    };
+                    let (size, align) = get!(self.size_of(info, meta));
+                    if size > 0 {
+                        get!(self.db.eval.memory.free(own, size, align));
+                    }
+                }
+                Op::Return => {
+                    let done = self.frames.pop();
+                    match done {
+                        Some(done) if !self.frames.is_empty() => self.db.eval.memory.pop(done.top),
+                        // The result may be in the memory of the outermost.
+                        _ => return Ok(()),
+                    }
+                    resume!();
+                }
+                Op::Trap(trap) => {
+                    pause!();
+                    return Err(Stop::Why(match trap {
+                        Trap::Overflow => Why::Overflow,
+                        Trap::Bounds => Why::Bounds,
+                        Trap::CharBoundary => Why::CharBoundary,
+                        Trap::OutOfMemory => Why::OutOfMemory,
+                        Trap::DivideByZero => Why::DivideByZero,
+                        Trap::Panic => Why::Panic(String::new()),
+                    }));
+                }
+                Op::Fail(index) => {
+                    pause!();
+                    return Err(match &code.fails[index as usize] {
+                        Failure::Why(why) => Stop::Why(why.clone()),
+                        Failure::Reported => Stop::Failed,
+                    });
+                }
+            }
+        }
+    }
+
+    /// `pointer` moved by so many bytes, which it must stay in its block with. `None` is more
+    /// than 64 bits can say.
+    pub fn offset(&mut self, pointer: Pointer, by: Option<i64>) -> Run<Pointer> {
+        let by = by.ok_or(Undefined::LeavesBlock)?;
+        let len = match pointer.base.to() {
+            To::Fn(_) | To::Vtable(_) | To::Foreign(_) => 0,
+            _ if by == 0 => return Ok(pointer),
+            To::Nothing => return Err(Undefined::LeavesBlock.into()),
+            _ => {
+                let own = self.with_data(pointer)?;
+                self.db.eval.memory.size_of(own)?
+            }
+        };
+        let moved = pointer.plus(by as u64);
+        match moved.at <= len {
+            true => Ok(moved),
+            false => Err(Undefined::LeavesBlock.into()),
+        }
+    }
+
+    /// What the instruction that runs read is no value of its type.
+    #[cold]
+    fn no_value(&mut self, found: u64) -> Stop {
+        self.not_in_type(found.to_string())
+    }
+
+    #[cold]
+    fn no_variant(&mut self, tag: u64) -> Stop {
+        self.not_in_type(format!("the tag {tag}"))
+    }
+
+    fn not_in_type(&mut self, found: String) -> Stop {
+        let ty = self.frames.last().and_then(|frame| frame.code.type_before(frame.next));
+        match ty.map(|ty| self.info(ty)) {
+            Some(Ok(info)) => self.invalid(found, &info),
+            Some(Err(stop)) => stop,
+            None => Stop::Failed,
+        }
+    }
+
+    /// `a op b`, of values that a rare operation has.
+    pub fn combine(&mut self, op: BinOp, a: Given, b: Given, info: &Info) -> Run<Given> {
+        if let (BinOp::Compare(how), Given::One(x), Given::One(y)) = (op, a, b)
+            && !(x.base.is_none() && y.base.is_none())
+        {
+            let found = ops::compare_pointers(how, x, y)?;
+            return Ok(Given::One(Pointer::number(found.into())));
+        }
+        let kind = Kind::of(info).unwrap_or(Kind::U64);
+        let (a, b) = (self.as_number(a, info)?, self.as_number(b, info)?);
+        let found = ops::binary(op, kind, kind.widen(a), kind.widen(b))?;
+        let found = if let BinOp::Compare(_) = op { found } else { kind.stored(found) };
+        Ok(Given::One(Pointer::number(found)))
     }
 }

@@ -1,38 +1,35 @@
-//! What `core` does through a builtin without a body.
+//! What `core` does through a builtin without a body. The ones that code does all the time have
+//! instructions of their own (`lower`), and come here only for a type that the code computed.
 
 use super::{
     Pointer, Run, Stop, To, Undefined, Why,
+    code::{Argument, Kind},
     info::{Form, Info, Tags},
-    ops::{Float, each_float},
-    run::{Here, Machine},
+    ops::{self, Float, each_float},
+    run::Machine,
     values::{Given, Meta, cut, widen},
 };
 use crate::{
     bodies::tree::FnRef,
-    mir::{BinOp, Compare, Convert, Mode, Operand, PlaceId, UnOp, instance::Intrinsic},
+    mir::{BinOp, Compare, Mode, UnOp, instance::Intrinsic},
     types::ty::{Arg, TyId},
 };
 
 impl Machine<'_> {
+    /// Does `intrinsic` with `given`, which `args` say the types of. What it gives is of the type
+    /// `result`, and is at `to` when it is in memory and this gives nothing.
     pub fn intrinsic(
         &mut self,
-        here: &Here,
         intrinsic: Intrinsic,
         of: FnRef,
-        args: &[Operand],
-        to: PlaceId,
-    ) -> Run<()> {
-        let result = here.info(to);
-        let mut given = [Given::Nothing; 5];
-        let mut infos: Vec<&Info> = Vec::with_capacity(args.len());
-        for (index, &arg) in args.iter().enumerate() {
-            let (value, info) = self.operand(here, arg)?;
-            given[index] = value;
-            infos.push(info);
-        }
+        given: [Given; 5],
+        args: &[Argument],
+        result: &Info,
+        to: Option<Pointer>,
+    ) -> Run<Given> {
         let [a, b, c, d, _] = given;
-        let own = |index: usize| -> &Info { infos[index] };
-        let done = match intrinsic {
+        let own = |index: usize| -> &Info { &args[index].info };
+        Ok(match intrinsic {
             Intrinsic::SizeOf => word(self.ty_arg(of)?.size),
             Intrinsic::AlignOf => word(self.ty_arg(of)?.align),
             Intrinsic::TypeName => {
@@ -58,7 +55,7 @@ impl Machine<'_> {
             | Intrinsic::RawOf
             | Intrinsic::RawMutOf
             | Intrinsic::ArrayOf => {
-                let second = infos.get(1).copied().unwrap_or(own(0));
+                let second = args.get(1).map_or(own(0), |own| &own.info);
                 word(self.made_type(intrinsic, [(a, own(0)), (b, second)])?.to_bits())
             }
 
@@ -75,16 +72,11 @@ impl Machine<'_> {
                     return Err(Undefined::Unchecked.into());
                 }
                 // It may be aligned otherwise.
-                let top = self.db.eval.memory.top();
                 let from = self.push(own(0))?;
                 self.store(from, own(0), a)?;
                 let target = self.push(result)?;
                 self.copy(from, target, result.size, 1)?;
-                let value = self.load(target, result)?;
-                let to = self.place(here, to)?;
-                self.store_in(to, result, value)?;
-                self.db.eval.memory.pop(top);
-                return Ok(());
+                self.load(target, result)?
             }
             Intrinsic::Same => word(
                 match (a, b) {
@@ -126,7 +118,7 @@ impl Machine<'_> {
             | Intrinsic::ShownTokens
             | Intrinsic::FailAt
             | Intrinsic::FailInText
-            | Intrinsic::FailAtCall => self.macro_intrinsic(here, intrinsic, given, &infos)?,
+            | Intrinsic::FailAtCall => self.macro_intrinsic(intrinsic, given, args)?,
 
             Intrinsic::Panic => return Err(Why::Panic(self.text(a)?).into()),
             Intrinsic::OutOfBounds => return Err(Why::Bounds.into()),
@@ -144,14 +136,9 @@ impl Machine<'_> {
                 value
             }
             Intrinsic::ReadUnaligned => {
-                let top = self.db.eval.memory.top();
                 let beside = self.push(result)?;
                 self.copy(pointer(a)?, beside, result.size, 1)?;
-                let value = self.load(beside, result)?;
-                let to = self.place(here, to)?;
-                self.store_in(to, result, value)?;
-                self.db.eval.memory.pop(top);
-                return Ok(());
+                self.load(beside, result)?
             }
             Intrinsic::Write | Intrinsic::WriteVolatile => {
                 self.check_aligned(a, own(1))?;
@@ -159,11 +146,9 @@ impl Machine<'_> {
                 Given::Nothing
             }
             Intrinsic::WriteUnaligned => {
-                let top = self.db.eval.memory.top();
                 let beside = self.push(own(1))?;
                 self.store(beside, own(1), b)?;
                 self.copy(beside, pointer(a)?, own(1).size, 1)?;
-                self.db.eval.memory.pop(top);
                 Given::Nothing
             }
             Intrinsic::Copy | Intrinsic::CopyApart => {
@@ -180,26 +165,12 @@ impl Machine<'_> {
             }
             Intrinsic::Offset => {
                 let by = self.offset_by(of, b, own(1))?;
-                let from = pointer(a)?;
-                let len = match from.base.to() {
-                    To::Fn(_) | To::Vtable(_) | To::Foreign(_) => 0,
-                    _ if by == 0 => return self.give(here, to, result, a),
-                    To::Nothing => 0,
-                    _ => {
-                        let from = self.with_data(from)?;
-                        self.db.eval.memory.size_of(from)?
-                    }
-                };
-                let moved = from.plus(by as u64);
-                if from.base.is_none() || (moved.at > len) {
-                    return Err(Undefined::LeavesBlock.into());
-                }
-                Given::One(moved)
+                Given::One(self.offset(pointer(a)?, Some(by))?)
             }
             Intrinsic::WrappingOffset => {
                 let by = self.offset_by(of, b, own(1))?;
                 let moved = pointer(a)?.plus(by as u64);
-                return self.give_optional(here, to, result, (moved != Pointer::number(0)).then_some(moved));
+                self.give_optional(to, result, (moved != Pointer::number(0)).then_some(moved))?
             }
             Intrinsic::Slice => {
                 let len = self.as_number(b, own(1))?;
@@ -210,7 +181,7 @@ impl Machine<'_> {
             Intrinsic::HeapAlloc => {
                 let (size, align) = (self.as_number(a, own(0))?, self.as_number(b, own(1))?);
                 let made = self.db.eval.memory.alloc(size, align)?;
-                return self.give_optional(here, to, result, made);
+                self.give_optional(to, result, made)?
             }
             Intrinsic::HeapFree => {
                 let (size, align) = (self.as_number(b, own(1))?, self.as_number(c, own(2))?);
@@ -227,7 +198,7 @@ impl Machine<'_> {
                     self.copy(from, made, size.min(new), 1)?;
                     self.db.eval.memory.free(from, size, align)?;
                 }
-                return self.give_optional(here, to, result, made);
+                self.give_optional(to, result, made)?
             }
             Intrinsic::MakeStatic => {
                 let info = self.ty_arg(of)?;
@@ -250,11 +221,11 @@ impl Machine<'_> {
             }
             Intrinsic::AtomicCompareExchange => {
                 let before = self.load(pointer(a)?, own(1))?;
-                let same = self.binary(BinOp::Compare(Compare::Eq), (before, own(1)), (b, own(1)))?;
-                if self.as_number(same, own(1))? != 0 {
+                let same = self.combine(BinOp::Compare(Compare::Eq), before, b, own(1))?;
+                if pointer(same)? != Pointer::number(0) {
                     self.store(pointer(a)?, own(2), c)?;
                 }
-                return self.give_pair(here, to, result, before, same);
+                self.give_pair(to, result, before, same)?
             }
             Intrinsic::AtomicAdd
             | Intrinsic::AtomicSub
@@ -269,12 +240,16 @@ impl Machine<'_> {
                     _ => BinOp::BitXor,
                 };
                 let before = self.load(pointer(a)?, result)?;
-                let after = self.binary(op, (before, result), (b, own(1)))?;
+                let after = self.combine(op, before, b, own(1))?;
                 self.store(pointer(a)?, own(1), after)?;
                 before
             }
 
-            Intrinsic::Cast => self.convert(Convert::Number, a, own(0), result)?,
+            Intrinsic::Cast => {
+                let (Some(from), Some(to)) = (Kind::of(own(0)), Kind::of(result)) else { return Err(Stop::Failed) };
+                let value = from.widen(self.as_number(a, own(0))?);
+                word(to.stored(ops::convert(from, to, value)))
+            }
             Intrinsic::CountOnes => word(self.bits_of(a, own(0))?.0.count_ones().into()),
             Intrinsic::LeadingZeros => {
                 let (number, bits) = self.bits_of(a, own(0))?;
@@ -313,16 +288,20 @@ impl Machine<'_> {
                 };
                 let low = self.of_bits(wrapped as u64, own(0));
                 let overflows = exact != Some(self.number_in(low, own(0))?);
-                return self.give_pair(here, to, result, low, word(overflows.into()));
+                self.give_pair(to, result, low, word(overflows.into()))?
             }
             Intrinsic::WideningMul => {
                 let ((x, bits), (y, _)) = (self.bits_of(a, own(0))?, self.bits_of(b, own(1))?);
                 let whole = u128::from(x) * u128::from(y);
                 let low = self.of_bits(whole as u64, own(0));
                 let high = self.of_bits((whole >> bits) as u64, own(0));
-                return self.give_pair(here, to, result, low, high);
+                self.give_pair(to, result, low, high)?
             }
-            Intrinsic::UncheckedNeg => self.unary(UnOp::Neg(Mode::Unchecked), a, own(0))?,
+            Intrinsic::UncheckedNeg => {
+                let kind = Kind::of(own(0)).ok_or(Stop::Failed)?;
+                let value = kind.widen(self.as_number(a, own(0))?);
+                word(kind.stored(ops::unary(UnOp::Neg(Mode::Unchecked), kind, value)?))
+            }
             Intrinsic::UncheckedAdd
             | Intrinsic::UncheckedSub
             | Intrinsic::UncheckedMul
@@ -340,7 +319,7 @@ impl Machine<'_> {
                     Intrinsic::UncheckedShl => BinOp::Shl(mode),
                     _ => BinOp::Shr(mode),
                 };
-                self.binary(op, (a, own(0)), (b, own(1)))?
+                self.combine(op, a, b, own(0))?
             }
 
             Intrinsic::Sqrt => self.float(a, own(0), |x| each_float!(x, |x| x.sqrt()))?,
@@ -366,24 +345,15 @@ impl Machine<'_> {
                     (x, ..) => x,
                 })?
             }
-        };
-        self.give(here, to, result, done)
+        })
     }
 
     // ---------------------------------------------------------------------
     // Results
 
-    fn give(&mut self, here: &Here, to: PlaceId, info: &Info, given: Given) -> Run<()> {
-        if info.size == 0 {
-            return Ok(());
-        }
-        let to = self.place(here, to)?;
-        self.store_in(to, info, given)
-    }
-
     /// Writes an `Option` of a pointer.
-    fn give_optional(&mut self, here: &Here, to: PlaceId, info: &Info, pointer: Option<Pointer>) -> Run<()> {
-        let to = self.place(here, to)?;
+    fn give_optional(&mut self, to: Option<Pointer>, info: &Info, pointer: Option<Pointer>) -> Run<Given> {
+        let to = to.ok_or(Stop::Failed)?;
         let held = self.db.held(info.ty);
         let Form::Union(Tags { none, some, .. }) = info.form else { return Err(Stop::Failed) };
         let (index, payload) = match pointer {
@@ -391,17 +361,18 @@ impl Machine<'_> {
             None => (none, Given::Nothing),
         };
         let own = self.info(held[index as usize])?;
-        self.store_variant(to.pointer, info, index, payload, &own)
+        self.store_variant(to, info, index, payload, &own)?;
+        Ok(Given::Nothing)
     }
 
-    fn give_pair(&mut self, here: &Here, to: PlaceId, info: &Info, first: Given, second: Given) -> Run<()> {
-        let to = self.place(here, to)?.pointer;
+    fn give_pair(&mut self, to: Option<Pointer>, info: &Info, first: Given, second: Given) -> Run<Given> {
+        let to = to.ok_or(Stop::Failed)?;
         let held = self.db.held(info.ty);
         for (index, given) in [first, second].into_iter().enumerate() {
             let own = self.info(held[index])?;
             self.store(to.plus(info.offset(index as u32)), &own, given)?;
         }
-        Ok(())
+        Ok(Given::Nothing)
     }
 
     // ---------------------------------------------------------------------

@@ -5,17 +5,15 @@ use hex_syntax::list::List;
 
 use super::{
     Pointer, Run, Stop, To, Why,
-    run::{Here, Machine},
+    code::{Argument, LaterCall},
+    run::Machine,
     values::Given,
 };
 use crate::{
     bodies::tree::{FnRef, Later},
     db::Db,
     describe::What,
-    mir::{
-        Operand, PlaceId,
-        instance::{Code, Target, resolve},
-    },
+    mir::instance::{Code, Target, resolve},
     resolve::DefKind,
     types::{
         items::{ConstKind, ParamKind},
@@ -32,50 +30,52 @@ pub enum Applied {
     Gives(TyId),
 }
 
+/// What such a call comes to
+pub enum Done {
+    Runs(Target),
+    Gives(Given),
+}
+
 impl Machine<'_> {
-    /// Does `what` with `args`.
-    pub fn later(&mut self, here: &Here, what: Later, args: &[Operand], to: PlaceId) -> Run<()> {
-        let given = match what {
+    /// Finds what `call` does from what the code computed for it.
+    pub fn done(&mut self, call: &LaterCall) -> Run<Done> {
+        Ok(Done::Gives(match call.what {
             Later::Apply { of, places } => {
-                let (computed, args) = args.split_at(places.len());
-                let of = self.filled(here, of, places, computed)?;
+                let of = self.filled(of, places, &call.computed)?;
                 match self.applied(of)? {
-                    Applied::Runs(target) => return self.call_target(here, target, None, args, to),
+                    Applied::Runs(target) => return Ok(Done::Runs(target)),
                     Applied::Gives(ty) => Given::One(Pointer::number(ty.to_bits())),
                 }
             }
             Later::TypeInfo { from } => {
-                let ty = self.type_operand(here, args)?;
+                let ty = self.type_given(&call.computed)?;
                 let of = self.db.described(What::Type(ty), from);
                 let id = self.db.value_of(Code::Fn(of)).ok_or(Stop::Failed)?;
-                self.load(Pointer::to(To::Data(id)), here.info(to))?
+                self.load(Pointer::to(To::Data(id)), &call.result.info)?
             }
             Later::Satisfies { bounds } => {
-                let ty = self.type_operand(here, args)?;
+                let ty = self.type_given(&call.computed)?;
                 let TyKind::Type(bounds) = self.db.types.kind(bounds) else { return Err(Stop::Failed) };
                 let unmet = traits::unsatisfied(self.db, None, bounds, ty);
                 Given::One(Pointer::number(unmet.is_none().into()))
             }
-        };
-        let info = here.info(to);
-        let to = self.place(here, to)?;
-        self.store_in(to, info, given)
+        }))
     }
 
-    fn type_operand(&mut self, here: &Here, args: &[Operand]) -> Run<TyId> {
-        let &[own] = args else { return Err(Stop::Failed) };
-        let (given, info) = self.operand(here, own)?;
-        Ok(TyId::from_bits(self.as_number(given, info)?))
+    fn type_given(&mut self, args: &[Argument]) -> Run<TyId> {
+        let [own] = args else { return Err(Stop::Failed) };
+        let given = self.value_of(own);
+        Ok(TyId::from_bits(self.as_number(given, &own.info)?))
     }
 
     /// `of` with `computed` as the arguments for its parameters `places`.
-    fn filled(&mut self, here: &Here, of: FnRef, places: List<u32>, computed: &[Operand]) -> Run<FnRef> {
+    fn filled(&mut self, of: FnRef, places: List<u32>, computed: &[Argument]) -> Run<FnRef> {
         let mut args = self.db.types.list(of.args).to_vec();
         // Those of what it is a member of come before.
         let start = args.len() - self.db.generics(of.def).params.len();
-        for (index, &operand) in computed.iter().enumerate() {
+        for (index, own) in computed.iter().enumerate() {
             let place = start + (self.db.types.at(places, index) as usize);
-            let (given, info) = self.operand(here, operand)?;
+            let (given, info) = (self.value_of(own), &own.info);
             args[place] = match self.db.types.kind(info.ty) {
                 TyKind::Type(_) => Arg::Ty(TyId::from_bits(self.as_number(given, info)?)),
                 _ => Arg::Value(self.argument(given, info)?),

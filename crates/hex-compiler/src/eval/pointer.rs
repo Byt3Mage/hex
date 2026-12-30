@@ -93,6 +93,11 @@ impl Base {
     pub fn bits(self) -> u64 {
         self.0
     }
+
+    /// The base that `bits` gave.
+    pub fn from_bits(bits: u64) -> Base {
+        Base(bits)
+    }
 }
 
 /// For the stack and the heap, the first block with the number.

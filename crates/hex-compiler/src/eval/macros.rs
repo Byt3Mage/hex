@@ -5,8 +5,9 @@ use hex_syntax::{lexer::tokenize, parser::Part, span::Span, token::TokenKind, tt
 
 use super::{
     Pointer, Run, Stop, To, Why,
+    code::Argument,
     info::{Form, Info},
-    run::{Here, Machine},
+    run::Machine,
     values::{Given, Meta},
 };
 use crate::{
@@ -42,26 +43,19 @@ fn word(number: u64) -> Given {
 }
 
 impl Machine<'_> {
-    pub fn macro_intrinsic(
-        &mut self,
-        here: &Here,
-        intrinsic: Intrinsic,
-        given: [Given; 5],
-        infos: &[&Info],
-    ) -> Run<Given> {
+    pub fn macro_intrinsic(&mut self, intrinsic: Intrinsic, given: [Given; 5], args: &[Argument]) -> Run<Given> {
         let mut numbers = [0; 5];
         for (index, number) in numbers.iter_mut().enumerate() {
-            if infos
-                .get(index)
-                .is_some_and(|info| matches!(info.form, Form::Int { .. }))
+            if let Some(own) = args.get(index)
+                && let Form::Int { .. } = own.info.form
             {
-                *number = self.as_number(given[index], infos[index])? as u32;
+                *number = self.as_number(given[index], &own.info)? as u32;
             }
         }
         let [a, b, c, d, e] = numbers;
         Ok(match intrinsic {
             Intrinsic::QuoteScope => {
-                let own = self.db.def(self.db.env_of(self.around(here).def));
+                let own = self.db.def(self.db.env_of(self.around()?.def));
                 let (file, module) = (own.file, own.module);
                 word(self.db.macros.quote(a, file, module).into())
             }
@@ -74,7 +68,7 @@ impl Machine<'_> {
                 self.db.add_put(a, b, c, Span::new(d, e));
                 Given::Nothing
             }
-            Intrinsic::LiteralTokens => word(self.literal(given[0], infos[0])?.into()),
+            Intrinsic::LiteralTokens => word(self.literal(given[0], &args[0].info)?.into()),
             Intrinsic::JoinTokens => word(self.db.joined(a, b).into()),
             Intrinsic::HasTokens => word(has_tokens(&self.db.all_of(a)).into()),
             Intrinsic::NextToken => word(self.next_token(a, b)),
@@ -102,7 +96,7 @@ impl Machine<'_> {
             }
             Intrinsic::NameTokens => {
                 let text = self.text(given[0])?;
-                let is_fresh = self.as_number(given[1], infos[1])? != 0;
+                let is_fresh = self.as_number(given[1], &args[1].info)? != 0;
                 let bare = text.strip_prefix('\'').unwrap_or(&text);
                 if !is_name(bare) {
                     return Err(Why::Macro(format!("`{text}` is not a name")).into());

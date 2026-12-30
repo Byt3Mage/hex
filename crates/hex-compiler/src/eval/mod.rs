@@ -1,5 +1,5 @@
-//! Runs code at compile time (spec 7.6, 10.25). It interprets the MIR of
-//! instances, so it runs the program that a back end compiles, under the
+//! Runs code at compile time (spec 7.6, 10.25). It makes small instructions of the MIR
+//! of instances, so it runs the program that a back end compiles, under the
 //! abstract machine of spec 10.21: every use of memory is checked, and what is
 //! undefined behaviour at run time is an error here.
 //!
@@ -7,10 +7,13 @@
 //! - `pointer`: pointers, and what they are to.
 //! - `bytes`: bytes that know whether they have a value or are of a pointer.
 //! - `memory`: the stack, the heap, and static data, made of those.
-//! - `info`: what the interpreter needs to know of each type and each place.
-//! - `run`: statements and calls.
-//! - `values`: reads and writes of values.
+//! - `info`: what the interpreter needs to know of each type.
+//! - `code`: the instructions that a body becomes.
+//! - `homes`: which locals live in registers, and which in memory.
+//! - `lower`: makes the instructions of a body from its MIR.
+//! - `run`: runs them, one call inside another.
 //! - `ops`: arithmetic and conversions.
+//! - `values`: reads and writes of values through pointers.
 //! - `intrinsics`: what `core` does through a builtin.
 //! - `macros`: what `core::macros` does.
 //! - `keep`: the checks of a finished value, which is then static data.
@@ -24,11 +27,14 @@
 //! happen here is found where it happens.
 
 mod bytes;
+mod code;
 mod errors;
+mod homes;
 pub(crate) mod info;
 mod intrinsics;
 mod keep;
 mod later;
+mod lower;
 mod macros;
 mod memory;
 mod ops;
@@ -60,7 +66,8 @@ use crate::{
     source::FileId,
     types::{intern::Interner, ty::TyId, value::Place},
 };
-use info::{Info, Ready};
+use code::Compiled;
+use info::Info;
 use later::Applied;
 use memory::Memory;
 use run::Machine;
@@ -98,7 +105,9 @@ pub(crate) struct Eval {
     codes: Interner<Code>,
     vtables: Interner<Vtable>,
     infos: HashMap<TyId, Rc<Info>>,
-    ready: HashMap<Code, Rc<Ready>>,
+    /// The code that ran so far, and the number of each.
+    compiled: Vec<Rc<Compiled>>,
+    numbers: HashMap<Code, u32>,
     /// The method that each type has for one called through a trait object.
     dynamic: HashMap<(FnRef, TyId), Target>,
     /// What each call gives or runs whose arguments the code computed (`later`).

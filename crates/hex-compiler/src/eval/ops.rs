@@ -1,15 +1,9 @@
-//! Arithmetic, comparisons, and conversions (spec 9.3, 9.5, 13.2).
+//! Arithmetic, comparisons, and conversions (spec 9.3, 9.5, 13.2) of what registers hold.
 
-use super::{
-    Pointer, Run, Stop, Undefined, Why,
-    info::{Form, Info, Tags},
-    run::Machine,
-    values::{Given, Meta, cut, widen},
-};
-use crate::{
-    mir::{BinOp, Compare, Convert, Mode, UnOp},
-    types::{kinds, ty::TyKind},
-};
+use std::cmp::Ordering;
+
+use super::{Pointer, Run, Stop, Undefined, Why, code::Kind};
+use crate::mir::{BinOp, Compare, Mode, UnOp};
 
 /// A float of either size. What it computes is rounded to that size.
 #[derive(Clone, Copy)]
@@ -77,11 +71,7 @@ impl Float {
     }
 }
 
-fn number(value: u64) -> Given {
-    Given::One(Pointer::number(value))
-}
-
-fn holds(how: Compare, order: Option<std::cmp::Ordering>) -> bool {
+pub fn holds(how: Compare, order: Option<Ordering>) -> bool {
     match how {
         Compare::Eq => order.is_some_and(|order| order.is_eq()),
         Compare::Ne => !order.is_some_and(|order| order.is_eq()),
@@ -92,182 +82,108 @@ fn holds(how: Compare, order: Option<std::cmp::Ordering>) -> bool {
     }
 }
 
-/// `value`, which is `None` when it has more than 128 bits, as an integer of
-/// the type `info`. `wrapped` has its lowest bits.
-fn fit(value: Option<i128>, wrapped: i128, mode: Mode, (signed, bits): (bool, u32), size: u64) -> Run<u64> {
-    let found = widen(wrapped as u64, bits, signed);
-    let is_exact = value == Some(found);
-    let found = match mode {
-        _ if is_exact => found,
-        Mode::Checked => return Err(Why::Overflow.into()),
-        Mode::Unchecked => return Err(Undefined::Unchecked.into()),
-        Mode::Wrapping => found,
+/// `value`, which is `None` when it has more than 128 bits, as an integer of the kind.
+/// `wrapped` has its lowest bits.
+fn fit(value: Option<i128>, wrapped: i128, mode: Mode, kind: Kind) -> Run<u64> {
+    let found = kind.widen(wrapped as u64);
+    if value == Some(kind.value(found)) {
+        return Ok(found);
+    }
+    match mode {
+        Mode::Checked => Err(Why::Overflow.into()),
+        Mode::Unchecked => Err(Undefined::Unchecked.into()),
+        Mode::Wrapping => Ok(found),
         // Only a positive number has more bits.
-        Mode::Saturating => match value.is_some_and(|value| value < 0) {
-            true => widen(1 << (bits - 1), bits, signed) * i128::from(signed),
+        Mode::Saturating => Ok(match value.is_some_and(|value| value < 0) {
+            true if kind.is_signed() => kind.widen(1 << (kind.bits() - 1)),
+            true => 0,
             // An `i1` has no bit but its sign.
-            false => (1 << (bits - u32::from(signed))) - 1,
-        },
-    };
-    Ok(cut(found as u64, size))
+            false => ((1_u128 << (kind.bits() - u32::from(kind.is_signed()))) - 1) as u64,
+        }),
+    }
 }
 
-impl Machine<'_> {
-    pub fn unary(&mut self, op: UnOp, value: Given, info: &Info) -> Run<Given> {
-        let own = self.as_number(value, info)?;
-        Ok(number(match (op, &info.form) {
-            (UnOp::Neg(_), Form::Float) => each_float!(Float::of(own, info.size), |x| -x).bits(),
-            (UnOp::Neg(mode), &Form::Int { signed, bits }) => {
-                let negated = -widen(own, bits, signed);
-                fit(Some(negated), negated, mode, (signed, bits), info.size)?
-            }
-            (UnOp::Not, Form::Bool) => own ^ 1,
-            (UnOp::Not, &Form::Int { signed, bits }) => cut(widen(!own, bits, signed) as u64, info.size),
-            _ => return Err(Why::NotYet(self.db.show(info.ty)).into()),
-        }))
-    }
-
-    pub fn binary(&mut self, op: BinOp, (lhs, info): (Given, &Info), (rhs, other): (Given, &Info)) -> Run<Given> {
-        if let BinOp::Compare(how) = op {
-            return Ok(number(self.compare(how, lhs, rhs, info)?.into()));
+pub fn unary(op: UnOp, kind: Kind, value: u64) -> Run<u64> {
+    match op {
+        UnOp::Neg(_) if kind.is_float() => Ok(each_float!(Float::of(value, kind.size() as u64), |x| -x).bits()),
+        UnOp::Neg(mode) => {
+            let negated = -kind.value(value);
+            fit(Some(negated), negated, mode, kind)
         }
-        let (a, b) = (self.as_number(lhs, info)?, self.as_number(rhs, other)?);
-        let own = match info.form {
-            Form::Int { signed, bits } => (signed, bits),
-            Form::Bool => (false, 1),
-            Form::Float => {
-                let done = Float::of(a, info.size).arithmetic(op, Float::of(b, info.size));
-                let done = done.ok_or(Stop::Failed)?;
-                return Ok(number(done.bits()));
-            }
-            _ => return Err(Why::NotYet(self.db.show(info.ty)).into()),
-        };
-        let a = widen(a, own.1, own.0);
-        let b = match other.form {
-            Form::Int { signed, bits } => widen(b, bits, signed),
-            _ => b.into(),
-        };
-        let fails = |mode: Mode, why: Why| match mode {
-            Mode::Unchecked => Stop::from(Undefined::Unchecked),
-            _ => Stop::from(why),
-        };
-        let (value, wrapped, mode) = match op {
-            BinOp::Add(mode) => (Some(a + b), a + b, mode),
-            BinOp::Sub(mode) => (Some(a - b), a - b, mode),
-            BinOp::Mul(mode) => (a.checked_mul(b), a.wrapping_mul(b), mode),
-            BinOp::Div(mode) | BinOp::Rem(mode) if b == 0 => return Err(fails(mode, Why::DivideByZero)),
-            BinOp::Div(mode) => (Some(a / b), a / b, mode),
-            BinOp::Rem(mode) => (Some(a % b), a % b, mode),
-            BinOp::Shl(Mode::Saturating) => {
-                // Past the width, every bit but those of 0 is lost.
-                let by = b.min(i128::from(own.1)) as u32;
-                let times = 1_i128 << by;
-                (a.checked_mul(times), a.wrapping_mul(times), Mode::Saturating)
-            }
-            BinOp::Shl(mode) | BinOp::Shr(mode) if !(0..i128::from(own.1)).contains(&b) => {
-                return Err(fails(mode, Why::Overflow));
-            }
-            // Bits that are shifted out are lost.
-            BinOp::Shl(_) => (Some(a << b), a << b, Mode::Wrapping),
-            BinOp::Shr(mode) => (Some(a >> b), a >> b, mode),
-            BinOp::BitAnd => (Some(a & b), a & b, Mode::Checked),
-            BinOp::BitOr => (Some(a | b), a | b, Mode::Checked),
-            BinOp::BitXor => (Some(a ^ b), a ^ b, Mode::Checked),
-            BinOp::Compare(_) | BinOp::Concat => return Err(Stop::Failed),
-        };
-        Ok(number(fit(value, wrapped, mode, own, info.size)?))
+        UnOp::Not => Ok(kind.widen(!value)),
     }
+}
 
-    fn compare(&mut self, how: Compare, lhs: Given, rhs: Given, info: &Info) -> Run<bool> {
-        match (lhs, rhs) {
-            (Given::Two(a, a_meta), Given::Two(b, b_meta)) => match how {
-                Compare::Eq => Ok((a == b) && (a_meta == b_meta)),
-                Compare::Ne => Ok((a != b) || (a_meta != b_meta)),
-                _ => Err(Why::PointerOrder.into()),
-            },
-            (Given::One(a), Given::One(b)) if !(a.base.is_none() && b.base.is_none()) => {
-                let order = match a.base == b.base {
-                    true => a.at.cmp(&b.at),
-                    // They differ, and nothing says which one is lower.
-                    false if matches!(how, Compare::Eq | Compare::Ne) => std::cmp::Ordering::Less,
-                    false => return Err(Why::PointerOrder.into()),
-                };
-                Ok(holds(how, Some(order)))
-            }
+/// `a op b`, of numbers of the kind. In a shift, `b` may be of another.
+pub fn binary(op: BinOp, kind: Kind, a: u64, b: u64) -> Run<u64> {
+    if kind.is_float() {
+        let [a, b] = [a, b].map(|bits| Float::of(bits, kind.size() as u64));
+        return match op {
+            BinOp::Compare(how) => Ok(holds(how, a.compare(b)).into()),
+            _ => Ok(a.arithmetic(op, b).ok_or(Stop::Failed)?.bits()),
+        };
+    }
+    let fails = |mode: Mode, why: Why| match mode {
+        Mode::Unchecked => Stop::from(Undefined::Unchecked),
+        _ => Stop::from(why),
+    };
+    let (by, bits) = (b, kind.bits());
+    let (a, b) = (kind.value(a), kind.value(b));
+    let (value, wrapped, mode) = match op {
+        BinOp::Compare(how) => return Ok(holds(how, Some(a.cmp(&b))).into()),
+        BinOp::Add(mode) => (Some(a + b), a + b, mode),
+        BinOp::Sub(mode) => (Some(a - b), a - b, mode),
+        BinOp::Mul(mode) => (a.checked_mul(b), a.wrapping_mul(b), mode),
+        BinOp::Div(mode) | BinOp::Rem(mode) if b == 0 => return Err(fails(mode, Why::DivideByZero)),
+        BinOp::Div(mode) => (Some(a / b), a / b, mode),
+        BinOp::Rem(mode) => (Some(a % b), a % b, mode),
+        BinOp::Shl(Mode::Saturating) => {
+            // Past the width, every bit but those of 0 is lost.
+            let times = 1_i128 << by.min(bits.into());
+            (a.checked_mul(times), a.wrapping_mul(times), Mode::Saturating)
+        }
+        // A negative number of places is one that is too large in 64 bits.
+        BinOp::Shl(mode) | BinOp::Shr(mode) if by >= bits.into() => return Err(fails(mode, Why::Overflow)),
+        // Bits that are shifted out are lost.
+        BinOp::Shl(_) => (Some(a << by), a << by, Mode::Wrapping),
+        BinOp::Shr(mode) => (Some(a >> by), a >> by, mode),
+        BinOp::BitAnd => (Some(a & b), a & b, Mode::Checked),
+        BinOp::BitOr => (Some(a | b), a | b, Mode::Checked),
+        BinOp::BitXor => (Some(a ^ b), a ^ b, Mode::Checked),
+        BinOp::Concat => return Err(Stop::Failed),
+    };
+    fit(value, wrapped, mode, kind)
+}
+
+pub fn compare_pointers(how: Compare, a: Pointer, b: Pointer) -> Run<bool> {
+    let order = match a.base == b.base {
+        true => a.at.cmp(&b.at),
+        // They differ, and nothing says which one is lower.
+        false if matches!(how, Compare::Eq | Compare::Ne) => Ordering::Less,
+        false => return Err(Why::PointerOrder.into()),
+    };
+    Ok(holds(how, Some(order)))
+}
+
+/// `value`, a number of the kind `from`, as one of the kind `to`, as `as` does it.
+pub fn convert(from: Kind, to: Kind, value: u64) -> u64 {
+    if from.is_float() {
+        let own = Float::of(value, from.size() as u64);
+        return match (to, own) {
+            (Kind::F32, Float::F32(x)) => x.to_bits().into(),
+            (Kind::F32, Float::F64(x)) => (x as f32).to_bits().into(),
+            (Kind::F64, _) => own.wide().to_bits(),
+            // `as` gives 0 for a NaN, and an `i128` holds every `i64` and `u64`.
             _ => {
-                let (a, b) = (self.as_number(lhs, info)?, self.as_number(rhs, info)?);
-                Ok(holds(
-                    how,
-                    match info.form {
-                        Form::Float => Float::of(a, info.size).compare(Float::of(b, info.size)),
-                        Form::Int { signed, bits } => Some(widen(a, bits, signed).cmp(&widen(b, bits, signed))),
-                        _ => Some(a.cmp(&b)),
-                    },
-                ))
+                let whole = own.wide() as i128;
+                fit(Some(whole), whole, Mode::Saturating, to).unwrap_or(0)
             }
-        }
-    }
-
-    pub fn convert(&mut self, how: Convert, value: Given, from: &Info, to: &Info) -> Run<Given> {
-        match how {
-            Convert::Number => self.convert_number(value, from, to),
-            Convert::Pointer => Ok(match (value, &to.form) {
-                (Given::Two(pointer, _), Form::Thin(_)) => Given::One(pointer),
-                _ => value,
-            }),
-            Convert::Expose => Err(Why::Address.into()),
-            Convert::Slice => {
-                let (Given::One(pointer), &Form::Thin(array)) = (value, &from.form) else {
-                    return Err(Stop::Failed);
-                };
-                match self.info(array)?.form {
-                    Form::Array { len, .. } => Ok(Given::Two(pointer, Meta::Len(len))),
-                    _ => Err(Stop::Failed),
-                }
-            }
-            Convert::Object => match (value, &from.form) {
-                (Given::One(pointer), &Form::Thin(ty)) => Ok(Given::Two(pointer, Meta::Object(ty))),
-                _ => Err(Stop::Failed),
-            },
-            Convert::Upcast => Ok(value),
-        }
-    }
-
-    fn convert_number(&mut self, value: Given, from: &Info, to: &Info) -> Run<Given> {
-        // A union is made from the number of its tag.
-        let target = match to.form {
-            Form::Union(Tags { signed, bits, .. }) => Form::Int { signed, bits },
-            ref form => form.clone(),
         };
-        if let Form::Float = from.form {
-            let own = Float::of(self.as_number(value, from)?, from.size);
-            return Ok(number(match target {
-                Form::Float if to.size == 4 => match own {
-                    Float::F32(x) => x.to_bits().into(),
-                    Float::F64(x) => (x as f32).to_bits().into(),
-                },
-                Form::Float => own.wide().to_bits(),
-                // `as` gives 0 for a NaN, and an `i128` holds every `i64` and
-                // `u64`.
-                Form::Int { signed, bits } => {
-                    let whole = own.wide() as i128;
-                    fit(Some(whole), whole, Mode::Saturating, (signed, bits), to.size)?
-                }
-                _ => return Err(Stop::Failed),
-            }));
-        }
-        let own = self.number_in(value, from)?;
-        Ok(number(match target {
-            Form::Float if to.size == 4 => (own as f32).to_bits().into(),
-            Form::Float => (own as f64).to_bits(),
-            Form::Int { signed, bits } => cut(widen(own as u64, bits, signed) as u64, to.size),
-            Form::Char => own as u64,
-            _ => return Err(Why::NotYet(self.db.show(to.ty)).into()),
-        }))
     }
-
-    /// Whether the type may change behind a shared reference.
-    pub fn changes(&mut self, info: &Info) -> bool {
-        !matches!(self.db.types.kind(info.ty), TyKind::Fn { .. }) && kinds::holds_cell(self.db, None, info.ty)
+    let own = from.value(value);
+    match to {
+        Kind::F32 => (own as f32).to_bits().into(),
+        Kind::F64 => (own as f64).to_bits(),
+        _ => to.widen(value),
     }
 }

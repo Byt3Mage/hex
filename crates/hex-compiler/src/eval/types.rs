@@ -56,15 +56,15 @@ impl Machine<'_> {
                 fields: self.positions(first, first_info)?,
             },
             Intrinsic::OptionalOf => {
-                let of = self.type_given(first, first_info)?;
+                let of = self.type_in(first, first_info)?;
                 let of = self.sized(of, "the value of an optional")?;
                 let def = self.db.core_def("Option").ok_or(Stop::Failed)?;
                 TyKind::Named { def, args: self.db.types.list_of(&[Arg::Ty(of)]) }
             }
             Intrinsic::ResultOf => {
-                let ok = self.type_given(first, first_info)?;
+                let ok = self.type_in(first, first_info)?;
                 let ok = self.sized(ok, "the value of a result")?;
-                let error = self.type_given(second, second_info)?;
+                let error = self.type_in(second, second_info)?;
                 let error = self.sized(error, "the error of a result")?;
                 let def = self.db.core_def("Result").ok_or(Stop::Failed)?;
                 TyKind::Named {
@@ -73,7 +73,7 @@ impl Machine<'_> {
                 }
             }
             Intrinsic::OwnOf => {
-                let to = self.type_given(first, first_info)?;
+                let to = self.type_in(first, first_info)?;
                 if kinds::is_foreign(self.db, to) {
                     return wrong(format!("no `*own` owns a foreign type, as `{}` is", self.db.show(to)));
                 }
@@ -81,10 +81,10 @@ impl Machine<'_> {
             }
             Intrinsic::RawOf | Intrinsic::RawMutOf => TyKind::Raw {
                 mutable: intrinsic == Intrinsic::RawMutOf,
-                to: self.type_given(first, first_info)?,
+                to: self.type_in(first, first_info)?,
             },
             Intrinsic::ArrayOf => {
-                let elem = self.type_given(first, first_info)?;
+                let elem = self.type_in(first, first_info)?;
                 let elem = self.sized(elem, "an element of an array")?;
                 let len = self.as_number(second, second_info)?;
                 TyKind::Array(elem, self.db.types.intern_value(Value::constant(len.into())))
@@ -142,13 +142,13 @@ impl Machine<'_> {
     // ---------------------------------------------------------------------
     // Reading
 
-    fn type_given(&mut self, given: Given, info: &Info) -> Run<TyId> {
+    fn type_in(&mut self, given: Given, info: &Info) -> Run<TyId> {
         Ok(TyId::from_bits(self.as_number(given, info)?))
     }
 
     fn type_at(&mut self, at: &At) -> Run<TyId> {
         let given = self.load(at.pointer, &at.info)?;
-        self.type_given(given, &at.info)
+        self.type_in(given, &at.info)
     }
 
     /// The part `name` of `at`, a struct.

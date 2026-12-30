@@ -13,6 +13,7 @@ use crate::{
     resolve::DefKind,
     types::{
         items::ConstKind,
+        kinds,
         ty::{Arg, TyKind, ValueId},
         value::Value,
         values,
@@ -27,9 +28,13 @@ impl Machine<'_> {
         {
             return Ok(done);
         }
-        let here = self.run_whole(code)?;
-        let info = here.ready.local(0).clone();
-        self.keep(self.locals[here.base], &info)
+        let (result, info) = self.run_whole(code)?;
+        self.keep(result, &info)
+    }
+
+    /// Whether the type may change behind a shared reference.
+    pub fn changes(&mut self, info: &Info) -> bool {
+        !matches!(self.db.types.kind(info.ty), TyKind::Fn { .. }) && kinds::holds_cell(self.db, None, info.ty)
     }
 
     /// The value of a constant that the types know already, which has no body.
