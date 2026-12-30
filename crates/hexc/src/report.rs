@@ -6,6 +6,7 @@ use std::fmt::Write;
 use hex_compiler::{
     db::Db,
     diagnostics::{Diagnostic, Severity},
+    source::FileId,
 };
 
 use crate::{Failure, load::Loaded};
@@ -66,4 +67,49 @@ pub fn shown(db: &Db, found: &[Diagnostic]) -> String {
         );
     }
     out
+}
+
+/// What the assembler says of instructions in the program, when `output`, which is from the C
+/// compiler, says something of a file of it: `game.hxl:3: Error: no such instruction`, or with
+/// a column after the line.
+pub fn of_assembler(db: &Db, output: &str) -> Option<String> {
+    let mut found: Vec<(FileId, usize, &str)> = Vec::new();
+    for line in output.lines() {
+        for file in db.sources.ids() {
+            let path = db.sources.get(file).path.display().to_string();
+            let Some(rest) = line.strip_prefix(&path).and_then(|rest| rest.strip_prefix(':')) else { continue };
+            let Some((number, rest)) = rest.split_once(':') else { continue };
+            let Ok(number) = number.parse() else { continue };
+            // gcc says no column.
+            let said = match rest.split_once(':') {
+                Some((column, rest)) if column.parse::<usize>().is_ok() => rest,
+                _ => rest,
+            };
+            let said = said.trim_start();
+            let said = said.strip_prefix("error: ").or_else(|| said.strip_prefix("Error: "));
+            // Each copy that C makes of a block has the same mistakes.
+            if let Some(said) = said
+                && !found.contains(&(file, number, said))
+            {
+                found.push((file, number, said));
+            }
+        }
+    }
+    let mut out = String::new();
+    for &(file, number, said) in &found {
+        let source = db.sources.get(file);
+        let line = source.text.lines().nth(number - 1).unwrap_or_default();
+        let code = line.trim();
+        let before = &line[..line.len() - line.trim_start().len()];
+        let margin = " ".repeat(number.to_string().len());
+        let _ = writeln!(
+            out,
+            "error: the assembler says: {said}\n{margin}--> {}:{number}\n{margin} |\n{number} | {line}\n{margin} | {before}{}\n",
+            source.path.display(),
+            "^".repeat(code.chars().count().max(1))
+        );
+    }
+    let count = found.len();
+    let _ = write!(out, "{count} {}", if count == 1 { "error" } else { "errors" });
+    (count > 0).then_some(out)
 }

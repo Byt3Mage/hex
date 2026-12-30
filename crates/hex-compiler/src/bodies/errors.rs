@@ -380,6 +380,49 @@ pub enum BodyErrorKind {
         "a register holds a number, a `bool`, a `char`, a union that is only a tag, or a thin pointer, and this is `{ty}`"
     )]
     RegisterValue { ty: String },
+    #[error("this register of `{isa}` holds {holds} bytes, and a `{ty}` has {bytes}")]
+    RegisterSize {
+        isa: &'static str,
+        holds: u64,
+        ty: String,
+        bytes: u64,
+    },
+    #[error("`{name}` is bound already{}", if name == other { String::new() } else { format!(", as `{other}`") })]
+    BoundTwice { name: String, other: String },
+    #[error("`{name}` cannot be bound: {why}")]
+    NotBound { name: String, why: String },
+    #[error("a block in a function cannot use `{name}`: the compiler reaches the locals of a function through it")]
+    FrameRegister { name: String },
+    #[error("`{name}` is a register, so a label has another name")]
+    LabelIsRegister { name: String },
+    #[error("the label `{name}` is in this block already")]
+    LabelTwice { name: String },
+    #[error("a block uses the local `{name}` only through a register; bind it before the block, as in `r: {name}`")]
+    LocalInAsm { name: String },
+    #[error("a naked function has `{name}` where C passes it, in a register that the block names itself")]
+    ParamInNaked { name: String },
+    #[error("`{name}` is no register of `{isa}`, and nothing in this scope")]
+    UnknownInAsm { name: String, isa: &'static str },
+    #[error("`{name}` has no symbol, which a function with a body and without parameters known at compile time has")]
+    NoSymbol { name: String },
+    #[error("this would read what is at `{name}`; write `[rip + {name}]` for that, and `lea` for its address")]
+    BareSymbol { name: String },
+    #[error("a register goes here, and this is `{what}`")]
+    NeedsRegister { what: String },
+    #[error(
+        "a number goes here, and `{what}` has a register or a symbol in it, which only an address in `[...]` may add to"
+    )]
+    NotANumber { what: String },
+    #[error("a number in an instruction is an integer, and this is `{ty}`")]
+    Immediate { ty: String },
+    #[error("`{isa}` has no address of this form")]
+    NoSuchAddress { isa: &'static str },
+    #[error("an instruction of `{isa}` says itself how much it reads or writes, so an address has no type")]
+    NoWidth { isa: &'static str },
+    #[error("`{inst}` changes {changed}, which this block does not bind; add `{add}`")]
+    HiddenChange { inst: String, changed: String, add: String },
+    #[error("a naked function ends with an instruction that leaves it, such as a return or a jump")]
+    NakedEnd,
 
     // Patterns.
     #[error("this pattern cannot match a `{ty}`")]

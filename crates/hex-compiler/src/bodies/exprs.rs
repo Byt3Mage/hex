@@ -2,10 +2,7 @@
 //! (`ops`).
 
 use hex_syntax::{
-    ast::{
-        self, AsmBlock, AsmValue, Block, ExprId, ExprKind, FieldInit, FieldName, Ident, Lit, NumberType, StmtId,
-        StmtKind, UnOp,
-    },
+    ast::{self, Block, ExprId, ExprKind, FieldInit, FieldName, Ident, Lit, NumberType, StmtId, StmtKind, UnOp},
     list::List,
     span::Span,
     stack,
@@ -1078,40 +1075,8 @@ impl Checker<'_> {
                 self.around.pop();
                 Some((Stmt::Defer { on_error, binding: bound, body }, false))
             }
-            StmtKind::Asm(asm) => Some((Stmt::Expr(self.asm(stmt, &asm)), false)),
+            StmtKind::Asm(asm) => Some((Stmt::Expr(self.asm(&asm, false)), false)),
         }
-    }
-
-    /// An assembly block: what its list binds (spec 14.8.4, 14.8.5). Its
-    /// instructions are for the back end that knows them.
-    fn asm(&mut self, stmt: StmtId, asm: &AsmBlock) -> Node {
-        if !self.in_unsafe {
-            let what = "an assembly block";
-            self.error(asm.isa.span, BodyErrorKind::NeedsUnsafe { what });
-        }
-        let parsed = self.parsed.clone();
-        let mut binds = Vec::with_capacity(asm.binds.len());
-        for (index, bind) in parsed.ast.list(asm.binds).iter().enumerate() {
-            let node = match bind.value {
-                AsmValue::In(value) => self.expr(value, Want::Nothing),
-                AsmValue::Out(place) => {
-                    let at = self.span(place);
-                    let place = self.expr(place, Want::Nothing);
-                    if !self.body.is_place(place) && !self.is_error(self.body[place].ty) {
-                        let kind = self.not_assigned(place, at);
-                        self.error(at, kind);
-                    }
-                    self.make_mutable(place, at);
-                    self.after.changed.push((place, true));
-                    place
-                }
-                AsmValue::Changed => continue,
-            };
-            self.after.registers.push(node);
-            binds.push((index as u32, node));
-        }
-        let void = self.void();
-        self.node(Kind::Asm { stmt, binds }, void, asm.span)
     }
 
     fn assign(&mut self, lhs: ExprId, rhs: ExprId, span: Span) -> Node {

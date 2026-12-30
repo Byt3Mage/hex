@@ -1,18 +1,17 @@
 //! Expressions as values (spec 9.3 to 9.9), and calls.
 
-use hex_syntax::{
-    ast::{self, AsmValue, StmtId, StmtKind},
-    list::List,
-    stack,
-};
+use std::rc::Rc;
+
+use hex_syntax::{ast, list::List, stack};
 
 use super::{Lowering, flow::Branches};
 use crate::{
-    bodies::tree::{CaptureMode, Coercion, FnRef, Kind, Node},
+    asm::Block,
+    bodies::tree::{self, CaptureMode, Coercion, FnRef, Kind, Node},
     diagnostics::Diagnostic,
     mir::{
-        Asm, AsmBind, BinOp, Callee, Compare, ConstKind, Convert, Exit, Mode, Operand, PlaceId, Step, Stmt, UnOp,
-        Value,
+        Asm, AsmBind, AsmGiven, BinOp, Callee, Compare, ConstKind, Convert, Exit, Mode, Operand, PlaceId, Step, Stmt,
+        UnOp, Value,
         errors::{MirErrorKind, Stays},
     },
     types::{
@@ -152,8 +151,8 @@ impl Lowering<'_, '_> {
             | Kind::Special { .. } => {
                 self.call(node, dest);
             }
-            Kind::Asm { stmt, ref binds } => {
-                self.asm(stmt, binds);
+            Kind::Asm { ref block, ref binds, ref values, ref widths } => {
+                self.asm(block, binds, values, widths);
                 match self.cx.db.types.kind(ty) {
                     TyKind::Never => self.exit(Exit::Unreachable),
                     _ => self.set_void(dest),
@@ -1256,13 +1255,8 @@ impl Lowering<'_, '_> {
     // ---------------------------------------------------------------------
     // Assembly
 
-    fn asm(&mut self, stmt: StmtId, binds: &[(u32, Node)]) {
-        let parsed = self.cx.parsed.clone();
-        let StmtKind::Asm(block) = parsed.ast[stmt].kind else {
-            unreachable!("its statement is an assembly block");
-        };
-        let entries = parsed.ast.list(block.binds);
-        let is_out = |entry: u32| matches!(entries[entry as usize].value, AsmValue::Out(_));
+    fn asm(&mut self, block: &Rc<Block>, binds: &[(u32, Node)], values: &[tree::AsmGiven], widths: &[TyId]) {
+        let is_out = |entry: u32| block.binds[entry as usize].is_out;
         let start = self.given.len();
         for &(entry, node) in binds {
             if is_out(entry) {
@@ -1285,7 +1279,19 @@ impl Lowering<'_, '_> {
             });
         }
         self.given.truncate(start);
-        self.b.asm(Asm { stmt, binds: out }, self.at);
+        // One in code that runs at compile time is an error where that gets to it.
+        let values = if self.is_comptime { &[] } else { values };
+        let values = values.iter().map(|&value| match value {
+            tree::AsmGiven::Static(def) => AsmGiven::Static(def),
+            tree::AsmGiven::Node(node) => {
+                let kind = self.known(node).expect("it is a function, or computed at compile time");
+                AsmGiven::Const(self.b.constant(kind, self.tree[node].ty))
+            }
+        });
+        let values = values.collect();
+        let widths = widths.iter().map(|&ty| self.b.ty(ty)).collect();
+        self.b
+            .asm(Asm { block: block.clone(), binds: out, values, widths }, self.at);
     }
 
     /// A value that is read into a place of its own, or that stays where it is

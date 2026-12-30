@@ -279,6 +279,106 @@ fn traps_say_where() {
     traps("pub fn main() { e := 'é'; @panic(\"{e:a>512}\"); }", &cut);
 }
 
+// rule: 14.8.3, 14.8.4, 14.8.5, 14.8.6, 14.8.7, 14.8.8
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn assembly_blocks() {
+    is_right(
+        r#"
+        trait Known { const N: usize; }
+        struct A {} impl Known for A { const N: usize = 3; }
+        struct B {} impl Known for B { const N: usize = 40; }
+        struct(u32) Bits { low: u5, high: u9, rest: u18 }
+        union(u8) Kind { a, b, c }
+        impl Copy for Kind {}
+        static TABLE: [u64; 3] = [10, 20, 30];
+
+        fn scaled<T: type(Known)>(x: u64): u64 {
+            r: u64;
+            unsafe { asm x86_64 [x: x, r: mut r] { imul r, x, (T::N); add r, (T::N + 1); } }
+            r
+        }
+        fn by_index(i: u64): u64 {
+            r: u64;
+            unsafe { asm x86_64 [i: i, r: mut r] { lea r, [rip + TABLE]; mov r, [r + i*8]; } }
+            r
+        }
+        fn is_seven(x: u32): bool {
+            mut r: bool = false;
+            unsafe { asm x86_64 [x: x, r: mut r] { cmp x, 7; jne no; mov r, 1; no: } }
+            r
+        }
+        fn next(k: Kind): Kind { mut k := k; unsafe { asm x86_64 [k: mut k] { inc k; } } k }
+        fn sum(a: f32, b: f64): f64 {
+            mut b := b;
+            unsafe { asm x86_64 [a: a, xmm4: mut b, t: _] { cvtss2sd xmm7, a; addsd xmm4, xmm7; mov t, 1; cvtsi2sd xmm7, t; addsd xmm4, xmm7; } }
+            b
+        }
+        fn bits(a: f64): u64 { r: u64; unsafe { asm x86_64 [rax: a, r: mut r] { mov r, rax; } } r }
+        fn float(a: u32): f32 { r: f32; unsafe { asm x86_64 [xmm3: a, r: mut r] { movss r, xmm3; } } r }
+        fn parts(): u32 {
+            mut b := Bits { low: 3, high: 100, rest: 7 };
+            mut a: [u16; 3] = [1, 2, 3];
+            mut i := 0usize;
+            unsafe { asm x86_64 [h: mut b.high, e: mut a[{ i += 1; i }]] { add h, 1; add e, 40; } }
+            (b.low as u32) + (b.high as u32) + (b.rest as u32) + ((a[1] as u32) * 1000)
+        }
+        fn unrolled(p: *u32): u32 {
+            mut r: u32 = 0;
+            comptime for i in 0usize..4 { unsafe { asm x86_64 [p: p, r: mut r] { add r, [p + i*4]; } } }
+            r
+        }
+        // C keeps the array below the stack pointer, where the block pushes.
+        #[inline(never)] fn pushes(x: u64): u64 {
+            mut a: [u64; 6] = [x, x, x, x, x, x];
+            unsafe { asm x86_64 [p: &mut a, t: 5u64] { push t; push t; push t; push t; mov [rsp], t; pop t; pop t; pop t; pop t; } }
+            a[0] + a[1] + a[2] + a[3] + a[4] + a[5]
+        }
+        fn helper(x: u64): u64 { x * 3 }
+        #[at_caller] fn told(x: u64): u64 { if x == 0 { @panic("zero"); } x + 1 }
+        fn calls(x: u64): u64 {
+            r: u64;
+            unsafe { asm x86_64 [rax: mut r, rdi: x, rcx: _, rdx: _, rsi: _, r8: _, r9: _, r10: _, r11: _] {
+                call helper;
+                mov rdi, rax;
+                call told;
+            } }
+            r
+        }
+        // It changes what a function of C may change, which its body does not say to C.
+        #[naked] extern "C" fn double(x: u64): u64 {
+            unsafe { asm x86_64 {
+                mov rcx, -1; mov rdx, -1; mov rsi, -1; mov r8, -1; mov r9, -1; mov r10, -1; mov r11, -1;
+                lea rax, [rdi + rdi];
+                ret;
+            } }
+        }
+        fn doubles(a: u64, b: u64, c: u64, d: u64): u64 {
+            mut t := 0u64;
+            for i in 0..3 { t += double(a + i) + (b * c) + (d ^ i); }
+            t
+        }
+
+        pub fn main(): i32 {
+            if (scaled<A>(2) != 10) or (scaled<B>(2) != 121) { return 1; }
+            if by_index(2) != 30 { return 2; }
+            mut n := 0;
+            for i in 0..20u32 { if is_seven(i) { n += 1; } if is_seven(i * 7) { n += 10; } }
+            if n != 11 { return 3; }
+            if @tag(next(.b)) != .c { return 4; }
+            if (sum(1.5, 2.25) != 4.75) or (bits(1.0) != 0x3FF0000000000000) or (float(0x3F800000) != 1.0) { return 5; }
+            if parts() != 42111 { return 6; }
+            w: [u32; 4] = [1, 2, 3, 4];
+            if unrolled(w.as_ptr()) != 10 { return 7; }
+            if pushes(7) != 42 { return 8; }
+            if calls(5) != 16 { return 9; }
+            if doubles(1, 2, 3, 4) != 45 { return 10; }
+            0
+        }
+        "#,
+    );
+}
+
 // rule: 7.7.44, 7.7.45
 #[test]
 fn asserts_say_what_failed() {

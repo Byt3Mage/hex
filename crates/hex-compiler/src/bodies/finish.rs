@@ -13,13 +13,16 @@ use hex_syntax::{
 
 use super::{
     BodyErrorKind, BodyWarningKind, Checker, FixedValue, Number, Unsafe, Written,
+    asm::Bound,
     comptime::within,
     pats::show_number,
     places::Part,
     tree::{AskedTrait, Coercion, FnRef, Kind, Later, Node},
 };
 use crate::{
+    asm::{Bank, Isa, Reg},
     resolve::{DefId, DefKind},
+    target::Arch,
     types::{
         check as declarations,
         closures::CallKind,
@@ -172,6 +175,7 @@ impl Checker<'_> {
                 | Kind::Offset { ty, .. }
                 | Kind::Stated { written: ty, .. } => *ty = self.closed(*ty, span),
                 Kind::Later { what: Later::Apply { of, .. }, .. } => self.close_fn(of, span),
+                Kind::Asm { widths, .. } => widths.iter_mut().for_each(|ty| *ty = self.closed(*ty, span)),
                 Kind::Repeat { len, .. } => {
                     if let Arg::Value(value) = self.closed_arg(Arg::Value(*len), span) {
                         *len = value;
@@ -602,7 +606,7 @@ impl Checker<'_> {
                 self.error(self.body[node].span, BodyErrorKind::VariadicArg { ty });
             }
         }
-        for node in std::mem::take(&mut self.after.registers) {
+        for Bound { node, isa, reg } in std::mem::take(&mut self.after.registers) {
             let ty = self.body[node].ty;
             let fits = match self.db.types.kind(ty) {
                 TyKind::Float { .. } | TyKind::Error(_) | TyKind::Never => true,
@@ -612,7 +616,47 @@ impl Checker<'_> {
             if !fits {
                 let ty = self.db.show(ty);
                 self.error(self.body[node].span, BodyErrorKind::RegisterValue { ty });
+                continue;
             }
+            self.check_register_size(node, isa, reg);
+        }
+        for node in std::mem::take(&mut self.after.immediates) {
+            let ty = self.body[node].ty;
+            let is_number = matches!(
+                self.db.types.kind(ty),
+                TyKind::Int { .. } | TyKind::Size { .. } | TyKind::Error(_) | TyKind::Never
+            );
+            if !is_number {
+                let ty = self.db.show(ty);
+                self.error(self.body[node].span, BodyErrorKind::Immediate { ty });
+            }
+        }
+    }
+
+    /// A register has a value of its own size, or a smaller one in its low part. The two
+    /// sizes of the registers for floats of `arm` are different registers.
+    fn check_register_size(&mut self, node: Node, isa: &'static dyn Isa, reg: Option<Reg>) {
+        let ty = self.body[node].ty;
+        let bytes = match self.db.types.kind(ty) {
+            TyKind::Error(_) | TyKind::Never => return,
+            TyKind::Ref { .. } | TyKind::Raw { .. } | TyKind::Size { .. } => isa.word(),
+            _ => self.db.layout(ty).map_or(0, |layout| layout.size),
+        };
+        let is_float = matches!(self.db.types.kind(ty), TyKind::Float { .. });
+        let fits = |least: u64, most: u64| (bytes >= least) && (bytes <= most);
+        let (holds, fits) = match reg {
+            Some(reg) if (reg.bank == Bank::Vector) && (isa.arch() == Arch::Arm) => {
+                let own = u64::from(reg.count) * 4;
+                (own, if own == 8 { fits(8, 8) } else { fits(0, 4) })
+            }
+            Some(Reg { bank: Bank::Vector, .. }) => (8, fits(0, 8)),
+            None if is_float => (8, fits(0, 8)),
+            _ => (isa.word(), fits(0, isa.word())),
+        };
+        if !fits {
+            let ty = self.db.show(ty);
+            let kind = BodyErrorKind::RegisterSize { isa: isa.name(), holds, ty, bytes };
+            self.error(self.body[node].span, kind);
         }
     }
 

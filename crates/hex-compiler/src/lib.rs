@@ -5,6 +5,7 @@
 //!   each stage, computed when first asked for.
 //! - `resolve`: what every name refers to.
 //! - `target`: what the program is compiled for.
+//! - `asm`: assembly blocks, and what the compiler knows of each instruction set.
 //! - `types`: what every declaration says in types, and whether it is valid.
 //! - `bodies`: the types inside functions, as a tree that leaves nothing to
 //!   be inferred.
@@ -17,6 +18,7 @@
 //! - `library`: the files of `core`.
 //! - `diagnostics`: the one type every stage reports errors through.
 
+mod asm;
 mod attributes;
 mod blocks;
 pub mod bodies;

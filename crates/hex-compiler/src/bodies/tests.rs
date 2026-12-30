@@ -3313,7 +3313,7 @@ fn assembly() {
         "",
         &[
             (
-                "fn f(fd: i32, data: &[u8]): isize { mut ret: isize = 1; late: u32; unsafe { asm x86_64 [rax: mut ret, rdi: fd, rsi: &data[0], rdx: data.len(), rbx: mut late, rcx: _] { syscall; } } ret }",
+                "fn f(fd: i32, data: &[u8]): isize { mut ret: isize = 1; late: u32; unsafe { asm x86_64 [rax: mut ret, rdi: fd, rsi: &data[0], rdx: data.len(), rbx: mut late, rcx: _, r11: _] { syscall; } } ret }",
                 &[],
             ),
             (
@@ -3338,6 +3338,130 @@ fn assembly() {
                     "the body of a naked function is one `unsafe` block with one assembly block in it, which binds nothing (g)",
                 ],
             ),
+        ],
+    );
+}
+
+// rule: 14.8.4, 14.8.5
+#[test]
+fn registers_that_blocks_bind() {
+    each(
+        "",
+        &[
+            (
+                "fn f(x: u64, y: u8, z: f64) { unsafe { asm x86_64 [rax: x, eax: x] {} asm x86_64 [r: x, r: _] {} } }",
+                &["`eax` is bound already, as `rax` (eax)", "`r` is bound already (r)"],
+            ),
+            (
+                "fn f(x: u64, y: u8) { unsafe { asm x86_64 [rsp: x, rbp: _, ah: y, k1: x] {} asm riscv64 [zero: x, tp: _] {} } }",
+                &[
+                    "`rsp` cannot be bound: it is the stack pointer, which a block leaves as it was (rsp)",
+                    "`rbp` cannot be bound: the compiler reaches the locals of a function through it (rbp)",
+                    "`ah` cannot be bound: a value is in the low part of a register; bind `rax` (ah)",
+                    "`k1` cannot be bound: only general registers and those of single floats hold a value of Hexlang (k1)",
+                    "`zero` cannot be bound: it is always 0 (zero)",
+                    "`tp` cannot be bound: the platform keeps it for itself (tp)",
+                ],
+            ),
+            (
+                "fn f(x: u64, z: f64, w: u32, p: &u64) { unsafe { asm arm [r0: x, d3: z, s1: z, d5: w, r1: p, a: x] {} } }",
+                &[
+                    "this register of `arm` holds 4 bytes, and a `u64` has 8 (x)",
+                    "this register of `arm` holds 4 bytes, and a `f64` has 8 (z)",
+                    "this register of `arm` holds 8 bytes, and a `u32` has 4 (w)",
+                    "this register of `arm` holds 4 bytes, and a `u64` has 8 (x)",
+                ],
+            ),
+        ],
+    );
+}
+
+// rule: 14.8.3, 14.8.4
+#[test]
+fn names_in_instructions() {
+    let items = "static N: u32 = 1; const K: u32 = 4; fn g<T: type>() {} fn h() {} trait C { const X: usize; }\n";
+    each(
+        items,
+        &[
+            (
+                "fn f<T: type(C, Sized)>(x: u64) { unsafe { asm x86_64 [r: x, t: _] {
+                     top: mov r, K; mov t, (T::X * sizeof(T)); lea t, [rip + N + 4]; call h; jmp top; mov [r + t*K], (K << 3); } } }",
+                &[],
+            ),
+            // Those that it does not know are for the assembler, but for `x86_64`, where it knows all.
+            (
+                "fn f() { unsafe { asm aarch64 { mrs x0, midr_el1; csel x0, x1, x2, eq; } asm x86_64 { mov rax, midr_el1; } } }",
+                &["`midr_el1` is no register of `x86_64`, and nothing in this scope (midr_el1)"],
+            ),
+            (
+                "fn f(x: u64) { unsafe { asm x86_64 { mov rax, x; mov rax, rbp; mov rax, N; call g; mov rax, rdi + 8; } } }",
+                &[
+                    "a block uses the local `x` only through a register; bind it before the block, as in `r: x` (x)",
+                    "a block in a function cannot use `rbp`: the compiler reaches the locals of a function through it (rbp)",
+                    "this would read what is at `N`; write `[rip + N]` for that, and `lea` for its address (N)",
+                    "`g` has no symbol, which a function with a body and without parameters known at compile time has (g)",
+                    "a number goes here, and `rdi + 8` has a register or a symbol in it, which only an address in `[...]` may add to (rdi + 8)",
+                ],
+            ),
+            (
+                "fn f() { unsafe { asm x86_64 { rax: nop; a: nop; a: nop; mov rax, \"a\"; mov rax, (K as f32); mov rax, sizeof(nope); } } }",
+                &[
+                    "cannot find `nope` in this scope (nope)",
+                    "`rax` is a register, so a label has another name (rax)",
+                    "the label `a` is in this block already (a)",
+                    "a number in an instruction is an integer, and this is `&str` (\"a\")",
+                    "a number in an instruction is an integer, and this is `f32` (K as f32)",
+                ],
+            ),
+            (
+                "fn f() { unsafe { asm x86_64 { mov rax, [rdi - rcx]; } asm arm { ldr r0, [r1 + r2 + 4]; ldr r0, [r1]: u32; } asm riscv64 { lw a0, [a1 + a2]; } } }",
+                &[
+                    "`x86_64` has no address of this form (rdi - rcx)",
+                    "`arm` has no address of this form (r1 + r2 + 4)",
+                    "an instruction of `arm` says itself how much it reads or writes, so an address has no type (u32)",
+                    "`riscv64` has no address of this form (a1 + a2)",
+                ],
+            ),
+            (
+                r#"#[naked] extern "C" fn f(x: u64) { unsafe { asm x86_64 { mov rax, x; push rbp; } } }
+                   #[naked] extern "C" fn e() { unsafe { asm arm { pop {r4, pc}; } } }
+                   #[naked] extern "C" fn d() { unsafe { asm riscv64 { jal zero, top; top: } } }"#,
+                &[
+                    "a naked function has `x` where C passes it, in a register that the block names itself (x)",
+                    "a naked function ends with an instruction that leaves it, such as a return or a jump (push rbp;)",
+                    "a naked function ends with an instruction that leaves it, such as a return or a jump (top)",
+                ],
+            ),
+        ],
+    );
+}
+
+// rule: 14.8.6
+#[test]
+fn what_instructions_change_and_do_not_name() {
+    each(
+        "",
+        &[
+            (
+                "fn f(y: u8, z: u64) { unsafe {
+                    asm x86_64 { syscall; } asm x86_64 { cpuid; mov esi, ebx; }
+                    asm x86_64 { rep movsb; } asm x86_64 { movsd xmm0, xmm1; }
+                    asm x86_64 { div bl; } asm x86_64 [y: y] { mul y; } asm x86_64 [z: z] { mul z; } asm x86_64 { imul rcx, rbx; }
+                    asm aarch64 { bl 4; } asm arm { bl 4; } asm riscv64 { jal 4; jal t0, 4; }
+                 } }",
+                &[
+                    "`syscall` changes `rcx` and `r11`, which this block does not bind; add `rcx: _, r11: _` (syscall;)",
+                    "`cpuid` changes `rax`, `rcx`, and `rdx`, which this block does not bind; add `rax: _, rcx: _, rdx: _` (cpuid;)",
+                    "`movsb` changes `rcx`, `rsi`, and `rdi`, which this block does not bind; add `rcx: _, rsi: _, rdi: _` (rep movsb;)",
+                    "`div` changes `rax`, which this block does not bind; add `rax: _` (div bl;)",
+                    "`mul` changes `rax`, which this block does not bind; add `rax: _` (mul y;)",
+                    "`mul` changes `rax` and `rdx`, which this block does not bind; add `rax: _, rdx: _` (mul z;)",
+                    "`bl` changes `x30`, which this block does not bind; add `x30: _` (bl 4;)",
+                    "`bl` changes `lr`, which this block does not bind; add `lr: _` (bl 4;)",
+                    "`jal` changes `ra`, which this block does not bind; add `ra: _` (jal 4;)",
+                ],
+            ),
+            ("fn f() { unsafe { asm x86_64 [ecx: _, r11: _] { syscall; } } }", &[]),
         ],
     );
 }

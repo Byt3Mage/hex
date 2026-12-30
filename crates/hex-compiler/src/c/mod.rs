@@ -25,6 +25,7 @@
 //!
 //! Every `match` here is over all variants, so the compiler says where.
 
+mod asm;
 mod body;
 mod data;
 mod hooks;
@@ -39,7 +40,7 @@ use std::{
     rc::Rc,
 };
 
-use hex_syntax::{fx::HashMap, list::List};
+use hex_syntax::{fx::HashMap, list::List, span::Span};
 
 use crate::{
     bodies::tree::FnRef,
@@ -77,6 +78,8 @@ pub struct Fault {
 pub enum FaultKind {
     /// The program needs something that this back end cannot write yet.
     Missing,
+    /// The program cannot be for this target.
+    Wrong,
     /// The last check found what no program without errors has (`last`).
     Mistake,
 }
@@ -114,6 +117,8 @@ struct Writer<'a> {
     methods: HashMap<TraitRefId, Rc<[data::Method]>>,
     /// The `Place` of each byte of a file where a check may fail.
     places: HashMap<Option<(FileId, u32)>, Rc<str>>,
+    /// What an assembly block names, which C does not see.
+    kept: BTreeSet<String>,
     /// Whether something was written that uses the heap.
     uses_heap: bool,
     /// How many temporaries the checks have.
@@ -148,6 +153,7 @@ pub fn write(db: &mut Db, program: &Program) -> Result<Written, Vec<Fault>> {
         vtables: HashMap::default(),
         methods: HashMap::default(),
         places: HashMap::default(),
+        kept: BTreeSet::new(),
         uses_heap: false,
         temps: 0,
         within: "the program".to_string(),
@@ -171,11 +177,19 @@ pub fn write(db: &mut Db, program: &Program) -> Result<Written, Vec<Fault>> {
     if !writer.faults.is_empty() {
         return Err(writer.faults);
     }
-    let Writer { out, links, .. } = writer;
+    let Writer { out, links, kept, .. } = writer;
     let Out { types, declared, data, bodies } = out;
     let start = start.and_then(Result::ok).unwrap_or_default();
+    let kept: Vec<String> = kept.into_iter().collect();
+    let kept = match kept.is_empty() {
+        true => String::new(),
+        false => format!(
+            "static const P kept[] __attribute__((used)) = {{{}}};\n",
+            kept.join(", ")
+        ),
+    };
     let text = format!(
-        "{PRELUDE}\n// Types\n{types}\n// Declarations\n{declared}\n// Data\n{data}\n// Functions\n{bodies}\n{start}"
+        "{PRELUDE}\n// Types\n{types}\n// Declarations\n{declared}\n// Data\n{data}\n// Functions\n{bodies}\n{kept}{start}"
     );
     Ok(Written { text, links })
 }
@@ -197,18 +211,19 @@ impl Writer<'_> {
     fn last_check(&mut self, instance: &Instance, file: Option<FileId>) -> Result<(), Failed> {
         let mut result = Ok(());
         for last::Found { span, what } in last::check(self.db, instance) {
-            let within = match (file, span) {
-                (Some(file), Some(span)) => {
-                    let (file, span) = self.db.shown_at(file, span);
-                    let source = self.db.sources.get(file);
-                    let (path, line) = (source.path.display(), source.line(span.start));
-                    format!("{} at {path}:{line}", self.within)
-                }
-                _ => self.within.clone(),
-            };
+            let within = self.within_at(file, span);
             result = Err(self.fault(FaultKind::Mistake, what, within));
         }
         result
+    }
+
+    /// What is being written, and where `span` in it is.
+    fn within_at(&mut self, file: Option<FileId>, span: Option<Span>) -> String {
+        let (Some(file), Some(span)) = (file, span) else { return self.within.clone() };
+        let (file, span) = self.db.shown_at(file, span);
+        let source = self.db.sources.get(file);
+        let (path, line) = (source.path.display(), source.line(span.start));
+        format!("{} at {path}:{line}", self.within)
     }
 
     /// Writes every function that is named and not written yet, and those that

@@ -215,6 +215,7 @@ impl Checker<'_> {
                 }
                 Kind::Stated { written, .. } => *written = put.written(self.db, *written),
                 Kind::Type(ty) | Kind::TypeInfo { ty, .. } | Kind::Offset { ty, .. } => *ty = put.ty(self.db, *ty),
+                Kind::Asm { widths, .. } => widths.iter_mut().for_each(|ty| *ty = put.ty(self.db, *ty)),
                 Kind::Later { what, .. } => match what {
                     Later::Apply { of, .. } => *of = put.of(self.db, *of),
                     Later::Satisfies { bounds } => *bounds = put.ty(self.db, *bounds),

@@ -43,10 +43,9 @@ pub(crate) mod reach;
 mod tests;
 pub mod verify;
 
-use std::{fmt, num::NonZeroU32, ops::Index};
+use std::{fmt, num::NonZeroU32, ops::Index, rc::Rc};
 
 use hex_syntax::{
-    ast::StmtId,
     fx::HashMap,
     index::Idx,
     list::{List, ListArena},
@@ -58,6 +57,7 @@ pub use errors::MirErrorKind;
 use instance::Glue;
 
 use crate::{
+    asm,
     bodies::tree::{FnRef, Later},
     db::Db,
     diagnostics::Diagnostic,
@@ -471,12 +471,23 @@ pub enum Trap {
     Panic = 6,
 }
 
-/// The assembly block `stmt` of the source.
 #[derive(Clone, Debug)]
 pub struct Asm {
-    pub stmt: StmtId,
+    pub block: Rc<asm::Block>,
     /// What each entry of its list that has a value binds, by its index there.
     pub binds: Vec<(u32, AsmBind)>,
+    /// What its instructions have by its index here.
+    pub values: Vec<AsmGiven>,
+    /// The types that are the widths of their accesses.
+    pub widths: Vec<TySlot>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsmGiven {
+    /// A number, or a function whose symbol it is.
+    Const(ConstSlot),
+    /// The symbol of this static.
+    Static(DefId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

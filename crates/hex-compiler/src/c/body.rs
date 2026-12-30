@@ -52,7 +52,7 @@ pub struct Here {
     pub instance: Rc<Instance>,
     /// By the slot of the type.
     pub infos: Vec<Rc<Info>>,
-    file: Option<FileId>,
+    pub file: Option<FileId>,
     /// Whether it is given the place of its call (`Writer::takes_place`).
     takes_place: bool,
 }
@@ -119,6 +119,13 @@ impl Writer<'_> {
             "\n{}{head} {{",
             if place.contains("static") { "static " } else { "" }
         );
+        if of.is_some_and(|def| self.db.has_attr(def, "naked")) && matches!(code, Code::Fn(_)) {
+            let at = body.spans.last().copied().unwrap_or_default();
+            out.push_str(&self.naked(&here, &body.asms[0], at)?);
+            out.push_str("}\n");
+            self.out.bodies.push_str(&out);
+            return Ok(());
+        }
         for local in (0..body.locals.len()).filter(|&local| (local == 0) || (local > body.params)) {
             if here.local(local).size > 0 {
                 let ty = self.ty(here.local(local).ty)?;
@@ -195,6 +202,10 @@ impl Writer<'_> {
             (_, Some("never")) => place.push_str("__attribute__((noinline)) "),
             (true, _) => place.push_str("inline "),
             _ => {}
+        }
+        if self.db.has_attr(def, "naked") {
+            // Its body does not tell C what it does, so C is to conclude nothing from it.
+            place.push_str("__attribute__((naked, noinline, noipa)) ");
         }
         if self.db.has_attr(def, "cold") {
             place.push_str("__attribute__((cold)) ");
@@ -324,7 +335,7 @@ impl Writer<'_> {
             Stmt::Bounds(place) => self.bounds(here, out, place, span),
             // C sees where a local is used last, and the checkers are done.
             Stmt::End(_) | Stmt::Use(_) => Ok(()),
-            Stmt::Asm(_) => Err(self.failed("an assembly block".to_string())),
+            Stmt::Asm(asm) => self.asm(here, out, &here.instance.body()[asm], span),
         }
     }
 

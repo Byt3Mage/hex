@@ -587,10 +587,35 @@ impl<'a> Resolver<'a> {
                 for value in asm_bindings(self.ast, &asm) {
                     self.expr(value);
                 }
+                for_each_asm_operand(self.ast, &asm, |expr| self.asm_operand(expr));
+            }
+        }
+    }
+
+    /// The names in an operand of an assembly block, or in what one adds up. One that stands
+    /// for nothing may be a register, a label, or a word of the assembler.
+    fn asm_operand(&mut self, expr: ExprId) {
+        match self.ast[expr].kind {
+            ExprKind::Name(_) => {
                 self.in_asm = true;
-                for_each_asm_operand(self.ast, &asm, |expr| self.expr(expr));
+                self.expr(expr);
                 self.in_asm = false;
             }
+            ExprKind::Paren(inner) => self.asm_operand(inner),
+            ExprKind::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul, lhs, rhs } => {
+                self.asm_operand(lhs);
+                self.asm_operand(rhs);
+            }
+            ExprKind::Field { base, .. } => self.asm_operand(base),
+            ExprKind::Index { base, index } if matches!(self.ast[base].kind, ExprKind::Field { .. }) => {
+                self.asm_operand(base);
+                self.expr(index);
+            }
+            ExprKind::Call { callee, inferred: None, args } if matches!(self.ast[callee].kind, ExprKind::Name(_)) => {
+                self.asm_operand(callee);
+                self.ast.list(args).iter().for_each(|&arg| self.expr(arg));
+            }
+            _ => self.expr(expr),
         }
     }
 

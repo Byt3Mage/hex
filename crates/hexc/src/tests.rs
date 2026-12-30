@@ -233,3 +233,24 @@ fn a_new_package_builds() {
     assert!(matches!(new::package(&dir.0.join("game")), Err(Failure::Exists(_))));
     assert!(matches!(new::package(&dir.0.join("fn")), Err(Failure::BadName(_))));
 }
+
+// rule: 14.8.1
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn the_assembler_is_heard_at_the_source() {
+    let dir = Dir::new();
+    let text = "pub fn main(): i32 {\n    unsafe {\n        asm x86_64 {\n            nop;\n\n            bogus eax, 1;\n        }\n    }\n    0\n}\n";
+    let root = dir.write("a.hxl", text);
+    dir.write("a.toml", "dependencies = [\"std\"]\n");
+    let said = match build::program(&root, false) {
+        Err(Failure::NoCompiler) => return,
+        Err(failure) => failure.to_string(),
+        Ok(_) => panic!("there is no such instruction"),
+    };
+    assert!(said.starts_with("error: the assembler says: "), "{said}");
+    let shown = format!(
+        " --> {}:6\n  |\n6 |             bogus eax, 1;\n  |             ^^^^^^^^^^^^^\n",
+        root.display()
+    );
+    assert!(said.contains(&shown) && said.ends_with("\n1 error"), "{said}");
+}

@@ -56,18 +56,19 @@ pub fn program(root: &Path, release: bool) -> Result<PathBuf, Failure> {
     let _ = fs::remove_file(&built);
     fs::write(&source, whole).map_err(|error| failed(&source, &error))?;
     let (compiler, output) = compile(&flags, &source, &built, &links)?;
-    match output.status.success() {
-        true => Ok(built),
-        false => Err(Failure::Refused {
-            compiler,
-            file: source,
-            output: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }),
+    if output.status.success() {
+        return Ok(built);
+    }
+    let output = String::from_utf8_lossy(&output.stderr).into_owned();
+    match report::of_assembler(&loaded.db, &output) {
+        Some(shown) => Err(Failure::Program(shown)),
+        None => Err(Failure::Refused { compiler, file: source, output }),
     }
 }
 
 fn shown(Fault { kind, what, within }: &Fault) -> String {
     match kind {
+        FaultKind::Wrong => format!("error: {what}, in {within}"),
         FaultKind::Missing => format!("error: {what} is not supported yet, in {within}"),
         FaultKind::Mistake => format!(
             "compiler bug: {what}, in {within}\n\

@@ -380,7 +380,7 @@ impl Checker<'_> {
     }
 
     /// Whether `def` is declared `#[builtin]`.
-    fn is_builtin(&mut self, def: DefId) -> bool {
+    pub fn is_builtin(&mut self, def: DefId) -> bool {
         self.db.builtins.values().any(|&other| other == def)
     }
 

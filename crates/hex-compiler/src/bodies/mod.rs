@@ -30,6 +30,7 @@
 //! that a field list leaves out among them (spec 10.12.4), depends on the order
 //! things run in, so it is checked on the lowered form.
 
+mod asm;
 mod builtins;
 mod calls;
 mod captures;
@@ -58,7 +59,7 @@ pub mod tree;
 use std::rc::Rc;
 
 use hex_syntax::{
-    ast::{self, ExprId, ExprKind, FnDecl, ItemKind, StmtId, StmtKind},
+    ast::{self, ExprId, ExprKind, FnDecl, ItemKind, StmtKind},
     fx::{HashMap, HashSet},
     index::Idx,
     list::List,
@@ -287,7 +288,9 @@ struct After {
     /// The arguments for the `...` of a foreign function.
     variadic: Vec<Node>,
     /// What assembly blocks have in registers.
-    registers: Vec<Node>,
+    registers: Vec<asm::Bound>,
+    /// The numbers in their instructions.
+    immediates: Vec<Node>,
 }
 
 /// Something that is written with origins for a function that is named.
@@ -532,16 +535,17 @@ impl Checker<'_> {
             },
             _ => None,
         });
-        let is_bare = |stmt: StmtId| matches!(ast[stmt].kind, StmtKind::Asm(asm) if asm.binds.is_empty());
-        let Some(only) = only.filter(|&only| is_bare(only)) else {
+        let block = only.and_then(|only| match ast[only].kind {
+            StmtKind::Asm(asm) if asm.binds.is_empty() => Some(asm),
+            _ => None,
+        });
+        let Some(block) = block else {
             self.error(decl.name.span, BodyErrorKind::NakedBody);
             return;
         };
         // It leaves by an instruction, so nothing comes after it.
         self.body.result = self.db.types.erase(self.body.ret);
-        let never = self.never();
-        let kind = Kind::Asm { stmt: only, binds: Vec::new() };
-        self.body.root = Some(self.node(kind, never, block.span));
+        self.body.root = Some(self.asm(&block, true));
     }
 
     /// Only `own` is checked here. The code in the types that the declaration writes is of

@@ -1,9 +1,10 @@
 //! Tests of the builder and the printer, on bodies made by hand.
 
-use hex_syntax::{ast::StmtId, index::Idx, list::List, span::Span};
+use hex_syntax::{index::Idx, list::List, span::Span};
 
 use super::{build::Builder, *};
 use crate::{
+    asm::isa,
     db::Db,
     resolve::{DefId, DefKind, PackageId},
     source::MemoryFileSystem,
@@ -367,7 +368,19 @@ fn every_statement_has_a_text() {
         (2, AsmBind::Out { place: result, reads: true }),
         (3, AsmBind::Out { place: result, reads: false }),
     ];
-    b.asm(Asm { stmt: StmtId::from_index(0), binds }, AT);
+    let block = asm::Block {
+        isa: isa("x86_64").expect("there is one"),
+        binds: Vec::new(),
+        lines: Vec::new(),
+        named: Vec::new(),
+    };
+    let asm = Asm {
+        block: block.into(),
+        binds,
+        values: Vec::new(),
+        widths: Vec::new(),
+    };
+    b.asm(asm, AT);
     let last = local_of(&b, record);
     b.stmt(Stmt::End(last), AT);
     b.exit(Exit::Unreachable, AT);

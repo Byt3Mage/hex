@@ -14,7 +14,7 @@ use std::{
 };
 
 use hex_syntax::{
-    ast::{BinOp, ExprId, Ident, StmtId, UnOp},
+    ast::{BinOp, ExprId, Ident, UnOp},
     fx::{HashMap, HashSet},
     list::List,
     span::Span,
@@ -22,6 +22,7 @@ use hex_syntax::{
 };
 
 use crate::{
+    asm::Block,
     diagnostics::{Diagnostic, Reported},
     resolve::{DefId, LocalId, ScopeId},
     types::{
@@ -440,12 +441,25 @@ pub enum Kind {
         what: Later,
         args: Vec<Node>,
     },
-    /// The assembly block `stmt`, with the value or the place that each entry
-    /// of its list binds, by the index of the entry.
+    /// An assembly block, with the value or the place that each entry of its list
+    /// binds, by the index of the entry.
     Asm {
-        stmt: StmtId,
+        block: Rc<Block>,
         binds: Vec<(u32, Node)>,
+        /// What its instructions have by its index here, and the types that are the widths
+        /// of their accesses.
+        values: Vec<AsmGiven>,
+        widths: Vec<TyId>,
     },
+}
+
+/// What an instruction has that is known only for each set of arguments.
+#[derive(Clone, Copy, Debug)]
+pub enum AsmGiven {
+    /// A number, or a function whose symbol it is.
+    Node(Node),
+    /// The symbol of this static.
+    Static(DefId),
 }
 
 /// One part of a condition (spec 9.11.10).
@@ -708,7 +722,15 @@ impl Kind {
             | Kind::Offset { .. }
             | Kind::Satisfies { .. }
             | Kind::Closure(_) => {}
-            Kind::Struct(fields) | Kind::Asm { binds: fields, .. } => fields.iter().for_each(|&(_, node)| f(node)),
+            Kind::Struct(fields) => fields.iter().for_each(|&(_, node)| f(node)),
+            Kind::Asm { binds, values, .. } => {
+                binds.iter().for_each(|&(_, node)| f(node));
+                for value in values {
+                    if let AsmGiven::Node(node) = *value {
+                        f(node);
+                    }
+                }
+            }
             Kind::Update { fields, rest } => {
                 fields.iter().for_each(|&(_, node)| f(node));
                 f(*rest);
