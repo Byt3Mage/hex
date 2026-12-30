@@ -377,6 +377,47 @@ fn derived() {
     need(a == Last { last: 4, all: [5] }, "with a bound on a type of a parameter");
 }
 
-fn all(): i32 { names(); items(); places(); sources(); derived(); 0 }
+// -------------------------------------------------------------------------
+// Arguments that a call leaves out, and the text of code
+
+fn plus(a: Tokens, b: ?Tokens, name: ?Text): Tokens {
+    b := b catch quote { 10 };
+    name := match name { .none => "none", text! => text.raw };
+    quote { as_pair($a + $b, $name) }
+}
+fn as_pair(sum: i32, name: &'static str): struct { i32, &'static str } { .{ sum, name } }
+
+fn text_of(code: Tokens): Tokens { quote { $(code.source()) } }
+fn text_in(code: Source): Tokens { quote { $(code.tokens.source()) } }
+
+fn step(n: &mut i32): i32 { *n += 1; *n }
+
+fn left_out() {
+    need(@plus(1) == .{ 11, "none" }, "two left out");
+    need(@plus(1, 2) == .{ 3, "none" }, "one left out");
+    need(@plus(1, 2, "all") == .{ 3, "all" }, "none left out");
+    need(@text_of(a . b(1,2)[ 3 ]  +  "x\n") == "a . b(1, 2)[3] + \"x\\n\"", "an expression");
+    need(@text_in {} == "", "nothing");
+    need(@text_in {
+        /// Of a line
+        fn f() { // more
+            g();
+        }
+    } == "fn f() { g(); }", "lines");
+    mut n := 0;
+    @assert(step(&mut n) == 1);
+    @assert(step(&mut n) == 2, "it is {n}");
+    @assert_eq(step(&mut n), step(&mut n) - 1);
+    need(n == 4, "each is computed once");
+    small: u8 = 4;
+    @assert_eq(small, 4);
+    @assert_eq("a", "a");
+    @assert_eq(*"a", *"a");
+    @assert_eq([1, 2][..], [1, 2][..]);
+    third: Any3 = .b;
+    @assert_eq(@tag(third), .b);
+}
+
+fn all(): i32 { names(); items(); places(); sources(); derived(); left_out(); 0 }
 const EARLY: i32 = all();
 pub fn main(): i32 { need(all() == EARLY, "late"); put_back(); changed(); 0 }

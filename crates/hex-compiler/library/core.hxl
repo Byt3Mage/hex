@@ -39,4 +39,4 @@ pub use package::reflect::{
     RefInfo, StructInfo, StructKind, TraitInfo, TypeArg, TypeInfo, UnionInfo, UnionKind,
 };
 pub use package::text::Chars;
-pub use package::trap::panic;
+pub use package::trap::{assert, assert_eq, panic};

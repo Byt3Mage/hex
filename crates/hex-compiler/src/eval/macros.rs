@@ -79,6 +79,10 @@ impl Machine<'_> {
                 };
                 self.given_text(&text)
             }
+            Intrinsic::TokensSource => {
+                let text = self.db.source_of_list(a);
+                self.given_text(&text)
+            }
             Intrinsic::TokensPart => {
                 let pieces = self.db.all_of(a);
                 let part = if b < c { part_of(&pieces, b, c - 1) } else { Vec::new() };

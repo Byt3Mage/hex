@@ -109,6 +109,7 @@ impl Machine<'_> {
             | Intrinsic::HasTokens
             | Intrinsic::NextToken
             | Intrinsic::TokenText
+            | Intrinsic::TokensSource
             | Intrinsic::TokensPart
             | Intrinsic::ReadTokens
             | Intrinsic::GivenItem

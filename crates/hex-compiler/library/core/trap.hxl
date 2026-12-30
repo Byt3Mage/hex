@@ -59,12 +59,74 @@ fn panic_args<T: type(Format)>(args: T): never {
     mut start := Start { room: [0 ** 512], len: 0 };
     // An error is a text that is cut.
     _ := write(&mut start, args);
-    // SAFETY: each `write_str` puts whole characters into it.
-    panic_with(unsafe { str::from_utf8_unchecked(&start.room[..start.len]) })
+    panic_with(start.text())
+}
+
+/// `parts`, one after another
+fn joined(parts: &[&str]): Start {
+    mut start := Start { room: [0 ** 512], len: 0 };
+    // An error is a text that is cut.
+    for part in parts.iter() { _ := start.write_str(*part); }
+    start
+}
+
+/// `@assert(i < len)` or `@assert(i < len, "no item {i}")`: goes on only when the condition
+/// is true. It is checked in every build.
+///
+/// # Traps
+///
+/// With code 6, when it is false. The message is the text, or else the condition as it is
+/// written.
+pub fn assert(condition: Tokens, text: ?Text): Tokens {
+    stop := match text {
+        text! => panic(text),
+        .none => quote { panic_with($(joined(&["assertion failed: ", condition.source()]).text())) },
+    };
+    quote { if not $condition { $stop } }
+}
+
+/// `@assert_eq(list.len(), 3)`: goes on only when both are equal. A failure shows both values,
+/// each of which is computed once. It is checked in every build.
+///
+/// # Traps
+///
+/// With code 6, when they differ.
+pub fn assert_eq(a: Tokens, b: Tokens): Tokens {
+    quote { check_equal(&$a, &$b, $(joined(&[a.source(), " == ", b.source()]).text())) }
+}
+
+#[at_caller]
+fn check_equal<T: type(Eq, Debug)>(a: &T, b: &T, code: &str) {
+    if not (*a == *b) { unequal(a, b, code); }
+}
+
+#[at_caller]
+#[cold]
+#[inline(never)]
+fn unequal<T: type(Debug)>(a: &T, b: &T, code: &str): never { panic_args(Unequal { a, b, code }) }
+
+struct Unequal('v, T: type) { a: &'v T, b: &'v T, code: &'v str }
+
+impl<T: type(Debug)> Format for Unequal(T) {
+    fn fmt(x: &Self, out: &mut Formatter, spec: &FormatSpec): void!WriteError {
+        try out.write_str("assertion failed: ");
+        try out.write_str(x.code);
+        try out.write_str(", with ");
+        try out.debug_part(x.a);
+        try out.write_str(" and ");
+        out.debug_part(x.b)
+    }
 }
 
 /// The start of a text, as much of it as there is room for
 struct Start { room: [u8; 512], len: usize }
+
+impl Start {
+    fn text(s: &Self): &str {
+        // SAFETY: each `write_str` puts whole characters into it.
+        unsafe { str::from_utf8_unchecked(&s.room[..s.len]) }
+    }
+}
 
 impl Write for Start {
     fn write_str(s: &mut Self, text: &str): void!WriteError {

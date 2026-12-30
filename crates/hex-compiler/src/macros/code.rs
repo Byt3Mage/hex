@@ -728,6 +728,22 @@ impl Db {
         Built { text, lexed, made, pieces: numbers }
     }
 
+    /// The code in `list` as one line of text, as it is written but for its comments.
+    pub(crate) fn source_of_list(&mut self, list: u32) -> String {
+        let all = self.all_of(list);
+        let mut pieces: Vec<Piece> = all
+            .iter()
+            .copied()
+            .filter(|piece| !matches!(piece, Piece::Doc(_)))
+            .collect();
+        for piece in &mut pieces {
+            if let Piece::Token(Token { gap: gap @ Gap::Line, .. }) = piece {
+                *gap = Gap::Space;
+            }
+        }
+        self.built(&pieces).text
+    }
+
     /// `list`, to be parsed.
     pub(crate) fn take_built(&mut self, list: u32) -> Built {
         match self.macros.built.remove(&list) {

@@ -350,7 +350,7 @@ The prelude is every `pub` name bound at the root of `core` that is not a module
 - [4.5.4] the formatting types `FormatSpec`, `Align`, `FormatKind`, `Formatter`, and `WriteError`, and the functions `write` (section 11.3), `discard` (10.5.1), and `err` (9.6.4);
 - [4.5.5] the reflection types `TypeInfo`, `Primitive`, `StructInfo`, `StructKind`, `UnionInfo`, `UnionKind`, `TypeArg`, `Field`, `ArrayInfo`, `RefInfo`, `FnInfo`, `ConstraintInfo`, `TraitInfo`, `Decl`, `DeclKind`, `FnDecl`, `Param`, `Layout`, `LayoutError`, `AllocError`, `TypeId`, `Attrs`, and `Attr`, and the trait `Attribute` (section 7.8);
 - [4.5.6] the functions of section 7.7 that are called without an `@`. The others there are reached only as `@name(…)`;
-- [4.5.7] the types `Tokens`, `Text`, `Source`, `Item`, and `Name`, and the macros `fmt`, `panic`, `derive`, and what `derive` is given: `copy`, `default`, `clone`, `eq`, `ord`, `hash`, and `debug` (section 7.10).
+- [4.5.7] the types `Tokens`, `Text`, `Source`, `Item`, and `Name`, and the macros `fmt`, `panic`, `assert`, `assert_eq`, `derive`, and what `derive` is given: `copy`, `default`, `clone`, `eq`, `ord`, `hash`, and `debug` (section 7.10).
 
 ### 4.6 Attributes
 
@@ -869,6 +869,8 @@ fn Columns(T: type(Reflect)): type {
 | [7.7.38] `shuffle(a, idx)`, `shuffle(a, b, idx)` | A vector of M lanes, where idx is a compile-time [usize; M] and M is a power of two from 1 to 64. Lane i is lane idx[i] of a, or with two operands of the lanes of a followed by those of b. An index out of range is a compile error. Run-time indexes use lookup (11.9.4). |
 | [7.7.39] `reduce(op, v)` | The lanes of v combined into one value. op is a ReduceOp: .add, .mul, .wrapping_add, .wrapping_mul, .min, .max, and, for integer vectors, .bit_and, .bit_or, .bit_xor; for masks, .any and .all. Lanes are combined in a fixed pairwise tree (lanes 0 and 1, 2 and 3, and so on, then the results in the same way), so float results are the same on every target. .add and .mul are checked like + and *. |
 | [7.7.40] `@panic("…")` | A macro of `core` (section 7.10). It traps with code 6, and has as the message the text of the format string (11.3.1), as in `@panic("no player {id}")`. Of a text with a piece in it, the first 512 bytes are shown. Its type is `never`. It is how a program or a library traps on purpose; every other code belongs to a check of the language, or to a library that finds the same thing wrong (12.1.1). In code run at compile time, it is a compile error with the message. `core::trap::panic_with(message)` does the same with a `&str`. |
+| [7.7.44] `@assert(cond)`, `@assert(cond, "…")` | A macro of `core`. It panics when `cond`, a `bool`, is false: with the text of the format string, as `@panic` does, or without one with `assertion failed: ` and the condition as it is written. It is checked in every build, as every other check of the language is. In code run at compile time, a failure is a compile error, so `comptime { @assert(sizeof(Header) == 16); }` checks it when the program is compiled. |
+| [7.7.45] `@assert_eq(a, b)` | A macro of `core`. It panics when `a == b` is false, and shows both as they are written and what their values are. Each is computed once. Both are of one type, which implements `Eq` and `Debug`. |
 | [7.7.41] `@destruct(x)` | Special. Ends `x` without running its type’s `drop`, and gives its fields as an anonymous struct, tuple, or union (10.5.9). |
 | [7.7.42] `alloc(x)` | Moves `x` into a heap block of its own and gives the `*own T` that owns it (10.20.7). |
 | [7.7.43] `note(value)` | Code that runs at compile time has the compiler show `value`, which may be of any type that implements `Format`, as a note that names the line of the call. At run time it evaluates `value` and shows nothing. |
@@ -945,6 +947,8 @@ fn damage(hits: i32): i32 { @limited(hits * 3, 100) }
 | any other | The value of an argument, computed at compile time. |
 
 A macro has at most one `Source` and one `Item`, which are no arguments. A call gives the others in their order.
+
+[7.10.20] **What a call may leave out.** A parameter that is a `?Tokens` or a `?Text` is given `.none` when the call has no argument for it, and otherwise what a `Tokens` or a `Text` is. Such parameters come after all others that are arguments: with `fn assert(condition: Tokens, text: ?Text): Tokens`, both `@assert(x)` and `@assert(x, "why")` are right.
 
 - [7.10.4] **Where a call stands.** A call may be an expression, a type, a pattern, a statement, or a declaration of a file, a module, an impl, or a trait, and what the macro gives is read as that. As a statement it may give any number of them, and they are then in the block that the call is in. As a declaration it may give any number of them, or none.
 - [7.10.5] **Above a declaration.** Among the declarations, a call with a `;` after it stands alone. One without is above the declaration that follows, among its attributes, and its macro has an `Item`. The declaration stays as it is written, and what the macro gives is added after it: a macro above a declaration only adds. Of several calls above one, each is given the declaration alone, without the others. A declaration in a function can have calls above it too.

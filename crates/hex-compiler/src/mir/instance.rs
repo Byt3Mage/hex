@@ -274,6 +274,7 @@ intrinsics! {
     HasTokens = "has_tokens",
     NextToken = "next_token",
     TokenText = "token_text",
+    TokensSource = "tokens_source",
     TokensPart = "tokens_part",
     ReadTokens = "read_tokens",
     GivenItem = "given_item",

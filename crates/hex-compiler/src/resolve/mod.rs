@@ -299,6 +299,15 @@ fn args(count: usize) -> &'static str {
     if count == 1 { "argument" } else { "arguments" }
 }
 
+/// Every number from `least` to `most`
+fn counts(least: usize, most: usize) -> String {
+    match most - least {
+        0 => most.to_string(),
+        1 => format!("{least} or {most}"),
+        _ => format!("{least} to {most}"),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ResolveErrorKind {
     // Modules and items.
@@ -370,8 +379,15 @@ pub enum ResolveErrorKind {
     NeedsItem { name: String },
     #[error("`@{name}` takes no declaration, so it ends with a `;`")]
     TakesNoItem { name: String },
-    #[error("`@{name}` takes {wanted} {} in parentheses, and {given} {} given", args(*.wanted), if *.given == 1 { "is" } else { "are" })]
-    MacroArgs { name: String, wanted: usize, given: usize },
+    #[error("`@{name}` takes {} {} in parentheses, and {given} {} given", counts(*.least, *.most), args(*.most), if *.given == 1 { "is" } else { "are" })]
+    MacroArgs {
+        name: String,
+        least: usize,
+        most: usize,
+        given: usize,
+    },
+    #[error("`{name}` takes an argument that a call may leave out, and after it one that it may not")]
+    MacroOptional { name: String },
     #[error("this argument is a `Text`, which is written as a string literal")]
     NoText,
 

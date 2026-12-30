@@ -279,6 +279,28 @@ fn traps_say_where() {
     traps("pub fn main() { e := 'é'; @panic(\"{e:a>512}\"); }", &cut);
 }
 
+// rule: 7.7.44, 7.7.45
+#[test]
+fn asserts_say_what_failed() {
+    let main =
+        |text: &str| format!("fn next(n: &mut i32): i32 {{ *n += 1; *n }}\npub fn main() {{ mut n := 0; {text} }}");
+    traps(&main("@assert(n == 1);"), "app.hxl:2:29: assertion failed: n == 1");
+    traps(&main("@assert(n == 1, \"no {n + 1}\");"), "app.hxl:2:29: no 1");
+    traps(&main("@assert(n == 1, \"not one\");"), "app.hxl:2:29: not one");
+    traps(
+        &main("@assert((n == 1) or\n    // why\n    (n == 2));"),
+        "app.hxl:2:29: assertion failed: (n == 1) or (n == 2)",
+    );
+    traps(
+        &main("@assert_eq(next(&mut n), next(&mut n));"),
+        "app.hxl:2:29: assertion failed: next(&mut n) == next(&mut n), with 1 and 2",
+    );
+    traps(
+        "#[at_caller] fn positive(n: i32) { @assert(n > 0); }\npub fn main() { positive(0); }",
+        "app.hxl:2:17: assertion failed: n > 0",
+    );
+}
+
 // rule: 4.6.28, 4.6.29
 #[test]
 fn traps_are_shown_at_the_caller() {

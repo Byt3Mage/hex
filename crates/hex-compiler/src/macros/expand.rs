@@ -36,7 +36,7 @@ use crate::{
     eval::Spot,
     resolve::{self, Def, DefId, DefKind, PackageId, PathRoot, ResolveErrorKind, ScopeId, Vis},
     source::FileId,
-    types::ty::{TyId, TyKind},
+    types::ty::{Arg, TyId, TyKind},
 };
 
 /// How many rounds there are at most, which is how deep calls in what calls give may go.
@@ -71,6 +71,14 @@ enum From {
     Item,
     /// An argument, as a value
     Value,
+}
+
+/// A parameter of a macro.
+#[derive(Clone, Copy)]
+struct Param {
+    from: From,
+    /// Whether a call may leave it out: a `?Tokens` or a `?Text` (spec 7.10.20).
+    is_optional: bool,
 }
 
 /// Whether `ty` is the type `name` of `core::macros`.
@@ -325,9 +333,9 @@ impl Db {
             Some(item) => self.file_ast(self.def(found).file).ast[item].kind,
             None => return waits(call.span, ResolveErrorKind::PlainFn { name }),
         };
-        let params: Vec<From> = attributes::part_tys(self, found, &kind)
+        let params: Vec<Param> = attributes::part_tys(self, found, &kind)
             .into_iter()
-            .map(|ty| self.source_of(ty))
+            .map(|ty| self.param_of(ty))
             .collect();
         if let Err(kind) = self.fits(&name, &params, args.len(), source, call.stands) {
             return waits(call.span, kind);
@@ -356,7 +364,7 @@ impl Db {
         pieces.append(&mut path_pieces);
         pieces.append(&mut self.made_pieces("(", at));
         let mut args = args.iter();
-        for from in params {
+        for Param { from, .. } in params {
             let (what, list) = match from {
                 From::Source => {
                     let pieces = source.map_or_else(Vec::new, |source| self.pieces_at(call.file, source));
@@ -364,7 +372,11 @@ impl Db {
                 }
                 From::Item => ("item_of", self.item_above(call)),
                 From::Code | From::Text | From::Value => {
-                    let Some(&arg) = args.next() else { continue };
+                    // What a call leaves out may be.
+                    let Some(&arg) = args.next() else {
+                        pieces.append(&mut self.made_pieces(".none,", at));
+                        continue;
+                    };
                     let own = self.pieces_at(call.file, parsed.ast[arg].span);
                     match from {
                         From::Value => {
@@ -488,6 +500,20 @@ impl Db {
         self.list(pieces)
     }
 
+    /// The parameter of a macro that has the type `ty`.
+    fn param_of(&mut self, ty: Option<TyId>) -> Param {
+        let from = self.source_of(ty);
+        if from == From::Value
+            && let Some(TyKind::Named { def, args }) = ty.map(|ty| self.types.kind(ty))
+            && (self.core_name(def) == Some("Option"))
+            && let Some(&Arg::Ty(of)) = self.types.list(args).first()
+            && let own @ (From::Code | From::Text) = self.source_of(Some(of))
+        {
+            return Param { from: own, is_optional: true };
+        }
+        Param { from, is_optional: false }
+    }
+
     /// Where the value of a parameter of the type `ty` comes from.
     fn source_of(&mut self, ty: Option<TyId>) -> From {
         let Some(ty) = ty else { return From::Value };
@@ -505,26 +531,34 @@ impl Db {
     fn fits(
         &mut self,
         name: &str,
-        params: &[From],
+        params: &[Param],
         args: usize,
         source: Option<Span>,
         stands: Stands,
     ) -> Result<(), ResolveErrorKind> {
         let name = name.to_string();
-        let count = |from: From| params.iter().filter(|&&own| own == from).count();
+        let count = |from: From| params.iter().filter(|own| own.from == from).count();
         let (sources, items) = (count(From::Source), count(From::Item));
         if (sources > 1) || (items > 1) {
             let what = if sources > 1 { "Source" } else { "Item" };
             return Err(ResolveErrorKind::MacroTakesTwo { name, what });
         }
+        let given = params
+            .iter()
+            .filter(|own| !matches!(own.from, From::Source | From::Item));
+        let needs: Vec<bool> = given.map(|own| !own.is_optional).collect();
+        let least = needs.iter().filter(|&&needed| needed).count();
+        if needs[..least].contains(&false) {
+            return Err(ResolveErrorKind::MacroOptional { name });
+        }
         let is_above = matches!(stands, Stands::Above(_));
-        let wanted = params.len() - sources - items;
+        let most = needs.len();
         Err(match () {
             () if (sources == 1) && source.is_none() => ResolveErrorKind::NeedsSource { name },
             () if (sources == 0) && source.is_some() => ResolveErrorKind::TakesNoSource { name },
             () if (items == 1) && !is_above => ResolveErrorKind::NeedsItem { name },
             () if (items == 0) && is_above => ResolveErrorKind::TakesNoItem { name },
-            () if wanted != args => ResolveErrorKind::MacroArgs { name, wanted, given: args },
+            () if !(least..=most).contains(&args) => ResolveErrorKind::MacroArgs { name, least, most, given: args },
             () => return Ok(()),
         })
     }

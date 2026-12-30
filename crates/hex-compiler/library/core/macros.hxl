@@ -4,7 +4,8 @@
 //
 // The type of each parameter says where its value comes from: `Tokens` is an argument as
 // code, `Text` a string literal, `Source` what is in braces after the call, and `Item` the
-// declaration below it. Any other is an argument that is computed.
+// declaration below it. Any other is an argument that is computed. A call may leave out a last
+// argument that is a `?Tokens` or a `?Text`, which is then `.none`.
 //
 // `core` itself has no calls of macros, since they are run with its help.
 
@@ -70,6 +71,9 @@ impl Tokens {
     pub fn is_empty(t: &Self): bool { not has_tokens(t.list) }
 
     pub fn reader(t: Self): Reader { Reader { list: t.list, at: 0 } }
+
+    /// The code as text, on one line and without its comments
+    pub fn source(t: Self): &'static str { tokens_source(t.list) }
 }
 
 impl Name {
@@ -620,6 +624,7 @@ pub fn text_from(list: u32): Text {
 #[intrinsic(has_tokens)] fn has_tokens(list: u32): bool;
 #[intrinsic(next_token)] fn next_token(list: u32, at: u32): u64;
 #[intrinsic(token_text)] fn token_text(list: u32, at: u32): &'static str;
+#[intrinsic(tokens_source)] fn tokens_source(list: u32): &'static str;
 #[intrinsic(tokens_part)] fn tokens_part(list: u32, from: u32, to: u32): u32;
 #[intrinsic(read_tokens)] fn read_tokens(list: u32, at: u32, what: u32): u64;
 #[intrinsic(given_item)] fn given_item(number: u32): Item;

@@ -317,6 +317,7 @@ Vectors are postponed (section 5.9): these operations are checked, but no back e
 | Function | Meaning |
 | --- | --- |
 | [11.13.2] `Tokens::new(): Self`, `join(a: Self, b: Self): Self`, `is_empty(t: &Self): bool`, `reader(t: Self): Reader` | No tokens; those of `a`, and then those of `b`; whether there are none; and what reads them. |
+| [11.13.36] `source(t: Self): &'static str` | The code as text, on one line and without its comments, for a message. |
 | [11.13.3] `Name::new(text: &str): Self`, `Name::fresh(text: &str): Self` | A name as if it were written at the call, and one that nothing else has, which starts with `text`. It is an error when `text` is no name. A `Name` has its `text`. |
 | [11.13.4] `fail(message: &str): never` | Ends the macro that runs with an error at its call. |
 

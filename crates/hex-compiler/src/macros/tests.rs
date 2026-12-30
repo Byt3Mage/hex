@@ -80,6 +80,25 @@ fn calls_that_do_not_fit() {
             &["this argument is a `Text`, which is written as a string literal (x)"],
         ),
         (
+            "fn maybe(a: Tokens, b: ?Tokens): Tokens { a } const A: i32 = @maybe(); const B: i32 = @maybe(1, 2, 3);",
+            &[
+                "`@maybe` takes 1 or 2 arguments in parentheses, and 0 are given (@maybe())",
+                "`@maybe` takes 1 or 2 arguments in parentheses, and 3 are given (@maybe(1, 2, 3))",
+            ],
+        ),
+        (
+            "fn any(a: ?Tokens, b: ?Text, c: ?Text): Tokens { Tokens::new() } @any(1, \"\", \"\", 2);",
+            &["`@any` takes 0 to 3 arguments in parentheses, and 4 are given (@any(1, \"\", \"\", 2))"],
+        ),
+        (
+            "fn first(a: ?Tokens, b: Tokens): Tokens { b } const A: i32 = @first(1, 2);",
+            &["`first` takes an argument that a call may leave out, and after it one that it may not (@first(1, 2))"],
+        ),
+        (
+            "fn f(x: i32) { @assert(x > 0, x); }",
+            &["this argument is a `Text`, which is written as a string literal (x)"],
+        ),
+        (
             "fn both(a: Source, b: Source): Tokens { a.tokens } @both {};",
             &["`both` takes a `Source` twice, and a call has only one (@both {})"],
         ),
@@ -91,6 +110,25 @@ fn what_macros_say() {
     wrong(&[
         ("const A: i32 = @says();", &["no way (@says())"]),
         ("@lib::numbered { a };", &["expected a number (a)"]),
+        (
+            "fn f() { @assert(3); }",
+            &["expected `bool`, and this is `<integer>` (3)"],
+        ),
+        (
+            "struct S {} fn f() { @assert_eq(S {}, S {}); }",
+            &[
+                "`S` does not implement `Eq` (@assert_eq(S {}, S {}))",
+                "`S` does not implement `Debug` (@assert_eq(S {}, S {}))",
+            ],
+        ),
+        (
+            "comptime { @assert(sizeof(i32) == 4); @assert(sizeof(i32) == 8); @assert_eq(1 + 1, 3); }",
+            &["panic: assertion failed: sizeof(i32) == 8 (@assert(sizeof(i32) == 8))"],
+        ),
+        (
+            "const A: i32 = { @assert_eq(1 + 1, 3); 4 };",
+            &["panic: assertion failed: 1 + 1 == 3, with 2 and 3 (@assert_eq(1 + 1, 3))"],
+        ),
         (
             r#"fn f() { @panic("{"); }"#,
             &["this `{` is never closed; `{{` stands for a `{` ({)"],
