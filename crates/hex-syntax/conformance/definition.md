@@ -473,7 +473,7 @@ A type's arguments are part of its identity, so each must have one canonical for
 - [5.6.6] **Module values.** A path that names a module, such as `game::systems`, `package` or `super`, is a value of type `module`, which exists only at compile time (5.6.3). Two module values are equal when they name the same module.
 - [5.6.7] **Constraint types are sets.** A constraint type `type(K…)` is the set of its traits, with every supertrait they require added (6.1.4). Order, repetition, and supertraits written out make no difference, so `type(Add, Eq) == type(Eq, Add)` and `type(Ord) == type(Ord, Eq)`, and `type()` is `type`. A constraint constant listed inside `type(…)` contributes its traits (7.6.8).
 - [5.6.8] **Using one constraint type as another.** A value of `type(K1)` may be used where `type(K2)` is expected when every trait of `K2` is among those of `K1`, and a value of any constraint type may be used where `type` is expected. A value of `type`, or of a constraint that promises less, may be used where `type(K)` is expected, and must then satisfy `K`, checked as 7.6.10 says. These are the only conversions between types of types; section 10.10 covers run-time types.
-- [5.6.9] **What `type(…)` holds.** Traits, constraint constants, and origin bounds such as `'static` (10.9.4), wherever it is written, so `const Component: type = type(Send, Sync, 'static);` may bound a parameter, and a trait may require `'static` as it requires a supertrait. The type checker checks the traits, and the borrow checker the origins. Origins are erased at compile time (10.15.1), so `==`, `is`, and reflection see the traits alone, and `T is Component` causes a warning that it does not test the `'static`. A list built by running code would lose an origin bound, so writing one there is an error: a constant that holds one is transparent (7.6.8).
+- [5.6.9] **What `type(…)` holds.** Traits, constraint constants, and origin bounds such as `'static` (10.9.4), wherever it is written, so `const Component: type = type(Send, Sync, 'static);` may bound a parameter, and a trait may require `'static` as it requires a supertrait. The type checker checks the traits, and the borrow checker the origins. Compile-time code sees no origin (10.15.1), so `==`, `is`, and reflection see the traits alone, and `T is Component` causes a warning that it does not test the `'static`. A list built by running code would lose an origin bound, so writing one there is an error: a constant that holds one is transparent (7.6.8).
 - [5.6.10] **Bounds are promises.** `P: X` always says that `P` is a value of type `X`. So `T: type(K1, K2)` is a type that keeps every promise in the list: a caller must meet each one, and the body may rely on it. `T` alone, or `T: type`, promises nothing, and any type may be given for it. A body may move, drop, store, and borrow a value of any type, whatever its bounds. Traits, constraint constants, and origin bounds are the only promises. Naming any other type in the list, as in `type(File)`, is an error.
 
 ### 5.7 Optionals and results
@@ -696,7 +696,7 @@ Everything compile-time that generic code meets is one of three kinds:
 - [7.0.3] **Transparent.** Type constructors, associated types, and aliases (7.6.7). Each is substituted where it is written, so inference and trait solving see through it.
 - [7.0.4] **Computed.** Type functions (section 5.5) and comptime arguments. Each is opaque until every generic parameter it depends on is known: generic code knows a computed type by its declared bound and a computed value by its declared type.
 
-[7.0.5] **What waits for instantiation.** A generic body is checked once, at its definition (section 7.2), and what that check finds holds for every set of arguments. Only these are decided per set of arguments, each reported as its own rule says, an error inside a body followed by a note at the use that made the instantiation: the code that is checked with some parameters filled in (7.2.5), and with it the moves and borrows of the body that holds it (10.15.4); type functions, whose evaluation may trap or meet a limit, and whose result must meet its declared bound (7.6.1, 7.6.2, 7.6.10); constants and `comptime` values that depend on parameters, and the `comptime` blocks of types, whose evaluation may trap (7.5.2, 7.5.8); an alignment that depends on parameters (4.6.14); attributes computed for each instance, whose evaluation may trap (4.6.12); and the compiler's limits (section 12.5), which an instance may meet that its generic body does not. Nothing else in a generic item can fail for one set of arguments and hold for another. `<…>` and `(…)` parameters differ only in how a caller supplies them (section 7.1).
+[7.0.5] **What waits for instantiation.** A generic body is checked once, at its definition (section 7.2), and what that check finds holds for every set of arguments. Only these are decided per set of arguments, each reported as its own rule says, an error inside a body followed by a note at the use that made the instantiation: the code that is checked with some parameters filled in (7.2.5), and with it the moves and borrows of the body that holds it (10.15.4); type functions, whose evaluation may trap or meet a limit, and whose result must meet its declared bound and name its origins (7.6.1, 7.6.2, 7.6.10, 10.15.11); constants and `comptime` values that depend on parameters, and the `comptime` blocks of types, whose evaluation may trap (7.5.2, 7.5.8); an alignment that depends on parameters (4.6.14); attributes computed for each instance, whose evaluation may trap (4.6.12); and the compiler's limits (section 12.5), which an instance may meet that its generic body does not. Nothing else in a generic item can fail for one set of arguments and hold for another. `<…>` and `(…)` parameters differ only in how a caller supplies them (section 7.1).
 
 ### 7.1 Parameters
 
@@ -818,7 +818,7 @@ fn Columns(T: type(Reflect)): type {
 - [7.6.6] **Constants.** `const NAME: T = e;` computes `e` once at compile time. Each use is a fresh copy of that value (10.18.5). Only a trait's constant may leave out `= e`, for its impls to give. A constant may name other constants, but not depend on itself.
 - [7.6.7] **Aliases.** `const NAME(params): T = e;`, where `T` is `type` or `type(…)`, is an alias with type-constructor parameters, as in `const Map(K: type, V: type): type = MapIn(K, V, DefaultHasher, Global);`. Its value is any type that may be written where the constant is (7.6.8, 7.5.7). A constant of any other type takes no parameters: a value that depends on some is given by a function called at compile time, as `comptime bounds<i8>()`. Only module-level constants take parameters that are not origins. A use names every argument, as in `Map(K, i32)`. The value is checked once at the definition against the parameters' bounds, like a generic body.
 - [7.6.8] **Aliases are transparent.** The value of an alias is substituted wherever it is used, in generic code too, so `Map(K, i32)` in a generic signature is `MapIn(K, i32, DefaultHasher, Global)` to inference, and `const W(T: type): type(Copy) = i32;` makes `W(T)` an `i32` there, not only a `Copy` type. A type expression is built only from primitives, parameters, named types applied to arguments, `&T`, `&mut T`, `*T`, `*mut T`, `*own T`, `?T`, `T!E`, `[T]`, `[T; N]`, `str`, `simd(T, N)`, `any(…)`, `fn(…)` types, anonymous `struct` and `union` types, `type(…)` constraints, associated types, calls of type functions, and other constants of type `type`. Used as a path without arguments, as in `Map::new()`, an alias takes inference variables for its parameters, as a generic type does. An impl head written through one must still come out as a type constructor applied to distinct parameters (section 6.2). An alias whose value is a `type(…)` names a set of bounds: with `const Number: type = type(Copy, Ord, Eq);` and `const Summable(R: type): type = type(Copy, Add(R));`, `T: Number` is `T: type(Copy, Ord, Eq)` and `T: Summable(T)` is `T: type(Copy, Add(T))`, the parameter being bounded among the arguments. Among the traits of `any(…)`, of `type(…)`, or of a supertrait list `is type(…)`, such a constant stands for its traits: `any(Number, Debug)` is `any(Copy, Ord, Eq, Debug)`. A constant whose value is not a `type(…)` is not a trait there.
-- [7.6.9] **Type functions** are run once per set of arguments, compared by what they hold. In generic code the result stays opaque until its arguments are known, or while one is hidden there, as the type behind a `some(…)` is (section 8.7). It implements the traits of its declared bound, as in `fn Wide(T: type): type(Copy) { … }`.
+- [7.6.9] **Type functions** are run once per set of arguments, compared by what they hold, and once for all origins in them (10.15.11). In generic code the result stays opaque until its arguments are known, or while one is hidden there, as the type behind a `some(…)` is (section 8.7). It implements the traits of its declared bound, as in `fn Wide(T: type): type(Copy) { … }`.
 - [7.6.10] **Declared bounds are checked.** A type value may go where a constraint `type(…)` is expected, as the value of an alias or type function declared with one. A type written directly there, including in each branch of an `if`, must satisfy the bound at the definition, in terms of the parameters' bounds: `const Plain(T: type): type(Copy) = T;` is an error. Any other is checked once it is computed, where it is used as a type: as the result of a function, the value of a constant, or the argument for a parameter. An unmet bound of a function is an error at its name, with a note at the use. The bound of a type function names no origin, since the code sees none (10.15.11).
 - [7.6.11] **Computed values in generic types.** A value in a type that depends on a parameter is made of parameters and constants with the integer operations (5.4.2, 5.4.3), of calls of functions, such as the `sizeof(T)` in `[u8; sizeof(T)]` or `round_up(N)`, and of associated constants, `T::N` or `Self::V`. Anything else goes in a function. A call gives a value for each parameter of its function, those in `<…>` included, and the function is neither `unsafe` nor foreign. In generic code a call and an associated constant stay opaque until their arguments are known. Two of them are the same when they are of one function or constant with the same arguments, wherever each is written: the `sizeof(T)` in a function's return type is the one in its body, and the return type of `g<P(U)>` holds a caller's own `sizeof(P(U))`. Two different functions give different values even when they always compute the same. At a call whose generic arguments are inferred, the value is computed once they are known, so `a: [u8; 4] = g(x)` with an `i64` `x` is an error.
 
@@ -1315,7 +1315,7 @@ g := |a: i32, b: i32|: i32 { a + b };
 5. **A drop uses them.** Dropping a value counts as using every loan in it, but for those in a plain parameter, which nothing can look at (10.16.3).
 6. **Signatures.** A function is known only by its signature. Its body and its callers are both checked against that (10.1.6).
 7. **Bounds.** Generic code knows only what its bounds say, and every bound is checked at every use (7.2.1, 10.9.6). A type implements a trait in one way at most (6.2.4).
-8. **Compile time first.** Compile-time code runs first, and what it leaves is checked like any other code. It never sees an origin (10.15.12).
+8. **Compile time first.** Compile-time code runs first, and what it leaves is checked like any other code. It carries the origins of types, and never sees one (10.15.1).
 9. **Threads.** What another thread can reach is `Send` or `Sync` (10.24.1).
 10. **`unsafe`.** Only `unsafe` can do what these rules cannot check (10.21.2).
 
@@ -1642,7 +1642,7 @@ Elsewhere, an unwritten origin means:
 - in an impl’s header, every origin (10.13.3);
 - in the type of a constant or a static, `'static`, as in `const NAME: &str = "hex";`;
 - in a function body, an inferred one (10.8.1);
-- in a field, `'static` for a trait object (10.13.6), and an error for any other type;
+- in a field, in the type that an alias is a name for, and in a type that code gives (10.15.11), `'static` for a trait object (10.13.6), and an error for any other type;
 - anywhere else, an error.
 
 [10.8.6] **`'static`.** `'static` is the origin of static data (section 10.18). A `&'static T` can be used as `&'o T` for any `'o`.
@@ -1975,7 +1975,7 @@ s.spawn({
 
 ### 10.15 Generics, comptime, and reflection
 
-Origins exist only for the borrow checker: comptime code and reflection never see them, and inside a generic body every origin that arrives through a type argument is opaque.
+Origins exist only for the borrow checker: compile-time code carries those of the types it works with, but neither it nor reflection sees one, and inside a generic body every origin that arrives through a type argument is opaque.
 
 [10.15.12] **Compile-time code runs first.** A body is taken in two steps. First, its compile-time code runs, with the parameters that it depends on filled in (7.2.5), and leaves a body with none in it. Then that body is checked by the rules of this chapter, as if it had been written so, and only what was checked ever runs. So compile-time code cannot make a program unsafe, and all that has to hold for that is this:
 
@@ -1984,11 +1984,13 @@ Origins exist only for the borrow checker: comptime code and reflection never se
 - A type parameter that is not filled in changes nothing in what is left. It is one without `Reflect`, and no code may depend on what that is (7.2.7).
 - What the first step hands to the second is a value that a constant could hold. It has no pointer into memory that ends with the step (10.15.9), and shares nothing that is not `Sync` (10.18.8).
 
-[10.15.1] **Erasure.** Origins are erased before comptime evaluation and code generation:
+[10.15.1] **Origins are carried, not seen.** A type that is a value has its origins, and keeps them wherever compile-time code puts it: in a list, a `Field`, or another type. But everything that the code can ask gives the same answer for every origin:
 
-- `@typeinfo` does not show origins;
 - `&'a i32 == &'b i32` holds at comptime;
-- nothing is monomorphized per origin, and an instance is identified by its types with origins erased.
+- `is` and the choice of an impl do not depend on an origin, since no impl does (10.13.3);
+- `@typeinfo` gives the types of fields with their origins, and nothing tells what those are.
+
+In the program itself origins are erased: nothing is monomorphized per origin, and an instance is identified by its types without them.
 
 An origin in a function type that names one of that type’s own parameters is not erased, since it names a position and no loan. So `fn(x: &i32, y: &i32): &'x i32` and `fn(x: &i32, y: &i32): &'y i32` are two types everywhere: for comptime code, instances, impls, and type ids.
 
@@ -2008,7 +2010,25 @@ An origin in a function type that names one of that type’s own parameters is n
 
 [10.15.10] **A computed type decides nothing.** A computed type is the result of a type function (section 5.5). It may be used wherever a type is, but it never picks an impl for generic code, guides inference, or proves anything about a borrow. A generic body knows it only by its declared bound, so what it needs of the type is in that bound (7.2.1). Without computed types, what remains is a complete type system, and every feature that adds to them must keep it so.
 
-[10.15.11] **Origins of computed types.** The code that computes a type sees no origins, so the references in its result get theirs from its arguments: each carries every origin found in the arguments, origin arguments included, or `'static` when there are none. Its variance is that of the type computed (10.10.2), and invariant in generic code, where the type is not known. So with `fn Row<'w>(Q: type): type { build(Q) }`, every reference in `Row<'w>(Q)` has the origin `'w` and whatever `Q` holds, and a borrow cannot change its origin by passing through a computed type.
+[10.15.11] **Origins of computed types.** An origin in a type is written, or comes with an argument. The code of a type function writes one for each reference that it makes, as a field does (10.8.5), and those of its arguments stay as they are:
+
+```
+fn View<'t>(T: type(Reflect)): type(Sized) {
+    comptime s := @typeinfo(T).struct_type catch @panic("not a struct");
+    struct_of(&s.fields.iter().map(|f| Field::def(f.name, Slice('t, f.ty))).collect<List(Field)>())
+}
+
+const Slice('t, T: type(Sized, Reflect, 't)): type(Sized, Reflect) = &mut 't [T];
+```
+
+For a field `name: &'static str` of `T`, `View<'t>(T)` has `name: &mut 't [&'static str]`. So:
+
+- A computed type borrows only what its arguments borrow, or static data. That is all that generic code knows of one, and it holds for every argument.
+- Where a call leaves out an origin argument, it is what one left out of any other type there is (10.8.5): with `fn view(self: &Self): View(P)`, the result borrows from `self`.
+- A type function that gives a reference without an origin is an error at its name, with a note at the use. The same holds for any other code that gives a type outside of a function body, such as one written as an `if`. In a body, the borrow checker finds what such code leaves out.
+- An argument that is no type, such as a `TypeInfo`, brings no origin from the declaration that the call is in.
+
+A computed type that is known has the variance of any type like it (10.10.2), and one that is not is invariant.
 
 ### 10.16 Drop and borrows
 

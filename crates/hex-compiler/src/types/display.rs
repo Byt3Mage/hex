@@ -107,7 +107,11 @@ impl Db {
             };
             Some(self.types.kind(ty) == TyKind::Bool)
         };
-        let args: Vec<(usize, Arg)> = args.iter().copied().enumerate().collect();
+        let shown = |&(_, arg): &(usize, Arg)| match arg {
+            Arg::Origin(origin) => self.show_origin(origin).is_some(),
+            _ => true,
+        };
+        let args: Vec<(usize, Arg)> = args.iter().copied().enumerate().filter(shown).collect();
         self.write_all(&mut out, &args, |out, &(index, arg)| match arg {
             Arg::Value(value) if is_bool(index) == Some(true) => match self.types.value(value).as_constant() {
                 Some(value) => out.push_str(if value == 0 { "false" } else { "true" }),
@@ -408,7 +412,8 @@ impl Db {
                 | OriginPart::Fresh { .. }
                 | OriginPart::Place { .. }
                 | OriginPart::Hidden(_)
-                | OriginPart::Region(_) => {
+                | OriginPart::Region(_)
+                | OriginPart::Given { .. } => {
                     return None;
                 }
             });

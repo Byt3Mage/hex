@@ -130,7 +130,10 @@ impl Checker<'_> {
         let ty = self.value_ty(item);
         let spot = self.computed(item).map(Spot::from);
         let shown = match (spot, self.kind(ty)) {
-            (Some(spot), TyKind::Type(_)) => format!("`{}`", self.db.show(self.db.type_at(spot))),
+            (Some(spot), TyKind::Type(_)) => {
+                let ty = self.db.type_at(spot);
+                format!("`{}`", self.db.show(ty))
+            }
             (Some(spot), TyKind::Module) => format!("`{}`", self.db.path(self.db.module_at(spot))),
             (Some(spot), TyKind::Named { def, .. }) if matches!(self.db.core_name(def), Some("Field" | "Decl")) => {
                 let name = Field::Named(self.db.interner.intern("name"));

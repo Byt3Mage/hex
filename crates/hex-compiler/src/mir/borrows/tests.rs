@@ -919,3 +919,157 @@ fn origins_go_through_types() {
         ),
     ]);
 }
+
+/// The code of a type function writes the origin of each reference that it makes, and those of
+/// its arguments stay what they are.
+// rule: 5.5.1, 10.8.5, 10.15.1, 10.15.11
+#[test]
+fn origins_of_computed_types() {
+    let prelude = "struct H('a) { r: &'a i32 }
+        struct N { name: &'static str, n: i32 }
+        trait Key is type(Sized) { fn key(): type(Sized); const Of: type(Sized); }
+        impl<T: type(Sized)> Key for ?T { fn key(): type(Sized) { T } const Of: type(Sized) = T; }
+        fn plain(T: type(Sized)): type(Sized) { &T }
+        fn within<'w>(T: type(Sized)): type(Sized) { &'w T }
+        fn slice<'w>(T: type(Sized)): type(Sized) { &mut 'w [T] }
+        fn first(T: type(Reflect)): type(Sized) { (@typeinfo(T).struct_type catch @panic(\"\")).fields[0].ty }
+        fn column<'w>(T: type(Reflect)): type(Sized) { slice<'w>(first(T)) }
+        fn turned(A: type(Sized), B: type(Sized)): type(Sized) {
+            mut out: List(type) = List::new();
+            out.push(B);
+            out.push(A);
+            tuple_of(&out)
+        }
+        fn mixed(A: type(Sized), T: type(Reflect)): type(Sized) { second(@typeinfo(T), A) }
+        fn second(comptime of: TypeInfo, A: type(Sized)): type(Sized) {
+            tuple_of(&[(of.struct_type catch @panic(\"\")).fields[0].ty, A])
+        }
+        fn put<T: type(Sized)>(out: &mut List(type)) { out.push(?T); }
+        fn added(T: type(Sized)): type(Sized) { mut out: List(type) = List::new(); put<T>(&mut out); out[0] }
+        fn mapped<'w>(T: type(Sized)): type(Sized) {
+            out := [1, 2].iter().map(|x| within<'w>(T)).collect<List(type(Sized))>();
+            out[1]
+        }
+        fn copied(T: type(Reflect)): type(Sized) {
+            from := (@typeinfo(T).struct_type catch @panic(\"\")).fields;
+            struct_of(&from.iter().map(|f| Field::def(f.name, f.ty)).collect<List(Field)>())
+        }
+        fn blind(T: type(Reflect)): type(Sized) {
+            all := [T, &'static i32];
+            comptime if T == &'static i32 { if all[0] == all[1] { i32 } else { u8 } } else { u16 }
+        }\n";
+    let lasts = |name: &str, at: &str| {
+        format!("what `'{name}` borrows must last for the whole program here, and nothing states that it does ({at})")
+    };
+    let goes = |from: &str, to: &str, at: &str| {
+        format!("what `'{from}` borrows goes to `'{to}` here, and nothing states that `'{from}: '{to}` ({at})")
+    };
+    let missing = "`plain(i32)` gives `&i32`, where a reference names no origin: its code has to write one, as in \
+                   `&'a T` (plain)";
+    let missing = |at: &str| [missing.to_string(), format!("this needs `plain(i32)` ({at})")];
+    let needed = |at: &str| format!("this needs an origin, as in `&'a T` ({at})");
+    let wrong = [
+        // One that is not written
+        ("fn f(p: &i32): plain(i32) { p }", &missing("plain(i32)")[..]),
+        ("struct S { r: plain(i32) }", &missing("plain(i32)")),
+        ("fn f() { x := 1; r: plain(i32) = &x; }", &missing("plain(i32)")),
+        ("fn g<T: type(Sized)>(r: &T): plain(T) { @panic(\"\") }\nfn f() { g(&5); }", &missing("g(&5)")),
+        ("const Part(T: type(Sized)): type(Sized) = &[T];", &[needed("&[T]")]),
+        ("struct S { r: within(i32) }", &[needed("within(i32)")]),
+        (
+            "fn f(p: &i32): if 1 == 1 { &i32 } else { &u8 } { p }",
+            &["this gives `&i32`, where a reference names no origin: its code has to write one, as in `&'a T` (if 1 == 1 { &i32 } else { &u8 })".to_string()],
+        ),
+        // One that is another's
+        ("fn f(p: &i32): within<'static>(i32) { p }", &[lasts("p", "}")]),
+        ("fn f(p: &i32): first(H('static)) { p }", &[lasts("p", "}")]),
+        (
+            "fn f<'a, 'b>(x: &'a i32, y: &'b i32): turned(&'a i32, &'b i32) { .{ x, y } }",
+            &[goes("a", "b", "}"), goes("b", "a", "}")],
+        ),
+        (
+            "fn f<'a, 'b>(x: &'a i32, y: &'b i32): mixed(&'b i32, H('a)) { .{ y, x } }",
+            &[goes("a", "b", "}"), goes("b", "a", "}")],
+        ),
+        ("fn f(p: ?&i32): added(&'static i32) { p }", &[lasts("p", "}")]),
+        ("fn f<'a, 'b>(x: &'a i32, y: &'b i32): mapped<'a>(i32) { y }", &[goes("b", "a", "}")]),
+        (
+            "fn f<'a>(x: &'a i32): copied(struct { a: &'a i32, b: &'static i32 }) { .{ a: x, b: x } }",
+            &[lasts("a", "}")],
+        ),
+        (
+            "fn f(): i32 { x := 1; comptime R := within<'static>(i32); r: R = &x; *r }",
+            &["`x` does not live long enough: it ends on line 34, and this borrow of it is used on line 34 (&x)".to_string()],
+        ),
+    ];
+    for (text, errors) in wrong {
+        let errors: Vec<&str> = errors.iter().map(String::as_str).collect();
+        each(&[(&format!("{prelude}{text}"), &errors)]);
+    }
+    let right = [
+        "fn f(p: &i32): within(i32) { p }\nfn g(): i32 { x := 1; *f(&x) }",
+        "fn f<T: type(Sized)>(p: &T): within(T) { @panic(\"\") }\nfn g(): i32 { x := 1; *f<i32>(&x) }",
+        "fn f(p: &H('static)): first(H('static)) { p.r }",
+        "fn f(p: &N): first(N) { p.name }\nfn g(): &'static str { n := N { name: \"a\", n: 1 }; f(&n) }",
+        "fn f<'w>(x: &mut 'w [&'static str]): column<'w>(N) { x }",
+        "fn f<'a, 'b>(x: &'a i32, y: &'b i32): turned(&'a i32, &'b i32) { .{ y, x } }",
+        "fn f<'a, 'b>(x: &'a i32, y: &'b i32): mixed(&'b i32, H('a)) { .{ x, y } }",
+        "fn f<'a>(p: ?&'a i32): added(&'a i32) { p }",
+        "fn f<'a, 'b>(x: &'a i32, y: &'b i32): mapped<'a>(i32) { x }",
+        "fn f<'a>(x: &'a i32): copied(struct { a: &'a i32, b: &'static i32 }) { .{ a: x, b: &5 } }",
+        "fn of(T: type(Key)): type(Sized) { T::key() }\nfn f<'a>(x: &'a i32): of(?&'a i32) { x }",
+        "fn of(T: type(Key)): type(Sized) { t := T::Of; ?t }\nfn f<'a>(x: &'a i32): of(?&'a i32) { x }",
+        "fn f<'a>(x: &'a i32): if 1 == 1 { &'a i32 } else { &'a u8 } { x }",
+        // It has the same answers for every origin.
+        "fn f<'a>(x: blind(&'a i32), y: blind(&'static i32)): i32 { x + y }",
+        // A trait object that names none holds nothing borrowed, as in a field.
+        "trait Shape {}\nfn boxed(): type(Sized) { *own any(Shape) }\nfn f(x: boxed()): *own any(Shape, 'static) { x }",
+        // The borrow checker finds what a body leaves out.
+        "fn f(): i32 { x := 1; comptime R := &i32; r: R = &x; *r }",
+        "fn f(): i32 { x := 1; r: within(i32) = &x; *r }",
+        "fn f(): i32 { x := 1; r: if 1 == 1 { &i32 } else { &u8 } = &x; *r }",
+        // Two types stay one in generic code.
+        "fn f<N: u32>(a: int_of(false, N), b: int_of(false, N)): int_of(false, N) { (a + b) * b }",
+    ];
+    for text in right {
+        each(&[(&format!("{prelude}{text}"), &[])]);
+    }
+}
+
+/// What is written through a computed type fits what is behind it.
+// rule: 10.10.2, 10.15.11
+#[test]
+fn a_view_holds_no_shorter_borrow() {
+    let prelude = "trait Table is type(Reflect, Sized, 'static) {}
+        struct Name { text: &'static str, len: u8 }
+        impl Table for Name {}
+        const Column('w, T: type(Reflect, Sized, 'w)): type(Reflect, Sized) = &mut 'w [T];
+        fn view_type<'w>(T: type(Table)): type(Sized) {
+            comptime s := @typeinfo(T).struct_type catch @panic(\"\");
+            fields := s.fields.iter().map(|f| Field::def(f.name, Column('w, f.ty))).collect<List(Field)>();
+            struct_of(&fields)
+        }
+        struct Rows { n: i32 }
+        impl Rows {
+            fn view<T: type(Table)>(self: &mut Self): view_type(T) { @panic(\"\") }
+            fn clear(self: &mut Self) {}
+        }
+        fn part(of: &i32): &str { \"\" }\n";
+    let cases: [(&str, &[&str]); 3] = [
+        (
+            "fn f() { mut r := Rows { n: 1 }; v := r.view<Name>(); v.text[0] = \"b\"; r.clear(); }",
+            &[],
+        ),
+        (
+            "fn f() { mut r := Rows { n: 1 }; v := r.view<Name>(); r.clear(); v.text[0] = \"b\"; }",
+            &["`r` is borrowed `&mut` here, while the `&mut` borrow of `r` on line 16 is still used on line 16 (r)"],
+        ),
+        (
+            "fn f() { mut r := Rows { n: 1 }; { x := 1; v := r.view<Name>(); v.text[0] = part(&x); } r.clear(); }",
+            &["`x` does not live long enough: this borrow of it goes to what lasts longer (&x)"],
+        ),
+    ];
+    for (text, errors) in cases {
+        each(&[(&format!("{prelude}{text}"), errors)]);
+    }
+}

@@ -261,7 +261,7 @@ impl Checker<'_> {
             let name = self.show(ty);
             return self.fail(span, BodyErrorKind::NotAValue { name });
         }
-        let ty = self.db.types.erase(ty);
+        let ty = self.db.types.as_value(ty);
         let type_ty = self.type_ty();
         self.node(Kind::Type(ty), type_ty, span)
     }

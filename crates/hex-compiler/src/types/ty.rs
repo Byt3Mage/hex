@@ -140,6 +140,12 @@ pub enum OriginPart {
     Hidden(u32),
     /// A variable of the borrow check of one body, by its number there.
     Region(u32),
+    /// The one at `index` among those in the arguments of a call that is inside `depth` - 1
+    /// others, as compile-time code carries it (`types::given`).
+    Given {
+        depth: u32,
+        index: u32,
+    },
 }
 
 /// What stands before `fn`.
@@ -348,6 +354,8 @@ struct Holds {
     opaques: bool,
     /// A type or a value that a function gives.
     calls: bool,
+    /// An `OriginPart::Given`.
+    given: bool,
 }
 
 /// Every type, value, trait reference, and list made so far.
@@ -405,6 +413,7 @@ impl Types {
                 slots: matches!(kind, TyKind::Closure { .. } | TyKind::Opaque { .. }),
                 opaques: matches!(kind, TyKind::Opaque { .. }),
                 calls: matches!(kind, TyKind::Call { .. }),
+                given: false,
             };
             self.each_part(kind, &mut |part| {
                 let part = self.holds_of(part);
@@ -418,6 +427,7 @@ impl Types {
                 holds.slots |= part.slots;
                 holds.opaques |= part.opaques;
                 holds.calls |= part.calls;
+                holds.given |= part.given;
             });
             self.holds.push(holds);
         }
@@ -440,6 +450,10 @@ impl Types {
                     .iter()
                     .any(|part| matches!(part, OriginPart::Region(_))),
                 slots: origin == self.erased,
+                given: self
+                    .list(origin)
+                    .iter()
+                    .any(|part| matches!(part, OriginPart::Given { .. })),
                 ..Holds::default()
             },
         }
@@ -502,6 +516,11 @@ impl Types {
     /// Whether an origin that is not erased is in `arg`.
     pub fn has_origins(&self, arg: Arg) -> bool {
         self.holds_of(arg).origins
+    }
+
+    /// Whether an origin that compile-time code carries is in `arg`.
+    pub fn has_given(&self, arg: Arg) -> bool {
+        self.holds_of(arg).given
     }
 
     /// Whether a variable of the borrow check is in `arg`.
@@ -679,6 +698,7 @@ impl Types {
             OriginPart::Place { depth, param, .. } => (4, depth, param, 0),
             OriginPart::Hidden(index) => (5, index, 0, 0),
             OriginPart::Region(region) => (6, region, 0, 0),
+            OriginPart::Given { depth, index } => (7, depth, index, 0),
         };
         key(a).cmp(&key(b)).then_with(|| match (a, b) {
             (OriginPart::Place { path: a, .. }, OriginPart::Place { path: b, .. }) => self.list(a).cmp(self.list(b)),
@@ -995,7 +1015,7 @@ struct Erase<'t> {
 
 /// Whether the origin part `part` belongs to one of the `inside` signatures
 /// around it.
-fn is_inner(part: OriginPart, inside: u32) -> bool {
+pub(super) fn is_inner(part: OriginPart, inside: u32) -> bool {
     match part {
         OriginPart::Fresh { depth, param, .. } | OriginPart::Place { depth, param, .. } => {
             (depth < inside) && (param != OriginPart::HEADER)

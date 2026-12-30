@@ -135,6 +135,10 @@ pub enum TypeErrorKind {
     // Origins.
     #[error("this needs an origin, as in `&'a T`")]
     OriginNeeded,
+    #[error("`{name}` gives `{ty}`, where a reference names no origin: its code has to write one, as in `&'a T`")]
+    NoOriginGiven { ty: String, name: String },
+    #[error("this gives `{ty}`, where a reference names no origin: its code has to write one, as in `&'a T`")]
+    NoOriginComputed { ty: String },
     #[error("the origin of the result must be written: {carriers} parameters have one it could be from")]
     OriginNotElided { carriers: usize },
     #[error("the type of this parameter depends on its own origin")]

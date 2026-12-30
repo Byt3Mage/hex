@@ -915,11 +915,16 @@ impl<'b, 'a> Builder<'b, 'a> {
         self.regions.db.types.intern(TyKind::FnDef { def: of.def, args })
     }
 
-    /// The arguments of a call, with a region for each origin in them.
+    /// The arguments of a call, with a region for each origin in them. Those that compile-time
+    /// code carries in a type are no borrow of its own.
     fn fresh_args(&mut self, of: FnRef) -> List<Arg> {
         let mut args = self.regions.db.types.list(of.args).to_vec();
         for arg in &mut args {
-            *arg = self.regions.settle_arg(*arg);
+            let own = match self.regions.db.types.has_given(*arg) {
+                true => self.regions.db.types.erase_arg(*arg),
+                false => *arg,
+            };
+            *arg = self.regions.settle_arg(own);
         }
         self.regions.db.types.list_of(&args)
     }

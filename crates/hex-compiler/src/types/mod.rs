@@ -15,6 +15,7 @@
 //! - `lower`: from the expression that writes a type to the type.
 //! - `subst`: putting arguments in place of parameters, and matching.
 //! - `calls`: the types and values that functions give.
+//! - `given`: the origins of types that compile-time code has as values.
 //! - `closures`: what is known of each closure.
 //! - `carried`: types with the variables of the borrow check for origins.
 //! - `variance`: which origins in a type may grow.
@@ -37,6 +38,7 @@ mod comptime;
 mod display;
 mod errors;
 pub mod ffi;
+mod given;
 mod ids;
 pub mod implied;
 pub mod impls;

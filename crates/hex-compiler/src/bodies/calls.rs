@@ -201,7 +201,9 @@ impl Checker<'_> {
                 let given = match generics.params[index].kind {
                     ParamKind::Type(_) => Arg::Ty(self.lower(|lower| lower.ty(expr))),
                     ParamKind::Origin { .. } if let ExprKind::Origin(origin) = self.parsed.ast[expr].kind => {
-                        Arg::Origin(self.lower(|lower| lower.origin(origin)))
+                        let origin = Arg::Origin(self.lower(|lower| lower.origin(origin)));
+                        all[start + index] = self.given(origin);
+                        origin
                     }
                     _ => continue,
                 };
@@ -647,6 +649,7 @@ impl Checker<'_> {
         }
         let subst = self.db.member_subst(def, of.args);
         self.require_all(callee, of, &subst, span);
+        let of = FnRef { args: self.erase_args(of.args), ..of };
         let ty = self.intern(TyKind::FnDef { def, args: of.args });
         self.node(Kind::Fn(of), ty, span)
     }

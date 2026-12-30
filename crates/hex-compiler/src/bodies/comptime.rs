@@ -554,7 +554,7 @@ impl Checker<'_> {
         }
         let span = self.span(expr);
         let ty = self.lower(|lower| lower.ty(expr));
-        let ty = self.db.types.erase(ty);
+        let ty = self.db.types.as_value(ty);
         if self.is_error(ty) {
             return self.node(Kind::Error, ty, span);
         }

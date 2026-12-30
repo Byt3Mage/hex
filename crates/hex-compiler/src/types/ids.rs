@@ -57,7 +57,8 @@ impl Db {
                         | OriginPart::Static
                         | OriginPart::Generic(_)
                         | OriginPart::Hidden(_)
-                        | OriginPart::Region(_) => {
+                        | OriginPart::Region(_)
+                        | OriginPart::Given { .. } => {
                             continue;
                         }
                     };

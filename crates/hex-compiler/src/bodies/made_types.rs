@@ -158,10 +158,10 @@ impl Checker<'_> {
         let parsed = self.parsed.clone();
         let shapes = self.db.param_shapes(def);
         let is_origin = |shape: &ParamKind| matches!(shape, ParamKind::Origin { .. });
-        // The code sees no origins (spec 10.15.11).
-        let mut args = args
+        let (origins, args): (Vec<ExprId>, Vec<ExprId>) = args
             .iter()
-            .filter(|&&arg| !matches!(parsed.ast[arg].kind, ExprKind::Origin(_)));
+            .partition(|&&arg| matches!(parsed.ast[arg].kind, ExprKind::Origin(_)));
+        let (mut origins, mut args) = (origins.iter(), args.iter());
         let expected = shapes.iter().filter(|&shape| !is_origin(shape)).count();
         let found = args.clone().count();
         if expected != found {
@@ -173,7 +173,14 @@ impl Checker<'_> {
         let mut all: Vec<Arg> = Vec::with_capacity(shapes.len());
         for shape in shapes.iter() {
             let arg = match *shape {
-                ParamKind::Origin { .. } => Arg::Origin(self.db.types.erased),
+                // One that is left out is not known.
+                ParamKind::Origin { .. } => match origins.next().map(|&arg| parsed.ast[arg].kind) {
+                    Some(ExprKind::Origin(origin)) => {
+                        let origin = self.lower(|lower| lower.origin(origin));
+                        self.given(Arg::Origin(origin))
+                    }
+                    _ => Arg::Origin(self.db.types.erased),
+                },
                 ParamKind::Type(_) => self.type_arg(*args.next()?, all.len(), &mut later)?,
                 ParamKind::Value(ty) => {
                     let expr = *args.next()?;
@@ -196,12 +203,21 @@ impl Checker<'_> {
         self.in_comptime && self.names_local(expr)
     }
 
+    /// `arg`, which is written for a parameter: with its origins when the code runs at compile
+    /// time, which carries them (`types::given`).
+    pub fn given(&mut self, arg: Arg) -> Arg {
+        match self.in_comptime {
+            true => self.db.types.arg_as_value(arg),
+            false => self.db.types.erase_arg(arg),
+        }
+    }
+
     /// The type `expr` for the parameter number `place`. One that the code computes is added to
     /// `later`, and something stands in for it.
     pub fn type_arg(&mut self, expr: ExprId, place: usize, later: &mut Vec<(u32, Node)>) -> Option<Arg> {
         if !self.is_later(expr) {
             let ty = self.lower(|lower| lower.ty(expr));
-            return Some(Arg::Ty(self.db.types.erase(ty)));
+            return Some(self.given(Arg::Ty(ty)));
         }
         let node = self.expr(expr, Want::Nothing);
         let span = self.span(expr);

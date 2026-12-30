@@ -72,8 +72,9 @@ impl Db {
     }
 
     /// The type at `spot`, a `type`.
-    pub(crate) fn type_at(&self, spot: Spot) -> TyId {
-        TyId::from_bits(self.number_at(spot, WORD))
+    pub(crate) fn type_at(&mut self, spot: Spot) -> TyId {
+        let ty = TyId::from_bits(self.number_at(spot, WORD));
+        self.types.from_value(ty)
     }
 
     /// The module at `spot`, a `module`.

@@ -5,7 +5,7 @@
 //! A call is kept as it is written while an argument is not known. Two are the same when
 //! they are of one function and have the same arguments, so nothing has to look inside a
 //! function to compare types. It is run once all arguments are known, once for each set
-//! of them.
+//! of them, whatever origins they have (`types::given`).
 
 use hex_syntax::{
     ast::ItemKind,
@@ -15,7 +15,7 @@ use hex_syntax::{
 };
 
 use super::{
-    TypeErrorKind, carried,
+    TypeErrorKind,
     items::ConstKind,
     lower::op_of,
     subst::{param_value, report_failed},
@@ -38,28 +38,50 @@ use crate::{
 };
 
 impl Db {
-    /// The type that `call` gives, whose arguments are all known.
-    ///
-    /// The code sees no origins, so each reference in the type has every origin that is
-    /// in the arguments (spec 10.15.11).
+    /// The type that `call` gives, whose arguments are all known. Each origin in it is one that
+    /// is in the arguments, or `'static` (spec 10.15.11).
     pub(crate) fn called_ty(&mut self, at: impl Into<Site>, call: Call) -> TyId {
-        let at = at.into();
-        let args = self.types.list(call.args).to_vec();
-        let args: Vec<Arg> = args.into_iter().map(|arg| self.types.erase_arg(arg)).collect();
-        let erased = Call { args: self.types.list_of(&args), ..call };
-        let ty = match self.calls.tys.get(&erased) {
+        let depth = self.calls.depth + 1;
+        let mut given = Vec::new();
+        let args = self.types.give(call.args, depth, &mut given);
+        let asked = Call { args, ..call };
+        let ty = match self.calls.tys.get(&asked) {
             Some(&known) => known,
             None => {
-                let ty = self.compute_ty(at, erased);
-                self.calls.tys.insert(erased, ty);
+                self.calls.depth = depth;
+                let ty = self.compute_ty(at.into(), asked);
+                self.calls.depth = depth - 1;
+                self.calls.tys.insert(asked, ty);
                 ty
             }
         };
-        if erased.args == call.args {
-            return ty;
+        let ty = self.types.taken(ty, depth, &given);
+        debug_assert!(
+            (depth > 1) || !self.types.has_given(Arg::Ty(ty)),
+            "an origin has left its call"
+        );
+        ty
+    }
+
+    /// The type that `of` gives, which was made in `around` for the code of a type there. That
+    /// may name the origin parameters of `around`, as it may those of a function.
+    pub(crate) fn computed_ty(&mut self, of: FnRef, around: DefId) -> Option<TyId> {
+        let own = self.member_args(around);
+        let mut args = self.types.list(of.args).to_vec();
+        for (arg, &own) in args.iter_mut().zip(self.types.list(own)) {
+            if let Arg::Origin(_) = arg {
+                *arg = own;
+            }
         }
-        let origin = self.types.origins_in(call.args);
-        carried::liven(self, ty, &mut |_| origin)
+        let args = self.types.list_of(&args);
+        let depth = self.calls.depth + 1;
+        let mut given = Vec::new();
+        let args = self.types.give(args, depth, &mut given);
+        self.calls.depth = depth;
+        let data = self.value_of(Code::Fn(FnRef { args, ..of }));
+        self.calls.depth = depth - 1;
+        let ty = self.type_at(data?.into());
+        Some(self.types.taken(ty, depth, &given))
     }
 
     fn compute_ty(&mut self, at: Site, call: Call) -> TyId {
@@ -70,13 +92,16 @@ impl Db {
         let ty = self.type_at(data.into());
         let bounds = self.bounds_of_call(None, call);
         // What the function says of its types holds for each (spec 7.6.10).
-        let Some(unmet) = traits::unsatisfied(self, None, bounds, ty) else { return ty };
-        let (file, span) = (self.def(call.def).file, self.def_span(call.def));
-        let kind = TypeErrorKind::ValueBound {
-            ty: self.show(ty),
-            bound: unmet,
-            name: self.show_call(call),
+        let kind = match (traits::unsatisfied(self, None, bounds, ty), self.types.settled(ty)) {
+            (None, Some(ty)) => return ty,
+            (Some(unmet), _) => TypeErrorKind::ValueBound {
+                ty: self.show(ty),
+                bound: unmet,
+                name: self.show_call(call),
+            },
+            (None, None) => TypeErrorKind::NoOriginGiven { ty: self.show(ty), name: self.show_call(call) },
         };
+        let (file, span) = (self.def(call.def).file, self.def_span(call.def));
         let reported = self.late(Diagnostic::ty(file, span, kind));
         let Place(file, span) = self.place_at(at);
         let what = self.show_call(call);
@@ -340,6 +365,8 @@ pub(crate) struct Calls {
     of: HashMap<DefId, Call>,
     /// Those with an error of which nothing says yet where they are asked for.
     unplaced: HashSet<Call>,
-    /// The type that each gives, without origins.
+    /// The type that each gives.
     tys: HashMap<Call, TyId>,
+    /// How many are run now, each inside the one before, to find a type.
+    depth: u32,
 }

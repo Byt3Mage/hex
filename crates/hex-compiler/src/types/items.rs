@@ -720,8 +720,15 @@ pub(crate) fn const_item(db: &mut Db, def: DefId) -> ConstItem {
     };
     let mut lower = Lower::new(db, def, unwritten);
     let declared = ty.map(|ty| lower.param_kind(Some(ty)));
+    // The `'static` that is left out is in the type of the constant, and none is in a type that
+    // it is a name for.
+    let in_name = match unwritten {
+        Unwritten::Static => Unwritten::Field,
+        other => other,
+    };
     let kind = match declared {
         Some(ParamKind::Type(bounds)) => {
+            lower.unwritten = in_name;
             let value = value.map(|value| lower.ty(value));
             ConstKind::Type { bounds, value }
         }
@@ -732,10 +739,13 @@ pub(crate) fn const_item(db: &mut Db, def: DefId) -> ConstItem {
         },
         Some(ParamKind::Origin { .. }) => ConstKind::Inferred,
         None => match value {
-            Some(value) if lower.is_type_expr(value) || lower.calls_type(value) => ConstKind::Type {
-                bounds: Bounds::default(),
-                value: Some(lower.ty(value)),
-            },
+            Some(value) if lower.is_type_expr(value) || lower.calls_type(value) => {
+                lower.unwritten = in_name;
+                ConstKind::Type {
+                    bounds: Bounds::default(),
+                    value: Some(lower.ty(value)),
+                }
+            }
             _ => ConstKind::Inferred,
         },
     };

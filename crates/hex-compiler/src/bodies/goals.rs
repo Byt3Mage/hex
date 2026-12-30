@@ -248,7 +248,10 @@ impl Checker<'_> {
         match to {
             Arg::Ty(to) => {
                 let ty = match is_known {
-                    true => self.db.called_ty(at, call),
+                    true => {
+                        let ty = self.db.called_ty(at, call);
+                        self.db.types.erase(ty)
+                    }
                     false => self.db.types.intern(TyKind::Call { def: call.def, args: call.args }),
                 };
                 if !self.unify(to, ty) {

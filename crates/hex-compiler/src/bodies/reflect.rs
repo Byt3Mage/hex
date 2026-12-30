@@ -122,8 +122,11 @@ impl Checker<'_> {
             };
             return Err(self.error(span, kind));
         }
+        let Some(ty) = ty else {
+            let ty = self.db.computed_ty(of, self.def);
+            return ty.map(Arg::Ty).ok_or_else(|| self.failed_already(span));
+        };
         let Some(data) = self.computed(of) else { return Err(self.failed_already(span)) };
-        let Some(ty) = ty else { return Ok(Arg::Ty(self.db.type_at(data.into()))) };
         let value = match values::kind_of(self.db, ty) {
             Some(_) => self.db.known_at(data.into(), own_ty).map(Value::constant),
             None => self.db.same_data(data, ty).map(Value::data),
@@ -246,13 +249,14 @@ impl Checker<'_> {
             }
             By::Of(field) => {
                 let own = self.resolve(ty);
-                if self.db.types.erase(own) != field.owner {
+                if self.db.types.erase(own) != self.db.types.erase(field.owner) {
                     return None;
                 }
                 let parts = self.parts(ty)?;
                 let part = parts.fields.get(field.index as usize).copied();
                 let same = part.filter(|part| {
-                    (self.db.show_field(part.name) == field.name) && (self.db.types.erase(part.ty) == field.ty)
+                    (self.db.show_field(part.name) == field.name)
+                        && (self.db.types.erase(part.ty) == self.db.types.erase(field.ty))
                 });
                 if same.is_none() {
                     let owner = self.show(field.owner);

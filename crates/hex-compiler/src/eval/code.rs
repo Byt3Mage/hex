@@ -262,6 +262,8 @@ pub enum Op {
         to: R,
         value: R,
     },
+    /// The type in the second without its origins, which nothing is told of (spec 10.15.1).
+    Erased(R, R),
     Equal(R, R, R),
     NotEqual(R, R, R),
     LessS(R, R, R),
@@ -806,6 +808,7 @@ impl Op {
             | Op::ComparePointers { to, .. }
             | Op::CompareWide { to, .. }
             | Op::TypeIdOf(to, _)
+            | Op::Erased(to, _)
             | Op::Check { to, .. }
             | Op::Load1 { to, .. }
             | Op::Load2 { to, .. }

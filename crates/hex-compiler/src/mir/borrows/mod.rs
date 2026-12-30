@@ -583,7 +583,7 @@ impl Checker<'_, '_, '_> {
             return;
         }
         let inner = self.origin_name(from);
-        let is_hidden = |outer: Outer| matches!(outer, Outer::Part(OriginPart::Hidden(_)));
+        let is_hidden = |outer: Outer| matches!(outer, Outer::Part(OriginPart::Hidden(_) | OriginPart::Given { .. }));
         let kind = match to {
             _ if is_hidden(from) || is_hidden(to) => MirErrorKind::HiddenOutlived {
                 to: match to {
@@ -619,7 +619,7 @@ impl Checker<'_, '_, '_> {
                 }
                 name
             }
-            Outer::Part(OriginPart::Hidden(_)) => "a type argument".to_string(),
+            Outer::Part(OriginPart::Hidden(_) | OriginPart::Given { .. }) => "a type argument".to_string(),
             Outer::Part(_) => "what `Self` borrows".to_string(),
             Outer::Hidden(ty) => regions.db.show(ty),
             Outer::Own(_) | Outer::Closure | Outer::Foreign(..) => "the closure".to_string(),

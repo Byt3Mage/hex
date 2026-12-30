@@ -174,7 +174,7 @@ impl<'a> Regions<'a> {
     fn named(&mut self, part: OriginPart) -> Region {
         match part {
             OriginPart::Region(region) => region,
-            OriginPart::Static => STATIC,
+            OriginPart::Static | OriginPart::GIVEN_STATIC => STATIC,
             OriginPart::Erased => self.add(self.next),
             OriginPart::Fresh { .. } | OriginPart::Place { .. } if let Scope::Call(regions) = &mut self.scope => {
                 if let Some(&(_, region)) = regions.iter().find(|&&(own, _)| own == part) {

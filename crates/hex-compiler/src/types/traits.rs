@@ -1045,7 +1045,7 @@ fn project_found(db: &mut Db, env: Env, of: TyId, trait_args: List<Arg>, item: D
         db.types.equal.truncate(mark);
         let Answer::Yes(mut found) = answer else { return None };
         // Answers are kept with their origins erased.
-        if has_regions
+        if (has_regions || db.types.has_given(Arg::Ty(own)))
             && let Source::Impl { def, .. } = found.source
             && let Some((Some(impl_args), args)) = impls::matched(db, env, def, of, trait_args)
         {

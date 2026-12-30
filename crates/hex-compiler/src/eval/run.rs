@@ -578,6 +578,7 @@ impl<'a> Machine<'a> {
                     };
                     get!(self.check_reference(pointer!(pointer), size, align));
                 }
+                Op::Erased(to, ty) => r!(to) = self.db.types.erase(TyId::from_bits(r!(ty))).to_bits(),
                 Op::TypeIdOf(to, ty) => r!(to) = self.db.type_id(TyId::from_bits(r!(ty))),
 
                 Op::Bounds { index, len } => {

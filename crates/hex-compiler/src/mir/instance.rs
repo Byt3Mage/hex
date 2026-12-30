@@ -33,6 +33,7 @@ use crate::{
     types::{
         Site, TypeErrorKind,
         closures::{self, CallKind},
+        impls,
         items::{self, ParamKind},
         kinds,
         layout::NoLayout,
@@ -458,7 +459,13 @@ fn make(db: &mut Db, code: Code) -> Option<Instance> {
         targets: Vec::new(),
     };
     let around = db.making.replace(def);
-    let tables = filled(db, &subst, &instance.body().tables);
+    // Code that runs at compile time carries the origins of types.
+    let is_comptime = matches!(which, Which::Computed(_)) || (db.def(def).kind != DefKind::Fn) || {
+        let has_given = db.types.list(args).iter().any(|&arg| db.types.has_given(arg));
+        has_given || db.runs_at_comptime(def)
+    };
+    let filling = Filling { def, args, is_comptime };
+    let tables = filled(db, filling, &subst, &instance.body().tables);
     db.making = around;
     // The checker finds it where the types come together (`types::sized`).
     debug_assert!(
@@ -473,25 +480,44 @@ fn make(db: &mut Db, code: Code) -> Option<Instance> {
     Some(finish(db, code, instance.source, tables))
 }
 
+/// The body whose tables are filled: one in `def`, which has the arguments `args`.
+#[derive(Clone, Copy)]
+struct Filling {
+    def: DefId,
+    args: List<Arg>,
+    is_comptime: bool,
+}
+
 /// `tables` with the arguments of `subst` in place of the parameters.
-fn filled(db: &mut Db, subst: &Subst, tables: &Tables) -> Tables {
-    let ty = |db: &mut Db, ty: TyId| {
-        let ty = subst.ty(db, None, ty);
-        known(db, ty)
+fn filled(db: &mut Db, of: Filling, subst: &Subst, tables: &Tables) -> Tables {
+    let is_comptime = of.is_comptime;
+    let put = |db: &mut Db, arg: Arg| {
+        let arg = subst.arg(db, None, arg);
+        match is_comptime && db.types.has_closures(arg) {
+            true => InClosures { db, of }.fold_arg(arg),
+            false => arg,
+        }
+    };
+    let ty = |db: &mut Db, ty: TyId| match put(db, Arg::Ty(ty)) {
+        Arg::Ty(ty) => known(db, ty),
+        _ => unreachable!("a type stays one"),
     };
     // Code that asks what a type is does not see what is behind a `some(...)` (spec
     // 8.7.6).
     let asked = |db: &mut Db, ty: TyId| {
         let ty = subst.ty(db, None, ty);
-        db.types.erase(ty)
+        db.types.as_value(ty)
     };
     let of = |db: &mut Db, of: FnRef| {
         let args = db.types.list(of.args).to_vec();
         let args: Vec<Arg> = args
             .into_iter()
             .map(|arg| {
-                let arg = subst.arg(db, None, arg);
-                known_arg(db, arg)
+                let arg = put(db, arg);
+                match is_comptime {
+                    true => carried_arg(db, arg),
+                    false => known_arg(db, arg),
+                }
             })
             .collect();
         FnRef { def: of.def, args: db.types.list_of(&args) }
@@ -623,8 +649,20 @@ pub fn operand_ty(body: &Body, tables: &Tables, operand: Operand) -> TyId {
 
 /// `ty`, which has no parameters, with its origins erased, the type that stands
 /// behind each `some(...)`, and what each call in it gives.
+///
+/// The type of a closure in compile-time code tells what that carries (`types::given`), so
+/// it keeps that.
 pub fn known(db: &mut Db, ty: TyId) -> TyId {
-    let ty = db.types.erase(ty);
+    let of = Arg::Ty(ty);
+    let ty = match db.types.has_given(of) && db.types.has_closures(of) {
+        true => db.types.as_value(ty),
+        false => db.types.erase(ty),
+    };
+    revealed(db, ty)
+}
+
+/// `ty` with the type that stands behind each `some(...)`, and what each call in it gives.
+fn revealed(db: &mut Db, ty: TyId) -> TyId {
     if !db.types.has_opaques(Arg::Ty(ty)) && !db.types.has_calls(Arg::Ty(ty)) {
         return ty;
     }
@@ -634,6 +672,18 @@ pub fn known(db: &mut Db, ty: TyId) -> TyId {
     let found = Reveal { db }.fold_ty(ty);
     db.instances.revealed.insert(ty, found);
     found
+}
+
+/// `arg`, an argument that compile-time code gives, with the origins that it carries.
+fn carried_arg(db: &mut Db, arg: Arg) -> Arg {
+    match arg {
+        Arg::Ty(ty) => {
+            let ty = db.types.as_value(ty);
+            Arg::Ty(revealed(db, ty))
+        }
+        Arg::Origin(_) => db.types.arg_as_value(arg),
+        Arg::Value(_) => known_arg(db, arg),
+    }
 }
 
 pub fn known_arg(db: &mut Db, arg: Arg) -> Arg {
@@ -669,6 +719,42 @@ fn fixed_constant(db: &mut Db, of: FnRef) -> Option<FnRef> {
     let known = db.make_known(of.def, span, ty, Known::Number(value));
     db.made.fixed.insert(of, known);
     Some(known)
+}
+
+/// Gives each closure in a body the origin arguments that the function around it has, which the
+/// types in a body lack.
+struct InClosures<'a> {
+    db: &'a mut Db,
+    of: Filling,
+}
+
+impl Fold for InClosures<'_> {
+    fn types(&mut self) -> &mut Types {
+        &mut self.db.types
+    }
+
+    fn fold_ty(&mut self, ty: TyId) -> TyId {
+        if !self.db.types.has_closures(Arg::Ty(ty)) {
+            return ty;
+        }
+        let kind = match self.db.types.kind(ty) {
+            TyKind::Closure { id, args } if self.db.closures[id.0 as usize].def == self.of.def => {
+                let mut args = self.db.types.list(args).to_vec();
+                for (arg, &own) in args.iter_mut().zip(self.db.types.list(self.of.args)) {
+                    if *arg == Arg::Origin(self.db.types.erased) {
+                        *arg = own;
+                    }
+                }
+                TyKind::Closure { id, args: self.db.types.list_of(&args) }
+            }
+            kind => fold_kind(self, kind),
+        };
+        self.db.types.intern(kind)
+    }
+
+    fn fold_origin(&mut self, origin: Origin) -> Origin {
+        origin
+    }
 }
 
 struct Reveal<'a> {
@@ -787,6 +873,12 @@ fn of_trait(db: &mut Db, parent: DefId, of: FnRef) -> Target {
             let Some(given) = name.and_then(|name| db.member(def, name, kind)) else {
                 return Target::Code(Code::Fn(of));
             };
+            // Answers have no origins, and code that runs at compile time carries them.
+            let carries = db.types.has_given(Arg::Ty(ty)) || args.iter().any(|&arg| db.types.has_given(arg));
+            let impl_args = match carries.then(|| impls::matched(db, None, def, ty, trait_args)) {
+                Some(Some((Some(found), _))) => found,
+                _ => impl_args,
+            };
             // The impl may name other origins than the trait does.
             let mut own = own.iter().copied().filter(|arg| !matches!(arg, Arg::Origin(_)));
             let mut args = db.types.list(impl_args).to_vec();
@@ -796,7 +888,13 @@ fn of_trait(db: &mut Db, parent: DefId, of: FnRef) -> Target {
                     _ => own.next(),
                 });
             }
-            let args: Vec<Arg> = args.into_iter().map(|arg| known_arg(db, arg)).collect();
+            let args: Vec<Arg> = args
+                .into_iter()
+                .map(|arg| match db.types.has_given(arg) {
+                    true => carried_arg(db, arg),
+                    false => known_arg(db, arg),
+                })
+                .collect();
             let args = db.types.list_of(&args);
             resolve(db, FnRef { def: given, args })
         }

@@ -329,7 +329,15 @@ impl<'a> Lower<'a> {
 
     fn computed_ty(&mut self, expr: ExprId) -> TyId {
         match self.compute(expr, None) {
-            Ok(Arg::Ty(ty)) => ty,
+            // In a body, the borrow check finds what is missing.
+            Ok(Arg::Ty(ty)) if let Unwritten::Erased = self.unwritten => ty,
+            Ok(Arg::Ty(ty)) => match self.db.types.settled(ty) {
+                Some(ty) => ty,
+                None => {
+                    let ty = self.db.show(ty);
+                    self.fail(expr, TypeErrorKind::NoOriginComputed { ty })
+                }
+            },
             Ok(_) => self.not_a_type(expr),
             Err(reported) => self.db.types.error(reported),
         }

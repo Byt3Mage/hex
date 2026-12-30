@@ -12,7 +12,7 @@ use crate::{
         info::{self, Bits, Form, Info, Tags},
     },
     mir::{BinOp, Compare, Convert, Mode, Operand, PlaceId, UnOp, Value},
-    types::layout::Tag,
+    types::{layout::Tag, ty::TyKind},
 };
 
 impl Lower<'_> {
@@ -295,7 +295,14 @@ impl Lower<'_> {
             });
             return Ok(to);
         }
-        let (a, b) = (self.number_in(lhs, info)?, self.number_in(rhs, other)?);
+        let (mut a, mut b) = (self.number_in(lhs, info)?, self.number_in(rhs, other)?);
+        if let TyKind::Type(_) = self.db.types.kind(info.ty) {
+            for ty in [&mut a, &mut b] {
+                let to = self.temp(1);
+                self.emit(Op::Erased(to, *ty));
+                *ty = to;
+            }
+        }
         let kind = match (Kind::of(info), op) {
             (Some(kind), _) if kind != Kind::CHAR => kind,
             (_, BinOp::Compare(_)) => Kind::U64,

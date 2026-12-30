@@ -220,7 +220,7 @@ impl Writer<'_> {
     }
 
     fn ty(&mut self, ty: TyId) -> Node {
-        let ty = self.db.types.erase(ty);
+        let ty = self.db.types.as_value(ty);
         let type_ty = self.type_ty();
         self.node(Kind::Type(ty), type_ty)
     }
