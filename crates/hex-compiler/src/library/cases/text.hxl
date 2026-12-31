@@ -1,0 +1,136 @@
+// `base::text::Str`: what is found in text and what parts it has. What finds text gives what
+// trying every place gives, whichever way it goes about it.
+
+use base::{List, String, string::join, text::Str};
+
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
+/// Whether `parts`, with `|` between them, are `wanted`
+fn gives(parts: List(&str), wanted: &str): bool { join(&parts, "|").as_str() == wanted }
+
+fn finds() {
+    s := "one, two, three";
+    need((s.find(",") == .{ some: 3 }) and (s.rfind(",") == .{ some: 8 }), "one byte");
+    need((s.find(", t") == .{ some: 3 }) and (s.rfind(", t") == .{ some: 8 }), "more");
+    need((s.find(s) == .{ some: 0 }) and (s.rfind(s) == .{ some: 0 }), "all of it");
+    need((s.find("four") == .none) and (s.rfind("four") == .none), "what is not there");
+    need((s.find("") == .{ some: 0 }) and (s.rfind("") == .{ some: 15 }), "nothing");
+    need(("".find("") == .{ some: 0 }) and ("".find("a") == .none) and ("a".rfind("ab") == .none), "in nothing");
+    need(s.contains("two") and not s.contains("tow") and s.contains(""), "contains");
+    need(s.starts_with("one") and not s.starts_with("two") and s.starts_with("") and not "a".starts_with("ab"), "starts_with");
+    need(s.ends_with("three") and not s.ends_with("two") and s.ends_with("") and not "b".ends_with("ab"), "ends_with");
+    need(("größe".find("ße") == .{ some: 4 }) and ("größe".rfind("ö") == .{ some: 2 }), "an index of bytes");
+}
+
+fn ends() {
+    need((("v1.2".strip_prefix("v") catch "") == "1.2") and ("1.2".strip_prefix("v") == .none), "strip_prefix");
+    need((("a.txt".strip_suffix(".txt") catch "") == "a") and ("a.md".strip_suffix(".txt") == .none), "strip_suffix");
+    need((("ab".strip_prefix("ab") catch "x") == "") and (("ab".strip_suffix("") catch "x") == "ab"), "all, and nothing");
+    s := " \t a b\u{3000}\n";
+    need((s.trim() == "a b") and (s.trim_start() == "a b\u{3000}\n") and (s.trim_end() == " \t a b"), "trim");
+    need(("".trim() == "") and (" \n".trim() == "") and ("é".trim() == "é") and ("\u{200B}".trim().len() == 3), "nothing to trim");
+}
+
+fn parts() {
+    need(gives("a,b,,c".split(",").collect(), "a|b||c"), "split");
+    need(gives("".split(",").collect(), "") and gives(",".split(",").collect(), "|"), "empty parts");
+    need(gives("a, b, c".split(", ").collect(), "a|b|c") and gives("aaaaa".split("aa").collect(), "||a"), "split by more");
+    need("k = v = w".split_once(" = ") == .{ some: .{ "k", "v = w" } }, "split_once");
+    need("k".split_once("=") == .none, "split_once with none");
+    need(gives("a\nb\r\n\nc\r".lines().collect(), "a|b||c\r"), "lines");
+    need(("".lines().count() == 0) and ("\n".lines().count() == 1) and ("a\n".lines().count() == 1), "the last line");
+    need(gives("  two\u{A0}words\n".words().collect(), "two|words") and (" ".words().count() == 0), "words");
+    mut at := List::new();
+    for .{ i, c } in "aé€😀z".char_indices() { at.push(i); need("aé€😀z"[i..].chars().next() == .{ some: c }, "the same"); }
+    need(at[..] == [0, 1, 3, 6, 10][..], "char_indices");
+    name := String::from("a-b");
+    need(gives(name.split("-").collect(), "a|b"), "of a string");
+}
+
+// -------------------------------------------------------------------------
+// Against trying every place
+
+fn slow(s: &str, t: &str): struct { ?usize, ?usize } {
+    mut first: ?usize = .none;
+    mut last: ?usize = .none;
+    if t.len() <= s.len() {
+        for i in 0..=(s.len() - t.len()) {
+            if s.as_bytes()[i..+t.len()] != *t.as_bytes() { continue; }
+            if first == .none { first = i; }
+            last = i;
+        }
+    }
+    .{ first, last }
+}
+
+fn checked(s: &str, t: &str) {
+    .{ first, last } := slow(s, t);
+    if (s.find(t) != first) or (s.rfind(t) != last) { @panic("`{t}` in `{s}`"); }
+}
+
+/// Text of the first `letters` letters, each by chance
+fn made(random: &mut u64, len: usize, letters: u64): String {
+    mut s := String::with_capacity(len);
+    for _ in 0..len {
+        *random = (*random *% 6364136223846793005) +% 1442695040888963407;
+        s.push((b'a' + (((*random >> 33) % letters) as u8)) as char);
+    }
+    s
+}
+
+fn by_chance(rounds: usize) {
+    mut random := 7u64;
+    for round in 0..rounds {
+        letters := 1 + ((round % 3) as u64);
+        s := made(&mut random, (round * 7) % 150, letters);
+        t := made(&mut random, 1 + (round % 9), letters);
+        checked(&s, &t);
+        if s.len() > 40 { checked(&s, &s[11..36]); checked(&s, &s[..1]); }
+    }
+}
+
+/// Text that has much of what is looked for in every place, so that the search changes its way
+fn hard(len: usize) {
+    mut s := String::new();
+    for _ in 0..len { s.push('a'); }
+    for t in ["aaaaaaab", "baaaaaaa", "aaabaaaa", "abaaaaba"].iter() {
+        need((s.find(*t) == .none) and (s.rfind(*t) == .none), "what is not there");
+        mut with := s.clone();
+        with.push_str(*t);
+        with.push_str(&s);
+        checked(&with, *t);
+    }
+    mut pairs := String::new();
+    for i in 0..len { pairs.push_str(if (i % 5) == 4 { "abb" } else { "ab" }); }
+    checked(&pairs, "ababababab");
+    checked(&pairs, "abababbabababab");
+    checked(&pairs, "bababababbab");
+    checked(&pairs, &pairs[(len / 2)..]);
+}
+
+/// What takes a time in proportion to one length times the other when it is done simply. This
+/// would take minutes.
+fn worst() {
+    mut s := String::new();
+    for _ in 0..2_000_000 { s.push('a'); }
+    mut t := String::from(&s[..500_000]);
+    t.push('b');
+    t.push_str(&s[..500_000]);
+    need((s.find(&t) == .none) and (s.rfind(&t) == .none), "the worst");
+}
+
+fn all(rounds: usize): i32 {
+    finds();
+    ends();
+    parts();
+    by_chance(rounds);
+    hard(rounds);
+    1
+}
+const EARLY: i32 = all(60);
+
+pub fn main(): i32 {
+    need(all(20000) == EARLY, "while compiling and when it runs");
+    hard(400);
+    worst();
+    0
+}

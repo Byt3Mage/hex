@@ -1,0 +1,235 @@
+// Text that can grow (spec 11.2), and what makes one of other text.
+
+use core::trap;
+use package::{list::ListIn, text::{Str, last_char}};
+
+/// Text that owns its bytes, in one block of `A` with room for more. It is a list of bytes that
+/// are always valid UTF-8.
+///
+/// It derefs to its `str`, so what that can do, a string can. It gives out no `&mut str`, and no
+/// `&mut` to its bytes.
+pub struct StringIn(A: type(Allocator)) { bytes: ListIn(u8, A) }
+
+pub const String: type = StringIn(Global);
+
+// ---------------------------------------------------------------------------
+// Making one
+
+impl<A: type(Allocator, Default)> StringIn(A) {
+    /// An empty string, which allocates nothing
+    pub fn new(): Self { StringIn { bytes: ListIn::new() } }
+
+    /// An empty string with room for exactly `n` bytes
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn with_capacity(n: usize): Self { StringIn { bytes: ListIn::with_capacity(n) } }
+
+    /// A copy of `s`, with room for exactly that
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn from(s: &str): Self {
+        mut made := Self::with_capacity(s.len());
+        made.push_str(s);
+        made
+    }
+}
+
+impl<A: type(Allocator)> StringIn(A) {
+    /// An empty string whose memory is from `a`. It allocates nothing yet.
+    pub fn new_in(a: A): Self { StringIn { bytes: ListIn::new_in(a) } }
+
+    /// `b` as text, or `b` again when it is not valid UTF-8. It copies nothing.
+    pub fn from_utf8(b: ListIn(u8, A)): Self!ListIn(u8, A) {
+        if str::from_utf8(&b) == .none { return .{ err: b }; }
+        StringIn { bytes: b }
+    }
+
+    /// `b` as text, without a check
+    ///
+    /// # Safety
+    ///
+    /// It is valid UTF-8.
+    pub unsafe fn from_utf8_unchecked(b: ListIn(u8, A)): Self { StringIn { bytes: b } }
+
+    // -----------------------------------------------------------------------
+    // What it holds
+
+    /// How many bytes there is room for, those in use among them
+    pub fn capacity(s: &Self): usize { s.bytes.capacity() }
+
+    pub fn as_str(s: &Self): &str { s }
+
+    /// The bytes. It copies nothing.
+    pub fn into_bytes(s: Self): ListIn(u8, A) { s.bytes }
+
+    // -----------------------------------------------------------------------
+    // Changing it
+
+    /// Adds `c` at the end.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn push(s: &mut Self, c: char) {
+        if (c as u32) < 0x80 {
+            s.bytes.push(c as u8);
+        } else {
+            mut room := [0u8 ** 4];
+            s.push_str(c.encode(&mut room));
+        }
+    }
+
+    /// Adds `t` at the end.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn push_str(s: &mut Self, t: &str) { s.bytes.extend_from_slice(t.as_bytes()); }
+
+    /// Takes the last character, or gives `.none` for an empty string.
+    pub fn pop(s: &mut Self): ?char {
+        .{ at, c } := try last_char(s);
+        s.bytes.truncate(at);
+        c
+    }
+
+    /// Keeps the first `n` bytes. It does nothing to a shorter string.
+    ///
+    /// # Traps
+    ///
+    /// With code 4, when a character goes on at `n`.
+    #[at_caller]
+    pub fn truncate(s: &mut Self, n: usize) {
+        if n >= s.len() { return; }
+        if (s.bytes[n] & 0xC0) == 0x80 { trap::char_boundary(); }
+        s.bytes.truncate(n);
+    }
+
+    /// Keeps nothing but the block.
+    pub fn clear(s: &mut Self) { s.bytes.clear(); }
+
+    // -----------------------------------------------------------------------
+    // Room
+
+    /// Makes room for `n` bytes beyond those in use.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
+    pub fn reserve(s: &mut Self, n: usize) { s.bytes.reserve(n); }
+
+    /// As `reserve`, or an error when there is no memory. The string is as it was then.
+    pub fn try_reserve(s: &mut Self, n: usize): void!AllocError { s.bytes.try_reserve(n) }
+
+    /// Gives back the room that is not in use, where the allocator can.
+    pub fn shrink_to_fit(s: &mut Self) { s.bytes.shrink_to_fit(); }
+}
+
+impl<A: type(Allocator, 'static)> StringIn(A) {
+    /// The text, which is never changed or freed. At compile time, the block stays in the
+    /// program for a constant or a static.
+    pub fn freeze(s: Self): &'static str {
+        bytes := s.bytes.freeze();
+        // SAFETY: a string has only valid UTF-8.
+        unsafe { str::from_utf8_unchecked(bytes) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What a string does as its text does
+
+impl<A: type(Allocator)> Deref for StringIn(A) {
+    const Target: type = str;
+
+    #[inline(always)]
+    fn deref(s: &Self): &str {
+        // SAFETY: a string has only valid UTF-8.
+        unsafe { str::from_utf8_unchecked(&s.bytes) }
+    }
+}
+
+/// An error is that there is no memory.
+impl<A: type(Allocator)> Write for StringIn(A) {
+    fn write_str(s: &mut Self, t: &str): void!WriteError {
+        s.try_reserve(t.len()) catch return .{ err: WriteError {} };
+        s.push_str(t);
+    }
+}
+
+impl<A: type(Allocator)> Format for StringIn(A) {
+    fn fmt(s: &Self, out: &mut Formatter, spec: &FormatSpec): void!WriteError { s.as_str().fmt(out, spec) }
+}
+
+impl<A: type(Allocator)> Debug for StringIn(A) {
+    fn debug(s: &Self, out: &mut Formatter): void!WriteError { s.as_str().debug(out) }
+}
+
+impl<A: type(Allocator, Default)> Default for StringIn(A) { fn default(): Self { Self::new() } }
+
+/// The copy has room for exactly its text.
+///
+/// # Traps
+///
+/// With code 5, when there is no memory.
+impl<A: type(Allocator, Clone)> Clone for StringIn(A) {
+    fn clone(s: &Self): Self { StringIn { bytes: s.bytes.copied() } }
+}
+
+impl<A: type(Allocator)> Eq for StringIn(A) { fn eq(a: &Self, b: &Self): bool { a.as_str() == b.as_str() } }
+impl<A: type(Allocator)> Ord for StringIn(A) { fn cmp(a: &Self, b: &Self): Ordering { a.as_str().cmp(b.as_str()) } }
+
+impl<A: type(Allocator)> Hash for StringIn(A) {
+    fn hash<H: type(Hasher)>(s: &Self, h: &mut H) { s.as_str().hash(h); }
+}
+
+impl<A: type(Allocator, Default)> Collect(char) for StringIn(A) { fn add(s: &mut Self, c: char) { s.push(c); } }
+
+// ---------------------------------------------------------------------------
+// Text of other text
+
+/// The text that `value` shows: `format(@fmt("{n} items"))`
+///
+/// # Traps
+///
+/// With code 5, when there is no memory, or when a `Format` of your own gives an error.
+pub fn format<V: type(Format)>(value: V): String {
+    mut made := String::new();
+    write(&mut made, value) catch trap::out_of_memory();
+    made
+}
+
+/// The texts of `parts`, with `between` between one and the next
+///
+/// # Traps
+///
+/// With code 5, when there is no memory.
+pub fn join(parts: &[&str], between: &str): String {
+    mut size := between.len() * (parts.len() -| 1);
+    for part in parts.iter() { size += (*part).len(); }
+    mut made := String::with_capacity(size);
+    for .{ i, part } in parts.iter().enumerate() {
+        if i > 0 { made.push_str(between); }
+        made.push_str(*part);
+    }
+    made
+}
+
+/// `s` with `to` in place of each `from`, looked for from the start and never in what was put
+/// there
+///
+/// # Traps
+///
+/// With code 5, when there is no memory, and with code 6, when `from` is empty.
+#[at_caller]
+pub fn replace(s: &str, from: &str, to: &str): String {
+    mut made := String::with_capacity(s.len());
+    for .{ i, part } in s.split(from).enumerate() {
+        if i > 0 { made.push_str(to); }
+        made.push_str(part);
+    }
+    made
+}

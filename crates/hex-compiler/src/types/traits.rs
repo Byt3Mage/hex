@@ -1013,6 +1013,7 @@ fn project_found(db: &mut Db, env: Env, of: TyId, trait_args: List<Arg>, item: D
                 return Some(to);
             }
         }
+        let has_origins = db.types.has_origins(Arg::Ty(own));
         let has_regions = db.types.has_regions(Arg::Ty(own));
         // What a call gives may borrow from what it is given.
         let given = match has_regions {
@@ -1044,9 +1045,10 @@ fn project_found(db: &mut Db, env: Env, of: TyId, trait_args: List<Arg>, item: D
         let answer = solve(db, env, trait_def, trait_args, of);
         db.types.equal.truncate(mark);
         let Answer::Yes(mut found) = answer else { return None };
-        // Answers are kept with their origins erased.
-        if (has_regions || db.types.has_given(Arg::Ty(own)))
-            && let Source::Impl { def, .. } = found.source
+        // The answer is kept for all that differ in nothing but origins, so its own are those
+        // of whichever was asked of first.
+        if let Source::Impl { def, args } = found.source
+            && (has_origins || db.types.list(args).iter().any(|&arg| db.types.has_origins(arg)))
             && let Some((Some(impl_args), args)) = impls::matched(db, env, def, of, trait_args)
         {
             found = Found {

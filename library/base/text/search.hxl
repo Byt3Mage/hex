@@ -1,0 +1,190 @@
+// Finding one run of bytes in another, from either end.
+//
+// Eight places are tried at once: a word has the first byte of each, and another the last byte
+// that what is looked for would have there. Only where both are right are the bytes between
+// them compared. Where many are and those differ, that would take time in proportion to one
+// length times the other. So once too much of it was for nothing, what is left is searched in
+// two halves instead (`Halves`), which is slower at best, and takes time in proportion to the
+// sum of the lengths at worst.
+
+use core::ptr;
+
+/// How many places are passed over at once where nothing is
+const WIDE: usize = 32;
+
+/// Where `t` is first in `s`
+pub(package) fn first(s: &[u8], t: &[u8]): ?usize { find(s, t, false) }
+
+/// Where `t` is last in `s`
+pub(package) fn last(s: &[u8], t: &[u8]): ?usize { find(s, t, true) }
+
+fn find(s: &[u8], t: &[u8], comptime backward: bool): ?usize {
+    if t.is_empty() { return if backward { s.len() } else { 0 }; }
+    if t.len() > s.len() { return .none; }
+    places := (s.len() - t.len()) + 1;
+    mut done := 0;
+    mut wasted := 0;
+    while done < places {
+        count := (places - done).min(WIDE);
+        // Where the next `n` places start
+        next := |done: usize, n: usize|: usize { if backward { places - done - n } else { done } };
+        // What is near the start is found sooner without a look at so many.
+        if (done > 0) and (count == WIDE) and is_nowhere(s, t, next(done, WIDE)) {
+            done += WIDE;
+            continue;
+        }
+        end := done + count;
+        while (done + 8) <= end {
+            start := next(done, 8);
+            mut likely := likely_places(s, t, start);
+            while likely != 0 {
+                bit := if backward { 63 - likely.leading_zeros() } else { likely.trailing_zeros() };
+                place := start + (bit / 8) as usize;
+                if (t.len() <= 2) or (s[place..+t.len()] == *t) { return place; }
+                likely ^= 1 << bit;
+                wasted += 8 + (t.len() / 16);
+            }
+            done += 8;
+        }
+        while done < end {
+            place := next(done, 1);
+            if (s[place] == t[0]) and (s[place..+t.len()] == *t) { return place; }
+            done += 1;
+        }
+        if wasted > (done + 256) {
+            rest := if backward { &s[..(s.len() - done)] } else { &s[done..] };
+            found := try Halves::of(t, backward).find(rest);
+            return if backward { found } else { done + found };
+        }
+    }
+    .none
+}
+
+/// Whether `t` is at none of the `WIDE` places from `start` on, by its first and last byte. It
+/// has no branch, so a C compiler makes it a few instructions on vectors.
+#[inline(always)]
+fn is_nowhere(s: &[u8], t: &[u8], start: usize): bool {
+    from := &s[start..+WIDE];
+    to := &s[(start + (t.len() - 1))..+WIDE];
+    a := t[0];
+    b := t[t.len() - 1];
+    mut any := false;
+    for i in 0..WIDE { any |= (from[i] == a) & (to[i] == b); }
+    not any
+}
+
+/// The places from `start` to `start + 8` where the first and the last byte of `t` are right.
+/// The highest bit of each byte is set, or not, for one of them, the first in the lowest byte.
+#[inline(always)]
+fn likely_places(s: &[u8], t: &[u8], start: usize): u64 {
+    from := word_at(s, start) ^ repeated(t[0]);
+    to := word_at(s, start + (t.len() - 1)) ^ repeated(t[t.len() - 1]);
+    // A byte is 0 when both are right. It is, when its highest bit is 0 here, and stays so in
+    // the sum, which no byte passes on to the next.
+    wrong := from | to;
+    low := repeated(0x7F);
+    ~(((wrong & low) + low) | wrong) & ~low
+}
+
+fn repeated(byte: u8): u64 { (byte as u64) *% 0x0101010101010101 }
+
+/// Eight bytes from `at` on, the first of them the lowest, as every processor has them that a
+/// program can be for
+#[inline(always)]
+fn word_at(s: &[u8], at: usize): u64 {
+    bytes := &s[at..+8];
+    // SAFETY: there are eight.
+    unsafe { ptr::read_unaligned(bytes.as_ptr() as *u64) }
+}
+
+/// The search of Crochemore and Perrin. What is looked for is cut in two, and the second half
+/// is compared before the first. It is cut where a difference in the second half says that the
+/// next places can be passed over, as many as were equal, and where one in the first half says
+/// it of a whole period.
+///
+/// Backward, everything is as if both were written from their end.
+struct Halves('t) {
+    t: &'t [u8],
+    backward: bool,
+    /// Where the second half starts
+    cut: usize,
+    /// How far to go on after the second half was found
+    period: usize,
+    /// How much of the start is known to be right after that
+    known: usize,
+}
+
+impl<'o> Halves('o) {
+    fn of(t: &'o [u8], backward: bool): Self {
+        mut found := Halves { t, backward, cut: 0, period: 1, known: 0 };
+        a := found.largest_end(false);
+        b := found.largest_end(true);
+        .{ cut, period } := if a.0 > b.0 { a } else { b };
+        found.cut = cut;
+        repeats := (0..cut).all(|i| found.byte(t, *i) == found.byte(t, *i + period));
+        if repeats {
+            found.period = period;
+            found.known = t.len() - period;
+        } else {
+            found.period = cut.max(t.len() - cut) + 1;
+        }
+        found
+    }
+
+    /// The byte `i` of `s`, from the end that the search starts at
+    #[inline(always)]
+    fn byte(h: &Self, s: &[u8], i: usize): u8 { s[if h.backward { s.len() - 1 - i } else { i }] }
+
+    /// Where the end of `t` starts that is the largest of all its ends in the order of the
+    /// bytes, or in the reverse of that, and the period of that end
+    fn largest_end(h: &Self, reverse: bool): struct { usize, usize } {
+        mut best := 0;
+        mut start := 1;
+        mut same := 0;
+        mut period := 1;
+        while (start + same) < h.t.len() {
+            a := h.byte(h.t, start + same);
+            b := h.byte(h.t, best + same);
+            if a == b {
+                same += 1;
+                if same == period {
+                    start += period;
+                    same = 0;
+                }
+            } else if (a < b) != reverse {
+                start += same + 1;
+                same = 0;
+                period = start - best;
+            } else {
+                best = start;
+                start += 1;
+                same = 0;
+                period = 1;
+            }
+        }
+        .{ best, period }
+    }
+
+    /// Where `t` starts in `s`
+    fn find(h: &Self, s: &[u8]): ?usize {
+        count := h.t.len();
+        mut at := 0;
+        mut known := 0;
+        while (at + count) <= s.len() {
+            is_right := |i: usize|: bool { h.byte(h.t, i) == h.byte(s, at + i) };
+            mut i := h.cut.max(known);
+            while (i < count) and is_right(i) { i += 1; }
+            if i < count {
+                at += (i - h.cut) + 1;
+                known = 0;
+                continue;
+            }
+            mut left := h.cut;
+            while (left > known) and is_right(left - 1) { left -= 1; }
+            if left <= known { return if h.backward { s.len() - at - count } else { at }; }
+            at += h.period;
+            known = h.known;
+        }
+        .none
+    }
+}

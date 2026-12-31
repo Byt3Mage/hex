@@ -505,6 +505,7 @@ impl Writer<'_> {
                 let name = if intrinsic == Intrinsic::Copy { "memmove" } else { "memcpy" };
                 return self.act(out, &format!("__builtin_{name}({b}, {a}, {c} * {size}ull);"));
             }
+            Intrinsic::CompareBytes => format!("__builtin_memcmp({a}, {b}, {c})"),
             Intrinsic::Offset => match self.ty_arg(of)?.size {
                 0 => a.to_string(),
                 size => format!("(P)((u8 *){a} + ({b} * ({signed}){size}))"),

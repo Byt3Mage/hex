@@ -1,7 +1,7 @@
-// Lists, cells, sorting, and trait objects, for a processor with no operating system: the
+// Lists, cells, sorting, text, and trait objects, for a processor with no operating system: the
 // memory is in a static.
 
-use base::{List, RefCell, slice::Slice};
+use base::{List, RefCell, format, slice::Slice, text::Str};
 use core::{Allocator, Layout, atomic::Atomic, cell::UnsafeCell, ptr, trap::TrapInfo};
 
 /// Memory that is given out from start to end, and given back never
@@ -48,5 +48,9 @@ impl Shape for Wide { fn area(x: &Self): u32 { x.a * x.b } }
     mut words: List(&'static str) = List::from(["pear", "fig", "apple"]);
     words.sort();
     if words[0].len() != 5 { return 4; }
+    text := format(@fmt("{words[0]}, {area} {words[1]}s"));
+    if text.as_str() != "apple, 37 figs" { return 5; }
+    if (text.find("37 figs") != .{ some: 7 }) or (text.rfind("p") != .{ some: 2 }) { return 6; }
+    if text.words().count() != 3 { return 7; }
     0
 }

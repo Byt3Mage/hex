@@ -1,6 +1,8 @@
 // Comparison. The compiler supplies the impls of integers, and of anonymous
 // structs and unions.
 
+use package::ptr;
+
 /// `==` and `!=`
 pub trait Eq {
     fn eq(a: &Self, b: &Self): bool;
@@ -52,13 +54,37 @@ impl Ord for bool { fn cmp(a: &Self, b: &Self): Ordering { (*a as u8).cmp(&(*b a
 impl Ord for char { fn cmp(a: &Self, b: &Self): Ordering { (*a as u32).cmp(&(*b as u32)) } }
 impl Ord for void { fn cmp(a: &Self, b: &Self): Ordering { .equal } }
 impl Ord for never { fn cmp(a: &Self, b: &Self): Ordering { *a } }
-impl Ord for str { fn cmp(a: &Self, b: &Self): Ordering { ([u8] as Ord)::cmp(a.as_bytes(), b.as_bytes()) } }
 impl<T: type(Ord)> Ord for &T { fn cmp(a: &Self, b: &Self): Ordering { T::cmp(*a, *b) } }
 impl<T: type(Ord)> Ord for &mut T { fn cmp(a: &Self, b: &Self): Ordering { T::cmp(*a, *b) } }
 impl<T: type(Ord)> Ord for *own T { fn cmp(a: &Self, b: &Self): Ordering { T::cmp(&**a, &**b) } }
 
 impl<T: type(Ord), N: usize> Ord for [T; N] {
     fn cmp(a: &Self, b: &Self): Ordering { ([T] as Ord)::cmp(a, b) }
+}
+
+/// The first two bytes that differ decide, and then the lengths. That is the order of the
+/// characters too.
+impl Ord for str {
+    fn cmp(a: &Self, b: &Self): Ordering {
+        shorter := if a.len() < b.len() { a.len() } else { b.len() };
+        // SAFETY: neither text has fewer bytes.
+        order := unsafe { ptr::compare_bytes(a.as_bytes().as_ptr(), b.as_bytes().as_ptr(), shorter) };
+        if order < 0 {
+            .less
+        } else if order > 0 {
+            .greater
+        } else {
+            a.len().cmp(&b.len())
+        }
+    }
+}
+
+/// Whether two slices are equal, for a `T` whose values are equal when their bytes are. The
+/// compiler calls it for `==` on slices of integers, `bool`, and `char`.
+fn same_bytes<T: type(Sized)>(a: &[T], b: &[T]): bool {
+    if a.len() != b.len() { return false; }
+    // SAFETY: both slices have this many bytes.
+    unsafe { ptr::compare_bytes(a.as_ptr() as *u8, b.as_ptr() as *u8, a.len() *% sizeof(T)) == 0 }
 }
 
 /// The first two elements that differ decide, and then the lengths.

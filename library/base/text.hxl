@@ -1,0 +1,198 @@
+// Searching text, and taking it apart (spec 11.14).
+
+use package::text::search;
+
+/// What a `str` can do beyond what `core` gives it. A `String` has it through its text. Nothing
+/// here allocates: what gives text gives a part of the one that it was asked of.
+///
+/// An index is one of a byte, as for `&s[a..b]`.
+pub trait Str {
+    fn text(s: &Self): &str;
+
+    // -----------------------------------------------------------------------
+    // Searching
+
+    fn starts_with(s: &Self, t: &str): bool { s.strip_prefix(t) != .none }
+    fn ends_with(s: &Self, t: &str): bool { s.strip_suffix(t) != .none }
+    fn contains(s: &Self, t: &str): bool { s.find(t) != .none }
+
+    /// Where `t` starts, at the first place where it is. An empty `t` is at the start.
+    fn find(s: &Self, t: &str): ?usize { search::first(s.text().as_bytes(), t.as_bytes()) }
+
+    /// Where `t` starts, at the last place where it is. An empty `t` is at the end.
+    fn rfind(s: &Self, t: &str): ?usize { search::last(s.text().as_bytes(), t.as_bytes()) }
+
+    // -----------------------------------------------------------------------
+    // Taking off the ends
+
+    /// What is after `t`, or `.none` where the text does not start with it
+    fn strip_prefix(s: &Self, t: &str): ?&'s str {
+        s := s.text();
+        if (t.len() <= s.len()) and (s.as_bytes()[..t.len()] == *t.as_bytes()) { &s[t.len()..] } else { .none }
+    }
+
+    /// What is before `t`, or `.none` where the text does not end with it
+    fn strip_suffix(s: &Self, t: &str): ?&'s str {
+        s := s.text();
+        rest := s.len() -| t.len();
+        if (t.len() <= s.len()) and (s.as_bytes()[rest..] == *t.as_bytes()) { &s[..rest] } else { .none }
+    }
+
+    /// The text without the white space at both ends
+    fn trim(s: &Self): &str { s.trim_start().trim_end() }
+
+    fn trim_start(s: &Self): &str {
+        s := s.text();
+        &s[(first_of(s, false) catch s.len())..]
+    }
+
+    fn trim_end(s: &Self): &str {
+        mut s := s.text();
+        while .{ at, c }! := last_char(s) {
+            if not is_space(c) { break; }
+            s = &s[..at];
+        }
+        s
+    }
+
+    // -----------------------------------------------------------------------
+    // Taking apart
+
+    /// What is before the first `by`, and what is after it, or `.none` where there is no `by`
+    fn split_once(s: &Self, by: &str): ?struct { &'s str, &'s str } {
+        s := s.text();
+        at := try s.find(by);
+        .{ &s[..at], &s[(at + by.len())..] }
+    }
+
+    /// The parts between one `by` and the next. There is always one more than there are `by`,
+    /// and any may be empty: `",a,"` has `""`, `"a"`, and `""`.
+    ///
+    /// # Traps
+    ///
+    /// With code 6, when `by` is empty.
+    #[at_caller]
+    fn split(s: &Self, by: &str): Split('s, 'by) {
+        if by.is_empty() { @panic("text is split by text that is empty"); }
+        Split { rest: s.text(), by }
+    }
+
+    /// The lines, without the `\n` or `\r\n` at the end of each. The last may have none.
+    fn lines(s: &Self): Lines('s) { Lines { rest: s.text() } }
+
+    /// The parts between white space, none of which is empty
+    fn words(s: &Self): Words('s) { Words { rest: s.text() } }
+
+    /// Each character, after the index at which it starts
+    fn char_indices(s: &Self): CharIndices('s) { CharIndices { rest: s.text().chars(), at: 0 } }
+}
+
+impl Str for str { fn text(s: &Self): &str { s } }
+
+/// What `split` gives
+pub struct Split('s, 'by) {
+    /// `.none` after the last part, since that may be empty
+    rest: ?&'s str,
+    by: &'by str,
+}
+
+impl<'s, 'by> Iterator for Split('s, 'by) {
+    const Item: type = &'s str;
+
+    fn next(it: &mut Self): ?&'s str {
+        rest := try it.rest;
+        match rest.split_once(it.by) {
+            .{ part, rest }! => {
+                it.rest = rest;
+                part
+            }
+            .none => {
+                it.rest = .none;
+                rest
+            }
+        }
+    }
+}
+
+/// What `lines` gives
+pub struct Lines('s) { rest: &'s str }
+
+impl<'s> Iterator for Lines('s) {
+    const Item: type = &'s str;
+
+    fn next(it: &mut Self): ?&'s str {
+        if it.rest.is_empty() { return .none; }
+        match it.rest.split_once("\n") {
+            .{ line, rest }! => {
+                it.rest = rest;
+                line.strip_suffix("\r") catch line
+            }
+            .none => replace(&mut it.rest, ""),
+        }
+    }
+}
+
+/// What `words` gives
+pub struct Words('s) { rest: &'s str }
+
+impl<'s> Iterator for Words('s) {
+    const Item: type = &'s str;
+
+    fn next(it: &mut Self): ?&'s str {
+        rest := it.rest.trim_start();
+        if rest.is_empty() { return .none; }
+        end := first_of(rest, true) catch rest.len();
+        it.rest = &rest[end..];
+        &rest[..end]
+    }
+}
+
+/// What `char_indices` gives
+pub struct CharIndices('s) { rest: Chars('s), at: usize }
+
+impl<'s> Iterator for CharIndices('s) {
+    const Item: type = struct { usize, char };
+
+    fn next(it: &mut Self): ?struct { usize, char } {
+        c := try it.rest.next();
+        at := it.at;
+        n := c as u32;
+        it.at += if n < 0x80 { 1 } else if n < 0x800 { 2 } else if n < 0x10000 { 3 } else { 4 };
+        .{ at, c }
+    }
+}
+
+/// The last character, after the index at which it starts
+pub(package) fn last_char(s: &str): ?struct { usize, char } {
+    bytes := s.as_bytes();
+    if bytes.is_empty() { return .none; }
+    mut at := bytes.len() - 1;
+    // Every byte of a character but its first is one of these.
+    while (bytes[at] & 0xC0) == 0x80 { at -= 1; }
+    .{ at, try (&s[at..]).chars().next() }
+}
+
+/// Where the first character is that is white space, or, for `false`, that is none
+fn first_of(s: &str, space: bool): ?usize {
+    // Most text begins with ASCII, which has its characters in one byte each.
+    bytes := s.as_bytes();
+    mut from := 0;
+    while (from < bytes.len()) and (bytes[from] < 0x80) {
+        if is_space(bytes[from] as char) == space { return from; }
+        from += 1;
+    }
+    for .{ at, c } in s[from..].char_indices() {
+        if is_space(c) == space { return from + at; }
+    }
+    .none
+}
+
+/// Whether Unicode has `c` as white space
+fn is_space(c: char): bool {
+    n := c as u32;
+    if n < 0x80 { return (n == 32) or ((n -% 9) < 5); }
+    match n {
+        0x85 | 0xA0 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 => true,
+        _ => false,
+    }
+}

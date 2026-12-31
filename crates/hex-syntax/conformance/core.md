@@ -1,6 +1,6 @@
-[11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.13, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
+[11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.14, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
 
-[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), and maps with their hashers (11.6) are in `base`, and so are the cells (section 11.12), `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8).
+[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), what searches and splits text (section 11.14), and maps with their hashers (11.6) are in `base`, and so are the cells (section 11.12), `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8).
 
 ### 11.1 List(T)
 
@@ -23,6 +23,7 @@
 | [11.1.12] `swap_remove(v: &mut Self, i: usize): T` | Remove at `i`, moving the last element into its place. |
 | [11.1.13] `truncate(v: &mut Self, n: usize)`, `clear(v: &mut Self)` | Keep the first `n` elements; keep none. |
 | [11.1.28] `retain(v: &mut Self, keep: F)`, where `F: type(mut fn(&T): bool)` | Drop each element that `keep` gives `false` for, asked once for each in order, and close the gaps. |
+| [11.1.30] `dedup(v: &mut Self)`, where `T: type(Eq)`; `sort_and_dedup(v: &mut Self)`, where `T: type(Ord)` | Drop each element that is equal to the one before it, and close the gaps; sort first. A sorted list keeps one of each. In one that is not sorted, `dedup` leaves equal elements that are apart. |
 | [11.1.27] `resize(v: &mut Self, n: usize, x: T)`, where `T: type(Copy)`; `resize_with(v: &mut Self, n: usize, make: F)`, where `F: type(mut fn(): T)` | Make the length `n`: drop the elements from `n` on, or add copies of `x`, or what each call of `make` gives, at the end. |
 | [11.1.14] `append(v: &mut Self, other: &mut Self)` | Move every element of `other` to the end, leaving `other` empty. |
 | [11.1.15] `extend(v: &mut Self, items: I)`, where `I: type(Iterator(Item = T))` | Add each item of `items` at the end. |
@@ -34,7 +35,7 @@
 | [11.1.25] `try_push(v: &mut Self, x: T): void!T`, `try_reserve(v: &mut Self, n: usize): void!AllocError` | `push` and `reserve` that fail instead of trapping when there is no memory (10.20.6). |
 
 - [11.1.19] **Bounds:** `insert` with `i` outside `0..=len`, `remove` and `swap_remove` with `i` outside `0..len`, and `drain` with a range that is not inside the list, trap with code 3. `truncate(n)` does nothing when `n >= len`.
-- [11.1.20] **Growth:** when a list needs room, its new capacity is the largest of twice the old capacity, the length needed, and 4. Growing allocates a new buffer and moves the elements into it.
+- [11.1.20] **Growth:** when a list needs room, its new capacity is the largest of twice the old capacity, the length needed, 4, and as many as 16 bytes hold. Growing allocates a new buffer and moves the elements into it.
 - [11.1.21] **Empty buffers** are at a non-null address and allocate nothing, so a slice made from one has a valid address, and every index into it is out of bounds. A list of a type that takes no memory never has a buffer, and its capacity counts as any other’s.
 - [11.1.22] **Element references.** `&v[i]` and `&v[a..b]` point into the current buffer. They borrow `v`, so the list cannot grow, shrink, or move while they live (10.11.6).
 - [11.1.23] **Removed elements** are moved out of their slots. No reference into the list can be live across a removal, since removing borrows the list mutably.
@@ -42,21 +43,24 @@
 
 ### 11.2 String and str
 
-[11.2.1] `String` and `str` are UTF-8 text. `String` is a struct in `base` holding a `List(u8)` whose fields only `base` can see, and `&str` has the representation of `&[u8]`, but each is a distinct nominal type, so the UTF-8 invariant cannot be broken from outside. `String` implements `Deref` with target `str`, and no `DerefMut`.
+[11.2.1] `String` and `str` are UTF-8 text. `String` is `StringIn(Global)`, and `StringIn(A)` is a struct in `base` holding a `ListIn(u8, A)` whose fields only `base` can see. `&str` has the representation of `&[u8]`, but each is a distinct nominal type, so the UTF-8 invariant cannot be broken from outside. `String` implements `Deref` with target `str`, and no `DerefMut`. The operators of `String` compare it with another `String` only, so text is compared as `s.as_str() == "a"`.
 
 | Function | Meaning |
 | --- | --- |
-| [11.2.2] `String::new(): String`, `String::with_capacity(n: usize): String`, `String::from(s: &str): String` | An empty string; an empty string with room for `n` bytes; a copy of `s`. |
-| [11.2.3] `String::from_utf8(b: List(u8)): ?String` | The bytes as a string, or `.none` when they are not valid UTF-8. |
-| [11.2.4] `len(s: &Self): usize` | The length in bytes. |
+| [11.2.2] `String::new(): String`, `String::with_capacity(n: usize): String`, `String::from(s: &str): String`, `StringIn::new_in(a: A): StringIn(A)` | An empty string; an empty string with room for `n` bytes; a copy of `s`; an empty string whose memory is from `a`. |
+| [11.2.3] `String::from_utf8(b: List(u8)): String!List(u8)`, `unsafe String::from_utf8_unchecked(b: List(u8)): String` | The bytes as a string, without a copy, or the bytes again when they are not valid UTF-8; the same without the check. |
+| [11.2.4] `len(s: &Self): usize`, `is_empty(s: &Self): bool`, `capacity(s: &Self): usize` | The length in bytes; whether that is 0; how many bytes there is room for. |
 | [11.2.5] `as_str(s: &Self): &str`, `as_bytes(s: &Self): &[u8]` | Views; `&String` also coerces to `&str`. |
 | [11.2.6] `into_bytes(s: Self): List(u8)` | The bytes, consuming the string. |
-| [11.2.7] `push(s: &mut Self, c: char)`, `push_str(s: &mut Self, t: &str)` | Append, encoding as UTF-8. |
+| [11.2.7] `push(s: &mut Self, c: char)`, `push_str(s: &mut Self, t: &str)`, `pop(s: &mut Self): ?char` | Append, encoding as UTF-8; take the last character. |
 | [11.2.8] `clear(s: &mut Self)`, `truncate(s: &mut Self, n: usize)` | Keep no bytes; keep the first `n` bytes. |
+| [11.2.18] `reserve(s: &mut Self, n: usize)`, `try_reserve(s: &mut Self, n: usize): void!AllocError`, `shrink_to_fit(s: &mut Self)` | As the functions of `List` with these names, in bytes. |
 | [11.2.17] `freeze(s: Self): &'static str` | The text, never to be changed or freed, as `List::freeze` gives it. |
-| [11.2.9] `str::len(s: &Self): usize`, `str::as_bytes(s: &Self): &[u8]` | The length in bytes; the bytes. |
+| [11.2.19] `base::string::join(parts: &[&str], between: &str): String` | The parts, with `between` between one and the next. |
+| [11.2.20] `base::string::replace(s: &str, from: &str, to: &str): String` | `s` with `to` in place of each `from`, looked for from the start. An empty `from` panics. |
+| [11.2.9] `str::len(s: &Self): usize`, `str::is_empty(s: &Self): bool`, `str::as_bytes(s: &Self): &[u8]` | The length in bytes; whether that is 0; the bytes. |
 | [11.2.10] `str::from_utf8(b: &[u8]): ?&str` | The bytes as text, or `.none` when they are not valid UTF-8. |
-| [11.2.11] `str::chars(s: &Self): Chars` | An iterator over the characters, in order (section 11.7). |
+| [11.2.11] `str::chars(s: &Self): Chars` | An iterator over the characters, in order (section 11.7). What else text can do is in section 11.14. |
 
 - [11.2.12] **Valid UTF-8** has no overlong forms, no surrogates and nothing past U+10FFFF.
 - [11.2.13] **Converting to bytes is free;** converting from bytes validates. Safe code can never obtain a `&mut [u8]` over a string's bytes.
@@ -121,7 +125,7 @@ pub fn write<A: type(Format)>(w: &mut any(Write), value: A): void!WriteError { �
 pub fn format<A: type(Format)>(value: A): String { … }
 ```
 
-`write`, in `core`, shows a value on a writer. `format`, in `base`, shows it on a new `String`, and traps with code 5 when there is no memory. `String` implements `Write`, so `write(&mut text, value)` appends to one and gives the error back instead. A `WriteError` says only that writing failed, since every writer behind an `any(Write)` has the same error type; a writer that knows more, such as the error code of a file, keeps it.
+`write`, in `core`, shows a value on a writer. `format`, in `base`, shows it on a new `String`, and traps with code 5 when there is no memory, or when a `Format` of the program’s own gives an error. `String` implements `Write`, so `write(&mut text, value)` appends to one and gives the error back instead. A `WriteError` says only that writing failed, since every writer behind an `any(Write)` has the same error type; a writer that knows more, such as the error code of a file, keeps it.
 
 [11.3.20] **The `Debug` trait.** `{x:?}` calls the `Debug` impl of the type of `x`, and is an error when it has none. An impl writes its parts with `Formatter::debug_part(f: &mut Self, x: &T)`, for `T: type(Debug)`, which keeps the depth count that ends a cycle. A named type usually derives it (section 6.7):
 
@@ -392,3 +396,18 @@ fn components(source: Source): Tokens {
 | [11.13.34] `impl_for(of: Tokens, d: Item, body: Tokens): Tokens` | An impl of the trait `of` for the struct or the union `d`, with `body` in its braces, and the bounds of 6.7.2. |
 
 [11.13.35] **`Code`** is the trait of what a `$` can put in (7.10.7): `trait Code { fn code(x: &Self): Tokens; }`. A type of a program’s own can implement it.
+
+### 11.14 Searching and splitting text
+
+[11.14.1] The trait `base::text::Str` gives these to every `str`, and so to a `String`. A file that calls them names the trait with `use`. None of them allocates, and what gives text gives a part of the text it was asked of, which stays borrowed. An index is one of a byte. What is looked for is a `&str`, also when it is one character.
+
+| Function | Meaning |
+| --- | --- |
+| [11.14.2] `find(s: &Self, t: &str): ?usize`, `rfind(s: &Self, t: &str): ?usize` | Where `t` starts, at the first place where it is, or at the last. An empty `t` is at the start, or at the end. Either takes a time in proportion to the lengths of both at most. |
+| [11.14.3] `contains(s: &Self, t: &str): bool`, `starts_with(s: &Self, t: &str): bool`, `ends_with(s: &Self, t: &str): bool` | Whether `t` is in the text; whether it is at the start, or at the end. |
+| [11.14.4] `strip_prefix(s: &Self, t: &str): ?&'s str`, `strip_suffix(s: &Self, t: &str): ?&'s str` | The text without `t` at its start, or at its end, or `.none` when that is not there. |
+| [11.14.5] `trim(s: &Self): &str`, `trim_start(s: &Self): &str`, `trim_end(s: &Self): &str` | The text without the white space at both ends, or at one. White space is what Unicode has as `White_Space`. |
+| [11.14.6] `split(s: &Self, by: &str): Split('s, 'by)` | An iterator over the parts between one `by` and the next. There is always one more than there are `by`, and any may be empty. An empty `by` panics. |
+| [11.14.7] `split_once(s: &Self, by: &str): ?struct { &'s str, &'s str }` | What is before the first `by`, and what is after it. |
+| [11.14.8] `lines(s: &Self): Lines('s)`, `words(s: &Self): Words('s)` | Iterators over the lines, without the `\n` or `\r\n` at the end of each, where the last may have none; and over the parts between white space, none of which is empty. |
+| [11.14.9] `char_indices(s: &Self): CharIndices('s)` | An iterator over the characters, each after the index at which it starts. |

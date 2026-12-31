@@ -81,6 +81,14 @@
 /// As for `copy`, and the ranges do not overlap.
 #[intrinsic(copy_nonoverlapping)] pub unsafe fn copy_nonoverlapping<T: type(Sized)>(from: *T, to: *mut T, n: usize);
 
+/// How the `n` bytes at `a` and at `b` compare: a number that is less than 0, 0, or more than 0.
+/// The first two that differ decide.
+///
+/// # Safety
+///
+/// Both ranges can be read, and each of their bytes is part of a value.
+#[intrinsic(compare_bytes)] pub(package) unsafe fn compare_bytes(a: *u8, b: *u8, n: usize): i32;
+
 // Blocks of their own, as `*own T` has them.
 
 /// `x` in a block of its own, or `x` again when there is no memory

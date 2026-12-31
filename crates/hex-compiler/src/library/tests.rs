@@ -128,7 +128,7 @@ fn literals_with_no_type_before_them() {
 
 // rule: 10.18.7, 10.20.5, 10.20.6, 11.1.1, 11.1.2, 11.1.3, 11.1.4, 11.1.5, 11.1.6, 11.1.7, 11.1.8, 11.1.9, 11.1.10,
 // 11.1.11, 11.1.12, 11.1.13, 11.1.14, 11.1.15, 11.1.16, 11.1.17, 11.1.18, 11.1.19, 11.1.20, 11.1.21, 11.1.23, 11.1.25,
-// 11.1.26, 11.1.27, 11.1.28, 11.1.29, 11.7.4, 11.7.11
+// 11.1.26, 11.1.27, 11.1.28, 11.1.29, 11.1.30, 11.7.4, 11.7.11
 #[test]
 fn lists() {
     is_right(include_str!("cases/list.hxl"));
@@ -138,6 +138,54 @@ fn lists() {
 #[test]
 fn slices() {
     is_right(include_str!("cases/slice.hxl"));
+}
+
+// rule: 11.2.1, 11.2.2, 11.2.3, 11.2.6, 11.2.7, 11.2.8, 11.2.14, 11.2.17, 11.2.18, 11.2.19, 11.2.20, 11.3.28, 11.7.8
+#[test]
+fn strings() {
+    is_right(include_str!("cases/string.hxl"));
+}
+
+// rule: 11.14.1, 11.14.2, 11.14.3, 11.14.4, 11.14.5, 11.14.6, 11.14.7, 11.14.8, 11.14.9
+#[test]
+fn text() {
+    is_right(include_str!("cases/text.hxl"));
+}
+
+// rule: 11.2.13, 11.2.14, 11.2.15, 11.14.6
+#[test]
+fn what_text_refuses() {
+    let refused = |text: &str, part: &str| {
+        let found = with_base(&format!(
+            "use base::{{List, String, string::replace, text::Str}};\n{text}"
+        ));
+        assert!((found.len() == 1) && found[0].contains(part), "{text}: {found:?}");
+    };
+    refused(
+        "fn f(): ?&'static str { s := String::from(\"a\"); s.lines().next() }",
+        "`s` does not live long enough",
+    );
+    refused(
+        "fn f(mut s: String) { x := s.trim(); s.push('a'); _ := x.len(); }",
+        "is still used",
+    );
+    refused(
+        "fn f(mut s: String) { for word in s.words() { s.push_str(word); } }",
+        "is still used",
+    );
+    refused(
+        "fn f(s: &str): Split { by := String::from(\",\"); s.split(&by) } use base::text::Split;",
+        "`by` does not live long enough",
+    );
+    refused("fn f(s: &String): bool { *s == \"a\" }", "there is no `==`");
+    refused("fn f(s: String) { s.bytes.clear(); }", "is private");
+    refused("fn f(mut s: String) { b: &mut [u8] = s.as_bytes(); }", "expected");
+    refused(
+        "const S: &'static str = { mut s := String::from(\"é\"); s.truncate(1); s.freeze() };",
+        "character",
+    );
+    refused("const N: usize = \"a\".split(\"\").count();", "text that is empty");
+    refused("const S: String = replace(\"a\", \"\", \"b\");", "text that is empty");
 }
 
 /// What a list holds and where its memory is from decide what it can be used for.

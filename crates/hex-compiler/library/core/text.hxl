@@ -5,6 +5,7 @@ use package::{c::CStr, trap};
 impl str {
     /// The length in bytes.
     #[intrinsic(len)] pub fn len(s: &str): usize;
+    pub fn is_empty(s: &str): bool { s.len() == 0 }
 
     pub fn as_bytes(s: &str): &[u8] {
         // SAFETY: a `&str` is a `&[u8]` whose bytes are text.

@@ -442,7 +442,13 @@ impl<'a> Writer<'a> {
         let (a, b) = (self.param(0), self.param(1));
         let (a, b) = (self.part(a, Step::Deref, ty), self.part(b, Step::Deref, ty));
         let result = self.result();
+        let is_equality = matches!(how, Compare::Eq | Compare::Ne);
         match self.db.types.kind(ty) {
+            TyKind::Str if !is_equality => {
+                let found = self.test_order(how, a, b);
+                self.set(result, Value::Use(found));
+                return self.finish_return();
+            }
             TyKind::Str => {
                 let byte = self.intern(TyKind::Int { signed: false, bits: 8 });
                 let bytes = self.intern(TyKind::Slice(byte));
@@ -454,12 +460,26 @@ impl<'a> Writer<'a> {
                 self.call(result, Callee::Compare { how, ty: bytes }, &args);
                 return self.finish_return();
             }
+            TyKind::Slice(elem) if is_equality && self.is_its_bytes(elem) => {
+                let def = self.db.core_path(&["cmp", "same_bytes"]).expect("`core` has it");
+                let args = self.db.types.list_of(&[Arg::Ty(elem)]);
+                let bool_ty = self.intern(TyKind::Bool);
+                let same = self.temp(bool_ty);
+                let given = [0, 1].map(|index| Operand::Copy(self.param(index)));
+                self.call(same, Callee::Fn(FnRef { def, args }), &given);
+                let answer = match how {
+                    Compare::Ne => Value::Unary(UnOp::Not, Operand::Copy(same)),
+                    _ => Value::Use(Operand::Copy(same)),
+                };
+                self.set(result, answer);
+                return self.finish_return();
+            }
             TyKind::Slice(elem) => {
                 let usize_ty = self.usize();
                 let bool_ty = self.intern(TyKind::Bool);
                 let (a_len, b_len) = (self.len(a), self.len(b));
                 let differ = self.b.block();
-                if matches!(how, Compare::Eq | Compare::Ne) {
+                if is_equality {
                     let same = Value::Binary(BinOp::Compare(Compare::Eq), a_len, b_len);
                     let same = self.read(same, bool_ty);
                     self.need(same, differ);
@@ -610,23 +630,37 @@ impl<'a> Writer<'a> {
                     _ => to,
                 }
             }
-            _ => {
-                let order = self.order(a, b);
-                let ty = self.ty(order);
-                let (tag_ty, tags) = tags(self.db, ty);
-                let tag = Operand::Copy(self.hold(Value::Tag(order), tag_ty));
-                // `Ordering` is `less`, `equal`, and `greater`.
-                let (how, index) = match how {
-                    Compare::Lt => (Compare::Eq, 0),
-                    Compare::Le => (Compare::Ne, 2),
-                    Compare::Gt => (Compare::Eq, 2),
-                    _ => (Compare::Ne, 0),
-                };
-                let wanted = self.constant(ConstKind::Int(tags[index]), tag_ty);
-                self.hold(Value::Binary(BinOp::Compare(how), tag, wanted), bool_ty)
-            }
+            _ => return self.test_order(how, a, b),
         };
         Operand::Copy(to)
+    }
+
+    /// `a how b`, by `Ord::cmp`, where `how` is neither `==` nor `!=`.
+    fn test_order(&mut self, how: Compare, a: PlaceId, b: PlaceId) -> Operand {
+        let bool_ty = self.intern(TyKind::Bool);
+        let order = self.order(a, b);
+        let ty = self.ty(order);
+        let (tag_ty, tags) = tags(self.db, ty);
+        let tag = Operand::Copy(self.hold(Value::Tag(order), tag_ty));
+        // `Ordering` is `less`, `equal`, and `greater`.
+        let (how, index) = match how {
+            Compare::Lt => (Compare::Eq, 0),
+            Compare::Le => (Compare::Ne, 2),
+            Compare::Gt => (Compare::Eq, 2),
+            _ => (Compare::Ne, 0),
+        };
+        let wanted = self.constant(ConstKind::Int(tags[index]), tag_ty);
+        Operand::Copy(self.hold(Value::Binary(BinOp::Compare(how), tag, wanted), bool_ty))
+    }
+
+    /// Whether two values of `ty` are equal exactly when their bytes are. A float is not, and
+    /// the bytes of a pointer are not known at compile time.
+    fn is_its_bytes(&mut self, ty: TyId) -> bool {
+        match self.db.types.kind(ty) {
+            TyKind::Bool | TyKind::Char | TyKind::Size { .. } => true,
+            TyKind::Int { bits, .. } => matches!(bits, 8 | 16 | 32 | 64 | 128),
+            _ => false,
+        }
     }
 
     /// The `Ordering` of the two, by `Ord::cmp`.

@@ -203,6 +203,7 @@ intrinsics! {
     /// The two ranges may overlap.
     Copy = "copy",
     CopyApart = "copy_nonoverlapping",
+    CompareBytes = "compare_bytes",
     Offset = "offset",
     WrappingOffset = "wrapping_offset",
     /// A pointer to the first element, and how many there are.

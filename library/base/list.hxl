@@ -1,6 +1,7 @@
 // A growable array (spec 11.1).
 
 use core::{ptr, slice::SliceRange, trap};
+use package::slice::Slice;
 
 /// A growable array: elements beside each other in one block of `A`, with room for more.
 ///
@@ -290,8 +291,9 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
     pub fn try_reserve(list: &mut Self, n: usize): void!AllocError {
         if n <= (list.room - list.len) { return; }
         needed := list.len.checked_add(n) catch return .{ err: AllocError {} };
-        // Twice the room each time, so that many pushes move each element only a few times.
-        list.set_room(needed.max(list.room *| 2).max(4))
+        // Twice the room each time, so that many pushes move each element only a few times. A
+        // block of fewer than 16 bytes would take no less memory.
+        list.set_room(needed.max(list.room *| 2).max(4).max(16 / sizeof(T).max(1)))
     }
 
     /// Gives back the room that is not in use. When the allocator has no smaller block to
@@ -362,14 +364,60 @@ impl<T: type(Copy), A: type(Allocator)> ListIn(T, A) {
         list.len = n;
     }
 
+    /// Adds copies of the elements of `s` at the end.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory.
     pub fn extend_from_slice(list: &mut Self, s: &[T]) {
         count := s.len();
         list.reserve(count);
-        // SAFETY: there is room for them. `s` is not in the block,
-        // which nothing else can refer to while there is a `&mut`
-        // to the list.
+        // SAFETY: there is room for them. `s` is not in the block, which nothing else can refer
+        // to while there is a `&mut` to the list.
         unsafe { ptr::copy_nonoverlapping(s.as_ptr(), list.slot(list.len), count); }
         list.len += count;
+    }
+}
+
+impl<T: type(Copy), A: type(Allocator, Clone)> ListIn(T, A) {
+    /// As `clone`, all at once
+    pub(package) fn copied(list: &Self): Self {
+        mut copy := ListIn::new_in(list.from.clone());
+        copy.set_room(list.len) catch trap::out_of_memory();
+        copy.extend_from_slice(list);
+        copy
+    }
+}
+
+impl<T: type(Sized, Eq), A: type(Allocator)> ListIn(T, A) {
+    /// Drops each element that is equal to the one before it, and closes the gaps. In a sorted
+    /// list that leaves one of each: `sort_and_dedup` does both. In another, equal elements
+    /// that are apart both stay.
+    pub fn dedup(list: &mut Self) {
+        if list.len < 2 { return; }
+        mut kept := 1;
+        for i in 1..list.len {
+            // SAFETY: the element at `i` is in use, and was not moved yet, and `kept` is no
+            // further than `i`. What is at `kept` is in use no more, or is this element. When
+            // it is dropped, its bytes are put there all the same, where nothing uses them, so
+            // that no branch has to be guessed for a type without a `drop`.
+            unsafe {
+                x := list.slot(i);
+                is_new := *x != *list.slot(kept - 1);
+                if not is_new { discard(ptr::read(x)); }
+                ptr::copy(x, list.slot(kept), 1);
+                kept += is_new as usize;
+            }
+        }
+        list.len = kept;
+    }
+}
+
+impl<T: type(Sized, Ord), A: type(Allocator)> ListIn(T, A) {
+    /// Sorts the elements, the least first, and leaves one of those that are equal.
+    pub fn sort_and_dedup(list: &mut Self) {
+        list.sort();
+        list.dedup();
     }
 }
 

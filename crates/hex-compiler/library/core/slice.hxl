@@ -4,6 +4,7 @@ use package::{mem, ptr, trap};
 
 impl<T> [T] {
     #[intrinsic(len)] pub fn len(s: &[T]): usize;
+    pub fn is_empty(s: &[T]): bool { s.len() == 0 }
 
     /// Where the first element is, or would be.
     pub fn as_ptr(s: &[T]): *T { (s as *[T]) as *T }

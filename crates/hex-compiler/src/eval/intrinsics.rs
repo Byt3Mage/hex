@@ -165,6 +165,17 @@ impl Machine<'_> {
                 self.copy(from, target, size, elem.align)?;
                 Given::Nothing
             }
+            Intrinsic::CompareBytes => {
+                let size = self.as_number(c, own(2))?;
+                let memory = &self.db.eval.memory;
+                let order = if size == 0 {
+                    0
+                } else {
+                    let [a, b] = [pointer(a)?, pointer(b)?].map(|own| memory.reach(own, size, 1));
+                    memory.bytes(a?)?.cmp(memory.bytes(b?)?) as i32
+                };
+                Given::One(Pointer::number(u64::from(order as u32)))
+            }
             Intrinsic::Offset => {
                 let by = self.offset_by(of, b, own(1))?;
                 Given::One(self.offset(pointer(a)?, Some(by))?)
