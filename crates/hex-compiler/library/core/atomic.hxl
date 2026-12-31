@@ -54,6 +54,15 @@ unsafe impl<T: type(Word)> Sync for Atomic(T) {}
 // SAFETY: as above.
 unsafe impl<T: type(Word)> Send for Atomic(T) {}
 
+/// Shows the value that is there at that moment.
+impl<T: type(Word, Debug)> Debug for Atomic(T) {
+    fn debug(a: &Self, out: &mut Formatter): void!WriteError {
+        try out.write_str("Atomic(");
+        try out.debug_part(&a.load(.relaxed));
+        out.write_str(")")
+    }
+}
+
 impl<T: type(Word)> Atomic(T) {
     pub fn new(value: T): Self { Atomic { value: UnsafeCell::new(value) } }
 
