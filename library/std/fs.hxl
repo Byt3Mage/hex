@@ -353,8 +353,7 @@ impl Writer {
 
     /// Writes what was collected, and closes the file. An error is the first that there was since
     /// the start.
-    pub fn finish(w: Self): void!IoError {
-        mut w := w;
+    pub fn finish(mut w: Self): void!IoError {
         w.flush()
     }
 

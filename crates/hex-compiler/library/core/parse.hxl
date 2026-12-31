@@ -153,8 +153,7 @@ impl<'o> Decimal('o) {
     }
 
     /// How the value compares with `x`, digit by digit
-    fn compare(d: &Self, x: Exact): Ordering {
-        mut x := x;
+    fn compare(d: &Self, mut x: Exact): Ordering {
         point := (d.count as i64) + d.power;
         if point != (x.point as i64) { return point.cmp(&(x.point as i64)); }
         mut started := false;
@@ -183,8 +182,7 @@ impl Copy for Taken {}
 impl Taken {
     /// With the next digits too, as long as there are eight at once
     #[inline(always)]
-    fn eights(t: Self, s: &[u8]): Self {
-        mut t := t;
+    fn eights(mut t: Self, s: &[u8]): Self {
         while ((t.at + 8) <= s.len()) and (t.count <= (MOST - 8)) {
             eight := eight_digits(&s[t.at..+8]) catch break;
             t.count = if t.number == 0 { count_of(eight) } else { t.count +% 8 };

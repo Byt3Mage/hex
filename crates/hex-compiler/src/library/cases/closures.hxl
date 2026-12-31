@@ -49,7 +49,7 @@ fn all(): i32 {
     7
 }
 
-fn or_make<T, F: type(mut fn(): T)>(x: ?T, make: F): T { mut make := make; x catch make() }
+fn or_make<T, F: type(mut fn(): T)>(x: ?T, mut make: F): T { x catch make() }
 
 const EARLY: i32 = all();
 

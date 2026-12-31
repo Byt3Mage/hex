@@ -101,8 +101,7 @@ impl<T, N: usize> [T; N] {
 }
 
 /// An array of what `make` gives for each index, in order.
-fn build<T, N: usize, F: type(mut fn(usize): T)>(make: F): [T; N] {
-    mut make := make;
+fn build<T, N: usize, F: type(mut fn(usize): T)>(mut make: F): [T; N] {
     mut out: mem::Uninit([T; N]) = mem::Uninit::new();
     first := out.as_mut_ptr() as *mut T;
     for i in 0..N {

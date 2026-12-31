@@ -66,35 +66,30 @@ pub trait Iterator {
     }
 
     /// The item at the position `n`, from 0
-    fn nth(it: Self, n: usize): ?Self::Item {
-        mut it := it;
+    fn nth(mut it: Self, n: usize): ?Self::Item {
         for _ in 0..n { discard(try it.next()); }
         it.next()
     }
 
     /// `f(f(init, a), b)`, and so on through the items
-    fn fold<A, F: type(mut fn(A, Self::Item): A)>(it: Self, init: A, f: F): A {
-        mut f := f;
+    fn fold<A, F: type(mut fn(A, Self::Item): A)>(it: Self, init: A, mut f: F): A {
         mut total := init;
         for x in it { total = f(total, x); }
         total
     }
 
     /// `fold` from the first item, or `.none` when there is none
-    fn reduce<F: type(mut fn(Self::Item, Self::Item): Self::Item)>(it: Self, f: F): ?Self::Item {
-        mut it := it;
+    fn reduce<F: type(mut fn(Self::Item, Self::Item): Self::Item)>(mut it: Self, f: F): ?Self::Item {
         first := try it.next();
         it.fold(first, f)
     }
 
-    fn for_each<F: type(mut fn(Self::Item): void)>(it: Self, f: F) {
-        mut f := f;
+    fn for_each<F: type(mut fn(Self::Item): void)>(it: Self, mut f: F) {
         for x in it { f(x); }
     }
 
     /// Whether `test` is true for an item. It stops at the first.
-    fn any<P: type(mut fn(&Self::Item): bool)>(it: Self, test: P): bool {
-        mut test := test;
+    fn any<P: type(mut fn(&Self::Item): bool)>(it: Self, mut test: P): bool {
         for x in it {
             if test(&x) { return true; }
         }
@@ -102,8 +97,7 @@ pub trait Iterator {
     }
 
     /// Whether `test` is true for every item. It stops at the first that fails.
-    fn all<P: type(mut fn(&Self::Item): bool)>(it: Self, test: P): bool {
-        mut test := test;
+    fn all<P: type(mut fn(&Self::Item): bool)>(it: Self, mut test: P): bool {
         for x in it {
             if not test(&x) { return false; }
         }
@@ -111,8 +105,7 @@ pub trait Iterator {
     }
 
     /// The first item for which `test` is true
-    fn find<P: type(mut fn(&Self::Item): bool)>(it: Self, test: P): ?Self::Item {
-        mut test := test;
+    fn find<P: type(mut fn(&Self::Item): bool)>(it: Self, mut test: P): ?Self::Item {
         for x in it {
             if test(&x) { return x; }
         }
@@ -120,8 +113,7 @@ pub trait Iterator {
     }
 
     /// The position, from 0, of the first item for which `test` is true
-    fn position<P: type(mut fn(&Self::Item): bool)>(it: Self, test: P): ?usize {
-        mut test := test;
+    fn position<P: type(mut fn(&Self::Item): bool)>(it: Self, mut test: P): ?usize {
         mut at: usize = 0;
         for x in it {
             if test(&x) { return at; }
@@ -137,14 +129,12 @@ pub trait Iterator {
     fn max(it: Self): ?Self::Item where Self::Item: type(Ord) { it.max_by(|a, b| a.cmp(b)) }
 
     /// The first item that `cmp` orders before or equal to every other
-    fn min_by<C: type(mut fn(&Self::Item, &Self::Item): Ordering)>(it: Self, cmp: C): ?Self::Item {
-        mut cmp := cmp;
+    fn min_by<C: type(mut fn(&Self::Item, &Self::Item): Ordering)>(it: Self, mut cmp: C): ?Self::Item {
         it.reduce(|best, x| if cmp(&x, &best) == .less { x } else { best })
     }
 
     /// The last item that `cmp` orders after or equal to every other
-    fn max_by<C: type(mut fn(&Self::Item, &Self::Item): Ordering)>(it: Self, cmp: C): ?Self::Item {
-        mut cmp := cmp;
+    fn max_by<C: type(mut fn(&Self::Item, &Self::Item): Ordering)>(it: Self, mut cmp: C): ?Self::Item {
         it.reduce(|best, x| if cmp(&x, &best) == .less { best } else { x })
     }
 

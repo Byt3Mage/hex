@@ -175,8 +175,7 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
     /// # Traps
     ///
     /// With code 5, when there is no memory.
-    pub fn resize_with<F: type(mut fn(): T)>(list: &mut Self, n: usize, make: F) {
-        mut make := make;
+    pub fn resize_with<F: type(mut fn(): T)>(list: &mut Self, n: usize, mut make: F) {
         list.truncate(n);
         list.reserve(n - list.len);
         while list.len < n {
@@ -249,8 +248,7 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
 
     /// Drops each element that `keep` gives `false` for, and closes the gaps. The others
     /// stay in their order.
-    pub fn retain<F: type(mut fn(&T): bool)>(list: &mut Self, keep: F) {
-        mut keep := keep;
+    pub fn retain<F: type(mut fn(&T): bool)>(list: &mut Self, mut keep: F) {
         mut kept := 0;
         for i in 0..list.len {
             // SAFETY: the element at `i` is in use, and was not moved yet. It is dropped, or
@@ -288,8 +286,7 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
     }
 
     /// The elements, moved out in order.
-    pub fn into_iter(list: Self): ListIterIn(T, A) {
-        mut list := list;
+    pub fn into_iter(mut list: Self): ListIterIn(T, A) {
         end := replace(&mut list.len, 0);
         ListIterIn { list, at: 0, end }
     }

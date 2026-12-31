@@ -800,9 +800,8 @@ extern "C" fn count_ones(x: u64): i32 {
 
 // SAFETY: this is what C has under the name. It is not asked about 0.
 #[unsafe(export_name("__clzdi2"))]
-extern "C" fn leading_zeros(x: u64): i32 {
+extern "C" fn leading_zeros(mut x: u64): i32 {
     // Every bit below the highest becomes 1.
-    mut x := x;
     x |= down(x, 1);
     x |= down(x, 2);
     x |= down(x, 4);

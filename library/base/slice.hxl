@@ -17,8 +17,7 @@ pub trait Slice {
 
     /// Sorts the elements in the order that `cmp` gives. Equal ones may change places. When
     /// `cmp` is no order, they end in any order.
-    fn sort_by<C: type(mut fn(&Self::Item, &Self::Item): Ordering)>(s: &mut Self, cmp: C) {
-        mut cmp := cmp;
+    fn sort_by<C: type(mut fn(&Self::Item, &Self::Item): Ordering)>(s: &mut Self, mut cmp: C) {
         sort_all(s.elements_mut(), |a, b| cmp(a, b) == .less);
     }
 
@@ -30,9 +29,8 @@ pub trait Slice {
 
     /// As `search`, for the element that `cmp` says is `.equal`. The slice begins with those
     /// that it says are `.less`, and ends with those that are `.greater`.
-    fn search_by<C: type(mut fn(&Self::Item): Ordering)>(s: &Self, cmp: C): usize!usize {
+    fn search_by<C: type(mut fn(&Self::Item): Ordering)>(s: &Self, mut cmp: C): usize!usize {
         s := s.elements();
-        mut cmp := cmp;
         mut from := 0;
         mut count := s.len();
         if count == 0 { return .{ err: 0 }; }
@@ -123,8 +121,7 @@ unsafe fn swap_in<T: type(Sized)>(s: &mut [T], i: usize, j: usize) {
 /// The most elements that insertion sort is given
 const SMALL: usize = 20;
 
-fn sort_all<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], less: L) {
-    mut less := less;
+fn sort_all<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], mut less: L) {
     count := s.len();
     if count < 2 { return; }
     // What is in order already, or the wrong way around, takes one pass.
@@ -142,10 +139,7 @@ fn sort_all<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], less: L)
 
 /// Sorts `s[from..to]`. No element before `from` is greater than one in it. It divides the
 /// part `most` times at most.
-fn quick<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], from: usize, to: usize, most: u32, less: &mut L) {
-    mut from := from;
-    mut to := to;
-    mut most := most;
+fn quick<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], mut from: usize, mut to: usize, mut most: u32, less: &mut L) {
     while (to - from) > SMALL {
         if most == 0 { return heap(&mut s[from..to], less); }
         most -= 1;
@@ -189,8 +183,7 @@ fn median<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &[T], from: usize, t
 
 /// Puts the elements of `s[from..to]` that go left of the pivot, which is at `from`, before
 /// it, and the others after it. It gives the place of the pivot.
-fn divide<T: type(Sized), G: type(mut fn(&T, &T): bool)>(s: &mut [T], from: usize, to: usize, goes_left: G): usize {
-    mut goes_left := goes_left;
+fn divide<T: type(Sized), G: type(mut fn(&T, &T): bool)>(s: &mut [T], from: usize, to: usize, mut goes_left: G): usize {
     // Those that go left are up to `last`, and those that do not are from there to `i`.
     mut last := from;
     for i in (from + 1)..to {
@@ -230,8 +223,7 @@ fn heap<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], less: &mut L
 }
 
 /// Swaps the element at `i` down until it is no less than the two below it.
-fn sink<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], i: usize, less: &mut L) {
-    mut i := i;
+fn sink<T: type(Sized), L: type(mut fn(&T, &T): bool)>(s: &mut [T], mut i: usize, less: &mut L) {
     loop {
         mut below := (2 * i) + 1;
         if below >= s.len() { return; }

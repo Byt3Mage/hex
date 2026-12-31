@@ -522,9 +522,7 @@ struct(u32) Control {
 ### 5.9 Vector types
 
 ```
-fn dot(a: &[f32], b: &[f32]): f32 {
-    mut a := a;
-    mut b := b;
+fn dot(mut a: &[f32], mut b: &[f32]): f32 {
     mut sum: simd(f32, 8) = splat(0.0);
     while a.len() >= 8 {
         sum += simd(f32, 8)::load(a) * simd(f32, 8)::load(b);

@@ -16,8 +16,7 @@ const COUNTS: [usize; 2] = [2, 32];
 fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 
 /// An array of what `f` gives for each index
-fn build<T: type(Copy, Default), N: usize, F: type(mut fn(usize): T)>(f: F): [T; N] {
-    mut f := f;
+fn build<T: type(Copy, Default), N: usize, F: type(mut fn(usize): T)>(mut f: F): [T; N] {
     mut made := [T::default() ** N];
     for i in 0..N { made[i] = f(i); }
     made
@@ -361,7 +360,7 @@ fn places() {
 }
 
 #[inline(never)]
-fn through(h: Holds): Holds { mut h := h; h.v = h.v + h.v; h }
+fn through(mut h: Holds): Holds { h.v = h.v + h.v; h }
 
 fn total<T: type(Lane, Add(T, Output = T), Mul(T, Output = T)), N: usize>(a: simd(T, N), b: simd(T, N)): T {
     ((a * b) + a).reduce(.add)
