@@ -136,12 +136,20 @@ fn calls(db: &mut Db, instance: &Instance, found: &mut Vec<Found>) {
 }
 
 /// Whether a `given` is what a function that takes a `wanted` is written for. The body of a
-/// closure that takes the closure by `&` is called with a `&mut` too, which gives one.
+/// closure that takes the closure by `&` is called with a `&mut` too, which gives one, and a
+/// pattern type has the methods of the type that it is on.
 fn fits(db: &mut Db, given: TyId, wanted: TyId) -> bool {
-    match (db.types.kind(given), db.types.kind(wanted)) {
-        (TyKind::Ref { mutable: true, to: given, .. }, TyKind::Ref { mutable: false, to: wanted, .. }) => {
-            verify::is_same(db, None, given, wanted)
-        }
-        _ => verify::is_same(db, None, given, wanted),
+    if verify::is_same(db, None, given, wanted) {
+        return true;
     }
+    let (given, wanted) = match (db.types.kind(given), db.types.kind(wanted)) {
+        (TyKind::Ref { mutable, to: given, .. }, TyKind::Ref { mutable: false, to: wanted, .. }) => {
+            if mutable && verify::is_same(db, None, given, wanted) {
+                return true;
+            }
+            (given, wanted)
+        }
+        _ => (given, wanted),
+    };
+    (given != wanted) && (db.types.base(given) == db.types.base(wanted))
 }

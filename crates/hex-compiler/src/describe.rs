@@ -29,6 +29,7 @@ use crate::{
     types::{
         closures, kinds,
         lower::origins_in,
+        sets,
         subst::Subst,
         traits,
         ty::{Arg, Bounds, Field, OriginPart, TraitRef, TraitRefId, TyId, TyKind},
@@ -378,6 +379,18 @@ impl Writer<'_> {
                 let fields = [("elem", self.ty(elem)), ("lanes", self.count(lanes as usize))];
                 let own = self.structure("SimdInfo", &fields);
                 self.of_kind("simd_type", own)
+            }
+            TyKind::Pattern { base, .. } => {
+                let ranges = sets::ranges(self.db, ty).unwrap_or_default();
+                let range = |(start, end): sets::Known| {
+                    let fields = [("first", self.bits(start)), ("last", self.bits(end - 1))];
+                    self.structure("PatternRange", &fields)
+                };
+                let ranges = ranges.into_iter().map(range).collect();
+                let ranges = self.slice(Of::Core("PatternRange"), ranges);
+                let fields = [("base", self.ty(base)), ("ranges", ranges)];
+                let own = self.structure("PatternInfo", &fields);
+                self.of_kind("pattern_type", own)
             }
             TyKind::Slice(elem) => {
                 let own = self.ty(elem);

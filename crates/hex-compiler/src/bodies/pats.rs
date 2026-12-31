@@ -3,7 +3,7 @@
 //! there on it binds references to the parts.
 
 use hex_syntax::{
-    ast::{self, FieldPat, Ident, PatId},
+    ast::{self, ExprId, FieldPat, Ident, PatId},
     list::List,
     span::Span,
     stack,
@@ -12,7 +12,7 @@ use hex_syntax::{
 use super::{
     BodyErrorKind, Checker, Number, Want,
     places::{Part, Parts, Shape},
-    tree::{FnRef, Kind, Node, Pat, PatKind, PatNode},
+    tree::{Coercion, FnRef, Kind, Node, Pat, PatKind, PatNode},
 };
 use crate::{
     eval::Spot,
@@ -21,6 +21,7 @@ use crate::{
         items::{ConstKind, GenericParam, ParamKind},
         kinds,
         lower::plain,
+        sets,
         ty::{Arg, Field, GenericId, TyId, TyKind, ValueId},
         value::{Op, Value},
         values,
@@ -112,7 +113,8 @@ impl Checker<'_> {
             // else.
             ast::PatKind::Comptime(_) => self.pattern_failed(pat, ty),
             ast::PatKind::Range { start, end, inclusive } => {
-                let (low, high) = (self.expr(start, Want::Nothing), self.expr(end, Want::Nothing));
+                let mut bound = |bound: Option<ExprId>| bound.map(|bound| self.expr(bound, Want::Nothing));
+                let (low, high) = (bound(start), bound(end));
                 self.behind(ty, mode, span, |this, ty, _| {
                     this.range_pattern(low, high, inclusive, ty, span)
                 })
@@ -298,11 +300,16 @@ impl Checker<'_> {
         if self.is_error(own) {
             return self.pat(PatKind::Error, own, span);
         }
+        let own = self.base_of(own);
         // A string is behind a reference itself, so it is compared before
         // going through the last one.
         let mut layers = Vec::new();
         let mut ty = self.known(ty, span);
-        while !self.unify(own, ty) {
+        loop {
+            let base = self.base_of(ty);
+            if self.unify(own, base) {
+                break;
+            }
             match self.kind(ty) {
                 TyKind::Ref { to, .. } => {
                     layers.push(ty);
@@ -460,38 +467,68 @@ impl Checker<'_> {
         self.pattern_error(span, BodyErrorKind::ConstantPattern { name })
     }
 
-    fn range_pattern(&mut self, low: Node, high: Node, inclusive: bool, ty: TyId, span: Span) -> PatNode {
-        let mut bounds = [0i128; 2];
+    /// `low..high`, or one with an end left out.
+    fn range_pattern(
+        &mut self,
+        low: Option<Node>,
+        high: Option<Node>,
+        inclusive: bool,
+        ty: TyId,
+        span: Span,
+    ) -> PatNode {
+        let base = self.base_of(ty);
+        let mut bounds = [None; 2];
         for (bound, node) in bounds.iter_mut().zip([low, high]) {
-            self.same(node, ty);
-            *bound = match self.body[node].kind {
-                Kind::Int(value) => value,
-                Kind::Char(value) => i128::from(value as u32),
-                Kind::Const(of) => {
-                    let pat = self.constant_pattern(of, ty, self.body[node].span);
-                    match self.body[pat].kind {
-                        PatKind::Value(value) => value,
-                        PatKind::Error => return pat,
-                        _ => return self.wrong_type(ty, span),
-                    }
-                }
-                Kind::Error => return self.pat(PatKind::Error, ty, span),
-                _ => return self.wrong_type(ty, span),
-            };
+            let Some(node) = node else { continue };
+            let node = self.plain(node);
+            self.same(node, base);
+            *bound = Some(match self.bound_of(node, base, span) {
+                Ok(value) => value,
+                Err(failed) => return failed,
+            });
         }
         let is_ordered = matches!(
-            self.kind(ty),
+            self.kind(base),
             TyKind::Int { .. } | TyKind::Size { .. } | TyKind::Char | TyKind::Var { .. } | TyKind::Error(_)
         );
         if !is_ordered {
             return self.wrong_type(ty, span);
         }
-        let [low, high] = bounds;
-        let high = if inclusive { high } else { high - 1 };
-        if low > high {
+        // One that is left out is past every value.
+        let low = bounds[0].unwrap_or(i128::MIN);
+        let high = bounds[1].map_or(i128::MAX, |high| if inclusive { high } else { high - 1 });
+        let least = sets::limits(self.db, base).map_or(low, |(least, _)| least);
+        if low.max(least) > high {
             return self.pattern_error(span, BodyErrorKind::EmptyRange);
         }
         self.pat(PatKind::Range(low, high), ty, span)
+    }
+
+    /// The value of `node`, the bound of a range of values of the type `ty`.
+    fn bound_of(&mut self, node: Node, ty: TyId, span: Span) -> Result<i128, PatNode> {
+        let mut inner = node;
+        while let Kind::Coerce { how: Coercion::Pattern, value } = self.body[inner].kind {
+            inner = value;
+        }
+        match self.body[inner].kind {
+            Kind::Int(value) => Ok(value),
+            Kind::Char(value) => Ok(i128::from(value as u32)),
+            Kind::Const(of) => {
+                let pat = self.constant_pattern(of, ty, self.body[inner].span);
+                match self.body[pat].kind {
+                    PatKind::Value(value) => Ok(value),
+                    PatKind::Error => Err(pat),
+                    _ => Err(self.wrong_type(ty, span)),
+                }
+            }
+            Kind::Error => Err(self.pat(PatKind::Error, ty, span)),
+            _ => Err(self.wrong_type(ty, span)),
+        }
+    }
+
+    /// The type that a pattern type is on, and any other type itself.
+    fn base_of(&self, ty: TyId) -> TyId {
+        self.db.types.base(self.shallow(ty))
     }
 
     /// Whether `pat` binds the whole of what it matches by reference.

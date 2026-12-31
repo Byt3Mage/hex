@@ -75,6 +75,8 @@ pub enum ParseErrorKind {
     ChainedComparison,
     #[error("an inclusive range must have an end")]
     InclusiveRangeWithoutEnd,
+    #[error("this range has every value, so it needs a start or an end here")]
+    RangeWithoutBounds,
     #[error("a count range {0} must have a start")]
     CountWithoutStart(TokenKind),
     #[error("`()` is not a value; the void value is `{{}}`")]

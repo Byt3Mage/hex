@@ -9,7 +9,7 @@ use super::{
 };
 use crate::types::{
     layout::Tag,
-    ty::{TraitRefId, TyId},
+    ty::{TraitRefId, TyId, TyKind},
 };
 
 /// What a pointer to a type of no fixed size has beside the address.
@@ -199,9 +199,17 @@ impl Machine<'_> {
             Form::Int { signed, bits } => cut(widen(number, bits, signed) as u64, info.size) == number,
             _ => true,
         };
-        match is_valid {
+        let value = match info.form {
+            Form::Int { signed, bits } => widen(number, bits, signed),
+            _ => number.into(),
+        };
+        let is_in = match self.db.types.kind(info.ty) {
+            TyKind::Pattern { set, .. } => self.db.types.holds(set, value) != Some(false),
+            _ => true,
+        };
+        match is_valid && is_in {
             true => Ok(()),
-            false => Err(self.invalid(number.to_string(), info)),
+            false => Err(self.invalid(value.to_string(), info)),
         }
     }
 

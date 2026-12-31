@@ -5,6 +5,7 @@ use hex_syntax::symbol::Symbol;
 use super::{
     TypeErrorKind,
     items::FieldTy,
+    sets,
     ty::{Arg, Field, TyId, TyKind},
     value::{Atom, Value},
 };
@@ -77,7 +78,8 @@ pub enum Kind {
     Tag,
 }
 
-/// The kind of value `ty` has, or `None` when a type cannot hold one.
+/// The kind of value `ty` has, which is that of its base for a pattern type, or `None` when
+/// a type cannot hold one.
 pub fn kind_of(db: &mut Db, ty: TyId) -> Option<Kind> {
     let int = |signed: bool, bits: u32| match signed {
         true => Kind::Int {
@@ -86,7 +88,8 @@ pub fn kind_of(db: &mut Db, ty: TyId) -> Option<Kind> {
         },
         false => Kind::Int { least: 0, most: (1i128 << bits) - 1 },
     };
-    match db.types.kind(ty) {
+    let base = db.types.base(ty);
+    match db.types.kind(base) {
         TyKind::Int { signed, bits } => Some(int(signed, bits.into())),
         TyKind::Size { signed } => Some(int(signed, db.target().word_bits())),
         TyKind::Bool => Some(Kind::Bool),
@@ -95,9 +98,13 @@ pub fn kind_of(db: &mut Db, ty: TyId) -> Option<Kind> {
     }
 }
 
-/// Whether `value` is one of `ty`, for an integer type. A `bool`, a `char`,
-/// and a union's variant are always written as one of theirs.
+/// Whether `value` is one of `ty`, for an integer type or a pattern type, or may be once the
+/// parameters are known that its set names. A `bool`, a `char`, and a union's variant are
+/// always written as one of theirs.
 pub fn fits(db: &mut Db, value: i128, ty: TyId) -> bool {
+    if let TyKind::Pattern { set, .. } = db.types.kind(ty) {
+        return db.types.holds(set, value) != Some(false);
+    }
     match kind_of(db, ty) {
         Some(Kind::Int { least, most }) => (least..=most).contains(&value),
         _ => true,
@@ -110,6 +117,7 @@ pub fn misplaced(db: &mut Db, ty: TyId) -> Option<TypeErrorKind> {
     let usize_ty = db.types.intern(TyKind::Size { signed: false });
     let (args, params) = match db.types.kind(ty) {
         TyKind::Array(_, len) => (vec![Arg::Value(len)], vec![Some(usize_ty)]),
+        TyKind::Pattern { base, set } => return sets::misplaced(db, base, set),
         TyKind::Simd(_, lanes) => return bad_lanes(db.types.value(lanes).as_constant()?),
         TyKind::Named { def, args } | TyKind::Call { def, args } => {
             let params = (0..args.len()).map(|index| db.value_param_ty(def, index)).collect();

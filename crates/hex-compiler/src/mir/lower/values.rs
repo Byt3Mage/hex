@@ -961,6 +961,13 @@ impl Lowering<'_, '_> {
                     _ => Value::Convert(Convert::Pointer, operand),
                 }
             }
+            Coercion::Pattern => {
+                let how = match self.cx.db.types.kind(ty) {
+                    TyKind::Ref { .. } | TyKind::Raw { .. } => Convert::Pointer,
+                    _ => Convert::Number,
+                };
+                Value::Convert(how, self.operand(value))
+            }
             Coercion::Constraint => Value::Use(self.operand(value)),
             Coercion::Never | Coercion::Widen => unreachable!("they are lowered in `write`"),
         }

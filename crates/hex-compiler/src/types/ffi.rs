@@ -34,6 +34,7 @@ impl Safe<'_> {
         match self.db.types.kind(ty) {
             TyKind::Int { bits, .. } => matches!(bits, 8 | 16 | 32 | 64),
             TyKind::Size { .. } | TyKind::Float { .. } | TyKind::Bool | TyKind::Char | TyKind::Error(_) => true,
+            TyKind::Pattern { base, .. } => self.ty(base),
             TyKind::Array(elem, _) => stack::deep(|| self.ty(elem)),
             TyKind::Named { def, args } => {
                 if self.db.core_name(def) == Some("Option") {

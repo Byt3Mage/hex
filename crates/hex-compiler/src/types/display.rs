@@ -7,6 +7,7 @@ use hex_syntax::list::List;
 
 use super::{
     items::ParamKind,
+    sets,
     ty::{Arg, Bounds, Field, FnMarks, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind, ValueId, VarClass},
     value::Call,
     values,
@@ -212,6 +213,11 @@ impl Db {
                 self.write_arg(out, Arg::Value(lanes));
                 out.push(')');
             }
+            TyKind::Pattern { base, set } => {
+                self.write_ty(out, base);
+                out.push_str(" is ");
+                out.push_str(&sets::show(self, base, set));
+            }
             TyKind::Fn { marks, params, ret } => {
                 self.write_marks(out, marks);
                 out.push_str("fn(");
@@ -293,14 +299,15 @@ impl Db {
     /// `ty` beside a `?` or a `!`, in parentheses when the mark would be read as
     /// part of it.
     fn write_operand(&self, out: &mut String, ty: TyId) {
-        let joins = matches!(self.types.kind(ty), TyKind::Fn { .. });
+        let joins = matches!(self.types.kind(ty), TyKind::Fn { .. } | TyKind::Pattern { .. });
         self.write_grouped(out, ty, joins || self.is_result(ty));
     }
 
-    /// What a pointer is to, in parentheses when it is a `T!E`, whose `!` would
-    /// take the pointer as its `T`.
+    /// What a pointer is to, in parentheses when it is a `T!E` or a pattern type, whose `!`
+    /// or `is` would take the pointer as its `T`.
     fn write_pointee(&self, out: &mut String, ty: TyId) {
-        self.write_grouped(out, ty, self.is_result(ty));
+        let joins = matches!(self.types.kind(ty), TyKind::Pattern { .. });
+        self.write_grouped(out, ty, joins || self.is_result(ty));
     }
 
     fn is_result(&self, ty: TyId) -> bool {

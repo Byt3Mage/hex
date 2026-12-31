@@ -284,6 +284,9 @@ impl Checker<'_> {
             }
             DefKind::Module if self.in_comptime => self.module_value(def, span),
             DefKind::Const if self.db.param_shapes(def).is_empty() => {
+                if let ConstKind::Type { .. } = self.db.const_item(def).kind {
+                    return None;
+                }
                 self.constant_use(FnRef { def, args: List::EMPTY }, span)
             }
             _ => return None,

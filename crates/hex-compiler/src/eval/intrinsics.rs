@@ -12,7 +12,10 @@ use super::{
 use crate::{
     bodies::tree::FnRef,
     mir::{BinOp, Compare, Mode, UnOp, instance::Intrinsic},
-    types::ty::{Arg, TyId},
+    types::{
+        ty::{Arg, TyId},
+        values,
+    },
 };
 
 impl Machine<'_> {
@@ -263,6 +266,18 @@ impl Machine<'_> {
                 let (Some(from), Some(to)) = (Kind::of(own(0)), Kind::of(result)) else { return Err(Stop::Failed) };
                 let value = from.widen(self.as_number(a, own(0))?);
                 word(to.stored(ops::convert(from, to, value)))
+            }
+            Intrinsic::IsIn => {
+                let ty = self.named_ty(of)?;
+                let value = self.number_in(a, own(0))?;
+                word(values::fits(self.db, value, ty).into())
+            }
+            Intrinsic::NarrowUnchecked => {
+                let value = self.number_in(a, own(0))?;
+                if !values::fits(self.db, value, result.ty) {
+                    return Err(self.invalid(value.to_string(), result));
+                }
+                a
             }
             Intrinsic::CountOnes => word(self.bits_of(a, own(0))?.0.count_ones().into()),
             Intrinsic::LeadingZeros => {

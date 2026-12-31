@@ -12,6 +12,7 @@
 //!
 //! - `ty`: types, stored once each and named by a `TyId`.
 //! - `value`, `values`: the lengths and arguments in types.
+//! - `sets`: which values a pattern type has.
 //! - `lower`: from the expression that writes a type to the type.
 //! - `subst`: putting arguments in place of parameters, and matching.
 //! - `calls`: the types and values that functions give.
@@ -47,6 +48,7 @@ pub mod items;
 pub mod kinds;
 pub mod layout;
 pub(crate) mod lower;
+pub mod sets;
 pub mod sized;
 pub mod subst;
 mod table;

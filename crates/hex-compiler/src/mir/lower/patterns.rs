@@ -11,8 +11,8 @@ use crate::{
     mir::{BinOp, BlockId, Callee, Compare, ConstKind, Exit, LocalId, Operand, PlaceId, Step, Stmt, Value},
     resolve::LocalId as Name,
     types::{
+        sets,
         ty::{TyId, TyKind},
-        values,
     },
 };
 
@@ -165,12 +165,13 @@ impl Lowering<'_, '_> {
     fn test_range(&mut self, place: PlaceId, low: i128, high: i128, miss: BlockId) {
         let ty = self.ty(place);
         // A bound that every value of the type keeps to is not tested.
-        let (least, most) = match values::kind_of(self.cx.db, ty) {
-            Some(values::Kind::Int { least, most }) => (least, most),
-            _ => (0, char::MAX as i128),
-        };
-        for (bound, end, how) in [(low, least, Compare::Ge), (high, most, Compare::Le)] {
-            if bound != end {
+        let base = self.cx.db.types.base(ty);
+        let limits = sets::limits(self.cx.db, base);
+        let ranges = sets::ranges(self.cx.db, ty).unwrap_or_else(|| limits.into_iter().collect());
+        let least = ranges.first().map_or(low, |&(least, _)| least);
+        let most = ranges.last().map_or(high, |&(_, past)| past - 1);
+        for (bound, is_tested, how) in [(low, low > least, Compare::Ge), (high, high < most, Compare::Le)] {
+            if is_tested {
                 let bound = self.constant(ConstKind::Int(bound), ty);
                 self.test_compare(how, Operand::Copy(place), bound, miss);
             }

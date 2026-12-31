@@ -190,22 +190,32 @@ impl Checker<'_> {
             (TyKind::Error(_), _) | (_, TyKind::Error(_)) => true,
             (TyKind::Var { id, class }, _) => is_of(class, y) && self.learn(id, b),
             (_, TyKind::Var { id, class }) => is_of(class, x) && self.learn(id, a),
-            _ => {
-                let same = match (x, y) {
-                    (TyKind::Assoc { item: x, .. }, TyKind::Assoc { item: y, .. }) => x == y,
-                    (TyKind::Call { def: x, .. }, TyKind::Call { def: y, .. }) => x == y,
-                    _ => same_constructor(&self.db.types, x, y),
-                };
-                if !same {
-                    return false;
-                }
-                let (mut lefts, mut rights) = (Vec::new(), Vec::new());
-                self.db.types.each_part(x, &mut |part| lefts.push(part));
-                self.db.types.each_part(y, &mut |part| rights.push(part));
-                let mut pairs = lefts.iter().zip(&rights);
-                (lefts.len() == rights.len()) && pairs.all(|(&a, &b)| stack::deep(|| self.equate_args(a, b)))
+            // What is known by now may make one range of two, or none.
+            (TyKind::Pattern { .. }, TyKind::Pattern { .. })
+                if self.db.types.has_vars(Arg::Ty(a)) || self.db.types.has_vars(Arg::Ty(b)) =>
+            {
+                let (a, b) = (self.resolve(a), self.resolve(b));
+                (a == b) || self.equate_parts(self.db.types.kind(a), self.db.types.kind(b))
             }
+            _ => self.equate_parts(x, y),
         }
+    }
+
+    /// Makes the parts of two types one, whose constructors must be the same.
+    fn equate_parts(&mut self, x: TyKind, y: TyKind) -> bool {
+        let same = match (x, y) {
+            (TyKind::Assoc { item: x, .. }, TyKind::Assoc { item: y, .. }) => x == y,
+            (TyKind::Call { def: x, .. }, TyKind::Call { def: y, .. }) => x == y,
+            _ => same_constructor(&self.db.types, x, y),
+        };
+        if !same {
+            return false;
+        }
+        let (mut lefts, mut rights) = (Vec::new(), Vec::new());
+        self.db.types.each_part(x, &mut |part| lefts.push(part));
+        self.db.types.each_part(y, &mut |part| rights.push(part));
+        let mut pairs = lefts.iter().zip(&rights);
+        (lefts.len() == rights.len()) && pairs.all(|(&a, &b)| stack::deep(|| self.equate_args(a, b)))
     }
 
     fn equate_args(&mut self, a: Arg, b: Arg) -> bool {

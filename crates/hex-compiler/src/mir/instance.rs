@@ -242,6 +242,9 @@ intrinsics! {
     // Integers.
     /// `as` from one integer type to another.
     Cast = "cast",
+    /// Whether a number is a value of a pattern type, and it as one.
+    IsIn = "is_in",
+    NarrowUnchecked = "narrow_unchecked",
     CountOnes = "count_ones",
     LeadingZeros = "leading_zeros",
     TrailingZeros = "trailing_zeros",
@@ -901,6 +904,13 @@ fn of_trait(db: &mut Db, parent: DefId, of: FnRef) -> Target {
     let Some((&Arg::Ty(ty), rest)) = args.split_first() else { return Target::Unknown(of.def) };
     let count = db.param_shapes(parent).len().min(rest.len());
     let (trait_args, own) = rest.split_at(count);
+    // A pattern type has the methods of the type that it is on (spec 5.10.13).
+    if let TyKind::Pattern { base, .. } = db.types.kind(ty) {
+        let mut args = args.clone();
+        args[0] = Arg::Ty(base);
+        let args = db.types.list_of(&args);
+        return of_trait(db, parent, FnRef { args, ..of });
+    }
     let trait_args = db.types.list_of(trait_args);
     let Answer::Yes(found) = traits::solve(db, None, parent, trait_args, ty) else {
         return Target::Unknown(of.def);

@@ -32,7 +32,7 @@ impl Parser<'_> {
                 let next = self.nth(1);
                 follow.contains(&next) || matches!(next, tt![::] | tt!['{'] | tt![!] | tt![|] | tt![..] | tt![..=])
             }
-            token => starts_pattern(token),
+            token => starts_pattern(token) || matches!(token, tt![..] | tt![..=]),
         }
     }
 
@@ -132,6 +132,7 @@ impl Parser<'_> {
     ///              | '.' IDENT | '.' pat_body
     ///              | path [ pat_body | range_tail ]
     ///              | lit_pat [ range_tail ]
+    ///              | ( '..' | '..=' ) bound
     ///              | '[' [ elem_pat { ',' elem_pat } ] ']'
     ///              | macro_call .
     /// ```
@@ -175,6 +176,7 @@ impl Parser<'_> {
                 }
             }
             tt!['['] => self.slice_pattern(),
+            tt![..] | tt![..=] => self.range_tail(start, None),
             tt![builtin] => {
                 let call = self.builtin(Restrictions::NO_STRUCT);
                 self.stands(call, Stands::Pattern);
@@ -202,7 +204,7 @@ impl Parser<'_> {
             token if is_literal(token) || (token == tt![-]) => {
                 let lit = self.lit_pat();
                 if self.at_range_pattern() {
-                    return self.range_tail(start, lit);
+                    return self.range_tail(start, Some(lit));
                 }
                 self.new_pat(PatKind::Lit(lit), self.span_from(start))
             }
@@ -228,7 +230,8 @@ impl Parser<'_> {
         self.advance();
         let mut rests = 0;
         let elems = self.comma_list(tt![']'], |p| {
-            if !p.at(tt![..]) {
+            // A `..` before a name is the rest, so no range starts with one here.
+            if !p.at(tt![..]) || (p.starts_bound(p.nth(1)) && (p.nth(1) != tt![ident])) {
                 return p.pattern();
             }
             let start = p.start();
@@ -276,7 +279,7 @@ impl Parser<'_> {
             return self.pat_body(start, Some(path), whole_arm);
         }
         if self.at_range_pattern() {
-            return self.range_tail(start, path);
+            return self.range_tail(start, Some(path));
         }
         if let ExprKind::Name(name) = self.ast[path].kind {
             return self.new_pat(PatKind::Bind { name, mutable: false }, name.span);
@@ -304,16 +307,10 @@ impl Parser<'_> {
     /// ```text
     /// path | lit_pat
     /// ```
-    ///
-    /// A range bound: a literal, a negated number or a path.
-    pub(super) fn range_bound(&mut self) -> ExprId {
+    fn range_bound(&mut self) -> ExprId {
         match self.peek() {
             tt![ident] | tt![package] | tt![super] => self.path(),
-            token if is_literal(token) || (token == tt![-]) => self.lit_pat(),
-            _ => {
-                self.error_expected("range bound");
-                self.error_expr()
-            }
+            _ => self.lit_pat(),
         }
     }
 
@@ -324,9 +321,10 @@ impl Parser<'_> {
     }
 
     /// ```text
-    /// range_tail = ( '..' | '..=' ) ( path | lit_pat ) .
+    /// range_tail = '..' [ bound ] | '..=' bound .
+    /// bound      = path | lit_pat .
     /// ```
-    pub(super) fn range_tail(&mut self, start: u32, lo: ExprId) -> PatId {
+    fn range_tail(&mut self, start: u32, low: Option<ExprId>) -> PatId {
         let token = self.advance();
         // A counted range is an expression only; reported, it is read as
         // the range with the same end, so the rest of the match parses.
@@ -334,8 +332,17 @@ impl Parser<'_> {
             self.error(ParseErrorKind::CountedRangePattern, token.span);
         }
         let inclusive = matches!(token.kind, tt![..=] | tt![..+=]);
-        let hi = self.range_bound();
-        self.new_pat(PatKind::Range { start: lo, end: hi, inclusive }, self.span_from(start))
+        let high = self.starts_bound(self.peek()).then(|| self.range_bound());
+        self.check_range(low.is_some(), high.is_some(), inclusive, token.span);
+        self.new_pat(
+            PatKind::Range { start: low, end: high, inclusive },
+            self.span_from(start),
+        )
+    }
+
+    /// Whether `token` can start the bound of a range pattern.
+    fn starts_bound(&self, token: TokenKind) -> bool {
+        matches!(token, tt![ident] | tt![package] | tt![super] | tt![-]) || is_literal(token)
     }
 
     /// ```text
@@ -349,7 +356,8 @@ impl Parser<'_> {
         let at = self.ast.begin::<FieldPat>();
         let mut rest = false;
         while !self.at(tt!['}']) && !self.at(tt![eof]) {
-            if self.advance_if(tt![..]) {
+            if self.at(tt![..]) && !self.starts_bound(self.nth(1)) {
+                self.advance();
                 rest = true;
                 self.advance_if(tt![,]);
                 break;

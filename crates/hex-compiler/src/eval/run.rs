@@ -13,7 +13,7 @@ use super::{
     memory::{At, AtMut, Memory, Top},
     ops,
     pointer::Base,
-    values::{Given, Meta},
+    values::{Given, Meta, cut},
 };
 use crate::{
     bodies::tree::FnRef,
@@ -639,6 +639,10 @@ impl<'a> Machine<'a> {
                     }
                     r!(to) = kind.widen(stored);
                 }
+                Op::CheckIn { value } => {
+                    pause!();
+                    self.check_in(r!(value))?;
+                }
                 Op::Variant { tag, count } => {
                     let tag = r!(tag);
                     if tag >= u64::from(count) {
@@ -925,6 +929,13 @@ impl<'a> Machine<'a> {
     #[cold]
     fn no_variant(&mut self, tag: u64) -> Stop {
         self.not_in_type(format!("the tag {tag}"))
+    }
+
+    /// Whether `found` is a value of the pattern type that the operation before is of.
+    fn check_in(&mut self, found: u64) -> Run<()> {
+        let ty = self.frames.last().and_then(|frame| frame.code.type_before(frame.next));
+        let info = self.info(ty.ok_or(Stop::Failed)?)?;
+        self.check_number(cut(found, info.size), &info)
     }
 
     fn not_in_type(&mut self, found: String) -> Stop {

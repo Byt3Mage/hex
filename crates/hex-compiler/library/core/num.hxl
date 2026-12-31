@@ -1,4 +1,4 @@
-// The number types. The compiler implements `Int`, `Float`, and `Lane`, and
+// The number types. The compiler implements `Int`, `Float`, `Lane`, and `Pattern`, and
 // nothing else can. Their methods are what generic code can do with a number,
 // and none of them traps (spec 11.8, 13.2).
 
@@ -164,6 +164,27 @@ fn unless_over<T>(made: struct { T, bool }): ?T { if made.1 { .none } else { mad
 
 /// Whether a value of `bits` bits can be shifted by `n`.
 fn is_amount<N: type(Int)>(n: N, bits: u32): bool { (n >= N::default()) and (cast<N, u64>(n) < (bits as u64)) }
+
+/// Every pattern type, as `u8 is 0..10`.
+pub trait Pattern is type(Copy, Clone, Ord, Hash, Debug, Format, Send, Sync) {
+    /// The type that it is on, `u8` for that one.
+    const Base: type(Copy);
+}
+
+/// `x` as a value of the pattern type `P`, or `.none` when it is none.
+pub fn narrow<P: type(Pattern)>(x: P::Base): ?P {
+    // SAFETY: `x` is a value of `P`.
+    if is_in<P>(x) { unsafe { narrow_unchecked<P>(x) } } else { .none }
+}
+
+/// `x` as a value of the pattern type `P`, which nothing checks.
+///
+/// # Safety
+///
+/// `x` is a value of `P`.
+#[intrinsic(narrow_unchecked)] pub unsafe fn narrow_unchecked<P: type(Pattern)>(x: P::Base): P;
+
+#[intrinsic(is_in)] fn is_in<P: type(Pattern)>(x: P::Base): bool;
 
 /// `f32` and `f64`.
 pub trait Float is type(

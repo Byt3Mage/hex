@@ -97,6 +97,7 @@ fn holds_data(db: &mut Db, def: DefId, seen: &mut Vec<DefId>) -> bool {
             | TyKind::Array(..)
             | TyKind::Slice(_)
             | TyKind::Simd(..)
+            | TyKind::Pattern { .. }
             | TyKind::Record { .. } => true,
             TyKind::Named { def, .. } => holds_data(db, def, seen),
             _ => false,

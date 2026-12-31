@@ -608,6 +608,7 @@ impl<'a> Writer<'a> {
             | TyKind::Int { .. }
             | TyKind::Size { .. }
             | TyKind::Float { .. }
+            | TyKind::Pattern { .. }
             | TyKind::Raw { .. } => {
                 let value = Value::Binary(BinOp::Compare(how), Operand::Copy(a), Operand::Copy(b));
                 self.hold(value, bool_ty)
@@ -659,6 +660,7 @@ impl<'a> Writer<'a> {
         match self.db.types.kind(ty) {
             TyKind::Bool | TyKind::Char | TyKind::Size { .. } => true,
             TyKind::Int { bits, .. } => matches!(bits, 8 | 16 | 32 | 64 | 128),
+            TyKind::Pattern { base, .. } => self.is_its_bytes(base),
             _ => false,
         }
     }

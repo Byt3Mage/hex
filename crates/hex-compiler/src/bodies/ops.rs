@@ -180,6 +180,7 @@ impl Checker<'_> {
             _ => None,
         };
         let lhs = self.expr(lhs, Want::Nothing);
+        let lhs = self.plain(lhs);
         if let Some(name) = name
             && let Some(error) = self.only_a_variant(self.body[lhs].ty, name)
         {
@@ -187,6 +188,7 @@ impl Checker<'_> {
             return self.fail(self.span(rhs), error);
         }
         let rhs = self.expr(rhs, Want::Hint(self.body[lhs].ty));
+        let rhs = self.plain(rhs);
         if matches!(self.kind_of(lhs), TyKind::Never) || matches!(self.kind_of(rhs), TyKind::Never) {
             // An operand that does not finish.
             let ty = self.bool();
@@ -356,7 +358,9 @@ impl Checker<'_> {
     fn arithmetic(&mut self, op: BinOp, lhs: ExprId, rhs: ExprId, span: Span) -> Node {
         let at = self.span(lhs);
         let lhs = self.expr(lhs, Want::Nothing);
-        let ty = self.known(self.body[lhs].ty, at);
+        self.known(self.body[lhs].ty, at);
+        let lhs = self.plain(lhs);
+        let ty = self.shallow(self.body[lhs].ty);
         if let Some(failed) = self.failed_operand(&[lhs], span) {
             self.expr(rhs, Want::Hint(self.body[failed].ty));
             return failed;
@@ -415,6 +419,7 @@ impl Checker<'_> {
         let mut given = Ok(rhs);
         if self.is_operand(ty, needs(op)) || trait_of(op).is_none() {
             let value = self.expr(rhs, Want::Nothing);
+            let value = self.plain(value);
             if let Some(failed) = self.failed_operand(&[value], span) {
                 return Err(failed);
             }
@@ -537,8 +542,11 @@ impl Checker<'_> {
             return self.node(Kind::Unary { op, operand }, ty, span);
         }
         let at = self.span(operand);
-        let operand = self.expr(operand, want.hint());
-        let ty = self.known(self.body[operand].ty, at);
+        let hint = self.plain_hint(want);
+        let operand = self.expr(operand, hint);
+        self.known(self.body[operand].ty, at);
+        let operand = self.plain(operand);
+        let ty = self.shallow(self.body[operand].ty);
         let kind = self.kind(ty);
         if matches!(kind, TyKind::Error(_)) {
             return self.node(Kind::Error, ty, span);
@@ -594,6 +602,15 @@ impl Checker<'_> {
         if !self.body.is_place(place) {
             let kind = self.not_assigned(place, at);
             return self.fail(at, kind);
+        }
+        if let TyKind::Pattern { base, .. } = self.db.types.kind(ty) {
+            self.expr(rhs, Want::Hint(base));
+            let kind = BodyErrorKind::PatternCompound {
+                op: symbol(op),
+                ty: self.show(ty),
+                base: self.show(base),
+            };
+            return self.fail(span, kind);
         }
         self.make_mutable(place, at);
         self.after.changed.push((place, false));
@@ -685,6 +702,7 @@ impl Checker<'_> {
     /// integer type, and of `usize` when nothing else says which (spec 9.7.4). `Err` for
     /// one that is no integer, which is reported.
     fn position(&mut self, index: Node) -> Result<Node, Node> {
+        let index = self.plain(index);
         let (ty, span) = (self.body[index].ty, self.body[index].span);
         let usize_ty = self.usize();
         if matches!(self.kind(ty), TyKind::Never) || self.unify(ty, usize_ty) {
@@ -771,7 +789,9 @@ impl Checker<'_> {
         // Both bounds are of one type, as in any range.
         let hint = Want::Hint(self.usize());
         let start = start.map(|start| self.expr(start, hint));
+        let start = start.map(|start| self.plain(start));
         let end = end.map(|end| self.expr(end, start.map_or(hint, |start| Want::Hint(self.body[start].ty))));
+        let end = end.map(|end| self.plain(end));
         if let (Some(start), Some(end)) = (start, end) {
             self.same(end, self.body[start].ty);
         }

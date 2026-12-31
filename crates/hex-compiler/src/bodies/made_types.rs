@@ -110,6 +110,14 @@ impl Checker<'_> {
         self.make_type("array_of", vec![value, len], span)
     }
 
+    /// `base is set` where a value is written.
+    pub fn pattern_type(&mut self, expr: ExprId) -> Node {
+        match self.in_comptime && self.names_local(expr) {
+            true => self.fail(self.span(expr), BodyErrorKind::PatternLocal),
+            false => self.type_value(expr),
+        }
+    }
+
     /// Whether `expr` names a local of the code around it, which has its value only when the
     /// code runs. What `@typeof` asks about is not evaluated, and what a `comptime` is of
     /// is computed on its own.

@@ -5,7 +5,7 @@ use std::fmt::Write;
 use hex_syntax::list::List;
 
 use super::{
-    TypeErrorKind,
+    TypeErrorKind, sets,
     ty::{Arg, Field, OriginPart, TraitRefId, TyId, TyKind},
 };
 use crate::{
@@ -94,6 +94,11 @@ impl Db {
                 out.push_str("simd(");
                 self.write_canonical(out, elem, param);
                 let _ = write!(out, ", {})", self.show_value(lanes));
+            }
+            TyKind::Pattern { base, set } => {
+                out.push('(');
+                self.write_canonical(out, base, param);
+                let _ = write!(out, " is {})", sets::show(self, base, set));
             }
             TyKind::Fn { marks, params, ret } => {
                 if marks.is_unsafe {

@@ -1,0 +1,216 @@
+// Pattern types, whose values are some of those of an integer type or `char`.
+
+use core::num::{narrow, narrow_unchecked, Pattern};
+use core::reflect::TypeInfo;
+
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
+
+const Low: type = u8 is ..10;
+const Percent: type = u8 is ..=100;
+const Index(N: usize): type = usize is ..N;
+const Handle: type = u64 is 1..;
+const Letter: type = char is 'a'..='z' | 'A'..='Z';
+const Odd: type = i32 is -5..-2 | 7 | 9..12;
+const FOUR: Low = 4;
+const TWELVE: u8 = 12;
+static KEPT: [Percent; 2] = [50, 60];
+
+// rule: 5.10.1, 5.10.2, 5.10.4, 5.10.12
+fn sets() {
+    comptime {
+        need(Low == (u8 is 0..=9), "the end is in it or not");
+        need((u8 is 1 | 3 | 2) == (u8 is 1..4), "values that touch");
+        need((u8 is 0..5 | 3..8) == (u8 is ..8), "ranges that overlap");
+        need((char is 'a'..) == (char is 'a'..='\u{D7FF}' | '\u{E000}'..), "what is no `char`");
+        need(Low != Percent, "other values");
+        need(Low != u8, "a type of its own");
+        need((i8 is ..0) == (i8 is -128..=-1), "a start that is left out");
+    }
+    mut found: u32 = 0;
+    for i in -8..14 { if x! := narrow<Odd>(i) { found = (found * 13) + ((x + 5) as u32); } }
+    mut wanted: u32 = 0;
+    for x in [0u32, 1, 2, 12, 14, 15, 16].iter() { wanted = (wanted * 13) + *x; }
+    need(found == wanted, "narrow");
+    need(narrow<Low>(TWELVE) == .none, "not in it");
+    low: ?Low = narrow(9);
+    need(low == .{ some: 9 }, "by what is wanted");
+    need(narrow<Letter>('q') == .{ some: 'q' }, "a letter");
+    need((narrow<Letter>('[') == .none) and (narrow<Letter>('1') == .none), "no letter");
+    need(narrow<usize is 1..>(usize::MAX) != .none, "the last value");
+    need(narrow<i64 is ..0>(i64::MIN) != .none, "the first value");
+}
+
+// rule: 5.10.5
+fn layouts() {
+    need((sizeof(Percent) == 1) and (sizeof(?Percent) == 1), "a `u8`");
+    need((sizeof(?Handle) == 8) and (sizeof(??Handle) == 16), "one value is left out");
+    need((sizeof(?(?(u8 is 2..))) == 1) and (sizeof(?(?(i8 is 0..5))) == 1), "more than one");
+    need((sizeof(?Letter) == 4) and (sizeof(?Odd) == 4), "several ranges");
+    need(sizeof(struct { Low, ?Low, ?(i8 is -3..=3), ?(u8 is ..=254) }) == 4, "together");
+    need(alignof(Handle) == alignof(u64), "the alignment");
+    none: [?(i8 is -3..=3); 2] = [.none, .{ some: -3 }];
+    need((none[0] == .none) and (none[1] == .{ some: -3 }), "a sign");
+    all: ?(u8 is ..=255) = .{ some: 255 };
+    need(all == .{ some: 255 }, "nothing is left out");
+}
+
+fn byte(x: u8): u8 { x }
+fn byte_of(x: &u8): u8 { *x }
+fn only_reads(x: &mut Low): &u8 { x }
+fn raw(x: *Low): *u8 { x }
+fn wider(x: Low): Percent { x }
+fn pick(first: bool, x: Low): Low { if first { x } else { 3 } }
+
+// rule: 5.10.7, 5.10.11, 9.6.12
+fn conversions() {
+    mut low: Low = 7;
+    need((byte(low) == 7) and (byte_of(&low) == 7) and (byte_of(&mut low) == 7), "to its base");
+    need(*only_reads(&mut low) == 7, "behind a `&mut`");
+    // SAFETY: `low` is alive.
+    need(unsafe { *raw(&low) } == 7, "behind a raw pointer");
+    need(wider(low) == 7, "to a larger set");
+    need((pick(true, low) == 7) and (pick(false, low) == 3), "a literal");
+    need(((low as u32) == 7) and ((low as i8) == 7) and ((low as f32) == 7.0), "with `as`");
+    letter: Letter = 'b';
+    need((letter as u32) == 98, "a letter");
+    low = 2;
+    need(low == 2, "assigned");
+    mixed := [5, low];
+    comptime need(@typeof(mixed) == [u8; 2], "the first says");
+    comptime need(@typeof(if true { low } else { 5 }) == Low, "the branches agree");
+}
+
+// rule: 5.10.9
+fn operators() {
+    p: Percent = 90;
+    s: i8 is 0..=9 = 5;
+    comptime need((@typeof(p + 1) == u8) and (@typeof(-s) == i8), "what they give");
+    need((p + 20 == 110) and (20 + p == 110) and (p / 4 == 22) and (p % 4 == 2), "arithmetic");
+    need((p +% 200 == 34) and (p -| 100 == 0) and (~p == 165) and (-s == -5), "more");
+    need((p & 3 == 2) and (p | 1 == 91) and (p ^ p == 0) and (p << 1u32 == 180) and (1u32 << s == 32), "bits");
+    need((p > 50) and (p != 200) and (p == p) and not (p < 90), "comparison");
+    mut n: u8 = 1;
+    n += p;
+    n -= s as u8;
+    need(n == 86, "on the right");
+    mut sum: usize = 0;
+    end: usize is 1..9 = 4;
+    for i in 0..end { sum += i; }
+    for i in end..=6 { sum += i; }
+    need(sum == 21, "ranges");
+    comptime need(@typeof(0..end) == Range(usize), "of the base");
+}
+
+// rule: 5.10.10
+fn methods() {
+    p: Percent = 6;
+    need((p.count_ones() == 2) and (p.leading_zeros() == 5) and (p.checked_add(250) == .none), "of `u8`");
+    letter: Letter = 'b';
+    mut room := [0u8 ** 4];
+    need(letter.encode(&mut room).len() == 1, "of `char`");
+    comptime need(@typeof(p.clone()) == Percent, "its own come first");
+}
+
+struct Key { id: u32 is 1.., name: Letter }
+fn largest<T: type(Ord, Copy)>(a: T, b: T): T { if a < b { b } else { a } }
+fn shown(x: &any(Debug), wanted: &str) {
+    mut room := [0u8 ** 8];
+    mut out := Fixed { room: &mut room, len: 0 };
+    _ := core::write(&mut out, @fmt("{x:?}"));
+    need(out.room[..out.len] == *wanted.as_bytes(), wanted);
+}
+struct Fixed('r) { room: &mut 'r [u8], len: usize }
+impl<'r> Write for Fixed('r) {
+    fn write_str(w: &mut Self, s: &str): void!WriteError {
+        w.room[w.len..+s.len()].copy_from(s.as_bytes());
+        w.len += s.len();
+        .{ ok: {} }
+    }
+}
+
+// rule: 5.10.13
+fn traits() {
+    comptime {
+        need(Low is type(Copy, Clone, Eq, Ord, Hash, Debug, Format, Send, Sync, Reflect, Sized, Pattern), "all of them");
+        need(not (Low is type(Default)) and not (Low is type(Int)) and not (Low is type(Bits)), "no more");
+        need(not (Low is type(Add(Low))) and not (u8 is type(Pattern)), "nor these");
+    }
+    base: (Low as Pattern)::Base = 200;
+    need(base == 200, "`Base`");
+    p: Percent = 90;
+    need((largest(p, 95) == 95) and (p.cmp(&91) == .less), "`Ord`");
+    need(([p, 1] == [p, 1]) and ([p, 1] < [p, 2]), "in an array");
+    shown(&p, "90");
+    kept := Key { id: 3, name: 'q' };
+    need((kept.id == 3) and (kept.name == 'q') and (KEPT[1] == 60), "in a struct and a static");
+}
+
+fn share(p: Percent): u32 {
+    match p {
+        0 => 0,
+        FOUR | 1..=3 => 1,
+        5..50 => 2,
+        50.. => 3,
+    }
+}
+fn none_of(i: Index(0)): u32 { match i {} }
+fn sign(x: &i32): i32 { match x { ..0 => -1, 0 => 0, 1.. => 1 } }
+fn part(c: char): u32 { match c { ..='@' => 0, 'A'..'[' => 1, '['.. => 2 } }
+fn slice(xs: &[i32]): i32 { match xs { [..=0, ..] => 1, [.., 9..] => 2, [.., 5] => 3, _ => 4 } }
+
+// rule: 5.10.14, 9.12.4
+fn matches() {
+    need((share(0) == 0) and (share(4) == 1) and (share(3) == 1) and (share(49) == 2) and (share(100) == 3), "covered");
+    need((sign(&-7) == -1) and (sign(&0) == 0) and (sign(&9) == 1), "open ranges");
+    need((part(' ') == 0) and (part('A') == 1) and (part('[') == 2) and (part('é') == 2), "of `char`");
+    need((slice(&[0, 3]) == 1) and (slice(&[3, 12]) == 2) and (slice(&[3, 5]) == 3) and (slice(&[]) == 4), "in a slice");
+    if ..=3 := share(100) { need(true, ""); } else { need(false, "in a condition"); }
+}
+
+struct Grid(W: usize, H: usize) { cells: [[u8; W]; H] }
+impl<W: usize, H: usize> Grid(W, H) {
+    fn at(g: &Self, x: Index(W), y: Index(H)): u8 { g.cells[y][x] }
+}
+fn cut<N: usize>(xs: &[u8; N], i: Index(N)): &[u8] { &xs[i..] }
+fn length<N: usize>(i: Index(N)): usize { N }
+fn joined<N: usize>(xs: &[u8; N], i: usize is 0..N | 2..4): usize { i + N }
+fn unreached(i: Index(0)): &[u8] { cut(&[], i) }
+fn doubled(comptime p: Low): u8 { p * 2 }
+fn below(n: usize): type { return Index(n); }
+
+// rule: 5.10.3, 5.10.4, 5.10.8
+fn generics() {
+    grid := Grid(3, 2) { cells: [[1, 2, 3], [4, 5, 6]] };
+    need((grid.at(2, 1) == 6) and (grid.at(0, 0) == 1), "indexes");
+    i: Index(3) = 1;
+    need((cut(&[7, 8, 9], i).len() == 2) and (length(i) == 3), "inferred");
+    j: usize is ..4 = 3;
+    need(joined(&[7, 8], j) == 5, "one range when `N` is known");
+    need((doubled(4) == 8) and (doubled(FOUR) == 8), "a compile-time parameter");
+    comptime need(below(6) == (usize is 0..6), "computed");
+}
+
+// rule: 7.8.1, 7.8.20, 12.3.1
+fn described() {
+    comptime {
+        info := match @typeinfo(Odd) { TypeInfo { pattern_type: info } => info, _ => @panic("a pattern type") };
+        need((info.base == i32) and (info.ranges.len() == 3), "its ranges");
+        need((info.ranges[0].first == -5) and (info.ranges[0].last == -3), "the first");
+        need((info.ranges[1].first == 7) and (info.ranges[1].last == 7), "one value");
+        need(typename(Odd) == "i32 is -5..-2 | 7 | 9..12", "its name");
+        need(typename(?Handle) == "?(u64 is 1..)", "in another");
+    }
+}
+
+pub fn main(): i32 {
+    sets();
+    layouts();
+    conversions();
+    operators();
+    methods();
+    traits();
+    matches();
+    generics();
+    described();
+    0
+}

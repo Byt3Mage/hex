@@ -149,34 +149,79 @@ impl Parser<'_> {
         })
     }
 
-    pub(super) fn comparison(&mut self, op: Comparison, lhs: ExprId, rhs: ExprId, start: u32) -> ExprId {
-        let kind = match op {
-            Comparison::Bin(op) => ExprKind::Binary { op, lhs, rhs },
-            Comparison::Is => ExprKind::Is { lhs, rhs },
-        };
-        self.new_expr(kind, self.span_from(start))
-    }
-
     /// ```text
-    /// cmp_expr = bitor_expr [ ( '==' | '!=' | '<' | '<=' | '>' | '>=' | 'is' ) bitor_expr ] .
+    /// cmp_expr = bitor_expr [ ( '==' | '!=' | '<' | '<=' | '>' | '>=' ) bitor_expr | 'is' set ] .
     /// ```
     pub(super) fn cmp_expr(&mut self, r: Restrictions) -> ExprId {
         let start = self.start();
-        let lhs = self.binary_expr(r, ops::LOOSEST);
-        let Some(op) = self.operator(&ops::COMPARISON, r) else {
-            return lhs;
-        };
-        self.advance();
-        let rhs = self.binary_expr(r, ops::LOOSEST);
-        let mut expr = self.comparison(op, lhs, rhs, start);
+        let mut expr = self.binary_expr(r, ops::LOOSEST);
+        let mut is_chained = false;
         while let Some(op) = self.operator(&ops::COMPARISON, r) {
-            let span = self.token().span;
-            self.error(ParseErrorKind::ChainedComparison, span);
-            self.advance();
-            let rhs = self.binary_expr(r, ops::LOOSEST);
-            expr = self.comparison(op, expr, rhs, start);
+            let span = self.advance().span;
+            if is_chained {
+                self.error(ParseErrorKind::ChainedComparison, span);
+            }
+            is_chained = true;
+            let kind = match op {
+                Comparison::Bin(op) => ExprKind::Binary {
+                    op,
+                    lhs: expr,
+                    rhs: self.binary_expr(r, ops::LOOSEST),
+                },
+                Comparison::Is => ExprKind::Is { lhs: expr, set: self.set(r) },
+            };
+            expr = self.new_expr(kind, self.span_from(start));
         }
         expr
+    }
+
+    /// ```text
+    /// set = set_part { '|' set_part } .
+    /// ```
+    fn set(&mut self, r: Restrictions) -> List<SetPart> {
+        let at = self.ast.begin::<SetPart>();
+        loop {
+            let part = self.set_part(r);
+            self.ast.push(part);
+            if !self.advance_if(tt![|]) {
+                return self.ast.finish(at);
+            }
+        }
+    }
+
+    /// ```text
+    /// set_part = ( '..' | '..=' ) bitxor_expr | bitxor_expr [ '..' [ bitxor_expr ] | '..=' bitxor_expr ] .
+    /// ```
+    /// A `|` is always between two parts, so one that computes a bound is in parentheses.
+    fn set_part(&mut self, r: Restrictions) -> SetPart {
+        let bound = ops::LOOSEST + 1;
+        let start = match self.peek() {
+            tt![..] | tt![..=] => None,
+            _ => Some(self.binary_expr(r, bound)),
+        };
+        let op = self.token();
+        let inclusive = match (op.kind, start) {
+            (tt![..], _) => false,
+            (tt![..=], _) => true,
+            (_, Some(one)) => return SetPart::One(one),
+            (_, None) => unreachable!("a part with no start is a range"),
+        };
+        self.advance();
+        // A `|` starts the next part, and no closure.
+        let has_end = self.can_start_expr(r) && !self.at(tt![|]);
+        let end = has_end.then(|| self.binary_expr(r, bound));
+        self.check_range(start.is_some(), end.is_some(), inclusive, op.span);
+        SetPart::Range { start, end, inclusive }
+    }
+
+    /// Reports a range of a set or of a pattern without the end that its operator, at `op`,
+    /// needs.
+    pub(super) fn check_range(&mut self, has_start: bool, has_end: bool, inclusive: bool, op: Span) {
+        match (has_start, has_end) {
+            (_, false) if inclusive => self.error(ParseErrorKind::InclusiveRangeWithoutEnd, op),
+            (false, false) => self.error(ParseErrorKind::RangeWithoutBounds, op),
+            _ => {}
+        }
     }
 
     /// ```text

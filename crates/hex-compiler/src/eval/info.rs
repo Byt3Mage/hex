@@ -169,6 +169,7 @@ fn form(db: &mut Db, ty: TyId) -> Run<Form> {
             let len = db.types.value(len).as_constant().unwrap_or(0);
             Form::Vector { lane: info(db, lane)?, len: len as u64 }
         }
+        TyKind::Pattern { base, .. } => form(db, base)?,
         TyKind::Slice(elem) => Form::Slice(info(db, elem)?),
         TyKind::Str => Form::Str,
         TyKind::Any { .. } => Form::Any,

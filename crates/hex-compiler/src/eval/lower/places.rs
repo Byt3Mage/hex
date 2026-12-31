@@ -17,6 +17,7 @@ use crate::{
         ConstKind, ConstSlot, LocalId, Operand, PlaceId, Step,
         instance::{self, Code, Glue, Target},
     },
+    types::ty::TyKind,
 };
 
 impl Lower<'_> {
@@ -299,7 +300,12 @@ impl Lower<'_> {
         Ok(match Class::of(info) {
             Class::Number(kind) => {
                 let to = self.load_number(spot, kind);
-                if kind.is_any() { to } else { self.check(to, kind, info) }
+                let to = if kind.is_any() { to } else { self.check(to, kind, info) };
+                // What a pointer is to may have been written as another type.
+                if let (TyKind::Pattern { .. }, Loc::Behind { .. }) = (self.db.types.kind(info.ty), spot.loc) {
+                    self.emit_typed(Op::CheckIn { value: to }, info.ty);
+                }
+                to
             }
             class @ (Class::Pair | Class::Triple) => {
                 let to = self.temp(class.words());

@@ -18,6 +18,7 @@ use hex_syntax::{fx::HashMap, list::List, stack, symbol::Symbol};
 
 use super::{
     intern::{Interner, Lists},
+    sets,
     value::{Atom, Call, Place, Value},
 };
 use crate::{diagnostics::Reported, resolve::DefId};
@@ -211,6 +212,12 @@ pub enum TyKind {
     Array(TyId, ValueId),
     Slice(TyId),
     Simd(TyId, ValueId),
+    /// `base is set`, the values of `base`, an integer type or `char`, that are in `set`.
+    /// `Types::pattern` makes one.
+    Pattern {
+        base: TyId,
+        set: List<sets::Range>,
+    },
     Fn {
         marks: FnMarks,
         params: List<TyId>,
@@ -326,6 +333,7 @@ listed! {
     TyId => tys,
     Arg => args,
     (Field, TyId) => fields,
+    sets::Range => ranges,
     (Symbol, i128) => variants,
     TraitRefId => trait_refs,
     (DefId, Arg) => fixed,
@@ -785,6 +793,13 @@ impl Types {
                 f(Arg::Ty(elem));
                 f(Arg::Value(len));
             }
+            TyKind::Pattern { base, set } => {
+                f(Arg::Ty(base));
+                for &(start, end) in self.list(set) {
+                    f(Arg::Value(start));
+                    f(Arg::Value(end));
+                }
+            }
             TyKind::Fn { marks: _, params, ret } => {
                 self.list(params).iter().for_each(|&ty| f(Arg::Ty(ty)));
                 f(Arg::Ty(ret));
@@ -960,6 +975,13 @@ pub fn fold_kind(fold: &mut impl Fold, kind: TyKind) -> TyKind {
         TyKind::Slice(of) => TyKind::Slice(fold.fold_ty(of)),
         TyKind::Array(elem, len) => TyKind::Array(fold.fold_ty(elem), fold.fold_value(len)),
         TyKind::Simd(elem, len) => TyKind::Simd(fold.fold_ty(elem), fold.fold_value(len)),
+        TyKind::Pattern { base, set } => {
+            let set = fold_list(fold, set, |fold, (start, end)| {
+                (fold.fold_value(start), fold.fold_value(end))
+            });
+            let ranges = fold.types().list(set).to_vec();
+            fold.types().pattern(base, &ranges)
+        }
         TyKind::Fn { marks, params, ret } => {
             fold.enter(1);
             let params = fold_list(fold, params, |fold, ty| fold.fold_ty(ty));

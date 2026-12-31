@@ -470,6 +470,21 @@ pub enum BodyErrorKind {
     ConstantPattern { name: String },
     #[error("the range is empty")]
     EmptyRange,
+
+    // Pattern types.
+    #[error("`{op}` gives a `{base}`, which is no `{ty}` by itself; assign what `num::narrow` gives")]
+    PatternCompound { op: &'static str, ty: String, base: String },
+    #[error("`as` does not look at the value, so it makes no `{ty}`; `num::narrow` gives a `?({ty})`")]
+    PatternCast { ty: String },
+    #[error("`{value}` is not known to be one of `{ty}`, which depends on a parameter")]
+    LiteralUnknown { value: String, ty: String },
+    #[error("`{name}` changes a `{base}` behind a `&mut`, and this is a `{ty}`, which not every `{base}` is")]
+    PatternMethod { name: String, ty: String, base: String },
+    #[error(
+        "a local of code that runs is not known where a set is written; a constant with a parameter takes it, as in \
+         `Below(n)` for `const Below(N: usize): type = usize is 0..N;`"
+    )]
+    PatternLocal,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]

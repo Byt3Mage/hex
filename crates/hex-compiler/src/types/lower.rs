@@ -21,6 +21,7 @@ use super::{
     Site, TypeErrorKind,
     items::{self, ConstKind, Fact, Generics, Notes, ParamKind, Repr, Written},
     kinds,
+    sets::{self, Known},
     subst::Subst,
     traits::{self, Env, Lookup, Wanted},
     ty::{Arg, Bounds, Field, FnMarks, GenericId, Origin, OriginPart, TraitRef, TraitRefId, TyId, TyKind, ValueId},
@@ -790,6 +791,7 @@ impl<'a> Lower<'a> {
                     Err(reported) => return self.db.types.error(reported),
                 }
             }
+            ExprKind::Is { lhs, set } if self.is_pattern(expr) => return self.pattern_ty(expr, lhs, ast.list(set)),
             // The parser takes a `mut fn` or `move fn` only as a bound.
             ExprKind::FnType { call: CallBy::Shared, quals, params, ret } => {
                 let (params, ret) = self.fn_type(expr, params, ret);
@@ -832,6 +834,98 @@ impl<'a> Lower<'a> {
             _ => return self.not_a_type(expr),
         };
         self.intern(kind)
+    }
+
+    /// Whether the `is` at `expr` gives a pattern type. It asks whether a type meets a
+    /// constraint when a type is all that comes after it.
+    pub fn is_pattern(&mut self, expr: ExprId) -> bool {
+        let parsed = self.parsed.clone();
+        let ExprKind::Is { set, .. } = parsed.ast[expr].kind else { return false };
+        match *parsed.ast.list(set) {
+            [SetPart::One(part)] => self.is_written_value(part),
+            _ => true,
+        }
+    }
+
+    /// Whether `expr` can only be a value of an integer type or a `char`.
+    fn is_written_value(&mut self, expr: ExprId) -> bool {
+        let parsed = self.parsed.clone();
+        match parsed.ast[expr].kind {
+            ExprKind::Paren(inner) => self.is_written_value(inner),
+            ExprKind::Lit(_) | ExprKind::Suffixed { .. } | ExprKind::Binary { .. } => true,
+            ExprKind::Unary { op: UnOp::Neg | UnOp::BitNot, .. } => true,
+            ExprKind::Name(_) | ExprKind::Path { .. } => match self.res.names.get(&expr) {
+                Some(&Res::Def(def)) => (self.db.def(def).kind == DefKind::Const) && !self.names_type(expr),
+                Some(Res::Generic { .. } | Res::Local(_)) => !self.names_type(expr),
+                Some(_) => false,
+                None => matches!(parsed.ast[expr].kind, ExprKind::Path { .. }) && !self.names_type(expr),
+            },
+            _ => false,
+        }
+    }
+
+    /// `base is set` (spec 5.10).
+    fn pattern_ty(&mut self, expr: ExprId, base: ExprId, set: &[SetPart]) -> TyId {
+        let base_ty = self.ty(base);
+        if let TyKind::Error(_) = self.db.types.kind(base_ty) {
+            return base_ty;
+        }
+        let Some((least, past)) = sets::limits(self.db, base_ty) else {
+            let ty = self.db.show(base_ty);
+            return self.fail(base, TypeErrorKind::PatternBase { ty });
+        };
+        let mut ranges = Vec::with_capacity(set.len());
+        for &part in set {
+            match self.set_range(part, base_ty, (least, past)) {
+                Ok(range) => ranges.push(range),
+                Err(reported) => return self.db.types.error(reported),
+            }
+        }
+        let kind = self.db.types.pattern(base_ty, &ranges);
+        let ty = self.intern(kind);
+        match values::misplaced(self.db, ty) {
+            Some(kind) => self.fail(expr, kind),
+            None => ty,
+        }
+    }
+
+    /// The range that `part` stands for, among the values of `base`: from the first of
+    /// `limits` up to the second.
+    fn set_range(&mut self, part: SetPart, base: TyId, limits: Known) -> Result<sets::Range, Reported> {
+        let (start, end, inclusive) = match part {
+            SetPart::One(value) => (Some(value), Some(value), true),
+            SetPart::Range { start, end, inclusive } => (start, end, inclusive),
+        };
+        let mut limit = |value: i128| self.db.types.intern_value(Value::constant(value));
+        let (least, past) = (limit(limits.0), limit(limits.1));
+        let from = match start {
+            Some(start) => self.value_of(start, base)?,
+            None => least,
+        };
+        let to = match end {
+            Some(end) => {
+                let last = self.value_of(end, base)?;
+                match inclusive {
+                    true => {
+                        let last = self.db.types.value(last).clone();
+                        let at = Place(self.file, self.span(end));
+                        let past = self.op(Op::Add, &last, &Value::constant(1), at)?;
+                        self.db.types.intern_value(past)
+                    }
+                    false => last,
+                }
+            }
+            None => past,
+        };
+        let known = |id| self.db.types.value(id).as_constant();
+        if let (Some(from), Some(to)) = (known(from), known(to))
+            && (from >= to)
+        {
+            let spans = part.exprs().map(|expr| self.span(expr));
+            let span = spans.reduce(|a, b| a.to(b)).unwrap_or_default();
+            return Err(self.error(span, TypeErrorKind::EmptySet));
+        }
+        Ok((from, to))
     }
 
     /// The type in the branch that is taken of `operand`, after the `comptime` of
@@ -904,6 +998,7 @@ impl<'a> Lower<'a> {
         let ty = self.ty(expr);
         let kind = match (self.db.types.kind(ty), values::kind_of(self.db, ty)) {
             (TyKind::Error(_), _) => return None,
+            (TyKind::Pattern { .. }, _) => TypeErrorKind::PatternBacking { ty: self.db.show(ty) },
             (TyKind::Int { signed: false, .. } | TyKind::Size { signed: false }, _) => return Some(ty),
             (_, Some(Kind::Int { .. })) if !is_struct => return Some(ty),
             _ if is_struct => TypeErrorKind::BackingNotUnsigned { ty: self.db.show(ty) },
@@ -1402,6 +1497,7 @@ impl<'a> Lower<'a> {
             | ExprKind::Ref { operand, .. } => self.is_type_expr(operand),
             ExprKind::Array(elems) => (elems.len() == 1) && self.is_type_expr(parsed.ast.list(elems)[0]),
             ExprKind::ArrayType { .. } => true,
+            ExprKind::Is { .. } => self.is_pattern(expr),
             ExprKind::Unary { op: UnOp::Comptime, operand } => {
                 bodies::branch_of(&parsed.ast, operand).is_some_and(|branch| self.is_type_expr(branch))
             }
@@ -1706,7 +1802,7 @@ impl<'a> Lower<'a> {
             return Err(reported);
         }
         let same = match (values::kind_of(self.db, ty), values::kind_of(self.db, found)) {
-            (Some(Kind::Int { .. }), Some(Kind::Int { .. })) => true,
+            (Some(Kind::Int { .. }), Some(Kind::Int { .. })) | (Some(Kind::Char), Some(Kind::Char)) => true,
             (Some(_), Some(_)) => self.db.types.erase(ty) == self.db.types.erase(found),
             _ => false,
         };

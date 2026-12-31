@@ -365,6 +365,10 @@ fn describe<T: type(Reflect)>(t: &mut Text) {
         TypeInfo { some_type: c } => t.add("some"),
         TypeInfo { type_type: c } => t.add("type"),
         TypeInfo { simd_type: s } => { describe<s.elem>(t); t.add(@fmt("x{s.lanes}")); }
+        TypeInfo { pattern_type: p } => {
+            describe<p.base>(t);
+            comptime for r in p.ranges { t.add(@fmt(" {r.first}-{r.last}")); }
+        }
         TypeInfo { foreign_type: name } => t.add(name),
         .str_type => t.add("str"),
         .module_type => t.add("module"),

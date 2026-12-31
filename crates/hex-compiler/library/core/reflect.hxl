@@ -24,6 +24,7 @@ pub union TypeInfo {
     any_type: ConstraintInfo,
     some_type: ConstraintInfo,
     simd_type: SimdInfo,
+    pattern_type: PatternInfo,
     str_type,
     /// With its name
     foreign_type: &'static str,
@@ -115,6 +116,12 @@ pub struct ArrayInfo { pub elem: type, pub len: usize }
 pub struct RefInfo { pub to: type, pub mutable: bool }
 
 pub struct SimdInfo { pub elem: type, pub lanes: usize }
+
+/// The values of `base` that are in one of `ranges`, which are in order and apart
+pub struct PatternInfo { pub base: type, pub ranges: &'static [PatternRange] }
+
+/// The bits of the first and the last value, so `range.first as u8` is that of a `u8`
+pub struct PatternRange { pub first: i64, pub last: i64 }
 
 pub struct FnInfo {
     pub params: &'static [type],
@@ -236,6 +243,8 @@ impl Copy for Field {}
 impl Copy for ArrayInfo {}
 impl Copy for RefInfo {}
 impl Copy for SimdInfo {}
+impl Copy for PatternInfo {}
+impl Copy for PatternRange {}
 impl Copy for FnInfo {}
 impl Copy for ConstraintInfo {}
 impl Copy for TraitInfo {}
@@ -261,6 +270,8 @@ impl Clone for Field { fn clone(x: &Self): Self { *x } }
 impl Clone for ArrayInfo { fn clone(x: &Self): Self { *x } }
 impl Clone for RefInfo { fn clone(x: &Self): Self { *x } }
 impl Clone for SimdInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for PatternInfo { fn clone(x: &Self): Self { *x } }
+impl Clone for PatternRange { fn clone(x: &Self): Self { *x } }
 impl Clone for FnInfo { fn clone(x: &Self): Self { *x } }
 impl Clone for ConstraintInfo { fn clone(x: &Self): Self { *x } }
 impl Clone for TraitInfo { fn clone(x: &Self): Self { *x } }

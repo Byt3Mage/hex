@@ -5,7 +5,7 @@
 use hex_syntax::{list::List, span::Span};
 
 use super::{
-    BodyErrorKind, Checker, Want,
+    BodyErrorKind, Checker, Number, Want,
     outcomes::Outcome,
     places::DEREFS,
     tree::{Coercion, Kind, Node},
@@ -152,6 +152,7 @@ impl Checker<'_> {
 
     /// `node` as a value of the type `to`, when it can be one.
     fn convert(&mut self, node: Node, to: TyId, span: Span) -> Result<Node, Refused> {
+        self.type_in_pattern(node, to);
         let from = self.body[node].ty;
         let (source, target) = (self.kind(from), self.kind(to));
         if (source == TyKind::Never) && (target != TyKind::Never) {
@@ -164,6 +165,9 @@ impl Checker<'_> {
             && self.unify(from, outcome.value)
         {
             return Ok(self.coerced(Coercion::Success, node, to));
+        }
+        if let Some(node) = self.out_of_pattern(node, to) {
+            return Ok(node);
         }
         // A function goes on to the success value (spec 9.6.3).
         if let Some(outcome) = self.outcome(to)
@@ -225,6 +229,69 @@ impl Checker<'_> {
             }
             _ => Err(Refused::Silent),
         }
+    }
+
+    /// `node` as a value of the type that its own is on, when that is a pattern type: what
+    /// the operators take (spec 5.10.9).
+    pub fn plain(&mut self, node: Node) -> Node {
+        match self.kind_of(node) {
+            TyKind::Pattern { base, .. } => self.coerced(Coercion::Pattern, node, base),
+            _ => node,
+        }
+    }
+
+    /// What is expected of an operand where `want` is of what the operator gives: a value of the
+    /// type that a pattern type is on.
+    pub fn plain_hint(&mut self, want: Want) -> Want {
+        let Some(ty) = want.ty() else { return Want::Nothing };
+        let wanted = self.success_of(ty);
+        match self.kind(wanted) {
+            TyKind::Pattern { base, .. } => Want::Hint(base),
+            _ => Want::Hint(ty),
+        }
+    }
+
+    /// Gives `node` the pattern type that is wanted, when it is a literal of the type that
+    /// one is on. Whether it is one of its values is checked with the other numbers.
+    pub fn type_in_pattern(&mut self, node: Node, to: TyId) {
+        let wanted = self.success_of(to);
+        let TyKind::Pattern { base, .. } = self.kind(wanted) else { return };
+        let own = self.body[node].ty;
+        let value = match self.body[node].kind {
+            Kind::Int(value) => value,
+            Kind::Char(value) => u32::from(value).into(),
+            _ => return,
+        };
+        if self.unify(own, base) {
+            self.body[node].ty = wanted;
+            self.after.numbers.push((node, Number::Int(value)));
+        }
+    }
+
+    /// `node`, of a pattern type or a pointer to one, as a `to`, when it is one by itself
+    /// (spec 5.10.7).
+    fn out_of_pattern(&mut self, node: Node, to: TyId) -> Option<Node> {
+        let from = self.body[node].ty;
+        let is_base = |this: &mut Self, from: TyId, to: TyId| match this.kind(from) {
+            TyKind::Pattern { base, .. } => this.unify(base, to),
+            _ => false,
+        };
+        let node = match (self.kind(from), self.kind(to)) {
+            (TyKind::Pattern { .. }, _) => {
+                let (own, wanted) = (self.resolve(from), self.resolve(to));
+                (is_base(self, from, to) || self.db.types.is_within(own, wanted)).then_some(node)?
+            }
+            (TyKind::Ref { to: from, .. }, TyKind::Ref { mutable: false, to: into, .. }) => {
+                is_base(self, from, into).then_some(())?;
+                let place = self.deref_of(node);
+                self.borrow(false, place)
+            }
+            (TyKind::Raw { to: from, .. }, TyKind::Raw { mutable: false, to: into }) => {
+                is_base(self, from, into).then_some(node)?
+            }
+            _ => return None,
+        };
+        Some(self.coerced(Coercion::Pattern, node, to))
     }
 
     pub fn coerced(&mut self, how: Coercion, value: Node, to: TyId) -> Node {

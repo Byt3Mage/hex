@@ -360,6 +360,7 @@ impl Asked {
             TyKind::Int { bits, .. } => (mark != Mark::Bits) || matches!(bits, 8 | 16 | 32 | 64),
             TyKind::Size { .. } | TyKind::Float { .. } => true,
             TyKind::Bool | TyKind::Char | TyKind::Void | TyKind::Never => mark != Mark::Bits,
+            TyKind::Pattern { .. } => mark != Mark::Bits,
             TyKind::Str => is_shared,
             TyKind::Fn { .. } | TyKind::FnDef { .. } | TyKind::Type(_) | TyKind::Module => mark != Mark::Bits,
             TyKind::Raw { .. } => mark == Mark::Copy,

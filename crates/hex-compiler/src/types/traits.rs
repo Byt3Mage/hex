@@ -282,6 +282,13 @@ fn solve_itself(db: &mut Db, env: Env, def: DefId, args: List<Arg>, ty: TyId) ->
             }
         }
     }
+    if let TyKind::Pattern { base, .. } = db.types.kind(ty) {
+        return match db.core_name(def) {
+            Some("Pattern") => Answer::builtin(List::EMPTY),
+            Some(name) if kinds::is_kept_by_patterns(name) => solve(db, env, def, args, base),
+            _ => Answer::No,
+        };
+    }
     if let Some(answer) = kinds::solve_by_rule(db, env, def, args, ty) {
         return answer;
     }
@@ -1078,6 +1085,8 @@ fn project_found(db: &mut Db, env: Env, of: TyId, trait_args: List<Arg>, item: D
                         false => ret,
                     })
                 }
+                // `Pattern` has one constant, the type that it is on.
+                TyKind::Pattern { base, .. } => Some(base),
                 _ => Some(of),
             },
             Source::Impl { def, args: impl_args } => {

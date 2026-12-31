@@ -29,7 +29,16 @@ pub fn is_marker(db: &Db, def: DefId) -> bool {
 
 /// The traits no impl can give (spec 5.2.16, 5.9.1, 7.2.7, 11.3.16).
 pub fn is_compiler_only(name: &str) -> bool {
-    matches!(name, "Reflect" | "Sized" | "Lane" | "Int" | "Float")
+    matches!(name, "Reflect" | "Sized" | "Lane" | "Int" | "Float" | "Pattern")
+}
+
+/// The traits that a pattern type implements, each as the type that it is on does (spec
+/// 5.10.13).
+pub fn is_kept_by_patterns(name: &str) -> bool {
+    matches!(
+        name,
+        "Copy" | "Clone" | "Eq" | "Ord" | "Hash" | "Debug" | "Format" | "Send" | "Sync" | "Reflect"
+    )
 }
 
 /// The traits that only the package of a type implements for it (spec 6.2.5).

@@ -169,6 +169,7 @@ impl Verifier<'_> {
             self.at = At::Exit(id.index());
             if let Exit::Switch { on, cases, .. } = block.exit {
                 let ty = self.operand(on);
+                let ty = self.db.types.base(ty);
                 let is_number = self.is_int(ty) || matches!(self.kind(ty), TyKind::Bool | TyKind::Char);
                 self.need(is_number, "a switch is on a number");
                 let cases = &self.body[cases];
@@ -433,7 +434,9 @@ impl Verifier<'_> {
                     (TyKind::Simd(..), _) => self.say("a comparison of vectors gives a `Mask`".to_string()),
                     (_, own) => self.need(own == TyKind::Bool, "a comparison gives a `bool`"),
                 }
+                let is_pattern = matches!(self.kind(lane), TyKind::Pattern { .. });
                 let is_one = is_number
+                    || is_pattern
                     || matches!(
                         self.kind(lane),
                         TyKind::Bool | TyKind::Char | TyKind::Raw { .. } | TyKind::Type(_) | TyKind::Module
@@ -512,6 +515,9 @@ impl Verifier<'_> {
                 let is_bytes = (self.kind(own.to) == TyKind::Str)
                     && matches!(self.kind(into.to), TyKind::Slice(elem) if self.is_byte(elem));
                 let is_object = matches!(self.kind(own.to), TyKind::Any { .. });
+                if !to && self.is_same(self.db.types.base(own.to), into.to) {
+                    return true;
+                }
                 (from == to) && (is_bytes || is_object || self.is_same(own.to, into.to))
             }
             _ => false,

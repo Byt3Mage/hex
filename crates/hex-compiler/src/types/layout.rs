@@ -12,6 +12,7 @@ use hex_syntax::{list::List, stack};
 use super::{
     closures,
     items::Repr,
+    sets,
     subst::Subst,
     traits::{self, Env},
     ty::{Arg, TyId, TyKind, ValueId},
@@ -266,6 +267,14 @@ fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
             }
         }
         TyKind::Size { .. } => Layout::scalar(db.target().word_bytes()),
+        TyKind::Pattern { base, set } => {
+            let ranges = db.types.known_set(set).ok_or(NoLayout::Open(ty))?;
+            let bytes = layout(db, base)?.size;
+            Layout {
+                unused: sets::unused(&ranges, bytes),
+                ..Layout::scalar(bytes)
+            }
+        }
         // No function is at address 0.
         TyKind::Fn { .. } => Layout::with_unused(db.target().word_bytes(), 0, 1),
         TyKind::Float { bits } => Layout::scalar(u64::from(bits) / 8),

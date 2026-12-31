@@ -433,6 +433,7 @@ pub fn same_constructor(types: &Types, a: TyKind, b: TyKind) -> bool {
         | (TyKind::Array(..), TyKind::Array(..))
         | (TyKind::Slice(_), TyKind::Slice(_))
         | (TyKind::Simd(..), TyKind::Simd(..)) => true,
+        (TyKind::Pattern { base: x, set: a }, TyKind::Pattern { base: y, set: b }) => (x == y) && (a.len() == b.len()),
         (TyKind::Fn { marks: m, params: x, .. }, TyKind::Fn { marks: n, params: y, .. }) => {
             (m == n) && (x.len() == y.len())
         }

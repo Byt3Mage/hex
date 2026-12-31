@@ -66,7 +66,6 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         | ExprKind::ArrayType { elem: lhs, len: rhs }
         | ExprKind::ArrayRepeat { elem: lhs, len: rhs }
         | ExprKind::Binary { lhs, rhs, .. }
-        | ExprKind::Is { lhs, rhs, .. }
         | ExprKind::Result { ok: lhs, error: rhs }
         | ExprKind::Cast { expr: lhs, ty: rhs }
         | ExprKind::Catch { lhs, handler: rhs, .. }
@@ -74,6 +73,12 @@ pub fn for_each_child<'a>(ast: &'a Ast, expr: ExprId, mut f: impl FnMut(Child<'a
         | ExprKind::CompoundAssign { lhs, rhs, .. } => {
             f(Child::Expr(*lhs));
             f(Child::Expr(*rhs));
+        }
+        ExprKind::Is { lhs, set } => {
+            f(Child::Expr(*lhs));
+            for part in ast.list(*set) {
+                part.exprs().for_each(|expr| f(Child::Expr(expr)));
+            }
         }
         ExprKind::StructLit { ty, fields } => {
             opt(&mut f, *ty);

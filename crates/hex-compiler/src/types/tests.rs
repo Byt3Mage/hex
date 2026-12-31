@@ -1998,7 +1998,60 @@ fn open_unions() {
             ("Open", "1/1 [1] tag 1: [0]"),
             ("?Open", "2/1 [1, 1] tag 1: [0, 1] free 0+1: 2 x254"),
             ("Few", "1/1 [1] tag 1: [0] free 0+1: 8 x248"),
+            ("u8 is 1..", "1/1 free 0+1: 0 x1"),
+            ("?(u8 is 1..)", "1/1 [0, 0] none 0+1: 0"),
+            ("u8 is ..10 | 20..", "1/1 free 0+1: 10 x10"),
+            ("i8 is -3..5", "1/1 free 0+1: 5 x248"),
+            ("i8 is -3..0", "1/1 free 0+1: 0 x253"),
+            ("u64 is ..5", "8/8 free 0+8: 5 x18446744073709551611"),
+            ("char is 'b'..", "4/4 free 0+4: 0 x98"),
             ("?Few", "1/1 [0, 0] none 0+1: 8 free 0+1: 9 x247"),
+        ],
+    );
+}
+
+// rule: 5.10.1, 5.10.2, 5.10.3, 5.10.13, 5.10.15
+#[test]
+fn pattern_types() {
+    each(
+        "const Low: type = u8 is ..10;\nconst Below(N: usize): type = u8 is ..N;\ntrait T {}\nconst TEN: u8 = 10;",
+        &[
+            (
+                "fn f(x: u8 is 1 | TEN.. | 2 + 1..=5, y: char is 'a'.., z: isize is ..0) {}",
+                "",
+            ),
+            ("fn f<N: usize>(x: usize is ..N, y: usize is 2..N * 2 + 1) {}", ""),
+            ("fn f(x: u8 is 5..5) {}", "no value is in this range (5..5)"),
+            ("fn f(x: u8 is 1 | 9..=3) {}", "no value is in this range (9..=3)"),
+            ("fn f(x: u8 is 5..300) {}", "`300` is not a value of `u8` (300)"),
+            ("fn f(x: char is 1..2) {}", "`1` is not a value of `char` (1)"),
+            ("fn f(x: Below(256)) {}", ""),
+            ("fn f(x: Below(257)) {}", "`256` is not a value of `u8` (f)"),
+            (
+                "fn f(x: f32 is 1..2) {}",
+                "`is` with values after it makes a type of an integer type or `char`, and `f32` is neither (f32)",
+            ),
+            (
+                "fn f(x: Low is 1..2) {}",
+                "`is` with values after it makes a type of an integer type or `char`, and `u8 is 0..10` is neither (Low)",
+            ),
+            (
+                "impl T for Low {}",
+                "an impl is for a type constructor applied to different parameters of the impl, and `u8 is 0..10` is not that (Low)",
+            ),
+            (
+                "union(Low) U { a }",
+                "the tag of a union, and a packed struct, is of a plain integer type, and not of `u8 is 0..10` (Low)",
+            ),
+            (
+                "struct(u8) S { a: u7 is 1.., b: bool }",
+                "a field of a packed struct is an integer, a `bool`, a declared all-void union, or a packed struct, and `u7 is 1..` is none (a)",
+            ),
+            (
+                "fn f(x: simd(Low, 4)) {}",
+                "`u8 is 0..10` cannot be the lane of a vector (Low)",
+            ),
+            ("extern \"C\" { fn f(x: Low, y: char is 'a'..); }", ""),
         ],
     );
 }

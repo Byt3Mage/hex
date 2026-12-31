@@ -67,6 +67,14 @@ pub enum TypeErrorKind {
     )]
     NotAFact { what: String },
 
+    // Pattern types.
+    #[error("`is` with values after it makes a type of an integer type or `char`, and `{ty}` is neither")]
+    PatternBase { ty: String },
+    #[error("no value is in this range")]
+    EmptySet,
+    #[error("the tag of a union, and a packed struct, is of a plain integer type, and not of `{ty}`")]
+    PatternBacking { ty: String },
+
     // Values in types.
     #[error("`{value}` is not a value of `{ty}`")]
     NotAValueOf { value: String, ty: String },

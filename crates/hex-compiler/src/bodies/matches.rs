@@ -14,8 +14,8 @@ use crate::{
     diagnostics::{Diagnostic, Reported},
     made::Made,
     types::{
+        sets,
         ty::{Arg, Field, TyId, TyKind},
-        values,
     },
 };
 
@@ -279,7 +279,12 @@ impl Checker<'_> {
             ty = to;
         }
         let all_any = flat.iter().all(|row| matches!(row[0], Cell::Any));
-        if all_any && (self.db.types.kind(ty) != TyKind::Never) {
+        let is_empty = match self.db.types.kind(ty) {
+            TyKind::Never => true,
+            TyKind::Pattern { set, .. } => set.is_empty(),
+            _ => false,
+        };
+        if all_any && !is_empty {
             let rows = flat.into_iter().map(|row| row[1..].to_vec()).collect();
             let mut found = self.uncovered(rows, rest, steps)?;
             found.insert(0, "_".to_string());
@@ -370,13 +375,13 @@ impl Checker<'_> {
             }
             _ => {}
         }
-        let whole = match values::kind_of(self.db, ty) {
-            Some(values::Kind::Int { least, most }) => vec![(least, most)],
-            Some(values::Kind::Bool) => vec![(0, 0), (1, 1)],
-            Some(values::Kind::Char) => vec![(0, 0xD7FF), (0xE000, 0x10FFFF)],
-            _ => Vec::new(),
-        };
-        if !whole.is_empty() {
+        if self.db.types.kind(ty) == TyKind::Bool {
+            return Some(self.split(vec![(0, 0), (1, 1)], rows));
+        }
+        // A set that names a parameter may have any value of its base.
+        let base = self.db.types.base(ty);
+        if let Some(ranges) = sets::ranges(self.db, ty).or_else(|| sets::ranges(self.db, base)) {
+            let whole = ranges.into_iter().map(|(start, end)| (start, end - 1)).collect();
             return Some(self.split(whole, rows));
         }
         let parts = self.parts(ty)?;
@@ -413,7 +418,7 @@ impl Checker<'_> {
             let Cell::Pat(pat) = row[0] else { continue };
             match self.body[pat].kind {
                 PatKind::Value(value) => starts.extend([value, value + 1]),
-                PatKind::Range(low, high) => starts.extend([low, high + 1]),
+                PatKind::Range(low, high) => starts.extend([low, high.saturating_add(1)]),
                 _ => {}
             }
         }
@@ -530,7 +535,7 @@ impl Checker<'_> {
                 format!(".{{ {} }}", fields.join(", "))
             }
             Ctor::Values(low, high) => {
-                let one = |value: i128| match self.db.types.kind(ty) {
+                let one = |value: i128| match self.db.types.kind(self.db.types.base(ty)) {
                     TyKind::Bool => (value != 0).to_string(),
                     TyKind::Char => match u32::try_from(value).ok().and_then(char::from_u32) {
                         Some(value) => format!("{value:?}"),

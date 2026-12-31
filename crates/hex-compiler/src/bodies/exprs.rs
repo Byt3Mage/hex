@@ -72,11 +72,11 @@ impl Checker<'_> {
         let span = ast[expr].span;
         match ast[expr].kind {
             ExprKind::Paren(inner) => self.expr(inner, want),
-            ExprKind::Lit(lit) => self.literal(lit, None, false, span),
-            ExprKind::Suffixed { lit, ty } => self.literal(lit, Some(ty), false, span),
+            ExprKind::Lit(lit) => self.literal(lit, None, false, want, span),
+            ExprKind::Suffixed { lit, ty } => self.literal(lit, Some(ty), false, want, span),
             ExprKind::Unary { op: UnOp::Neg, operand } if self.written_number(expr) => match ast[operand].kind {
-                ExprKind::Lit(lit) => self.literal(lit, None, true, span),
-                ExprKind::Suffixed { lit, ty } => self.literal(lit, Some(ty), true, span),
+                ExprKind::Lit(lit) => self.literal(lit, None, true, want, span),
+                ExprKind::Suffixed { lit, ty } => self.literal(lit, Some(ty), true, want, span),
                 _ => self.failed_earlier(expr),
             },
             ExprKind::Name(_) | ExprKind::Path { .. } | ExprKind::SelfType => {
@@ -154,7 +154,8 @@ impl Checker<'_> {
                 self.borrow_written(place, mutable, span)
             }
             ExprKind::Binary { op, lhs, rhs } => self.binary(op, lhs, rhs, want, span),
-            ExprKind::Is { lhs, rhs } if self.in_comptime => self.satisfies(lhs, rhs, span),
+            ExprKind::Is { .. } if self.lower(|lower| lower.is_pattern(expr)) => self.pattern_type(expr),
+            ExprKind::Is { lhs, set } if self.in_comptime => self.satisfies(lhs, set, span),
             ExprKind::Is { .. } => self.fail(span, BodyErrorKind::TypeAtRunTime),
             ExprKind::Cast { expr: value, ty } => {
                 let (ty, written) = self.written_ty(ty);
@@ -288,7 +289,16 @@ impl Checker<'_> {
 
     /// `lit`, of the type `suffix` when it is written with one, or `-lit` when
     /// it is a `negative` number.
-    fn literal(&mut self, lit: Lit, suffix: Option<NumberType>, negative: bool, span: Span) -> Node {
+    fn literal(&mut self, lit: Lit, suffix: Option<NumberType>, negative: bool, want: Want, span: Span) -> Node {
+        let node = self.plain_literal(lit, suffix, negative, span);
+        if let Some(wanted) = want.ty() {
+            self.type_in_pattern(node, wanted);
+        }
+        node
+    }
+
+    /// The same, of an integer type or `char` where a pattern type is wanted.
+    fn plain_literal(&mut self, lit: Lit, suffix: Option<NumberType>, negative: bool, span: Span) -> Node {
         let suffix = suffix.map(|suffix| self.lower(|lower| lower.number_ty(suffix)));
         let (kind, ty) = match lit {
             Lit::Int(value) => {
@@ -924,9 +934,9 @@ impl Checker<'_> {
             }
             _ => Want::Nothing,
         };
-        let start = start.map(|start| self.expr(start, hint));
+        let start = start.map(|start| self.expr(start, hint)).map(|start| self.plain(start));
         let next = start.map_or(hint, |start| Want::Hint(self.body[start].ty));
-        let end = end.map(|end| self.expr(end, next));
+        let end = end.map(|end| self.expr(end, next)).map(|end| self.plain(end));
         if let (Some(start), Some(end)) = (start, end) {
             self.same(end, self.body[start].ty);
         }

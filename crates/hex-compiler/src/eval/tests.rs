@@ -609,6 +609,14 @@ fn undefined_behaviour() {
                 "undefined behaviour: 55296 is no value of `char` (bitcast(char, 0xD800 as u32))",
             ),
             (
+                "const A: u8 is ..10 = unsafe { core::num::narrow_unchecked<u8 is ..10>(12) };",
+                "undefined behaviour: 12 is no value of `u8 is 0..10` (core::num::narrow_unchecked<u8 is ..10>(12))",
+            ),
+            (
+                "const A: i16 is -5..-2 = { x: i16 = -9; p: *i16 = &x; unsafe { *(p as *(i16 is -5..-2)) } };",
+                "undefined behaviour: -9 is no value of `i16 is -5..-2` (*(p as *(i16 is -5..-2)))",
+            ),
+            (
                 "const A: Ordering = unsafe { bitcast(Ordering, 9 as u32) };",
                 "undefined behaviour: the tag 9 is no value of `Ordering` (A)",
             ),

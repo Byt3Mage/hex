@@ -583,6 +583,11 @@ fn what_small_processors_refuse() {
     }
 }
 
+#[test]
+fn pattern_types() {
+    is_right(include_str!("cases/patterns.hxl"));
+}
+
 // rule: 5.9.1, 5.9.2, 5.9.4, 5.9.5, 5.9.6, 5.9.7, 5.9.8, 5.9.9
 // rule: 7.7.36, 11.9.1, 11.9.2, 11.9.5, 11.9.6, 11.9.3, 11.9.4, 11.9.8, 11.9.9, 11.9.11, 11.9.12, 11.9.14
 #[test]

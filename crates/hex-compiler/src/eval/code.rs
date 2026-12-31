@@ -361,6 +361,10 @@ pub enum Op {
         to: R,
         value: R,
     },
+    /// `value`, read as the type on which a pattern type is, is a value of that type.
+    CheckIn {
+        value: R,
+    },
     /// The tag of a union is less than this.
     Variant {
         tag: R,

@@ -197,6 +197,7 @@ ast_lists! {
     FnTypeParam => fn_type_params,
     FieldDecl => field_decls,
     Cond => conds,
+    SetPart => set_parts,
     GenericParam => generics,
     WherePred => preds,
     FieldName => field_names,
@@ -463,6 +464,28 @@ pub struct Block {
     pub span: Span,
 }
 
+/// One of the parts after an `is`, with `|` between them.
+#[derive(Clone, Copy, Debug)]
+pub enum SetPart {
+    One(ExprId),
+    Range {
+        start: Option<ExprId>,
+        end: Option<ExprId>,
+        inclusive: bool,
+    },
+}
+
+impl SetPart {
+    /// The expressions in it, in source order.
+    pub fn exprs(self) -> impl Iterator<Item = ExprId> {
+        let (first, second) = match self {
+            SetPart::One(expr) => (Some(expr), None),
+            SetPart::Range { start, end, .. } => (start, end),
+        };
+        first.into_iter().chain(second)
+    }
+}
+
 /// One part of the condition of an `if` or a `while`, which is a list of
 /// them separated by commas and holds when every part does (spec 9.11.10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -647,10 +670,11 @@ pub enum ExprKind {
         lhs: ExprId,
         rhs: ExprId,
     },
-    /// `lhs is rhs`
+    /// `lhs is a | b`: whether a type meets a constraint, the one part of `set`, or the
+    /// type with the values of `lhs` that are in `set`.
     Is {
         lhs: ExprId,
-        rhs: ExprId,
+        set: List<SetPart>,
     },
     /// `ok!error`: the result type.
     Result {
@@ -787,10 +811,11 @@ pub enum PatKind {
     Lit(ExprId),
     /// `a::b`, a constant or a union's variant reached through a path.
     Path(ExprId),
-    /// `start..end` or `start..=end`; each bound is a literal or path expression.
+    /// `start..end`, `start..=end`, or one with an end left out; each bound is a literal or
+    /// path expression.
     Range {
-        start: ExprId,
-        end: ExprId,
+        start: Option<ExprId>,
+        end: Option<ExprId>,
         inclusive: bool,
     },
     /// `T { ... }` or `.{ ... }`; `rest` is a trailing `..`.

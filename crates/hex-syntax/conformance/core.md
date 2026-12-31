@@ -254,7 +254,7 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 
 ### 11.8 Numeric operations
 
-[11.8.1] These are methods of `core`, but for the constants of 11.8.12 and the function of 11.8.13, and none but `parse_radix` traps. Each compiles to the processor’s instruction where the target has one, and to a Hexlang implementation elsewhere (14.3); the result is the same either way.
+[11.8.1] These are methods of `core`, but for the constants of 11.8.12 and the functions of 11.8.13, 11.8.19, and 11.8.20, and none but `parse_radix` traps. Each compiles to the processor’s instruction where the target has one, and to a Hexlang implementation elsewhere (14.3); the result is the same either way.
 
 | Method | On | Result |
 | --- | --- | --- |
@@ -267,6 +267,8 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 | [11.8.7] `widening_mul` | unsigned integer types | `struct { T, T }`: the low and high halves of the full product |
 | [11.8.13] `core::num::cast(x: T): U` | every two integer types | `x as U` (9.5.2), for generic code, where `T` or `U` is known only as an `Int` |
 | [11.8.14] `checked_cast<U>(x: T): ?U` | every two integer types | `x` as a `U`, or `.none` when `U` has no such value |
+| [11.8.19] `core::num::narrow<P>(x: P::Base): ?P` | every pattern type `P` | `x` as a `P`, or `.none` when it is not in the set (5.10.12). `P` is left out where the result tells it, as in `p: ?Percent = narrow(x);` |
+| [11.8.20] `core::num::narrow_unchecked<P>(x: P::Base): P` | every pattern type `P` | Unsafe. `x` as a `P`, which it must be: any other value is undefined behaviour |
 | [11.8.15] `min`, `max` | every integer type | the lesser and the greater of two values |
 | [11.8.16] `T::parse(s: &str): ?T` | every integer type | the number in `s`, or `.none` when that is not all of `s` or `T` has no such value: decimal digits, after a `+` or, for a signed type, a `-` when there is one |
 | [11.8.18] `T::parse_radix(s: &str, radix: u32): ?T` | every integer type | the same with digits of a radix from 2 to 36, where the letters of either size are the digits from 10 on. Any other radix panics |

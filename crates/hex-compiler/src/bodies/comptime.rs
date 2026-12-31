@@ -9,7 +9,7 @@
 //! since the code in a branch then sees what it is (spec 7.2.5).
 
 use hex_syntax::{
-    ast::{self, BinOp, Block, ExprId, ExprKind, ItemKind, PatId},
+    ast::{self, BinOp, Block, ExprId, ExprKind, ItemKind, PatId, SetPart},
     fx::HashMap,
     index::Idx,
     list::List,
@@ -569,7 +569,10 @@ impl Checker<'_> {
     }
 
     /// `subject is constraint` (spec 7.3.1).
-    pub fn satisfies(&mut self, subject: ExprId, constraint: ExprId, span: Span) -> Node {
+    pub fn satisfies(&mut self, subject: ExprId, set: List<SetPart>, span: Span) -> Node {
+        let [SetPart::One(constraint)] = *self.parsed.clone().ast.list(set) else {
+            unreachable!("any other makes a pattern type");
+        };
         // A type that the code computes is asked about when it runs.
         let mut later = Vec::new();
         let ty = match self.is_later(subject) {

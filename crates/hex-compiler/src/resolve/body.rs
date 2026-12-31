@@ -666,7 +666,7 @@ impl<'a> Resolver<'a> {
                 }
             }
             PatKind::Path(path) => self.expr(path),
-            PatKind::Range { start, end, .. } => self.exprs(&[start, end]),
+            PatKind::Range { start, end, .. } => start.into_iter().chain(end).for_each(|bound| self.expr(bound)),
             PatKind::Struct { ty, fields, .. } => {
                 self.exprs(ty.as_slice());
                 for field in ast.list(fields) {
@@ -985,11 +985,16 @@ impl<'a> Resolver<'a> {
             }
             ExprKind::Index { base: lhs, index: rhs }
             | ExprKind::Binary { lhs, rhs, .. }
-            | ExprKind::Is { lhs, rhs }
             | ExprKind::Result { ok: lhs, error: rhs }
             | ExprKind::Cast { expr: lhs, ty: rhs }
             | ExprKind::Assign { lhs, rhs }
             | ExprKind::CompoundAssign { lhs, rhs, .. } => self.exprs(&[lhs, rhs]),
+            ExprKind::Is { lhs, set } => {
+                self.expr(lhs);
+                for part in ast.list(set) {
+                    part.exprs().for_each(|expr| self.expr(expr));
+                }
+            }
             ExprKind::Range { start, end, .. } => {
                 self.exprs(start.as_slice());
                 self.exprs(end.as_slice());

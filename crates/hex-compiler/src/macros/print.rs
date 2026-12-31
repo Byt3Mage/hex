@@ -201,10 +201,12 @@ fn grouped(ast: &Ast, made: &Made, edits: &mut Vec<(Span, String)>) {
         let expr = ExprId::from_index(index);
         let mut parts: Vec<ExprId> = Vec::new();
         match ast[expr].kind {
-            ExprKind::Binary { lhs, rhs, .. }
-            | ExprKind::Is { lhs, rhs }
-            | ExprKind::Result { ok: lhs, error: rhs } => {
+            ExprKind::Binary { lhs, rhs, .. } | ExprKind::Result { ok: lhs, error: rhs } => {
                 parts.extend([lhs, rhs]);
+            }
+            ExprKind::Is { lhs, set } => {
+                parts.push(lhs);
+                ast.list(set).iter().for_each(|part| parts.extend(part.exprs()));
             }
             ExprKind::Cast { expr, .. } => parts.push(expr),
             ExprKind::Unary { operand, .. } | ExprKind::Ref { operand, .. } => parts.push(operand),

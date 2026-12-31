@@ -289,8 +289,21 @@ impl Checker<'_> {
                 (Number::Float(value), TyKind::Float { bits: 32 }) => !value.is_finite() || (value as f32).is_finite(),
                 (Number::Float(_), _) => true,
             };
-            if !fits {
-                let kind = BodyErrorKind::LiteralRange { value: show_number(number), ty: self.db.show(ty) };
+            // In a set that names a parameter, only what is there for every argument is known.
+            let is_known = match (number, self.db.types.kind(ty)) {
+                (Number::Int(value), TyKind::Pattern { set, .. }) => self.db.types.holds(set, value).is_some(),
+                _ => true,
+            };
+            if !fits || !is_known {
+                let value = match self.body[node].kind {
+                    Kind::Char(value) => format!("{value:?}"),
+                    _ => show_number(number),
+                };
+                let ty = self.db.show(ty);
+                let kind = match is_known {
+                    true => BodyErrorKind::LiteralRange { value, ty },
+                    false => BodyErrorKind::LiteralUnknown { value, ty },
+                };
                 self.error(self.body[node].span, kind);
             }
         }
@@ -325,8 +338,10 @@ impl Checker<'_> {
             let has_error = self.db.types.has_error(Arg::Ty(from)) || self.db.types.has_error(Arg::Ty(to));
             if !has_error && !self.casts(from, to) {
                 let are_ints = self.is_integer(from) && self.is_integer(to);
+                let is_pattern = matches!(self.db.types.kind(to), TyKind::Pattern { .. });
                 let (from, to) = (self.db.show(from), self.db.show(to));
                 let kind = match are_ints {
+                    _ if is_pattern => BodyErrorKind::PatternCast { ty: to },
                     true => BodyErrorKind::GenericCast { from, to },
                     false => BodyErrorKind::BadCast { from, to },
                 };
@@ -343,6 +358,8 @@ impl Checker<'_> {
         let is_int = |kind| matches!(kind, TyKind::Int { .. } | TyKind::Size { .. });
         let is_float = |kind| matches!(kind, TyKind::Float { .. });
         match (self.db.types.kind(from), self.db.types.kind(to)) {
+            (_, TyKind::Pattern { .. }) => false,
+            (TyKind::Pattern { base, .. }, _) => self.casts(base, to),
             (a, b) if (is_int(a) || is_float(a)) && (is_int(b) || is_float(b)) => true,
             (TyKind::Bool | TyKind::Char, b) => is_int(b),
             (TyKind::Int { signed: false, bits: 8 }, TyKind::Char) => true,

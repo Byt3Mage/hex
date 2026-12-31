@@ -12,7 +12,10 @@ use crate::{
     bodies::tree::FnRef,
     eval::info::{Form, Info},
     mir::{BinOp, Compare, Convert, Mode, PlaceId, Trap, UnOp, instance::Intrinsic},
-    types::ty::{Arg, TraitRefId, TyId},
+    types::{
+        sets,
+        ty::{Arg, TraitRefId, TyId, TyKind},
+    },
 };
 
 /// The value of an operand, and what is known of its type.
@@ -358,7 +361,7 @@ impl Writer<'_> {
     }
 
     fn convert_number(&mut self, own: &Known, to: &Info) -> Result<String, Failed> {
-        let value = &own.value;
+        let value = &self.with_range(own)?;
         let ty = self.ty(to.ty)?;
         if let Form::Float = to.form {
             return Ok(format!("({ty}){value}"));
@@ -375,6 +378,37 @@ impl Writer<'_> {
             ));
         }
         Ok(int.cut(value))
+    }
+
+    /// The value of `own`. That of a pattern type is one of its set, which the C compiler is
+    /// told, so that it leaves out the checks that this answers.
+    fn with_range(&mut self, own: &Known) -> Result<String, Failed> {
+        let value = own.value.clone();
+        let TyKind::Pattern { base, .. } = self.db.types.kind(own.info.ty) else { return Ok(value) };
+        let ty = self.ty(base)?;
+        let test = self.is_in("own", own.info.ty)?;
+        Ok(format!(
+            "({{ {ty} own = {value}; if (!({test})) __builtin_unreachable(); own; }})"
+        ))
+    }
+
+    /// Whether `value`, a number of the type that the pattern type `ty` is on, is one of `ty`.
+    fn is_in(&mut self, value: &str, ty: TyId) -> Result<String, Failed> {
+        let info = self.info(ty)?;
+        let (Some(int), Some(ranges)) = (Int::of(&info), sets::ranges(self.db, ty)) else {
+            return Err(self.no_operator(&info));
+        };
+        let test = |(start, end): sets::Known| match start == (end - 1) {
+            true => format!("({value} == {})", int.number(start)),
+            false => {
+                let (from, to) = (int.number(start), int.number(end - 1));
+                format!("(({value} >= {from}) && ({value} <= {to}))")
+            }
+        };
+        match ranges.is_empty() {
+            true => Ok("0".to_string()),
+            false => Ok(ranges.into_iter().map(test).collect::<Vec<_>>().join(" || ")),
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -575,6 +609,11 @@ impl Writer<'_> {
 
             Intrinsic::Lanes(what) => return self.lanes(here, out, what, Some(of), given, to, span),
             Intrinsic::Cast => self.convert_number(&given[0], &result)?,
+            Intrinsic::IsIn => {
+                let ty = self.named_ty(of)?;
+                format!("(u8)({})", self.is_in(a, ty)?)
+            }
+            Intrinsic::NarrowUnchecked => a.to_string(),
             Intrinsic::CountOnes => format!("({ty})__builtin_popcountll({})", bits(need(self)?, a)),
             Intrinsic::LeadingZeros => {
                 let int = need(self)?;

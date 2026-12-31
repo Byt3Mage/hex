@@ -170,6 +170,9 @@ pub enum Coercion {
     /// A reference or a raw pointer to a raw pointer, which may be one that
     /// can be `.none`, or point to `void`.
     Raw,
+    /// A value of a pattern type to the type that it is on, or to a pattern type on it with
+    /// all of its values, or a pointer to one to a pointer that only reads.
+    Pattern,
     /// A type to one of a constraint, which it meets.
     Constraint,
 }

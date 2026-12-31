@@ -74,6 +74,7 @@ pub fn head_of(types: &mut Types, ty: TyId) -> Option<Head> {
         TyKind::Any { .. } => Head::Any,
         TyKind::Module
         | TyKind::Type(_)
+        | TyKind::Pattern { .. }
         | TyKind::Fn { .. }
         | TyKind::Param(_)
         | TyKind::Assoc { .. }

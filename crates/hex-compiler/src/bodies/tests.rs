@@ -1435,6 +1435,155 @@ fn comparisons() {
     );
 }
 
+// rule: 5.10.7, 5.10.8, 5.10.9, 5.10.10, 5.10.11, 5.10.12, 5.10.13, 5.10.16
+#[test]
+fn pattern_types() {
+    each(
+        r#"
+            use core::num::{narrow, Pattern};
+            const Low: type = u8 is ..10;
+            const Percent: type = u8 is ..=100;
+            const Index(N: usize): type = usize is ..N;
+            struct Pair(T: type(Sized)) { x: T, y: T }
+            struct Cell { n: u8 }
+        "#,
+        &[
+            (
+                "fn f(x: Low): u8 { x } fn g(x: &mut Low): &u8 { x } fn h(x: *mut Low): *u8 { x } fn w(x: Low): Percent { x }",
+                &[],
+            ),
+            (
+                "fn f(x: Percent): Low { x }",
+                &["expected `u8 is 0..10`, and this is `u8 is 0..101` (x)"],
+            ),
+            (
+                "fn f(x: u8): Low { x }",
+                &["expected `u8 is 0..10`, and this is `u8` (x)"],
+            ),
+            (
+                "fn f(x: Low): u16 { x }",
+                &["expected `u16`, and this is `u8 is 0..10` (x)"],
+            ),
+            ("fn f(x: Low): ?u8 { x as u8 }", &[]),
+            (
+                "fn f(x: Low): ?u8 { x }",
+                &["expected `?u8`, and this is `u8 is 0..10` (x)"],
+            ),
+            (
+                "fn f(x: &mut Low): &mut u8 { x }",
+                &["expected `&mut u8`, and this is `&mut (u8 is 0..10)` (x)"],
+            ),
+            (
+                "fn f(x: *mut Low): *mut u8 { x }",
+                &["expected `*mut u8`, and this is `*mut (u8 is 0..10)` (x)"],
+            ),
+            (
+                "fn f(x: Pair(Low)): Pair(u8) { x }",
+                &["expected `Pair(u8)`, and this is `Pair(u8 is 0..10)` (x)"],
+            ),
+            (
+                "fn f(x: &[Low]): &[u8] { x }",
+                &["expected `&[u8]`, and this is `&[u8 is 0..10]` (x)"],
+            ),
+            ("fn f(): Low { 10 }", &["`10` does not fit `u8 is 0..10` (10)"]),
+            ("fn f(): ?Low { 10 }", &["`10` does not fit `u8 is 0..10` (10)"]),
+            (
+                "fn f(): (char is 'a'..='c') { 'd' }",
+                &["`'d'` does not fit `char is 'a'..='c'` ('d')"],
+            ),
+            (
+                "fn f<N: usize>(): Index(N) { 0 }",
+                &["`0` is not known to be one of `usize is 0..N`, which depends on a parameter (0)"],
+            ),
+            ("fn f<N: usize>(): (usize is 5 | 9..N) { 5 }", &[]),
+            (
+                "fn f(mut x: Low, y: u8) { x = y; x = 3; x = x; x = x + 1; }",
+                &[
+                    "expected `u8 is 0..10`, and this is `u8` (y)",
+                    "expected `u8 is 0..10`, and this is `u8` (x + 1)",
+                ],
+            ),
+            (
+                "fn f(mut x: Low) { x += 1; }",
+                &["`+` gives a `u8`, which is no `u8 is 0..10` by itself; assign what `num::narrow` gives (x += 1)"],
+            ),
+            (
+                "fn f(x: u32) { x as Low; x as u8; }",
+                &[
+                    "`as` does not look at the value, so it makes no `u8 is 0..10`; `num::narrow` gives a `?(u8 is 0..10)` (x as Low)",
+                ],
+            ),
+            (
+                "fn f(x: Low, y: u16) { x == y; x + y; x + 1; x == 200; }",
+                &[
+                    "there is no `==` for `u8` and `u16` (x == y)",
+                    "there is no `+` for `u8` and `u16` (x + y)",
+                ],
+            ),
+            (
+                "trait Bump { fn bump(x: &mut Self); } impl Bump for u8 { fn bump(x: &mut u8) { *x += 1; } } fn f(mut x: Low) { x.bump(); }",
+                &["`bump` changes a `u8` behind a `&mut`, and this is a `u8 is 0..10`, which not every `u8` is (bump)"],
+            ),
+            (
+                "fn f(x: Low) { Low::default(); }",
+                &["`u8 is 0..10` has no associated item `default` (Low::default)"],
+            ),
+            (
+                "fn g<T: type(Default)>(x: T) {} fn f(x: Low) { g(x); }",
+                &["`u8 is 0..10` does not implement `Default` (g(x))"],
+            ),
+            (
+                "fn f(x: u8) { _ := narrow<u8>(x); }",
+                &[
+                    "`u8` does not implement `Pattern` (narrow<u8>(x))",
+                    "expected `u8::Base`, and this is `u8` (x)",
+                ],
+            ),
+            (
+                "fn f() { comptime { mut n: usize = 3; n += 1; _ := usize is ..n; } }",
+                &[
+                    "a local of code that runs is not known where a set is written; a constant with a parameter takes it, as in \
+                 `Below(n)` for `const Below(N: usize): type = usize is 0..N;` (usize is ..n)",
+                ],
+            ),
+        ],
+    );
+}
+
+// rule: 5.10.3, 5.10.14, 9.11.13, 9.12.4
+#[test]
+fn pattern_types_in_matches() {
+    each(
+        "const Low: type = u8 is ..10; const Index(N: usize): type = usize is ..N;",
+        &[
+            ("fn f(x: Low): u8 { match x { 0..5 => 1, 5.. => 2 } }", &[]),
+            (
+                "fn f(x: Low): u8 { match x { 0..5 => 1, 7.. => 2 } }",
+                &["the `match` does not cover `5..=6` (x)"],
+            ),
+            ("fn f(x: Index(0)): u8 { match x {} }", &[]),
+            (
+                "fn f(x: Index(1)): u8 { match x {} }",
+                &["the `match` does not cover `_` (x)"],
+            ),
+            ("fn f<N: usize>(x: Index(N)): u8 { match x { 0 => 1, 1.. => 2 } }", &[]),
+            ("fn f(x: i8): u8 { match x { ..0 => 1, 0.. => 2 } }", &[]),
+            (
+                "fn f(x: u8): u8 { match x { ..0 => 1, 0.. => 2 } }",
+                &["the range is empty (..0)"],
+            ),
+            (
+                "fn f(x: u8): u8 { match x { ..=5 => 1, 7.. => 2 } }",
+                &["the `match` does not cover `6` (x)"],
+            ),
+            (
+                "fn f(x: Low): u8 { match x { 0.. => 1, 20 => 2 } }",
+                &["the arms before this one match everything that it does, so it never runs (20)"],
+            ),
+        ],
+    );
+}
+
 // rule: 9.5.2, 9.5.6, 9.5.7, 9.5.8, 9.5.9, 9.5.10, 9.5.11, 9.5.12
 #[test]
 fn casts() {

@@ -17,7 +17,7 @@ use super::{
     BodyErrorKind, Checker, Want,
     lookup::{Callee, Item},
     places::DEREFS,
-    tree::{FnRef, Kind, Node},
+    tree::{Coercion, FnRef, Kind, Node},
 };
 use crate::{
     diagnostics::Reported,
@@ -903,14 +903,14 @@ impl Checker<'_> {
         self.hidden = false;
         for _ in 0..=DEREFS {
             let ty = self.shallow(self.body[place].ty);
-            let found = match self.find(ty, name.name, true, name.span) {
-                Ok(found) => found.map(|found| self.callee_of(found, ty)),
+            let found = match self.find_method(place, name) {
+                Ok(found) => found,
                 Err(reported) => {
                     let ty = self.db.types.error(reported);
                     return self.failed_call(args.written, ty, span);
                 }
             };
-            if let Some(found) = found {
+            if let Some((found, place)) = found {
                 return self.call_method(found, place, args, want, span);
             }
             tried.push(ty);
@@ -957,6 +957,37 @@ impl Checker<'_> {
         };
         let failed = self.error_ty(name.span, kind);
         self.failed_call(args.written, failed, span)
+    }
+
+    /// The method `name` of `place`, and the place it is called on: that of a pattern type
+    /// may be one of the type that it is on, which sees a value of that type (spec 5.10.10).
+    fn find_method(&mut self, place: Node, name: Ident) -> Result<Option<(Callee, Node)>, Reported> {
+        let ty = self.shallow(self.body[place].ty);
+        if let Some(found) = self.find(ty, name.name, true, name.span)? {
+            return Ok(Some((self.callee_of(found, ty), place)));
+        }
+        let TyKind::Pattern { base, .. } = self.db.types.kind(ty) else { return Ok(None) };
+        let Some(found) = self.find(base, name.name, true, name.span)? else { return Ok(None) };
+        let callee = self.callee_of(found, base);
+        let first = self.db.signature(callee.def).params.first().copied();
+        let place = match first.map(|first| self.db.types.kind(first)) {
+            Some(TyKind::Ref { mutable: true, .. }) => {
+                let kind = BodyErrorKind::PatternMethod {
+                    name: self.db.text(name.name).to_string(),
+                    ty: self.show(ty),
+                    base: self.show(base),
+                };
+                return Err(self.error(name.span, kind));
+            }
+            Some(TyKind::Ref { .. }) => {
+                let own = self.borrow(false, place);
+                let seen = self.reference(false, base);
+                let seen = self.coerced(Coercion::Pattern, own, seen);
+                self.deref_of(seen)
+            }
+            _ => self.plain(place),
+        };
+        Ok(Some((callee, place)))
     }
 
     /// The trait with a method `name` that one of `tys` implements, among those of this

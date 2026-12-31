@@ -329,7 +329,10 @@ impl Printer<'_> {
             ExprKind::Binary { op, lhs, rhs } => {
                 format!("({} {} {})", Self::bin_op(*op), self.expr(*lhs), self.expr(*rhs))
             }
-            ExprKind::Is { lhs, rhs } => format!("(is {} {})", self.expr(*lhs), self.expr(*rhs)),
+            ExprKind::Is { lhs, set } => {
+                let parts: Vec<String> = self.ast.list(*set).iter().map(|&part| self.set_part(part)).collect();
+                format!("(is {} {})", self.expr(*lhs), parts.join(" | "))
+            }
             ExprKind::Result { ok, error } => format!("(!! {} {})", self.expr(*ok), self.expr(*error)),
             ExprKind::Cast { expr, ty } => format!("(as {} {})", self.expr(*expr), self.expr(*ty)),
             ExprKind::Catch { lhs, binding, handler } => match binding {
@@ -451,6 +454,16 @@ impl Printer<'_> {
         }
     }
 
+    fn set_part(&self, part: SetPart) -> String {
+        match part {
+            SetPart::One(expr) => self.expr(expr),
+            SetPart::Range { start, end, inclusive } => {
+                let op = if inclusive { "..=" } else { ".." };
+                format!("({op} {} {})", self.opt(start), self.opt(end))
+            }
+        }
+    }
+
     fn pat(&self, id: PatId) -> String {
         match &self.ast[id].kind {
             PatKind::Macro(call) => self.expr(*call),
@@ -459,14 +472,7 @@ impl Printer<'_> {
                 format!("{}{}", mutability(*mutable), self.name(*name))
             }
             PatKind::Lit(e) | PatKind::Path(e) => self.expr(*e),
-            PatKind::Range { start, end, inclusive } => {
-                format!(
-                    "({} {} {})",
-                    if *inclusive { "..=" } else { ".." },
-                    self.expr(*start),
-                    self.expr(*end)
-                )
-            }
+            &PatKind::Range { start, end, inclusive } => self.set_part(SetPart::Range { start, end, inclusive }),
             PatKind::Struct { ty, fields, rest } => {
                 let ty = ty.map_or_else(|| ".".to_string(), |t| self.expr(t));
                 let mut parts: Vec<String> = self
@@ -1804,6 +1810,38 @@ fn a_group_stays_one_expression() {
 #[test]
 fn concat_assign_is_reported() {
     assert_eq!(errors("fn f() { a ++= b; }"), vec![ParseErrorKind::ConcatAssign]);
+}
+
+// rule: 3.4.2, 3.5.14, 5.10.2
+#[test]
+fn sets_and_open_ranges() {
+    assert_eq!(expr("u8 is 1..5 | 7 | 9.."), "(is u8 (.. 1 5) | 7 | (.. 9 _))");
+    assert_eq!(expr("i8 is -9.. | -(3)"), "(is i8 (.. (- 9) _) | (- (paren 3)))");
+    assert_eq!(
+        expr("u8 is ..=N + 1 | (2 | 4)"),
+        "(is u8 (..= _ (+ N 1)) | (paren (| 2 4)))"
+    );
+    assert_eq!(expr("T is type(Copy)"), "(is T (type Copy))");
+    assert_eq!(
+        errors("fn f(a: u8 is .., b: u8 is 1..=) {}"),
+        [
+            ParseErrorKind::RangeWithoutBounds,
+            ParseErrorKind::InclusiveRangeWithoutEnd
+        ]
+    );
+    assert_eq!(
+        errors("fn f() { match x { ..5 => {}, 7.. if a => {}, ..=6 | 6.. => {} } }"),
+        []
+    );
+    assert_eq!(
+        errors("fn f() { match x { [..5, 7.., ..rest] => {}, [..=N, ..] => {}, .{ a: ..5, .. } => {} } }"),
+        []
+    );
+    assert_eq!(errors("fn f() { if ..5 := x { } if 5.. := x { } }"), []);
+    assert_eq!(
+        errors("fn f() { match x { 1..= => {} } }"),
+        [ParseErrorKind::InclusiveRangeWithoutEnd]
+    );
 }
 
 #[test]
