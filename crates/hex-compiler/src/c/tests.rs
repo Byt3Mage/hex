@@ -78,11 +78,16 @@ fn routines_object(target: Target, text: &str) -> Option<PathBuf> {
 
 /// Builds and runs the program. `None` when there is no C compiler.
 pub(crate) fn run(text: &str, more: &str) -> Option<Ran> {
-    run_for(Target::HOST, text, more)
+    run_for(Target::HOST, text, more, &[])
+}
+
+/// The same with arguments for the program
+pub(crate) fn run_with(text: &str, args: &[&str]) -> Option<Ran> {
+    run_for(Target::HOST, text, "", args)
 }
 
 /// The same, for the processors that `target` says, which this one has to be one of.
-fn run_for(target: Target, text: &str, more: &str) -> Option<Ran> {
+fn run_for(target: Target, text: &str, more: &str, args: &[&str]) -> Option<Ran> {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let Written { text, links, routines } = written_for(target, text).unwrap_or_else(|faults| panic!("{faults:#?}"));
     let number = COUNT.fetch_add(1, Ordering::Relaxed);
@@ -99,7 +104,7 @@ fn run_for(target: Target, text: &str, more: &str) -> Option<Ran> {
         .output();
     let ran = built.ok().map(|built| {
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-        let ran = Command::new(&base).output().expect("what is built can run");
+        let ran = Command::new(&base).args(args).output().expect("what is built can run");
         Ran {
             out: String::from_utf8_lossy(&ran.stdout).into_owned(),
             err: String::from_utf8_lossy(&ran.stderr).into_owned(),
@@ -854,7 +859,7 @@ fn functions_for_some_processors() {
         }";
     let native = Target::HOST.for_processor("native").expect("there is one");
     for target in [Target::HOST, native] {
-        let Some(ran) = run_for(target, source, "") else { return };
+        let Some(ran) = run_for(target, source, "", &[]) else { return };
         assert_eq!(ran.status, Some(0), "{}", ran.err);
         assert_eq!(ran.out, native.features.bits().to_string());
     }

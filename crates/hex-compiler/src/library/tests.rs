@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     bodies::tests::{file, file_for},
-    c::tests::is_right,
+    c::tests::{is_right, run_with},
     db::Db,
     diagnostics::Severity,
     library,
@@ -574,6 +574,37 @@ fn what_small_processors_refuse() {
             assert_eq!(of(text, None), wanted, "{text}");
         }
         assert_eq!(of("pub fn f(xs: base::List(u8)) {}", Some("base")), [""; 0]);
+    }
+}
+
+// rule: 11.15.1, 11.15.2, 11.15.3, 11.15.4, 11.15.5, 11.15.6, 11.15.7, 11.15.8, 11.1.31
+#[test]
+fn std_has_files() {
+    let folder = std::env::temp_dir().join(format!("hex_files_{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder can be made");
+    let ran = run_with(include_str!("cases/files.hxl"), &[folder.to_str().expect("it is text")]);
+    let _ = std::fs::remove_dir_all(&folder);
+    if let Some(ran) = ran {
+        assert_eq!(ran.status, Some(0), "{}{}", ran.out, ran.err);
+    }
+}
+
+// rule: 11.15.9
+#[test]
+fn std_has_the_arguments() {
+    let text = "use std::args;
+        pub fn main(): i32 {
+            if @raw(*args()) != @raw(*args()) { return 1; }
+            for arg in args()[1..].iter() { std::print(@fmt(\"[{*arg}]\")); }
+            args().len() as i32
+        }";
+    if let Some(ran) = run_with(text, &["a b", "", "é", "\"\\"]) {
+        assert_eq!(
+            (ran.out.as_str(), ran.status),
+            ("[a b][][é][\"\\]", Some(5)),
+            "{}",
+            ran.err
+        );
     }
 }
 

@@ -1515,7 +1515,7 @@ impl Drop for File {
 
 [10.5.7] **Trait objects.** Dropping an `any(…)` runs the drop glue of the hidden type through the vtable. A value’s drop glue is its `Drop` impl and those of everything inside it.
 
-[10.5.8] **Failure in cleanup.** `drop` returns nothing and cannot report an error. A type whose cleanup can fail offers a function that does the part that can and returns the error, as `finish(f: File): void!IoError` flushes a file before `f` is dropped at its end, and a `Drop` that does the safe thing for callers that do not use it: a file closes, and a transaction rolls back.
+[10.5.8] **Failure in cleanup.** `drop` returns nothing and cannot report an error. A type whose cleanup can fail offers a function that does the part that can and returns the error, as `finish(w: Writer): void!IoError` writes what a `Writer` still has before it is dropped at its end (11.15.7), and a `Drop` that does the safe thing for callers that do not use it: a file closes, and a transaction rolls back.
 
 [10.5.9] **`@destruct(x)`** ends `x` without running its type’s `drop`, and gives its parts as they are, moving `Copy` parts too. A struct gives an anonymous struct with the same field names in the same order, a tuple gives itself, and a tagged union gives an anonymous union with the same variants. It is as if the type had been declared without its `Drop` impl: each part keeps its own `Drop` and is dropped as usual. A function that finishes a value in another way uses it:
 
@@ -2797,7 +2797,8 @@ pub trait Exit { fn code(x: Self): i32; }
 
 #[unsafe(start)]
 fn begin<T: type(Exit)>(stack: *usize, main: fn(): T): never {
-    args::keep(stack);
+    // SAFETY: this is the first thing that the program does.
+    unsafe { sys::begin(stack); }
     exit(main().code())
 }
 ```

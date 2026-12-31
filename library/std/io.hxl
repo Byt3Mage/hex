@@ -1,0 +1,34 @@
+// What goes wrong between a program and the system (spec 11.15).
+
+/// Why the system did not do what it was asked for
+@derive([copy, clone, eq, debug])
+pub struct IoError {
+    pub kind: IoErrorKind,
+    /// The system's own number for it, or 0 when it was not the system that found it
+    pub code: i32,
+}
+
+/// The kinds of `IoError`, which are the same on every system
+@derive([copy, clone, eq, debug])
+pub union(u8) IoErrorKind {
+    /// Nothing is there.
+    not_found,
+    /// It is there, and the program may not do this with it: it belongs to another user, can only
+    /// be read, is in use, or is a folder.
+    no_access,
+    /// Something is there already.
+    exists,
+    /// The bytes are not valid UTF-8.
+    not_text,
+    /// No file can have this path.
+    bad_path,
+    /// The disk is full, or the user may have no more of it.
+    no_space,
+    /// Anything else, which `code` tells
+    other,
+}
+
+impl IoError {
+    /// One that the system knows nothing of
+    pub(package) fn of(kind: IoErrorKind): Self { IoError { kind, code: 0 } }
+}

@@ -1,12 +1,14 @@
 // What needs an operating system (spec 14.4, 14.5).
 //
-// For now it holds only what a program needs to begin, to have a heap, and to be heard. It uses
-// no C library, on any system: `sys` is all that knows how to ask the system for something.
+// It uses no C library, on any system: `sys` is all that knows how to ask the system for
+// something.
 //
 // It names everything in `base` as its own.
 
 pub use base::{cell, list, slice, string, text};
-pub use package::cpu;
+pub use package::{cpu, fs};
+pub use package::arguments::args;
+pub use package::io::{IoError, IoErrorKind};
 pub use base::{Cell, List, ListIn, OnceCell, RefCell, String, StringIn, format};
 
 use core::{target, trap::TrapInfo};
@@ -78,7 +80,7 @@ static HEAP: heap::Heap = heap::Heap {};
 ///
 /// With code 6, when it cannot be written.
 pub fn print<A: type(Format)>(value: A) {
-    show(sys::OUTPUT, value, "") catch @panic("the standard output cannot be written");
+    show(.output, value, "") catch @panic("the standard output cannot be written");
 }
 
 /// Writes `value` and the end of a line to the standard output, as `print` does.
@@ -87,48 +89,48 @@ pub fn print<A: type(Format)>(value: A) {
 ///
 /// With code 6, when it cannot be written.
 pub fn println<A: type(Format)>(value: A) {
-    show(sys::OUTPUT, value, "\n") catch @panic("the standard output cannot be written");
+    show(.output, value, "\n") catch @panic("the standard output cannot be written");
 }
 
 /// Writes `value` to the standard error stream, whether that works or not.
-pub fn eprint<A: type(Format)>(value: A) { _ := show(sys::ERRORS, value, ""); }
+pub fn eprint<A: type(Format)>(value: A) { _ := show(.errors, value, ""); }
 
 /// Writes `value` and the end of a line to the standard error stream, as `eprint` does.
-pub fn eprintln<A: type(Format)>(value: A) { _ := show(sys::ERRORS, value, "\n"); }
+pub fn eprintln<A: type(Format)>(value: A) { _ := show(.errors, value, "\n"); }
 
-/// Writes `value` and then `end` to an open file, in one piece when they fit.
-fn show<A: type(Format)>(file: i32, value: A, end: &str): void!WriteError {
-    mut stream := Stream { file, room: [0 ** 512], used: 0 };
-    try core::write(&mut stream, value);
-    try stream.write_str(end);
-    stream.flush()
+/// Writes `value` and then `end`, in one piece when they fit.
+fn show<A: type(Format)>(stream: sys::Stream, value: A, end: &str): void!WriteError {
+    mut shown := Shown { stream, room: [0 ** 512], used: 0 };
+    try core::write(&mut shown, value);
+    try shown.write_str(end);
+    shown.flush()
 }
 
-/// Text on its way to an open file. It is written a full room at a time.
-struct Stream { file: i32, room: [u8; 512], used: usize }
+/// Text on its way to a stream. It is written a full room at a time.
+struct Shown { stream: sys::Stream, room: [u8; 512], used: usize }
 
-impl Stream {
+impl Shown {
     fn flush(w: &mut Self): void!WriteError {
         used := w.used;
         w.used = 0;
-        write_all(w.file, &w.room[..used])
+        write_all(w.stream, &w.room[..used])
     }
 }
 
-impl Write for Stream {
+impl Write for Shown {
     fn write_str(w: &mut Self, s: &str): void!WriteError {
         bytes := s.as_bytes();
         if bytes.len() > (w.room.len() - w.used) { try w.flush(); }
-        if bytes.len() > w.room.len() { return write_all(w.file, bytes); }
+        if bytes.len() > w.room.len() { return write_all(w.stream, bytes); }
         w.room[w.used..+bytes.len()].copy_from(bytes);
         w.used += bytes.len();
     }
 }
 
-fn write_all(file: i32, bytes: &[u8]): void!WriteError {
+fn write_all(stream: sys::Stream, bytes: &[u8]): void!WriteError {
     mut rest := bytes;
     while rest.len() > 0 {
-        count := sys::write(file, rest) catch return .{ err: WriteError {} };
+        count := sys::show(stream, rest) catch return .{ err: WriteError {} };
         rest = &rest[count..];
     }
 }

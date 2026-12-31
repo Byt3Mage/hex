@@ -87,6 +87,23 @@ impl<T: type(Sized), A: type(Allocator)> ListIn(T, A) {
     pub fn is_empty(list: &Self): bool { list.len == 0 }
 
     // -----------------------------------------------------------------------
+    // Filling its room from outside, as a system or a C library does
+
+    /// Where the next element would be. There is room from there on for as many as `capacity` is
+    /// more than `len`.
+    pub fn spare(list: &mut Self): *mut T {
+        // SAFETY: those in use are no more than there is room for.
+        unsafe { list.slot(list.len) }
+    }
+
+    /// Says that the first `n` elements are in use. None is dropped.
+    ///
+    /// # Safety
+    ///
+    /// There is room for `n`, and each of the first `n` is a value.
+    pub unsafe fn set_len(list: &mut Self, n: usize) { list.len = n; }
+
+    // -----------------------------------------------------------------------
     // Adding elements
 
     /// Adds `x` at the end.

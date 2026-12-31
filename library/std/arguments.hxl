@@ -1,0 +1,38 @@
+// The arguments of the program (spec 11.15).
+
+use core::{atomic::Atomic, ptr};
+use package::sys;
+
+/// What a program was started with: its own name or path, and then each argument. It is empty
+/// in a program that begins with a start function of its own.
+///
+/// The first call makes the list, and it stays until the program ends.
+///
+/// ```
+/// for arg in std::args()[1..].iter() {
+///     match *arg { "--help" => help(), path => load(path) }
+/// }
+/// ```
+///
+/// # Traps
+///
+/// With code 5, when there is no memory for the list, and with code 6, when an argument is not
+/// valid Unicode.
+pub fn args(): &'static [&'static str] {
+    // SAFETY: each address that is there is that of a static, or of one that is never freed.
+    unsafe {
+        known := MADE.load(.acquire);
+        if known != @raw(NOT_YET) { return (*known).args; }
+        // Two threads may both be the first. Then each makes a list, and one is never used.
+        made: *All = ptr::into_raw(alloc(All { args: sys::args().freeze() }));
+        match MADE.compare_exchange(@raw(NOT_YET), made, .acq_rel, .acquire) {
+            .{ err: other } => (*other).args,
+            _ => (*made).args,
+        }
+    }
+}
+
+struct All { args: &'static [&'static str] }
+
+static NOT_YET: All = All { args: &[] };
+static MADE: Atomic(*All) = Atomic::new(@raw(NOT_YET));

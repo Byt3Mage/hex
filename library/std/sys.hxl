@@ -2,21 +2,140 @@
 // module knows which one it is. Each function is the one of the same name in the module of the
 // system that the program is for. All of them are checked on every one.
 
+use base::List;
 use core::target::{Features, OS};
+use package::io::IoError;
 
-/// The two open files that a program is told by number.
-pub const OUTPUT: i32 = 1;
-pub const ERRORS: i32 = 2;
+// ---------------------------------------------------------------------------
+// The standard streams
+
+pub union(u8) Stream { output, errors }
+
+impl Copy for Stream {}
 
 /// Writes some of `bytes`, which are whole characters, and gives how many. `.none` when it
 /// could write nothing.
-pub fn write(file: i32, bytes: &[u8]): ?usize {
+pub fn show(stream: Stream, bytes: &[u8]): ?usize {
+    comptime match OS {
+        .linux! => linux::show(stream, bytes),
+        .windows! => windows::show(stream, bytes),
+        _ => comptime { missing() },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+/// An open file, as the system names it
+pub const File: type = usize;
+
+/// What a file is opened for
+pub union(u8) Mode {
+    /// To be read
+    read,
+    /// To be written from its start, and made or emptied first
+    create,
+    /// To be written at its end, and made first when it is not there
+    append,
+}
+
+impl Copy for Mode {}
+
+pub fn open(path: &str, mode: Mode): File!IoError {
+    comptime match OS {
+        .linux! => linux::open(path, mode),
+        .windows! => windows::open(path, mode),
+        _ => comptime { missing() },
+    }
+}
+
+pub fn close(file: File) {
+    comptime match OS {
+        .linux! => linux::close(file),
+        .windows! => windows::close(file),
+        _ => comptime { missing() },
+    }
+}
+
+/// Reads at most `most` bytes to `into`, and gives how many. At the end of the file that is 0.
+///
+/// # Safety
+///
+/// There is room for so many at `into`.
+pub unsafe fn read(file: File, into: *mut u8, most: usize): usize!IoError {
+    // SAFETY: the caller promises the same.
+    unsafe {
+        comptime match OS {
+            .linux! => linux::read(file, into, most),
+            .windows! => windows::read(file, into, most),
+            _ => comptime { missing() },
+        }
+    }
+}
+
+/// Writes some of `bytes`, which has one at least, and gives how many, which is not 0.
+pub fn write(file: File, bytes: &[u8]): usize!IoError {
     comptime match OS {
         .linux! => linux::write(file, bytes),
         .windows! => windows::write(file, bytes),
         _ => comptime { missing() },
     }
 }
+
+/// Goes to the byte `at`, counted from the start.
+pub fn seek(file: File, at: u64): void!IoError {
+    comptime match OS {
+        .linux! => linux::seek(file, at),
+        .windows! => windows::seek(file, at),
+        _ => comptime { missing() },
+    }
+}
+
+pub fn size(file: File): u64!IoError {
+    comptime match OS {
+        .linux! => linux::size(file),
+        .windows! => windows::size(file),
+        _ => comptime { missing() },
+    }
+}
+
+/// How many bytes there are from where the file is to its end, or 0 when the system cannot tell
+pub fn left(file: File): u64 {
+    size := size(file) catch return 0;
+    at := (comptime match OS {
+        .linux! => linux::place(file),
+        .windows! => windows::place(file),
+        _ => comptime { missing() },
+    }) catch return 0;
+    size -| at
+}
+
+pub fn sync(file: File): void!IoError {
+    comptime match OS {
+        .linux! => linux::sync(file),
+        .windows! => windows::sync(file),
+        _ => comptime { missing() },
+    }
+}
+
+pub fn remove(path: &str): void!IoError {
+    comptime match OS {
+        .linux! => linux::remove(path),
+        .windows! => windows::remove(path),
+        _ => comptime { missing() },
+    }
+}
+
+pub fn rename(from: &str, to: &str): void!IoError {
+    comptime match OS {
+        .linux! => linux::rename(from, to),
+        .windows! => windows::rename(from, to),
+        _ => comptime { missing() },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memory
 
 /// Memory of its own, whose bytes are 0. `align` is a power of two.
 pub fn pages(size: usize, align: usize): ?*mut u8 {
@@ -63,6 +182,9 @@ pub unsafe fn free_pages(block: *mut u8, size: usize) {
 
 /// The alignment that every page has
 pub const PAGE: usize = 4096;
+
+// ---------------------------------------------------------------------------
+// Threads and the processor
 
 /// The pointer that this thread has kept with `set_slot`
 #[inline(always)]
@@ -120,6 +242,18 @@ pub fn features(): Features {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The process
+
+/// What the program was started with, its own name first. Each text stays until it ends.
+pub fn args(): List(&'static str) {
+    comptime match OS {
+        .linux! => linux::args(),
+        .windows! => windows::args(),
+        _ => comptime { missing() },
+    }
+}
+
 /// What a program does first. `stack` is where the stack was when it began.
 ///
 /// # Safety
@@ -153,5 +287,8 @@ pub fn abort(): never {
         _ => comptime { missing() },
     }
 }
+
+/// An argument cannot be given as a `&str`.
+fn no_text(): never { @panic("an argument of the program is not valid Unicode") }
 
 fn missing(): never { @panic("`std` is there for Linux and Windows") }

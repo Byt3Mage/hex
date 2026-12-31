@@ -1,0 +1,200 @@
+// Files (spec 11.15).
+//
+// A path is text with `/` between its parts, on Windows too. One that does not start at a root is
+// from the folder that the program runs in.
+
+use base::{List, ListIn, String};
+use package::{io::IoError, sys};
+
+// ---------------------------------------------------------------------------
+// Whole files
+
+/// All bytes of the file at `path`
+///
+/// # Traps
+///
+/// With code 5, when there is no memory for them.
+pub fn read(path: &str): List(u8)!IoError {
+    mut file := try File::open(path);
+    mut bytes := List::new();
+    try file.read_rest(&mut bytes);
+    bytes
+}
+
+/// The text of the file at `path`. It is an error of the kind `not_text` when that is not valid
+/// UTF-8.
+///
+/// # Traps
+///
+/// With code 5, when there is no memory for it.
+pub fn read_text(path: &str): String!IoError {
+    String::from_utf8(try read(path)) catch return .{ err: IoError::of(.not_text) }
+}
+
+/// Makes `bytes` all that is in the file at `path`, which is made when it is not there.
+pub fn write(path: &str, bytes: &[u8]): void!IoError {
+    mut file := try File::create(path);
+    file.write(bytes)
+}
+
+/// Removes the file at `path`. A folder is an error.
+pub fn remove(path: &str): void!IoError { sys::remove(path) }
+
+/// Gives the file at `from` the path `to`, in place of a file that is there. Both are on the same
+/// disk. A program that opens `to` finds either the old file or the new one, whole.
+pub fn rename(from: &str, to: &str): void!IoError { sys::rename(from, to) }
+
+// ---------------------------------------------------------------------------
+// Open files
+
+/// An open file, which is closed when it is dropped. It is at some place in the file, where the
+/// next `read` or `write` starts, and each of them moves it on.
+///
+/// Each call asks the system, which takes far longer than copying a few bytes. So many small
+/// writes go through a `Writer`.
+@derive([debug])
+pub struct File { file: sys::File }
+
+impl File {
+    /// Opens the file at `path` to be read, at its start.
+    pub fn open(path: &str): Self!IoError { File { file: try sys::open(path, .read) } }
+
+    /// Opens the file at `path` to be written, and empties it. It is made when it is not there.
+    pub fn create(path: &str): Self!IoError { File { file: try sys::open(path, .create) } }
+
+    /// Opens the file at `path` so that every write goes to its end, wherever that is by then. It
+    /// is made when it is not there.
+    pub fn append(path: &str): Self!IoError { File { file: try sys::open(path, .append) } }
+
+    /// Reads some of what comes next, and gives how many bytes of `into` it is. That may be fewer
+    /// than there are, and is 0 only at the end of the file, or when `into` is empty.
+    pub fn read(f: &mut Self, into: &mut [u8]): usize!IoError {
+        // SAFETY: `into` has room for as many bytes.
+        unsafe { sys::read(f.file, into.as_mut_ptr(), into.len()) }
+    }
+
+    /// Adds all that comes next to `into`, up to the end of the file. On an error, what was read
+    /// until then is there.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory for it.
+    pub fn read_rest<A: type(Allocator)>(f: &mut Self, into: &mut ListIn(u8, A)): void!IoError {
+        // One more than there should be, so that the end is seen without more room. The system
+        // may be wrong about how many that is, and there may be no memory for so many.
+        _ := into.try_reserve((sys::left(f.file) as usize) +| 1);
+        loop {
+            if into.len() == into.capacity() { into.reserve(LEAST_READ); }
+            room := into.capacity() - into.len();
+            // SAFETY: there is room for so many bytes after those in use, and as many are in use
+            // from then on as were read.
+            unsafe {
+                count := try sys::read(f.file, into.spare(), room);
+                if count == 0 { return; }
+                into.set_len(into.len() + count);
+            }
+        }
+    }
+
+    /// Writes all of `bytes`. On an error, some of them may be written.
+    pub fn write(f: &mut Self, bytes: &[u8]): void!IoError {
+        mut rest := bytes;
+        while not rest.is_empty() { rest = &rest[(try sys::write(f.file, rest))..]; }
+    }
+
+    /// Goes to the byte `at`, counted from the start of the file. That may be after its end: what
+    /// is written there leaves 0 in between.
+    pub fn seek(f: &mut Self, at: u64): void!IoError { sys::seek(f.file, at) }
+
+    /// How many bytes the file has
+    pub fn size(f: &Self): u64!IoError { sys::size(f.file) }
+
+    /// Waits until everything that was written is on the disk, where it stays when the power
+    /// fails. Without it, the system writes it some time later.
+    pub fn sync(f: &mut Self): void!IoError { sys::sync(f.file) }
+}
+
+/// The room that is made at once where the size of a file is not known
+const LEAST_READ: usize = 8 * 1024;
+
+impl Drop for File {
+    fn drop(f: &mut Self) { sys::close(f.file); }
+}
+
+// ---------------------------------------------------------------------------
+// Many small writes
+
+/// Collects what is written to a file, and gives it to the system a block at a time.
+///
+/// ```
+/// mut out := Writer::new(try File::create("log.txt"));
+/// _ := write(&mut out, @fmt("{x}, {y}\n"));
+/// try out.finish();
+/// ```
+///
+/// After an error it writes nothing more, and `finish` gives that error. So it is enough to look
+/// at that once, at the end. A `Writer` that is dropped without `finish` writes what it still has,
+/// and nobody hears of an error.
+pub struct Writer {
+    file: File,
+    /// What is not written yet. It never gets more room than it has at first.
+    bytes: List(u8),
+    /// The first error
+    failed: ?IoError,
+}
+
+/// How many bytes a `Writer` collects
+const BLOCK: usize = 16 * 1024;
+
+impl Writer {
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory for a block.
+    pub fn new(file: File): Self {
+        Writer { file, bytes: List::with_capacity(BLOCK), failed: .none }
+    }
+
+    /// Writes all of `bytes`.
+    pub fn write(w: &mut Self, bytes: &[u8]): void!IoError {
+        if bytes.len() > (w.bytes.capacity() - w.bytes.len()) { try w.flush(); }
+        if error! := w.failed { return .{ err: error }; }
+        if bytes.len() < w.bytes.capacity() {
+            w.bytes.extend_from_slice(bytes);
+        } else {
+            // So much is a block of its own.
+            try w.keep(w.file.write(bytes));
+        }
+    }
+
+    /// Gives the system what was collected, so that others who read the file find it.
+    pub fn flush(w: &mut Self): void!IoError {
+        if error! := w.failed { return .{ err: error }; }
+        done := w.file.write(&w.bytes);
+        w.bytes.clear();
+        w.keep(done)
+    }
+
+    /// Writes what was collected, and closes the file. An error is the first that there was since
+    /// the start.
+    pub fn finish(w: Self): void!IoError {
+        mut w := w;
+        w.flush()
+    }
+
+    /// Remembers an error.
+    fn keep(w: &mut Self, done: void!IoError): void!IoError {
+        if .{ err: error } := done { w.failed = error; }
+        done
+    }
+}
+
+impl Drop for Writer {
+    fn drop(w: &mut Self) { _ := w.flush(); }
+}
+
+/// `finish` tells what went wrong.
+impl Write for Writer {
+    fn write_str(w: &mut Self, s: &str): void!WriteError {
+        w.write(s.as_bytes()) catch return .{ err: WriteError {} };
+    }
+}

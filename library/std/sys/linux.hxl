@@ -1,7 +1,10 @@
 // Linux, by its system calls alone (spec 14.4.2). The numbers of the calls are part of what the
 // kernel promises never to change.
 
+use base::List;
 use core::{atomic::Atomic, cell::UnsafeCell, ptr, target::{ARCH, Features}};
+use package::io::{IoError, IoErrorKind};
+use super::{File, Mode, Stream};
 
 /// The number of a call: `x86_64` has its own, and later processors share theirs.
 fn number(comptime of_x86: usize, comptime of_others: usize): usize {
@@ -53,20 +56,151 @@ unsafe fn call(number: usize, args: [usize; 6]): isize {
 
 fn is_error(result: isize): bool { (result < 0) and (result >= -4095) }
 
+/// A signal came before anything was done.
+const INTERRUPTED: isize = -4;
+
+/// Asks the kernel, and once more whenever a signal comes in between.
+///
+/// # Safety
+///
+/// As for `call`.
+unsafe fn ask(number: usize, args: [usize; 6]): usize!IoError {
+    loop {
+        // SAFETY: the caller promises it.
+        result := unsafe { call(number, args) };
+        if result == INTERRUPTED { continue; }
+        if is_error(result) { return .{ err: error_of((-result) as i32) }; }
+        return result as usize;
+    }
+}
+
+/// What the kernel's number for an error means
+fn error_of(code: i32): IoError {
+    kind: IoErrorKind = match code {
+        // ENOENT, ENOTDIR
+        2 | 20 => .not_found,
+        // EPERM, EACCES, EBUSY, EISDIR, ETXTBSY, EROFS
+        1 | 13 | 16 | 21 | 26 | 30 => .no_access,
+        // EEXIST, ENOTEMPTY
+        17 | 39 => .exists,
+        // ENAMETOOLONG, ELOOP
+        36 | 40 => .bad_path,
+        // EFBIG, ENOSPC, EDQUOT
+        27 | 28 | 122 => .no_space,
+        _ => .other,
+    };
+    IoError { kind, code }
+}
+
 // ---------------------------------------------------------------------------
 // Files
 
-/// A signal came before anything was written.
-const INTERRUPTED: isize = -4;
+pub fn show(stream: Stream, bytes: &[u8]): ?usize {
+    file := match stream { .output => 1, .errors => 2 };
+    match write(file, bytes) { count! => count, _ => .none }
+}
 
-pub fn write(file: i32, bytes: &[u8]): ?usize {
-    loop {
-        // SAFETY: the kernel reads as many bytes as `bytes` has.
-        count := unsafe { call(number(1, 64), [file as usize, bytes.as_ptr() as usize, bytes.len(), 0, 0, 0]) };
-        if count == INTERRUPTED { continue; }
-        if count <= 0 { return .none; }
-        return count as usize;
+/// Paths are from the folder that the program runs in.
+const FROM_HERE: usize = (-100isize) as usize;
+
+/// A path as the kernel takes it, with a 0 at its end. It takes none that is longer.
+struct Path { bytes: [u8; 4096] }
+
+impl Path {
+    fn of(path: &str): Self!IoError {
+        mut made := Path { bytes: [0 ** 4096] };
+        given := path.as_bytes();
+        // The kernel would stop at the first 0.
+        if (given.len() >= made.bytes.len()) or given.iter().any(|byte| **byte == 0) {
+            return .{ err: IoError::of(.bad_path) };
+        }
+        made.bytes[..given.len()].copy_from(given);
+        made
     }
+
+    fn at(p: &Self): usize { p.bytes.as_ptr() as usize }
+}
+
+/// Another program that this one starts does not get the file.
+const CLOSE_ON_START: usize = 0o2000000;
+
+pub fn open(path: &str, mode: Mode): File!IoError {
+    flags := match mode {
+        .read => 0,
+        // To write, make, and empty
+        .create => 1 | 0o100 | 0o1000,
+        // To write, make, and stay at the end
+        .append => 1 | 0o100 | 0o2000,
+    };
+    /// Everyone may read and write what is made, but for what the user's own settings take away.
+    const ACCESS: usize = 0o666;
+    path := try Path::of(path);
+    // SAFETY: the path ends with a 0.
+    unsafe { ask(number(257, 56), [FROM_HERE, path.at(), flags | CLOSE_ON_START, ACCESS, 0, 0]) }
+}
+
+/// The number is free again even when this fails, so it is not asked twice.
+pub fn close(file: File) {
+    // SAFETY: the file is not used again.
+    unsafe { _ := call(number(3, 57), [file, 0, 0, 0, 0, 0]); }
+}
+
+/// # Safety
+///
+/// As for `sys::read`.
+pub unsafe fn read(file: File, into: *mut u8, most: usize): usize!IoError {
+    // SAFETY: the caller promises that there is room.
+    unsafe { ask(number(0, 63), [file, into as usize, most, 0, 0, 0]) }
+}
+
+pub fn write(file: File, bytes: &[u8]): usize!IoError {
+    // SAFETY: the kernel reads as many bytes as `bytes` has.
+    count := try unsafe { ask(number(1, 64), [file, bytes.as_ptr() as usize, bytes.len(), 0, 0, 0]) };
+    if count == 0 { .{ err: IoError::of(.other) } } else { count }
+}
+
+/// From where the kernel counts
+const FROM_START: usize = 0;
+const FROM_PLACE: usize = 1;
+
+pub fn seek(file: File, at: u64): void!IoError {
+    // SAFETY: this is only about the file.
+    unsafe { _ := try ask(number(8, 62), [file, at as usize, FROM_START, 0, 0, 0]); }
+}
+
+/// Where the file is
+pub fn place(file: File): u64!IoError {
+    // SAFETY: as in `seek`. The file stays where it is.
+    unsafe { (try ask(number(8, 62), [file, 0, FROM_PLACE, 0, 0, 0])) as u64 }
+}
+
+pub fn size(file: File): u64!IoError {
+    /// What the kernel tells of a file has no more words than this, and the size is the one with
+    /// this index, on every processor here.
+    const WORDS: usize = 18;
+    const SIZE: usize = 6;
+    mut told := [0u64 ** WORDS];
+    // SAFETY: there is room for what the kernel tells.
+    unsafe { _ := try ask(number(5, 80), [file, told.as_mut_ptr() as usize, 0, 0, 0, 0]); }
+    told[SIZE]
+}
+
+pub fn sync(file: File): void!IoError {
+    // SAFETY: this is only about the file.
+    unsafe { _ := try ask(number(74, 82), [file, 0, 0, 0, 0, 0]); }
+}
+
+pub fn remove(path: &str): void!IoError {
+    path := try Path::of(path);
+    // SAFETY: the path ends with a 0.
+    unsafe { _ := try ask(number(263, 35), [FROM_HERE, path.at(), 0, 0, 0, 0]); }
+}
+
+pub fn rename(from: &str, to: &str): void!IoError {
+    from := try Path::of(from);
+    to := try Path::of(to);
+    // SAFETY: both paths end with a 0.
+    unsafe { _ := try ask(number(316, 276), [FROM_HERE, from.at(), FROM_HERE, to.at(), 0, 0]); }
 }
 
 // ---------------------------------------------------------------------------
@@ -245,7 +379,27 @@ pub fn features(): Features {
     }
 }
 
-/// Keeps what the kernel told of the processor, and gives the first thread its thread-local
+/// Where the stack was when the program began, or 0 in one that begins otherwise
+static STACK: Atomic(usize) = Atomic::new(0);
+
+pub fn args(): List(&'static str) {
+    mut all: List(&'static str) = List::new();
+    // SAFETY: the number of the arguments is there, and then the address of each, which is text
+    // that ends with a 0. All of it stays as it is until the program ends.
+    unsafe {
+        stack: *usize = ptr_from_addr(STACK.load(.relaxed)) catch return all;
+        all.reserve(*stack);
+        for i in 1..=(*stack) {
+            text: *u8 = ptr_from_addr(*ptr::offset(stack, i as isize)) catch break;
+            mut len := 0usize;
+            while *ptr::offset(text, len as isize) != 0 { len += 1; }
+            all.push(str::from_utf8(&*ptr::slice(text, len)) catch super::no_text());
+        }
+    }
+    all
+}
+
+/// Keeps where the arguments are and what the kernel told of the processor, and gives the first thread its thread-local
 /// statics. A program that is linked with a shared library has a loader, which has done that.
 ///
 /// # Safety
@@ -255,6 +409,7 @@ pub unsafe fn begin(stack: *usize) {
     // SAFETY: on the stack are the number of the arguments, each argument, and a 0, then each
     // variable of the environment, and a 0, and then pairs up to one that starts with a 0.
     unsafe {
+        STACK.store(stack as usize, .relaxed);
         mut at := ptr::offset(stack, (*stack as isize) + 2);
         while *at != 0 { at = ptr::offset(at, 1); }
         at = ptr::offset(at, 1);

@@ -1,7 +1,10 @@
 // Windows, by the functions of `kernel32` (spec 14.4.2). Its system calls have no numbers that
 // stay the same.
 
+use base::{List, String};
 use core::{atomic::Atomic, ptr, target::{ARCH, Features}};
+use package::io::{IoError, IoErrorKind};
+use super::{File, Mode, Stream};
 
 const Handle: type = ?*mut u8;
 
@@ -10,7 +13,18 @@ extern "C" {
     fn GetStdHandle(which: u32): Handle;
     fn GetConsoleMode(console: Handle, mode: *mut u32): i32;
     fn WriteConsoleW(console: Handle, text: *u16, count: u32, written: *mut u32, reserved: ?*u8): i32;
+    fn CreateFileW(
+        path: *u16, access: u32, shared: u32, security: ?*u8, how: u32, flags: u32, like: Handle,
+    ): Handle;
+    fn ReadFile(file: Handle, into: *mut u8, most: u32, count: *mut u32, overlapped: ?*mut u8): i32;
     fn WriteFile(file: Handle, bytes: *u8, count: u32, written: *mut u32, overlapped: ?*mut u8): i32;
+    fn SetFilePointerEx(file: Handle, by: i64, at: ?*mut i64, from: u32): i32;
+    fn GetFileSizeEx(file: Handle, size: *mut i64): i32;
+    fn FlushFileBuffers(file: Handle): i32;
+    fn DeleteFileW(path: *u16): i32;
+    fn MoveFileExW(from: *u16, to: *u16, flags: u32): i32;
+    fn GetFullPathNameW(path: *u16, most: u32, into: ?*mut u16, name: ?*mut *mut u16): u32;
+    fn GetCommandLineW(): *u16;
     fn VirtualAlloc(at: ?*u8, size: usize, kind: u32, access: u32): ?*mut u8;
     fn VirtualFree(at: *mut u8, size: usize, kind: u32): i32;
     fn SwitchToThread(): i32;
@@ -27,27 +41,102 @@ extern "C" {
     fn ExitProcess(status: u32): never;
 }
 
-// ---------------------------------------------------------------------------
-// Files
-
-pub fn write(file: i32, bytes: &[u8]): ?usize {
-    // The standard output is -11, and the standard error stream is -12.
-    // SAFETY: any number may be asked for, and `mode` is there to be written.
-    .{handle, is_console} := unsafe {
-        handle := GetStdHandle((-10 -% file) as u32);
-        mut mode := 0u32;
-        .{handle, GetConsoleMode(handle, &mut mode) != 0}
-    };
-    if is_console { if text! := str::from_utf8(bytes) { return to_console(handle, text); } }
-    count := if bytes.len() > MOST { MOST } else { bytes.len() };
-    mut written := 0u32;
-    // SAFETY: `bytes` has at least `count` bytes.
-    done := unsafe { WriteFile(handle, bytes.as_ptr(), count as u32, &mut written, .none) };
-    if (done == 0) or (written == 0) { .none } else { written as usize }
+/// `done` is what a function gave, which is 0 when it failed.
+fn check(done: i32): void!IoError {
+    if done == 0 { return .{ err: last_error() }; }
 }
 
-/// What is written at once, so that a `u32` holds its length
-const MOST: usize = 1 << 30;
+/// Why the function failed that this thread called last
+fn last_error(): IoError {
+    // SAFETY: it only tells a number.
+    code := unsafe { GetLastError() };
+    kind: IoErrorKind = match code {
+        // FILE_NOT_FOUND, PATH_NOT_FOUND, INVALID_DRIVE, BAD_NETPATH, BAD_NET_NAME
+        2 | 3 | 15 | 53 | 67 => .not_found,
+        // ACCESS_DENIED, WRITE_PROTECT, SHARING_VIOLATION, LOCK_VIOLATION
+        5 | 19 | 32 | 33 => .no_access,
+        // FILE_EXISTS, DIR_NOT_EMPTY, ALREADY_EXISTS
+        80 | 145 | 183 => .exists,
+        // INVALID_NAME, BAD_PATHNAME, FILENAME_EXCED_RANGE
+        123 | 161 | 206 => .bad_path,
+        // HANDLE_DISK_FULL, DISK_FULL
+        39 | 112 => .no_space,
+        _ => .other,
+    };
+    IoError { kind, code: code as i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Text, which the system has as UTF-16
+
+/// Writes `c` to the start of `into`, which has room for two units, and gives how many it has.
+fn put(c: char, into: &mut [u16]): usize {
+    c := c as u32;
+    if c < 0x10000 {
+        into[0] = c as u16;
+        return 1;
+    }
+    above := c - 0x10000;
+    into[0] = (0xD800 + (above >> 10)) as u16;
+    into[1] = (0xDC00 + (above & 0x3FF)) as u16;
+    2
+}
+
+/// `path` as the system takes it, with a 0 at its end
+fn wide(path: &str): List(u16)!IoError {
+    mut units: List(u16) = List::with_capacity(path.len() + 1);
+    for c in path.chars() {
+        // The system would stop there.
+        if c == '\0' { return .{ err: IoError::of(.bad_path) }; }
+        mut room := [0u16 ** 2];
+        count := put(c, &mut room);
+        units.extend_from_slice(&room[..count]);
+    }
+    units.push(0);
+    if units.len() <= MOST_SHORT { units } else { in_full(&units) }
+}
+
+/// The most units of a path that the system takes as it is
+const MOST_SHORT: usize = 260;
+
+/// A longer path is taken from its root on, after `\\?\`, and then nothing in it may be left for the
+/// system to work out.
+fn in_full(path: &[u16]): List(u16)!IoError {
+    mut full: List(u16) = List::new();
+    // SAFETY: the path ends with a 0. The system writes no more units than there is room for,
+    // and says how many it needs, or, once there is room, how many it wrote before the 0.
+    unsafe {
+        needed := GetFullPathNameW(path.as_ptr(), 0, .none, .none);
+        if needed == 0 { return .{ err: last_error() }; }
+        full.reserve(needed as usize);
+        count := GetFullPathNameW(path.as_ptr(), needed, full.spare(), .none);
+        if (count == 0) or (count >= needed) { return .{ err: last_error() }; }
+        full.set_len((count as usize) + 1);
+    }
+    BACKSLASH: u16 = 0x5C;
+    is_share := (full[0] == BACKSLASH) and (full[1] == BACKSLASH);
+    // One that starts with this already stays as it is.
+    if is_share and ((full[2] == ('?' as u16)) or (full[2] == ('.' as u16))) { return full; }
+    mut made: List(u16) = List::with_capacity(full.len() + 8);
+    for c in (if is_share { "\\\\?\\UNC" } else { "\\\\?\\" }).chars() { made.push(c as u16); }
+    made.extend_from_slice(if is_share { &full[1..] } else { &full });
+    made
+}
+
+// ---------------------------------------------------------------------------
+// The standard streams
+
+pub fn show(stream: Stream, bytes: &[u8]): ?usize {
+    which: i32 = match stream { .output => -11, .errors => -12 };
+    // SAFETY: any number may be asked for, and `mode` is there to be written.
+    .{ handle, is_console } := unsafe {
+        handle := GetStdHandle(which as u32);
+        mut mode := 0u32;
+        .{ handle, GetConsoleMode(handle, &mut mode) != 0 }
+    };
+    if is_console { if text! := str::from_utf8(bytes) { return to_console(handle, text); } }
+    match write(address(handle), bytes) { count! => count, _ => .none }
+}
 
 /// A console takes text as UTF-16. This writes all of it.
 fn to_console(console: Handle, text: &str): ?usize {
@@ -55,24 +144,15 @@ fn to_console(console: Handle, text: &str): ?usize {
     mut used := 0usize;
     for c in text.chars() {
         if (used + 2) > room.len() {
-            if not show(console, &room[..used]) { return .none; }
+            if not show_units(console, &room[..used]) { return .none; }
             used = 0;
         }
-        c := c as u32;
-        if c < 0x10000 {
-            room[used] = c as u16;
-            used += 1;
-        } else {
-            above := c - 0x10000;
-            room[used] = (0xD800 + (above >> 10)) as u16;
-            room[used + 1] = (0xDC00 + (above & 0x3FF)) as u16;
-            used += 2;
-        }
+        used += put(c, &mut room[used..]);
     }
-    if show(console, &room[..used]) { text.len() } else { .none }
+    if show_units(console, &room[..used]) { text.len() } else { .none }
 }
 
-fn show(console: Handle, units: &[u16]): bool {
+fn show_units(console: Handle, units: &[u16]): bool {
     mut rest := units;
     while rest.len() > 0 {
         mut written := 0u32;
@@ -82,6 +162,110 @@ fn show(console: Handle, units: &[u16]): bool {
         rest = &rest[(written as usize)..];
     }
     true
+}
+
+// ---------------------------------------------------------------------------
+// Files
+
+/// What the system gives in place of a file that it did not open
+const NO_FILE: usize = usize::MAX;
+
+/// Another program may read, write, rename, and remove the file meanwhile, as on other systems.
+const SHARED: u32 = 1 | 2 | 4;
+
+pub fn open(path: &str, mode: Mode): File!IoError {
+    const READ: u32 = 0x80000000;
+    const WRITE: u32 = 0x40000000;
+    /// All of `WRITE` but the right to write anywhere else than at the end
+    const APPEND: u32 = 0x00120114;
+    const MAKE_OR_EMPTY: u32 = 2;
+    const THAT_IS_THERE: u32 = 3;
+    const MAKE_OR_KEEP: u32 = 4;
+    const NORMAL: u32 = 0x80;
+    .{ access, how } := match mode {
+        .read => .{ READ, THAT_IS_THERE },
+        .create => .{ WRITE, MAKE_OR_EMPTY },
+        .append => .{ APPEND, MAKE_OR_KEEP },
+    };
+    path := try wide(path);
+    // SAFETY: the path ends with a 0.
+    file := address(unsafe { CreateFileW(path.as_ptr(), access, SHARED, .none, how, NORMAL, .none) });
+    if file == NO_FILE { .{ err: last_error() } } else { file }
+}
+
+/// What the system calls a file is an address, which `File` has as a number.
+fn address(of: Handle): File { match of { at! => at as usize, .none => 0 } }
+fn handle(of: File): Handle { (try ptr_from_addr<u8>(of)) as *mut u8 }
+
+pub fn close(file: File) {
+    // SAFETY: the file is not used again.
+    unsafe { _ := CloseHandle(handle(file)); }
+}
+
+/// What is read or written at once, so that a `u32` holds its length
+const MOST: usize = 1 << 30;
+
+/// # Safety
+///
+/// As for `sys::read`.
+pub unsafe fn read(file: File, into: *mut u8, most: usize): usize!IoError {
+    mut count := 0u32;
+    // SAFETY: the caller promises that there is room.
+    try check(unsafe { ReadFile(handle(file), into, most.min(MOST) as u32, &mut count, .none) });
+    count as usize
+}
+
+pub fn write(file: File, bytes: &[u8]): usize!IoError {
+    mut count := 0u32;
+    // SAFETY: `bytes` has as many bytes at least.
+    try check(unsafe {
+        WriteFile(handle(file), bytes.as_ptr(), bytes.len().min(MOST) as u32, &mut count, .none)
+    });
+    if count == 0 { .{ err: IoError::of(.other) } } else { count as usize }
+}
+
+/// From where the system counts
+const FROM_START: u32 = 0;
+const FROM_PLACE: u32 = 1;
+
+pub fn seek(file: File, at: u64): void!IoError {
+    at := at.checked_cast<i64>() catch return .{ err: IoError::of(.other) };
+    // SAFETY: this is only about the file.
+    check(unsafe { SetFilePointerEx(handle(file), at, .none, FROM_START) })
+}
+
+/// Where the file is
+pub fn place(file: File): u64!IoError {
+    mut at := 0i64;
+    // SAFETY: `at` is there to be written, and the file stays where it is.
+    try check(unsafe { SetFilePointerEx(handle(file), 0, &mut at, FROM_PLACE) });
+    at as u64
+}
+
+pub fn size(file: File): u64!IoError {
+    mut size := 0i64;
+    // SAFETY: `size` is there to be written.
+    try check(unsafe { GetFileSizeEx(handle(file), &mut size) });
+    size as u64
+}
+
+pub fn sync(file: File): void!IoError {
+    // SAFETY: this is only about the file.
+    check(unsafe { FlushFileBuffers(handle(file)) })
+}
+
+pub fn remove(path: &str): void!IoError {
+    path := try wide(path);
+    // SAFETY: the path ends with a 0.
+    check(unsafe { DeleteFileW(path.as_ptr()) })
+}
+
+pub fn rename(from: &str, to: &str): void!IoError {
+    const REPLACE: u32 = 1;
+    from := try wide(from);
+    to := try wide(to);
+    // SAFETY: both paths end with a 0.
+    check(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), REPLACE) })
 }
 
 // ---------------------------------------------------------------------------
@@ -202,6 +386,81 @@ pub fn is_running(thread: u64): bool {
 pub fn rest() {
     // SAFETY: it only lets others run.
     unsafe { _ := SwitchToThread(); }
+}
+
+/// The system has the arguments as one text, and each program takes it apart by itself. This does
+/// it as programs in C do.
+pub fn args(): List(&'static str) {
+    line := command_line();
+    mut all: List(&'static str) = List::new();
+    mut from := 0usize;
+    while .{ arg, end }! := next_arg(line.as_bytes(), from, all.is_empty()) {
+        all.push(arg.freeze());
+        from = end;
+    }
+    all
+}
+
+fn command_line(): String {
+    mut line := String::new();
+    // SAFETY: the text ends with a 0, and stays until the process does.
+    unsafe {
+        mut at := GetCommandLineW();
+        while *at != 0 {
+            unit := *at as u32;
+            at = ptr::offset(at, 1);
+            // The two halves of a character that has no unit of its own
+            c := if (unit >> 10) == 0x36 {
+                low := *at as u32;
+                if (low >> 10) != 0x37 { super::no_text(); }
+                at = ptr::offset(at, 1);
+                0x10000 + ((unit & 0x3FF) << 10) + (low & 0x3FF)
+            } else {
+                unit
+            };
+            line.push(char::from_u32(c) catch super::no_text());
+        }
+    }
+    line
+}
+
+/// The first argument in `line` from `from` on, and where it ends. White space is between two,
+/// where it is not in quotes. In the program's name a `\` is like any other character. Elsewhere
+/// `\"` is a quote that belongs to the argument, and so is `""` in quotes, and each `\` right
+/// before a quote is written twice.
+fn next_arg(line: &[u8], from: usize, is_name: bool): ?struct { String, usize } {
+    is_space := |byte: u8| (byte == b' ') or (byte == b'\t');
+    mut at := from;
+    while (at < line.len()) and is_space(line[at]) { at += 1; }
+    if at == line.len() { return .none; }
+    mut arg: List(u8) = List::new();
+    mut in_quotes := false;
+    while (at < line.len()) and (in_quotes or not is_space(line[at])) {
+        start := at;
+        if not is_name { while (at < line.len()) and (line[at] == b'\\') { at += 1; } }
+        backslashes := at - start;
+        is_quote := (at < line.len()) and (line[at] == b'"');
+        arg.resize(arg.len() + (if is_quote { backslashes / 2 } else { backslashes }), b'\\');
+        if not is_quote {
+            if backslashes == 0 {
+                arg.push(line[at]);
+                at += 1;
+            }
+            continue;
+        }
+        at += 1;
+        is_doubled := in_quotes and not is_name and (at < line.len()) and (line[at] == b'"');
+        if (backslashes % 2) == 1 {
+            arg.push(b'"');
+        } else if is_doubled {
+            arg.push(b'"');
+            at += 1;
+        } else {
+            in_quotes = not in_quotes;
+        }
+    }
+    // What was left out is ASCII, so the rest is text as before.
+    .{ String::from_utf8(arg) catch super::no_text(), at }
 }
 
 pub fn exit(status: i32): never {

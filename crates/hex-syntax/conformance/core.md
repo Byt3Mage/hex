@@ -1,6 +1,6 @@
-[11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.14, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
+[11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.15, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
 
-[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), what searches and splits text (section 11.14), and maps with their hashers (11.6) are in `base`, and so are the cells (section 11.12), `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8).
+[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), what searches and splits text (section 11.14), and maps with their hashers (11.6) are in `base`, and so are the cells (section 11.12), `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8), and has files and arguments (section 11.15).
 
 ### 11.1 List(T)
 
@@ -24,6 +24,7 @@
 | [11.1.13] `truncate(v: &mut Self, n: usize)`, `clear(v: &mut Self)` | Keep the first `n` elements; keep none. |
 | [11.1.28] `retain(v: &mut Self, keep: F)`, where `F: type(mut fn(&T): bool)` | Drop each element that `keep` gives `false` for, asked once for each in order, and close the gaps. |
 | [11.1.30] `dedup(v: &mut Self)`, where `T: type(Eq)`; `sort_and_dedup(v: &mut Self)`, where `T: type(Ord)` | Drop each element that is equal to the one before it, and close the gaps; sort first. A sorted list keeps one of each. In one that is not sorted, `dedup` leaves equal elements that are apart. |
+| [11.1.31] `spare(v: &mut Self): *mut T`, `unsafe set_len(v: &mut Self, n: usize)` | For a system or a C library that fills a list: where the next element would be, with room for `capacity` less `len` of them; and that the first `n` are in use now. |
 | [11.1.27] `resize(v: &mut Self, n: usize, x: T)`, where `T: type(Copy)`; `resize_with(v: &mut Self, n: usize, make: F)`, where `F: type(mut fn(): T)` | Make the length `n`: drop the elements from `n` on, or add copies of `x`, or what each call of `make` gives, at the end. |
 | [11.1.14] `append(v: &mut Self, other: &mut Self)` | Move every element of `other` to the end, leaving `other` empty. |
 | [11.1.15] `extend(v: &mut Self, items: I)`, where `I: type(Iterator(Item = T))` | Add each item of `items` at the end. |
@@ -414,3 +415,21 @@ fn components(source: Source): Tokens {
 | [11.14.7] `split_once(s: &Self, by: &str): ?struct { &'s str, &'s str }` | What is before the first `by`, and what is after it. |
 | [11.14.8] `lines(s: &Self): Lines('s)`, `words(s: &Self): Words('s)` | Iterators over the lines, without the `\n` or `\r\n` at the end of each, where the last may have none; and over the parts between white space, none of which is empty. |
 | [11.14.9] `char_indices(s: &Self): CharIndices('s)` | An iterator over the characters, each after the index at which it starts. |
+
+### 11.15 Files and arguments
+
+[11.15.1] `std::fs` has the files of the system. A path is a `&str` with `/` between its parts, on Windows too, and one that does not start at a root is from the folder that the program runs in. A file whose name is not valid Unicode cannot be named.
+
+| Function | Meaning |
+| --- | --- |
+| [11.15.2] `fs::read(path: &str): List(u8)!IoError`, `fs::read_text(path: &str): String!IoError` | All bytes of a file; its text, where bytes that are not valid UTF-8 are an error of the kind `not_text`. |
+| [11.15.3] `fs::write(path: &str, bytes: &[u8]): void!IoError`, `fs::remove(path: &str): void!IoError`, `fs::rename(from: &str, to: &str): void!IoError` | Make `bytes` all that is in a file, which is made when it is not there; remove a file; give a file another path on the same disk, in place of a file that is there. |
+| [11.15.4] `File::open(path: &str): File!IoError`, `File::create(path: &str): File!IoError`, `File::append(path: &str): File!IoError` | Open a file to be read; to be written, made or emptied first; or to be written at its end, made first when it is not there. A `File` is closed when it is dropped. |
+| [11.15.5] `read(f: &mut Self, into: &mut [u8]): usize!IoError`, `read_rest(f: &mut Self, into: &mut ListIn(u8, A)): void!IoError` | Read some of what comes next, and give how many bytes that is, which is 0 at the end; add all that comes next to a list. |
+| [11.15.6] `write(f: &mut Self, bytes: &[u8]): void!IoError`, `seek(f: &mut Self, at: u64): void!IoError`, `size(f: &Self): u64!IoError`, `sync(f: &mut Self): void!IoError` | Write all of `bytes`; go to a byte, counted from the start; how many bytes the file has; wait until what was written is on the disk. |
+
+[11.15.7] **Small writes.** Each call of a `File` asks the system. `Writer::new(file: File): Writer` collects what is written, and gives it to the system 16 KiB at a time. It implements `Write`, so `write(&mut out, value)` shows a value in the file, and it has `write(w: &mut Self, bytes: &[u8]): void!IoError` and `flush(w: &mut Self): void!IoError` too. After an error it writes nothing more, and `finish(w: Self): void!IoError`, which writes what is left and closes the file, gives the first one. So one look at the end is enough. A `Writer` that is dropped without `finish` writes what is left, and an error of that is lost.
+
+[11.15.8] **Errors.** `std::IoError` has a `kind: IoErrorKind`, which is the same on every system, and a `code: i32`, which is the system’s own number, or 0 when it was not the system that found the error. The kinds are `not_found`, `no_access`, `exists`, `not_text`, `bad_path`, `no_space`, and `other`. A folder where a file is wanted is `no_access`. The error does not say which path it was for.
+
+[11.15.9] **Arguments.** `std::args(): &'static [&'static str]` gives what the program was started with: its own name first, and then each argument. The first call makes the list, which stays until the program ends. An argument that is not valid Unicode panics. The list is empty in a program with a start function of its own (14.5.3).

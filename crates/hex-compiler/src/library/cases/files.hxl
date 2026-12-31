@@ -1,0 +1,149 @@
+// `std::fs`: what each function does with files in a folder of its own, whose path is the first
+// argument.
+
+use core::target::OS;
+use std::{List, String, IoError, IoErrorKind, args, format, fs, fs::{File, Writer}};
+
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
+fn is_error<T>(x: T!IoError, kind: IoErrorKind): bool { match x { .{ err: e } => e.kind == kind, _ => false } }
+fn path(name: &str): String { format(@fmt("{args()[1]}/{name}")) }
+
+fn whole(): void!IoError {
+    a := path("whole é.txt");
+    b := path("other.txt");
+    need(is_error(fs::read(&a), .not_found), "nothing is there yet");
+    try fs::write(&a, "one\ntwo".as_bytes());
+    need((try fs::read_text(&a)).as_str() == "one\ntwo", "read_text");
+    try fs::write(&a, "3".as_bytes());
+    need((try fs::read(&a))[..] == [b'3'][..], "write empties it first");
+    try fs::write(&a, &[]);
+    need((try fs::read(&a)).is_empty(), "an empty file");
+    try fs::write(&a, &[b'a', 0xFF]);
+    need(is_error(fs::read_text(&a), .not_text), "what is no text");
+    try fs::write(&b, "b".as_bytes());
+    try fs::rename(&a, &b);
+    need(is_error(fs::read(&a), .not_found) and ((try fs::read(&b)).len() == 2), "rename puts it in place of another");
+    try fs::remove(&b);
+    need(is_error(fs::remove(&b), .not_found) and is_error(fs::rename(&b, &a), .not_found), "remove");
+}
+
+fn errors() {
+    need(is_error(fs::read(args()[1]), .no_access) and is_error(fs::remove(args()[1]), .no_access), "a folder");
+    need(is_error(File::create(args()[1]), .no_access), "a folder is not written");
+    need(is_error(fs::read(&path("no/such")), .not_found) and is_error(fs::read(""), .not_found), "no folder");
+    zero := fs::read("a\0b");
+    need(is_error(zero, .bad_path), "a path with a 0");
+    match fs::read("a\0b") { .{ err: e } => need(e.code == 0, "which the system does not see"), _ => {} }
+    need(is_error(fs::write(&path("x\0"), &[]), .bad_path) and is_error(fs::remove("\0"), .bad_path), "nor any other");
+}
+
+/// More than Windows takes at once
+fn long(): void!IoError {
+    mut a := path("");
+    for _ in 0..200 { a.push_str("./"); }
+    a.push_str("long");
+    try fs::write(&a, "a".as_bytes());
+    need((try fs::read_text(&path("long"))).as_str() == "a", "a long path");
+    try fs::remove(&a);
+}
+
+fn parts(): void!IoError {
+    a := path("parts");
+    {
+        mut file := try File::create(&a);
+        try file.write("0123456789".as_bytes());
+        try file.seek(3);
+        try file.write("abc".as_bytes());
+        try file.seek(12);
+        try file.write("z".as_bytes());
+        try file.write(&[]);
+        try file.sync();
+        need((try file.size()) == 13, "size");
+        mut room := [0u8 ** 1];
+        need(match file.read(&mut room) { .{ err: _ } => true, _ => false }, "it is not open to be read");
+    }
+    mut file := try File::open(&a);
+    mut room := [0u8 ** 4];
+    need(((try file.read(&mut room)) == 4) and (room[..] == *"012a".as_bytes()), "read");
+    need((try file.read(&mut room[..0])) == 0, "read nothing");
+    mut rest := List::from([b'<']);
+    try file.read_rest(&mut rest);
+    need(rest[..] == *"<bc6789\0\0z".as_bytes(), "read_rest adds what is left");
+    need(((try file.read(&mut room)) == 0) and ((try file.size()) == 13), "at the end");
+    try file.read_rest(&mut rest);
+    need(rest.len() == 10, "and nothing after it");
+    try file.seek(100);
+    need((try file.read(&mut room)) == 0, "beyond the end");
+    try file.seek(11);
+    rest.clear();
+    kept := rest.capacity();
+    try file.read_rest(&mut rest);
+    need((rest[..] == *"\0z".as_bytes()) and (rest.capacity() == kept), "in the room that is there");
+    need(match file.write("x".as_bytes()) { .{ err: _ } => true, _ => false }, "it is not open to be written");
+
+    mut first := try File::append(&a);
+    mut second := try File::append(&a);
+    try first.write("1".as_bytes());
+    try second.write("2".as_bytes());
+    try first.write("3".as_bytes());
+    need((try fs::read(&a))[13..] == *"123".as_bytes(), "append always writes at the end");
+    mut new := try File::append(&path("new"));
+    need((try new.size()) == 0, "append makes a file");
+}
+
+fn large(): void!IoError {
+    a := path("large");
+    mut bytes: List(u8) = List::with_capacity(5_000_000);
+    for i in 0..5_000_000u32 { bytes.push(((i *% 2654435761) >> 24) as u8); }
+    try fs::write(&a, &bytes);
+    need(try fs::read(&a) == bytes, "a large file");
+}
+
+fn writer(): void!IoError {
+    a := path("writer");
+    mut out := Writer::new(try File::create(&a));
+    mut wanted := String::new();
+    for i in 0..20_000 {
+        _ := write(&mut out, @fmt("{i} "));
+        _ := write(&mut wanted, @fmt("{i} "));
+    }
+    need((try fs::read(&a)).len() > 0, "it writes when it has a block");
+    try out.flush();
+    need(try fs::read_text(&a) == wanted, "flush");
+    long: List(u8) = List::filled(100_000, b'x');
+    try out.write("<".as_bytes());
+    try out.write(&long);
+    try out.write(">".as_bytes());
+    try out.finish();
+    bytes := try fs::read(&a);
+    size := wanted.len();
+    need((bytes.len() == (size + 100_002)) and (bytes[size] == b'<') and (bytes[size + 100_001] == b'>'), "in order");
+    { mut out := Writer::new(try File::create(&a)); try out.write("left".as_bytes()); }
+    need((try fs::read_text(&a)).as_str() == "left", "one that is dropped");
+}
+
+/// What only this system does, and files that only it has
+fn special(): void!IoError {
+    if OS != .{ some: .linux } { return; }
+    mut long := path("");
+    for _ in 0..300 { long.push('n'); }
+    need(is_error(fs::write(&long, &[]), .bad_path), "a name that is too long");
+    for _ in 0..5000 { long.push('n'); }
+    need(is_error(fs::write(&long, &[]), .bad_path), "a path that is too long");
+    need((try fs::read_text("/proc/self/stat")).len() > 10, "a file whose size nobody knows");
+    mut full := Writer::new(try File::create("/dev/full"));
+    _ := write(&mut full, "text");
+    need(is_error(full.flush(), .no_space), "a full disk");
+    need(is_error(full.write(&[]), .no_space), "it writes nothing more");
+    need(is_error(full.finish(), .no_space), "and tells at the end");
+}
+
+pub fn main(): void!IoError {
+    try whole();
+    errors();
+    try long();
+    try parts();
+    try large();
+    try writer();
+    special()
+}
