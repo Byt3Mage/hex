@@ -188,8 +188,29 @@ pub extern "C" fn main_part(): i32 {
     if asked(ROUNDS, whole) != WHOLE { return 20; }
     comptime if HAS_F32 { if asked(ROUNDS, small) != SMALL { return 21; } }
     comptime if HAS_F64 { if asked(ROUNDS, large) != LARGE { return 22; } }
+    if (i64::parse("-9223372036854775808") != .{ some: i64::MIN }) or (u32::parse("4294967296") != .none) { return 23; }
+    comptime if HAS_F32 { if asked(1, single_from_text) != SINGLE_FROM_TEXT { return 24; } }
+    comptime if HAS_F64 { if asked(1, double_from_text) != DOUBLE_FROM_TEXT { return 25; } }
     pointers()
 }
+
+/// One of each way that a float is found: with one operation, by the table, and by its digits
+const TEXTS: [&str; 5] = ["-12.75", "1.17549435e-38", "0.1234567890123456789012", "16777217", "9007199254740993"];
+
+fn single_from_text(rounds: usize): u64 {
+    mut sum := 0u64;
+    for s in TEXTS.iter() { sum = (sum *% 31) +% ((f32::parse(*s) catch 0.0).to_bits() as u64); }
+    sum
+}
+
+fn double_from_text(rounds: usize): u64 {
+    mut sum := 0u64;
+    for s in TEXTS.iter() { sum = (sum *% 31) +% (f64::parse(*s) catch 0.0).to_bits(); }
+    sum
+}
+
+const SINGLE_FROM_TEXT: u64 = single_from_text(1);
+const DOUBLE_FROM_TEXT: u64 = double_from_text(1);
 
 const HAS_F32: bool = (usize::BITS == 64) or core::target::has(.fp32);
 const HAS_F64: bool = (usize::BITS == 64) or core::target::has(.fp64);

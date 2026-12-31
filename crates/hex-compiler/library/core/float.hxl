@@ -11,8 +11,8 @@ use package::format::ascii;
 pub(package) struct Parts {
     negative: bool,
     /// The value is `number * 2^exponent`, unless it is infinite or a NaN.
-    number: u64,
-    exponent: i32,
+    pub(package) number: u64,
+    pub(package) exponent: i32,
     /// Whether the float below is only half as far as the one above.
     is_edge: bool,
     is_finite: bool,
@@ -190,32 +190,49 @@ fn shortest(x: &Parts, room: &mut [u8; 17]): struct { usize, i32 } {
 
 /// A number whose digits are still to be written: `rest / scale`, which is less
 /// than 1, times ten to the power of `point`.
-struct Exact { rest: Large, scale: Large, point: i32 }
+pub(package) struct Exact { rest: Large, scale: Large, pub(package) point: i32 }
 
 impl Copy for Exact {}
 
 impl Exact {
-    /// `x`, to be written with `places` digits after its point, or after its
-    /// first digit.
-    fn new(x: &Parts, places: usize, after_first: bool): Self {
-        if x.number == 0 { return Exact { rest: Large::shifted(0, 0), scale: Large::shifted(1, 0), point: 1 }; }
-        up := if x.exponent > 0 { x.exponent as u32 } else { 0 };
-        down := if x.exponent < 0 { (-x.exponent) as u32 } else { 0 };
-        mut rest := Large::shifted(x.number, up);
+    /// `number * 2^exponent`, which is not 0 and is no more than a float can be, or is halfway
+    /// from one to the next
+    pub(package) fn of(number: u64, exponent: i32): Self {
+        up := if exponent > 0 { exponent as u32 } else { 0 };
+        down := if exponent < 0 { (-exponent) as u32 } else { 0 };
+        mut rest := Large::shifted(number, up);
         mut scale := Large::shifted(1, down);
-        mut point := power_above(x.number, x.exponent);
+        mut point := power_above(number, exponent);
         if point > 0 { scale.times_power(point as u32); } else { rest.times_power((-point) as u32); }
         if rest.cmp(&scale) != .less {
             point += 1;
             scale.times(10);
         }
-        // Rounding may give the next power of ten, as 9.99 becomes 10.0.
-        digits := (places as i64) + (if after_first { 1 } else { point as i64 });
-        if rounds_up(&rest, &scale, digits, false) {
-            return Exact { rest: Large::shifted(1, 0), scale: Large::shifted(10, 0), point: point + 1 };
-        }
         Exact { rest, scale, point }
     }
+
+    /// `x`, to be written with `places` digits after its point, or after its
+    /// first digit.
+    fn new(x: &Parts, places: usize, after_first: bool): Self {
+        if x.number == 0 { return Exact { rest: Large::shifted(0, 0), scale: Large::shifted(1, 0), point: 1 }; }
+        exact := Exact::of(x.number, x.exponent);
+        point := exact.point;
+        // Rounding may give the next power of ten, as 9.99 becomes 10.0.
+        digits := (places as i64) + (if after_first { 1 } else { point as i64 });
+        if rounds_up(&exact.rest, &exact.scale, digits, false) {
+            return Exact { rest: Large::shifted(1, 0), scale: Large::shifted(10, 0), point: point + 1 };
+        }
+        exact
+    }
+
+    /// The next digit
+    pub(package) fn next(e: &mut Self): u8 {
+        e.rest.times(10);
+        e.rest.divide(&e.scale)
+    }
+
+    /// Whether every digit after this is 0
+    pub(package) fn is_done(e: &Self): bool { e.rest.len == 0 }
 
     /// The digits, with the point after the first `point`, and `places` after it.
     fn write(e: &Self, point: i32, places: usize, out: &mut Formatter): void!WriteError {
@@ -235,8 +252,7 @@ impl Exact {
     /// The next digit, after which `left`, less this one, are to follow.
     fn digit(e: &mut Self, left: &mut i64, out: &mut Formatter): void!WriteError {
         *left -= 1;
-        e.rest.times(10);
-        mut digit := e.rest.divide(&e.scale);
+        mut digit := e.next();
         if rounds_up(&e.rest, &e.scale, *left, (digit & 1) == 1) {
             digit += 1;
             e.rest = Large::shifted(0, 0);
@@ -265,7 +281,7 @@ fn rounds_up(rest: &Large, scale: &Large, digits: i64, odd: bool): bool {
 }
 
 /// A whole number of up to 1280 bits, the lowest first. No float needs more.
-struct Large { words: [u32; 40], len: usize }
+pub(package) struct Large { words: [u32; 40], len: usize }
 
 impl Copy for Large {}
 
@@ -282,6 +298,31 @@ impl Large {
         mut large := Large { words, len: first + 3 };
         large.trim();
         large
+    }
+
+    /// 5 to the power of `power`, times a power of 2. Below 0 it is what is before the point of
+    /// that, which has 128 bits at least down to a power of -376.
+    pub(package) fn power_of_five(power: i32): Self {
+        mut large := Large::shifted(1, if power < 0 { 1000 } else { 0 });
+        // 5^13 is the largest that fits in a word.
+        mut left := power;
+        while left >= 13 { large.times(1220703125); left -= 13; }
+        while left > 0 { large.times(5); left -= 1; }
+        while left <= -13 { large.divide_by(1220703125); left += 13; }
+        while left < 0 { large.divide_by(5); left += 1; }
+        large
+    }
+
+    /// The first 128 bits of what is not 0, from the highest that is 1
+    pub(package) fn first_bits(a: &Self): struct { u64, u64 } {
+        // Two words from the top, `i` pairs down
+        pair := |i: usize|: u64 {
+            at := |i: usize|: u64 { if i < a.len { a.words[a.len - 1 - i] as u64 } else { 0 } };
+            (at(2 * i) << 32) | at((2 * i) + 1)
+        };
+        zeros := pair(0).leading_zeros();
+        first := |i: usize|: u64 { (pair(i) << zeros) | ((pair(i + 1) >> 1) >> (63 - zeros)) };
+        .{ first(0), first(1) }
     }
 
     /// Leaves out the zeros at the top.
@@ -310,6 +351,19 @@ impl Large {
             a.words[a.len] = carry as u32;
             a.len += 1;
         }
+    }
+
+    /// `a / by`, without the rest
+    fn divide_by(a: &mut Self, by: u32) {
+        mut rest: u64 = 0;
+        mut i := a.len;
+        while i > 0 {
+            i -= 1;
+            rest = (rest << 32) | (a.words[i] as u64);
+            a.words[i] = (rest / (by as u64)) as u32;
+            rest %= by as u64;
+        }
+        a.trim();
     }
 
     /// Times ten to the power of `power`

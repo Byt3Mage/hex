@@ -1,0 +1,131 @@
+// `Int::parse` and `Float::parse`: what is a number, what is none, and what is the nearest.
+
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
+fn is_int<T: type(Int)>(s: &str, x: T) { if T::parse(s) != .{ some: x } { @panic("`{s}` is not {x}"); } }
+fn no_int<T: type(Int)>(s: &str, like: T) { if T::parse(s) != .none { @panic("`{s}` is a number"); } }
+fn long(s: &str, x: f64) {
+    y := f64::parse(s) catch @panic("`{s}` is no number");
+    if x.to_bits() != y.to_bits() { @panic("`{s}` is not {y:e}"); }
+}
+fn single(s: &str, x: f32) {
+    y := f32::parse(s) catch @panic("`{s}` is no number");
+    if x.to_bits() != y.to_bits() { @panic("`{s}` is not {y:e}"); }
+}
+
+fn integers() {
+    is_int("0", 0i32);
+    is_int("-0", 0i32);
+    is_int("+7", 7i32);
+    is_int("-42", -42i32);
+    is_int("000000000000000000000012", 12u8);
+    is_int("255", 255u8);
+    is_int("+255", 255u8);
+    is_int("-128", -128i8);
+    is_int("127", 127i8);
+    is_int("127", 127u7);
+    is_int("-4", -4i3);
+    is_int("18446744073709551615", u64::MAX);
+    is_int("9223372036854775807", i64::MAX);
+    is_int("-9223372036854775808", i64::MIN);
+    is_int("4000000000", 4000000000usize);
+    for s in ["", "+", "-", "--1", "+-1", " 1", "1 ", "1_000", "0x1", "1.0", "1e3", "a", "/", ":", "é", "1\n"].iter() {
+        no_int(*s, 0i64);
+        no_int(*s, 0u64);
+    }
+    for s in ["256", "-1", "-0", "99999999999999999999999"].iter() { no_int(*s, 0u8); }
+    for s in ["128", "-129"].iter() { no_int(*s, 0i8); }
+    for s in ["9223372036854775808", "-9223372036854775809", "-18446744073709551615", "18446744073709551616"].iter() {
+        no_int(*s, 0i64);
+    }
+    no_int("18446744073709551616", 0u64);
+    no_int("4", 0i3);
+}
+
+fn radixes() {
+    need(u32::parse_radix("ff", 16) == .{ some: 255 }, "small letters");
+    need(u32::parse_radix("FFFFFFFF", 16) == .{ some: u32::MAX }, "large letters");
+    need(u64::parse_radix("ffffffffffffffff", 16) == .{ some: u64::MAX }, "all bits");
+    need(u64::parse_radix("10000000000000000", 16) == .none, "one more");
+    need(i32::parse_radix("-1010", 2) == .{ some: -10 }, "binary");
+    need(i64::parse_radix("-zz", 36) == .{ some: -1295 }, "the largest radix");
+    need(u8::parse_radix("377", 8) == .{ some: 255 }, "octal");
+    for s in ["2", "g", "@", "[", "`", "{", ""].iter() { need(u32::parse_radix(*s, 2) == .none, "no digit of it"); }
+    need(u32::parse_radix("fg", 16) == .none, "a letter past it");
+    need(u64::parse_radix("3w5e11264sgsf", 36) == .{ some: u64::MAX }, "the most in the largest radix");
+    need(u64::parse_radix("3w5e11264sgsg", 36) == .none, "one more of that");
+}
+
+fn floats() {
+    long("0", 0.0);
+    long("-0", -0.0);
+    long("-0.000e5", -0.0);
+    long("0e999999999999999999999", 0.0);
+    long("1", 1.0);
+    long("+1.5", 1.5);
+    long(".5", 0.5);
+    long("5.", 5.0);
+    long("-.5e1", -5.0);
+    long("1e-9", 0.000000001);
+    long("1E+3", 1000.0);
+    long("0.1", 0.1);
+    long("123456789012345678901234567890", 123456789012345678901234567890.0);
+    long("inf", 1.0 / 0.0);
+    long("-inf", -1.0 / 0.0);
+    long("+inf", 1.0 / 0.0);
+    not_a_number := f64::parse("NaN") catch 0.0;
+    need(not_a_number != not_a_number, "NaN");
+    small := f32::parse("NaN") catch 0.0;
+    need(small != small, "NaN as an `f32`");
+    for s in ["", ".", "+", "-", "e5", ".e5", "1e", "1e+", "1e-", "1e5.0", "1.2.3", " 1", "1 ", "1_0", "1f", "0x1p3", "Inf", "infinity", "nan", "-NaN", "+NaN", "--1", "1e5e5", "é"].iter() {
+        need((f64::parse(*s) == .none) and (f32::parse(*s) == .none), "no number");
+    }
+}
+
+/// The ends of what a float can be, and what is halfway between two
+fn edges() {
+    long("1.7976931348623157e308", f64::from_bits(0x7FEFFFFFFFFFFFFF));
+    long("1.7976931348623158079e308", f64::from_bits(0x7FEFFFFFFFFFFFFF));
+    need(f64::parse("1.7976931348623159e308") == .none, "too large");
+    need((f64::parse("1e309") == .none) and (f64::parse("-1e400") == .none) and (f64::parse("1e99999999999999999999") == .none), "far too large");
+    long("5e-324", f64::from_bits(1));
+    long("2.4703282292062328e-324", f64::from_bits(1));
+    long("2.4703282292062327e-324", 0.0);
+    long("-1e-400", -0.0);
+    long("1e-99999999999999999999", 0.0);
+    long("2.2250738585072011e-308", f64::from_bits(0xFFFFFFFFFFFFF));
+    long("2.2250738585072014e-308", f64::from_bits(0x10000000000000));
+    // 2^53 + 1 is halfway, and what is after it decides.
+    long("9007199254740993", 9007199254740992.0);
+    long("9007199254740993.0", 9007199254740992.0);
+    long("9007199254740993.00000000000000000000000000000000000000", 9007199254740992.0);
+    long("9007199254740993.00000000000000000000000000000000000001", 9007199254740994.0);
+    long("9007199254740992.99999999999999999999999999999999999999", 9007199254740992.0);
+    long("9007199254740995", 9007199254740996.0);
+    long("0.00900719925474099300000000000000000000e18", 9007199254740992.0);
+    long("900719925474099300000000000000000000001e-23", 9007199254740994.0);
+    // This once kept other parsers busy for ever.
+    long("2.2250738585072012e-308", f64::from_bits(0x10000000000000));
+
+    single("16777217", 16777216.0);
+    single("16777217.0000000000000000000000000001", 16777218.0);
+    // Rounded to an `f64` first, this would be halfway, and go to the other side.
+    single("1.00000017881393432617187499", 1.0000001);
+    single("1.00000017881393432617187500", 1.0000002);
+    single("3.4028235e38", f32::from_bits(0x7F7FFFFF));
+    need((f32::parse("3.4028236e38") == .none) and (f32::parse("1e39") == .none), "too large for an `f32`");
+    single("1e-45", f32::from_bits(1));
+    single("7.006492321624085e-46", 0.0);
+    single("7.0064923216240854e-46", f32::from_bits(1));
+    single("1.1754942e-38", f32::from_bits(0x7FFFFF));
+}
+
+fn all(): i32 {
+    integers();
+    radixes();
+    floats();
+    edges();
+    3
+}
+const EARLY: i32 = all();
+
+pub fn main(): i32 { need(all() == EARLY, "while compiling and when it runs"); 0 }

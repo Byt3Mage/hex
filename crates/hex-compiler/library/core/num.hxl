@@ -2,6 +2,8 @@
 // nothing else can. Their methods are what generic code can do with a number,
 // and none of them traps (spec 11.8, 13.2).
 
+use package::{parse, ptr, trap};
+
 /// Every integer type.
 pub trait Int is type(
     Copy, Clone, Default, Ord, Hash, Debug, Format, Bits, Send, Sync,
@@ -125,6 +127,23 @@ pub trait Int is type(
     /// The greater of two values
     fn max(a: Self, b: Self): Self { if a < b { b } else { a } }
 
+    /// The number in `s`, which has nothing else, or `.none`: digits, with a `+` or, for a
+    /// signed type, a `-` before them if it has one. A number that the type does not have is
+    /// `.none` too.
+    fn parse(s: &str): ?Self { parse::int<Self>(s, 10) }
+
+    /// As `parse`, with digits of the radix `radix`: from 2 to 36, where the letters, large or
+    /// small, are the digits from 10 on.
+    ///
+    /// # Traps
+    ///
+    /// With code 6, for any other radix.
+    #[at_caller]
+    fn parse_radix(s: &str, radix: u32): ?Self {
+        if (radix < 2) or (radix > 36) { trap::panic_with("a radix is from 2 to 36"); }
+        parse::int<Self>(s, radix)
+    }
+
     /// `x as U`, or `.none` when `U` has no such value.
     fn checked_cast<U: type(Int)>(x: Self): ?U {
         y := cast<Self, U>(x);
@@ -164,6 +183,18 @@ pub trait Float is type(
     /// `(x * a) + b`, rounded once. Where the processor has no instruction for it, this takes
     /// several times as long as the two operators.
     #[intrinsic(mul_add)] fn mul_add(x: Self, a: Self, b: Self): Self;
+
+    /// The value nearest to the number in `s`, which has nothing else, or `.none`: digits, with
+    /// a point among them, before them, or after them, a power of ten after an `e`, and a sign,
+    /// each if it has one. `inf` and `NaN` are what formatting gives. A number that is too large
+    /// is `.none`, and one that is too small is 0.
+    fn parse(s: &str): ?Self {
+        is_single := sizeof(Self) == 4;
+        bits := try if is_single { parse::float(s, parse::Shape::SINGLE) } else { parse::float(s, parse::Shape::DOUBLE) };
+        // SAFETY: these are the bits of a float of this size, which are the first in memory on
+        // every processor that a program can be for.
+        unsafe { ptr::read(@raw(bits) as *Self) }
+    }
 
     /// The lesser number, where `-0.0` is less than `0.0`. A NaN counts only
     /// beside another.

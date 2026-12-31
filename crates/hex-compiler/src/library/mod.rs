@@ -30,6 +30,7 @@ pub const CORE: &[(&str, &str)] = files![
     "core/num.hxl",
     "core/ops.hxl",
     "core/option.hxl",
+    "core/parse.hxl",
     "core/ptr.hxl",
     "core/reflect.hxl",
     "core/routines.hxl",

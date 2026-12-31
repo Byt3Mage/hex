@@ -383,6 +383,71 @@ fn what_is_unsafe_says_why() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+// rule: 11.8.16, 11.8.17, 11.8.18
+#[test]
+fn numbers_from_text() {
+    is_right(include_str!("cases/parse.hxl"));
+}
+
+// rule: 11.8.18
+#[test]
+fn a_radix_that_there_is_not() {
+    for radix in ["1", "37", "0"] {
+        let text = format!("const N: ?i32 = i32::parse_radix(\"1\", {radix});");
+        let mut p = file(&text);
+        let found = p.db.diagnostics(p.app);
+        let shown: Vec<String> = found.iter().map(|error| error.kind.to_string()).collect();
+        assert!(
+            shown.iter().any(|error| error.contains("a radix is from 2 to 36")),
+            "{shown:?}"
+        );
+    }
+}
+
+/// Rust reads each text as the same float.
+// rule: 11.8.17
+#[test]
+fn floats_as_rust_reads_them() {
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) % below
+    };
+    let mut lines = String::new();
+    for index in 0..600 {
+        let bits = (next(1 << 52) << 11) | next(1 << 11);
+        let text = match index % 6 {
+            0 => format!("{:e}", f64::from_bits(bits)),
+            // Next to 0
+            1 => format!("{:e}", f64::from_bits(bits >> (12 + next(50)))),
+            2 => format!("{}.{:03}", next(10_000), next(1000)),
+            3 => format!("{:e}", f32::from_bits(bits as u32)),
+            // Halfway between two of the type `f32`, and beside that
+            4 => {
+                let low = f32::from_bits((bits as u32) & 0x7F7F_FFFE);
+                let middle = (f64::from(low) + f64::from(f32::from_bits(low.to_bits() + 1))) / 2.0;
+                format!("{middle:.200}{}", next(2))
+            }
+            _ => format!("{}{:019}.{:019}e{}", bits, bits, bits, next(700) as i64 - 370),
+        };
+        let (x, y) = (
+            text.parse::<f64>().expect("a number"),
+            text.parse::<f32>().expect("a number"),
+        );
+        if x.is_finite() {
+            lines.push_str(&format!("    long(\"{text}\", f64::from_bits({}));\n", x.to_bits()));
+        }
+        if y.is_finite() {
+            lines.push_str(&format!("    single(\"{text}\", f32::from_bits({}));\n", y.to_bits()));
+        }
+    }
+    let checks = include_str!("cases/parse.hxl");
+    let checks = checks.split("fn integers").next().expect("what checks a number");
+    is_right(&format!("{checks}\npub fn main(): i32 {{\n{lines}    0\n}}\n"));
+}
+
 /// The text of each float is what Rust gives, which finds it in another way.
 // rule: 11.3.15, 11.3.11
 #[test]

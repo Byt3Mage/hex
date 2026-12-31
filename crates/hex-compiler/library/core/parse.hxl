@@ -1,0 +1,396 @@
+// Numbers from text (spec 11.8.16, 11.8.17): what `Int::parse` and `Float::parse` do.
+//
+// A float is worked out from its first 19 digits and the power of ten. Where both are exact as an
+// `f64`, that is one operation. Otherwise it is done in whole numbers, and for an `f32` always,
+// since the processor may have no `f64`. The power is the product of two numbers of a small table,
+// cut off after 128 bits, and so may be a little too small. Nearly always that cannot change
+// which float is the nearest. Where it could, the digits are compared with those of the number
+// halfway between the two floats, which are exact.
+//
+// The method is that of Eisel and Lemire, "Number Parsing at a Gigabyte per Second".
+
+use package::float::{Exact, Large, Parts};
+use package::num::{cast, is_signed};
+use package::{ptr, target};
+
+// ---------------------------------------------------------------------------
+// Integers
+
+pub(package) fn int<T: type(Int)>(s: &str, radix: u32): ?T {
+    .{ negative, digits } := signed(s.as_bytes());
+    if negative and not is_signed(T) { return .none; }
+    size := try magnitude(digits, radix);
+    if not negative { return size.checked_cast<T>(); }
+    if size > (1 << 63) { return .none; }
+    // The bits of `-size`, which is no less than the least `i64`
+    cast<u64, i64>(0 -% size).checked_cast<T>()
+}
+
+/// Whether there is a `-` first, and what is after that or a `+`
+fn signed(s: &[u8]): struct { bool, &[u8] } {
+    match s {
+        [b'-', ..rest] => .{ true, rest },
+        [b'+', ..rest] => .{ false, rest },
+        _ => .{ false, s },
+    }
+}
+
+/// The number with these digits, of which there must be one
+fn magnitude(digits: &[u8], radix: u32): ?u64 {
+    if digits.is_empty() { return .none; }
+    // So many digits always fit.
+    fits := (digits.len() <= 16) and (radix <= 16);
+    radix := radix as u64;
+    mut size := 0u64;
+    for byte in digits.iter() {
+        digit := digit_of(*byte);
+        if digit >= radix { return .none; }
+        size = if fits { (size *% radix) +% digit } else { try (try size.checked_mul(radix)).checked_add(digit) };
+    }
+    size
+}
+
+/// The digit that `byte` is in the radix 36, or more than any of them
+fn digit_of(byte: u8): u64 {
+    digit := (byte as u64) -% (b'0' as u64);
+    if digit < 10 { return digit; }
+    letter := ((byte | 0x20) as u64) -% (b'a' as u64);
+    if letter < 26 { letter + 10 } else { 36 }
+}
+
+// ---------------------------------------------------------------------------
+// Floats
+
+/// The kind of a float: how many bits are after its point, and how many its exponent has
+pub(package) struct Shape { fraction: i32, width: i32 }
+
+impl Copy for Shape {}
+
+impl Shape {
+    pub(package) const SINGLE: Self = Shape { fraction: 23, width: 8 };
+    pub(package) const DOUBLE: Self = Shape { fraction: 52, width: 11 };
+
+    /// The greatest power of two that it can be, which its exponent has added
+    fn most_power(k: Self): i32 { (1 << (k.width - 1)) - 1 }
+
+    /// The bits of what is infinite, which are the least that stand for no number
+    fn infinity(k: Self): u64 { ((1u64 << k.width) - 1) << k.fraction }
+}
+
+/// The bits of the float of the kind `k` that is nearest to the number in `s`
+pub(package) fn float(s: &str, comptime k: Shape): ?u64 {
+    .{ negative, rest } := signed(s.as_bytes());
+    bits := match Decimal::read(rest) {
+        d! => {
+            bits := nearest(&d, k);
+            if bits >= k.infinity() { return .none; }
+            bits
+        }
+        .none => {
+            if s == "NaN" { return k.infinity() | (1 << (k.fraction - 1)); }
+            if *rest != *"inf".as_bytes() { return .none; }
+            k.infinity()
+        }
+    };
+    bits | ((negative as u64) << (k.fraction + k.width))
+}
+
+/// `number * 10^power`, and the text that it was read from
+struct Decimal('s) {
+    /// The first digits, without the zeros before them
+    number: u64,
+    power: i64,
+    /// How many digits `number` has
+    count: u32,
+    /// Whether one of the digits that are not in `number` is no zero, so that the value is
+    /// more, but less than with 1 more in `number`
+    is_more: bool,
+    /// All digits, and the point among them
+    digits: &'s [u8],
+}
+
+/// The most digits that always fit in a `u64`
+const MOST: u32 = 19;
+
+impl<'o> Decimal('o) {
+    /// What is written there in full, without a sign
+    #[inline(always)]
+    fn read(s: &'o [u8]): ?Self {
+        mut is_more := false;
+        mut power := 0i64;
+        // Where the digits after the point start, or 0 before the point
+        mut after := 0;
+        mut taken := Taken { number: 0, count: 0, at: 0 }.eights(s);
+        while taken.at < s.len() {
+            byte := s[taken.at];
+            digit := byte -% b'0';
+            taken.at = taken.at +% 1;
+            if digit < 10 {
+                if taken.count < MOST {
+                    taken.number = (taken.number *% 10) +% (digit as u64);
+                    taken.count = taken.count +% ((taken.number != 0) as u32);
+                } else {
+                    is_more |= digit != 0;
+                    power += 1;
+                }
+            } else if (byte == b'.') and (after == 0) {
+                after = taken.at;
+                taken = taken.eights(s);
+            } else {
+                taken.at -= 1;
+                break;
+            }
+        }
+        .{ number, count, at } := taken;
+        // There must be a digit beside the point.
+        if at <= ((after != 0) as usize) { return .none; }
+        if after != 0 { power -= (at - after) as i64; }
+        if at < s.len() {
+            if (s[at] | 0x20) != b'e' { return .none; }
+            power += try exponent(&s[(at + 1)..]);
+        }
+        Decimal { number, count, power, is_more, digits: &s[..at] }
+    }
+
+    /// How the value compares with `x`, digit by digit
+    fn compare(d: &Self, x: Exact): Ordering {
+        mut x := x;
+        point := (d.count as i64) + d.power;
+        if point != (x.point as i64) { return point.cmp(&(x.point as i64)); }
+        mut started := false;
+        for byte in d.digits.iter() {
+            started |= (*byte != b'0') and (*byte != b'.');
+            if not started or (*byte == b'.') { continue; }
+            digit := *byte - b'0';
+            next := x.next();
+            if digit != next { return digit.cmp(&next); }
+        }
+        if x.is_done() { .equal } else { .less }
+    }
+}
+
+/// The digits that were read
+struct Taken {
+    number: u64,
+    /// How many digits `number` has
+    count: u32,
+    /// Where the next one is
+    at: usize,
+}
+
+impl Copy for Taken {}
+
+impl Taken {
+    /// With the next digits too, as long as there are eight at once
+    #[inline(always)]
+    fn eights(t: Self, s: &[u8]): Self {
+        mut t := t;
+        while ((t.at + 8) <= s.len()) and (t.count <= (MOST - 8)) {
+            eight := eight_digits(&s[t.at..+8]) catch break;
+            t.count = if t.number == 0 { count_of(eight) } else { t.count +% 8 };
+            t.number = (t.number *% 100_000_000) +% eight;
+            t.at = t.at +% 8;
+        }
+        t
+    }
+}
+
+/// The number that eight digits are, or `.none` where one of the bytes is no digit
+#[inline(always)]
+fn eight_digits(s: &[u8]): ?u64 {
+    // SAFETY: there are eight.
+    word := unsafe { ptr::read_unaligned(s.as_ptr() as *u64) } -% 0x3030303030303030;
+    // A digit is at most 9 now, and stays below 128 with 118 more. Another byte does not.
+    if ((word | (word +% 0x7676767676767676)) & 0x8080808080808080) != 0 { return .none; }
+    // The first byte is the lowest. Two digits make a number of a byte, two of these one of
+    // two bytes, and two of those the whole.
+    pairs := (word *% 10) +% (word >> 8);
+    low := (pairs & 0x000000FF000000FF) *% 0x000F424000000064;
+    high := ((pairs >> 16) & 0x000000FF000000FF) *% 0x0000271000000001;
+    (low +% high) >> 32
+}
+
+/// How many digits a number has that is less than 10^8, where 0 has none
+fn count_of(number: u64): u32 {
+    mut count := 0;
+    mut least := 1u64;
+    while number >= least {
+        least *= 10;
+        count += 1;
+    }
+    count
+}
+
+/// The number after the `e`. One that is too large for any float is as good as another.
+fn exponent(s: &[u8]): ?i64 {
+    .{ negative, digits } := signed(s);
+    if digits.is_empty() { return .none; }
+    mut size := 0i64;
+    for byte in digits.iter() {
+        digit := *byte -% b'0';
+        if digit >= 10 { return .none; }
+        if size < 1_000_000_000_000_000 { size = (size * 10) + (digit as i64); }
+    }
+    if negative { -size } else { size }
+}
+
+/// The bits of the float nearest to `d`, and of two that are as near, of the one that is even.
+/// They are no less than those of infinity when it is too large.
+fn nearest(d: &Decimal, comptime k: Shape): u64 {
+    comptime if HAS_F64 and (k.width == Shape::DOUBLE.width) {
+        if bits! := quick(d) { return bits; }
+    }
+    if (d.number == 0) or (d.power < LEAST) { return 0; }
+    if d.power > GREATEST { return k.infinity(); }
+    power := Power::of(d.power as i32);
+    found := power.times(d.number, k);
+    mut below := found.below;
+    if is_above! := found.is_above {
+        below += is_above as u64;
+        // What was left out is less than 1 more in the number.
+        if not d.is_more or (power.times(d.number + 1, k) == found) { return below; }
+    }
+    if below >= k.infinity() { return below; }
+    // The value is close to the middle between `below` and the float after it.
+    middle := Parts::of(below, k.fraction, k.width);
+    below + match d.compare(Exact::of((middle.number * 2) + 1, middle.exponent - 1)) {
+        .less => 0,
+        .equal => below & 1,
+        .greater => 1,
+    }
+}
+
+/// The bits of an `f64` with one operation, which is rounded once, where both of its numbers are
+/// exact. Most numbers that people write are such.
+#[inline(always)]
+fn quick(d: &Decimal): ?u64 {
+    if (d.number > (1 << 53)) or d.is_more { return .none; }
+    number := d.number as f64;
+    size := (if d.power < 0 { -d.power } else { d.power }) as u64;
+    if size >= (TENS.len() as u64) { return .none; }
+    (if d.power < 0 { number / TENS[size] } else { number * TENS[size] }).to_bits()
+}
+
+/// `parse` is for either type, so a program that reads an `f32` has this too, and it may be for a
+/// processor that has nothing else.
+const HAS_F64: bool = (usize::BITS == 64) or target::has(.fp64);
+
+/// The powers of ten that are exact as an `f64`
+const TENS: [f64; 23] = {
+    mut all := [1.0 ** 23];
+    for i in 1..23 { all[i] = all[i - 1] * 10.0; }
+    all
+};
+
+/// Where a number is among the floats
+struct Place {
+    /// The bits of the float below it, or of itself
+    below: u64,
+    /// Whether the one after that is nearer, or `.none` where that is too close to tell
+    is_above: ?bool,
+}
+
+impl Eq for Place {
+    fn eq(a: &Self, b: &Self): bool { (a.below == b.below) and (a.is_above == b.is_above) }
+}
+
+// ---------------------------------------------------------------------------
+// Powers of ten
+
+/// Any number of 19 digits is 0 in every float when it is times ten to a lower power, and too
+/// large when it is times ten to a higher one.
+const LEAST: i64 = -344;
+const GREATEST: i64 = 308;
+
+/// How far one power in `FAR` is from the next, and how many are in `NEAR`: those of 5 that fit
+/// in a `u64`
+const STEP: i32 = 28;
+/// The power that `FAR` starts with
+const FIRST: i32 = -364;
+
+/// Powers of 5, from 0 on, each times a power of 2 that makes its highest bit 1
+const NEAR: [u64; STEP] = {
+    mut all := [0u64 ** STEP];
+    mut power := 1u64;
+    for i in 0..STEP {
+        all[i] = power << power.leading_zeros();
+        if i < (STEP - 1) { power *= 5; }
+    }
+    all
+};
+
+/// The first 128 bits of the powers of 5 from `FIRST` on, `STEP` apart
+const FAR: [Wide; 25] = {
+    mut all := [Wide { high: 0, low: 0 } ** 25];
+    for i in 0..25 {
+        .{ high, low } := Large::power_of_five(FIRST + (i * STEP)).first_bits();
+        all[i] = Wide { high, low };
+    }
+    all
+};
+
+/// A number of 128 bits, the highest of which is 1
+struct Wide { high: u64, low: u64 }
+
+impl Copy for Wide {}
+
+impl Wide {
+    /// The first 128 bits of `a * b`, where the highest bit of `b` is 1, and 1 when the
+    /// product has that many, or 0 when it has one less
+    #[inline(always)]
+    fn times(a: Self, b: u64): struct { Self, u32 } {
+        .{ low, middle } := a.high.widening_mul(b);
+        .{ _, carried } := a.low.widening_mul(b);
+        .{ low, is_over } := low.overflowing_add(carried);
+        high := middle +% (is_over as u64);
+        // Either is as likely, so there is no branch to guess.
+        longer := (high >> 63) as u32;
+        zeros := 1 -% longer;
+        .{ Wide { high: (high << zeros) | ((low >> 63) & (zeros as u64)), low: low << zeros }, longer }
+    }
+}
+
+/// A power of ten
+struct Power {
+    /// The first bits of that power of 5. They may be less than the power by up to 4 in the
+    /// last place.
+    bits: Wide,
+    /// Whether they are all of it
+    is_exact: bool,
+    /// The power of two that is at most the power of ten
+    log2: i32,
+}
+
+impl Power {
+    fn of(power: i32): Self {
+        at := (power - FIRST) as u32;
+        .{ bits, _ } := FAR[at / (STEP as u32)].times(NEAR[at % (STEP as u32)]);
+        // The logarithm of 10 to the base 2 is 217706 / 2^16, near enough.
+        Power { bits, is_exact: (power >= 0) and (power < STEP), log2: (power * 217706) >> 16 }
+    }
+
+    /// Where `number` times this is among the floats of the kind `k`
+    #[inline(always)]
+    fn times(p: &Self, number: u64, comptime k: Shape): Place {
+        zeros := number.leading_zeros();
+        .{ bits, longer } := p.bits.times(number << zeros);
+        // The value is `bits / 2^127`, which is from 1 to 2, times two to the power of `log2`.
+        log2 := ((p.log2 +% 63) -% (zeros as i32)) +% (longer as i32);
+        exponent := log2 +% k.most_power();
+        // How many bits the float has room for. Next to 0 it is fewer.
+        kept := if exponent > 0 { k.fraction + 1 } else { k.fraction +% exponent };
+        // Less than half of the least one. No number of 19 digits is less by too little to tell.
+        if kept < 0 { return Place { below: 0, is_above: false }; }
+        number := (bits.high >> 1) >> (63 - kept);
+        rest := (bits.high << kept) >> kept;
+        half := (1u64 << 63) >> kept;
+        // The 1 before the point of `number` is one more in the exponent.
+        below := number +% (if exponent > 0 { ((exponent -% 1) as u64) << k.fraction } else { 0 });
+        // The bits may be too few by this much.
+        most: u64 = if p.is_exact { 0 } else { 16 };
+        is_middle := (rest == half) and (bits.low == 0);
+        is_close := (rest == (half - 1)) and (bits.low > (u64::MAX - most));
+        if is_middle and p.is_exact { return Place { below, is_above: (below & 1) == 1 }; }
+        Place { below, is_above: if is_middle or is_close { .none } else { .{ some: rest >= half } } }
+    }
+}

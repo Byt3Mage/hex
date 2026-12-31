@@ -253,7 +253,7 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 
 ### 11.8 Numeric operations
 
-[11.8.1] These are methods of `core`, but for the constants of 11.8.12 and the function of 11.8.13, and none traps. Each compiles to the processor’s instruction where the target has one, and to a Hexlang implementation elsewhere (14.3); the result is the same either way.
+[11.8.1] These are methods of `core`, but for the constants of 11.8.12 and the function of 11.8.13, and none but `parse_radix` traps. Each compiles to the processor’s instruction where the target has one, and to a Hexlang implementation elsewhere (14.3); the result is the same either way.
 
 | Method | On | Result |
 | --- | --- | --- |
@@ -267,6 +267,9 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 | [11.8.13] `core::num::cast(x: T): U` | every two integer types | `x as U` (9.5.2), for generic code, where `T` or `U` is known only as an `Int` |
 | [11.8.14] `checked_cast<U>(x: T): ?U` | every two integer types | `x` as a `U`, or `.none` when `U` has no such value |
 | [11.8.15] `min`, `max` | every integer type | the lesser and the greater of two values |
+| [11.8.16] `T::parse(s: &str): ?T` | every integer type | the number in `s`, or `.none` when that is not all of `s` or `T` has no such value: decimal digits, after a `+` or, for a signed type, a `-` when there is one |
+| [11.8.18] `T::parse_radix(s: &str, radix: u32): ?T` | every integer type | the same with digits of a radix from 2 to 36, where the letters of either size are the digits from 10 on. Any other radix panics |
+| [11.8.17] `T::parse(s: &str): ?T` | `f32`, `f64` | the value nearest to the number in `s`, and of two that are as near, the even one: digits with at most one point among them or at an end, after a sign and before an `e` with a power of ten when there are any; or `inf`, with a sign or without, or `NaN`. It is `.none` when that is not all of `s`, and when the number is too large for `T`. One that is too small is 0 |
 | [11.8.8] `abs`, `sqrt`, `floor`, `ceil`, `round`, `trunc` | `f32`, `f64` | IEEE 754 results; `sqrt` of a negative number is NaN, and `round` rounds half away from zero |
 | [11.8.9] `min`, `max`, `copysign` | `f32`, `f64` | IEEE 754 `minimumNumber` and `maximumNumber`, and the magnitude of the first with the sign of the second |
 | [11.8.10] `mul_add(a, b)` | `f32`, `f64` | `(x * a) + b` with one rounding. Without an instruction for it, it takes several times as long as the two operators |
