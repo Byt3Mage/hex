@@ -12,14 +12,20 @@ pub enum Lanes {
     /// What a comparison gives is a `Mask`.
     Unary(UnOp),
     Binary(BinOp),
-    /// `(a * b) + c`, rounded once
-    MulAdd,
     /// `as`
     Convert,
     /// A vector whose lanes all have the one value
     Splat,
     /// Each lane of the second or of the third, as the first, a mask, says
     Select,
+    /// The lesser, or the greater, of two lanes, as the methods of numbers have it
+    Least,
+    Greatest,
+    /// Lanes of the last two vectors, one after the other, by the indexes that the function has
+    /// as an argument that is known at compile time
+    Shuffle,
+    /// Lanes of the first by those of the second, and 0 for an index that it does not have
+    Lookup,
     /// A mask for lanes of another type
     CastMask,
     /// Whether any, or all, lanes of a mask are set
@@ -58,9 +64,12 @@ impl Lanes {
             "lanes_and" => Lanes::Binary(BinOp::BitAnd),
             "lanes_or" => Lanes::Binary(BinOp::BitOr),
             "lanes_xor" => Lanes::Binary(BinOp::BitXor),
-            "lanes_mul_add" => Lanes::MulAdd,
             "lanes_splat" => Lanes::Splat,
             "lanes_select" => Lanes::Select,
+            "lanes_min" => Lanes::Least,
+            "lanes_max" => Lanes::Greatest,
+            "lanes_shuffle" => Lanes::Shuffle,
+            "lanes_lookup" => Lanes::Lookup,
             "lanes_cast_mask" => Lanes::CastMask,
             "lanes_any" => Lanes::Any,
             "lanes_all" => Lanes::All,

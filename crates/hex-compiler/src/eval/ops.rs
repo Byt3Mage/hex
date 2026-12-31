@@ -51,6 +51,15 @@ impl Float {
         self.wide().partial_cmp(&other.wide())
     }
 
+    /// `(self * by) + more`, rounded once. All are of one size.
+    pub fn mul_add(self, by: Float, more: Float) -> Float {
+        match (self, by, more) {
+            (Float::F32(x), Float::F32(by), Float::F32(more)) => Float::F32(x.mul_add(by, more)),
+            (Float::F64(x), Float::F64(by), Float::F64(more)) => Float::F64(x.mul_add(by, more)),
+            (x, ..) => x,
+        }
+    }
+
     fn arithmetic(self, op: BinOp, other: Float) -> Option<Float> {
         macro_rules! apply {
             ($a:expr, $b:expr) => {

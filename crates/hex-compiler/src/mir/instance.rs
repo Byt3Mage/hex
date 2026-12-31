@@ -189,6 +189,8 @@ intrinsics! {
     TargetOs = "target_os",
     /// A bit for each feature that every processor has that the program is for
     TargetFeatures = "target_features",
+    /// Whether the code runs at compile time
+    IsComptime = "is_comptime",
 
     // Traps, each with its code (spec 12.1).
     Panic = "panic",
@@ -295,6 +297,30 @@ intrinsics! {
     FailAtCall = "fail_at_call",
 }
 
+impl Intrinsic {
+    /// Whether it is a method of numbers, which vectors have for each lane
+    pub fn has_lanes(self) -> bool {
+        use Intrinsic::*;
+        matches!(
+            self,
+            Abs | Sqrt
+                | Floor
+                | Ceil
+                | Round
+                | Trunc
+                | CopySign
+                | MulAdd
+                | CountOnes
+                | LeadingZeros
+                | TrailingZeros
+                | SwapBytes
+                | ReverseBits
+                | RotateLeft
+                | RotateRight
+        )
+    }
+}
+
 /// One body to run.
 pub struct Instance {
     pub code: Code,
@@ -379,6 +405,19 @@ impl Db {
             );
         }
         made
+    }
+
+    /// The indexes that `of`, a shuffle of `core::vector`, is given
+    pub fn shuffled(&mut self, of: FnRef) -> Option<Vec<u32>> {
+        let mut values = self.types.list(of.args).iter().filter_map(|&arg| match arg {
+            Arg::Value(value) => self.types.value(value).as_data(),
+            _ => None,
+        });
+        let data = self.data(values.next()?);
+        let word = self.target().word_bytes() as usize;
+        let all = 0..(data.bytes().len() / word);
+        all.map(|index| data.number(index * word, word).map(|from| from as u32))
+            .collect()
     }
 
     /// `code` as messages name it.

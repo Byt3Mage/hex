@@ -291,6 +291,7 @@ impl Checker<'_> {
             return value;
         }
         let at = self.span(expr);
+        let ty = self.with_length_of(ty, expr);
         let is_known = !self.db.types.has_vars(Arg::Ty(ty));
         let want = if is_known { Want::To(ty) } else { Want::Nothing };
         let mut of = self.value(at, |inner| inner.expr(expr, want))?;
@@ -320,6 +321,17 @@ impl Checker<'_> {
         };
         let data = self.db.same_data(data, found)?;
         Some(self.db.types.intern_value(Value::data(data)))
+    }
+
+    /// `ty`, what the value `expr` is to be. When only the length of an array is unknown in it,
+    /// the elements that are written tell that, and then the rest helps to infer them.
+    fn with_length_of(&mut self, ty: TyId, expr: ExprId) -> TyId {
+        let parsed = self.parsed.clone();
+        if let (TyKind::Array(_, len), ExprKind::Array(items)) = (self.db.types.kind(ty), parsed.ast[expr].kind) {
+            let count = self.db.types.intern_value(Value::constant(items.len() as i128));
+            self.equate_values(len, count);
+        }
+        self.resolve(ty)
     }
 
     /// Asks for everything `callee` needs of its arguments.

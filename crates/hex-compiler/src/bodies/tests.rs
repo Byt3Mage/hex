@@ -3105,6 +3105,16 @@ fn literals_of_optionals_and_results() {
     );
 }
 
+/// The elements say how long an array is, and the parameter what they are.
+// rule: 7.2.2, 7.2.4
+#[test]
+fn an_array_for_a_comptime_parameter() {
+    let text = "fn last<N: usize>(comptime of: [usize; N]): usize { of[N - 1] }
+        const RIGHT: void = if last([1, 2, 3]) != 3 { @panic(\"another\") };";
+    let mut p = file(text);
+    assert_eq!(p.errors(p.app), [""; 0]);
+}
+
 /// What a `comptime match` chooses is a `usize` of the program, which has 4 bytes here.
 // rule: 7.5.3
 #[test]

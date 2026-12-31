@@ -83,10 +83,27 @@ fn by_chance(rounds: usize) {
     mut random := 7u64;
     for round in 0..rounds {
         letters := 1 + ((round % 3) as u64);
-        s := made(&mut random, (round * 7) % 150, letters);
+        s := made(&mut random, (round * 7) % rounds.min(500), letters);
         t := made(&mut random, 1 + (round % 9), letters);
         checked(&s, &t);
         if s.len() > 40 { checked(&s, &s[11..36]); checked(&s, &s[..1]); }
+    }
+}
+
+/// What is in one place alone, wherever that is: near either end, or where it is passed over by
+/// many places at once
+fn anywhere(len: usize, step: usize) {
+    for t in ["#", "#!", "#a#", "#......................................!"].iter() {
+        for i in 0..=(len / step) {
+            at := i * step;
+            mut s := String::new();
+            for _ in 0..at { s.push('a'); }
+            s.push_str(*t);
+            for _ in at..len { s.push('a'); }
+            if (s.find(*t) != .{ some: at }) or (s.rfind(*t) != .{ some: at }) { @panic("`{t}` at {at} of {len}"); }
+            // One byte less of it is not enough, at the start or at the end.
+            need((s[(at + 1)..].find(*t) == .none) and (s[..(at + t.len() - 1)].rfind(*t) == .none), "less than all of it");
+        }
     }
 }
 
@@ -125,6 +142,7 @@ fn all(rounds: usize): i32 {
     ends();
     parts();
     by_chance(rounds);
+    for len in [0usize, 9, 100, 130, 700].iter() { anywhere(*len, 1 + ((*len * 10) / rounds)); }
     hard(rounds);
     1
 }

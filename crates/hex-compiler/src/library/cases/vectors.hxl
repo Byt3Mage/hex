@@ -8,6 +8,10 @@ use core::{num, vector::{Bitmask, Mask, lanes}};
 const INTS: [type; 4] = [i8, u16, i32, u64];
 const NUMBERS: [type; 6] = [i8, u16, i32, u64, f32, f64];
 const LANES: [usize; 4] = [1, 2, 8, 64];
+/// The lanes that are looked up, by what, and how many are
+const FOUND: [type; 2] = [u8, f32];
+const INDEXES: [type; 2] = [u8, u32];
+const COUNTS: [usize; 2] = [2, 32];
 
 fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
 
@@ -59,11 +63,13 @@ impl Some {
 
     fn float(s: &mut Self): f64 {
         const INF: f64 = 1.0 / 0.0;
-        const ENDS: [f64; 12] = [
+        const ENDS: [f64; 18] = [
             0.0, -0.0, INF, -INF, INF - INF, 1.5, -1.5, 2147483648.0, -2147483648.0, 1e30, 255.0, 0.3,
+            // Where rounding goes wrong first
+            0.5, -0.5, 0.49999999999999994, 8388609.0, -4503599627370497.0, 4503599627370495.5,
         ];
         bits := s.bits();
-        if (bits & 1) == 0 { ENDS[(bits >> 8) % 12] } else { ((bits >> 40) as f64 / 1024.0) - 8000.0 }
+        if (bits & 1) == 0 { ENDS[(bits >> 8) % 18] } else { ((bits >> 40) as f64 / 1024.0) - 8000.0 }
     }
 }
 
@@ -126,6 +132,19 @@ fn ints(rounds: usize) {
                     need((div[i] == (x[i] / not_0[i])) and (rem[i] == (x[i] % not_0[i])), "/ and %");
                 }
 
+                .{ least, most } := .{ a.min(b), a.max(b) };
+                .{ ones, zeros, first, last } := .{ a.count_ones(), a.count_zeros(), a.leading_zeros(), a.trailing_zeros() };
+                .{ turned, swapped } := .{ a.reverse_bits(), a.swap_bytes() };
+                .{ up, down } := .{ a.rotate_left(b), a.rotate_right(b) };
+                for i in 0..N {
+                    .{ x, y } := .{ x[i], y[i] };
+                    need((least[i] == x.min(y)) and (most[i] == x.max(y)), "min and max");
+                    need((ones[i] == (x.count_ones() as T)) and (zeros[i] == (x.count_zeros() as T)), "count_ones and count_zeros");
+                    need((first[i] == (x.leading_zeros() as T)) and (last[i] == (x.trailing_zeros() as T)), "leading and trailing zeros");
+                    need((turned[i] == x.reverse_bits()) and (swapped[i] == x.swap_bytes()), "reverse_bits and swap_bytes");
+                    need((up[i] == x.rotate_left(y as u32)) and (down[i] == x.rotate_right(y as u32)), "rotate");
+                }
+
                 mut all := .{ x[0], x[0], x[0], x[0], x[0], x[0], x[0] };
                 for i in 1..N {
                     all.0 = all.0 +% x[i];
@@ -167,6 +186,17 @@ fn floats(rounds: usize) {
                     need(same(rem[i] as f64, (x % y) as f64) and same(minus[i] as f64, (-x) as f64), "% and -");
                     need(same(fused[i] as f64, x.mul_add(y, z[i]) as f64), "mul_add");
                     need((holds(eq, i) == (x == y)) and (holds(ne, i) == (x != y)) and (holds(lt, i) == (x < y)) and (holds(ge, i) == (x >= y)), "comparisons");
+                }
+
+                .{ least, most, size, root, signed } := .{ a.min(b), a.max(b), a.abs(), a.sqrt(), a.copysign(b) };
+                .{ floor, ceil, round, trunc } := .{ a.floor(), a.ceil(), a.round(), a.trunc() };
+                for i in 0..N {
+                    .{ x, y } := .{ x[i], y[i] };
+                    need(same(least[i] as f64, x.min(y) as f64) and same(most[i] as f64, x.max(y) as f64), "min and max");
+                    need(same(size[i] as f64, x.abs() as f64) and same(signed[i] as f64, x.copysign(y) as f64), "abs and copysign");
+                    need(same(root[i] as f64, x.sqrt() as f64) and same(floor[i] as f64, x.floor() as f64), "sqrt and floor");
+                    need(same(ceil[i] as f64, x.ceil() as f64) and same(trunc[i] as f64, x.trunc() as f64), "ceil and trunc");
+                    need(same(round[i] as f64, x.round() as f64), "round");
                 }
 
                 // As it is said to go, half by half
@@ -214,6 +244,58 @@ fn conversions(rounds: usize) {
         }
     }
 }
+
+/// Lanes by their indexes, of each size of a lane
+fn indexes(rounds: usize) {
+    mut some := Some { state: 4 };
+    comptime for T in FOUND {
+        comptime for N in LANES {
+            for _ in 0..rounds {
+                x: [T; N] = build(|i| (i + 1) as T);
+                y: [T; N] = build(|i| (i + 65) as T);
+                .{ a, b } := .{ simd(T, N)::from_array(x), simd(T, N)::from_array(y) };
+                comptime for M in COUNTS {
+                    // Some that go through all registers, and some that are next to each other
+                    comptime for by in [7usize, 1] {
+                        comptime first := indexes_by(M, by, N);
+                        comptime both := indexes_by(M, by, 2 * N);
+                        .{ one, two } := .{ a.shuffle(first), a.shuffle_with(b, both) };
+                        for i in 0..M {
+                            need(one[i] == x[first[i]], "shuffle");
+                            need(two[i] == (if both[i] < N { x[both[i]] } else { y[both[i] - N] }), "shuffle_with");
+                        }
+                    }
+                }
+                comptime for I in INDEXES {
+                    comptime for M in COUNTS {
+                        from: [I; M] = build(|_| (if (some.bits() & 4) == 0 { some.int() } else { ((some.bits() >> 8) as usize % (N + 2)) as I }));
+                        found := a.lookup(simd(I, M)::from_array(from));
+                        for i in 0..M {
+                            is_in := (from[i] >= (0 as I)) and ((from[i] as u64) < (N as u64));
+                            need(found[i] == (if is_in { x[from[i] as usize] } else { 0 as T }), "lookup");
+                        }
+                    }
+                }
+
+                // Memory by its indexes
+                s: [T; 70] = build(|i| (i + 3) as T);
+                at: [usize; N] = build(|_| (some.bits() >> 8) as usize % 70);
+                v := simd(T, N)::gather(&s, simd(usize, N)::from_array(at));
+                for i in 0..N { need(v[i] == s[at[i]], "gather"); }
+                which := Mask(T, N)::from_bitmask(num::cast(some.bits() >> 3));
+                // Where it is false, an index may be any.
+                to: [usize; N] = build(|i| if holds(which, i) { at[i] } else { usize::MAX - i });
+                mut wanted := s;
+                for i in 0..N { if holds(which, i) { wanted[at[i]] = x[i]; } }
+                mut s := s;
+                a.scatter(&mut s, simd(usize, N)::from_array(to), which);
+                need(s == wanted, "scatter");
+            }
+        }
+    }
+}
+
+fn indexes_by(comptime n: usize, by: usize, end: usize): [usize; n] { build(|i| (i * by) % end) }
 
 fn masks() {
     comptime for T in [u8, i16, f32, f64] {
@@ -296,6 +378,7 @@ fn all(rounds: usize): i32 {
     ints(rounds);
     floats(rounds);
     conversions(rounds);
+    indexes(rounds);
     masks();
     memory();
     places();

@@ -2697,9 +2697,9 @@ Only the checked form can trap.
 [14.1.4] **Processor features.** A variant of `core::target::Feature` is what only some processors of an instruction set have, as `avx2` and `fma` on `x86_64`, and `crc` on `aarch64`. One that every processor with another has comes with it, as `avx` with `avx2`. Two questions may be asked about one:
 
 - [14.1.5] **At compile time,** `core::target::has(f)` tells whether every processor has `f` that the program is built for, so `comptime if` chooses code for it. `hexc build --cpu x86-64-v3` builds for any with at least what that name stands for, and `--cpu native` for the machine that builds it. Without `--cpu` a program is for every processor with the instruction set. On a processor with less than it is built for, a program has undefined behaviour.
-- [14.1.6] **At run time,** `std::cpu::has(f)` tells whether the processor has `f` that the program runs on. It is asked once.
+- [14.1.6] **At run time,** `std::cpu::has(f)` tells whether the processor has `f` that the program runs on. It is asked once. `core::cpu::has(f)` is the same for a library that has no system to ask: it knows what the processor tells by itself, which only `x86_64` does. Code that runs at compile time may call that one, and it gives what `core::target::has(f)` does.
 
-[14.1.7] **Functions for some processors.** A function marked `#[target_feature(f, …)]` (4.6.22), and each closure in it, is compiled for processors that have these features too. To run it on another is undefined behaviour (10.21.15), so a call of it needs an `unsafe` block, except in a function marked with features that include or bring all of them. What the program is built for does not change that, so the same code is right with and without `--cpu`. A function marked `#[inline(always)]` is a part of its caller, so when it is called from there it is compiled for those processors too, as what `core` has for vectors is. The usual pattern asks first:
+[14.1.7] **Functions for some processors.** A function marked `#[target_feature(f, …)]` (4.6.22), and each closure in it, is compiled for processors that have these features too. To run it on another is undefined behaviour (10.21.15), so a call of it needs an `unsafe` block, except in a function marked with features that include or bring all of them. What the program is built for does not change that, so the same code is right with and without `--cpu`. A function marked `#[inline(always)]` is a part of its caller, so when it is called from there, by its name or through a value, it is compiled for those processors too, as what `core` has for vectors is, and so is each closure in it. The usual pattern asks first:
 
 ```
 fn add_scaled(to: &mut [f32], from: &[f32], by: f32) {
@@ -2897,7 +2897,7 @@ Everything here is either deferred with its direction recorded or deliberately e
 | Feature | Status |
 | --- | --- |
 | Coroutines and evented I/O | Deferred until something needs them. A function that may wait would be compiled to a stackless frame, an immovable object behind a handle, and code that waits would take an `Io` value from its caller, as code that allocates takes an allocator. Nothing else in the language depends on it. Until then, `std` has threads and blocking I/O. |
-| Vectors | Specified in section 5.9 and compiled. Shuffles, gather and scatter, and most methods of numbers for each lane are still to come (11.9.13). |
+| Vector registers of RISC-V | Not used yet: each lane of a vector is a number of its own there (11.9.5). They have no fixed size, so a program would say with `--cpu` how large they are at least. |
 | Detecting aliasing violations at compile time | Deferred (10.25.4). The rules of 10.21.13 hold without it. It makes the interpreter track a tag for every pointer, whose cost is not measured. |
 | A whole-program trap report | A tool could name every trap that a function can reach, for interrupt handlers and control loops. It needs nothing from the language. |
 | Checked assembly | Tables of what each instruction reads and writes would let blocks that only compute be safe, one instruction set at a time. |

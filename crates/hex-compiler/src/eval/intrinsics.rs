@@ -100,6 +100,7 @@ impl Machine<'_> {
             Intrinsic::TargetArch => word(self.db.target().arch as u64),
             Intrinsic::TargetOs => word(self.db.target().os as u64),
             Intrinsic::TargetFeatures => word(self.db.target().features.bits()),
+            Intrinsic::IsComptime => word(1),
 
             Intrinsic::QuoteScope
             | Intrinsic::QuoteText

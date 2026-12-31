@@ -1,16 +1,13 @@
 // Finding one run of bytes in another, from either end.
 //
-// Eight places are tried at once: a word has the first byte of each, and another the last byte
-// that what is looked for would have there. Only where both are right are the bytes between
-// them compared. Where many are and those differ, that would take time in proportion to one
-// length times the other. So once too much of it was for nothing, what is left is searched in
-// two halves instead (`Halves`), which is slower at best, and takes time in proportion to the
-// sum of the lengths at worst.
+// Many places are tried at once (`Look`): it is asked where the first byte is right, and also the
+// last, that what is looked for would have there. Only then are the bytes between them compared.
+// Where many places look right and are not, that would take time in proportion to one length
+// times the other. So once too much of it was for nothing, what is left is searched in two halves
+// instead (`Halves`), which is slower at best, and takes time in proportion to the sum of the
+// lengths at worst.
 
-use core::ptr;
-
-/// How many places are passed over at once where nothing is
-const WIDE: usize = 32;
+use core::{cpu, num, ptr, target::ARCH, vector::{Bitmask, Mask, lanes}};
 
 /// Where `t` is first in `s`
 pub fn first(s: &[u8], t: &[u8]): ?usize { find(s, t, false) }
@@ -21,37 +18,87 @@ pub fn last(s: &[u8], t: &[u8]): ?usize { find(s, t, true) }
 fn find(s: &[u8], t: &[u8], comptime backward: bool): ?usize {
     if t.is_empty() { return if backward { s.len() } else { 0 }; }
     if t.len() > s.len() { return .none; }
+    // One byte is the first and the last, so there is half as much to ask.
+    if t.len() == 1 { find_in<true>(s, t, backward) } else { find_in<false>(s, t, backward) }
+}
+
+/// Whether all processors that the program is for have registers for vectors
+const HAS_VECTORS: bool = (ARCH == .x86_64) or (ARCH == .aarch64);
+
+/// From how many places on it is worth it to ask for larger registers
+const MANY: usize = 128;
+
+/// How many are tried before that
+const NEAR: usize = 16;
+
+/// The same for a `t` that is not empty or longer than `s`. `ONE` says that it is one byte.
+#[inline(always)]
+fn find_in<ONE: bool>(s: &[u8], t: &[u8], comptime backward: bool): ?usize {
     places := (s.len() - t.len()) + 1;
+    comptime if HAS_VECTORS {
+        comptime if (ARCH == .x86_64) and (lanes(u8) < 32) {
+            if (places >= MANY) and cpu::has(.avx2) {
+                // What is near is found sooner without them.
+                near := if backward { places - NEAR } else { 0 };
+                if at! := scan<Wide(NEAR), ONE>(&s[near..+(NEAR + (t.len() - 1))], t, backward) { return near + at; }
+                far := if backward { 0 } else { NEAR };
+                rest := &s[far..+(s.len() - NEAR)];
+                // SAFETY: the processor has the feature.
+                return far + (try unsafe { scan_avx2<ONE>(rest, t, backward) });
+            }
+        }
+        if places >= lanes(u8) { return scan<Wide(lanes(u8)), ONE>(s, t, backward); }
+    }
+    if places >= Word::PLACES { return scan<Word, ONE>(s, t, backward); }
+    for done in 0..places {
+        place := if backward { places - 1 - done } else { done };
+        if (s[place] == t[0]) and (s[place..+t.len()] == *t) { return place; }
+    }
+    .none
+}
+
+#[target_feature(avx2)]
+fn scan_avx2<ONE: bool>(s: &[u8], t: &[u8], comptime backward: bool): ?usize { scan<Wide(32), ONE>(s, t, backward) }
+
+/// The same, where there are as many places at least as `L` tries at once
+#[inline(always)]
+fn scan<L: type(Look), ONE: bool>(s: &[u8], t: &[u8], comptime backward: bool): ?usize {
+    places := (s.len() - t.len()) + 1;
+    end := t.len() - 1;
+    look := L::new(t[0], t[end]);
+    // Where the next `n` places start, after `done` of them. All `n` are places, so there are
+    // `n + end` bytes of `s` from there on.
+    next := |done: usize, n: usize|: usize { if backward { places - done - n } else { done } };
+    // SAFETY: it is called only for the start of such places.
+    from := |start: usize|: *u8 { unsafe { ptr::offset(s.as_ptr(), start as isize) } };
+    // How many are passed over at once where nothing is
+    far := 4 * L::PLACES;
     mut done := 0;
     mut wasted := 0;
     while done < places {
-        count := (places - done).min(WIDE);
-        // Where the next `n` places start
-        next := |done: usize, n: usize|: usize { if backward { places - done - n } else { done } };
         // What is near the start is found sooner without a look at so many.
-        if (done > 0) and (count == WIDE) and is_nowhere(s, t, next(done, WIDE)) {
-            done += WIDE;
-            continue;
-        }
-        end := done + count;
-        while (done + 8) <= end {
-            start := next(done, 8);
-            mut likely := likely_places(s, t, start);
-            while likely != 0 {
-                bit := if backward { 63 - likely.leading_zeros() } else { likely.trailing_zeros() };
-                place := start + (bit / 8) as usize;
-                if (t.len() <= 2) or (s[place..+t.len()] == *t) { return place; }
-                likely ^= 1 << bit;
-                wasted += 8 + (t.len() / 16);
+        if done > 0 {
+            while (places - done) >= far {
+                // SAFETY: `far` places are left, which `next` gives the start of.
+                if not unsafe { look.is_nowhere<ONE>(from(next(done, far)), end) } { break; }
+                done += far;
             }
-            done += 8;
+            if done == places { break; }
         }
-        while done < end {
-            place := next(done, 1);
-            if (s[place] == t[0]) and (s[place..+t.len()] == *t) { return place; }
-            done += 1;
+        // The last places are tried together with some that were tried before.
+        done = done.min(places - L::PLACES);
+        start := next(done, L::PLACES);
+        // SAFETY: `L::PLACES` are left.
+        mut likely := unsafe { look.at<ONE>(from(start), end) };
+        while likely != 0 {
+            bit := if backward { 63 - likely.leading_zeros() } else { likely.trailing_zeros() };
+            place := start + (bit / L::BITS) as usize;
+            if ONE or (t.len() == 2) or (s[place..+t.len()] == *t) { return place; }
+            likely ^= 1 << bit;
+            wasted += 8 + (t.len() / 16);
         }
-        if wasted > (done + 256) {
+        done += L::PLACES;
+        if (wasted > (done + 256)) and (done < places) {
             rest := if backward { &s[..(s.len() - done)] } else { &s[done..] };
             found := try Halves::of(t, backward).find(rest);
             return if backward { found } else { done + found };
@@ -60,42 +107,111 @@ fn find(s: &[u8], t: &[u8], comptime backward: bool): ?usize {
     .none
 }
 
-/// Whether `t` is at none of the `WIDE` places from `start` on, by its first and last byte. It
-/// has no branch, so a C compiler makes it a few instructions on vectors.
-#[inline(always)]
-fn is_nowhere(s: &[u8], t: &[u8], start: usize): bool {
-    from := &s[start..+WIDE];
-    to := &s[(start + (t.len() - 1))..+WIDE];
-    a := t[0];
-    b := t[t.len() - 1];
-    mut any := false;
-    for i in 0..WIDE { any |= (from[i] == a) & (to[i] == b); }
-    not any
+/// Tries a number of places in a row at once, the first of them at `from`: at each, whether the
+/// first byte is right, and the last, which is `end` bytes after it. `ONE` says that both are the
+/// same.
+trait Look {
+    const PLACES: usize;
+    /// How many bits of what `at` gives are for each place
+    const BITS: u32;
+    fn new(first: u8, last: u8): Self;
+    /// Where they are right, of `PLACES`. Of the bits for one, the highest is set, or none is,
+    /// and the lowest bits are for the first place.
+    ///
+    /// # Safety
+    ///
+    /// `PLACES + end` bytes can be read from `from` on.
+    unsafe fn at<ONE: bool>(look: &Self, from: *u8, end: usize): u64;
+    /// Whether they are right at none of four times `PLACES`
+    ///
+    /// # Safety
+    ///
+    /// `(4 * PLACES) + end` bytes can be read from `from` on.
+    unsafe fn is_nowhere<ONE: bool>(look: &Self, from: *u8, end: usize): bool;
 }
 
-/// The places from `start` to `start + 8` where the first and the last byte of `t` are right.
-/// The highest bit of each byte is set, or not, for one of them, the first in the lowest byte.
-#[inline(always)]
-fn likely_places(s: &[u8], t: &[u8], start: usize): u64 {
-    from := word_at(s, start) ^ repeated(t[0]);
-    to := word_at(s, start + (t.len() - 1)) ^ repeated(t[t.len() - 1]);
-    // A byte is 0 when both are right. It is, when its highest bit is 0 here, and stays so in
-    // the sum, which no byte passes on to the next.
-    wrong := from | to;
-    low := repeated(0x7F);
-    ~(((wrong & low) + low) | wrong) & ~low
+/// As many places as a vector has bytes
+struct Wide(N: usize) { first: simd(u8, N), last: simd(u8, N) }
+
+impl<N: usize> Wide(N) {
+    /// # Safety
+    ///
+    /// `N + end` bytes can be read from `from` on.
+    #[inline(always)]
+    unsafe fn are_right<ONE: bool>(look: &Self, from: *u8, end: usize): Mask(u8, N) {
+        // SAFETY: the caller promises it.
+        read := |at: usize|: simd(u8, N) { unsafe { ptr::read_unaligned(ptr::offset(from, at as isize) as *simd(u8, N)) } };
+        first := read(0) == look.first;
+        if ONE { first } else { first & (read(end) == look.last) }
+    }
+}
+
+impl<N: usize> Look for Wide(N) {
+    const PLACES: usize = N;
+    const BITS: u32 = 1;
+
+    #[inline(always)]
+    fn new(first: u8, last: u8): Self { Wide { first: splat(first), last: splat(last) } }
+
+    #[inline(always)]
+    unsafe fn at<ONE: bool>(look: &Self, from: *u8, end: usize): u64 {
+        // SAFETY: the caller promises it.
+        num::cast<Bitmask(N), u64>(unsafe { look.are_right<ONE>(from, end) }.to_bitmask())
+    }
+
+    #[inline(always)]
+    unsafe fn is_nowhere<ONE: bool>(look: &Self, from: *u8, end: usize): bool {
+        // SAFETY: the caller promises it.
+        mut any := unsafe { look.are_right<ONE>(from, end) };
+        // SAFETY: the same
+        comptime for i in 1..4isize { any |= unsafe { look.are_right<ONE>(ptr::offset(from, i * (N as isize)), end) }; }
+        not any.any()
+    }
+}
+
+/// Eight places, whose bytes are those of a word
+struct Word { first: u64, last: u64 }
+
+impl Word {
+    /// # Safety
+    ///
+    /// `8 + end` bytes can be read from `from` on.
+    #[inline(always)]
+    unsafe fn are_right<ONE: bool>(look: &Self, from: *u8, end: usize): u64 {
+        // The first byte is the lowest, as every processor has them that a program can be for.
+        // SAFETY: the caller promises it.
+        read := |at: usize|: u64 { unsafe { ptr::read_unaligned(ptr::offset(from, at as isize) as *u64) } };
+        // A byte is 0 when both are right. It is, when its highest bit is 0 here, and stays so in
+        // the sum, which no byte passes on to the next.
+        first := read(0) ^ look.first;
+        wrong := if ONE { first } else { first | (read(end) ^ look.last) };
+        low := repeated(0x7F);
+        ~(((wrong & low) + low) | wrong) & ~low
+    }
+}
+
+impl Look for Word {
+    const PLACES: usize = 8;
+    const BITS: u32 = 8;
+
+    fn new(first: u8, last: u8): Self { Word { first: repeated(first), last: repeated(last) } }
+
+    #[inline(always)]
+    unsafe fn at<ONE: bool>(look: &Self, from: *u8, end: usize): u64 {
+        // SAFETY: the caller promises it.
+        unsafe { look.are_right<ONE>(from, end) }
+    }
+
+    #[inline(always)]
+    unsafe fn is_nowhere<ONE: bool>(look: &Self, from: *u8, end: usize): bool {
+        mut any := 0u64;
+        // SAFETY: the caller promises it.
+        comptime for i in 0..4isize { any |= unsafe { look.are_right<ONE>(ptr::offset(from, i * 8), end) }; }
+        any == 0
+    }
 }
 
 fn repeated(byte: u8): u64 { (byte as u64) *% 0x0101010101010101 }
-
-/// Eight bytes from `at` on, the first of them the lowest, as every processor has them that a
-/// program can be for
-#[inline(always)]
-fn word_at(s: &[u8], at: usize): u64 {
-    bytes := &s[at..+8];
-    // SAFETY: there are eight.
-    unsafe { ptr::read_unaligned(bytes.as_ptr() as *u64) }
-}
 
 /// The search of Crochemore and Perrin. What is looked for is cut in two, and the second half
 /// is compared before the first. It is cut where a difference in the second half says that the

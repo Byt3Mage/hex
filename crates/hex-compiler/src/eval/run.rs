@@ -346,7 +346,10 @@ impl<'a> Machine<'a> {
             Place::Nothing | Place::Registers(_) => None,
         };
         let done = match (which, of) {
-            (instance::Intrinsic::Lanes(what), _) => self.lanes(what, given, args, &result.info, to)?,
+            (instance::Intrinsic::Lanes(what), _) => self.lanes(what, of, given, args, &result.info, to)?,
+            (_, Some(of)) if which.has_lanes() && matches!(args[0].info.form, Form::Vector { .. }) => {
+                self.each_lane(which, of, given, args, &result.info, to)?
+            }
             (_, Some(of)) => self.intrinsic(which, of, given, args, &result.info, to)?,
             _ => return Err(Stop::Failed),
         };

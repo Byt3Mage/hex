@@ -117,11 +117,107 @@ impl<T: type(Lane), N: usize> simd(T, N) {
     }
 }
 
-impl<T: type(Lane, Float), N: usize> simd(T, N) {
-    /// `(v * a) + b`, each lane rounded once. Where the processors have no instruction for it,
-    /// this takes many times as long as the two operators.
-    #[intrinsic(lanes_mul_add)] pub fn mul_add(v: Self, a: Self, b: Self): Self;
+// Lanes by their indexes
+
+impl<T: type(Lane), N: usize> simd(T, N) {
+    /// The lanes with these indexes, in this order, as `v.shuffle([3, 2, 1, 0])`. There may be more
+    /// or fewer than `v` has.
+    #[inline(always)]
+    pub fn shuffle<M: usize>(v: Self, comptime from: [usize; M]): simd(T, M) {
+        comptime if not are_below(from, N) { @error("an index is not that of a lane"); }
+        shuffle(from, v, v)
+    }
+
+    /// The same of the lanes of `v` followed by those of `w`, whose indexes start at `N`
+    #[inline(always)]
+    pub fn shuffle_with<M: usize>(v: Self, w: Self, comptime from: [usize; M]): simd(T, M) {
+        comptime if not are_below(from, 2 * N) { @error("an index is not that of a lane"); }
+        shuffle(from, v, w)
+    }
+
+    /// `v` as a table: lane `i` is `v[from[i]]`, or 0 when `v` has no such lane.
+    #[intrinsic(lanes_lookup)] pub fn lookup<I: type(Lane, Int), M: usize>(v: Self, from: simd(I, M)): simd(T, M);
+
+    /// Lane `i` is `s[from[i]]`.
+    ///
+    /// # Traps
+    ///
+    /// With code 3, when `s` has no such element.
+    #[at_caller]
+    #[inline(always)]
+    pub fn gather(s: &[T], from: simd(usize, N)): Self {
+        if (from >= splat(s.len())).any() { trap::out_of_bounds(); }
+        mut v := Self::default();
+        comptime for i in 0..N {
+            // SAFETY: every index was just checked.
+            v[i] = *unsafe { s.get_unchecked(from[i]) };
+        }
+        v
+    }
+
+    /// Writes lane `i` to `s[to[i]]`, where the mask is true. Of two lanes for one element, the
+    /// later stays.
+    ///
+    /// # Traps
+    ///
+    /// With code 3, when `s` has no such element. An index where the mask is false may be any.
+    #[at_caller]
+    #[inline(always)]
+    pub fn scatter(v: Self, s: &mut [T], to: simd(usize, N), mask: Mask(T, N)) {
+        which := mask.cast<usize>();
+        if (which & (to >= splat(s.len()))).any() { trap::out_of_bounds(); }
+        bits := to_bits(which.lanes);
+        comptime for i in 0..N {
+            if ((bits >> i) & 1) != 0 {
+                // SAFETY: every index that is used was just checked.
+                unsafe { *s.get_unchecked_mut(to[i]) = v[i]; }
+            }
+        }
+    }
 }
+
+#[intrinsic(lanes_shuffle)]
+fn shuffle<T: type(Lane), N: usize, M: usize>(comptime from: [usize; M], v: simd(T, N), w: simd(T, N)): simd(T, M);
+
+fn are_below<M: usize>(from: [usize; M], end: usize): bool { from.iter().all(|i| **i < end) }
+
+// ---------------------------------------------------------------------------
+// The methods of numbers, for each lane
+
+impl<T: type(Lane), N: usize> simd(T, N) {
+    #[intrinsic(lanes_min)] pub fn min(a: Self, b: Self): Self;
+    #[intrinsic(lanes_max)] pub fn max(a: Self, b: Self): Self;
+}
+
+impl<T: type(Lane, Float), N: usize> simd(T, N) {
+    #[intrinsic(abs)] pub fn abs(v: Self): Self;
+    #[intrinsic(sqrt)] pub fn sqrt(v: Self): Self;
+    #[intrinsic(floor)] pub fn floor(v: Self): Self;
+    #[intrinsic(ceil)] pub fn ceil(v: Self): Self;
+    /// The nearest whole number, and of two that are as near the one farther from 0
+    #[intrinsic(round)] pub fn round(v: Self): Self;
+    #[intrinsic(trunc)] pub fn trunc(v: Self): Self;
+    /// The magnitude of `v`, with the sign of `sign`
+    #[intrinsic(copysign)] pub fn copysign(v: Self, sign: Self): Self;
+    /// `(v * a) + b`, rounded once. Where the processors have no instruction for it, this takes
+    /// many times as long as the two operators.
+    #[intrinsic(mul_add)] pub fn mul_add(v: Self, a: Self, b: Self): Self;
+}
+
+impl<T: type(Lane, Int), N: usize> simd(T, N) {
+    // A count is a lane of the same type, and not a `u32`, so that it takes no more room.
+    #[intrinsic(count_ones)] pub fn count_ones(v: Self): Self;
+    #[inline(always)] pub fn count_zeros(v: Self): Self { bit_not(v).count_ones() }
+    #[intrinsic(leading_zeros)] pub fn leading_zeros(v: Self): Self;
+    #[intrinsic(trailing_zeros)] pub fn trailing_zeros(v: Self): Self;
+    #[intrinsic(reverse_bits)] pub fn reverse_bits(v: Self): Self;
+    #[intrinsic(swap_bytes)] pub fn swap_bytes(v: Self): Self;
+    /// Each lane by the lane of `n`, modulo its width, as `v.rotate_left(splat(7))`
+    #[intrinsic(rotate_left)] pub fn rotate_left(v: Self, n: Self): Self;
+    #[intrinsic(rotate_right)] pub fn rotate_right(v: Self, n: Self): Self;
+}
+
+// ---------------------------------------------------------------------------
 
 #[intrinsic(reduce_add)] fn reduce_add<T: type(Lane), N: usize>(v: simd(T, N)): T;
 #[intrinsic(reduce_wrapping_add)] fn reduce_wrapping_add<T: type(Lane), N: usize>(v: simd(T, N)): T;

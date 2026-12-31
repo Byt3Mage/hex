@@ -111,6 +111,14 @@ impl Lanes {
         }
     }
 
+    /// Whether each lane of `x`, as a number without a sign, is less than `end`, a power of two.
+    /// No processor before AVX-512 compares such numbers, but any looks at their bits.
+    pub(super) fn is_below(self, x: &str, end: u32) -> String {
+        let ints = self.ints();
+        let rest = ints.bitwise(x, "&", &ints.number(ints.most() - i128::from(end - 1)));
+        ints.test(&rest, "==", &ints.number(0))
+    }
+
     /// The bits of `yes` where those of `flags` are set, and of `no` where they are not. `flags`
     /// is of the type of `test`.
     pub(super) fn choose(self, flags: &str, yes: &str, no: &str) -> String {

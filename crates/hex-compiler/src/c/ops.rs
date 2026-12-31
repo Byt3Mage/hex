@@ -394,6 +394,12 @@ impl Writer<'_> {
         span: Span,
     ) -> Result<(), Failed> {
         let result = here.info(to).clone();
+        if intrinsic.has_lanes()
+            && let Form::Vector { .. } = given[0].info.form
+        {
+            let made = self.each_lane(intrinsic, given)?;
+            return self.store(here, out, to, &made);
+        }
         let value = |index: usize| given.get(index).map_or("0", |known| known.value.as_str());
         let (a, b, c, d) = (value(0), value(1), value(2), value(3));
         let int = given.first().and_then(|known| Int::of(&known.info));
@@ -457,7 +463,16 @@ impl Writer<'_> {
             Intrinsic::TargetArch => format!("{}", self.db.target().arch as u32),
             Intrinsic::TargetOs => format!("{}", self.db.target().os as u32),
             Intrinsic::TargetFeatures => format!("{}ull", self.db.target().features.bits()),
-            Intrinsic::Expect => format!("({ty})__builtin_expect({a}, {b})"),
+            Intrinsic::IsComptime => "0".to_string(),
+            Intrinsic::Expect => {
+                // What it is usually is an argument that is known at compile time.
+                let mut args = self.db.types.list(of.args).iter().filter_map(|&arg| match arg {
+                    Arg::Value(value) => Some(value),
+                    _ => None,
+                });
+                let value = args.next().and_then(|value| self.db.types.value(value).as_constant());
+                format!("({ty})__builtin_expect({a}, {})", value.unwrap_or(0))
+            }
             Intrinsic::Unreachable => return self.act(out, "__builtin_unreachable();"),
             Intrinsic::Assume => return self.act(out, &format!("if (!{a}) __builtin_unreachable();")),
             Intrinsic::Bitcast => match result.size {
@@ -484,6 +499,7 @@ impl Writer<'_> {
             Intrinsic::Read | Intrinsic::ReadVolatile | Intrinsic::ReadUnaligned if result.size == 0 => return Ok(()),
             Intrinsic::Read => format!("(*({ty} *){a})"),
             Intrinsic::ReadVolatile => format!("(*(volatile {ty} *){a})"),
+            Intrinsic::ReadUnaligned if matches!(result.form, Form::Vector { .. }) => self.read_vector(&result, a)?,
             Intrinsic::ReadUnaligned => {
                 format!("({{ {ty} made; __builtin_memcpy(&made, {a}, sizeof made); made; }})")
             }
@@ -491,6 +507,10 @@ impl Writer<'_> {
                 let own = given[1].info.clone();
                 if own.size == 0 {
                     return Ok(());
+                }
+                if (intrinsic == Intrinsic::WriteUnaligned) && matches!(own.form, Form::Vector { .. }) {
+                    let act = self.write_vector(&own, b, a)?;
+                    return self.act(out, &act);
                 }
                 let ty = self.ty(own.ty)?;
                 let act = match intrinsic {
@@ -553,7 +573,7 @@ impl Writer<'_> {
             Intrinsic::AtomicOr => format!("__atomic_fetch_or(({ty} *){a}, {b}, {c})"),
             Intrinsic::AtomicXor => format!("__atomic_fetch_xor(({ty} *){a}, {b}, {c})"),
 
-            Intrinsic::Lanes(what) => return self.lanes(here, out, what, given, to, span),
+            Intrinsic::Lanes(what) => return self.lanes(here, out, what, Some(of), given, to, span),
             Intrinsic::Cast => self.convert_number(&given[0], &result)?,
             Intrinsic::CountOnes => format!("({ty})__builtin_popcountll({})", bits(need(self)?, a)),
             Intrinsic::LeadingZeros => {

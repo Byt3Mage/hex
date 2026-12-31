@@ -273,13 +273,20 @@ impl Writer<'_> {
     /// is always a part of its caller, as those of `core` for vectors are, and does not say
     /// itself.
     fn context_of(&mut self, code: Code) -> Result<Features, Failed> {
-        let Code::Fn(FnRef { def, .. }) = code else { return Ok(Features::NONE) };
+        let def = match code {
+            _ if self.context.is_empty() => return Ok(Features::NONE),
+            Code::Fn(FnRef { def, .. }) if self.symbol(def).is_none() => def,
+            // A closure goes where its function does.
+            Code::Closure { id, .. } => self.db.closures[id.0 as usize].def,
+            // The call of a value has no more in it than the call of what the value is.
+            Code::Glue(Glue::Call { .. }) => return Ok(self.context),
+            _ => return Ok(Features::NONE),
+        };
         let is_part = self
             .db
             .attr_name(def, "inline")
             .is_some_and(|name| self.db.text(name) == "always");
-        let is_ours = !self.context.is_empty() && is_part && self.symbol(def).is_none();
-        Ok(match is_ours && self.features(def)?.without(self.context).is_empty() {
+        Ok(match is_part && self.features(def)?.without(self.context).is_empty() {
             true => self.context,
             false => Features::NONE,
         })
@@ -867,7 +874,7 @@ impl Writer<'_> {
                 if let Some(b) = b {
                     given.push(self.known(here, b)?);
                 }
-                return self.lanes(here, out, what, &given, to, span);
+                return self.lanes(here, out, what, None, &given, to, span);
             }
         }
         let body = here.instance.body();

@@ -7,26 +7,7 @@
 // have only operations that cannot fail. None is called from here by its name, since a program
 // may have its own in place of one, and nothing here is large enough to be copied by a call.
 
-use package::{cpu, ptr, target, target::{ARCH, Feature, Features}};
-
-// ---------------------------------------------------------------------------
-// What the processor has
-
-static FOUND: cpu::Cache = cpu::Cache::new();
-
-/// Whether the processor has `f`. It is asked only when the program is for some that lack it.
-#[inline(always)]
-fn has(comptime f: Feature): bool {
-    comptime if target::has(f) {
-        true
-    } else if ARCH == .x86_64 {
-        FOUND.get(asked).has(f)
-    } else {
-        false
-    }
-}
-
-fn asked(): Features { cpu::ask() catch Features::none() }
+use package::{cpu::has, ptr, target::ARCH};
 
 // ---------------------------------------------------------------------------
 // Memory

@@ -1,0 +1,180 @@
+// Whether bytes are valid UTF-8: no character is cut short or written longer than it has to be,
+// and none is a surrogate or past U+10FFFF.
+//
+// Short text is read a character at a time. Longer text is checked many bytes at a time, where the
+// processor has an instruction to look up each byte of a vector in a table. That is the method of
+// Keiser and Lemire, "Validating UTF-8 In Less Than One Instruction Per Byte" (2021). All that can
+// be wrong shows in two bytes in a row (`WRONG`), but for the third and the fourth byte of a
+// character, which have to be there and may be nowhere else.
+
+use package::{cpu, ptr, target::{ARCH, has}, vector::{lanes, splat}};
+
+/// From how many bytes on it is worth it to ask for larger registers
+const MANY: usize = 128;
+
+pub fn is_valid(b: &[u8]): bool {
+    comptime if (ARCH == .x86_64) or (ARCH == .aarch64) {
+        if (b.len() >= 16) and (b.len() < MANY) and is_short_ascii(b) { return true; }
+    }
+    comptime if (ARCH == .x86_64) and not has(.avx2) {
+        // SAFETY: the processor has the feature.
+        if (b.len() >= MANY) and cpu::has(.avx2) { return unsafe { is_valid_avx2(b) }; }
+    }
+    comptime if (ARCH == .aarch64) or has(.ssse3) {
+        if b.len() >= (3 * lanes(u8)) { return is_valid_in<lanes(u8)>(b); }
+    }
+    is_valid_by_character(b)
+}
+
+/// Whether `b` is ASCII, which has from 16 to 128 bytes. It is read from both ends, which meet in
+/// the middle, so there is no loop. A processor cannot foresee the end of one well when each text
+/// has another length.
+fn is_short_ascii(b: &[u8]): bool {
+    from_start := |at: usize|: simd(u8, 16) { simd(u8, 16)::load(&b[at..]) };
+    from_end := |at: usize|: simd(u8, 16) { simd(u8, 16)::load(&b[(b.len() - at)..]) };
+    mut any := from_start(0) | from_end(16);
+    if b.len() > 32 { any |= from_start(16) | from_end(32); }
+    if b.len() > 64 { any |= from_start(32) | from_start(48) | from_end(48) | from_end(64); }
+    not ((any & splat(0x80)) != splat(0)).any()
+}
+
+// ---------------------------------------------------------------------------
+// A character at a time
+
+fn is_valid_by_character(b: &[u8]): bool {
+    mut rest := match after_ascii(b) {
+        rest! => rest,
+        .none => return true,
+    };
+    loop {
+        rest = match rest {
+            [] => return true,
+            [a, ..rest] if *a < 0x80 => rest,
+            [a, b, ..rest] if (*a >= 0xC2) and (*a < 0xE0) and goes_on(*b) => rest,
+            [a, b, c, ..rest] if ((*a & 0xF0) == 0xE0) and goes_on(*b) and goes_on(*c) => {
+                // The least and the largest second byte.
+                if ((*a == 0xE0) and (*b < 0xA0)) or ((*a == 0xED) and (*b >= 0xA0)) { return false; }
+                rest
+            }
+            [a, b, c, d, ..rest] if (*a >= 0xF0) and (*a < 0xF5) and goes_on(*b) and goes_on(*c) and goes_on(*d) => {
+                if ((*a == 0xF0) and (*b < 0x90)) or ((*a == 0xF4) and (*b >= 0x90)) { return false; }
+                rest
+            }
+            _ => return false,
+        };
+    }
+}
+
+/// Whether `byte` continues a character
+fn goes_on(byte: u8): bool { (byte & 0xC0) == 0x80 }
+
+/// `b` without the ASCII at its start, as far as that fills whole words, or `.none` when all of it
+/// is found to be ASCII
+#[inline(always)]
+fn after_ascii(b: &[u8]): ?&[u8] {
+    if b.len() < 8 { return b; }
+    is_ascii := |at: usize|: bool {
+        word := &b[at..+8];
+        // SAFETY: there are eight bytes.
+        (unsafe { ptr::read_unaligned(word.as_ptr() as *u64) } & 0x8080808080808080) == 0
+    };
+    mut at := 0;
+    while at <= (b.len() - 8) {
+        if not is_ascii(at) { return &b[at..]; }
+        at += 8;
+    }
+    // The last word, some of whose bytes were in the one before
+    if is_ascii(b.len() - 8) { .none } else { &b[at..] }
+}
+
+// ---------------------------------------------------------------------------
+// Many bytes at a time
+
+/// Two bytes in a row that no text has: the high half of the first, its low half, and the high
+/// half of the second. Bit `i` of each says that the half may be `i`.
+struct Wrong { high: u16, low: u16, next: u16 }
+
+const WRONG: [Wrong; 8] = [
+    // A character starts, and nothing continues it.
+    .{ high: 0xF000, low: 0xFFFF, next: 0xF0FF },
+    // ASCII, and something continues it.
+    .{ high: 0x00FF, low: 0xFFFF, next: 0x0F00 },
+    // Longer than it has to be, with two bytes, `C0` and `C1`
+    .{ high: 0x1000, low: 0x0003, next: 0x0F00 },
+    // The same with three bytes, `E0 80` to `E0 9F`
+    .{ high: 0x4000, low: 0x0001, next: 0x0300 },
+    // A surrogate, `ED A0` to `ED BF`
+    .{ high: 0x4000, low: 0x2000, next: 0x0C00 },
+    // Past U+10FFFF, from `F4 90` on
+    .{ high: 0x8000, low: 0xFFF0, next: 0x0E00 },
+    // The same from `F5 80` on, and longer than it has to be with four bytes, `F0 80` to `F0 8F`
+    .{ high: 0x8000, low: 0xFFE1, next: 0x0100 },
+    // Two that continue a character. It is right for the third byte of one and the fourth, and
+    // wrong for all others, so `wrong` looks at the bytes before. This is the last one, and has
+    // the highest bit.
+    .{ high: 0x0F00, low: 0xFFFF, next: 0x0F00 },
+];
+
+/// For each half of a byte, a bit for each of `WRONG` that it may be a part of
+const HIGH: simd(u8, 16) = table(|w| w.high);
+const LOW: simd(u8, 16) = table(|w| w.low);
+const NEXT: simd(u8, 16) = table(|w| w.next);
+
+fn table(part: fn(&Wrong): u16): simd(u8, 16) {
+    mut bits := [0u8 ** 16];
+    for i in 0..16usize {
+        for w in 0..8usize { if ((part(&WRONG[w]) >> i) & 1) != 0 { bits[i] |= 1 << w; } }
+    }
+    simd(u8, 16)::from_array(bits)
+}
+
+#[target_feature(avx2)]
+fn is_valid_avx2(b: &[u8]): bool { is_valid_in<32>(b) }
+
+/// The same for `3 * N` bytes at least, `2 * N` at a time
+#[inline(always)]
+fn is_valid_in<N: usize>(b: &[u8]): bool {
+    load := simd(u8, N)::load;
+    mut rest := b;
+    mut before: simd(u8, N) = splat(0);
+    while rest.len() >= (2 * N) {
+        first := load(rest);
+        second := load(&rest[N..]);
+        // ASCII is right, unless it comes where a character goes on.
+        if (((before | first | second) & splat(0x80)) != splat(0)).any() {
+            if ((wrong(before, first) | wrong(first, second)) != splat(0)).any() { return false; }
+        }
+        before = second;
+        rest = &rest[(2 * N)..];
+    }
+    // What is left is checked with some bytes before it, which are right. After the end there is
+    // nothing that continues a character.
+    end := &b[(b.len() - (3 * N))..];
+    before = load(end);
+    first := load(&end[N..]);
+    second := load(&end[(2 * N)..]);
+    not ((wrong(before, first) | wrong(first, second) | wrong(second, splat(0))) != splat(0)).any()
+}
+
+/// A lane is 0 where nothing is wrong with that byte of `b` and the three before it. Those of the
+/// first are at the end of `before`.
+#[inline(always)]
+fn wrong<N: usize>(before: simd(u8, N), b: simd(u8, N)): simd(u8, N) {
+    one := back(before, b, 1);
+    two := back(before, b, 2);
+    three := back(before, b, 3);
+    pairs := HIGH.lookup(one >> splat(4)) & LOW.lookup(one & splat(0x0F)) & NEXT.lookup(b >> splat(4));
+    // Where the third byte of a character is, or the fourth. The second shows in the pair.
+    goes_on := (two >= splat(0xE0)) | (three >= splat(0xF0));
+    pairs ^ goes_on.select(splat(0x80), splat(0))
+}
+
+/// For each byte of `b`, the one that is `by` before it
+#[inline(always)]
+fn back<N: usize>(before: simd(u8, N), b: simd(u8, N), comptime by: usize): simd(u8, N) {
+    before.shuffle_with(b, comptime {
+        mut from := [0usize ** N];
+        for i in 0..N { from[i] = (N + i) - by; }
+        from
+    })
+}

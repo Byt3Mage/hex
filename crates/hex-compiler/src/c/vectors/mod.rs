@@ -12,6 +12,8 @@
 //!
 //! - `lanes`: how one register is written.
 //! - `math`: arithmetic, and lanes made one.
+//! - `methods`: the methods of numbers for each lane.
+//! - `shuffles`: lanes by their indexes.
 //! - `masks`: what is asked of masks, and masks made of bits.
 //! - `convert`: `as`, and masks for lanes of another type.
 
@@ -19,6 +21,8 @@ mod convert;
 mod lanes;
 mod masks;
 mod math;
+mod methods;
+mod shuffles;
 
 use std::fmt::Write;
 
@@ -26,6 +30,7 @@ use hex_syntax::span::Span;
 
 use super::{Failed, Writer, body::Here, flags::for_features, ops::Known};
 use crate::{
+    bodies::tree::FnRef,
     eval::info::{Form, Info},
     mir::{BinOp, Compare, Mode, PlaceId, UnOp, lanes::Lanes as What},
     target::{Arch, Features},
@@ -166,6 +171,33 @@ impl Writer<'_> {
         })
     }
 
+    /// The vector of the type `info` at the address `from`, which may be any. A copy of its bytes
+    /// would do, but gcc makes one of two halves in a function for some processors.
+    pub(super) fn read_vector(&mut self, info: &Info, from: &str) -> Result<String, Failed> {
+        let (ty, act) = self.each_register(info, |place, at| format!("{place} = {at};"))?;
+        Ok(format!("({{ {ty} made; P at = {from}; {act}made; }})"))
+    }
+
+    /// Writes the vector `value` to the address `to`, which may be any.
+    pub(super) fn write_vector(&mut self, info: &Info, value: &str, to: &str) -> Result<String, Failed> {
+        let (ty, act) = self.each_register(info, |place, at| format!("{at} = {place};"))?;
+        Ok(format!("{{ {ty} made = {value}; P at = {to}; {act}}}"))
+    }
+
+    /// The type of the vector `info` in C, and what `act` does for each register of `made` and
+    /// the one at the address `at` that is like it
+    fn each_register(&mut self, info: &Info, act: impl Fn(&str, &str) -> String) -> Result<(String, String), Failed> {
+        let (own, _) = self.vector(info)?;
+        let ty = self.ty(info.ty)?.to_string();
+        let part = own.part.ty();
+        let mut acts = format!("typedef {part} Loose __attribute__((aligned(1))); ");
+        for index in 0..own.parts {
+            acts.push_str(&act(&format!("made.p[{index}]"), &format!("((Loose *)at)[{index}]")));
+            acts.push(' ');
+        }
+        Ok((ty, acts))
+    }
+
     /// The vector of the type `info` with these lanes
     pub(super) fn vector_of(&mut self, info: &Info, lanes: &[String]) -> Result<String, Failed> {
         let (own, _) = self.vector(info)?;
@@ -180,12 +212,14 @@ impl Writer<'_> {
     // ---------------------------------------------------------------------
     // Operations
 
-    /// Does `what` with `given`, and writes what it gives to `to`.
+    /// Does `what`, for the function `of` if there is one, with `given`, and writes what it gives to `to`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn lanes(
         &mut self,
         here: &Here,
         out: &mut String,
         what: What,
+        of: Option<FnRef>,
         given: &[Known],
         to: PlaceId,
         span: Span,
@@ -248,9 +282,20 @@ impl Writer<'_> {
                         self.shift(here, out, (own, by), op, (value(0), value(1)), span)?
                     }
                     What::Binary(op) => self.arithmetic(here, out, own, op, (value(0), value(1)), span)?,
-                    What::MulAdd => {
-                        let name = self.mul_add(own)?;
-                        format!("{name}({}, {}, {})", value(0), value(1), value(2))
+                    What::Least | What::Greatest => {
+                        let (name, op) = if what == What::Least { ("min", "<") } else { ("max", ">") };
+                        let name = self.each_of(own, name, 2, |this, part, [x, y, _]| this.least(part, op, x, y))?;
+                        format!("{name}({}, {})", value(0), value(1))
+                    }
+                    What::Shuffle => {
+                        let from = of.and_then(|of| self.db.shuffled(of));
+                        let Some(from) = from else { return Err(self.failed("a shuffle".to_string())) };
+                        let (to, _) = self.vector(&result)?;
+                        format!("{}({}, {})", self.shuffle(own, to, &from)?, value(0), value(1))
+                    }
+                    What::Lookup => {
+                        let ((by, _), (to, _)) = (self.vector(&given[1].info)?, self.vector(&result)?);
+                        format!("{}({}, {})", self.lookup(own, by, to)?, value(0), value(1))
                     }
                     What::Select => {
                         let name = self.each(own, "select", 3, |part, [m, x, y]| {
@@ -320,16 +365,27 @@ impl Writer<'_> {
         count: usize,
         f: impl Fn(Lanes, [&str; 3]) -> String,
     ) -> Result<String, Failed> {
+        self.each_of(own, name, count, |_, part, values| f(part, values))
+    }
+
+    /// The same, where how it is made depends on what the processors have
+    fn each_of(
+        &mut self,
+        own: Vector,
+        name: &str,
+        count: usize,
+        f: impl Fn(&mut Self, Lanes, [&str; 3]) -> String,
+    ) -> Result<String, Failed> {
         let ty = self.ty(own.ty)?;
         let takes: Vec<String> = ["a", "b", "c"][..count]
             .iter()
             .map(|name| format!("{ty} {name}"))
             .collect();
-        self.helper(own, name, (&ty, &takes.join(", ")), |_, code| {
+        self.helper(own, name, (&ty, &takes.join(", ")), |this, code| {
             code.line(&format!("{ty} made;"));
             for index in 0..own.parts {
                 let [a, b, c] = ["a", "b", "c"].map(|name| format!("{name}.p[{index}]"));
-                code.line(&format!("made.p[{index}] = {};", f(own.part, [&a, &b, &c])));
+                code.line(&format!("made.p[{index}] = {};", f(this, own.part, [&a, &b, &c])));
             }
             code.line("return made;");
             Ok(())

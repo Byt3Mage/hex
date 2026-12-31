@@ -152,6 +152,12 @@ fn text() {
     is_right(include_str!("cases/text.hxl"));
 }
 
+// rule: 11.2.10
+#[test]
+fn what_is_text() {
+    is_right(include_str!("cases/utf8.hxl"));
+}
+
 // rule: 11.2.13, 11.2.14, 11.2.15, 11.14.6
 #[test]
 fn what_text_refuses() {
@@ -578,10 +584,34 @@ fn what_small_processors_refuse() {
 }
 
 // rule: 5.9.1, 5.9.2, 5.9.4, 5.9.5, 5.9.6, 5.9.7, 5.9.8, 5.9.9
-// rule: 7.7.36, 11.9.1, 11.9.2, 11.9.5, 11.9.6, 11.9.8, 11.9.9, 11.9.11, 11.9.12
+// rule: 7.7.36, 11.9.1, 11.9.2, 11.9.5, 11.9.6, 11.9.3, 11.9.4, 11.9.8, 11.9.9, 11.9.11, 11.9.12, 11.9.14
 #[test]
 fn vectors_give_what_numbers_give() {
     is_right(include_str!("cases/vectors.hxl"));
+}
+
+// rule: 11.9.6, 11.9.14
+#[test]
+fn what_vectors_do_not_have() {
+    for (body, error) in [
+        ("v.shuffle([0, 4])", Some("an index is not that of a lane")),
+        (
+            "v.shuffle([0, 1, 2])",
+            Some("a vector has a power of two of lanes, from 1 to 64, and not 3"),
+        ),
+        ("v.shuffle_with(v, [7, 8])", Some("an index is not that of a lane")),
+        ("v.shuffle_with(v, [0, 7])", None),
+        ("v.reduce(.bit_or)", Some("the bits of floats are not combined")),
+        ("v.count_ones()", Some("`f32` does not implement `Int`")),
+        ("(v as simd(i32, 4)).sqrt()", Some("`i32` does not implement `Float`")),
+    ] {
+        let found = with_base(&format!("fn f(v: simd(f32, 4)) {{ _ := {body}; }}"));
+        let is_right = match error {
+            Some(error) => found.first().is_some_and(|first| first.contains(error)),
+            None => found.is_empty(),
+        };
+        assert!(is_right, "{body}: {found:?}");
+    }
 }
 
 /// Runs a program with a folder of its own as the argument, in which `prepare` puts what it wants.

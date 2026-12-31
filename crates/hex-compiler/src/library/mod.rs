@@ -38,5 +38,6 @@ pub const CORE: &[(&str, &str)] = files![
     "core/target.hxl",
     "core/text.hxl",
     "core/trap.hxl",
+    "core/utf8.hxl",
     "core/vector.hxl",
 ];

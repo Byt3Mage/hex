@@ -1,0 +1,100 @@
+// `str::from_utf8` takes the bytes that are text and no others, whichever way it goes about it, by
+// how many there are.
+
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
+
+/// Whether `b` is text, by what `char` says
+fn slow(b: &[u8]): bool {
+    mut at := 0;
+    while at < b.len() {
+        first := b[at] as u32;
+        .{ len, start, least }: struct { usize, u32, u32 } = if first < 0x80 {
+            .{ 1, first, 0 }
+        } else if (first & 0xE0) == 0xC0 {
+            .{ 2, first & 0x1F, 0x80 }
+        } else if (first & 0xF0) == 0xE0 {
+            .{ 3, first & 0x0F, 0x800 }
+        } else if (first & 0xF8) == 0xF0 {
+            .{ 4, first & 0x07, 0x10000 }
+        } else {
+            return false;
+        };
+        if (at + len) > b.len() { return false; }
+        mut number := start;
+        for i in 1..len {
+            byte := b[at + i] as u32;
+            if (byte & 0xC0) != 0x80 { return false; }
+            number = (number << 6) | (byte & 0x3F);
+        }
+        if (number < least) or (char::from_u32(number) == .none) { return false; }
+        at += len;
+    }
+    true
+}
+
+/// Each side of every limit that UTF-8 has
+const BYTES: [u8; 24] = [
+    0x00, 0x41, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xEC, 0xED, 0xEE, 0xEF,
+    0xF0, 0xF1, 0xF4, 0xF5, 0xFF,
+];
+
+fn next(random: &mut u64, below: usize): usize {
+    *random = (*random *% 6364136223846793005) +% 1442695040888963407;
+    ((*random >> 33) as usize) % below
+}
+
+/// Text of any length, with up to four of `BYTES` somewhere in it, and an end anywhere
+fn by_chance(rounds: usize) {
+    mut random := 3u64;
+    mut valid := 0;
+    for round in 0..rounds {
+        mut room := [0u8 ** 420];
+        parts := if (round % 4) == 0 { ["a", "b"] } else { ["é", "€"] };
+        more := ["a", "😀", "\u{D7FF}", "\u{E000}", "\u{10FFFF}"];
+        mut len := 0;
+        wanted := next(&mut random, if (round % 2) == 0 { 400 } else { 40 });
+        while len < wanted {
+            part := if (round % 3) == 0 { more[next(&mut random, 5)] } else { parts[next(&mut random, 2)] };
+            room[len..+part.len()].copy_from(part.as_bytes());
+            len += part.len();
+        }
+        if (round % 8) != 0 {
+            at := next(&mut random, len + 1);
+            count := next(&mut random, 5);
+            for i in 0..count { room[at + i] = BYTES[next(&mut random, 24)]; }
+            len = len.max(at + count);
+        }
+        text := &room[..(len - next(&mut random, 5).min(len))];
+        is_text := slow(text);
+        need((str::from_utf8(text) != .none) == is_text, "by chance");
+        if is_text { valid += 1; }
+    }
+    need((valid > (rounds / 10)) and (valid < (rounds - (rounds / 10))), "both");
+}
+
+/// Every two of `BYTES` at each place in ASCII, `len` bytes in all
+fn anywhere(len: usize) {
+    mut room := [b'a' ** 200];
+    for at in 0..(len - 1) {
+        for a in BYTES.iter() {
+            for b in BYTES.iter() {
+                room[at] = *a;
+                room[at + 1] = *b;
+                is_text := ((*a < 0x80) and (*b < 0x80)) or ((*a >= 0xC2) and (*a < 0xE0) and (*b >= 0x80) and (*b < 0xC0));
+                need((str::from_utf8(&room[..len]) != .none) == is_text, "two bytes");
+            }
+        }
+        room[at] = b'a';
+        room[at + 1] = b'a';
+    }
+}
+
+fn all(rounds: usize): i32 {
+    by_chance(rounds);
+    for len in [2usize, 9, 16, 33, 65, 130, 200].iter() { if (*len * 10) <= rounds { anywhere(*len); } }
+    1
+}
+
+const AT_COMPILE_TIME: i32 = all(60);
+
+pub fn main(): i32 { AT_COMPILE_TIME + all(20000) - 2 }

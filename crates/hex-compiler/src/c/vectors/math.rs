@@ -11,7 +11,6 @@ use super::{
 use crate::{
     c::{Failed, Writer, body, body::Here},
     mir::{BinOp, Mode, Trap, lanes::Reduce},
-    target::{Arch, Features},
 };
 impl Writer<'_> {
     pub(super) fn arithmetic(
@@ -69,7 +68,7 @@ impl Writer<'_> {
     }
 
     /// As `each`, one lane after the other
-    fn by_lane(
+    pub(super) fn by_lane(
         &mut self,
         own: Vector,
         name: &str,
@@ -334,8 +333,7 @@ impl Writer<'_> {
         let _ = writeln!(out, "    {ty} {a} = {x}; {by_ty} {b} = {limited};");
         if !is_saturating {
             let any = self.any_test(by, &format!("any_past_{bits}"), |part, [n, ..]| {
-                let ints = part.ints();
-                ints.test(&ints.cast(n), ">=", &ints.number(bits))
+                format!("(~{})", part.is_below(n, own.part.bits))
             })?;
             self.trap_if(here, out, &format!("{any}({b}, {b})"), Trap::Overflow, span);
         }
@@ -366,29 +364,6 @@ impl Writer<'_> {
             _ => self.each(own, "shr", 2, |part, [x, n, _]| format!("({})({x} >> {n})", part.ty()))?,
         };
         Ok(format!("{name}({a}, {amount})"))
-    }
-
-    pub(super) fn mul_add(&mut self, own: Vector) -> Result<String, Failed> {
-        let part = own.part;
-        let small = if part.bits == 32 { "f" } else { "" };
-        let one = format!("__builtin_fma{small}");
-        let fma = Features::named("fma").unwrap_or(Features::NONE);
-        let has_fma = fma.without(self.db.target().features.and(self.context)).is_empty();
-        let builtin = match (self.db.target().arch, part.bits, part.count) {
-            (Arch::X86_64, 32, 4) if has_fma => "__builtin_ia32_vfmaddps",
-            (Arch::X86_64, 32, 8) if has_fma => "__builtin_ia32_vfmaddps256",
-            (Arch::X86_64, 32, 16) if has_fma => "FMA_PS512",
-            (Arch::X86_64, 64, 2) if has_fma => "__builtin_ia32_vfmaddpd",
-            (Arch::X86_64, 64, 4) if has_fma => "__builtin_ia32_vfmaddpd256",
-            (Arch::X86_64, 64, 8) if has_fma => "FMA_PD512",
-            (Arch::Aarch64, 32, 2) => "__builtin_aarch64_fmav2sf",
-            (Arch::Aarch64, 32, 4) => "__builtin_aarch64_fmav4sf",
-            (Arch::Aarch64, 64, 2) => "__builtin_aarch64_fmav2df",
-            _ => return self.by_lane(own, "mul_add", 3, |[x, y, z]| format!("{one}({x}, {y}, {z})")),
-        };
-        self.each(own, "mul_add", 3, |_, [x, y, z]| {
-            format!("FMA({builtin}, {x}, {y}, {z})")
-        })
     }
 
     /// The lanes of `value` as one, once none of its steps is out of range.
@@ -489,8 +464,8 @@ impl Writer<'_> {
     /// Writes to `to` what `how` makes of `x` and `y`.
     fn combine(&mut self, code: &mut Code, part: Lanes, how: Reduce, (x, y): (&str, &str), to: &str) {
         let made = match how {
-            Reduce::Least => Self::least(part, "<", x, y),
-            Reduce::Greatest => Self::least(part, ">", x, y),
+            Reduce::Least => self.least(part, "<", x, y),
+            Reduce::Greatest => self.least(part, ">", x, y),
             Reduce::By(BinOp::BitAnd) => part.bitwise(x, "&", y),
             Reduce::By(BinOp::BitOr) => part.bitwise(x, "|", y),
             Reduce::By(BinOp::BitXor) => part.bitwise(x, "^", y),
@@ -515,20 +490,5 @@ impl Writer<'_> {
             }
         };
         code.line(&format!("{to} = {made};"));
-    }
-
-    /// `x` or `y`, whichever is first by `op`, one of `<` and `>` (spec 11.8.9)
-    pub(super) fn least(part: Lanes, op: &str, x: &str, y: &str) -> String {
-        let is_first = part.test(x, op, y);
-        if !part.is_float() {
-            return part.choose(&is_first, x, y);
-        }
-        let ints = part.ints();
-        // A NaN is first by no comparison. Two that are equal have the same bits, but for the
-        // sign of a zero.
-        let is_first = ints.bitwise(&is_first, "|", &part.test(y, "!=", y));
-        let same = part.bitwise(x, if op == "<" { "|" } else { "&" }, y);
-        let other = part.choose(&is_first, x, y);
-        part.choose(&part.test(x, "==", y), &same, &other)
     }
 }

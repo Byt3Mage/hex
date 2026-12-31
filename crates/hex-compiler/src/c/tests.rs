@@ -502,6 +502,20 @@ fn routines() {
 
 /// They cannot trap, since the program's handler is not in their file, and C is told what it
 /// needs of them once.
+// rule: 7.7.34
+#[test]
+fn what_is_usual() {
+    let text = "fn f(x: i32): i32 { if expect(x > 3, true) { 1 } else if expect(x > 1, false) { 2 } else { 3 } }
+        pub fn main(): i32 { f(5) - 1 }";
+    let written = written(text).expect("it can be written").text;
+    let asked = |value: &str| {
+        let lines = written.lines().filter(|line| line.contains("(u8)__builtin_expect("));
+        lines.filter(|line| line.ends_with(&format!(", {value});"))).count()
+    };
+    assert_eq!((asked("1"), asked("0")), (1, 1));
+    is_right(text);
+}
+
 // rule: 14.3.2
 #[test]
 fn routines_stand_alone() {
@@ -878,6 +892,21 @@ fn functions_for_some_processors() {
     // The closure in `wide` is for the same processors.
     let is_marked = |line: &&str| line.contains(marked) && line.contains("_wide(") && line.ends_with(';');
     assert_eq!(text.lines().filter(is_marked).count(), 2);
+
+    // What is always a part of its caller is so through a value and a closure too: the vector is
+    // read in one register.
+    let source = "
+        #[target_feature(avx2)] fn wide(s: &[u8]): bool { is_same(s) }
+        #[inline(always)] fn is_same(s: &[u8]): bool {
+            load := simd(u8, 32)::load;
+            next := || load(&s[32..]);
+            (load(s) == next()).all()
+        }
+        pub fn main(): i32 { if unsafe { wide(&[7u8 ** 64]) } { 0 } else { 1 } }";
+    let text = written(source).expect("it can be written").text;
+    let reads = text.lines().filter(|line| line.contains("Loose *)at)["));
+    assert_eq!(reads.filter(|line| line.contains("typedef u8x32 Loose")).count(), 1);
+    assert!(!text.contains("typedef u8x16 Loose"));
 
     // Vectors go between functions with registers of other sizes, alone and in what holds them.
     is_right(

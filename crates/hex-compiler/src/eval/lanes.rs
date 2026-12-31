@@ -5,15 +5,19 @@ use std::rc::Rc;
 
 use super::{
     Pointer, Run, Stop,
-    code::{Argument, Kind},
+    code::{Argument, Kind, Place},
     info::{Form, Info},
-    ops::{self, Float},
+    ops,
     run::Machine,
     values::Given,
 };
-use crate::mir::{
-    BinOp, Compare,
-    lanes::{Lanes, Reduce},
+use crate::{
+    bodies::tree::FnRef,
+    mir::{
+        BinOp, Compare,
+        instance::Intrinsic,
+        lanes::{Lanes, Reduce},
+    },
 };
 
 /// A vector in memory, or that of a mask
@@ -36,11 +40,13 @@ impl Vector {
 }
 
 impl Machine<'_> {
-    /// Does `what` with `given`, which `args` say the types of. What it gives is of the type
-    /// `result`, and is at `to` when it is in memory and this gives nothing.
+    /// Does `what`, for the function `of` if there is one, with `given`, which `args` say the
+    /// types of. What it gives is of the type `result`, and is at `to` when it is in memory and
+    /// this gives nothing.
     pub fn lanes(
         &mut self,
         what: Lanes,
+        of: Option<FnRef>,
         given: [Given; 5],
         args: &[Argument],
         result: &Info,
@@ -75,17 +81,31 @@ impl Machine<'_> {
                     self.set_lane(&to, index, found)?;
                 }
             }
-            Lanes::MulAdd => {
-                let (a, b, c) = (
-                    self.vector(a, own(0))?,
-                    self.vector(b, own(1))?,
-                    self.vector(c, own(2))?,
-                );
+            Lanes::Least | Lanes::Greatest => {
+                let how = if what == Lanes::Least { Compare::Lt } else { Compare::Gt };
+                let (a, b, to) = (self.vector(a, own(0))?, self.vector(b, own(1))?, self.made(to, result)?);
+                for index in 0..to.len {
+                    let found = ops::least(a.kind, self.lane(&a, index)?, self.lane(&b, index)?, how);
+                    self.set_lane(&to, index, found)?;
+                }
+            }
+            Lanes::Shuffle => {
+                let from = self.db.shuffled(of.ok_or(Stop::Failed)?).ok_or(Stop::Failed)?;
+                let (a, b) = (self.vector(a, own(0))?, self.vector(b, own(1))?);
+                let to = self.made(to, result)?;
+                for (index, from) in from.into_iter().enumerate() {
+                    let from = u64::from(from);
+                    let found = if from < a.len { self.lane(&a, from)? } else { self.lane(&b, from - a.len)? };
+                    self.set_lane(&to, index as u64, found)?;
+                }
+            }
+            Lanes::Lookup => {
+                let (table, from) = (self.vector(a, own(0))?, self.vector(b, own(1))?.bits());
                 let to = self.made(to, result)?;
                 for index in 0..to.len {
-                    let [x, by, more] = [&a, &b, &c].map(|own| self.lane(own, index));
-                    let [x, by, more] = [x?, by?, more?].map(|bits| Float::of(bits, a.lane.size));
-                    self.set_lane(&to, index, x.mul_add(by, more).bits())?;
+                    let from = self.lane(&from, index)?;
+                    let found = if from < table.len { self.lane(&table, from)? } else { 0 };
+                    self.set_lane(&to, index, found)?;
                 }
             }
             Lanes::Convert => {
@@ -159,6 +179,40 @@ impl Machine<'_> {
         Ok(Given::Nothing)
     }
 
+    /// Does `which`, a method of numbers, with each lane of `given`.
+    pub fn each_lane(
+        &mut self,
+        which: Intrinsic,
+        of: FnRef,
+        given: [Given; 5],
+        args: &[Argument],
+        result: &Info,
+        to: Option<Pointer>,
+    ) -> Run<Given> {
+        let to = self.made(to, result)?;
+        let mut vectors = Vec::with_capacity(args.len());
+        let mut lanes = Vec::with_capacity(args.len());
+        for (given, own) in given.into_iter().zip(args) {
+            let own = self.vector(given, &own.info)?;
+            lanes.push(Argument {
+                info: own.lane.clone(),
+                at: Place::Nothing,
+                moved: false,
+            });
+            vectors.push(own);
+        }
+        for index in 0..to.len {
+            let mut given = [Given::Nothing; 5];
+            for (given, own) in given.iter_mut().zip(&vectors) {
+                let found = self.lane(own, index)?;
+                *given = number(own.kind.stored(found));
+            }
+            let found = self.intrinsic(which, of, given, &lanes, &to.lane, None)?;
+            self.store(to.at(index), &to.lane, found)?;
+        }
+        Ok(Given::Nothing)
+    }
+
     /// The vector that `given`, of the type `info`, is or holds.
     fn vector(&mut self, given: Given, info: &Info) -> Run<Vector> {
         let Given::Memory { pointer, .. } = given else { return Err(Stop::Failed) };
@@ -200,15 +254,4 @@ fn flag(is_set: bool) -> u64 {
 
 fn number(value: u64) -> Given {
     Given::One(Pointer::number(value))
-}
-
-impl Float {
-    /// `(self * by) + more`, rounded once. All are of one size.
-    pub fn mul_add(self, by: Float, more: Float) -> Float {
-        match (self, by, more) {
-            (Float::F32(x), Float::F32(by), Float::F32(more)) => Float::F32(x.mul_add(by, more)),
-            (Float::F64(x), Float::F64(by), Float::F64(more)) => Float::F64(x.mul_add(by, more)),
-            (x, ..) => x,
-        }
-    }
 }

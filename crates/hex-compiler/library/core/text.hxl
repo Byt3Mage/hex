@@ -1,6 +1,6 @@
 // Text: `str`, which is always valid UTF-8, and `char`, a Unicode scalar value.
 
-use package::{c::CStr, trap};
+use package::{c::CStr, trap, utf8};
 
 impl str {
     /// The length in bytes.
@@ -14,7 +14,7 @@ impl str {
 
     /// `b` as text, or `.none` when it is not valid UTF-8.
     pub fn from_utf8(b: &[u8]): ?&str {
-        if not is_utf8(b) { return .none; }
+        if not utf8::is_valid(b) { return .none; }
         // SAFETY: it was just checked.
         unsafe { str::from_utf8_unchecked(b) }
     }
@@ -96,32 +96,6 @@ impl<'s> Iterator for Chars('s) {
 
 /// What a byte that continues a character adds to it.
 fn low(byte: u8): u32 { (byte & 0x3F) as u32 }
-
-/// Whether `b` is valid UTF-8: no character is cut short or written longer than
-/// it has to be, and none is a surrogate or past U+10FFFF.
-fn is_utf8(b: &[u8]): bool {
-    mut rest := b;
-    loop {
-        rest = match rest {
-            [] => return true,
-            [a, ..rest] if *a < 0x80 => rest,
-            [a, b, ..rest] if (*a >= 0xC2) and (*a < 0xE0) and goes_on(*b) => rest,
-            [a, b, c, ..rest] if (*a & 0xF0) == 0xE0 and goes_on(*b) and goes_on(*c) => {
-                // The least and the largest second byte.
-                if ((*a == 0xE0) and (*b < 0xA0)) or ((*a == 0xED) and (*b >= 0xA0)) { return false; }
-                rest
-            }
-            [a, b, c, d, ..rest] if (*a >= 0xF0) and (*a < 0xF5) and goes_on(*b) and goes_on(*c) and goes_on(*d) => {
-                if ((*a == 0xF0) and (*b < 0x90)) or ((*a == 0xF4) and (*b >= 0x90)) { return false; }
-                rest
-            }
-            _ => return false,
-        };
-    }
-}
-
-/// Whether `byte` continues a character.
-fn goes_on(byte: u8): bool { (byte & 0xC0) == 0x80 }
 
 /// `s` as a C string, with a zero byte after it. A zero byte in `s` is a compile error.
 pub fn c_str(comptime s: &str): &'static CStr {

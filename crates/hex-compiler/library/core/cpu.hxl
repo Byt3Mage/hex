@@ -3,7 +3,7 @@
 //
 // `core::routines` is among those that ask, so nothing here traps.
 
-use package::{atomic::Atomic, target::{ARCH, Features}};
+use package::{atomic::Atomic, target, target::{ARCH, Feature, Features}};
 
 /// The features that were found, once something has asked for them. Two threads that ask at once
 /// find the same.
@@ -24,6 +24,26 @@ impl Cache {
         found
     }
 }
+
+static FOUND: Cache = Cache::new();
+
+/// Whether the processor has `f`, as far as it tells a program itself. It is asked only when the
+/// program is for some that lack it. Code that runs at compile time is told what the program is
+/// for alone, so it gives the same wherever it is compiled.
+#[inline(always)]
+pub fn has(comptime f: Feature): bool {
+    comptime if target::has(f) {
+        true
+    } else if ARCH == .x86_64 {
+        not is_comptime() and FOUND.get(asked).has(f)
+    } else {
+        false
+    }
+}
+
+fn asked(): Features { ask() catch Features::none() }
+
+#[intrinsic(is_comptime)] fn is_comptime(): bool;
 
 /// What the processor says it has, and the system keeps the registers for. `.none` where a
 /// processor does not tell a program.
