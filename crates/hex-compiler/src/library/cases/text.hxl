@@ -11,6 +11,8 @@ fn finds() {
     s := "one, two, three";
     need((s.find(",") == .{ some: 3 }) and (s.rfind(",") == .{ some: 8 }), "one byte");
     need((s.find(", t") == .{ some: 3 }) and (s.rfind(", t") == .{ some: 8 }), "more");
+    bytes := [0u8, 0xFF, 7, 0xFF, 7];
+    need((base::text::search::first(&bytes, &[0xFF, 7]) == .{ some: 1 }) and (base::text::search::last(&bytes, &[0xFF, 7]) == .{ some: 3 }), "bytes");
     need((s.find(s) == .{ some: 0 }) and (s.rfind(s) == .{ some: 0 }), "all of it");
     need((s.find("four") == .none) and (s.rfind("four") == .none), "what is not there");
     need((s.find("") == .{ some: 0 }) and (s.rfind("") == .{ some: 15 }), "nothing");

@@ -18,6 +18,8 @@ pub union(u8) IoErrorKind {
     no_access,
     /// Something is there already.
     exists,
+    /// The folder has something in it.
+    not_empty,
     /// The bytes are not valid UTF-8.
     not_text,
     /// No file can have this path.

@@ -1,9 +1,9 @@
 // Linux, by its system calls alone (spec 14.4.2). The numbers of the calls are part of what the
 // kernel promises never to change.
 
-use base::List;
+use base::{List, String};
 use core::{atomic::Atomic, cell::UnsafeCell, ptr, target::{ARCH, Features}};
-use package::io::{IoError, IoErrorKind};
+use package::{fs::{Entry, Info, Kind}, io::{IoError, IoErrorKind}};
 use super::{File, Mode, Stream};
 
 /// The number of a call: `x86_64` has its own, and later processors share theirs.
@@ -81,8 +81,8 @@ fn error_of(code: i32): IoError {
         2 | 20 => .not_found,
         // EPERM, EACCES, EBUSY, EISDIR, ETXTBSY, EROFS
         1 | 13 | 16 | 21 | 26 | 30 => .no_access,
-        // EEXIST, ENOTEMPTY
-        17 | 39 => .exists,
+        17 => .exists,
+        39 => .not_empty,
         // ENAMETOOLONG, ELOOP
         36 | 40 => .bad_path,
         // EFBIG, ENOSPC, EDQUOT
@@ -94,6 +94,9 @@ fn error_of(code: i32): IoError {
 
 // ---------------------------------------------------------------------------
 // Files
+
+/// The file that is the standard input
+pub const INPUT: File = 0;
 
 pub fn show(stream: Stream, bytes: &[u8]): ?usize {
     file := match stream { .output => 1, .errors => 2 };
@@ -107,9 +110,10 @@ const FROM_HERE: usize = (-100isize) as usize;
 struct Path { bytes: [u8; 4096] }
 
 impl Path {
-    fn of(path: &str): Self!IoError {
+    fn of(path: &str): Self!IoError { Path::of_bytes(path.as_bytes()) }
+
+    fn of_bytes(given: &[u8]): Self!IoError {
         mut made := Path { bytes: [0 ** 4096] };
-        given := path.as_bytes();
         // The kernel would stop at the first 0.
         if (given.len() >= made.bytes.len()) or given.iter().any(|byte| **byte == 0) {
             return .{ err: IoError::of(.bad_path) };
@@ -175,14 +179,10 @@ pub fn place(file: File): u64!IoError {
 }
 
 pub fn size(file: File): u64!IoError {
-    /// What the kernel tells of a file has no more words than this, and the size is the one with
-    /// this index, on every processor here.
-    const WORDS: usize = 18;
-    const SIZE: usize = 6;
-    mut told := [0u64 ** WORDS];
+    mut told := Told { words: [0 ** 18] };
     // SAFETY: there is room for what the kernel tells.
-    unsafe { _ := try ask(number(5, 80), [file, told.as_mut_ptr() as usize, 0, 0, 0, 0]); }
-    told[SIZE]
+    unsafe { _ := try ask(number(5, 80), [file, told.at(), 0, 0, 0, 0]); }
+    told.size()
 }
 
 pub fn sync(file: File): void!IoError {
@@ -201,6 +201,129 @@ pub fn rename(from: &str, to: &str): void!IoError {
     to := try Path::of(to);
     // SAFETY: both paths end with a 0.
     unsafe { _ := try ask(number(316, 276), [FROM_HERE, from.at(), FROM_HERE, to.at(), 0, 0]); }
+}
+
+// ---------------------------------------------------------------------------
+// Folders
+
+pub fn create_folder(path: &str): void!IoError {
+    /// As for a file, and everyone may look for something in it.
+    const ACCESS: usize = 0o777;
+    path := try Path::of(path);
+    // SAFETY: the path ends with a 0.
+    unsafe { _ := try ask(number(258, 34), [FROM_HERE, path.at(), ACCESS, 0, 0, 0]); }
+}
+
+pub fn remove_folder(path: &str): void!IoError {
+    const A_FOLDER: usize = 0x200;
+    path := try Path::of(path);
+    // SAFETY: the path ends with a 0.
+    unsafe { _ := try ask(number(263, 35), [FROM_HERE, path.at(), A_FOLDER, 0, 0, 0]); }
+}
+
+pub fn info(path: &str): Info!IoError { info_from(FROM_HERE, &(try Path::of(path)), true) }
+
+/// What is at `path`, seen from the folder `from`. A link is one itself unless `follows` is `true`.
+fn info_from(from: File, path: &Path, follows: bool): Info!IoError {
+    const NOT_FOLLOWED: usize = 0x100;
+    mut told := Told { words: [0 ** 18] };
+    flags := if follows { 0 } else { NOT_FOLLOWED };
+    // SAFETY: the path ends with a 0, and there is room for what the kernel tells.
+    unsafe { _ := try ask(number(262, 79), [from, path.at(), told.at(), flags, 0, 0]); }
+    kind := told.kind();
+    Info { kind, size: if kind == .file { told.size() } else { 0 } }
+}
+
+/// What the kernel tells of a file. It has no more words than this on any processor here.
+struct Told { words: [u64; 18] }
+
+impl Told {
+    fn at(t: &mut Self): usize { t.words.as_mut_ptr() as usize }
+
+    fn size(t: &Self): u64 { t.words[6] }
+
+    fn kind(t: &Self): Kind {
+        // The kind is part of a `u32`, which is the first half of a word.
+        word := t.words[comptime if ARCH == .x86_64 { 3 } else { 2 }];
+        match word & 0o170000 {
+            0o100000 => .file,
+            0o040000 => .folder,
+            0o120000 => .link,
+            _ => .other,
+        }
+    }
+}
+
+pub fn list(path: &str): List(Entry)!IoError {
+    /// Without this, opening a pipe would wait for another program.
+    const ONLY_A_FOLDER: usize = comptime if ARCH == .aarch64 { 0o40000 } else { 0o200000 };
+    path := try Path::of(path);
+    // SAFETY: the path ends with a 0.
+    folder := try unsafe { ask(number(257, 56), [FROM_HERE, path.at(), ONLY_A_FOLDER | CLOSE_ON_START, 0, 0, 0]) };
+    mut found: List(Entry) = List::new();
+    done := list_open(folder, &mut found);
+    close(folder);
+    try done;
+    found
+}
+
+/// Adds what is in an open folder to `found`.
+fn list_open(folder: File, found: &mut List(Entry)): void!IoError {
+    // The kernel gives as many records as fit. Each has two words, its size as a `u16`, the kind as
+    // a byte, and then the name with a 0 at its end.
+    const SIZE: usize = 16;
+    const KIND: usize = 18;
+    const NAME: usize = 19;
+    mut room := [0u64 ** 1024];
+    loop {
+        // SAFETY: the kernel writes no more than there is room for.
+        count := try unsafe { ask(number(217, 61), [folder, room.as_mut_ptr() as usize, sizeof([u64; 1024]), 0, 0, 0]) };
+        if count == 0 { return; }
+        // SAFETY: so many bytes were written.
+        records := unsafe { &*ptr::slice(room.as_ptr() as *u8, count) };
+        mut at := 0usize;
+        while at < count {
+            record := &records[at..];
+            size := (record[SIZE] as usize) | ((record[SIZE + 1] as usize) << 8);
+            at += size;
+            name := up_to_0(&record[NAME..size]);
+            if (*name == *".".as_bytes()) or (*name == *"..".as_bytes()) { continue; }
+            kind := match record[KIND] {
+                4 => Kind::folder,
+                8 => Kind::file,
+                10 => Kind::link,
+                // Some disks do not say it here.
+                0 => (try info_from(folder, &(try Path::of_bytes(name)), false)).kind,
+                _ => Kind::other,
+            };
+            found.push(Entry { name: shown(name), kind });
+        }
+    }
+}
+
+fn up_to_0(bytes: &[u8]): &[u8] {
+    mut len := 0;
+    while (len < bytes.len()) and (bytes[len] != 0) { len += 1; }
+    &bytes[..len]
+}
+
+/// `name` as text, where each byte that belongs to no character is shown as `\u{FFFD}`
+fn shown(name: &[u8]): String {
+    if text! := str::from_utf8(name) { return String::from(text); }
+    mut made := String::new();
+    mut at := 0;
+    next: while at < name.len() {
+        for len in 1..=((name.len() - at).min(4)) {
+            if c! := str::from_utf8(&name[at..+len]) {
+                made.push_str(c);
+                at += len;
+                continue :next;
+            }
+        }
+        made.push('\u{FFFD}');
+        at += 1;
+    }
+    made
 }
 
 // ---------------------------------------------------------------------------

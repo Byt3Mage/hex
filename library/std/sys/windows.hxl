@@ -3,7 +3,7 @@
 
 use base::{List, String};
 use core::{atomic::Atomic, ptr, target::{ARCH, Features}};
-use package::io::{IoError, IoErrorKind};
+use package::{fs::{Entry, Info, Kind}, io::{IoError, IoErrorKind}};
 use super::{File, Mode, Stream};
 
 const Handle: type = ?*mut u8;
@@ -12,6 +12,7 @@ const Handle: type = ?*mut u8;
 extern "C" {
     fn GetStdHandle(which: u32): Handle;
     fn GetConsoleMode(console: Handle, mode: *mut u32): i32;
+    fn ReadConsoleW(console: Handle, into: *mut u16, most: u32, count: *mut u32, control: ?*u8): i32;
     fn WriteConsoleW(console: Handle, text: *u16, count: u32, written: *mut u32, reserved: ?*u8): i32;
     fn CreateFileW(
         path: *u16, access: u32, shared: u32, security: ?*u8, how: u32, flags: u32, like: Handle,
@@ -21,6 +22,12 @@ extern "C" {
     fn SetFilePointerEx(file: Handle, by: i64, at: ?*mut i64, from: u32): i32;
     fn GetFileSizeEx(file: Handle, size: *mut i64): i32;
     fn FlushFileBuffers(file: Handle): i32;
+    fn GetFileInformationByHandle(file: Handle, told: *mut Told): i32;
+    fn CreateDirectoryW(path: *u16, security: ?*u8): i32;
+    fn RemoveDirectoryW(path: *u16): i32;
+    fn FindFirstFileW(path: *u16, found: *mut Found): Handle;
+    fn FindNextFileW(search: Handle, found: *mut Found): i32;
+    fn FindClose(search: Handle): i32;
     fn DeleteFileW(path: *u16): i32;
     fn MoveFileExW(from: *u16, to: *u16, flags: u32): i32;
     fn GetFullPathNameW(path: *u16, most: u32, into: ?*mut u16, name: ?*mut *mut u16): u32;
@@ -51,12 +58,14 @@ fn last_error(): IoError {
     // SAFETY: it only tells a number.
     code := unsafe { GetLastError() };
     kind: IoErrorKind = match code {
-        // FILE_NOT_FOUND, PATH_NOT_FOUND, INVALID_DRIVE, BAD_NETPATH, BAD_NET_NAME
-        2 | 3 | 15 | 53 | 67 => .not_found,
+        // FILE_NOT_FOUND, PATH_NOT_FOUND, INVALID_DRIVE, BAD_NETPATH, BAD_NET_NAME, DIRECTORY
+        2 | 3 | 15 | 53 | 67 | 267 => .not_found,
         // ACCESS_DENIED, WRITE_PROTECT, SHARING_VIOLATION, LOCK_VIOLATION
         5 | 19 | 32 | 33 => .no_access,
-        // FILE_EXISTS, DIR_NOT_EMPTY, ALREADY_EXISTS
-        80 | 145 | 183 => .exists,
+        // FILE_EXISTS, ALREADY_EXISTS
+        80 | 183 => .exists,
+        // DIR_NOT_EMPTY
+        145 => .not_empty,
         // INVALID_NAME, BAD_PATHNAME, FILENAME_EXCED_RANGE
         123 | 161 | 206 => .bad_path,
         // HANDLE_DISK_FULL, DISK_FULL
@@ -80,6 +89,24 @@ fn put(c: char, into: &mut [u16]): usize {
     into[0] = (0xD800 + (above >> 10)) as u16;
     into[1] = (0xDC00 + (above & 0x3FF)) as u16;
     2
+}
+
+/// `units` as text, where each half of a character without the other is shown as `\u{FFFD}`
+fn shown(units: &[u16]): String {
+    mut made := String::new();
+    mut at := 0;
+    while at < units.len() {
+        unit := units[at] as u32;
+        at += 1;
+        if ((unit >> 10) == 0x36) and (at < units.len()) and ((units[at] >> 10) == 0x37) {
+            low := units[at] as u32;
+            at += 1;
+            made.push(char::from_u32(0x10000 + ((unit & 0x3FF) << 10) + (low & 0x3FF)) catch '\u{FFFD}');
+        } else {
+            made.push(char::from_u32(unit) catch '\u{FFFD}');
+        }
+    }
+    made
 }
 
 /// `path` as the system takes it, with a 0 at its end
@@ -136,6 +163,53 @@ pub fn show(stream: Stream, bytes: &[u8]): ?usize {
     };
     if is_console { if text! := str::from_utf8(bytes) { return to_console(handle, text); } }
     match write(address(handle), bytes) { count! => count, _ => .none }
+}
+
+/// # Safety
+///
+/// As for `sys::read_input`.
+pub unsafe fn read_input(into: *mut u8, most: usize): usize!IoError {
+    const INPUT: u32 = (-10i32) as u32;
+    // SAFETY: any number may be asked for, `mode` is there to be written, and the caller promises
+    // that there is room.
+    unsafe {
+        input := GetStdHandle(INPUT);
+        mut mode := 0u32;
+        if GetConsoleMode(input, &mut mode) != 0 { return from_console(input, into, most); }
+        // The program that writes to a pipe may end, and that is the end of the input.
+        const BROKEN_PIPE: i32 = 109;
+        match read(address(input), into, most) {
+            .{ err: error } if error.code == BROKEN_PIPE => 0,
+            done => done,
+        }
+    }
+}
+
+/// A console gives text as UTF-16.
+///
+/// # Safety
+///
+/// As for `sys::read_input`.
+unsafe fn from_console(console: Handle, into: *mut u8, most: usize): usize!IoError {
+    mut room := [0u16 ** 1024];
+    // One stays free for the other half of a character. A unit is 3 bytes at most.
+    asked := (room.len() - 1).min((most / 3) - 1);
+    mut count := 0u32;
+    // SAFETY: there is room for so many units.
+    try check(unsafe { ReadConsoleW(console, room.as_mut_ptr(), asked as u32, &mut count, .none) });
+    mut len := count as usize;
+    if (len > 0) and ((room[len - 1] >> 10) == 0x36) {
+        // SAFETY: there is room for one more.
+        try check(unsafe { ReadConsoleW(console, room[len..].as_mut_ptr(), 1, &mut count, .none) });
+        len += count as usize;
+    }
+    // Ctrl+Z at the start of a line ends the input.
+    const CONTROL_Z: u16 = 26;
+    if (len > 0) and (room[0] == CONTROL_Z) { return 0; }
+    text := shown(&room[..len]);
+    // SAFETY: the text has no more than 3 bytes for each unit.
+    unsafe { ptr::copy_nonoverlapping(text.as_bytes().as_ptr(), into, text.len()); }
+    text.len()
 }
 
 /// A console takes text as UTF-16. This writes all of it.
@@ -266,6 +340,124 @@ pub fn rename(from: &str, to: &str): void!IoError {
     to := try wide(to);
     // SAFETY: both paths end with a 0.
     check(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), REPLACE) })
+}
+
+// ---------------------------------------------------------------------------
+// Folders
+
+pub fn create_folder(path: &str): void!IoError {
+    path := try wide(path);
+    // SAFETY: the path ends with a 0.
+    check(unsafe { CreateDirectoryW(path.as_ptr(), .none) })
+}
+
+pub fn remove_folder(path: &str): void!IoError {
+    path := try wide(path);
+    // SAFETY: the path ends with a 0.
+    check(unsafe { RemoveDirectoryW(path.as_ptr()) })
+}
+
+/// What the system tells of an open file
+#[repr(C)]
+struct Told {
+    attributes: u32,
+    times: [u32; 6],
+    disk: u32,
+    size_high: u32,
+    size_low: u32,
+    links: u32,
+    number: [u32; 2],
+}
+
+/// What the system tells of something in a folder
+#[repr(C)]
+struct Found {
+    attributes: u32,
+    times: [u32; 6],
+    size: [u32; 2],
+    /// What kind of link it is, when it is one
+    link: u32,
+    reserved: u32,
+    name: [u16; 260],
+    short_name: [u16; 14],
+}
+
+const FOLDER: u32 = 0x10;
+const DEVICE: u32 = 0x40;
+const SPECIAL: u32 = 0x400;
+
+pub fn info(path: &str): Info!IoError {
+    const NOTHING: u32 = 0;
+    const THAT_IS_THERE: u32 = 3;
+    /// Without this, only files are opened.
+    const FOLDERS_TOO: u32 = 0x02000000;
+    path := try wide(path);
+    mut told := Told {
+        attributes: 0, times: [0 ** 6], disk: 0, size_high: 0, size_low: 0, links: 0, number: [0 ** 2],
+    };
+    // SAFETY: the path ends with a 0, and `told` is there to be written.
+    unsafe {
+        file := address(CreateFileW(path.as_ptr(), NOTHING, SHARED, .none, THAT_IS_THERE, FOLDERS_TOO, .none));
+        if file == NO_FILE { return .{ err: last_error() }; }
+        done := check(GetFileInformationByHandle(handle(file), &mut told));
+        close(file);
+        try done;
+    }
+    if (told.attributes & FOLDER) != 0 { return Info { kind: .folder, size: 0 }; }
+    if (told.attributes & DEVICE) != 0 { return Info { kind: .other, size: 0 }; }
+    Info { kind: .file, size: ((told.size_high as u64) << 32) | (told.size_low as u64) }
+}
+
+pub fn list(path: &str): List(Entry)!IoError {
+    // Nothing would be the root of the disk here.
+    if path.is_empty() { return .{ err: IoError::of(.not_found) }; }
+    mut pattern := String::from(path);
+    pattern.push_str("/*");
+    pattern := try wide(&pattern);
+    mut entries: List(Entry) = List::new();
+    mut found := Found {
+        attributes: 0, times: [0 ** 6], size: [0 ** 2], link: 0, reserved: 0, name: [0 ** 260], short_name: [0 ** 14],
+    };
+    // SAFETY: the pattern ends with a 0, and `found` is there to be written.
+    unsafe {
+        search := FindFirstFileW(pattern.as_ptr(), &mut found);
+        if address(search) == NO_FILE {
+            const NO_SUCH_FILE: i32 = 2;
+            error := last_error();
+            // The root of a disk may have nothing in it, not even itself.
+            is_empty := (error.code == NO_SUCH_FILE) and ((try info(path)).kind == .folder);
+            return if is_empty { entries } else { .{ err: error } };
+        }
+        loop {
+            if entry! := entry_of(&found) { entries.push(entry); }
+            if FindNextFileW(search, &mut found) == 0 { break; }
+        }
+        const NO_MORE: i32 = 18;
+        error := last_error();
+        _ := FindClose(search);
+        if error.code == NO_MORE { entries } else { .{ err: error } }
+    }
+}
+
+/// `.none` for the folder itself and the one above it, which every folder has in it
+fn entry_of(found: &Found): ?Entry {
+    const LINK: u32 = 0xA000000C;
+    const LINKED_FOLDER: u32 = 0xA0000003;
+    mut len := 0;
+    while (len < found.name.len()) and (found.name[len] != 0) { len += 1; }
+    name := shown(&found.name[..len]);
+    if (name.as_str() == ".") or (name.as_str() == "..") { return .none; }
+    is_link := ((found.attributes & SPECIAL) != 0) and ((found.link == LINK) or (found.link == LINKED_FOLDER));
+    kind: Kind = if is_link {
+        .link
+    } else if (found.attributes & FOLDER) != 0 {
+        .folder
+    } else if (found.attributes & DEVICE) != 0 {
+        .other
+    } else {
+        .file
+    };
+    Entry { name, kind }
 }
 
 // ---------------------------------------------------------------------------

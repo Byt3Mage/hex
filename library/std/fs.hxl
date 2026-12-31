@@ -1,9 +1,9 @@
-// Files (spec 11.15).
+// Files and folders (spec 11.15).
 //
 // A path is text with `/` between its parts, on Windows too. One that does not start at a root is
 // from the folder that the program runs in.
 
-use base::{List, ListIn, String};
+use base::{List, ListIn, String, slice::Slice, text::search};
 use package::{io::IoError, sys};
 
 // ---------------------------------------------------------------------------
@@ -43,6 +43,84 @@ pub fn remove(path: &str): void!IoError { sys::remove(path) }
 /// Gives the file at `from` the path `to`, in place of a file that is there. Both are on the same
 /// disk. A program that opens `to` finds either the old file or the new one, whole.
 pub fn rename(from: &str, to: &str): void!IoError { sys::rename(from, to) }
+
+// ---------------------------------------------------------------------------
+// Folders, and what is in them
+
+/// What a path leads to
+@derive([copy, clone, eq, debug])
+pub union(u8) Kind {
+    file,
+    folder,
+    /// Another path, which whoever opens it goes on with. Only `list` gives this.
+    link,
+    /// A device, a pipe, or whatever else the system has among its files
+    other,
+}
+
+/// Something in a folder
+@derive([clone, debug])
+pub struct Entry {
+    /// Without the path of the folder. A part that is not valid Unicode is shown as `\u{FFFD}`, and
+    /// then nothing can be opened by this name.
+    pub name: String,
+    pub kind: Kind,
+}
+
+/// What `info` tells
+@derive([copy, clone, eq, debug])
+pub struct Info {
+    pub kind: Kind,
+    /// How many bytes a file has. It is 0 for all else.
+    pub size: u64,
+}
+
+/// Everything in the folder at `path`, but not what is in the folders there. It is in the order of
+/// the names, so that a program does the same on every system.
+///
+/// # Traps
+///
+/// With code 5, when there is no memory for it.
+pub fn list(path: &str): List(Entry)!IoError {
+    mut found := try sys::list(path);
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
+/// What is at `path`. It is an error of the kind `not_found` when there is nothing. A link tells of
+/// what it leads to.
+pub fn info(path: &str): Info!IoError { sys::info(path) }
+
+/// Makes a folder at `path`, and each folder above it that is not there. It is no error when there
+/// is one already.
+pub fn create_folder(path: &str): void!IoError {
+    match create_one(path) {
+        .{ err: error } if error.kind == .not_found => {
+            // The folder above is missing, if there can be one.
+            above := sys::above(path) catch return .{ err: error };
+            try create_folder(above);
+            create_one(path)
+        }
+        done => done,
+    }
+}
+
+/// Makes a folder in one that is there.
+fn create_one(path: &str): void!IoError {
+    match sys::create_folder(path) {
+        // It was there before, or another program was first. Systems do not agree on what error
+        // that is.
+        .{ err: error } => match info(path) {
+            there! if there.kind == .folder => {}
+            _ => .{ err: error },
+        },
+        done => done,
+    }
+}
+
+/// Removes the folder at `path`, which must be empty: otherwise it is an error of the kind
+/// `not_empty`.
+pub fn remove_folder(path: &str): void!IoError { sys::remove_folder(path) }
 
 // ---------------------------------------------------------------------------
 // Open files
@@ -122,6 +200,108 @@ impl Drop for File {
 }
 
 // ---------------------------------------------------------------------------
+// Reading ahead
+
+/// Reads a file, or what the user types, a block at a time, and gives it out line by line.
+///
+/// ```
+/// mut input := Reader::input();
+/// mut line := String::new();
+/// while try input.line(&mut line) { println(@fmt("you said {line}")); }
+/// ```
+///
+/// It is ahead of what it has given out. So a program makes one for its input, and keeps it: a
+/// second would miss what the first has read.
+pub struct Reader {
+    from: Source,
+    /// The block that was read last
+    bytes: List(u8),
+    /// How many of these were given out
+    given: usize,
+}
+
+union Source { file: File, input }
+
+/// How many bytes a `Reader` or a `Writer` has at once
+const BLOCK: usize = 16 * 1024;
+
+impl Reader {
+    /// Reads `file`, from where it is.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory for a block.
+    pub fn new(file: File): Self { Reader::of(.{ file: file }) }
+
+    /// Reads the standard input: what the user types, line by line, or what another program
+    /// gives this one.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory for a block.
+    pub fn input(): Self { Reader::of(.input) }
+
+    fn of(from: Source): Self { Reader { from, bytes: List::with_capacity(BLOCK), given: 0 } }
+
+    /// Makes `into` the next line, without the `\n` or `\r\n` at its end, and gives `false`
+    /// when there is none. The last line needs no `\n`. A line that is not valid UTF-8 is an error
+    /// of the kind `not_text`, and the next call gives the one after it.
+    ///
+    /// # Traps
+    ///
+    /// With code 5, when there is no memory for the line.
+    pub fn line(r: &mut Self, into: &mut String): bool!IoError {
+        // The room of `into` is used again.
+        mut line := replace(into, String::new()).into_bytes();
+        line.clear();
+        mut is_there := false;
+        loop {
+            rest := try r.next_block();
+            if rest.is_empty() { break; }
+            is_there = true;
+            if end! := search::first(rest, "\n".as_bytes()) {
+                line.extend_from_slice(&rest[..end]);
+                r.given += end + 1;
+                if not line.is_empty() and (line[line.len() - 1] == b'\r') { _ := line.pop(); }
+                break;
+            }
+            line.extend_from_slice(rest);
+            r.given = r.bytes.len();
+        }
+        *into = String::from_utf8(line) catch return .{ err: IoError::of(.not_text) };
+        is_there
+    }
+
+    /// Reads some of what comes next, as `File::read` does.
+    pub fn read(r: &mut Self, into: &mut [u8]): usize!IoError {
+        if into.is_empty() { return 0; }
+        rest := try r.next_block();
+        count := rest.len().min(into.len());
+        into[..count].copy_from(&rest[..count]);
+        r.given += count;
+        count
+    }
+
+    /// What was read and not given out yet, or else the next block. It is empty at the end.
+    fn next_block(r: &mut Self): &[u8]!IoError {
+        if r.given == r.bytes.len() {
+            r.given = 0;
+            r.bytes.clear();
+            // SAFETY: there is room for a block, and as many bytes are in use from then on as
+            // were read.
+            unsafe {
+                count := try match &r.from {
+                    .{ file: open } => sys::read(open.file, r.bytes.spare(), BLOCK),
+                    .input => sys::read_input(r.bytes.spare(), BLOCK),
+                };
+                r.bytes.set_len(count);
+            }
+        }
+        &r.bytes[r.given..]
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Many small writes
 
 /// Collects what is written to a file, and gives it to the system a block at a time.
@@ -142,9 +322,6 @@ pub struct Writer {
     /// The first error
     failed: ?IoError,
 }
-
-/// How many bytes a `Writer` collects
-const BLOCK: usize = 16 * 1024;
 
 impl Writer {
     /// # Traps

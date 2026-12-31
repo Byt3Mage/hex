@@ -1,6 +1,6 @@
 [11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.15, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
 
-[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), what searches and splits text (section 11.14), and maps with their hashers (11.6) are in `base`, and so are the cells (section 11.12), `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8), and has files and arguments (section 11.15).
+[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), what searches and splits text (section 11.14), and maps with their hashers (11.6) are in `base`, and so are the cells (section 11.12), `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8), and has files, input, and arguments (section 11.15).
 
 ### 11.1 List(T)
 
@@ -416,7 +416,9 @@ fn components(source: Source): Tokens {
 | [11.14.8] `lines(s: &Self): Lines('s)`, `words(s: &Self): Words('s)` | Iterators over the lines, without the `\n` or `\r\n` at the end of each, where the last may have none; and over the parts between white space, none of which is empty. |
 | [11.14.9] `char_indices(s: &Self): CharIndices('s)` | An iterator over the characters, each after the index at which it starts. |
 
-### 11.15 Files and arguments
+[11.14.10] `base::text::search` finds bytes in bytes in the same way: `first(s: &[u8], t: &[u8]): ?usize` and `last(s: &[u8], t: &[u8]): ?usize`.
+
+### 11.15 Files, input, and arguments
 
 [11.15.1] `std::fs` has the files of the system. A path is a `&str` with `/` between its parts, on Windows too, and one that does not start at a root is from the folder that the program runs in. A file whose name is not valid Unicode cannot be named.
 
@@ -430,6 +432,32 @@ fn components(source: Source): Tokens {
 
 [11.15.7] **Small writes.** Each call of a `File` asks the system. `Writer::new(file: File): Writer` collects what is written, and gives it to the system 16 KiB at a time. It implements `Write`, so `write(&mut out, value)` shows a value in the file, and it has `write(w: &mut Self, bytes: &[u8]): void!IoError` and `flush(w: &mut Self): void!IoError` too. After an error it writes nothing more, and `finish(w: Self): void!IoError`, which writes what is left and closes the file, gives the first one. So one look at the end is enough. A `Writer` that is dropped without `finish` writes what is left, and an error of that is lost.
 
-[11.15.8] **Errors.** `std::IoError` has a `kind: IoErrorKind`, which is the same on every system, and a `code: i32`, which is the system’s own number, or 0 when it was not the system that found the error. The kinds are `not_found`, `no_access`, `exists`, `not_text`, `bad_path`, `no_space`, and `other`. A folder where a file is wanted is `no_access`. The error does not say which path it was for.
+[11.15.8] **Errors.** `std::IoError` has a `kind: IoErrorKind`, which is the same on every system, and a `code: i32`, which is the system’s own number, or 0 when it was not the system that found the error. The kinds are `not_found`, `no_access`, `exists`, `not_empty`, `not_text`, `bad_path`, `no_space`, and `other`. A folder where a file is wanted is `no_access`. The error does not say which path it was for.
 
 [11.15.9] **Arguments.** `std::args(): &'static [&'static str]` gives what the program was started with: its own name first, and then each argument. The first call makes the list, which stays until the program ends. An argument that is not valid Unicode panics. The list is empty in a program with a start function of its own (14.5.3).
+
+[11.15.10] **What is in a folder.** `fs::list(path: &str): List(Entry)!IoError` gives all that is in the folder at `path`, but not what is in the folders there, in the order of the names. An `Entry` has a `name: String`, without the path of the folder, and a `kind: Kind`, which is `file`, `folder`, `link` for another path that the system goes on with, or `other`. A part of a name that is not valid Unicode is shown as `\u{FFFD}`, and nothing can be opened by such a name.
+
+| Function | Meaning |
+| --- | --- |
+| [11.15.11] `fs::info(path: &str): Info!IoError` | What is at a path: its `kind: Kind`, and its `size: u64` in bytes, which is 0 for all but a file. It follows links. When nothing is there, that is an error of the kind `not_found`. |
+| [11.15.12] `fs::create_folder(path: &str): void!IoError` | Make a folder, and each folder above it that is not there. It is no error when the folder is there already. |
+| [11.15.13] `fs::remove_folder(path: &str): void!IoError` | Remove a folder that is empty. Otherwise it is an error of the kind `not_empty`. |
+
+[11.15.14] **Line by line.** `Reader::new(file: File): Reader` reads a file 16 KiB at a time, and `Reader::input(): Reader` does so with the standard input: what the user types, or what another program gives this one. `line(r: &mut Self, into: &mut String): bool!IoError` makes `into` the next line, without the `\n` or `\r\n` at its end, and gives `false` when there is none. The last line needs no `\n`. A line that is not valid UTF-8 is an error of the kind `not_text`, and the next call gives the line after it. `read(r: &mut Self, into: &mut [u8]): usize!IoError` gives some of what comes next, as for a `File`.
+
+```
+use std::{String, fs::Reader, print, println};
+
+fn talk(): void!std::IoError {
+    mut input := Reader::input();
+    mut line := String::new();
+    print("> ");
+    while try input.line(&mut line) {
+        println(@fmt("you said {line}"));
+        print("> ");
+    }
+}
+```
+
+[11.15.15] A `Reader` is ahead of what it has given out. So a program makes one for its input and keeps it: a second one misses what the first has read.

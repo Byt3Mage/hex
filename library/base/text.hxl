@@ -1,6 +1,6 @@
 // Searching text, and taking it apart (spec 11.14).
 
-use package::text::search;
+pub use package::text::search;
 
 /// What a `str` can do beyond what `core` gives it. A `String` has it through its text. Nothing
 /// here allocates: what gives text gives a part of the one that it was asked of.

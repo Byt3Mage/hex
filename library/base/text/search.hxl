@@ -13,10 +13,10 @@ use core::ptr;
 const WIDE: usize = 32;
 
 /// Where `t` is first in `s`
-pub(package) fn first(s: &[u8], t: &[u8]): ?usize { find(s, t, false) }
+pub fn first(s: &[u8], t: &[u8]): ?usize { find(s, t, false) }
 
 /// Where `t` is last in `s`
-pub(package) fn last(s: &[u8], t: &[u8]): ?usize { find(s, t, true) }
+pub fn last(s: &[u8], t: &[u8]): ?usize { find(s, t, true) }
 
 fn find(s: &[u8], t: &[u8], comptime backward: bool): ?usize {
     if t.is_empty() { return if backward { s.len() } else { 0 }; }

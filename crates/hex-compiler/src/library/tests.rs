@@ -146,7 +146,7 @@ fn strings() {
     is_right(include_str!("cases/string.hxl"));
 }
 
-// rule: 11.14.1, 11.14.2, 11.14.3, 11.14.4, 11.14.5, 11.14.6, 11.14.7, 11.14.8, 11.14.9
+// rule: 11.14.1, 11.14.2, 11.14.3, 11.14.4, 11.14.5, 11.14.6, 11.14.7, 11.14.8, 11.14.9, 11.14.10
 #[test]
 fn text() {
     is_right(include_str!("cases/text.hxl"));
@@ -577,16 +577,45 @@ fn what_small_processors_refuse() {
     }
 }
 
-// rule: 11.15.1, 11.15.2, 11.15.3, 11.15.4, 11.15.5, 11.15.6, 11.15.7, 11.15.8, 11.1.31
-#[test]
-fn std_has_files() {
-    let folder = std::env::temp_dir().join(format!("hex_files_{}", std::process::id()));
+/// Runs a program with a folder of its own as the argument, in which `prepare` puts what it wants.
+fn is_right_in_a_folder(name: &str, text: &str, input: &str, prepare: impl Fn(&Path)) {
+    let folder = std::env::temp_dir().join(format!("hex_{name}_{}", std::process::id()));
     std::fs::create_dir_all(&folder).expect("a folder can be made");
-    let ran = run_with(include_str!("cases/files.hxl"), &[folder.to_str().expect("it is text")]);
+    prepare(&folder);
+    let ran = run_with(text, &[folder.to_str().expect("it is text")], input);
     let _ = std::fs::remove_dir_all(&folder);
     if let Some(ran) = ran {
         assert_eq!(ran.status, Some(0), "{}{}", ran.out, ran.err);
     }
+}
+
+// rule: 11.15.1, 11.15.2, 11.15.3, 11.15.4, 11.15.5, 11.15.6, 11.15.7, 11.15.8, 11.1.31
+#[test]
+fn std_has_files() {
+    is_right_in_a_folder("files", include_str!("cases/files.hxl"), "", |_| {});
+}
+
+// rule: 11.15.10, 11.15.11, 11.15.12, 11.15.13, 11.15.14, 11.15.15
+#[test]
+fn std_has_folders_and_input() {
+    is_right_in_a_folder("folders", include_str!("cases/folders.hxl"), "typed é\r\n\nend", |_| {});
+}
+
+/// Linux takes any bytes as a name.
+// rule: 11.15.10
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_that_is_no_text_is_listed() {
+    use std::os::unix::ffi::OsStrExt;
+    let text = r#"use std::{args, fs};
+        pub fn main(): void!std::IoError {
+            found := try fs::list(args()[1]);
+            if (found.len() != 1) or (found[0].name.as_str() != "a\u{FFFD}é\u{FFFD}\u{FFFD}") { @panic("{found:?}"); }
+        }"#;
+    is_right_in_a_folder("names", text, "", |folder| {
+        let name = std::ffi::OsStr::from_bytes(b"a\xFF\xC3\xA9\xE2\x82");
+        std::fs::write(folder.join(name), "").expect("a file can be made");
+    });
 }
 
 // rule: 11.15.9
@@ -598,7 +627,7 @@ fn std_has_the_arguments() {
             for arg in args()[1..].iter() { std::print(@fmt(\"[{*arg}]\")); }
             args().len() as i32
         }";
-    if let Some(ran) = run_with(text, &["a b", "", "é", "\"\\"]) {
+    if let Some(ran) = run_with(text, &["a b", "", "é", "\"\\"], "") {
         assert_eq!(
             (ran.out.as_str(), ran.status),
             ("[a b][][é][\"\\]", Some(5)),

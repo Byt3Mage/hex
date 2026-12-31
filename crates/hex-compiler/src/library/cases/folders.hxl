@@ -1,0 +1,131 @@
+// `std::fs`: folders, in one of its own whose path is the first argument, and `Reader`, with what
+// the test gives as the input.
+
+use core::target::OS;
+use std::{List, String, IoError, IoErrorKind, args, format, fs, fs::{File, Kind, Reader}, string::join};
+
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
+fn is_error<T>(x: T!IoError, kind: IoErrorKind): bool { match x { .{ err: e } => e.kind == kind, _ => false } }
+fn path(name: &str): String { format(@fmt("{args()[1]}/{name}")) }
+
+/// The names in a folder, with `|` between them
+fn names(folder: &str): String!IoError {
+    mut made := String::new();
+    for entry in (try fs::list(folder)).iter() { _ := write(&mut made, @fmt("{entry.name}|")); }
+    made
+}
+
+fn folders(): void!IoError {
+    need((try fs::list(args()[1])).is_empty(), "an empty folder");
+    try fs::create_folder(&path("a/b/c"));
+    try fs::create_folder(&path("a/b/c"));
+    try fs::create_folder(&path("a//d/"));
+    try fs::write(&path("a/z.txt"), "123".as_bytes());
+    try fs::write(&path("a/Z é.txt"), &[]);
+    try fs::write(&path("a/c.txt"), &[]);
+    need((try names(&path("a"))).as_str() == "Z é.txt|b|c.txt|d|z.txt|", "list, in the order of the names");
+    all := try fs::list(&path("a"));
+    need((all[1].kind == .folder) and (all[4].kind == .file), "the kind of each");
+    need((try fs::list(&path("a/b/"))).len() == 1, "a `/` at the end");
+
+    file := try fs::info(&path("a/z.txt"));
+    need((file.kind == .file) and (file.size == 3), "info of a file");
+    folder := try fs::info(&path("a"));
+    need((folder.kind == .folder) and (folder.size == 0), "info of a folder");
+    need(is_error(fs::info(&path("none")), .not_found) and is_error(fs::info(""), .not_found), "info of nothing");
+    need(is_error(fs::list(&path("none")), .not_found) and is_error(fs::list(""), .not_found), "list of nothing");
+    // Wine calls it a bad path, and Windows does not.
+    of_file := match fs::list(&path("a/z.txt")) { .{ err: error } => error.kind, _ => IoErrorKind::other };
+    need((of_file == .not_found) or ((OS == .{ some: .windows }) and (of_file == .bad_path)), "list of a file");
+    need(is_error(fs::list("a\0"), .bad_path) and is_error(fs::create_folder("a\0"), .bad_path), "a path with a 0");
+
+    need(is_error(fs::create_folder(&path("a/z.txt")), .exists), "a file is there");
+    need(match fs::create_folder(&path("a/z.txt/b")) { .{ err: _ } => true, _ => false }, "in a file");
+    need(is_error(fs::create_folder(""), .not_found), "a folder without a name");
+    need(is_error(fs::remove_folder(&path("a")), .not_empty), "it is not empty");
+    need(is_error(fs::remove_folder(&path("a/z.txt")), .not_found), "it is no folder");
+    try fs::remove_folder(&path("a/b/c"));
+    need(is_error(fs::remove_folder(&path("a/b/c")), .not_found), "it is gone");
+}
+
+/// More than the system gives at once
+fn many(): void!IoError {
+    folder := path("many");
+    try fs::create_folder(&folder);
+    for i in 0..1500 { try fs::write(&format(@fmt("{folder}/a rather long name {i:04}")), &[]); }
+    all := try fs::list(&folder);
+    need(all.len() == 1500, "every one of many");
+    for .{ i, entry } in all.iter().enumerate() {
+        need(entry.name.as_str() == format(@fmt("a rather long name {i:04}")).as_str(), "in order");
+    }
+}
+
+fn lines(): void!IoError {
+    a := path("lines");
+    try fs::write(&a, "one\ntwo\r\n\n é \nlast".as_bytes());
+    mut file := Reader::new(try File::open(&a));
+    mut line := String::from("before");
+    mut found := String::new();
+    while try file.line(&mut line) { _ := write(&mut found, @fmt("[{line}]")); }
+    need(found.as_str() == "[one][two][][ é ][last]", "line");
+    need(line.is_empty() and not (try file.line(&mut line)), "none after the last");
+
+    try fs::write(&a, "a\n".as_bytes());
+    mut file := Reader::new(try File::open(&a));
+    need((try file.line(&mut line)) and not (try file.line(&mut line)), "nothing after the end of a line");
+
+    try fs::write(&a, &[b'a', 0xFF, b'\n', b'b']);
+    mut file := Reader::new(try File::open(&a));
+    need(is_error(file.line(&mut line), .not_text) and (try file.line(&mut line)) and (line.as_str() == "b"), "what is no text");
+
+    // Lines that start in one block and end in another, one of them longer than any
+    mut wanted: List(String) = List::new();
+    mut text := String::new();
+    for i in 0..3000 {
+        mut next := format(@fmt("{i} é"));
+        for _ in 0..(if i == 2000 { 50_000 } else { i % 37 }) { next.push('€'); }
+        text.push_str(&next);
+        text.push_str(if (i % 3) == 0 { "\r\n" } else { "\n" });
+        wanted.push(next);
+    }
+    try fs::write(&a, text.as_bytes());
+    mut file := Reader::new(try File::open(&a));
+    for next in wanted.iter() { need((try file.line(&mut line)) and (line == *next), "every line of many"); }
+    need(not (try file.line(&mut line)), "and no more");
+
+    mut file := Reader::new(try File::open(&a));
+    mut all: List(u8) = List::new();
+    mut room := [0u8 ** 1000];
+    need((try file.read(&mut room[..0])) == 0, "read nothing");
+    _ := try file.line(&mut line);
+    loop {
+        count := try file.read(&mut room);
+        if count == 0 { break; }
+        all.extend_from_slice(&room[..count]);
+    }
+    need(all[..] == text.as_bytes()[(line.len() + 2)..], "read goes on after a line");
+}
+
+fn input(): void!IoError {
+    mut input := Reader::input();
+    mut line := String::new();
+    need((try input.line(&mut line)) and (line.as_str() == "typed é"), "the first line of the input");
+    need((try input.line(&mut line)) and (line.as_str() == "") and (try input.line(&mut line)), "the next");
+    need((line.as_str() == "end") and not (try input.line(&mut line)), "and the last");
+}
+
+/// Files that only this system has
+fn special(): void!IoError {
+    if OS != .{ some: .linux } { return; }
+    need((try fs::info("/dev/null")).kind == .other, "a device");
+    need((try fs::list("/proc/self/fd")).iter().any(|entry| (**entry).kind == .link), "a link");
+    need((try fs::info("/proc/self/exe")).kind == .file, "what a link leads to");
+}
+
+pub fn main(): void!IoError {
+    try folders();
+    try many();
+    try lines();
+    try input();
+    special()
+}

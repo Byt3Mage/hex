@@ -4,7 +4,7 @@
 
 use base::List;
 use core::target::{Features, OS};
-use package::io::IoError;
+use package::{fs::{Entry, Info}, io::IoError};
 
 // ---------------------------------------------------------------------------
 // The standard streams
@@ -20,6 +20,23 @@ pub fn show(stream: Stream, bytes: &[u8]): ?usize {
         .linux! => linux::show(stream, bytes),
         .windows! => windows::show(stream, bytes),
         _ => comptime { missing() },
+    }
+}
+
+/// Reads some of the standard input to `into`, and gives how many bytes. At its end that is 0. What
+/// the user types is text.
+///
+/// # Safety
+///
+/// There is room for `most` bytes at `into`, and `most` is 4096 at least.
+pub unsafe fn read_input(into: *mut u8, most: usize): usize!IoError {
+    // SAFETY: the caller promises the same.
+    unsafe {
+        comptime match OS {
+            .linux! => linux::read(linux::INPUT, into, most),
+            .windows! => windows::read_input(into, most),
+            _ => comptime { missing() },
+        }
     }
 }
 
@@ -132,6 +149,55 @@ pub fn rename(from: &str, to: &str): void!IoError {
         .windows! => windows::rename(from, to),
         _ => comptime { missing() },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Folders
+
+/// What is in a folder, in any order
+pub fn list(path: &str): List(Entry)!IoError {
+    comptime match OS {
+        .linux! => linux::list(path),
+        .windows! => windows::list(path),
+        _ => comptime { missing() },
+    }
+}
+
+pub fn info(path: &str): Info!IoError {
+    comptime match OS {
+        .linux! => linux::info(path),
+        .windows! => windows::info(path),
+        _ => comptime { missing() },
+    }
+}
+
+/// Makes one folder.
+pub fn create_folder(path: &str): void!IoError {
+    comptime match OS {
+        .linux! => linux::create_folder(path),
+        .windows! => windows::create_folder(path),
+        _ => comptime { missing() },
+    }
+}
+
+pub fn remove_folder(path: &str): void!IoError {
+    comptime match OS {
+        .linux! => linux::remove_folder(path),
+        .windows! => windows::remove_folder(path),
+        _ => comptime { missing() },
+    }
+}
+
+/// The path of the folder that `path` is in, or `.none` where it does not say
+pub fn above(path: &str): ?&str {
+    bytes := path.as_bytes();
+    mut at := bytes.len();
+    while at > 0 {
+        at -= 1;
+        is_end := (bytes[at] == b'/') or ((OS == .{ some: .windows }) and (bytes[at] == b'\\'));
+        if is_end { return if at == 0 { .none } else { &path[..at] }; }
+    }
+    .none
 }
 
 // ---------------------------------------------------------------------------
