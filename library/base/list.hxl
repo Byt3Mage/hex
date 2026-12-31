@@ -387,8 +387,13 @@ impl<T: type(Copy), A: type(Allocator)> ListIn(T, A) {
     ///
     /// With code 5, when there is no memory.
     pub fn extend_from_slice(list: &mut Self, s: &[T]) {
+        list.try_extend_from_slice(s) catch trap::out_of_memory();
+    }
+
+    /// As `extend_from_slice`, or an error when there is no memory. The list is as it was then.
+    pub(package) fn try_extend_from_slice(list: &mut Self, s: &[T]): void!AllocError {
         count := s.len();
-        list.reserve(count);
+        try list.try_reserve(count);
         // SAFETY: there is room for them. `s` is not in the block, which nothing else can refer
         // to while there is a `&mut` to the list.
         unsafe { ptr::copy_nonoverlapping(s.as_ptr(), list.slot(list.len), count); }

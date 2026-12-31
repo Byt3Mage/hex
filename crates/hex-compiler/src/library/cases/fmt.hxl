@@ -31,6 +31,34 @@ fn integers() {
     same(@fmt("[{7:>4}] [{7:<4}] [{7:^4}] [{7:*^6}] [{-7:05}] [{7:+}] [{255:#010x}]"), "[   7] [7   ] [ 7  ] [**7***] [-0007] [+7] [0x000000ff]");
 }
 
+/// The digits of `x`, one by one
+fn digits(x: u64, room: &mut [u8; 20]): &'room str {
+    mut at := room.len();
+    mut rest := x;
+    loop {
+        at -= 1;
+        room[at] = b'0' + ((rest % 10) as u8);
+        rest /= 10;
+        if rest == 0 { break; }
+    }
+    str::from_utf8(&room[at..]) catch ""
+}
+
+/// Integers of every length, and those beside where one more digit begins
+fn lengths() {
+    mut power := 1u64;
+    for i in 0..20 {
+        for x in [power - 1, power, power + 1, power + (power / 3), (power *% 9) +% 7].iter() {
+            mut room := [0u8 ** 20];
+            same(@fmt("{*x}"), digits(*x, &mut room));
+        }
+        if i < 19 { power *= 10; }
+    }
+    same(@fmt("{u64::MAX} {i64::MIN} {i64::MAX} {i8::MIN} {i32::MIN} {-1} {0} {-0}"), "18446744073709551615 -9223372036854775808 9223372036854775807 -128 -2147483648 -1 0 0");
+    same(@fmt("[{0:+}] [{i64::MIN:>22}] [{i64::MIN:022}] [{255:+x}] [{0:x}] [{0:#b}]"), "[+0] [  -9223372036854775808] [-009223372036854775808] [+ff] [0] [0b0]");
+    same(@fmt("{u64::MAX:x} {u64::MAX:o} {i64::MIN:b}"), "ffffffffffffffff 1777777777777777777777 1000000000000000000000000000000000000000000000000000000000000000");
+}
+
 fn floats() {
     same(@fmt("{0.0} {-0.0} {1.5} {-2.0} {0.1} {1.0 / 3.0} {1e21} {1e-7}"), "0 -0 1.5 -2 0.1 0.3333333333333333 1000000000000000000000 0.0000001");
     same(@fmt("{5e-324:e} {1.7976931348623157e308:e} {2.2250738585072014e-308:e} {123456.789:e}"), "5e-324 1.7976931348623157e308 2.2250738585072014e-308 1.23456789e5");
@@ -69,6 +97,7 @@ fn descriptions() {
 
 fn all(): i32 {
     integers();
+    lengths();
     floats();
     others();
     descriptions();

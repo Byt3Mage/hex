@@ -2,7 +2,7 @@
 // makes one call of a `Formatter` for each run of text and for each `{x:spec}`.
 
 use package::float;
-use package::num::cast;
+use package::{num::cast, ptr};
 
 /// How `{x}` shows a value.
 pub trait Format {
@@ -181,30 +181,89 @@ impl Write for Counter {
 
 /// `Format::fmt` of every integer type
 fn int<T: type(Int)>(x: &T, out: &mut Formatter, spec: &FormatSpec): void!WriteError {
-    // The base, what may go before the digits, and the byte of the digit ten
-    form: struct { u64, &str, u8 } = match spec.kind {
-        .lower_hex => .{ 16, "0x", 97 },
-        .upper_hex => .{ 16, "0x", 65 },
-        .binary => .{ 2, "0b", 0 },
-        .octal => .{ 8, "0o", 0 },
-        _ => .{ 10, "", 0 },
-    };
-    .{ base, prefix, ten } := form;
-    // Another base shows the bits of a negative number as the type has them.
-    negative := (*x < T::default()) and (base == 10);
     bits := cast<T, u64>(*x);
-    mut rest := if negative { 0 -% bits } else { bits & ((~(0 as u64)) >> (64 - T::BITS)) };
-    mut digits: [u8; 64] = [0 ** 64];
-    mut at := digits.len();
-    loop {
-        digit := (rest % base) as u8;
+    match spec.kind {
+        .lower_hex | .upper_hex | .binary | .octal => {
+            // Another base shows the bits of a negative number as the type has them.
+            in_bits(bits & (u64::MAX >> (64 - T::BITS)), out, spec)
+        }
+        _ => {
+            negative := *x < T::default();
+            decimal(if negative { 0 -% bits } else { bits }, negative, out, spec)
+        }
+    }
+}
+
+/// An integer without its sign, in the base 10
+fn decimal(size: u64, negative: bool, out: &mut Formatter, spec: &FormatSpec): void!WriteError {
+    // A sign, and then three times eight digits, which is more than a `u64` has
+    mut room := [0u8 ** 25];
+    mut at := room.len() - 8;
+    mut rest := size;
+    while rest >= 100_000_000 {
+        put(&mut room[at..+8], eight_digits(rest % 100_000_000));
+        rest /= 100_000_000;
+        at -= 8;
+    }
+    digits := eight_digits(rest);
+    put(&mut room[at..+8], digits);
+    // The zeros before the first digit are left out, but not the last of eight.
+    at += ((digits | (1 << 56)).trailing_zeros() / 8) as usize;
+    if spec.width > 0 {
+        shown := ascii(&room[at..]);
+        return out.number(spec, negative, "", shown.len(), |out| out.write_str(shown));
+    }
+    if negative or spec.plus {
         at -= 1;
-        digits[at] = if digit < 10 { 48 + digit } else { (digit - 10) + ten };
-        rest /= base;
+        room[at] = if negative { b'-' } else { b'+' };
+    }
+    out.write_str(ascii(&room[at..]))
+}
+
+/// The eight digits of a number below 10^8, one in each byte, the first in the lowest. All are
+/// found at once: a number is split into two halves of its digits, which are then split in the
+/// same way, and again. `x * 10486 >> 20` is `x / 100` below 10^4, and `x * 103 >> 10` is `x / 10`
+/// below 100.
+fn eight_digits(x: u64): u64 {
+    fours := (x / 10_000) | ((x % 10_000) << 32);
+    hundreds := ((fours *% 10486) >> 20) & 0x0000007F0000007F;
+    pairs := hundreds | ((fours -% (hundreds *% 100)) << 16);
+    tens := ((pairs *% 103) >> 10) & 0x000F000F000F000F;
+    tens | ((pairs -% (tens *% 10)) << 8)
+}
+
+/// Writes digits as text to eight bytes.
+fn put(into: &mut [u8], digits: u64) {
+    into := &mut into[..8];
+    // SAFETY: there are eight. The lowest byte is the first on every processor that a program can
+    // be for.
+    unsafe { ptr::write_unaligned(into.as_mut_ptr() as *mut u64, digits | 0x3030303030303030); }
+}
+
+/// An integer in a base each of whose digits is some bits
+fn in_bits(bits: u64, out: &mut Formatter, spec: &FormatSpec): void!WriteError {
+    // How many bits a digit has, what may go before the digits, and the digit ten
+    form: struct { u32, &str, u8 } = match spec.kind {
+        .binary => .{ 1, "0b", 0 },
+        .octal => .{ 3, "0o", 0 },
+        .upper_hex => .{ 4, "0x", b'A' },
+        _ => .{ 4, "0x", b'a' },
+    };
+    .{ width, prefix, ten } := form;
+    mut digits := [0u8 ** 64];
+    mut at := digits.len();
+    mut rest := bits;
+    loop {
+        digit := (rest & ((1 << width) - 1)) as u8;
+        at -= 1;
+        digits[at] = if digit < 10 { b'0' + digit } else { (digit - 10) + ten };
+        rest >>= width;
         if rest == 0 { break; }
     }
     shown := ascii(&digits[at..]);
-    out.number(spec, negative, if spec.alternate { prefix } else { "" }, shown.len(), |out| out.write_str(shown))
+    plain := (spec.width == 0) and not spec.alternate and not spec.plus;
+    if plain { return out.write_str(shown); }
+    out.number(spec, false, if spec.alternate { prefix } else { "" }, shown.len(), |out| out.write_str(shown))
 }
 
 /// Digits, as text. Every byte is one that the caller made from a digit.

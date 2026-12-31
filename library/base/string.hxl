@@ -155,8 +155,7 @@ impl<A: type(Allocator)> Deref for StringIn(A) {
 /// An error is that there is no memory.
 impl<A: type(Allocator)> Write for StringIn(A) {
     fn write_str(s: &mut Self, t: &str): void!WriteError {
-        s.try_reserve(t.len()) catch return .{ err: WriteError {} };
-        s.push_str(t);
+        s.bytes.try_extend_from_slice(t.as_bytes()) catch return .{ err: WriteError {} };
     }
 }
 
