@@ -130,6 +130,12 @@ impl Checker<'_> {
         self.db.value_of(Code::Fn(of))
     }
 
+    /// The `usize` of the program that `data` is
+    fn index_in(&self, data: DataId) -> usize {
+        let size = self.db.target().word_bytes() as usize;
+        self.db.data(data).number(0, size).expect("it is a `usize`") as usize
+    }
+
     fn is_true(&mut self, of: FnRef) -> Option<bool> {
         let data = self.computed(of)?;
         Some(self.db.data(data).bytes()[0] != 0)
@@ -400,7 +406,7 @@ impl Checker<'_> {
             self.skip(span);
             return self.failed_here(span);
         };
-        let index = self.db.data(data).number(0, 8).unwrap_or_default() as usize;
+        let index = self.index_in(data);
         let arms = parsed.ast.list(arms);
         for (other, arm) in arms.iter().enumerate() {
             // The names of its pattern are values from here on, and no locals.
@@ -811,7 +817,7 @@ impl Checker<'_> {
                     return None;
                 }
                 let data = self.computed(arm)?;
-                let index = self.db.data(data).number(0, 8).unwrap_or_default() as usize;
+                let index = self.index_in(data);
                 let arm = parsed.ast.list(arms)[index];
                 let at = parsed.ast[arm.pat].span;
                 self.names_in(at).is_empty().then_some(arm.body)

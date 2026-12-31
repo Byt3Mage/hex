@@ -34,6 +34,7 @@ pub mod build;
 mod errors;
 pub(crate) mod glue;
 pub mod instance;
+pub mod lanes;
 pub mod lower;
 pub mod moves;
 mod names;
@@ -387,7 +388,7 @@ pub enum Mode {
     Unchecked,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnOp {
     Neg(Mode),
     /// `not x` of a `bool`, or `~x` of an integer.
@@ -395,7 +396,7 @@ pub enum UnOp {
 }
 
 /// An operator of the built-in types. On vectors it works on each lane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add(Mode),
     Sub(Mode),

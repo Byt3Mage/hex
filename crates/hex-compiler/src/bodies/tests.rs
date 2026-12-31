@@ -15,7 +15,7 @@ use crate::{
     resolve::{DefId, DefKind, PackageId},
     samples,
     source::MemoryFileSystem,
-    target::Target,
+    target::{Arch, Os, Target},
     types::{
         closures::CallKind,
         ty::{Arg, TyId, TyKind},
@@ -444,7 +444,7 @@ trait Z { const N: usize; fn zero(): Self; fn name(x: &Self): i32 { 1 } } impl Z
 fn f(x: i32) { i32::zero(); n: usize = i32::N; y: i32 = Z::zero(); x.name(); Z::name(&x); (i32 as Z)::N; g := i32::zero; h := Z::name; h(&x); }
 fn g<T: type(Z)>(x: T): usize { y: T = T::zero(); x.name(); T::N }
 struct R(I: type) { it: I } impl<I: type(Iterator)> R(I) where I::Item: type(Ord, Copy) { fn go(r: &mut Self): ?I::Item { a := try r.it.next(); b := try r.it.next(); if a < b { a } else { b } } }
-fn k(a: simd(f32, 4), mut m: simd(i32, 2)): simd(bool, 4) { m[1] = 2; m[0] += 1; v: simd(f32, 4) = .{ 1.0, 2.0, 3.0, 4.0 }; c := a as simd(i32, 4); a < v }
+fn k(a: simd(f32, 4), mut m: simd(i32, 2)): core::vector::Mask(f32, 4) { m[1] = 2; m[0] += 1; v: simd(f32, 4) = .{ 1.0, 2.0, 3.0, 4.0 }; c := a as simd(i32, 4); a < v }
 "#;
 
 /// Programs that use many rules together have no errors, and trees that hold
@@ -1406,7 +1406,7 @@ fn comparisons() {
                 "fn f(a: i32) { a == 1.0; }",
                 &["there is no `==` for `i32` and `<float>` (a == 1.0)"],
             ),
-            ("fn f(a: simd(f32, 4)): simd(bool, 4) { a < a }", &[]),
+            ("fn f(a: simd(f32, 4)): core::vector::Mask(f32, 4) { a < a }", &[]),
             (
                 "fn f() { i32 == i32; }",
                 &["types are compared only in code that runs at compile time (i32 == i32)"],
@@ -3105,6 +3105,18 @@ fn literals_of_optionals_and_results() {
     );
 }
 
+/// What a `comptime match` chooses is a `usize` of the program, which has 4 bytes here.
+// rule: 7.5.3
+#[test]
+fn a_comptime_match_for_32_bits() {
+    let text = "union Kind { a, b, c }
+        fn number(comptime k: Kind): u32 { comptime match k { .c => 3, .b => 2, .a => 1 } }
+        const RIGHT: void = if [number(.a), number(.b), number(.c)] != [1, 2, 3] { @panic(\"another\") };";
+    let target = Target::new(Arch::Riscv32, Os::Freestanding);
+    let mut p = file_for(target, text);
+    assert_eq!(p.errors(p.app), [""; 0]);
+}
+
 // rule: 7.5.3, 7.5.4, 7.5.7, 9.12.16
 #[test]
 fn what_is_computed_on_its_own_may_declare_names() {
@@ -3722,7 +3734,7 @@ fn vectors() {
         "",
         &[
             (
-                "fn f(a: simd(f32, 4), b: simd(i32, 4), mut c: simd(u8, 2), m: simd(bool, 4)) { a + a * a; -a; b << b; ~b; b +% b; c +%= c; c += c; m & m; x: simd(i32, 4) = a as simd(i32, 4); y: simd(bool, 4) = a < a; }",
+                "fn f(a: simd(f32, 4), b: simd(i32, 4), mut c: simd(u8, 2), m: core::vector::Mask(i32, 4)) { a + a * a; -a; b << b; ~b; b +% b; c +%= c; c += c; m & m; ~m; x: simd(i32, 4) = a as simd(i32, 4); y: core::vector::Mask(f32, 4) = a < a; }",
                 &[],
             ),
             (

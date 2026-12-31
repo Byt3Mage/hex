@@ -62,7 +62,7 @@ impl Lower<'_> {
         let above = self.place(parent)?;
         let info = self.info(parent);
         let (elem, array) = match &info.form {
-            Form::Array { elem, len } => (elem.size, Some(*len)),
+            Form::Array { elem, len } | Form::Vector { lane: elem, len } => (elem.size, Some(*len)),
             Form::Slice(elem) => (elem.size, None),
             Form::Str => (1, None),
             _ => (self.info(place).size, None),

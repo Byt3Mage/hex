@@ -180,11 +180,9 @@ impl Check<'_> {
                 }
                 self.crosses(span, ret, true);
             }
-            // A vector of `bool` is a mask (spec 5.9.4).
             Written::Lane(ty) => {
                 let Some(lane) = self.db.core_def("Lane") else { return };
-                let is_mask = self.db.types.kind(ty) == TyKind::Bool;
-                if !is_mask && !traits::implements(self.db, self.env(), lane, ty) {
+                if !traits::implements(self.db, self.env(), lane, ty) {
                     let ty = self.db.show(ty);
                     self.error(span, TypeErrorKind::NotALane { ty });
                 }

@@ -1,0 +1,308 @@
+// Vectors: every operation gives in each lane what the same one of numbers gives, for every type of
+// lane, and for vectors that are smaller than a register, as large, and larger.
+
+use core::{num, vector::{Bitmask, Mask, lanes}};
+
+// Enough for each way in which the operations are written. A change of `c::vectors` is tried with
+// every type and every number of lanes, for each kind of processor.
+const INTS: [type; 4] = [i8, u16, i32, u64];
+const NUMBERS: [type; 6] = [i8, u16, i32, u64, f32, f64];
+const LANES: [usize; 4] = [1, 2, 8, 64];
+
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
+
+/// An array of what `f` gives for each index
+fn build<T: type(Copy, Default), N: usize, F: type(mut fn(usize): T)>(f: F): [T; N] {
+    mut f := f;
+    mut made := [T::default() ** N];
+    for i in 0..N { made[i] = f(i); }
+    made
+}
+
+struct Text { room: [u8; 40], len: usize }
+
+impl Write for Text {
+    fn write_str(w: &mut Self, s: &str): void!WriteError {
+        w.room[w.len..+s.len()].copy_from(s.as_bytes());
+        w.len += s.len();
+    }
+}
+
+fn shows<T: type(Debug)>(x: T, wanted: &str) {
+    mut text := Text { room: [0 ** 40], len: 0 };
+    _ := core::write(&mut text, @fmt("{x:?}"));
+    need(text.room[..text.len] == *wanted.as_bytes(), wanted);
+}
+
+/// Numbers in no order, among which those at the ends of each type are frequent
+struct Some { state: u64 }
+
+impl Some {
+    fn bits(s: &mut Self): u64 {
+        s.state = (s.state *% 6364136223846793005) +% 1442695040888963407;
+        s.state ^ (s.state >> 29)
+    }
+
+    fn int<T: type(Int)>(s: &mut Self): T {
+        bits := s.bits();
+        near := num::cast<u64, T>((bits >> 8) & 3);
+        match bits & 7 {
+            0 => near,
+            1 => T::MAX.overflowing_sub(near).0,
+            2 => T::MIN.overflowing_add(near).0,
+            3 => T::MIN.overflowing_sub(near).0,
+            4 => T::default().overflowing_sub(near).0,
+            5 => num::cast((bits >> 8) & 15),
+            _ => num::cast(bits >> 8),
+        }
+    }
+
+    fn float(s: &mut Self): f64 {
+        const INF: f64 = 1.0 / 0.0;
+        const ENDS: [f64; 12] = [
+            0.0, -0.0, INF, -INF, INF - INF, 1.5, -1.5, 2147483648.0, -2147483648.0, 1e30, 255.0, 0.3,
+        ];
+        bits := s.bits();
+        if (bits & 1) == 0 { ENDS[(bits >> 8) % 12] } else { ((bits >> 40) as f64 / 1024.0) - 8000.0 }
+    }
+}
+
+/// Whether two floats are the same number, or are both none
+fn same(a: f64, b: f64): bool { (a.to_bits() == b.to_bits()) or ((a != a) and (b != b)) }
+
+/// Lane `i` of the mask
+fn holds<T: type(Lane), N: usize>(m: Mask(T, N), i: usize): bool { ((num::cast<Bitmask(N), u64>(m.to_bitmask()) >> i) & 1) != 0 }
+
+fn ints(rounds: usize) {
+    mut some := Some { state: 1 };
+    comptime for T in INTS {
+        comptime for N in LANES {
+            comptime V := simd(T, N);
+            for _ in 0..rounds {
+                mut x := [0 as T ** N];
+                mut y := [0 as T ** N];
+                mut n := [0 as T ** N];
+                for i in 0..N { x[i] = some.int(); y[i] = some.int(); n[i] = (some.bits() % T::BITS as u64) as T; }
+                .{ a, b, by } := .{ V::from_array(x), V::from_array(y), V::from_array(n) };
+
+                // What cannot trap
+                .{ sum, less, times } := .{ a +% b, a -% b, a *% b };
+                .{ sum_to, less_to, times_to } := .{ a +| b, a -| b, a *| b };
+                .{ both, either, one, none } := .{ a & b, a | b, a ^ b, ~a };
+                .{ left, right } := .{ a << by, a >> by };
+                far := a <<| (b as simd(u32, N));
+                .{ eq, ne, lt, le, gt, ge } := .{ a == b, a != b, a < b, a <= b, a > b, a >= b };
+                chosen := lt.select(a, b);
+                for i in 0..N {
+                    .{ x, y } := .{ x[i], y[i] };
+                    need((sum[i] == (x +% y)) and (less[i] == (x -% y)) and (times[i] == (x *% y)), "wrapping");
+                    need(sum_to[i] == (x +| y), "a sum to the end");
+                    need(less_to[i] == (x -| y), "a difference to the end");
+                    need(times_to[i] == (x *| y), "a product to the end");
+                    need((both[i] == (x & y)) and (either[i] == (x | y)) and (one[i] == (x ^ y)) and (none[i] == ~x), "bits");
+                    need((left[i] == (x << n[i])) and (right[i] == (x >> n[i])), "shifts");
+                    need(far[i] == (x <<| (y as u32)), "a shift to the end");
+                    need(chosen[i] == (if x < y { x } else { y }), "select");
+                }
+                for i in 0..N {
+                    .{ x, y } := .{ x[i], y[i] };
+                    need((holds(eq, i) == (x == y)) and (holds(ne, i) == (x != y)) and (holds(lt, i) == (x < y)), "comparisons");
+                    need((holds(le, i) == (x <= y)) and (holds(gt, i) == (x > y)) and (holds(ge, i) == (x >= y)), "comparisons, again");
+                    need((holds(lt & ne, i) == (x < y)) and (holds(lt | eq, i) == (x <= y)) and (holds(~lt, i) == (x >= y)), "masks");
+                    need(holds(le ^ eq, i) == (x < y), "a mask with one of two");
+                }
+
+                // What may trap, where it does not
+                half := V::from_array(build(|i| x[i] / 2));
+                other := V::from_array(build(|i| y[i] / 2));
+                small := V::from_array(build(|i| x[i] % 11));
+                not_0 := V::from_array(build(|i| if (y[i] == 0) or (y[i] == T::MAX) or (y[i] == (0 -% 1)) { 3 } else { y[i] }));
+                .{ sum, less, times } := .{ half + other, half - (half & other), small * small };
+                .{ div, rem } := .{ a / not_0, a % not_0 };
+                for i in 0..N {
+                    need(sum[i] == ((x[i] / 2) + (y[i] / 2)), "+");
+                    need(less[i] == ((x[i] / 2) - ((x[i] / 2) & (y[i] / 2))), "-");
+                    need(times[i] == ((x[i] % 11) * (x[i] % 11)), "*");
+                    need((div[i] == (x[i] / not_0[i])) and (rem[i] == (x[i] % not_0[i])), "/ and %");
+                }
+
+                mut all := .{ x[0], x[0], x[0], x[0], x[0], x[0], x[0] };
+                for i in 1..N {
+                    all.0 = all.0 +% x[i];
+                    all.1 = all.1 *% x[i];
+                    all.2 = all.2.min(x[i]);
+                    all.3 = all.3.max(x[i]);
+                    all.4 &= x[i];
+                    all.5 |= x[i];
+                    all.6 ^= x[i];
+                }
+                need((a.reduce(.wrapping_add) == all.0) and (a.reduce(.wrapping_mul) == all.1), "reduce to a sum or a product");
+                need((a.reduce(.min) == all.2) and (a.reduce(.max) == all.3), "reduce to an end");
+                need((a.reduce(.bit_and) == all.4) and (a.reduce(.bit_or) == all.5), "reduce bits");
+                need(a.reduce(.bit_xor) == all.6, "reduce bits by ^");
+                ones := V::from_array(build(|i| (x[i] & 1)));
+                need((ones.reduce(.add) == ones.reduce(.wrapping_add)) and (ones.reduce(.mul) == ones.reduce(.min)), "reduce, checked");
+            }
+        }
+    }
+}
+
+fn floats(rounds: usize) {
+    mut some := Some { state: 2 };
+    comptime for T in [f32, f64] {
+        comptime for N in LANES {
+            comptime V := simd(T, N);
+            for _ in 0..rounds {
+                x: [T; N] = build(|_| some.float() as T);
+                y: [T; N] = build(|_| some.float() as T);
+                z: [T; N] = build(|_| some.float() as T);
+                .{ a, b, c } := .{ V::from_array(x), V::from_array(y), V::from_array(z) };
+                .{ sum, less, times, div, rem, minus } := .{ a + b, a - b, a * b, a / b, a % b, -a };
+                fused := a.mul_add(b, c);
+                .{ eq, ne, lt, ge } := .{ a == b, a != b, a < b, a >= b };
+                for i in 0..N {
+                    .{ x, y } := .{ x[i], y[i] };
+                    need(same(sum[i] as f64, (x + y) as f64) and same(less[i] as f64, (x - y) as f64), "+ and -");
+                    need(same(times[i] as f64, (x * y) as f64) and same(div[i] as f64, (x / y) as f64), "* and /");
+                    need(same(rem[i] as f64, (x % y) as f64) and same(minus[i] as f64, (-x) as f64), "% and -");
+                    need(same(fused[i] as f64, x.mul_add(y, z[i]) as f64), "mul_add");
+                    need((holds(eq, i) == (x == y)) and (holds(ne, i) == (x != y)) and (holds(lt, i) == (x < y)) and (holds(ge, i) == (x >= y)), "comparisons");
+                }
+
+                // As it is said to go, half by half
+                mut left := .{ x, x, x, x };
+                mut n := N;
+                while n > 1 {
+                    n /= 2;
+                    for i in 0..n {
+                        left.0[i] = left.0[i] + left.0[i + n];
+                        left.1[i] = left.1[i] * left.1[i + n];
+                        left.2[i] = left.2[i].min(left.2[i + n]);
+                        left.3[i] = left.3[i].max(left.3[i + n]);
+                    }
+                }
+                need(same(a.reduce(.add) as f64, left.0[0] as f64) and same(a.reduce(.mul) as f64, left.1[0] as f64), "reduce");
+                need(same(a.reduce(.min) as f64, left.2[0] as f64), "the least");
+                need(same(a.reduce(.max) as f64, left.3[0] as f64), "the greatest");
+            }
+        }
+    }
+}
+
+fn conversions(rounds: usize) {
+    mut some := Some { state: 3 };
+    comptime for T in NUMBERS {
+        comptime for U in NUMBERS {
+            comptime for N in [2usize, 16] {
+                for _ in 0..rounds {
+                    x: [T; N] = build(|_| {
+                        comptime if (T == f32) or (T == f64) { some.float() as T } else { some.int() }
+                    });
+                    a := simd(T, N)::from_array(x);
+                    b := a as simd(U, N);
+                    m := a > splat(1 as T);
+                    other := m.cast<U>();
+                    need(other.to_bitmask() == m.to_bitmask(), "a mask for other lanes");
+                    chosen := other.select(b, splat(0 as U));
+                    for i in 0..N {
+                        to := x[i] as U;
+                        need((b[i] == to) or ((to != to) and (b[i] != b[i])), "as");
+                        need((chosen[i] == (if x[i] > (1 as T) { to } else { 0 as U })) or (to != to), "select by it");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn masks() {
+    comptime for T in [u8, i16, f32, f64] {
+        comptime for N in [1usize, 2, 4, 8, 16, 32, 64] {
+            all := num::cast<u64, Bitmask(N)>(u64::MAX);
+            for whole in [u64::MAX, 0, 1, 1 << (N - 1), u64::MAX / 3, u64::MAX / 5].into_iter() {
+                bits := num::cast<u64, Bitmask(N)>(whole);
+                m := Mask(T, N)::from_bitmask(bits);
+                need(m.to_bitmask() == bits, "to bits and back");
+                need((m.any() == (bits != 0)) and (m.all() == (bits == all)), "any and all");
+                need(((~m).to_bitmask() == (all ^ bits)) and ((~m).any() == (bits != all)), "not");
+            }
+        }
+    }
+    m := Mask(i32, 4)::from_bitmask(0b0101);
+    shows(m, "[true, false, true, false]");
+}
+
+fn memory() {
+    s := [1i32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    comptime for N in [1usize, 2, 4, 8] {
+        comptime V := simd(i32, N);
+        for at in 0..3usize {
+            v := V::load(&s[at..]);
+            for i in 0..N { need(v[i] == s[at + i], "load"); }
+            mut to := [0i32 ** 11];
+            v.store(&mut to[at..]);
+            for i in 0..11usize { need(to[i] == (if (i >= at) and (i < (at + N)) { s[i] } else { 0 }), "store"); }
+        }
+        for len in 0..=9usize {
+            v := V::load_partial(&s[..len]);
+            for i in 0..N { need(v[i] == (if i < len { s[i] } else { 0 }), "load_partial"); }
+            mut to := [-1i32 ** 11];
+            v.store_partial(&mut to[..len]);
+            for i in 0..11usize { need(to[i] == (if (i < N) and (i < len) { s[i] } else { -1 }), "store_partial"); }
+        }
+    }
+    v: simd(u8, 4) = .{ 1, 2, 3, 4 };
+    need(bitcast(u32, v) == 0x04030201, "the bits");
+    need((sizeof(simd(f32, 16)) == 64) and (alignof(simd(f32, 16)) == 64) and (alignof(simd(f64, 16)) == 64), "the size");
+}
+
+@derive([copy, clone])
+struct Holds { before: u8, v: simd(f32, 8), more: [simd(i64, 4); 2], maybe: ?simd(i32, 8) }
+
+/// Vectors in all that holds values, passed by value, and changed lane by lane
+fn places() {
+    mut h := Holds { before: 1, v: splat(1.5), more: [splat(2), splat(3)], maybe: .none };
+    h.v[3] = 4.0;
+    h.v[4] += 1.0;
+    i := h.before as usize + 5;
+    h.v[i] = h.v[i - 1] * 2.0;
+    h.more[1][2] = 7;
+    h.maybe = h.v as simd(i32, 8);
+    g := through(h);
+    need((g.v.reduce(.add) == (h.v.reduce(.add) * 2.0)) and (g.more[1][2] == 7) and (g.more[0][0] == 2), "a struct");
+    if m! := g.maybe { need((m[3] == 4) and (m[6] == 3) and (m[0] == 1), "an optional"); } else { @panic("it is there"); }
+    add := |a: simd(f32, 8), b: simd(f32, 8)| a + b;
+    need(add(h.v, g.v)[0] == 4.5, "a closure");
+    f: fn(Holds): Holds = through;
+    need(f(h).v[6] == 6.0, "a function as a value");
+    shows(simd(i32, 4)::default(), "[0, 0, 0, 0]");
+}
+
+#[inline(never)]
+fn through(h: Holds): Holds { mut h := h; h.v = h.v + h.v; h }
+
+fn total<T: type(Lane, Add(T, Output = T), Mul(T, Output = T)), N: usize>(a: simd(T, N), b: simd(T, N)): T {
+    ((a * b) + a).reduce(.add)
+}
+
+fn generic() {
+    need(total(simd(i32, 4)::from_array([1, 2, 3, 4]), splat(2)) == 30, "of integers");
+    need(total(simd(f64, 2)::from_array([0.5, 1.5]), splat(2.0)) == 6.0, "of floats");
+    v: simd(i16, 4) = splat(1);
+    need(((v + splat(2)) << splat(3))[3] == 24, "splat in an operator");
+}
+
+fn all(rounds: usize): i32 {
+    ints(rounds);
+    floats(rounds);
+    conversions(rounds);
+    masks();
+    memory();
+    places();
+    generic();
+    need(lanes(u8) >= 16, "lanes");
+    0
+}
+
+const DONE: i32 = all(1);
+pub fn main(): i32 { DONE + all(40) }

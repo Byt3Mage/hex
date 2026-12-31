@@ -711,7 +711,8 @@ pub struct LaterCall {
 /// A rare operation of `core`, which `intrinsics` does.
 pub struct CoreCall {
     pub which: instance::Intrinsic,
-    pub of: FnRef,
+    /// The function that stands for it. An operator on vectors has none.
+    pub of: Option<FnRef>,
     pub args: Vec<Argument>,
     pub result: Argument,
 }

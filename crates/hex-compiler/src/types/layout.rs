@@ -278,11 +278,7 @@ fn find(db: &mut Db, ty: TyId) -> Result<Layout, NoLayout> {
         }
         TyKind::Simd(elem, lanes) => {
             let lanes = constant(db, ty, lanes)?;
-            let size = match db.types.kind(elem) {
-                // A mask has a bit for each lane.
-                TyKind::Bool => bytes_for(lanes as u32),
-                _ => layout(db, elem)?.size * lanes,
-            };
+            let size = layout(db, elem)?.size * lanes;
             Layout { align: size.clamp(1, 64), ..Layout::scalar(size) }
         }
         TyKind::Named { def, args } => named(db, ty, def, args)?,

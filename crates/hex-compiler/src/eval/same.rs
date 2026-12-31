@@ -123,7 +123,9 @@ impl Machine<'_> {
                     }
                 }
             }
-            Form::Array { elem, len } => self.key_of_all(pointer, elem, *len, depth, key)?,
+            Form::Array { elem, len } | Form::Vector { lane: elem, len } => {
+                self.key_of_all(pointer, elem, *len, depth, key)?
+            }
             // Nothing tells what the bytes are, so each is one of its own.
             Form::Raw => key.extend([pointer.base.bits(), pointer.at]),
             _ => match self.load(pointer, info)? {

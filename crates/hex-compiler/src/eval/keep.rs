@@ -114,7 +114,7 @@ impl Machine<'_> {
                 let own = self.info(own)?;
                 self.check(pointer.plus(info.offset(variant)), &own)
             }
-            Form::Array { elem, len } => {
+            Form::Array { elem, len } | Form::Vector { lane: elem, len } => {
                 let any_bits = match elem.form {
                     Form::Int { bits, .. } => u64::from(bits) == (elem.size * 8),
                     Form::Float => true,

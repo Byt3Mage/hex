@@ -10,6 +10,7 @@
 //! | a union of names alone, or a packed struct | the integer that is stored |
 //! | an `Option` with no tag of its own | what its value is |
 //! | what takes no memory | nothing: it is left out everywhere |
+//! | a vector | a struct of registers, or of lanes (`vectors`) |
 //! | anything else | a struct or a union of its own |
 
 use std::{fmt::Write, rc::Rc};
@@ -70,13 +71,48 @@ impl Writer<'_> {
 
     /// The type of C for `ty`, which takes memory.
     pub fn ty(&mut self, ty: TyId) -> Result<Rc<str>, Failed> {
-        if let Some(known) = self.tys.get(&ty) {
+        let info = self.info(ty)?;
+        let width = if self.is_split(&info)? { self.width } else { self.base_width };
+        if let Some(known) = self.tys.get(&(ty, width)) {
             return Ok(known.clone());
         }
-        let info = self.info(ty)?;
         let name: Rc<str> = hex_syntax::stack::deep(|| self.new_ty(&info))?.into();
-        self.tys.insert(ty, name.clone());
+        self.tys.insert((ty, width), name.clone());
         Ok(name)
+    }
+
+    /// The same as functions and data have it that are for every processor. It is laid out alike.
+    pub fn shared_ty(&mut self, ty: TyId) -> Result<Rc<str>, Failed> {
+        let width = std::mem::replace(&mut self.width, self.base_width);
+        let name = self.ty(ty);
+        self.width = width;
+        name
+    }
+
+    /// Whether a value holds a vector that is larger than a register of every processor, where
+    /// this function may use larger ones. Then it has a type of C for each.
+    fn is_split(&mut self, info: &Info) -> Result<bool, Failed> {
+        if self.width == self.base_width {
+            return Ok(false);
+        }
+        if let Some(&known) = self.splits.get(&info.ty) {
+            return Ok(known);
+        }
+        let found = match &info.form {
+            Form::Vector { .. } => info.size > self.base_width,
+            Form::Array { elem, .. } => self.is_split(elem)?,
+            Form::Struct | Form::Union(_) | Form::Raw => {
+                let mut found = false;
+                for &own in self.db.held(info.ty).iter() {
+                    let own = self.info(own)?;
+                    found = found || self.is_split(&own)?;
+                }
+                found
+            }
+            _ => false,
+        };
+        self.splits.insert(info.ty, found);
+        Ok(found)
     }
 
     fn new_ty(&mut self, info: &Info) -> Result<String, Failed> {
@@ -127,6 +163,7 @@ impl Writer<'_> {
                 let own = self.ty(elem.ty)?;
                 self.declare(info, "struct", &format!("{own} e[{len}];"))
             }
+            Form::Vector { lane, len } => self.vector_ty(info, lane, *len)?,
             Form::Raw => {
                 let held = self.db.held(info.ty);
                 let mut body = String::new();
@@ -194,6 +231,12 @@ impl Writer<'_> {
     /// Writes a type of its own for `info`, a `struct` or a `union`.
     fn declare(&mut self, info: &Info, what: &str, body: &str) -> String {
         let name = format!("T{}", self.tys.len());
+        self.declare_as(&name, info, what, body);
+        name
+    }
+
+    /// The same by the name `name`
+    pub(super) fn declare_as(&mut self, name: &str, info: &Info, what: &str, body: &str) {
         let (size, align) = (info.size, info.align);
         let shown = self.db.show(info.ty).replace("*/", "* /");
         let _ = writeln!(
@@ -202,7 +245,6 @@ impl Writer<'_> {
              static_assert((sizeof({name}) == {size}) && (_Alignof({name}) == {align}), \"{name}\");",
             shown.replace('\n', " "),
         );
-        name
     }
 }
 

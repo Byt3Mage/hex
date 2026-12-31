@@ -11,7 +11,7 @@ use crate::{
         code::{Class, Failure, Kind, Memory, Op, R, Repeating, Side},
         info::{self, Bits, Form, Info, Tags},
     },
-    mir::{BinOp, Compare, Convert, Mode, Operand, PlaceId, UnOp, Value},
+    mir::{BinOp, Compare, Convert, Mode, Operand, PlaceId, UnOp, Value, instance::Intrinsic, lanes::Lanes},
     types::{layout::Tag, ty::TyKind},
 };
 
@@ -56,6 +56,15 @@ impl Lower<'_> {
                 self.emit(Op::TypeIdOf(to, ty));
                 Got::Words(to)
             }
+            Value::Unary(op, operand) if self.is_vector(operand) => {
+                return self.rare(Intrinsic::Lanes(Lanes::Unary(op)), None, &[operand], to);
+            }
+            Value::Binary(op, lhs, rhs) if self.is_vector(lhs) => {
+                return self.rare(Intrinsic::Lanes(Lanes::Binary(op)), None, &[lhs, rhs], to);
+            }
+            Value::Convert(_, operand) if self.is_vector(operand) => {
+                return self.rare(Intrinsic::Lanes(Lanes::Convert), None, &[operand], to);
+            }
             Value::Unary(op, operand) => {
                 let (got, own) = self.operand(operand)?;
                 Got::Words(self.unary(op, got, &own)?)
@@ -75,6 +84,11 @@ impl Lower<'_> {
         }
         let to = self.place(to)?;
         self.store(to, info, got)
+    }
+
+    fn is_vector(&mut self, operand: Operand) -> bool {
+        self.type_of(operand)
+            .is_ok_and(|info| matches!(info.form, Form::Vector { .. }))
     }
 
     /// Whether writing the place may change what one of the operands reads.
@@ -135,7 +149,7 @@ impl Lower<'_> {
                 for (index, &part) in parts.iter().enumerate() {
                     let (got, own) = self.operand(part)?;
                     let offset = match info.form {
-                        Form::Array { .. } => (index as u64) * own.size,
+                        Form::Array { .. } | Form::Vector { .. } => (index as u64) * own.size,
                         Form::Struct => info.offset(index as u32),
                         _ => return Err(self.not_yet(info)),
                     };

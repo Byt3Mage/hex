@@ -577,6 +577,13 @@ fn what_small_processors_refuse() {
     }
 }
 
+// rule: 5.9.1, 5.9.2, 5.9.4, 5.9.5, 5.9.6, 5.9.7, 5.9.8, 5.9.9
+// rule: 7.7.36, 11.9.1, 11.9.2, 11.9.5, 11.9.6, 11.9.8, 11.9.9, 11.9.11, 11.9.12
+#[test]
+fn vectors_give_what_numbers_give() {
+    is_right(include_str!("cases/vectors.hxl"));
+}
+
 /// Runs a program with a folder of its own as the argument, in which `prepare` puts what it wants.
 fn is_right_in_a_folder(name: &str, text: &str, input: &str, prepare: impl Fn(&Path)) {
     let folder = std::env::temp_dir().join(format!("hex_{name}_{}", std::process::id()));

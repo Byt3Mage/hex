@@ -608,7 +608,11 @@ fn bounds_of_arguments() {
             ),
             ("fn f<T: type(Ord)>(x: Key(&T)) {}", ""),
             ("fn f<T>(x: Any(T)) {}", ""),
-            ("fn f(x: simd(f32, 8), y: simd(bool, 4)) {}", ""),
+            ("fn f(x: simd(f32, 8), y: simd(isize, 4)) {}", ""),
+            (
+                "fn f(x: simd(bool, 8)) {}",
+                "`bool` cannot be the lane of a vector (bool)",
+            ),
             (
                 "fn f(x: simd(f32, 7)) {}",
                 "a vector has a power of two of lanes, from 1 to 64, and not 7 (simd(f32, 7))",
@@ -697,7 +701,6 @@ fn layouts_of_structs() {
             ("[A; 0]", "0/4"),
             ("simd(f32, 4)", "16/16"),
             ("simd(f64, 16)", "128/64"),
-            ("simd(bool, 16)", "2/2"),
             ("fn(u8): u8", "8/8 free 0+8: 0 x1"),
         ],
     );

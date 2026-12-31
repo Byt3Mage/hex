@@ -32,7 +32,12 @@ pub fn flags(target: Target) -> Vec<String> {
     let mut flags: Vec<String> = ANY.iter().map(|flag| flag.to_string()).collect();
     let features = target.features.names_in_c();
     match target.arch {
-        Arch::X86_64 => flags.extend(features.map(|name| format!("-m{name}"))),
+        Arch::X86_64 => {
+            // gcc may keep a vector of 8 bytes in a register of MMX, which are those of x87 too,
+            // and then the next `%` of floats is wrong.
+            flags.push("-mno-mmx".to_string());
+            flags.extend(features.map(|name| format!("-m{name}")));
+        }
         Arch::Aarch64 => {
             flags.push(features.fold("-march=armv8-a".to_string(), |all, name| format!("{all}+{name}")));
             // gcc would call functions of its own for atomics.

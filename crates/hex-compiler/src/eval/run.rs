@@ -335,7 +335,7 @@ impl<'a> Machine<'a> {
     }
 
     /// Does an operation of `core` that has no instructions of its own.
-    fn core(&mut self, which: instance::Intrinsic, of: FnRef, args: &[Argument], result: &Argument) -> Run<()> {
+    fn core(&mut self, which: instance::Intrinsic, of: Option<FnRef>, args: &[Argument], result: &Argument) -> Run<()> {
         let top = self.db.eval.memory.top();
         let mut given = [Given::Nothing; 5];
         for (given, own) in given.iter_mut().zip(args) {
@@ -345,7 +345,11 @@ impl<'a> Machine<'a> {
             Place::Memory(side) => Some(self.pointer_to(side, &result.info)),
             Place::Nothing | Place::Registers(_) => None,
         };
-        let done = self.intrinsic(which, of, given, args, &result.info, to)?;
+        let done = match (which, of) {
+            (instance::Intrinsic::Lanes(what), _) => self.lanes(what, given, args, &result.info, to)?,
+            (_, Some(of)) => self.intrinsic(which, of, given, args, &result.info, to)?,
+            _ => return Err(Stop::Failed),
+        };
         self.set_result(result, to, done)?;
         self.db.eval.memory.pop(top);
         Ok(())
@@ -364,7 +368,7 @@ impl<'a> Machine<'a> {
                 None
             }
             Done::Runs(Target::Intrinsic(which, of)) => {
-                self.core(which, of, &call.args, &call.result)?;
+                self.core(which, Some(of), &call.args, &call.result)?;
                 None
             }
             Done::Runs(target) => {

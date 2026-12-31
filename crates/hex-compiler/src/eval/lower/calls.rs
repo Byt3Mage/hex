@@ -174,7 +174,7 @@ impl Lower<'_> {
         Ok(window)
     }
 
-    fn type_of(&mut self, operand: Operand) -> Lowered<Rc<Info>> {
+    pub fn type_of(&mut self, operand: Operand) -> Lowered<Rc<Info>> {
         match operand {
             Operand::Copy(place) | Operand::Move(place) => Ok(self.info(place).clone()),
             Operand::Const(slot) => info::info(self.db, self.instance.tables[slot].ty).map_err(failure),
@@ -282,6 +282,12 @@ impl Lower<'_> {
             let to = self.place(to)?;
             return self.store(to, result, got);
         }
+        self.rare(which, Some(of), args, to)
+    }
+
+    /// An operation that `Op::Core` does
+    pub fn rare(&mut self, which: Intrinsic, of: Option<FnRef>, args: &[Operand], to: PlaceId) -> Lowered<()> {
+        let result = self.info(to);
         let mut given = Vec::with_capacity(args.len());
         for &arg in args {
             given.push(self.argument(arg)?);

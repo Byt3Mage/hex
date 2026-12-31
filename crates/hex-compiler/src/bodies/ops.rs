@@ -223,8 +223,12 @@ impl Checker<'_> {
             cause = self.compared_variant(cause, op, name);
         }
         let direct = match self.db.types.kind(ty) {
-            TyKind::Simd(_, lanes) => {
-                let mask = self.intern(TyKind::Simd(bool_ty, lanes));
+            TyKind::Simd(lane, lanes) => {
+                let Some(def) = self.db.core_path(&["vector", "Mask"]) else {
+                    return self.fail(span, BodyErrorKind::MissingCore { name: "vector::Mask".to_string() });
+                };
+                let args = self.db.types.list_of(&[Arg::Ty(lane), Arg::Value(lanes)]);
+                let mask = self.intern(TyKind::Named { def, args });
                 return self.node(Kind::Binary { op, lhs, rhs }, mask, span);
             }
             TyKind::Int { .. }

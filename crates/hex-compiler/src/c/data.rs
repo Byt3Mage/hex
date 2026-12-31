@@ -92,7 +92,7 @@ impl Writer<'_> {
             return Err(self.failed(format!("the type of `{}`", self.db.path(def))));
         };
         let ty = self.db.types.erase(ty);
-        let ty = self.ty(ty)?;
+        let ty = self.shared_ty(ty)?;
         let symbol = self.db.name_of(def);
         let _ = writeln!(self.out.declared, "extern {ty} {name} SYMBOL(\"{symbol}\");");
         self.statics.insert(def, name.clone());

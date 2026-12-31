@@ -219,5 +219,6 @@ impl f64 {
     pub fn from_bits(bits: u64): f64 { bitcast(f64, bits) }
 }
 
-/// What one lane of a vector may hold.
-pub trait Lane is type(Copy) {}
+/// What a lane of a vector may be: an integer of 8, 16, 32, or 64 bits, a `usize`, an `isize`, or a
+/// float.
+pub trait Lane is type(Copy, Default, Reflect) {}

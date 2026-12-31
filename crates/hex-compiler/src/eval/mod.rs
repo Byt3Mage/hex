@@ -33,6 +33,7 @@ mod homes;
 pub(crate) mod info;
 mod intrinsics;
 mod keep;
+mod lanes;
 mod later;
 mod lower;
 mod macros;

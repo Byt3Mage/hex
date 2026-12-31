@@ -207,7 +207,7 @@ impl Writer<'_> {
         })
     }
 
-    fn trap_if(&mut self, here: &Here, out: &mut String, test: &str, trap: Trap, span: Span) {
+    pub fn trap_if(&mut self, here: &Here, out: &mut String, test: &str, trap: Trap, span: Span) {
         let at = self.shown_place(here, span);
         let _ = writeln!(out, "    if (UNLIKELY({test})) trap({}, {at});", trap.code());
     }
@@ -553,6 +553,7 @@ impl Writer<'_> {
             Intrinsic::AtomicOr => format!("__atomic_fetch_or(({ty} *){a}, {b}, {c})"),
             Intrinsic::AtomicXor => format!("__atomic_fetch_xor(({ty} *){a}, {b}, {c})"),
 
+            Intrinsic::Lanes(what) => return self.lanes(here, out, what, given, to, span),
             Intrinsic::Cast => self.convert_number(&given[0], &result)?,
             Intrinsic::CountOnes => format!("({ty})__builtin_popcountll({})", bits(need(self)?, a)),
             Intrinsic::LeadingZeros => {

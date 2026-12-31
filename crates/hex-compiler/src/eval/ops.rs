@@ -155,6 +155,22 @@ pub fn binary(op: BinOp, kind: Kind, a: u64, b: u64) -> Run<u64> {
     fit(value, wrapped, mode, kind)
 }
 
+/// `a` or `b`, whichever is first by `how`, one of `<` and `>`. As for the methods of floats
+/// (spec 11.8.9), a NaN counts only beside another, and `-0.0` is before `0.0`.
+pub fn least(kind: Kind, a: u64, b: u64, how: Compare) -> u64 {
+    let is_first = if kind.is_float() {
+        let [x, y] = [a, b].map(|bits| Float::of(bits, kind.size() as u64).wide());
+        match (x.is_nan(), y.is_nan()) {
+            (true, _) => false,
+            (_, true) => true,
+            _ => holds(how, Some(x.total_cmp(&y))),
+        }
+    } else {
+        holds(how, Some(kind.value(a).cmp(&kind.value(b))))
+    };
+    if is_first { a } else { b }
+}
+
 pub fn compare_pointers(how: Compare, a: Pointer, b: Pointer) -> Run<bool> {
     let order = match a.base == b.base {
         true => a.at.cmp(&b.at),

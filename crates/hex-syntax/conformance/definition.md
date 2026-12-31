@@ -521,34 +521,32 @@ struct(u32) Control {
 
 ### 5.9 Vector types
 
-**Status:** postponed. Programs that use vectors are checked as this section says, but no back end compiles them yet.
-
 ```
 fn dot(a: &[f32], b: &[f32]): f32 {
-    mut acc: simd(f32, 8) = splat(0.0);
-    mut i := 0;
-    while (i + 8) <= len(a) {
-        x := simd(f32, 8)::load(&a[i..(i + 8)]);
-        y := simd(f32, 8)::load(&b[i..(i + 8)]);
-        acc = x.mul_add(y, acc);
-        i += 8;
+    mut a := a;
+    mut b := b;
+    mut sum: simd(f32, 8) = splat(0.0);
+    while a.len() >= 8 {
+        sum += simd(f32, 8)::load(a) * simd(f32, 8)::load(b);
+        a = &a[8..];
+        b = &b[8..];
     }
-    tail := simd(f32, 8)::load_partial(&a[i..]) * simd(f32, 8)::load_partial(&b[i..]);
-    return reduce(.add, (acc + tail));
+    rest := simd(f32, 8)::load_partial(a) * simd(f32, 8)::load_partial(b);
+    (sum + rest).reduce(.add)
 }
 ```
 
-- [5.9.1] **`simd(T, N)`** is a built-in type constructor, the type of a vector of `N` lanes of `T`. `T` must implement the sealed core trait `Lane`, which exactly the integer types of 8, 16, 32, and 64 bits, `isize`, `usize`, `f32`, and `f64` implement; `N` is a compile-time power of two from 1 to 64. Generic code takes the two as parameters, as `T: type(Lane), N: usize`.
+- [5.9.1] **`simd(T, N)`** is a built-in type constructor, the type of a vector of `N` lanes of `T`. `T` must implement the sealed core trait `Lane`, which exactly the integer types of 8, 16, 32, and 64 bits, `isize`, `usize`, `f32`, and `f64` implement; `N` is a compile-time power of two from 1 to 64. Generic code takes the two as parameters, as `T: type(Lane), N: usize`. A vector may be larger than the registers of the processor, and is split then (11.9.5).
 - [5.9.2] **Layout.** A vector’s size is `N * size(T)` bytes, and its alignment is its size up to at most 64. The lanes are stored in order, lane 0 at the lowest address. The layout is the same on every target.
 - [5.9.3] **Kind.** A vector of numbers is `Copy` and `Bits`, so `bitcast` converts between it and any `Bits` type of the same size (10.17.15), another vector included.
-- [5.9.4] **Masks.** `simd(bool, N)` is the mask type, with the same range of `N`. Comparisons of vectors give masks. How a mask is stored is chosen by each target (a full lane per element, or one bit), so a mask is `Copy` but neither `Bits` nor FFI-safe, and its size is not specified. `to_bitmask` gives a `uN` with bit `i` set for each true lane `i` (5.1.11), and `from_bitmask` is its inverse. Masks support `&`, `|`, `^`, and `~` lane by lane.
+- [5.9.4] **Masks.** `core::vector::Mask(T, N)` is what comparing two `simd(T, N)` gives: whether it holds for each lane. It is an ordinary struct of `core`, `Copy` but not `Bits`, and only its methods look inside (11.9.8). It is for lanes of `T`, since that is how processors keep one; `m.cast<U>()` makes it one for lanes of `U`. Masks support `&`, `|`, `^`, and `~` lane by lane.
 - [5.9.5] **Literals.** A struct literal of `N` elements, `.{ 1.0, 2.0, 3.0, 4.0 }`, builds a vector when a vector type is expected; it must have exactly `N` elements. `splat(x)` gives every lane the value `x` (7.7.36). A scalar is never converted to a vector implicitly: `v * 2.0` is an error, and `v * splat(2.0)` is written.
 - [5.9.6] **Arithmetic** applies the scalar operator to each pair of lanes, with the scalar’s rules. Integer `+`, `-`, `*`, `/`, `%`, and shifts are checked, trapping when any lane would (section 13.2); the wrapping and saturating forms `+% -% *%` and `+| -| *| <<|` exist as for scalars; bitwise operators and unary `-` apply per lane. Float lanes follow IEEE 754, and no operation is fused unless `mul_add` is called. Both operands have the same type, except that a shift amount may be a vector of an unsigned type with the same `N`. These operators are implemented in `core` through the traits of section 6.4.
-- [5.9.7] **Comparisons.** `==`, `!=`, `<`, `<=`, `>`, and `>=` on two vectors of one type give the mask of the lanes where the comparison holds. They are compiler operations, not calls of `Eq` or `Ord`, and vectors implement neither trait. Whole vectors are compared with `reduce(.all, (a == b))`.
-- [5.9.8] **Lanes.** `v[i]` reads lane `i`, and `v[i] = x` on a `mut` place writes it. A lane is not a place of its own: `&v[i]`, `&mut v[i]`, and `@raw(v[i])` are errors. A constant index is checked at compile time; an index computed at run time traps when it is not below `N`.
-- [5.9.9] **Conversions.** `as` converts between vectors with the same `N`, converting each lane as 9.5 says for scalars. A vector and `[T; N]` convert with `from_array` and `to_array`, which cost nothing.
-- [5.9.10] **FFI.** A vector or mask passed by value in a foreign signature is an error, because C ABIs pass vectors differently; a vector may cross behind a pointer, where its layout is 5.9.2’s.
-- [5.9.11] **Reflection.** `@typeinfo` describes a vector or mask as a `simd_type` that records the lane type and `N`.
+- [5.9.7] **Comparisons.** `==`, `!=`, `<`, `<=`, `>`, and `>=` on two vectors of one type give the `Mask` of the lanes where the comparison holds. They are compiler operations, not calls of `Eq` or `Ord`, and vectors implement neither trait. Whole vectors are compared with `(a == b).all()`.
+- [5.9.8] **Lanes.** `v[i]` reads lane `i`, and `v[i] = x` on a `mut` place writes it. A lane is not a place of its own: `&v[i]`, `&mut v[i]`, and `@raw(v[i])` are errors. A format string borrows what it shows, so a lane is read first, as in `x := v[i];`. A constant index is checked at compile time; an index computed at run time traps when it is not below `N`.
+- [5.9.9] **Conversions.** `as` converts between vectors with the same `N`, converting each lane as 9.5 says for scalars. A vector and `[T; N]` convert with `from_array` and `to_array` (11.9.12).
+- [5.9.10] **FFI.** A vector passed by value in a foreign signature is an error, because C ABIs pass vectors differently; a vector may cross behind a pointer, where its layout is 5.9.2’s.
+- [5.9.11] **Reflection.** `@typeinfo` describes a vector as a `simd_type` that records the lane type and `N`.
 
 ## 6. Traits and implementations
 
@@ -865,10 +863,7 @@ fn Columns(T: type(Reflect)): type {
 | [7.7.33] `@embed(path)` | The bytes of the file at the compile-time path, relative to the file that holds the call, as a `&'static [u8]` in static data. The file becomes an input of the package’s build. |
 | [7.7.34] `expect(cond, value)` | cond, with the hint that it is usually the compile-time bool value; the code generator lays out branches for it. It changes no result. |
 | [7.7.35] `prefetch(p)` | Asks the processor to bring the memory at the raw pointer p into cache. It never reads through p, so any address is allowed, and it does nothing on targets without a prefetch instruction. |
-| [7.7.36] `splat(x)` | A vector whose every lane is x. Its type comes from the expected type, which must be a simd(T, N) or mask with x a T or bool. |
-| [7.7.37] `select(m, a, b)` | For each lane, a’s lane where the mask m is true and b’s where it is false. a and b have one vector type, and m has its N. |
-| [7.7.38] `shuffle(a, idx)`, `shuffle(a, b, idx)` | A vector of M lanes, where idx is a compile-time [usize; M] and M is a power of two from 1 to 64. Lane i is lane idx[i] of a, or with two operands of the lanes of a followed by those of b. An index out of range is a compile error. Run-time indexes use lookup (11.9.4). |
-| [7.7.39] `reduce(op, v)` | The lanes of v combined into one value. op is a ReduceOp: .add, .mul, .wrapping_add, .wrapping_mul, .min, .max, and, for integer vectors, .bit_and, .bit_or, .bit_xor; for masks, .any and .all. Lanes are combined in a fixed pairwise tree (lanes 0 and 1, 2 and 3, and so on, then the results in the same way), so float results are the same on every target. .add and .mul are checked like + and *. |
+| [7.7.36] `splat(x)` | A vector whose every lane is x. Its type comes from the expected type, which must be a simd(T, N) with x a T. |
 | [7.7.40] `@panic("…")` | A macro of `core` (section 7.10). It traps with code 6, and has as the message the text of the format string (11.3.1), as in `@panic("no player {id}")`. Of a text with a piece in it, the first 512 bytes are shown. Its type is `never`. It is how a program or a library traps on purpose; every other code belongs to a check of the language, or to a library that finds the same thing wrong (12.1.1). In code run at compile time, it is a compile error with the message. `core::trap::panic_with(message)` does the same with a `&str`. |
 | [7.7.44] `@assert(cond)`, `@assert(cond, "…")` | A macro of `core`. It panics when `cond`, a `bool`, is false: with the text of the format string, as `@panic` does, or without one with `assertion failed: ` and the condition as it is written. It is checked in every build, as every other check of the language is. In code run at compile time, a failure is a compile error, so `comptime { @assert(sizeof(Header) == 16); }` checks it when the program is compiled. |
 | [7.7.45] `@assert_eq(a, b)` | A macro of `core`. It panics when `a == b` is false, and shows both as they are written and what their values are. Each is computed once. Both are of one type, which implements `Eq` and `Debug`. |
@@ -2704,7 +2699,7 @@ Only the checked form can trap.
 - [14.1.5] **At compile time,** `core::target::has(f)` tells whether every processor has `f` that the program is built for, so `comptime if` chooses code for it. `hexc build --cpu x86-64-v3` builds for any with at least what that name stands for, and `--cpu native` for the machine that builds it. Without `--cpu` a program is for every processor with the instruction set. On a processor with less than it is built for, a program has undefined behaviour.
 - [14.1.6] **At run time,** `std::cpu::has(f)` tells whether the processor has `f` that the program runs on. It is asked once.
 
-[14.1.7] **Functions for some processors.** A function marked `#[target_feature(f, …)]` (4.6.22), and each closure in it, is compiled for processors that have these features too. To run it on another is undefined behaviour (10.21.15), so a call of it needs an `unsafe` block, except in a function marked with features that include or bring all of them. What the program is built for does not change that, so the same code is right with and without `--cpu`. The usual pattern asks first:
+[14.1.7] **Functions for some processors.** A function marked `#[target_feature(f, …)]` (4.6.22), and each closure in it, is compiled for processors that have these features too. To run it on another is undefined behaviour (10.21.15), so a call of it needs an `unsafe` block, except in a function marked with features that include or bring all of them. What the program is built for does not change that, so the same code is right with and without `--cpu`. A function marked `#[inline(always)]` is a part of its caller, so when it is called from there it is compiled for those processors too, as what `core` has for vectors is. The usual pattern asks first:
 
 ```
 fn add_scaled(to: &mut [f32], from: &[f32], by: f32) {
@@ -2761,7 +2756,7 @@ What `--set` gives comes before that. What the manifest of a dependency sets is 
 
 [14.3.1] **The rule.** None of `core`, `base`, and `std` uses a C library on any target. A program may still link one through its own `extern "C"` declarations (section 10.22); nothing in Hexlang requires it. It names the library that has a function of C, as with `#[link("c")]` (10.22.13), since no program is linked with one by itself. The end of the process runs nothing of that library, so what C keeps to write later is lost, unless the program calls `fflush` before.
 
-[14.3.2] **Code-generator helpers.** The routines a code generator calls on its own are defined in `core`, in Hexlang, under the names the code generator expects. They are `memcpy`, `memmove`, `memset`, and `memcmp`; and `floor`, `ceil`, `trunc`, `round`, `fmod` for `%`, and `fma` for `mul_add`, each also with an `f` at its end for `f32`, for processors without an instruction that does the same. `__popcountdi2`, `__clzdi2`, `__ctzdi2`, and `__bswapdi2` do the same for the bits of an integer. A 32-bit processor gets those for 64-bit integers too: shifts, division, and what turns one into a float or a float into one. On `x86_64` they ask the processor once what it has, unless the program is built for that (14.1.5), and use AVX2 and FMA where it has them. They are always optimized, never trap, and are seen by no library that the program is linked with. A program that gives a function of its own one of these names (4.6.21) has that one instead.
+[14.3.2] **Code-generator helpers.** The routines a code generator calls on its own are defined in `core`, in Hexlang, under the names the code generator expects. They are `memcpy`, `memmove`, `memset`, and `memcmp`; and `floor`, `ceil`, `trunc`, `round`, `fmod` for `%`, and `fma` for `mul_add`, each also with an `f` at its end for `f32`, for processors without an instruction that does the same. `__popcountdi2`, `__clzdi2`, `__ctzdi2`, and `__bswapdi2` do the same for the bits of an integer. A 32-bit processor gets those for 64-bit integers too: shifts, division, comparisons, and what turns one into a float or a float into one. On `x86_64` they ask the processor once what it has, unless the program is built for that (14.1.5), and use AVX2 and FMA where it has them. They are always optimized, never trap, and are seen by no library that the program is linked with. A program that gives a function of its own one of these names (4.6.21) has that one instead.
 
 [14.3.3] **The C back end** includes no header, and links what it makes with `-nostdlib` or the equivalent.
 
@@ -2902,7 +2897,7 @@ Everything here is either deferred with its direction recorded or deliberately e
 | Feature | Status |
 | --- | --- |
 | Coroutines and evented I/O | Deferred until something needs them. A function that may wait would be compiled to a stackless frame, an immovable object behind a handle, and code that waits would take an `Io` value from its caller, as code that allocates takes an allocator. Nothing else in the language depends on it. Until then, `std` has threads and blocking I/O. |
-| Vectors | Specified in section 5.9 and checked, but not compiled yet. Until then, back ends vectorize scalar loops where they can. |
+| Vectors | Specified in section 5.9 and compiled. Shuffles, gather and scatter, and most methods of numbers for each lane are still to come (11.9.13). |
 | Detecting aliasing violations at compile time | Deferred (10.25.4). The rules of 10.21.13 hold without it. It makes the interpreter track a tag for every pointer, whose cost is not measured. |
 | A whole-program trap report | A tool could name every trap that a function can reach, for interrupt handlers and control loops. It needs nothing from the language. |
 | Checked assembly | Tables of what each instruction reads and writes would let blocks that only compute be safe, one instruction set at a time. |

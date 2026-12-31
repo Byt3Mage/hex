@@ -1,0 +1,290 @@
+// Vectors, `simd(T, N)`, which do one thing to all of their lanes at once, and the masks that
+// comparing them gives (spec 5.9, 11.9).
+
+use package::{num, ptr, target::has, trap};
+
+/// A vector whose lanes all are `x`. What is expected says how many there are, as in
+/// `v * splat(2.0)`.
+#[intrinsic(lanes_splat)] pub fn splat<T: type(Lane), N: usize>(x: T): simd(T, N);
+
+/// How many lanes of `T` the widest registers hold that every processor has which the program is
+/// built for. Where these have no registers for vectors, it is what 16 bytes hold.
+pub fn lanes(comptime T: type(Lane)): usize { widest() / sizeof(T) }
+
+fn widest(): usize {
+    if has(.avx512f) and has(.avx512bw) and has(.avx512dq) and has(.avx512vl) { 64 } else if has(.avx2) { 32 } else { 16 }
+}
+
+/// What `reduce` does with two lanes
+pub union(u8) Reduce {
+    /// Traps when a sum is out of range, as `+` does.
+    add,
+    wrapping_add,
+    /// Traps when a product is out of range, as `*` does.
+    mul,
+    wrapping_mul,
+    /// As the methods of numbers with these names
+    min,
+    max,
+    /// For integers
+    bit_and,
+    bit_or,
+    bit_xor,
+}
+
+impl<T: type(Lane), N: usize> simd(T, N) {
+    /// The first `N` elements of `s`, wherever that is in memory
+    ///
+    /// # Traps
+    ///
+    /// With code 3, when `s` has fewer.
+    #[at_caller]
+    #[inline(always)]
+    pub fn load(s: &[T]): Self {
+        if s.len() < N { trap::out_of_bounds(); }
+        // SAFETY: `s` has all the lanes, and they may be at any address.
+        unsafe { ptr::read_unaligned(s.as_ptr() as *Self) }
+    }
+
+    /// Writes the lanes to the first `N` elements of `to`.
+    ///
+    /// # Traps
+    ///
+    /// With code 3, when `to` has fewer.
+    #[at_caller]
+    #[inline(always)]
+    pub fn store(v: Self, to: &mut [T]) {
+        if to.len() < N { trap::out_of_bounds(); }
+        // SAFETY: `to` has room for all the lanes, and they may be at any address.
+        unsafe { ptr::write_unaligned(to.as_mut_ptr() as *mut Self, v); }
+    }
+
+    /// As `load`, where `s` may have fewer elements. The lanes that are left are 0.
+    #[inline(always)]
+    pub fn load_partial(s: &[T]): Self {
+        mut v: Self = splat(T::default());
+        // SAFETY: no more is copied than either has. A vector is laid out as an array of its
+        // lanes is.
+        unsafe { ptr::copy_nonoverlapping(s.as_ptr(), (&mut v as *mut Self) as *mut T, s.len().min(N)); }
+        v
+    }
+
+    /// As `store`, where `to` may have fewer elements. The lanes that are left are not written.
+    #[inline(always)]
+    pub fn store_partial(v: Self, to: &mut [T]) {
+        // SAFETY: as for `load_partial`
+        unsafe { ptr::copy_nonoverlapping(@raw(v) as *T, to.as_mut_ptr(), to.len().min(N)); }
+    }
+
+    #[inline(always)]
+    pub fn from_array(a: [T; N]): Self {
+        // SAFETY: a vector is laid out as an array of its lanes is, but for its alignment.
+        unsafe { ptr::read_unaligned(@raw(a) as *Self) }
+    }
+
+    #[inline(always)]
+    pub fn to_array(v: Self): [T; N] {
+        // SAFETY: as for `from_array`
+        unsafe { ptr::read(@raw(v) as *[T; N]) }
+    }
+
+    /// All lanes as one value. First each lane of the first half and its like in the second
+    /// become one, and so on until one is left, so floats give the same everywhere.
+    ///
+    /// # Traps
+    ///
+    /// With code 1, when an `add` or a `mul` of integers is out of range.
+    #[at_caller]
+    #[inline(always)]
+    pub fn reduce(v: Self, comptime how: Reduce): T {
+        comptime if (T == f32) or (T == f64) {
+            comptime match how {
+                .bit_and | .bit_or | .bit_xor => { @error("the bits of floats are not combined"); }
+                _ => {}
+            }
+        }
+        comptime match how {
+            .add => reduce_add(v),
+            .wrapping_add => reduce_wrapping_add(v),
+            .mul => reduce_mul(v),
+            .wrapping_mul => reduce_wrapping_mul(v),
+            .min => reduce_min(v),
+            .max => reduce_max(v),
+            .bit_and => reduce_and(v),
+            .bit_or => reduce_or(v),
+            .bit_xor => reduce_xor(v),
+        }
+    }
+}
+
+impl<T: type(Lane, Float), N: usize> simd(T, N) {
+    /// `(v * a) + b`, each lane rounded once. Where the processors have no instruction for it,
+    /// this takes many times as long as the two operators.
+    #[intrinsic(lanes_mul_add)] pub fn mul_add(v: Self, a: Self, b: Self): Self;
+}
+
+#[intrinsic(reduce_add)] fn reduce_add<T: type(Lane), N: usize>(v: simd(T, N)): T;
+#[intrinsic(reduce_wrapping_add)] fn reduce_wrapping_add<T: type(Lane), N: usize>(v: simd(T, N)): T;
+#[intrinsic(reduce_mul)] fn reduce_mul<T: type(Lane), N: usize>(v: simd(T, N)): T;
+#[intrinsic(reduce_wrapping_mul)] fn reduce_wrapping_mul<T: type(Lane), N: usize>(v: simd(T, N)): T;
+#[intrinsic(reduce_min)] fn reduce_min<T: type(Lane), N: usize>(v: simd(T, N)): T;
+#[intrinsic(reduce_max)] fn reduce_max<T: type(Lane), N: usize>(v: simd(T, N)): T;
+#[intrinsic(reduce_and)] fn reduce_and<T: type(Lane), N: usize>(v: simd(T, N)): T;
+#[intrinsic(reduce_or)] fn reduce_or<T: type(Lane), N: usize>(v: simd(T, N)): T;
+#[intrinsic(reduce_xor)] fn reduce_xor<T: type(Lane), N: usize>(v: simd(T, N)): T;
+
+// ---------------------------------------------------------------------------
+// Masks
+
+/// What comparing two `simd(T, N)` gives: whether it holds for each lane.
+pub struct Mask(T: type(Lane), N: usize) {
+    /// Of each lane, all bits are set, or none is. Only the operations below look at them, since
+    /// they may be no number.
+    lanes: simd(T, N),
+}
+
+/// An unsigned integer with a bit for each of `n` lanes, as a `u8` for 8
+pub fn Bitmask(n: usize): type(Int) { int_of(false, n as u32) }
+
+impl<T: type(Lane), N: usize> Mask(T, N) {
+    /// The mask whose lane `i` is bit `i` of `bits`
+    #[inline(always)]
+    pub fn from_bitmask(bits: Bitmask(N)): Self { Mask { lanes: from_bits(num::cast(bits)) } }
+
+    /// Lane `i` as bit `i`
+    #[inline(always)]
+    pub fn to_bitmask(m: Self): Bitmask(N) { num::cast(to_bits(m.lanes)) }
+
+    /// Each lane of `yes` where the mask is true, and of `no` where it is not
+    #[inline(always)]
+    pub fn select(m: Self, yes: simd(T, N), no: simd(T, N)): simd(T, N) { select(m.lanes, yes, no) }
+
+    /// The same mask for lanes of another type. It takes no instruction when that is as large.
+    #[inline(always)]
+    pub fn cast<To: type(Lane)>(m: Self): Mask(To, N) { Mask { lanes: cast_mask(m.lanes) } }
+
+    #[inline(always)]
+    pub fn any(m: Self): bool { any(m.lanes) }
+
+    #[inline(always)]
+    pub fn all(m: Self): bool { all(m.lanes) }
+}
+
+#[intrinsic(lanes_from_bits)] fn from_bits<T: type(Lane), N: usize>(bits: u64): simd(T, N);
+#[intrinsic(lanes_to_bits)] fn to_bits<T: type(Lane), N: usize>(m: simd(T, N)): u64;
+#[intrinsic(lanes_select)] fn select<T: type(Lane), N: usize>(m: simd(T, N), yes: simd(T, N), no: simd(T, N)): simd(T, N);
+#[intrinsic(lanes_cast_mask)] fn cast_mask<T: type(Lane), To: type(Lane), N: usize>(m: simd(T, N)): simd(To, N);
+#[intrinsic(lanes_any)] fn any<T: type(Lane), N: usize>(m: simd(T, N)): bool;
+#[intrinsic(lanes_all)] fn all<T: type(Lane), N: usize>(m: simd(T, N)): bool;
+#[intrinsic(lanes_and)] fn bit_and<T: type(Lane), N: usize>(a: simd(T, N), b: simd(T, N)): simd(T, N);
+#[intrinsic(lanes_or)] fn bit_or<T: type(Lane), N: usize>(a: simd(T, N), b: simd(T, N)): simd(T, N);
+#[intrinsic(lanes_xor)] fn bit_xor<T: type(Lane), N: usize>(a: simd(T, N), b: simd(T, N)): simd(T, N);
+#[intrinsic(lanes_not)] fn bit_not<T: type(Lane), N: usize>(a: simd(T, N)): simd(T, N);
+
+impl<T: type(Lane), N: usize> BitAnd(Mask(T, N)) for Mask(T, N) {
+    const Output: type = Self;
+    #[inline(always)]
+    fn bit_and(a: Self, b: Self): Self { Mask { lanes: bit_and(a.lanes, b.lanes) } }
+}
+
+impl<T: type(Lane), N: usize> BitOr(Mask(T, N)) for Mask(T, N) {
+    const Output: type = Self;
+    #[inline(always)]
+    fn bit_or(a: Self, b: Self): Self { Mask { lanes: bit_or(a.lanes, b.lanes) } }
+}
+
+impl<T: type(Lane), N: usize> BitXor(Mask(T, N)) for Mask(T, N) {
+    const Output: type = Self;
+    #[inline(always)]
+    fn bit_xor(a: Self, b: Self): Self { Mask { lanes: bit_xor(a.lanes, b.lanes) } }
+}
+
+impl<T: type(Lane), N: usize> BitNot for Mask(T, N) {
+    const Output: type = Self;
+    #[inline(always)]
+    fn bit_not(a: Self): Self { Mask { lanes: bit_not(a.lanes) } }
+}
+
+impl<T: type(Lane), N: usize> Copy for Mask(T, N) {}
+impl<T: type(Lane), N: usize> Clone for Mask(T, N) { fn clone(x: &Self): Self { *x } }
+
+impl<T: type(Lane), N: usize> Debug for Mask(T, N) {
+    fn debug(x: &Self, out: &mut Formatter): void!WriteError {
+        bits := to_bits(x.lanes);
+        for i in 0..N {
+            try out.write_str(if i == 0 { "[" } else { ", " });
+            try out.write_str(if ((bits >> i) & 1) != 0 { "true" } else { "false" });
+        }
+        out.write_str("]")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the operators of vectors run in generic code. Elsewhere they are operations of their own.
+
+impl<T: type(Lane, Add(T, Output = T)), N: usize> Add(simd(T, N)) for simd(T, N) {
+    const Output: type = Self;
+    #[intrinsic(lanes_add)] fn add(a: Self, b: Self): Self;
+}
+
+impl<T: type(Lane, Sub(T, Output = T)), N: usize> Sub(simd(T, N)) for simd(T, N) {
+    const Output: type = Self;
+    #[intrinsic(lanes_sub)] fn sub(a: Self, b: Self): Self;
+}
+
+impl<T: type(Lane, Mul(T, Output = T)), N: usize> Mul(simd(T, N)) for simd(T, N) {
+    const Output: type = Self;
+    #[intrinsic(lanes_mul)] fn mul(a: Self, b: Self): Self;
+}
+
+impl<T: type(Lane, Div(T, Output = T)), N: usize> Div(simd(T, N)) for simd(T, N) {
+    const Output: type = Self;
+    #[intrinsic(lanes_div)] fn div(a: Self, b: Self): Self;
+}
+
+impl<T: type(Lane, Rem(T, Output = T)), N: usize> Rem(simd(T, N)) for simd(T, N) {
+    const Output: type = Self;
+    #[intrinsic(lanes_rem)] fn rem(a: Self, b: Self): Self;
+}
+
+impl<T: type(Lane, BitAnd(T, Output = T)), N: usize> BitAnd(simd(T, N)) for simd(T, N) {
+    const Output: type = Self;
+    #[intrinsic(lanes_and)] fn bit_and(a: Self, b: Self): Self;
+}
+
+impl<T: type(Lane, BitOr(T, Output = T)), N: usize> BitOr(simd(T, N)) for simd(T, N) {
+    const Output: type = Self;
+    #[intrinsic(lanes_or)] fn bit_or(a: Self, b: Self): Self;
+}
+
+impl<T: type(Lane, BitXor(T, Output = T)), N: usize> BitXor(simd(T, N)) for simd(T, N) {
+    const Output: type = Self;
+    #[intrinsic(lanes_xor)] fn bit_xor(a: Self, b: Self): Self;
+}
+
+impl<T: type(Lane, Int), By: type(Lane, Int), N: usize> Shl(simd(By, N)) for simd(T, N) {
+    const Output: type = Self;
+    #[intrinsic(lanes_shl)] fn shl(a: Self, b: simd(By, N)): Self;
+}
+
+impl<T: type(Lane, Int), By: type(Lane, Int), N: usize> Shr(simd(By, N)) for simd(T, N) {
+    const Output: type = Self;
+    #[intrinsic(lanes_shr)] fn shr(a: Self, b: simd(By, N)): Self;
+}
+
+impl<T: type(Lane, Neg(Output = T)), N: usize> Neg for simd(T, N) {
+    const Output: type = Self;
+    #[intrinsic(lanes_neg)] fn neg(a: Self): Self;
+}
+
+impl<T: type(Lane, BitNot(Output = T)), N: usize> BitNot for simd(T, N) {
+    const Output: type = Self;
+    #[intrinsic(lanes_not)] fn bit_not(a: Self): Self;
+}
+
+impl<T: type(Lane), N: usize> Clone for simd(T, N) { fn clone(x: &Self): Self { *x } }
+impl<T: type(Lane), N: usize> Default for simd(T, N) { fn default(): Self { splat(T::default()) } }
+
+impl<T: type(Lane, Debug), N: usize> Debug for simd(T, N) {
+    fn debug(x: &Self, out: &mut Formatter): void!WriteError { ([T; N] as Debug)::debug(&x.to_array(), out) }
+}

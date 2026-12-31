@@ -279,19 +279,47 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 
 ### 11.9 Vector operations
 
-Vectors are postponed (section 5.9): these operations are checked, but no back end compiles them yet.
+[11.9.1] **Methods of numbers.** A `simd(T, N)` has methods of section 11.8 that are applied to each lane. So far this is `mul_add(a, b)` for floats. The others that take and give values of their own type come later (11.9.13): `min`, `max`, `abs`, `sqrt`, `floor`, `ceil`, `round`, `trunc`, `copysign`, `count_ones`, `leading_zeros`, `trailing_zeros`, `swap_bytes`, `reverse_bits`, `rotate_left`, and `rotate_right`. Where the processors that the program is built for have no instruction for `mul_add`, it takes many times as long as the two operators.
 
-[11.9.1] **Lane-wise methods.** Every method of section 11.8 that takes and gives values of its own type is also a method of `simd(T, N)` for the lane types it applies to, applied to each lane: `min`, `max`, `abs`, `sqrt`, `floor`, `ceil`, `round`, `trunc`, `copysign`, `mul_add`, `count_ones`, `leading_zeros`, `trailing_zeros`, `swap_bytes`, `reverse_bits`, `rotate_left`, and `rotate_right`. A rotate or count gives a vector of `u32` lanes with the same `N`.
+| Function | Meaning |
+| --- | --- |
+| [11.9.2] `V::load(s: &[T]): V`, `store(v: V, to: &mut [T])` | Read a vector from the first `N` elements of `s`, or write one to those of `to`, at any address. Either traps when there are fewer. |
+| [11.9.11] `V::load_partial(s: &[T]): V`, `store_partial(v: V, to: &mut [T])` | The same with fewer elements where there are no more. The lanes that are left are 0, or are not written. They are for the end of a loop, since they take several times as long. |
+| [11.9.12] `V::from_array(a: [T; N]): V`, `to_array(v: V): [T; N]` | A vector as an array, and back. |
+| [11.9.6] `reduce(v: V, comptime how: Reduce): T` | All lanes as one value. `how` is `.add`, `.mul`, `.wrapping_add`, `.wrapping_mul`, `.min`, `.max`, or, for integers, `.bit_and`, `.bit_or`, or `.bit_xor`. First each lane of the first half and its like in the second half become one, and so on until one is left, so floats give the same on every processor. `.add` and `.mul` are checked as `+` and `*` are. |
 
-[11.9.2] **Loads and stores.** `simd(T, N)::load(s: &[T])` reads the first `N` elements of `s` and traps when `s` has fewer; `v.store(s: &mut [T])` writes them likewise. Neither needs the slice to be aligned. `load_partial(s)` reads `min(len(s), N)` elements and fills the remaining lanes with zero, and `store_partial(s)` writes only that many, so loop tails need no scalar loop. Only the length checks of `load` and `store` can trap.
+[11.9.8] **Masks.** For a `Mask(T, N)`, `select(m, yes: simd(T, N), no: simd(T, N)): simd(T, N)` gives each lane of `yes` where the mask is true and of `no` where it is not. `any(m): bool` and `all(m): bool` tell whether some lane is true, or every one. `cast<U>(m): Mask(U, N)` gives the same mask for lanes of another type, and takes no instruction when that is as large. `to_bitmask(m): Bitmask(N)` gives an unsigned integer of `N` bits whose bit `i` is lane `i`, as a `u8` for 8 lanes, and `Mask(T, N)::from_bitmask(bits)` is its inverse.
 
-[11.9.3] **Gather and scatter.** `simd(T, N)::gather(base: &[T], idx: simd(usize, N))` reads `base[idx[i]]` into lane `i`; `v.scatter(base: &mut [T], idx: simd(usize, N), m: simd(bool, N))` writes lane `i` to `base[idx[i]]` where `m` is true, lanes in increasing order, so the highest lane wins when two indexes are equal. An index out of range traps.
+[11.9.9] **How many lanes.** `core::vector::lanes(T): usize` is how many lanes of `T` the widest registers hold that every processor has which the program is built for, so `simd(f32, lanes(f32))` fits them. Where these have no registers for vectors, it is what 16 bytes hold.
 
-[11.9.4] **Run-time shuffles.** `v.lookup(idx)`, with `idx` a vector of an unsigned integer type with the same `N`, gives lane `idx[i]` of `v` in lane `i`, and zero where `idx[i]` is not below `N`. It never traps, which matches the table-lookup instructions it compiles to.
+```
+use core::vector::lanes;
 
-[11.9.5] **Lowering.** Each vector type is held in the widest vector register the code’s enabled features provide (14.1.4). A wider vector is split across several registers, so `simd(f32, 16)` built for SSE is four operations; inside a `#[target_feature(avx2)]` function the same type uses AVX2. A mask uses the target’s mask registers where it has them. On a target with no vector unit, vector code compiles to scalar code.
+const Wide: type = simd(f32, lanes(f32));
+
+fn clear_negative(items: &mut [f32]) {
+    mut rest := items;
+    while rest.len() >= lanes(f32) {
+        v := Wide::load(rest);
+        (v < splat(0.0)).select(splat(0.0), v).store(rest);
+        rest = &mut rest[lanes(f32)..];
+    }
+    v := Wide::load_partial(rest);
+    (v < splat(0.0)).select(splat(0.0), v).store_partial(rest);
+}
+```
+
+[11.9.10] **Fast loops.** A loop that takes the slice apart, as the one above does, has one check for each vector. One that counts an index and loads from `&s[i..]` has two or three.
+
+[11.9.5] **Lowering.** Each vector is held in the widest registers that the features of the code provide (14.1.4). A larger one is split across several, so a `simd(f32, 16)` built for SSE is four registers; in a function marked `#[target_feature(avx2)]` the same type uses those of AVX2. On x86-64, registers of 64 bytes need `avx512f`, `avx512bw`, `avx512dq`, and `avx512vl`, and those of 32 need `avx2`. On `riscv64` and the 32-bit processors each lane is a number of its own. A vector that is larger than the registers of every processor which the program is built for is passed in memory to a function that is not inlined.
 
 [11.9.7] **Not provided.** Vectors whose length is chosen at run time, as on SVE and RVV, are not part of the language, and automatic vectorization of scalar loops is an optimization, never a guarantee.
+
+[11.9.13] **Still to come.** The compiler does not have these yet, nor the other methods of 11.9.1.
+
+- [11.9.3] **Gather and scatter.** `V::gather(base: &[T], idx: simd(usize, N)): V` reads `base[idx[i]]` into lane `i`; `v.scatter(base: &mut [T], idx: simd(usize, N), m: Mask(T, N))` writes lane `i` to `base[idx[i]]` where `m` is true, lanes in increasing order, so the highest lane wins when two indexes are equal. An index out of range traps.
+- [11.9.4] **Run-time shuffles.** `v.lookup(idx)`, with `idx` a vector of an unsigned integer type with the same `N`, gives lane `idx[i]` of `v` in lane `i`, and zero where `idx[i]` is not below `N`. It never traps, which matches the table-lookup instructions it compiles to.
+- [11.9.14] **Shuffles.** `v.shuffle(idx)`, where `idx` is a compile-time `[usize; M]` and `M` is a power of two from 1 to 64, gives a vector of `M` lanes, of which lane `i` is lane `idx[i]` of `v`. `v.shuffle_with(w, idx)` takes the lanes of `v` followed by those of `w`. An index out of range is a compile error.
 
 ### 11.11 Sorting and searching
 

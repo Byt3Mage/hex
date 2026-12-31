@@ -875,9 +875,30 @@ fn functions_for_some_processors() {
     }
     let text = written(source).expect("it can be written").text;
     let marked = "__attribute__((target(\"sse3,ssse3,sse4.1,sse4.2,avx,fma,avx2\"))) ";
-    let of_wide = text.lines().filter(|line| line.contains(marked)).count();
-    // The closure is for the same processors.
-    assert_eq!(of_wide, 2);
+    // The closure in `wide` is for the same processors.
+    let is_marked = |line: &&str| line.contains(marked) && line.contains("_wide(") && line.ends_with(';');
+    assert_eq!(text.lines().filter(is_marked).count(), 2);
+
+    // Vectors go between functions with registers of other sizes, alone and in what holds them.
+    is_right(
+        "use core::vector::Mask;
+        const Held: type = struct { u8, simd(f32, 16), ?simd(i64, 4) };
+        #[inline(never)] fn plain(a: Held, m: Mask(f32, 16)): Held { .{ a.0, m.select(a.1 + splat(1.0), a.1), a.2 } }
+        #[target_feature(avx2)] fn wide(a: Held): Held {
+            twice := |x: simd(f32, 16)| x + x;
+            b := plain(.{ a.0 + 1, twice(a.1), a.2 }, a.1 > splat(2.5));
+            f: fn(Held, Mask(f32, 16)): Held = plain;
+            f(b, b.1 == b.1)
+        }
+        pub fn main(): i32 {
+            if not std::cpu::has(.avx2) { return 0; }
+            mut x: simd(f32, 16) = splat(3.0);
+            x[9] = 2.0;
+            made := unsafe { wide(.{ 1, x, simd(i64, 4)::from_array([1, 2, 3, 4]) }) };
+            is_kept := if n! := made.2 { n.reduce(.add) == 10 } else { false };
+            if is_kept and (made.0 == 2) and (made.1[0] == 8.0) and (made.1[9] == 5.0) { 0 } else { 1 }
+        }",
+    );
 
     let faults = written("#[target_feature(crc)] fn f() {} pub fn main() { unsafe { f(); } }");
     assert_eq!(

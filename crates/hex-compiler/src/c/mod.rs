@@ -10,6 +10,7 @@
 //! - `data`: static data and vtables.
 //! - `body`: functions, statements, and places.
 //! - `ops`: arithmetic, conversions, and intrinsics.
+//! - `vectors`: the same of vectors.
 //! - `flags`: what the C compiler is told.
 //! - `routines`: which functions it calls on its own.
 //! - `hooks`: what the program begins with, its heap, and its trap handler.
@@ -37,6 +38,7 @@ mod routines;
 #[cfg(test)]
 pub(crate) mod tests;
 mod types;
+mod vectors;
 
 pub use flags::{ROUTINE_FLAGS, entry, flags, link_flags, triple};
 
@@ -57,6 +59,7 @@ use crate::{
     mir::instance::{Code, Instance},
     resolve::{DefId, DefKind, PackageId},
     source::FileId,
+    target::Features,
     types::ty::{TraitRefId, TyId},
 };
 
@@ -69,6 +72,8 @@ const ROUTINE_PRELUDE: &str = "\
 ";
 
 const PRELUDE: &str = include_str!("prelude.h");
+/// What comes after it in a program that has vectors
+const VECTORS: &str = include_str!("vectors/prelude.h");
 
 /// Why a program without errors cannot be written.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +102,8 @@ struct Failed;
 #[derive(Default)]
 struct Out {
     types: String,
+    /// The operations on vectors
+    vectors: String,
     /// What a function or static data may be used by before it is written.
     declared: String,
     data: String,
@@ -106,12 +113,25 @@ struct Out {
 struct Writer<'a> {
     db: &'a mut Db,
     out: Out,
-    tys: HashMap<TyId, Rc<str>>,
+    /// The type of C for each, by the size of the registers that vectors in it are split for
+    tys: HashMap<(TyId, u64), Rc<str>>,
+    /// Whether it holds a vector that is split
+    splits: HashMap<TyId, bool>,
+    /// The vector types of C that are declared
+    vectors: BTreeSet<String>,
+    /// The number of each function of `Out::vectors`, by its name and what `context` it is for
+    helpers: HashMap<(String, Features), usize>,
     /// The numbers of vtables in the types of pointers to an `any(...)`.
     objects: BTreeSet<u64>,
-    codes: HashMap<Code, Rc<str>>,
+    /// The function of C for each, and for which `context` it is
+    codes: HashMap<(Code, Features), Rc<str>>,
     /// The functions that are named and not written yet.
-    waiting: VecDeque<(Code, Rc<str>)>,
+    waiting: VecDeque<(Code, Features, Rc<str>)>,
+    /// What the function that is being written may use beside what every processor has
+    context: Features,
+    /// The size of the registers for vectors that it may use, and every function, in bytes
+    width: u64,
+    base_width: u64,
     data: HashMap<DataId, Rc<str>>,
     statics: HashMap<DefId, Rc<str>>,
     foreign: HashMap<DefId, Rc<str>>,
@@ -206,13 +226,20 @@ fn routines(db: &mut Db, others: &BTreeSet<String>) -> Result<String, Vec<Fault>
 
 impl<'a> Writer<'a> {
     fn new(db: &'a mut Db) -> Writer<'a> {
+        let width = vectors::register_width(db.target().arch, db.target().features);
         Writer {
             db,
             out: Out::default(),
             tys: HashMap::default(),
+            splits: HashMap::default(),
+            vectors: BTreeSet::new(),
+            helpers: HashMap::default(),
             objects: BTreeSet::new(),
             codes: HashMap::default(),
             waiting: VecDeque::new(),
+            context: Features::NONE,
+            width,
+            base_width: width,
             data: HashMap::default(),
             statics: HashMap::default(),
             foreign: HashMap::default(),
@@ -235,7 +262,8 @@ impl<'a> Writer<'a> {
     /// The whole file, with `start` at its end.
     fn whole(self, start: &str) -> String {
         let word = self.db.target().word_bytes();
-        let Out { types, declared, data, bodies } = self.out;
+        let Out { types, vectors, declared, data, bodies } = self.out;
+        let more = if self.vectors.is_empty() { "" } else { VECTORS };
         let kept: Vec<String> = self.kept.into_iter().collect();
         let kept = match kept.is_empty() {
             true => String::new(),
@@ -245,7 +273,7 @@ impl<'a> Writer<'a> {
             ),
         };
         format!(
-            "#define WORD_BYTES {word}\n{PRELUDE}\n// Types\n{types}\n// Declarations\n{declared}\n// Data\n{data}\n// Functions\n{bodies}\n{kept}{start}"
+            "#define WORD_BYTES {word}\n{PRELUDE}{more}\n// Types\n{types}\n{vectors}// Declarations\n{declared}\n// Data\n{data}\n// Functions\n{bodies}\n{kept}{start}"
         )
     }
 }
@@ -285,9 +313,10 @@ impl Writer<'_> {
     /// Writes every function that is named and not written yet, and those that
     /// they name.
     fn all_waiting(&mut self) {
-        while let Some((code, name)) = self.waiting.pop_front() {
+        while let Some((code, context, name)) = self.waiting.pop_front() {
             self.within = self.db.show_code(code);
-            let _ = self.function(code, &name);
+            let _ = self.function(code, context, &name);
+            self.enter(Features::NONE);
         }
     }
 
@@ -324,9 +353,21 @@ impl Writer<'_> {
         (is_foreign || is_c).then(|| self.db.name_of(def))
     }
 
+    /// What is written from here on is for processors with `context` too.
+    fn enter(&mut self, context: Features) {
+        let target = self.db.target();
+        self.context = context;
+        self.width = vectors::register_width(target.arch, target.features.and(context));
+    }
+
     /// The name of the function of C that is `code`, which is written later.
     fn code(&mut self, code: Code) -> Rc<str> {
-        if let Some(known) = self.codes.get(&code) {
+        self.code_for(code, Features::NONE)
+    }
+
+    /// The same of one that `context` is for, whatever its attributes say.
+    fn code_for(&mut self, code: Code, context: Features) -> Rc<str> {
+        if let Some(known) = self.codes.get(&(code, context)) {
             return known.clone();
         }
         let shown: String = self.db.show_code(code);
@@ -339,8 +380,8 @@ impl Writer<'_> {
             }
         }
         let name: Rc<str> = name.into();
-        self.codes.insert(code, name.clone());
-        self.waiting.push_back((code, name.clone()));
+        self.codes.insert((code, context), name.clone());
+        self.waiting.push_back((code, context, name.clone()));
         name
     }
 }

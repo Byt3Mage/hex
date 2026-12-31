@@ -23,7 +23,14 @@ const F32: &[&str] = &["floorf", "ceilf", "truncf", "roundf", "fmodf"];
 const ARM: &[&str] = &["__aeabi_uldivmod", "__aeabi_ldivmod"];
 const ARM_F64: &[&str] = &["__aeabi_ul2d", "__aeabi_l2d", "__aeabi_d2ulz", "__aeabi_d2lz"];
 const ARM_F32: &[&str] = &["__aeabi_ul2f", "__aeabi_l2f", "__aeabi_f2ulz", "__aeabi_f2lz"];
-const RISCV: &[&str] = &["__udivdi3", "__umoddi3", "__divdi3", "__moddi3"];
+const RISCV: &[&str] = &[
+    "__udivdi3",
+    "__umoddi3",
+    "__divdi3",
+    "__moddi3",
+    "__ucmpdi2",
+    "__cmpdi2",
+];
 const RISCV_F64: &[&str] = &["__floatundidf", "__floatdidf", "__fixunsdfdi", "__fixdfdi"];
 const RISCV_F32: &[&str] = &["__floatundisf", "__floatdisf", "__fixunssfdi", "__fixsfdi"];
 

@@ -182,7 +182,7 @@ const PROCESSORS: &[(&str, Arch, &[&str])] = &[
 ];
 
 /// Features of a processor, each with all that it implies
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Features(u64);
 
 impl Features {

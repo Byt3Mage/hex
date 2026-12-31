@@ -18,11 +18,13 @@ use crate::{
     bodies::tree::FnRef,
     eval::info::{Bits, Form, Info},
     mir::{
-        BlockId, Const, ConstKind, Exit, Operand, Part, PlaceId, Step, Stmt, Trap, Value,
+        BlockId, Const, ConstKind, Convert, Exit, Operand, Part, PlaceId, Step, Stmt, Trap, Value,
         instance::{self, Code, Glue, Instance, Target},
+        lanes::Lanes,
     },
     resolve::DefId,
     source::FileId,
+    target::Features,
     types::ty::{Arg, TyId, TyKind},
 };
 
@@ -56,6 +58,8 @@ pub struct Here {
     pub file: Option<FileId>,
     /// Whether it is given the place of its call (`Writer::takes_place`).
     takes_place: bool,
+    /// Whether functions for other processors call it (`Writer::passed_ty`)
+    is_shared: bool,
 }
 
 impl Here {
@@ -72,8 +76,9 @@ impl Writer<'_> {
     // ---------------------------------------------------------------------
     // Functions
 
-    /// Writes the function of C for `code`.
-    pub fn function(&mut self, code: Code, name: &str) -> Result<(), Failed> {
+    /// Writes the function of C for `code`. One for a `context` is only called from functions
+    /// that are for it too.
+    pub fn function(&mut self, code: Code, context: Features, name: &str) -> Result<(), Failed> {
         let Some(instance) = self.db.instance(code) else {
             return Err(self.failed("a function with an error".to_string()));
         };
@@ -88,17 +93,32 @@ impl Writer<'_> {
         for &ty in &instance.tables.tys {
             infos.push(self.info(ty)?);
         }
+        let is_shared = context.is_empty();
+        let context = match of {
+            Some(def) if is_shared => self.features(def)?,
+            _ => context,
+        };
+        self.enter(context);
         let takes_place = self.takes_place(code);
-        let here = Here { instance, infos, file, takes_place };
+        let here = Here { instance, infos, file, takes_place, is_shared };
         let body = here.instance.body();
         let mut head = match here.local(0).size {
             0 => "void".to_string(),
-            _ => self.ty(here.local(0).ty)?.to_string(),
+            _ => self.passed_ty(here.local(0).ty, is_shared)?.to_string(),
         };
         let mut params = Vec::with_capacity(body.params + 1);
+        // Those that come in as another type of C than they have here
+        let mut converted = String::new();
         for param in 1..=body.params {
             if here.local(param).size > 0 {
-                params.push(format!("{} l{param}", self.ty(here.local(param).ty)?));
+                let given = self.passed_ty(here.local(param).ty, is_shared)?;
+                let own = self.ty(here.local(param).ty)?;
+                if own == given {
+                    params.push(format!("{given} l{param}"));
+                } else {
+                    params.push(format!("{given} given{param}"));
+                    let _ = writeln!(converted, "    {own} l{param} = BITS({own}, given{param});");
+                }
             }
         }
         if takes_place {
@@ -112,9 +132,9 @@ impl Writer<'_> {
             Code::Glue(Glue::Method(of)) if self.is_of_number(of) => (format!("static {ALWAYS}"), String::new()),
             _ => ("static ".to_string(), String::new()),
         };
-        let place = match of {
-            Some(def) => place + &self.features(def)?,
-            None => place,
+        let place = match context.is_empty() {
+            true => place,
+            false => place + &for_features(self.db.target().arch, context),
         };
         let _ = writeln!(self.out.declared, "{place}{head}{symbol};");
 
@@ -131,6 +151,7 @@ impl Writer<'_> {
             self.out.bodies.push_str(&out);
             return Ok(());
         }
+        out.push_str(&converted);
         for local in (0..body.locals.len()).filter(|&local| (local == 0) || (local > body.params)) {
             if here.local(local).size > 0 {
                 let ty = self.ty(here.local(local).ty)?;
@@ -178,7 +199,7 @@ impl Writer<'_> {
         let ret = self.result(tys[0].ty)?;
         let (mut params, mut given) = (Vec::new(), Vec::new());
         for (index, info) in tys.iter().enumerate().skip(1).filter(|(_, info)| info.size > 0) {
-            params.push(format!("{} l{index}", self.ty(info.ty)?));
+            params.push(format!("{} l{index}", self.shared_ty(info.ty)?));
             given.push(format!("l{index}"));
         }
         given.push("0".to_string());
@@ -228,9 +249,9 @@ impl Writer<'_> {
         Ok((place, symbol))
     }
 
-    /// What says that code in the function `def`, that of its closures included, is for
-    /// processors with more than all that the program is for.
-    fn features(&mut self, def: DefId) -> Result<String, Failed> {
+    /// What code in the function `def`, that of its closures included, may use beside what every
+    /// processor has that the program is for.
+    fn features(&mut self, def: DefId) -> Result<Features, Failed> {
         let features = self.db.target_features(def);
         let arch = self.db.target().arch;
         let foreign = features.not_of(arch);
@@ -245,8 +266,35 @@ impl Writer<'_> {
             let within = self.within.clone();
             return Err(self.fault(FaultKind::Wrong, what, within));
         }
-        let more = features.without(self.db.target().features);
-        Ok(if more.is_empty() { String::new() } else { for_features(arch, more) })
+        Ok(features.without(self.db.target().features))
+    }
+
+    /// What the function for `code` is for when it is called from here: what this one is, when it
+    /// is always a part of its caller, as those of `core` for vectors are, and does not say
+    /// itself.
+    fn context_of(&mut self, code: Code) -> Result<Features, Failed> {
+        let Code::Fn(FnRef { def, .. }) = code else { return Ok(Features::NONE) };
+        let is_part = self
+            .db
+            .attr_name(def, "inline")
+            .is_some_and(|name| self.db.text(name) == "always");
+        let is_ours = !self.context.is_empty() && is_part && self.symbol(def).is_none();
+        Ok(match is_ours && self.features(def)?.without(self.context).is_empty() {
+            true => self.context,
+            false => Features::NONE,
+        })
+    }
+
+    /// The type of C in which a value goes into a function and out of it. One that any other may
+    /// call takes what all have.
+    fn passed_ty(&mut self, ty: TyId, is_shared: bool) -> Result<Rc<str>, Failed> {
+        if is_shared { self.shared_ty(ty) } else { self.ty(ty) }
+    }
+
+    /// `value`, of the type `ty`, as a function takes it or gives it.
+    fn passed(&mut self, value: String, ty: TyId, is_shared: bool) -> Result<String, Failed> {
+        let (own, to) = (self.ty(ty)?, self.passed_ty(ty, is_shared)?);
+        Ok(if own == to { value } else { format!("BITS({to}, {value})") })
     }
 
     /// What puts the function or static `def` in the section that its attribute names.
@@ -276,7 +324,7 @@ impl Writer<'_> {
         let mut params = Vec::new();
         for &param in &signature.params {
             let param = instance::known(self.db, param);
-            params.push(self.ty(param)?.to_string());
+            params.push(self.shared_ty(param)?.to_string());
         }
         if signature.variadic {
             params.push("...".to_string());
@@ -299,7 +347,7 @@ impl Writer<'_> {
     fn result(&mut self, ty: TyId) -> Result<String, Failed> {
         match self.info(ty)?.size {
             0 => Ok("void".to_string()),
-            _ => Ok(self.ty(ty)?.to_string()),
+            _ => Ok(self.shared_ty(ty)?.to_string()),
         }
     }
 
@@ -400,7 +448,10 @@ impl Writer<'_> {
                 let _ = writeln!(out, "        default: goto b{};\n    }}", otherwise.index());
             }
             Exit::Return => {
-                let result = if here.local(0).size > 0 { " l0" } else { "" };
+                let result = match here.local(0).size {
+                    0 => String::new(),
+                    _ => format!(" {}", self.passed("l0".to_string(), here.local(0).ty, here.is_shared)?),
+                };
                 let _ = writeln!(out, "    return{result};");
             }
             Exit::Unreachable => out.push_str("    __builtin_unreachable();\n"),
@@ -616,6 +667,7 @@ impl Writer<'_> {
             (At::Value(value), 0) => format!("AT(Z, &{value}, 0)"),
             (At::Value(value), _) => match above.form {
                 Form::Array { .. } => format!("{value}.e[{index}]"),
+                Form::Vector { .. } => self.lane(above, &value, index)?,
                 _ => return Err(self.failed("an element of what has none".to_string())),
             },
             (At::Unsized { start, .. }, 0) => format!("(*(Z *){start})"),
@@ -645,7 +697,7 @@ impl Writer<'_> {
 
     /// How many elements the array, the slice, or the `str` in `place` has.
     pub fn len(&mut self, here: &Here, place: PlaceId) -> Result<String, Failed> {
-        if let Form::Array { len, .. } = here.info(place).form {
+        if let Form::Array { len, .. } | Form::Vector { len, .. } = here.info(place).form {
             return Ok(format!("{len}ull"));
         }
         match self.at(here, place)? {
@@ -803,6 +855,21 @@ impl Writer<'_> {
         if info.size == 0 {
             return Ok(());
         }
+        let of_vectors = match value {
+            Value::Unary(op, a) => Some((Lanes::Unary(op), a, None)),
+            Value::Binary(op, a, b) => Some((Lanes::Binary(op), a, Some(b))),
+            Value::Convert(Convert::Number, a) => Some((Lanes::Convert, a, None)),
+            _ => None,
+        };
+        if let Some((what, a, b)) = of_vectors {
+            let mut given = vec![self.known(here, a)?];
+            if let Form::Vector { .. } = given[0].info.form {
+                if let Some(b) = b {
+                    given.push(self.known(here, b)?);
+                }
+                return self.lanes(here, out, what, &given, to, span);
+            }
+        }
         let body = here.instance.body();
         let made = match value {
             Value::Use(operand) => self.operand(here, operand)?.0,
@@ -887,6 +954,13 @@ impl Writer<'_> {
                 "({ty})({})",
                 if words.is_empty() { "0".to_string() } else { words.join(" | ") }
             ));
+        }
+        if let Form::Vector { .. } = info.form {
+            let mut lanes = Vec::with_capacity(parts.len());
+            for &part in parts {
+                lanes.push(self.operand(here, part)?.0);
+            }
+            return self.vector_of(info, &lanes);
         }
         let is_array = matches!(info.form, Form::Array { .. });
         let _ = write!(made, "({ty}){}", if is_array { "{{ " } else { "{ " });
@@ -1003,6 +1077,16 @@ impl Writer<'_> {
             let values: Vec<&str> = given.iter().map(|known| known.value.as_str()).collect();
             values.join(", ")
         };
+        // Whether the function takes and gives what every other one does, which an intrinsic does not.
+        let mut is_shared = true;
+        if let Target::Code(code) = target {
+            is_shared = self.context_of(code)?.is_empty();
+        }
+        if !matches!(target, Target::Intrinsic(..)) {
+            for known in &mut given {
+                known.value = self.passed(std::mem::take(&mut known.value), known.info.ty, is_shared)?;
+            }
+        }
         let made = match target {
             Target::Code(code) => {
                 let mut all = list(&given);
@@ -1014,7 +1098,8 @@ impl Writer<'_> {
                     };
                     all = if all.is_empty() { at } else { format!("{all}, {at}") };
                 }
-                format!("{}({all})", self.code(code))
+                let context = self.context_of(code)?;
+                format!("{}({all})", self.code_for(code, context))
             }
             Target::Foreign(def) => format!("{}({})", self.foreign(def)?, list(&given)),
             Target::Intrinsic(intrinsic, of) => {
@@ -1040,10 +1125,14 @@ impl Writer<'_> {
                 format!("(({ty}){own})({})", list(&given[1..]))
             }
         };
-        match here.info(to).size {
-            0 => _ = writeln!(out, "    {made};"),
-            _ => self.store(here, out, to, &made)?,
+        let info = here.info(to).clone();
+        if info.size == 0 {
+            let _ = writeln!(out, "    {made};");
+            return Ok(());
         }
+        let (own, given) = (self.ty(info.ty)?, self.passed_ty(info.ty, is_shared)?);
+        let made = if own == given { made } else { format!("BITS({own}, {made})") };
+        self.store(here, out, to, &made)?;
         Ok(())
     }
 
@@ -1056,7 +1145,7 @@ impl Writer<'_> {
             params.push("P".to_string());
         }
         for known in given {
-            params.push(self.ty(known.info.ty)?.to_string());
+            params.push(self.shared_ty(known.info.ty)?.to_string());
         }
         if params.is_empty() {
             params.push("void".to_string());

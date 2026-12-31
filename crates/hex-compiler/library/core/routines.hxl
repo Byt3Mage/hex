@@ -905,6 +905,27 @@ extern "C" fn shift_down_signed(x: i64, n: i32): i64 {
 }
 
 // ---------------------------------------------------------------------------
+// A comparison of 64 bits, which gcc calls for a `switch`: 0 for less, 1 for equal, and 2 for
+// more. Only halves are compared, so none of them becomes a call of itself.
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__ucmpdi2"))]
+extern "C" fn compare_unsigned(a: u64, b: u64): i32 {
+    mut x := high_half(a);
+    mut y := high_half(b);
+    if x == y { x = low_half(a); y = low_half(b); }
+    if x < y { 0 } else if x == y { 1 } else { 2 }
+}
+
+// SAFETY: this is what C has under the name.
+#[unsafe(export_name("__cmpdi2"))]
+extern "C" fn compare_signed(a: i64, b: i64): i32 {
+    // The least number becomes the least without a sign.
+    const SIGN: u64 = 1 << 63;
+    compare_unsigned((a as u64) ^ SIGN, (b as u64) ^ SIGN)
+}
+
+// ---------------------------------------------------------------------------
 // A division of 64 bits, for processors that divide only 32
 //
 // It must not become a call of itself, so it divides only numbers of 32 bits.

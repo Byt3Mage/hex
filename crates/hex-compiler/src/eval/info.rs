@@ -52,11 +52,16 @@ pub enum Form {
         elem: Rc<Info>,
         len: u64,
     },
+    /// The lanes are where the elements of an array would be.
+    Vector {
+        lane: Rc<Info>,
+        len: u64,
+    },
     // What is only behind a pointer.
     Slice(Rc<Info>),
     Str,
     Any,
-    /// Vectors, and what has no value at run time.
+    /// What has no value at run time
     Other,
 }
 
@@ -159,6 +164,10 @@ fn form(db: &mut Db, ty: TyId) -> Run<Form> {
         TyKind::Array(elem, len) => {
             let len = db.types.value(len).as_constant().unwrap_or(0);
             Form::Array { elem: info(db, elem)?, len: len as u64 }
+        }
+        TyKind::Simd(lane, len) => {
+            let len = db.types.value(len).as_constant().unwrap_or(0);
+            Form::Vector { lane: info(db, lane)?, len: len as u64 }
         }
         TyKind::Slice(elem) => Form::Slice(info(db, elem)?),
         TyKind::Str => Form::Str,

@@ -23,7 +23,10 @@ use std::rc::Rc;
 
 use hex_syntax::{fx::HashMap, index::Idx, list::List};
 
-use super::{Body, CallSlot, Callee, Compare, Const, ConstKind, Lowered, Operand, Owner, Stmt, Tables, glue, verify};
+use super::{
+    Body, CallSlot, Callee, Compare, Const, ConstKind, Lowered, Operand, Owner, Stmt, Tables, glue, lanes::Lanes,
+    verify,
+};
 use crate::{
     bodies::tree::{FnRef, Later},
     db::Db,
@@ -134,13 +137,15 @@ macro_rules! intrinsics {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Intrinsic {
             $($(#[$meta])* $name,)*
+            /// Of vectors, and masks
+            Lanes(Lanes),
         }
 
         impl Intrinsic {
             fn named(name: &str) -> Option<Intrinsic> {
                 Some(match name {
                     $($($text)|+ => Intrinsic::$name,)*
-                    _ => return None,
+                    _ => return Lanes::named(name).map(Intrinsic::Lanes),
                 })
             }
         }

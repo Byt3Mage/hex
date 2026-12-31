@@ -409,7 +409,7 @@ impl<'a> Lower<'a> {
         let above = self.place(parent)?;
         let form = &self.info(parent).form;
         let array = match form {
-            Form::Array { len, .. } => Some(*len),
+            Form::Array { len, .. } | Form::Vector { len, .. } => Some(*len),
             _ => None,
         };
         match own.step {

@@ -73,7 +73,9 @@ impl Machine<'_> {
                     }
                 }
             }
-            Form::Array { elem, len } => self.show_all(pointer, elem, *len, depth)?,
+            Form::Array { elem, len } | Form::Vector { lane: elem, len } => {
+                self.show_all(pointer, elem, *len, depth)?
+            }
             Form::Raw => "<raw>".to_string(),
             _ if info.size == 0 => "<nothing>".to_string(),
             _ => match self.load(pointer, info)? {

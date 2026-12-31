@@ -428,7 +428,11 @@ impl Verifier<'_> {
             }
             BinOp::Compare(_) => {
                 self.same(rhs, lhs, "the right operand");
-                self.need(self.kind(self.lane(to)) == TyKind::Bool, "a comparison gives a `bool`");
+                match (self.kind(lhs), self.kind(to)) {
+                    (TyKind::Simd(..), TyKind::Named { def, .. }) if self.db.core_name(def) == Some("Mask") => {}
+                    (TyKind::Simd(..), _) => self.say("a comparison of vectors gives a `Mask`".to_string()),
+                    (_, own) => self.need(own == TyKind::Bool, "a comparison gives a `bool`"),
+                }
                 let is_one = is_number
                     || matches!(
                         self.kind(lane),

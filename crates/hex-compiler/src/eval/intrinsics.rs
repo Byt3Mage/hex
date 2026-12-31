@@ -352,12 +352,9 @@ impl Machine<'_> {
             Intrinsic::MulAdd => {
                 let by = Float::of(self.as_number(b, own(1))?, own(1).size);
                 let more = Float::of(self.as_number(c, own(2))?, own(2).size);
-                self.float(a, own(0), |x| match (x, by, more) {
-                    (Float::F32(x), Float::F32(by), Float::F32(more)) => Float::F32(x.mul_add(by, more)),
-                    (Float::F64(x), Float::F64(by), Float::F64(more)) => Float::F64(x.mul_add(by, more)),
-                    (x, ..) => x,
-                })?
+                self.float(a, own(0), |x| x.mul_add(by, more))?
             }
+            Intrinsic::Lanes(_) => return Err(Stop::Failed),
         })
     }
 
