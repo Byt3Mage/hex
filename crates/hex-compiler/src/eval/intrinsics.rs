@@ -104,6 +104,11 @@ impl Machine<'_> {
             Intrinsic::TargetOs => word(self.db.target().os as u64),
             Intrinsic::TargetFeatures => word(self.db.target().features.bits()),
             Intrinsic::IsComptime => word(1),
+            Intrinsic::ShaderCode => match self.db.shader(of) {
+                Some((words, count)) => Given::Two(Pointer::to(To::Data(words)), Meta::Len(count)),
+                None => return Err(Stop::Failed),
+            },
+            Intrinsic::ShaderVariable | Intrinsic::ShaderAddress => return Err(Why::OnlyInShader.into()),
 
             Intrinsic::QuoteScope
             | Intrinsic::QuoteText

@@ -9,6 +9,7 @@ hexc run [path] [--release] [-- arguments]   builds a program and runs it
 hexc build [path] [--release]                builds a program
 hexc check [path]                            only shows the errors of one
 hexc expand [path] [--only name]             shows a package with its macros run
+hexc shaders [path]                          writes the shaders of one as SPIR-V
 hexc new <path>                              makes a new package
 hexc <file.hxl>                              `hexc run` on the file
 
@@ -36,6 +37,10 @@ that is marked `#[config]`, before what the manifest of the package gives it.
 `hexc expand` prints each file of the package that calls a macro, with what the calls gave
 in their place. With `--only game::Health` it is that declaration alone, with what was made
 for it. It is to be read: macros may use names that the package cannot.
+
+`hexc shaders` writes a file for each shader that a constant of the package has, as
+`.hex/shaders/game.BLUR.spv` for the constant `game::BLUR`, for the tools that Vulkan has. A
+program needs none of them: its shaders are in it.
 ";
 
 /// A package, and what it is for
@@ -62,6 +67,7 @@ pub enum Command {
         /// The one declaration to print
         only: Option<String>,
     },
+    Shaders(Package),
     Build {
         package: Package,
         release: bool,
@@ -100,19 +106,19 @@ const FLAGS: &[Flag] = &[
         name: "--target",
         repeats: false,
         value: Some("the name of a target, as `x86_64-linux`"),
-        commands: &["run", "build", "check", "expand"],
+        commands: &["run", "build", "check", "expand", "shaders"],
     },
     Flag {
         name: "--cpu",
         repeats: false,
         value: Some("the name of a processor, as `native`"),
-        commands: &["run", "build", "check", "expand"],
+        commands: &["run", "build", "check", "expand", "shaders"],
     },
     Flag {
         name: "--set",
         repeats: true,
         value: Some("a constant and its value, as `game::NUM_THREADS=8`"),
-        commands: &["run", "build", "check", "expand"],
+        commands: &["run", "build", "check", "expand", "shaders"],
     },
 ];
 
@@ -156,7 +162,7 @@ pub fn parse(given: &[String]) -> Result<Command, String> {
     if !args.is_empty() && (name != "run") {
         return Err("only `run` has arguments for the program".to_string());
     }
-    let is_known = matches!(name, "help" | "new" | "check" | "expand" | "build" | "run");
+    let is_known = matches!(name, "help" | "new" | "check" | "expand" | "shaders" | "build" | "run");
     if !is_known {
         return Err(format!("there is no command `{name}`"));
     }
@@ -188,6 +194,7 @@ pub fn parse(given: &[String]) -> Result<Command, String> {
     Ok(match name {
         "check" => Command::Check(package),
         "expand" => Command::Expand { package, only },
+        "shaders" => Command::Shaders(package),
         "build" => Command::Build { package, release },
         "run" => Command::Run { package, release, args },
         "new" => {

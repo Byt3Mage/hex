@@ -192,6 +192,14 @@ intrinsics! {
     /// Whether the code runs at compile time
     IsComptime = "is_comptime",
 
+    // Shaders (`spirv`).
+    /// The shader that the entry points make, which only code that runs at compile time makes
+    ShaderCode = "shader_code",
+    /// A pointer to a variable of a shader
+    ShaderVariable = "shader_variable",
+    /// A pointer to an address in memory of the GPU
+    ShaderAddress = "shader_address",
+
     // Traps, each with its code (spec 12.1).
     Panic = "panic",
     OutOfBounds = "out_of_bounds",

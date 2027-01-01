@@ -23,8 +23,8 @@ const NAME: usize = 8;
 /// Where in static data a value is. What has no bytes may be in none.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Spot {
-    data: Option<DataId>,
-    at: usize,
+    pub(super) data: Option<DataId>,
+    pub(super) at: usize,
 }
 
 impl From<DataId> for Spot {
@@ -37,10 +37,15 @@ impl Spot {
     pub fn plus(self, by: u64) -> Spot {
         Spot { at: self.at + (by as usize), ..self }
     }
+
+    /// The data that it is in, and how many bytes from the start
+    pub fn place(self) -> Option<(DataId, u64)> {
+        self.data.map(|data| (data, self.at as u64))
+    }
 }
 
 impl Db {
-    fn number_at(&self, spot: Spot, size: usize) -> u64 {
+    pub(crate) fn number_at(&self, spot: Spot, size: usize) -> u64 {
         let number = spot.data.and_then(|data| self.data(data).number(spot.at, size));
         number.unwrap_or(0)
     }

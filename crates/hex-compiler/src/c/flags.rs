@@ -47,7 +47,7 @@ pub fn flags(target: Target) -> Vec<String> {
         }
         Arch::Arm => flags.extend(arm(target).iter().map(|flag| flag.to_string())),
         Arch::Riscv32 => flags.extend(riscv32(target).iter().map(|flag| flag.to_string())),
-        Arch::Riscv64 => {}
+        Arch::Riscv64 | Arch::Spirv => {}
     }
     match (target.arch, target.os) {
         // An interrupt would write over what a function keeps below the stack pointer.

@@ -37,7 +37,7 @@ const RISCV_F32: &[&str] = &["__floatundisf", "__floatdisf", "__fixunssfdi", "__
 /// The names of those that may be called in a program for `target`
 pub fn called(target: Target) -> Vec<&'static str> {
     let own: [&[&str]; 3] = match target.arch {
-        Arch::X86_64 | Arch::Aarch64 | Arch::Riscv64 => [&[]; 3],
+        Arch::X86_64 | Arch::Aarch64 | Arch::Riscv64 | Arch::Spirv => [&[]; 3],
         Arch::Arm => [ARM, ARM_F32, ARM_F64],
         Arch::Riscv32 => [RISCV, RISCV_F32, RISCV_F64],
     };

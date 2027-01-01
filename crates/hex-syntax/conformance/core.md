@@ -1,6 +1,6 @@
-[11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.15, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
+[11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.16, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
 
-[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), what searches and splits text (section 11.14), and maps with their hashers (11.6) are in `base`, and so are the cells (section 11.12), `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8), and has files, input, and arguments (section 11.15).
+[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), what searches and splits text (section 11.14), and maps with their hashers (11.6) are in `base`, and so are the cells (section 11.12), `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8), and has files, input, and arguments (section 11.15). `gpu` has shaders (section 11.16).
 
 ### 11.1 List(T)
 
@@ -488,3 +488,27 @@ fn talk(): void!std::IoError {
 ```
 
 [11.15.15] A `Reader` is ahead of what it has given out. So a program makes one for its input and keeps it: a second one misses what the first has read.
+
+### 11.16 Shaders
+
+[11.16.1] The library `gpu` is for the shaders of section 14.9. It needs only `core`, and it has nothing of how a program runs a shader.
+
+| Item | Meaning |
+| --- | --- |
+| [11.16.2] `compute(comptime f: fn(Args, Id), comptime group: [u32; N]): Compute(Args)` | The shader that runs `f` once for each thread, in groups of this size. `Id` is a `ThreadId`, a `ThreadId2`, or a `ThreadId3`, and `N` is how many dimensions that has. |
+| [11.16.3] `unsafe compute_unchecked(comptime f: fn(Args, Id), comptime group: [u32; N]): Compute(Args)` | The same without checks in a release build, as 14.9.24 says. |
+| [11.16.4] `Compute(Args)` | A compute shader: its `code: &'static [u32]`, with the entry point `main`, and its `group: [u32; 3]`. `groups_for(c: &Self, threads: [u32; N]): [u32; N]` gives how many groups have at least so many threads in each dimension. |
+| [11.16.5] `ThreadId`, `ThreadId2`, `ThreadId3` | Which thread runs: its number among all, in `x`, `y`, and `z`, that of its group, in `group`, and its place in the group, in `local`. |
+| [11.16.6] `Ptr(T)` | The address of a `T` that any thread may read. `unsafe new(address: u64 is 1..): Self` makes one, `address(p: Self): u64` gives its number, and `unsafe offset(p: Self, n: i32): Self` is the one that is `n` values further. In a shader, it implements `Deref`. |
+| [11.16.7] `PtrMut(T)` | The address of a `T` that a shader may write, with the same three functions, `unsafe write(p: Self, x: T)`, and `unsafe as_mut(p: &mut Self): &mut T`. |
+| [11.16.8] `Slice(T)` | Values one after another that any thread may read. `unsafe new(data: Ptr(T), len: u32): Self` makes one, and `empty(): Self` one without values. In a shader, it is used as a `[T]`. |
+| [11.16.9] `SliceMut(T)` | Values one after another, of which each thread may use the one with its number, as in `output[id]`. `unsafe new(data: PtrMut(T), len: u32): Self` and `empty(): Self` make one. |
+
+[11.16.10] **`core::spirv`** has what such a library is made of (14.9.26). Stages, modes, storage classes, and decorations are numbers of the SPIR-V specification, in the structs `Stage`, `Mode`, `Storage`, and `Decoration`, and those that `gpu` uses have names, as `Stage::COMPUTE`.
+
+| Item | Meaning |
+| --- | --- |
+| [11.16.11] `Entry`, `unsafe compile(comptime entries: [Entry; N], comptime checks: bool): &'static [u32]` | An entry point, with its `name`, `stage`, `modes`, and the function `run: fn()`; the SPIR-V of a shader with these. |
+| [11.16.12] `variable(comptime name: &'static str, comptime storage: Storage, comptime decorations: &'static [Decoration]): *mut T` | The variable of that name, one for all calls with the same arguments. So far, it may be of the classes `INPUT`, `PRIVATE`, and `PUSH_CONSTANT`, and of 3, which is the output. |
+| [11.16.13] `Vector(T, N)` | `N` numbers in `lanes: [T; N]` that SPIR-V has as one vector, as most values of the GPU are. |
+| [11.16.14] `unsafe at(address: u64): *mut T` | A pointer to what is at this address in memory of the GPU. |

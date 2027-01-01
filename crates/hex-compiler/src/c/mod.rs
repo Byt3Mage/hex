@@ -153,6 +153,8 @@ struct Writer<'a> {
     has_thread_locals: bool,
     /// How many temporaries the checks have.
     temps: u32,
+    /// The function that is being written
+    now: Option<Code>,
     /// What `faults` is about.
     within: String,
     faults: Vec<Fault>,
@@ -254,6 +256,7 @@ impl<'a> Writer<'a> {
             uses_heap: false,
             has_thread_locals: false,
             temps: 0,
+            now: None,
             within: "the program".to_string(),
             faults: Vec::new(),
         }
@@ -291,6 +294,21 @@ impl Writer<'_> {
         Failed
     }
 
+    /// The program reaches what it cannot have at `span`, which is shown with the calls that lead
+    /// there.
+    fn wrong(&mut self, what: String, file: Option<FileId>, span: Option<Span>) -> Failed {
+        let mut within = self.within_at(file, span);
+        let uses = self.now.map_or(Vec::new(), |now| self.db.uses_on_way(now));
+        for ((file, span), around) in uses {
+            let Some(around) = around else { break };
+            let (file, span) = self.db.shown_at(file, span);
+            let source = self.db.sources.get(file);
+            let (path, line) = (source.path.display(), source.line(span.start));
+            let _ = write!(within, "\n  called at {path}:{line}, in {}", self.db.show_code(around));
+        }
+        self.fault(FaultKind::Wrong, what, within)
+    }
+
     /// Asks the last check about `instance`, whose spans are in `file`.
     fn last_check(&mut self, instance: &Instance, file: Option<FileId>) -> Result<(), Failed> {
         let mut result = Ok(());
@@ -315,6 +333,7 @@ impl Writer<'_> {
     fn all_waiting(&mut self) {
         while let Some((code, context, name)) = self.waiting.pop_front() {
             self.within = self.db.show_code(code);
+            self.now = Some(code);
             let _ = self.function(code, context, &name);
             self.enter(Features::NONE);
         }

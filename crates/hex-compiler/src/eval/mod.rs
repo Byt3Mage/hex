@@ -17,6 +17,7 @@
 //! - `intrinsics`: what `core` does through a builtin.
 //! - `macros`: what `core::macros` does.
 //! - `keep`: the checks of a finished value, which is then static data.
+//! - `put`: values that the compiler writes itself.
 //! - `read`: what the compiler reads of a finished value.
 //! - `errors`: the messages.
 //! - `show`: a value as text, for tests.
@@ -40,6 +41,7 @@ mod macros;
 mod memory;
 mod ops;
 mod pointer;
+mod put;
 mod read;
 mod run;
 mod same;
@@ -180,7 +182,7 @@ impl Db {
         *self.eval.vtables.get(id.0)
     }
 
-    fn pointer_to_code(&mut self, code: Code) -> Pointer {
+    pub(crate) fn pointer_to_code(&mut self, code: Code) -> Pointer {
         Pointer::to(To::Fn(CodeId(self.eval.codes.intern(code))))
     }
 

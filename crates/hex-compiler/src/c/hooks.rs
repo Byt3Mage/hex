@@ -54,6 +54,7 @@ __asm__(\".text\\n.globl _start\\n.type _start, @function\\n_start:\\n\"
         \"mv s0, zero\\nmv a0, sp\\nandi sp, sp, -16\\ncall hex_begin\\nunimp\\n\");
 "
         }
+        Arch::Spirv => unreachable!("no program is for it"),
     }
 }
 

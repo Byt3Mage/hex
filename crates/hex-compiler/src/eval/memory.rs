@@ -558,6 +558,18 @@ impl Memory {
         id
     }
 
+    /// Writes a number of `size` bytes to static data that nothing has read yet.
+    pub fn put_number(&mut self, data: DataId, at: usize, size: usize, number: u64) {
+        let start = self.data[data.0 as usize].start;
+        self.space_mut(Space::Data).set_number(start + at, size, number);
+    }
+
+    /// Writes a pointer to static data that nothing has read yet.
+    pub fn put_pointer(&mut self, data: DataId, at: usize, pointer: Pointer) {
+        let start = self.data[data.0 as usize].start;
+        self.space_mut(Space::Data).set_pointer(start + at, pointer);
+    }
+
     /// Makes static data of the block that `pointer` is to, and of each block of the
     /// heap that it leads to, all of which `make_static` was called for.
     pub fn keep(&mut self, pointer: Pointer, changes: bool) -> Run<DataId> {

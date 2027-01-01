@@ -8,7 +8,7 @@ use std::{fmt::Write, rc::Rc};
 use hex_syntax::{index::Idx, span::Span};
 
 use super::{
-    Failed, FaultKind, Writer,
+    Failed, Writer,
     flags::for_features,
     ops::Known,
     quoted,
@@ -263,8 +263,7 @@ impl Writer<'_> {
                 names.join("` and `"),
                 arch.name()
             );
-            let within = self.within.clone();
-            return Err(self.fault(FaultKind::Wrong, what, within));
+            return Err(self.wrong(what, None, None));
         }
         Ok(features.without(self.db.target().features))
     }

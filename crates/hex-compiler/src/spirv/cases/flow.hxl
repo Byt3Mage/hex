@@ -1,0 +1,48 @@
+// Loops, choices, and references in a shader (`spirv::tests`).
+
+pub const WORDS: usize = 24;
+
+struct Out { at: usize, words: [u32; WORDS] }
+impl Out { fn put(o: &mut Self, x: u32) { o.words[o.at] = x; o.at += 1; } }
+
+union Shape { circle: f32, rect: struct { f32, f32 }, nothing }
+
+fn area(s: &Shape): f32 {
+    match *s { .{ circle: r } => r * r * 3.0, .{ rect: .{ a, b } } => a * b, .nothing => -1.0 }
+}
+
+fn collatz(mut n: u32): u32 {
+    mut steps := 0u32;
+    while n != 1 { n = if (n % 2) == 0 { n / 2 } else { (3 * n) + 1 }; steps += 1; }
+    steps
+}
+
+fn work(i: u32, given: &[u32]): [u32; WORDS] {
+    mut o := Out { at: 0, words: [0 ** WORDS] };
+    o.put(collatz(i + 1));
+    mut sum := 0u32;
+    for x in given.iter() { sum += *x; }
+    o.put(sum);
+    o.put(given[(i as usize) % given.len()]);
+    shapes := [Shape { circle: i as f32 }, Shape { rect: .{ i as f32, 2.5 } }, Shape::nothing];
+    for s in shapes.iter() { o.put(core::bitcast(u32, area(s))); }
+    o.put(core::bitcast(u32, area(&shapes[(i % 3) as usize])));
+    s := (i as i32) - 7;
+    o.put((s / 3) as u32); o.put((s % 3) as u32); o.put((s >> 1) as u32);
+    o.put(((s as i64) * 0x1_0000_0001) as u32);
+    o.put((((s as i64) * 0x1_0000_0001) >> 32) as u32);
+    o.put((i as u8 *% 77) as u32);
+    o.put(((i as i16) *% 7777) as i32 as u32);
+    outer: for a in 0..10u32 {
+        for b in 0..10u32 {
+            if (a * b) == (i + 20) { o.put((a * 100) + b); break :outer; }
+            if b > (a + i) { continue :outer; }
+        }
+    }
+    p := &mut o.words[WORDS - 1];
+    *p = 5; *p += i;
+    m := (i as f32).max(3.0).min(9.0);
+    o.put(m as u32); o.put((-m) as u32); o.put((-m) as i32 as u32);
+    o
+    .words
+}

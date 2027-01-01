@@ -15,7 +15,7 @@
 
 use std::{fmt::Write, rc::Rc};
 
-use super::{Failed, FaultKind, Writer};
+use super::{Failed, Writer};
 use crate::{
     eval::info::{self, Form, Info, Tags},
     types::{layout::Tag, ty::TyId},
@@ -131,7 +131,7 @@ impl Writer<'_> {
                         "`{name}` is reached in a program for `{arch}` processors that may have no instructions \
                          for it; `--cpu` names one that has"
                     );
-                    return Err(self.fault(FaultKind::Wrong, what, self.within.clone()));
+                    return Err(self.wrong(what, None, None));
                 }
                 name.to_string()
             }

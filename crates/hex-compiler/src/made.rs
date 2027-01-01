@@ -315,12 +315,27 @@ impl Db {
         }
         let what = format!("this is for `{}`", self.show_member(of.def, of.args));
         match self.used(Code::Fn(of)) {
-            Some((file, span)) => self.note(file, span, format!("{what}, which is used here")),
+            Some((file, span)) => {
+                self.note(file, span, format!("{what}, which is used here"));
+                self.note_value(file);
+            }
             // The type behind the `some(...)` of its result is asked for before it is called.
             None => {
                 let span = self.def_span(of.def);
                 self.note(self.def(of.def).file, span, what);
             }
+        }
+    }
+
+    /// When all that was shown so far is in `file`, of another package than the value that is being
+    /// computed: says which one that is. It is the program's own part in the error of a library.
+    fn note_value(&mut self, file: FileId) {
+        let Some(def) = self.eval_root().and_then(|code| self.def_of(code)) else { return };
+        let def = self.written_as(def);
+        let own = *self.def(def);
+        if !self.package_items(own.package).files.contains(&file) {
+            let (span, name) = (self.def_span(def), self.canonical_path(def));
+            self.note(own.file, span, format!("this is for the value of `{name}`"));
         }
     }
 

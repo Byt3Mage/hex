@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, fmt::Write};
 
 use hex_syntax::span::Span;
 
-use super::{Failed, FaultKind, Writer, body::Here, quoted};
+use super::{Failed, Writer, body::Here, quoted};
 use crate::{
     asm::{
         Bank, Reg, moves_stack,
@@ -128,7 +128,7 @@ impl Writer<'_> {
                 (_, Arch::Aarch64) => "w",
                 (Reg { count: 1, .. }, Arch::Arm) => "t",
                 (_, Arch::Arm) => "w",
-                (_, Arch::Riscv32 | Arch::Riscv64) => "f",
+                (_, Arch::Riscv32 | Arch::Riscv64 | Arch::Spirv) => "f",
             };
             let comma = if index == 0 { "" } else { "," };
             let way = if own.reads { "+" } else { "=" };
@@ -188,8 +188,7 @@ impl Writer<'_> {
             asm.block.isa.name(),
             own.name()
         );
-        let within = self.within_at(here.file, Some(span));
-        Err(self.fault(FaultKind::Wrong, what, within))
+        Err(self.wrong(what, here.file, Some(span)))
     }
 
     // ---------------------------------------------------------------------
@@ -223,8 +222,7 @@ impl Writer<'_> {
             let mut free = all.map(|&first| Reg { bank, first, count, bytes: size as u8 });
             let Some(reg) = free.find(|reg| !taken.iter().any(|own| own.overlaps(*reg))) else {
                 let what = format!("this block needs more registers than `{}` has", block.isa.name());
-                let within = self.within.clone();
-                return Err(self.fault(FaultKind::Wrong, what, within));
+                return Err(self.wrong(what, None, None));
             };
             taken.push(reg);
             regs.push(reg);

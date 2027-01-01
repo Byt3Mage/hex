@@ -100,6 +100,31 @@ impl Db {
                 }
             }
         }
+        self.follow(reached, waiting);
+    }
+
+    /// Looks at everything that the functions `codes` lead to, each of which is used at `place`.
+    pub(crate) fn reach_from(&mut self, codes: &[Code], place: Place) {
+        let mut reached = std::mem::take(&mut self.reached);
+        let mut waiting = VecDeque::new();
+        for &code in codes {
+            self.use_at(code, place);
+            reached.add(self, code, None, Some(place), &mut waiting);
+        }
+        self.follow(reached, waiting);
+    }
+
+    /// Each use on the way to `code`: where it is, and the code that it is in, if that is any.
+    pub(crate) fn uses_on_way(&self, code: Code) -> Vec<(Place, Option<Code>)> {
+        let way = self.reached.way_to(code);
+        let around = way.iter().skip(1).map(|&code| Some(code)).chain([None]);
+        let uses = way.iter().zip(around);
+        uses.filter_map(|(&code, around)| Some((self.used(code)?, around)))
+            .collect()
+    }
+
+    /// Looks at the steps of `reached` that are `waiting`, and all that they lead to.
+    fn follow(&mut self, mut reached: Reached, mut waiting: VecDeque<usize>) {
         loop {
             let Some(index) = waiting.pop_front() else {
                 // No code tells where these are used.
@@ -358,6 +383,17 @@ impl Reached {
             return;
         }
         waiting.push_back(index);
+    }
+
+    /// The code that led to `code`, from what uses it to where the way began
+    fn way_to(&self, code: Code) -> Vec<Code> {
+        let mut way = Vec::new();
+        let mut step = self.steps.iter().find(|step| step.code == code);
+        while let Some(own) = step {
+            way.push(own.code);
+            step = own.from.map(|from| &self.steps[from]);
+        }
+        way
     }
 
     /// What code without parameters used at the start of the way to `index`.

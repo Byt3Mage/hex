@@ -148,6 +148,13 @@ fn done(command: Command) -> Result<ExitCode, Failure> {
             // Errors are shown after it, since they may be in what was made.
             eprint!("{}", report::checked(&mut loaded)?);
         }
+        Command::Shaders(package) => {
+            let (root, mut loaded) = load(&package)?;
+            eprint!("{}", report::checked(&mut loaded)?);
+            for path in build::shaders(&root, &loaded)? {
+                println!("wrote `{}`", path.display());
+            }
+        }
         Command::Build { package, release } => {
             let (root, loaded) = load(&package)?;
             println!("built `{}`", build::program(&root, loaded, release)?.display());

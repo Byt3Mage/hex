@@ -13,6 +13,7 @@
 //!   moves and borrows, the interpreter, and the back ends read.
 //! - `eval`: runs the MIR at compile time, for constants and `comptime` code.
 //! - `c`: the back end that writes C.
+//! - `spirv`: the shaders of a program, and the back end that writes them.
 //! - `macros`: runs the macros of a program, before the rest of it is checked.
 //! - `hooks`: what a program starts with and falls back on.
 //! - `library`: the files of `core`.
@@ -36,6 +37,7 @@ mod made;
 pub mod mir;
 pub mod resolve;
 pub mod source;
+pub mod spirv;
 pub mod target;
 pub mod types;
 

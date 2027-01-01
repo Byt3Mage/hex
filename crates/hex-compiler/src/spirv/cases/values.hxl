@@ -1,0 +1,113 @@
+// Text, vectors, closures, traits, drops, iterators, and constants that lead to others.
+
+pub const WORDS: usize = 40;
+struct Out { at: usize, words: [u32; WORDS] }
+impl Out { fn put(o: &mut Self, x: u32) { o.words[o.at] = x; o.at += 1; } }
+
+const NAMES: [&str; 4] = ["zero", "one", "two hundred", "drei"];
+const TABLE: [u32; 16] = {
+    mut t := [0u32 ** 16];
+    for i in 0..16u32 { t[i] = i * i * i; }
+    t
+};
+struct Entry { key: u8, name: &'static str, weights: [f32; 3] }
+const ENTRIES: [Entry; 3] = [
+    .{ key: 5, name: "abc", weights: [1.0, 2.0, 3.0] }, .{ key: 9, name: "de", weights: [0.5, 0.25, 0.125] }, .{ key: 1, name: "", weights: [9.0, 8.0, 7.0] },
+];
+
+trait Area { fn area(s: &Self): f32; }
+struct Square { side: f32 }
+struct Circle { radius: f32 }
+impl Area for Square { fn area(s: &Self): f32 { s.side * s.side } }
+impl Area for Circle { fn area(s: &Self): f32 { s.radius * s.radius * 3.0 } }
+fn twice<S: type(Area)>(s: &S): f32 { s.area() * 2.0 }
+
+fn apply<F: type(fn(u32): u32)>(f: F, x: u32): u32 { f(f(x)) }
+
+fn sort(xs: &mut [u32]) {
+    for i in 1..xs.len() {
+        mut k := i;
+        while (k > 0) and (xs[k - 1] > xs[k]) { x := xs[k]; xs[k] = xs[k - 1]; xs[k - 1] = x; k -= 1; }
+    }
+}
+
+fn ends(xs: &[u32]): u32 {
+    match *xs { [] => 0, [a] => a, [a, b] => a + (b * 10), [first, .., last] => (first * 1000) + last }
+}
+
+fn first_over(xs: &[u32], limit: u32): ?u32 {
+    for x in xs.iter() { if *x > limit { return *x; } }
+    .none
+}
+fn check(x: u32): u32!u8 { if x > 10 { return .{ err: x as u8 }; } x * 2 }
+fn chain(x: u32): u32!u8 { a := try check(x); b := try check(a); (a * 100) + b }
+
+struct Bomb { at: *mut u32, by: u32 }
+impl Drop for Bomb {
+    fn drop(b: &mut Self) {
+        // SAFETY: what it leads to outlives it in `drops`.
+        unsafe { *b.at = (*b.at * 10) + b.by; }
+    }
+}
+fn drops(i: u32): u32 {
+    mut log := 0u32;
+    {
+        _a := Bomb { at: @raw(log) as *mut u32, by: 1 };
+        if (i % 2) == 0 { _b := Bomb { at: @raw(log) as *mut u32, by: 2 }; }
+        defer { log += 5; }
+        _c := Bomb { at: @raw(log) as *mut u32, by: 3 };
+    }
+    log
+}
+
+fn vectors(i: u32, o: &mut Out) {
+    a := simd(i32, 8)::from_array([1, 2, 3, 4, 5, 6, 7, 8]);
+    b := core::vector::splat(i as i32);
+    c := (a * b) - a;
+    m := c > b;
+    d := m.select(c, b);
+    o.put(d.reduce(.add) as u32); o.put(m.any() as u32); o.put(m.all() as u32);
+    f := simd(f32, 4)::from_array([1.5, 2.5, -3.5, 4.0]) * core::vector::splat(i as f32);
+    o.put(f.reduce(.max) as u32); o.put(f[2] as i32 as u32);
+}
+
+fn work(i: u32, given: &[u32]): [u32; WORDS] {
+    mut o := Out { at: 0, words: [0 ** WORDS] };
+    name := NAMES[i % 4];
+    o.put(name.len() as u32); o.put((name == "two hundred") as u32); o.put((name < "p") as u32);
+    mut h := 0u32;
+    for b in name.as_bytes().iter() { h = (h *% 33) ^ (*b as u32); }
+    o.put(h);
+    for c in name.chars() { h = (h *% 7) +% (c as u32); }
+    o.put(h);
+    o.put(u32::parse(["17", "x", "4000000000", "-1", "00250"][i % 5]) catch 77);
+    o.put(TABLE[i % 16]);
+    e := &ENTRIES[i % 3];
+    o.put(((e.key as f32 * e.weights[(i / 3) % 3]) * 100.0) as u32); o.put(e.name.len() as u32); o.put((e.name == "abc") as u32);
+    o.put(twice(&Square { side: i as f32 }) as u32); o.put(twice(&Circle { radius: i as f32 }) as u32);
+    by := i + 3;
+    o.put(apply(|x: u32| (x * by) + 1, i));
+    mut xs := [i, 100 - i, (i * 7) % 50, 3, (i * 13) % 40, 8, 9];
+    sort(&mut xs);
+    for k in 0..7usize { h = (h *% 101) +% xs[k]; }
+    o.put(h); o.put(ends(&xs)); o.put(ends(&xs[..(i % 4)])); o.put(ends(&xs[2..4]));
+    o.put(first_over(&xs, i) catch 5555); o.put(first_over(given, 20) catch 5555);
+    o.put(chain(i) catch |e| (e as u32) + 7000);
+    o.put(drops(i));
+    vectors(i, &mut o);
+    o.put(xs.iter().map(|x| *x * 2).filter(|x| (*x % 3) == 0).fold(0u32, |a, x| a + x));
+    mut total := 0u32;
+    for .{ k, x } in xs.iter().enumerate() { total += (k as u32) * *x; }
+    for .{ a, b } in xs.iter().zip(given.iter()) { total += *a * *b; }
+    o.put(total);
+    mut it := 0..i;
+    mut last := 0u32;
+    while .{ some: x } := it.next() { if (x % 5) == 4 { last = x; continue; } last += 1; }
+    o.put(last);
+    .{ q, r } := .{ i / 3, i % 3 };
+    o.put((q << 8) | r);
+    t: struct { u32, [u8; 3] } = .{ i, [1, i as u8, 3] };
+    u := t;
+    o.put(u.0 + (u.1[1] as u32) + (u.1[i % 3] as u32));
+    o.words
+}

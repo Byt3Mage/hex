@@ -1,0 +1,95 @@
+// Values of every form, in memory and in variables.
+
+use core::atomic::{Atomic, fence};
+use core::mem::{replace, swap};
+use gpu::Ptr;
+
+pub const WORDS: usize = 32;
+
+struct Vec3 { x: f32, y: f32, z: f32 }
+impl Copy for Vec3 {}
+pub union Kind { sphere: f32, cube: Vec3, pair: struct { u16, u8 }, empty }
+pub union(u8) Color { red = 3, green = 7, blue = 200 }
+impl Copy for Color {}
+struct(u32) Packed { low: u5, flag: bool, mid: i10, high: u16 }
+impl Copy for Packed {}
+/// One of each form that values have in memory
+struct Weird {
+    kind: Kind, color: Color, packed: Packed, opt: ?u32, small: ?u8, near: ?(u32 is 1..), flag: ?bool, address: ?Ptr(u32),
+    half: u16, byte: i8, large: i64, double: f64, grid: [[u16; 3]; 4], many: [Vec3; 20], choice: [?Color; 5], tup: struct { u8, i16, bool },
+}
+pub struct Slot { weird: Weird, words: [u32; WORDS] }
+
+struct Out { at: usize, words: [u32; WORDS] }
+impl Out { fn put(o: &mut Self, x: u32) { o.words[o.at] = x; o.at += 1; } }
+
+fn kind(i: u32): Kind {
+    f := i as f32;
+    match i % 4 { 0 => .{ sphere: f }, 1 => .{ cube: .{ x: f, y: f + 1.0, z: f * 2.0 } }, 2 => .{ pair: .{ i as u16 *% 300, i as u8 } }, _ => .empty }
+}
+fn of_kind(k: &Kind): u32 {
+    match *k {
+        .{ sphere: r } => (r * 10.0) as u32, .{ cube: v } => ((v.x + v.y) * v.z) as u32,
+        .{ pair: .{ a, b } } => ((a as u32) << 8) | (b as u32), .empty => 12345,
+    }
+}
+fn color(i: u32): Color { match i % 3 { 0 => .red, 1 => .green, _ => .blue } }
+
+fn weird(i: u32): Weird {
+    // SAFETY: nothing reads there.
+    p := unsafe { Ptr(u32)::new(0x1000) };
+    mut w := Weird {
+        kind: kind(i), color: color(i), packed: .{ low: (i % 32) as u5, flag: (i % 2) == 1, mid: ((i as i32) - 20) as i10, high: (i *% 999) as u16 },
+        opt: if (i % 2) == 0 { i * 5 } else { .none }, small: if (i % 3) == 0 { i as u8 } else { .none },
+        near: if (i % 5) == 0 { .none } else { 77 }, flag: if (i % 4) == 0 { .none } else { (i % 4) == 1 }, address: if (i % 2) == 0 { p } else { .none },
+        half: i as u16 *% 5000, byte: (i as i8) - 60, large: (i as i64) *% -0x123456789a, double: (i as f64) * 0.125,
+        grid: [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]], many: [Vec3 { x: 0.0, y: 1.0, z: 2.0 } ** 20], choice: [.none ** 5],
+        tup: .{ i as u8, -(i as i16), (i % 2) == 0 },
+    };
+    for k in 0..20usize { w.many[k].x = (k as f32) + (i as f32); }
+    for k in 0..4usize { for l in 0..3usize { w.grid[k][l] *= i as u16; } }
+    w.choice[(i % 5) as usize] = color(i + 1);
+    w
+}
+
+fn read(w: &Weird, o: &mut Out) {
+    o.put(of_kind(&w.kind)); o.put(w.color as u8 as u32);
+    o.put(w.packed.low as u32); o.put(w.packed.flag as u32); o.put(w.packed.mid as i32 as u32); o.put(w.packed.high as u32);
+    o.put(w.opt catch 1000000); o.put((w.small catch 255) as u32);
+    o.put(match w.near { .{ some: n } => n as u32, .none => 5 });
+    o.put(match w.flag { .{ some: b } => b as u32, .none => 2 });
+    o.put(match w.address { .{ some: _ } => 1, .none => 0 });
+    o.put(w.half as u32); o.put(w.byte as i32 as u32); o.put(w.large as u32); o.put((w.large >> 32) as u32); o.put((w.double * 8.0) as u32);
+    mut sum := 0u32;
+    for row in w.grid.iter() { for x in row.iter() { sum = (sum *% 7) +% (*x as u32); } }
+    o.put(sum);
+    mut all := 0.0f32;
+    for v in w.many.iter() { all += (v.x * v.y) + v.z; }
+    o.put(all as u32);
+    mut colors := 0u32;
+    for c in w.choice.iter() { colors = (colors *% 1000) +% match *c { .{ some: c } => c as u8 as u32, .none => 999 }; }
+    o.put(colors);
+    o.put(w.tup.0 as u32); o.put(w.tup.1 as i32 as u32); o.put(w.tup.2 as u32);
+}
+
+fn work(i: u32, slot: &mut Slot) {
+    mut o := Out { at: 0, words: [0 ** WORDS] };
+    slot.weird = weird(i);
+    read(&slot.weird, &mut o);
+    slot.words = o.words;
+}
+/// Changes it in place, and reads it again.
+fn more(i: u32, slot: &mut Slot) {
+    w := &mut slot.weird;
+    if .{ cube: v } := &mut w.kind { v.y = 100.0; }
+    w.packed.mid = -7; w.packed.low = 31;
+    swap(&mut w.grid[0], &mut w.grid[3]);
+    old := replace(&mut w.opt, 9);
+    w.choice[0] = .blue;
+    mut o := Out { at: 0, words: [0 ** WORDS] };
+    read(w, &mut o);
+    o.put(old catch 3);
+    count := Atomic::new(i);
+    o.put(count.fetch_add(5, .relaxed)); o.put(count.load(.acquire)); _ := count.compare_exchange(i + 5, 1, .acq_rel, .relaxed); o.put(count.into_inner());
+    for k in 0..WORDS { slot.words[k] = (slot.words[k] *% 3) +% o.words[k]; }
+}

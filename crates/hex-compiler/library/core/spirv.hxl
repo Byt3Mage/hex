@@ -1,0 +1,86 @@
+// What shaders are made of (spec 14.9.26). The library `gpu` has what a program uses. This is for
+// whoever writes such a library, or needs what it does not have.
+//
+// Everything here is by the numbers of the SPIR-V specification, so that an extension of it needs
+// nothing new of the compiler. Those that `gpu` uses have names.
+
+/// The stage of an entry point: an execution model.
+pub struct Stage { pub number: u32 }
+
+impl Stage {
+    pub const VERTEX: Self = .{ number: 0 };
+    pub const FRAGMENT: Self = .{ number: 4 };
+    pub const COMPUTE: Self = .{ number: 5 };
+}
+
+/// Something that is set for an entry point: an execution mode, with its literals.
+pub struct Mode { pub number: u32, pub operands: &'static [u32] }
+
+impl Mode {
+    /// How many threads a group has: three numbers.
+    pub const LOCAL_SIZE: u32 = 17;
+}
+
+/// Where a variable is: a storage class.
+pub struct Storage { pub number: u32 }
+
+impl Storage {
+    /// What the GPU, or the stage before, gives each thread.
+    pub const INPUT: Self = .{ number: 1 };
+    /// One value for each thread, which only it has.
+    pub const PRIVATE: Self = .{ number: 6 };
+    /// What the CPU gives with the work itself: at most 256 bytes on some GPUs.
+    pub const PUSH_CONSTANT: Self = .{ number: 9 };
+}
+
+/// What is said of a variable: a decoration, with its literals.
+pub struct Decoration { pub number: u32, pub operands: &'static [u32] }
+
+impl Decoration {
+    /// Which value of the GPU it is.
+    pub const BUILT_IN: u32 = 11;
+}
+
+/// `N` numbers that SPIR-V has as one vector, as most values of the GPU are.
+pub struct Vector(T: type, N: usize) { pub lanes: [T; N] }
+
+impl<T: type(Copy), N: usize> Copy for Vector(T, N) {}
+impl<T: type(Copy), N: usize> Clone for Vector(T, N) { fn clone(v: &Self): Self { *v } }
+
+/// A function that the GPU starts.
+pub struct Entry {
+    pub name: &'static str,
+    pub stage: Stage,
+    pub modes: &'static [Mode],
+    pub run: fn(),
+}
+
+/// The SPIR-V of a shader with these entry points. It is made as the program is compiled, so it
+/// is a part of a constant.
+///
+/// Without `checks`, a release build has no check of the language in it.
+///
+/// # Safety
+///
+/// What each entry point is told of the GPU is right. Without `checks`, none of them fails.
+#[intrinsic(shader_code)]
+pub unsafe fn compile<N: usize>(comptime entries: [Entry; N], comptime checks: bool): &'static [u32];
+
+/// The variable `name` of the shader, which is there once for all calls with the same arguments.
+///
+/// Reaching a call of it in code that is in no shader is an error.
+#[intrinsic(shader_variable)]
+pub fn variable<T: type(Sized)>(
+    comptime name: &'static str,
+    comptime storage: Storage,
+    comptime decorations: &'static [Decoration],
+): *mut T;
+
+/// A pointer to what is at `address` in memory of the GPU.
+///
+/// Reaching a call of it in code that is in no shader is an error.
+///
+/// # Safety
+///
+/// Something of the GPU is there, or nothing is read or written through the pointer.
+#[intrinsic(shader_address)] pub unsafe fn at<T: type(Sized)>(address: u64): *mut T;

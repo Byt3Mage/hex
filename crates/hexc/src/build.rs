@@ -81,6 +81,33 @@ pub fn program(root: &Path, mut loaded: Loaded, release: bool) -> Result<PathBuf
     Ok(built)
 }
 
+/// Writes a file for each shader that a constant of the package `root` has, and gives their paths.
+pub fn shaders(root: &Path, loaded: &Loaded) -> Result<Vec<PathBuf>, Failure> {
+    let dir = root.with_file_name("").join(".hex").join("shaders");
+    fs::create_dir_all(&dir).map_err(|error| failed(&dir, &error))?;
+    let own = format!("{}::", load::name(root)?);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for shader in loaded
+        .db
+        .shaders()
+        .iter()
+        .filter(|shader| shader.name.starts_with(&own))
+    {
+        let name = shader.name.replace("::", ".");
+        let mut path = dir.join(format!("{name}.spv"));
+        // A constant may have several, as an array of them does.
+        let mut number = 1;
+        while paths.contains(&path) {
+            number += 1;
+            path = dir.join(format!("{name}.{number}.spv"));
+        }
+        let bytes: Vec<u8> = shader.words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        fs::write(&path, bytes).map_err(|error| failed(&path, &error))?;
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
 struct Compiler {
     path: PathBuf,
     /// What it is told for every file

@@ -8,6 +8,8 @@ pub enum Arch {
     Arm,
     Riscv32,
     Riscv64,
+    /// A GPU, which only shaders are for (spec 14.9)
+    Spirv,
 }
 
 /// The number of each is the one that `core::target` reads.
@@ -26,7 +28,7 @@ impl Arch {
     pub const fn word_bytes(self) -> u64 {
         match self {
             Arch::X86_64 | Arch::Aarch64 | Arch::Riscv64 => 8,
-            Arch::Arm | Arch::Riscv32 => 4,
+            Arch::Arm | Arch::Riscv32 | Arch::Spirv => 4,
         }
     }
 
@@ -38,6 +40,7 @@ impl Arch {
             Arch::Arm => "arm",
             Arch::Riscv32 => "riscv32",
             Arch::Riscv64 => "riscv64",
+            Arch::Spirv => "spirv",
         }
     }
 }
@@ -268,6 +271,9 @@ impl Target {
         Target { arch, os, features: Features::NONE }
     }
 
+    /// What the shaders of every program are for
+    pub const SHADERS: Target = Target::new(Arch::Spirv, Os::Freestanding);
+
     /// What the compiler itself runs on
     pub const HOST: Target = Target::new(
         if cfg!(target_arch = "aarch64") { Arch::Aarch64 } else { Arch::X86_64 },
@@ -444,9 +450,16 @@ mod tests {
         for (path, own) in [
             (
                 "Arch",
-                [Arch::X86_64, Arch::Aarch64, Arch::Arm, Arch::Riscv32, Arch::Riscv64]
-                    .map(|arch| arch.name())
-                    .to_vec(),
+                [
+                    Arch::X86_64,
+                    Arch::Aarch64,
+                    Arch::Arm,
+                    Arch::Riscv32,
+                    Arch::Riscv64,
+                    Arch::Spirv,
+                ]
+                .map(|arch| arch.name())
+                .to_vec(),
             ),
             ("Os", Os::ALL[..4].iter().map(|os| os.name()).collect()),
         ] {

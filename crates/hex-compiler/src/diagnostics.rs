@@ -48,6 +48,9 @@ pub enum DiagnosticKind {
     Eval(EvalErrorKind),
     #[error(transparent)]
     Hook(HookErrorKind),
+    /// What a shader cannot have (spec 14.9.3), or what keeps it from being made
+    #[error("{0}")]
+    Shader(String),
     /// What `note` shows (spec 7.7.43).
     #[error("{0}")]
     Note(String),

@@ -91,6 +91,7 @@ fn command_lines() {
             ..Package::default()
         }))
     );
+    assert_eq!(parsed("shaders a"), Ok(Command::Shaders(package(path("a")))));
     let expand = |path, only: Option<&str>| {
         let only = only.map(str::to_string);
         Ok(Command::Expand { package: package(path), only })
@@ -283,6 +284,28 @@ fn a_package_is_expanded() {
     );
     let missing = expand(&mut loaded, Some("art::other".to_string()));
     assert!(matches!(missing, Err(Failure::NoDeclaration(name)) if name == "art::other"));
+}
+
+// rule: 14.9.1
+#[test]
+fn shaders_are_written_to_files() {
+    let dir = Dir::new();
+    let text = "use gpu::{compute, Compute, SliceMut, ThreadId};
+        struct Args { out: SliceMut(u32) }
+        fn fill(mut a: Args, id: ThreadId) { if id.x < a.out.len() { a.out[id] = id.x; } }
+        const FILL: [Compute(Args); 2] = [compute(fill, [8]), compute(fill, [64])];
+        pub fn main() { _ := &FILL; }";
+    let root = dir.write("game/game.hxl", text);
+    dir.write("game/game.toml", "dependencies = [\"gpu\"]");
+    let mut loaded = load::program(&root, Target::HOST, &Settings::new()).expect("a package");
+    assert_eq!(report::checked(&mut loaded).expect("it has no errors"), "");
+    let written = build::shaders(&root, &loaded).expect("they can be written");
+    let names: Vec<_> = written.iter().filter_map(|path| path.file_name()?.to_str()).collect();
+    assert_eq!(names, ["game.FILL.spv", "game.FILL.2.spv"]);
+    for path in written {
+        let bytes = fs::read(path).expect("it is there");
+        assert_eq!(bytes[..4], [3, 2, 0x23, 7]);
+    }
 }
 
 #[test]

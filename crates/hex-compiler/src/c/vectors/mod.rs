@@ -62,7 +62,7 @@ pub fn register_width(arch: Arch, features: Features) -> u64 {
         // With `avx` alone, integers have none.
         Arch::X86_64 if has(&["avx2"]) => 32,
         Arch::X86_64 | Arch::Aarch64 => 16,
-        Arch::Arm | Arch::Riscv32 | Arch::Riscv64 => 0,
+        Arch::Arm | Arch::Riscv32 | Arch::Riscv64 | Arch::Spirv => 0,
     }
 }
 

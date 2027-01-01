@@ -1,0 +1,85 @@
+// Every operation on every kind of number. Each word stands for many results.
+
+use core::num::cast;
+
+pub const WORDS: usize = 40;
+
+struct Out { at: usize, words: [u32; WORDS], hash: u32 }
+impl Out {
+    fn put(o: &mut Self, x: u32) { o.hash = (o.hash *% 31) +% x; }
+    fn num<T: type(Int)>(o: &mut Self, x: T) { w := cast<T, i64>(x); o.put(w as u32); o.put((w >> 32) as u32); }
+    fn opt<T: type(Int)>(o: &mut Self, x: ?T) { match x { .{ some: v } => { o.put(7); o.num<T>(v) }, .none => o.put(9) } }
+    fn done(o: &mut Self) { o.words[o.at] = o.hash; o.at += 1; o.hash = 0; }
+}
+
+/// A number of the type from bits that look random
+fn some_int<T: type(Int)>(seed: u32): T {
+    x := (seed *% 2654435761) ^ (seed >> 7) ^ (seed << 11);
+    match seed % 7 {
+        0 => T::MIN, 1 => T::MAX, 2 => T::default(), 3 => T::ONE, 4 => ~T::default(),
+        _ => cast<u64, T>(((x as u64) << 32) | ((x *% 77777) as u64)),
+    }
+}
+
+fn ints<T: type(Int)>(o: &mut Out, seed: u32) {
+    a: T = some_int<T>(seed); b: T = some_int<T>((seed / 7) + (seed *% 13));
+    o.num<T>(a); o.num<T>(b);
+    o.opt<T>(a.checked_add(b)); o.opt<T>(a.checked_sub(b)); o.opt<T>(a.checked_mul(b));
+    o.opt<T>(a.checked_div(b)); o.opt<T>(a.checked_rem(b)); o.opt<T>(a.checked_neg());
+    .{ x, over } := a.overflowing_mul(b); o.num<T>(x); o.put(over as u32);
+    n := seed % (T::BITS + 2);
+    o.opt<T>(a.checked_shl(n)); o.opt<T>(a.checked_shr(n));
+    o.put(a.count_ones()); o.put(a.leading_zeros()); o.put(a.trailing_zeros());
+    o.num<T>(a.reverse_bits()); o.num<T>(a.rotate_left(n)); o.num<T>(a.rotate_right(seed));
+    o.num<T>(a & b); o.num<T>(a | b); o.num<T>(a ^ b); o.num<T>(~a);
+    o.num<T>(a.min(b)); o.num<T>(a.max(b));
+    o.put((a < b) as u32); o.put((a <= b) as u32); o.put((a == b) as u32); o.put((a > b) as u32); o.put((a >= b) as u32);
+    o.opt<u8>(a.checked_cast<u8>()); o.opt<i16>(a.checked_cast<i16>()); o.opt<u32>(a.checked_cast<u32>()); o.opt<i64>(a.checked_cast<i64>());
+    o.done();
+}
+
+fn direct(o: &mut Out, seed: u32) {
+    a: i32 = some_int<i32>(seed); b: i32 = some_int<i32>(seed + 3);
+    o.num(a +% b); o.num(a -% b); o.num(a *% b); o.num(a +| b); o.num(a -| b); o.num(a *| b); o.num(a <<| (seed % 40));
+    c: u16 = some_int<u16>(seed); d: u16 = some_int<u16>(seed + 5);
+    o.num(c +% d); o.num(c -% d); o.num(c *% d); o.num(c +| d); o.num(c -| d); o.num(c *| d); o.num(c <<| (seed % 20));
+    e: i64 = some_int<i64>(seed); f: i64 = some_int<i64>(seed + 1);
+    o.num(e +% f); o.num(e -% f); o.num(e *% f); o.num(e +| f); o.num(e -| f); o.num(e *| f); o.num(e <<| (seed % 70));
+    g: i8 = some_int<i8>(seed); h: i8 = some_int<i8>(seed + 2);
+    o.num(g +| h); o.num(g -| h); o.num(g *| h); o.num(g *% h);
+    if (h != 0) and not ((h == -1) and (g == i8::MIN)) { o.num(g / h); o.num(g % h); }
+    o.num((seed as u32).swap_bytes()); o.num(some_int<u64>(seed).swap_bytes()); o.num(c.swap_bytes());
+    .{ low, high } := some_int<u32>(seed).widening_mul(some_int<u32>(seed + 9)); o.num(low); o.num(high);
+    .{ low, high } := some_int<u64>(seed).widening_mul(some_int<u64>(seed + 9)); o.num(low); o.num(high);
+    .{ low, high } := c.widening_mul(d); o.num(low); o.num(high);
+    o.done();
+}
+
+fn floats(o: &mut Out, seed: u32) {
+    x := match seed % 9 {
+        0 => 0.5f32, 1 => -0.5, 2 => 2.5, 3 => -1.0e10, 4 => 3.0e9, 5 => f32::from_bits(0x7fc00000), 6 => f32::from_bits(0xff800000),
+        _ => ((seed as f32) * 0.37) - 9.0,
+    };
+    y := ((seed % 13) as f32) - 6.0;
+    o.put(x.floor() as i32 as u32); o.put(x.ceil().to_bits() & 0x7fffffff); o.put(x.round() as i32 as u32); o.put(x.trunc() as i32 as u32);
+    o.put(x.abs().to_bits()); o.put(x.copysign(y).to_bits());
+    o.put(x as u32); o.put(x as i32 as u32); o.put((x as i64) as u32); o.put(((x as i64) >> 32) as u32); o.put((x as u8) as u32); o.put((x as i16) as i32 as u32);
+    o.put((x < y) as u32); o.put((x <= y) as u32); o.put((x == y) as u32); o.put((x != y) as u32); o.put((x > y) as u32); o.put((x >= y) as u32);
+    m := x.min(y); o.put(if m == m { m.to_bits() } else { 1 });
+    m := x.max(y); o.put(if m == m { m.to_bits() } else { 1 });
+    o.put((y * 0.25).to_bits()); o.put((y + 0.5).to_bits()); o.put((-y).to_bits());
+    o.put((((seed as i32) - 50) as f32).to_bits());
+    o.done();
+}
+
+fn work(i: u32, given: &[u32]): [u32; WORDS] {
+    mut o := Out { at: 0, words: [0 ** WORDS], hash: 0 };
+    for k in 0..3u32 {
+        s := (i * 3) + k;
+        ints<u8>(&mut o, s); ints<i8>(&mut o, s); ints<u16>(&mut o, s); ints<i16>(&mut o, s);
+        ints<u32>(&mut o, s); ints<i32>(&mut o, s); ints<u64>(&mut o, s); ints<i64>(&mut o, s);
+        ints<u5>(&mut o, s); ints<i13>(&mut o, s);
+        direct(&mut o, s); floats(&mut o, s);
+    }
+    o.words
+}

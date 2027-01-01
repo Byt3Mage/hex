@@ -46,6 +46,7 @@ use crate::{
     mir::{self, Lowered, borrows::Needs, instance::Instances, reach::Reached},
     resolve::{self, Binding, Def, DefId, DefKind, PackageId, PackageItems, Resolution, Scope, ScopeId, Vis},
     source::{DirEntry, FileId, FileSystem, MemoryFileSystem, SourceMap},
+    spirv::Shaders,
     target::Target,
     types::{
         Calls, TypeErrorKind, check,
@@ -62,6 +63,7 @@ use crate::{
     },
 };
 
+#[derive(Clone)]
 pub struct Package {
     pub name: Symbol,
     /// The root file, such as `game.hxl`. The other modules are in the
@@ -172,6 +174,7 @@ pub struct Db {
     /// What `is_comptime_only` said, by the number of the type.
     pub(crate) comptime_only: Vec<Option<bool>>,
     pub(crate) macros: Macros,
+    pub(crate) shaders: Shaders,
     /// Errors found while something else was asked, each in its own file.
     late: Vec<Diagnostic>,
     /// The declaration an instance is made of, which is where an error in its types is.
@@ -288,10 +291,9 @@ impl Db {
     /// The names of the prelude, empty until `core` is collected.
     pub(crate) const PRELUDE: ScopeId = ScopeId::new(0);
 
-    /// A database for programs for `target`, holding only `core`, whose files are given as path
-    /// and text, `core.hxl` among them.
-    pub fn new(fs: Box<dyn FileSystem>, core: &[(&str, &str)], target: Target) -> Db {
-        let mut db = Db {
+    /// A database for programs for `target` that knows of no package
+    fn empty(fs: Box<dyn FileSystem>, target: Target) -> Db {
+        Db {
             sources: SourceMap::default(),
             interner: Interner::new(),
             fs,
@@ -344,9 +346,16 @@ impl Db {
             sized: HashSet::default(),
             comptime_only: Vec::new(),
             macros: Macros::default(),
+            shaders: Shaders::default(),
             late: Vec::new(),
             making: None,
-        };
+        }
+    }
+
+    /// A database for programs for `target`, holding only `core`, whose files are given as path
+    /// and text, `core.hxl` among them.
+    pub fn new(fs: Box<dyn FileSystem>, core: &[(&str, &str)], target: Target) -> Db {
+        let mut db = Db::empty(fs, target);
         let root = db.give_files("core", core);
         let name = db.interner.intern("core");
         db.packages.push(Package { name, root, deps: Vec::new(), of: None });
@@ -356,6 +365,37 @@ impl Db {
     /// What the program is for
     pub fn target(&self) -> Target {
         self.target
+    }
+
+    /// A database for the shaders of this program (`spirv`). It has the same packages, with the
+    /// same definitions, and nothing else is known in it. It has none of their files until they
+    /// are lent to it.
+    pub(crate) fn for_shaders(&mut self) -> Db {
+        for package in self.present() {
+            self.package_items(package);
+        }
+        Db {
+            packages: self.packages.clone(),
+            defs: self.defs.clone(),
+            scopes: self.scopes.clone(),
+            module_scopes: self.module_scopes.clone(),
+            builtins: self.builtins.clone(),
+            items: self.items.clone(),
+            resolutions: self.resolutions.clone(),
+            ..Db::empty(Box::new(MemoryFileSystem::new()), Target::SHADERS)
+        }
+    }
+
+    /// Gives `other` what is read of files, and what stands for the names in them, in exchange
+    /// for its own. Only one of two databases for the same packages has these at a time.
+    pub(crate) fn lend_files(&mut self, other: &mut Db) {
+        std::mem::swap(&mut self.sources, &mut other.sources);
+        std::mem::swap(&mut self.interner, &mut other.interner);
+        std::mem::swap(&mut self.fs, &mut other.fs);
+        std::mem::swap(&mut self.settings, &mut other.settings);
+        std::mem::swap(&mut self.given, &mut other.given);
+        std::mem::swap(&mut self.asts, &mut other.asts);
+        std::mem::swap(&mut self.macros, &mut other.macros);
     }
 
     // ---------------------------------------------------------------------

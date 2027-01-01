@@ -641,6 +641,7 @@ trait Add(Rhs: type) { const Output: type; fn add(a: Self, b: Rhs): Self::Output
 | [6.4.17] `Debug` | `fn debug(x: &Self, out: &mut Formatter): void!WriteError` | `{x:?}` |
 | [6.4.18] `Copy`, `Bits`, `Send`, `Sync`, `Reflect`, `Sized` | markers | copies, safe raw-union reads and bitcasts, threads (section 10.13.10), reflection (7.2.7), and holding a value (5.2.16) |
 | [6.4.20] `Drop` | `fn drop(x: &mut Self)` | dropping a value (section 10.5) |
+| [6.4.24] `Attribute(T)` | a marker, with `Reflect` and `Sync` as its supertraits | `[[…]]` on something of the type `T` (4.6.9) |
 
 [6.4.19] The method names are `add`, `sub`, `mul`, `div`, `rem`, `bit_and`, `bit_or`, `bit_xor`, `shl`, `shr`, `neg`, and `bit_not`. `Ordering` is `union Ordering { less, equal, greater }`.
 
@@ -1366,7 +1367,7 @@ g := |a: i32, b: i32|: i32 { a + b };
 
 [10.1.4] **Unsafe code.** Code inside `unsafe` may break the guarantee only by violating a rule of section 10.21. Upholding those rules is the responsibility of whoever writes the `unsafe` block.
 
-[10.1.5] **One meaning everywhere.** A program means the same thing compiled for any target and evaluated by the compile-time interpreter. No build mode changes what a program means: checked arithmetic is checked in every build, and no check is removed except where it provably cannot fail.
+[10.1.5] **One meaning everywhere.** A program means the same thing compiled for any target and evaluated by the compile-time interpreter. No build mode changes what a program means: checked arithmetic is checked in every build, and no check is removed except where it provably cannot fail. A shader (section 14.9) differs in three things that are said there: a trap ends one thread rather than the program (14.9.23), the last digits of floats may differ (14.9.25), and one that is made `unsafe` without checks has none in a release build (14.9.24).
 
 [10.1.6] **Signatures are contracts.** Every check in this chapter runs on one function at a time and relies on other functions only through their signatures. Whether a program compiles never depends on an optional tool, such as a verifier, or on the body of another function.
 
@@ -2522,7 +2523,7 @@ pub unsafe fn load<T: type(Reflect)>(device: VkDevice): T!&'static str {
 
 ### 10.23 Traps and the memory model
 
-A trap ends the program at once: nothing unwinds, no destructor or deferred statement runs, and recovery happens only outside the program.
+A trap ends the program at once: nothing unwinds, no destructor or deferred statement runs, and recovery happens only outside the program. In a shader, it ends the thread (14.9.23).
 
 [10.23.1] **No unwinding.** A trap never unwinds the stack. No `Drop`, `defer`, or `errdefer` runs after it, and no code observes a half-finished state. There is no panic safety to reason about and no way to catch a trap.
 
@@ -2670,7 +2671,7 @@ A vtable belongs to one concrete type seen as one trait, or as the bare `any`, a
 
 ## 13. Traps and arithmetic
 
-[13.0.1] A trap ends the program at the operation whose check failed (section 10.23). Any function may trap.
+[13.0.1] A trap ends the program at the operation whose check failed (section 10.23), or in a shader, the thread (14.9.23). Any function may trap.
 
 ### 13.1 What can trap
 
@@ -2711,11 +2712,11 @@ Only the checked form can trap.
 
 [13.2.5] **Unchecked methods.** Every integer type has the `unsafe` methods `unchecked_add`, `unchecked_sub`, `unchecked_mul`, `unchecked_neg`, `unchecked_div`, `unchecked_rem`, `unchecked_shl`, and `unchecked_shr`. Calling one where the checked operation would trap is undefined behaviour (10.21.14).
 
-[13.2.6] **Every build checks.** Checked arithmetic is checked in debug and release builds alike; no build mode turns it into wrapping or undefined behaviour (10.1.5).
+[13.2.6] **Every build checks.** Checked arithmetic is checked in debug and release builds alike; no build mode turns it into wrapping or undefined behaviour (10.1.5). The one exception is a shader that the program makes with `unsafe` to have no checks in a release build (14.9.24).
 
 ## 14. Targets
 
-[14.0.1] A target is what a program is compiled for: a hosted platform or a freestanding one. A program means the same on every target (10.1.5); this chapter lists what differs.
+[14.0.1] A target is what a program is compiled for: a hosted platform or a freestanding one. A program for either may hold shaders, which are compiled for a target of their own (section 14.9). A program means the same on every target (10.1.5); this chapter lists what differs.
 
 ### 14.1 Kinds of target
 
@@ -2784,7 +2785,7 @@ What `--set` gives comes before that. What the manifest of a dependency sets is 
 
 ### 14.2 Pointer-sized integers
 
-[14.2.1] `isize` and `usize` are signed and unsigned integers as wide as a pointer on the target: 8 bytes on 64-bit targets, and 4 on 32-bit ones. They are types of their own, distinct from the fixed-width integers even where the sizes match, so code that compiles for one target compiles for every target.
+[14.2.1] `isize` and `usize` are signed and unsigned integers as wide as a pointer on the target: 8 bytes on 64-bit targets, and 4 on 32-bit ones and in shaders. They are types of their own, distinct from the fixed-width integers even where the sizes match, so code that compiles for one target compiles for every target.
 
 [14.2.2] Addresses, layouts, and pointer offsets use `usize` (sections 10.20 and 10.21). So do lengths, capacities, and indexes (9.7.4).
 
@@ -2842,7 +2843,7 @@ fn begin<T: type(Exit)>(stack: *usize, main: fn(): T): never {
 
 ### 14.6 Traps on each target
 
-[14.6.1] **The trap handler.** `#[trap_handler]` marks the `fn(info: &TrapInfo): never` that runs when the program traps, on every target. It runs on the thread that trapped, while other threads go on, and it must not return. Its `TrapInfo` has the trap’s `code`, a `message`, which is a panic’s own, or else says what failed, as `integer overflow` does, and the `file`, `line`, and `column` of the failed check. A trap inside the handler calls the handler again, so a handler that may trap must tell that by itself. A program without a handler stops at the processor’s breakpoint or halt instruction, and reports nothing.
+[14.6.1] **The trap handler.** `#[trap_handler]` marks the `fn(info: &TrapInfo): never` that runs when the program traps, on every target, but not when a shader does (14.9.23). It runs on the thread that trapped, while other threads go on, and it must not return. Its `TrapInfo` has the trap’s `code`, a `message`, which is a panic’s own, or else says what failed, as `integer overflow` does, and the `file`, `line`, and `column` of the failed check. A trap inside the handler calls the handler again, so a handler that may trap must tell that by itself. A program without a handler stops at the processor’s breakpoint or halt instruction, and reports nothing.
 
 [14.6.2] **`std`’s handler** writes the message and the place to the standard error stream, then ends the process abnormally, with the status the platform gives an aborted process. A trap inside it ends the process at once. On a microcontroller, a handler usually logs and resets.
 
@@ -2899,7 +2900,7 @@ extern "C" fn reset(): never {
 }
 ```
 
-- [14.8.1] **Instruction sets.** `asm x86_64`, `asm aarch64`, `asm arm`, `asm riscv32`, and `asm riscv64` name the instruction set a block is written in; `arm` is T32 on M-profile cores and A32 or T32 elsewhere, as the target says. The compiler knows how each one writes operands, which names are registers, and which few instructions change a register that they do not name (14.8.9). The assembler of the back end does the rest: it checks and encodes them, and its errors are reported at the block's lines.
+- [14.8.1] **Instruction sets.** `asm x86_64`, `asm aarch64`, `asm arm`, `asm riscv32`, and `asm riscv64` name the instruction set a block is written in; `arm` is T32 on M-profile cores and A32 or T32 elsewhere, as the target says. The compiler knows how each one writes operands, which names are registers, and which few instructions change a register that they do not name (14.8.9). The assembler of the back end does the rest: it checks and encodes them, and its errors are reported at the block's lines. `asm spirv` is for shaders, and 14.9.27 says how it differs.
 - [14.8.2] **Other instruction sets.** Every block is parsed on every build, whatever the target, and its bindings, names, and addresses are checked. The assembler sees its instructions only when a program for its instruction set reaches it. Reaching a block for another one is an error, so code chooses blocks with `comptime if` on `core::target::ARCH` (14.1.3). Reaching any block at compile time is an error at the block.
 - [14.8.3] **Writing instructions.** An instruction is its mnemonic and operands as the vendor manual writes them, destination first, so x86 uses Intel order, ending in `;`. The manual’s sigils `#`, `$`, and `%` are not written. An immediate is any compile-time integer expression. A memory operand is `[base + index * scale + offset]` in the shapes the instruction set has, with writeback forms as in the manual, and its width is written as a type, `[rdi + 8]: u32`, where no other operand gives it. Register lists are written `{r4, lr}`. `name:` declares a label local to the block. The name of a Hexlang function or static is its symbol, usable as a branch target or an address. On `x86_64`, where a bare name would mean what is at it, one stands alone only after a jump or a call, and elsewhere in an address: `[rip + NAME]`, with `lea` for the address itself. A name that stands for nothing in the program is a word of the assembler, as `PRIMASK` is, but on `x86_64`, which has no such words, it is an error. Instructions are never reordered, removed, or merged, and a block is never removed.
 - [14.8.4] **Bindings.** The list before the block says what it uses. A name that is a register of the instruction set is that register; any other is a name for a register the compiler chooses, which the block then uses by that name. No register is bound twice, and no local is named inside a block except through a binding.
@@ -2926,6 +2927,141 @@ extern "C" fn reset(): never {
 | `movs`, `cmps`, `stos`, `scas`, `lods`, `ins`, and `outs` of any width | those of `rsi`, `rdi`, and `rax` that it uses, and `rcx` after a `rep` |
 | `bl` and `blr` of `aarch64`, `bl` and `blx` of `arm`, and `call`, `jal`, and `jalr` of `riscv32` and `riscv64` with one operand | the register with the address to return to: `x30`, `lr`, or `ra` |
 
+### 14.9 Shaders
+
+[14.9.1] **What a shader is.** A shader is code for a GPU. It is made of ordinary functions, which are compiled to SPIR-V for Vulkan 1.4, and it is the value of a constant: a function of the library `gpu` takes the functions and gives the compiled shader, which is static data of the program. Nothing else marks code as part of a shader: there is no attribute, no binding, and no static for it. So far, hex makes compute shaders with one function, and the same ones for a debug build as for a release build. It has no other stage, no phases, no memory of a group, no images, and no `asm spirv` yet.
+
+```
+struct Args { input: Slice(f32), output: SliceMut(f32), scale: f32 }
+
+fn scale(mut args: Args, id: ThreadId) {
+    if id.x >= args.input.len() { return; }
+    args.output[id] = args.input[id.x] * args.scale;
+}
+
+const SCALE: Compute(Args) = compute(scale, [64]);
+```
+
+[14.9.2] **A target of its own.** The functions of a shader, and all that they call, are compiled for a target whose `core::target::ARCH` is `.spirv` and whose `OS` is `.none`, whatever the program is for. So one function may be a part of the program and of a shader, and `comptime if` chooses what it does in each. Types, constants, and `comptime` code are worked out for the shader once more, and only for what it reaches. Macros run once, for the program.
+
+[14.9.3] **What a shader cannot have.** Each of these is an error when a shader reaches it, and the error shows the calls that lead there:
+
+- recursion;
+- a call of a function that is not known at compile time, or through an `any(…)`;
+- the global allocator;
+- a static, though not a constant, or static data made from one;
+- a foreign function, or an assembly block for another instruction set;
+- an atomic operation or a fence that is `seq_cst`, or an atomic in memory of the GPU that is no integer of 32 bits;
+- a raw union of which more than one field takes memory;
+- a read or a write in memory of the GPU where a value may not be aligned, as by `core::ptr::read_unaligned`.
+
+[14.9.4] **`usize` and `isize`** have 4 bytes in a shader.
+
+**Stages**
+
+[14.9.5] **Parameters and results.** The parameters of each stage come in one order: what the CPU gives, what the stage before gives, what the GPU gives, and what the threads of a group share. What a function returns goes to the next stage. A stage leaves out what it does not have:
+
+| Stage | From the CPU | From the stage before | From the GPU | Shared by the group | Result |
+| --- | --- | --- | --- | --- | --- |
+| Compute | `Args` | what the phase before gave (14.9.10) | `ThreadId` | `&T`, or nothing | `void`, or a value for the next phase |
+| Vertex | `Args` | | `VertexInput` | | `Vertex(V)` |
+| Mesh | `Args` | what the task stage gave, if there is one | `ThreadId` | `&Mesh(V, VERTICES, TRIANGLES)` | `void` |
+| Fragment | `Args` | `V` | `FragmentInput` | | colors, or an optional of them |
+
+The library’s functions take functions of these types, so a stage that does not fit the one before it is an ordinary type error.
+
+[14.9.6] **`Args`** is a type of the program’s own, one for all stages of a shader. Every thread gets the same value, and a `mut` parameter is the thread’s own copy. It has at most 256 bytes, which every GPU with Vulkan 1.4 takes. A larger one is an error, and what does not fit is reached through a `Ptr`.
+
+[14.9.7] **From a vertex to a fragment.** `Vertex(V)` has the `position` of a corner, in clip space, and `data`, a `V`. The GPU finds the pixels of each triangle and blends the `data` of its three corners for each of them. `V` holds numbers, and structs and arrays of them. Only its `f32`s are blended, and an integer is that of the triangle’s first corner. The `position` in `FragmentInput` is that of the pixel in the window.
+
+[14.9.8] **Colors.** A fragment function returns one color, or a struct with one for each image that is drawn to, in the order of its fields. It may return an optional of either, whose `.none` leaves the pixel as it was.
+
+**Threads**
+
+[14.9.9] **Threads and groups.** A compute or mesh function runs once for each thread, and threads run in groups of a size that the constant gives: `[64]` with a `ThreadId`, `[8, 8]` with a `ThreadId2`, and `[4, 4, 4]` with a `ThreadId3`. `id.x` counts through all threads, `id.group` tells the group, and `id.local` the place in it. A group has from 1 to 256 threads, with at most 64 in the third dimension, which every GPU with Vulkan 1.4 can run. A program says how many threads to run, never how many groups.
+
+A GPU runs whole groups, so 1000 threads in groups of 64 are 1024. A function returns early in a thread that has nothing to do, as `scale` does.
+
+[14.9.10] **Phases.** Threads of a group work together in phases. Each thread returns a value from one, and the next gets those of the whole group, by `id.local`:
+
+```
+fn load(args: Sum, id: ThreadId): f32 {
+    if id.x >= args.input.len() { return 0.0; }
+    args.input[id.x]
+}
+
+fn add_up(mut args: Sum, values: &[f32; 64], id: ThreadId) {
+    if group! := id.first_in_group() {
+        mut total := 0.0f32;
+        for v in values.iter() { total += *v; }
+        args.sums[group] = total;
+    }
+}
+
+const SUM: Compute(Sum) = compute(load, [64]).then(add_up);
+```
+
+All threads of a group end one phase before any begins the next. The compiler puts the barrier there, so no thread can miss it or read a value too early. `first_in_group` gives a `GroupId` to one thread of each group.
+
+[14.9.11] **Memory of a group.** The last parameter of a compute function may be a `&T` to a value that the threads of its group share, with `T: type(Sync)`, as `&[Atomic(u32); 16]` is for counting. Each number in it starts as 0.
+
+[14.9.12] **An id stays with its thread.** `ThreadId`, `ThreadId2`, `ThreadId3`, and `GroupId` are not `Send`. What a phase gives to the next is `Send` and `Sync`, and so is what a shader keeps in memory that other threads read. So a thread has no id but its own, which is what makes writing by one safe (14.9.15).
+
+**Memory**
+
+[14.9.13] **Shared data.** `Args`, and all that its addresses lead to, is shared by the CPU and the GPU, and nothing is converted: both use one type, with one layout. A type that is laid out differently in a shader is an error there, as is one that holds a `usize`, an `isize`, a reference, or a raw pointer.
+
+[14.9.14] **Addresses.** `Ptr(T)` and `PtrMut(T)` are addresses in memory of the GPU. They are structs of the library with one `u64 is 1..`, so they and optionals of them have 8 bytes. `Ptr` implements `Deref`, and reading through it is safe. Writing through a `PtrMut` and moving one to another element is `unsafe`. A `Ptr(Atomic(T))` is enough to change an atomic.
+
+[14.9.15] **Slices.** `Slice(T)` and `SliceMut(T)` are an address and a length. Any thread may read any element of a `Slice`, by a `u32`. A `SliceMut` is indexed by a `ThreadId` alone, so no two threads reach one element, and a `GroupSliceMut(T)` by a `GroupId`, for one element from each group. A thread that writes several has a type for them, as in `SliceMut([Vec2; 4])`.
+
+[14.9.16] **On the CPU,** these are values as any other, which code may keep, copy, and pass to a shader. Reaching a read or a write through one is an error in code for the CPU, since the address is one of the GPU.
+
+[14.9.17] **References.** `&T` and `&mut T` work as they do elsewhere, and lead to memory of the GPU or to a value of the thread. A value of a thread has no address on a GPU. So the compiler must know which variable a reference leads into, and code for which it does not is an error. Which element of that variable it is may be decided as the shader runs:
+
+```
+fn largest(values: &[f32; 4]): f32 {
+    mut best := &values[0];
+    for v in values.iter() { if *v > *best { best = v; } }
+    *best
+}
+```
+
+Here `best` always leads into `values`. With `r := if a > b { &a } else { &b }`, for two values of the thread, it could be either, and the shader chooses the value instead: `r := if a > b { a } else { b }`. Constants do not change, so a reference to one may lead to any other constant of its type, as in `NAMES[i]` for a table of texts.
+
+[14.9.18] **What the CPU promises.** A shader cannot tell whether an address still leads to a value, whether two slices overlap, or whether an image is still there. Making a `Ptr`, a `PtrMut`, a slice, or an image from its parts is therefore `unsafe`. Whoever does it promises that, until the shader has ended, the memory holds valid values of `T`, and that nothing else uses what the shader writes.
+
+[14.9.19] **Races.** The rules of section 10.24 hold between the threads of a shader. Threads of one group are ordered by phases, and any threads by atomics. What orders two shaders, or a shader and the CPU, is the library that runs them.
+
+**Images**
+
+[14.9.20] **Images and samplers.** `Texture2D(T)`, `Texture2DMut(T)`, `Texture3D(T)`, `TextureCube(T)`, `Texture2DArray(T)`, and `Sampler` are structs of the library with 4 bytes, as are optionals of them. Each is the number of an image or a sampler in a table that the program gives the GPU, so any number of them may be in `Args`, in a buffer, and in an array. `T` is what one read gives. When threads that run together may use different ones, the compiler tells the GPU so.
+
+[14.9.21] **Reading.** `image.sample(sampler, uv)` chooses the level of detail from the pixels around, so it is an error outside a fragment function. It is also one in code that not all of those pixels may reach, as in an `if` on something that differs from pixel to pixel. `sample_level` is given the level, and works everywhere.
+
+[14.9.22] **Writing.** A thread writes the pixel of its `ThreadId2` in a `Texture2DMut`, by `write(id, x)`, and reads it by `read(id)`. Any other pixel is `unsafe`. There is no `image[id]`, since a pixel has no address.
+
+**Checks**
+
+[14.9.23] **A trap ends the thread.** A check that fails in a shader ends the thread at that point, and nothing after it has an effect. Nothing outside an array or a slice is ever read or written. When the group has another phase, no thread of the group begins it. A pixel stays as it was, and what is drawn of a triangle with that corner is not specified. There is no trap handler. What else happens depends on the build:
+
+- In a debug build, the whole work on the GPU ends, and Vulkan reports that the device is lost. The program can then read the message and the place of the check. This needs the extension `VK_KHR_shader_abort`; on a GPU without it, a debug build does what a release build does.
+- In a release build, all other threads go on, and nothing is reported.
+
+[14.9.24] **Shaders without checks.** `compute_unchecked` and its siblings make a shader whose release build leaves out the checks of 13.1.1, but for `@panic`. They are `unsafe`: a check that would have failed is undefined behaviour, and may overwrite any memory that the program has on the GPU. A debug build still checks.
+
+[14.9.25] **Floats.** An `f32` may be NaN or an infinity in a shader, as elsewhere. The last digits of a result may differ from those on the CPU, and between two GPUs: `(a * b) + c` may be rounded once instead of twice, division and square roots may be off by a few of the last digits, and numbers too small for the usual form may be taken for 0.
+
+**Underneath**
+
+[14.9.26] **All of SPIR-V.** The library is made of four things that `core::spirv` has, for whoever writes such a library or needs an extension that it does not have: a variable of any storage class with any decorations, an entry point of any stage with any modes, a type of any `OpType…` instruction, and assembly.
+
+[14.9.27] **`asm spirv`** is an assembly block (14.8) of SPIR-V’s instructions. There are no registers, so every name in it is a value, or one that an instruction makes. An operand that is a type is a type of Hexlang.
+
+[14.9.28] **What the GPU must have.** Vulkan 1.4 with `shaderInt64`, by which addresses are computed, is enough for a shader without images. One with images needs `VK_EXT_descriptor_heap`. A shader that uses more, such as `f64`, says so, and the library that runs shaders does not load it on a GPU without that. A program that runs shaders by itself turns on `bufferDeviceAddress`, `vulkanMemoryModel`, and `shaderInt64`, and what else the capabilities of the module ask for, such as `storageBuffer8BitAccess` for a `u8` in memory.
+
+[14.9.29] **Seeing a shader.** `hexc shaders` writes the SPIR-V of each shader that a constant of a package has to a file, `.hex/shaders/game.BLUR.spv` for the constant `game::BLUR`, for the tools that Vulkan has. A program needs none of these files, since its shaders are in it.
+
 ## 15. Deferred features
 
 Everything here is either deferred with its direction recorded or deliberately excluded.
@@ -2944,5 +3080,5 @@ Everything here is either deferred with its direction recorded or deliberately e
 | Device registers as types | Exploratory, for drivers and kernels. `Register(T)`, `ReadOnly(T)`, and `WriteOnly(T)` hold a `T` in device memory that only their own `read(&Self)`, `write(&mut Self, T)`, and `modify` touch, each access being exactly one volatile access of 1, 2, 4, or 8 bytes, with `T: type(Bits)`. A device is a `#[repr(C)]` struct of them, made once by an `unsafe` `mmio::map(Device, address)`, and safe to use from then on. The language would need one rule: no access to memory inside a `Register` is ever made except by those functions, even through a reference that otherwise allows early reads. Until then, 10.21.12 applies. |
 | Interrupt handlers and per-CPU data | Exploratory, for kernels. An interrupt handler is a naked function today (14.8.8); an `extern "interrupt" fn` would have the compiler save and restore registers. `#[thread_local]` relies on the operating system’s threads, which a kernel has to provide itself. |
 | Hot reload | Exploratory. A long-running program hands its main loop to `live::run`, in `std`, and `hexc dev` builds what changed and swaps the code between two rounds of the loop, when no code of the program runs and nothing is borrowed from its state. It needs no syntax. How values keep their data when their type changes is open; until it is settled, such a change restarts the program. |
-| Shaders | Planned soon, perhaps after vectors, and to be designed in full before that. One program would hold its code for the CPU and for the GPU, which is compiled to SPIR-V for Vulkan, and both would share types, their layout, and functions. The direction so far: a back end of its own from the compiler’s middle form; shaders are functions with an attribute; a type in a library for an address on the GPU, and no new kind of pointer; assembly blocks for the instructions of SPIR-V; and the compiled shader as a constant of the program. No recursion, function pointers, trait objects, or allocation in a shader. |
+| Ray tracing, and constants set as a shader is loaded | Not in the library `gpu` yet. `core::spirv` reaches both (14.9.26). |
 | hex-vm, scripts, and mods | hex-vm is to be reworked, and is not a target until then. The language needs nothing special for scripts and mods: a script is ordinary Hexlang compiled for hex-vm, or for WebAssembly. Whether a script shares the memory of the program that runs it is not decided. |

@@ -1,0 +1,353 @@
+// Shaders for a GPU, in Hexlang (spec 14.9). A shader is an ordinary function, and a constant
+// compiles it:
+//
+//     struct Args { input: Slice(f32), output: SliceMut(f32), scale: f32 }
+//
+//     fn scale(mut args: Args, id: ThreadId) {
+//         if id.x >= args.input.len() { return; }
+//         args.output[id] = args.input[id.x] * args.scale;
+//     }
+//
+//     const SCALE: Compute(Args) = compute(scale, [64]);
+//
+// This says what a shader is made of, and nothing of how a program runs one.
+
+use core::spirv;
+use core::spirv::{Decoration, Entry, Mode, Stage, Storage, Vector};
+
+// ---------------------------------------------------------------------------
+// Shaders
+
+/// A compute shader that takes `Args`. What it holds is all that a library needs to run it.
+pub struct Compute(Args: type) {
+    /// SPIR-V, whose entry point is `main`.
+    pub code: &'static [u32],
+    /// How many threads a group has in each dimension.
+    pub group: [u32; 3],
+}
+
+impl<Args: type> Compute(Args) {
+    /// How many groups have at least `threads` threads in each dimension. The threads past the end
+    /// run too.
+    pub fn groups_for<N: usize>(c: &Self, threads: [u32; N]): [u32; N] {
+        mut groups := threads;
+        for i in 0..N {
+            size := c.group[i];
+            groups[i] = (threads[i] / size) + (if (threads[i] % size) == 0 { 0 } else { 1 });
+        }
+        groups
+    }
+}
+
+/// The shader that runs `f` once for each thread, in groups of the size `group`: `[64]` for a
+/// `ThreadId`, `[8, 8]` for a `ThreadId2`, and `[4, 4, 4]` for a `ThreadId3`.
+///
+/// Every thread is given the same `Args`, of at most 256 bytes. A group has from 1 to 256
+/// threads, and at most 64 in the third dimension.
+pub fn compute<Args: type(Sized, Reflect), Id: type(Thread(N), Reflect), N: usize>(
+    comptime f: fn(Args, Id),
+    comptime group: [u32; N],
+): Compute(Args) {
+    made(f, group, true)
+}
+
+/// `compute`, but a release build has no checks in the shader. A debug build has them.
+///
+/// # Safety
+///
+/// None of the checks of the language fails in any thread. One that would have may overwrite
+/// anything in memory of the GPU.
+pub unsafe fn compute_unchecked<Args: type(Sized, Reflect), Id: type(Thread(N), Reflect), N: usize>(
+    comptime f: fn(Args, Id),
+    comptime group: [u32; N],
+): Compute(Args) {
+    made(f, group, false)
+}
+
+fn made<Args: type(Sized, Reflect), Id: type(Thread(N), Reflect), N: usize>(
+    comptime f: fn(Args, Id),
+    comptime group: [u32; N],
+    comptime checks: bool,
+): Compute(Args) {
+    comptime if sizeof(Args) > 256 {
+        @error("the arguments of a shader take at most 256 bytes; put some of them behind a `Ptr`");
+    }
+    comptime size := size_of_group(group);
+    .{
+        // SAFETY: the entry point has the size that `group` says, and what a shader without checks
+        // needs is what `compute_unchecked` asks for.
+        code: unsafe {
+            spirv::compile([Entry {
+                name: "main",
+                stage: Stage::COMPUTE,
+                modes: &[Mode { number: Mode::LOCAL_SIZE, operands: &size }],
+                run: || enter<Args, Id, N>(f),
+            }], checks)
+        },
+        group: size,
+    }
+}
+
+/// `group` in three dimensions
+fn size_of_group<N: usize>(group: [u32; N]): [u32; 3] {
+    mut size: [u32; 3] = [1, 1, 1];
+    mut threads := 1u64;
+    for i in 0..N {
+        if group[i] == 0 { @panic("a group has at least 1 thread in each dimension"); }
+        if group[i] > 256 { @panic("a group has at most 256 threads"); }
+        size[i] = group[i];
+        threads *= group[i] as u64;
+    }
+    if threads > 256 { @panic("a group has at most 256 threads"); }
+    if size[2] > 64 { @panic("a group has at most 64 threads in the third dimension"); }
+    size
+}
+
+/// What the GPU starts for each thread
+fn enter<Args: type(Sized), Id: type(Thread(N)), N: usize>(comptime f: fn(Args, Id)) {
+    // SAFETY: the CPU has given the shader an `Args`, and each thread has a copy of its own.
+    args := unsafe { core::ptr::read(spirv::variable<Args>("args", Storage::PUSH_CONSTANT, &[]) as *Args) };
+    f(args, Id::here());
+}
+
+// ---------------------------------------------------------------------------
+// Threads
+
+/// Which thread this is, of those in one dimension.
+pub struct ThreadId {
+    /// Its number among all threads.
+    pub x: u32,
+    /// The number of its group.
+    pub group: u32,
+    /// Its number in the group.
+    pub local: u32,
+    stays: Stays,
+}
+
+/// Which thread this is, of those in two dimensions.
+pub struct ThreadId2 { pub x: u32, pub y: u32, pub group: [u32; 2], pub local: [u32; 2], stays: Stays }
+
+/// Which thread this is, of those in three dimensions.
+pub struct ThreadId3 { pub x: u32, pub y: u32, pub z: u32, pub group: [u32; 3], pub local: [u32; 3], stays: Stays }
+
+/// In a field, keeps a value with its thread. What only one thread may write is known by its id,
+/// so no other may have that: a raw pointer is neither `Send` nor `Sync`.
+struct Stays { none: [*mut u8; 0] }
+
+impl Copy for Stays {}
+impl Clone for Stays { fn clone(s: &Self): Self { *s } }
+impl Copy for ThreadId {}
+impl Clone for ThreadId { fn clone(id: &Self): Self { *id } }
+impl Copy for ThreadId2 {}
+impl Clone for ThreadId2 { fn clone(id: &Self): Self { *id } }
+impl Copy for ThreadId3 {}
+impl Clone for ThreadId3 { fn clone(id: &Self): Self { *id } }
+
+/// The id of a thread, of those in `N` dimensions.
+pub trait Thread(N: usize) is type(Sized) {
+    /// That of the thread that calls it.
+    fn here(): Self;
+}
+
+// The numbers of the built-in values
+const GROUP: u32 = 26;
+const LOCAL: u32 = 27;
+const THREAD: u32 = 28;
+
+/// What the GPU gives each thread for the built-in value `number`
+fn given(comptime name: &'static str, comptime number: u32): [u32; 3] {
+    from: *Vector(u32, 3) = spirv::variable<Vector(u32, 3)>(
+        name, Storage::INPUT, &[Decoration { number: Decoration::BUILT_IN, operands: &[number] }],
+    );
+    // SAFETY: the GPU has filled it before the thread starts.
+    unsafe { (*from).lanes }
+}
+
+impl Thread(1) for ThreadId {
+    fn here(): Self {
+        .{
+            x: given("thread", THREAD)[0],
+            group: given("group", GROUP)[0],
+            local: given("local", LOCAL)[0],
+            stays: .{ none: [] },
+        }
+    }
+}
+
+impl Thread(2) for ThreadId2 {
+    fn here(): Self {
+        [x, y, _] := given("thread", THREAD);
+        [group_x, group_y, _] := given("group", GROUP);
+        [local_x, local_y, _] := given("local", LOCAL);
+        .{ x: x, y: y, group: [group_x, group_y], local: [local_x, local_y], stays: .{ none: [] } }
+    }
+}
+
+impl Thread(3) for ThreadId3 {
+    fn here(): Self {
+        [x, y, z] := given("thread", THREAD);
+        .{ x: x, y: y, z: z, group: given("group", GROUP), local: given("local", LOCAL), stays: .{ none: [] } }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memory
+//
+// What these are to is in memory of the GPU. The CPU can make, keep, and copy them, and only a
+// shader can use what is there.
+
+/// An address of the GPU. There is nothing at 0, which stands for `.none` in an optional.
+const Address: type(Copy) = u64 is 1..;
+
+/// The address of a `T`, which every thread may read.
+pub struct Ptr(T: type(Send, Sync)) { address: u64 is 1.. }
+
+impl<T: type(Send, Sync)> Copy for Ptr(T) {}
+impl<T: type(Send, Sync)> Clone for Ptr(T) { fn clone(p: &Self): Self { *p } }
+
+impl<T: type(Send, Sync, Sized)> Ptr(T) {
+    /// The `T` at `address`, as the GPU counts.
+    ///
+    /// # Safety
+    ///
+    /// Until the last shader that is given it has ended, a valid `T` is there, and nothing writes
+    /// it but through an atomic in it.
+    pub unsafe fn new(address: u64 is 1..): Self { .{ address: address } }
+
+    pub fn address(p: Self): u64 { p.address }
+
+    /// The `T` that is `n` of them further.
+    ///
+    /// # Safety
+    ///
+    /// There is one, as `new` asks for.
+    pub unsafe fn offset(p: Self, n: i32): Self {
+        // SAFETY: the caller says that a value is there.
+        .{ address: unsafe { moved<T>(p.address, n) } }
+    }
+}
+
+impl<T: type(Send, Sync, Sized)> Deref for Ptr(T) {
+    const Target: type = T;
+    fn deref(p: &Self): &T {
+        // SAFETY: a `T` is there, as `new` asks for.
+        unsafe { &*spirv::at<T>(p.address) }
+    }
+}
+
+/// The address of a `T`, which a shader may write.
+pub struct PtrMut(T: type(Send)) { address: u64 is 1.. }
+
+impl<T: type(Send)> Copy for PtrMut(T) {}
+impl<T: type(Send)> Clone for PtrMut(T) { fn clone(p: &Self): Self { *p } }
+
+impl<T: type(Send, Sized)> PtrMut(T) {
+    /// The `T` at `address`, as the GPU counts.
+    ///
+    /// # Safety
+    ///
+    /// Until the last shader that is given it has ended, there is room for a `T`, and nothing but
+    /// those shaders uses it.
+    pub unsafe fn new(address: u64 is 1..): Self { .{ address: address } }
+
+    pub fn address(p: Self): u64 { p.address }
+
+    /// The `T` that is `n` of them further.
+    ///
+    /// # Safety
+    ///
+    /// There is room for one, as `new` asks for.
+    pub unsafe fn offset(p: Self, n: i32): Self {
+        // SAFETY: the caller says that there is room for a value.
+        .{ address: unsafe { moved<T>(p.address, n) } }
+    }
+
+    /// Writes `x`. What was there is not dropped.
+    ///
+    /// # Safety
+    ///
+    /// No other thread uses this `T` at the same time.
+    pub unsafe fn write(p: Self, x: T) {
+        // SAFETY: there is room for a `T`, and the caller says that only this thread uses it.
+        unsafe { core::ptr::write(spirv::at<T>(p.address), x); }
+    }
+
+    /// # Safety
+    ///
+    /// A valid `T` is there, and no other thread uses it for as long as this reference is used.
+    pub unsafe fn as_mut(p: &mut Self): &mut T {
+        // SAFETY: as the caller says.
+        unsafe { &mut *spirv::at<T>(p.address) }
+    }
+}
+
+/// `address`, moved by `n` values of `T`
+///
+/// # Safety
+///
+/// What is there is no 0.
+unsafe fn moved<T: type(Sized)>(address: Address, n: i32): Address {
+    by := (n as i64) *% (sizeof(T) as i64);
+    // SAFETY: as the caller says.
+    unsafe { core::num::narrow_unchecked((address as u64) +% (by as u64)) }
+}
+
+/// Values one after another, which every thread may read. It is used as a `[T]`.
+pub struct Slice(T: type(Send, Sync)) { data: Ptr(T), len: u32 }
+
+impl<T: type(Send, Sync)> Copy for Slice(T) {}
+impl<T: type(Send, Sync)> Clone for Slice(T) { fn clone(s: &Self): Self { *s } }
+
+impl<T: type(Send, Sync, Sized)> Slice(T) {
+    /// # Safety
+    ///
+    /// `Ptr::new` could give each of the `len` values from `data` on.
+    pub unsafe fn new(data: Ptr(T), len: u32): Self { .{ data: data, len: len } }
+
+    pub fn empty(): Self { .{ data: .{ address: nowhere<T>() }, len: 0 } }
+
+    pub fn len(s: &Self): u32 { s.len }
+}
+
+impl<T: type(Send, Sync, Sized)> Deref for Slice(T) {
+    const Target: type = [T];
+    fn deref(s: &Self): &[T] {
+        // SAFETY: so many values are there, as `new` asks for.
+        unsafe { &*core::ptr::slice(spirv::at<T>(s.data.address) as *T, s.len as usize) }
+    }
+}
+
+/// Values one after another, of which each thread may use the one with its number.
+pub struct SliceMut(T: type(Send)) { data: PtrMut(T), len: u32 }
+
+impl<T: type(Send, Sized)> SliceMut(T) {
+    /// # Safety
+    ///
+    /// `PtrMut::new` could give each of the `len` values from `data` on, and a valid one is there.
+    /// No other slice that the same shader is given has any of them.
+    pub unsafe fn new(data: PtrMut(T), len: u32): Self { .{ data: data, len: len } }
+
+    pub fn empty(): Self { .{ data: .{ address: nowhere<T>() }, len: 0 } }
+
+    pub fn len(s: &Self): u32 { s.len }
+}
+
+impl<T: type(Send, Sized)> Index(ThreadId) for SliceMut(T) {
+    const Output: type = T;
+    #[at_caller]
+    fn index(s: &Self, id: ThreadId): &T {
+        // SAFETY: so many values are there, as `new` asks for, and no other thread has this id.
+        unsafe { &(*core::ptr::slice(spirv::at<T>(s.data.address) as *T, s.len as usize))[id.x] }
+    }
+}
+
+impl<T: type(Send, Sized)> IndexMut(ThreadId) for SliceMut(T) {
+    #[at_caller]
+    fn index_mut(s: &mut Self, id: ThreadId): &mut T {
+        // SAFETY: as for `index`.
+        unsafe { &mut (*core::ptr::slice_mut(spirv::at<T>(s.data.address), s.len as usize))[id.x] }
+    }
+}
+
+/// An address for no values of `T`
+fn nowhere<T: type(Sized)>(): Address { core::num::narrow(alignof(T) as u64) catch 1 }

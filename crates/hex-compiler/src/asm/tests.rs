@@ -186,6 +186,7 @@ pub(crate) fn runs(own: Target, name: &str, source: &str, routines: &str) {
         Arch::Arm => &["qemu-arm", "-cpu", "cortex-m7"],
         Arch::Riscv32 => &["qemu-riscv32"],
         Arch::Riscv64 => &["qemu-riscv64"],
+        Arch::Spirv => unreachable!("a shader is no program"),
     };
     let base = std::env::temp_dir().join(format!("hex_asm_{}_{name}_{}", std::process::id(), arch.name()));
     let file = base.with_extension("c");
@@ -326,6 +327,7 @@ fn runs_everywhere(arch: Arch, name: &str, needs_f64: bool, text: &str) {
         Arch::Riscv64 => &["rv64gc"],
         Arch::Arm => &["cortex-m3", "cortex-m4", "cortex-m7"],
         Arch::Riscv32 => &["rv32imac", "rv32imafc", "rv32gc"],
+        Arch::Spirv => unreachable!("a shader has no processor"),
     };
     for processor in processors {
         let target = Target::new(arch, Os::Linux);

@@ -152,10 +152,13 @@ impl Writer<'_> {
             BinOp::Div(mode) | BinOp::Rem(mode) => {
                 let is_div = matches!(op, BinOp::Div(_));
                 let sign = if is_div { "/" } else { "%" };
-                if mode == Mode::Unchecked {
+                // The remainder of the least number and -1 is 0 in every mode, and nothing in C.
+                if (mode == Mode::Unchecked) && (is_div || !int.signed) {
                     return Ok(format!("(({ty})({x} {sign} {y}))"));
                 }
-                self.trap_if(here, out, &format!("{y} == 0"), Trap::DivideByZero, span);
+                if mode != Mode::Unchecked {
+                    self.trap_if(here, out, &format!("{y} == 0"), Trap::DivideByZero, span);
+                }
                 if !int.signed {
                     return Ok(format!("(({ty})({x} {sign} {y}))"));
                 }
@@ -498,6 +501,18 @@ impl Writer<'_> {
             Intrinsic::TargetOs => format!("{}", self.db.target().os as u32),
             Intrinsic::TargetFeatures => format!("{}ull", self.db.target().features.bits()),
             Intrinsic::IsComptime => "0".to_string(),
+            Intrinsic::ShaderCode => {
+                let what = "a shader is made while the program runs; one is only made as a part of a constant, or of \
+                            what is after `comptime`";
+                return Err(self.wrong(what.to_string(), here.file, Some(span)));
+            }
+            Intrinsic::ShaderVariable | Intrinsic::ShaderAddress => {
+                let what = format!(
+                    "memory of the GPU is reached in a program for `{}`; only a shader can read and write it",
+                    self.db.target().arch.name()
+                );
+                return Err(self.wrong(what, here.file, Some(span)));
+            }
             Intrinsic::Expect => {
                 // What it is usually is an argument that is known at compile time.
                 let mut args = self.db.types.list(of.args).iter().filter_map(|&arg| match arg {

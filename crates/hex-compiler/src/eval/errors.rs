@@ -62,6 +62,8 @@ pub enum Why {
     Foreign(String),
     #[error("assembly does not run at compile time")]
     Assembly,
+    #[error("this is only there in a shader")]
+    OnlyInShader,
     #[error("what `{0}` holds changes at run time, so it cannot be used at compile time")]
     ChangingStatic(String),
     #[error("this value holds a pointer into a heap block that ends when it is computed; `ptr::make_static` keeps one")]
