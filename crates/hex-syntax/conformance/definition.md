@@ -3004,6 +3004,18 @@ const SUM: Compute(Sum) = compute(load, [64]).then(add_up);
 
 All threads of a group end one phase before any begins the next. The compiler puts the barrier there, so no thread can miss it or read a value too early. A phase that returns nothing is the last one. `first_in_group` gives a `GroupId` to one thread of each group.
 
+[14.9.30] **Reducing the values of a group.** `reduce` is `then` with a step in between: a first function makes one value of all that the group gave, and each thread is given that value in place of the array. This does what `SUM` above does, and is faster, since no thread has to go through all the values:
+
+```
+fn store(mut args: Sum, total: f32, id: ThreadId) {
+    if group! := id.first_in_group() { args.sums[group] = total; }
+}
+
+const SUM: Compute(Sum) = compute(load, [64]).reduce(|values| values.sum(|v| *v), store);
+```
+
+The first function takes a `&Values(V, N)`, which has `sum`, `min`, `max`, `any`, and `all`. It is given no id, so every thread does the same in it, and none can be missing from a sum. The threads that the GPU runs together, a wave, do this with an instruction of their own. How many these are depends on the GPU, and changes nothing but the last digits of a sum of floats, and which of `0.0` and `-0.0` is the least or the greatest. A sum of integers traps when all of it does not fit, whatever a part of it comes to. When a check fails in this function, no thread of the group runs the second one.
+
 [14.9.11] **Memory of a group.** Instead of giving values to each other, the phases of a compute shader may share one. Each then takes a `&T` last, with `T: type(Sync)`, which atomics change:
 
 ```
@@ -3075,7 +3087,7 @@ Here `best` always leads into `values`. With `r := if a > b { &a } else { &b }`,
 
 [14.9.27] **`asm spirv`** is an assembly block (14.8) of SPIR-V’s instructions. There are no registers, so every name in it is a value, or one that an instruction makes. An operand that is a type is a type of Hexlang.
 
-[14.9.28] **What the GPU must have.** Vulkan 1.4 with `shaderInt64`, by which addresses are computed, is enough for a shader without images. One with images needs `VK_EXT_descriptor_heap`. A shader that uses more, such as `f64`, says so, and the library that runs shaders does not load it on a GPU without that. A program that runs shaders by itself turns on `bufferDeviceAddress`, `vulkanMemoryModel`, `shaderInt64`, and `shaderZeroInitializeWorkgroupMemory`, and what else the capabilities of the module ask for, such as `storageBuffer8BitAccess` for a `u8` in memory. The code of a debug build that reports a check also needs `VK_KHR_shader_abort`, and the two extensions which that builds on: `VK_KHR_device_fault` and `VK_KHR_shader_constant_data`.
+[14.9.28] **What the GPU must have.** Vulkan 1.4 with `shaderInt64`, by which addresses are computed, is enough for a shader without images. One with images needs `VK_EXT_descriptor_heap`. A shader that uses more, such as `f64`, says so, and the library that runs shaders does not load it on a GPU without that. A program that runs shaders by itself turns on `bufferDeviceAddress`, `vulkanMemoryModel`, `shaderInt64`, and `shaderZeroInitializeWorkgroupMemory`, and what else the capabilities of the module ask for, such as `storageBuffer8BitAccess` for a `u8` in memory. In `reduce`, numbers of 64 bits need `shaderSubgroupExtendedTypes`. The code of a debug build that reports a check also needs `VK_KHR_shader_abort`, and the two extensions which that builds on: `VK_KHR_device_fault` and `VK_KHR_shader_constant_data`.
 
 [14.9.29] **Seeing a shader.** `hexc shaders` writes the SPIR-V of each shader that a constant of a package has to a file, `.hex/shaders/game.BLUR.spv` for the constant `game::BLUR`, for the tools that Vulkan has. A program needs none of these files, since its shaders are in it.
 

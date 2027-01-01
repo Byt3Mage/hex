@@ -65,9 +65,14 @@ fn is_valid(words: &[u32]) {
 /// Runs the only shader of the program for so many threads. It is given a `SliceMut` and a
 /// `Slice(u32)` with `given`, and the words that it wrote are returned, `words` for each thread.
 fn run(text: &str, threads: u32, words: u32, given: &[u32]) -> Vec<Vec<u32>> {
+    run_in_waves(u32::MAX, text, threads, words, given)
+}
+
+/// The same on a GPU that runs so many threads of a group together
+fn run_in_waves(wave: u32, text: &str, threads: u32, words: u32, given: &[u32]) -> Vec<Vec<u32>> {
     let made = shaders_of(text).expect("no errors");
     let [shader] = &made[..] else { panic!("{} shaders", made.len()) };
-    let machine = ran(shader, threads, words, given);
+    let machine = ran(shader, wave, threads, words, given);
     let all: Vec<u32> = machine.memory[..((threads * words * 4) as usize)]
         .as_chunks::<4>()
         .0
@@ -78,15 +83,24 @@ fn run(text: &str, threads: u32, words: u32, given: &[u32]) -> Vec<Vec<u32>> {
 }
 
 /// The machine that has run `shader` so
-fn ran(shader: &[u32], threads: u32, words: u32, given: &[u32]) -> Machine {
+fn ran(shader: &[u32], wave: u32, threads: u32, words: u32, given: &[u32]) -> Machine {
     let size = threads * words * 4;
     // What nothing was written to is easy to see.
     let mut memory = vec![0xaa; size as usize];
     memory.extend(given.iter().flat_map(|word| word.to_le_bytes()));
     let mut machine = Machine::new(shader, memory);
+    machine.wave = wave;
     let high = (START >> 32) as u32;
     machine.run(threads, &[0, high, threads, 0, size, high, given.len() as u32, 0]);
     machine
+}
+
+/// The line and the column where `part` is first in `text`
+fn place_of(text: &str, part: &str) -> (usize, usize) {
+    let at = text.find(part).expect("it is there");
+    let before = &text[..at];
+    let line = before.matches('\n').count() + 1;
+    (line, at - before.rfind('\n').map_or(0, |at| at + 1) + 1)
 }
 
 /// What `gpu::trap_in` makes of a report, as it is shown
@@ -373,6 +387,186 @@ fn a_check_that_fails_ends_the_phases_of_the_group() {
     assert_eq!(did, [true, true, false, false, false, false, true, false]);
 }
 
+/// The words that each thread of a shader with the phases `make` wrote, in groups of 8, which are the
+/// same for waves of every size. A group is `None` when none of its threads wrote any.
+fn reduced<const WORDS: usize>(decls: &str, make: &str, given: &[i32]) -> Vec<Option<[u32; WORDS]>> {
+    let given: Vec<u32> = given.iter().map(|&x| x as u32).collect();
+    let text = phases(decls, make).replace("[u32; 2]", &format!("[u32; {WORDS}]"));
+    let threads = given.len() as u32;
+    let of_waves = [1, 3, 5, 8].map(|wave| {
+        let made = run_in_waves(wave, &text, threads, WORDS as u32, &given);
+        let of_group = |group: &[Vec<u32>]| {
+            assert!(
+                group.iter().all(|words| *words == group[0]),
+                "the threads of a group have the same"
+            );
+            let words: [u32; WORDS] = group[0][..].try_into().expect("so many words");
+            (words != [0xaaaa_aaaa; WORDS]).then_some(words)
+        };
+        made.chunks(8).map(of_group).collect::<Vec<_>>()
+    });
+    assert!(of_waves.iter().all(|made| *made == of_waves[0]), "{of_waves:?}");
+    of_waves.into_iter().next().unwrap_or_default()
+}
+
+// rule: 14.9.30, 11.16.3, 11.16.21, 11.16.22
+#[test]
+fn a_group_reduces_its_values() {
+    let decls = "
+        struct All {
+            sum: i32, bits: u32, small: i8, wide: i64, float: f32,
+            least: i32, most: u32, low: f32, high: f32, flags: [bool; 4],
+        }
+        fn first(a: A, id: ThreadId): i32 { a.given[id.x] as i32 }
+        fn make(v: &gpu::Values(i32, 8)): All {
+            .{
+                sum: v.sum(|x| *x),
+                bits: v.sum(|x| 1u32 << ((*x & 7) as u32)),
+                small: v.sum(|x| (*x % 10) as i8),
+                wide: v.sum(|x| (*x as i64) << 32),
+                float: v.sum(|x| *x as f32),
+                least: v.min(|x| *x),
+                most: v.max(|x| *x as u32),
+                low: v.min(|x| if *x == 2 { f32::from_bits(0x7fc0_0000) } else { *x as f32 }),
+                high: v.max(|x| if *x == 2 { f32::from_bits(0x7fc0_0000) } else { *x as f32 }),
+                flags: [v.any(|x| *x == 7), v.any(|x| *x > 1000), v.all(|x| *x != 1000), v.all(|x| *x > 2)],
+            }
+        }
+        fn store(mut a: A, all: All, id: ThreadId) {
+            mut flags := 0u32;
+            for i in 0..4usize { if all.flags[i] { flags |= 1 << i; } }
+            a.out[id] = [
+                all.sum as u32, all.bits, all.small as u32, (all.wide >> 32) as u32, all.float.to_bits(),
+                all.least as u32, all.most, all.low.to_bits(), all.high.to_bits(), flags,
+            ];
+        }
+    ";
+    let given = [3, 2, 9, 4, 7, 6, 5, 8, -3, -20, 2, 1000, 40, -5, 60, 70];
+    let want = |values: &[i32], flags: u32| {
+        let float = |of: fn(f32, f32) -> f32| {
+            let known = values.iter().filter(|&&x| x != 2).map(|&x| x as f32);
+            known.reduce(of).expect("there are some").to_bits()
+        };
+        let sum: i32 = values.iter().sum();
+        Some([
+            sum as u32,
+            values.iter().map(|x| 1 << (x & 7)).sum(),
+            values.iter().map(|x| x % 10).sum::<i32>() as u32,
+            sum as u32,
+            (sum as f32).to_bits(),
+            values.iter().copied().min().expect("there are some") as u32,
+            values.iter().map(|&x| x as u32).max().expect("there are some"),
+            float(f32::min),
+            float(f32::max),
+            flags,
+        ])
+    };
+    let want = [want(&given[..8], 0b0101), want(&given[8..], 0b0000)];
+    for make in [
+        "compute(first, [8]).reduce(make, store)",
+        "unsafe { compute_unchecked(first, [8]) }.reduce(make, store)",
+        // A closure is given what it takes.
+        "compute(first, [8]).reduce(|v| make(v), store)",
+        // And the phase before gives the values.
+        "compute(first, [8]).reduce(|v| v.sum(|x| *x), |a, _, id| a.given[id.x] as i32).reduce(make, store)",
+    ] {
+        assert_eq!(reduced(decls, make, &given), want, "{make}");
+    }
+}
+
+// rule: 14.9.23, 14.9.30, 11.16.21
+#[test]
+fn a_sum_that_does_not_fit_ends_the_group() {
+    let decls = "
+        fn first(a: A, id: ThreadId): u32 { a.given[id.x] }
+        fn store(mut a: A, sum: u64, id: ThreadId) { a.out[id] = [sum as u32, (sum >> 32) as u32]; }
+    ";
+    let sums = |ty: &str, groups: [[i32; 8]; 2]| {
+        let make = format!("compute(first, [8]).reduce(|v| v.sum(|x| *x as {ty}) as u64, store)");
+        let made: Vec<Option<[u32; 2]>> = reduced(decls, &make, groups.as_flattened());
+        let whole = |words: Option<[u32; 2]>| words.map(|[low, high]| i64::from(low) | (i64::from(high) << 32));
+        [whole(made[0]), whole(made[1])]
+    };
+    let group = |first: [i32; 3]| [first[0], first[1], first[2], 0, 0, 0, 0, 0];
+    // What only some of them add up to does not count.
+    let made = sums("i32", [group([i32::MAX, 1, -1]), group([i32::MAX, 1, 0])]);
+    assert_eq!(made, [Some(i32::MAX.into()), None]);
+    let made = sums("i32", [group([i32::MIN, 1, -1]), group([i32::MIN, 1, -2])]);
+    assert_eq!(made, [Some(i32::MIN.into()), None]);
+    let made = sums("u32", [group([-2, 1, 0]), group([-2, 1, 1])]);
+    assert_eq!(made, [Some(u32::MAX.into()), None]);
+    assert_eq!(
+        sums("u8", [group([200, 50, 5]), group([200, 50, 6])]),
+        [Some(255), None]
+    );
+    assert_eq!(sums("i16", [[-4096; 8], [-4097; 8]]), [Some(-32768), None]);
+    let made = sums("i64", [[i32::MIN; 8], [-1; 8]]);
+    assert_eq!(made, [Some(8 << 31), Some(8 * i64::from(u32::MAX))]);
+    let high = "compute(first, [8]).reduce(|v| v.sum(|x| (*x as u64) << 32), store)";
+    let made: Vec<Option<[u32; 2]>> = reduced(decls, high, [group([-2, 1, 0]), group([-2, 1, 1])].as_flattened());
+    assert_eq!(made, [Some([0, u32::MAX]), None]);
+}
+
+// rule: 11.16.21
+#[test]
+fn values_are_reduced_more_than_once() {
+    let decls = "
+        fn first(a: A, id: ThreadId): u32 { a.given[id.x] }
+        fn store(mut a: A, below: u32, id: ThreadId) { a.out[id] = [below, 1]; }
+    ";
+    let make = "compute(first, [8]).reduce(|v| { most := v.max(|x| *x); v.sum(|x| most - *x) }, store)";
+    let given = [1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9, 9, 9, 9, 10];
+    assert_eq!(reduced(decls, make, &given), [Some([28, 1]), Some([7, 1])]);
+}
+
+// rule: 14.9.23, 14.9.30
+#[test]
+fn a_debug_build_says_which_check_of_a_group_failed() {
+    let text = phases(
+        "
+        fn first(a: A, id: ThreadId): u32 { a.given[id.x] }
+        fn total(v: &gpu::Values(u32, 2)): u32 {
+            v.sum(|x| 100 / *x) + v.sum(|x| *x)
+        }
+        fn store(mut a: A, sum: u32, id: ThreadId) { a.out[id] = [sum, 1]; }",
+        "compute(first, [2]).reduce(total, store)",
+    );
+    let made = shaders_for(&text, true).expect("no errors");
+    for (given, place, what) in [
+        ([1, 0], "100 / *x", "division by zero"),
+        ([u32::MAX, 5], "v.sum(|x| *x)", "integer overflow"),
+    ] {
+        let report = ran(&made[1], u32::MAX, 2, 2, &given).report.expect("something is said");
+        let (line, column) = place_of(&text, place);
+        let said = read(&report);
+        let want = format!("app.hxl:{line}:{column}: {what}, in thread ");
+        assert!(said.starts_with(&want), "{said}");
+    }
+}
+
+// rule: 14.9.23, 14.9.24, 14.9.30
+#[test]
+fn a_check_that_fails_as_a_group_reduces_ends_it() {
+    let decls = "
+        fn first(a: A, id: ThreadId): u32 { a.given[id.x] }
+        fn store(mut a: A, sum: u32, id: ThreadId) { a.out[id] = [sum, 1]; }
+        fn known(x: u32): u32 { if x == 0 { @panic(\"there is none\"); } x }
+    ";
+    let given = [1, 2, 4, 5, 10, 20, 25, 50, 1, 1, 1, 1, 1, 0, 1, 1];
+    let divided = given[..8].iter().map(|x| 100 / x).sum::<i32>() as u32;
+    let sum = given[..8].iter().sum::<i32>() as u32;
+    for (make, want) in [
+        ("compute(first, [8]).reduce(|v| v.sum(|x| 100 / *x), store)", divided),
+        ("compute(first, [8]).reduce(|v| v.sum(|x| known(*x)), store)", sum),
+        (
+            "unsafe { compute_unchecked(first, [8]) }.reduce(|v| v.sum(|x| known(*x)), store)",
+            sum,
+        ),
+    ] {
+        assert_eq!(reduced(decls, make, &given), [Some([want, 1]), None], "{make}");
+    }
+}
+
 // rule: 14.9.10, 14.9.15, 11.16.7, 11.16.8, 11.16.13
 #[test]
 fn one_thread_has_the_id_of_the_group() {
@@ -506,18 +700,16 @@ fn a_debug_build_says_which_check_failed() {
     for ((given, what), place) in all.into_iter().zip(lines) {
         // The thread before is right, and has written nothing yet.
         let given = if given == 40 { [40, 0] } else { [1, given] };
-        let machine = ran(debug_code, 2, 2, &given);
+        let machine = ran(debug_code, u32::MAX, 2, 2, &given);
         let report = machine.report.unwrap_or_else(|| panic!("nothing is said for {what}"));
-        let at = text.find(place).expect("it is there");
-        let line = text[..at].matches('\n').count() + 1;
-        let column = at - text[..at].rfind('\n').map_or(0, |at| at + 1) + 1;
+        let (line, column) = place_of(&text, place);
         assert_eq!(
             read(&report),
             format!("app.hxl:{line}:{column}: {what}, in thread (1, 0, 0)"),
         );
     }
     // Nothing is wrong.
-    let machine = ran(debug_code, 2, 2, &[1, 1]);
+    let machine = ran(debug_code, u32::MAX, 2, 2, &[1, 1]);
     assert!(machine.report.is_none());
     assert_eq!(machine.memory[..4], [1, 0, 0, 0]);
 }

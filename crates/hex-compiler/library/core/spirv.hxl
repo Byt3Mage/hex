@@ -97,6 +97,37 @@ pub unsafe fn compile_debug<N: usize>(entries: [Entry; N]): ?&'static [u32] {
 #[intrinsic(shader_code)]
 unsafe fn code<N: usize>(entries: [Entry; N], checks: u32): &'static [u32];
 
+/// What `wave` makes of the numbers of several threads.
+pub union Wave {
+    /// Their sum, which wraps.
+    sum,
+    /// The sum of those before this thread. In the first, that is 0.
+    before,
+    /// The least. Of floats, a NaN counts only beside others. Of `bool`s, it says whether all are true.
+    min,
+    /// The greatest, as `min` is the least. Of `bool`s, it says whether any is true.
+    max,
+}
+
+/// One number of the `x` of each thread in the wave: those of a group that the GPU runs together. The
+/// GPU says how many these are, and they may be fewer than it says elsewhere.
+///
+/// Only the threads that reach this call take part. So in an `if`, it is without those for which the
+/// test is false. `T` is an integer, a float, or for `min` and `max`, a `bool`.
+///
+/// Reaching a call of it in code that is in no shader is an error.
+#[intrinsic(shader_wave)] pub fn wave<T: type(Copy)>(comptime how: Wave, x: T): T;
+
+/// Ends this thread, as a check that fails does. Nothing is reported, so some other thread had one.
+///
+/// Reaching a call of it in code that is in no shader is an error.
+#[intrinsic(shader_leave)] pub fn leave(): never;
+
+/// Whether this shader has the checks of the language: see `compile`.
+///
+/// Reaching a call of it in code that is in no shader is an error.
+#[intrinsic(shader_has_checks)] pub fn has_checks(): bool;
+
 /// The variable `name` of the shader, which is there once for all calls with the same arguments.
 ///
 /// Reaching a call of it in code that is in no shader is an error.

@@ -27,7 +27,7 @@ use crate::{
         items::{ConstKind, ParamKind},
         subst::Subst,
         traits::{self, Answer},
-        ty::{Arg, Field, TyId, TyKind, ValueId},
+        ty::{Arg, Field, FnMarks, TyId, TyKind, ValueId},
         value::Value,
         values,
     },
@@ -294,8 +294,18 @@ impl Checker<'_> {
         let ty = self.with_length_of(ty, expr);
         let ty = self.with_function_of(ty, expr)?;
         let is_known = !self.db.types.has_vars(Arg::Ty(ty));
-        let want = if is_known { Want::To(ty) } else { Want::Nothing };
-        let mut of = self.value(at, |inner| inner.expr(expr, want))?;
+        let takes = if is_known { None } else { self.taken_by_closure(ty, expr) };
+        let mut of = self.value(at, |inner| {
+            let want = match takes {
+                Some((marks, params)) => {
+                    let ret = inner.fresh();
+                    Want::To(inner.intern(TyKind::Fn { marks, params, ret }))
+                }
+                None if is_known => Want::To(ty),
+                None => Want::Nothing,
+            };
+            inner.expr(expr, want)
+        })?;
         let mut found = self.value_ty(of);
         if !is_known {
             // What it is tells the rest of the type, which it is then made one of.
@@ -322,6 +332,15 @@ impl Checker<'_> {
         };
         let data = self.db.same_data(data, found)?;
         Some(self.db.types.intern_value(Value::data(data)))
+    }
+
+    /// What the closure `expr` takes, when it is to be a function of the type `ty`, of which only the
+    /// result may be unknown: its body tells that.
+    fn taken_by_closure(&mut self, ty: TyId, expr: ExprId) -> Option<(FnMarks, List<TyId>)> {
+        let TyKind::Fn { marks, params, .. } = self.db.types.kind(ty) else { return None };
+        let types = &self.db.types;
+        let is_known = types.list(params).iter().all(|&param| !types.has_vars(Arg::Ty(param)));
+        (is_known && matches!(self.parsed.ast[expr].kind, ExprKind::Closure { .. })).then_some((marks, params))
     }
 
     /// `ty`, what the value `expr` is to be. When only the length of an array is unknown in it,

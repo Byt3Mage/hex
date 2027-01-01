@@ -80,6 +80,10 @@ impl Lower<'_> {
             Intrinsic::OutOfMemory => self.end_by(Trap::OutOfMemory),
             Intrinsic::Overflow => self.end_by(Trap::Overflow),
             Intrinsic::Unreachable => Ok(()),
+            // `inline` ends the block here, too. In a shader that reports, another thread said why.
+            Intrinsic::ShaderLeave => Ok(()),
+            Intrinsic::ShaderHasChecks => self.give_known(to, ty, (self.checks != Checks::None).into()),
+            Intrinsic::ShaderWave => self.wave(of, args[0], to),
             Intrinsic::ShaderCode => self.wrong("a shader is made in a shader"),
             Intrinsic::ShaderVariable => {
                 let pointer = self.outside(of)?;
@@ -727,6 +731,50 @@ impl Lower<'_> {
         self.outside_of.insert(id, (name, ty));
         let spot = self.start_of(id);
         self.pointer(spot, None)
+    }
+
+    /// `core::spirv::wave`
+    fn wave(&mut self, of: FnRef, from: Operand, to: PlaceId) -> Lowering<()> {
+        /// How the numbers are taken together: all, or those of the threads before this one
+        const ALL: u32 = 0;
+        const BEFORE: u32 = 2;
+        let how = self.db.types.list(of.args).iter().find_map(|&arg| match arg {
+            Arg::Value(value) => self.db.types.value(value).as_constant(),
+            _ => None,
+        });
+        // In the order of `core::spirv::Wave`
+        let Some(how @ 0..=3) = how else { return self.mistake("what a wave makes is not known") };
+        // What a thread has that is to leave is not counted.
+        self.leave();
+        let (own, kind) = self.number_of(from)?;
+        let (ty, scope) = (self.ty_of(kind), self.u32(scope::WAVE));
+        self.module.need(capability::WAVES);
+        if let (Kind::Bool, 2 | 3) = (kind, how) {
+            self.module.need(capability::WAVE_VOTE);
+            let op = if how == 2 { op::WAVE_ALL } else { op::WAVE_ANY };
+            let made = self.make(op, Ty::Bool, &[scope, own]);
+            return self.give(to, made);
+        }
+        let [signed, unsigned, float] = match how {
+            0 | 1 => [op::WAVE_I_ADD, op::WAVE_I_ADD, op::WAVE_F_ADD],
+            2 => [op::WAVE_S_MIN, op::WAVE_U_MIN, op::WAVE_F_MIN],
+            _ => [op::WAVE_S_MAX, op::WAVE_U_MAX, op::WAVE_F_MAX],
+        };
+        let op = match kind {
+            Kind::Int(int) if int.signed => signed,
+            Kind::Int(_) => unsigned,
+            Kind::Float(_) => float,
+            _ => return self.wrong("the threads of a wave take numbers together, and this is none"),
+        };
+        self.module.need(capability::WAVE_ARITHMETIC);
+        let (result, made) = (self.module.ty(ty), self.module.id());
+        let taken = if how == 1 { BEFORE } else { ALL };
+        self.act(op, &[result.0, made.0, scope.0, taken, own.0]);
+        let made = match kind {
+            Kind::Int(int) => self.cut(int, made),
+            _ => made,
+        };
+        self.give(to, made)
     }
 
     fn end_by(&mut self, trap: Trap) -> Lowering<()> {

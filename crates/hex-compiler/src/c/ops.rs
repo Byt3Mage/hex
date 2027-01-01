@@ -513,6 +513,13 @@ impl Writer<'_> {
                 );
                 return Err(self.wrong(what, here.file, Some(span)));
             }
+            Intrinsic::ShaderLeave | Intrinsic::ShaderHasChecks | Intrinsic::ShaderWave => {
+                let what = format!(
+                    "what only a shader can do is reached in a program for `{}`",
+                    self.db.target().arch.name()
+                );
+                return Err(self.wrong(what, here.file, Some(span)));
+            }
             Intrinsic::Expect => {
                 // What it is usually is an argument that is known at compile time.
                 let mut args = self.db.types.list(of.args).iter().filter_map(|&arg| match arg {

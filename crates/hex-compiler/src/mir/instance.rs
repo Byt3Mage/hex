@@ -197,6 +197,12 @@ intrinsics! {
     ShaderCode = "shader_code",
     /// Ends a shader with a message and the numbers in it
     ShaderReport = "shader_report",
+    /// Ends a thread of a shader, and says nothing
+    ShaderLeave = "shader_leave",
+    /// Whether the shader has the checks of the language
+    ShaderHasChecks = "shader_has_checks",
+    /// One number of those that the threads have which run together
+    ShaderWave = "shader_wave",
     /// A pointer to a variable of a shader
     ShaderVariable = "shader_variable",
     /// A pointer to an address in memory of the GPU

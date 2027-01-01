@@ -13,9 +13,10 @@
 // This says what a shader is made of, and nothing of how a program runs one.
 // When a check fails in a shader of a debug build, `trap_in` says which one.
 
-use core::{ptr, spirv};
+use core::{ptr, spirv, trap};
 use core::format::{Debug, Format, FormatKind, FormatSpec, Formatter, WriteError};
 use core::mem::Uninit;
+use core::num::{Lane, cast};
 use core::spirv::{Decoration, Entry, Mode, Stage, Storage, Vector};
 use core::trap::TrapInfo;
 
@@ -128,6 +129,90 @@ impl<Args: type(Sized, Reflect), V: type(Sized, Send, Sync, Reflect), Id: type(T
         phases := p.phases ++ [|| later<Args, V, W, Id, N, P>(f)];
         next<Args, W, Id, N, P + 1>(phases, p.group, p.has_checks)
     }
+
+    /// `then`, with one value that `by` makes of all that the group gave. Each thread is given it:
+    ///
+    ///     compute(load, [64]).reduce(|values| values.sum(|v| *v), store)
+    ///
+    /// The threads make it together, which is faster than one that goes through them all. When a
+    /// check fails in `by`, no thread runs `f`.
+    pub fn reduce<R: type(Sized, Send, Sync, Reflect), W: type(Sized, Send, Sync, Reflect)>(
+        p: Self,
+        comptime by: fn(&Values(V, N)): R,
+        comptime f: fn(Args, R, Id): W,
+    ): Next(Args, W, Id, N, P + 1) {
+        phases := p.phases ++ [|| later_reduced<Args, V, R, W, Id, N, P>(by, f)];
+        next<Args, W, Id, N, P + 1>(phases, p.group, p.has_checks)
+    }
+}
+
+/// What the threads of a group gave in a phase, for `Phase::reduce`. Each of these makes one value
+/// of it, and may be used more than once.
+///
+/// A wave is the threads of a group that the GPU runs together, and has an instruction that adds
+/// up one number of each. So each thread of it takes a part of the values, and then the wave takes
+/// these parts together. All waves do so for all values, so none has to wait for another.
+pub struct Values('v, V: type(Sized), N: usize) {
+    all: &'v [V; N],
+    /// This thread takes the value with this number, and each that is so many after it.
+    first: usize,
+    step: usize,
+    stays: Stays,
+}
+
+impl<V: type(Sized), N: usize> Values(V, N) {
+    /// The sum of `of(v)` for each value `v`.
+    ///
+    /// One of integers traps when it is no `T`, whatever some of them add up to. The last digits of
+    /// one of floats are not the same on each GPU, since the order is not.
+    #[at_caller]
+    pub fn sum<T: type(Lane), F: type(fn(&V): T)>(v: &Self, of: F): T {
+        comptime if T is type(Float) {
+            spirv::wave<T>(.sum, v.part(of, |a, b| a + b))
+        } else {
+            sum_of_integers<T, V, F, N>(v, of)
+        }
+    }
+
+    /// The least `of(v)` of all values `v`. Of floats, a NaN counts only beside others, and it may be
+    /// either of `0.0` and `-0.0`.
+    pub fn min<T: type(Lane), F: type(fn(&V): T)>(v: &Self, of: F): T {
+        comptime if T is type(Float) {
+            spirv::wave<T>(.min, v.part(of, |a, b| if (b < a) or (a != a) { b } else { a }))
+        } else {
+            spirv::wave<T>(.min, v.part(of, |a, b| if b < a { b } else { a }))
+        }
+    }
+
+    /// The greatest `of(v)`, as `min` is the least.
+    pub fn max<T: type(Lane), F: type(fn(&V): T)>(v: &Self, of: F): T {
+        comptime if T is type(Float) {
+            spirv::wave<T>(.max, v.part(of, |a, b| if (b > a) or (a != a) { b } else { a }))
+        } else {
+            spirv::wave<T>(.max, v.part(of, |a, b| if b > a { b } else { a }))
+        }
+    }
+
+    /// Whether `test` is true for a value. It may be called for all of them.
+    pub fn any<F: type(fn(&V): bool)>(v: &Self, test: F): bool { spirv::wave(.max, v.part(test, |a, b| a or b)) }
+
+    /// Whether `test` is true for every value. It may be called for all of them.
+    pub fn all<F: type(fn(&V): bool)>(v: &Self, test: F): bool { spirv::wave(.min, v.part(test, |a, b| a and b)) }
+
+    /// What `of` gives for the values of this thread, taken together by `join`
+    fn part<T: type(Sized), F: type(fn(&V): T), J: type(fn(T, T): T)>(v: &Self, of: F, join: J): T {
+        values := &v.all[..];
+        mut at := v.first;
+        // SAFETY: fewer threads come before this one than the group has, and that is `N`.
+        mut all := of(unsafe { values.get_unchecked(at) });
+        loop {
+            at +%= v.step;
+            if at >= N { break; }
+            // SAFETY: as was just seen.
+            all = join(all, of(unsafe { values.get_unchecked(at) }));
+        }
+        all
+    }
 }
 
 /// What a shader with `P` phases is when the last one gives a `V`.
@@ -203,6 +288,57 @@ fn later<
         // SAFETY: as `slot_of` says.
         slot := unsafe { &mut *slot_of<W, N>(P + 1) };
         *slot = Uninit::of(f(given_args<Args>(), values, Id::here()));
+    }
+}
+
+/// The phase that comes after `P` others, and is given what `by` makes of what the last one gave
+fn later_reduced<
+    Args: type(Sized, Reflect), V: type(Sized, Reflect), R: type(Sized, Reflect), W: type(Sized, Reflect),
+    Id: type(Thread, Reflect), N: usize, P: usize,
+>(
+    comptime by: fn(&Values(V, N)): R,
+    comptime f: fn(Args, R, Id): W,
+) {
+    count := spirv::wave(.sum, 1u32);
+    made := by(&Values(V, N) {
+        // SAFETY: each thread of the group wrote its own in the phase before.
+        all: unsafe { &*(values_of<V, N>(P) as *[V; N]) },
+        first: spirv::wave(.before, 1u32) as usize,
+        step: count as usize,
+        stays: .{ none: [] },
+    });
+    // A check that fails in `by` does so in each wave. The others of the wave are still here, and
+    // what they made lacks a part.
+    if spirv::wave(.sum, 1u32) != count { spirv::leave(); }
+    comptime if W == void {
+        f(given_args<Args>(), made, Id::here());
+    } else {
+        // SAFETY: as `slot_of` says.
+        slot := unsafe { &mut *slot_of<W, N>(P + 1) };
+        *slot = Uninit::of(f(given_args<Args>(), made, Id::here()));
+    }
+}
+
+/// `Values::sum` of integers. A wave cannot say that a sum is over, so the two halves of their bits
+/// are added up apart: no group has so many threads that one of these sums is.
+#[at_caller]
+fn sum_of_integers<T: type(Int, Reflect), V: type(Sized), F: type(fn(&V): T), N: usize>(v: &Values(V, N), of: F): T {
+    comptime if sizeof(T) < 4 {
+        sum := spirv::wave<i32>(.sum, v.part(|x| cast<T, i32>(of(x)), |a, b| a +% b));
+        if not spirv::has_checks() { return cast<i32, T>(sum); }
+        sum.checked_cast<T>() catch trap::overflow()
+    } else {
+        if not spirv::has_checks() { return spirv::wave<T>(.sum, v.part(of, |a, b| a +% b)); }
+        comptime half := T::BITS / 2;
+        comptime mask := (T::ONE << half) - T::ONE;
+        .{ low, high } := v.part(
+            |x| { n := of(x); .{ n & mask, n >> half } },
+            |a: struct { T, T }, b: struct { T, T }| .{ a.0 +% b.0, a.1 +% b.1 },
+        );
+        low := spirv::wave<T>(.sum, low);
+        high := spirv::wave<T>(.sum, high) +% (low >> half);
+        high := high.checked_mul(T::ONE << half) catch trap::overflow();
+        high | (low & mask)
     }
 }
 

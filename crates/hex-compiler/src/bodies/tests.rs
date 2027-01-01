@@ -4905,6 +4905,32 @@ fn a_fixed_constant_has_its_value() {
     );
 }
 
+// rule: 7.2.3, 7.5.12
+#[test]
+fn a_closure_known_early_takes_what_its_parameter_says() {
+    each(
+        "
+            struct Held(T: type(Sized)) { x: T }
+            fn run<R: type(Sized)>(comptime f: fn(&Held(u8), i64): R): R { f(&Held(u8) { x: 4 }, 5) }
+        ",
+        &[
+            (
+                "fn f() { a: u8 = run(|h, _| h.x); b: i64 = run(|h, n| n + (h.x as i64)); }",
+                &[],
+            ),
+            ("fn f() { a: i64 = run(|_, n| if n == 0 { 1 } else { n }); }", &[]),
+            (
+                "fn f() { a: i64 = run(|h, _| h.x); }",
+                &["expected `i64`, and this is `u8` (run(|h, _| h.x))"],
+            ),
+            (
+                "fn f() { run(|h| h); }",
+                &["expected `fn(&Held(u8), i64): _`, and this is `<closure>` (|h| h)"],
+            ),
+        ],
+    );
+}
+
 // rule: 5.2.14, 7.2.3
 #[test]
 fn what_is_inferred_late_meets_its_bounds() {

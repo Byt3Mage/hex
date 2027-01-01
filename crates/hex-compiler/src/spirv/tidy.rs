@@ -139,5 +139,7 @@ impl Tidy<'_> {
 
 /// Whether an instruction does nothing but make a value
 fn makes_only(op: u32) -> bool {
-    matches!(op, op::UNDEF | op::EXT_INST | op::LOAD) || (op::COMPOSITE_CONSTRUCT..=op::BIT_COUNT).contains(&op)
+    matches!(op, op::UNDEF | op::EXT_INST | op::LOAD)
+        || (op::COMPOSITE_CONSTRUCT..=op::BIT_COUNT).contains(&op)
+        || (op::WAVE_ALL..=op::WAVE_F_MAX).contains(&op)
 }

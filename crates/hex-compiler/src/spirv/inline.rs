@@ -555,6 +555,7 @@ impl Inliner<'_> {
                 return Ok(match intrinsic {
                     Intrinsic::Panic
                     | Intrinsic::ShaderReport
+                    | Intrinsic::ShaderLeave
                     | Intrinsic::OutOfBounds
                     | Intrinsic::CharBoundary
                     | Intrinsic::OutOfMemory

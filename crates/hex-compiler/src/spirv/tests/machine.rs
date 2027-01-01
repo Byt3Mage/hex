@@ -1,6 +1,8 @@
 //! A machine that runs the SPIR-V of a compute shader as the specification says: one group after
-//! another, and of each group, one thread after another up to where they wait for each other. It knows the instructions that the back end writes, and stops at any other,
-//! at memory that nothing was given for, and where a value is used that was never written.
+//! another, and of each group, one thread after another up to where they wait for each other, or
+//! where a wave takes numbers together. It knows the instructions that the back end writes, and stops
+//! at any other, at memory that nothing was given for, and where a value is used that was never
+//! written.
 
 use std::collections::HashMap;
 
@@ -53,6 +55,8 @@ pub struct Machine {
     functions: HashMap<u32, usize>,
     start: u32,
     group: u32,
+    /// How many threads of a group run together
+    pub wave: u32,
     /// What a thread said that ended all work, as Vulkan gives it: its size comes first.
     pub report: Option<Vec<u8>>,
     /// The variables of the group that runs
@@ -67,10 +71,14 @@ struct Thread {
     at: usize,
     /// Where each call goes on, and the value that it gives
     calls: Vec<(usize, u32)>,
+    /// Why it does not go on
+    stop: Option<Stop>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stop {
+    /// It is before an instruction of its wave.
+    Wave,
     Barrier,
     End,
     /// All work ends.
@@ -103,6 +111,7 @@ impl Machine {
             functions: HashMap::new(),
             start: 0,
             group: 1,
+            wave: u32::MAX,
             report: None,
             shared: HashMap::new(),
             memory,
@@ -196,21 +205,53 @@ impl Machine {
                 .collect();
             let mut all: Vec<Thread> = numbers.map(|thread| self.begin(thread, words)).collect();
             loop {
-                let mut stops = Vec::with_capacity(all.len());
-                for thread in &mut all {
-                    stops.push(self.go_on(thread));
+                for thread in all.iter_mut().filter(|thread| thread.stop.is_none()) {
+                    thread.stop = Some(self.go_on(thread));
                     if self.report.is_some() {
                         return;
                     }
                 }
-                assert!(stops.iter().all(|stop| *stop == stops[0]), "only some threads wait");
-                if stops[0] == Stop::End {
+                let wave = self.wave.min(self.group) as usize;
+                let taken = all.chunks_mut(wave).filter_map(|wave| self.take_together(wave)).count();
+                if taken > 0 {
+                    continue;
+                }
+                let stop = all[0].stop;
+                assert!(all.iter().all(|thread| thread.stop == stop), "only some threads wait");
+                if stop == Some(Stop::End) {
                     break;
                 }
-                // Another order may not change what they do.
+                all.iter_mut().for_each(|thread| thread.stop = None);
+                // Another order may not change what they do, nor may other waves.
                 all.reverse();
             }
         }
+    }
+
+    /// Does the instruction before which threads of this wave are, with the numbers of them all.
+    fn take_together(&self, wave: &mut [Thread]) -> Option<()> {
+        let mut wave: Vec<&mut Thread> = wave
+            .iter_mut()
+            .filter(|thread| thread.stop == Some(Stop::Wave))
+            .collect();
+        let at = wave.first()?.at;
+        assert!(
+            wave.iter().all(|thread| thread.at == at),
+            "the threads of a wave are apart"
+        );
+        let Instruction { op, words } = &self.body[at];
+        let of_bools = matches!(*op, op::WAVE_ALL | op::WAVE_ANY);
+        let (from, is_before) = if of_bools { (words[3], false) } else { (words[4], words[3] == 2) };
+        let ty = self.types[&words[0]];
+        let all: Vec<u64> = wave.iter().map(|thread| number(&thread.values[&from])).collect();
+        for (index, thread) in wave.iter_mut().enumerate() {
+            let own = if is_before { &all[..index] } else { &all[..] };
+            let made = own.iter().copied().reduce(|a, b| wave_math(*op, ty, a, b)).unwrap_or(0);
+            thread.values.insert(words[1], Value::Number(made));
+            thread.at += 1;
+            thread.stop = None;
+        }
+        Some(())
     }
 
     /// What a variable that has no value yet holds: room for its parts, if it has any
@@ -249,12 +290,12 @@ impl Machine {
             values.insert(id, Value::Pointer(id, Vec::new()));
         }
         let at = self.functions[&self.start];
-        Thread { values, held, at, calls: Vec::new() }
+        Thread { values, held, at, calls: Vec::new(), stop: None }
     }
 
     /// Runs `thread` until it ends, or waits for the others.
     fn go_on(&mut self, thread: &mut Thread) -> Stop {
-        let Thread { values, held, at, calls } = thread;
+        let Thread { values, held, at, calls, .. } = thread;
         for _ in 0..50_000_000_u64 {
             let Instruction { op, words } = &self.body[*at];
             let words = words.clone();
@@ -269,6 +310,10 @@ impl Machine {
             match op {
                 op::LABEL | op::SELECTION_MERGE | op::LOOP_MERGE => {}
                 op::CONTROL_BARRIER => return Stop::Barrier,
+                op::WAVE_ALL..=op::WAVE_F_MAX => {
+                    *at -= 1;
+                    return Stop::Wave;
+                }
                 op::ABORT => {
                     let Value::Many(parts) = value(1) else { panic!("a message is a struct") };
                     let [Some(Value::Many(words))] = &parts[..] else { panic!("it has one array") };
@@ -529,6 +574,29 @@ fn known_math(number: u32, ty: Ty, args: &[u64]) -> u64 {
             };
             made.to_bits()
         }
+    }
+}
+
+/// What a wave makes of the numbers `a` and `b` of two threads, which have the type `ty`
+fn wave_math(op: u32, ty: Ty, a: u64, b: u64) -> u64 {
+    let bits = if let Ty::Int(bits) = ty { bits } else { 64 };
+    let float = |bits: u64| match ty {
+        Ty::Float(32) => f32::from_bits(bits as u32).into(),
+        _ => f64::from_bits(bits),
+    };
+    let is = |test: bool| if test { a } else { b };
+    match op {
+        op::WAVE_ALL => a & b,
+        op::WAVE_ANY => a | b,
+        op::WAVE_I_ADD => simple(op::I_ADD, ty, ty, &[a, b]),
+        op::WAVE_F_ADD => simple(op::F_ADD, ty, ty, &[a, b]),
+        op::WAVE_U_MIN => a.min(b),
+        op::WAVE_U_MAX => a.max(b),
+        op::WAVE_S_MIN => is(signed(a, bits) < signed(b, bits)),
+        op::WAVE_S_MAX => is(signed(a, bits) > signed(b, bits)),
+        op::WAVE_F_MIN => is((float(a) < float(b)) || float(b).is_nan()),
+        op::WAVE_F_MAX => is((float(a) > float(b)) || float(b).is_nan()),
+        _ => panic!("the instruction {op}"),
     }
 }
 

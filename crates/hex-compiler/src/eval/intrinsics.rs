@@ -122,7 +122,12 @@ impl Machine<'_> {
                     None => return Err(Stop::Failed),
                 }
             }
-            Intrinsic::ShaderVariable | Intrinsic::ShaderAddress | Intrinsic::ShaderReport => {
+            Intrinsic::ShaderVariable
+            | Intrinsic::ShaderAddress
+            | Intrinsic::ShaderReport
+            | Intrinsic::ShaderLeave
+            | Intrinsic::ShaderHasChecks
+            | Intrinsic::ShaderWave => {
                 return Err(Why::OnlyInShader.into());
             }
 

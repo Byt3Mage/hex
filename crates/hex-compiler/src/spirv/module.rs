@@ -124,8 +124,18 @@ pub mod op {
         SWITCH = 251,
         RETURN = 253,
         RETURN_VALUE = 254,
-        ABORT = 5121,
         UNREACHABLE = 255,
+        WAVE_ALL = 334,
+        WAVE_ANY = 335,
+        WAVE_I_ADD = 349,
+        WAVE_F_ADD = 350,
+        WAVE_S_MIN = 353,
+        WAVE_U_MIN = 354,
+        WAVE_F_MIN = 355,
+        WAVE_S_MAX = 356,
+        WAVE_U_MAX = 357,
+        WAVE_F_MAX = 358,
+        ABORT = 5121,
     }
 }
 
@@ -159,6 +169,9 @@ pub mod capability {
     pub const FLOAT_64: u32 = 10;
     pub const INT_64: u32 = 11;
     pub const INT_64_ATOMICS: u32 = 12;
+    pub const WAVES: u32 = 61;
+    pub const WAVE_VOTE: u32 = 62;
+    pub const WAVE_ARITHMETIC: u32 = 63;
     pub const KEEPS_NAN: u32 = 4466;
     pub const ABORT: u32 = 5120;
     pub const STORAGE_16: u32 = 4433;
@@ -182,6 +195,8 @@ pub mod decoration {
 /// Which threads something is for
 pub mod scope {
     pub const GROUP: u32 = 2;
+    /// Those of a group that the GPU runs together
+    pub const WAVE: u32 = 3;
     /// All that work on the same queue of the GPU
     pub const QUEUE_FAMILY: u32 = 5;
 }
