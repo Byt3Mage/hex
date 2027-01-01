@@ -18,8 +18,20 @@ use std::{fmt::Write, rc::Rc};
 use super::{Failed, Writer};
 use crate::{
     eval::info::{self, Form, Info, Tags},
+    target::Arch,
     types::{layout::Tag, ty::TyId},
 };
+
+/// How a function takes its values, and gives its result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// As C says, where four floats are two halves in two registers.
+    C,
+    /// As every other function of Hexlang does, for any processor of the target.
+    Shared,
+    /// As those do that are for the same processors, and only called by each other.
+    Apart,
+}
 
 /// How the variant of a union is told in C.
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +99,41 @@ impl Writer<'_> {
         let name = self.ty(ty);
         self.width = width;
         name
+    }
+
+    /// The type of C in which a function takes `ty`, or gives it.
+    pub fn passed_ty(&mut self, ty: TyId, way: Way) -> Result<Rc<str>, Failed> {
+        let has_registers = matches!(self.db.target().arch, Arch::X86_64 | Arch::Aarch64);
+        let info = self.info(ty)?;
+        match way {
+            Way::C => self.shared_ty(ty),
+            _ if has_registers && (info.size == 16) && self.is_floats(&info)? => Ok("F4".into()),
+            Way::Shared => self.shared_ty(ty),
+            Way::Apart => self.ty(ty),
+        }
+    }
+
+    /// Whether a struct or an array has nothing in it but `f32`s.
+    fn is_floats(&mut self, info: &Info) -> Result<bool, Failed> {
+        match &info.form {
+            Form::Array { elem, .. } => self.is_float(elem),
+            Form::Struct => {
+                let mut size = 0;
+                for &own in self.db.held(info.ty).iter() {
+                    let own = self.info(own)?;
+                    if (own.size > 0) && !self.is_float(&own)? {
+                        return Ok(false);
+                    }
+                    size += own.size;
+                }
+                Ok(size == info.size)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn is_float(&mut self, info: &Info) -> Result<bool, Failed> {
+        Ok(((info.size == 4) && matches!(info.form, Form::Float)) || self.is_floats(info)?)
     }
 
     /// Whether a value holds a vector that is larger than a register of every processor, where

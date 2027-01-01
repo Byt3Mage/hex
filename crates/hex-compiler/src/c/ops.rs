@@ -513,7 +513,7 @@ impl Writer<'_> {
                 );
                 return Err(self.wrong(what, here.file, Some(span)));
             }
-            Intrinsic::ShaderLeave | Intrinsic::ShaderHasChecks | Intrinsic::ShaderWave => {
+            Intrinsic::ShaderLeave | Intrinsic::ShaderHasChecks | Intrinsic::ShaderWave | Intrinsic::ShaderMath => {
                 let what = format!(
                     "what only a shader can do is reached in a program for `{}`",
                     self.db.target().arch.name()

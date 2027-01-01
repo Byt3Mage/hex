@@ -84,6 +84,20 @@ impl Lower<'_> {
             Intrinsic::ShaderLeave => Ok(()),
             Intrinsic::ShaderHasChecks => self.give_known(to, ty, (self.checks != Checks::None).into()),
             Intrinsic::ShaderWave => self.wave(of, args[0], to),
+            Intrinsic::ShaderMath => {
+                let Some(number) = self.db.comptime_number(of) else {
+                    return self.mistake("a function of the GPU without its number");
+                };
+                let mut given = Vec::with_capacity(args.len());
+                for &arg in args {
+                    let (own, Kind::Float(Ty::F32)) = self.number_of(arg)? else {
+                        return self.wrong("the functions of a GPU are for `f32`");
+                    };
+                    given.push(own);
+                }
+                let made = self.math(number as u32, Ty::F32, &given);
+                self.give(to, made)
+            }
             Intrinsic::ShaderCode => self.wrong("a shader is made in a shader"),
             Intrinsic::ShaderVariable => {
                 let pointer = self.outside(of)?;
@@ -738,12 +752,10 @@ impl Lower<'_> {
         /// How the numbers are taken together: all, or those of the threads before this one
         const ALL: u32 = 0;
         const BEFORE: u32 = 2;
-        let how = self.db.types.list(of.args).iter().find_map(|&arg| match arg {
-            Arg::Value(value) => self.db.types.value(value).as_constant(),
-            _ => None,
-        });
         // In the order of `core::spirv::Wave`
-        let Some(how @ 0..=3) = how else { return self.mistake("what a wave makes is not known") };
+        let Some(how @ 0..=3) = self.db.comptime_number(of) else {
+            return self.mistake("what a wave makes is not known");
+        };
         // What a thread has that is to leave is not counted.
         self.leave();
         let (own, kind) = self.number_of(from)?;

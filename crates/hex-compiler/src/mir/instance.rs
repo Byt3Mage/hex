@@ -203,6 +203,8 @@ intrinsics! {
     ShaderHasChecks = "shader_has_checks",
     /// One number of those that the threads have which run together
     ShaderWave = "shader_wave",
+    /// A function of the GPU for floats
+    ShaderMath = "shader_math",
     /// A pointer to a variable of a shader
     ShaderVariable = "shader_variable",
     /// A pointer to an address in memory of the GPU

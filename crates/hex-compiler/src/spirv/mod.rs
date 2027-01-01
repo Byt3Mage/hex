@@ -39,15 +39,17 @@ mod tidy;
 use hex_syntax::span::Span;
 
 use crate::{
+    bodies::tree::FnRef,
     db::Db,
     diagnostics::{Diagnostic, DiagnosticKind},
     eval::{DataId, Spot},
     mir::instance::Code,
     source::FileId,
-    types::ty::{Field, TyId, TyKind},
+    types::ty::{Arg, Field, TyId, TyKind},
 };
 use carry::{Function, Maker, Reader};
 use module::Module;
+pub(crate) use module::math;
 use phases::Phase;
 
 /// The shaders that were made so far.
@@ -236,6 +238,14 @@ impl Db {
         let symbol = self.interner.intern(name);
         let part = self.part_at(spot, ty, Field::Named(symbol));
         part.ok_or_else(|| format!("`core::spirv` has no `{name}` where the compiler looks for it"))
+    }
+
+    /// The number that the call `of` of an intrinsic is given for its `comptime` parameter
+    pub(crate) fn comptime_number(&self, of: FnRef) -> Option<i128> {
+        self.types.list(of.args).iter().find_map(|&arg| match arg {
+            Arg::Value(value) => self.types.value(value).as_constant(),
+            _ => None,
+        })
     }
 
     /// The place of each element of the slice that the reference at `spot` is to, with its type

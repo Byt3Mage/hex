@@ -1,0 +1,118 @@
+use core::num::Float;
+use package::functions::{acos, sin, sin_cos};
+use package::matrix::Mat3;
+use package::vector::{Vec3, Vec4};
+
+/// A rotation in space, as a quaternion of length 1. It takes less room than a matrix, and a turn from one to
+/// another goes the shortest way.
+///
+/// As with matrices, `a * b` turns as `b` does and then as `a` does. After thousands of products, its length is a
+/// little off 1, which `normalize` mends. Each rotation has two quaternions, where the fields of one are those of the
+/// other with the signs changed, so `==` may tell two apart that turn the same.
+@derive([copy, clone, eq, debug])
+#[repr(C)]
+pub struct Quat { pub x: f32, pub y: f32, pub z: f32, pub w: f32 }
+
+// Each bit of it is one of a number.
+impl Bits for Quat {}
+
+/// The identity
+impl Default for Quat { fn default(): Self { Quat::IDENTITY } }
+
+impl Mul(Quat) for Quat {
+    const Output: type = Self;
+    #[inline(always)]
+    fn mul(a: Self, b: Self): Self {
+        .{ a, b } := .{ a.to_vec4().lanes(), b.to_vec4().lanes() };
+        x := (a.shuffle([0, 0, 0, 0]) * b.shuffle([3, 2, 1, 0])) * simd(f32, 4)::from_array([1.0, -1.0, 1.0, -1.0]);
+        y := (a.shuffle([1, 1, 1, 1]) * b.shuffle([2, 3, 0, 1])) * simd(f32, 4)::from_array([1.0, 1.0, -1.0, -1.0]);
+        z := (a.shuffle([2, 2, 2, 2]) * b.shuffle([1, 0, 3, 2])) * simd(f32, 4)::from_array([-1.0, 1.0, 1.0, -1.0]);
+        w := a.shuffle([3, 3, 3, 3]) * b;
+        Quat::from_vec4(Vec4::from_lanes(x + y + z + w))
+    }
+}
+
+/// `v` turned
+impl Mul(Vec3) for Quat {
+    const Output: type = Vec3;
+    #[inline(always)]
+    fn mul(q: Self, v: Vec3): Vec3 {
+        axis := Vec3 { x: q.x, y: q.y, z: q.z };
+        t := axis.cross(v) * 2.0;
+        v + (t * q.w) + axis.cross(t)
+    }
+}
+
+impl Quat {
+    /// What leaves everything as it is
+    pub const IDENTITY: Self = .{ x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+
+    /// The turn by `angle` around `axis`, which has the length 1. It is counterclockwise for one whom the axis
+    /// points at.
+    pub fn from_axis_angle(axis: Vec3, angle: f32): Self {
+        .{ s, c } := sin_cos(angle * 0.5);
+        .{ x: axis.x * s, y: axis.y * s, z: axis.z * s, w: c }
+    }
+
+    /// The rotation that `m` is. An `m` that scales or shears gives one that is of no use.
+    pub fn from_mat3(m: Mat3): Self {
+        // The greatest field is found first, so that what it divides is not near 0. Four times its square is
+        // one of these.
+        .{ x, y, z } := .{ m.x.x, m.y.y, m.z.z };
+        if z < 0.0 {
+            if x > y {
+                four := 1.0 + ((x - y) - z);
+                return Quat::scaled(.{ x: four, y: m.x.y + m.y.x, z: m.z.x + m.x.z, w: m.y.z - m.z.y }, four);
+            }
+            four := 1.0 + ((y - x) - z);
+            return Quat::scaled(.{ x: m.x.y + m.y.x, y: four, z: m.y.z + m.z.y, w: m.z.x - m.x.z }, four);
+        }
+        if x < -y {
+            four := 1.0 + ((z - x) - y);
+            return Quat::scaled(.{ x: m.z.x + m.x.z, y: m.y.z + m.z.y, z: four, w: m.x.y - m.y.x }, four);
+        }
+        four := 1.0 + (x + y + z);
+        Quat::scaled(.{ x: m.y.z - m.z.y, y: m.z.x - m.x.z, z: m.x.y - m.y.x, w: four }, four)
+    }
+
+    /// The rotation whose fields times the greatest one and 4 are `v`, which makes that one `four`
+    fn scaled(v: Vec4, four: f32): Self { Quat::from_vec4(v * (0.5 / four.sqrt())) }
+
+    /// The same rotation as a matrix, which turns many vectors faster
+    pub fn to_mat3(q: Self): Mat3 {
+        .{ x, y, z } := .{ q.x + q.x, q.y + q.y, q.z + q.z };
+        .{ xx, yy, zz } := .{ q.x * x, q.y * y, q.z * z };
+        .{ xy, xz, yz } := .{ q.x * y, q.x * z, q.y * z };
+        .{ wx, wy, wz } := .{ q.w * x, q.w * y, q.w * z };
+        .{
+            x: .{ x: 1.0 - (yy + zz), y: xy + wz, z: xz - wy },
+            y: .{ x: xy - wz, y: 1.0 - (xx + zz), z: yz + wx },
+            z: .{ x: xz + wy, y: yz - wx, z: 1.0 - (xx + yy) },
+        }
+    }
+
+    /// The turn back
+    #[inline(always)]
+    pub fn inverse(q: Self): Self { .{ x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+    #[inline(always)]
+    pub fn normalize(q: Self): Self { Quat::from_vec4(q.to_vec4().normalize()) }
+
+    /// From `a`, where `t` is 0, to `b`, where it is 1, the shortest way and always as fast
+    pub fn slerp(a: Self, b: Self, t: f32): Self {
+        .{ a, b } := .{ a.to_vec4(), b.to_vec4() };
+        near := a.dot(b);
+        // Of the two quaternions for `b`, this is the nearer one.
+        .{ b, near } := if near < 0.0 { .{ -b, -near } } else { .{ b, near } };
+        // When they are almost the same, the sine below is too near 0, and a straight line is right.
+        if near > 0.9995 { return Quat::from_vec4(a.lerp(b, t).normalize()); }
+        angle := acos(near);
+        Quat::from_vec4(((a * sin(angle * (1.0 - t))) + (b * sin(angle * t))) * (1.0 / sin(angle)))
+    }
+
+    #[inline(always)]
+    fn to_vec4(q: Self): Vec4 { bitcast(Vec4, q) }
+
+    #[inline(always)]
+    fn from_vec4(v: Vec4): Self { bitcast(Quat, v) }
+}

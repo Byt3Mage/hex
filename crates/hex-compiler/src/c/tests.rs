@@ -16,7 +16,7 @@ use super::{Fault, ROUTINE_FLAGS, Written, flags, link_flags, routines::called, 
 use crate::{
     asm,
     bodies::tests::file_for,
-    library::tests::add_libraries,
+    library::tests::{add_libraries, add_library},
     mir::Trap,
     target::{Arch, Os, Target},
 };
@@ -36,12 +36,13 @@ fn written(text: &str) -> Result<Written, Vec<Fault>> {
 fn written_for(target: Target, text: &str) -> Result<Written, Vec<Fault>> {
     let mut p = file_for(target, text);
     let app = p.app;
-    let libraries = add_libraries(&mut p.db);
-    for library in libraries {
+    let [base, std] = add_libraries(&mut p.db);
+    let math = add_library(&mut p.db, "math");
+    for library in [base, std, math] {
         p.db.add_dependency(app, library).expect("no cycle");
     }
     let mut found = p.db.diagnostics(app);
-    found.extend(p.db.diagnostics(libraries[1]));
+    found.extend(p.db.diagnostics(std));
     assert!(
         found.is_empty(),
         "{:?}",
@@ -831,6 +832,69 @@ fn c_calls_and_is_called() {
     );
     if let Some(ran) = ran {
         assert_eq!(ran.status, Some(9 + 20 + 4 + 7), "{}", ran.err);
+    }
+}
+
+// rule: 10.14.9, 10.22.5, 10.22.17
+#[test]
+fn four_floats_go_as_c_has_them() {
+    // Our own functions take them in one register, and those that C may call in two.
+    let program = r#"
+        #[repr(C)] struct Four { x: f32, y: f32, z: f32, w: f32 }
+        #[repr(C)] struct Nested { xy: [f32; 2], zw: struct { f32, f32 } }
+        #[repr(C)] struct Mixed { x: f32, y: f32, z: f32, n: u32 }
+        impl Copy for Four {}
+        extern "C" {
+            fn c_turned(v: Four, by: f32): Four;
+            fn c_calls(f: extern "C" fn(Four): Four, v: Four): Four;
+        }
+        extern "C" fn hex_turned(v: Four): Four { .{ x: v.w, y: v.x, z: v.y, w: v.z } }
+        #[inline(never)] fn turned(v: Four): Four { hex_turned(v) }
+        #[inline(never)] fn swapped(v: Nested): Nested { .{ xy: [v.zw.0, v.zw.1], zw: .{ v.xy[0], v.xy[1] } } }
+        #[inline(never)] fn counted(v: Mixed): Mixed { .{ x: v.y, y: v.z, z: v.x, n: v.n + 1 } }
+        #[inline(never)] fn twice<F: type(fn(Four): Four)>(f: F, v: Four): Four { f(f(v)) }
+        trait Shape { fn moved(s: &Self, by: Four): Four; }
+        struct Box { at: Four }
+        impl Shape for Box { #[inline(never)] fn moved(s: &Self, by: Four): Four { added(s.at, by) } }
+        #[inline(never)] fn added(a: Four, b: Four): Four { .{ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, w: a.w + b.w } }
+        #[inline(never)] fn through(s: &any(Shape), by: Four): Four { s.moved(by) }
+        #[inline(never)] fn by_pointer(f: fn(Four, Four): Four, v: Four): Four { f(v, v) }
+        fn same(v: Four, x: f32, y: f32, z: f32, w: f32): bool { (v.x == x) and (v.y == y) and (v.z == z) and (v.w == w) }
+
+        const EARLY: extern "C" fn(Four): Four = |v| .{ x: v.y, y: v.z, z: v.w, w: v.x };
+        pub fn main(): i32 {
+            v := Four { x: 1.0, y: 2.0, z: 3.0, w: 4.0 };
+            if not same(turned(v), 4.0, 1.0, 2.0, 3.0) { return 1; }
+            // SAFETY: both are below.
+            unsafe {
+                if not same(c_turned(v, 10.0), 14.0, 11.0, 12.0, 13.0) { return 2; }
+                if not same(c_calls(hex_turned, v), 3.0, 4.0, 1.0, 2.0) { return 3; }
+                back: extern "C" fn(Four): Four = |v| .{ x: v.y, y: v.z, z: v.w, w: v.x };
+                if not same(c_calls(back, v), 3.0, 4.0, 1.0, 2.0) { return 4; }
+                if not same(back(v), 2.0, 3.0, 4.0, 1.0) { return 5; }
+                if not same(c_calls(EARLY, v), 3.0, 4.0, 1.0, 2.0) { return 6; }
+            }
+            n := swapped(.{ xy: [1.0, 2.0], zw: .{ 3.0, 4.0 } });
+            if (n.xy[0] != 3.0) or (n.xy[1] != 4.0) or (n.zw.0 != 1.0) or (n.zw.1 != 2.0) { return 7; }
+            m := counted(.{ x: 1.0, y: 2.0, z: 3.0, n: 7 });
+            if (m.x != 2.0) or (m.y != 3.0) or (m.z != 1.0) or (m.n != 8) { return 8; }
+            if not same(twice(turned, v), 3.0, 4.0, 1.0, 2.0) { return 9; }
+            by := v.y;
+            if not same(twice(|v| .{ x: v.x + by, y: v.y, z: v.z, w: v.w }, v), 5.0, 2.0, 3.0, 4.0) { return 10; }
+            if not same(through(&Box { at: v }, v), 2.0, 4.0, 6.0, 8.0) { return 11; }
+            if not same(by_pointer(added, v), 2.0, 4.0, 6.0, 8.0) { return 12; }
+            0
+        }
+    "#;
+    let c = "
+        typedef struct { float x, y, z, w; } Four;
+        Four turned_of_c(Four v, float by) __asm__(\"c_turned\");
+        Four turned_of_c(Four v, float by) { return (Four){v.w + by, v.x + by, v.y + by, v.z + by}; }
+        Four calls_of_c(Four (*f)(Four), Four v) __asm__(\"c_calls\");
+        Four calls_of_c(Four (*f)(Four), Four v) { return f(f(v)); }
+    ";
+    if let Some(ran) = run(program, c) {
+        assert_eq!(ran.status, Some(0), "{}{}", ran.out, ran.err);
     }
 }
 

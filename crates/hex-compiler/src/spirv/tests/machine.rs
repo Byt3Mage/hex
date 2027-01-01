@@ -557,7 +557,7 @@ fn known_math(number: u32, ty: Ty, args: &[u64]) -> u64 {
                 math::CEIL => x.ceil(),
                 math::SQRT => x.sqrt(),
                 math::FMA => x.mul_add(y, z),
-                _ => panic!("the function {number}"),
+                _ => math::early(number, x.into(), y.into()).expect("a known function") as f32,
             };
             made.to_bits().into()
         }

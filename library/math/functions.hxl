@@ -1,0 +1,295 @@
+// The functions of mathematics for `f32`.
+//
+// On a CPU, each works with `f64` inside. So what it gives is the nearest `f32`, or in rare cases the one
+// beside it, and the same on every processor. In a shader, each is the GPU's own, which is faster and less
+// exact: `asin` and `acos` are right to three digits there, and the others to five or more.
+
+use core::num::Float;
+use core::spirv;
+use core::target::{ARCH, Arch};
+
+pub const PI: f32 = 3.14159265358979323846;
+/// A whole turn, `2 * PI`.
+pub const TAU: f32 = 6.28318530717958647692;
+
+/// An angle in degrees as one in radians, which is what every function takes.
+pub fn radians(degrees: f32): f32 { degrees * (PI / 180.0) }
+pub fn degrees(radians: f32): f32 { radians * (180.0 / PI) }
+
+// The numbers of the GPU's functions in `GLSL.std.450`
+const SIN: u32 = 13;
+const COS: u32 = 14;
+const TAN: u32 = 15;
+const ASIN: u32 = 16;
+const ACOS: u32 = 17;
+const ATAN: u32 = 18;
+const ATAN2: u32 = 25;
+const POW: u32 = 26;
+const EXP: u32 = 27;
+const LN: u32 = 28;
+const EXP2: u32 = 29;
+const LOG2: u32 = 30;
+
+// ---------------------------------------------------------------------------
+// Angles
+
+const HALF_PI: f64 = 1.57079632679489661923;
+/// `HALF_PI` in two parts, of which the first has so few digits that a count times it is exact
+const HALF_PI_HIGH: f64 = 1.57079631090164184570;
+const HALF_PI_LOW: f64 = 1.58932547735281966916e-8;
+
+// What each function adds to its first terms, as the polynomial that is nearest to it
+// where it is used. The number for the highest power is first.
+const SIN_PARTS: [f64; 5] = [
+    0.0, 2.7179399196221973e-6, -0.0001983929613387287, 0.008333329266742313, -0.1666666664061313,
+];
+const COS_PARTS: [f64; 5] = [
+    -2.72067884793221e-7, 2.4799478631236798e-5, -0.0013888883598299246, 0.041666666621052645, -0.5,
+];
+const ASIN_PARTS: [f64; 9] = [
+    0.0319754313118658, -0.0028753899628964964, 0.018637949465738508, 0.016475945995047182, 0.022471554357653963,
+    0.03037521337587199, 0.044643113332239366, 0.07499999523791546, 0.16666666669708613,
+];
+const ATAN_PARTS: [f64; 7] = [
+    -0.037758872241839735, 0.06982229230412011, -0.08994948690126832, 0.11103810323984026, -0.14285413753302276,
+    0.1999999409932028, -0.3333333329403112,
+];
+
+pub fn sin(x: f32): f32 {
+    comptime if ARCH == .spirv { spirv::math(SIN, x) } else {
+        .{ quarters, r } := quarters_of(x);
+        wide_sin(quarters, r) as f32
+    }
+}
+
+pub fn cos(x: f32): f32 {
+    comptime if ARCH == .spirv { spirv::math(COS, x) } else {
+        .{ quarters, r } := quarters_of(x);
+        wide_sin(quarters + 1, r) as f32
+    }
+}
+
+/// Both at once, which is faster than one after the other.
+pub fn sin_cos(x: f32): struct { f32, f32 } {
+    comptime if ARCH == .spirv { .{ spirv::math(SIN, x), spirv::math(COS, x) } } else {
+        .{ quarters, r } := quarters_of(x);
+        .{ wide_sin(quarters, r) as f32, wide_sin(quarters + 1, r) as f32 }
+    }
+}
+
+pub fn tan(x: f32): f32 {
+    comptime if ARCH == .spirv { spirv::math(TAN, x) } else {
+        .{ quarters, r } := quarters_of(x);
+        (wide_sin(quarters, r) / wide_sin(quarters + 1, r)) as f32
+    }
+}
+
+/// The sine of `quarters` quarters of a turn and `r`, which is from `-PI / 4` to `PI / 4`
+#[inline(always)]
+fn wide_sin(quarters: i32, r: f64): f64 {
+    z := r * r;
+    // After an odd number of them, it is the cosine of `r`, and after 2 or 3, it is negative.
+    is_cos := (quarters & 1) != 0;
+    first := if is_cos { 1.0 } else { r };
+    first := if (quarters & 2) != 0 { -first } else { first };
+    first + ((first * z) * polynomial(z, if is_cos { COS_PARTS } else { SIN_PARTS }))
+}
+
+/// How many quarters of a turn `x` has, of which only the last two bits count, and the rest
+#[inline(always)]
+fn quarters_of(x: f32): struct { i32, f64 } {
+    if x.abs() < 1.0e8 {
+        x := x as f64;
+        .{ count, quarters } := nearest(x * (1.0 / HALF_PI));
+        .{ quarters, (x - (count * HALF_PI_HIGH)) - (count * HALF_PI_LOW) }
+    } else {
+        quarters_of_large(x)
+    }
+}
+
+/// The same for an `x` so large that the digits of `HALF_PI` don't reach
+#[cold] #[inline(never)]
+fn quarters_of_large(x: f32): struct { i32, f64 } {
+    bits := x.to_bits();
+    power := (bits >> 23) & 0xFF;
+    if power == 0xFF { return .{ 0, f64::NAN }; }
+    // `x` is `whole` times 2 to the power of `power - 150`. Of the digits of `2 / PI`, the first `power - 152`
+    // make whole turns only, so the product with the 96 after them is enough.
+    whole := ((bits & 0x7F_FFFF) | 0x80_0000) as u64;
+    first := power - 152;
+    high := (whole * digits_from(first)) << 32;
+    middle := whole * digits_from(first + 32);
+    low := (whole * digits_from(first + 64)) >> 32;
+    // In it, a quarter of a turn is 2 to the power of 62.
+    turned := (high +% middle) +% low;
+    quarters := (turned +% (1 << 61)) >> 62;
+    r := ((turned -% (quarters << 62)) as i64 as f64) * (HALF_PI / 4611686018427387904.0);
+    if (bits >> 31) == 0 { .{ quarters as i32, r } } else { .{ -(quarters as i32), -r } }
+}
+
+/// 32 digits of `2 / PI`, from the one at `first`
+fn digits_from(first: u32): u64 {
+    .{ word, skipped } := .{ (first / 32) as usize, first % 32 };
+    both := ((TWO_OVER_PI[word] as u64) << 32) | (TWO_OVER_PI[word + 1] as u64);
+    (both << skipped) >> 32
+}
+
+/// The first digits of `2 / PI` after the point, as a binary number
+const TWO_OVER_PI: [u32; 7] = [
+    0xA2F9_836E, 0x4E44_1529, 0xFC27_57D1, 0xF534_DDC0, 0xDB62_9599, 0x3C43_9041, 0xFE51_63AB,
+];
+
+/// The angle whose sine is `x`, from `-PI / 2` to `PI / 2`. It is NaN when `x` is not from -1 to 1.
+pub fn asin(x: f32): f32 {
+    comptime if ARCH == .spirv { spirv::math(ASIN, x) } else { wide_asin(x as f64) as f32 }
+}
+
+/// The angle whose cosine is `x`, from 0 to `PI`. It is NaN when `x` is not from -1 to 1.
+pub fn acos(x: f32): f32 {
+    comptime if ARCH == .spirv { spirv::math(ACOS, x) } else { (HALF_PI - wide_asin(x as f64)) as f32 }
+}
+
+#[inline(always)]
+fn wide_asin(x: f64): f64 {
+    size := x.abs();
+    // Near 1, it is found from the sine of half the angle that is left to `PI / 2`.
+    is_far := size > 0.5;
+    t := if is_far { ((1.0 - size) * 0.5).sqrt() } else { size };
+    z := t * t;
+    angle := t + ((t * z) * polynomial(z, ASIN_PARTS));
+    (if is_far { HALF_PI - (2.0 * angle) } else { angle }).copysign(x)
+}
+
+/// The angle whose tangent is `x`, from `-PI / 2` to `PI / 2`.
+pub fn atan(x: f32): f32 {
+    comptime if ARCH == .spirv { spirv::math(ATAN, x) } else { wide_atan2(x as f64, 1.0) as f32 }
+}
+
+/// The angle of the point at `x` and `y`, from `-PI` to `PI`: 0 to the right, and `PI / 2` up. That of
+/// the point at 0 and 0 is 0, or `PI` when `x` is `-0.0`, but on a GPU, it may be any.
+pub fn atan2(y: f32, x: f32): f32 {
+    comptime if ARCH == .spirv { spirv::math_of_two(ATAN2, y, x) } else { wide_atan2(y as f64, x as f64) as f32 }
+}
+
+#[inline(always)]
+fn wide_atan2(y: f64, x: f64): f64 {
+    if (x != x) or (y != y) { return x + y; }
+    .{ up, right } := .{ y.abs(), x.abs() };
+    // The angle from the nearer axis, whose tangent is at most 1
+    is_steep := up > right;
+    .{ low, high } := if is_steep { .{ right, up } } else { .{ up, right } };
+    // Above half of that, it is an eighth of a turn and the angle that is missing to it.
+    eighth := HALF_PI / 2.0;
+    .{ start, over, under } :=
+        if low == high { .{ if high == 0.0 { 0.0 } else { eighth }, 0.0, 1.0 } }
+        else if low > (high * 0.4142135623730950488) { .{ eighth, low - high, low + high } }
+        else { .{ 0.0, low, high } };
+    t := over / under;
+    z := t * t;
+    mut angle := start + (t + ((t * z) * polynomial(z, ATAN_PARTS)));
+    if is_steep { angle = HALF_PI - angle; }
+    if x.copysign(1.0) != x { angle = (2.0 * HALF_PI) - angle; }
+    angle.copysign(y)
+}
+
+// ---------------------------------------------------------------------------
+// Powers
+
+const LN_2: f64 = 0.693147180559945309417;
+const EXP_PARTS: [f64; 7] = [
+    2.488932806903732e-5, 0.00019910601024206775, 0.001388879269724206, 0.008333279172162082,
+    0.04166666707785243, 0.16666666793952814, 0.49999999999480044,
+];
+const LN_PARTS: [f64; 5] = [
+    0.09799393073472859, 0.11087618882032386, 0.1428606510157781, 0.19999997720530005, 0.33333333338137083,
+];
+
+/// `e` to the power of `x`.
+pub fn exp(x: f32): f32 {
+    comptime if ARCH == .spirv { spirv::math(EXP, x) } else { wide_exp(x as f64) as f32 }
+}
+
+/// 2 to the power of `x`.
+pub fn exp2(x: f32): f32 {
+    comptime if ARCH == .spirv { spirv::math(EXP2, x) } else { wide_exp((x as f64) * LN_2) as f32 }
+}
+
+/// The logarithm to the base `e`. That of 0 is minus infinity, and that of less is NaN.
+pub fn ln(x: f32): f32 {
+    comptime if ARCH == .spirv { spirv::math(LN, x) } else { wide_ln(x as f64) as f32 }
+}
+
+/// The logarithm to the base 2, as `ln` is that to `e`.
+pub fn log2(x: f32): f32 {
+    comptime if ARCH == .spirv { spirv::math(LOG2, x) } else { (wide_ln(x as f64) * (1.0 / LN_2)) as f32 }
+}
+
+/// `x` to the power of `y`. An `x` below 0 has only powers that are whole numbers, and any other is NaN. In a
+/// shader, it has none at all.
+pub fn pow(x: f32, y: f32): f32 {
+    comptime if ARCH == .spirv { spirv::math_of_two(POW, x, y) } else {
+        if (y == 0.0) or (x == 1.0) { return 1.0; }
+        size := wide_exp((y as f64) * wide_ln((x as f64).abs())) as f32;
+        if x.copysign(1.0) == x { return size; }
+        // Every `f32` from 16777216 on is a whole number, and an even one.
+        is_whole := (y.abs() >= 16777216.0) or (((y as i32) as f32) == y);
+        if not is_whole { return if (x == 0.0) or (x == -f32::INFINITY) { size } else { f32::NAN }; }
+        is_odd := (y.abs() < 16777216.0) and (((y as i32) & 1) != 0);
+        if is_odd { -size } else { size }
+    }
+}
+
+#[inline(always)]
+fn wide_exp(x: f64): f64 {
+    // Past these, the result is no `f32` but 0 and infinity, whatever it is.
+    x := if x > 200.0 { 200.0 } else if x < -200.0 { -200.0 } else { x };
+    .{ count, twos } := nearest(x * (1.0 / LN_2));
+    r := x - (count * LN_2);
+    near := 1.0 + (r + ((r * r) * polynomial(r, EXP_PARTS)));
+    // 2 to the power of `twos`
+    near * f64::from_bits(((twos +% 1023) as u64) << 52)
+}
+
+/// `x` came from an `f32`, so none is too small to have all its digits.
+#[inline(always)]
+fn wide_ln(x: f64): f64 {
+    // `x` is `m` times 2 to the power of `twos`, with `m` from `sqrt(0.5)` to `sqrt(2)`.
+    bits := x.to_bits() as i64;
+    twos := (bits -% SQRT_HALF) >> 52;
+    m := f64::from_bits((bits -% (twos << 52)) as u64);
+    s := (m - 1.0) / (m + 1.0);
+    z := s * s;
+    near := (2.0 * s) * (1.0 + (z * polynomial(z, LN_PARTS)));
+    if (x > 0.0) and (x < f64::INFINITY) { ((twos as f64) * LN_2) + near }
+    else if x == 0.0 { -f64::INFINITY }
+    else if x > 0.0 { x }
+    else { f64::NAN }
+}
+
+/// The bits of `sqrt(0.5)`
+const SQRT_HALF: i64 = 0x3FE6_A09E_667F_3BCD;
+
+// ---------------------------------------------------------------------------
+
+/// The whole number that is nearest to `x`, which is less than 2 to the power of 31, as both kinds of number.
+/// Most processors have no instruction for it, but in a number this large, the digits after the point are gone.
+#[inline(always)]
+fn nearest(x: f64): struct { f64, i32 } {
+    const LARGE: f64 = 6755399441055744.0;
+    sum := x + LARGE;
+    .{ sum - LARGE, sum.to_bits() as i32 }
+}
+
+/// The last of `parts`, and the one before it times `x`, and the one before that times `x * x`, and so on.
+/// The even powers and the odd ones are added up apart, which a processor does at once.
+#[inline(always)]
+fn polynomial<N: usize>(x: f64, parts: [f64; N]): f64 {
+    square := x * x;
+    .{ mut other, mut sum } := .{ parts[0], parts[1] };
+    for part in parts[2..].iter() {
+        next := (other * square) + *part;
+        other = sum;
+        sum = next;
+    }
+    sum + (other * x)
+}

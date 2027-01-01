@@ -1,0 +1,160 @@
+// The library `math`: its functions, against what 80 digits give, and vectors, matrices, and rotations.
+
+use core::num::Float;
+use math::{
+    IVec2, IVec3, IVec4, Mat3, Mat4, PI, Quat, UVec3, UVec4, Vec2, Vec3, Vec4, acos, asin, atan, atan2, cos, degrees, exp,
+    exp2, ln, log2, pow, radians, sin, sin_cos, tan,
+};
+
+fn is_nan(x: f32): bool { x != x }
+fn need(ok: bool, what: &str) { if not ok { @panic("{what}"); } }
+
+// For an angle, the bits of its sine, cosine, and tangent, and of the angle that has it as its tangent
+const ANGLES: [struct { f32, u32, u32, u32, u32 }; 11] = [
+    .{ 0.5, 0x3EF57744, 0x3F60A940, 0x3F0BDA7B, 0x3EED6338 },
+    .{ -1.0, 0xBF576AA4, 0x3F0A5140, 0xBFC75923, 0xBF490FDB },
+    .{ 3.0, 0x3E1081C3, 0xBF7D7026, 0xBE11F7B9, 0x3F9FE0BB },
+    .{ 9.999999747378752e-06, 0x3727C5AC, 0x3F800000, 0x3727C5AC, 0x3727C5AC },
+    .{ 22.0, 0xBC110515, 0xBF7FFD6F, 0x3C110689, 0x3FC33F6D },
+    .{ -355.0, 0x37FCDE82, 0xBF800000, 0xB7FCDE82, 0xBFC8B38D },
+    .{ 10000000.0, 0x3ED7520A, 0xBF6842DF, 0xBEED53EA, 0x3FC90FDA },
+    .{ 150000000.0, 0x3E670169, 0xBF79669D, 0xBE6D1E30, 0x3FC90FDB },
+    .{ 68648899182592.0, 0xBF6E04BE, 0xBEBC8055, 0x40219FCC, 0x3FC90FDB },
+    .{ -3.3999999521443642e+38, 0x3E79F163, 0x3F7841CA, 0x3E80DE87, 0xBFC90FDB },
+    .{ 0.9999998807907104, 0x3F576AA3, 0x3F0A5142, 0x3FC7591F, 0x3F490FDA },
+];
+
+// For `x`, the bits of `e` to the power of `x`, 2 to the power of `-x`, and both logarithms of `x`
+const SIZES: [struct { f32, u32, u32, u32, u32 }; 8] = [
+    .{ 0.5, 0x3FD3094C, 0x3F3504F3, 0xBF317218, 0xBF800000 },
+    .{ 1.0, 0x402DF854, 0x3F000000, 0x00000000, 0x00000000 },
+    .{ 9.99994610111476e-41, 0x3F800000, 0x3F800000, 0xC2B834F2, 0xC304E08C },
+    .{ 0.7071068286895752, 0x4001CCA3, 0x3F1CCFE6, 0xBEB17216, 0xBEFFFFFD },
+    .{ 3.0, 0x41A0AF2E, 0x3E000000, 0x3F8C9F54, 0x3FCAE00D },
+    .{ 88.0, 0x7EF882B7, 0x13800000, 0x408F4658, 0x40CEB3AA },
+    .{ 0.0010000000474974513, 0x3F8020C9, 0x3F7FD297, 0xC0DD0C55, 0xC11F73DA },
+    .{ 2.4999999620608018e+30, 0x7F800000, 0x00000000, 0x428BFCD9, 0x42C9F5A5 },
+];
+
+const POWERS: [struct { f32, f32, u32 }; 6] = [
+    .{ 2.0, 0.5, 0x3FB504F3 },
+    .{ -2.0, 3.0, 0xC1000000 },
+    .{ -2.0, -2.0, 0x3E800000 },
+    .{ 1.100000023841858, 500.0, 0x61D788EE },
+    .{ 0.30000001192092896, -7.25, 0x45C1129A },
+    .{ 10.0, -45.0, 0x00000001 },
+];
+
+/// Whether `x` is the number with these bits, or the one beside it.
+fn is_near(x: f32, bits: u32): bool {
+    .{ a, b } := .{ x.to_bits() as i32 as i64, bits as i32 as i64 };
+    (a - b <= 1) and (b - a <= 1)
+}
+
+fn functions() {
+    for .{ x, s, c, t, a } in ANGLES.iter() {
+        x := *x;
+        need(is_near(sin(x), *s) and is_near(cos(x), *c) and is_near(tan(x), *t) and is_near(atan(x), *a), "a function of one");
+        need((sin_cos(x).0 == sin(x)) and (sin_cos(x).1 == cos(x)) and (sin(-x) == -sin(x)), "both, and the other side");
+        need((atan2(x, 1.0) == atan(x)), "of a point");
+    }
+    for .{ x, e, half, n, l } in SIZES.iter() {
+        x := *x;
+        need(is_near(exp(x), *e) and is_near(exp2(-x), *half) and is_near(ln(x), *n) and is_near(log2(x), *l), "a function of one");
+    }
+    for .{ x, y, p } in POWERS.iter() { need(is_near(pow(*x, *y), *p), "a power"); }
+
+    infinity := f32::INFINITY;
+    need((is_nan(sin(infinity))) and is_nan(cos(f32::NAN)) and sin(0.0) == 0.0, "no angles");
+    need((asin(1.0) == (PI / 2.0)) and (acos(1.0) == 0.0) and (acos(-1.0) == PI) and (asin(-0.25) == -asin(0.25)), "its ends");
+    need(is_nan(asin(1.5)) and is_nan(acos(-1.5)) and ((asin(0.75) + acos(0.75)) - (PI / 2.0)).abs() < 1e-6, "beyond them");
+    need((atan2(1.0, 0.0) == (PI / 2.0)) and (atan2(0.0, -1.0) == PI) and (atan2(-0.0, -1.0) == -PI) and (atan2(0.0, 0.0) == 0.0), "axes");
+    need((atan2(infinity, infinity) == (PI / 4.0)) and (atan2(-3.0, infinity) == 0.0) and (atan2(infinity, 2.0) == (PI / 2.0)), "far");
+    need((exp(-infinity) == 0.0) and (exp(infinity) == infinity) and is_nan(exp(f32::NAN)) and (exp2(10.0) == 1024.0), "powers");
+    need((ln(0.0) == -infinity) and is_nan(ln(-1.0)) and (ln(infinity) == infinity) and is_nan(ln(f32::NAN)), "logarithms");
+    need((pow(0.0, 0.0) == 1.0) and (is_nan(pow(-8.0, 1.0 / 3.0))) and (pow(0.0, -2.0) == infinity) and (pow(0.0, 3.0) == 0.0), "of 0");
+    need((pow(-infinity, 3.0) == -infinity) and (pow(0.5, infinity) == 0.0) and (pow(f32::NAN, 0.0) == 1.0), "of infinity");
+    need((radians(180.0) == PI) and (degrees(PI) == 180.0), "degrees");
+}
+
+fn vectors() {
+    .{ a, b } := .{ Vec3::new(1.0, -2.0, 3.0), Vec3::new(4.0, 0.5, -1.0) };
+    need(((a + b) - b == a) and ((a * b) == Vec3::new(4.0, -1.0, -3.0)) and ((a / b) == Vec3::new(0.25, -4.0, -3.0)), "each field");
+    need(((a * 2.0) == (a + a)) and ((a + 1.0) == (a + Vec3::ONE)) and ((-a) == (Vec3::ZERO - a)), "a number");
+    mut c := a; c += b; c *= 2.0; c.y = 7.0;
+    need(c == Vec3::new(10.0, 7.0, 4.0), "changed");
+    need((a.dot(b) == 0.0) and (Vec3::X.cross(Vec3::Y) == Vec3::Z) and (a.cross(a) == Vec3::ZERO), "products");
+    need((Vec2::new(3.0, 4.0).length() == 5.0) and (Vec2::new(3.0, 4.0).normalize() == Vec2::new(0.6, 0.8)), "length");
+    need(is_nan(Vec3::ZERO.normalize().x) and (a.lerp(b, 0.5) == Vec3::new(2.5, -0.75, 1.0)), "no direction, and halfway");
+    need((a.min(b) == Vec3::new(1.0, -2.0, -1.0)) and (a.max(b) == Vec3::new(4.0, 0.5, 3.0)) and (a.abs() == Vec3::new(1.0, 2.0, 3.0)), "the lesser");
+    need((a.clamp(Vec3::ZERO, Vec3::splat(2.0)) == Vec3::new(1.0, 0.0, 2.0)) and (Vec2::new(-1.5, 2.5).floor() == Vec2::new(-2.0, 2.0)), "whole");
+
+    d := a.extend(4.0);
+    need((d.truncate() == a) and (d.w == 4.0) and (Vec4::from_lanes(d.lanes()) == d) and (d.lanes()[2] == 3.0), "four");
+    need((((d * 2.0) - d) == d) and ((d / d) == Vec4::ONE) and (d.dot(Vec4::ONE) == 6.0) and ((-d).abs() == Vec4::new(1.0, 2.0, 3.0, 4.0)), "each of four");
+    need((d.min(Vec4::ZERO) == (Vec4::Y * -2.0)) and ((d + 0.5).floor() == d) and (d.lerp(Vec4::ZERO, 0.25) == (d * 0.75)), "four too");
+
+    e := IVec3::new(7, -8, 9);
+    need(((e / 2) == IVec3::new(3, -4, 4)) and (e.dot(IVec3::ONE) == 8) and (e.abs().max(IVec3::splat(8)) == IVec3::new(8, 8, 9)), "whole numbers");
+    need((e.as_vec3() == Vec3::new(7.0, -8.0, 9.0)) and (Vec3::new(-1.5, 2.5, 3.5).as_ivec3() == IVec3::new(-1, 2, 3)), "converted");
+    need((IVec4::new(1, 2, 3, 4).dot(IVec4::splat(2)) == 20) and (-IVec2::X == IVec2::new(-1, 0)) and (UVec4::W + UVec4::W).w == 2, "the others");
+    need((UVec3::new(1, 2, 3) * 3 == UVec3::new(3, 6, 9)) and (Vec2::default() == Vec2::ZERO), "no sign");
+    need(((sizeof(Vec3) == 12) and (alignof(Vec4) == 4)) and ((sizeof([Vec3; 2]) == 24) and (sizeof(Mat3) == 36)), "nothing between");
+}
+
+/// How far the greatest field is from that of the other
+fn apart(a: Mat4, b: Mat4): f32 {
+    mut most := 0.0f32;
+    for .{ a, b } in [a.x, a.y, a.z, a.w].iter().zip([b.x, b.y, b.z, b.w].iter()) {
+        d := (*a - *b).abs();
+        most = most.max(d.x).max(d.y).max(d.z).max(d.w);
+    }
+    most
+}
+
+fn spaces() {
+    axis := Vec3::new(1.0, 2.0, 3.0).normalize();
+    q := Quat::from_axis_angle(axis, 2.5);
+    p := Quat::from_axis_angle(Vec3::new(-1.0, 0.5, 0.2).normalize(), 0.7);
+    v := Vec3::new(0.3, -2.0, 1.0);
+    near := |a: Vec3, b: Vec3| (a - b).length() < 1e-5;
+    need(near(q * v, Vec3::new(0.94919, 1.40618, -1.48718)) and near(q.to_mat3() * v, q * v), "turned");
+    need(near((q * p) * v, q * (p * v)) and near((q.to_mat3() * p.to_mat3()) * v, (q * p) * v), "one after the other");
+    need(near(q.inverse() * (q * v), v) and near(Quat::from_axis_angle(Vec3::Z, PI / 2.0) * Vec3::X, Vec3::Y), "and back");
+    need(near(q.slerp(p, 0.0) * v, q * v) and near(q.slerp(p, 1.0) * v, p * v) and near(q.slerp(q, 0.3) * v, q * v), "the ends of a turn");
+    half := Quat::IDENTITY.slerp(Quat::from_axis_angle(axis, 1.5), 0.5);
+    need(near(half * v, Quat::from_axis_angle(axis, 0.75) * v), "half a turn");
+    // Each way that a quaternion is found
+    for turn in [q, p, Quat::from_axis_angle(Vec3::X, 3.0), Quat::from_axis_angle(Vec3::Y, 3.0), Quat::from_axis_angle(Vec3::Z, 3.0)].iter() {
+        need(near(Quat::from_mat3(turn.to_mat3()) * v, *turn * v), "from a matrix");
+    }
+
+    m := Mat4::from_translation(axis) * Mat4::from_quat(q) * Mat4::from_scale(Vec3::new(2.0, 0.5, 3.0));
+    need(apart(Mat4::from_scale_rotation_translation(Vec3::new(2.0, 0.5, 3.0), q, axis), m) < 1e-6, "all three");
+    need((apart(m * m.inverse(), Mat4::IDENTITY) < 1e-5) and (apart(m.inverse() * m, Mat4::IDENTITY) < 1e-5), "undone");
+    skew := Mat4 { x: .{ x: 1.0, y: 2.0, z: 3.0, w: 4.0 }, y: .{ x: -1.0, y: 0.5, z: 2.0, w: 1.0 }, z: .{ x: 3.0, y: 1.0, z: -2.0, w: 0.5 }, w: .{ x: 0.3, y: 7.0, z: 1.0, w: 2.0 } };
+    need((apart(skew * skew.inverse(), Mat4::IDENTITY) < 1e-5) and (skew.transpose().transpose() == skew) and (skew.transpose().x == Vec4::new(1.0, -1.0, 3.0, 0.3)), "of any");
+    n := Mat3 { x: Vec3::new(1.0, 2.0, 3.0), y: Vec3::new(-1.0, 0.5, 2.0), z: Vec3::new(3.0, 1.0, -2.0) };
+    need((n.determinant() == -2.5) and near(n.inverse() * (n * v), v) and (n.transpose().y == Vec3::new(2.0, 0.5, 1.0)), "of three");
+
+    eye := Vec3::new(1.0, 2.0, 5.0);
+    view := Mat4::look_at(eye, Vec3::ZERO, Vec3::Y);
+    need(near((view * eye.extend(1.0)).truncate(), Vec3::ZERO) and near((view * Vec4::W).truncate(), Vec3::Z * -eye.length()), "a camera");
+    on_screen := |m: Mat4, v: Vec3| { p := m * v.extend(1.0); p.truncate() / p.w };
+    shown := Mat4::perspective(PI / 2.0, 2.0, 0.1);
+    need(near(on_screen(shown, Vec3::new(0.0, 0.0, -0.1)), Vec3::Z) and (on_screen(shown, Vec3::new(0.0, 0.0, -1e6)).z < 1e-6), "depth");
+    need(near(on_screen(shown, Vec3::new(20.0, 10.0, -10.0)), Vec3::new(1.0, -1.0, 0.01)), "the upper corner at the right");
+    flat := Mat4::orthographic(Vec3::new(-2.0, -1.0, 1.0), Vec3::new(4.0, 3.0, 5.0));
+    need(near(on_screen(flat, Vec3::new(-2.0, -1.0, -1.0)), Vec3::new(-1.0, 1.0, 1.0)) and near(on_screen(flat, Vec3::new(4.0, 3.0, -5.0)), Vec3::new(1.0, -1.0, 0.0)), "a box");
+}
+
+fn all(): i32 {
+    functions();
+    vectors();
+    spaces();
+    0
+}
+
+const EARLY: i32 = all();
+
+pub fn main(): i32 { EARLY + all() }

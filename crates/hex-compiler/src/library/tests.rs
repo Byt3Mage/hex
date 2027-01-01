@@ -64,7 +64,8 @@ fn with_base(text: &str) -> Vec<String> {
 fn the_libraries_have_no_errors() {
     let mut db = Db::new(Box::new(MemoryFileSystem::new()), library::CORE, Target::HOST);
     let [base, std] = add_libraries(&mut db);
-    for package in [Db::CORE, base, std] {
+    let math = add_library(&mut db, "math");
+    for package in [Db::CORE, base, std, math] {
         let found = db.diagnostics(package);
         let shown: Vec<String> = found.iter().map(|error| error.kind.to_string()).collect();
         assert_eq!(shown, [""; 0]);
@@ -82,6 +83,13 @@ fn core_does_what_it_says() {
 #[test]
 fn formatted_text() {
     is_right(include_str!("cases/fmt.hxl"));
+}
+
+// rule: 11.8.21, 11.17.1, 11.17.2, 11.17.3, 11.17.4, 11.17.5, 11.17.6, 11.17.7, 11.17.8, 11.17.9, 11.17.10, 11.17.11,
+// 11.17.12, 11.17.13, 11.17.14, 11.17.15, 11.17.16
+#[test]
+fn math() {
+    is_right(include_str!("cases/math.hxl"));
 }
 
 #[test]

@@ -253,7 +253,7 @@ impl Checker<'_> {
                 capture.ty = put.ty(self.db, capture.ty);
             }
             let own = closure.id.0 as usize;
-            let Closure { params, ret, kind, captures, .. } = self.db.closures[own].clone();
+            let Closure { params, ret, kind, captures, is_c, .. } = self.db.closures[own].clone();
             let params: Vec<TyId> = self.db.types.list(params).to_vec();
             let params: Vec<TyId> = params.into_iter().map(|ty| put.ty(self.db, ty)).collect();
             let params = self.db.types.list_of(&params);
@@ -267,6 +267,7 @@ impl Checker<'_> {
                 // What a branch in it does is not known yet.
                 kind: kind.filter(|_| !is_varied),
                 captures: captures.filter(|_| !is_varied),
+                is_c,
             };
             // One that moves takes each whole place, whatever is done with it.
             if is_varied && !closure.moves {

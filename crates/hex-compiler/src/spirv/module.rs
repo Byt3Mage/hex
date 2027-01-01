@@ -150,6 +150,27 @@ pub mod math {
     pub const FMA: u32 = 50;
     pub const FIND_I_LSB: u32 = 73;
     pub const FIND_U_MSB: u32 = 75;
+
+    /// What such an instruction gives for numbers that are known as a program is compiled. This is
+    /// for those that only a library calls, through `core::spirv::math`. The second number is for
+    /// those that take two.
+    pub fn early(number: u32, x: f64, y: f64) -> Option<f64> {
+        Some(match number {
+            13 => x.sin(),
+            14 => x.cos(),
+            15 => x.tan(),
+            16 => x.asin(),
+            17 => x.acos(),
+            18 => x.atan(),
+            25 => x.atan2(y),
+            26 => x.powf(y),
+            27 => x.exp(),
+            28 => x.ln(),
+            29 => x.exp2(),
+            30 => x.log2(),
+            _ => return None,
+        })
+    }
 }
 
 /// The number of a storage class

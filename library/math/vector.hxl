@@ -1,0 +1,228 @@
+// Vectors of two, three, and four numbers.
+//
+// Each is a plain struct of its numbers, one after another and with nothing between, so it is laid out as a
+// shader and a file have it. The macros above each write what all have.
+
+use core::macros::{FieldItem, Item, Name, StructItem, Tokens, fail};
+use core::num::Float;
+
+fn struct_of(d: Item): StructItem {
+    match d.kind {
+        .{ struct_item: s } => s,
+        _ => fail("only a struct is a vector"),
+    }
+}
+
+/// A vector with what `one` makes for each field, given the code that takes the field from a vector, as `.x`.
+/// Four fields fill a register of the processor, so there, it is asked once, for `.lanes()`.
+fn each<F: type(fn(Tokens): Tokens)>(fields: &[FieldItem], one: F): Tokens {
+    if fields.len() == 4 { return quote { Self::from_lanes($(one(quote { .lanes() }))) }; }
+    quote { .{ $for f in fields.iter() { $(f.name): $(one(quote { .$(f.name) })), } } }
+}
+
+/// What every vector has whose fields are of the type `t`
+pub fn vector(t: Tokens, d: Item): Tokens {
+    s := struct_of(d);
+    .{ v, fields } := .{ s.name, s.fields };
+    one := |i: usize, j: usize| if i == j { quote { 1 as $t } } else { quote { 0 as $t } };
+    mut all := quote {
+        // Each bit of it is one of a number.
+        impl Bits for $v {}
+
+        impl $v {
+            pub const ZERO: Self = Self::splat(0 as $t);
+            pub const ONE: Self = Self::splat(1 as $t);
+            $for i in 0..fields.len() {
+                pub const $(Name::new(["X", "Y", "Z", "W"][i])): Self = .{
+                    $for j in 0..fields.len() { $(fields[j].name): $(one(i, j)), }
+                };
+            }
+
+            #[inline(always)]
+            pub fn new($for f in fields.iter() { $(f.name): $t, }): Self { .{ $for f in fields.iter() { $(f.name), } } }
+
+            /// `number` in each field
+            #[inline(always)]
+            pub fn splat(number: $t): Self { .{ $for f in fields.iter() { $(f.name): number, } } }
+
+            /// Each field, or the end that it is beyond
+            #[inline(always)]
+            pub fn clamp(a: Self, low: Self, high: Self): Self { a.max(low).min(high) }
+        }
+    };
+    for op in [
+        .{ quote { Add }, quote { add }, quote { + } }, .{ quote { Sub }, quote { sub }, quote { - } },
+        .{ quote { Mul }, quote { mul }, quote { * } }, .{ quote { Div }, quote { div }, quote { / } },
+    ].iter() {
+        .{ name, call, sign } := op;
+        all = all.join(quote {
+            impl $name($v) for $v {
+                const Output: type = Self;
+                #[inline(always)]
+                fn $call(a: Self, b: Self): Self { $(each(fields, |of| quote { a$of $sign b$of })) }
+            }
+
+            impl $name($t) for $v {
+                const Output: type = Self;
+                #[inline(always)]
+                fn $call(a: Self, number: $t): Self { a $sign $v::splat(number) }
+            }
+        });
+    }
+    for way in [.{ quote { min }, quote { < } }, .{ quote { max }, quote { > } }].iter() {
+        .{ name, sign } := way;
+        all = all.join(quote {
+            impl $v {
+                /// The lesser number of each field for `min`, and the greater for `max`. Where either is NaN, it is
+                /// that of `a`.
+                #[inline(always)]
+                pub fn $name(a: Self, b: Self): Self {
+                    $(if fields.len() == 4 {
+                        quote { Self::from_lanes((b.lanes() $sign a.lanes()).select(b.lanes(), a.lanes())) }
+                    } else {
+                        each(fields, |of| quote { if b$of $sign a$of { b$of } else { a$of } })
+                    })
+                }
+            }
+        });
+    }
+    if fields.len() == 4 { return all.join(quote {
+        impl $v {
+            /// The four numbers in one register
+            #[inline(always)]
+            pub fn lanes(v: Self): simd($t, 4) { bitcast(simd($t, 4), v) }
+
+            #[inline(always)]
+            pub fn from_lanes(v: simd($t, 4)): Self { bitcast(Self, v) }
+
+            /// The sum of the products of the fields
+            #[inline(always)]
+            pub fn dot(a: Self, b: Self): $t { (a.lanes() * b.lanes()).reduce(.add) }
+        }
+    }); }
+    first := fields[0].name;
+    all.join(quote {
+        impl $v {
+            /// The sum of the products of the fields
+            #[inline(always)]
+            pub fn dot(a: Self, b: Self): $t {
+                (a.$first * b.$first) $for f in fields[1..].iter() { + (a.$(f.name) * b.$(f.name)) }
+            }
+        }
+    })
+}
+
+/// What only numbers have that can be less than 0
+pub fn signed(d: Item): Tokens {
+    s := struct_of(d);
+    quote {
+        impl Neg for $(s.name) {
+            const Output: type = Self;
+            #[inline(always)]
+            fn neg(a: Self): Self { $(each(s.fields, |of| quote { -a$of })) }
+        }
+
+        impl $(s.name) {
+            /// How far each field is from 0
+            #[inline(always)]
+            pub fn abs(a: Self): Self { a.max(-a) }
+        }
+    }
+}
+
+/// What only vectors of floats have
+pub fn floats(d: Item): Tokens {
+    s := struct_of(d);
+    quote {
+        impl $(s.name) {
+            #[inline(always)]
+            pub fn length(a: Self): f32 { a.dot(a).sqrt() }
+
+            /// The vector of length 1 in the same direction. That of `ZERO` has none, and is NaN in each field.
+            #[inline(always)]
+            pub fn normalize(a: Self): Self { a * (1.0 / a.length()) }
+
+            /// From `a`, where `t` is 0, to `b`, where it is 1, in a straight line
+            #[inline(always)]
+            pub fn lerp(a: Self, b: Self, t: f32): Self { a + ((b - a) * t) }
+
+            /// The greatest whole number in each field that is not above it
+            #[inline(always)]
+            pub fn floor(a: Self): Self { $(each(s.fields, |of| quote { a$of.floor() })) }
+        }
+    }
+}
+
+/// A method `name` that gives a `to`, whose fields are of the type `t`, with each field converted as `as` does it
+pub fn into(name: Tokens, to: Tokens, t: Tokens, d: Item): Tokens {
+    s := struct_of(d);
+    quote {
+        impl $(s.name) {
+            #[inline(always)]
+            pub fn $name(v: Self): $to { .{ $for f in s.fields.iter() { $(f.name): v.$(f.name) as $t, } } }
+        }
+    }
+}
+
+@vector(f32) @signed() @floats() @into(as_ivec2, IVec2, i32) @into(as_uvec2, UVec2, u32)
+@derive([copy, clone, default, eq, debug])
+#[repr(C)]
+pub struct Vec2 { pub x: f32, pub y: f32 }
+
+@vector(f32) @signed() @floats() @into(as_ivec3, IVec3, i32) @into(as_uvec3, UVec3, u32)
+@derive([copy, clone, default, eq, debug])
+#[repr(C)]
+pub struct Vec3 { pub x: f32, pub y: f32, pub z: f32 }
+
+@vector(f32) @signed() @floats() @into(as_ivec4, IVec4, i32) @into(as_uvec4, UVec4, u32)
+@derive([copy, clone, default, eq, debug])
+#[repr(C)]
+pub struct Vec4 { pub x: f32, pub y: f32, pub z: f32, pub w: f32 }
+
+@vector(i32) @signed() @into(as_vec2, Vec2, f32) @into(as_uvec2, UVec2, u32)
+@derive([copy, clone, default, eq, hash, debug])
+#[repr(C)]
+pub struct IVec2 { pub x: i32, pub y: i32 }
+
+@vector(i32) @signed() @into(as_vec3, Vec3, f32) @into(as_uvec3, UVec3, u32)
+@derive([copy, clone, default, eq, hash, debug])
+#[repr(C)]
+pub struct IVec3 { pub x: i32, pub y: i32, pub z: i32 }
+
+@vector(i32) @signed() @into(as_vec4, Vec4, f32) @into(as_uvec4, UVec4, u32)
+@derive([copy, clone, default, eq, hash, debug])
+#[repr(C)]
+pub struct IVec4 { pub x: i32, pub y: i32, pub z: i32, pub w: i32 }
+
+@vector(u32) @into(as_vec2, Vec2, f32) @into(as_ivec2, IVec2, i32)
+@derive([copy, clone, default, eq, hash, debug])
+#[repr(C)]
+pub struct UVec2 { pub x: u32, pub y: u32 }
+
+@vector(u32) @into(as_vec3, Vec3, f32) @into(as_ivec3, IVec3, i32)
+@derive([copy, clone, default, eq, hash, debug])
+#[repr(C)]
+pub struct UVec3 { pub x: u32, pub y: u32, pub z: u32 }
+
+@vector(u32) @into(as_vec4, Vec4, f32) @into(as_ivec4, IVec4, i32)
+@derive([copy, clone, default, eq, hash, debug])
+#[repr(C)]
+pub struct UVec4 { pub x: u32, pub y: u32, pub z: u32, pub w: u32 }
+
+impl Vec3 {
+    /// The vector at right angles to both, which is as long as the area that they span. That of `X` and `Y` is `Z`.
+    #[inline(always)]
+    pub fn cross(a: Self, b: Self): Self {
+        .{ x: (a.y * b.z) - (a.z * b.y), y: (a.z * b.x) - (a.x * b.z), z: (a.x * b.y) - (a.y * b.x) }
+    }
+
+    /// With `w` after it, which is 1 for a point and 0 for a direction, which doesn't move.
+    #[inline(always)]
+    pub fn extend(v: Self, w: f32): Vec4 { .{ x: v.x, y: v.y, z: v.z, w } }
+}
+
+impl Vec4 {
+    /// Without `w`
+    #[inline(always)]
+    pub fn truncate(v: Self): Vec3 { .{ x: v.x, y: v.y, z: v.z } }
+}

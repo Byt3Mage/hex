@@ -1,0 +1,219 @@
+// Matrices of three and four columns.
+//
+// A matrix stands at the left of what it turns: `a * b * v` is what `a` makes of what `b` makes of `v`.
+
+use package::functions::tan;
+use package::quat::Quat;
+use package::vector::{Vec3, Vec4};
+
+/// What turns, scales, and shears: `x`, `y`, and `z` are where it puts `Vec3::X`, `Vec3::Y`, and `Vec3::Z`.
+@derive([copy, clone, eq, debug])
+#[repr(C)]
+pub struct Mat3 { pub x: Vec3, pub y: Vec3, pub z: Vec3 }
+
+// Each bit of it is one of a number.
+impl Bits for Mat3 {}
+
+/// The identity
+impl Default for Mat3 { fn default(): Self { Mat3::IDENTITY } }
+
+impl Mul(Vec3) for Mat3 {
+    const Output: type = Vec3;
+    #[inline(always)]
+    fn mul(m: Self, v: Vec3): Vec3 { (m.x * v.x) + (m.y * v.y) + (m.z * v.z) }
+}
+
+impl Mul(Mat3) for Mat3 {
+    const Output: type = Self;
+    #[inline(always)]
+    fn mul(a: Self, b: Self): Self { .{ x: a * b.x, y: a * b.y, z: a * b.z } }
+}
+
+impl Mat3 {
+    /// What leaves everything as it is
+    pub const IDENTITY: Self = .{ x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+
+    /// The rows as columns. For a rotation, it is the inverse.
+    pub fn transpose(m: Self): Self {
+        .{
+            x: .{ x: m.x.x, y: m.y.x, z: m.z.x },
+            y: .{ x: m.x.y, y: m.y.y, z: m.z.y },
+            z: .{ x: m.x.z, y: m.y.z, z: m.z.z },
+        }
+    }
+
+    /// How much larger it makes a volume, which is less than 0 when it mirrors
+    pub fn determinant(m: Self): f32 { m.x.cross(m.y).dot(m.z) }
+
+    /// What undoes it. One with the determinant 0 can't be undone, and gives infinities and NaN.
+    pub fn inverse(m: Self): Self {
+        x := m.y.cross(m.z);
+        scale := 1.0 / x.dot(m.x);
+        // These are its rows.
+        Mat3 { x: x * scale, y: m.z.cross(m.x) * scale, z: m.x.cross(m.y) * scale }.transpose()
+    }
+}
+
+/// What turns, scales, shears, and moves, or shows a space on a screen. Points have a `w` of 1.
+@derive([copy, clone, eq, debug])
+#[repr(C)]
+pub struct Mat4 { pub x: Vec4, pub y: Vec4, pub z: Vec4, pub w: Vec4 }
+
+// Each bit of it is one of a number.
+impl Bits for Mat4 {}
+
+/// The identity
+impl Default for Mat4 { fn default(): Self { Mat4::IDENTITY } }
+
+impl Mul(Vec4) for Mat4 {
+    const Output: type = Vec4;
+    #[inline(always)]
+    fn mul(m: Self, v: Vec4): Vec4 {
+        v := v.lanes();
+        x := m.x.lanes() * v.shuffle([0, 0, 0, 0]);
+        y := m.y.lanes() * v.shuffle([1, 1, 1, 1]);
+        z := m.z.lanes() * v.shuffle([2, 2, 2, 2]);
+        w := m.w.lanes() * v.shuffle([3, 3, 3, 3]);
+        Vec4::from_lanes(x + y + z + w)
+    }
+}
+
+impl Mul(Mat4) for Mat4 {
+    const Output: type = Self;
+    #[inline(always)]
+    fn mul(a: Self, b: Self): Self { .{ x: a * b.x, y: a * b.y, z: a * b.z, w: a * b.w } }
+}
+
+impl Mat4 {
+    /// What leaves everything as it is
+    pub const IDENTITY: Self = .{ x: Vec4::X, y: Vec4::Y, z: Vec4::Z, w: Vec4::W };
+
+    /// What moves by `by`
+    pub fn from_translation(by: Vec3): Self { Mat4 { w: by.extend(1.0), ...Mat4::IDENTITY } }
+
+    pub fn from_scale(by: Vec3): Self {
+        .{ x: Vec4::X * by.x, y: Vec4::Y * by.y, z: Vec4::Z * by.z, w: Vec4::W }
+    }
+
+    /// What `q` does, which is a unit quaternion
+    pub fn from_quat(q: Quat): Self { Mat4::from_mat3(q.to_mat3()) }
+
+    /// What `m` does, without moving
+    pub fn from_mat3(m: Mat3): Self {
+        .{ x: m.x.extend(0.0), y: m.y.extend(0.0), z: m.z.extend(0.0), w: Vec4::W }
+    }
+
+    /// What a camera at `eye` sees that looks at `target`, with `up` upwards: `x` is to the right, `y` is up, and
+    /// what is in front has a `z` below 0. `up` needs no length, but must not be in line with the camera.
+    pub fn look_at(eye: Vec3, target: Vec3, up: Vec3): Self {
+        back := (eye - target).normalize();
+        right := up.cross(back).normalize();
+        above := back.cross(right);
+        turn := Mat3 { x: right, y: above, z: back }.transpose();
+        Mat4 { w: (turn * -eye).extend(1.0), ...Mat4::from_mat3(turn) }
+    }
+
+    /// What shows the space before a camera as it looks from there, for Vulkan. `fov_y` is the angle from the
+    /// lowest to the highest that is seen, and `aspect` the width over the height.
+    ///
+    /// The depth is 1 at the distance `near` and comes to 0 at no end, as floats are the finest there. So depth is
+    /// cleared to 0, and what has the greater one is in front.
+    pub fn perspective(fov_y: f32, aspect: f32, near: f32): Self {
+        scale := 1.0 / tan(fov_y * 0.5);
+        .{
+            x: Vec4::X * (scale / aspect),
+            // For Vulkan, `y` is down.
+            y: Vec4::Y * -scale,
+            z: -Vec4::W,
+            w: Vec4::Z * near,
+        }
+    }
+
+    /// What shows a box of the space before a camera without making what is far smaller, for Vulkan: from `low` to
+    /// `high`, where `z` is the distance. As with `perspective`, the depth is 1 at `low.z` and 0 at `high.z`.
+    pub fn orthographic(low: Vec3, high: Vec3): Self {
+        scale := Vec3::ONE / (high - low);
+        sum := high + low;
+        .{
+            x: Vec4::X * (2.0 * scale.x),
+            y: Vec4::Y * (-2.0 * scale.y),
+            z: Vec4::Z * scale.z,
+            w: .{ x: -(sum.x * scale.x), y: sum.y * scale.y, z: high.z * scale.z, w: 1.0 },
+        }
+    }
+
+    /// What scales by `scale`, turns by `rotation`, and then moves by `translation`. It is the product of the three
+    /// matrices, and faster.
+    pub fn from_scale_rotation_translation(scale: Vec3, rotation: Quat, translation: Vec3): Self {
+        m := rotation.to_mat3();
+        .{
+            x: (m.x * scale.x).extend(0.0),
+            y: (m.y * scale.y).extend(0.0),
+            z: (m.z * scale.z).extend(0.0),
+            w: translation.extend(1.0),
+        }
+    }
+
+    /// The rows as columns
+    pub fn transpose(m: Self): Self {
+        // The upper halves of two columns, and the lower ones
+        .{ x, y, z, w } := .{ m.x.lanes(), m.y.lanes(), m.z.lanes(), m.w.lanes() };
+        .{ a, b } := .{ x.shuffle_with(y, [0, 1, 4, 5]), x.shuffle_with(y, [2, 3, 6, 7]) };
+        .{ c, d } := .{ z.shuffle_with(w, [0, 1, 4, 5]), z.shuffle_with(w, [2, 3, 6, 7]) };
+        .{
+            x: Vec4::from_lanes(a.shuffle_with(c, [0, 2, 4, 6])),
+            y: Vec4::from_lanes(a.shuffle_with(c, [1, 3, 5, 7])),
+            z: Vec4::from_lanes(b.shuffle_with(d, [0, 2, 4, 6])),
+            w: Vec4::from_lanes(b.shuffle_with(d, [1, 3, 5, 7])),
+        }
+    }
+
+    /// What undoes it. One that can't be undone, as it makes a space flat, gives infinities and NaN.
+    pub fn inverse(m: Self): Self {
+        // The matrix is four of two by two, `a` and `b` over `c` and `d`, each in one register, and so is its
+        // inverse, whose parts are worked out from these. The adjugate of `a` is `a` inverted times its determinant.
+        .{ x, y, z, w } := .{ m.x.lanes(), m.y.lanes(), m.z.lanes(), m.w.lanes() };
+        .{ a, b } := .{ x.shuffle_with(y, [0, 1, 4, 5]), x.shuffle_with(y, [2, 3, 6, 7]) };
+        .{ c, d } := .{ z.shuffle_with(w, [0, 1, 4, 5]), z.shuffle_with(w, [2, 3, 6, 7]) };
+        // The determinants of `a`, `b`, `c`, and `d`
+        all := (x.shuffle_with(z, [0, 2, 4, 6]) * y.shuffle_with(w, [1, 3, 5, 7])) -
+            (x.shuffle_with(z, [1, 3, 5, 7]) * y.shuffle_with(w, [0, 2, 4, 6]));
+        dc := adjugate_times(d, c);
+        ab := adjugate_times(a, b);
+        p := (all.shuffle([3, 3, 3, 3]) * a) - times(b, dc);
+        q := (all.shuffle([1, 1, 1, 1]) * c) - times_adjugate(d, ab);
+        r := (all.shuffle([2, 2, 2, 2]) * b) - times_adjugate(a, dc);
+        s := (all.shuffle([0, 0, 0, 0]) * d) - times(c, ab);
+        determinant := ((all[0] * all[3]) + (all[1] * all[2])) - (ab * dc.shuffle([0, 2, 1, 3])).reduce(.add);
+        part := 1.0 / determinant;
+        scale := simd(f32, 4)::from_array([part, -part, -part, part]);
+        .{ p, q, r, s } := .{ p * scale, q * scale, r * scale, s * scale };
+        .{
+            x: Vec4::from_lanes(p.shuffle_with(q, [3, 1, 7, 5])),
+            y: Vec4::from_lanes(p.shuffle_with(q, [2, 0, 6, 4])),
+            z: Vec4::from_lanes(r.shuffle_with(s, [3, 1, 7, 5])),
+            w: Vec4::from_lanes(r.shuffle_with(s, [2, 0, 6, 4])),
+        }
+    }
+}
+
+// Products of matrices of two by two, each in one register
+
+const Mat2: type = simd(f32, 4);
+
+#[inline(always)]
+fn times(a: Mat2, b: Mat2): Mat2 {
+    (a * b.shuffle([0, 3, 0, 3])) + (a.shuffle([1, 0, 3, 2]) * b.shuffle([2, 1, 2, 1]))
+}
+
+/// The adjugate of `a`, times `b`
+#[inline(always)]
+fn adjugate_times(a: Mat2, b: Mat2): Mat2 {
+    (a.shuffle([3, 3, 0, 0]) * b) - (a.shuffle([1, 1, 2, 2]) * b.shuffle([2, 3, 0, 1]))
+}
+
+/// `a` times the adjugate of `b`
+#[inline(always)]
+fn times_adjugate(a: Mat2, b: Mat2): Mat2 {
+    (a * b.shuffle([3, 0, 3, 0])) - (a.shuffle([1, 0, 3, 2]) * b.shuffle([2, 1, 2, 1]))
+}

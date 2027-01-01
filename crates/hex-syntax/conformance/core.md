@@ -1,6 +1,6 @@
-[11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.16, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
+[11.0.1] `core` and `base` are written in Hexlang and come with the compiler. This is the reference for what they hold beyond the traits and builtins that the Hexlang Language Definition describes. The two documents share one numbering: the sections here are 11.1 to 11.17, and a rule named by any other number, such as 10.20.6, is in the Definition. Functions taking a reference first are called with method syntax, so they work on locals through auto-reference.
 
-[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), what searches and splits text (section 11.14), and maps with their hashers (11.6) are in `base`, and so are the cells (section 11.12), `Rc`, and `Arc` (sections 10.19 and 10.24), arenas, and `base::math`. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8), and has files, input, and arguments (section 11.15). `gpu` has shaders (section 11.16).
+[11.0.3] **Which library has what.** Lists (section 11.1), `String` (11.2), `format` (11.3.28), `Aligned` (11.4.5), what sorts and searches slices (section 11.11), what searches and splits text (section 11.14), and maps with their hashers (11.6) are in `base`, and so are the cells (section 11.12), `Rc`, and `Arc` (sections 10.19 and 10.24), and arenas. Everything else here is in `core`. `std` names all of `base` as its own (4.1.8), and has files, input, and arguments (section 11.15). `gpu` has shaders (section 11.16), and `math` has vectors, matrices, and functions for graphics and games (section 11.17).
 
 ### 11.1 List(T)
 
@@ -255,11 +255,12 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 
 ### 11.8 Numeric operations
 
-[11.8.1] These are methods of `core`, but for the constants of 11.8.12 and the functions of 11.8.13, 11.8.19, and 11.8.20, and none but `parse_radix` traps. Each compiles to the processor’s instruction where the target has one, and to a Hexlang implementation elsewhere (14.3); the result is the same either way.
+[11.8.1] These are methods of `core`, but for the constants of 11.8.12 and 11.8.21 and the functions of 11.8.13, 11.8.19, and 11.8.20, and none but `parse_radix` traps. Each compiles to the processor’s instruction where the target has one, and to a Hexlang implementation elsewhere (14.3); the result is the same either way.
 
 | Method | On | Result |
 | --- | --- | --- |
 | [11.8.12] `BITS`, `MIN`, `MAX`, `ONE` | every integer type | constants: the width, as `u32`, the least and the largest value, and 1 |
+| [11.8.21] `INFINITY`, `NAN` | `f32`, `f64` | constants: the infinity above 0, and a number that is none |
 | [11.8.2] `count_ones`, `count_zeros`, `leading_zeros`, `trailing_zeros` | every integer type | the count, as `u32`, over the type’s width |
 | [11.8.3] `swap_bytes` | integer types whose width is a whole number of bytes | the bytes in reverse order |
 | [11.8.4] `reverse_bits` | every integer type | the bits in reverse order |
@@ -278,7 +279,7 @@ pub trait Collect(T: type) is type(Default) { fn add(c: &mut Self, x: T); }
 | [11.8.9] `min`, `max`, `copysign` | `f32`, `f64` | IEEE 754 `minimumNumber` and `maximumNumber`, and the magnitude of the first with the sign of the second |
 | [11.8.10] `mul_add(a, b)` | `f32`, `f64` | `(x * a) + b` with one rounding. Without an instruction for it, it takes several times as long as the two operators |
 
-[11.8.11] Other mathematical functions, such as `sin`, `exp`, and `ln`, are ordinary Hexlang functions in `base::math`.
+[11.8.11] Other mathematical functions, such as `sin`, `exp`, and `ln`, are ordinary Hexlang functions in the library `math` (11.17.2).
 
 ### 11.9 Vector operations
 
@@ -518,6 +519,38 @@ fn talk(): void!std::IoError {
 | --- | --- |
 | [11.16.15] `Entry`, `unsafe compile(entries: [Entry; N], checks: bool): &'static [u32]` | An entry point, with its `name`, `stage`, `modes`, and `phases: &'static [fn()]`, the functions that each thread runs in turn; the SPIR-V of a shader with these. `unsafe compile_debug(entries: [Entry; N]): ?&'static [u32]` is the one that reports, and `.none` in a release build. Between two phases, the threads of a group wait for each other, and see what the others wrote. |
 | [11.16.22] `wave(comptime how: Wave, x: T): T`, `leave(): never`, `has_checks(): bool` | One number of the `x` of each thread of the wave that reaches the call: `.sum`, which wraps, `.before`, the sum of those before this thread, `.min`, or `.max`. Of `bool`s, `.min` says whether all are true, and `.max` whether any is. `leave` ends the thread as a check that fails does, and reports nothing. `has_checks` says whether the shader has the checks of the language. |
+| [11.16.23] `math(comptime number: u32, x: f32): f32`, `math_of_two(comptime number: u32, x: f32, y: f32): f32` | What the function of the GPU gives that has this number in the instruction set `GLSL.std.450`, as 13 for the sine, and 26 for `x` to the power of `y`. |
 | [11.16.16] `variable(comptime name: &'static str, comptime storage: Storage, comptime decorations: &'static [Decoration]): *mut T` | The variable of that name, one for all calls with the same arguments. So far, it may be of the classes `INPUT`, `WORKGROUP`, `PRIVATE`, and `PUSH_CONSTANT`, and of 3, which is the output. One of `WORKGROUP` starts with 0 in each number, but for what is in an `Uninit`. |
 | [11.16.17] `Vector(T, N)` | `N` numbers in `lanes: [T; N]` that SPIR-V has as one vector, as most values of the GPU are. |
 | [11.16.18] `unsafe at(address: u64): *mut T` | A pointer to what is at this address in memory of the GPU. |
+
+### 11.17 Mathematics for graphics
+
+[11.17.1] The library `math` needs only `core`, and everything in it works on a CPU, in a shader, and at compile time. Angles are in radians, `radians(degrees)` and `degrees(radians)` convert them, and `PI` and `TAU` are half a turn and a whole one.
+
+[11.17.2] **Functions.** `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `exp`, `exp2`, `ln`, `log2`, and `pow(x, y)` take `f32` and give it, and `sin_cos(x)` gives both at once. On a CPU, the result is the nearest `f32`, or in rare cases the one beside it, the same on every processor. In a shader, each is the GPU’s own, which is faster and less exact: `asin` and `acos` are right to three digits there, and `pow` has no result for an `x` below 0.
+
+| Item | Meaning |
+| --- | --- |
+| [11.17.3] `Vec2`, `Vec3`, `Vec4` | Two, three, and four `f32` in the fields `x`, `y`, `z`, and `w`, one after another with nothing between, aligned as an `f32`. |
+| [11.17.4] `IVec2`, `IVec3`, `IVec4`, `UVec2`, `UVec3`, `UVec4` | The same of `i32` and of `u32`, whose arithmetic is checked as that of numbers is. |
+| [11.17.5] `+`, `-`, `*`, `/` | Each field with that of another vector, or with one number, which is at the right: `v * 2.0`. Unary `-` is for all but the unsigned ones. |
+| [11.17.6] `new(x, y, …)`, `splat(number)`, `ZERO`, `ONE`, `X`, `Y`, `Z`, `W` | A vector with these fields, one with this number in each, and constants, where `X` has 1 in `x` and 0 elsewhere. |
+| [11.17.7] `dot(a, b)`, `min(a, b)`, `max(a, b)`, `clamp(a, low, high)`, `abs(a)` | For every vector, but for `abs` of unsigned ones. Where a field of `a` or `b` is NaN, `min` and `max` give that of `a`. |
+| [11.17.8] `length(a)`, `normalize(a)`, `lerp(a, b, t)`, `floor(a)` | For vectors of `f32`. `normalize` gives NaN for `ZERO`, which has no direction. `lerp` is `a` where `t` is 0, and `b` where it is 1. |
+| [11.17.9] `as_vec3(v)`, `as_ivec3(v)`, `as_uvec3(v)`, and the same with 2 and 4 | The vector with each field converted as `as` does it (9.5.2). |
+| [11.17.10] `Vec3`: `cross(a, b)`, `extend(v, w)`; `Vec4`: `truncate(v)` | `X.cross(Y)` is `Z`. `extend` adds a `w`, and `truncate` takes it away. |
+| [11.17.11] `lanes(v): simd(T, 4)`, `from_lanes(v)` | A vector of four as one register, and back. |
+| [11.17.12] `Mat3`, `Mat4` | Three and four columns, in the fields `x` to `w`. `a * b * v` is what `a` makes of what `b` makes of `v`. Both have `IDENTITY`, `transpose`, and `inverse`, and `Mat3` has `determinant`. The inverse of a matrix that can’t be undone has infinities and NaN. |
+| [11.17.13] `Mat4`: `from_translation(by)`, `from_scale(by)`, `from_quat(q)`, `from_mat3(m)`, `from_scale_rotation_translation(scale, rotation, translation)` | What moves, scales, and turns. The last does all three in that order, and is faster than a product. |
+| [11.17.14] `Mat4`: `look_at(eye, target, up)` | The space as a camera at `eye` has it that looks at `target`: `x` is to the right, `y` is up, and what is in front has a `z` below 0. |
+| [11.17.15] `Mat4`: `perspective(fov_y, aspect, near)`, `orthographic(low, high)` | What shows that space on a screen of Vulkan. The depth is 1 where it is the nearest and comes to 0 far away, so depth is cleared to 0, and the greater one is in front. `perspective` has no end. |
+| [11.17.16] `Quat` | A rotation as a quaternion of length 1. `a * b` turns as `b` does and then as `a` does, and `q * v` is the `Vec3` `v` turned. It has `IDENTITY`, `from_axis_angle(axis, angle)`, `from_mat3(m)`, `to_mat3(q)`, `inverse(q)`, `normalize(q)`, and `slerp(a, b, t)`, which turns the shortest way from `a` to `b`. |
+
+```
+use math::{Mat4, Quat, Vec3};
+
+fn place(at: Vec3, angle: f32): Mat4 {
+    Mat4::from_translation(at) * Mat4::from_quat(Quat::from_axis_angle(Vec3::Y, angle))
+}
+```

@@ -1,0 +1,38 @@
+// The library `math`: the same functions, vectors, matrices, and rotations on both sides.
+
+use core::num::Float;
+use math::{
+    IVec3, Mat4, Quat, UVec4, Vec2, Vec3, Vec4, acos, asin, atan, atan2, cos, exp, exp2, ln, log2, pow, sin, sin_cos, tan,
+};
+
+const WORDS: usize = 48;
+
+struct Out { at: usize, words: [u32; WORDS] }
+impl Out {
+    fn put(o: &mut Self, x: f32) { o.words[o.at] = x.to_bits(); o.at += 1; }
+    fn put_all(o: &mut Self, v: Vec4) { o.put(v.x); o.put(v.y); o.put(v.z); o.put(v.w); }
+}
+
+fn work(i: u32, given: &[u32]): [u32; WORDS] {
+    mut o := Out { at: 0, words: [0 ** WORDS] };
+    x := ((i as f32) * 0.37) - 3.1;
+    u := (i as f32) / 32.0;
+    o.put(sin(x)); o.put(cos(x)); o.put(tan(x)); o.put(sin_cos(x).0 + sin_cos(x).1);
+    o.put(asin(u)); o.put(acos(u)); o.put(atan(x)); o.put(atan2(x, u - 0.4));
+    o.put(exp(x)); o.put(exp2(x)); o.put(ln(u + 0.1)); o.put(log2(u + 0.1)); o.put(pow(u + 0.1, x));
+
+    a := Vec3::new(x, given[0] as f32, u);
+    q := Quat::from_axis_angle(a.normalize(), x);
+    p := Quat::from_axis_angle(Vec3::Y, u);
+    o.put(a.length()); o.put(a.cross(Vec3::ONE).dot(Vec3::new(1.0, 2.0, 3.0)));
+    o.put_all((q * a).lerp(a.abs(), 0.25).floor().extend(q.w));
+    o.put_all(Mat4::from_quat(Quat::from_mat3((q * p).to_mat3())) * Vec4::new(x, 1.0, 2.0, u));
+    o.put_all(Mat4::from_quat(q.slerp(p, u)).z);
+    m := Mat4::from_scale_rotation_translation(Vec3::new(1.5, 2.0, 0.5), q, a);
+    o.put_all(m.inverse().y); o.put_all(m.transpose() * Vec4::new(x, u, 2.0, 1.0)); o.put_all((m * m).w);
+    o.put_all(Mat4::perspective(1.0, 1.5, 0.1) * Mat4::look_at(a, Vec3::ZERO, Vec3::Y).w);
+    o.put(Vec2::new(x, u).max(Vec2::ONE).dot(Vec2::new(2.0, 3.0)));
+    o.put((((Vec3::splat(x).as_ivec3() * 3) - IVec3::new(1, 2, 3)).max(IVec3::splat(-5)).as_vec3() / 2.0).y);
+    o.put((UVec4::new(i, 2, 3, 4) + UVec4::X).dot(UVec4::splat(given[1])) as f32);
+    o.words
+}

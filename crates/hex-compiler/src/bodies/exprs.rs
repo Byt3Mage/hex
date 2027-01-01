@@ -1329,6 +1329,7 @@ impl Checker<'_> {
             ret: ret_ty,
             kind: None,
             captures: None,
+            is_c: false,
         });
         let args = self.db.erased_member_args(self.def);
         let ty = self.intern(TyKind::Closure { id, args });

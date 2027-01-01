@@ -12,7 +12,7 @@ use super::{
 use crate::{
     bodies::tree::FnRef,
     mir::{BinOp, Compare, Mode, UnOp, instance::Intrinsic},
-    spirv::Checks,
+    spirv::{Checks, math},
     types::{
         ty::{Arg, TyId},
         values,
@@ -377,6 +377,13 @@ impl Machine<'_> {
                 self.combine(op, a, b, own(0))?
             }
 
+            Intrinsic::ShaderMath => {
+                let number = self.db.comptime_number(of).ok_or(Stop::Failed)?;
+                let y = if args.len() == 2 { self.as_number(b, own(1))? } else { 0 };
+                let [x, y] = [self.as_number(a, own(0))?, y].map(|bits| f32::from_bits(bits as u32).into());
+                let made = math::early(number as u32, x, y).ok_or(Why::OnlyInShader)?;
+                word((made as f32).to_bits().into())
+            }
             Intrinsic::Sqrt => self.float(a, own(0), |x| each_float!(x, |x| x.sqrt()))?,
             Intrinsic::Floor => self.float(a, own(0), |x| each_float!(x, |x| x.floor()))?,
             Intrinsic::Ceil => self.float(a, own(0), |x| each_float!(x, |x| x.ceil()))?,

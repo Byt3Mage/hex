@@ -53,6 +53,8 @@ pub struct Closure {
     /// The type of each capture, once they are known: a reference for a
     /// borrowed place.
     pub captures: Option<Vec<TyId>>,
+    /// As a function value, it is an `extern "C"` one (spec 10.14.9).
+    pub is_c: bool,
 }
 
 /// The types of the captures, of the parameters, and of the result of the

@@ -12,7 +12,7 @@ use super::{
     flags::for_features,
     ops::Known,
     quoted,
-    types::{Told, int, told},
+    types::{Told, Way, int, told},
 };
 use crate::{
     bodies::tree::FnRef,
@@ -58,8 +58,7 @@ pub struct Here {
     pub file: Option<FileId>,
     /// Whether it is given the place of its call (`Writer::takes_place`).
     takes_place: bool,
-    /// Whether functions for other processors call it (`Writer::passed_ty`)
-    is_shared: bool,
+    way: Way,
 }
 
 impl Here {
@@ -100,18 +99,19 @@ impl Writer<'_> {
         };
         self.enter(context);
         let takes_place = self.takes_place(code);
-        let here = Here { instance, infos, file, takes_place, is_shared };
+        let way = self.way(code, is_shared);
+        let here = Here { instance, infos, file, takes_place, way };
         let body = here.instance.body();
         let mut head = match here.local(0).size {
             0 => "void".to_string(),
-            _ => self.passed_ty(here.local(0).ty, is_shared)?.to_string(),
+            _ => self.passed_ty(here.local(0).ty, way)?.to_string(),
         };
         let mut params = Vec::with_capacity(body.params + 1);
         // Those that come in as another type of C than they have here
         let mut converted = String::new();
         for param in 1..=body.params {
             if here.local(param).size > 0 {
-                let given = self.passed_ty(here.local(param).ty, is_shared)?;
+                let given = self.passed_ty(here.local(param).ty, way)?;
                 let own = self.ty(here.local(param).ty)?;
                 if own == given {
                     params.push(format!("{given} l{param}"));
@@ -196,10 +196,11 @@ impl Writer<'_> {
         for local in &locals[..=instance.body().params] {
             tys.push(self.info(instance.tables[local.ty])?);
         }
-        let ret = self.result(tys[0].ty)?;
+        let way = self.way(code, true);
+        let ret = self.result(tys[0].ty, way)?;
         let (mut params, mut given) = (Vec::new(), Vec::new());
         for (index, info) in tys.iter().enumerate().skip(1).filter(|(_, info)| info.size > 0) {
-            params.push(format!("{} l{index}", self.shared_ty(info.ty)?));
+            params.push(format!("{} l{index}", self.passed_ty(info.ty, way)?));
             given.push(format!("l{index}"));
         }
         given.push("0".to_string());
@@ -291,15 +292,29 @@ impl Writer<'_> {
         })
     }
 
-    /// The type of C in which a value goes into a function and out of it. One that any other may
-    /// call takes what all have.
-    fn passed_ty(&mut self, ty: TyId, is_shared: bool) -> Result<Rc<str>, Failed> {
-        if is_shared { self.shared_ty(ty) } else { self.ty(ty) }
+    /// How the function for `code` takes values. `is_shared` says that it is for every processor.
+    fn way(&mut self, code: Code, is_shared: bool) -> Way {
+        let is_c = match code {
+            Code::Fn(of) | Code::Glue(Glue::Method(of)) => self.is_c(of.def),
+            Code::Glue(Glue::Function(ty)) if let TyKind::Closure { id, .. } = self.db.types.kind(ty) => {
+                self.db.closures[id.0 as usize].is_c
+            }
+            _ => false,
+        };
+        match is_shared {
+            _ if is_c => Way::C,
+            true => Way::Shared,
+            false => Way::Apart,
+        }
+    }
+
+    fn is_c(&mut self, def: DefId) -> bool {
+        self.db.signature(def).marks.abi.is_some()
     }
 
     /// `value`, of the type `ty`, as a function takes it or gives it.
-    fn passed(&mut self, value: String, ty: TyId, is_shared: bool) -> Result<String, Failed> {
-        let (own, to) = (self.ty(ty)?, self.passed_ty(ty, is_shared)?);
+    fn passed(&mut self, value: String, ty: TyId, way: Way) -> Result<String, Failed> {
+        let (own, to) = (self.ty(ty)?, self.passed_ty(ty, way)?);
         Ok(if own == to { value } else { format!("BITS({to}, {value})") })
     }
 
@@ -338,7 +353,7 @@ impl Writer<'_> {
             params.push("void".to_string());
         }
         let ret = instance::known(self.db, signature.ret);
-        let ret = self.result(ret)?;
+        let ret = self.result(ret, Way::C)?;
         let _ = writeln!(
             self.out.declared,
             "extern {ret} {name}({}) SYMBOL(\"{symbol}\");",
@@ -350,10 +365,10 @@ impl Writer<'_> {
     }
 
     /// The type of C for the result of a function.
-    fn result(&mut self, ty: TyId) -> Result<String, Failed> {
+    fn result(&mut self, ty: TyId, way: Way) -> Result<String, Failed> {
         match self.info(ty)?.size {
             0 => Ok("void".to_string()),
-            _ => Ok(self.shared_ty(ty)?.to_string()),
+            _ => Ok(self.passed_ty(ty, way)?.to_string()),
         }
     }
 
@@ -448,7 +463,7 @@ impl Writer<'_> {
             Exit::Return => {
                 let result = match here.local(0).size {
                     0 => String::new(),
-                    _ => format!(" {}", self.passed("l0".to_string(), here.local(0).ty, here.is_shared)?),
+                    _ => format!(" {}", self.passed("l0".to_string(), here.local(0).ty, here.way)?),
                 };
                 let _ = writeln!(out, "    return{result};");
             }
@@ -1080,14 +1095,19 @@ impl Writer<'_> {
             let values: Vec<&str> = given.iter().map(|known| known.value.as_str()).collect();
             values.join(", ")
         };
-        // Whether the function takes and gives what every other one does, which an intrinsic does not.
-        let mut is_shared = true;
-        if let Target::Code(code) = target {
-            is_shared = self.context_of(code)?.is_empty();
-        }
+        let way = match target {
+            Target::Code(code) => {
+                let context = self.context_of(code)?;
+                self.way(code, context.is_empty())
+            }
+            Target::Foreign(_) => Way::C,
+            Target::Dynamic(of) if self.is_c(of.def) => Way::C,
+            Target::Pointer { .. } if self.is_c_pointer(given[0].info.ty) => Way::C,
+            _ => Way::Shared,
+        };
         if !matches!(target, Target::Intrinsic(..)) {
             for known in &mut given {
-                known.value = self.passed(std::mem::take(&mut known.value), known.info.ty, is_shared)?;
+                known.value = self.passed(std::mem::take(&mut known.value), known.info.ty, way)?;
             }
         }
         let made = match target {
@@ -1116,13 +1136,13 @@ impl Writer<'_> {
                     return Err(self.failed("a method of an `any(...)` that is not behind a pointer".to_string()));
                 };
                 let (table, word) = self.slot(of, hidden)?;
-                let ty = self.fn_ty(here, to, &given[1..], true)?;
+                let ty = self.fn_ty(here, to, &given[1..], way, true)?;
                 let mut all = vec![format!("{}.p", own.value)];
                 all.extend(given[1..].iter().map(|known| known.value.clone()));
                 format!("(({ty})WORD({}.v[{table}], {word}))({})", own.value, all.join(", "))
             }
             Target::Pointer { by_ref } => {
-                let ty = self.fn_ty(here, to, &given[1..], false)?;
+                let ty = self.fn_ty(here, to, &given[1..], way, false)?;
                 let own = &given[0].value;
                 let own = if by_ref { format!("(*(P *){own})") } else { own.clone() };
                 format!("(({ty}){own})({})", list(&given[1..]))
@@ -1133,22 +1153,38 @@ impl Writer<'_> {
             let _ = writeln!(out, "    {made};");
             return Ok(());
         }
-        let (own, given) = (self.ty(info.ty)?, self.passed_ty(info.ty, is_shared)?);
+        let (own, given) = (self.ty(info.ty)?, self.passed_ty(info.ty, way)?);
         let made = if own == given { made } else { format!("BITS({own}, {made})") };
         self.store(here, out, to, &made)?;
         Ok(())
     }
 
+    /// Whether `ty`, a function type or a reference to one, is `extern "C"`.
+    fn is_c_pointer(&self, ty: TyId) -> bool {
+        match self.db.types.kind(ty) {
+            TyKind::Fn { marks, .. } => marks.abi.is_some(),
+            TyKind::Ref { to, .. } => self.is_c_pointer(to),
+            _ => false,
+        }
+    }
+
     /// The type of a pointer to a function that is called with `given` and whose
     /// result goes to `to`.
-    fn fn_ty(&mut self, here: &Here, to: PlaceId, given: &[Known], has_object: bool) -> Result<String, Failed> {
-        let ret = self.result(here.info(to).ty)?;
+    fn fn_ty(
+        &mut self,
+        here: &Here,
+        to: PlaceId,
+        given: &[Known],
+        way: Way,
+        has_object: bool,
+    ) -> Result<String, Failed> {
+        let ret = self.result(here.info(to).ty, way)?;
         let mut params: Vec<String> = Vec::with_capacity(given.len() + 1);
         if has_object {
             params.push("P".to_string());
         }
         for known in given {
-            params.push(self.shared_ty(known.info.ty)?.to_string());
+            params.push(self.passed_ty(known.info.ty, way)?.to_string());
         }
         if params.is_empty() {
             params.push("void".to_string());

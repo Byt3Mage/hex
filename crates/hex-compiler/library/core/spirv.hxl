@@ -118,6 +118,15 @@ pub union Wave {
 /// Reaching a call of it in code that is in no shader is an error.
 #[intrinsic(shader_wave)] pub fn wave<T: type(Copy)>(comptime how: Wave, x: T): T;
 
+/// What the function `number` of the GPU gives for `x`, by its number in `GLSL.std.450`: 13 is the sine.
+/// How exact it is depends on the GPU.
+///
+/// Reaching a call of it in code that is in no shader is an error.
+#[intrinsic(shader_math)] pub fn math(comptime number: u32, x: f32): f32;
+
+/// The same for a function of two numbers, as 26, which is `x` to the power of `y`
+#[intrinsic(shader_math)] pub fn math_of_two(comptime number: u32, x: f32, y: f32): f32;
+
 /// Ends this thread, as a check that fails does. Nothing is reported, so some other thread had one.
 ///
 /// Reaching a call of it in code that is in no shader is an error.

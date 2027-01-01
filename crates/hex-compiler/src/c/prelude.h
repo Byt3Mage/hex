@@ -15,6 +15,8 @@ typedef int i32;
 typedef long long i64;
 typedef float f32;
 typedef double f64;
+// Four floats in one register.
+typedef f32 F4 __attribute__((vector_size(16)));
 
 // An integer as large as a pointer, whose size comes before this.
 #if WORD_BYTES == 4

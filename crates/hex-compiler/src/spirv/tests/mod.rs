@@ -25,8 +25,9 @@ fn shaders_for(text: &str, is_debug: bool) -> Result<Vec<Vec<u32>>, Vec<String>>
     p.db.is_debug = is_debug;
     let app = p.app;
     let gpu = add_library(&mut p.db, "gpu");
+    let math = add_library(&mut p.db, "math");
     let [base, std] = add_libraries(&mut p.db);
-    for library in [gpu, base, std] {
+    for library in [gpu, math, base, std] {
         p.db.add_dependency(app, library).expect("no cycle");
     }
     let found = p.db.diagnostics(app);
@@ -147,13 +148,14 @@ pub fn main() {{ _ := &SHADE; }}
     }
 }
 
-// rule: 14.9.1, 14.9.2, 14.9.15, 14.9.17
+// rule: 14.9.1, 14.9.2, 14.9.15, 14.9.17, 11.16.23, 11.17.1
 #[test]
 fn shaders_do_what_the_program_says() {
     is_same(include_str!("../cases/flow.hxl"), 24);
     is_same(include_str!("../cases/numbers.hxl"), 40);
     is_same(include_str!("../cases/values.hxl"), 40);
     is_same(include_str!("../cases/paths.hxl"), 8);
+    is_same(include_str!("../cases/math.hxl"), 48);
 }
 
 // rule: 14.9.13

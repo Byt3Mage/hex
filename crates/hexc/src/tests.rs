@@ -172,11 +172,11 @@ fn manifests() {
         let Err(Failure::Manifest { reason, .. }) = manifest::of(&root) else { panic!("{text}") };
         assert_eq!(reason, wrong);
     }
-    dir.write("game.toml", "dependencies = [\"math\"]");
+    dir.write("game.toml", "dependencies = [\"sound\"]");
     let Err(Failure::Manifest { reason, .. }) = manifest::of(&root) else {
         panic!("there is no such library")
     };
-    assert!(reason.starts_with("there is no library `math` in `"), "{reason}");
+    assert!(reason.starts_with("there is no library `sound` in `"), "{reason}");
 }
 
 /// A library that two packages use by its name and by its path is one package.

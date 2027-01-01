@@ -1,0 +1,8 @@
+// Mathematics for graphics and games: numbers, vectors, matrices, and rotations.
+
+pub use package::functions::{
+    PI, TAU, radians, degrees, sin, cos, sin_cos, tan, asin, acos, atan, atan2, exp, exp2, ln, log2, pow,
+};
+pub use package::vector::{IVec2, IVec3, IVec4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4};
+pub use package::matrix::{Mat3, Mat4};
+pub use package::quat::Quat;

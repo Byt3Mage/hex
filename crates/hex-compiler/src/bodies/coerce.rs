@@ -205,6 +205,7 @@ impl Checker<'_> {
                 if !self.unify(own, to) {
                     return Err(Refused::Silent);
                 }
+                self.db.closures[id.0 as usize].is_c |= marks.abi.is_some();
                 self.after.fn_values.push((id, span));
                 Ok(self.coerced(Coercion::Function, node, to))
             }
