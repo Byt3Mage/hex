@@ -546,6 +546,7 @@ fn talk(): void!std::IoError {
 | [11.17.14] `Mat4`: `look_at(eye, target, up)` | The space as a camera at `eye` has it that looks at `target`: `x` is to the right, `y` is up, and what is in front has a `z` below 0. |
 | [11.17.15] `Mat4`: `perspective(fov_y, aspect, near)`, `orthographic(low, high)` | What shows that space on a screen of Vulkan. The depth is 1 where it is the nearest and comes to 0 far away, so depth is cleared to 0, and the greater one is in front. `perspective` has no end. |
 | [11.17.16] `Quat` | A rotation as a quaternion of length 1. `a * b` turns as `b` does and then as `a` does, and `q * v` is the `Vec3` `v` turned. It has `IDENTITY`, `from_axis_angle(axis, angle)`, `from_mat3(m)`, `to_mat3(q)`, `inverse(q)`, `normalize(q)`, and `slerp(a, b, t)`, which turns the shortest way from `a` to `b`. |
+| [11.17.17] `WideVec2(N)`, `WideVec3(N)`, `WideVec4(N)` | `N` vectors, whose fields are each a `simd(f32, N)`, for the loops of a CPU over many of them. They have the operators and methods of 11.17.5, 11.17.7, 11.17.8, and `cross`, where a number is a `simd(f32, N)` with one for each vector. `splat(v)` has `v` in each place, `from_array([…])` and `to_array(v)` convert an array of vectors, and `select(mask, yes, no)` takes each from `yes` where the `Mask(f32, N)` is true, and else from `no`. |
 
 ```
 use math::{Mat4, Quat, Vec3};

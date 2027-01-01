@@ -1,8 +1,9 @@
 // The library `math`: its functions, against what 80 digits give, and vectors, matrices, and rotations.
 
 use core::num::Float;
+use core::vector::{Mask, splat};
 use math::{
-    IVec2, IVec3, IVec4, Mat3, Mat4, PI, Quat, UVec3, UVec4, Vec2, Vec3, Vec4, acos, asin, atan, atan2, cos, degrees, exp,
+    IVec2, IVec3, IVec4, Mat3, Mat4, PI, Quat, UVec3, UVec4, Vec2, Vec3, Vec4, WideVec2, WideVec3, WideVec4, acos, asin, atan, atan2, cos, degrees, exp,
     exp2, ln, log2, pow, radians, sin, sin_cos, tan,
 };
 
@@ -148,7 +149,36 @@ fn spaces() {
     need(near(on_screen(flat, Vec3::new(-2.0, -1.0, -1.0)), Vec3::new(-1.0, 1.0, 1.0)) and near(on_screen(flat, Vec3::new(4.0, 3.0, -5.0)), Vec3::new(1.0, -1.0, 0.0)), "a box");
 }
 
+/// Whether the wide vectors do to each what the plain ones do to one
+fn together() {
+    one := [Vec3::new(1.0, -2.0, 3.0), Vec3::new(0.5, 4.0, -1.5), Vec3::X, Vec3::new(-7.0, 2.5, 0.25)];
+    two := [Vec3::new(4.0, 0.5, -1.0), Vec3::ONE, Vec3::new(-1.0, 2.0, 4.0), Vec3::new(2.0, 8.0, 0.5)];
+    .{ a, b } := .{ WideVec3::from_array(one), WideVec3::from_array(two) };
+    low := WideVec3(4)::splat(Vec3::ZERO);
+    number := splat(0.25);
+    sums := ((a + b) * (a - b) / b).to_array();
+    numbers := ((((a + number) * number) - number) / number).to_array();
+    limits := a.min(b).lerp(a.max(b), number).to_array();
+    others := (-a.cross(b)).clamp(low, b.abs()).floor().to_array();
+    units := a.normalize().to_array();
+    .{ dots, lengths } := .{ a.dot(b), a.length() };
+    chosen := WideVec3(4)::select(dots > splat(0.5), a, b).to_array();
+    for i in 0..4 {
+        .{ x, y } := .{ one[i], two[i] };
+        need((sums[i] == ((x + y) * (x - y) / y)) and (numbers[i] == ((((x + 0.25) * 0.25) - 0.25) / 0.25)), "the operators");
+        need(limits[i] == x.min(y).lerp(x.max(y), 0.25), "the lesser and the greater");
+        need(others[i] == (-x.cross(y)).clamp(Vec3::ZERO, y.abs()).floor(), "the others");
+        need((units[i] == x.normalize()) and (dots[i] == x.dot(y)) and (lengths[i] == x.length()), "lengths");
+        need(chosen[i] == (if x.dot(y) > 0.5 { x } else { y }), "chosen");
+    }
+    need(WideVec2(2)::splat(Vec2::Y).to_array() == [Vec2::Y ** 2], "two");
+    four := WideVec4::from_array([Vec4::W, Vec4::new(1.0, 2.0, 3.0, 4.0)]);
+    need((four * four).to_array() == [Vec4::W, Vec4::new(1.0, 4.0, 9.0, 16.0)], "four");
+    need(WideVec4(2)::select(Mask(f32, 2)::from_bitmask(2), four, -four).to_array()[0] == -Vec4::W, "by a mask");
+}
+
 fn all(): i32 {
+    together();
     functions();
     vectors();
     spaces();

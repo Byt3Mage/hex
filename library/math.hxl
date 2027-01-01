@@ -6,3 +6,4 @@ pub use package::functions::{
 pub use package::vector::{IVec2, IVec3, IVec4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4};
 pub use package::matrix::{Mat3, Mat4};
 pub use package::quat::Quat;
+pub use package::wide::{WideVec2, WideVec3, WideVec4};

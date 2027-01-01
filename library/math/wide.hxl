@@ -1,0 +1,152 @@
+// Several vectors at once, for the loops of a CPU over thousands of them.
+//
+// A `WideVec3(8)` is eight vectors, with all `x` in one register, all `y` in another, and all `z` in a third. So
+// each operation is that of one `Vec3`, done to eight. `core::vector::lanes(f32)` is how many fill a register, and
+// twice as many are often a little faster. It is the fastest to keep the data like this, since `from_array` and
+// `to_array` take as long as a few operations.
+
+use core::macros::{Item, Tokens, fail};
+use core::vector::{Mask, splat};
+use package::vector::{Vec2, Vec3, Vec4};
+
+/// What every wide vector has, where `one` is the type of one of its vectors
+pub fn wide(one: Tokens, d: Item): Tokens {
+    s := match d.kind {
+        .{ struct_item: s } => s,
+        _ => fail("only a struct is a vector"),
+    };
+    .{ v, fields } := .{ s.name, s.fields };
+    first := fields[0].name;
+    mut all := quote {
+        impl<N: usize> Neg for $v(N) {
+            const Output: type = Self;
+            #[inline(always)]
+            fn neg(a: Self): Self { .{ $for f in fields.iter() { $(f.name): -a.$(f.name), } } }
+        }
+
+        impl<N: usize> $v(N) {
+            /// `v` in each place
+            #[inline(always)]
+            pub fn splat(v: $one): Self { .{ $for f in fields.iter() { $(f.name): splat(v.$(f.name)), } } }
+
+            #[inline(always)]
+            pub fn from_array(all: [$one; N]): Self {
+                .{ $for f in fields.iter() {
+                    $(f.name): {
+                        mut of := [0.0f32 ** N];
+                        for i in 0..N { of[i] = all[i].$(f.name); }
+                        simd(f32, N)::from_array(of)
+                    },
+                } }
+            }
+
+            #[inline(always)]
+            pub fn to_array(v: Self): [$one; N] {
+                mut all := [$one::ZERO ** N];
+                $for f in fields.iter() {
+                    of := v.$(f.name).to_array();
+                    for i in 0..N { all[i].$(f.name) = of[i]; }
+                }
+                all
+            }
+
+            /// The vectors of `yes` where `mask` is true, and those of `no` elsewhere
+            #[inline(always)]
+            pub fn select(mask: Mask(f32, N), yes: Self, no: Self): Self {
+                .{ $for f in fields.iter() { $(f.name): mask.select(yes.$(f.name), no.$(f.name)), } }
+            }
+
+            /// The sum of the products of the fields
+            #[inline(always)]
+            pub fn dot(a: Self, b: Self): simd(f32, N) {
+                (a.$first * b.$first) $for f in fields[1..].iter() { + (a.$(f.name) * b.$(f.name)) }
+            }
+
+            #[inline(always)]
+            pub fn length(a: Self): simd(f32, N) { a.dot(a).sqrt() }
+
+            /// The vectors of length 1 in the same directions. A vector of zeros has none, and becomes NaN.
+            #[inline(always)]
+            pub fn normalize(a: Self): Self { a * (splat(1.0) / a.length()) }
+
+            /// From `a`, where `t` is 0, to `b`, where it is 1, in a straight line
+            #[inline(always)]
+            pub fn lerp(a: Self, b: Self, t: simd(f32, N)): Self { a + ((b - a) * t) }
+
+            /// Each field, or the end that it is beyond
+            #[inline(always)]
+            pub fn clamp(a: Self, low: Self, high: Self): Self { a.max(low).min(high) }
+
+            /// How far each field is from 0
+            #[inline(always)]
+            pub fn abs(a: Self): Self { .{ $for f in fields.iter() { $(f.name): a.$(f.name).abs(), } } }
+
+            /// The greatest whole number in each field that is not above it
+            #[inline(always)]
+            pub fn floor(a: Self): Self { .{ $for f in fields.iter() { $(f.name): a.$(f.name).floor(), } } }
+        }
+    };
+    for op in [
+        .{ quote { Add }, quote { add }, quote { + } }, .{ quote { Sub }, quote { sub }, quote { - } },
+        .{ quote { Mul }, quote { mul }, quote { * } }, .{ quote { Div }, quote { div }, quote { / } },
+    ].iter() {
+        .{ name, call, sign } := op;
+        all = all.join(quote {
+            impl<N: usize> $name($v(N)) for $v(N) {
+                const Output: type = Self;
+                #[inline(always)]
+                fn $call(a: Self, b: Self): Self {
+                    .{ $for f in fields.iter() { $(f.name): a.$(f.name) $sign b.$(f.name), } }
+                }
+            }
+
+            /// One number for each vector
+            impl<N: usize> $name(simd(f32, N)) for $v(N) {
+                const Output: type = Self;
+                #[inline(always)]
+                fn $call(a: Self, numbers: simd(f32, N)): Self {
+                    .{ $for f in fields.iter() { $(f.name): a.$(f.name) $sign numbers, } }
+                }
+            }
+        });
+    }
+    for way in [.{ quote { min }, quote { < } }, .{ quote { max }, quote { > } }].iter() {
+        .{ name, sign } := way;
+        all = all.join(quote {
+            impl<N: usize> $v(N) {
+                /// The lesser number of each field for `min`, and the greater for `max`. Where either is NaN, it is
+                /// that of `a`.
+                #[inline(always)]
+                pub fn $name(a: Self, b: Self): Self {
+                    .{ $for f in fields.iter() {
+                        $(f.name): (b.$(f.name) $sign a.$(f.name)).select(b.$(f.name), a.$(f.name)),
+                    } }
+                }
+            }
+        });
+    }
+    all
+}
+
+/// `N` vectors of two numbers
+@wide(Vec2)
+@derive([copy, clone, debug])
+pub struct WideVec2(N: usize) { pub x: simd(f32, N), pub y: simd(f32, N) }
+
+/// `N` vectors of three numbers
+@wide(Vec3)
+@derive([copy, clone, debug])
+pub struct WideVec3(N: usize) { pub x: simd(f32, N), pub y: simd(f32, N), pub z: simd(f32, N) }
+
+/// `N` vectors of four numbers
+@wide(Vec4)
+@derive([copy, clone, debug])
+pub struct WideVec4(N: usize) { pub x: simd(f32, N), pub y: simd(f32, N), pub z: simd(f32, N), pub w: simd(f32, N) }
+
+impl<N: usize> WideVec3(N) {
+    /// The vectors at right angles to both, as `Vec3::cross`
+    #[inline(always)]
+    pub fn cross(a: Self, b: Self): Self {
+        .{ x: (a.y * b.z) - (a.z * b.y), y: (a.z * b.x) - (a.x * b.z), z: (a.x * b.y) - (a.y * b.x) }
+    }
+}
