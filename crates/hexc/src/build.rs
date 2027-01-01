@@ -66,7 +66,7 @@ pub fn program(root: &Path, mut loaded: Loaded, release: bool) -> Result<PathBuf
     if is_new {
         let _ = fs::remove_file(&built);
     }
-    let level = if release { "-O2" } else { "-O0" };
+    let level = if release { "-O3" } else { "-O0" };
     let mut others = vec![object.into_os_string()];
     others.extend(self::links(&links, &loaded.links).into_iter().map(OsString::from));
     compiler.made(

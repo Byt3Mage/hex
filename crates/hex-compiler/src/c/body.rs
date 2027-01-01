@@ -992,7 +992,12 @@ impl Writer<'_> {
         Ok(match told(info) {
             Some(Told::Whole) => Some(format!("({ty}){tag}ull")),
             Some(Told::Unused { .. }) if tags.none == index => None,
-            Some(Told::Unused { .. }) => Some(payload.to_string()),
+            // No pointer is 0, which C does not know. It would look for `.none` after each `.some`.
+            Some(Told::Unused { .. }) => Some(match own.form {
+                Form::Thin(_) | Form::Fn => format!("NOT_0(P, own_, {payload})"),
+                Form::Wide(_) => format!("NOT_0(S, own_.p, {payload})"),
+                _ => payload.to_string(),
+            }),
             _ => {
                 let is_told = info.layout.as_ref().is_some_and(|layout| {
                     !matches!(layout.tag, Some(crate::types::layout::Tag::Stored { bytes: 0, .. }))

@@ -56,6 +56,13 @@ static NEVER void trap(u32 code, const Place *at) {
 static_assert(sizeof(P) == WORD_BYTES, "a pointer is as large as on the target");
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the lowest byte comes first");
 
+// The value after `p`, which has the type `T`, and whose pointer `p` is not 0. It is called `own_`.
+#ifdef __OPTIMIZE__
+#define NOT_0(T, p, ...) ({ T own_ = (__VA_ARGS__); if (!(p)) __builtin_unreachable(); own_; })
+#else
+#define NOT_0(T, p, ...) (__VA_ARGS__)
+#endif
+
 // The bytes of `x` as a value of the type `T`, which is as large.
 #define BITS(T, x) ({ __typeof__(x) from_ = (x); T to_; __builtin_memcpy(&to_, &from_, sizeof to_); to_; })
 #define AT(T, p, at) (*(T *)((u8 *)(p) + (at)))
