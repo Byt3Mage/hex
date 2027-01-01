@@ -730,6 +730,10 @@
             },
             {
               "type": "SYMBOL",
+              "name": "char"
+            },
+            {
+              "type": "SYMBOL",
               "name": "operator"
             },
             {

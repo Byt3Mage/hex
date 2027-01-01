@@ -1844,6 +1844,26 @@ fn sets_and_open_ranges() {
     );
 }
 
+// rule: 3.5.14, 9.14.4
+#[test]
+fn pattern_types_are_returned() {
+    for src in [
+        "fn f(): u32 is 1.. {}",
+        "fn f<N: usize>(): usize is 0..N where N: usize {}",
+        "trait T { fn f(): char is 'a'..='z' | '_'; }",
+        "extern \"C\" { fn f(): u32 is 1..; }",
+        "const F: fn(): u32 = ||: u32 is 1.. { 1 };",
+        "fn f(g: fn(u32): (u32 is 1..)): ?(u32 is 1..) {}",
+    ] {
+        assert_eq!(errors(src), [], "{src}");
+    }
+    let (parsed, ItemKind::Fn(decl)) = item_kind("fn f(): u32 is 1..=N | 0 { S {} }") else { panic!() };
+    assert_eq!(parsed.printer().opt(decl.ret), "(is u32 (..= 1 N) | 0)");
+    assert!(decl.body.is_some());
+    // What a function type gives ends before an operator.
+    assert_eq!(expr("fn(): u32 is 1.."), "(is (fn () u32) (.. 1 _))");
+}
+
 #[test]
 fn counted_ranges_are_not_patterns() {
     assert_eq!(

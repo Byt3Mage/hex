@@ -214,7 +214,7 @@ impl<T: type(Send, Sync, Sized)> Ptr(T) {
     /// it but through an atomic in it.
     pub unsafe fn new(address: u64 is 1..): Self { .{ address: address } }
 
-    pub fn address(p: Self): u64 { p.address }
+    pub fn address(p: Self): u64 is 1.. { p.address }
 
     /// The `T` that is `n` of them further.
     ///
@@ -250,7 +250,7 @@ impl<T: type(Send, Sized)> PtrMut(T) {
     /// those shaders uses it.
     pub unsafe fn new(address: u64 is 1..): Self { .{ address: address } }
 
-    pub fn address(p: Self): u64 { p.address }
+    pub fn address(p: Self): u64 is 1.. { p.address }
 
     /// The `T` that is `n` of them further.
     ///

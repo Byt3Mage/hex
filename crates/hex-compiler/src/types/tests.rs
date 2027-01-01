@@ -2021,6 +2021,7 @@ fn pattern_types() {
                 "",
             ),
             ("fn f<N: usize>(x: usize is ..N, y: usize is 2..N * 2 + 1) {}", ""),
+            ("fn f(x: u8 is 1..): u8 is 1.. { x }", ""),
             ("fn f(x: u8 is 5..5) {}", "no value is in this range (5..5)"),
             ("fn f(x: u8 is 1 | 9..=3) {}", "no value is in this range (9..=3)"),
             ("fn f(x: u8 is 5..300) {}", "`300` is not a value of `u8` (300)"),

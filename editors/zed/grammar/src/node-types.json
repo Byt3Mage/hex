@@ -928,6 +928,10 @@
           "named": true
         },
         {
+          "type": "char",
+          "named": true
+        },
+        {
           "type": "field",
           "named": true
         },

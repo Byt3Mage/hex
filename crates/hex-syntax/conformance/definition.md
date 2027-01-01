@@ -121,7 +121,7 @@ item_body     = fn_decl | const_decl | struct_decl | union_decl
 comptime_block = 'comptime' block .
 
 fn_decl       = fn_quals 'fn' IDENT [ generic_params ] '(' [ param { ',' param } ] ')'
-                [ ':' result_expr_ns ] [ where_clause ] ( block | ';' ) .
+                [ ':' ret_type ] [ where_clause ] ( block | ';' ) .
 fn_quals      = [ 'unsafe' ] [ 'extern' STRING ] .
 generic_params = '<' [ generic_param { ',' generic_param } ] '>' .
 generic_param = IDENT [ ':' range_expr ] | ORIGIN [ ':' origin ] .
@@ -149,7 +149,7 @@ foreign_type  = 'extern' 'struct' IDENT ';' .
 foreign_block = 'extern' STRING '{' { foreign_item } '}' .
 foreign_item  = { DOC } { attrs | user_attrs } [ vis ] ( foreign_fn | 'static' IDENT ':' type ';' ) .
 foreign_fn    = 'fn' IDENT [ generic_params ] '(' [ foreign_params ] ')'
-                [ ':' result_expr_ns ] ';' .
+                [ ':' ret_type ] ';' .
 foreign_params = param { ',' param } [ ',' [ '...' ] ] .
 
 use_decl      = 'use' path_head use_tail ';' .
@@ -246,13 +246,14 @@ cond_part     = [ 'mut' ] pattern ':=' expr_ns | expr_ns .
 match_expr    = 'match' expr_ns '{' { match_arm } '}' .
 match_arm     = pattern [ 'if' expr ] '=>' ( block_like [ ',' ] | expr ( ',' | before '}' ) ) .
 loop_expr     = [ IDENT ':' ] ( 'while' condition block | 'for' pattern 'in' expr_ns block | 'loop' block ) .
-closure       = [ 'move' ] ( '||' | '|' [ closure_param { ',' closure_param } ] '|' ) ( ':' result_expr_ns block | expr ) .
+closure       = [ 'move' ] ( '||' | '|' [ closure_param { ',' closure_param } ] '|' ) ( ':' ret_type block | expr ) .
 closure_param = [ 'comptime' ] pattern_single [ ':' result_expr ] .
+ret_type      = result_expr_ns [ 'is' set_ns ] .
 fn_type_param = [ IDENT ':' ] type .
 origin        = ORIGIN { '.' field_name } .
 ```
 
-[3.3.2] `type` is `range_expr`. `expr_ns`, `range_expr_ns`, `result_expr_ns`, and `prefix_expr_ns` are the same rules with struct literals turned off (below). `mut` and `move` come before a `fn` type only in the arguments of `type(…)` and `any(…)` (6.5.5).
+[3.3.2] `type` is `range_expr`. `expr_ns`, `range_expr_ns`, `result_expr_ns`, `prefix_expr_ns`, and `set_ns` are the same rules with struct literals turned off (below). `mut` and `move` come before a `fn` type only in the arguments of `type(…)` and `any(…)` (6.5.5).
 
 ### 3.4 Patterns
 
@@ -293,7 +294,7 @@ bound         = path | lit_pat .
 - [3.5.11] **Pointer types.** `*mut` is always the mutable raw pointer type, since `mut` never starts an expression. `*T`, like `&T`, is a pointer type when `T` is a type and a dereference otherwise, decided when the operand is evaluated (section 5).
 - [3.5.12] **Declarations.** A statement is a `decl_stmt` when it starts with `mut`, which never starts an expression (3.5.11); when it starts with an identifier and `:` not followed by `while`, `for`, or `loop`, which would make a label (9.11.6); or when the longest pattern that can be read from its start is followed by : or `:=`, a label’s : aside, as in .{ a, b }: Pair = e;. Otherwise it is read as an expression. After a `comptime`, the same makes it a `comptime_decl`. Each part of a `condition` is told apart the same way, so `if x` is a `bool` condition and `if x! := opt` a binding condition.
 - [3.5.13] **Results.** `!` between two types is the result type, `T!E`, and binds looser than the prefix operators: `&T!E` is `(&T)!E`, and `?T!E` is `(?T)!E`. It does not chain, so `A!B!C` is an error; parenthesize. Neither `?` nor `!` follows a complete value, so `f()?` is an error that suggests `try f()`, and `f()!` one that suggests `catch` (9.10.1).
-- [3.5.14] **Sets.** After an `is`, a `|` is always between two parts of the set, so a value that is computed with one is in parentheses, as in `u8 is (A | B)`. `is` binds looser than the prefix operators, so an optional pattern type is `?(u8 is 1..)`. The lexer reads `..=` greedily, so a declaration has a space before its `=`: `n: u8 is 1.. = 5;`.
+- [3.5.14] **Sets.** After an `is`, a `|` is always between two parts of the set, so a value that is computed with one is in parentheses, as in `u8 is (A | B)`. `is` binds looser than the prefix operators, so an optional pattern type is `?(u8 is 1..)`. A function or a closure may return one as it is, as in `fn f(): u8 is 1.. { … }`, but one that a function type returns, or that a closure's parameter has, is in parentheses, as in `fn(): (u8 is 1..)`. The lexer reads `..=` greedily, so a declaration has a space before its `=`: `n: u8 is 1.. = 5;`.
 
 ## 4. Packages, modules and names
 

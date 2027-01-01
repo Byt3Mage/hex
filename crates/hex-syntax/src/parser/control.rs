@@ -180,7 +180,7 @@ impl Parser<'_> {
         if !empty {
             self.expect(tt![|]);
         }
-        let ret = self.ret_type(Restrictions::NO_STRUCT);
+        let ret = self.ret_type();
         let body = if ret.is_some() {
             if self.at(tt!['{']) {
                 let block_start = self.start();

@@ -585,9 +585,9 @@ impl Parser<'_> {
 
     /// ```text
     /// fn_decl        = fn_quals 'fn' IDENT [ generic_params ] '(' [ param { ',' param } ] ')'
-    ///                  [ ':' result_expr_ns ] [ where_clause ] ( block | ';' ) .
+    ///                  [ ':' ret_type ] [ where_clause ] ( block | ';' ) .
     /// foreign_fn     = 'fn' IDENT [ generic_params ] '(' [ foreign_params ] ')'
-    ///                  [ ':' result_expr_ns ] ';' .
+    ///                  [ ':' ret_type ] ';' .
     /// foreign_params = param { ',' param } [ ',' [ '...' ] ] .
     /// ```
     /// The caller has read the qualifiers, and `check_item` keeps what only one
@@ -612,7 +612,7 @@ impl Parser<'_> {
         }
         let params = self.ast.finish(at);
         self.expect(tt![')']);
-        let ret = self.ret_type(Restrictions::NO_STRUCT);
+        let ret = self.ret_type();
         let preds = self.where_clause();
         // What a function has in it is no part of a quote around it.
         let around = self.in_quote.take();
@@ -635,20 +635,33 @@ impl Parser<'_> {
         }
     }
 
+    /// Takes the `:` before a return type, if there is one.
+    pub(super) fn has_ret_type(&mut self) -> bool {
+        if !self.at(tt![->]) {
+            return self.advance_if(tt![:]);
+        }
+        let span = self.advance().span;
+        self.error(ParseErrorKind::ArrowReturnType, span);
+        true
+    }
+
     /// ```text
-    /// [ ':' result_expr ]
+    /// ret_type = result_expr_ns [ 'is' set_ns ] .
     /// ```
     ///
-    /// `: R` after a parameter list, parsed at this level so the type ends
-    /// before any binary operator.
-    pub(super) fn ret_type(&mut self, r: Restrictions) -> Option<ExprId> {
-        if self.at(tt![->]) {
-            let span = self.advance().span;
-            self.error(ParseErrorKind::ArrowReturnType, span);
-        } else if !self.advance_if(tt![:]) {
+    /// The return type of a function or a closure, with the `:` before it, if it has one. What
+    /// comes next is a body, a `where`, or a `;`, so it may be a pattern type as it is.
+    pub(super) fn ret_type(&mut self) -> Option<ExprId> {
+        if !self.has_ret_type() {
             return None;
         }
-        Some(self.result_expr(r))
+        let start = self.start();
+        let lhs = self.result_expr(Restrictions::NO_STRUCT);
+        if !self.advance_if(tt![is]) {
+            return Some(lhs);
+        }
+        let set = self.set(Restrictions::NO_STRUCT);
+        Some(self.new_expr(ExprKind::Is { lhs, set }, self.span_from(start)))
     }
 
     /// ```text

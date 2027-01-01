@@ -178,7 +178,7 @@ impl Parser<'_> {
     /// ```text
     /// set = set_part { '|' set_part } .
     /// ```
-    fn set(&mut self, r: Restrictions) -> List<SetPart> {
+    pub(super) fn set(&mut self, r: Restrictions) -> List<SetPart> {
         let at = self.ast.begin::<SetPart>();
         loop {
             let part = self.set_part(r);

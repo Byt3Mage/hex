@@ -631,7 +631,8 @@ impl Parser<'_> {
             let ty = p.ty();
             FnTypeParam { name, ty, span: p.span_from(start) }
         });
-        let ret = self.ret_type(r);
+        // It may be in the middle of an expression, so the type ends before any operator.
+        let ret = self.has_ret_type().then(|| self.result_expr(r));
         let kind = ExprKind::FnType { call, quals, params, ret };
         self.new_expr(kind, self.span_from(start))
     }

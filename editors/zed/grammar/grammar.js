@@ -135,6 +135,7 @@ module.exports = grammar({
       $.union,
       $.keyword,
       $.origin,
+      $.char,
       $.operator,
       '::',
     ))),
