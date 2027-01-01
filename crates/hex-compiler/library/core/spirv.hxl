@@ -65,13 +65,37 @@ pub struct Entry {
 /// The SPIR-V of a shader with these entry points. It is made as the program is compiled, so it
 /// is a part of a constant.
 ///
-/// Without `checks`, a release build has no check of the language in it.
+/// Where a check of the language fails, the thread ends. Without `checks`, a release build has
+/// none of them.
 ///
 /// # Safety
 ///
 /// What each entry point is told of the GPU is right. Without `checks`, none of them fails.
+pub unsafe fn compile<N: usize>(entries: [Entry; N], checks: bool): &'static [u32] {
+    // SAFETY: as this function asks for.
+    unsafe { code(entries, checks as u32) }
+}
+
+/// The same shader for a GPU that has `VK_KHR_shader_abort`. Where a check fails, all work on the
+/// GPU ends, and Vulkan has a message that says which one it was. It is `.none` in a release build.
+///
+/// # Safety
+///
+/// What each entry point is told of the GPU is right.
+pub unsafe fn compile_debug<N: usize>(entries: [Entry; N]): ?&'static [u32] {
+    // SAFETY: as this function asks for.
+    made := unsafe { code(entries, 2) };
+    if made.len() == 0 { .none } else { made }
+}
+
+/// Without checks, with them, or with those that report: 0, 1, or 2. A release build has none that
+/// report, and gives an empty slice for them.
+///
+/// # Safety
+///
+/// As `compile` says.
 #[intrinsic(shader_code)]
-pub unsafe fn compile<N: usize>(entries: [Entry; N], checks: bool): &'static [u32];
+unsafe fn code<N: usize>(entries: [Entry; N], checks: u32): &'static [u32];
 
 /// The variable `name` of the shader, which is there once for all calls with the same arguments.
 ///

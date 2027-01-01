@@ -6,8 +6,9 @@
 use super::{Lower, Lowering, Pointer, Root, Spot};
 use crate::{
     eval::info::Form,
-    mir::{BinOp, Compare, Convert, Mode, Operand, PlaceId, UnOp},
+    mir::{BinOp, Compare, Convert, Mode, Operand, PlaceId, Trap, UnOp},
     spirv::{
+        Checks,
         module::{Id, Ty, op},
         shape::{Int, Kind},
     },
@@ -285,13 +286,13 @@ impl Lower<'_> {
                         let made = self.int(own, ty, a, b);
                         self.cut(int, made)
                     }
-                    Mode::Checked if !self.has_checks => {
+                    Mode::Checked if self.checks == Checks::None => {
                         let made = self.int(own, ty, a, b);
                         self.cut(int, made)
                     }
                     Mode::Checked => {
                         let (made, over) = self.overflowing(own, int, a, b);
-                        self.check(over);
+                        self.check(over, Trap::Overflow);
                         made
                     }
                     Mode::Saturating => {
@@ -417,9 +418,9 @@ impl Lower<'_> {
         let ty = int.ty();
         let (zero, one) = (self.module.number(ty, 0), self.module.number(ty, 1));
         let mut by = b;
-        if (mode != Mode::Unchecked) && self.has_checks {
+        if (mode != Mode::Unchecked) && (self.checks != Checks::None) {
             let is_zero = self.compare_int(op::I_EQUAL, ty, b, zero);
-            self.check(is_zero);
+            self.check(is_zero, Trap::DivideByZero);
             by = self.select(is_zero, ty, one, b);
         }
         let op = match (is_div, int.signed) {
@@ -450,7 +451,7 @@ impl Lower<'_> {
         let special = match mode {
             Mode::Checked => {
                 let over = self.both(is_minus_one, is_least);
-                self.check(over);
+                self.check(over, Trap::Overflow);
                 turned
             }
             Mode::Saturating => self.select(is_least, ty, most, turned),
@@ -501,7 +502,7 @@ impl Lower<'_> {
         if mode == Mode::Unchecked {
             return if is_left { left(self, count) } else { self.int(right, ty, a, count) };
         }
-        self.check(is_past);
+        self.check(is_past, Trap::Overflow);
         if is_left { left(self, masked) } else { self.int(right, ty, a, masked) }
     }
 

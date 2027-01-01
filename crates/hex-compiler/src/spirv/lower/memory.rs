@@ -8,7 +8,7 @@ use crate::{
     eval::{DataId, info::Form},
     mir::{ConstKind, Operand},
     spirv::{
-        module::{Id, Outside, SHARED, Ty, capability, op, storage},
+        module::{Id, Outside, SHARED, Ty, capability, decoration, op, storage},
         shape::{Int, Kind, Leaf, Told},
     },
     types::ty::{TyId, TyKind},
@@ -349,6 +349,12 @@ impl Lower<'_> {
         } else if self.objects[id.0 as usize].is_zero {
             let zeros = self.module.zeros(whole);
             let made = self.module.variable(storage, whole, Some(zeros));
+            self.interface.push(made);
+            made
+        } else if let (storage::INPUT, [(decoration::BUILT_IN, number)]) = (storage, &decorations[..])
+            && let [number] = number[..]
+        {
+            let made = self.module.built_in(number, whole);
             self.interface.push(made);
             made
         } else {

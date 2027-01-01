@@ -506,7 +506,7 @@ impl Writer<'_> {
                             what is after `comptime`";
                 return Err(self.wrong(what.to_string(), here.file, Some(span)));
             }
-            Intrinsic::ShaderVariable | Intrinsic::ShaderAddress => {
+            Intrinsic::ShaderVariable | Intrinsic::ShaderAddress | Intrinsic::ShaderReport => {
                 let what = format!(
                     "memory of the GPU is reached in a program for `{}`; only a shader can read and write it",
                     self.db.target().arch.name()

@@ -15,8 +15,8 @@ hexc <file.hxl>                              `hexc run` on the file
 
 A path is a root file, a manifest, or a directory. Without one, the package is
 that of the current directory, or of the nearest one above it. `--release` has the
-C compiler optimize, which takes longer. The program is put in the directory
-`.hex` beside its root file.
+C compiler optimize, which takes longer, and leaves out the shaders that report a check
+that fails. The program is put in the directory `.hex` beside its root file.
 
 Each command but `new` takes `--target name`, for the machine that the program is to run on:
 `x86_64-linux`, `aarch64-linux`, `riscv64-linux`, `x86_64-windows`, `aarch64-windows`, or the

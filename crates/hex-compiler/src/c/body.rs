@@ -374,15 +374,7 @@ impl Writer<'_> {
             return known.clone();
         }
         let (file, line, column) = match here.file {
-            Some(file) => {
-                // What is in the code of a macro counts as its caller's.
-                let (file, span) = self.db.shown_at(file, span);
-                let source = self.db.sources.get(file);
-                let before = &source.text[..span.start as usize];
-                let line = before.rfind('\n').map_or(0, |at| at + 1);
-                let column = before[line..].chars().count() + 1;
-                (source.path.display().to_string(), source.line(span.start), column)
-            }
+            Some(file) => self.db.line_and_column(file, span),
             // A body that the compiler wrote is nowhere in the source.
             None => ("generated".to_string(), 0, 0),
         };

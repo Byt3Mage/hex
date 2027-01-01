@@ -16,7 +16,13 @@ use machine::{Machine, START};
 
 /// The shaders of a program that uses `gpu`, or its errors with their notes, as messages
 fn shaders_of(text: &str) -> Result<Vec<Vec<u32>>, Vec<String>> {
+    shaders_for(text, false)
+}
+
+/// The same, for a debug build or a release build
+fn shaders_for(text: &str, is_debug: bool) -> Result<Vec<Vec<u32>>, Vec<String>> {
     let mut p = file(text);
+    p.db.is_debug = is_debug;
     let app = p.app;
     let gpu = add_library(&mut p.db, "gpu");
     let [base, std] = add_libraries(&mut p.db);
@@ -51,8 +57,9 @@ fn is_valid(words: &[u32]) {
         .write_all(&bytes)
         .expect("it reads all");
     let done = running.wait_with_output().expect("it ends");
-    let said = [done.stdout, done.stderr].concat();
-    assert!(done.status.success(), "{}", String::from_utf8_lossy(&said));
+    let said = String::from_utf8_lossy(&[done.stdout, done.stderr].concat()).into_owned();
+    // One from before 2026 does not know `OpAbortKHR`.
+    assert!(done.status.success() || said.contains("5120"), "{said}");
 }
 
 /// Runs the only shader of the program for so many threads. It is given a `SliceMut` and a
@@ -60,6 +67,18 @@ fn is_valid(words: &[u32]) {
 fn run(text: &str, threads: u32, words: u32, given: &[u32]) -> Vec<Vec<u32>> {
     let made = shaders_of(text).expect("no errors");
     let [shader] = &made[..] else { panic!("{} shaders", made.len()) };
+    let machine = ran(shader, threads, words, given);
+    let all: Vec<u32> = machine.memory[..((threads * words * 4) as usize)]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&word| u32::from_le_bytes(word))
+        .collect();
+    all.chunks(words as usize).map(<[u32]>::to_vec).collect()
+}
+
+/// The machine that has run `shader` so
+fn ran(shader: &[u32], threads: u32, words: u32, given: &[u32]) -> Machine {
     let size = threads * words * 4;
     // What nothing was written to is easy to see.
     let mut memory = vec![0xaa; size as usize];
@@ -67,13 +86,24 @@ fn run(text: &str, threads: u32, words: u32, given: &[u32]) -> Vec<Vec<u32>> {
     let mut machine = Machine::new(shader, memory);
     let high = (START >> 32) as u32;
     machine.run(threads, &[0, high, threads, 0, size, high, given.len() as u32, 0]);
-    let all: Vec<u32> = machine.memory[..(size as usize)]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&word| u32::from_le_bytes(word))
-        .collect();
-    all.chunks(words as usize).map(<[u32]>::to_vec).collect()
+    machine
+}
+
+/// What `gpu::trap_in` makes of a report, as it is shown
+fn read(report: &[u8]) -> String {
+    let text = format!(
+        "fn show() {{
+            trap := gpu::trap_in(&{report:?}) catch @panic(\"nothing\");
+            @panic(\"{{trap}}\");
+        }}
+        const SHOWN: void = show();"
+    );
+    let found = shaders_of(&text).expect_err("it panics");
+    let said = found[0].strip_prefix("panic: ").expect("a panic");
+    said.split(", while computing")
+        .next()
+        .expect("a first part")
+        .to_string()
 }
 
 /// Whether `work` of the case gives in a shader what it gives at compile time.
@@ -225,7 +255,7 @@ fn threads_have_their_numbers() {
         const SHADE: Compute(A) = compute(shade, [3]);
         const GROUPS: [u32; 1] = SHADE.groups_for([7]);
         const TWO: [u32; 2] = plane().groups_for([1920, 1080]);
-        fn plane(): Compute(A) {{ .{{ code: &[], group: [8, 8, 1] }} }}
+        fn plane(): Compute(A) {{ .{{ code: &[], debug_code: .none, group: [8, 8, 1] }} }}
         comptime {{ if (GROUPS[0] != 3) or (TWO[0] != 240) or (TWO[1] != 135) {{ @panic(\"groups\"); }} }}
         pub fn main() {{ _ := &SHADE; }}"
     );
@@ -414,6 +444,103 @@ fn phases_that_do_not_fit_are_errors() {
     for (make, want) in all {
         assert_eq!(first(decls, make), want, "{make}");
     }
+}
+
+// rule: 14.9.23, 11.16.19, 11.16.20
+#[test]
+fn a_debug_build_says_which_check_failed() {
+    let decls = "
+        fn checked(x: u32): u32 { if x == 30 { @panic(\"{x} is no number\"); } x }
+        #[at_caller] fn known(x: ?u32): u32 { x catch @panic(\"it is none\") }
+        fn load(a: A, id: ThreadId): u32 {
+            x := a.given[id.x];
+            match x {
+                10 => a.given[x],
+                11 => x - 12,
+                12 => 7 / (x - 12),
+                13 => { @panic(\"no more\") }
+                14 => { @panic(\"{x:>5}, {x:#x}, {-3i8}, {-1i16:x}, {x as f32 / 4.0}, {x == 14}, {'b'}, {{}}, {id.x}\") }
+                15 => { @assert(x < 15); 0 }
+                16 => { @assert_eq(x + 1, 3); 0 }
+                17 => known(.none),
+                18 => { what := \"it\"; @panic(\"{x as i64 - 20:+} and {(x as f64) * 0.5:.2} of {what}\") }
+                30 => checked(x),
+                _ => x,
+            }
+        }
+        fn store(mut a: A, all: &[u32; 2], id: ThreadId) {
+            if (all[0] == 40) and (id.x == 1) { _ := all[a.given[0]]; }
+            a.out[id] = [all[id.local], 0];
+        }
+    ";
+    let text = phases(decls, "compute(load, [2]).then(store)");
+    let made = shaders_for(&text, true).expect("no errors");
+    let [code, debug_code] = &made[..] else { panic!("{} shaders", made.len()) };
+    assert_eq!(*code, shaders_of(&text).expect("no errors")[0]);
+    let all = [
+        (10, "index out of range"),
+        (11, "integer overflow"),
+        (12, "division by zero"),
+        (13, "no more"),
+        (14, "   14, 0xe, -3, ffff, 3.5, true, b, {}, 1"),
+        (15, "assertion failed: x < 15"),
+        (16, "assertion failed: x + 1 == 3, with 17 and 3"),
+        (17, "it is none"),
+        (18, "-2 and 9.00 of {what}"),
+        (30, "30 is no number"),
+        (40, "index out of range"),
+    ];
+    let lines = [
+        "a.given[x]",
+        "x - 12,",
+        "7 / (x - 12)",
+        "@panic(\"no more\")",
+        "@panic(\"{x:>5}",
+        "@assert(",
+        "@assert_eq(",
+        "known(.none)",
+        "@panic(\"{x as i64",
+        "@panic(\"{x} is",
+        "all[a.given[0]]",
+    ];
+    for ((given, what), place) in all.into_iter().zip(lines) {
+        // The thread before is right, and has written nothing yet.
+        let given = if given == 40 { [40, 0] } else { [1, given] };
+        let machine = ran(debug_code, 2, 2, &given);
+        let report = machine.report.unwrap_or_else(|| panic!("nothing is said for {what}"));
+        let at = text.find(place).expect("it is there");
+        let line = text[..at].matches('\n').count() + 1;
+        let column = at - text[..at].rfind('\n').map_or(0, |at| at + 1) + 1;
+        assert_eq!(
+            read(&report),
+            format!("app.hxl:{line}:{column}: {what}, in thread (1, 0, 0)"),
+        );
+    }
+    // Nothing is wrong.
+    let machine = ran(debug_code, 2, 2, &[1, 1]);
+    assert!(machine.report.is_none());
+    assert_eq!(machine.memory[..4], [1, 0, 0, 0]);
+}
+
+// rule: 14.9.24
+#[test]
+fn a_debug_build_has_all_checks() {
+    let decls = "fn f(mut a: A, id: ThreadId) { a.out[id] = [a.given[id.x], 0]; }";
+    let checked = phases(decls, "compute(f, [4])");
+    let unchecked = phases(decls, "unsafe { compute_unchecked(f, [4]) }");
+    assert_ne!(shaders_for(&checked, false), shaders_for(&unchecked, false));
+    assert_eq!(shaders_for(&checked, true), shaders_for(&unchecked, true));
+}
+
+// rule: 11.16.20
+#[test]
+fn reports_may_be_of_others() {
+    let text = "
+        const A: bool = match gpu::trap_in(&[]) { .none => true, _ => false };
+        const B: bool = match gpu::trap_in(&[4, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 200]) { .none => true, _ => false };
+        const C: bool = match gpu::trap_in(&([255 ** 8] ++ [0 ** 60])) { .none => true, _ => false };
+        const ALL: void = { @assert(A and B and C); };";
+    assert_eq!(shaders_of(text), Ok(Vec::new()));
 }
 
 /// The errors of `shader(decls, body)`, and what is said of where they come from

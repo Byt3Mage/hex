@@ -69,7 +69,7 @@ pub fn write<A: type(Format)>(w: &mut any(Write), value: A): void!WriteError {
 }
 
 /// What `@fmt` gives: the values it names, and how to show them all.
-pub struct Args(T: type) { values: T, show: fn(values: &T, out: &mut Formatter): void!WriteError }
+pub struct Args(T: type) { pub(package) values: T, show: fn(values: &T, out: &mut Formatter): void!WriteError }
 
 fn args<T>(values: T, show: fn(values: &T, out: &mut Formatter): void!WriteError): Args(T) { Args { values, show } }
 
@@ -620,58 +620,70 @@ impl Pieces {
 /// the `FormatSpec` for it
 fn read_spec(text: &Text, from: usize, to: usize): struct { Name, Tokens } {
     if from == to { return .{ Name::new("value"), quote { PLAIN } }; }
-    s := &text.raw[from..to];
-    mut at: usize = 0;
-    mut fill: char = ' ';
-    mut align: &'static str = "default";
-    if c! := s.chars().next() {
-        mut room: [u8; 4] = [0 ** 4];
-        after := c.encode(&mut room).len();
-        if found! := align_at(s, after) { fill = c; align = found; at = after + 1; }
-        else if found! := align_at(s, 0) { align = found; at = 1; }
-    }
-    plus := flag(s, &mut at, b'+');
-    alternate := flag(s, &mut at, b'#');
-    zero := flag(s, &mut at, b'0');
-    width := number(text, from, s, &mut at) catch 0;
-    mut precision: ?usize = .none;
-    if flag(s, &mut at, b'.') {
-        precision = number(text, from, s, &mut at) catch text.fail(from + at, "the number of digits goes after the `.`");
-    }
-    mut kind: &'static str = "display";
-    mut method: &'static str = "value";
-    for known in KINDS.iter() {
-        if flag(s, &mut at, known.0) { kind = known.1; method = known.2; break; }
-    }
-    if at != s.len() { text.fail(from + at, "this says nothing about how a value is shown"); }
+    spec := FormatSpec::parse(&text.raw[from..to]) catch |e| text.fail(from + e.at, e.what);
+    .{ _, kind, method, _ } := KINDS[spec.kind as usize];
+    align := match spec.align { .default => "default", .left => "left", .center => "center", .right => "right" };
     spec := quote {
         FormatSpec {
-            fill: $fill, align: .$(Name::new(align)), width: $width,
-            precision: $if digits! := precision { $digits } $else { .none },
-            plus: $plus, alternate: $alternate, zero: $zero, kind: .$(Name::new(kind)),
+            fill: $(spec.fill), align: .$(Name::new(align)), width: $(spec.width),
+            precision: $if digits! := spec.precision { $digits } $else { .none },
+            plus: $(spec.plus), alternate: $(spec.alternate), zero: $(spec.zero), kind: .$(Name::new(kind)),
         }
     };
     .{ Name::new(method), spec }
 }
 
+impl FormatSpec {
+    /// What `s` says, which goes after the `:` in `{x:s}`.
+    pub fn parse(s: &str): Self!SpecError {
+        mut spec := Self::default();
+        mut at: usize = 0;
+        if c! := s.chars().next() {
+            mut room: [u8; 4] = [0 ** 4];
+            after := c.encode(&mut room).len();
+            if found! := align_at(s, after) { spec.fill = c; spec.align = found; at = after + 1; }
+            else if found! := align_at(s, 0) { spec.align = found; at = 1; }
+        }
+        spec.plus = flag(s, &mut at, b'+');
+        spec.alternate = flag(s, &mut at, b'#');
+        spec.zero = flag(s, &mut at, b'0');
+        spec.width = (try number(s, &mut at)) catch 0;
+        if flag(s, &mut at, b'.') {
+            digits := try number(s, &mut at);
+            if digits == .none { return .{ err: .{ at, what: "the number of digits goes after the `.`" } }; }
+            spec.precision = digits;
+        }
+        for known in KINDS[1..].iter() {
+            if flag(s, &mut at, known.0) { spec.kind = known.3; break; }
+        }
+        if at != s.len() { return .{ err: .{ at, what: "this says nothing about how a value is shown" } }; }
+        spec
+    }
+}
+
+/// What is wrong with the text of a `FormatSpec`, and the byte where it is.
+pub struct SpecError { pub at: usize, pub what: &'static str }
+
 /// What no spec says
 const PLAIN: FormatSpec = FormatSpec::default();
 
-/// The byte that ends a spec, the `FormatKind` that it stands for, and the method of
-/// `Formatter` that shows a value so
-const KINDS: &'static [struct { u8, &'static str, &'static str }] = &[
-    .{ b'?', "debug", "debug" }, .{ b'x', "lower_hex", "radix" }, .{ b'X', "upper_hex", "radix" },
-    .{ b'b', "binary", "radix" }, .{ b'o', "octal", "radix" }, .{ b'e', "exponent", "exponent" },
+/// Each `FormatKind`, in their order: the byte that ends a spec with it, its name, the method of
+/// `Formatter` that shows a value so, and the kind
+const KINDS: &'static [struct { u8, &'static str, &'static str, FormatKind }] = &[
+    .{ 0, "display", "value", .display }, .{ b'?', "debug", "debug", .debug },
+    .{ b'x', "lower_hex", "radix", .lower_hex }, .{ b'X', "upper_hex", "radix", .upper_hex },
+    .{ b'b', "binary", "radix", .binary }, .{ b'o', "octal", "radix", .octal },
+    .{ b'e', "exponent", "exponent", .exponent },
 ];
 
 /// Whether the byte at `at` is `b`
 fn has(bytes: &[u8], at: usize, b: u8): bool { (at < bytes.len()) and (bytes[at] == b) }
 
-fn align_at(s: &str, at: usize): ?&'static str {
+fn align_at(s: &str, at: usize): ?Align {
     bytes := s.as_bytes();
-    if has(bytes, at, b'<') { "left" }
-    else if has(bytes, at, b'^') { "center" }
-    else if has(bytes, at, b'>') { "right" }
+    if has(bytes, at, b'<') { .left }
+    else if has(bytes, at, b'^') { .center }
+    else if has(bytes, at, b'>') { .right }
     else { .none }
 }
 
@@ -682,15 +694,15 @@ fn flag(s: &str, at: &mut usize, wanted: u8): bool {
     is_there
 }
 
-/// The number at `at` in `s`, which starts at the byte `from` of `text`, if there is one
-fn number(text: &Text, from: usize, s: &str, at: &mut usize): ?usize {
+/// The number at `at` in `s`, if there is one
+fn number(s: &str, at: &mut usize): ?usize!SpecError {
     mut n: ?usize = .none;
     bytes := s.as_bytes();
     while *at < bytes.len() {
         b := bytes[*at];
         if (b < b'0') or (b > b'9') { break; }
         next := ((n catch 0) * 10) + ((b - b'0') as usize);
-        if next > (u16::MAX as usize) { text.fail(from + *at, "this number is over 65535"); }
+        if next > (u16::MAX as usize) { return .{ err: .{ at: *at, what: "this number is over 65535" } }; }
         n = next;
         *at += 1;
     }

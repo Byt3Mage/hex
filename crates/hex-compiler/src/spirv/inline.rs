@@ -87,6 +87,17 @@ impl Chain {
         }
     }
 
+    /// Where a check at `span` in `call` is shown: where the function is called, if that is what it
+    /// says of itself (`#[at_caller]`).
+    pub fn shown(&self, db: &mut Db, call: CallId, span: Span) -> Option<(FileId, Span)> {
+        let Call { code, from } = &self.0[call.0 as usize];
+        let is_at_caller = matches!(code, Code::Fn(of) if db.has_attr(of.def, "at_caller"));
+        match from {
+            Some((around, span)) if is_at_caller || db.def_of(*code).is_none() => self.shown(db, *around, *span),
+            _ => self.place(db, call, span),
+        }
+    }
+
     /// The error `what` at `span` in `call`, with the calls that lead there.
     pub fn error(&self, db: &mut Db, call: CallId, span: Span, what: String) -> Stop {
         let mut place = self.place(db, call, span);
@@ -543,6 +554,7 @@ impl Inliner<'_> {
                 self.act(here, Act::Intrinsic(intrinsic), of, &args, to, span, block);
                 return Ok(match intrinsic {
                     Intrinsic::Panic
+                    | Intrinsic::ShaderReport
                     | Intrinsic::OutOfBounds
                     | Intrinsic::CharBoundary
                     | Intrinsic::OutOfMemory
@@ -582,13 +594,6 @@ impl Inliner<'_> {
             }
             Target::Later(_) => return Err(Stop::Mistake("a call that only runs at compile time".to_string())),
         };
-        if let Code::Fn(of) = code
-            && self.is_panic(of)
-        {
-            // Nothing shows the message.
-            self.act(here, Act::Intrinsic(Intrinsic::Panic), of, &[], to, span, block);
-            return Ok(None);
-        }
         if let Code::Glue(Glue::Method(of)) = code
             && self.is_order_of_numbers(of)
         {
@@ -610,13 +615,6 @@ impl Inliner<'_> {
             kind,
             TyKind::Int { .. } | TyKind::Size { .. } | TyKind::Bool | TyKind::Char
         ) && (self.db.path(of.def) == "core::cmp::Ord::cmp")
-    }
-
-    /// Whether `of` is a function of `core` that writes a message and panics with it
-    fn is_panic(&mut self, of: FnRef) -> bool {
-        (self.db.def(of.def).package == Db::CORE)
-            && self.db.has_attr(of.def, "cold")
-            && (self.db.signature(of.def).ret == self.db.types.intern(TyKind::Never))
     }
 
     /// Adds a call that stays one (`Whole::calls`).

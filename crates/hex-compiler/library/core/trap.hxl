@@ -1,5 +1,8 @@
 // Traps: what ends a program when a check fails (spec 12.1).
 
+use package::format::Args;
+use package::target::{ARCH, Arch};
+
 /// What the trap handler of a program is given.
 pub struct TrapInfo('i) {
     /// Which check failed.
@@ -47,20 +50,35 @@ pub struct TrapInfo('i) {
 pub fn panic(text: Text): Tokens {
     has_values := text.raw.as_bytes().iter().any(|b| (**b == b'{') or (**b == b'}'));
     if not has_values { return quote { panic_with($text) }; }
-    quote { panic_args($(fmt(text))) }
+    quote { panic_args($(fmt(text)), $text) }
 }
 
-/// `panic_with` the text of `args`. It is never inlined, so its room is no part of the
-/// caller's.
+/// `panic_with` the text of `args`, which `text` was written as. It is never inlined, so its room is
+/// no part of the caller's.
 #[at_caller]
 #[cold]
 #[inline(never)]
-fn panic_args<T: type(Format)>(args: T): never {
+fn panic_args<V>(args: Args(V), text: &str): never {
+    comptime if ARCH == .spirv { report(text, &args.values, FORMAT) } else { panic_written(args) }
+}
+
+#[at_caller]
+fn panic_written<T: type(Format)>(args: T): never {
     mut start := Start { room: [0 ** 512], len: 0 };
     // An error is a text that is cut.
     _ := write(&mut start, args);
     panic_with(start.text())
 }
+
+/// Ends a shader with `text` and the numbers that the references in the tuple `values` are to. The
+/// program puts them together when it reads the message (`gpu::trap_in`), since a shader would need
+/// much code to do so.
+#[intrinsic(shader_report)] fn report<V>(text: &str, values: &V, how: u32): never;
+
+/// Each `{...}` in the text stands for a value.
+const FORMAT: u32 = 1;
+/// The text is the two sides of an `@assert_eq`, and there is a value for each.
+const UNEQUAL: u32 = 2;
 
 /// `parts`, one after another
 fn joined(parts: &[&str]): Start {
@@ -103,7 +121,9 @@ fn check_equal<T: type(Eq, Debug)>(a: &T, b: &T, code: &str) {
 #[at_caller]
 #[cold]
 #[inline(never)]
-fn unequal<T: type(Debug)>(a: &T, b: &T, code: &str): never { panic_args(Unequal { a, b, code }) }
+fn unequal<T: type(Debug)>(a: &T, b: &T, code: &str): never {
+    comptime if ARCH == .spirv { report(code, &.{ a, b }, UNEQUAL) } else { panic_written(Unequal { a, b, code }) }
+}
 
 struct Unequal('v, T: type) { a: &'v T, b: &'v T, code: &'v str }
 

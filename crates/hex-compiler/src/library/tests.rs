@@ -78,7 +78,7 @@ fn core_does_what_it_says() {
     is_right(include_str!("cases/core.hxl"));
 }
 
-// rule: 11.3.1, 11.3.5, 11.3.13, 11.3.15, 11.3.18, 11.3.21, 11.3.24, 11.3.25, 11.3.26
+// rule: 11.3.1, 11.3.5, 11.3.13, 11.3.15, 11.3.18, 11.3.21, 11.3.24, 11.3.25, 11.3.26, 11.3.29
 #[test]
 fn formatted_text() {
     is_right(include_str!("cases/fmt.hxl"));

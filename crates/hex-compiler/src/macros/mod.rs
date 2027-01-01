@@ -237,6 +237,21 @@ impl Db {
         (file, span)
     }
 
+    /// The name of the file, the line, and the column that `span` of `file` is shown at. What is in
+    /// the code of a macro counts as its caller's.
+    pub(crate) fn line_and_column(&self, file: FileId, span: Span) -> (String, u32, u32) {
+        let (file, span) = self.shown_at(file, span);
+        let source = self.sources.get(file);
+        let before = &source.text[..span.start as usize];
+        let line = before.rfind('\n').map_or(0, |at| at + 1);
+        let column = before[line..].chars().count() + 1;
+        (
+            source.path.display().to_string(),
+            source.line(span.start),
+            column as u32,
+        )
+    }
+
     /// The line that `span` of `file` is shown on.
     pub(crate) fn line_at(&self, file: FileId, span: Span) -> u32 {
         let (file, span) = self.shown_at(file, span);

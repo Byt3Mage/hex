@@ -95,7 +95,26 @@ fn descriptions() {
     same(@fmt("{&&a[0]:?} {p:?} {b:?} [{o:>3?}] {layout(u32):?} {Layout::new(0, 1):?}"), "1 <raw> 5 [  4] Layout { size: 4, align: 4 } Result { err: LayoutError::empty }");
 }
 
+/// Specs that are read as the program runs
+fn specs() {
+    match FormatSpec::parse("*^#012.3x") {
+        .{ ok } => {
+            @assert((ok.fill == '*') and ok.alternate and ok.zero and (not ok.plus));
+            @assert((ok.width == 12) and ((ok.precision catch 0) == 3));
+            match .{ ok.align, ok.kind } { .{ .center, .lower_hex } => {}, _ => @panic("another align or kind") }
+        }
+        .{ err } => @panic("{err.what}"),
+    }
+    for wrong in [.{ "7.", 2usize }, .{ "3y", 1 }, .{ "<65536", 5 }].iter() {
+        match FormatSpec::parse(wrong.0) {
+            .{ ok: _ } => @panic("`{wrong.0}` is no spec"),
+            .{ err } => @assert_eq(err.at, wrong.1),
+        }
+    }
+}
+
 fn all(): i32 {
+    specs();
     integers();
     lengths();
     floats();

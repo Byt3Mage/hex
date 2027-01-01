@@ -53,6 +53,8 @@ pub struct Machine {
     functions: HashMap<u32, usize>,
     start: u32,
     group: u32,
+    /// What a thread said that ended all work, as Vulkan gives it: its size comes first.
+    pub report: Option<Vec<u8>>,
     /// The variables of the group that runs
     shared: HashMap<u32, Option<Value>>,
     pub memory: Vec<u8>,
@@ -71,6 +73,8 @@ struct Thread {
 enum Stop {
     Barrier,
     End,
+    /// All work ends.
+    Abort,
 }
 
 fn number(value: &Value) -> u64 {
@@ -99,6 +103,7 @@ impl Machine {
             functions: HashMap::new(),
             start: 0,
             group: 1,
+            report: None,
             shared: HashMap::new(),
             memory,
         };
@@ -191,7 +196,13 @@ impl Machine {
                 .collect();
             let mut all: Vec<Thread> = numbers.map(|thread| self.begin(thread, words)).collect();
             loop {
-                let stops: Vec<Stop> = all.iter_mut().map(|thread| self.go_on(thread)).collect();
+                let mut stops = Vec::with_capacity(all.len());
+                for thread in &mut all {
+                    stops.push(self.go_on(thread));
+                    if self.report.is_some() {
+                        return;
+                    }
+                }
                 assert!(stops.iter().all(|stop| *stop == stops[0]), "only some threads wait");
                 if stops[0] == Stop::End {
                     break;
@@ -258,6 +269,14 @@ impl Machine {
             match op {
                 op::LABEL | op::SELECTION_MERGE | op::LOOP_MERGE => {}
                 op::CONTROL_BARRIER => return Stop::Barrier,
+                op::ABORT => {
+                    let Value::Many(parts) = value(1) else { panic!("a message is a struct") };
+                    let [Some(Value::Many(words))] = &parts[..] else { panic!("it has one array") };
+                    let words = words.iter().flatten().map(|word| number(word) as u32);
+                    let bytes: Vec<u8> = words.flat_map(u32::to_le_bytes).collect();
+                    self.report = Some([&(bytes.len() as u64).to_le_bytes()[..], &bytes].concat());
+                    return Stop::Abort;
+                }
                 op::FUNCTION_CALL => {
                     calls.push((*at, words[1]));
                     *at = self.functions[&words[2]];

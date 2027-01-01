@@ -18,6 +18,7 @@ pub mod op {
 
     numbers! {
         UNDEF = 1,
+        EXTENSION = 10,
         EXT_INST_IMPORT = 11,
         EXT_INST = 12,
         MEMORY_MODEL = 14,
@@ -123,6 +124,7 @@ pub mod op {
         SWITCH = 251,
         RETURN = 253,
         RETURN_VALUE = 254,
+        ABORT = 5121,
         UNREACHABLE = 255,
     }
 }
@@ -158,6 +160,7 @@ pub mod capability {
     pub const INT_64: u32 = 11;
     pub const INT_64_ATOMICS: u32 = 12;
     pub const KEEPS_NAN: u32 = 4466;
+    pub const ABORT: u32 = 5120;
     pub const STORAGE_16: u32 = 4433;
     pub const STORAGE_8: u32 = 4448;
     pub const VULKAN_MEMORY_MODEL: u32 = 5345;
@@ -172,6 +175,7 @@ const KEEPS_NAN: u32 = 4461;
 pub mod decoration {
     pub const BLOCK: u32 = 2;
     pub const ARRAY_STRIDE: u32 = 6;
+    pub const BUILT_IN: u32 = 11;
     pub const OFFSET: u32 = 35;
 }
 
@@ -261,6 +265,10 @@ pub struct Module {
     globals: Vec<u32>,
     functions: Vec<u32>,
     pub outside: HashMap<Outside, Id>,
+    /// The variable for each value of the GPU, by its number and its type
+    built_in: HashMap<(u32, Id), Id>,
+    /// The array and the struct of each `block`, by its length
+    blocks: HashMap<u32, (Id, Id)>,
     /// What the CPU gives to the entry point that is being written
     pub given: Option<(Outside, Id)>,
     /// Each type and constant that there is, by its instruction without its name
@@ -316,6 +324,9 @@ impl Module {
         for &capability in &self.capabilities {
             push(&mut out, op::CAPABILITY, &[capability]);
         }
+        if self.capabilities.contains(&capability::ABORT) {
+            push(&mut out, op::EXTENSION, &text("SPV_KHR_abort"));
+        }
         if let Some(Id(math)) = self.math {
             let mut words = vec![math];
             words.extend(text("GLSL.std.450"));
@@ -369,6 +380,18 @@ impl Module {
             op::DECORATE,
             &[&[id.0, number], operands].concat(),
         );
+    }
+
+    /// The variable with the value of the GPU that has this number. An entry point may only have
+    /// one for each.
+    pub fn built_in(&mut self, number: u32, ty: Id) -> Id {
+        if let Some(&known) = self.built_in.get(&(number, ty)) {
+            return known;
+        }
+        let id = self.variable(storage::INPUT, ty, None);
+        self.decorate(id, decoration::BUILT_IN, &[number]);
+        self.built_in.insert((number, ty), id);
+        id
     }
 
     // ---------------------------------------------------------------------
@@ -429,8 +452,12 @@ impl Module {
         self.global(op::TYPE_POINTER, &[storage, to.0])
     }
 
-    /// A struct with one array of `len` words, which the CPU fills
-    pub fn block(&mut self, len: u32) -> Id {
+    /// An array of `len` words, and a struct with one, which the CPU fills or reads
+    pub fn block(&mut self, len: u32) -> (Id, Id) {
+        if let Some(&known) = self.blocks.get(&len) {
+            return known;
+        }
+        let count = len;
         let ty = self.ty(Ty::U32);
         let len = self.number(Ty::U32, len.into());
         // An array of its own, since this one says how far apart its elements are
@@ -445,7 +472,8 @@ impl Module {
             op::MEMBER_DECORATE,
             &[block.0, 0, decoration::OFFSET, 0],
         );
-        block
+        self.blocks.insert(count, (array, block));
+        (array, block)
     }
 
     // ---------------------------------------------------------------------

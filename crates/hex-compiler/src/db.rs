@@ -102,6 +102,8 @@ pub struct Db {
     target: Target,
     /// What the build sets of it, before anything is computed (`config`).
     pub settings: Settings,
+    /// Whether this is a debug build, which only shaders differ by (spec 14.9.23).
+    pub is_debug: bool,
     /// The files of packages given as text, `core` among them. A package's
     /// files are under the directory `<name>`.
     given: MemoryFileSystem,
@@ -294,6 +296,7 @@ impl Db {
     /// A database for programs for `target` that knows of no package
     fn empty(fs: Box<dyn FileSystem>, target: Target) -> Db {
         Db {
+            is_debug: false,
             sources: SourceMap::default(),
             interner: Interner::new(),
             fs,
@@ -382,6 +385,7 @@ impl Db {
             builtins: self.builtins.clone(),
             items: self.items.clone(),
             resolutions: self.resolutions.clone(),
+            is_debug: self.is_debug,
             ..Db::empty(Box::new(MemoryFileSystem::new()), Target::SHADERS)
         }
     }

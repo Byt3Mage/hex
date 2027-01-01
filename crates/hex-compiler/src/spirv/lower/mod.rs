@@ -48,15 +48,16 @@ use hex_syntax::{
 };
 
 use super::{
-    Stop,
+    Checks, Stop,
     inline::{Act, CallId, Whole},
     module::{Id, Module, Ty, op, push, storage},
+    report::{self, How, Report},
     shape::{Int, Kind, Leaf, Shape, shape},
 };
 use crate::{
     db::Db,
     eval::{DataId, info::Bits},
-    mir::{BlockId, Exit, LocalId, Operand, PlaceId, Step, Stmt, Value},
+    mir::{BlockId, Exit, LocalId, Operand, PlaceId, Step, Stmt, Trap, Value},
     types::ty::{TyId, TyKind},
 };
 
@@ -225,7 +226,7 @@ struct Facts {
 struct Lower<'a> {
     db: &'a mut Db,
     whole: &'a Whole,
-    has_checks: bool,
+    checks: Checks,
     /// Another phase comes after this one, and must not when a check failed.
     is_followed: bool,
     facts: Facts,
@@ -282,15 +283,15 @@ struct Lower<'a> {
 
 type Lowering<T> = Result<T, Stop>;
 
-/// Writes the blocks of `whole`, in `module`. Without `has_checks`, no check is in them but `@panic`.
+/// Writes the blocks of `whole`, in `module`, with these checks. `@panic` is no check.
 /// `is_followed` says that it is a phase that another comes after.
-pub fn lower(db: &mut Db, whole: &Whole, has_checks: bool, is_followed: bool, module: Module) -> Result<Lowered, Stop> {
+pub fn lower(db: &mut Db, whole: &Whole, checks: Checks, is_followed: bool, module: Module) -> Result<Lowered, Stop> {
     let order = order(whole);
     let fixed = fixed(db, whole);
     let mut lower = Lower {
         db,
         whole,
-        has_checks,
+        checks,
         is_followed,
         facts: Facts::default(),
         shapes: HashMap::default(),
@@ -788,10 +789,7 @@ impl Lower<'_> {
             None => {}
         }
         self.write_waiting();
-        let (yes, end) = (self.module.id(), self.module.id());
-        self.act(op::SELECTION_MERGE, &[end.0, 0]);
-        self.act(op::BRANCH_CONDITIONAL, &[test.0, yes.0, end.0]);
-        self.label(yes);
+        let end = self.only_if(test);
         let (held, remembered) = (self.held.clone(), self.remembered.clone());
         then(self)?;
         self.write_waiting();
@@ -805,24 +803,33 @@ impl Lower<'_> {
         Ok(())
     }
 
-    /// Ends the thread if `test` holds.
-    fn leave_if(&mut self, test: Id) {
+    /// Ends the thread if `test` holds, since this check failed.
+    fn leave_if(&mut self, test: Id, trap: Trap) {
         if self.module.known(test) == Some(0) {
             return;
         }
         self.write_waiting();
+        let end = self.only_if(test);
+        if self.checks == Checks::Report {
+            self.report(trap, How::Plain, trap.text().to_string(), Vec::new());
+        } else if self.is_followed {
+            let failed = self.module.number(Ty::Bool, 1);
+            self.act(op::RETURN_VALUE, &[failed.0]);
+            self.leaves = true;
+        } else {
+            self.act(op::RETURN, &[]);
+            self.leaves = true;
+        }
+        self.label(end);
+    }
+
+    /// Begins a block for the threads for which `test` holds, and gives the one that comes after.
+    fn only_if(&mut self, test: Id) -> Id {
         let (yes, end) = (self.module.id(), self.module.id());
         self.act(op::SELECTION_MERGE, &[end.0, 0]);
         self.act(op::BRANCH_CONDITIONAL, &[test.0, yes.0, end.0]);
         self.label(yes);
-        if self.is_followed {
-            let failed = self.module.number(Ty::Bool, 1);
-            self.act(op::RETURN_VALUE, &[failed.0]);
-        } else {
-            self.act(op::RETURN, &[]);
-        }
-        self.leaves = true;
-        self.label(end);
+        end
     }
 
     /// Does `each` for every number below `count`: one after another when they are few.
@@ -900,10 +907,14 @@ impl Lower<'_> {
     // ---------------------------------------------------------------------
     // Checks
 
-    /// Remembers that the thread is to end if `test` holds.
-    fn check(&mut self, test: Id) {
-        if !self.has_checks || (self.module.known(test) == Some(0)) {
-            return;
+    /// Remembers that the thread is to end if `test` holds, since this check failed. A shader that
+    /// reports ends here.
+    fn check(&mut self, test: Id, trap: Trap) {
+        match self.checks {
+            Checks::None => return,
+            Checks::Leave if self.module.known(test) == Some(0) => return,
+            Checks::Leave => {}
+            Checks::Report => return self.leave_if(test, trap),
         }
         let failed = match self.failed {
             Some(known) => known,
@@ -930,7 +941,7 @@ impl Lower<'_> {
 
     /// Before what others can see: the thread leaves if a check failed.
     fn leave(&mut self) {
-        if self.has_checks && !self.is_quiet && !self.is_sure {
+        if (self.checks == Checks::Leave) && !self.is_quiet && !self.is_sure {
             self.write_waiting();
             self.is_sure = true;
             self.marks.push((self.words.len(), Mark::Leave));
@@ -940,6 +951,35 @@ impl Lower<'_> {
                 self.held.insert((failed, 0), no);
             }
         }
+    }
+
+    /// Ends all work with what this trap says, in a shader that reports. Nothing runs after it.
+    fn end_with(&mut self, trap: Trap, how: How, text: String, values: Vec<[Id; 3]>) {
+        if self.checks == Checks::Report {
+            self.write_waiting();
+            // The block still has to end.
+            let always = self.module.number(Ty::Bool, 1);
+            let end = self.only_if(always);
+            self.report(trap, how, text, values);
+            self.label(end);
+        }
+    }
+
+    fn report(&mut self, trap: Trap, how: How, text: String, values: Vec<[Id; 3]>) {
+        let (file, line, column) = match self.whole.chain.shown(self.db, self.call, self.span) {
+            Some((file, span)) => self.db.line_and_column(file, span),
+            None => ("generated".to_string(), 0, 0),
+        };
+        let report = Report {
+            code: trap.code(),
+            how,
+            text,
+            file,
+            line,
+            column,
+            values,
+        };
+        report::abort(&mut self.module, &mut self.words, &mut self.interface, &report);
     }
 
     /// Does `act`, which checks nothing, and before which the thread left if it had to.

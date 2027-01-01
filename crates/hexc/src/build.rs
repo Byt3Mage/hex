@@ -29,6 +29,7 @@ const COMPILERS: &[&str] = &["clang", "gcc", "cc"];
 /// Builds the program `loaded`, whose root file is `root`, and gives the file to run. Its
 /// warnings and notes are shown.
 pub fn program(root: &Path, mut loaded: Loaded, release: bool) -> Result<PathBuf, Failure> {
+    loaded.db.is_debug = !release;
     eprint!("{}", report::checked(&mut loaded)?);
     let program = loaded
         .db

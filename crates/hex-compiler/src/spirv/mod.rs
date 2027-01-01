@@ -8,6 +8,7 @@
 //! - `inline`: puts all that an entry point calls into one body.
 //! - `shape`: the numbers that a value is made of.
 //! - `lower`: writes each block of that body as SPIR-V.
+//! - `report`: how a shader says which check failed.
 //! - `structure`: puts the blocks in order, and says where paths meet again.
 //! - `phases`: runs the phases of an entry point, and has threads wait between them.
 //! - `counted`: which loops end by themselves.
@@ -28,6 +29,7 @@ mod inline;
 mod lower;
 mod module;
 mod phases;
+mod report;
 mod shape;
 mod structure;
 #[cfg(test)]
@@ -78,6 +80,17 @@ struct Entry<T> {
 /// `SPV_EXT_mesh_shader`
 const HAVE_GROUPS: [u32; 3] = [5, 5364, 5365];
 
+/// What a shader does where a check of the language may fail. `@panic` always ends the thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Checks {
+    /// Nothing is checked.
+    None,
+    /// The thread leaves, and nothing says so.
+    Leave,
+    /// The whole work on the GPU ends with a message (`report`).
+    Report,
+}
+
 /// Why a shader is not made
 #[derive(Clone, Debug)]
 pub(crate) enum Stop {
@@ -95,9 +108,9 @@ impl Db {
 
     /// The words of the shader with the entry points in `entries`, an array of the type `ty`, and
     /// how many there are. `None` when it has an error, which is reported.
-    pub(crate) fn shader(&mut self, entries: DataId, ty: TyId, has_checks: bool) -> Option<(DataId, u64)> {
+    pub(crate) fn shader(&mut self, entries: DataId, ty: TyId, checks: Checks) -> Option<(DataId, u64)> {
         let place = self.place_of_shader();
-        match self.make_shader(entries, ty, has_checks, place) {
+        match self.make_shader(entries, ty, checks, place) {
             Ok(words) => {
                 let count = words.len() as u64;
                 let data = self.words_data(&words);
@@ -142,7 +155,7 @@ impl Db {
         &mut self,
         entries: DataId,
         ty: TyId,
-        has_checks: bool,
+        checks: Checks,
         place: (FileId, Span),
     ) -> Result<Vec<u32>, Option<String>> {
         let entries = self.entries(entries, ty).map_err(Some)?;
@@ -154,7 +167,7 @@ impl Db {
             None => Box::new(self.for_shaders()),
         };
         self.lend_files(&mut second);
-        let made = second.write_shader(&entries, has_checks, place);
+        let made = second.write_shader(&entries, checks, place);
         let found = second.take_late(0);
         self.lend_files(&mut second);
         if is_kept {
@@ -250,7 +263,7 @@ impl Db {
     fn write_shader(
         &mut self,
         entries: &[Entry<Function>],
-        has_checks: bool,
+        checks: Checks,
         place: (FileId, Span),
     ) -> Result<Vec<u32>, Option<String>> {
         let mut made = Vec::with_capacity(entries.len());
@@ -271,7 +284,7 @@ impl Db {
         }
         let mut module = Module::default();
         for entry in &made {
-            module = self.write_entry(module, entry, has_checks).map_err(|stop| match stop {
+            module = self.write_entry(module, entry, checks).map_err(|stop| match stop {
                 Stop::Reported => None,
                 Stop::Mistake(what) => Some(format!("the compiler cannot make this shader: {what}")),
             })?;
@@ -279,14 +292,14 @@ impl Db {
         Ok(module.finish())
     }
 
-    fn write_entry(&mut self, mut module: Module, entry: &Entry<Code>, has_checks: bool) -> Result<Module, Stop> {
+    fn write_entry(&mut self, mut module: Module, entry: &Entry<Code>, checks: Checks) -> Result<Module, Stop> {
         module.given = None;
         let mut phases = Vec::with_capacity(entry.phases.len());
         let mut interface = Vec::new();
         for (index, &code) in entry.phases.iter().enumerate() {
             let is_followed = (index + 1) < entry.phases.len();
             let whole = inline::inline(self, code)?;
-            let mut lowered = lower::lower(self, &whole, has_checks, is_followed, module)?;
+            let mut lowered = lower::lower(self, &whole, checks, is_followed, module)?;
             let phase = Phase {
                 function: lowered.module.id(),
                 gives_failed: lowered.gives_failed,

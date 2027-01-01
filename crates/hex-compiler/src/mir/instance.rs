@@ -195,6 +195,8 @@ intrinsics! {
     // Shaders (`spirv`).
     /// The shader that the entry points make, which only code that runs at compile time makes
     ShaderCode = "shader_code",
+    /// Ends a shader with a message and the numbers in it
+    ShaderReport = "shader_report",
     /// A pointer to a variable of a shader
     ShaderVariable = "shader_variable",
     /// A pointer to an address in memory of the GPU

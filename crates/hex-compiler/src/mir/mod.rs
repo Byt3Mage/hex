@@ -593,6 +593,18 @@ impl Trap {
     pub fn code(self) -> u32 {
         self as u32
     }
+
+    /// What it says of itself, as in `c/prelude.h`. A panic has a message of its own.
+    pub fn text(self) -> &'static str {
+        match self {
+            Trap::Overflow => "integer overflow",
+            Trap::DivideByZero => "division by zero",
+            Trap::Bounds => "index out of range",
+            Trap::CharBoundary => "`str` cut inside a character",
+            Trap::OutOfMemory => "out of memory",
+            Trap::Panic => "panic",
+        }
+    }
 }
 
 impl Operand {

@@ -2930,7 +2930,7 @@ extern "C" fn reset(): never {
 
 ### 14.9 Shaders
 
-[14.9.1] **What a shader is.** A shader is code for a GPU. It is made of ordinary functions, which are compiled to SPIR-V for Vulkan 1.4, and it is the value of a constant: a function of the library `gpu` takes the functions and gives the compiled shader, which is static data of the program. Nothing else marks code as part of a shader: there is no attribute, no binding, and no static for it. So far, hex makes compute shaders, and the same ones for a debug build as for a release build. It has no other stage, no images, and no `asm spirv` yet.
+[14.9.1] **What a shader is.** A shader is code for a GPU. It is made of ordinary functions, which are compiled to SPIR-V for Vulkan 1.4, and it is the value of a constant: a function of the library `gpu` takes the functions and gives the compiled shader, which is static data of the program. Nothing else marks code as part of a shader: there is no attribute, no binding, and no static for it. So far, hex makes compute shaders. It has no other stage, no images, and no `asm spirv` yet.
 
 ```
 struct Args { input: Slice(f32), output: SliceMut(f32), scale: f32 }
@@ -3062,7 +3062,7 @@ Here `best` always leads into `values`. With `r := if a > b { &a } else { &b }`,
 
 [14.9.23] **A trap ends the thread.** A check that fails in a shader ends the thread at that point, and nothing after it has an effect. Nothing outside an array or a slice is ever read or written. When the group has another phase, no thread of the group begins it. A pixel stays as it was, and what is drawn of a triangle with that corner is not specified. There is no trap handler. What else happens depends on the build:
 
-- In a debug build, the whole work on the GPU ends, and Vulkan reports that the device is lost. The program can then read the message and the place of the check. This needs the extension `VK_KHR_shader_abort`; on a GPU without it, a debug build does what a release build does.
+- In a debug build, the whole work on the GPU ends, and Vulkan reports that the device is lost. The program can then read the message, the place of the check, and which thread it was (11.16.20). Of the values in the text of a panic, a shader gives numbers, `bool`s, and characters, and any other is shown as the `{...}` that is written. This needs the extension `VK_KHR_shader_abort`, for which the shader has code of its own; on a GPU without it, a debug build does what a release build does.
 - In a release build, all other threads go on, and nothing is reported.
 
 [14.9.24] **Shaders without checks.** `compute_unchecked` and its siblings make a shader whose release build leaves out the checks of 13.1.1, but for `@panic`. They are `unsafe`: a check that would have failed is undefined behaviour, and may overwrite any memory that the program has on the GPU. A debug build still checks.
@@ -3075,7 +3075,7 @@ Here `best` always leads into `values`. With `r := if a > b { &a } else { &b }`,
 
 [14.9.27] **`asm spirv`** is an assembly block (14.8) of SPIR-V’s instructions. There are no registers, so every name in it is a value, or one that an instruction makes. An operand that is a type is a type of Hexlang.
 
-[14.9.28] **What the GPU must have.** Vulkan 1.4 with `shaderInt64`, by which addresses are computed, is enough for a shader without images. One with images needs `VK_EXT_descriptor_heap`. A shader that uses more, such as `f64`, says so, and the library that runs shaders does not load it on a GPU without that. A program that runs shaders by itself turns on `bufferDeviceAddress`, `vulkanMemoryModel`, `shaderInt64`, and `shaderZeroInitializeWorkgroupMemory`, and what else the capabilities of the module ask for, such as `storageBuffer8BitAccess` for a `u8` in memory.
+[14.9.28] **What the GPU must have.** Vulkan 1.4 with `shaderInt64`, by which addresses are computed, is enough for a shader without images. One with images needs `VK_EXT_descriptor_heap`. A shader that uses more, such as `f64`, says so, and the library that runs shaders does not load it on a GPU without that. A program that runs shaders by itself turns on `bufferDeviceAddress`, `vulkanMemoryModel`, `shaderInt64`, and `shaderZeroInitializeWorkgroupMemory`, and what else the capabilities of the module ask for, such as `storageBuffer8BitAccess` for a `u8` in memory. The code of a debug build that reports a check also needs `VK_KHR_shader_abort`, and the two extensions which that builds on: `VK_KHR_device_fault` and `VK_KHR_shader_constant_data`.
 
 [14.9.29] **Seeing a shader.** `hexc shaders` writes the SPIR-V of each shader that a constant of a package has to a file, `.hex/shaders/game.BLUR.spv` for the constant `game::BLUR`, for the tools that Vulkan has. A program needs none of these files, since its shaders are in it.
 

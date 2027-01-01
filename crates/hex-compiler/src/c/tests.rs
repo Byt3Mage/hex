@@ -17,6 +17,7 @@ use crate::{
     asm,
     bodies::tests::file_for,
     library::tests::add_libraries,
+    mir::Trap,
     target::{Arch, Os, Target},
 };
 
@@ -703,6 +704,20 @@ fn asserts_say_what_failed() {
         "#[at_caller] fn positive(n: i32) { @assert(n > 0); }\npub fn main() { positive(0); }",
         "app.hxl:2:17: assertion failed: n > 0",
     );
+}
+
+#[test]
+fn traps_have_one_text() {
+    let prelude = include_str!("prelude.h");
+    for trap in [
+        Trap::Overflow,
+        Trap::DivideByZero,
+        Trap::Bounds,
+        Trap::CharBoundary,
+        Trap::OutOfMemory,
+    ] {
+        assert!(prelude.contains(&format!("MESSAGE(\"{}\")", trap.text())), "{trap:?}");
+    }
 }
 
 // rule: 4.6.28, 4.6.29

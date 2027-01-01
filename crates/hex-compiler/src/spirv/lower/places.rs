@@ -5,8 +5,9 @@ use hex_syntax::index::Idx;
 use super::{Field, Found, Lower, Lowering, Object, ObjectId, Pointer, Root, Spot, Which};
 use crate::{
     eval::info::{Bits, Form},
-    mir::{Operand, PlaceId, Step},
+    mir::{Operand, PlaceId, Step, Trap},
     spirv::{
+        Checks,
         module::{Id, Ty, math, op, storage},
         shape::{Int, Kind, Shape, Told},
     },
@@ -303,7 +304,7 @@ impl Lower<'_> {
     /// element, and the thread leaves later. It leaves at once where there is no element.
     pub(super) fn bounds(&mut self, place: PlaceId) -> Lowering<()> {
         let own = self.whole.body[place];
-        let (Some(parent), true) = (own.parent, self.has_checks) else { return Ok(()) };
+        let (Some(parent), true) = (own.parent, self.checks != Checks::None) else { return Ok(()) };
         match own.step {
             Step::Index(local) => {
                 let index = self.local_number(local)?;
@@ -313,7 +314,7 @@ impl Lower<'_> {
                 let index = self.u32(index);
                 let len = self.len(parent)?;
                 let is_past = self.compare_int(op::U_GREATER_EQUAL, Ty::U32, index, len);
-                self.leave_if(is_past);
+                self.leave_if(is_past, Trap::Bounds);
                 Ok(())
             }
             Step::Range { start, end } => {
@@ -324,7 +325,7 @@ impl Lower<'_> {
                 let is_wrong = self.either(is_turned, is_past);
                 let ty = self.place_ty(parent);
                 if let Form::Str = self.shape(ty)?.info.form {
-                    self.leave_if(is_wrong);
+                    self.leave_if(is_wrong, Trap::Bounds);
                     let from = self.place(parent)?.spot;
                     self.leave_inside_character(from, start, len)?;
                     return self.leave_inside_character(from, end, len);
@@ -332,7 +333,11 @@ impl Lower<'_> {
                 if self.module.known(is_wrong) == Some(0) {
                     return Ok(());
                 }
-                self.check(is_wrong);
+                self.check(is_wrong, Trap::Bounds);
+                if self.checks == Checks::Report {
+                    self.keep_indexes(place, [start, end]);
+                    return Ok(());
+                }
                 // No elements at all, from the start on
                 let zero = self.u32(0);
                 let start = self.select(is_wrong, Ty::U32, zero, start);
@@ -347,19 +352,25 @@ impl Lower<'_> {
     fn bound(&mut self, place: PlaceId, parent: PlaceId, index: Id) -> Lowering<()> {
         let len = self.len(parent)?;
         let is_past = self.compare_int(op::U_GREATER_EQUAL, Ty::U32, index, len);
+        if self.checks == Checks::Report {
+            // No thread goes on with an index that is past the end.
+            self.leave_if(is_past, Trap::Bounds);
+            self.keep_indexes(place, [index]);
+            return Ok(());
+        }
         let (zero, one) = (self.u32(0), self.u32(1));
         if self.module.known(len).is_none() {
             let is_empty = self.compare_int(op::I_EQUAL, Ty::U32, len, zero);
-            self.leave_if(is_empty);
+            self.leave_if(is_empty, Trap::Bounds);
         } else if self.module.known(len) == Some(0) {
             let always = self.module.number(Ty::Bool, 1);
-            self.leave_if(always);
+            self.leave_if(always, Trap::Bounds);
             return Ok(());
         }
         if self.module.known(is_past) == Some(0) {
             return Ok(());
         }
-        self.check(is_past);
+        self.check(is_past, Trap::Bounds);
         let last = self.int(op::I_SUB, Ty::U32, len, one);
         let index = self.math(math::U_MIN, Ty::U32, &[index, last]);
         self.keep_indexes(place, [index]);
@@ -391,7 +402,7 @@ impl Lower<'_> {
             let (mask, more) = (this.u32(0xc0), this.u32(0x80));
             let start = this.int(op::BITWISE_AND, Ty::U32, byte, mask);
             let is_inside = this.compare_int(op::I_EQUAL, Ty::U32, start, more);
-            this.leave_if(is_inside);
+            this.leave_if(is_inside, Trap::CharBoundary);
             Ok(())
         })
     }

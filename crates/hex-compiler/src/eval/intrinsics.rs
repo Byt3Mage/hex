@@ -12,6 +12,7 @@ use super::{
 use crate::{
     bodies::tree::FnRef,
     mir::{BinOp, Compare, Mode, UnOp, instance::Intrinsic},
+    spirv::Checks,
     types::{
         ty::{Arg, TyId},
         values,
@@ -108,13 +109,22 @@ impl Machine<'_> {
                 let entries = self.push(own(0))?;
                 self.store(entries, own(0), a)?;
                 let entries = self.keep(entries, own(0))?;
-                let has_checks = self.number_in(b, own(1))? != 0;
-                match self.db.shader(entries, own(0).ty, has_checks) {
+                let checks = match self.number_in(b, own(1))? {
+                    // A debug build has them all the same (spec 14.9.24).
+                    0 if !self.db.is_debug => Checks::None,
+                    0 | 1 => Checks::Leave,
+                    // Nothing, for a build whose shaders do not report
+                    _ if !self.db.is_debug => return Ok(Given::Two(Pointer::to(To::Nothing), Meta::Len(0))),
+                    _ => Checks::Report,
+                };
+                match self.db.shader(entries, own(0).ty, checks) {
                     Some((words, count)) => Given::Two(Pointer::to(To::Data(words)), Meta::Len(count)),
                     None => return Err(Stop::Failed),
                 }
             }
-            Intrinsic::ShaderVariable | Intrinsic::ShaderAddress => return Err(Why::OnlyInShader.into()),
+            Intrinsic::ShaderVariable | Intrinsic::ShaderAddress | Intrinsic::ShaderReport => {
+                return Err(Why::OnlyInShader.into());
+            }
 
             Intrinsic::QuoteScope
             | Intrinsic::QuoteText

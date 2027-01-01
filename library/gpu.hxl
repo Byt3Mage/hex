@@ -11,10 +11,13 @@
 //     const SCALE: Compute(Args) = compute(scale, [64]);
 //
 // This says what a shader is made of, and nothing of how a program runs one.
+// When a check fails in a shader of a debug build, `trap_in` says which one.
 
 use core::{ptr, spirv};
+use core::format::{Debug, Format, FormatKind, FormatSpec, Formatter, WriteError};
 use core::mem::Uninit;
 use core::spirv::{Decoration, Entry, Mode, Stage, Storage, Vector};
+use core::trap::TrapInfo;
 
 // ---------------------------------------------------------------------------
 // Shaders
@@ -23,6 +26,9 @@ use core::spirv::{Decoration, Entry, Mode, Stage, Storage, Vector};
 pub struct Compute(Args: type) {
     /// SPIR-V, whose entry point is `main`.
     pub code: &'static [u32],
+    /// The same for a GPU that has `VK_KHR_shader_abort`, in a debug build: a check that fails there
+    /// ends all work on the GPU, and `trap_in` reads what it said.
+    pub debug_code: ?&'static [u32],
     /// How many threads a group has in each dimension.
     pub group: [u32; 3],
 }
@@ -146,18 +152,19 @@ fn finish<Args: type(Sized, Reflect), P: usize>(phases: [fn(); P], group: [u32; 
         @error("the arguments of a shader take at most 256 bytes; put some of them behind a `Ptr`");
     }
     comptime if P == 0 { @error("a shader has at least one phase"); }
-    size := kept(group);
+    operands := kept(group);
+    entry := || Entry {
+        name: "main",
+        stage: Stage::COMPUTE,
+        modes: kept([Mode { number: Mode::LOCAL_SIZE, operands }]),
+        phases: kept(phases),
+    };
     .{
         // SAFETY: the entry point has the size that `group` says, and what a shader without checks
         // needs is what the functions that make one ask for.
-        code: unsafe {
-            spirv::compile([Entry {
-                name: "main",
-                stage: Stage::COMPUTE,
-                modes: kept([Mode { number: Mode::LOCAL_SIZE, operands: size }]),
-                phases: kept(phases),
-            }], has_checks)
-        },
+        code: unsafe { spirv::compile([entry()], has_checks) },
+        // SAFETY: as above.
+        debug_code: unsafe { spirv::compile_debug([entry()]) },
         group: group,
     }
 }
@@ -258,6 +265,182 @@ fn size_of_group<N: usize>(group: [u32; N]): [u32; 3] {
     if threads > 256 { @panic("a group has at most 256 threads"); }
     if size[2] > 64 { @panic("a group has at most 64 threads in the third dimension"); }
     size
+}
+
+// ---------------------------------------------------------------------------
+// Checks that fail
+
+/// What a check that failed in a shader says: see `trap_in`.
+///
+/// It is shown as `game.hxl:7:21: item 12 is 205, in thread (12, 0, 0)`.
+pub struct ShaderTrap('r) {
+    /// The `message` of a panic is as it is written, so with `{...}` for each value. It is shown
+    /// with the values, of which a shader only gives numbers, `bool`s, and characters.
+    pub info: TrapInfo('r),
+    /// The position of the thread among all.
+    pub thread: [u32; 3],
+    how: u32,
+    /// What each value is, and the two halves of its bits
+    values: &'r [u8],
+}
+
+/// The check that failed first, as the bytes `report` say, which Vulkan gives once the device is
+/// lost: the `pMessageData` of a `VkDeviceFaultShaderAbortMessageInfoKHR`. It is `.none` when no
+/// message in them is that of a shader of Hexlang.
+pub fn trap_in(report: &[u8]): ?ShaderTrap {
+    mut rest := report;
+    // Each message has its size before it, and begins at a multiple of 8 bytes.
+    while rest.len() >= 8 {
+        size := (word(rest, 0) as usize).min(rest.len() - 8);
+        if trap! := read_trap(&rest[8..+size]) { return trap; }
+        rest = &rest[(8 + whole(size, 8)).min(rest.len())..];
+    }
+    .none
+}
+
+/// "hexT", which a message begins with
+const MAGIC: u32 = 0x5478_6568;
+/// How many bytes a message has before its values, and how many each value
+const HEAD: usize = 44;
+const VALUE: usize = 12;
+
+/// The trap that the bytes of one message are, as the compiler writes them (`spirv/report.rs`)
+fn read_trap(bytes: &[u8]): ?ShaderTrap {
+    if (bytes.len() < HEAD) or (word(bytes, 0) != MAGIC) { return .none; }
+    values := &bytes[HEAD..];
+    values_len := (word(bytes, 10) as usize) *| VALUE;
+    if values_len > values.len() { return .none; }
+    texts := &values[values_len..];
+    file := text_at(texts, word(bytes, 8) as usize) catch return .none;
+    texts := &texts[whole(file.len(), 4).min(texts.len())..];
+    message := text_at(texts, word(bytes, 9) as usize) catch return .none;
+    ShaderTrap {
+        info: .{ code: word(bytes, 1), message, file, line: word(bytes, 3), column: word(bytes, 4) },
+        thread: [word(bytes, 5), word(bytes, 6), word(bytes, 7)],
+        how: word(bytes, 2),
+        values: &values[..values_len],
+    }
+}
+
+/// `len`, or the next multiple of `part` above it
+fn whole(len: usize, part: usize): usize { ((len +| (part - 1)) / part) *| part }
+
+/// The text at the start of `bytes`, which is filled up to whole words
+fn text_at(bytes: &[u8], len: usize): ?&str {
+    if len > bytes.len() { .none } else { str::from_utf8(&bytes[..len]) }
+}
+
+fn word(bytes: &[u8], index: usize): u32 {
+    at := index * 4;
+    byte := |place: usize| bytes[at + place] as u32;
+    byte(0) | (byte(1) << 8) | (byte(2) << 16) | (byte(3) << 24)
+}
+
+/// How a message and its values go together (`core::trap`)
+const FORMAT: u32 = 1;
+const UNEQUAL: u32 = 2;
+
+impl Format for ShaderTrap {
+    fn fmt(t: &Self, out: &mut Formatter, spec: &FormatSpec): void!WriteError {
+        .{ file, line, column, message, code: _ } := &t.info;
+        try out.write(@fmt("{file}:{line}:{column}: "), spec);
+        match t.how {
+            FORMAT => try t.filled(*message, out),
+            UNEQUAL if t.values.len() == (2 * VALUE) => {
+                debug := FormatSpec { kind: .debug, ...FormatSpec::default() };
+                try out.write_str("assertion failed: ");
+                try out.write_str(*message);
+                try out.write_str(", with ");
+                try t.value(0, "a value", debug, out);
+                try out.write_str(" and ");
+                try t.value(1, "a value", debug, out);
+            }
+            _ => try out.write_str(*message),
+        }
+        [x, y, z] := t.thread;
+        out.write(@fmt(", in thread ({x}, {y}, {z})"), spec)
+    }
+}
+
+impl ShaderTrap {
+    /// Shows `text` with a value for each `{...}`, which the compiler has checked already.
+    fn filled(t: &Self, text: &str, out: &mut Formatter): void!WriteError {
+        bytes := text.as_bytes();
+        mut at: usize = 0;
+        mut from: usize = 0;
+        mut index: usize = 0;
+        while at < bytes.len() {
+            b := bytes[at];
+            if (b != b'{') and (b != b'}') { at += 1; continue; }
+            try out.write_str(&text[from..at]);
+            if ((at + 1) < bytes.len()) and (bytes[at + 1] == b) {
+                // The second of the two is the text that they stand for.
+                from = at + 1;
+                at += 2;
+                continue;
+            }
+            .{ colon, close } := ends_of(bytes, at);
+            spec := FormatSpec::parse(&text[(colon + 1).min(close)..close]) catch FormatSpec::default();
+            try t.value(index, &text[at..(close + 1).min(bytes.len())], spec, out);
+            index += 1;
+            at = (close + 1).min(bytes.len());
+            from = at;
+        }
+        out.write_str(&text[from..])
+    }
+
+    /// Shows the value number `index`, or `code` if the shader could not give it.
+    fn value(t: &Self, index: usize, code: &str, spec: FormatSpec, out: &mut Formatter): void!WriteError {
+        if ((index + 1) * VALUE) > t.values.len() { return out.write_str(code); }
+        value := &t.values[(index * VALUE)..+VALUE];
+        kind := word(value, 0);
+        low := word(value, 1);
+        bits := (low as u64) | ((word(value, 2) as u64) << 32);
+        unused := 64 - (kind >> 8).max(1).min(64);
+        by_bits := is_by_bits(spec.kind);
+        match kind & 0xFF {
+            1 => shown(&((bits << unused) >> unused), spec, out),
+            2 if by_bits => shown(&((bits << unused) >> unused), spec, out),
+            2 => shown(&(((bits << unused) as i64) >> unused), spec, out),
+            3 => shown(&(low != 0), spec, out),
+            4 => shown(&(char::from_u32(low) catch '\u{fffd}'), spec, out),
+            5 if unused == 32 => shown(&f32::from_bits(low), spec, out),
+            5 => shown(&f64::from_bits(bits), spec, out),
+            _ => out.write_str(code),
+        }
+    }
+}
+
+/// Whether numbers are shown by their bits, so without a sign
+fn is_by_bits(kind: FormatKind): bool {
+    match kind { .lower_hex | .upper_hex | .binary | .octal => true, _ => false }
+}
+
+fn shown<T: type(Format, Debug)>(x: &T, spec: FormatSpec, out: &mut Formatter): void!WriteError {
+    match spec.kind { .debug => out.debug(x, spec), _ => out.value(x, spec) }
+}
+
+/// Where the `:` and the end of the `{...}` at `open` are. Without a `:`, both are its end.
+fn ends_of(bytes: &[u8], open: usize): struct { usize, usize } {
+    mut at := open;
+    mut depth: usize = 0;
+    mut colon: ?usize = .none;
+    loop {
+        at += 1;
+        if at >= bytes.len() { break; }
+        match bytes[at] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b'}' if depth == 0 => break,
+            b')' | b']' | b'}' => depth -|= 1,
+            // A character of one byte, which may be a bracket
+            b'\'' if ((at + 2) < bytes.len()) and (bytes[at + 2] == b'\'') => at += 2,
+            b':' if (depth == 0) and (colon == .none) => {
+                if ((at + 1) < bytes.len()) and (bytes[at + 1] == b':') { at += 1; } else { colon = at; }
+            }
+            _ => {}
+        }
+    }
+    .{ colon catch at, at }
 }
 
 // ---------------------------------------------------------------------------

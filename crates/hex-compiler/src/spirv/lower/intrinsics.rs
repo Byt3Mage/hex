@@ -5,9 +5,11 @@ use hex_syntax::symbol::Symbol;
 use super::{Lower, Lowering, Pointer, Root, Spot, Which};
 use crate::{
     bodies::tree::FnRef,
-    mir::{Compare, Mode, Operand, PlaceId, UnOp, instance::Intrinsic},
+    mir::{Compare, Mode, Operand, PlaceId, Trap, UnOp, instance::Intrinsic},
     spirv::{
+        Checks,
         module::{Id, Outside, Ty, capability, math, op, order, scope, storage},
+        report::{How, Shown, value_word},
         shape::{Int, Kind, is_blank, not_shared, not_zero},
     },
     types::ty::{Arg, TyId, TyKind},
@@ -66,13 +68,18 @@ impl Lower<'_> {
                 let to = self.place(to)?.spot;
                 self.bitcast(args[0], ty, to)
             }
-            Intrinsic::Panic
-            | Intrinsic::OutOfBounds
-            | Intrinsic::CharBoundary
-            | Intrinsic::OutOfMemory
-            | Intrinsic::Overflow
             // Nothing runs after these, and `inline` ends the block.
-            | Intrinsic::Unreachable => Ok(()),
+            Intrinsic::Panic => {
+                let text = self.known_text(args[0])?.unwrap_or_default();
+                self.end_with(Trap::Panic, How::Plain, text, Vec::new());
+                Ok(())
+            }
+            Intrinsic::ShaderReport => self.report_values(args),
+            Intrinsic::OutOfBounds => self.end_by(Trap::Bounds),
+            Intrinsic::CharBoundary => self.end_by(Trap::CharBoundary),
+            Intrinsic::OutOfMemory => self.end_by(Trap::OutOfMemory),
+            Intrinsic::Overflow => self.end_by(Trap::Overflow),
+            Intrinsic::Unreachable => Ok(()),
             Intrinsic::ShaderCode => self.wrong("a shader is made in a shader"),
             Intrinsic::ShaderVariable => {
                 let pointer = self.outside(of)?;
@@ -101,7 +108,9 @@ impl Lower<'_> {
                 let from = self.pointed(args[0])?;
                 self.is_aligned(intrinsic == Intrinsic::ReadUnaligned, ty, from)?;
                 let to = self.place(to)?.spot;
-                self.as_volatile(intrinsic == Intrinsic::ReadVolatile, |this| this.copy_apart(ty, from, to))
+                self.as_volatile(intrinsic == Intrinsic::ReadVolatile, |this| {
+                    this.copy_apart(ty, from, to)
+                })
             }
             Intrinsic::Write | Intrinsic::WriteVolatile | Intrinsic::WriteUnaligned => {
                 let own = self.operand_ty(args[1]);
@@ -720,6 +729,95 @@ impl Lower<'_> {
         self.pointer(spot, None)
     }
 
+    fn end_by(&mut self, trap: Trap) -> Lowering<()> {
+        self.end_with(trap, How::Plain, trap.text().to_string(), Vec::new());
+        Ok(())
+    }
+
+    /// The text that the operand is a reference to, if it is known
+    fn known_text(&mut self, from: Operand) -> Lowering<Option<String>> {
+        let pointer = self.pointer_of(from)?;
+        let (Root::Object(id, leaf), Some(len)) = (pointer.root, pointer.len) else { return Ok(None) };
+        let (Some(at), Some(len)) = (self.module.known(pointer.at), self.module.known(len)) else {
+            return Ok(None);
+        };
+        let Some(values) = &self.objects[id.0 as usize].values else { return Ok(None) };
+        let bytes = values[leaf as usize].get((at as usize)..((at + len) as usize));
+        let bytes: Option<Vec<u8>> = bytes.map(|bytes| bytes.iter().map(|&byte| byte as u8).collect());
+        Ok(bytes.and_then(|bytes| String::from_utf8(bytes).ok()))
+    }
+
+    /// `core::trap::report`: a text, a tuple of references to values, and how they go together
+    fn report_values(&mut self, args: &[Operand]) -> Lowering<()> {
+        if self.checks != Checks::Report {
+            return Ok(());
+        }
+        let text = self.known_text(args[0])?.unwrap_or_default();
+        let (how, _) = self.number_of(args[2])?;
+        let how = match self.module.known(how) {
+            Some(1) => How::Format,
+            Some(2) => How::Unequal,
+            _ => How::Plain,
+        };
+        let Some(all) = self.pointee(self.operand_ty(args[1])) else {
+            return self.mistake("a report of no values");
+        };
+        let from = self.pointed(args[1])?;
+        let shape = self.shape(all)?;
+        let held = self.db.held(all);
+        let mut values = Vec::with_capacity(held.len());
+        for (index, &ty) in held.iter().enumerate() {
+            let from = self.part(&shape, from, index as u32)?;
+            values.push(self.reported(ty, from)?);
+        }
+        self.end_with(Trap::Panic, how, text, values);
+        Ok(())
+    }
+
+    /// The value at `from` as the three words of a message, or what its references lead to
+    fn reported(&mut self, mut ty: TyId, mut from: Spot) -> Lowering<[Id; 3]> {
+        while let TyKind::Ref { to, .. } = self.db.types.kind(ty)
+            && !matches!(
+                self.db.types.kind(to),
+                TyKind::Str | TyKind::Slice(_) | TyKind::Any { .. }
+            )
+        {
+            let pointer = self.read_pointer(ty, from)?;
+            (ty, from) = (to, self.behind(pointer).spot);
+        }
+        let zero = self.u32(0);
+        let base = self.db.types.base(ty);
+        let is_number = matches!(
+            self.db.types.kind(base),
+            TyKind::Int { .. } | TyKind::Size { .. } | TyKind::Bool | TyKind::Char | TyKind::Float { .. }
+        );
+        if !is_number {
+            return Ok([zero; 3]);
+        }
+        let kind = self.kind(ty)?;
+        let is_char = self.db.types.kind(base) == TyKind::Char;
+        let own = match self.db.types.kind(base) {
+            // A pattern type has fewer values, and as many bits.
+            TyKind::Int { .. } | TyKind::Size { .. } => self.kind(base)?,
+            _ => kind,
+        };
+        let number = self.read_number(kind, from)?;
+        let (low, high) = match self.ty_of(kind) {
+            Ty::U64 => self.split_words(number),
+            Ty::F64 => {
+                let bits = self.make(op::BITCAST, Ty::U64, &[number]);
+                self.split_words(bits)
+            }
+            Ty::F32 => (self.make(op::BITCAST, Ty::U32, &[number]), zero),
+            Ty::Bool => {
+                let one = self.u32(1);
+                (self.select(number, Ty::U32, one, zero), zero)
+            }
+            _ => (number, zero),
+        };
+        Ok([self.u32(value_word(Shown::of(own, is_char))), low, high])
+    }
+
     fn is_vector(&mut self, ty: TyId) -> bool {
         let TyKind::Named { def, .. } = self.db.types.kind(ty) else { return false };
         (self.db.def(def).package == crate::db::Db::CORE) && (self.db.path(def) == "core::spirv::Vector")
@@ -739,7 +837,7 @@ impl Lower<'_> {
             Some((known, id)) if known == own => id,
             Some(_) => return self.wrong("an entry point has one variable that the CPU gives, and this is another"),
             None => {
-                let block = self.module.block(size.div_ceil(4) as u32);
+                let (_, block) = self.module.block(size.div_ceil(4) as u32);
                 let id = self.module.variable(storage::PUSH_CONSTANT, block, None);
                 self.module.given = Some((own, id));
                 id
