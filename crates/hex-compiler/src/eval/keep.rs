@@ -82,7 +82,7 @@ impl Machine<'_> {
 
     /// Makes static data of the value of the type that `pointer` is to, which is a
     /// block of its own, once it is checked.
-    fn keep(&mut self, pointer: Pointer, info: &Info) -> Run<DataId> {
+    pub fn keep(&mut self, pointer: Pointer, info: &Info) -> Run<DataId> {
         self.check(pointer, info)?;
         let changes = self.changes(info);
         self.db.eval.memory.keep(pointer, changes)

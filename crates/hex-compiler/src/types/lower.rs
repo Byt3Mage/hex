@@ -1787,7 +1787,11 @@ impl<'a> Lower<'a> {
         }
         if values::kind_of(self.db, ty).is_none() {
             // Only the parameters of functions have such a type (spec 7.6.5).
-            if let Some((value, found)) = self.call_value(expr)?
+            let known = match self.res.names.get(&expr) {
+                Some(Res::Generic { .. }) => Some(self.named_value(expr, ty)?),
+                _ => self.call_value(expr)?,
+            };
+            if let Some((value, found)) = known
                 && (self.db.types.erase(found) == self.db.types.erase(ty))
             {
                 return Ok(self.db.types.intern_value(value));

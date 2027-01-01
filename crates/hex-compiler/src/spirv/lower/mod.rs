@@ -70,6 +70,10 @@ pub struct Lowered {
     pub interface: Vec<Id>,
     /// The `bool` that says whether a check failed. `None` when there is no check.
     pub failed: Option<Id>,
+    /// The function gives whether a check failed, and is no entry point.
+    pub gives_failed: bool,
+    /// It writes memory of the GPU.
+    pub writes: bool,
 }
 
 /// A block that is written, without its label and its last instruction
@@ -127,6 +131,8 @@ struct Object {
     roots: Vec<Root>,
     /// The bits of all numbers of each leaf, for constants
     values: Option<Vec<Vec<u64>>>,
+    /// Every number in it is 0 as it begins. Only memory of a group may be so.
+    is_zero: bool,
     /// The variable for each leaf, once it is used
     variables: Vec<Option<Id>>,
     decorations: Rc<[(u32, Vec<u32>)]>,
@@ -220,10 +226,14 @@ struct Lower<'a> {
     db: &'a mut Db,
     whole: &'a Whole,
     has_checks: bool,
+    /// Another phase comes after this one, and must not when a check failed.
+    is_followed: bool,
     facts: Facts,
     shapes: HashMap<TyId, Rc<Shape>>,
     objects: Vec<Object>,
     ids: HashMap<(Which, TyId), ObjectId>,
+    /// The name and the type that the code calls each variable outside the functions by
+    outside_of: HashMap<ObjectId, (Symbol, TyId)>,
     /// Where each constant begins among those of its type
     starts: HashMap<(Constant, TyId), u32>,
     /// Whether each local is written once, and all of it, so that a number in it may be known
@@ -234,9 +244,9 @@ struct Lower<'a> {
     variables: Vec<u32>,
     interface: Vec<Id>,
     failed: Option<Id>,
-    /// What the CPU gives, and the type and the name that it is called by
-    given: Option<Id>,
-    given_as: Option<(TyId, Symbol)>,
+    /// The thread may leave without a mark (`leave_if`).
+    leaves: bool,
+    writes: bool,
     /// The bits of the leaves of locals that hold a known number
     constants: HashMap<(ObjectId, u32), u64>,
     /// The value that is in each number of a variable now, by the variable and its index in it.
@@ -273,25 +283,28 @@ struct Lower<'a> {
 type Lowering<T> = Result<T, Stop>;
 
 /// Writes the blocks of `whole`, in `module`. Without `has_checks`, no check is in them but `@panic`.
-pub fn lower(db: &mut Db, whole: &Whole, has_checks: bool, module: Module) -> Result<Lowered, Stop> {
+/// `is_followed` says that it is a phase that another comes after.
+pub fn lower(db: &mut Db, whole: &Whole, has_checks: bool, is_followed: bool, module: Module) -> Result<Lowered, Stop> {
     let order = order(whole);
     let fixed = fixed(db, whole);
     let mut lower = Lower {
         db,
         whole,
         has_checks,
+        is_followed,
         facts: Facts::default(),
         shapes: HashMap::default(),
         objects: Vec::new(),
         ids: HashMap::default(),
+        outside_of: HashMap::default(),
         starts: HashMap::default(),
         fixed,
         module: module.clone(),
         variables: Vec::new(),
         interface: Vec::new(),
         failed: None,
-        given: None,
-        given_as: None,
+        leaves: false,
+        writes: false,
         constants: HashMap::default(),
         held: HashMap::default(),
         remembered: Vec::new(),
@@ -319,6 +332,8 @@ pub fn lower(db: &mut Db, whole: &Whole, has_checks: bool, module: Module) -> Re
                 variables: lower.variables,
                 interface: lower.interface,
                 failed: lower.failed,
+                gives_failed: lower.is_followed && (lower.leaves || lower.failed.is_some()),
+                writes: lower.writes,
             });
         }
         lower.start_again(module.clone());
@@ -421,8 +436,8 @@ impl Lower<'_> {
         self.variables.clear();
         self.interface.clear();
         self.failed = None;
-        self.given = None;
-        self.given_as = None;
+        self.leaves = false;
+        self.writes = false;
         self.constants.clear();
         self.indexes.clear();
         self.orders.clear();
@@ -800,7 +815,13 @@ impl Lower<'_> {
         self.act(op::SELECTION_MERGE, &[end.0, 0]);
         self.act(op::BRANCH_CONDITIONAL, &[test.0, yes.0, end.0]);
         self.label(yes);
-        self.act(op::RETURN, &[]);
+        if self.is_followed {
+            let failed = self.module.number(Ty::Bool, 1);
+            self.act(op::RETURN_VALUE, &[failed.0]);
+        } else {
+            self.act(op::RETURN, &[]);
+        }
+        self.leaves = true;
         self.label(end);
     }
 

@@ -5713,6 +5713,26 @@ fn calls_in_types() {
          fn Id(T: type(Sized)): type(Sized) { T } fn Any(T: type): type { T }",
         &[
             ("fn f(): [u8; 8] { pack(&1i64) }", &[]),
+            // A borrow comes back out of a call that code makes as it went in.
+            (
+                "fn Or(T: type(Sized, Reflect)): type(Sized) { if T == void { u8 } else { Id(T) } } \
+                 fn g<T: type(Sized, Reflect)>(comptime f: fn(): T): Or(T) { comptime if T == void { 0 } else { f() } } \
+                 fn text(): &'static str { \"a\" } const X: &'static str = g(text); const N: [u8; 1] = [0 ** X.len()];",
+                &[],
+            ),
+            // What a list of functions is written as tells what these take.
+            (
+                "fn a(x: u8, y: &u32) { _ := x; _ := y; } fn b(x: u8, y: &u32) { _ := x; _ := y; } \
+                 fn all<T, S, P: usize>(comptime x: [fn(T, &S); P]): [T; P] { _ := x; @panic(\"\") } \
+                 fn f(): [u8; 2] { all([a, b]) } fn g(): [u8; 2] { all([a, |x: u8, y: &u8| {}]) }",
+                &["expected `fn(u8, &u32): void`, and this is `<closure>` (|x: u8, y: &u8| {})"],
+            ),
+            (
+                "fn size<D: usize>(x: [u32; D]): usize { x[0] as usize } \
+                 fn g<D: usize>(comptime x: [u32; D]): [u8; size<D>(x)] { [0 ** size<D>(x)] } \
+                 fn f(): [u8; 3] { g([3, 1]) } fn h(): [u8; 4] { g([3, 1]) }",
+                &["expected `[u8; 4]`, and this is `[u8; 3]` (g([3, 1]))"],
+            ),
             (
                 "fn f() { a: [u8; 4] = pack(&1i64); }",
                 &["expected `[u8; 4]`, and this is `[u8; 8]` (pack(&1i64))"],

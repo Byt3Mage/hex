@@ -12,7 +12,8 @@
 //
 // This says what a shader is made of, and nothing of how a program runs one.
 
-use core::spirv;
+use core::{ptr, spirv};
+use core::mem::Uninit;
 use core::spirv::{Decoration, Entry, Mode, Stage, Storage, Vector};
 
 // ---------------------------------------------------------------------------
@@ -44,48 +45,204 @@ impl<Args: type> Compute(Args) {
 ///
 /// Every thread is given the same `Args`, of at most 256 bytes. A group has from 1 to 256
 /// threads, and at most 64 in the third dimension.
-pub fn compute<Args: type(Sized, Reflect), Id: type(Thread(N), Reflect), N: usize>(
-    comptime f: fn(Args, Id),
-    comptime group: [u32; N],
-): Compute(Args) {
-    made(f, group, true)
+///
+/// When `f` gives a value, this is a `Phase`, and `then` says what the group does with the values.
+pub fn compute<Args: type(Sized, Reflect), Id: type(Thread, Reflect), V: type(Sized, Send, Sync, Reflect)>(
+    comptime f: fn(Args, Id): V,
+    comptime group: [u32; Id::DIMENSIONS],
+): Next(Args, V, Id, threads_in<Id::DIMENSIONS>(group), 1) {
+    comptime size := size_of_group<Id::DIMENSIONS>(group);
+    comptime n := threads_in<Id::DIMENSIONS>(group);
+    next<Args, V, Id, n, 1>([|| first<Args, V, Id, n>(f)], size, true)
 }
 
-/// `compute`, but a release build has no checks in the shader. A debug build has them.
+/// `compute`, but a release build has no checks in the shader, in none of its phases. A debug build
+/// has them.
 ///
 /// # Safety
 ///
 /// None of the checks of the language fails in any thread. One that would have may overwrite
 /// anything in memory of the GPU.
-pub unsafe fn compute_unchecked<Args: type(Sized, Reflect), Id: type(Thread(N), Reflect), N: usize>(
-    comptime f: fn(Args, Id),
-    comptime group: [u32; N],
-): Compute(Args) {
-    made(f, group, false)
+pub unsafe fn compute_unchecked<
+    Args: type(Sized, Reflect), Id: type(Thread, Reflect), V: type(Sized, Send, Sync, Reflect),
+>(
+    comptime f: fn(Args, Id): V,
+    comptime group: [u32; Id::DIMENSIONS],
+): Next(Args, V, Id, threads_in<Id::DIMENSIONS>(group), 1) {
+    comptime size := size_of_group<Id::DIMENSIONS>(group);
+    comptime n := threads_in<Id::DIMENSIONS>(group);
+    next<Args, V, Id, n, 1>([|| first<Args, V, Id, n>(f)], size, false)
 }
 
-fn made<Args: type(Sized, Reflect), Id: type(Thread(N), Reflect), N: usize>(
-    comptime f: fn(Args, Id),
-    comptime group: [u32; N],
-    comptime checks: bool,
+/// The shader whose threads run the functions `phases`, one after another, and share an `S` with
+/// the others of their group. Each number in that begins as 0, and atomics change it.
+///
+/// No thread of a group begins a phase before all have ended the one before, so each sees all that
+/// these wrote.
+pub fn compute_shared<Args: type(Sized, Reflect), Id: type(Thread, Reflect), S: type(Sized, Sync, Reflect), P: usize>(
+    comptime phases: [fn(Args, Id, &S); P],
+    comptime group: [u32; Id::DIMENSIONS],
 ): Compute(Args) {
+    comptime size := size_of_group<Id::DIMENSIONS>(group);
+    finish<Args, P>(shared<Args, Id, S, P>(phases), size, true)
+}
+
+/// `compute_shared`, but a release build has no checks in the shader. A debug build has them.
+///
+/// # Safety
+///
+/// As for `compute_unchecked`.
+pub unsafe fn compute_shared_unchecked<
+    Args: type(Sized, Reflect), Id: type(Thread, Reflect), S: type(Sized, Sync, Reflect), P: usize,
+>(
+    comptime phases: [fn(Args, Id, &S); P],
+    comptime group: [u32; Id::DIMENSIONS],
+): Compute(Args) {
+    comptime size := size_of_group<Id::DIMENSIONS>(group);
+    finish<Args, P>(shared<Args, Id, S, P>(phases), size, false)
+}
+
+/// The first `P` phases of a shader, whose threads give a `V` to the next. A group has `N` threads.
+pub struct Phase(Args: type, V: type, Id: type, N: usize, P: usize) {
+    phases: [fn(); P],
+    group: [u32; 3],
+    has_checks: bool,
+}
+
+impl<Args: type(Sized, Reflect), V: type(Sized, Send, Sync, Reflect), Id: type(Thread, Reflect), N: usize, P: usize> Phase(Args, V, Id, N, P) {
+    /// Has each thread run `f` once all of its group have ended the phase before, with what these
+    /// gave. They are in the order of the threads in the group: `id.local`, or `id.index` where a
+    /// group has more than one dimension.
+    ///
+    /// When `f` gives a value, this is a `Phase` again.
+    pub fn then<W: type(Sized, Send, Sync, Reflect)>(
+        p: Self,
+        comptime f: fn(Args, &[V; N], Id): W,
+    ): Next(Args, W, Id, N, P + 1) {
+        phases := p.phases ++ [|| later<Args, V, W, Id, N, P>(f)];
+        next<Args, W, Id, N, P + 1>(phases, p.group, p.has_checks)
+    }
+}
+
+/// What a shader with `P` phases is when the last one gives a `V`.
+fn Next(Args: type(Reflect), V: type(Reflect), Id: type(Reflect), N: usize, P: usize): type(Sized) {
+    if V == void { Compute(Args) } else { Phase(Args, V, Id, N, P) }
+}
+
+fn next<Args: type(Sized, Reflect), V: type(Sized, Reflect), Id: type(Sized, Reflect), N: usize, P: usize>(
+    phases: [fn(); P],
+    group: [u32; 3],
+    has_checks: bool,
+): Next(Args, V, Id, N, P) {
+    comptime if V == void {
+        finish<Args, P>(phases, group, has_checks)
+    } else {
+        Phase(Args, V, Id, N, P) { phases: phases, group: group, has_checks: has_checks }
+    }
+}
+
+fn finish<Args: type(Sized, Reflect), P: usize>(phases: [fn(); P], group: [u32; 3], has_checks: bool): Compute(Args) {
     comptime if sizeof(Args) > 256 {
         @error("the arguments of a shader take at most 256 bytes; put some of them behind a `Ptr`");
     }
-    comptime size := size_of_group(group);
+    comptime if P == 0 { @error("a shader has at least one phase"); }
+    size := kept(group);
     .{
         // SAFETY: the entry point has the size that `group` says, and what a shader without checks
-        // needs is what `compute_unchecked` asks for.
+        // needs is what the functions that make one ask for.
         code: unsafe {
             spirv::compile([Entry {
                 name: "main",
                 stage: Stage::COMPUTE,
-                modes: &[Mode { number: Mode::LOCAL_SIZE, operands: &size }],
-                run: || enter<Args, Id, N>(f),
-            }], checks)
+                modes: kept([Mode { number: Mode::LOCAL_SIZE, operands: size }]),
+                phases: kept(phases),
+            }], has_checks)
         },
-        group: size,
+        group: group,
     }
+}
+
+/// `values` as a part of the program
+fn kept<T: type(Sync, Sized, 'static), N: usize>(values: [T; N]): &'static [T] {
+    block := ptr::try_alloc(values) catch @panic("there is no memory");
+    &(*ptr::freeze(block))[..]
+}
+
+// What the threads run. Each one finds the place for what it gives before it runs the function of
+// the phase: after that, it would first have to see whether a check failed, since this is `unsafe`.
+
+/// The first phase
+fn first<Args: type(Sized, Reflect), V: type(Sized, Reflect), Id: type(Thread, Reflect), N: usize>(comptime f: fn(Args, Id): V) {
+    comptime if V == void {
+        f(given_args<Args>(), Id::here());
+    } else {
+        // SAFETY: as `slot_of` says.
+        slot := unsafe { &mut *slot_of<V, N>(1) };
+        *slot = Uninit::of(f(given_args<Args>(), Id::here()));
+    }
+}
+
+/// The phase that comes after `P` others
+fn later<
+    Args: type(Sized, Reflect), V: type(Sized, Reflect), W: type(Sized, Reflect), Id: type(Thread, Reflect), N: usize, P: usize,
+>(
+    comptime f: fn(Args, &[V; N], Id): W,
+) {
+    // SAFETY: each thread of the group wrote its own in the phase before.
+    values := unsafe { &*(values_of<V, N>(P) as *[V; N]) };
+    comptime if W == void {
+        f(given_args<Args>(), values, Id::here());
+    } else {
+        // SAFETY: as `slot_of` says.
+        slot := unsafe { &mut *slot_of<W, N>(P + 1) };
+        *slot = Uninit::of(f(given_args<Args>(), values, Id::here()));
+    }
+}
+
+/// `phases`, each of which is given the `S` of the group
+fn shared<Args: type(Sized, Reflect), Id: type(Thread, Reflect), S: type(Sized, Sync, Reflect), P: usize>(
+    comptime phases: [fn(Args, Id, &S); P],
+): [fn(); P] {
+    mut all: [fn(); P] = [|| {} ** P];
+    comptime for i in 0..P {
+        all[i] = || with_shared<Args, Id, S>(phases[i]);
+    }
+    all
+}
+
+fn with_shared<Args: type(Sized, Reflect), Id: type(Thread, Reflect), S: type(Sized, Sync, Reflect)>(comptime f: fn(Args, Id, &S)) {
+    // SAFETY: it holds an `S` from the start, and only its atomics change.
+    of_group := unsafe { &*(spirv::variable<S>("shared", Storage::WORKGROUP, &[]) as *S) };
+    f(given_args<Args>(), Id::here(), of_group);
+}
+
+/// What the threads of a group give in phase `phase`. Two places are enough, since a phase only reads
+/// what the one before it wrote.
+fn values_of<V: type(Sized), N: usize>(comptime phase: usize): *mut [Uninit(V); N] {
+    comptime if (phase % 2) == 0 {
+        spirv::variable<[Uninit(V); N]>("even", Storage::WORKGROUP, &[])
+    } else {
+        spirv::variable<[Uninit(V); N]>("odd", Storage::WORKGROUP, &[])
+    }
+}
+
+/// The place for what this thread gives in phase `phase`. Only this thread uses it in that phase.
+fn slot_of<V: type(Sized), N: usize>(comptime phase: usize): *mut Uninit(V) {
+    first := values_of<V, N>(phase) as *mut Uninit(V);
+    // SAFETY: a group has `N` threads, and each has another index.
+    unsafe { ptr::offset_mut(first, index_in_group() as isize) }
+}
+
+/// What the CPU gives every thread
+fn given_args<Args: type(Sized)>(): Args {
+    // SAFETY: the CPU has given the shader an `Args`, and each thread has a copy of its own.
+    unsafe { ptr::read(spirv::variable<Args>("args", Storage::PUSH_CONSTANT, &[]) as *Args) }
+}
+
+fn threads_in<D: usize>(group: [u32; D]): usize {
+    mut count := 1usize;
+    for size in group.iter() { count *= *size as usize; }
+    count
 }
 
 /// `group` in three dimensions
@@ -103,13 +260,6 @@ fn size_of_group<N: usize>(group: [u32; N]): [u32; 3] {
     size
 }
 
-/// What the GPU starts for each thread
-fn enter<Args: type(Sized), Id: type(Thread(N)), N: usize>(comptime f: fn(Args, Id)) {
-    // SAFETY: the CPU has given the shader an `Args`, and each thread has a copy of its own.
-    args := unsafe { core::ptr::read(spirv::variable<Args>("args", Storage::PUSH_CONSTANT, &[]) as *Args) };
-    f(args, Id::here());
-}
-
 // ---------------------------------------------------------------------------
 // Threads
 
@@ -125,10 +275,27 @@ pub struct ThreadId {
 }
 
 /// Which thread this is, of those in two dimensions.
-pub struct ThreadId2 { pub x: u32, pub y: u32, pub group: [u32; 2], pub local: [u32; 2], stays: Stays }
+pub struct ThreadId2 {
+    pub x: u32,
+    pub y: u32,
+    pub group: [u32; 2],
+    pub local: [u32; 2],
+    /// Its number in the group, row after row: `(local[1] * size) + local[0]`, for rows of that size.
+    pub index: u32,
+    stays: Stays,
+}
 
 /// Which thread this is, of those in three dimensions.
-pub struct ThreadId3 { pub x: u32, pub y: u32, pub z: u32, pub group: [u32; 3], pub local: [u32; 3], stays: Stays }
+pub struct ThreadId3 {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+    pub group: [u32; 3],
+    pub local: [u32; 3],
+    /// Its number in the group: row after row, and layer after layer.
+    pub index: u32,
+    stays: Stays,
+}
 
 /// In a field, keeps a value with its thread. What only one thread may write is known by its id,
 /// so no other may have that: a raw pointer is neither `Send` nor `Sync`.
@@ -143,16 +310,55 @@ impl Clone for ThreadId2 { fn clone(id: &Self): Self { *id } }
 impl Copy for ThreadId3 {}
 impl Clone for ThreadId3 { fn clone(id: &Self): Self { *id } }
 
-/// The id of a thread, of those in `N` dimensions.
-pub trait Thread(N: usize) is type(Sized) {
+/// Which group this is, for the one thread of each that has it: see `first_in_group`.
+pub struct GroupId {
+    /// Its number among all groups.
+    pub x: u32,
+    stays: Stays,
+}
+
+impl Copy for GroupId {}
+impl Clone for GroupId { fn clone(id: &Self): Self { *id } }
+
+impl ThreadId {
+    /// The id of the group, for its first thread. It is `.none` for all others.
+    pub fn first_in_group(id: Self): ?GroupId {
+        if id.local == 0 { GroupId { x: id.group, stays: id.stays } } else { .none }
+    }
+}
+
+impl ThreadId2 {
+    /// The id of the group, for its first thread. It is `.none` for all others.
+    pub fn first_in_group(id: Self): ?GroupId {
+        if id.index != 0 { return .none; }
+        [columns, _, _] := given("groups", GROUPS);
+        GroupId { x: (id.group[1] * columns) + id.group[0], stays: id.stays }
+    }
+}
+
+impl ThreadId3 {
+    /// The id of the group, for its first thread. It is `.none` for all others.
+    pub fn first_in_group(id: Self): ?GroupId {
+        if id.index != 0 { return .none; }
+        [columns, rows, _] := given("groups", GROUPS);
+        GroupId { x: (((id.group[2] * rows) + id.group[1]) * columns) + id.group[0], stays: id.stays }
+    }
+}
+
+/// The id of a thread, of those in so many dimensions.
+pub trait Thread is type(Sized) {
+    const DIMENSIONS: usize;
+
     /// That of the thread that calls it.
     fn here(): Self;
 }
 
 // The numbers of the built-in values
+const GROUPS: u32 = 24;
 const GROUP: u32 = 26;
 const LOCAL: u32 = 27;
 const THREAD: u32 = 28;
+const INDEX: u32 = 29;
 
 /// What the GPU gives each thread for the built-in value `number`
 fn given(comptime name: &'static str, comptime number: u32): [u32; 3] {
@@ -163,7 +369,16 @@ fn given(comptime name: &'static str, comptime number: u32): [u32; 3] {
     unsafe { (*from).lanes }
 }
 
-impl Thread(1) for ThreadId {
+/// The number of this thread in its group, in any number of dimensions
+fn index_in_group(): u32 {
+    from := spirv::variable<u32>("index", Storage::INPUT, &[Decoration { number: Decoration::BUILT_IN, operands: &[INDEX] }]);
+    // SAFETY: the GPU has filled it before the thread starts.
+    unsafe { *from }
+}
+
+impl Thread for ThreadId {
+    const DIMENSIONS: usize = 1;
+
     fn here(): Self {
         .{
             x: given("thread", THREAD)[0],
@@ -174,19 +389,38 @@ impl Thread(1) for ThreadId {
     }
 }
 
-impl Thread(2) for ThreadId2 {
+impl Thread for ThreadId2 {
+    const DIMENSIONS: usize = 2;
+
     fn here(): Self {
         [x, y, _] := given("thread", THREAD);
         [group_x, group_y, _] := given("group", GROUP);
         [local_x, local_y, _] := given("local", LOCAL);
-        .{ x: x, y: y, group: [group_x, group_y], local: [local_x, local_y], stays: .{ none: [] } }
+        .{
+            x: x,
+            y: y,
+            group: [group_x, group_y],
+            local: [local_x, local_y],
+            index: index_in_group(),
+            stays: .{ none: [] },
+        }
     }
 }
 
-impl Thread(3) for ThreadId3 {
+impl Thread for ThreadId3 {
+    const DIMENSIONS: usize = 3;
+
     fn here(): Self {
         [x, y, z] := given("thread", THREAD);
-        .{ x: x, y: y, z: z, group: given("group", GROUP), local: given("local", LOCAL), stays: .{ none: [] } }
+        .{
+            x: x,
+            y: y,
+            z: z,
+            group: given("group", GROUP),
+            local: given("local", LOCAL),
+            index: index_in_group(),
+            stays: .{ none: [] },
+        }
     }
 }
 
@@ -269,7 +503,7 @@ impl<T: type(Send, Sized)> PtrMut(T) {
     /// No other thread uses this `T` at the same time.
     pub unsafe fn write(p: Self, x: T) {
         // SAFETY: there is room for a `T`, and the caller says that only this thread uses it.
-        unsafe { core::ptr::write(spirv::at<T>(p.address), x); }
+        unsafe { ptr::write(spirv::at<T>(p.address), x); }
     }
 
     /// # Safety
@@ -313,7 +547,7 @@ impl<T: type(Send, Sync, Sized)> Deref for Slice(T) {
     const Target: type = [T];
     fn deref(s: &Self): &[T] {
         // SAFETY: so many values are there, as `new` asks for.
-        unsafe { &*core::ptr::slice(spirv::at<T>(s.data.address) as *T, s.len as usize) }
+        unsafe { &*ptr::slice(spirv::at<T>(s.data.address) as *T, s.len as usize) }
     }
 }
 
@@ -337,7 +571,7 @@ impl<T: type(Send, Sized)> Index(ThreadId) for SliceMut(T) {
     #[at_caller]
     fn index(s: &Self, id: ThreadId): &T {
         // SAFETY: so many values are there, as `new` asks for, and no other thread has this id.
-        unsafe { &(*core::ptr::slice(spirv::at<T>(s.data.address) as *T, s.len as usize))[id.x] }
+        unsafe { &(*ptr::slice(spirv::at<T>(s.data.address) as *T, s.len as usize))[id.x] }
     }
 }
 
@@ -345,7 +579,39 @@ impl<T: type(Send, Sized)> IndexMut(ThreadId) for SliceMut(T) {
     #[at_caller]
     fn index_mut(s: &mut Self, id: ThreadId): &mut T {
         // SAFETY: as for `index`.
-        unsafe { &mut (*core::ptr::slice_mut(spirv::at<T>(s.data.address), s.len as usize))[id.x] }
+        unsafe { &mut (*ptr::slice_mut(spirv::at<T>(s.data.address), s.len as usize))[id.x] }
+    }
+}
+
+/// Values one after another, of which the first thread of each group may use the one with the
+/// number of the group.
+pub struct GroupSliceMut(T: type(Send)) { data: PtrMut(T), len: u32 }
+
+impl<T: type(Send, Sized)> GroupSliceMut(T) {
+    /// # Safety
+    ///
+    /// As for `SliceMut::new`.
+    pub unsafe fn new(data: PtrMut(T), len: u32): Self { .{ data: data, len: len } }
+
+    pub fn empty(): Self { .{ data: .{ address: nowhere<T>() }, len: 0 } }
+
+    pub fn len(s: &Self): u32 { s.len }
+}
+
+impl<T: type(Send, Sized)> Index(GroupId) for GroupSliceMut(T) {
+    const Output: type = T;
+    #[at_caller]
+    fn index(s: &Self, id: GroupId): &T {
+        // SAFETY: so many values are there, as `new` asks for, and no other thread has this id.
+        unsafe { &(*ptr::slice(spirv::at<T>(s.data.address) as *T, s.len as usize))[id.x] }
+    }
+}
+
+impl<T: type(Send, Sized)> IndexMut(GroupId) for GroupSliceMut(T) {
+    #[at_caller]
+    fn index_mut(s: &mut Self, id: GroupId): &mut T {
+        // SAFETY: as for `index`.
+        unsafe { &mut (*ptr::slice_mut(spirv::at<T>(s.data.address), s.len as usize))[id.x] }
     }
 }
 

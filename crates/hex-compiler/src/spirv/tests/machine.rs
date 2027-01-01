@@ -1,5 +1,5 @@
-//! A machine that runs the SPIR-V of a compute shader, one thread after another, as the
-//! specification says. It knows the instructions that the back end writes, and stops at any other,
+//! A machine that runs the SPIR-V of a compute shader as the specification says: one group after
+//! another, and of each group, one thread after another up to where they wait for each other. It knows the instructions that the back end writes, and stops at any other,
 //! at memory that nothing was given for, and where a value is used that was never written.
 
 use std::collections::HashMap;
@@ -44,11 +44,33 @@ pub struct Machine {
     constants: HashMap<u32, Value>,
     /// The storage class of each variable outside the function, and what it begins with
     variables: HashMap<u32, (u32, Option<Value>)>,
+    /// The type of each of these, a pointer
+    pointers: HashMap<u32, u32>,
     built_in: HashMap<u32, u32>,
     body: Vec<Instruction>,
     labels: HashMap<u32, usize>,
+    /// Where each function begins
+    functions: HashMap<u32, usize>,
+    start: u32,
     group: u32,
+    /// The variables of the group that runs
+    shared: HashMap<u32, Option<Value>>,
     pub memory: Vec<u8>,
+}
+
+struct Thread {
+    values: HashMap<u32, Value>,
+    /// What is in its variables
+    held: HashMap<u32, Option<Value>>,
+    at: usize,
+    /// Where each call goes on, and the value that it gives
+    calls: Vec<(usize, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    Barrier,
+    End,
 }
 
 fn number(value: &Value) -> u64 {
@@ -70,10 +92,14 @@ impl Machine {
             parts: HashMap::new(),
             constants: HashMap::new(),
             variables: HashMap::new(),
+            pointers: HashMap::new(),
             built_in: HashMap::new(),
             body: Vec::new(),
             labels: HashMap::new(),
+            functions: HashMap::new(),
+            start: 0,
             group: 1,
+            shared: HashMap::new(),
             memory,
         };
         let mut rest = &words[5..];
@@ -93,6 +119,11 @@ impl Machine {
         {
             self.of.insert(id, ty);
         }
+        if op == op::FUNCTION {
+            *is_in_function = true;
+            self.functions.insert(words[1], self.body.len());
+            return;
+        }
         if *is_in_function {
             if op == op::LABEL {
                 self.labels.insert(words[0], self.body.len());
@@ -101,6 +132,7 @@ impl Machine {
             return;
         }
         match op {
+            op::ENTRY_POINT => self.start = words[1],
             op::EXECUTION_MODE if words[1] == 17 => self.group = words[2],
             op::DECORATE if words[1] == 11 => _ = self.built_in.insert(words[0], words[2]),
             op::TYPE_BOOL => _ = self.types.insert(words[0], Ty::Bool),
@@ -119,6 +151,14 @@ impl Machine {
                 self.constants
                     .insert(words[1], Value::Number(u64::from(words[2]) | (u64::from(high) << 32)));
             }
+            op::CONSTANT_NULL => {
+                let zero = Value::Number(0);
+                let value = match self.parts.get(&words[0]) {
+                    Some(&(count, _)) => Value::Many(vec![Some(zero); count as usize]),
+                    None => zero,
+                };
+                self.constants.insert(words[1], value);
+            }
             op::CONSTANT_COMPOSITE => {
                 let parts = words[2..]
                     .iter()
@@ -129,16 +169,36 @@ impl Machine {
             op::VARIABLE => {
                 let value = words.get(3).map(|value| self.constants[value].clone());
                 self.variables.insert(words[1], (words[2], value));
+                self.pointers.insert(words[1], words[0]);
             }
-            op::FUNCTION => *is_in_function = true,
             _ => {}
         }
     }
 
     /// Runs so many threads, each of which is given `words`.
     pub fn run(&mut self, threads: u32, words: &[u32]) {
-        for thread in 0..threads {
-            self.thread(thread, words);
+        for first in (0..threads).step_by(self.group as usize) {
+            let numbers = first..(first + self.group).min(threads);
+            let of_group = self
+                .variables
+                .iter()
+                .filter(|(_, (class, _))| *class == storage::WORKGROUP);
+            self.shared = of_group
+                .map(|(&id, (_, value))| {
+                    let value = value.clone().or_else(|| self.room(self.pointers[&id]));
+                    (id, value)
+                })
+                .collect();
+            let mut all: Vec<Thread> = numbers.map(|thread| self.begin(thread, words)).collect();
+            loop {
+                let stops: Vec<Stop> = all.iter_mut().map(|thread| self.go_on(thread)).collect();
+                assert!(stops.iter().all(|stop| *stop == stops[0]), "only some threads wait");
+                if stops[0] == Stop::End {
+                    break;
+                }
+                // Another order may not change what they do.
+                all.reverse();
+            }
         }
     }
 
@@ -150,7 +210,7 @@ impl Machine {
             .map(|&(count, _)| Value::Many(vec![None; count as usize]))
     }
 
-    fn thread(&mut self, thread: u32, given: &[u32]) {
+    fn begin(&self, thread: u32, given: &[u32]) -> Thread {
         let mut values: HashMap<u32, Value> = self.constants.clone();
         let mut held: HashMap<u32, Option<Value>> = HashMap::new();
         for (&id, (class, value)) in &self.variables {
@@ -163,6 +223,8 @@ impl Machine {
                 )
             };
             let value = match *class {
+                storage::WORKGROUP => None,
+                storage::INPUT if self.built_in[&id] == 29 => Some(Value::Number((thread % self.group).into())),
                 storage::INPUT => Some(all(&match self.built_in[&id] {
                     26 => [thread / self.group, 0, 0],
                     27 => [thread % self.group, 0, 0],
@@ -175,12 +237,18 @@ impl Machine {
             held.insert(id, value);
             values.insert(id, Value::Pointer(id, Vec::new()));
         }
-        let mut at = 0;
+        let at = self.functions[&self.start];
+        Thread { values, held, at, calls: Vec::new() }
+    }
+
+    /// Runs `thread` until it ends, or waits for the others.
+    fn go_on(&mut self, thread: &mut Thread) -> Stop {
+        let Thread { values, held, at, calls } = thread;
         for _ in 0..50_000_000_u64 {
-            let Instruction { op, words } = &self.body[at];
+            let Instruction { op, words } = &self.body[*at];
             let words = words.clone();
             let op = *op;
-            at += 1;
+            *at += 1;
             let value = |index: usize| {
                 let id = words[index];
                 values
@@ -189,15 +257,25 @@ impl Machine {
             };
             match op {
                 op::LABEL | op::SELECTION_MERGE | op::LOOP_MERGE => {}
-                op::RETURN => return,
-                op::BRANCH => at = self.labels[&words[0]],
+                op::CONTROL_BARRIER => return Stop::Barrier,
+                op::FUNCTION_CALL => {
+                    calls.push((*at, words[1]));
+                    *at = self.functions[&words[2]];
+                }
+                op::RETURN | op::RETURN_VALUE => {
+                    let given = (op == op::RETURN_VALUE).then(|| value(0).clone());
+                    let Some((next, id)) = calls.pop() else { return Stop::End };
+                    values.extend(given.map(|given| (id, given)));
+                    *at = next;
+                }
+                op::BRANCH => *at = self.labels[&words[0]],
                 op::BRANCH_CONDITIONAL => {
-                    at = self.labels[&words[if number(value(0)) != 0 { 1 } else { 2 }]];
+                    *at = self.labels[&words[if number(value(0)) != 0 { 1 } else { 2 }]];
                 }
                 op::SWITCH => {
                     let own = number(value(0));
                     let case = words[2..].chunks(2).find(|case| u64::from(case[0]) == own);
-                    at = self.labels[&case.map_or(words[1], |case| case[1])];
+                    *at = self.labels[&case.map_or(words[1], |case| case[1])];
                 }
                 op::VARIABLE => {
                     held.insert(words[1], self.room(words[0]));
@@ -209,7 +287,7 @@ impl Machine {
                     values.insert(words[1], Value::Pointer(variable, path));
                 }
                 op::LOAD => {
-                    let found = self.load(value(2), words[0], &held);
+                    let found = self.load(value(2), words[0], held);
                     values.insert(words[1], found);
                 }
                 op::STORE => {
@@ -221,7 +299,10 @@ impl Machine {
                             let size = words[3] as usize;
                             self.memory[at..(at + size)].copy_from_slice(&bytes[..size]);
                         }
-                        Value::Pointer(variable, path) => store(held.get_mut(&variable), &path, from),
+                        Value::Pointer(variable, path) => {
+                            let shared = self.shared.get_mut(&variable);
+                            store(shared.or_else(|| held.get_mut(&variable)), &path, from);
+                        }
                         _ => panic!("a store to no pointer"),
                     }
                 }
@@ -233,8 +314,8 @@ impl Machine {
                 }
                 op::MEMORY_BARRIER => {}
                 op::ATOMIC_STORE => {
-                    let at = self.reach(number(value(0)), 4);
-                    self.memory[at..(at + 4)].copy_from_slice(&(number(value(3)) as u32).to_le_bytes());
+                    let (to, new) = (value(0).clone(), number(value(3)) as u32);
+                    self.put_word(&to, new);
                 }
                 op::ATOMIC_LOAD
                 | op::ATOMIC_EXCHANGE
@@ -244,9 +325,8 @@ impl Machine {
                 | op::ATOMIC_AND
                 | op::ATOMIC_OR
                 | op::ATOMIC_XOR => {
-                    let at = self.reach(number(value(2)), 4);
-                    let own: [u8; 4] = self.memory[at..(at + 4)].try_into().expect("four bytes");
-                    let before = u32::from_le_bytes(own);
+                    let of = value(2).clone();
+                    let before = self.word(&of);
                     let with = |index: usize| number(value(index)) as u32;
                     let after = match op {
                         op::ATOMIC_LOAD => before,
@@ -264,8 +344,24 @@ impl Machine {
                         op::ATOMIC_OR => before | with(5),
                         _ => before ^ with(5),
                     };
-                    self.memory[at..(at + 4)].copy_from_slice(&after.to_le_bytes());
+                    self.put_word(&of, after);
                     values.insert(words[1], Value::Number(before.into()));
+                }
+                op::COMPOSITE_CONSTRUCT => {
+                    let parts = words[2..].iter().map(|part| Some(values[part].clone()));
+                    let made = Value::Many(parts.collect());
+                    values.insert(words[1], made);
+                }
+                op::BITCAST if let Value::Many(parts) = value(2) => {
+                    let parts: Vec<u64> = parts.iter().flatten().map(number).collect();
+                    let [low, high] = parts[..] else { panic!("a pair has two parts") };
+                    values.insert(words[1], Value::Number(low | (high << 32)));
+                }
+                // The only type that is no number here is that of a pair.
+                op::BITCAST if !self.types.contains_key(&words[0]) => {
+                    let all = number(value(2));
+                    let parts = [all & u64::from(u32::MAX), all >> 32].map(|part| Some(Value::Number(part)));
+                    values.insert(words[1], Value::Many(parts.to_vec()));
                 }
                 op::COMPOSITE_EXTRACT => {
                     let Value::Many(parts) = value(2) else { panic!("a part of what has none") };
@@ -308,6 +404,29 @@ impl Machine {
         panic!("a thread does not end");
     }
 
+    /// The word at `of`, which an atomic operation uses
+    fn word(&self, of: &Value) -> u32 {
+        match of {
+            Value::Pointer(..) => number(&self.load(of, 0, &HashMap::new())) as u32,
+            _ => {
+                let at = self.reach(number(of), 4);
+                u32::from_le_bytes(self.memory[at..(at + 4)].try_into().expect("four bytes"))
+            }
+        }
+    }
+
+    fn put_word(&mut self, of: &Value, word: u32) {
+        match of {
+            Value::Pointer(variable, path) => {
+                store(self.shared.get_mut(variable), path, Value::Number(word.into()));
+            }
+            _ => {
+                let at = self.reach(number(of), 4);
+                self.memory[at..(at + 4)].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+
     fn load(&self, from: &Value, ty: u32, held: &HashMap<u32, Option<Value>>) -> Value {
         match from {
             Value::Address(address) => {
@@ -321,7 +440,7 @@ impl Machine {
                 Value::Number(u64::from_le_bytes(bytes))
             }
             Value::Pointer(variable, path) => {
-                let mut value = held[variable].as_ref();
+                let mut value = self.shared.get(variable).unwrap_or_else(|| &held[variable]).as_ref();
                 for &index in path {
                     let Some(Value::Many(parts)) = value else { panic!("an index into no array") };
                     value = parts[index].as_ref();

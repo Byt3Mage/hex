@@ -329,7 +329,7 @@ impl Db {
 
     /// When all that was shown so far is in `file`, of another package than the value that is being
     /// computed: says which one that is. It is the program's own part in the error of a library.
-    fn note_value(&mut self, file: FileId) {
+    pub(crate) fn note_value(&mut self, file: FileId) {
         let Some(def) = self.eval_root().and_then(|code| self.def_of(code)) else { return };
         let def = self.written_as(def);
         let own = *self.def(def);

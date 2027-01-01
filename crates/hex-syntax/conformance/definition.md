@@ -2930,7 +2930,7 @@ extern "C" fn reset(): never {
 
 ### 14.9 Shaders
 
-[14.9.1] **What a shader is.** A shader is code for a GPU. It is made of ordinary functions, which are compiled to SPIR-V for Vulkan 1.4, and it is the value of a constant: a function of the library `gpu` takes the functions and gives the compiled shader, which is static data of the program. Nothing else marks code as part of a shader: there is no attribute, no binding, and no static for it. So far, hex makes compute shaders with one function, and the same ones for a debug build as for a release build. It has no other stage, no phases, no memory of a group, no images, and no `asm spirv` yet.
+[14.9.1] **What a shader is.** A shader is code for a GPU. It is made of ordinary functions, which are compiled to SPIR-V for Vulkan 1.4, and it is the value of a constant: a function of the library `gpu` takes the functions and gives the compiled shader, which is static data of the program. Nothing else marks code as part of a shader: there is no attribute, no binding, and no static for it. So far, hex makes compute shaders, and the same ones for a debug build as for a release build. It has no other stage, no images, and no `asm spirv` yet.
 
 ```
 struct Args { input: Slice(f32), output: SliceMut(f32), scale: f32 }
@@ -2964,7 +2964,7 @@ const SCALE: Compute(Args) = compute(scale, [64]);
 
 | Stage | From the CPU | From the stage before | From the GPU | Shared by the group | Result |
 | --- | --- | --- | --- | --- | --- |
-| Compute | `Args` | what the phase before gave (14.9.10) | `ThreadId` | `&T`, or nothing | `void`, or a value for the next phase |
+| Compute | `Args` | what the phase before gave (14.9.10), if it gave anything | `ThreadId` | `&T` (14.9.11), or nothing | `void`, or a value for the next phase |
 | Vertex | `Args` | | `VertexInput` | | `Vertex(V)` |
 | Mesh | `Args` | what the task stage gave, if there is one | `ThreadId` | `&Mesh(V, VERTICES, TRIANGLES)` | `void` |
 | Fragment | `Args` | `V` | `FragmentInput` | | colors, or an optional of them |
@@ -2983,7 +2983,7 @@ The library’s functions take functions of these types, so a stage that does no
 
 A GPU runs whole groups, so 1000 threads in groups of 64 are 1024. A function returns early in a thread that has nothing to do, as `scale` does.
 
-[14.9.10] **Phases.** Threads of a group work together in phases. Each thread returns a value from one, and the next gets those of the whole group, by `id.local`:
+[14.9.10] **Phases.** Threads of a group work together in phases. Each thread returns a value from one, and the next gets those of the whole group, in the order of `id.local`. Where a group has two or three dimensions, they are in the order of `id.index`, which counts row after row:
 
 ```
 fn load(args: Sum, id: ThreadId): f32 {
@@ -3002,9 +3002,25 @@ fn add_up(mut args: Sum, values: &[f32; 64], id: ThreadId) {
 const SUM: Compute(Sum) = compute(load, [64]).then(add_up);
 ```
 
-All threads of a group end one phase before any begins the next. The compiler puts the barrier there, so no thread can miss it or read a value too early. `first_in_group` gives a `GroupId` to one thread of each group.
+All threads of a group end one phase before any begins the next. The compiler puts the barrier there, so no thread can miss it or read a value too early. A phase that returns nothing is the last one. `first_in_group` gives a `GroupId` to one thread of each group.
 
-[14.9.11] **Memory of a group.** The last parameter of a compute function may be a `&T` to a value that the threads of its group share, with `T: type(Sync)`, as `&[Atomic(u32); 16]` is for counting. Each number in it starts as 0.
+[14.9.11] **Memory of a group.** Instead of giving values to each other, the phases of a compute shader may share one. Each then takes a `&T` last, with `T: type(Sync)`, which atomics change:
+
+```
+fn count(args: Histogram, id: ThreadId, bins: &[Atomic(u32); 16]) {
+    if id.x >= args.pixels.len() { return; }
+    bins[args.pixels[id.x] >> 28].fetch_add(1, .relaxed);
+}
+
+fn flush(args: Histogram, id: ThreadId, bins: &[Atomic(u32); 16]) {
+    if id.local >= 16 { return; }
+    args.totals[id.local].fetch_add(bins[id.local].load(.relaxed), .relaxed);
+}
+
+const HISTOGRAM: Compute(Histogram) = compute_shared([count, flush], [64]);
+```
+
+Each number in it starts as 0, so a type for which that may be no value, as a union or a `u32 is 1..`, is an error. Neither this value nor what a phase gives to the next may have a reference in it.
 
 [14.9.12] **An id stays with its thread.** `ThreadId`, `ThreadId2`, `ThreadId3`, and `GroupId` are not `Send`. What a phase gives to the next is `Send` and `Sync`, and so is what a shader keeps in memory that other threads read. So a thread has no id but its own, which is what makes writing by one safe (14.9.15).
 
@@ -3059,7 +3075,7 @@ Here `best` always leads into `values`. With `r := if a > b { &a } else { &b }`,
 
 [14.9.27] **`asm spirv`** is an assembly block (14.8) of SPIR-V’s instructions. There are no registers, so every name in it is a value, or one that an instruction makes. An operand that is a type is a type of Hexlang.
 
-[14.9.28] **What the GPU must have.** Vulkan 1.4 with `shaderInt64`, by which addresses are computed, is enough for a shader without images. One with images needs `VK_EXT_descriptor_heap`. A shader that uses more, such as `f64`, says so, and the library that runs shaders does not load it on a GPU without that. A program that runs shaders by itself turns on `bufferDeviceAddress`, `vulkanMemoryModel`, and `shaderInt64`, and what else the capabilities of the module ask for, such as `storageBuffer8BitAccess` for a `u8` in memory.
+[14.9.28] **What the GPU must have.** Vulkan 1.4 with `shaderInt64`, by which addresses are computed, is enough for a shader without images. One with images needs `VK_EXT_descriptor_heap`. A shader that uses more, such as `f64`, says so, and the library that runs shaders does not load it on a GPU without that. A program that runs shaders by itself turns on `bufferDeviceAddress`, `vulkanMemoryModel`, `shaderInt64`, and `shaderZeroInitializeWorkgroupMemory`, and what else the capabilities of the module ask for, such as `storageBuffer8BitAccess` for a `u8` in memory.
 
 [14.9.29] **Seeing a shader.** `hexc shaders` writes the SPIR-V of each shader that a constant of a package has to a file, `.hex/shaders/game.BLUR.spv` for the constant `game::BLUR`, for the tools that Vulkan has. A program needs none of these files, since its shaders are in it.
 

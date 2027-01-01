@@ -30,6 +30,7 @@ impl Lower<'_> {
             is_vector: false,
             roots: vec![Root::Nothing; shape.leaves.len()],
             values: None,
+            is_zero: false,
             variables: vec![None; shape.leaves.len()],
             decorations: [].into(),
             is_fixed: match which {

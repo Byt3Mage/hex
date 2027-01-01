@@ -142,16 +142,28 @@ impl Lower<'_> {
 
     /// The lower and the upper half of 64 bits
     pub(super) fn split_words(&mut self, value: Id) -> (Id, Id) {
-        let half = self.module.number(Ty::U64, 32);
-        let high = self.int(op::SHIFT_RIGHT_LOGICAL, Ty::U64, value, half);
-        (self.low_word(value), self.low_word(high))
+        if let Some(known) = self.module.known(value) {
+            return (self.u32(known as u32), self.u32((known >> 32) as u32));
+        }
+        let pair = self.module.vector(Ty::U32, 2);
+        let pair = self.make_of(op::BITCAST, pair, &[value]);
+        let word = self.module.ty(Ty::U32);
+        let [low, high] = [0, 1].map(|index| {
+            let id = self.module.id();
+            self.act(op::COMPOSITE_EXTRACT, &[word.0, id.0, pair.0, index]);
+            id
+        });
+        (low, high)
     }
 
     pub(super) fn join_words(&mut self, low: Id, high: Id) -> Id {
-        let half = self.module.number(Ty::U64, 32);
-        let (low, high) = (self.widen(low, false), self.widen(high, false));
-        let high = self.int(op::SHIFT_LEFT_LOGICAL, Ty::U64, high, half);
-        self.int(op::BITWISE_OR, Ty::U64, low, high)
+        if let (Some(low), Some(high)) = (self.module.known(low), self.module.known(high)) {
+            return self.module.number(Ty::U64, low | (high << 32));
+        }
+        // Drivers know what this does, and not that a shift and an `or` do the same.
+        let pair = self.module.vector(Ty::U32, 2);
+        let pair = self.make_of(op::COMPOSITE_CONSTRUCT, pair, &[low, high]);
+        self.make(op::BITCAST, Ty::U64, &[pair])
     }
 
     /// The lowest bits of `value` as a number of the type `int`, with its sign

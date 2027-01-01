@@ -248,6 +248,174 @@ fn atomics_change_memory() {
     assert_eq!(run(&text, 3, 2, &[10, 77]), [[10, 77], [13, 77], [16, 77]]);
 }
 
+/// A program that uses phases, whose shader `make` makes
+fn phases(decls: &str, make: &str) -> String {
+    format!(
+        "use core::atomic::Atomic;
+        use gpu::{{compute, compute_shared, compute_shared_unchecked, compute_unchecked, Compute, GroupSliceMut, Slice, SliceMut, ThreadId, ThreadId2}};
+        struct A {{ out: SliceMut([u32; 2]), given: Slice(u32) }}
+        {decls}
+        const SHADE: Compute(A) = {make};
+        pub fn main() {{ _ := &SHADE; }}"
+    )
+}
+
+// rule: 14.9.10, 14.9.11, 11.16.2, 11.16.3, 11.16.5
+#[test]
+fn phases_give_values_to_the_next() {
+    let decls = "
+        struct Two { value: f64, is_even: bool }
+        impl Copy for Two {}
+        impl Clone for Two { fn clone(x: &Self): Self { *x } }
+        fn first(a: A, id: ThreadId): Two { .{ value: a.given[id.x] as f64, is_even: (id.x % 2) == 0 } }
+        fn second(_: A, all: &[Two; 4], id: ThreadId): u32 {
+            other := all[3 - id.local];
+            (other.value as u32) + (if other.is_even { 100 } else { 0 })
+        }
+        fn third(mut a: A, all: &[u32; 4], id: ThreadId) {
+            if id.x >= a.out.len() { return; }
+            mut total := 0u32;
+            for x in all.iter() { total += *x; }
+            a.out[id] = [total, all[id.local]];
+        }
+    ";
+    let given = [1, 2, 3, 4, 10, 20, 30, 40];
+    let want = [
+        [210, 4],
+        [210, 103],
+        [210, 2],
+        [210, 101],
+        [300, 40],
+        [300, 130],
+        [300, 20],
+        [300, 110],
+    ];
+    let make = "compute(first, [4]).then(second).then(third)";
+    assert_eq!(run(&phases(decls, make), 8, 2, &given), want);
+    let make = "unsafe { compute_unchecked(first, [4]) }.then(second).then(third)";
+    assert_eq!(run(&phases(decls, make), 8, 2, &given), want);
+}
+
+// rule: 14.9.11, 11.16.4, 11.16.5
+#[test]
+fn threads_of_a_group_share() {
+    let decls = "
+        struct Shares { bins: [Atomic(u32); 3], most: Atomic(i32) }
+        fn count(a: A, id: ThreadId, s: &Shares) {
+            s.bins[(a.given[id.x] % 3) as usize].fetch_add(1, .relaxed);
+            s.most.fetch_sub(a.given[id.x] as i32, .relaxed);
+        }
+        fn show(mut a: A, id: ThreadId, s: &Shares) {
+            a.out[id] = [s.bins[(id.local % 3) as usize].load(.relaxed), (-s.most.load(.relaxed)) as u32];
+        }
+    ";
+    for make in [
+        "compute_shared([count, show], [4])",
+        "unsafe { compute_shared_unchecked([count, show], [4]) }",
+    ] {
+        let made = run(&phases(decls, make), 8, 2, &[3, 1, 6, 0, 4, 7, 1, 15]);
+        assert_eq!(made[..4], [[3, 10], [1, 10], [0, 10], [3, 10]]);
+        assert_eq!(made[4..], [[1, 27], [3, 27], [0, 27], [1, 27]]);
+    }
+}
+
+// rule: 14.9.23
+#[test]
+fn a_check_that_fails_ends_the_phases_of_the_group() {
+    const KEPT: u32 = 0xaaaa_aaaa;
+    // A thread of the second group fails in the first phase, and one of the third in the second. One
+    // of the fourth fails in the last, which only ends it.
+    let decls = "
+        fn first(a: A, id: ThreadId): u32 { a.given[if id.x == 3 { 9 } else { 0 }] }
+        fn second(a: A, all: &[u32; 2], id: ThreadId): u32 { all[id.local] / (if id.x == 4 { 0 } else { a.given[0] }) }
+        fn third(mut a: A, all: &[u32; 2], id: ThreadId) {
+            if id.x == 7 { _ := a.given[id.x]; }
+            a.out[id] = [all[0], all[1]];
+        }
+    ";
+    let made = run(
+        &phases(decls, "compute(first, [2]).then(second).then(third)"),
+        8,
+        2,
+        &[5],
+    );
+    let did: Vec<bool> = made.iter().map(|words| words[0] != KEPT).collect();
+    assert_eq!(did, [true, true, false, false, false, false, true, false]);
+}
+
+// rule: 14.9.10, 14.9.15, 11.16.7, 11.16.8, 11.16.13
+#[test]
+fn one_thread_has_the_id_of_the_group() {
+    let decls = "
+        fn first(a: A, id: ThreadId): u32 { _ := a; id.x }
+        fn sum(mut a: A, all: &[u32; 4], id: ThreadId) {
+            if group! := id.first_in_group() {
+                mut total := 0u32;
+                for x in all.iter() { total += *x; }
+                a.sums[group] = [total, group.x];
+            }
+        }
+    ";
+    let text = phases(decls, "compute(first, [4]).then(sum)").replace(
+        "struct A { out: SliceMut([u32; 2])",
+        "struct A { sums: GroupSliceMut([u32; 2])",
+    );
+    let made = run(&text, 8, 2, &[]);
+    assert_eq!(made[..2], [[6, 0], [22, 1]]);
+    assert!(made[2..].iter().flatten().all(|&word| word == 0xaaaa_aaaa));
+}
+
+// rule: 14.9.10, 14.9.11, 14.9.12, 11.16.16
+#[test]
+fn phases_that_do_not_fit_are_errors() {
+    let first = |decls: &str, make: &str| shaders_of(&phases(decls, make)).expect_err("an error")[0].clone();
+    let decls = "
+        fn load(a: A, id: ThreadId): f32 { _ := a; id.x as f32 }
+        fn add(a: A, all: &[f32; 4], id: ThreadId) { _ := a; _ := all; _ := id; }
+        fn ints(a: A, all: &[u32; 4], id: ThreadId) { _ := a; _ := all; _ := id; }
+        fn leak(a: A, id: ThreadId): ThreadId { _ := a; id }
+        fn texts(a: A, id: ThreadId): &'static str { _ := a; _ := id; \"a\" }
+        fn read(a: A, all: &[&'static str; 4], id: ThreadId) { _ := a; _ := all; _ := id; }
+        fn optional(a: A, id: ThreadId, s: &?u32) { _ := a; _ := id; _ := s; }
+        fn not_zero(a: A, id: ThreadId, s: &[u32 is 1..; 2]) { _ := a; _ := id; _ := s; }
+        fn cell(a: A, id: ThreadId, s: &core::cell::UnsafeCell(u32)) { _ := a; _ := id; _ := s; }
+    ";
+    let all = [
+        (
+            "compute(load, [4])",
+            "expected `Compute(A)`, and this is `Phase(A, f32, ThreadId, 4, 1)`",
+        ),
+        (
+            "compute(load, [4]).then(ints)",
+            "expected `fn(A, &[f32; 4], ThreadId): _`, and this is `fn(A, &[u32; 4], ThreadId): void`",
+        ),
+        (
+            "compute(load, [8]).then(add)",
+            "expected `fn(A, &[f32; 8], ThreadId): _`, and this is `fn(A, &[f32; 4], ThreadId): void`",
+        ),
+        ("compute(leak, [4]).then(add)", "`ThreadId` does not implement `Send`"),
+        (
+            "compute(texts, [4]).then(read)",
+            "a `[Uninit(&str); 4]` has a reference or a pointer in it, which leads nowhere in another phase or thread",
+        ),
+        (
+            "compute_shared([optional], [4])",
+            "each number that the threads of a group share begins as 0, which may be no value of `?u32`",
+        ),
+        (
+            "compute_shared([not_zero], [4])",
+            "each number that the threads of a group share begins as 0, which may be no value of `u32 is 1..`",
+        ),
+        (
+            "compute_shared([cell], [4])",
+            "`UnsafeCell(u32)` does not implement `Sync`",
+        ),
+    ];
+    for (make, want) in all {
+        assert_eq!(first(decls, make), want, "{make}");
+    }
+}
+
 /// The errors of `shader(decls, body)`, and what is said of where they come from
 #[track_caller]
 fn fails(decls: &str, body: &str, want: &[&str]) {

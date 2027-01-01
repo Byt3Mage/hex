@@ -56,11 +56,16 @@ impl Db {
             }
         };
         let ty = self.types.taken(ty, depth, &given);
+        // Code that runs carries them in the types that it works with, so they may come in with these.
         debug_assert!(
-            (depth > 1) || !self.types.has_given(Arg::Ty(ty)),
+            (depth > 1) || !self.types.has_given(Arg::Ty(ty)) || self.carries_given(call.args),
             "an origin has left its call"
         );
         ty
+    }
+
+    fn carries_given(&self, args: List<Arg>) -> bool {
+        self.types.list(args).iter().any(|&arg| self.types.has_given(arg))
     }
 
     /// The type that `of` gives, which was made in `around` for the code of a type there. That

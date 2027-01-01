@@ -255,6 +255,7 @@ impl Db {
             let Place(core, nowhere) = self.place_of(None);
             if (file, span) != (core, nowhere) {
                 self.note(file, span, "this is computed here".to_string());
+                self.note_value(file);
             }
         }
     }

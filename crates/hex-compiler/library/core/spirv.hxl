@@ -27,6 +27,9 @@ pub struct Storage { pub number: u32 }
 impl Storage {
     /// What the GPU, or the stage before, gives each thread.
     pub const INPUT: Self = .{ number: 1 };
+    /// One value for each group, which its threads share. Each number in it begins as 0, but for
+    /// what is in an `Uninit`.
+    pub const WORKGROUP: Self = .{ number: 4 };
     /// One value for each thread, which only it has.
     pub const PRIVATE: Self = .{ number: 6 };
     /// What the CPU gives with the work itself: at most 256 bytes on some GPUs.
@@ -47,12 +50,16 @@ pub struct Vector(T: type, N: usize) { pub lanes: [T; N] }
 impl<T: type(Copy), N: usize> Copy for Vector(T, N) {}
 impl<T: type(Copy), N: usize> Clone for Vector(T, N) { fn clone(v: &Self): Self { *v } }
 
-/// A function that the GPU starts.
+/// What the GPU starts: the functions `phases`, which each thread runs one after another.
+///
+/// Between two, every thread of the group waits until all have ended the first, and then sees what
+/// they wrote. When a check fails in one, no thread of the group begins the next. A stage whose
+/// threads have no groups has one phase.
 pub struct Entry {
     pub name: &'static str,
     pub stage: Stage,
     pub modes: &'static [Mode],
-    pub run: fn(),
+    pub phases: &'static [fn()],
 }
 
 /// The SPIR-V of a shader with these entry points. It is made as the program is compiled, so it
@@ -64,7 +71,7 @@ pub struct Entry {
 ///
 /// What each entry point is told of the GPU is right. Without `checks`, none of them fails.
 #[intrinsic(shader_code)]
-pub unsafe fn compile<N: usize>(comptime entries: [Entry; N], comptime checks: bool): &'static [u32];
+pub unsafe fn compile<N: usize>(entries: [Entry; N], checks: bool): &'static [u32];
 
 /// The variable `name` of the shader, which is there once for all calls with the same arguments.
 ///

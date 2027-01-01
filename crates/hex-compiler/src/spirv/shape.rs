@@ -218,3 +218,39 @@ pub fn not_shared(db: &mut Db, ty: TyId) -> Option<(TyId, &'static str)> {
         _ => None,
     }
 }
+
+/// Whether the type is made of `Uninit`s, which need no value
+pub fn is_blank(db: &mut Db, ty: TyId) -> bool {
+    match db.types.kind(ty) {
+        TyKind::Array(elem, _) => is_blank(db, elem),
+        TyKind::Named { def, .. } => db.core_name(def) == Some("Uninit"),
+        _ => false,
+    }
+}
+
+/// The type of a part of a value of the type `ty` that may be none when every number in it is 0.
+/// Which variant of a union that would be says nothing, so it is none of any.
+pub fn not_zero(db: &mut Db, ty: TyId) -> Option<TyId> {
+    match db.types.kind(ty) {
+        TyKind::Void
+        | TyKind::Bool
+        | TyKind::Char
+        | TyKind::Int { .. }
+        | TyKind::Size { .. }
+        | TyKind::Float { .. } => None,
+        TyKind::Pattern { set, .. } if db.types.holds(set, 0) == Some(true) => None,
+        TyKind::Array(elem, _) | TyKind::Simd(elem, _) => not_zero(db, elem),
+        TyKind::Named { .. } | TyKind::Record { .. } | TyKind::Closure { .. } => {
+            let own = info(db, ty).ok()?;
+            match own.form {
+                Form::Raw => None,
+                Form::Struct | Form::Packed(_) => {
+                    let held = db.held(ty);
+                    held.iter().find_map(|&held| not_zero(db, held))
+                }
+                _ => Some(ty),
+            }
+        }
+        _ => Some(ty),
+    }
+}

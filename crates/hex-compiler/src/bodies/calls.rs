@@ -292,6 +292,7 @@ impl Checker<'_> {
         }
         let at = self.span(expr);
         let ty = self.with_length_of(ty, expr);
+        let ty = self.with_function_of(ty, expr)?;
         let is_known = !self.db.types.has_vars(Arg::Ty(ty));
         let want = if is_known { Want::To(ty) } else { Want::Nothing };
         let mut of = self.value(at, |inner| inner.expr(expr, want))?;
@@ -332,6 +333,25 @@ impl Checker<'_> {
             self.equate_values(len, count);
         }
         self.resolve(ty)
+    }
+
+    /// `ty`, what the value `expr` is to be. When that is an array of functions whose type is not
+    /// known, the first one that is written tells it, since each declared function has a type of
+    /// its own. `None` when that one has an error.
+    fn with_function_of(&mut self, ty: TyId, expr: ExprId) -> Option<TyId> {
+        let parsed = self.parsed.clone();
+        if let (TyKind::Array(elem, _), ExprKind::Array(items)) = (self.db.types.kind(ty), parsed.ast[expr].kind)
+            && let TyKind::Fn { .. } = self.db.types.kind(elem)
+            && self.db.types.has_vars(Arg::Ty(elem))
+            && let Some(&first) = parsed.ast.list(items).first()
+        {
+            let at = self.span(first);
+            let of = self.value(at, |inner| inner.expr(first, Want::Nothing))?;
+            let found = self.value_ty(of);
+            let own = self.node(Kind::Void, found, at);
+            self.coerce(own, elem);
+        }
+        Some(self.resolve(ty))
     }
 
     /// Asks for everything `callee` needs of its arguments.

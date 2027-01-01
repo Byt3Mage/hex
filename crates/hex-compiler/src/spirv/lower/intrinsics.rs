@@ -7,14 +7,12 @@ use crate::{
     bodies::tree::FnRef,
     mir::{Compare, Mode, Operand, PlaceId, UnOp, instance::Intrinsic},
     spirv::{
-        module::{Id, Ty, capability, math, op, storage},
-        shape::{Int, Kind, not_shared},
+        module::{Id, Outside, Ty, capability, math, op, order, scope, storage},
+        shape::{Int, Kind, is_blank, not_shared, not_zero},
     },
     types::ty::{Arg, TyId, TyKind},
 };
 
-/// All threads that the CPU has started with one queue: those that memory of the GPU is shared by
-const SCOPE: u32 = 5;
 /// What is said of a read or a write that others do not see happen in parts, or not at all
 const VOLATILE: u32 = 0x1;
 
@@ -158,7 +156,7 @@ impl Lower<'_> {
                 let order = self.order(args[0])?;
                 if order != 0 {
                     self.leave();
-                    let (scope, order) = (self.u32(SCOPE), self.u32(order));
+                    let (scope, order) = (self.u32(scope::QUEUE_FAMILY), self.u32(order));
                     self.write_waiting();
                     self.remembered.clear();
                     self.act(op::MEMORY_BARRIER, &[scope.0, order.0]);
@@ -538,15 +536,14 @@ impl Lower<'_> {
 
     /// The semantics that an order of `core::atomic` is in SPIR-V
     fn order(&mut self, order: Operand) -> Lowering<u32> {
-        const MEMORY: u32 = 0x40;
-        const AVAILABLE: u32 = 0x2000;
-        const VISIBLE: u32 = 0x4000;
+        use order::{ACQUIRE, ACQUIRE_RELEASE, AVAILABLE, RELEASE, VISIBLE};
+        const ALL: u32 = order::MEMORY | order::GROUP_MEMORY;
         let (order, _) = self.number_of(order)?;
         match self.module.known(order) {
             Some(0) => Ok(0),
-            Some(2) => Ok(0x2 | MEMORY | VISIBLE),
-            Some(3) => Ok(0x4 | MEMORY | AVAILABLE),
-            Some(4) => Ok(0x8 | MEMORY | AVAILABLE | VISIBLE),
+            Some(2) => Ok(ACQUIRE | ALL | VISIBLE),
+            Some(3) => Ok(RELEASE | ALL | AVAILABLE),
+            Some(4) => Ok(ACQUIRE_RELEASE | ALL | AVAILABLE | VISIBLE),
             Some(_) => self.wrong("a shader has no `.seq_cst`, for which Vulkan has nothing; use `.acq_rel`"),
             None => self.wrong("the order of an atomic operation in a shader is one that is known at compile time"),
         }
@@ -573,7 +570,13 @@ impl Lower<'_> {
         for &arg in &args[1..(args.len() - orders.len())] {
             given.push(self.number_of(arg)?.0);
         }
-        let Spot::Memory { base, offset } = at else {
+        let group = match at {
+            Spot::Object { id, leaf, at } if self.objects[id.0 as usize].storage == storage::WORKGROUP => {
+                Some((id, leaf, at))
+            }
+            _ => None,
+        };
+        if group.is_none() && !matches!(at, Spot::Memory { .. }) {
             // No other thread has it.
             let before = self.read_number(kind, at)?;
             let int = if let Kind::Int(int) = kind { int } else { Int::U32 };
@@ -617,8 +620,15 @@ impl Lower<'_> {
         // Others may have written memory before this one, and may write this number at any time.
         self.write_waiting();
         self.remembered.clear();
-        let pointer = self.address(own, base, offset);
-        let (scope, order) = (self.u32(SCOPE), self.u32(order));
+        let (pointer, scope) = match (at, group) {
+            (Spot::Memory { base, offset }, _) => {
+                self.writes |= intrinsic != Intrinsic::AtomicLoad;
+                (self.address(own, base, offset), scope::QUEUE_FAMILY)
+            }
+            (_, Some((id, leaf, at))) => (self.leaf_at(id, leaf, at), scope::GROUP),
+            _ => return self.mistake("an atomic that is nowhere"),
+        };
+        let (scope, order) = (self.u32(scope), self.u32(order));
         let made = match intrinsic {
             Intrinsic::AtomicLoad => self.make(op::ATOMIC_LOAD, own, &[pointer, scope, order]),
             Intrinsic::AtomicStore => {
@@ -676,20 +686,36 @@ impl Lower<'_> {
                 }
             }
         }
-        if !matches!(storage, storage::INPUT | storage::OUTPUT | storage::PRIVATE) {
+        let is_group = storage == storage::WORKGROUP;
+        if !is_group && !matches!(storage, storage::INPUT | storage::OUTPUT | storage::PRIVATE) {
             return self.wrong(format!("the compiler does not know the storage class {storage} yet"));
         }
         let name: Symbol = self.db.interner.intern(&name);
         let id = self.object(Which::Outside(name, storage), ty, 1)?;
         let shape = self.shape(ty)?;
-        if (shape.leaves.len() > 1) && (storage != storage::PRIVATE) {
+        if (shape.leaves.len() > 1) && !is_group && (storage != storage::PRIVATE) {
             return self.wrong("a value of the GPU is one number, or one `core::spirv::Vector`");
+        }
+        if shape.leaves.iter().any(|leaf| leaf.kind == Kind::Pointer) {
+            let ty = self.db.show(ty);
+            return self.wrong(format!(
+                "a `{ty}` has a reference or a pointer in it, which leads nowhere in another phase or thread"
+            ));
+        }
+        let is_zero = is_group && !is_blank(self.db, ty);
+        if is_zero && let Some(own) = not_zero(self.db, ty) {
+            let own = self.db.show(own);
+            return self.wrong(format!(
+                "each number that the threads of a group share begins as 0, which may be no value of `{own}`"
+            ));
         }
         let is_vector = self.is_vector(ty);
         let object = &mut self.objects[id.0 as usize];
         object.storage = storage;
         object.is_vector = is_vector;
+        object.is_zero = is_zero;
         object.decorations = said.into();
+        self.outside_of.insert(id, (name, ty));
         let spot = self.start_of(id);
         self.pointer(spot, None)
     }
@@ -707,19 +733,19 @@ impl Lower<'_> {
         if size == 0 {
             return Ok(Pointer { root: Root::Nothing, at: zero, len: None });
         }
-        let key = (ty, self.db.interner.intern(name));
-        match self.given_as {
-            Some(known) if known != key => {
-                return self.wrong("an entry point has one variable that the CPU gives, and this is another");
+        let name = self.db.interner.intern(name);
+        let own = Outside { name, storage: storage::PUSH_CONSTANT, ty, leaf: 0 };
+        let id = match self.module.given {
+            Some((known, id)) if known == own => id,
+            Some(_) => return self.wrong("an entry point has one variable that the CPU gives, and this is another"),
+            None => {
+                let block = self.module.block(size.div_ceil(4) as u32);
+                let id = self.module.variable(storage::PUSH_CONSTANT, block, None);
+                self.module.given = Some((own, id));
+                id
             }
-            _ => self.given_as = Some(key),
-        }
-        if self.given.is_none() {
-            let block = self.module.block(size.div_ceil(4) as u32);
-            let id = self.module.variable(storage::PUSH_CONSTANT, block, None);
-            self.interface.push(id);
-            self.given = Some(id);
-        }
+        };
+        self.interface.push(id);
         Ok(Pointer { root: Root::Given, at: zero, len: None })
     }
 

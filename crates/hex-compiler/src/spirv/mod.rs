@@ -9,6 +9,7 @@
 //! - `shape`: the numbers that a value is made of.
 //! - `lower`: writes each block of that body as SPIR-V.
 //! - `structure`: puts the blocks in order, and says where paths meet again.
+//! - `phases`: runs the phases of an entry point, and has threads wait between them.
 //! - `counted`: which loops end by themselves.
 //! - `tidy`: removes what nothing needs.
 //! - `module`: types, constants, and the words of it all.
@@ -26,34 +27,32 @@ mod counted;
 mod inline;
 mod lower;
 mod module;
+mod phases;
 mod shape;
 mod structure;
 #[cfg(test)]
 mod tests;
 mod tidy;
 
-use hex_syntax::{fx::HashMap, span::Span};
+use hex_syntax::span::Span;
 
 use crate::{
-    bodies::tree::FnRef,
     db::Db,
     diagnostics::{Diagnostic, DiagnosticKind},
     eval::{DataId, Spot},
     mir::instance::Code,
     source::FileId,
-    types::ty::{Arg, Field, TyId, TyKind},
+    types::ty::{Field, TyId, TyKind},
 };
 use carry::{Function, Maker, Reader};
 use module::Module;
+use phases::Phase;
 
 /// The shaders that were made so far.
 #[derive(Default)]
 pub(crate) struct Shaders {
     /// The second program, once there is a shader
     second: Option<Box<Db>>,
-    /// By the call of `compile` that made it, the words and how many there are. `None` for one with
-    /// an error.
-    made: HashMap<FnRef, Option<(DataId, u64)>>,
     written: Vec<Shader>,
 }
 
@@ -71,8 +70,13 @@ struct Entry<T> {
     name: String,
     stage: u32,
     modes: Vec<(u32, Vec<u32>)>,
-    run: T,
+    /// The functions that each thread runs, one after another
+    phases: Vec<T>,
 }
+
+/// The stages whose threads run in groups: compute, and the task and mesh stages of
+/// `SPV_EXT_mesh_shader`
+const HAVE_GROUPS: [u32; 3] = [5, 5364, 5365];
 
 /// Why a shader is not made
 #[derive(Clone, Debug)]
@@ -89,14 +93,11 @@ impl Db {
         &self.shaders.written
     }
 
-    /// The words of the shader that `of`, a call of `core::spirv::compile`, makes, and how many
-    /// there are. `None` when it has an error, which is reported.
-    pub(crate) fn shader(&mut self, of: FnRef) -> Option<(DataId, u64)> {
-        if let Some(&known) = self.shaders.made.get(&of) {
-            return known;
-        }
+    /// The words of the shader with the entry points in `entries`, an array of the type `ty`, and
+    /// how many there are. `None` when it has an error, which is reported.
+    pub(crate) fn shader(&mut self, entries: DataId, ty: TyId, has_checks: bool) -> Option<(DataId, u64)> {
         let place = self.place_of_shader();
-        let made = match self.make_shader(of, place) {
+        match self.make_shader(entries, ty, has_checks, place) {
             Ok(words) => {
                 let count = words.len() as u64;
                 let data = self.words_data(&words);
@@ -114,9 +115,7 @@ impl Db {
                 }
                 None
             }
-        };
-        self.shaders.made.insert(of, made);
-        made
+        }
     }
 
     /// The value that is being computed first of all, which the program has the shader in
@@ -139,8 +138,14 @@ impl Db {
     }
 
     /// The words of the shader. What is wrong with it is reported already when there is no message.
-    fn make_shader(&mut self, of: FnRef, place: (FileId, Span)) -> Result<Vec<u32>, Option<String>> {
-        let (entries, has_checks) = self.entries(of).map_err(Some)?;
+    fn make_shader(
+        &mut self,
+        entries: DataId,
+        ty: TyId,
+        has_checks: bool,
+        place: (FileId, Span),
+    ) -> Result<Vec<u32>, Option<String>> {
+        let entries = self.entries(entries, ty).map_err(Some)?;
         // The packages as they are while macros run are not those that the program has.
         let is_kept = self.macros.version().is_none();
         let kept = if is_kept { self.shaders.second.take() } else { None };
@@ -166,25 +171,8 @@ impl Db {
         made
     }
 
-    /// The entry points that `of`, a call of `core::spirv::compile`, is given, and whether the
-    /// shader has checks.
-    fn entries(&mut self, of: FnRef) -> Result<(Vec<Entry<Function>>, bool), String> {
-        let args = self.types.list(of.args).to_vec();
-        let mut values = args.into_iter().filter_map(|arg| match arg {
-            Arg::Value(value) => Some(value),
-            _ => None,
-        });
-        let mut next = || {
-            values
-                .next()
-                .ok_or_else(|| "a shader is made without its entry points".to_string())
-        };
-        let (_count, entries, checks) = (next()?, next()?, next()?);
-        let has_checks = self.types.value(checks).as_constant() != Some(0);
-        let Some(data) = self.types.value(entries).as_data() else {
-            return Err("a shader has at least one entry point".to_string());
-        };
-        let ty = self.type_of_data(data);
+    /// The entry points in `data`, an array of the type `ty`
+    fn entries(&mut self, data: DataId, ty: TyId) -> Result<Vec<Entry<Function>>, String> {
         let TyKind::Array(entry, count) = self.types.kind(ty) else {
             return Err("the entry points of a shader are no array".to_string());
         };
@@ -194,7 +182,10 @@ impl Db {
         for index in 0..count {
             found.push(self.entry(Spot::from(data).plus(index * size), entry)?);
         }
-        Ok((found, has_checks))
+        match found.is_empty() {
+            true => Err("a shader has at least one entry point".to_string()),
+            false => Ok(found),
+        }
     }
 
     fn entry(&mut self, spot: Spot, ty: TyId) -> Result<Entry<Function>, String> {
@@ -208,14 +199,24 @@ impl Db {
         for (mode, ty) in self.elements(modes, modes_ty) {
             all.push(self.numbered(mode, ty)?);
         }
-        let (run, _) = self.named_part(spot, ty, "run")?;
-        let Some(run) = self.code_at(run) else {
-            return Err(format!("the entry point `{name}` is no function of Hexlang"));
-        };
-        let run = Reader(self)
-            .function(run)
-            .map_err(|why| format!("the entry point `{name}` cannot be in a shader: {why}"))?;
-        Ok(Entry { name, stage, modes: all, run })
+        let (phases, phases_ty) = self.named_part(spot, ty, "phases")?;
+        let mut functions = Vec::new();
+        for (phase, _) in self.elements(phases, phases_ty) {
+            let Some(code) = self.code_at(phase) else {
+                return Err(format!("the entry point `{name}` is no function of Hexlang"));
+            };
+            let function = Reader(self).function(code).map_err(|why| not_in_shader(&name, why))?;
+            functions.push(function);
+        }
+        match functions.len() {
+            0 => Err(format!("the entry point `{name}` has no phase")),
+            1 => Ok(()),
+            _ if HAVE_GROUPS.contains(&stage) => Ok(()),
+            _ => Err(format!(
+                "the entry point `{name}` has phases, and the threads of its stage have no groups"
+            )),
+        }?;
+        Ok(Entry { name, stage, modes: all, phases: functions })
     }
 
     fn named_part(&mut self, spot: Spot, ty: TyId, name: &str) -> Result<(Spot, TyId), String> {
@@ -253,18 +254,17 @@ impl Db {
         place: (FileId, Span),
     ) -> Result<Vec<u32>, Option<String>> {
         let mut made = Vec::with_capacity(entries.len());
-        for Entry { name, stage, modes, run } in entries {
-            let run = Maker(self)
-                .function(run)
-                .map_err(|why| Some(format!("the entry point `{name}` cannot be in a shader: {why}")))?;
+        for Entry { name, stage, modes, phases } in entries {
+            let phases = phases.iter().map(|phase| Maker(self).function(phase));
+            let phases: Result<Vec<Code>, _> = phases.collect();
             made.push(Entry {
                 name: name.clone(),
                 stage: *stage,
                 modes: modes.clone(),
-                run,
+                phases: phases.map_err(|why| Some(not_in_shader(name, why)))?,
             });
         }
-        let codes: Vec<Code> = made.iter().map(|entry| entry.run).collect();
+        let codes: Vec<Code> = made.iter().flat_map(|entry| entry.phases.iter().copied()).collect();
         self.reach_from(&codes, place);
         if self.late_error_since(0) {
             return Err(None);
@@ -279,16 +279,34 @@ impl Db {
         Ok(module.finish())
     }
 
-    fn write_entry(&mut self, module: Module, entry: &Entry<Code>, has_checks: bool) -> Result<Module, Stop> {
-        let whole = inline::inline(self, entry.run)?;
-        let mut lowered = lower::lower(self, &whole, has_checks, module)?;
-        let function = lowered.module.id();
-        lowered
-            .module
-            .entry(entry.stage, function, &entry.name, &lowered.interface);
-        for (number, operands) in &entry.modes {
-            lowered.module.mode(function, *number, operands);
+    fn write_entry(&mut self, mut module: Module, entry: &Entry<Code>, has_checks: bool) -> Result<Module, Stop> {
+        module.given = None;
+        let mut phases = Vec::with_capacity(entry.phases.len());
+        let mut interface = Vec::new();
+        for (index, &code) in entry.phases.iter().enumerate() {
+            let is_followed = (index + 1) < entry.phases.len();
+            let whole = inline::inline(self, code)?;
+            let mut lowered = lower::lower(self, &whole, has_checks, is_followed, module)?;
+            let phase = Phase {
+                function: lowered.module.id(),
+                gives_failed: lowered.gives_failed,
+                writes: lowered.writes,
+            };
+            interface.append(&mut lowered.interface);
+            module = structure::structure(lowered, phase.function)?;
+            phases.push(phase);
         }
-        structure::structure(lowered, function)
+        let function = phases::join(&mut module, &phases, &mut interface);
+        interface.sort_unstable();
+        interface.dedup();
+        module.entry(entry.stage, function, &entry.name, &interface);
+        for (number, operands) in &entry.modes {
+            module.mode(function, *number, operands);
+        }
+        Ok(module)
     }
+}
+
+fn not_in_shader(name: &str, why: impl std::fmt::Display) -> String {
+    format!("the entry point `{name}` cannot be in a shader: {why}")
 }

@@ -3,9 +3,10 @@
 
 use std::collections::BTreeSet;
 
-use hex_syntax::fx::HashMap;
+use hex_syntax::{fx::HashMap, symbol::Symbol};
 
 use super::tidy::tidy;
+use crate::types::ty::TyId;
 
 /// The number of an instruction
 pub mod op {
@@ -36,8 +37,10 @@ pub mod op {
         CONSTANT_FALSE = 42,
         CONSTANT = 43,
         CONSTANT_COMPOSITE = 44,
+        CONSTANT_NULL = 46,
         FUNCTION = 54,
         FUNCTION_END = 56,
+        FUNCTION_CALL = 57,
         VARIABLE = 59,
         LOAD = 61,
         STORE = 62,
@@ -101,6 +104,7 @@ pub mod op {
         BITWISE_AND = 199,
         BIT_REVERSE = 204,
         BIT_COUNT = 205,
+        CONTROL_BARRIER = 224,
         MEMORY_BARRIER = 225,
         ATOMIC_LOAD = 227,
         ATOMIC_STORE = 228,
@@ -118,6 +122,7 @@ pub mod op {
         BRANCH_CONDITIONAL = 250,
         SWITCH = 251,
         RETURN = 253,
+        RETURN_VALUE = 254,
         UNREACHABLE = 255,
     }
 }
@@ -139,6 +144,7 @@ pub mod math {
 pub mod storage {
     pub const INPUT: u32 = 1;
     pub const OUTPUT: u32 = 3;
+    pub const WORKGROUP: u32 = 4;
     pub const PRIVATE: u32 = 6;
     pub const FUNCTION: u32 = 7;
     pub const PUSH_CONSTANT: u32 = 9;
@@ -169,8 +175,31 @@ pub mod decoration {
     pub const OFFSET: u32 = 35;
 }
 
+/// Which threads something is for
+pub mod scope {
+    pub const GROUP: u32 = 2;
+    /// All that work on the same queue of the GPU
+    pub const QUEUE_FAMILY: u32 = 5;
+}
+
+/// What else an atomic operation or a barrier orders, in bits
+pub mod order {
+    pub const ACQUIRE: u32 = 0x2;
+    pub const RELEASE: u32 = 0x4;
+    pub const ACQUIRE_RELEASE: u32 = 0x8;
+    /// Memory of the GPU, and that of a group
+    pub const MEMORY: u32 = 0x40;
+    pub const GROUP_MEMORY: u32 = 0x100;
+    /// What was written is there for others, and what others wrote is there.
+    pub const AVAILABLE: u32 = 0x2000;
+    pub const VISIBLE: u32 = 0x4000;
+}
+
+/// What is said of each access of memory that other threads may use, too
+pub const SHARED: u32 = 0x20;
+
 /// The name of a type, a value, a variable, or a place in the code
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id(pub u32);
 
 /// The type of a value that an instruction makes. An integer has no sign: the instruction says how
@@ -206,6 +235,16 @@ impl Ty {
     }
 }
 
+/// A variable that the functions of a module share, by what `core::spirv::variable` was given
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Outside {
+    pub name: Symbol,
+    pub storage: u32,
+    pub ty: TyId,
+    /// Which of the numbers in the type it has
+    pub leaf: u32,
+}
+
 #[derive(Clone, Default)]
 pub struct Module {
     last: u32,
@@ -221,6 +260,9 @@ pub struct Module {
     /// Types, constants, and variables
     globals: Vec<u32>,
     functions: Vec<u32>,
+    pub outside: HashMap<Outside, Id>,
+    /// What the CPU gives to the entry point that is being written
+    pub given: Option<(Outside, Id)>,
     /// Each type and constant that there is, by its instruction without its name
     known: HashMap<Box<[u32]>, Id>,
     /// The bits of each constant that is a number
@@ -305,14 +347,20 @@ impl Module {
         );
     }
 
-    pub fn function(&mut self, id: Id, variables: &[u32], body: &[u32]) {
-        let void = self.global(op::TYPE_VOID, &[]);
-        let ty = self.global(op::TYPE_FUNCTION, &[void.0]);
-        push(&mut self.functions, op::FUNCTION, &[void.0, id.0, 0, ty.0]);
+    /// A function that is given nothing, and gives a `bool` if `gives`
+    pub fn function(&mut self, id: Id, gives: bool, variables: &[u32], body: &[u32]) {
+        let result = self.result(gives);
+        let ty = self.global(op::TYPE_FUNCTION, &[result.0]);
+        push(&mut self.functions, op::FUNCTION, &[result.0, id.0, 0, ty.0]);
         let first = self.id();
         push(&mut self.functions, op::LABEL, &[first.0]);
         self.functions.extend(tidy(&[variables, body].concat()));
         push(&mut self.functions, op::FUNCTION_END, &[]);
+    }
+
+    /// The type of what a function gives: a `bool`, or nothing
+    pub fn result(&mut self, gives: bool) -> Id {
+        if gives { self.ty(Ty::Bool) } else { self.global(op::TYPE_VOID, &[]) }
     }
 
     pub fn decorate(&mut self, id: Id, number: u32, operands: &[u32]) {
@@ -442,6 +490,19 @@ impl Module {
         let mut words = vec![ty.0, id.0];
         words.extend(parts.iter().map(|part| part.0));
         push(&mut self.globals, op::CONSTANT_COMPOSITE, &words);
+        id
+    }
+
+    /// The value of the type `ty` in which every number is 0
+    pub fn zeros(&mut self, ty: Id) -> Id {
+        // Not by `global`, since the type comes before the name here
+        let key: Box<[u32]> = [op::CONSTANT_NULL, ty.0].into();
+        if let Some(&known) = self.known.get(&key) {
+            return known;
+        }
+        let id = self.id();
+        push(&mut self.globals, op::CONSTANT_NULL, &[ty.0, id.0]);
+        self.known.insert(key, id);
         id
     }
 

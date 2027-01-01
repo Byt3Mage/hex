@@ -588,13 +588,15 @@ pub fn structure(mut lowered: Lowered, id: Id) -> Result<Module, Stop> {
         let Writer { out, wishes, .. } = writer;
         let Wishes { wrap, relay, unswitch } = wishes;
         if wrap.is_empty() && relay.is_empty() && unswitch.is_empty() {
-            let Lowered { mut module, mut variables, failed, .. } = lowered;
+            let Lowered {
+                mut module, mut variables, failed, gives_failed, ..
+            } = lowered;
             if let Some(failed) = failed {
                 // A check has not failed yet.
                 let no = module.number(Ty::Bool, 0);
                 push(&mut variables, op::STORE, &[failed.0, no.0]);
             }
-            module.function(id, &variables, &out);
+            module.function(id, gives_failed, &variables, &out);
             return Ok(module);
         }
         // What has to be sent on may be other things once these are there.
@@ -713,7 +715,7 @@ impl Writer<'_> {
             return Err(Stop::Mistake("a block that is a part of two others".to_string()));
         }
         self.put(op::LABEL, &[label.0]);
-        self.parts(node);
+        let is_unsure = self.parts(node);
         let exit = &graph.nodes[node].exit;
         let is_switch = match exit {
             &Exit::To(to) => {
@@ -725,7 +727,7 @@ impl Writer<'_> {
                 return self.node(to);
             }
             Exit::Return => {
-                self.put(op::RETURN, &[]);
+                self.end(is_unsure);
                 return Ok(());
             }
             &Exit::Back(first) => {
@@ -904,7 +906,8 @@ impl Writer<'_> {
         variable_of(route, self.routes, self.lowered)
     }
 
-    fn parts(&mut self, node: NodeId) {
+    /// Writes what is in `node`, and gives whether a check may have failed after it.
+    fn parts(&mut self, node: NodeId) -> bool {
         let graph = self.graph;
         let mut unsure = self.unsure[node];
         for part in &graph.nodes[node].parts {
@@ -937,6 +940,24 @@ impl Writer<'_> {
                 }
             }
         }
+        unsure
+    }
+
+    /// Ends the function. A phase gives whether a check failed, which may be if `is_unsure`.
+    fn end(&mut self, is_unsure: bool) {
+        if !self.lowered.gives_failed {
+            return self.put(op::RETURN, &[]);
+        }
+        let module = &mut self.lowered.module;
+        let given = match self.lowered.failed.filter(|_| is_unsure) {
+            Some(failed) => {
+                let (ty, value) = (module.ty(Ty::Bool), module.id());
+                self.put(op::LOAD, &[ty.0, value.0, failed.0]);
+                value
+            }
+            None => module.number(Ty::Bool, 0),
+        };
+        self.put(op::RETURN_VALUE, &[given.0]);
     }
 
     /// Ends the thread if a check failed.
@@ -949,7 +970,11 @@ impl Writer<'_> {
         self.put(op::SELECTION_MERGE, &[end.0, 0]);
         self.put(op::BRANCH_CONDITIONAL, &[value.0, yes.0, end.0]);
         self.put(op::LABEL, &[yes.0]);
-        self.put(op::RETURN, &[]);
+        if self.lowered.gives_failed {
+            self.put(op::RETURN_VALUE, &[value.0]);
+        } else {
+            self.put(op::RETURN, &[]);
+        }
         self.put(op::LABEL, &[end.0]);
     }
 }

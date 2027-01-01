@@ -104,10 +104,16 @@ impl Machine<'_> {
             Intrinsic::TargetOs => word(self.db.target().os as u64),
             Intrinsic::TargetFeatures => word(self.db.target().features.bits()),
             Intrinsic::IsComptime => word(1),
-            Intrinsic::ShaderCode => match self.db.shader(of) {
-                Some((words, count)) => Given::Two(Pointer::to(To::Data(words)), Meta::Len(count)),
-                None => return Err(Stop::Failed),
-            },
+            Intrinsic::ShaderCode => {
+                let entries = self.push(own(0))?;
+                self.store(entries, own(0), a)?;
+                let entries = self.keep(entries, own(0))?;
+                let has_checks = self.number_in(b, own(1))? != 0;
+                match self.db.shader(entries, own(0).ty, has_checks) {
+                    Some((words, count)) => Given::Two(Pointer::to(To::Data(words)), Meta::Len(count)),
+                    None => return Err(Stop::Failed),
+                }
+            }
             Intrinsic::ShaderVariable | Intrinsic::ShaderAddress => return Err(Why::OnlyInShader.into()),
 
             Intrinsic::QuoteScope

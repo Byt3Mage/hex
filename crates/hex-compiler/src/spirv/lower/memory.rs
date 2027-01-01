@@ -8,16 +8,14 @@ use crate::{
     eval::{DataId, info::Form},
     mir::{ConstKind, Operand},
     spirv::{
-        module::{Id, Ty, capability, op, storage},
+        module::{Id, Outside, SHARED, Ty, capability, op, storage},
         shape::{Int, Kind, Leaf, Told},
     },
     types::ty::{TyId, TyKind},
 };
 
-/// What is said of each access of memory of the GPU: how it is aligned, and that other threads may
-/// use the same memory
+/// What is said of each access of memory of the GPU, beside `SHARED`: how it is aligned
 const ALIGNED: u32 = 0x2;
-const SHARED: u32 = 0x20;
 
 impl Lower<'_> {
     // ---------------------------------------------------------------------
@@ -337,8 +335,22 @@ impl Lower<'_> {
             (_, true) => self.module.vector(ty, count),
             (_, false) => self.module.array(ty, count),
         };
+        let outside = self
+            .outside_of
+            .get(&id)
+            .map(|&(name, ty)| Outside { name, storage, ty, leaf });
+        let known = outside.and_then(|outside| self.module.outside.get(&outside).copied());
         let made = if storage == storage::FUNCTION {
             self.new_variable(whole)
+        } else if let Some(known) = known {
+            // Another phase has it, too.
+            self.interface.push(known);
+            known
+        } else if self.objects[id.0 as usize].is_zero {
+            let zeros = self.module.zeros(whole);
+            let made = self.module.variable(storage, whole, Some(zeros));
+            self.interface.push(made);
+            made
         } else {
             let value = values.map(|values| {
                 let parts: Vec<Id> = values.iter().map(|&bits| self.module.number(ty, bits)).collect();
@@ -354,12 +366,13 @@ impl Lower<'_> {
             }
             made
         };
+        self.module.outside.extend(outside.map(|outside| (outside, made)));
         self.objects[id.0 as usize].variables[leaf as usize] = Some(made);
         made
     }
 
     /// The pointer to the number `index` of those that `leaf` has
-    fn leaf_at(&mut self, id: ObjectId, leaf: u32, index: Id) -> Id {
+    pub(super) fn leaf_at(&mut self, id: ObjectId, leaf: u32, index: Id) -> Id {
         let variable = self.variable(id, leaf);
         let object = &self.objects[id.0 as usize];
         let (Leaf { kind, count }, storage) = (object.shape.leaves[leaf as usize], object.storage);
@@ -392,6 +405,10 @@ impl Lower<'_> {
         };
         if let Some(bits) = known {
             return self.module.number(ty, bits);
+        }
+        if object.storage == storage::WORKGROUP {
+            let pointer = self.leaf_at(id, leaf, index);
+            return self.load_shared(ty, pointer, SHARED, None);
         }
         let key = self.key(id, leaf, index);
         if let Some(&held) = key.and_then(|key| self.held.get(&key)) {
@@ -431,6 +448,11 @@ impl Lower<'_> {
             self.leave();
         }
         let pointer = self.leaf_at(id, leaf, index);
+        if self.objects[id.0 as usize].storage == storage::WORKGROUP {
+            // Others see it in the next phase, which does not begin when a check failed.
+            self.act(op::STORE, &[pointer.0, value.0, SHARED]);
+            return;
+        }
         self.act(op::STORE, &[pointer.0, value.0]);
         match self.key(id, leaf, index) {
             Some(key) => _ = self.held.insert(key, value),
@@ -588,6 +610,16 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// The number at `pointer`, in memory that others use, too. `access` says how it is read, and
+    /// `align` how it is aligned if that says so.
+    fn load_shared(&mut self, ty: Ty, pointer: Id, access: u32, align: Option<u32>) -> Id {
+        let made = self.module.id();
+        let own = self.module.ty(ty);
+        let words = [own.0, made.0, pointer.0, access, align.unwrap_or(0)];
+        self.act(op::LOAD, &words[..(4 + usize::from(align.is_some()))]);
+        made
+    }
+
     /// The number of the type `ty` so many bytes after an address. No other thread writes it now, but
     /// where threads wait for each other (`Lower::forget`).
     fn read_memory(&mut self, ty: Ty, base: Id, offset: u64) -> Id {
@@ -602,10 +634,8 @@ impl Lower<'_> {
             self.write_waiting();
         }
         let pointer = self.address(ty, base, offset);
-        let access = [ALIGNED | SHARED | self.access, ty.bytes()];
-        let made = self.module.id();
-        let own = self.module.ty(ty);
-        self.act(op::LOAD, &[&[own.0, made.0, pointer.0], &access[..]].concat());
+        let access = ALIGNED | SHARED | self.access;
+        let made = self.load_shared(ty, pointer, access, Some(ty.bytes()));
         if self.access == 0 {
             self.remembered.push((base, offset, ty, made));
         }
@@ -652,6 +682,7 @@ impl Lower<'_> {
     }
 
     fn write_now(&mut self, (base, offset, ty, value): (Id, u64, Ty, Id), access: u32) {
+        self.writes = true;
         let pointer = self.address(ty, base, offset);
         self.act(op::STORE, &[pointer.0, value.0, ALIGNED | SHARED | access, ty.bytes()]);
     }
@@ -720,7 +751,7 @@ impl Lower<'_> {
                 Ok(self.bits[index].get((offset / 4) as usize).copied().unwrap_or(zero))
             }
             Spot::Given { base, offset } => {
-                let Some(given) = self.given else { return self.mistake("what the CPU gives") };
+                let Some((_, given)) = self.module.given else { return self.mistake("what the CPU gives") };
                 let ty = self.module.ty(Ty::U32);
                 let pointer = self.module.pointer(storage::PUSH_CONSTANT, ty);
                 let index = match base {
@@ -877,8 +908,12 @@ impl Lower<'_> {
             }
         }
         let is_whole = (from_count == leaf.count) && (to_count == leaf.count);
+        let is_shared = [a, b]
+            .iter()
+            .any(|own| self.objects[own.0 as usize].storage == storage::WORKGROUP);
         if (leaf.count > 1)
             && is_whole
+            && !is_shared
             && (from_kind == leaf.kind)
             && (to_kind == leaf.kind)
             && !self.objects[a.0 as usize].is_vector
